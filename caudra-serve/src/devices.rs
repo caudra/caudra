@@ -6,6 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::fmt::{self, Display};
 use std::fs::{self, OpenOptions};
 use std::future;
 use std::io::{self, Read};
@@ -39,6 +40,7 @@ use crate::auth::{Fingerprint, Principal, SHA256_BYTES};
 #[cfg(unix)]
 use crate::instance::{MODE_BITS, OTHERS_ACCESS, open_private_directory};
 use crate::lifetime::Lifetime;
+use crate::push::Registration;
 use crate::routes::AppState;
 use crate::{ServeError, print_warning};
 
@@ -75,8 +77,10 @@ const SIGN_OUT_UNFINISHED: &str =
 #[cfg(test)]
 pub(crate) const INJECTED_FAILURE: &str = "an injected write failure";
 /// Earlier entries win: Edge and Opera also name Chrome, and Chrome names
-/// Safari.
-const BROWSERS: [(&str, &str); 7] = [
+/// Safari. The mobile apps send `Caudra/<version> (Android; <model>)` or
+/// `Caudra/<version> (iOS; iPhone)`, with `iPad` on an iPad.
+const BROWSERS: [(&str, &str); 8] = [
+    ("Caudra/", "Caudra app"),
     ("Edg", "Edge"),
     ("OPR/", "Opera"),
     ("Firefox/", "Firefox"),
@@ -124,7 +128,13 @@ impl TryFrom<String> for DeviceId {
 
 impl From<DeviceId> for String {
     fn from(id: DeviceId) -> Self {
-        URL_SAFE_NO_PAD.encode(id.0)
+        id.to_string()
+    }
+}
+
+impl Display for DeviceId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&URL_SAFE_NO_PAD.encode(self.0))
     }
 }
 
@@ -159,6 +169,9 @@ struct DeviceRecord {
     created_at: Timestamp,
     last_seen: Timestamp,
     expires_at: Timestamp,
+    /// Where the server pushes to the device's app, which goes with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    push: Option<Registration>,
 }
 
 /// The file as read, and as written from borrowed records.
@@ -186,6 +199,9 @@ pub(crate) struct DeviceView {
     expires_at: Timestamp,
     current: bool,
     unsaved_sign_out: Option<NotSaved>,
+    /// The host of the push service the device's app subscribed through,
+    /// such as `ntfy.sh`.
+    push: Option<String>,
 }
 
 /// What a restart does to a device whose sign-out the file does not hold.
@@ -209,6 +225,7 @@ impl DeviceView {
             expires_at: record.expires_at,
             current,
             unsaved_sign_out,
+            push: record.push.as_ref().and_then(Registration::service),
         }
     }
 }
@@ -430,6 +447,7 @@ impl Devices {
             created_at: now,
             last_seen: now,
             expires_at: expires(now, now),
+            push: None,
         };
         let _saving = self.saving();
         let (unused, kept, sign_outs) = {
@@ -559,6 +577,72 @@ impl Devices {
             .values()
             .find(|device| device.record.id == *id)
             .map(|device| device.record.label.clone())
+    }
+
+    /// Keeps `registration` as the push subscription of device `id`, or
+    /// drops it with `None`, and writes the file. False when no device by
+    /// that id is signed in.
+    pub(crate) fn set_push(
+        &self,
+        id: &DeviceId,
+        registration: Option<Registration>,
+        now: Timestamp,
+    ) -> Result<bool, ServeError> {
+        let _saving = self.saving();
+        {
+            let mut held = self.held();
+            let Some(device) = held
+                .devices
+                .values_mut()
+                .find(|device| device.record.id == *id && now < device.record.expires_at)
+            else {
+                return Ok(false);
+            };
+            device.record.push = registration;
+        }
+        self.save_in_turn()?;
+        Ok(true)
+    }
+
+    /// The push subscription of each device signed in at `now`.
+    pub(crate) fn push_registrations(&self, now: Timestamp) -> Vec<(DeviceId, Registration)> {
+        self.held()
+            .devices
+            .values()
+            .filter(|device| now < device.record.expires_at)
+            .filter_map(|device| {
+                let record = &device.record;
+                Some((record.id.clone(), record.push.clone()?))
+            })
+            .collect()
+    }
+
+    pub(crate) fn has_push(&self, id: &DeviceId, endpoint: &str, now: Timestamp) -> bool {
+        self.held().devices.values().any(|device| {
+            device.record.id == *id
+                && now < device.record.expires_at
+                && device
+                    .record
+                    .push
+                    .as_ref()
+                    .is_some_and(|push| push.endpoint == endpoint)
+        })
+    }
+
+    /// Drops the push subscription of device `id` when it still names
+    /// `endpoint`, as its push service said it is gone, and writes the file
+    /// on a blocking thread.
+    pub(crate) fn forget_push(self: &Arc<Self>, id: &DeviceId, endpoint: &str) {
+        let forgotten = self
+            .held()
+            .devices
+            .values_mut()
+            .find(|device| device.record.id == *id)
+            .and_then(|device| device.record.push.take_if(|push| push.endpoint == endpoint))
+            .is_some();
+        if forgotten {
+            self.keep_later();
+        }
     }
 
     /// Signs out each device as it expires, so a socket it opened closes
@@ -1010,6 +1094,10 @@ mod tests {
     const HEADLESS_LINUX: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/126.0.0.0 Safari/537.36";
     const CURL: &str = "curl/8.5.0";
     const MARKUP: &str = "<script>alert(1)</script> Firefox/1";
+    const APP_ANDROID: &str = "Caudra/0.3.0 (Android; Pixel 8)";
+    const APP_IPHONE: &str = "Caudra/0.3.0 (iOS; iPhone)";
+    const APP_IPAD: &str = "Caudra/0.3.0 (iOS; iPad)";
+    const APP_MARKUP_MODEL: &str = "Caudra/0.3.0 (Android; <b>Evil</b>)";
 
     /// Where a test outside a runtime runs the writes
     /// [`Devices::admit_saving_later`] hands off.
@@ -1913,6 +2001,10 @@ mod tests {
     #[test_case(Some(CURL), FALLBACK_LABEL ; "unknown_agent")]
     #[test_case(Some(MARKUP), "Firefox" ; "nothing_the_page_sent_is_kept")]
     #[test_case(None, FALLBACK_LABEL ; "no_agent")]
+    #[test_case(Some(APP_ANDROID), "Caudra app on Android" ; "app_on_android")]
+    #[test_case(Some(APP_IPHONE), "Caudra app on iPhone" ; "app_on_iphone")]
+    #[test_case(Some(APP_IPAD), "Caudra app on iPad" ; "app_on_ipad")]
+    #[test_case(Some(APP_MARKUP_MODEL), "Caudra app on Android" ; "app_model_is_never_kept")]
     fn label_names_the_browser(agent: Option<&str>, label: &str) {
         let mut headers = HeaderMap::new();
         if let Some(agent) = agent {

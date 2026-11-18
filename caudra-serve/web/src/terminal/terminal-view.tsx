@@ -4,7 +4,7 @@ import { FitAddon } from "@xterm/addon-fit"
 import { ImageAddon } from "@xterm/addon-image"
 import { Unicode11Addon } from "@xterm/addon-unicode11"
 import { WebglAddon } from "@xterm/addon-webgl"
-import { Terminal as XTerm, type IDisposable, type ILink } from "@xterm/xterm"
+import { Terminal as XTerm, type ILink } from "@xterm/xterm"
 import { getNonce } from "get-nonce"
 import { KeyboardIcon, KeyboardOffIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
@@ -26,12 +26,12 @@ import type { NodeId } from "@/lib/node"
 import { pressedWithoutPointer } from "@/lib/drag"
 import { COARSE_POINTER, moveKeyboardTo } from "@/lib/soft-keyboard"
 import { terminalTab, useApp } from "@/store"
-import type { TerminalSize } from "@/terminal/api"
 import { COPY, PASTE, SELECT_ALL, onMac, opensMenu, pasteHint, pasteKeys, pasteRefused, pastesOnKey } from "@/terminal/clipboard"
 import { HIDE_KEYBOARD, KEY_ROW, SHOW_KEYBOARD, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
 import { silenceNotice, type TerminalLink } from "@/terminal/link"
 import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
 import { linkHandler } from "@/terminal/links"
+import { measuredSize, renderService } from "@/terminal/measure"
 import { refusedText } from "@/terminal/open"
 import { attachOsc, PromptMarks, type TerminalNotification } from "@/terminal/osc"
 import { PredictionOverlay } from "@/terminal/overlay"
@@ -129,30 +129,6 @@ function drawWithWebgl(xterm: XTerm) {
   } catch (error) {
     pageRenderer.failed()
     console.debug("Caudra draws the terminal without WebGL", error)
-  }
-}
-
-/** The part of xterm's renderer it keeps private, which sizes pictures. */
-interface RenderService {
-  dimensions?: { css: { cell: { width: number; height: number }; canvas: { width: number; height: number } } }
-  onDimensionsChange: (listener: () => void) => IDisposable
-}
-
-function renderService(xterm: XTerm): RenderService {
-  return (xterm as unknown as { _core: { _renderService: RenderService } })._core._renderService
-}
-
-/** The size the server keeps in step with: the cells, and the CSS pixels
- * xterm's image support sizes pictures with. */
-function measuredSize(xterm: XTerm): TerminalSize {
-  const css = renderService(xterm).dimensions?.css
-  return {
-    cols: xterm.cols,
-    rows: xterm.rows,
-    cellWidth: css?.cell.width || 0,
-    cellHeight: css?.cell.height || 0,
-    pixelWidth: css?.canvas.width || 0,
-    pixelHeight: css?.canvas.height || 0,
   }
 }
 

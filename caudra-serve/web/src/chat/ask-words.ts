@@ -19,6 +19,14 @@ export const ANSWERED_MARK = "Answered"
 export const UNANSWERED_MARK = "Not answered"
 export const NO_ANSWER = "(no answer)"
 export const REVIEW_LABEL = "What the agent gets"
+export const SUBMIT = "Answer"
+export const DECLINE = "Decline"
+export const SAVE = "Save"
+export const DONE = "Done"
+export const OPEN = "Open"
+export const OTHER = "Other"
+export const KEEP_EVERYWHERE = "Keep it for all sessions"
+export const LABEL_SEPARATOR = ", "
 
 export const LATER_HINT = "later"
 export const NEXT_HINT = "next"
@@ -38,6 +46,16 @@ export const TIP_STOP = "Stop the agent that asked. Your note goes to the messag
 export const TIP_SKIP = "Answer nothing. The agent carries on"
 export const TIP_NEXT_UNANSWERED = "Go to the next question without an answer"
 export const TIP_SEND_ANYWAY = "Check what the agent gets, then send it with questions unanswered"
+
+export const SEAT_LABEL = "Waiting for you"
+export const APPROVAL_NEEDED = "Approval needed"
+export const QUESTION = "Question"
+export const PREVIOUS_ASK = "Previous request"
+export const NEXT_ASK = "Next request"
+
+export function askPosition(index: number, total: number): string {
+  return `${index + 1} of ${total}`
+}
 
 export function asideText(count: number): string {
   return count === 1 ? "1 question put aside" : `${count} questions put aside`

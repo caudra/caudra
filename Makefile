@@ -75,6 +75,12 @@ help:
 		'  make hakari         Check the workspace-hack is current' \
 		'  make web            Build and test the web UI that Make builds embed (needs bun)' \
 		'  make web-dev        Serve the web UI with hot reload against a running caudra serve' \
+		'  make mobile-check   Typecheck and test the mobile app, and check the packages it shares with the web' \
+		'  make mobile-android Build the debug Android APK and check it holds no Google Play services code' \
+		'  make mobile-android-install  Install the debug APK on the device ANDROID_SERIAL names' \
+		'  make mobile-android-dev  Build the release-like dev APK, signed with the key keystore.properties names' \
+		'  make mobile-page-size-check  Check the native libraries of MOBILE_APK load on 16 KB pages' \
+		'  make mobile-e2e     Run the Maestro flows against a fresh server on the device ANDROID_SERIAL names' \
 		'  make ci             Run local application CI checks' \
 		'Cargo flags: make build ARGS="--release"' \
 		'Program arguments: make run ARGS="-- auth login"' \
@@ -230,5 +236,44 @@ web-dev:
 .PHONY: web-e2e
 web-e2e:
 	cd $(WEB_DIR) && $(BUN) run build && $(BUN) e2e/run.ts
+
+MOBILE_DIR := caudra-mobile
+ANDROID_HOME ?= $(HOME)/Android/sdk
+MOBILE_ABIS ?= x86_64
+MOBILE_DEBUG_APK := $(MOBILE_DIR)/android/app/build/outputs/apk/debug/app-debug.apk
+MOBILE_DEV_APK := $(MOBILE_DIR)/android/app/build/outputs/apk/release/app-release.apk
+MOBILE_APK ?= $(MOBILE_DEBUG_APK)
+GOOGLE_PROPRIETARY_CLASSES := ^C .*[[:space:]](com\.google\.firebase|com\.google\.android\.gms)\.
+
+.PHONY: mobile-check mobile-android mobile-android-dev mobile-apk-check mobile-page-size-check mobile-android-install mobile-e2e
+mobile-check:
+	cd $(WEB_DIR) && $(BUN) install --frozen-lockfile
+	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run scripts/check-shared-deps.ts && $(BUN) x tsc --noEmit && $(BUN) test && $(BUN) run test:components
+
+mobile-android:
+	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=debug $(BUN) x expo prebuild --platform android --no-install
+	cd $(MOBILE_DIR)/android && ANDROID_HOME=$(ANDROID_HOME) ./gradlew assembleDebug -PreactNativeArchitectures=$(MOBILE_ABIS)
+	$(MAKE) mobile-apk-check
+
+mobile-android-dev:
+	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=dev $(BUN) x expo prebuild --platform android --no-install
+	cd $(MOBILE_DIR)/android && APP_VARIANT=dev ANDROID_HOME=$(ANDROID_HOME) ./gradlew assembleRelease -PreactNativeArchitectures=$(MOBILE_ABIS)
+	$(MAKE) mobile-apk-check mobile-page-size-check MOBILE_APK=$(MOBILE_DEV_APK)
+
+mobile-apk-check:
+	@test -f "$(MOBILE_APK)" || { echo "$(MOBILE_APK) is missing; build the APK first"; exit 1; }
+	@dex=$$("$(ANDROID_HOME)/cmdline-tools/latest/bin/apkanalyzer" dex packages --defined-only "$(MOBILE_APK)") || exit $$?; \
+	classes=$$(grep -cE '$(GOOGLE_PROPRIETARY_CLASSES)' <<< "$$dex" || true); \
+	if [ "$$classes" -ne 0 ]; then echo "$(MOBILE_APK) holds $$classes Firebase or Google Play services classes"; exit 1; fi; \
+	echo "$(MOBILE_APK) holds no Firebase or Google Play services classes"
+
+mobile-page-size-check:
+	$(PYTHON) $(MOBILE_DIR)/scripts/check-android-page-size.py "$(MOBILE_APK)"
+
+mobile-e2e:
+	ANDROID_HOME=$(ANDROID_HOME) $(BUN) $(MOBILE_DIR)/scripts/e2e.ts
+
+mobile-android-install:
+	$(ANDROID_HOME)/platform-tools/adb install -r $(MOBILE_DEBUG_APK)
 
 ci: fmt-check lint-all pylint formats-lint distribution-tests workcell-check-native test-all workcell-doc-test gen-docs-check machete hakari features-lint

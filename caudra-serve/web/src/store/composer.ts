@@ -1,6 +1,5 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
 import type { StateCreator } from "zustand/vanilla"
-import { toast } from "sonner"
 import { z } from "zod"
 
 import type { ModelCatalog } from "@/composer/catalog"
@@ -24,6 +23,7 @@ import { promptDefers } from "@/composer/lanes"
 import { fileProvider, type FileProvider } from "@/composer/suggestions"
 import { RETURNED_SEPARATOR, withReturned, type ReturnedGuidance } from "@/composer/task-lanes"
 import { signedIn } from "@/lib/api"
+import type { Notifier } from "@/lib/notifier"
 import type { AppState } from "@/store"
 import { sessionFeatures } from "@/store/chat"
 import { controlsOf } from "@/store/controls"
@@ -106,7 +106,8 @@ export function recall(history: string[], index: number, direction: -1 | 1): { t
 
 export function createComposerSlice(
   fetch: Fetch,
-  storage: TokenStorage
+  storage: TokenStorage,
+  notify: Notifier
 ): StateCreator<AppState, [], [], ComposerState> {
   let saved: SavedDrafts = {}
   try {
@@ -166,7 +167,7 @@ export function createComposerSlice(
     function accept(sessionId: string, next: Draft) {
       const refusal = draftRefusal(next)
       if (refusal) {
-        toast.error(refusal)
+        notify.error(refusal)
         return false
       }
       get().setDraft(sessionId, next)
@@ -214,7 +215,7 @@ export function createComposerSlice(
         const quoting = unquoted(outsideDraft(sessionId), [context])
         if (quoting.length === 0) return true
         if (!context.text.trim()) {
-          toast.error(EMPTY_CONTEXT)
+          notify.error(EMPTY_CONTEXT)
           return false
         }
         return get().addAttachments(sessionId, quoting)
@@ -226,12 +227,12 @@ export function createComposerSlice(
         if (edit === null) return accept(sessionId, next)
         const refusal = draftRefusal(next)
         if (refusal) {
-          toast.error(refusal)
+          notify.error(refusal)
           return false
         }
         get().patchControls(sessionId, { queueEdit: { ...edit, stash: next } })
         persist(sessionId)
-        toast(ADDED_TO_STASH)
+        notify.message(ADDED_TO_STASH)
         return true
       },
       updateAttachment: (sessionId, attachment) => {

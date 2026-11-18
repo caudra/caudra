@@ -3,7 +3,8 @@ import { expect, test } from "bun:test"
 import { Refused } from "@/lib/api"
 import { nodeIdSchema } from "@/lib/node"
 import { SignedOut } from "@/store/shell"
-import { frameTicket, mediaError, sourceUrl, UNAVAILABLE } from "./client"
+import { frameTicket, mediaError, UNAVAILABLE } from "./client"
+import { sourceUrl } from "./source"
 import {
   documentMedia,
   markdownImagePath,

@@ -5,7 +5,7 @@ import { promisify } from "node:util"
 
 import { FONT_SIZE_KEY } from "../src/store/terminals"
 import { COPY, PASTE, SELECT_ALL, pasteKeys } from "../src/terminal/clipboard"
-import { DEFAULT_FONT_SIZE } from "../src/terminal/touch"
+import { DEFAULT_FONT_SIZE } from "../src/terminal/font-size"
 import { finger, pinch } from "./finger"
 import { expectTabCount, openNewTab } from "./tabs"
 import { startSession } from "./actions"

@@ -38,6 +38,10 @@ export function unreportedEditsExplanation(unreported: TurnChanges["unreportedBy
   return `${REPORTED_EDITS} ${TOOL_LIST.format(calls)} ran this turn without reporting file edits. Any edits they made are not listed.`
 }
 
+export function changedFilesLabel(count: number, additions: number, deletions: number): string {
+  return `${count} ${count === 1 ? "file" : "files"} changed (+${additions} −${deletions})`
+}
+
 type Directory<T extends { path: string }> = Extract<ChangeNode<T>, { kind: "directory" }>
 
 function order<T extends { path: string }>(a: ChangeNode<T>, b: ChangeNode<T>): number {

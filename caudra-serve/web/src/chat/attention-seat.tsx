@@ -3,8 +3,18 @@ import { useEffect, useMemo, useRef, useState } from "react"
 
 import { caudraMeta } from "@/acp/meta"
 import type { AskSeat } from "@/chat/ask-actions"
-import { AskCard, type Answer } from "@/chat/ask-card"
-import { asideText, DEFERRED_QUESTION, SHOW_ASIDE } from "@/chat/ask-words"
+import { AskCard } from "@/chat/ask-card"
+import {
+  APPROVAL_NEEDED,
+  askPosition,
+  asideText,
+  DEFERRED_QUESTION,
+  NEXT_ASK,
+  PREVIOUS_ASK,
+  QUESTION,
+  SEAT_LABEL,
+  SHOW_ASIDE,
+} from "@/chat/ask-words"
 import { actionButton, askAction, ASKED_BY, askedBy, chosen, firstControl, onAttend, type AskAction } from "@/chat/attention"
 import { askingChild } from "@/chat/children/session"
 import { askerName } from "@/chat/children/standing"
@@ -13,6 +23,7 @@ import { toolKey } from "@/chat/draft"
 import { askDraftKey, isDeferred } from "@/chat/question"
 import type { Ask, RequestId, Subagent, Transcript } from "@/chat/types"
 import { Button } from "@/components/ui/button"
+import type { Answer } from "@/headless/asks"
 import "@/chat/attention-seat.css"
 import { keyContext } from "@/lib/keybindings"
 import { moveKeyboardTo } from "@/lib/soft-keyboard"
@@ -20,16 +31,6 @@ import { useApp } from "@/store"
 import { onMac } from "@/terminal/clipboard"
 
 const MAC = onMac()
-
-export const SEAT_LABEL = "Waiting for you"
-export const APPROVAL_NEEDED = "Approval needed"
-export const QUESTION = "Question"
-export const PREVIOUS_ASK = "Previous request"
-export const NEXT_ASK = "Next request"
-
-export function askPosition(index: number, total: number): string {
-  return `${index + 1} of ${total}`
-}
 
 /** The subagent whose conversation shows an ask: the child whose session
  * asked it, the one a question names, or the one the call a permission is

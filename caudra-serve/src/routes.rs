@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH};
+use crate::addresses;
 #[cfg(feature = "web-ui")]
 use crate::assets::pages;
 use crate::auth::{
@@ -43,6 +44,7 @@ use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
 use crate::pairing::{self, DEVICE_INVITATIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
+use crate::push::{self, PushOff, WebPush};
 use crate::remote_media;
 use crate::websocket;
 use crate::{Ingress, Peer, SIGNED_IN_LINE, print_line};
@@ -120,6 +122,7 @@ pub(crate) struct AppState {
     pub pair_interfaces: Vec<PairInterface>,
     pub listens_beyond_loopback: bool,
     pub connect: Arc<Connect>,
+    pub push: Result<Arc<WebPush>, PushOff>,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -144,6 +147,8 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(remote_media::ticket_routes())
         .merge(link::routes())
         .merge(connect::routes())
+        .merge(push::routes())
+        .merge(addresses::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),

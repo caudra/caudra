@@ -8,7 +8,7 @@ import { chatTab } from "@/center/model"
 import type { ModelCatalog } from "@/composer/catalog"
 import { EMPTY_DRAFT, joinedDrafts, withoutDraft } from "@/composer/draft"
 import { Refused } from "@/lib/api"
-import { nodeOf } from "@/lib/node"
+import { nodeOf, type NodeId } from "@/lib/node"
 import { ActionLog, actionLogEnabled, exposeActionLog } from "@/lib/action-log"
 import type { RequestId } from "@/chat/types"
 import { keyOf, sessionKey } from "@/chat/machine/ctx"
@@ -29,6 +29,8 @@ const NOT_FOUND = 404
 /** Which session is open, kept across reloads and shared with other tabs. */
 export interface SessionRoute {
   read: () => string | null
+  /** The node the route names its session on, where the route says. */
+  readNode?: () => NodeId | undefined
   write: (sessionId: string) => void
 }
 
@@ -44,6 +46,8 @@ export interface ChatDeps {
   setTimeout: (run: () => void, ms: number) => () => void
   /** Hears how many events a load of the session holds, as each arrives. */
   held?: (sessionId: string, count: number) => void
+  /** A development build, which always keeps the action log. */
+  dev?: boolean
 }
 
 /** The reason a server error carries beside its bare JSON-RPC message, as
@@ -138,7 +142,7 @@ export function createChatRuntime(
   const leases = new Map<string, { resolve: (through: AcpChannel) => void; reject: (error: Error) => void }>()
   const apis = new Map<string, SessionsApi>()
   let requests = 0
-  const log = actionLogEnabled(deps.storage, import.meta.env?.DEV ?? false) ? new ActionLog() : null
+  const log = actionLogEnabled(deps.storage, deps.dev ?? false) ? new ActionLog() : null
   if (log !== null) exposeActionLog(globalThis, log)
 
   function current(): ChatModel {

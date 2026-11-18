@@ -11,6 +11,8 @@ import { frameScheduler } from "@/lib/frame"
 import { takeLoginCode } from "@/lib/login-link"
 import { treatPenHoverAsMouse } from "@/lib/pen-hover"
 import { randomId } from "@/lib/random-id"
+import { toastNotifier } from "@/lib/toast"
+import { images } from "@/media/image-store"
 import { createAppStore, StoreContext } from "@/store"
 import { migrateStoredIds } from "@/store/stored-ids"
 
@@ -44,6 +46,11 @@ const store = createAppStore({
   schedule: frameScheduler({ requestFrame: (run) => requestAnimationFrame(run), setTimeout: later }),
   newPromptId: randomId,
   setTimeout: later,
+  notify: toastNotifier,
+  dev: import.meta.env.DEV,
+})
+store.subscribe((state, previous) => {
+  if (state.connection === "signed-out" && previous.connection !== "signed-out") images.clear()
 })
 const redeem = () => void store.getState().connect(takeLoginCode())
 syncSessionRoute(router, store)

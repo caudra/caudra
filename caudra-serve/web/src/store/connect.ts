@@ -1,5 +1,6 @@
 import type { StateCreator } from "zustand/vanilla"
 
+import type { ServerAddress } from "@/acp/socket"
 import { connectApi, type ConnectAction, type ConnectStatus, type LocationChoice } from "@/connect/api"
 import type { AppState } from "@/store"
 import { Refused } from "@/lib/api"
@@ -8,8 +9,7 @@ import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 const HTTPS = "https:"
 
 /** Where the page is, and how it opens another address. */
-export interface PageLocation {
-  readonly host: string
+export interface PageLocation extends ServerAddress {
   assign: (url: string) => void
 }
 
@@ -37,7 +37,7 @@ function opensNewAddress(url: string, host: string | null): boolean {
   return target.protocol === HTTPS && target.host === host
 }
 
-export function createConnectSlice(fetch: Fetch, storage: TokenStorage, page: PageLocation = window.location): StateCreator<AppState, [], [], ConnectState> {
+export function createConnectSlice(fetch: Fetch, storage: TokenStorage, page: PageLocation): StateCreator<AppState, [], [], ConnectState> {
   return (set, get) => {
     const api = connectApi(fetch, storage)
     let revision = 0

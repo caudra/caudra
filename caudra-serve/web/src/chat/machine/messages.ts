@@ -46,7 +46,7 @@ interface Over {
 export type Intent =
   | { type: "OpenedSession"; listed: OpenTarget; placement: ChatPlacement }
   | { type: "OpenedInBackground"; listed: OpenTarget }
-  | { type: "Resumed"; sessionId: string | null }
+  | { type: "Resumed"; sessionId: string | null; node?: NodeId }
   | { type: "StartedNewSession"; request: string; cwd: string; model?: string; node: NodeId; instance?: string; placement: ChatPlacement }
   | { type: "SentPrompt"; sessionId: string; promptId: string; messageId: string; text: string; content: ContentBlock[]; draft?: Draft }
   | { type: "QueuedPrompt"; sessionId: string; messageId: string; content: ContentBlock[]; delivery: QueuedDelivery; draft?: Draft }

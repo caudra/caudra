@@ -3,7 +3,7 @@ import { useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { errorMessage } from "./model"
+import { errorMessage } from "@/lib/error-message"
 
 export type ActionDialog = {
   title: string

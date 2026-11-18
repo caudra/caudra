@@ -50,14 +50,14 @@ use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use crate::VERSION;
 use crate::auth::Auth;
-use crate::events::{HeldBy, NodePresence, SessionStatus};
+use crate::events::{Changes, HeldBy, NodePresence, SessionStatus};
 use crate::instance::SERVE_DIRECTORY;
 use crate::interfaces::is_tailscale;
 use crate::node::{Node, NodeLookup};
@@ -254,7 +254,7 @@ pub(crate) struct LinkHub {
     /// Each node that linked, unlinked, or was revoked since the server
     /// started, as it last did.
     presences: Mutex<BTreeMap<String, NodePresence>>,
-    changed: Notify,
+    changed: Changes,
     auth: Arc<Auth>,
     stop: CancellationToken,
     /// The remote nodes whose links the stop ended, with when, saved by
@@ -297,7 +297,7 @@ impl LinkHub {
             epoch: AtomicU64::default(),
             linked: Mutex::default(),
             presences: Mutex::default(),
-            changed: Notify::new(),
+            changed: Changes::default(),
             auth,
             stop,
             seen_at_stop: Mutex::default(),
@@ -695,7 +695,13 @@ impl LinkHub {
 
     /// Wakes as a node's sessions, links or lists change.
     pub(crate) async fn changed(&self) {
-        self.changed.notified().await;
+        self.changed.streams().await;
+    }
+
+    /// Wakes as links, their sessions, or their states change, for the
+    /// push notifier, which then compares the states it saw.
+    pub(crate) async fn alerted(&self) {
+        self.changed.alerts().await;
     }
 
     /// Adds the process `hello` names to node `id`, in place of a link it

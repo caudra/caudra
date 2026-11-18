@@ -3,8 +3,16 @@ import type { Ask } from "@/chat/types"
 
 export const REQUIRED_TEXT = "Answer this question"
 const OPENABLE_PROTOCOLS = new Set(["http:", "https:"])
+const AGENT_ASKS = "The agent asks"
+const SUBAGENT_ASKS = "A subagent asks"
 
 export type QuestionAsk = Extract<Ask, { kind: "question" }>
+
+/** What a question form is headed with: the server's message, else who asks. */
+export function questionTitle(ask: QuestionAsk): string {
+  if (ask.source !== null) return ask.source.message
+  return ask.subagentId === null ? AGENT_ASKS : SUBAGENT_ASKS
+}
 
 /** What the person holds on an ask while it waits, which the chat keeps so it
  * survives putting the ask off, putting it aside, and drawing it again. */

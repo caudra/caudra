@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 
-import { mediaError, mediaRequest, sourceUrl } from "./client"
+import { mediaError, mediaRequest } from "./client"
+import { sourceUrl } from "./source"
 import { useMediaTarget, useMediaWorktree } from "./context"
 import { mediaKey, type FileMedia } from "./model"
 

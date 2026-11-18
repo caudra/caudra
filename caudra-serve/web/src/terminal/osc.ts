@@ -1,4 +1,5 @@
 import type { IDisposable, IMarker, Terminal } from "@xterm/xterm"
+import type { Progress, ProgressState, PromptState } from "@/terminal/signals"
 
 /** OSC numbers the page acts on beside xterm's own titles and links. */
 export const OSC_CWD = 7
@@ -39,21 +40,10 @@ const POINTER_SHAPES: ReadonlySet<string> = new Set([
   "w-resize", "wait", "zoom-in", "zoom-out",
 ])
 
-/** ConEmu's progress states: none, normal, error, indeterminate, paused. */
-export type ProgressState = 1 | 2 | 3 | 4
-export interface Progress {
-  state: ProgressState
-  /** 0 to 100; absent for an indeterminate state. */
-  percent: number | null
-}
-
 export interface TerminalNotification {
   title: string | null
   body: string
 }
-
-/** Where the shell is by OSC 133: at its prompt or line editor, or running a command. */
-export type PromptState = "input" | "command"
 
 /** What a terminal's programs tell the page beyond what xterm draws. */
 export interface TerminalSignals {

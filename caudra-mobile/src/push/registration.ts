@@ -1,0 +1,175 @@
+import { z } from "zod"
+import { createStore } from "zustand/vanilla"
+
+import { errorMessage } from "@/lib/error-message"
+
+import type { Subscription } from "../../modules/push"
+
+export const PUSH_PATH = "/api/devices/self/push"
+export const VAPID_PATH = "/api/push/vapid"
+export const PREFERENCE_KEY = "caudra.push.enabled"
+export const STATUS_KEY = "caudra.push.status"
+export const DELETE_KEY = "caudra.push.delete"
+const REQUEST_TIMEOUT_MS = 15_000
+const CONFLICT = 409
+const ACTION_REQUIRED = "ACTION_REQUIRED"
+const INVALID_KEY = "The server returned no push key."
+const REGISTRATION_FAILED = "The push service could not register this phone. Try again or change the push service."
+const DISTRIBUTOR_REQUIRED = "Install a push service app such as ntfy, then try again. Allow it to run in the background and exempt it from battery optimization."
+
+export type PushStatus = "off" | "starting" | "on" | "server-off" | "unavailable" | "permission" | "error"
+export interface RegistrationState {
+  enabled: boolean | null
+  status: PushStatus
+  detail: string | null
+}
+interface Storage {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+  removeItem(key: string): void
+}
+export interface RegistrationDeps {
+  storage: Storage
+  request(path: string, init?: RequestInit): Promise<Response>
+  /** Asks for a subscription for this server's key: Android delivers it as an event later, iOS by the time this settles. */
+  register(vapid: string): void | Promise<void>
+  unregister(): void
+  subscription(): Subscription | null
+  kind(): "fcm" | "unifiedpush" | "apns"
+}
+
+/** What a server that refuses push answers with its 409. */
+const conflictSchema = z.object({ reason: z.enum(["disabled", "unavailable"]) })
+
+/** Whether the server's 409, whose body the refusal's message holds, says push is off there. */
+function pushDisabled(error: Error): boolean {
+  try {
+    return conflictSchema.safeParse(JSON.parse(error.message)).data?.reason === "disabled"
+  } catch {
+    return false
+  }
+}
+
+export function pushFailure(error: unknown): Pick<RegistrationState, "status" | "detail"> {
+  if (error instanceof Error && "status" in error && error.status === CONFLICT) {
+    return { status: pushDisabled(error) ? "server-off" : "unavailable", detail: null }
+  }
+  return { status: "error", detail: errorMessage(error) }
+}
+
+export function createRegistration(deps: RegistrationDeps) {
+  const preference = deps.storage.getItem(PREFERENCE_KEY)
+  const remembered = deps.storage.getItem(STATUS_KEY)
+  const state = createStore<RegistrationState>(() => ({
+    enabled: preference === null ? null : preference === "true",
+    status: remembered === "server-off" || remembered === "unavailable" ? remembered : "off",
+    detail: null,
+  }))
+  let epoch = 0
+  let forgotten = false
+  let work = Promise.resolve()
+
+  function status(value: PushStatus, detail: string | null = null) {
+    if (forgotten) return
+    state.setState({ status: value, detail })
+    deps.storage.setItem(STATUS_KEY, value)
+  }
+
+  function enqueue(run: () => Promise<void>) {
+    const generation = epoch
+    const pending = work.then(run).catch((error: unknown) => {
+      if (!forgotten && generation === epoch) {
+        const failure = pushFailure(error)
+        status(failure.status, failure.detail)
+      }
+    })
+    work = pending
+    return pending
+  }
+
+  function request(path: string, init?: RequestInit) {
+    return deps.request(path, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
+  }
+
+  async function removeSubscription() {
+    deps.storage.setItem(DELETE_KEY, "true")
+    await request(PUSH_PATH, { method: "DELETE" })
+    deps.storage.removeItem(DELETE_KEY)
+  }
+
+  async function upload(subscription: Subscription, generation: number) {
+    if (forgotten || generation !== epoch || !state.getState().enabled) return
+    await request(PUSH_PATH, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ endpoint: subscription.endpoint, p256dh: subscription.p256dh, auth: subscription.auth, kind: deps.kind() }),
+    })
+    if (generation === epoch) status("on")
+  }
+
+  function start() {
+    const generation = ++epoch
+    return enqueue(async () => {
+      if (forgotten || generation !== epoch) return
+      if (deps.storage.getItem(DELETE_KEY)) await removeSubscription()
+      if (!state.getState().enabled) return
+      status("starting")
+      const response = await request(VAPID_PATH)
+      const data: unknown = await response.json()
+      if (typeof data !== "object" || data === null || !("public_key" in data) || typeof data.public_key !== "string" || !data.public_key) throw new Error(INVALID_KEY)
+      if (forgotten || generation !== epoch) return
+      await deps.register(data.public_key)
+      if (forgotten || generation !== epoch) return
+      const subscription = deps.subscription()
+      if (subscription) await upload(subscription, generation)
+    })
+  }
+
+  return {
+    state,
+    start,
+    setEnabled(enabled: boolean, permitted = true) {
+      ++epoch
+      state.setState({ enabled })
+      deps.storage.setItem(PREFERENCE_KEY, String(enabled))
+      if (enabled) {
+        if (permitted) return start()
+        status("permission")
+        return Promise.resolve()
+      }
+      status("off")
+      deps.unregister()
+      return enqueue(removeSubscription)
+    },
+    permissionDenied() {
+      status("permission")
+    },
+    registered(subscription: Subscription) {
+      const generation = epoch
+      return enqueue(() => upload(subscription, generation))
+    },
+    unregistered() {
+      status("off")
+      return enqueue(removeSubscription)
+    },
+    resetDistributor() {
+      ++epoch
+      status("off")
+      deps.unregister()
+      return enqueue(removeSubscription)
+    },
+    failed(reason: string) {
+      if (!state.getState().enabled) return
+      ++epoch
+      status("error", reason === ACTION_REQUIRED ? DISTRIBUTOR_REQUIRED : REGISTRATION_FAILED)
+    },
+    forget() {
+      forgotten = true
+      ++epoch
+      deps.unregister()
+      return enqueue(removeSubscription)
+    },
+  }
+}
+
+export type Registration = ReturnType<typeof createRegistration>

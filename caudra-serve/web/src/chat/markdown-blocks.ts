@@ -4,6 +4,20 @@ const CONTINUATION = /^(?:\s| {0,3}(?:[-*+]|\d{1,9}[.)])(?:\s|$)|>|\|)/
 const AMBIGUOUS_LINE = /^(?:[-*+\d`~$\\]|$)/
 const DOCUMENT_SYNTAX = /\]:|\[\^|\]\s*\[/
 const INLINE_DEPTH = 16
+const LINKED_PROTOCOLS = new Set(["http:", "https:", "mailto:"])
+
+/** `href` as a link target when it is an absolute http(s) or mailto URL. */
+export function linkable(href: unknown): string | null {
+  if (typeof href !== "string") {
+    return null
+  }
+  try {
+    const url = new URL(href)
+    return LINKED_PROTOCOLS.has(url.protocol) ? url.href : null
+  } catch {
+    return null
+  }
+}
 
 function balancedEnd(line: string, start: number, open: string, close: string): number {
   let depth = 1

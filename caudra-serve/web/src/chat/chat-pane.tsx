@@ -1,7 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react"
 
 import type { EditRequest } from "@/acp/changes"
-import { TurnChanges, useTurnEndRefresh } from "@/changes/turn-changes"
+import { TurnChanges } from "@/changes/turn-changes"
+import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 
 import { Composer } from "@/composer/composer"
 import { turnAnnouncement } from "@/chat/announce"
@@ -36,7 +37,6 @@ import {
   type Reach,
 } from "@/store"
 
-export { HELD_PLACEHOLDER, CLOSED_PLACEHOLDER } from "@/composer/composer"
 export { omittedNote, omittedSettingsNote } from "@/composer/pickers"
 const BtwPanel = lazy(() => import("@/btw/panel"))
 const CWD_PLACEHOLDER = "/path/to/project"

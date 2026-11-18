@@ -3,7 +3,6 @@ import type { z } from "zod"
 import { Refused, signedIn, type Send } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
 import { instancePath } from "@/nodes/routing"
-import type { Worktree } from "@/projects/api"
 import { SignedOut } from "@/store/shell"
 import {
   frameTicketSchema,
@@ -12,13 +11,12 @@ import {
   playTicketSchema,
   svgFrameTicketSchema
 } from "./schema"
-import { revisionUrl, worktreeImageUrl, type ImageSource, type MediaSource } from "./model"
+import type { ImageSource, MediaSource } from "./model"
+import { SESSION_FIELD, sourceUrl, type MediaWorktree } from "./source"
 
 export const UNAVAILABLE = "No longer available"
 export const LOADING_IMAGE = "Loading image…"
 const UNPREVIEWABLE = "This image format cannot be previewed."
-/** The query field naming the root session a stored image shows in. */
-export const SESSION_FIELD = "in_session"
 const NOT_MODIFIED = 304
 const IMAGE_TYPES = new Set([
   "image/png",
@@ -30,7 +28,6 @@ const IMAGE_TYPES = new Set([
 ])
 const MAX_BASE64_CHARS = 32 * 1024 * 1024
 const NO_REVISION_TICKET = "A file from a revision opens from its bytes, not a ticket."
-export type MediaWorktree = Pick<Worktree, "id" | "root" | "node" | "instance">
 /** Where an image source is read from: the worktree its file paths resolve
  * in, the node and instance, and the root session that shows it. */
 export type ImageTarget = {
@@ -43,25 +40,6 @@ export type ImageRead = { blob: Blob; etag: string | null }
 
 export function mediaRequest(path: string, init?: RequestInit) {
   return signedIn(globalThis.fetch.bind(globalThis), localStorage)(path, init)
-}
-
-export function sourceUrl(
-  source: MediaSource,
-  tree: MediaWorktree | null = null,
-  node?: NodeId,
-  instance?: string
-): string {
-  node = source.node ?? tree?.node ?? node
-  instance = source.instance ?? tree?.instance ?? instance
-  if (source.type === "media") return mediaUrl(source.sha256, node, instance)
-  if (source.type === "revision") return revisionUrl({ ...source, node, instance })
-  const url = worktreeImageUrl(
-    source.path,
-    source.worktreeId ? { id: source.worktreeId, root: "" } : tree,
-    node
-  )
-  if (!url) throw new Error("This file is outside the current worktree.")
-  return instancePath(source.includeIgnored ? `${url}&include_ignored=true` : url, instance)
 }
 
 export function mediaError(error: unknown): string {

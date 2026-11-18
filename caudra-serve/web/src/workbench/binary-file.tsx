@@ -5,7 +5,8 @@ import { EncodingPicker, READING } from "@/binary/text"
 import { HexView } from "@/hex/hex-view"
 import { rangeSource } from "@/hex/source"
 import type { workbenchClient } from "./client"
-import { errorMessage, type Snapshot } from "./model"
+import { errorMessage } from "@/lib/error-message"
+import { type Snapshot } from "./model"
 
 const CodeEditor = lazy(() => import("./code-editor"))
 

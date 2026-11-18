@@ -235,7 +235,7 @@ pub enum Request {
         reply: flume::Sender<Vec<String>>,
     },
     CollectPromptSlots {
-        config: AgentConfig,
+        config: Box<AgentConfig>,
         reply: flume::Sender<ResolvedSlots>,
     },
     Shutdown,

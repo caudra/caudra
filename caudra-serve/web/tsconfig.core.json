@@ -1,0 +1,58 @@
+{
+  // Every web module the mobile app imports outside its 'use dom' components.
+  // WebWorker types stand in for what React Native gives: fetch, WebSocket,
+  // URL, timers, text encoding and streams, with no document, window or
+  // browser storage.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "WebWorker"],
+    "types": []
+  },
+  "include": ["src/headless/**/*.ts"],
+  "files": [
+    "src/acp/changes.ts",
+    "src/acp/controls.ts",
+    "src/acp/socket.ts",
+    "src/acp/structured.ts",
+    "src/changes/turn-end-refresh.ts",
+    "src/chat/ask-words.ts",
+    "src/chat/budget.ts",
+    "src/chat/calls.ts",
+    "src/chat/children/words.ts",
+    "src/chat/clock.ts",
+    "src/chat/form.ts",
+    "src/chat/markdown-blocks.ts",
+    "src/chat/question.ts",
+    "src/chat/reasoning-summary.ts",
+    "src/chat/streaming.ts",
+    "src/chat/timeline.ts",
+    "src/chat/tools/model.ts",
+    "src/chat/tools/summary.ts",
+    "src/chat/transcript.ts",
+    "src/chat/turns.ts",
+    "src/chat/types.ts",
+    "src/composer/draft.ts",
+    "src/composer/lanes.ts",
+    "src/composer/send-keys.ts",
+    "src/devices/api.ts",
+    "src/lib/api.ts",
+    "src/lib/error-message.ts",
+    "src/lib/frame.ts",
+    "src/lib/node.ts",
+    "src/lib/notifier.ts",
+    "src/lib/paths.ts",
+    "src/lib/random-id.ts",
+    "src/media/source.ts",
+    "src/media/model.ts",
+    "src/sessions/api.ts",
+    "src/sessions/organization.ts",
+    "src/sessions/use-organized.ts",
+    "src/status/activity.ts",
+    "src/store/index.ts",
+    "src/store/connect.ts",
+    "src/terminal/api.ts",
+    "src/terminal/link.ts",
+    "src/workbench/client.ts",
+    "src/workbench/model.ts"
+  ]
+}

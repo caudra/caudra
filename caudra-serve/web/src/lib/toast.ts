@@ -1,10 +1,14 @@
 import { toast } from "sonner"
+import type { Notifier } from "@/lib/notifier"
 import { undoHistory } from "@/lib/undo"
 
 const UNDO_TOAST_ID = "undo"
 
 export function undoToast(message: string, undo: () => void | Promise<void>) {
-  const run = undoHistory.add(undo)
+  return showUndo(message, undoHistory.add(undo))
+}
+
+function showUndo(message: string, run: () => Promise<void>) {
   return toast(message, {
     id: UNDO_TOAST_ID,
     position: "bottom-center",
@@ -34,4 +38,17 @@ export function updateToast(version: string) {
 
 export function undoFailed(error: unknown) {
   toast.error(error instanceof Error ? error.message : "Could not undo the change")
+}
+
+export const toastNotifier: Notifier = {
+  message: (text) => {
+    toast(text)
+  },
+  error: (text) => {
+    toast.error(text)
+  },
+  undo: (text, run) => {
+    showUndo(text, run)
+  },
+  update: updateToast,
 }

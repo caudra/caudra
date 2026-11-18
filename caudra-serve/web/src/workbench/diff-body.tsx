@@ -6,7 +6,7 @@ import { DiffPending } from "@/diff/pending"
 import type { DiffViewProps } from "@/diff/view"
 import { workbenchBinarySource } from "./binary-source"
 import type { CachedDiff, workbenchClient } from "./client"
-import { errorMessage } from "./model"
+import { errorMessage } from "@/lib/error-message"
 import type { BinarySides, DiffQuery, FileDiff } from "./schema"
 
 const DiffView = lazy(() => import("./diff-view"))

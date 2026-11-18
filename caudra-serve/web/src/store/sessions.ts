@@ -5,7 +5,7 @@ import { chatTabId } from "@/center/model"
 import type { SessionStatus } from "@/events/stream"
 import { nodeIdSchema, nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { InstanceTarget } from "@/nodes/routing"
-import { undoToast } from "@/lib/toast"
+import { offerUndo, type Notifier } from "@/lib/notifier"
 import { groupHolds, groupsHolding, projectGroup, worktreeGroup, type SessionGroup } from "@/projects/api"
 import {
   sessionsApi,
@@ -54,6 +54,7 @@ export interface SessionsDeps {
   /** What only this tab keeps, `storage` when absent. */
   tabStorage?: TokenStorage
   setTimeout: (run: () => void, ms: number) => () => void
+  notify: Notifier
 }
 
 /** The words searched for, what matched them once the server answers, and
@@ -150,7 +151,7 @@ function heldById(sessions: HeldSession[]): Record<string, number | null> {
   return Object.fromEntries(sessions.map((session) => [session.id, session.pid]))
 }
 
-export function createSessionsSlice({ fetch, storage, tabStorage = storage, setTimeout }: SessionsDeps): StateCreator<AppState, [], [], SessionsState> {
+export function createSessionsSlice({ fetch, storage, tabStorage = storage, setTimeout, notify }: SessionsDeps): StateCreator<AppState, [], [], SessionsState> {
   return (set, get) => {
     /** The session routes of the node the picked row is on. */
     const api = (group = get().group) => sessionsApi(fetch, storage, nodeOf(group), group?.instance)
@@ -444,7 +445,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
           const before = current(row)
           const undo = inverse(before, change)
           await apply(before, change)
-          undoToast(label, () => serialize(() => apply(current(before), undo)))
+          offerUndo(notify, label, () => serialize(() => apply(current(before), undo)))
         }),
       archiveSessions: (rows) =>
         serialize(async () => {
@@ -457,7 +458,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
             }
           } finally {
             if (archived.length > 0)
-              undoToast(sessionsArchived(archived.length), () =>
+              offerUndo(notify, sessionsArchived(archived.length), () =>
                 serialize(async () => {
                   for (const row of archived) await apply(current(row), { archived: false })
                 })
@@ -490,7 +491,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
             await restore()
             throw error
           }
-          undoToast("Pinned sessions reordered", () => serialize(restore))
+          offerUndo(notify, "Pinned sessions reordered", () => serialize(restore))
         }),
       group: restored,
       listed: null,

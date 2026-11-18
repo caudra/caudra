@@ -2,6 +2,7 @@
 //! own beside the smol agent side.
 
 mod acp_socket;
+mod addresses;
 #[cfg(feature = "web-ui")]
 mod assets;
 mod auth;
@@ -27,6 +28,7 @@ mod pairing;
 mod placeholder;
 mod plain_text;
 mod projects;
+mod push;
 mod qr;
 mod remote_media;
 mod removals;
@@ -66,7 +68,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::serve::{Listener, ListenerExt, TapIo};
 use caudra_agent::session::persist::SessionWriter;
-use caudra_config::ConnectConfig;
+use caudra_config::{ConnectConfig, PushConfig};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use caudra_integrations::connection::Http;
@@ -107,6 +109,7 @@ use lifetime::Lifetime;
 use link::{HostedSessions, LinkHub};
 use node::{LocalNode, Node, NodeState, Nodes, SELF_PREFIX};
 use projects::{Changing, WORKTREE_LIFETIME};
+use push::Notifier;
 use routes::{AppState, ServerInfo};
 use take_over::TakeOvers;
 
@@ -496,13 +499,19 @@ pub struct Server {
 /// more names a browser may reach it under, the origins of pages besides
 /// its own that may send it requests that change something, and the
 /// `caudra connect` relay, `None` while the experiment is off, and how to
-/// reach it, from the environment when `None`.
+/// reach it, from the environment when `None`, and where the server may push
+/// to the mobile apps, `None` while that experiment is off.
 #[derive(Default)]
 pub struct Access {
     pub allowed_hosts: Vec<Host<String>>,
     pub allowed_origins: Vec<String>,
     pub connect: Option<ConnectConfig>,
     pub connect_network: Option<RelayNetwork>,
+    pub push: Option<PushConfig>,
+    /// Pushes only to a push service on loopback whose certificate one of
+    /// these authorities issued.
+    #[cfg(test)]
+    pub(crate) push_roots: Option<String>,
 }
 
 /// What the clients of one listener may hold: how long a connection lasts,
@@ -560,6 +569,7 @@ impl Server {
             Timestamp::now(),
         )?;
         let auth = Arc::new(Auth::new(Secret::generate()?, devices));
+        let push = push::sender(&state_dir.persistent_path().join(SERVE_DIRECTORY), &access);
         let pair_interfaces = pair_interfaces(bound, dual_stack);
         let link_addresses: Vec<_> = pair_interfaces
             .iter()
@@ -616,6 +626,17 @@ impl Server {
                 stop.clone(),
             );
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
+            if let Ok(push) = &push {
+                Notifier {
+                    push: Arc::clone(push),
+                    devices: Arc::clone(auth.devices()),
+                    sockets: Arc::clone(&sockets),
+                    feed: status.clone(),
+                    links: links.as_ref().ok().cloned(),
+                    state_dir: state_dir.clone(),
+                }
+                .start(stop.clone());
+            }
             let serving = Serving {
                 web: Pool::new(web_listener(TcpListener::from_std(listener)?), limits),
                 #[cfg(unix)]
@@ -672,6 +693,7 @@ impl Server {
             pair_interfaces: pair_interfaces.clone(),
             listens_beyond_loopback,
             connect: Arc::clone(&connect),
+            push,
         });
         connect.serve(router.clone(), stop.clone(), runtime.handle().clone());
         if let Some(instance) = &serving.claim {

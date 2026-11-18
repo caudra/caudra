@@ -1,3 +1,4 @@
+import type { ServerAddress } from "@/acp/socket"
 import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import { type Adapt, adapt, type AdaptEvent, DEFAULT_MODE, type ModeSetting, startAdapt } from "@/terminal/adapt"
 import { openRefusedSchema, openTargetSchema, type OpenRefused, type OpenTarget } from "@/terminal/open"
@@ -97,9 +98,9 @@ const decoder = new TextDecoder()
 const encoder = new TextEncoder()
 const NOTHING = new Uint8Array(0)
 
-export function terminalSocketUrl(location: Pick<Location, "protocol" | "host">, id: number, node?: NodeId): string {
-  const scheme = location.protocol === "https:" ? "wss:" : "ws:"
-  return `${scheme}//${location.host}${nodePrefix(node)}/terminals/${id}/connect`
+export function terminalSocketUrl(server: ServerAddress, id: number, node?: NodeId): string {
+  const scheme = server.protocol === "https:" ? "wss:" : "ws:"
+  return `${scheme}//${server.host}${nodePrefix(node)}/terminals/${id}/connect`
 }
 
 /** Opens a terminal's WebSocket; output and control frames arrive as binary frames. */

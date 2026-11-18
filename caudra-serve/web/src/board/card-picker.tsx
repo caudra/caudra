@@ -4,7 +4,7 @@ import { toast } from "sonner"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { useFocusReturn } from "@/hooks/use-focus-return"
 import type { workbenchClient } from "@/workbench/client"
-import { errorMessage } from "@/workbench/model"
+import { errorMessage } from "@/lib/error-message"
 import { boardApi, type Board, type BoardApi, type BoardCard } from "./api"
 import { PickList } from "./pick-list"
 

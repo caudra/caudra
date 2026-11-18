@@ -12,7 +12,7 @@ import { everyProject, nodeLabel, useApp, type AppState } from "@/store"
 import { CAUDRA_TITLES } from "./caudra-panel"
 import { WorkbenchError } from "./client"
 import { extensionFor } from "./language"
-import { errorMessage } from "./model"
+import { errorMessage } from "@/lib/error-message"
 import type { CaudraKind } from "./schema"
 import { caudraMountsOf, keyOf, useWorkbenchClient, useWorktree, worktreeRefOf } from "./use-worktree"
 
