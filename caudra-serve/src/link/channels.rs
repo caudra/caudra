@@ -15,7 +15,7 @@ use axum::body::Body;
 use caudra_agent::native::{NATIVE_PROTOCOL_VERSION, check_version};
 use caudra_link::control::{
     ADDRESSES_FEATURE, Control, Counter, Holder, InventorySession, Message, StatusActivity,
-    StatusSubagent,
+    StatusShell, StatusSubagent,
 };
 use caudra_link::identity::random_id;
 use caudra_link::{
@@ -746,6 +746,15 @@ fn status(session: SessionId, revision: Counter, activity: &Activity) -> Message
                 .collect(),
             more: activity.more,
             shells: activity.shells,
+            running_shells: activity
+                .running_shells
+                .iter()
+                .map(|shell| StatusShell {
+                    call_id: shell.call_id.clone(),
+                    subagent: shell.subagent.clone(),
+                    task: shell.task.clone(),
+                })
+                .collect(),
         }),
     }
 }

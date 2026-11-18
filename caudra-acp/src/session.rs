@@ -1002,7 +1002,7 @@ impl EventPump {
                         sid.clone(),
                         ends.clone(),
                     )),
-                    smol::spawn(watch_shells(background.shells().clone(), outbound.clone())),
+                    smol::spawn(watch_shells(background.clone(), outbound.clone())),
                 )
             })
         };
@@ -5085,7 +5085,7 @@ mod tests {
                 session: sid.0.to_string(),
                 state: PaneState::Idle,
                 subagents: Vec::new(),
-                shells: 0,
+                shells: Vec::new(),
             })
             .into_iter()
             .map(|activity| (activity.session.clone(), activity))

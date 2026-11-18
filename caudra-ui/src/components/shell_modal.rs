@@ -760,10 +760,8 @@ impl Overlay for ShellModal {
 
 /// The running rows the modal would list, for the chip that opens it.
 pub(crate) fn active_count(snapshot: Option<&ShellSnapshot>, cards: &[TaskCard]) -> usize {
-    snapshot.map_or(0, ShellSnapshot::active_count)
-        + background_jobs(snapshot, cards)
-            .filter(|task| task.active())
-            .count()
+    let none = ShellSnapshot::default();
+    snapshot.unwrap_or(&none).running(cards).len()
 }
 
 /// Shell jobs, less those a foreground command moved into: its own row

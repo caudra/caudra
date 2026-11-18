@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react"
+import { useCallback, useSyncExternalStore } from "react"
 
 interface Pin {
   /** What the reader chose, which wins over anything the page decides. */
@@ -10,11 +10,32 @@ interface Pin {
 /** More rows than a long session draws, so a row scrolled away and back finds its pin. */
 const MAX_PINS = 4096
 const pins = new Map<string, Pin>()
+const listeners = new Map<string, Set<() => void>>()
 
 function remember(key: string, pin: Pin) {
   pins.delete(key)
   pins.set(key, pin)
   if (pins.size > MAX_PINS) pins.delete(pins.keys().next().value!)
+}
+
+function listen(key: string, listener: () => void): () => void {
+  const keyed = listeners.get(key) ?? new Set()
+  keyed.add(listener)
+  listeners.set(key, keyed)
+  return () => {
+    keyed.delete(listener)
+    if (keyed.size === 0) listeners.delete(key)
+  }
+}
+
+function choose(key: string, open: boolean) {
+  remember(key, { opened: pins.get(key)?.opened ?? false, chosen: open })
+  listeners.get(key)?.forEach((listener) => listener())
+}
+
+/** Opens the row `key` as though the reader had, drawn or not. */
+export function openRow(key: string) {
+  choose(key, true)
 }
 
 const seen = new Set<string>()
@@ -35,18 +56,17 @@ export function useEver(key: string, now: boolean): boolean {
  * the list draws again when it scrolls back, so a row the reader opened or
  * closed by hand stays so. */
 export function useOpen(key: string, auto: boolean, folded = false): [boolean, (open: boolean) => void] {
-  const [, redraw] = useState(0)
+  const chosen = () => pins.get(key)?.chosen
+  useSyncExternalStore(
+    useCallback((listener: () => void) => listen(key, listener), [key]),
+    chosen,
+    chosen
+  )
   let pin = pins.get(key)
   if (pin === undefined || (auto && !pin.opened)) {
     pin = { ...pin, opened: auto }
     remember(key, pin)
   }
-  const choose = useCallback(
-    (open: boolean) => {
-      remember(key, { opened: pins.get(key)?.opened ?? false, chosen: open })
-      redraw((count) => count + 1)
-    },
-    [key]
-  )
-  return [pin.chosen ?? (pin.opened && !folded), choose]
+  const chooseOpen = useCallback((open: boolean) => choose(key, open), [key])
+  return [pin.chosen ?? (pin.opened && !folded), chooseOpen]
 }

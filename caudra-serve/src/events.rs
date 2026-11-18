@@ -25,12 +25,12 @@ use axum::Extension;
 use axum::extract::State;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use caudra_agent::peers::{ReleaseFailure, ReleaseWhen, bound_label};
+use caudra_agent::peers::{ReleaseFailure, ReleaseWhen, bound_label, listed_shells};
 use caudra_link::control::ProcessKind;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError, session_holders};
 use caudra_storage::{StateDir, StorageError};
-use caudra_terminal_host::status::{PaneState, PaneSubagent};
+use caudra_terminal_host::status::{PaneShell, PaneState, PaneSubagent};
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use http::StatusCode;
 use http::header::CONNECTION;
@@ -105,8 +105,11 @@ pub struct Activity {
     pub subagents: Vec<PaneSubagent>,
     /// The subagents still running that are not listed.
     pub more: usize,
-    /// The shell executions still running, in a turn or in the background.
+    /// The shell commands still running, in a turn or in the background.
     pub shells: usize,
+    /// The newest of them, oldest first, at most
+    /// [`MAX_LISTED_SHELLS`](caudra_agent::peers::MAX_LISTED_SHELLS).
+    pub running_shells: Vec<PaneShell>,
 }
 
 /// The first [`MAX_LISTED_SUBAGENTS`] of `subagents` under names cut to
@@ -122,14 +125,16 @@ fn listed(mut subagents: Vec<PaneSubagent>) -> (Vec<PaneSubagent>, usize) {
 
 impl Activity {
     /// `state`, with the first [`MAX_LISTED_SUBAGENTS`] of `subagents`
-    /// listed under names cut to what a peer may list, and the rest counted.
-    pub fn new(state: PaneState, subagents: Vec<PaneSubagent>, shells: usize) -> Self {
+    /// listed under names cut to what a peer may list, the newest of
+    /// `shells`, and the rest counted.
+    pub fn new(state: PaneState, subagents: Vec<PaneSubagent>, shells: Vec<PaneShell>) -> Self {
         let (subagents, more) = listed(subagents);
         Self {
             state,
             subagents,
             more,
-            shells,
+            shells: shells.len(),
+            running_shells: listed_shells(shells),
         }
     }
 }
@@ -328,6 +333,10 @@ pub(crate) struct SessionStatus {
     /// say, as a node too old to tell them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shells: Option<usize>,
+    /// The newest shell commands still running, oldest first, where the
+    /// holder lists them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_shells: Vec<PaneShell>,
     /// `None` once the session is open nowhere.
     pub holder: Option<Holder>,
     /// The server closed the session, which has not stopped yet.
@@ -439,13 +448,14 @@ struct Listed {
 
 impl SessionStatus {
     fn new(session: SessionId, holder: Holder, activity: Option<Activity>) -> Self {
-        let (state, subagents, more, shells) =
-            activity.map_or((None, Vec::new(), 0, None), |activity| {
+        let (state, subagents, more, shells, running_shells) =
+            activity.map_or((None, Vec::new(), 0, None, Vec::new()), |activity| {
                 (
                     Some(activity.state),
                     activity.subagents,
                     activity.more,
                     Some(activity.shells),
+                    activity.running_shells,
                 )
             });
         Self {
@@ -455,6 +465,7 @@ impl SessionStatus {
             subagents,
             more,
             shells,
+            running_shells,
             holder: Some(holder),
             stopping: false,
             held_by: None,
@@ -482,6 +493,7 @@ impl SessionStatus {
             subagents: Vec::new(),
             more: 0,
             shells: None,
+            running_shells: Vec::new(),
             holder: Some(holder),
             stopping: false,
             held_by: Some(held_by),
@@ -491,13 +503,20 @@ impl SessionStatus {
     }
 
     /// What a linked node told its session runs: `subagents`, as many
-    /// `more` it does not list, and `shells`.
-    pub(crate) fn running(self, subagents: Vec<PaneSubagent>, more: usize, shells: usize) -> Self {
+    /// `more` it does not list, `shells`, and the newest of them it lists.
+    pub(crate) fn running(
+        self,
+        subagents: Vec<PaneSubagent>,
+        more: usize,
+        shells: usize,
+        running_shells: Vec<PaneShell>,
+    ) -> Self {
         let (subagents, unlisted) = listed(subagents);
         Self {
             subagents,
             more: more.saturating_add(unlisted),
             shells: Some(shells),
+            running_shells: listed_shells(running_shells),
             ..self
         }
     }
@@ -511,6 +530,7 @@ impl SessionStatus {
             subagents: Vec::new(),
             more: 0,
             shells: None,
+            running_shells: Vec::new(),
             holder: None,
             stopping: false,
             held_by: None,
@@ -1010,7 +1030,7 @@ impl Seen {
             .iter()
             .map(|&session| {
                 let activity = hosted.get(&session).map_or_else(
-                    || Activity::new(PaneState::Idle, Vec::new(), 0),
+                    || Activity::new(PaneState::Idle, Vec::new(), Vec::new()),
                     |hosted| hosted.activity.clone(),
                 );
                 let status = SessionStatus {
@@ -1281,6 +1301,8 @@ mod tests {
     const SHORT_LIFETIME: Duration = Duration::from_millis(300);
     const SUBAGENT_ID: &str = "task-1";
     const SUBAGENT_NAME: &str = "explore";
+    const SHELL_CALL: &str = "call-1";
+    const OTHER_SHELL_CALL: &str = "call-2";
     const EVENT_FIELD: &str = "event: ";
     const DATA_FIELD: &str = "data: ";
     const NEVER_SENT: &str = "the stream sent no event in time";
@@ -1397,14 +1419,14 @@ mod tests {
     }
 
     fn working() -> Activity {
-        Activity::new(PaneState::Working, Vec::new(), 0)
+        Activity::new(PaneState::Working, Vec::new(), Vec::new())
     }
 
     fn blocked() -> Activity {
         Activity::new(
             PaneState::Blocked(Some(BlockKind::Permission)),
             Vec::new(),
-            0,
+            Vec::new(),
         )
     }
 
@@ -1743,7 +1765,7 @@ mod tests {
                 started_at_ms: 0,
             })
             .collect();
-        feed.hosted(own, Activity::new(PaneState::Working, running, 0));
+        feed.hosted(own, Activity::new(PaneState::Working, running, Vec::new()));
 
         let [status] = Events::open(&server).snapshot(&server).try_into().unwrap();
 
@@ -1813,7 +1835,7 @@ mod tests {
             started_at_ms: 0,
         };
 
-        let activity = Activity::new(PaneState::Working, vec![long], 0);
+        let activity = Activity::new(PaneState::Working, vec![long], Vec::new());
 
         assert_eq!(activity.subagents[0].name.len(), MAX_LABEL_BYTES);
     }
@@ -1827,13 +1849,32 @@ mod tests {
             kind: ProcessKind::Server,
             pid: 0,
         };
-        let running = Activity::new(PaneState::Working, Vec::new(), 2);
+        let shells: Vec<PaneShell> = [SHELL_CALL, OTHER_SHELL_CALL]
+            .into_iter()
+            .map(|call_id| PaneShell {
+                call_id: call_id.to_owned(),
+                subagent: None,
+                task: None,
+            })
+            .collect();
+        let running = Activity::new(PaneState::Working, Vec::new(), shells.clone());
 
-        let hosted = SessionStatus::new(session, Holder::Server, Some(running));
-        let held = SessionStatus::held(session, held_by, Some(PaneState::Working), false);
+        let hosted =
+            serde_json::to_value(SessionStatus::new(session, Holder::Server, Some(running)))
+                .unwrap();
+        let held = serde_json::to_value(SessionStatus::held(
+            session,
+            held_by,
+            Some(PaneState::Working),
+            false,
+        ))
+        .unwrap();
 
-        assert_eq!(serde_json::to_value(&hosted).unwrap()["shells"], 2);
-        assert!(serde_json::to_value(&held).unwrap().get("shells").is_none());
+        assert_eq!(
+            (&hosted["shells"], &hosted["running_shells"]),
+            (&json!(2), &serde_json::to_value(&shells).unwrap())
+        );
+        assert!(held.get("shells").is_none() && held.get("running_shells").is_none());
     }
 
     #[test]
@@ -2060,7 +2101,7 @@ mod tests {
         for &session in &own {
             feed.hosted(
                 session,
-                Activity::new(PaneState::Working, running.clone(), 0),
+                Activity::new(PaneState::Working, running.clone(), Vec::new()),
             );
         }
         (server, feed, own)

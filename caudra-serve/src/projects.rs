@@ -8,14 +8,17 @@
 //! started in it. A removed project leaves the listing, its sessions
 //! archived, until it is used again.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
-use std::{fs, io};
+use std::time::{Duration, SystemTime};
+use std::{fs, io, mem};
 
 use axum::extract::{self, Query, State};
 use axum::response::{IntoResponse, Response};
@@ -38,7 +41,7 @@ use caudra_storage::paths::home;
 use caudra_storage::sessions::{
     SessionDatabase, SessionError, SessionLease, SessionLocation, StoredCwd,
 };
-use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey, StateStore};
+use caudra_storage::state::{SCOPE_GLOBAL, StateKey, StateStore};
 use caudra_storage::worktrees::{self as recorded, LeasedMove};
 use caudra_storage::{StateClass, StateDir, StorageError, now_epoch};
 use caudra_terminal_host::bounded_process::{ProcessGroups, run_detached};
@@ -128,6 +131,8 @@ const MAX_CLONE_ID: usize = 64;
 const MAX_FOLDER_NAME: usize = 255;
 const GIT_SUFFIX: &str = ".git";
 const GIT_ENTRY: &str = ".git";
+const GIT_HEAD: &str = "HEAD";
+const GIT_CONFIG: &str = "config";
 const URL_SEPARATOR: char = '/';
 /// Variables that would point git at another repository than the one asked.
 const FOREIGN_REPOSITORY: [&str; 4] = [
@@ -1040,6 +1045,10 @@ pub struct Projects {
     /// from the first listing that has one, `None` once the watch could not
     /// start.
     checkouts: OnceLock<Option<Mutex<DirWatch>>>,
+    /// The code host of each checkout the last listing held.
+    code_hosts: Mutex<HashMap<PathBuf, ReadCodeHost>>,
+    /// The connection the listings keep to each state database they read.
+    databases: Mutex<HashMap<PathBuf, SessionDatabase>>,
     /// What a hub across a link may reach, when a hub's are all it serves.
     roots: Option<Arc<Roots>>,
     caudra_dirs: CaudraDirs,
@@ -1100,6 +1109,57 @@ struct Found {
     sessions: Vec<(SessionLocation, PathBuf)>,
 }
 
+/// Where a checkout's branch lives on its code host, and every remote with a
+/// code host page.
+type CodeHost = (Option<RemoteRef>, Vec<NamedRemoteRef>);
+
+/// When a file was last written, its length, and on Unix its inode, which
+/// git's lockfile renames change on every write.
+type Written = (Option<SystemTime>, u64, u64);
+
+/// A checkout's [`CodeHost`], with how its `HEAD` and its repository's
+/// `config` stood when it was read.
+type ReadCodeHost = ([Option<Written>; 2], CodeHost);
+
+/// The code host of each checkout one listing holds, read again only where
+/// the files it is read from were written since the listing before.
+struct CodeHosts {
+    before: HashMap<PathBuf, ReadCodeHost>,
+    read: HashMap<PathBuf, ReadCodeHost>,
+}
+
+impl CodeHosts {
+    fn after(before: HashMap<PathBuf, ReadCodeHost>) -> Self {
+        Self {
+            before,
+            read: HashMap::new(),
+        }
+    }
+
+    fn read(&mut self, repository: &RepositoryKey, member: &CheckoutMember) -> CodeHost {
+        let stamps = [
+            written(&member.git_dir(repository).join(GIT_HEAD)),
+            written(&repository.as_path().join(GIT_CONFIG)),
+        ];
+        let host = match self.before.remove(&member.root) {
+            Some((before, host)) if before == stamps => host,
+            _ => code_host(&member.root),
+        };
+        self.read
+            .insert(member.root.clone(), (stamps, host.clone()));
+        host
+    }
+}
+
+fn written(path: &Path) -> Option<Written> {
+    let metadata = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = metadata.ino();
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some((metadata.modified().ok(), metadata.len(), inode))
+}
+
 /// A saved session working in a worktree or a project being removed.
 enum Leaving {
     /// Moves to the directory once the worktree is gone.
@@ -1143,6 +1203,8 @@ impl Projects {
             terminals: Arc::new(Terminals::new(changes.clone())),
             changes,
             checkouts: OnceLock::new(),
+            code_hosts: Mutex::default(),
+            databases: Mutex::default(),
             roots: None,
             caudra_dirs: CaudraDirs::resolve(),
             #[cfg(test)]
@@ -1309,9 +1371,10 @@ impl Projects {
     /// those the host shows, and those a removal recorded as leaving.
     pub(crate) fn listing(&self) -> Result<Vec<Project>, ProjectError> {
         let visibility = self.host.session_visibility();
-        if let Err(error) =
-            recorded::reconcile_removed_where(&self.storage, |id| visibility.contains(id))
-        {
+        let reconciled = self.read(&self.storage, |database| {
+            recorded::reconcile_removed_where(database, &self.storage, |id| visibility.contains(id))
+        });
+        if let Err(error) = reconciled {
             tracing::warn!(%error, "could not move sessions out of removed worktrees");
         }
         self.list()
@@ -1321,18 +1384,28 @@ impl Projects {
     /// session the server has open works in it, or one of its saved
     /// sessions is unarchived or saved after the removal.
     pub(crate) fn list(&self) -> Result<Vec<Project>, ProjectError> {
-        let added: Vec<PathBuf> =
-            state::get(&self.storage, SCOPE_GLOBAL, ADDED_PROJECTS)?.unwrap_or_default();
-        let removed: Vec<RemovedProject> =
-            state::get(&self.storage, SCOPE_GLOBAL, REMOVED_PROJECTS)?.unwrap_or_default();
+        let (added, removed): (Vec<PathBuf>, Vec<RemovedProject>) = self.read(
+            &self.storage.for_class(StateClass::Persistent),
+            |database| {
+                Ok((
+                    database
+                        .state_get(SCOPE_GLOBAL, ADDED_PROJECTS.name)?
+                        .unwrap_or_default(),
+                    database
+                        .state_get(SCOPE_GLOBAL, REMOVED_PROJECTS.name)?
+                        .unwrap_or_default(),
+                ))
+            },
+        )?;
         let open = self.host.open_sessions().unwrap_or_default();
-        let database = SessionDatabase::open_state(&self.storage)?;
-        let sessions = database.local_session_locations()?;
-        let archived = if removed.is_empty() {
-            HashMap::new()
-        } else {
-            database.arrangements()?
-        };
+        let (sessions, archived) = self.read(&self.storage, |database| {
+            let archived = if removed.is_empty() {
+                HashMap::new()
+            } else {
+                database.arrangements()?
+            };
+            Ok((database.local_session_locations()?, archived))
+        })?;
         let visible = self.host.session_visibility().snapshot(&self.storage)?;
         let mut found: BTreeMap<PathBuf, Found> = BTreeMap::new();
         for (root, repository) in added.iter().filter_map(|root| locate(root)) {
@@ -1347,18 +1420,19 @@ impl Projects {
             found.entry(root.clone()).or_default().repository = repository;
             in_use.insert(root);
         }
-        let mut located: HashMap<String, Option<(PathBuf, Option<RepositoryKey>)>> = HashMap::new();
+        let mut located: HashMap<String, Option<(PathBuf, Option<RepositoryKey>, PathBuf)>> =
+            HashMap::new();
         for session in sessions
             .into_iter()
             .filter(|session| visible.contains(session.id))
         {
-            let place = located
-                .entry(session.cwd.clone())
-                .or_insert_with(|| locate(Path::new(&session.cwd)));
-            if let Some((root, repository)) = place.clone() {
+            let place = located.entry(session.cwd.clone()).or_insert_with(|| {
+                let cwd = Path::new(&session.cwd);
+                locate(cwd).map(|(root, repository)| (root, repository, judged(cwd)))
+            });
+            if let Some((root, repository, working)) = place.clone() {
                 let project = found.entry(root).or_default();
                 project.repository = repository;
-                let working = judged(Path::new(&session.cwd));
                 project.sessions.push((session, working));
             }
         }
@@ -1381,12 +1455,18 @@ impl Projects {
             }
         }
         self.watch_checkouts(found.values().filter_map(|found| found.repository.as_ref()));
-        let listed = found.into_iter().map(|(root, found)| project(root, found));
+        let mut hosts = CodeHosts::after(mem::take(&mut *self.code_hosts()));
+        let listed: Vec<Project> = found
+            .into_iter()
+            .map(|(root, found)| project(root, found, &mut hosts))
+            .collect();
+        *self.code_hosts() = hosts.read;
         Ok(match &self.roots {
             Some(roots) => listed
+                .into_iter()
                 .filter_map(|listed| reachable(roots, listed))
                 .collect(),
-            None => listed.collect(),
+            None => listed,
         })
     }
 
@@ -1410,6 +1490,35 @@ impl Projects {
         {
             self.changes.projects();
         }
+    }
+
+    /// `read` through the connection the listings keep to the database of
+    /// `dir`, opened once rather than for every listing, and opened afresh
+    /// after a read through it failed.
+    fn read<T>(
+        &self,
+        dir: &StateDir,
+        read: impl FnOnce(&SessionDatabase) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        let mut databases = self
+            .databases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let database = match databases.entry(dir.path().to_path_buf()) {
+            Entry::Occupied(open) => open.into_mut(),
+            Entry::Vacant(closed) => closed.insert(SessionDatabase::open_state(dir)?),
+        };
+        let read = read(database);
+        if read.is_err() {
+            databases.remove(dir.path());
+        }
+        read
+    }
+
+    fn code_hosts(&self) -> MutexGuard<'_, HashMap<PathBuf, ReadCodeHost>> {
+        self.code_hosts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn watch(&self) -> Option<Mutex<DirWatch>> {
@@ -2352,10 +2461,10 @@ fn locate(path: &Path) -> Option<(PathBuf, Option<RepositoryKey>)> {
     }
 }
 
-fn project(root: PathBuf, found: Found) -> Project {
+fn project(root: PathBuf, found: Found, hosts: &mut CodeHosts) -> Project {
     let (worktrees, sessions) = match &found.repository {
         Some(repository) => {
-            let (worktrees, elsewhere) = checkouts(repository, found.sessions);
+            let (worktrees, elsewhere) = checkouts(repository, found.sessions, hosts);
             (Some(worktrees), elsewhere)
         }
         None => (
@@ -2383,6 +2492,7 @@ fn project(root: PathBuf, found: Found) -> Project {
 fn checkouts(
     repository: &RepositoryKey,
     sessions: Vec<(SessionLocation, PathBuf)>,
+    hosts: &mut CodeHosts,
 ) -> (Vec<Worktree>, Vec<ProjectSession>) {
     let members: Vec<CheckoutMember> = checkout::members(repository)
         .into_iter()
@@ -2391,7 +2501,7 @@ fn checkouts(
     let mut worktrees: Vec<Worktree> = members
         .iter()
         .map(|member| {
-            let (remote, remotes) = code_host(&member.root);
+            let (remote, remotes) = hosts.read(repository, member);
             Worktree {
                 id: path_id(&member.root),
                 root: member.root.clone(),
@@ -6554,6 +6664,22 @@ mod tests {
             .remote
             .clone()
             .map(|remote| (remote.host, remote.path))
+    }
+
+    #[test]
+    fn a_remote_added_after_a_listing_shows_in_the_next() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        fixture.projects.add(&main).unwrap();
+        assert_eq!(fixture.only_project().worktrees.unwrap()[0].remote, None);
+        git(&main, &["remote", "add", ORIGIN, HOSTED_URL]);
+
+        let remote = fixture.only_project().worktrees.unwrap()[0].remote.clone();
+
+        assert_eq!(
+            remote.map(|remote| (remote.host, remote.path)),
+            Some((HOSTED_HOST.to_owned(), HOSTED_PATH.to_owned()))
+        );
     }
 
     #[test]

@@ -223,16 +223,20 @@ pub fn move_leased(state_dir: &StateDir, moves: &[LeasedMove]) -> Result<(), Ses
 /// that is gone, so the sessions left in one move out without waiting for a
 /// change to its repository. Reads only the record while none is gone.
 pub fn reconcile_removed(state_dir: &StateDir) -> Result<Vec<MovedBack>, SessionError> {
-    reconcile_removed_where(state_dir, |_| true)
+    reconcile_removed_where(&SessionDatabase::open_state(state_dir)?, state_dir, |_| {
+        true
+    })
 }
 
 /// [`reconcile_removed`] for only the admitted sessions and those a removal
-/// recorded as leaving, which that removal was free to move.
+/// recorded as leaving, which that removal was free to move, reading the
+/// record through `database`, open on `state_dir`.
 pub fn reconcile_removed_where(
+    database: &SessionDatabase,
     state_dir: &StateDir,
     admitted: impl Fn(SessionId) -> bool,
 ) -> Result<Vec<MovedBack>, SessionError> {
-    let recorded: Recorded = SessionDatabase::open_state(state_dir)?
+    let recorded: Recorded = database
         .state_get(SCOPE_GLOBAL, RECORDED_WORKTREES_KEY)?
         .unwrap_or_default();
     let mut repositories: Vec<RepositoryKey> = Vec::new();

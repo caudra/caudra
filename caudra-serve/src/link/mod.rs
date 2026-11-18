@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, Hello, Holder, Inventory, InventorySession, Message, Policy,
-    ProcessKind, StatusActivity, StatusSubagent,
+    ProcessKind, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
@@ -45,7 +45,7 @@ use caudra_link::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-use caudra_terminal_host::status::{BlockKind, PaneState, PaneSubagent};
+use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
@@ -672,6 +672,7 @@ impl LinkHub {
                             activity.subagents.iter().map(pane_subagent).collect(),
                             activity.more,
                             activity.shells,
+                            activity.running_shells.iter().map(pane_shell).collect(),
                         ),
                         None => status,
                     }
@@ -1119,6 +1120,14 @@ fn pane_subagent(subagent: &StatusSubagent) -> PaneSubagent {
         id: subagent.id.clone(),
         name: subagent.name.clone(),
         started_at_ms: subagent.started_at_ms.0,
+    }
+}
+
+fn pane_shell(shell: &StatusShell) -> PaneShell {
+    PaneShell {
+        call_id: shell.call_id.clone(),
+        subagent: shell.subagent.clone(),
+        task: shell.task.clone(),
     }
 }
 

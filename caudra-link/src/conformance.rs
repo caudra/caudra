@@ -39,7 +39,7 @@ use crate::{
     control::{
         Counter, Heartbeat, Hello, Holder, Inventory, InventorySession, LIVENESS_TIMEOUT,
         MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, NodeLabel, PING_INTERVAL,
-        Policy, ProcessKind, StatusActivity, StatusSubagent, read_json, write_json,
+        Policy, ProcessKind, StatusActivity, StatusShell, StatusSubagent, read_json, write_json,
     },
     handshake::HANDSHAKE_DEADLINE,
     identity::{Encoded, Locator, random_id},
@@ -906,11 +906,40 @@ fn a_status_reads_back_with_what_its_session_runs() {
         }],
         more: 1,
         shells: 2,
+        running_shells: vec![
+            StatusShell {
+                call_id: "call".into(),
+                subagent: Some("task".into()),
+                task: None,
+            },
+            StatusShell {
+                call_id: "job-call".into(),
+                subagent: None,
+                task: Some("job".into()),
+            },
+        ],
     }));
 
     let encoded = message.encode().unwrap();
 
     assert_eq!(Message::decode(&encoded).unwrap(), message);
+}
+
+#[test]
+fn a_status_from_a_node_that_lists_no_shells_reads_with_only_their_count() {
+    let message = status(Some(StatusActivity {
+        subagents: Vec::new(),
+        more: 0,
+        shells: 2,
+        running_shells: Vec::new(),
+    }));
+    let mut wire = serde_json::to_value(&message).unwrap();
+    wire["v"] = WIRE_VERSION.into();
+    assert!(wire["activity"].get("running_shells").is_none());
+
+    let decoded = Message::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
+
+    assert_eq!(decoded, message);
 }
 
 #[test_case(None ; "from_an_older_node")]

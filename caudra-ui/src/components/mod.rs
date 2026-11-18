@@ -170,6 +170,11 @@ pub(crate) const DECISION_SEPARATOR: &str = " · ";
 /// Leads a decision row's title when the feature only reports what it would
 /// have done.
 pub(crate) const SHADOW_MARKER: &str = "shadow · ";
+/// Threads of a fuzzy matcher over paths, which can number in the hundreds of
+/// thousands. Left unset, every matcher starts a worker per core.
+pub(crate) const PATH_MATCH_THREADS: Option<usize> = Some(4);
+/// Threads of a fuzzy matcher over a short list, such as the commands.
+pub(crate) const SHORT_LIST_MATCH_THREADS: Option<usize> = Some(1);
 const DIGIT_GROUP: usize = 3;
 /// Opens what Caudra itself tells the model, as against what a task reports.
 const REMINDER_OPEN: &str = "<system-reminder>";

@@ -28,7 +28,9 @@ use crate::components::file_walk::{self, Walk};
 use crate::components::keybindings::key;
 use crate::components::modal::Modal;
 use crate::components::scrollbar::{Scrollbar, ScrollbarMouse};
-use crate::components::{Overlay, chevron_span, field_styles, input_text_style, match_spans};
+use crate::components::{
+    Overlay, PATH_MATCH_THREADS, chevron_span, field_styles, input_text_style, match_spans,
+};
 use crate::pointer;
 use crate::repaint::{Cadence, Dirty};
 use crate::theme;
@@ -135,7 +137,7 @@ impl FilePickerModal {
         self.close();
 
         let notify = Arc::new(|| {});
-        let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), notify, None, 1);
+        let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), notify, PATH_MATCH_THREADS, 1);
         let cancel = Arc::new(AtomicBool::new(false));
         let Some(done_rx) =
             file_walk::spawn(PathBuf::from(cwd), nucleo.injector(), Arc::clone(&cancel))
@@ -170,7 +172,7 @@ impl FilePickerModal {
     pub fn open_workspace(&mut self, workspace: WorkspaceSession) -> Result<(), BackendError> {
         self.close();
         let notify = Arc::new(|| {});
-        let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), notify, None, 1);
+        let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), notify, PATH_MATCH_THREADS, 1);
         let cancel = Arc::new(AtomicBool::new(false));
         let root = WorkbenchPath::Remote(WorkspacePath::root());
         let mut backend = BackendDriver::new(WorkbenchBackend::workspace(workspace)?, root.clone());
@@ -783,7 +785,7 @@ mod tests {
     fn pending_picker() -> (FilePickerModal, flume::Sender<Walk>) {
         let mut picker = FilePickerModal::new();
         let notify = Arc::new(|| {});
-        let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), notify, None, 1);
+        let nucleo = Nucleo::new(Config::DEFAULT.match_paths(), notify, PATH_MATCH_THREADS, 1);
         let (done_tx, done_rx) = flume::bounded(1);
         picker.session = Some(Session {
             nucleo,

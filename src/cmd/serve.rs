@@ -345,8 +345,9 @@ pub(super) fn listed_sessions(listing: Result<Vec<PeerInfo>, String>) -> Vec<Lis
                 id: peer.session_id,
                 activity: peer.status.map(|status| {
                     let mut activity =
-                        StatusActivity::new(status.state, status.subagents, status.shells);
+                        StatusActivity::new(status.state, status.subagents, status.running_shells);
                     activity.more = activity.more.saturating_add(status.more);
+                    activity.shells = status.shells;
                     activity
                 }),
             })
