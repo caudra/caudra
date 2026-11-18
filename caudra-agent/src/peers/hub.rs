@@ -173,6 +173,10 @@ pub trait MailStore: Send + 'static {
     /// Queues `mail` unless its agent already has its sender route and
     /// message id queued, answering the row either way.
     fn enqueue(&mut self, mail: &NewMail) -> Result<i64, String>;
+    /// Puts the message `message_id` with `delivery` in place of row `id`
+    /// while no receiver admitted it, linked to the row's chain. Answers
+    /// whether it did.
+    fn replace(&mut self, id: i64, message_id: &str, delivery: &str) -> Result<bool, String>;
     /// `agent`'s mail, oldest row first.
     fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String>;
     fn queued_row(&mut self, id: i64) -> Result<Option<QueuedMail>, String>;
@@ -261,6 +265,9 @@ pub struct MemoryMailStore {
     token_spend: HashMap<(String, u64), Spend>,
     token_limits: HashMap<String, u64>,
     paused: bool,
+    /// Refuses every new row while set, as a full disk would.
+    #[cfg(test)]
+    full: bool,
 }
 
 impl MailStore for MemoryMailStore {
@@ -382,6 +389,10 @@ impl MailStore for MemoryMailStore {
         if let Some(id) = self.queued_id(&mail.agent, &mail.sender_route, &mail.message_id)? {
             return Ok(id);
         }
+        #[cfg(test)]
+        if self.full {
+            return Err(HUB_STORE.into());
+        }
         if let Some(stamp) = &mail.chain {
             self.link(&MailLink {
                 recipient: LinkRecipient::Agent(mail.agent),
@@ -403,6 +414,31 @@ impl MailStore for MemoryMailStore {
             },
         );
         Ok(self.next_id)
+    }
+
+    fn replace(&mut self, id: i64, message_id: &str, delivery: &str) -> Result<bool, String> {
+        let Some(row) = self
+            .queue
+            .get_mut(&id)
+            .filter(|row| row.admission.is_none())
+        else {
+            return Ok(false);
+        };
+        row.mail.message_id = message_id.to_owned();
+        row.mail.delivery = delivery.to_owned();
+        row.attempts = 0;
+        row.problem = None;
+        let mail = row.mail.clone();
+        if let Some(stamp) = mail.chain {
+            self.link(&MailLink {
+                recipient: LinkRecipient::Agent(mail.agent),
+                sender_route: mail.sender_route,
+                message_id: mail.message_id,
+                stamp,
+                created_ms: mail.created_ms,
+            })?;
+        }
+        Ok(true)
     }
 
     fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String> {
@@ -2885,6 +2921,9 @@ mod tests {
             self.0.queued_id(agent, sender_route, message_id)
         }
         fn enqueue(&mut self, _: &NewMail) -> Result<i64, String> {
+            Err(DISK_FULL.into())
+        }
+        fn replace(&mut self, _: i64, _: &str, _: &str) -> Result<bool, String> {
             Err(DISK_FULL.into())
         }
         fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String> {

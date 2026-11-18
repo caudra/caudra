@@ -62,6 +62,7 @@ const WORK_LABEL: &str = "Work: ";
 const NO_COMMISSIONS: &str = "This agent has no commissions";
 const DUE_LABEL: &str = "Due ";
 const PROGRESS_LABEL: &str = "Progress: ";
+const REPORT_LABEL: &str = "Report ";
 const EVIDENCE_LABEL: &str = "Evidence: ";
 const REQUEST_LABEL: &str = "Request: ";
 const SCREENING_LABEL: &str = "Screening: ";
@@ -212,8 +213,18 @@ pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Lin
         PeerOutput::Commission {
             commission,
             receipt,
+            notes,
         } => {
             commission_lines(commission, &mut lines);
+            for note in notes {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{REPORT_LABEL}{} ({}): ", note.seq, note.kind.as_str()),
+                        theme.tool_dim,
+                    ),
+                    Span::styled(literal(&note.body, false), theme.tool),
+                ]));
+            }
             if let Some(receipt) = receipt {
                 let (state, meaning) = receipt_state(&receipt.status);
                 lines.push(Line::from(vec![
@@ -654,7 +665,9 @@ mod tests {
         PeerScreening, PeerScreeningKind,
     };
     use caudra_storage::id::{AgentId, CommissionId};
-    use caudra_storage::messages::{Approval, Commission, CommissionState};
+    use caudra_storage::messages::{
+        Approval, Commission, CommissionNote, CommissionState, ReportKind,
+    };
     use ratatui::text::Line;
     use test_case::test_case;
 
@@ -662,8 +675,8 @@ mod tests {
         AUDIENCE_LABEL, BROADCAST, BROADCASTS, EMPTY, EVIDENCE_LABEL, FROM_LABEL, GROUPS_LABEL,
         NAME_LABEL, NO_COMMISSIONS, NO_MESSAGES, NO_RECIPIENTS, NO_TOPICS, NO_WORK, OLDER,
         ON_MACHINE, PROGRESS_LABEL, QUEUED_LABEL, QUEUED_MEANING, REASON_LABEL, REPLY_TARGET_LABEL,
-        REQUEST_LABEL, RESULT_LABEL, SCREENING_LABEL, SEPARATOR, SKIPPED_LABEL, TARGET_LABEL,
-        TO_LABEL, TOPICS_LABEL, WITHHELD_LABEL, delivery, render,
+        REPORT_LABEL, REQUEST_LABEL, RESULT_LABEL, SCREENING_LABEL, SEPARATOR, SKIPPED_LABEL,
+        TARGET_LABEL, TO_LABEL, TOPICS_LABEL, WITHHELD_LABEL, delivery, render,
     };
     use crate::components::code_view::{BatchViews, RenderLimits, RowTarget, render_tool_content};
     use crate::theme;
@@ -1028,6 +1041,14 @@ mod tests {
                 message_id: MESSAGE.into(),
                 reason: None,
             }),
+            notes: vec![CommissionNote {
+                seq: 1,
+                kind: ReportKind::Blocked,
+                author: AgentId::generate(),
+                body: NOTE.into(),
+                message_id: MESSAGE.into(),
+                created_ms: 0,
+            }],
         };
         let (lines, truncated) = render(&output, usize::MAX, WIDTH);
         let drawn = text(&lines);
@@ -1036,6 +1057,7 @@ mod tests {
             id.as_str(),
             label,
             &format!("{PROGRESS_LABEL}{NOTE}"),
+            &format!("{REPORT_LABEL}1 (blocked): {NOTE}"),
             &format!("{REASON_LABEL}{REASON}"),
             &format!("{RESULT_LABEL}{RESULT}"),
             &format!("{EVIDENCE_LABEL}{EVIDENCE}"),

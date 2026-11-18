@@ -290,6 +290,9 @@ pub(crate) mod test_support {
     const COMMISSION_REQUEST_CLOSE: &str = "</commission-request>";
     const COMMISSION_OUTCOME_OPEN: &str = "<commission-outcome>";
     const COMMISSION_OUTCOME_CLOSE: &str = "</commission-outcome>";
+    const COMMISSION_REPORT_OPEN: &str = "<commission-report>";
+    const COMMISSION_REPORT_CLOSE: &str = "</commission-report>";
+    const PEER_REPORT: &str = "question";
     const COMMISSION_WARNING: &str = "The host ";
     const WORK_OPEN: &str = "<work-assignment>";
     const WORK_CLOSE: &str = "</work-assignment>";
@@ -333,6 +336,7 @@ pub(crate) mod test_support {
                 id: PEER_COMMISSION.into(),
                 deadline_ms: Some(PEER_DEADLINE_MS),
                 outcome: None,
+                report: None,
             })),
             ..direct_peer_origin()
         }
@@ -344,8 +348,22 @@ pub(crate) mod test_support {
                 id: PEER_COMMISSION.into(),
                 deadline_ms: None,
                 outcome: Some(PEER_OUTCOME.into()),
+                report: None,
             })),
             ..script_message_origin()
+        }
+    }
+
+    pub(crate) fn commission_report_origin() -> PeerMessageOrigin {
+        PeerMessageOrigin {
+            commission: Some(Box::new(PeerCommission {
+                id: PEER_COMMISSION.into(),
+                deadline_ms: Some(PEER_DEADLINE_MS),
+                outcome: None,
+                report: Some(PEER_REPORT.into()),
+            })),
+            audience: PeerAudience::Direct,
+            ..remote_message_origin()
         }
     }
 
@@ -448,9 +466,10 @@ pub(crate) mod test_support {
             assert_eq!(lines.next(), Some(WORK_CLOSE));
         }
         if let Some(commission) = &origin.commission {
-            let (open, close) = match commission.outcome {
-                Some(_) => (COMMISSION_OUTCOME_OPEN, COMMISSION_OUTCOME_CLOSE),
-                None => (COMMISSION_REQUEST_OPEN, COMMISSION_REQUEST_CLOSE),
+            let (open, close) = match (&commission.report, &commission.outcome) {
+                (Some(_), _) => (COMMISSION_REPORT_OPEN, COMMISSION_REPORT_CLOSE),
+                (None, Some(_)) => (COMMISSION_OUTCOME_OPEN, COMMISSION_OUTCOME_CLOSE),
+                (None, None) => (COMMISSION_REQUEST_OPEN, COMMISSION_REQUEST_CLOSE),
             };
             assert_eq!(lines.next(), Some(open));
             assert!(
@@ -458,11 +477,15 @@ pub(crate) mod test_support {
                     .next()
                     .is_some_and(|warning| warning.starts_with(COMMISSION_WARNING))
             );
-            for (label, expected) in [
-                ("commission", json!(commission.id)),
-                ("deadline_ms", json!(commission.deadline_ms)),
-                ("outcome", json!(commission.outcome)),
-            ] {
+            let fields = match &commission.report {
+                Some(kind) => vec![("commission", json!(commission.id)), ("kind", json!(kind))],
+                None => vec![
+                    ("commission", json!(commission.id)),
+                    ("deadline_ms", json!(commission.deadline_ms)),
+                    ("outcome", json!(commission.outcome)),
+                ],
+            };
+            for (label, expected) in fields {
                 assert_eq!(lines.next(), Some(format!("{label}: {expected}").as_str()));
             }
             assert_eq!(lines.next(), Some(close));

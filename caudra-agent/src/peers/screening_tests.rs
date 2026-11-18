@@ -141,6 +141,9 @@ fn outcome(session: &PeerSession) -> (Option<String>, Option<PeerScreeningKind>)
 #[test_case(ENFORCE, CLEAN, Origin::CommissionOutcome, None, None; "enforce_clean_commission_outcome")]
 #[test_case(ENFORCE, FLAGGED, Origin::CommissionOutcome, Some(HELD_SCREENED), FLAGGED_LABEL; "enforce_flagged_commission_outcome")]
 #[test_case(ENFORCE, ENGINE_FAILED, Origin::CommissionOutcome, Some(HELD_UNSCREENED), INCOMPLETE; "enforce_failure_commission_outcome")]
+#[test_case(ADVISE, FLAGGED, Origin::CommissionReport, None, FLAGGED_LABEL; "advise_flagged_commission_report")]
+#[test_case(ENFORCE, CLEAN, Origin::CommissionReport, None, None; "enforce_clean_commission_report")]
+#[test_case(ENFORCE, FLAGGED, Origin::CommissionReport, Some(HELD_SCREENED), FLAGGED_LABEL; "enforce_flagged_commission_report")]
 fn screening_decides_whether_a_message_reaches_the_model(
     mode: Option<FeatureMode>,
     reply: Reply,

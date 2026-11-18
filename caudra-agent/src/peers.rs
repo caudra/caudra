@@ -150,6 +150,7 @@ pub const NEEDS_SERVE: &str =
     "Messaging needs the experimental serve switch too: set `serve = true` under [experimental]";
 const RATE_EXCEEDED: &str = "Recipient peer message rate limit reached";
 const DUPLICATE: &str = "The same text from this sender arrived within the last minute";
+pub const SUPERSEDED: &str = "A newer progress report on the same commission replaced it";
 const NOT_SUBSCRIBED: &str = "The recipient is not subscribed to this topic or to broadcasts";
 const PUBLISH_RATE_EXCEEDED: &str = "Publication rate limit reached; publish again in a minute";
 const DIRECT_PUBLICATION: &str =
@@ -1344,13 +1345,13 @@ impl Delivery {
     }
 
     /// Whether nothing can reply to the sender: a script outside every
-    /// session, or the hub telling a requester how its commission finished.
+    /// session, or the hub telling a requester about its commission.
     fn unanswerable(&self) -> bool {
         self.sender.external
             || self
                 .commission
                 .as_ref()
-                .is_some_and(|tag| tag.outcome.is_some())
+                .is_some_and(CommissionTag::to_requester)
     }
 
     /// A stored topic message as `target` would have received it live.
@@ -3935,7 +3936,7 @@ impl SessionState {
             || delivery
                 .commission
                 .as_ref()
-                .is_some_and(|tag| tag.approved || tag.outcome.is_some())
+                .is_some_and(|tag| tag.approved || tag.to_requester())
         {
             return None;
         }
@@ -4191,6 +4192,7 @@ impl SessionInner {
             return Ok(None);
         }
         state.bind_names(naming);
+        self.supersede(state, &delivery);
         let mut item = InboxItem {
             delivery,
             origin,
@@ -4212,6 +4214,41 @@ impl SessionInner {
         state.offer(state.inbox.len() - 1);
         self.host.changed.notify(usize::MAX);
         Ok(Some(receipt))
+    }
+
+    /// Drops the progress reports `delivery` replaces that no turn or
+    /// automation took yet, settling each with the hub.
+    fn supersede(&self, state: &mut SessionState, delivery: &Delivery) {
+        let Some(newer) = &delivery.commission else {
+            return;
+        };
+        let mut released = 0;
+        let mut superseded = Vec::new();
+        state.inbox.retain(|item| {
+            let replaced = matches!(
+                item.state,
+                ItemState::Screening | ItemState::Pending | ItemState::Held(_)
+            ) && item
+                .delivery
+                .commission
+                .as_ref()
+                .is_some_and(|older| older.superseded_by(newer));
+            if replaced {
+                released += item.bytes;
+                if let Some(settlement) = &item.settlement {
+                    self.host
+                        .settlements
+                        .journal_then_owe(settlement, SettlementOutcome::Settled);
+                }
+                superseded.push(item.delivery.clone());
+            }
+            !replaced
+        });
+        for older in &superseded {
+            state.report(older, STATUS_DROPPED, Some(SUPERSEDED));
+        }
+        state.bytes -= released;
+        self.host.bytes.fetch_sub(released, Ordering::AcqRel);
     }
 
     /// What screening means for `delivery` now: its cached verdict, or none
@@ -4806,7 +4843,7 @@ mod tests {
     use caudra_providers::{Message, PeerAudience, PeerMessageOrigin, expand_message};
     use caudra_storage::agents::DEFAULT_MAX_HOPS;
     use caudra_storage::id::{CommissionId, SessionId};
-    use caudra_storage::messages::{CommissionState, HistoryChannel};
+    use caudra_storage::messages::{CommissionState, HistoryChannel, ReportKind};
     use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
     use caudra_terminal_host::status::{PaneState, PaneSubagent};
     use futures_lite::future::poll_once;
@@ -5465,6 +5502,7 @@ mod tests {
         CommissionRequest,
         ApprovedCommissionRequest,
         CommissionOutcome,
+        CommissionReport,
     }
 
     /// `delivery` as the hub delivers it from `origin`.
@@ -5477,6 +5515,7 @@ mod tests {
             id: CommissionId::generate(),
             deadline_ms: None,
             outcome,
+            report: None,
             approved,
             finish: None,
         };
@@ -5507,6 +5546,14 @@ mod tests {
                 delivery.sender.canonical_cwd = None;
                 delivery.commission = Some(commission(false, Some(CommissionState::Completed)));
             }
+            Origin::CommissionReport => {
+                delivery.sender.node = Some(remote);
+                delivery.sender.canonical_cwd = None;
+                delivery.commission = Some(CommissionTag {
+                    report: Some(ReportKind::Progress),
+                    ..commission(false, None)
+                });
+            }
         }
         delivery
     }
@@ -5521,6 +5568,7 @@ mod tests {
     #[test_case(InboundPolicy::Auto, Origin::CommissionRequest, QUEUED, None; "auto_commission_request")]
     #[test_case(InboundPolicy::Auto, Origin::ApprovedCommissionRequest, QUEUED, None; "auto_approved_commission_request")]
     #[test_case(InboundPolicy::Auto, Origin::CommissionOutcome, QUEUED, None; "auto_commission_outcome")]
+    #[test_case(InboundPolicy::Auto, Origin::CommissionReport, QUEUED, None; "auto_commission_report")]
     #[test_case(InboundPolicy::Accept, Origin::SameWorkspace, QUEUED, None; "accept_same_workspace")]
     #[test_case(InboundPolicy::Accept, Origin::OtherWorkspaceAndMode, QUEUED, None; "accept_other_workspace_and_mode")]
     #[test_case(InboundPolicy::Accept, Origin::RemoteMachine, QUEUED, None; "accept_remote_machine")]
@@ -5531,6 +5579,7 @@ mod tests {
     #[test_case(InboundPolicy::Accept, Origin::CommissionRequest, QUEUED, None; "accept_commission_request")]
     #[test_case(InboundPolicy::Accept, Origin::ApprovedCommissionRequest, QUEUED, None; "accept_approved_commission_request")]
     #[test_case(InboundPolicy::Accept, Origin::CommissionOutcome, QUEUED, None; "accept_commission_outcome")]
+    #[test_case(InboundPolicy::Accept, Origin::CommissionReport, QUEUED, None; "accept_commission_report")]
     #[test_case(InboundPolicy::Hold, Origin::SameWorkspace, HELD, Some(HELD_POLICY); "hold_same_workspace")]
     #[test_case(InboundPolicy::Hold, Origin::OtherWorkspaceAndMode, HELD, Some(HELD_POLICY); "hold_other_workspace_and_mode")]
     #[test_case(InboundPolicy::Hold, Origin::RemoteMachine, HELD, Some(HELD_POLICY); "hold_remote_machine")]
@@ -5541,6 +5590,7 @@ mod tests {
     #[test_case(InboundPolicy::Hold, Origin::CommissionRequest, HELD, Some(HELD_POLICY); "hold_commission_request")]
     #[test_case(InboundPolicy::Hold, Origin::ApprovedCommissionRequest, QUEUED, None; "hold_approved_commission_request")]
     #[test_case(InboundPolicy::Hold, Origin::CommissionOutcome, QUEUED, None; "hold_commission_outcome")]
+    #[test_case(InboundPolicy::Hold, Origin::CommissionReport, QUEUED, None; "hold_commission_report")]
     #[test_case(InboundPolicy::Refuse, Origin::SameWorkspace, REFUSED, Some(REFUSED_POLICY); "refuse_same_workspace")]
     #[test_case(InboundPolicy::Refuse, Origin::OtherWorkspaceAndMode, REFUSED, Some(REFUSED_POLICY); "refuse_other_workspace_and_mode")]
     #[test_case(InboundPolicy::Refuse, Origin::RemoteMachine, REFUSED, Some(REFUSED_POLICY); "refuse_remote_machine")]
@@ -5551,6 +5601,7 @@ mod tests {
     #[test_case(InboundPolicy::Refuse, Origin::CommissionRequest, REFUSED, Some(REFUSED_POLICY); "refuse_commission_request")]
     #[test_case(InboundPolicy::Refuse, Origin::ApprovedCommissionRequest, REFUSED, Some(REFUSED_POLICY); "refuse_approved_commission_request")]
     #[test_case(InboundPolicy::Refuse, Origin::CommissionOutcome, REFUSED, Some(REFUSED_POLICY); "refuse_commission_outcome")]
+    #[test_case(InboundPolicy::Refuse, Origin::CommissionReport, REFUSED, Some(REFUSED_POLICY); "refuse_commission_report")]
     fn inbound_policy_admits_by_origin(
         policy: InboundPolicy,
         origin: Origin,
@@ -5597,6 +5648,64 @@ mod tests {
         assert!(origin.external && origin.reply_target.is_empty());
     }
 
+    #[test_case(&[ReportKind::Progress, ReportKind::Progress], &[1]; "progress_replaces_progress")]
+    #[test_case(&[ReportKind::Question, ReportKind::Question], &[0, 1]; "questions_never_coalesce")]
+    #[test_case(&[ReportKind::Blocked, ReportKind::Progress, ReportKind::Progress], &[0, 2]; "a_blocker_stays")]
+    #[test_case(&[ReportKind::Progress, ReportKind::Question, ReportKind::Progress], &[1, 2]; "a_question_stays_between_progress")]
+    fn a_newer_progress_report_replaces_the_unclaimed_one(kinds: &[ReportKind], kept: &[usize]) {
+        let (_directory, _host, session) = fixture(InboundPolicy::Auto);
+        let commission = CommissionId::generate();
+        let sender = sent_from(delivery(&session), Origin::CommissionReport).sender;
+        for (index, kind) in kinds.iter().enumerate() {
+            let mut report = sent_from(delivery(&session), Origin::CommissionReport);
+            report.sender = sender.clone();
+            report.text = index.to_string();
+            report.commission = report.commission.map(|tag| CommissionTag {
+                id: commission,
+                report: Some(*kind),
+                ..tag
+            });
+            session
+                .0
+                .receive(report, None, None, Instant::now(), wall_ms())
+                .unwrap();
+        }
+        let claim = session.claim().unwrap();
+        let texts: Vec<String> = claim
+            .messages()
+            .iter()
+            .map(|message| message.display_text.clone().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            kept.iter().map(ToString::to_string).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_claimed_progress_report_is_never_replaced() {
+        let (_directory, _host, session) = fixture(InboundPolicy::Auto);
+        let first = sent_from(delivery(&session), Origin::CommissionReport);
+        let mut second = sent_from(delivery(&session), Origin::CommissionReport);
+        (second.sender, second.commission, second.text) = (
+            first.sender.clone(),
+            first.commission.clone(),
+            OTHER_TEXT.into(),
+        );
+        session
+            .0
+            .receive(first, None, None, Instant::now(), wall_ms())
+            .unwrap();
+        let claim = session.claim().unwrap();
+        session
+            .0
+            .receive(second, None, None, Instant::now(), wall_ms())
+            .unwrap();
+        assert_eq!(claim.messages().len(), 1);
+        claim.commit();
+        assert_eq!(session.claim().unwrap().messages().len(), 1);
+    }
+
     #[test_case(Origin::SameWorkspace, true; "same_workspace")]
     #[test_case(Origin::OtherWorkspaceAndMode, true; "other_workspace_and_mode")]
     #[test_case(Origin::RemoteMachine, true; "remote_machine")]
@@ -5606,6 +5715,7 @@ mod tests {
     #[test_case(Origin::Script, false; "script")]
     #[test_case(Origin::CommissionRequest, true; "commission_request")]
     #[test_case(Origin::CommissionOutcome, true; "commission_outcome")]
+    #[test_case(Origin::CommissionReport, true; "commission_report")]
     fn auto_reads_history_by_origin(origin: Origin, readable: bool) {
         let (_directory, _host, session) = fixture(InboundPolicy::Auto);
         let stored = sent_from(delivery(&session), origin).sender.history_entry();

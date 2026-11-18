@@ -292,6 +292,28 @@ Retrying an item can repeat effects of its earlier attempts, so `/groups retry` 
 
 Each group counts as one of a publication's `max_fanout` destinations. A group holds at most 1,000 unfinished items, and all groups together hold at most 10,000. A publication that would exceed either limit fails before any session receives it. Pruning never removes the message of an unfinished item.
 
+## Commissions
+
+A commission asks another agent, by its messaging name, for a piece of work and tracks it until the work ends. Agents use the [`commission`](/docs/tools/#commission) tool. The hub records each commission and mails the request to the assignee's queue at the hub, so a request to an offline agent waits for it. `caudra commissions` lists and shows the hub's commissions, and approves or rejects a request that waits for your approval.
+
+### Reports and the outcome
+
+While the assignee holds a commission, its `progress` action mails the requester a report of one of three kinds:
+
+| Kind | Use |
+|---|---|
+| `progress` | How the work goes |
+| `question` | Something the assignee needs answered |
+| `blocked` | What stops the work |
+
+Every report wakes the requester as any message does. A live session takes it in, and an offline [persistent agent](#persistent-agents) wakes within its budget and wake limits. When the budget refuses the wake, the report stays queued at the hub. The requester reads a report as untrusted data, labelled with the assignee's name, its machine, the commission, and the kind. [Content screening](/docs/permissions/#screening-received-messages) checks reports as it checks other messages.
+
+A newer `progress` report replaces an older one the requester has not read yet, at the hub and in the requester's inbox. Questions and `blocked` reports are never replaced. Only the session that holds the commission's lease can report. A report holds at most 2 KiB. A commission takes at most 32 reports, and at most 4 in any minute. Past that, the hub refuses the report, and the assignee should finish the commission with a concise result.
+
+When the commission finishes, the hub mails the requester its outcome once, even across a hub restart. A requester that cancels its own commission gets no outcome mail. Reports and the outcome keep the request's place in its chain of agent turns, so a long exchange of reports never reaches the hop limit. The chain's budget still applies, and the hub refuses reports on a chain that spent it.
+
+The tool's `show` action, `caudra commissions show`, and `GET /api/commissions/<id>` return the commission with its latest 8 reports.
+
 ## Delivery receipts and lifetime
 
 | Status | Meaning |

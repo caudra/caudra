@@ -62,7 +62,8 @@ macro_rules! messaging_downgrade {
     () => {
         concat!(
             crate::automation::rebuild_firings!(v57, "automation_firings_v58", "automation_actions_v58"),
-        "DROP TABLE mail_subscriptions; DROP TABLE mail_events; DROP TABLE commissions; \
+        "DROP TABLE mail_subscriptions; DROP TABLE mail_events; \
+         DROP TABLE commission_notes; DROP TABLE commissions; \
          DROP TABLE spend_reports; DROP TABLE token_spend; DROP TABLE agent_spend; \
          DROP TABLE chains; DROP TABLE mail_links; \
          DELETE FROM work_groups WHERE internal = 1; \

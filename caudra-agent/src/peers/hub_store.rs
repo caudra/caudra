@@ -148,6 +148,11 @@ impl MailStore for SqliteMailStore {
         self.told(enqueued)
     }
 
+    fn replace(&mut self, id: i64, message_id: &str, delivery: &str) -> Result<bool, String> {
+        let replaced = self.queue.replace(id, message_id, delivery);
+        self.told(replaced)
+    }
+
     fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String> {
         self.queue.queued(agent).map_err(|error| error.to_string())
     }

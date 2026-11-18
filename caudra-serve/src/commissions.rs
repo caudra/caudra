@@ -15,7 +15,7 @@ use caudra_agent::peers::hub::OwnerRefusal;
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentError, AgentRegistry};
 use caudra_storage::id::CommissionId;
-use caudra_storage::messages::{Commission, CommissionQuery, ListedCommission};
+use caudra_storage::messages::{Commission, CommissionNote, CommissionQuery, ListedCommission};
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,9 @@ pub struct CommissionView {
     pub text: Option<String>,
     pub requester_alias: Option<String>,
     pub assignee_alias: Option<String>,
+    /// The assignee's latest reports, oldest first, when shown on its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<CommissionNote>,
 }
 
 /// Newest request first. `next` continues after the last one.
@@ -246,6 +249,7 @@ pub(crate) fn view(
         requester_alias: aliases.of(commission.requester)?,
         assignee_alias: aliases.of(commission.assignee)?,
         text: listed.text,
+        notes: listed.notes,
         commission,
     })
 }

@@ -30,6 +30,7 @@ const REQUESTED_LABEL: &str = "requested";
 const PROGRESS_LABEL: &str = "progress";
 const RESULT_LABEL: &str = "result";
 const REASON_LABEL: &str = "reason";
+const REPORT_LABEL: &str = "report";
 
 pub fn run(action: CommissionAction, cli: &Cli) -> Result<()> {
     if cli.workcell.is_set() || cli.ephemeral {
@@ -116,6 +117,15 @@ fn write_commission(out: &mut impl Write, view: &CommissionView, json: bool) -> 
         writeln!(out, "{}", render(view))?;
         if let Some(text) = &view.text {
             writeln!(out, "  {text}")?;
+        }
+        for note in &view.notes {
+            writeln!(
+                out,
+                "  {REPORT_LABEL} {} ({}): {}",
+                note.seq,
+                note.kind.as_str(),
+                note.body
+            )?;
         }
     }
     Ok(())

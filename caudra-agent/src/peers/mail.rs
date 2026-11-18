@@ -1171,7 +1171,9 @@ mod tests {
     use caudra_providers::PeerAudience;
     use caudra_storage::chains::ChainStamp;
     use caudra_storage::id::{AgentId, CommissionId, SessionId};
-    use caudra_storage::messages::{Approval, Commission, CommissionState, WorkOutcome};
+    use caudra_storage::messages::{
+        Approval, Commission, CommissionNote, CommissionState, ReportKind, WorkOutcome,
+    };
     use caudra_storage::sessions::PermissionMode;
     use futures_lite::io::Cursor;
     use test_case::test_case;
@@ -1337,6 +1339,17 @@ mod tests {
         }
     }
 
+    fn stored_note() -> CommissionNote {
+        CommissionNote {
+            seq: 1,
+            kind: ReportKind::Question,
+            author: AgentId::generate(),
+            body: TEXT.into(),
+            message_id: MESSAGE_ID.into(),
+            created_ms: ISSUED_MS,
+        }
+    }
+
     #[test_case(commission_op(CommissionOp::Request { target: format!("@{SENDER_NAME}"), key: TURN_KEY.into(), deadline_ms: Some(ISSUED_MS), delivery: Box::new(chained()) }); "commission_request")]
     #[test_case(commission_op(CommissionOp::Show { commission: CommissionId::generate() }); "commission_show")]
     #[test_case(commission_op(CommissionOp::List { limit: 20 }); "commission_list")]
@@ -1344,12 +1357,13 @@ mod tests {
     #[test_case(commission_op(CommissionOp::Decline { commission: CommissionId::generate(), reason: TEXT.into() }); "commission_decline")]
     #[test_case(commission_op(CommissionOp::Claim { commission: CommissionId::generate() }); "commission_claim")]
     #[test_case(commission_op(CommissionOp::Renew { commission: CommissionId::generate(), token: SETTLEMENT_NONCE.into() }); "commission_renew")]
-    #[test_case(commission_op(CommissionOp::Progress { commission: CommissionId::generate(), token: SETTLEMENT_NONCE.into(), note: TEXT.into() }); "commission_progress")]
+    #[test_case(commission_op(CommissionOp::Progress { commission: CommissionId::generate(), token: SETTLEMENT_NONCE.into(), kind: ReportKind::Question, note: TEXT.into() }); "commission_progress")]
     #[test_case(commission_op(CommissionOp::Complete { commission: CommissionId::generate(), token: SETTLEMENT_NONCE.into(), result: TEXT.into(), evidence: vec![WORK.into()] }); "commission_complete")]
     #[test_case(commission_op(CommissionOp::Fail { commission: CommissionId::generate(), token: SETTLEMENT_NONCE.into(), reason: TEXT.into() }); "commission_fail")]
     #[test_case(commission_op(CommissionOp::Cancel { commission: CommissionId::generate(), reason: TEXT.into() }); "commission_cancel")]
     #[test_case(commissioned(CommissionAnswer::Requested { commission: Box::new(stored_commission()), receipt: Some(SendReceipt::new(STATUS_QUEUED, MESSAGE_ID, None)) }); "commissioned_requested")]
     #[test_case(commissioned(CommissionAnswer::Commission { commission: Box::new(stored_commission()) }); "commissioned_one")]
+    #[test_case(commissioned(CommissionAnswer::Shown { commission: Box::new(stored_commission()), notes: vec![stored_note()] }); "commissioned_shown")]
     #[test_case(commissioned(CommissionAnswer::Commissions { commissions: vec![stored_commission()], cut: false }); "commissioned_list")]
     #[test_case(commissioned(CommissionAnswer::Claimed { commission: Box::new(stored_commission()), token: SETTLEMENT_NONCE.into(), until_ms: ISSUED_MS }); "commissioned_claimed")]
     #[test_case(commissioned(CommissionAnswer::Renewed { until_ms: ISSUED_MS }); "commissioned_renewed")]
@@ -1401,6 +1415,7 @@ mod tests {
                 id: CommissionId::generate(),
                 deadline_ms: Some(ISSUED_MS),
                 outcome: Some(CommissionState::Completed),
+                report: Some(ReportKind::Blocked),
                 approved: true,
                 finish: Some(Box::new(CommissionFinish {
                     assignee: Some(HOST.into()),

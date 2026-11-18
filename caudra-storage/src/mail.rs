@@ -374,6 +374,36 @@ impl MailQueue {
         Ok(id)
     }
 
+    /// Puts the message `message_id` with `delivery` in place of row `id`,
+    /// keeping its place, while no receiver admitted the row, and links the
+    /// new message to the row's chain. Answers whether it did.
+    pub fn replace(
+        &mut self,
+        id: i64,
+        message_id: &str,
+        delivery: &str,
+    ) -> Result<bool, ChainError> {
+        let transaction = self.immediate()?;
+        let replaced = transaction
+            .query_row(
+                "UPDATE mail_queue SET message_id = ?2, delivery = ?3, attempts = 0, problem = NULL
+                 WHERE id = ?1 AND admission IS NULL
+                 RETURNING agent_id, sender_route, chain_id, hop, created_ms",
+                params![id, message_id, delivery],
+                |row| Ok(replaced_link(row, message_id)),
+            )
+            .optional()?
+            .transpose()?;
+        let Some(link) = replaced else {
+            return Ok(false);
+        };
+        if let Some(link) = link {
+            chains::link_on(&transaction, &link)?;
+        }
+        transaction.commit()?;
+        Ok(true)
+    }
+
     /// `agent`'s mail, admitted or not, oldest row first.
     pub fn queued(&self, agent: &AgentId) -> Result<Vec<QueuedMail>, SessionError> {
         let mut statement = self.database.connection().prepare_cached(&format!(
@@ -806,6 +836,21 @@ fn queued_row(row: &Row<'_>) -> Result<QueuedMail, SessionError> {
         problem: row.get(8)?,
         admission,
     })
+}
+
+/// The chain link `message_id` takes over from the replaced row `row`
+/// returns, unless the row has no chain.
+fn replaced_link(row: &Row<'_>, message_id: &str) -> Result<Option<MailLink>, SessionError> {
+    let Some(stamp) = chain_stamp(row, 2)? else {
+        return Ok(None);
+    };
+    Ok(Some(MailLink {
+        recipient: LinkRecipient::Agent(agent_id(row, 0)?),
+        sender_route: row.get(1)?,
+        message_id: message_id.to_owned(),
+        stamp,
+        created_ms: from_i64(row.get(4)?, TIME_FIELD)?,
+    }))
 }
 
 fn outcome_row(row: &Row<'_>) -> Result<MailOutcome, SessionError> {

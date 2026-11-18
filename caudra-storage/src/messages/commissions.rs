@@ -48,6 +48,7 @@ CREATE TABLE commissions (
     revision        INTEGER NOT NULL CHECK (revision >= 1),
     mail_row        INTEGER,
     held_mail       TEXT,
+    outcome_due     INTEGER NOT NULL DEFAULT 0 CHECK (outcome_due IN (0, 1)),
     work_id         INTEGER REFERENCES group_work(id) ON DELETE SET NULL,
     created_ms      INTEGER NOT NULL,
     updated_ms      INTEGER NOT NULL,
@@ -60,6 +61,17 @@ CREATE INDEX commissions_work ON commissions(work_id) WHERE work_id IS NOT NULL;
 CREATE INDEX commissions_deadline ON commissions(deadline_ms) WHERE deadline_ms IS NOT NULL
     AND state IN ('requested', 'accepted', 'in_progress');
 CREATE INDEX commissions_updated ON commissions(updated_ms);
+CREATE INDEX commissions_outcome_due ON commissions(updated_ms) WHERE outcome_due = 1;
+CREATE TABLE commission_notes (
+    commission_id TEXT NOT NULL REFERENCES commissions(commission_id) ON DELETE CASCADE,
+    seq           INTEGER NOT NULL CHECK (seq >= 1),
+    kind          TEXT NOT NULL CHECK (kind IN ('progress', 'question', 'blocked')),
+    author        TEXT NOT NULL,
+    body          TEXT NOT NULL,
+    message_id    TEXT NOT NULL,
+    created_ms    INTEGER NOT NULL,
+    PRIMARY KEY (commission_id, seq)
+) STRICT, WITHOUT ROWID;
 "#;
 
 pub const MAX_KEY_BYTES: usize = 128;
@@ -68,7 +80,16 @@ pub const MAX_RESULT_BYTES: usize = 4 * 1024;
 pub const MAX_EVIDENCE_REFS: usize = 16;
 pub const MAX_EVIDENCE_REF_BYTES: usize = 1024;
 pub const MAX_REASON_BYTES: usize = 1024;
-pub const MAX_PROGRESS_BYTES: usize = 1024;
+pub const MAX_REPORT_BYTES: usize = 2 * 1024;
+/// Reports one commission takes, in all and in any minute.
+pub const MAX_REPORTS: usize = 32;
+pub const MAX_REPORTS_PER_MINUTE: usize = 4;
+/// The most recent notes a shown commission carries.
+pub const MAX_SHOWN_NOTES: usize = 8;
+pub const REPORTS_EXHAUSTED: &str =
+    "Report capacity exhausted: complete the commission with a concise result";
+pub const REPORTS_TOO_FAST: &str =
+    "A commission takes at most 4 reports a minute: wait, or complete it with a concise result";
 /// Commissions not yet finished, across every agent.
 pub const MAX_OPEN_COMMISSIONS: usize = 1_000;
 pub const MAX_OPEN_PER_ASSIGNEE: usize = 100;
@@ -109,7 +130,10 @@ const LONG_RESULT: &str = "result is too long";
 const TOO_MUCH_EVIDENCE: &str = "evidence holds at most 16 references";
 const LONG_EVIDENCE: &str = "an evidence reference is too long";
 const LONG_REASON: &str = "reason is too long";
-const LONG_PROGRESS: &str = "progress note is too long";
+pub const LONG_REPORT: &str = "report is too long";
+const KIND_FIELD: &str = "commission_notes.kind";
+const REPORT_WINDOW_MS: u64 = 60_000;
+const NOTE_COLUMNS: &str = "seq, kind, author, body, message_id, created_ms";
 const HOLDER_QUERY: &str = "SELECT c.commission_id, w.owner_route FROM commissions c
      JOIN group_work w ON w.id = c.work_id WHERE w.state = 'leased'";
 
@@ -147,6 +171,16 @@ text_enum! {
     }
 }
 
+// What an assignee's report to the requester is: how the work goes, a
+// question it needs answered, or what stops it.
+text_enum! {
+    ReportKind as "commission report kind" {
+        Progress = "progress",
+        Question = "question",
+        Blocked = "blocked",
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CommissionError {
     #[error(transparent)]
@@ -170,6 +204,10 @@ pub enum CommissionError {
     IdempotencyMismatch,
     #[error("{maximum} commissions are open already")]
     TooManyOpen { maximum: usize },
+    #[error("{REPORTS_EXHAUSTED}")]
+    ReportsExhausted,
+    #[error("{REPORTS_TOO_FAST}")]
+    ReportsTooFast,
 }
 
 impl From<rusqlite::Error> for CommissionError {
@@ -199,7 +237,7 @@ pub struct Commission {
     pub result: Option<String>,
     pub evidence: Vec<String>,
     pub reason: Option<String>,
-    /// The assignee's latest progress note, recorded and never mailed.
+    /// The assignee's latest progress report.
     pub progress: Option<String>,
     pub revision: u32,
     /// The hub queue row of the request mail.
@@ -262,6 +300,29 @@ pub struct ListedCommission {
     #[serde(flatten)]
     pub commission: Commission,
     pub text: Option<String>,
+    /// Its latest reports, oldest first, when shown on its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<CommissionNote>,
+}
+
+/// A report the assignee sent the requester while it held the lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommissionNote {
+    pub seq: u32,
+    pub kind: ReportKind,
+    pub author: AgentId,
+    pub body: String,
+    /// The mail that carried it to the requester.
+    pub message_id: String,
+    pub created_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewReport {
+    pub kind: ReportKind,
+    pub author: AgentId,
+    pub body: String,
+    pub message_id: String,
 }
 
 /// Newest first. `next` continues after the last commission when more follow.
@@ -321,9 +382,9 @@ impl Commissions<'_> {
         Ok(commissions)
     }
 
-    /// `id` with the text of its request.
+    /// `id` with the text of its request and its latest notes.
     pub fn listed(&self, id: &CommissionId) -> Result<Option<ListedCommission>, CommissionError> {
-        Ok(self
+        let Some(mut listed) = self
             .database
             .connection()
             .query_row(
@@ -334,7 +395,60 @@ impl Commissions<'_> {
                 |row| Ok(listed_row(row)),
             )
             .optional()?
-            .transpose()?)
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        listed.notes = self.notes(id, MAX_SHOWN_NOTES)?;
+        Ok(Some(listed))
+    }
+
+    /// The latest `limit` reports on `id`, oldest first.
+    pub fn notes(
+        &self,
+        id: &CommissionId,
+        limit: usize,
+    ) -> Result<Vec<CommissionNote>, CommissionError> {
+        let mut statement = self.database.connection().prepare_cached(&format!(
+            "SELECT {NOTE_COLUMNS} FROM commission_notes WHERE commission_id = ?1
+             ORDER BY seq DESC LIMIT ?2"
+        ))?;
+        let rows = statement.query_map(
+            params![id.to_string(), i64::try_from(limit).unwrap_or(i64::MAX)],
+            |row| Ok(note_row(row)),
+        )?;
+        let mut notes = Vec::new();
+        for row in rows {
+            notes.push(row??);
+        }
+        notes.reverse();
+        Ok(notes)
+    }
+
+    /// Up to `limit` finished commissions whose outcome the hub has yet to
+    /// mail their requesters, longest finished first.
+    pub fn due_outcomes(&self, limit: usize) -> Result<Vec<Commission>, CommissionError> {
+        let mut statement = self.database.connection().prepare_cached(&format!(
+            "SELECT {COMMISSION_COLUMNS} {COMMISSION_FROM}
+             WHERE c.outcome_due = 1 ORDER BY c.updated_ms LIMIT ?1"
+        ))?;
+        let rows = statement.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+            Ok(commission_row(row))
+        })?;
+        let mut due = Vec::new();
+        for row in rows {
+            due.push(row??);
+        }
+        Ok(due)
+    }
+
+    /// Records that the requester of `id` was mailed its outcome.
+    pub fn outcome_mailed(&self, id: &CommissionId) -> Result<(), CommissionError> {
+        self.database.connection().execute(
+            "UPDATE commissions SET outcome_due = 0 WHERE commission_id = ?1",
+            [id.to_string()],
+        )?;
+        Ok(())
     }
 
     /// The commissions `query` matches, most recently requested first.
@@ -663,20 +777,68 @@ impl Commissions<'_> {
         Ok(lease_until)
     }
 
-    /// Records the assignee's progress under its live lease.
-    pub fn progress(
+    /// Records the assignee's report under its live lease, within
+    /// [`MAX_REPORTS`] in all and [`MAX_REPORTS_PER_MINUTE`] in any minute.
+    /// A progress report becomes the commission's progress.
+    pub fn report(
         &mut self,
         id: &CommissionId,
         token: &str,
-        note: &str,
+        report: &NewReport,
         now_ms: u64,
-    ) -> Result<Commission, CommissionError> {
-        bounded(note, MAX_PROGRESS_BYTES, LONG_PROGRESS)?;
-        self.transition(id, None, now_ms, |transaction, commission, now| {
+    ) -> Result<(Commission, CommissionNote), CommissionError> {
+        bounded(&report.body, MAX_REPORT_BYTES, LONG_REPORT)?;
+        let mut noted = None;
+        let commission = self.transition(id, None, now_ms, |transaction, commission, now| {
             held(transaction, commission, token, now, "reported on")?;
-            commission.progress = Some(note.to_owned());
+            let (count, recent, last): (i64, i64, u32) = transaction.query_row(
+                "SELECT count(*), count(CASE WHEN created_ms > ?2 THEN 1 END),
+                     coalesce(max(seq), 0)
+                 FROM commission_notes WHERE commission_id = ?1",
+                params![
+                    commission.id.to_string(),
+                    sql_ms(now_ms.saturating_sub(REPORT_WINDOW_MS))?
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_REPORTS {
+                return Err(CommissionError::ReportsExhausted);
+            }
+            if usize::try_from(recent).unwrap_or(usize::MAX) >= MAX_REPORTS_PER_MINUTE {
+                return Err(CommissionError::ReportsTooFast);
+            }
+            let note = CommissionNote {
+                seq: last + 1,
+                kind: report.kind,
+                author: report.author,
+                body: report.body.clone(),
+                message_id: report.message_id.clone(),
+                created_ms: now_ms,
+            };
+            transaction.execute(
+                &format!(
+                    "INSERT INTO commission_notes (commission_id, {NOTE_COLUMNS})
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                ),
+                params![
+                    commission.id.to_string(),
+                    note.seq,
+                    note.kind.as_str(),
+                    note.author.to_string(),
+                    note.body,
+                    note.message_id,
+                    now,
+                ],
+            )?;
+            if note.kind == ReportKind::Progress {
+                commission.progress = Some(note.body.clone());
+            }
+            noted = Some(note);
             Ok(())
-        })
+        })?;
+        noted
+            .map(|note| (commission, note))
+            .ok_or(CommissionError::Unknown(*id))
     }
 
     pub fn complete(
@@ -727,7 +889,7 @@ impl Commissions<'_> {
     }
 
     /// Stops an unfinished commission at once: its lease token is void from
-    /// this transaction on.
+    /// this transaction on. Its requester is owed the outcome.
     pub fn cancel(
         &mut self,
         id: &CommissionId,
@@ -735,11 +897,34 @@ impl Commissions<'_> {
         reason: &str,
         now_ms: u64,
     ) -> Result<Commission, CommissionError> {
+        self.end(id, expected, reason, now_ms, true)
+    }
+
+    /// [`Self::cancel`] for its requester, which needs no outcome mail.
+    pub fn withdraw(
+        &mut self,
+        id: &CommissionId,
+        expected: u32,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<Commission, CommissionError> {
+        self.end(id, expected, reason, now_ms, false)
+    }
+
+    fn end(
+        &mut self,
+        id: &CommissionId,
+        expected: u32,
+        reason: &str,
+        now_ms: u64,
+        mails_outcome: bool,
+    ) -> Result<Commission, CommissionError> {
         bounded(reason, MAX_REASON_BYTES, LONG_REASON)?;
-        self.transition(
+        self.transition_mailing(
             id,
             Some(expected),
             now_ms,
+            mails_outcome,
             |transaction, commission, now| {
                 if commission.state.is_finished() {
                     return Err(CommissionError::WrongState {
@@ -783,7 +968,7 @@ impl Commissions<'_> {
             fail_item(&transaction, &commission, DEADLINE_EXCEEDED, now)?;
             commission.state = CommissionState::Failed;
             commission.reason = Some(DEADLINE_EXCEEDED.to_owned());
-            store(&transaction, &mut commission, now_ms)?;
+            store(&transaction, &mut commission, now_ms, true)?;
             expired.push(commission);
         }
         transaction.commit()?;
@@ -824,6 +1009,19 @@ impl Commissions<'_> {
         now_ms: u64,
         change: impl FnOnce(&Transaction<'_>, &mut Commission, i64) -> Result<(), CommissionError>,
     ) -> Result<Commission, CommissionError> {
+        self.transition_mailing(id, expected, now_ms, true, change)
+    }
+
+    /// [`Self::transition`], which owes the requester the outcome mail of a
+    /// commission it finishes only when `mails_outcome`.
+    fn transition_mailing(
+        &mut self,
+        id: &CommissionId,
+        expected: Option<u32>,
+        now_ms: u64,
+        mails_outcome: bool,
+        change: impl FnOnce(&Transaction<'_>, &mut Commission, i64) -> Result<(), CommissionError>,
+    ) -> Result<Commission, CommissionError> {
         let now = sql_ms(now_ms)?;
         let transaction = self.immediate()?;
         let mut commission =
@@ -838,8 +1036,10 @@ impl Commissions<'_> {
             recover_expired(&transaction, now)?;
             commission = commission_on(&transaction, id)?.ok_or(CommissionError::Unknown(*id))?;
         }
+        let open = !commission.state.is_finished();
         change(&transaction, &mut commission, now)?;
-        store(&transaction, &mut commission, now_ms)?;
+        let due = mails_outcome && open && commission.state.is_finished();
+        store(&transaction, &mut commission, now_ms, due)?;
         transaction.commit()?;
         Ok(commission)
     }
@@ -863,6 +1063,7 @@ pub(super) fn follow_items(connection: &Connection, now: i64) -> Result<(), Mess
              AND work_id IN (SELECT id FROM group_work WHERE state = 'pending')
          RETURNING commission_id",
         "UPDATE commissions SET state = 'failed', revision = revision + 1, updated_ms = ?1,
+             outcome_due = 1,
              reason = (SELECT reason FROM group_work w WHERE w.id = commissions.work_id)
          WHERE state IN ('accepted', 'in_progress')
              AND work_id IN (SELECT id FROM group_work WHERE state = 'failed')
@@ -1045,18 +1246,21 @@ fn end_item(
 
 /// Writes `commission` back under the next revision and appends its event.
 /// Mail held for an approval goes once the commission no longer awaits one,
-/// approved or finished.
+/// approved or finished. An outcome `due` waits in the same transaction for
+/// the hub to mail it, so no crash between the two loses it.
 fn store(
     connection: &Connection,
     commission: &mut Commission,
     now_ms: u64,
+    due: bool,
 ) -> Result<(), CommissionError> {
     commission.revision += 1;
     commission.updated_ms = now_ms;
     connection.execute(
         "UPDATE commissions SET state = ?2, approval = ?3, result = ?4, evidence = ?5,
             reason = ?6, progress = ?7, revision = ?8, updated_ms = ?9,
-            held_mail = CASE WHEN ?2 = 'requested' AND ?3 = 'pending' THEN held_mail END
+            held_mail = CASE WHEN ?2 = 'requested' AND ?3 = 'pending' THEN held_mail END,
+            outcome_due = max(outcome_due, ?10)
          WHERE commission_id = ?1",
         params![
             commission.id.to_string(),
@@ -1068,6 +1272,7 @@ fn store(
             commission.progress,
             commission.revision,
             sql_ms(now_ms)?,
+            due,
         ],
     )?;
     Ok(record_event(connection, commission)?)
@@ -1119,6 +1324,18 @@ fn listed_row(row: &Row<'_>) -> Result<ListedCommission, SessionError> {
     Ok(ListedCommission {
         commission: commission_row(row)?,
         text: row.get(COMMISSION_FIELDS)?,
+        notes: Vec::new(),
+    })
+}
+
+fn note_row(row: &Row<'_>) -> Result<CommissionNote, SessionError> {
+    Ok(CommissionNote {
+        seq: row.get(0)?,
+        kind: parse_column(row, 1, KIND_FIELD)?,
+        author: agent_id(row, 2)?,
+        body: row.get(3)?,
+        message_id: row.get(4)?,
+        created_ms: from_i64(row.get(5)?, TIME_FIELD)?,
     })
 }
 
@@ -1156,7 +1373,8 @@ mod tests {
 
     use super::{
         Approval, COMMISSION_EVENT, CommissionError, CommissionQuery, CommissionState, Commissions,
-        NewCommission, Requested,
+        MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_SHOWN_NOTES, NewCommission, NewReport,
+        REPORT_WINDOW_MS, ReportKind, Requested,
     };
     use crate::StateDir;
     use crate::id::{AgentId, CommissionId};
@@ -1169,12 +1387,15 @@ mod tests {
     const NOW_MS: u64 = 1_800_000_000_000;
     const LAPSED_MS: u64 = NOW_MS + LEASE_MS + 1;
     const KEY: &str = "review-42";
+    const OTHER_KEY: &str = "deploy-7";
     const ROUTE: &str = "hub:requester:1";
     const TEXT: &str = "Review the change";
     const OTHER_TEXT: &str = "Deploy the change";
     const RESULT: &str = "Approved with one nit";
     const REASON: &str = "Out of scope";
     const NOTE: &str = "Halfway";
+    const NOTE_MAIL: &str = "0123456789abcdef0123456789abcdef";
+    const QUESTION: &str = "Which branch?";
     const WORKER: &str = "worker-session";
     const OTHER_WORKER: &str = "other-worker-session";
     const UNHELD_TOKEN: &str = "never-issued";
@@ -1373,11 +1594,22 @@ mod tests {
                 Action::Claim => store
                     .claim(&id, &caller, &worker_named(WORKER), revision, NOW_MS)
                     .map(|claimed| claimed.commission),
-                Action::Progress => store.progress(&id, token, NOTE, NOW_MS),
+                Action::Progress => store
+                    .report(&id, token, &report(ReportKind::Progress, caller), NOW_MS)
+                    .map(|(commission, _)| commission),
                 Action::Complete => store.complete(&id, token, RESULT, &[], NOW_MS),
                 Action::Fail => store.fail(&id, token, REASON, NOW_MS),
                 Action::Cancel => store.cancel(&id, revision, REASON, NOW_MS),
             }
+        }
+    }
+
+    fn report(kind: ReportKind, author: AgentId) -> NewReport {
+        NewReport {
+            kind,
+            author,
+            body: NOTE.into(),
+            message_id: NOTE_MAIL.into(),
         }
     }
 
@@ -1555,11 +1787,17 @@ mod tests {
             ),
             expired
         );
+        let assignee = fixture.assignee;
         assert_eq!(
             work_refusal(
                 fixture
                     .commissions()
-                    .progress(&id, &token, NOTE, LAPSED_MS)
+                    .report(
+                        &id,
+                        &token,
+                        &report(ReportKind::Progress, assignee),
+                        LAPSED_MS
+                    )
                     .unwrap_err()
             ),
             expired
@@ -1780,5 +2018,131 @@ mod tests {
         assert_eq!(ids_of(&awaiting), [ids[1]]);
         assert_eq!(awaiting.commissions[0].text.as_deref(), Some(TEXT));
         assert!(strangers.commissions.is_empty());
+    }
+
+    #[test_case(ReportKind::Progress, Some(QUESTION); "progress_becomes_the_progress")]
+    #[test_case(ReportKind::Question, None; "a_question_leaves_the_progress")]
+    #[test_case(ReportKind::Blocked, None; "a_blocker_leaves_the_progress")]
+    fn a_report_is_noted_and_shown_with_the_commission(kind: ReportKind, progress: Option<&str>) {
+        let mut fixture = Fixture::new();
+        let (commission, token) = fixture.reach(Stage::InProgress);
+        let new = NewReport {
+            body: QUESTION.into(),
+            ..report(kind, fixture.assignee)
+        };
+
+        let (reported, note) = fixture
+            .commissions()
+            .report(&commission.id, &token, &new, NOW_MS)
+            .unwrap();
+
+        assert_eq!(
+            (note.seq, note.kind, note.body.as_str()),
+            (1, kind, QUESTION)
+        );
+        assert_eq!(reported.progress.as_deref(), progress);
+        let shown = fixture
+            .commissions()
+            .listed(&commission.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown.notes, [note]);
+    }
+
+    #[test_case(MAX_REPORTS_PER_MINUTE, 0, CommissionError::ReportsTooFast.to_string(); "too_fast")]
+    #[test_case(MAX_REPORTS, REPORT_WINDOW_MS, CommissionError::ReportsExhausted.to_string(); "exhausted")]
+    fn reports_past_their_caps_are_refused(reports: usize, apart_ms: u64, refusal: String) {
+        let mut fixture = Fixture::new();
+        let (commission, token) = fixture.reach(Stage::InProgress);
+        let new = report(ReportKind::Progress, fixture.assignee);
+        let mut now_ms = NOW_MS;
+        for _ in 0..reports {
+            now_ms += apart_ms;
+            fixture
+                .commissions()
+                .renew(&commission.id, &token, now_ms)
+                .unwrap();
+            fixture
+                .commissions()
+                .report(&commission.id, &token, &new, now_ms)
+                .unwrap();
+        }
+
+        let refused = fixture
+            .commissions()
+            .report(&commission.id, &token, &new, now_ms + apart_ms)
+            .unwrap_err();
+
+        assert_eq!(refused.to_string(), refusal);
+        let notes = fixture
+            .commissions()
+            .notes(&commission.id, MAX_REPORTS)
+            .unwrap();
+        assert_eq!(notes.len(), reports);
+        let shown = fixture
+            .commissions()
+            .listed(&commission.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown.notes.len(), reports.min(MAX_SHOWN_NOTES));
+        assert_eq!(shown.notes.last(), notes.last());
+    }
+
+    #[test_case(Stage::InProgress, Action::Complete, true; "complete")]
+    #[test_case(Stage::InProgress, Action::Fail, true; "fail")]
+    #[test_case(Stage::Requested, Action::Decline, true; "decline")]
+    #[test_case(Stage::AwaitingApproval, Action::Reject, true; "reject")]
+    #[test_case(Stage::InProgress, Action::Cancel, true; "cancel")]
+    #[test_case(Stage::InProgress, Action::Progress, false; "progress")]
+    #[test_case(Stage::Requested, Action::Accept, false; "accept")]
+    fn a_finishing_transition_owes_the_requester_its_outcome(
+        stage: Stage,
+        action: Action,
+        due: bool,
+    ) {
+        let mut fixture = Fixture::new();
+        let (commission, token) = fixture.reach(stage);
+        let assignee = fixture.assignee;
+
+        fixture
+            .act(action, &commission, &token, commission.revision, assignee)
+            .unwrap();
+
+        let owed = fixture.commissions().due_outcomes(PAGE).unwrap();
+        assert_eq!(
+            owed.iter().map(|owed| owed.id).collect::<Vec<_>>(),
+            due.then_some(commission.id).into_iter().collect::<Vec<_>>()
+        );
+        fixture
+            .commissions()
+            .outcome_mailed(&commission.id)
+            .unwrap();
+        assert!(fixture.commissions().due_outcomes(PAGE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_withdrawn_commission_owes_no_outcome_and_an_expired_one_does() {
+        let mut fixture = Fixture::new();
+        let (withdrawn, _) = fixture.reach(Stage::InProgress);
+        fixture
+            .commissions()
+            .withdraw(&withdrawn.id, withdrawn.revision, REASON, NOW_MS)
+            .unwrap();
+        let new = NewCommission {
+            deadline_ms: Some(LAPSED_MS),
+            ..fixture.new_keyed(OTHER_KEY, TEXT, false)
+        };
+        let Requested::Created(expiring) = fixture.commissions().request(&new, NOW_MS).unwrap()
+        else {
+            panic!("a fresh key replayed");
+        };
+
+        fixture.commissions().expire(LAPSED_MS).unwrap();
+
+        let owed = fixture.commissions().due_outcomes(PAGE).unwrap();
+        assert_eq!(
+            owed.iter().map(|owed| owed.id).collect::<Vec<_>>(),
+            [expiring.id]
+        );
     }
 }

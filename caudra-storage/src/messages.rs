@@ -7,11 +7,12 @@ mod groups;
 
 pub(crate) use commissions::TABLE as COMMISSIONS_TABLE;
 pub use commissions::{
-    Approval, Approved, COMMISSION_EVENT, Claimed, Commission, CommissionError, CommissionPage,
-    CommissionQuery, CommissionState, Commissions, DEADLINE_EXCEEDED, ListedCommission,
-    MAX_COMMISSION_PAGE, MAX_EVIDENCE_REF_BYTES, MAX_EVIDENCE_REFS, MAX_KEY_BYTES,
-    MAX_OPEN_COMMISSIONS, MAX_OPEN_PER_ASSIGNEE, MAX_PROGRESS_BYTES, MAX_REASON_BYTES,
-    MAX_RESULT_BYTES, NewCommission, Requested,
+    Approval, Approved, COMMISSION_EVENT, Claimed, Commission, CommissionError, CommissionNote,
+    CommissionPage, CommissionQuery, CommissionState, Commissions, DEADLINE_EXCEEDED, LONG_REPORT,
+    ListedCommission, MAX_COMMISSION_PAGE, MAX_EVIDENCE_REF_BYTES, MAX_EVIDENCE_REFS,
+    MAX_KEY_BYTES, MAX_OPEN_COMMISSIONS, MAX_OPEN_PER_ASSIGNEE, MAX_REASON_BYTES, MAX_REPORT_BYTES,
+    MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_RESULT_BYTES, MAX_SHOWN_NOTES, NewCommission,
+    NewReport, REPORTS_EXHAUSTED, REPORTS_TOO_FAST, ReportKind, Requested,
 };
 pub use groups::{
     Assignment, DEFAULT_CONCURRENCY, DEFAULT_MAX_ATTEMPTS, GroupChange, GroupPolicy, LEASE_MS,

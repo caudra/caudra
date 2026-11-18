@@ -11,12 +11,13 @@ use caudra_storage::agents::Resolution;
 use caudra_storage::chains::ChainStamp;
 use caudra_storage::id::{AgentId, CommissionId};
 use caudra_storage::messages::{
-    Approval, Commission, CommissionError, CommissionPage, CommissionQuery, DEADLINE_EXCEEDED,
-    ListedCommission, MessageLog, MessageLogError, MessageRecipient, NewCommission, Requested,
-    Worker,
+    Approval, Commission, CommissionError, CommissionNote, CommissionPage, CommissionQuery,
+    DEADLINE_EXCEEDED, ListedCommission, MAX_SHOWN_NOTES, MessageLog, MessageLogError,
+    MessageRecipient, NewCommission, NewReport, ReportKind, Requested, Worker,
 };
 use caudra_storage::sessions::PermissionMode;
 use futures_lite::future;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::warn;
 
@@ -27,15 +28,17 @@ use super::super::ledger::LedgerFailure;
 use super::super::mail::{MailError, MailFrame, SenderNode};
 use super::super::script::script_session;
 use super::super::{
-    Delivery, HANDLE_PREFIX, INVALID_TARGET, NOT_RECORDED, Route, STATUS_HELD, STATUS_QUEUED,
-    STATUS_UNAVAILABLE, SendReceipt, Sender, UNKNOWN_HANDLE, WireMode, lock, message_name,
-    parse_handle, token, wall_ms,
+    Delivery, HANDLE_PREFIX, INVALID_TARGET, NOT_RECORDED, Route, STATUS_DROPPED, STATUS_HELD,
+    STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_UNAVAILABLE, SUPERSEDED, SendReceipt, Sender,
+    UNKNOWN_HANDLE, WireMode, handle_address, lock, message_name, parse_handle, wall_ms,
 };
 use super::command::{HubHistory, rows};
 use super::{
-    ALIAS_AGENT_REQUIRED, ALIAS_RETIRED, Admission, MailConnection, MailRouter, MailStore,
-    MailTask, NOT_ATTESTED, QUEUED_AT_HUB, Router, RouterState, root,
+    ALIAS_AGENT_REQUIRED, ALIAS_RETIRED, Admission, AdmissionRefusal, CHAIN_STOPPED, HELLO_FIRST,
+    HUB_FULL, MailConnection, MailRouter, MailStore, MailTask, NOT_ATTESTED, QUEUED_AT_HUB, Router,
+    RouterState, Stage, root,
 };
+use crate::permissions::hex_encode;
 
 pub const NO_AGENT: &str =
     "Only a session holding a messaging name the hub granted takes part in commissions";
@@ -50,8 +53,17 @@ const OUTCOME_SENDER: &str = "commissions";
 /// An assignee whose definition holds every inbound message needs its
 /// owner's approval of each request.
 const HOLD_POLICY: &str = "hold";
-/// How soon a deadline sweep the hub could not run is tried again.
+/// How soon a deadline sweep or an outcome the hub could not run or mail
+/// is tried again.
 const SWEEP_RETRY_MS: u64 = 5_000;
+const COMMISSION_MAIL_DOMAIN: &str = "caudra commission mail v1\0";
+/// As many bytes as a random route token holds.
+const DERIVED_TOKEN_BYTES: usize = 16;
+const HOST_PART: &str = "host";
+const GENERATION_PART: &str = "generation";
+const OUTCOME_PART: &str = "outcome";
+/// Outcomes one pass of the outbox mails at most.
+const OUTCOMES_PER_PASS: usize = 64;
 
 /// Why the hub's owner could not act on a commission.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -86,6 +98,8 @@ impl OwnerRefusal {
             | CommissionError::NotAssignee
             | CommissionError::ApprovalPending
             | CommissionError::IdempotencyMismatch
+            | CommissionError::ReportsExhausted
+            | CommissionError::ReportsTooFast
             | CommissionError::TooManyOpen { .. } => Self::WrongState(error.to_string()),
         })
     }
@@ -167,6 +181,74 @@ impl<S> RouterState<S> {
             .map_err(LedgerFailure::unavailable)?
             .is_some_and(|revision| revision.definition.inbound_policy == HOLD_POLICY);
         Ok((agent, agent_address(&alias, &agent), needs_approval))
+    }
+
+    /// Refuses a report on a commission whose chain `stamp` was stopped or
+    /// spent its budget, as a send to its `requester` would be refused.
+    fn chain_admits(
+        &mut self,
+        requester: &AgentId,
+        stamp: &ChainStamp,
+        now: u64,
+    ) -> Result<(), LedgerFailure>
+    where
+        S: MailStore,
+    {
+        if self
+            .store
+            .stopped(&stamp.chain_id)
+            .map_err(LedgerFailure::unavailable)?
+            .is_some()
+        {
+            return Err(refused(CHAIN_STOPPED));
+        }
+        match self.admission(Stage::Send, Some(requester), Some(&stamp.chain_id), now) {
+            Ok(()) => Ok(()),
+            Err(AdmissionRefusal::ChainSpent(reason)) => {
+                self.exhaust_chain(&stamp.chain_id, &reason, now);
+                Err(refused(&reason))
+            }
+            Err(AdmissionRefusal::Limit(reason)) => Err(refused(&reason)),
+            Err(AdmissionRefusal::Store(error)) => Err(LedgerFailure::unavailable(error)),
+        }
+    }
+
+    /// Puts `delivery`, a progress report, in place of the progress report
+    /// on its commission last queued for `requester`, while no receiver was
+    /// offered it, so reports keep their order. Answers the message it
+    /// replaced.
+    fn coalesce(&mut self, requester: &AgentId, delivery: &Delivery) -> Option<String>
+    where
+        S: MailStore,
+    {
+        let newer = delivery.commission.as_ref()?;
+        let sender_route = delivery.sender.route.target();
+        let rows = self
+            .store
+            .queued(requester)
+            .inspect_err(|error| warn!(%error, "queued commission reports unread"))
+            .ok()?;
+        let older = rows
+            .into_iter()
+            .rfind(|row| row.mail.sender_route == sender_route)
+            .filter(|row| {
+                row.admission.is_none()
+                    && !self.offered.contains_key(&row.id)
+                    && serde_json::from_str::<Delivery>(&row.mail.delivery).is_ok_and(|older| {
+                        older
+                            .commission
+                            .is_some_and(|older| older.superseded_by(newer))
+                    })
+            })?;
+        let encoded = serde_json::to_string(delivery).ok()?;
+        match self.store.replace(older.id, &delivery.message_id, &encoded) {
+            Ok(true) => Some(older.mail.message_id),
+            Ok(false) => None,
+            Err(error) => {
+                warn!(%error, row = older.id, "commission report not coalesced");
+                None
+            }
+        }
     }
 }
 
@@ -255,62 +337,132 @@ fn request_tag(commission: &Commission, approved: bool) -> CommissionTag {
         id: commission.id,
         deadline_ms: commission.deadline_ms,
         outcome: None,
+        report: None,
         approved,
         finish: None,
     }
 }
 
-/// The hub's mail to the requester of a finished `commission`, sent from a
-/// fresh route nothing listens on, so nothing can reply to it. It is no
-/// script's message: the requester knows it by its commission tag, which only
-/// the hub sets. `assignee` is the alias the assignee holds.
-fn outcome_delivery(
+/// A token only `commission` and `part` derive, so mail the hub sends again
+/// for it keeps its identity.
+fn derived_token(commission: &CommissionId, part: &str) -> String {
+    let digest = Sha256::new()
+        .chain_update(COMMISSION_MAIL_DOMAIN)
+        .chain_update(commission.to_string())
+        .chain_update(part)
+        .finalize();
+    hex_encode(&digest[..DERIVED_TOKEN_BYTES])
+}
+
+/// The route the hub mails the requester of `commission` from, which
+/// nothing listens on, so nothing can reply to it. One route per
+/// commission keeps its reports and outcome in order, and apart from
+/// another commission's in the requester's rate and duplicate checks.
+fn commission_route(commission: &CommissionId) -> Route {
+    Route {
+        host: derived_token(commission, HOST_PART),
+        session: script_session(&commission.to_string()),
+        generation: derived_token(commission, GENERATION_PART),
+    }
+}
+
+/// Hub mail to the requester of `commission` from its route, on its chain
+/// at the request's hop, never a hop further, so reports and outcome never
+/// run a chain out of hops. The requester knows it by its commission tag,
+/// which only the hub sets.
+fn requester_mail(
     commission: &Commission,
-    assignee: Option<String>,
-    hub: &SenderNode,
-) -> Result<Delivery, String> {
-    Ok(Delivery {
-        message_id: message_name()?,
+    (message_id, name, node): (String, String, SenderNode),
+    text: String,
+    tag: CommissionTag,
+) -> Delivery {
+    Delivery {
+        message_id,
         issued_ms: wall_ms(),
         target: commission.requester_route.clone(),
         sender: Sender {
-            route: Route {
-                host: token()?,
-                session: script_session(OUTCOME_SENDER),
-                generation: token()?,
-            },
-            name: OUTCOME_SENDER.into(),
+            route: commission_route(&commission.id),
+            name,
             handle: None,
             canonical_cwd: None,
             mode: WireMode::Build,
             permission_mode: PermissionMode::Ask,
             external: false,
             automation: None,
-            node: Some(hub.clone()),
+            node: Some(node),
             ingress_token: None,
             external_hold: false,
         },
-        text: outcome_text(commission),
+        text,
         reply_to: None,
         reply_sender: None,
         audience: PeerAudience::Direct,
         cause: None,
-        chain: None,
-        commission: Some(CommissionTag {
+        chain: commission.chain.clone(),
+        commission: Some(tag),
+    }
+}
+
+/// The hub's mail to the requester of a finished `commission`, under the
+/// one message id its outcome ever goes by. `assignee` is the alias the
+/// assignee holds.
+fn outcome_delivery(
+    commission: &Commission,
+    assignee: Option<String>,
+    hub: &SenderNode,
+) -> Delivery {
+    let finish = CommissionFinish {
+        assignee,
+        result: commission.result.clone(),
+        evidence: commission.evidence.clone(),
+        reason: commission.reason.clone(),
+        chain: commission
+            .chain
+            .as_ref()
+            .map(|chain| chain.chain_id.clone()),
+    };
+    requester_mail(
+        commission,
+        (
+            derived_token(&commission.id, OUTCOME_PART),
+            OUTCOME_SENDER.into(),
+            hub.clone(),
+        ),
+        outcome_text(commission),
+        CommissionTag {
             outcome: Some(commission.state),
-            finish: Some(Box::new(CommissionFinish {
-                assignee,
-                result: commission.result.clone(),
-                evidence: commission.evidence.clone(),
-                reason: commission.reason.clone(),
-                chain: commission
-                    .chain
-                    .as_ref()
-                    .map(|chain| chain.chain_id.clone()),
-            })),
+            finish: Some(Box::new(finish)),
             ..request_tag(commission, false)
-        }),
-    })
+        },
+    )
+}
+
+/// The assignee's `note` on `commission`, as the hub mails it to the
+/// requester from the assignee's `alias` on its machine `node`.
+fn report_delivery(
+    commission: &Commission,
+    note: &CommissionNote,
+    alias: &str,
+    node: SenderNode,
+) -> Delivery {
+    requester_mail(
+        commission,
+        (note.message_id.clone(), handle_address(alias), node),
+        note.body.clone(),
+        CommissionTag {
+            report: Some(note.kind),
+            ..request_tag(commission, false)
+        },
+    )
+}
+
+/// Whether the hub keeps an outcome owed after `receipt`: the queue could
+/// not take it yet.
+fn outcome_waits(receipt: &SendReceipt) -> bool {
+    matches!(
+        receipt.status.as_str(),
+        STATUS_UNAVAILABLE | STATUS_RATE_LIMITED
+    ) || receipt.reason.as_deref() == Some(HUB_FULL)
 }
 
 impl<S: MailStore> MailConnection<S> {
@@ -386,11 +538,19 @@ impl<S: MailStore> Router<S> {
                 .await?
             }
             CommissionOp::Show { commission: id } => {
-                let shown = commissions(ledger, move |log| load(log, id)).await?;
+                let (shown, notes) = commissions(ledger, move |log| {
+                    let shown = load(log, id)?;
+                    let notes = log.commissions().notes(&id, MAX_SHOWN_NOTES)?;
+                    Ok((shown, notes))
+                })
+                .await?;
                 if shown.requester != agent && shown.assignee != agent {
                     return Err(refused(NOT_INVOLVED));
                 }
-                commission(shown)
+                CommissionAnswer::Shown {
+                    commission: Box::new(shown),
+                    notes,
+                }
             }
             CommissionOp::List { limit } => CommissionAnswer::Commissions {
                 commissions: commissions(ledger, move |log| {
@@ -416,7 +576,7 @@ impl<S: MailStore> Router<S> {
                         .decline(&id, &agent, current.revision, &reason, now)
                 })
                 .await?;
-                self.report_outcome(&declined).await;
+                self.owe_outcomes().await;
                 commission(declined)
             }
             CommissionOp::Claim { commission: id } => {
@@ -451,13 +611,11 @@ impl<S: MailStore> Router<S> {
             CommissionOp::Progress {
                 commission: id,
                 token,
+                kind,
                 note,
             } => commission(
-                commissions(ledger, move |log| {
-                    assigned_to(log, id, agent)?;
-                    log.commissions().progress(&id, &token, &note, now)
-                })
-                .await?,
+                self.report(endpoint, &acting, (id, token), (kind, note))
+                    .await?,
             ),
             CommissionOp::Complete {
                 commission: id,
@@ -471,7 +629,7 @@ impl<S: MailStore> Router<S> {
                         .complete(&id, &token, &result, &evidence, now)
                 })
                 .await?;
-                self.report_outcome(&completed).await;
+                self.owe_outcomes().await;
                 commission(completed)
             }
             CommissionOp::Fail {
@@ -484,7 +642,7 @@ impl<S: MailStore> Router<S> {
                     log.commissions().fail(&id, &token, &reason, now)
                 })
                 .await?;
-                self.report_outcome(&failed).await;
+                self.owe_outcomes().await;
                 commission(failed)
             }
             CommissionOp::Cancel {
@@ -499,7 +657,7 @@ impl<S: MailStore> Router<S> {
                     let holder = log.commissions().holder(&id)?;
                     let cancelled =
                         log.commissions()
-                            .cancel(&id, current.revision, &reason, now)?;
+                            .withdraw(&id, current.revision, &reason, now)?;
                     Ok(Ok((cancelled, holder)))
                 })
                 .await?
@@ -549,7 +707,7 @@ impl<S: MailStore> Router<S> {
         })
         .await?;
         self.commissions_changed();
-        self.report_outcome(&cancelled).await;
+        self.owe_outcomes().await;
         Ok(cancelled)
     }
 
@@ -651,7 +809,7 @@ impl<S: MailStore> Router<S> {
                 commissions(ledger, move |log| {
                     let current = load(log, id)?;
                     log.commissions()
-                        .cancel(&id, current.revision, &reason, now)
+                        .withdraw(&id, current.revision, &reason, now)
                 })
                 .await?
             }
@@ -701,27 +859,66 @@ impl<S: MailStore> Router<S> {
         SendReceipt::new(STATUS_QUEUED, &queued, Some(QUEUED_AT_HUB))
     }
 
-    /// Mails how `commission` finished to its requester's durable queue.
-    /// Callers skip a requester that cancelled it itself.
-    async fn report_outcome(self: &Arc<Self>, commission: &Commission) {
-        let Ok(ledger) = self.ledger() else {
-            return;
-        };
-        let assignee = lock(&self.state)
-            .store
-            .alias(&commission.assignee)
-            .unwrap_or_else(|error| {
-                warn!(%error, commission = %commission.id, "commission assignee alias unread");
-                None
-            });
-        let delivery = match outcome_delivery(commission, assignee, &self.hub) {
-            Ok(delivery) => delivery,
-            Err(error) => {
-                warn!(%error, commission = %commission.id, "commission outcome not mailed");
-                return;
+    /// Records the assignee's report on `id` under the lease `token` holds
+    /// and mails it to the requester on the commission's chain, in place of
+    /// an older progress report still waiting at the hub.
+    async fn report(
+        self: &Arc<Self>,
+        endpoint: u64,
+        acting: &Acting,
+        (id, token): (CommissionId, String),
+        (kind, body): (ReportKind, String),
+    ) -> Result<Commission, LedgerFailure> {
+        let ledger = self.ledger()?;
+        let now = (self.options.clock)();
+        let agent = acting.agent;
+        let assigned = commissions(ledger, move |log| assigned_to(log, id, agent)).await?;
+        let node = {
+            let mut state = lock(&self.state);
+            if let Some(stamp) = &assigned.chain {
+                state.chain_admits(&assigned.requester, stamp, now)?;
             }
+            state
+                .endpoints
+                .get(&endpoint)
+                .map(|linked| linked.node.clone())
+                .ok_or_else(|| LedgerFailure::unavailable(HELLO_FIRST))?
         };
+        let report = NewReport {
+            kind,
+            author: agent,
+            body,
+            message_id: message_name().map_err(LedgerFailure::unavailable)?,
+        };
+        let (commission, note) = commissions(ledger, move |log| {
+            log.commissions().report(&id, &token, &report, now)
+        })
+        .await?;
+        let receipt = self
+            .mail_requester(
+                &commission,
+                report_delivery(&commission, &note, &acting.handle, node),
+            )
+            .await;
+        if receipt.status != STATUS_QUEUED {
+            return Err(admission_failure(Admission::Answer(receipt)));
+        }
+        Ok(commission)
+    }
+
+    /// Records `delivery` to the requester of `commission` and queues it on
+    /// the commission's chain, a progress report in place of an older one
+    /// that waits unoffered.
+    async fn mail_requester(
+        self: &Arc<Self>,
+        commission: &Commission,
+        delivery: Delivery,
+    ) -> SendReceipt {
         let target = commission.requester_route.clone();
+        let message_id = delivery.message_id.clone();
+        let Ok(ledger) = self.ledger() else {
+            return SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(NOT_RECORDED));
+        };
         let recipient = MessageRecipient {
             session: target.clone(),
             name: None,
@@ -729,17 +926,86 @@ impl<S: MailStore> Router<S> {
         };
         let entry = delivery.history_entry((self.options.clock)());
         if let Err(error) = ledger.history.record(entry, vec![recipient]).await {
-            warn!(%error, commission = %commission.id, "commission outcome not recorded");
-            return;
+            warn!(%error, commission = %commission.id, "commission mail not recorded");
+            return SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(NOT_RECORDED));
         }
-        let stamp = root(&delivery);
-        let receipt = self.mail(delivery, &target, stamp);
-        if receipt.status != STATUS_QUEUED {
-            warn!(
-                reason = receipt.reason.as_deref().unwrap_or_default(),
-                commission = %commission.id,
-                "commission outcome not mailed"
+        let replaced = lock(&self.state).coalesce(&commission.requester, &delivery);
+        if let Some(replaced) = replaced {
+            ledger.history.receipt(
+                delivery.sender.route.target(),
+                replaced,
+                target,
+                STATUS_DROPPED.into(),
+                Some(SUPERSEDED.into()),
             );
+            return SendReceipt::new(STATUS_QUEUED, &message_id, Some(QUEUED_AT_HUB));
+        }
+        let stamp = delivery.chain.clone().unwrap_or_else(|| root(&delivery));
+        self.mail(delivery, &target, stamp)
+    }
+
+    /// Mails the outcomes requesters are owed now. One that waits has the
+    /// deadline watcher try again.
+    async fn owe_outcomes(self: &Arc<Self>) {
+        if self.mail_outcomes().await {
+            self.deadlines.notify(usize::MAX);
+        }
+    }
+
+    /// Mails the requesters the outcomes of finished commissions they are
+    /// owed, and marks each mailed once the queue took or refused it for
+    /// good. A crash in between mails it again under its one message id,
+    /// which the queue takes once. Answers whether any still waits.
+    async fn mail_outcomes(self: &Arc<Self>) -> bool {
+        let Ok(ledger) = self.ledger() else {
+            return false;
+        };
+        loop {
+            let due = match commissions(ledger, |log| {
+                log.commissions().due_outcomes(OUTCOMES_PER_PASS)
+            })
+            .await
+            {
+                Ok(due) => due,
+                Err(failure) => {
+                    warn!(reason = %failure.reason(), "owed commission outcomes unread");
+                    return true;
+                }
+            };
+            let more = due.len() == OUTCOMES_PER_PASS;
+            let mut waiting = false;
+            for commission in due {
+                let assignee = lock(&self.state)
+                    .store
+                    .alias(&commission.assignee)
+                    .unwrap_or_else(|error| {
+                        warn!(%error, commission = %commission.id, "commission assignee alias unread");
+                        None
+                    });
+                let delivery = outcome_delivery(&commission, assignee, &self.hub);
+                let receipt = self.mail_requester(&commission, delivery).await;
+                if outcome_waits(&receipt) {
+                    waiting = true;
+                    continue;
+                }
+                if receipt.status != STATUS_QUEUED {
+                    warn!(
+                        reason = receipt.reason.as_deref().unwrap_or_default(),
+                        commission = %commission.id,
+                        "commission outcome refused"
+                    );
+                }
+                let id = commission.id;
+                if let Err(failure) =
+                    commissions(ledger, move |log| log.commissions().outcome_mailed(&id)).await
+                {
+                    warn!(reason = %failure.reason(), commission = %id, "commission outcome not marked mailed");
+                    waiting = true;
+                }
+            }
+            if waiting || !more {
+                return waiting;
+            }
         }
     }
 
@@ -761,7 +1027,8 @@ impl<S: MailStore> Router<S> {
     }
 
     /// Fails every commission past its deadline, takes back the leases on
-    /// them, and mails their requesters. Answers the next deadline.
+    /// them, and mails every requester the outcome it is owed. Answers when
+    /// to look again: the next deadline, or sooner while an outcome waits.
     async fn expire_commissions(self: &Arc<Self>) -> Option<u64> {
         let ledger = self.ledger().ok()?;
         let now = (self.options.clock)();
@@ -785,8 +1052,9 @@ impl<S: MailStore> Router<S> {
         if !expired.is_empty() {
             self.commissions_changed();
         }
-        for commission in &expired {
-            self.report_outcome(commission).await;
+        if self.mail_outcomes().await {
+            let retry = now.saturating_add(SWEEP_RETRY_MS);
+            return Some(next.map_or(retry, |next| next.min(retry)));
         }
         next
     }
@@ -845,7 +1113,7 @@ impl<S: MailStore> MailRouter<S> {
         })
         .await?;
         self.0.commissions_changed();
-        self.0.report_outcome(&rejected).await;
+        self.0.owe_outcomes().await;
         Ok(rejected)
     }
 
@@ -869,7 +1137,7 @@ impl<S: MailStore> MailRouter<S> {
             self.0.revoke(id, &holder, CANCELLED_BY_OWNER);
         }
         self.0.commissions_changed();
-        self.0.report_outcome(&cancelled).await;
+        self.0.owe_outcomes().await;
         Ok(cancelled)
     }
 }
@@ -927,6 +1195,8 @@ mod tests {
     use caudra_storage::id::{AgentId, CommissionId, SessionId};
     use caudra_storage::messages::{
         Approval, CommissionError, CommissionState, DEADLINE_EXCEEDED, HistoryChannel, LEASE_MS,
+        LONG_REPORT, MAX_REPORT_BYTES, MAX_REPORTS, MAX_REPORTS_PER_MINUTE, REPORTS_EXHAUSTED,
+        REPORTS_TOO_FAST, ReportKind,
     };
     use caudra_storage::sessions::StoredPeerControls;
     use event_listener::Event;
@@ -945,13 +1215,15 @@ mod tests {
         STATUS_HELD, STATUS_QUEUED, SendOrigin, handle_address, lock, message_name, push_roster,
         token, wall_ms,
     };
+    use super::super::budget::CHAIN_TURNS_SPENT;
     use super::super::{
         Budgets, HOP_LIMIT, HOST_LINKED, HubHistory, MailRouter, MailStore, MemoryMailStore,
         RouterOptions, WakeHost, WakeRequest, WakeSender, attach_remote, usd_micros,
     };
     use super::{
-        AWAITING_APPROVAL, CANCELLED_BY_OWNER, CANCELLED_BY_REQUESTER, OUTCOME_SENDER,
-        OwnerRefusal, REQUESTER_ONLY,
+        AWAITING_APPROVAL, CANCELLED_BY_OWNER, CANCELLED_BY_REQUESTER, OUTCOME_PART,
+        OUTCOME_SENDER, OwnerRefusal, REQUESTER_ONLY, commission_route, derived_token,
+        outcome_delivery,
     };
 
     const HUB_NODE: &str = "hub";
@@ -980,6 +1252,15 @@ mod tests {
     const STOPPED: &str = "losing a commission must ask once for the turn working on it to stop";
     const LATE_REPORT: &str = "the hub must refuse a report under a voided lease";
     const NOT_MAILED: &str = "a request awaiting approval must not reach its assignee";
+    const WAKE_WITHIN_BUDGET: &str =
+        "a report must wake an offline requester only within its budget";
+    const SUPPRESSED_HOLDS: &str = "a report whose wake the budget refused must stay queued";
+    const EVERY_REPORT_NOTED: &str = "the hub must note every report it coalesced";
+    const OUTCOME_OWED: &str = "an outcome the queue refused must stay owed, not queued";
+    /// Keeps a commission within the reports it takes a minute.
+    const REPORT_SPACING_MS: u64 = 15_001;
+    /// More report rounds than a chain has hops.
+    const ROUNDS: usize = 12;
     const REQUESTER_OBSERVES: &str =
         "only the requester must observe how its commission finished, once";
 
@@ -1088,7 +1369,12 @@ mod tests {
         /// Makes the assignee's agent one whose definition reads `inbound`,
         /// and persistent with a daily budget when `budget` is.
         fn define(&self, inbound: &str, budget: Option<AgentBudget>) -> AgentId {
-            let agent = self.agent(ASSIGNEE);
+            self.define_as(ASSIGNEE, inbound, budget)
+        }
+
+        /// [`Self::define`] for the agent `alias` names.
+        fn define_as(&self, alias: &str, inbound: &str, budget: Option<AgentBudget>) -> AgentId {
+            let agent = self.agent(alias);
             let mut state = lock(&self.hub.0.state);
             if budget.is_some() {
                 state.store.agents.get_mut(&agent).unwrap().persistent = true;
@@ -1277,10 +1563,16 @@ mod tests {
             assert_eq!(fixture.assignee.held_commission(), Some(id));
             let noted = fixture
                 .assignee
-                .commission_progress(id, NOTE)
+                .report_commission(id, ReportKind::Progress, NOTE)
                 .await
                 .unwrap();
             assert_eq!(noted.progress.as_deref(), Some(NOTE));
+            let report = next_message(&fixture.requester).await;
+            let tag = report.peer_event.unwrap().commission.unwrap();
+            assert_eq!(
+                (tag.report.as_deref(), tag.outcome),
+                (Some(ReportKind::Progress.as_str()), None)
+            );
             let done = fixture
                 .assignee
                 .complete_commission(id, RESULT, vec![EVIDENCE.into()])
@@ -1474,6 +1766,12 @@ mod tests {
             let id = fixture
                 .running(deadline_after.map(|after| fixture.now() + after))
                 .await;
+            fixture
+                .assignee
+                .report_commission(id, ReportKind::Question, NOTE)
+                .await
+                .unwrap();
+            next_message(&fixture.requester).await;
             let (state, result, evidence, reason) = match deadline_after {
                 Some(after) => {
                     fixture.advance(after);
@@ -1778,5 +2076,412 @@ mod tests {
             fixture.hub.0.request_wake(&pin).await;
             assert_eq!(wakes.recv_async().await, Ok(agent));
         });
+    }
+
+    /// Reports on `id` under `token` as the session would, past its own checks.
+    async fn report_with(
+        session: &PeerSession,
+        id: CommissionId,
+        token: String,
+    ) -> Result<(), String> {
+        let reporting = session.ledger().commission(CommissionOp::Progress {
+            commission: id,
+            token,
+            kind: ReportKind::Progress,
+            note: NOTE.into(),
+        });
+        picked(reporting.await, |_| Some(()))
+    }
+
+    /// Waits until a message waits to wake `session`.
+    async fn pending(session: &PeerSession) {
+        loop {
+            let changed = session.notified();
+            if session.has_pending() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// The texts of the mail the hub queues for the requester from `id`'s route.
+    fn queued_reports(fixture: &Fixture, id: CommissionId) -> Vec<String> {
+        let requester = fixture.agent(REQUESTER);
+        let route = commission_route(&id).target();
+        lock(&fixture.hub.0.state)
+            .store
+            .queued(&requester)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.mail.sender_route == route)
+            .map(|row| {
+                serde_json::from_str::<Delivery>(&row.mail.delivery)
+                    .unwrap()
+                    .text
+            })
+            .collect()
+    }
+
+    /// The chain position the hub gave the requester's mail `message_id` from `id`'s route.
+    fn requester_stamp(fixture: &Fixture, id: CommissionId, message_id: &str) -> ChainStamp {
+        let requester = LinkRecipient::Agent(fixture.agent(REQUESTER));
+        lock(&fixture.hub.0.state)
+            .store
+            .linked(&requester, &commission_route(&id).target(), message_id)
+            .unwrap()
+            .unwrap()
+            .stamp
+    }
+
+    #[test_case(ReportKind::Progress; "progress")]
+    #[test_case(ReportKind::Question; "question")]
+    #[test_case(ReportKind::Blocked; "blocked")]
+    fn a_report_wakes_the_live_requester_as_mail_from_the_assignees_machine(kind: ReportKind) {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+
+            fixture
+                .assignee
+                .report_commission(id, kind, NOTE)
+                .await
+                .unwrap();
+
+            pending(&fixture.requester).await;
+            let report = next_message(&fixture.requester).await;
+            let event = report.peer_event.unwrap();
+            assert_eq!(
+                (
+                    event.sender_name.as_str(),
+                    event.sender_machine.as_deref(),
+                    event.reply_target.as_str()
+                ),
+                (handle_address(ASSIGNEE).as_str(), Some(NODES[WORKING]), "")
+            );
+            let tag = event.commission.unwrap();
+            assert_eq!(
+                (tag.id, tag.report.as_deref()),
+                (id.to_string(), Some(kind.as_str()))
+            );
+            let (_, notes) = fixture.requester.shown_commission(id).await.unwrap();
+            assert_eq!(
+                notes
+                    .iter()
+                    .map(|note| (note.kind, note.body.as_str()))
+                    .collect::<Vec<_>>(),
+                [(kind, NOTE)]
+            );
+        }));
+    }
+
+    #[test_case(false; "within_its_budget")]
+    #[test_case(true; "its_budget_spent")]
+    fn a_report_wakes_an_offline_persistent_requester_only_as_its_budget_allows(spent: bool) {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+            fixture.requester.close();
+            let budget = AgentBudget {
+                daily_usd: Some(DAILY_USD),
+                ..AgentBudget::default()
+            };
+            let requester = fixture.define_as(REQUESTER, ACCEPT, Some(budget));
+            if spent {
+                let now = fixture.now();
+                lock(&fixture.hub.0.state)
+                    .store
+                    .report(
+                        &SpendReport {
+                            turn_key: token().unwrap(),
+                            agent: Some(requester),
+                            chain_id: None,
+                            spend: Spend {
+                                micros: usd_micros(DAILY_USD),
+                                turns: 1,
+                            },
+                        },
+                        now,
+                    )
+                    .unwrap();
+            }
+            let (woken, wakes) = flume::unbounded();
+            fixture.hub.set_wake_host(
+                Arc::new(WakeProbe(woken)),
+                Some(Arc::new(Budgets::default())),
+            );
+
+            fixture
+                .assignee
+                .report_commission(id, ReportKind::Question, NOTE)
+                .await
+                .unwrap();
+
+            let pin = lock(&fixture.hub.0.state)
+                .store
+                .pin(REQUESTER)
+                .unwrap()
+                .unwrap();
+            let retried = fixture.hub.0.request_wake(&pin).await;
+            if spent {
+                assert!(!retried && wakes.is_empty(), "{WAKE_WITHIN_BUDGET}");
+                assert_eq!(queued_reports(&fixture, id), [NOTE], "{SUPPRESSED_HOLDS}");
+            } else {
+                assert_eq!(wakes.recv_async().await, Ok(requester));
+            }
+        }));
+    }
+
+    #[test]
+    fn a_report_under_a_voided_lease_is_refused_and_noted_nowhere() {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+            let token = token_of(&fixture.assignee);
+            fixture
+                .requester
+                .cancel_commission(id, REASON)
+                .await
+                .unwrap();
+            lost_once(&fixture.assignee, CANCELLED_BY_REQUESTER).await;
+
+            assert!(
+                report_with(&fixture.assignee, id, token).await.is_err(),
+                "{LATE_REPORT}"
+            );
+
+            assert_eq!(
+                fixture
+                    .assignee
+                    .report_commission(id, ReportKind::Progress, NOTE)
+                    .await
+                    .unwrap_err(),
+                NOT_HELD
+            );
+            assert!(fixture.hub.commission(id).await.unwrap().notes.is_empty());
+            assert!(queued_reports(&fixture, id).is_empty());
+        }));
+    }
+
+    #[test_case(1, MAX_REPORT_BYTES + 1, 0, CommissionError::Invalid(LONG_REPORT).to_string(); "too_long")]
+    #[test_case(MAX_REPORTS_PER_MINUTE + 1, NOTE.len(), 0, REPORTS_TOO_FAST.to_owned(); "too_fast")]
+    #[test_case(MAX_REPORTS + 1, NOTE.len(), REPORT_SPACING_MS, REPORTS_EXHAUSTED.to_owned(); "too_many")]
+    fn a_report_past_its_caps_is_refused_at_the_hub(
+        reports: usize,
+        bytes: usize,
+        spacing_ms: u64,
+        refusal: String,
+    ) {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+            fixture.hub.set_paused(true).unwrap();
+            let token = token_of(&fixture.assignee);
+            let note = "n".repeat(bytes);
+            let mut last = Ok(());
+            for _ in 0..reports {
+                fixture.advance(spacing_ms);
+                assert!(fixture.assignee.renew_commission(&token).await);
+                last = fixture
+                    .assignee
+                    .report_commission(id, ReportKind::Question, &note)
+                    .await
+                    .map(drop);
+            }
+
+            assert_eq!(last.unwrap_err(), refusal);
+            assert_eq!(queued_reports(&fixture, id).len(), reports - 1);
+        }));
+    }
+
+    #[test_case(&[ReportKind::Progress, ReportKind::Progress], &[1]; "progress_replaces_progress")]
+    #[test_case(&[ReportKind::Question, ReportKind::Question], &[0, 1]; "questions_never_coalesce")]
+    #[test_case(&[ReportKind::Blocked, ReportKind::Progress, ReportKind::Progress], &[0, 2]; "a_blocker_stays")]
+    #[test_case(&[ReportKind::Progress, ReportKind::Question, ReportKind::Progress], &[0, 1, 2]; "a_question_keeps_the_order")]
+    fn a_newer_progress_report_replaces_the_one_queued_at_the_hub(
+        kinds: &[ReportKind],
+        kept: &[usize],
+    ) {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+            fixture.hub.set_paused(true).unwrap();
+
+            for (index, kind) in kinds.iter().enumerate() {
+                fixture
+                    .assignee
+                    .report_commission(id, *kind, &index.to_string())
+                    .await
+                    .unwrap();
+            }
+
+            assert_eq!(
+                queued_reports(&fixture, id),
+                kept.iter().map(ToString::to_string).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                fixture.hub.commission(id).await.unwrap().notes.len(),
+                kinds.len(),
+                "{EVERY_REPORT_NOTED}"
+            );
+        }));
+    }
+
+    #[test]
+    fn reports_and_the_outcome_stay_at_the_requests_hop_through_many_rounds() {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let sender_route = Route {
+                host: token().unwrap(),
+                session: SessionId::generate(),
+                generation: token().unwrap(),
+            }
+            .target();
+            let now = fixture.now();
+            lock(&fixture.hub.0.state)
+                .store
+                .link(&MailLink {
+                    recipient: LinkRecipient::Session(fixture.requester.session_id().to_string()),
+                    sender_route: sender_route.clone(),
+                    message_id: CAUSE.into(),
+                    stamp: ChainStamp {
+                        chain_id: CHAIN.into(),
+                        hop: DEFAULT_MAX_HOPS - 1,
+                    },
+                    created_ms: now,
+                })
+                .unwrap();
+            lock(&fixture.requester.0.state).cause = Some(MessageKey {
+                sender_route,
+                message_id: CAUSE.into(),
+            });
+            let id = fixture.running(None).await;
+            let stamp = fixture
+                .hub
+                .commission(id)
+                .await
+                .unwrap()
+                .commission
+                .chain
+                .unwrap();
+            assert_eq!(stamp.hop, DEFAULT_MAX_HOPS);
+            let token = token_of(&fixture.assignee);
+
+            for round in 0..ROUNDS {
+                fixture.advance(REPORT_SPACING_MS);
+                assert!(fixture.assignee.renew_commission(&token).await);
+                fixture
+                    .assignee
+                    .report_commission(id, ReportKind::Question, &round.to_string())
+                    .await
+                    .unwrap();
+                next_message(&fixture.requester).await;
+                let shown = fixture.hub.commission(id).await.unwrap();
+                let message_id = &shown.notes.last().unwrap().message_id;
+                assert_eq!(requester_stamp(&fixture, id, message_id), stamp);
+            }
+            fixture
+                .assignee
+                .complete_commission(id, RESULT, Vec::new())
+                .await
+                .unwrap();
+            next_message(&fixture.requester).await;
+            let outcome = derived_token(&id, OUTCOME_PART);
+            assert_eq!(requester_stamp(&fixture, id, &outcome), stamp);
+        }));
+    }
+
+    #[test]
+    fn a_report_on_a_chain_past_its_budget_is_refused() {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+            fixture.define_as(
+                REQUESTER,
+                ACCEPT,
+                Some(AgentBudget {
+                    chain_turns: Some(1),
+                    ..AgentBudget::default()
+                }),
+            );
+            let (woken, _wakes) = flume::unbounded();
+            fixture.hub.set_wake_host(
+                Arc::new(WakeProbe(woken)),
+                Some(Arc::new(Budgets::default())),
+            );
+            let chain = fixture
+                .hub
+                .commission(id)
+                .await
+                .unwrap()
+                .commission
+                .chain
+                .unwrap();
+            let now = fixture.now();
+            lock(&fixture.hub.0.state)
+                .store
+                .report(
+                    &SpendReport {
+                        turn_key: token().unwrap(),
+                        agent: None,
+                        chain_id: Some(chain.chain_id),
+                        spend: Spend {
+                            micros: 0,
+                            turns: 1,
+                        },
+                    },
+                    now,
+                )
+                .unwrap();
+
+            let refused = fixture
+                .assignee
+                .report_commission(id, ReportKind::Question, NOTE)
+                .await
+                .unwrap_err();
+
+            assert_eq!(refused, CHAIN_TURNS_SPENT);
+            assert!(fixture.hub.commission(id).await.unwrap().notes.is_empty());
+        }));
+    }
+
+    #[test]
+    fn an_outcome_the_queue_could_not_take_is_mailed_once_after_a_crash() {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+            fixture.hub.set_paused(true).unwrap();
+            lock(&fixture.hub.0.state).store.full = true;
+            let finished = fixture
+                .assignee
+                .complete_commission(id, RESULT, Vec::new())
+                .await
+                .unwrap();
+            assert!(queued_reports(&fixture, id).is_empty(), "{OUTCOME_OWED}");
+            lock(&fixture.hub.0.state).store.full = false;
+            let alias = Some(ASSIGNEE.to_owned());
+            let delivery = outcome_delivery(&finished, alias, fixture.hub.hub());
+            let queued = fixture.hub.0.mail_requester(&finished, delivery).await;
+            assert_eq!(queued.status, STATUS_QUEUED);
+
+            assert!(!fixture.hub.0.mail_outcomes().await);
+
+            assert_eq!(queued_reports(&fixture, id).len(), 1, "{ONE_MAIL}");
+            if let Some(drain) = fixture.hub.set_paused(false).unwrap() {
+                smol::spawn(drain).detach();
+            }
+            let outcome = next_message(&fixture.requester).await;
+            let tag = outcome.peer_event.unwrap().commission.unwrap();
+            assert_eq!(
+                (tag.id, tag.outcome.as_deref()),
+                (id.to_string(), Some(CommissionState::Completed.as_str()))
+            );
+            assert_eq!(
+                fixture
+                    .recorded(|message| message.sender.name == OUTCOME_SENDER)
+                    .await,
+                1,
+                "{ONE_MAIL}"
+            );
+        }));
     }
 }

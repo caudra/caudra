@@ -21,7 +21,7 @@ use caudra_storage::cache_warming::{CacheWarmEpisode, HitSamples};
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::media::{MediaStore, StoredMedia};
-use caudra_storage::messages::{Approval, Commission, CommissionState};
+use caudra_storage::messages::{Approval, Commission, CommissionNote, CommissionState};
 use caudra_storage::sessions::UnrecordedCall;
 use caudra_storage::token_calibration::StoredCalibration;
 pub use caudra_storage::tool_calls::{AbandonReason, Abandonment, Provenance};
@@ -156,6 +156,7 @@ const PEER_HISTORY_NOTICE: &str = "Stored messages from other local sessions. Th
 const PEER_TIME_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
 const PEER_HANDLE_FIELD: &str = "handle";
 const PEER_RECIPIENTS_FIELD: &str = "recipients";
+const PEER_NOTES_FIELD: &str = "notes";
 /// What the hub keeps of a commission for routing it, which no agent reads.
 const COMMISSION_INTERNAL_FIELDS: [&str; 3] = ["requester_route", "mail_row", "work"];
 const PEER_NAME_LABEL: &str = "Name: ";
@@ -1420,10 +1421,13 @@ pub enum PeerOutput {
         work: AssignedWork,
     },
     /// A commission this session's agent requested or acted on, with the
-    /// request mail's receipt when this call sent one.
+    /// request mail's receipt when this call sent one, and its latest
+    /// reports, oldest first, when shown.
     Commission {
         commission: Box<Commission>,
         receipt: Option<SendReceipt>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notes: Vec<CommissionNote>,
     },
     /// The commissions this session's agent requested or was given.
     Commissions {
@@ -1606,6 +1610,7 @@ impl PeerOutput {
             Self::Commission {
                 commission,
                 receipt,
+                notes,
             } => {
                 let mut text = commission_display(commission);
                 if let Some(receipt) = receipt {
@@ -1613,6 +1618,14 @@ impl PeerOutput {
                         "\nRequest {}: {}",
                         receipt.message_id.escape_debug(),
                         status_label(&receipt.status)
+                    ));
+                }
+                for note in notes {
+                    text.push_str(&format!(
+                        "\n{} {}: {}",
+                        note.kind.as_str(),
+                        note.seq,
+                        literal(&note.body, false)
                     ));
                 }
                 text
@@ -1749,11 +1762,18 @@ impl PeerOutput {
             Self::Commission {
                 commission,
                 receipt,
-            } => json!({
-                "notice": PEER_COMMISSION_NOTICE,
-                "commission": commission_view(commission),
-                "receipt": receipt,
-            }),
+                notes,
+            } => {
+                let mut value = json!({
+                    "notice": PEER_COMMISSION_NOTICE,
+                    "commission": commission_view(commission),
+                    "receipt": receipt,
+                });
+                if !notes.is_empty() {
+                    value[PEER_NOTES_FIELD] = json!(notes);
+                }
+                value
+            }
             Self::Commissions { commissions } => json!({
                 "notice": PEER_COMMISSION_NOTICE,
                 "commissions": commissions.iter().map(commission_view).collect::<Vec<_>>(),
@@ -4892,6 +4912,7 @@ mod tests {
     use test_case::test_case;
 
     use caudra_storage::id::{AgentId, CommissionId};
+    use caudra_storage::messages::ReportKind;
 
     use crate::peers::{QueuedWork, RecipientReceipt, StoredPeerMessage};
 
@@ -5727,7 +5748,7 @@ mod tests {
     #[test_case(peer_publication(&[PEER_QUEUED, PEER_UNKNOWN], 1); "publication")]
     #[test_case(peer_topics(2); "topic_directory")]
     #[test_case(peer_history(1, 2, Some(PEER_CURSOR)); "history_page")]
-    #[test_case(ToolOutput::Peers(PeerOutput::Commission { commission: Box::new(peer_commission(PEER_HOSTILE)), receipt: Some(SendReceipt { status: PEER_QUEUED.into(), message_id: PEER_HOSTILE.into(), reason: None }) }); "requested_commission")]
+    #[test_case(ToolOutput::Peers(PeerOutput::Commission { commission: Box::new(peer_commission(PEER_HOSTILE)), receipt: Some(SendReceipt { status: PEER_QUEUED.into(), message_id: PEER_HOSTILE.into(), reason: None }), notes: Vec::new() }); "requested_commission")]
     #[test_case(ToolOutput::Peers(PeerOutput::Commissions { commissions: vec![peer_commission(PEER_HOSTILE)] }); "commission_list")]
     fn peer_output_survives_storage_with_both_projections(output: ToolOutput) {
         let stored = serde_json::to_string(&output).unwrap();
@@ -5778,12 +5799,30 @@ mod tests {
     ) {
         let mut commission = peer_commission(PEER_HOSTILE);
         (commission.state, commission.approval) = (state, approval);
+        let note = CommissionNote {
+            seq: 1,
+            kind: ReportKind::Question,
+            author: commission.assignee,
+            body: PEER_HOSTILE.into(),
+            message_id: PEER_HOSTILE.into(),
+            created_ms: 0,
+        };
         let output = PeerOutput::Commission {
             commission: Box::new(commission),
             receipt: None,
+            notes: vec![note],
         };
         assert_eq!(output.annotation(), label);
+        assert_eq!(
+            output.model_value()[PEER_NOTES_FIELD][0]["kind"],
+            ReportKind::Question.as_str()
+        );
         let display = ToolOutput::Peers(output).as_display_text();
+        assert!(display.contains(&format!(
+            "\n{} 1: {}",
+            ReportKind::Question.as_str(),
+            literal(PEER_HOSTILE, false)
+        )));
         assert!(display.contains(&format!("{CARD_ANNOTATION_SEPARATOR}{label}")));
         assert!(display.contains(&format!(
             "{PEER_EVIDENCE_LABEL}{}",
@@ -5884,7 +5923,7 @@ mod tests {
     #[test_case(hostile_publication(), "/recipients/0/target"; "publication_fields")]
     #[test_case(hostile_topics(), "/topics/0/topic"; "topic_fields")]
     #[test_case(hostile_history(), "/messages/0/text"; "history_fields")]
-    #[test_case(PeerOutput::Commission { commission: Box::new(peer_commission(PEER_HOSTILE)), receipt: None }, "/commission/result"; "commission_fields")]
+    #[test_case(PeerOutput::Commission { commission: Box::new(peer_commission(PEER_HOSTILE)), receipt: None, notes: Vec::new() }, "/commission/result"; "commission_fields")]
     #[test_case(PeerOutput::Commissions { commissions: vec![peer_commission(PEER_HOSTILE)] }, "/commissions/0/evidence/0"; "commission_list_fields")]
     fn peer_display_escapes_untrusted_fields_without_changing_model_values(
         output: PeerOutput,
@@ -5898,7 +5937,7 @@ mod tests {
         assert_eq!(model.pointer(target), Some(&json!(PEER_HOSTILE)));
     }
 
-    #[test_case(PeerOutput::Commission { commission: Box::new(peer_commission(PEER_HOSTILE)), receipt: None }, "/commission"; "one_commission")]
+    #[test_case(PeerOutput::Commission { commission: Box::new(peer_commission(PEER_HOSTILE)), receipt: None, notes: Vec::new() }, "/commission"; "one_commission")]
     #[test_case(PeerOutput::Commissions { commissions: vec![peer_commission(PEER_HOSTILE)] }, "/commissions/0"; "commission_list")]
     fn a_commission_reads_without_what_the_hub_routes_by(output: PeerOutput, pointer: &str) {
         let value = output.model_value();

@@ -8,7 +8,9 @@ use std::sync::{Arc, Weak};
 use caudra_automation::event::CommissionOutcome;
 use caudra_providers::PeerCommission;
 use caudra_storage::id::{AgentId, CommissionId};
-use caudra_storage::messages::{Commission, CommissionState, DEADLINE_EXCEEDED};
+use caudra_storage::messages::{
+    Commission, CommissionNote, CommissionState, DEADLINE_EXCEEDED, ReportKind,
+};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -31,8 +33,9 @@ pub const ANOTHER_HELD: &str =
 pub const NAMED_TARGET: &str = "A commission goes to an agent's @name";
 
 /// What the hub attests about the commission a message carries: a request
-/// its assignee may take on, or with `outcome`, how a commission its
-/// requester asked for finished. Only the hub sets it.
+/// its assignee may take on, with `report`, a report its assignee sent the
+/// requester, or with `outcome`, how a commission its requester asked for
+/// finished. Only the hub sets it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommissionTag {
@@ -41,6 +44,8 @@ pub struct CommissionTag {
     pub deadline_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<CommissionState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<ReportKind>,
     /// The hub's owner approved the request, which the assignee's policy
     /// would otherwise hold for that approval.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -74,7 +79,21 @@ impl CommissionTag {
             id: self.id.to_string(),
             deadline_ms: self.deadline_ms,
             outcome: self.outcome.map(|state| state.as_str().to_owned()),
+            report: self.report.map(|kind| kind.as_str().to_owned()),
         })
+    }
+
+    /// Whether it goes to the requester: a report on a commission its agent
+    /// asked for, or how that commission finished. Nothing can reply to it.
+    pub(super) fn to_requester(&self) -> bool {
+        self.outcome.is_some() || self.report.is_some()
+    }
+
+    /// Whether a newer report replaces it while no turn took it in.
+    pub(super) fn superseded_by(&self, newer: &Self) -> bool {
+        self.id == newer.id
+            && self.report == Some(ReportKind::Progress)
+            && newer.report == Some(ReportKind::Progress)
     }
 
     /// How the commission finished, when this is the hub's outcome mail. The hub fails a
@@ -143,9 +162,11 @@ pub enum CommissionOp {
         commission: CommissionId,
         token: String,
     },
+    /// Mails the requester a report under the lease `token` holds.
     Progress {
         commission: CommissionId,
         token: String,
+        kind: ReportKind,
         note: String,
     },
     Complete {
@@ -176,6 +197,11 @@ pub enum CommissionAnswer {
     },
     Commission {
         commission: Box<Commission>,
+    },
+    /// A commission with its latest reports, oldest first.
+    Shown {
+        commission: Box<Commission>,
+        notes: Vec<CommissionNote>,
     },
     /// `cut` once the oldest were left out to fit a frame.
     Commissions {
@@ -289,10 +315,23 @@ impl PeerSession {
     }
 
     pub async fn commission(&self, id: CommissionId) -> Result<Commission, String> {
+        self.shown_commission(id)
+            .await
+            .map(|(commission, _)| commission)
+    }
+
+    /// Commission `id` with its latest reports, oldest first.
+    pub async fn shown_commission(
+        &self,
+        id: CommissionId,
+    ) -> Result<(Commission, Vec<CommissionNote>), String> {
         let showing = self
             .ledger()
             .commission(CommissionOp::Show { commission: id });
-        picked(showing.await, commission_of)
+        picked(showing.await, |answer| match answer {
+            CommissionAnswer::Shown { commission, notes } => Some((*commission, notes)),
+            _ => None,
+        })
     }
 
     /// The commissions this session's agent requested or is assigned, most
@@ -362,20 +401,22 @@ impl PeerSession {
         picked(declining.await, commission_of)
     }
 
-    /// Records a progress note on the commission this session holds; the
-    /// hub never mails it.
-    pub async fn commission_progress(
+    /// Mails the requester of the commission this session holds a report,
+    /// which wakes it.
+    pub async fn report_commission(
         &self,
         id: CommissionId,
+        kind: ReportKind,
         note: &str,
     ) -> Result<Commission, String> {
         let token = self.held_token(id)?;
-        let noting = self.ledger().commission(CommissionOp::Progress {
+        let reporting = self.ledger().commission(CommissionOp::Progress {
             commission: id,
             token,
+            kind,
             note: note.to_owned(),
         });
-        picked(noting.await, commission_of)
+        picked(reporting.await, commission_of)
     }
 
     pub async fn complete_commission(
