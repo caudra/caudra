@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use caudra_config::FeatureFlags;
 use clap::error::ErrorKind;
+use mimalloc::MiMalloc;
 
 use cli::Cli;
 use cmd::HeldToExit;
@@ -38,6 +39,9 @@ const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// A bare word is a mistyped subcommand far more often than a message, so point
 /// at the flag that does send one.
 const PROMPT_HINT: &str = "tip: to open a session with a message, use `caudra --prompt \"<text>\"`";
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 /// Every exit runs through this return so command guards drop normally; a
 /// `process::exit` deeper in the tree would skip them.

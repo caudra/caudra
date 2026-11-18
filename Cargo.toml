@@ -36,6 +36,7 @@ web-ui = ["caudra-serve/web-ui"]
 [dependencies]
 async-trait = { workspace = true }
 caudra-ui = { workspace = true }
+mimalloc = { workspace = true }
 caudra-agent = { workspace = true }
 caudra-automation = { workspace = true }
 caudra-acp = { workspace = true }
@@ -260,6 +261,7 @@ fastrand = "2"
 test-case = "3"
 ignore = "0.4"
 memchr = "2"
+mimalloc = "0.1.52"
 betlang = "0.1.1"
 alacritty_terminal = { version = "0.26.0", default-features = false }
 strsim = "0.11"
