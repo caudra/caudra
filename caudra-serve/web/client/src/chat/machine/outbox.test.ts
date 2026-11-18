@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
+import { PROMPT_RETRY_FEATURE } from "@/acp/meta"
 import { waitingIn } from "@/chat/outbox"
 import {
   chatStory,
@@ -79,15 +80,60 @@ test("a prompt sent while the socket is down waits, then goes out once on the ne
   )
 })
 
-test("a prompt out when its socket drops goes again under the same message id", () => {
+test("a prompt out when its socket drops goes again under the same message id to a session that runs it once", () => {
   chatStory(
-    given(),
+    given({}, { serverFeatures: [PROMPT_RETRY_FEATURE] }),
     ...selfReady(),
     sent("p1", FIRST),
     effects.expectExact([sendOf("p1", FIRST, 1)]),
     ...lost(),
     message({ type: "PromptFailed", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", steer: false, queued: false, error: { message: "closed" } }),
     waiting("m-p1"),
+    ...reloads(),
+    effects.expectExact([sendOf("p1", FIRST, 2)])
+  )
+})
+
+test("a prompt out when its socket drops waits for the person where the session could run it twice, and those after it with it", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    sent("p1", FIRST),
+    effects.expectExact([sendOf("p1", FIRST, 1)]),
+    ...lost(),
+    sent("p2", SECOND),
+    ...reloads(),
+    effects.expectNo("Send"),
+    model((current) => expect(current.outbox.map((entry) => [entry.messageId, entry.uncertain ?? false])).toEqual([["m-p1", true], ["m-p2", false]])),
+    message({ type: "ResentHeld", messageId: "m-p1" }),
+    effects.expectExact([sendOf("p1", FIRST, 2)]),
+    model((current) => expect(current.outbox[0]!.uncertain).toBeUndefined())
+  )
+})
+
+test("Cancel drops a prompt that may have gone out", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    sent("p1", FIRST),
+    effects.expect("Send", { promptId: "p1" }),
+    ...lost(),
+    ...reloads(),
+    message({ type: "CancelledHeld", messageId: "m-p1" }),
+    effects.none(),
+    model((current) => expect(current.outbox).toEqual([]))
+  )
+})
+
+test("a prompt its channel closed before it was written goes out on its own on the next one", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    sent("p1", FIRST),
+    effects.expect("Send", { promptId: "p1" }),
+    ...lost(),
+    message({ type: "PromptUnsent", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1" }),
+    model((current) => expect(current.outbox[0]!.uncertain).toBeUndefined()),
     ...reloads(),
     effects.expectExact([sendOf("p1", FIRST, 2)])
   )

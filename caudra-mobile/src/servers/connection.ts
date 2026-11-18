@@ -8,7 +8,7 @@ import { responseFailure, transportFailure, type ConnectionFailure } from "@/con
 import { signedIn, type Send } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import { frameScheduler } from "@/lib/frame"
-import { SELF_NODE, type NodeId } from "@/lib/node"
+import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { Notifier } from "@/lib/notifier"
 import { randomId } from "@/lib/random-id"
 import { createAppStore, INFO_PATH, LOGIN_PATH, type AppState, type AppStore, type Fetch, type SessionRoute, type TokenStorage } from "@/store"
@@ -17,6 +17,7 @@ import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddr
 import { createGate } from "~/servers/gate"
 import { parsePairingLink } from "~/servers/pairing-link"
 import type { ServerRecord } from "~/servers/registry"
+import { forgetWhenSignedOut } from "~/servers/forget-offline"
 import type { ServerFiles } from "~/servers/server-files"
 import { USER_AGENT } from "~/runtime/user-agent"
 import { chatHref } from "~/navigation/routes"
@@ -55,7 +56,9 @@ export interface ConnectionDeps {
   notify: Notifier
   /** Hears the addresses the server listed, and the one that last answered. */
   changed: (change: AddressChange) => void
-  files: Pick<ServerFiles, "outbox" | "snapshot">
+  files: ServerFiles
+  /** Follows the turn a prompt to `sessionId` on `node` starts, as the prompt goes out. */
+  followTurn: (node: NodeId, sessionId: string) => Promise<void>
 }
 
 function later(run: () => void, ms: number): () => void {
@@ -83,7 +86,7 @@ async function probe({ url, timeoutMs }: Candidate): Promise<ConnectionFailure |
   }
 }
 
-export function createConnection(server: ServerRecord, { storage, notify, changed, files }: ConnectionDeps): ServerConnection {
+export function createConnection(server: ServerRecord, { storage, notify, changed, files, followTurn }: ConnectionDeps): ServerConnection {
   const initial = server.lastWorking ?? server.addresses[0]?.url
   if (initial === undefined) throw new Error(NO_ADDRESS)
   let origin = new URL(initial)
@@ -164,11 +167,13 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     dev: __DEV__,
     outbox: files.outbox,
     snapshotCache: files.snapshot,
+    beforePrompt: (sessionId) => followTurn(nodeOf(store.getState().sessions[sessionId]), sessionId),
   })
 
   store.subscribe((state, previous) => {
     if (copyChanged(state, previous)) cancelSave ??= later(saveCopy, SNAPSHOT_SAVE_MS)
   })
+  forgetWhenSignedOut(store, files)
 
   function saveCopy() {
     cancelSave?.()

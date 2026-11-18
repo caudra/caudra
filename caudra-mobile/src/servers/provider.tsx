@@ -52,7 +52,13 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
   useEffect(() => sweepServerFiles(registry.state.getState().servers.map((server) => server.id)), [registry])
 
   function connect(server: ServerRecord, changed: ConnectionDeps["changed"]): ServerConnection {
-    return createConnection(server, { storage: registry.storageFor(server.id), notify: nativeNotifier, changed, files: serverFiles(server.id) })
+    return createConnection(server, {
+      storage: registry.storageFor(server.id),
+      notify: nativeNotifier,
+      changed,
+      files: serverFiles(server.id),
+      followTurn: (node, session) => notifications.followTurn(server.id, node, session),
+    })
   }
 
   function connectionFor(id: string): ServerConnection | null {

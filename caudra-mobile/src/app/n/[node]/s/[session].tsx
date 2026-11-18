@@ -21,7 +21,6 @@ import { useSavedTranscript } from "~/chat/saved-transcript"
 import { Composer } from "~/composer/composer"
 import { PlanChoiceSheet } from "~/composer/plan-choice"
 import { FollowAction } from "~/push/follow-action"
-import { usePush } from "~/push/provider"
 import { LinkedServer } from "~/intents/linked-server"
 import { useLinkedPrompt } from "~/intents/use-linked-prompt"
 import type { ServerConnection } from "~/servers/connection"
@@ -34,7 +33,7 @@ const LOADING = "Loading…"
 const READY = "ready"
 const FILL = { flex: 1 }
 
-function Conversation({ session, beforeSend }: { session: ChatSession; beforeSend: () => Promise<void> }) {
+function Conversation({ session }: { session: ChatSession }) {
   const writable = useApp((state) => sessionWritable(state, session.id))
   const ready = writable && session.readiness === READY
   const running = session.turn !== null
@@ -48,7 +47,7 @@ function Conversation({ session, beforeSend }: { session: ChatSession; beforeSen
           <MessageList sessionId={session.id} running={running} />
           <ActivityLine session={session} />
         </AttentionSeat>
-        <Composer session={session} ready={ready} beforeSend={beforeSend} />
+        <Composer session={session} ready={ready} />
         <PlanChoiceSheet sessionId={session.id} />
       </View>
     </MediaScopeContext>
@@ -68,8 +67,6 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
   const title = listed ? sessionLabel(listed, session?.title) : (session?.title ?? sessionId)
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
-  const push = usePush()
-  const followTurn = useCallback(() => push.followTurn(connection.id, node, sessionId), [push, connection.id, node, sessionId])
 
   useFocusEffect(
     useCallback(() => {
@@ -90,7 +87,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
       {savedAt !== null && <SavedCopyNote savedAt={savedAt} />}
       {failure !== null && <LoadFailure failure={failure} sessionId={sessionId} node={node} />}
       {session !== undefined ? (
-        <Conversation session={session} beforeSend={followTurn} />
+        <Conversation session={session} />
       ) : (
         failure === null && (
           <Text testID="chat-loading" className="p-4 text-sm text-muted-foreground">

@@ -40,7 +40,7 @@ import { shownList } from "#web/test/plain-list"
 import { LONE_SEAT, seated } from "#web/test/seat"
 import { sourceOf } from "@/test/transcript"
 import { WAITS_FOR_CONNECTION } from "@/chat/outbox"
-import { EDIT_HELD } from "@/headless/held-prompts"
+import { CANCEL_HELD, EDIT_HELD, MAY_HAVE_BEEN_SENT, RESEND_HELD } from "@/headless/held-prompts"
 
 const SHOW_MORE = '[data-testid="show-more"]'
 const REPLIES = [1, 2]
@@ -422,6 +422,29 @@ describe("a session's composer", () => {
     click([...held.querySelectorAll("button")].find((button) => button.textContent === EDIT_HELD))
     expect(container.querySelector('[data-testid="held-prompts"]')).toBeNull()
     expect(prompt(container)).toBe(DRAFT)
+  })
+
+  test("a held prompt that may have gone out offers Resend and Cancel, and Resend lets it wait to go out", () => {
+    const store = sessionStore("ready", () => true)
+    const draft = { text: DRAFT, attachments: [] }
+    act(() => store.setState({
+      chatConnection: "reconnecting",
+      outbox: [{ sessionId: SESSION, promptId: "p1", messageId: "m1", text: DRAFT, content: [{ type: "text", text: DRAFT }], draft, createdAt: 1, sentOn: null, uncertain: true }],
+    }))
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane sessionId={SESSION} />
+      </StoreContext.Provider>
+    )
+    const held = () => container.querySelector('[data-testid="held-prompts"]')!
+    const labels = () => [...held().querySelectorAll("button")].map((button) => button.textContent)
+
+    expect(held().textContent).toContain(MAY_HAVE_BEEN_SENT)
+    expect(labels()).toEqual([RESEND_HELD, CANCEL_HELD])
+    click([...held().querySelectorAll("button")].find((button) => button.textContent === RESEND_HELD))
+
+    expect(held().textContent).toContain(WAITS_FOR_CONNECTION)
+    expect(labels()).toEqual([EDIT_HELD, CANCEL_HELD])
   })
 
   test.each([

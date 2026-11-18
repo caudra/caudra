@@ -28,6 +28,9 @@ import { instanceKey } from "@/nodes/routing"
 import { heldPath, sessionPath, takeOverPath, type ListedSession } from "@/sessions/api"
 import { terminalsPath } from "@/terminal/api"
 import { CLOSE_UNANSWERED, NOT_CONNECTED, openFailure, SESSION_IN_USE, TOO_BIG_TO_SHOW } from "@/store/chat"
+import { BEFORE_PROMPT_WAIT_MS } from "@/store/chat-runtime"
+import { outboxText, type OutboxEntry } from "@/chat/outbox"
+import type { OwnerQueue } from "@/acp/controls"
 import { itemsOf } from "@/chat/reducer"
 import { NoticeRow } from "#web/chat/timeline-row"
 import { STOP_FAILED_KIND } from "@/acp/controls"
@@ -78,6 +81,7 @@ const INVALID_PARAMS = -32602
 const BARE_INVALID = "Invalid params"
 const NO_DIRECTORY = "No such file or directory (os error 2)"
 const OTHER_SESSION = "s8"
+const KEPT_MESSAGE = "m-kept"
 const INTERRUPTED = { main: true, tasks: ["task-1", "task-2"], resumed: true }
 const WORKTREE = "/work/app.worktrees/login"
 const NOT_SAVED = "there is no saved session s1"
@@ -813,4 +817,89 @@ test("deleting a session asks on its own channel, loads first only one the serve
   expect(agent.loads().map(({ sessionId }) => sessionId)).toEqual([OTHER_SESSION])
   expect(agent.methods().filter((method) => method === "session/load" || method === SESSION_DELETE)).toEqual([SESSION_DELETE, "session/load", SESSION_DELETE, SESSION_DELETE])
   expect(store.getState().sessions[SESSION]).toBeUndefined()
+})
+
+/** A server whose info answers it is online, and every other request with a chat ticket. */
+const onlineServer = (async (path: string | URL | Request) =>
+  path === INFO_PATH ? Response.json({ version: "0", pid: 1, started_at: "", ephemeral: false }) : Response.json({ ticket: "ticket" })) as typeof globalThis.fetch
+
+function ownerQueue(revision: number, summaries: string[]): OwnerQueue {
+  return {
+    revision,
+    delivery: "separate",
+    items: summaries.map((summary, id) => ({ id, messageId: null, lane: "queue", controller: null, summary, editing: false })),
+  }
+}
+
+test("a prompt kept from before a restart goes out once the server answers, its session loading in the background", async () => {
+  const agent = new ScriptedAgent()
+  const kept: OutboxEntry = {
+    sessionId: SESSION,
+    promptId: "p1",
+    messageId: KEPT_MESSAGE,
+    text: FIRST_PROMPT,
+    content: [{ type: "text", text: FIRST_PROMPT }],
+    draft: { text: FIRST_PROMPT, attachments: [] },
+    createdAt: 1,
+    sentOn: null,
+    cwd: DIR,
+  }
+  const shown: string[] = []
+  const { store } = start(agent, {
+    fetch: onlineServer,
+    outbox: { read: () => outboxText([kept]), write: () => undefined },
+    route: { read: () => null, write: (sessionId) => void shown.push(sessionId) },
+  })
+
+  await store.getState().refresh()
+  await until(() => agent.requests("session/prompt").length === 1)
+
+  expect(agent.loads()).toMatchObject([{ sessionId: SESSION, cwd: DIR }])
+  expect(agent.requests("session/prompt")[0]!._meta).toMatchObject({ caudra: { messageId: KEPT_MESSAGE } })
+  expect(shown).toEqual([])
+  expect(store.getState().activeSessionId).toBeNull()
+})
+
+test("a held prompt waiting on the owner's queue goes once the queue empties, with nothing more on the chat", async () => {
+  const agent = new ScriptedAgent()
+  const { store, fireTimers } = await reloaded(agent)
+  store.getState().receiveOwnerQueue(SESSION, ownerQueue(1, [SAID]))
+  expect(store.getState().send(SESSION, FIRST_PROMPT)).toBe(true)
+  fireTimers()
+  await until(() => store.getState().chatConnection === "open" && store.getState().sessions[SESSION]?.readiness === "ready")
+  await tick()
+  expect(agent.requests("session/prompt")).toEqual([])
+
+  store.getState().receiveOwnerQueue(SESSION, ownerQueue(2, []))
+
+  await until(() => agent.requests("session/prompt").length === 1)
+})
+
+test("a prompt held while the chat reconnects runs beforePrompt as it goes out, before the server gets it", async () => {
+  const agent = new ScriptedAgent()
+  const followed: { sessionId: string; prompted: boolean }[] = []
+  const { store, fireTimers } = await reloaded(agent, {
+    beforePrompt: async (sessionId) => void followed.push({ sessionId, prompted: agent.methods().includes("session/prompt") }),
+  })
+  expect(store.getState().send(SESSION, FIRST_PROMPT)).toBe(true)
+  expect(followed).toEqual([])
+
+  fireTimers()
+  await until(() => agent.requests("session/prompt").length === 1)
+
+  expect(followed).toEqual([{ sessionId: SESSION, prompted: false }])
+})
+
+test("a prompt goes out after BEFORE_PROMPT_WAIT_MS however long beforePrompt takes", async () => {
+  const agent = new ScriptedAgent()
+  const { store, pendingTimers, fireTimers } = start(agent, { beforePrompt: () => new Promise(() => undefined) })
+  await store.getState().newSession(DIR)
+
+  expect(store.getState().send(SESSION, FIRST_PROMPT)).toBe(true)
+  await until(() => pendingTimers().includes(BEFORE_PROMPT_WAIT_MS))
+  await tick()
+  expect(agent.requests("session/prompt")).toEqual([])
+
+  fireTimers()
+  await until(() => agent.requests("session/prompt").length === 1)
 })

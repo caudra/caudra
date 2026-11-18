@@ -131,10 +131,14 @@ export interface ChatState {
   newSession: (cwd: string, model?: string, node?: NodeId, instance?: string, placement?: ChatPlacement) => Promise<void>
   /** Prompts kept until their server takes them, oldest first. */
   outbox: readonly OutboxEntry[]
+  /** Why the last change to the held prompts did not happen: the device could not save it. */
+  outboxError: string | null
   /** Takes a prompt waiting to go out back to its composer. */
   editHeld: (messageId: string) => void
   /** Drops a prompt waiting to go out. */
   cancelHeld: (messageId: string) => void
+  /** Sends again a prompt that may have reached a session that could run it twice. */
+  resendHeld: (messageId: string) => void
   /** Shows `session` as the app saved it while nothing shows it, then loads it. */
   openSaved: (session: ChatSession) => void
   /** Prompts the session, or steers its running turn; while its chat
@@ -230,8 +234,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     return {
       ...initialView(),
       outbox: held,
-      editHeld: (messageId) => dispatch({ type: "EditedHeld", messageId }),
-      cancelHeld: (messageId) => dispatch({ type: "CancelledHeld", messageId }),
+      outboxError: null,
+      editHeld: (messageId) => void dispatch({ type: "EditedHeld", messageId }),
+      cancelHeld: (messageId) => void dispatch({ type: "CancelledHeld", messageId }),
+      resendHeld: (messageId) => void dispatch({ type: "ResentHeld", messageId }),
       openSaved: (session) => dispatch({ type: "OpenedSaved", session }),
       queuePrompt: (sessionId, content, delivery = "queue", draft) => {
         if (ready(sessionId) === null) return false
@@ -375,13 +381,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         runtime.request((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(instance === undefined ? {} : { instance }) })),
       send: (sessionId, text, draft) => {
         if (!takes(sessionId)) return false
-        dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, content: [{ type: "text", text }], ...(draft === undefined ? {} : { draft }) })
-        return true
+        return dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, content: [{ type: "text", text }], ...(draft === undefined ? {} : { draft }) })
       },
       sendContent: (sessionId, text, content, draft) => {
         if (!takes(sessionId) || (ready(sessionId) !== null && !chatOpenFor(get(), sessionId))) return false
-        dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, content, draft: draft ?? draftFromBlocks(content) })
-        return true
+        return dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, content, draft: draft ?? draftFromBlocks(content) })
       },
       refreshModels: async (node = SELF_NODE, instance) => {
         try {

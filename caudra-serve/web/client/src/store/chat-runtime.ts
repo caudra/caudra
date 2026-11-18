@@ -16,7 +16,7 @@ import { keyOf, sessionKey } from "@/chat/machine/ctx"
 import type { Effect } from "@/chat/machine/effects"
 import type { Failure, Msg } from "@/chat/machine/messages"
 import { changedView, initialModel, viewOf, type ChatModel, type World } from "@/chat/machine/model"
-import { outboxText, type OutboxEntry, type StoredText } from "@/chat/outbox"
+import { mayHaveSent, outboxText, type OutboxEntry, type StoredText } from "@/chat/outbox"
 import { update } from "@/chat/machine/update"
 import { scopedRequestId } from "@/chat/machine/asks"
 import type { InstanceTarget } from "@/nodes/routing"
@@ -27,6 +27,11 @@ import { DEVICE_TOKEN, SignedOut, UNAUTHORIZED, type Fetch, type TokenStorage } 
 const NO_TICKET = "The Caudra server gave no chat ticket"
 export const CLOSE_UNANSWERED = "The chat lost the server before it let go of the session"
 const NOT_FOUND = 404
+/** How long a prompt waits for `beforePrompt` before it goes anyway. */
+export const BEFORE_PROMPT_WAIT_MS = 3000
+export const OUTBOX_UNSAVED = "This device could not save the waiting messages, so nothing changed. Free up some storage, then try again."
+/** The person's changes to the held prompts, which count only once the file keeps them. */
+const REFUSABLE = new Set<Msg["type"]>(["SentPrompt", "EditedHeld", "CancelledHeld", "ResentHeld"])
 
 /** Which session is open, kept across reloads and shared with other tabs. */
 export interface SessionRoute {
@@ -54,6 +59,9 @@ export interface ChatDeps {
   dev?: boolean
   /** Where held prompts outlive the app; they live in memory alone without it. */
   outbox?: StoredText
+  /** Runs as a prompt that starts or queues a turn goes out, which waits for
+   * it at most `BEFORE_PROMPT_WAIT_MS`, as the app follows the session's turn. */
+  beforePrompt?: (sessionId: string) => Promise<void>
 }
 
 /** The reason a server error carries beside its bare JSON-RPC message, as
@@ -98,7 +106,8 @@ function thrown(error: Failure): Error {
 }
 
 export interface ChatRuntime {
-  dispatch: (msg: Msg) => void
+  /** False when the device could not keep the person's change to the held prompts, which then did not happen. */
+  dispatch: (msg: Msg) => boolean
   /** Dispatches the message `build` makes for a fresh request id, done once
    * the update says so. */
   request: (build: (request: string) => Msg) => Promise<void>
@@ -147,6 +156,8 @@ export function createChatRuntime(
   const waiters = new Map<string, { resolve: () => void; reject: (error: Error) => void }>()
   const leases = new Map<string, { resolve: (through: AcpChannel) => void; reject: (error: Error) => void }>()
   const apis = new Map<string, SessionsApi>()
+  /** Each session's latest send waiting on `beforePrompt`, which the next waits for. */
+  const sending = new Map<string, Promise<void>>()
   let requests = 0
   const log = actionLogEnabled(deps.storage, deps.dev ?? false) ? new ActionLog() : null
   if (log !== null) exposeActionLog(globalThis, log)
@@ -155,37 +166,57 @@ export function createChatRuntime(
     return { ...model, ...viewOf(get()) }
   }
 
-  function step(msg: Msg) {
+  /** Runs one step, unless it is the person's change to the held prompts and
+   * the file could not keep it: then nothing changes, and false says so. */
+  function step(msg: Msg): boolean {
     const before = current()
     const now = Date.now()
     const next = update(before, msg, worldOf(get()), now)
+    const saved = next.model.outbox === before.outbox || saveOutbox(before.outbox, next.model.outbox)
+    if (!saved && REFUSABLE.has(msg.type)) {
+      set({ outboxError: OUTBOX_UNSAVED })
+      return false
+    }
     model = next.model
-    if (next.model.outbox !== before.outbox) saveOutbox(before.outbox, next.model.outbox)
     log?.record(msg, next.effects, now)
     const changed = changedView(before, next.model)
     if (changed !== null) (set as (partial: Partial<AppState>, replace: false, action: string) => void)(changed, false, msg.type)
+    if (saved && REFUSABLE.has(msg.type) && get().outboxError !== null) set({ outboxError: null })
     for (const effect of next.effects) run(effect)
+    return true
   }
 
-  /** Writes the outbox before the page shows the change, when what it keeps changed. */
-  function saveOutbox(before: readonly OutboxEntry[], after: readonly OutboxEntry[]) {
-    if (deps.outbox === undefined || (before.length === after.length && before.every((entry, index) => entry.messageId === after[index]!.messageId))) return
+  /** Writes the outbox before the page shows the change, when what it keeps
+   * changed; false when the file could not keep it. */
+  function saveOutbox(before: readonly OutboxEntry[], after: readonly OutboxEntry[]): boolean {
+    const kept = (entry: OutboxEntry, other: OutboxEntry) => entry.messageId === other.messageId && mayHaveSent(entry) === mayHaveSent(other)
+    if (deps.outbox === undefined || (before.length === after.length && before.every((entry, index) => kept(entry, after[index]!)))) return true
     try {
       deps.outbox.write(outboxText(after))
+      return true
     } catch (error) {
       console.warn("Caudra could not save the prompts waiting to be sent", error)
+      return false
     }
   }
 
-  function dispatch(msg: Msg) {
+  /** Steps `msg` and what it dispatches; false when the step was refused. A
+   * message dispatched while a step runs waits its turn, and counts as taken. */
+  function dispatch(msg: Msg): boolean {
     queue.push(msg)
-    if (stepping) return
+    if (stepping) return true
     stepping = true
+    let taken = true
     try {
-      while (queue.length > 0) step(queue.shift()!)
+      while (queue.length > 0) {
+        const next = queue.shift()!
+        const stepped = step(next)
+        if (next === msg) taken = stepped
+      }
     } finally {
       stepping = false
     }
+    return taken
   }
 
   function sessions(target: InstanceTarget): SessionsApi {
@@ -296,6 +327,31 @@ export function createChatRuntime(
       .finally(() => open.delete(ask))
   }
 
+  /** Runs `send` after the session's sends before it, and for a prompt that is
+   * no steer after `beforePrompt`, waiting at most `BEFORE_PROMPT_WAIT_MS`. */
+  function inOrder(sessionId: string, steer: boolean, send: () => void) {
+    const before = deps.beforePrompt
+    if (before === undefined) return send()
+    const ready = (sending.get(sessionId) ?? Promise.resolve()).then(() => (steer ? undefined : capped(() => before(sessionId)))).then(send)
+    sending.set(sessionId, ready)
+    void ready.finally(() => {
+      if (sending.get(sessionId) === ready) sending.delete(sessionId)
+    })
+  }
+
+  function capped(work: () => Promise<void>): Promise<void> {
+    return new Promise((resolve) => {
+      const cancel = deps.setTimeout(resolve, BEFORE_PROMPT_WAIT_MS)
+      void Promise.resolve()
+        .then(work)
+        .catch((error: unknown) => console.warn("Caudra could not prepare the prompt", error))
+        .finally(() => {
+          cancel()
+          resolve()
+        })
+    })
+  }
+
   function settleWaiter<T>(table: Map<string, T>, id: string): T | undefined {
     const found = table.get(id)
     table.delete(id)
@@ -377,12 +433,15 @@ export function createChatRuntime(
         return
       case "Send": {
         const tag = { key: effect.key, channel: effect.channel, sessionId: effect.sessionId, promptId: effect.promptId, steer: effect.steer, queued: effect.delivery !== undefined || effect.planChoice !== undefined }
-        over(
-          effect.channel,
-          (through) => through.prompt(effect.sessionId, effect.promptId, effect.content, effect.steer, effect.messageId, effect.delivery, effect.planChoice),
-          (answered) => ({ type: "PromptAnswered", ...tag, stopReason: answered.stopReason }),
-          (error) => ({ type: "PromptFailed", ...tag, error })
-        )
+        inOrder(effect.sessionId, effect.steer, () => {
+          if (!channels.has(effect.channel)) dispatch({ type: "PromptUnsent", key: effect.key, channel: effect.channel, sessionId: effect.sessionId, promptId: effect.promptId })
+          over(
+            effect.channel,
+            (through) => through.prompt(effect.sessionId, effect.promptId, effect.content, effect.steer, effect.messageId, effect.delivery, effect.planChoice),
+            (answered) => ({ type: "PromptAnswered", ...tag, stopReason: answered.stopReason }),
+            (error) => ({ type: "PromptFailed", ...tag, error })
+          )
+        })
         return
       }
       case "CancelRun": {
@@ -536,6 +595,8 @@ export function createChatRuntime(
   api.subscribe((state, previous) => {
     if (state.nodeListing !== previous.nodeListing || state.statuses !== previous.statuses || state.connection !== previous.connection) {
       dispatch({ type: "WorldChanged" })
+    } else if (state.sessionControls !== previous.sessionControls && state.outbox.length > 0) {
+      dispatch({ type: "ControlsChanged" })
     }
   })
 

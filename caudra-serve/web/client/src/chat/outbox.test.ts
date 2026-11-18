@@ -31,6 +31,15 @@ test("the file keeps each prompt and its message id, waiting again", () => {
   expect(kept[0]!.draft.attachments).toHaveLength(1)
 })
 
+test("a prompt out when the file was written comes back as one that may have gone out, and one never sent does not", () => {
+  const kept = readOutbox(outboxText([entry("m1", [{ type: "text", text: TEXT }]), { ...entry("m2", [{ type: "text", text: TEXT }]), sentOn: null }]))
+
+  expect(kept.map((held) => [held.messageId, held.sentOn, held.uncertain])).toEqual([
+    ["m1", null, true],
+    ["m2", null, undefined],
+  ])
+})
+
 test.each([
   ["nothing", null],
   ["text that is not JSON", "{"],

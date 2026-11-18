@@ -3,9 +3,11 @@ import { expect, test } from "bun:test"
 import { OUTBOX_BYTES, OUTBOX_FULL, type StoredText } from "@/chat/outbox"
 import { emptySession } from "@/chat/reducer"
 import { createAppStore, sendRefusal, type AppStore } from "@/store"
+import { OUTBOX_UNSAVED } from "@/store/chat-runtime"
 import { TEST_PAGE } from "@/test/page"
 
 const SESSION = "s1"
+const DISK_FULL = "No space left on device"
 const PROMPT = "Fix the build."
 const IMAGE_BYTES = Math.floor(OUTBOX_BYTES / 4.4)
 
@@ -56,6 +58,43 @@ test("a prompt past what the outbox holds is refused and stays in the composer",
   expect(sendRefusal(store.getState(), SESSION, draft("5"))).toBe(OUTBOX_FULL)
   expect(store.getState().submitDraft(SESSION, draft("5"), "queue")).toBe(false)
   expect(store.getState().outbox).toHaveLength(4)
+})
+
+test("a prompt the device cannot save is not taken: it stays in the composer and the store says why", () => {
+  const file = memoryFile()
+  file.write = () => {
+    throw new Error(DISK_FULL)
+  }
+  const store = quietStore(file)
+  store.getState().openSaved({ ...emptySession(SESSION, "/proj"), readiness: "ready" })
+  store.getState().setDraft(SESSION, { text: PROMPT, attachments: [] })
+
+  expect(store.getState().submitDraft(SESSION, { text: PROMPT, attachments: [] }, "queue")).toBe(false)
+
+  expect(store.getState().outbox).toEqual([])
+  expect(store.getState().drafts[SESSION]?.text).toBe(PROMPT)
+  expect(store.getState().outboxError).toBe(OUTBOX_UNSAVED)
+})
+
+test.each(["editHeld", "cancelHeld"] as const)("%s the device cannot save keeps the waiting prompt, and the next saved change clears the error", (action) => {
+  const file = memoryFile()
+  const store = quietStore(file)
+  store.getState().openSaved({ ...emptySession(SESSION, "/proj"), readiness: "ready" })
+  store.getState().submitDraft(SESSION, { text: PROMPT, attachments: [] }, "queue")
+  const write = file.write
+  file.write = () => {
+    throw new Error(DISK_FULL)
+  }
+
+  store.getState()[action](store.getState().outbox[0]!.messageId)
+
+  expect(store.getState().outbox.map((entry) => entry.text)).toEqual([PROMPT])
+  expect(store.getState().drafts[SESSION]?.text).toBe("")
+  expect(store.getState().outboxError).toBe(OUTBOX_UNSAVED)
+  file.write = write
+  store.getState()[action](store.getState().outbox[0]!.messageId)
+  expect(store.getState().outbox).toEqual([])
+  expect(store.getState().outboxError).toBeNull()
 })
 
 test("Edit puts a waiting prompt back in the composer", () => {

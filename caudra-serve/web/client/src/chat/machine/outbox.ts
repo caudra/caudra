@@ -1,5 +1,6 @@
+import { PROMPT_RETRY_FEATURE } from "@/acp/meta"
 import type { OutboxEntry } from "@/chat/outbox"
-import type { Ctx } from "@/chat/machine/ctx"
+import { supports, type Ctx } from "@/chat/machine/ctx"
 
 /** Lets go of the held prompts `taken` matches: the server took them, or the person took them back. */
 export function settleOutbox(ctx: Ctx, taken: (entry: OutboxEntry) => boolean) {
@@ -7,11 +8,29 @@ export function settleOutbox(ctx: Ctx, taken: (entry: OutboxEntry) => boolean) {
 }
 
 /** Holds again the prompts that went out on a channel that closed before
- * the server took them, so the next channel sends them again. */
+ * the server took them, as ones that may have reached it: the next channel
+ * sends them again only to a session that runs a message id once. */
 export function requeueOutbox(ctx: Ctx, channel: number) {
   if (ctx.m.outbox.some((entry) => entry.sentOn === channel)) {
-    ctx.m.outbox = ctx.m.outbox.map((entry) => (entry.sentOn === channel ? { ...entry, sentOn: null } : entry))
+    ctx.m.outbox = ctx.m.outbox.map((entry) => (entry.sentOn === channel ? { ...entry, sentOn: null, uncertain: true } : entry))
   }
+}
+
+/** Changes the held prompt `messageId`, unless it is out now. */
+export function changeHeld(ctx: Ctx, messageId: string, change: (entry: OutboxEntry) => OutboxEntry) {
+  if (ctx.m.outbox.some((entry) => entry.messageId === messageId && entry.sentOn === null)) {
+    ctx.m.outbox = ctx.m.outbox.map((entry) => (entry.messageId === messageId && entry.sentOn === null ? change(entry) : entry))
+  }
+}
+
+/** `entry` known not to have reached its server. */
+export function certain({ uncertain: _, ...entry }: OutboxEntry): OutboxEntry {
+  return entry
+}
+
+/** Whether the session sends `entry` on its own: never sent, or sure to run it once. */
+export function sendsAlone(ctx: Ctx, entry: OutboxEntry): boolean {
+  return !entry.uncertain || supports(ctx, entry.sessionId, PROMPT_RETRY_FEATURE)
 }
 
 /** Forgets the held prompts of a session the page no longer shows. */

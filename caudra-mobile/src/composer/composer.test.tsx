@@ -1,5 +1,5 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
-import { act, fireEvent, render, screen } from "@testing-library/react-native"
+import { fireEvent, render, screen } from "@testing-library/react-native"
 import { getDocumentAsync } from "expo-document-picker"
 import { launchCameraAsync, launchImageLibraryAsync, requestCameraPermissionsAsync } from "expo-image-picker"
 
@@ -10,6 +10,7 @@ import type { ChatSession, Readiness } from "@/chat/types"
 import { ATTACHMENTS_TOO_LARGE, MAX_ATTACHMENTS, type Attachment } from "@/composer/draft"
 import { MENU_LABELS, NEXT_LABEL, SEND_DELIVERY, SEND_LABEL } from "@/composer/send-keys"
 import { featureNotice } from "@/connection/compatibility"
+import { MAY_HAVE_BEEN_SENT } from "@/headless/held-prompts"
 import { StoreContext, type AppState } from "@/store"
 import { Composer, LOCKED_TEXT } from "~/composer/composer"
 import { nativeNotifier } from "~/servers/notifier"
@@ -30,10 +31,10 @@ function session(readiness: Readiness, turn: ChatSession["turn"] = null): ChatSe
   return { ...emptySession(SESSION, null), readiness, turn }
 }
 
-async function renderComposer(shown: ChatSession, store = quietStore(), beforeSend?: () => Promise<void>) {
+async function renderComposer(shown: ChatSession, store = quietStore()) {
   await render(
     <StoreContext value={store}>
-      <Composer session={shown} ready={shown.readiness === "ready"} beforeSend={beforeSend} />
+      <Composer session={shown} ready={shown.readiness === "ready"} />
     </StoreContext>
   )
 }
@@ -82,22 +83,6 @@ test("Send hands the typed prompt to the store", async () => {
   expect(submitDraft).toHaveBeenCalledWith(SESSION, expect.objectContaining({ text: PROMPT }), SEND_DELIVERY.next)
 })
 
-test("Send follows the session for its live card before it hands the prompt over", async () => {
-  const store = quietStore()
-  const order: string[] = []
-  const submitDraft = jest.fn<AppState["submitDraft"]>(() => { order.push("submit"); return true })
-  store.setState({ submitDraft })
-  let followed: () => void = () => undefined
-  await renderComposer(session("ready"), store, () => new Promise<void>((resolve) => { order.push("follow"); followed = resolve }))
-
-  await fireEvent.changeText(screen.getByTestId("prompt"), PROMPT)
-  await fireEvent.press(screen.getByTestId("send"))
-  expect(order).toEqual(["follow"])
-  expect(screen.getByTestId("send")).toBeDisabled()
-  await act(async () => followed())
-  expect(order).toEqual(["follow", "submit"])
-})
-
 test("a prompt sent before the chat connects waits with Edit and Cancel, and Edit puts it back in the box", async () => {
   const store = quietStore()
   store.getState().openSaved({ ...emptySession(SESSION, "/repo"), readiness: "ready" })
@@ -113,6 +98,21 @@ test("a prompt sent before the chat connects waits with Edit and Cancel, and Edi
   expect(screen.queryByTestId("held-prompts")).toBeNull()
   expect(screen.getByTestId("prompt")).toHaveProp("value", PROMPT)
   expect(store.getState().outbox).toEqual([])
+})
+
+test("a prompt that may have gone out offers Resend and Cancel, and Resend lets it wait to go out", async () => {
+  const store = quietStore()
+  store.getState().openSaved({ ...emptySession(SESSION, "/repo"), readiness: "ready" })
+  const draft = { text: PROMPT, attachments: [] }
+  store.setState({ outbox: [{ sessionId: SESSION, promptId: "p1", messageId: "m1", text: PROMPT, content: [{ type: "text", text: PROMPT }], draft, createdAt: 1, sentOn: null, uncertain: true }] })
+  await renderComposer(store.getState().sessions[SESSION]!, store)
+
+  expect(screen.getByTestId("held-status")).toHaveTextContent(MAY_HAVE_BEEN_SENT)
+  expect(screen.queryByTestId("held-edit")).toBeNull()
+  await fireEvent.press(screen.getByTestId("held-resend"))
+  expect(screen.getByTestId("held-status")).toHaveTextContent(WAITS_FOR_CONNECTION)
+  expect(screen.getByTestId("held-edit")).toBeTruthy()
+  expect(store.getState().outbox[0]!.uncertain).toBeUndefined()
 })
 
 test("Cancel drops a waiting prompt", async () => {

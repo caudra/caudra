@@ -11,6 +11,8 @@ export interface OfflineState {
   saveSnapshot: () => void
   /** Shows the saved transcript of `sessionId` while nothing shows it, then loads it. False when none is saved. */
   openSavedCopy: (sessionId: string) => boolean
+  /** Drops the saved copy and the held prompts from memory, once the files that kept them are gone. */
+  forgetOffline: () => void
 }
 
 function readCopy(cache: StoredText | undefined): Snapshot | null {
@@ -42,5 +44,6 @@ export function createOfflineSlice(cache: StoredText | undefined): StateCreator<
       get().openSaved(saved)
       return true
     },
+    forgetOffline: () => set({ savedCopy: null, outbox: [] }),
   })
 }

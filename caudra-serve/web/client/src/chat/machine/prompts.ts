@@ -26,7 +26,7 @@ import {
   type Ctx,
 } from "@/chat/machine/ctx"
 import { kick } from "@/chat/machine/links"
-import { settleOutbox, turnTaken } from "@/chat/machine/outbox"
+import { certain, changeHeld, sendsAlone, settleOutbox, turnTaken } from "@/chat/machine/outbox"
 import { TRY_AGAIN, TRY_AGAIN_ATTEMPTS, tryAgainDelay } from "@/chat/machine/loads"
 
 /** The socket to a session that takes prompts, or null while it takes none. */
@@ -142,7 +142,18 @@ function sentPrompt(ctx: Ctx, msg: Extract<Msg, { type: "SentPrompt" }>) {
     emit(ctx, { type: "Send", ...over, sessionId: msg.sessionId, promptId: msg.promptId, messageId: msg.messageId, content: msg.content, steer: true })
     return
   }
-  const entry: OutboxEntry = { sessionId: msg.sessionId, promptId: msg.promptId, messageId: msg.messageId, text: msg.text, content: msg.content, draft, createdAt: ctx.now ?? 0, sentOn: null }
+  const entry: OutboxEntry = {
+    sessionId: msg.sessionId,
+    promptId: msg.promptId,
+    messageId: msg.messageId,
+    text: msg.text,
+    content: msg.content,
+    draft,
+    createdAt: ctx.now ?? 0,
+    sentOn: null,
+    cwd: session.cwd,
+    ...defined({ node: session.node, instance: session.instance }),
+  }
   const first = !ctx.m.outbox.some((held) => held.sessionId === msg.sessionId)
   ctx.m.outbox = [...ctx.m.outbox, entry]
   if (over !== null && first) sendHeld(ctx, entry, over)
@@ -151,7 +162,7 @@ function sentPrompt(ctx: Ctx, msg: Extract<Msg, { type: "SentPrompt" }>) {
 /** Sends a prompt the outbox holds, as the session's next prompt. */
 function sendHeld(ctx: Ctx, entry: OutboxEntry, over: { key: string; channel: number }) {
   const { sessionId, promptId, messageId, text, content, draft } = entry
-  ctx.m.outbox = ctx.m.outbox.map((held) => (held === entry ? { ...held, sentOn: over.channel } : held))
+  ctx.m.outbox = ctx.m.outbox.map((held) => (held === entry ? { ...certain(held), sentOn: over.channel } : held))
   ctx.m.sent = { ...ctx.m.sent, [messageId]: true }
   hold(ctx, sessionId, promptId, { messageId, prompt: { content, steer: false, draft } })
   enqueue(ctx, sessionId, { type: "prompt-sent", promptId, messageId, text, content })
@@ -160,7 +171,9 @@ function sendHeld(ctx: Ctx, entry: OutboxEntry, over: { key: string; channel: nu
 }
 
 /** Sends each session's oldest held prompt, once the session takes prompts,
- * runs nothing, and none of its prompts is out unanswered. */
+ * runs nothing, and none of its prompts is out unanswered. One that may have
+ * reached a session that could run it twice waits for the person, and those
+ * after it with it. */
 export function drainOutbox(ctx: Ctx) {
   const seen = new Set<string>()
   for (const entry of ctx.m.outbox) {
@@ -168,7 +181,7 @@ export function drainOutbox(ctx: Ctx) {
     seen.add(entry.sessionId)
     const session = ctx.m.sessions[entry.sessionId]
     const over = entry.sentOn === null && session !== undefined ? readyOver(ctx, entry.sessionId) : null
-    if (over === null || promptDefers(session!.turn !== null, ctx.world.sessionControls[entry.sessionId]?.queue ?? null)) continue
+    if (over === null || !sendsAlone(ctx, entry) || promptDefers(session!.turn !== null, ctx.world.sessionControls[entry.sessionId]?.queue ?? null)) continue
     sendHeld(ctx, entry, over)
   }
 }
@@ -282,6 +295,14 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
     case "CancelledHeld":
       takeBack(ctx, msg.messageId, false)
       return true
+    case "ResentHeld":
+      changeHeld(ctx, msg.messageId, certain)
+      return true
+    case "PromptUnsent": {
+      const unsent = (entry: OutboxEntry) => entry.promptId === msg.promptId && (entry.sentOn === null || entry.sentOn === msg.channel)
+      if (ctx.m.outbox.some(unsent)) ctx.m.outbox = ctx.m.outbox.map((entry) => (unsent(entry) ? { ...certain(entry), sentOn: null } : entry))
+      return true
+    }
     case "KeptEditing":
       answered(ctx, msg.sessionId)
       return true

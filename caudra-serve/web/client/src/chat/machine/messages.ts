@@ -52,6 +52,8 @@ export type Intent =
   /** Edit on a prompt waiting to go out: it waits no more, and its draft goes back to the composer. */
   | { type: "EditedHeld"; messageId: string }
   | { type: "CancelledHeld"; messageId: string }
+  /** Resend on a prompt that may have reached a session that could run it twice: the person says it did not. */
+  | { type: "ResentHeld"; messageId: string }
   /** Shows a session as the app saved it, until its load replaces what it shows. */
   | { type: "OpenedSaved"; session: ChatSession }
   | { type: "QueuedPrompt"; sessionId: string; messageId: string; content: ContentBlock[]; delivery: QueuedDelivery; draft?: Draft }
@@ -76,6 +78,8 @@ export type Intent =
   | { type: "TookLease"; lease: string; target: InstanceTarget }
   | { type: "ReleasedLease"; lease: string }
   | { type: "WorldChanged" }
+  /** The sessions' controls changed, which may let a held prompt go: its session's queue emptied, or its features arrived. */
+  | { type: "ControlsChanged" }
 
 /** What a socket tells of itself. */
 export type SocketMsg =
@@ -125,6 +129,8 @@ export type Result =
   | { type: "BackoffElapsed"; restoration: number }
   | (Over & { type: "PromptAnswered"; sessionId: string; promptId: string; steer: boolean; queued: boolean; stopReason: string })
   | (Over & { type: "PromptFailed"; sessionId: string; promptId: string; steer: boolean; queued: boolean; error: Failure })
+  /** The channel closed before the prompt was written to it, so the server never saw it; its failure follows. */
+  | (Over & { type: "PromptUnsent"; sessionId: string; promptId: string })
   | (Over & { type: "CancelAnswered"; sessionId: string; outcome: CancelOutcome | null })
   | (Over & { type: "CancelFailed"; sessionId: string; error: Failure })
   | { type: "NewSessionAnswered"; request: string; sessionId: string; configOptions: SessionConfigOption[]; meta: unknown }

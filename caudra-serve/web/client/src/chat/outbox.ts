@@ -2,6 +2,7 @@ import type { ContentBlock } from "@agentclientprotocol/sdk"
 import { z } from "zod"
 
 import { byteLength, draftFromBlocks, type Draft } from "@/composer/draft"
+import { nodeIdSchema, type NodeId } from "@/lib/node"
 
 /** What all of one server's held prompts may weigh, images included. */
 export const OUTBOX_BYTES = 20 * 1024 * 1024
@@ -29,6 +30,13 @@ export interface OutboxEntry {
   createdAt: number
   /** The channel it went out on, until the server takes it. Null while it waits. */
   sentOn: number | null
+  /** It went out, but the connection closed before the server confirmed it.
+   * Only a session that runs a message id once sends it again on its own. */
+  uncertain?: true
+  /** Where its session lives, so a fresh start can load the session to send it. */
+  cwd?: string | null
+  node?: NodeId
+  instance?: string
 }
 
 const storedSchema = z.object({
@@ -41,9 +49,18 @@ const storedSchema = z.object({
       text: z.string(),
       content: z.array(z.looseObject({ type: z.string() })),
       createdAt: z.number(),
+      sent: z.literal(true).optional(),
+      cwd: z.string().nullable().optional(),
+      node: nodeIdSchema.optional(),
+      instance: z.string().optional(),
     })
   ),
 })
+
+/** Whether `entry` may have reached its server: it is out, or was when its connection closed. */
+export function mayHaveSent(entry: OutboxEntry): boolean {
+  return entry.sentOn !== null || entry.uncertain === true
+}
 
 function bytesOf(content: readonly ContentBlock[]): number {
   return byteLength(JSON.stringify(content))
@@ -60,20 +77,25 @@ export function waitingIn(outbox: readonly OutboxEntry[], sessionId: string): Ou
   return outbox.filter((entry) => entry.sessionId === sessionId && entry.sentOn === null)
 }
 
-/** `outbox` as the file keeps it: no channel, and no draft, which the content gives back. */
+/** `outbox` as the file keeps it: no channel, only whether it may have gone
+ * out, and no draft, which the content gives back. */
 export function outboxText(outbox: readonly OutboxEntry[]): string {
-  const prompts = outbox.map(({ sessionId, promptId, messageId, text, content, createdAt }) => ({ sessionId, promptId, messageId, text, content, createdAt }))
+  const prompts = outbox.map((entry) => {
+    const { sessionId, promptId, messageId, text, content, createdAt, cwd, node, instance } = entry
+    return { sessionId, promptId, messageId, text, content, createdAt, ...(mayHaveSent(entry) && { sent: true }), cwd, node, instance }
+  })
   return JSON.stringify({ version: OUTBOX_VERSION, prompts })
 }
 
-/** The prompts a file kept, waiting again; none when it holds nothing this build reads. */
+/** The prompts a file kept, waiting again, those that may have gone out
+ * marked uncertain; none when it holds nothing this build reads. */
 export function readOutbox(text: string | null): OutboxEntry[] {
   if (text === null) return []
   try {
     const { prompts } = storedSchema.parse(JSON.parse(text))
-    return prompts.map((prompt) => {
+    return prompts.map(({ sent, ...prompt }) => {
       const content = prompt.content as ContentBlock[]
-      return { ...prompt, content, draft: draftFromBlocks(content), sentOn: null }
+      return { ...prompt, content, draft: draftFromBlocks(content), sentOn: null, ...(sent && { uncertain: true as const }) }
     })
   } catch {
     return []
