@@ -1266,6 +1266,7 @@ mod tests {
     fn database() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(&full_schema()).unwrap();
+        connection.execute_batch(agents_downgrade!()).unwrap();
         connection.execute_batch(mail_ingress_downgrade!()).unwrap();
         connection.execute_batch(mail_downgrade!()).unwrap();
         connection.execute_batch(prefixed_ids_downgrade!()).unwrap();

@@ -5,6 +5,7 @@
 #[path = "sessions/account_switches.rs"]
 pub mod account_switches;
 pub mod accounts;
+pub mod agents;
 pub mod auth;
 #[path = "sessions/automation.rs"]
 pub mod automation;
@@ -38,6 +39,7 @@ pub mod local_documents;
 pub mod log;
 pub mod mail;
 pub mod mail_ingress;
+pub mod mail_journal;
 pub mod mcp_trust;
 pub mod media;
 pub mod memory_journal;

@@ -1,0 +1,1321 @@
+//! Hub agents: permanent `agt_` identities pinned to a node, the aliases that
+//! name them, the definitions persistent agents wake with, and the
+//! conversation each persistent agent is bound to.
+//!
+//! An alias binds one agent per generation. Retiring it leaves a tombstone
+//! that keeps the old agent id forever, so a recycled name never receives
+//! someone else's mail. Only an explicit reclaim naming the old and the new
+//! agent binds the name again, and mail to a reclaimed name must name the
+//! agent id.
+
+use std::fmt;
+use std::num::NonZeroU32;
+use std::str::FromStr;
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::StateDir;
+use crate::id::{AgentId, SessionId};
+use crate::sessions::{SessionDatabase, SessionError, from_i64, from_i64_usize, to_i64};
+use crate::workflow::{UnknownVariant, parse_column, text_enum};
+
+/// Schema 59: identities split from their aliases, definition revisions and
+/// conversation bindings. Every `mail_agents` pin becomes a non-persistent
+/// registration bound to its alias at generation 1.
+pub(crate) const TABLES: &str = r#"
+CREATE TABLE agents (
+    agent_id   TEXT PRIMARY KEY,
+    node       TEXT NOT NULL,
+    origin_hub TEXT NOT NULL,
+    persistent INTEGER NOT NULL CHECK (persistent IN (0, 1)),
+    generated  INTEGER NOT NULL CHECK (generated IN (0, 1)),
+    lifecycle  TEXT NOT NULL CHECK (lifecycle IN ('active', 'paused', 'retired')),
+    created_ms INTEGER NOT NULL,
+    seen_ms    INTEGER NOT NULL
+) STRICT;
+CREATE INDEX agents_persistent ON agents(created_ms, agent_id) WHERE persistent = 1;
+CREATE TABLE agent_aliases (
+    alias             TEXT NOT NULL,
+    generation        INTEGER NOT NULL CHECK (generation >= 1),
+    agent_id          TEXT NOT NULL REFERENCES agents(agent_id),
+    requires_agent_id INTEGER NOT NULL CHECK (requires_agent_id IN (0, 1)),
+    bound_ms          INTEGER NOT NULL,
+    retired_ms        INTEGER,
+    PRIMARY KEY (alias, generation)
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX agent_aliases_live ON agent_aliases(alias) WHERE retired_ms IS NULL;
+CREATE UNIQUE INDEX agent_aliases_live_agent ON agent_aliases(agent_id) WHERE retired_ms IS NULL;
+CREATE INDEX agent_aliases_tombstones ON agent_aliases(agent_id) WHERE retired_ms IS NOT NULL;
+CREATE TABLE agent_revisions (
+    agent_id           TEXT NOT NULL REFERENCES agents(agent_id),
+    revision           INTEGER NOT NULL CHECK (revision >= 1),
+    cwd                TEXT NOT NULL,
+    model              TEXT,
+    profile            TEXT,
+    mode               TEXT NOT NULL,
+    inbound_policy     TEXT NOT NULL,
+    permission_ceiling TEXT NOT NULL,
+    enabled            INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    max_concurrent     INTEGER NOT NULL CHECK (max_concurrent >= 1),
+    wakes_per_hour     INTEGER NOT NULL CHECK (wakes_per_hour >= 1),
+    budget             TEXT,
+    created_ms         INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, revision)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE agent_conversations (
+    agent_id   TEXT PRIMARY KEY REFERENCES agents(agent_id),
+    session_id TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation >= 1),
+    bound_ms   INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+INSERT INTO agents
+    (agent_id, node, origin_hub, persistent, generated, lifecycle, created_ms, seen_ms)
+    SELECT agent_id, node, origin_hub, 0, generated, 'active', created_ms, seen_ms
+    FROM mail_agents;
+INSERT INTO agent_aliases
+    (alias, generation, agent_id, requires_agent_id, bound_ms, retired_ms)
+    SELECT alias, 1, agent_id, 0, created_ms, NULL FROM mail_agents;
+"#;
+
+pub const MAX_ALIAS_BYTES: usize = 64;
+/// Persistent agents that are not retired. Retired ones keep their records.
+pub const MAX_PERSISTENT_AGENTS: usize = 256;
+/// Revisions kept per agent; older ones are dropped as new ones land.
+pub const MAX_REVISIONS: u32 = 50;
+pub const MAX_CWD_BYTES: usize = 4096;
+/// Bound on every short definition field: model, profile, mode, inbound
+/// policy, permission ceiling.
+pub const MAX_DEFINITION_FIELD_BYTES: usize = 256;
+pub const MAX_BUDGET_BYTES: usize = 16 * 1024;
+
+const AGENT_COLUMNS: &str =
+    "agent_id, node, origin_hub, persistent, generated, lifecycle, created_ms, seen_ms";
+const ALIAS_COLUMNS: &str = "alias, generation, agent_id, requires_agent_id, bound_ms, retired_ms";
+const REVISION_COLUMNS: &str = "agent_id, revision, cwd, model, profile, mode, inbound_policy, \
+     permission_ceiling, enabled, max_concurrent, wakes_per_hour, budget, created_ms";
+const AGENT_ID_FIELD: &str = "agent_id";
+const LIFECYCLE_FIELD: &str = "agents.lifecycle";
+const TIME_FIELD: &str = "agent time";
+const GENERATION_FIELD: &str = "agent generation";
+const WAKE_FIELD: &str = "agent_revisions wake limit";
+const BUDGET_FIELD: &str = "agent_revisions.budget";
+const SESSION_FIELD: &str = "agent_conversations.session_id";
+const PERSISTENT_FIELD: &str = "persistent agent count";
+const EMPTY_ALIAS: &str = "alias is empty";
+const LONG_ALIAS: &str = "alias is too long";
+const RELATIVE_CWD: &str = "cwd must be an absolute path on the agent's node";
+const LONG_CWD: &str = "cwd is too long";
+const LONG_FIELD: &str = "a definition field is too long";
+const EMPTY_FIELD: &str = "mode, inbound policy and permission ceiling must be set";
+const BUDGET_NOT_OBJECT: &str = "budget policy must be a JSON object";
+const LONG_BUDGET: &str = "budget policy is too large";
+
+// `paused` stops wakes while mail still queues. `retired` is terminal: the
+// agent never wakes or changes again and its alias is a tombstone.
+text_enum! {
+    Lifecycle as "agent lifecycle" {
+        Active = "active",
+        Paused = "paused",
+        Retired = "retired",
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    #[error(transparent)]
+    Session(#[from] SessionError),
+    #[error("agent {0} is not registered")]
+    UnknownAgent(AgentId),
+    #[error("agent {0} is already registered")]
+    AgentExists(AgentId),
+    #[error("agent {0} is retired")]
+    AgentRetired(AgentId),
+    #[error("agent {0} is not persistent")]
+    NotPersistent(AgentId),
+    #[error("agent {0} is already persistent")]
+    AlreadyPersistent(AgentId),
+    #[error("{maximum} persistent agents exist already")]
+    TooManyAgents { maximum: usize },
+    #[error("alias {0:?} is bound to another agent")]
+    AliasTaken(String),
+    #[error("alias {0:?} is retired; reclaim it naming its last agent")]
+    AliasRetired(String),
+    #[error("alias {0:?} is live; retire it before reclaiming it")]
+    AliasLive(String),
+    #[error("alias {0:?} is not bound")]
+    UnknownAlias(String),
+    #[error("alias {alias:?} was last bound to {actual}, not {expected}")]
+    ReclaimMismatch {
+        alias: String,
+        expected: AgentId,
+        actual: AgentId,
+    },
+    #[error("agent {0} already answers to a live alias")]
+    AgentHasAlias(AgentId),
+    #[error("invalid alias: {0}")]
+    InvalidAlias(&'static str),
+    #[error("invalid agent definition: {0}")]
+    InvalidDefinition(&'static str),
+    #[error("definition revision {current} is current, not {expected}")]
+    RevisionConflict { expected: u32, current: u32 },
+    #[error("conversation binding generation {current:?} is current, not {expected:?}")]
+    StaleGeneration {
+        expected: Option<u64>,
+        current: Option<ConversationBinding>,
+    },
+}
+
+impl From<rusqlite::Error> for AgentError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Session(error.into())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agent {
+    pub id: AgentId,
+    /// The node id the hub attests for the machine this agent runs on.
+    pub node: String,
+    pub origin_hub: String,
+    /// Persistent agents have a definition and wake on mail; the others are
+    /// registrations of a live session's name.
+    pub persistent: bool,
+    pub generated: bool,
+    pub lifecycle: Lifecycle,
+    pub created_ms: u64,
+    pub seen_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAgent {
+    pub id: AgentId,
+    pub node: String,
+    pub origin_hub: String,
+    pub generated: bool,
+    pub created_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AliasBinding {
+    pub alias: String,
+    pub generation: u32,
+    pub agent: AgentId,
+    /// Set on a reclaimed alias: mail must name the agent id, never only the
+    /// bare alias, since senders may still mean the retired agent.
+    pub requires_agent_id: bool,
+    pub bound_ms: u64,
+    /// When the binding became a tombstone.
+    pub retired_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolution {
+    Agent {
+        agent: Agent,
+        binding: AliasBinding,
+    },
+    /// The alias, or the named agent's binding of it, is a tombstone.
+    Retired {
+        agent: AgentId,
+    },
+    /// A bare alias that was reclaimed: the sender must name the agent id.
+    RequiresAgentId,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeLimits {
+    pub max_concurrent: NonZeroU32,
+    pub per_hour: NonZeroU32,
+}
+
+/// What a persistent agent wakes as. Policy fields are the names the agent
+/// crate parses; storage only bounds them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentDefinition {
+    /// Absolute on the agent's node, which may run another OS than the hub.
+    pub cwd: String,
+    /// `None` takes the node's default model.
+    pub model: Option<String>,
+    pub profile: Option<String>,
+    pub mode: String,
+    pub inbound_policy: String,
+    pub permission_ceiling: String,
+    pub enabled: bool,
+    pub wake: WakeLimits,
+    /// Phase 4 budget policy, a JSON object.
+    pub budget: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Revision {
+    pub agent: AgentId,
+    pub revision: u32,
+    pub definition: AgentDefinition,
+    pub created_ms: u64,
+}
+
+/// The conversation a persistent agent wakes into. Every bind raises the
+/// generation, which fences any instance opened under an older one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationBinding {
+    pub agent: AgentId,
+    pub session: SessionId,
+    pub generation: u64,
+    pub bound_ms: u64,
+}
+
+/// Synchronous operations; callers must keep database work off async executors.
+pub struct AgentRegistry {
+    database: SessionDatabase,
+}
+
+impl AgentRegistry {
+    pub fn open(state: &StateDir) -> Result<Self, AgentError> {
+        Ok(Self {
+            database: SessionDatabase::open_state(state)?,
+        })
+    }
+
+    /// Registers a non-persistent agent with no alias.
+    pub fn register(&mut self, agent: &NewAgent) -> Result<(), AgentError> {
+        let transaction = self.immediate()?;
+        register_on(&transaction, agent)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn agent(&self, id: &AgentId) -> Result<Option<Agent>, AgentError> {
+        agent_on(self.database.connection(), id)
+    }
+
+    /// Persistent agents that are not retired, oldest first.
+    pub fn persistent_agents(&self) -> Result<Vec<Agent>, AgentError> {
+        let mut statement = self.database.connection().prepare_cached(&format!(
+            "SELECT {AGENT_COLUMNS} FROM agents
+             WHERE persistent = 1 AND lifecycle <> 'retired' ORDER BY created_ms, agent_id"
+        ))?;
+        let mut rows = statement.query([])?;
+        let mut agents = Vec::new();
+        while let Some(row) = rows.next()? {
+            agents.push(agent_row(row)?);
+        }
+        Ok(agents)
+    }
+
+    /// Retiring is terminal and turns the agent's live alias into a tombstone.
+    pub fn set_lifecycle(
+        &mut self,
+        id: &AgentId,
+        lifecycle: Lifecycle,
+        now_ms: u64,
+    ) -> Result<(), AgentError> {
+        let transaction = self.immediate()?;
+        live_agent(&transaction, id)?;
+        transaction.execute(
+            "UPDATE agents SET lifecycle = ?2 WHERE agent_id = ?1",
+            params![id.to_string(), lifecycle.as_str()],
+        )?;
+        if lifecycle == Lifecycle::Retired {
+            transaction.execute(
+                "UPDATE agent_aliases SET retired_ms = ?2 WHERE agent_id = ?1 AND retired_ms IS NULL",
+                params![id.to_string(), to_i64(now_ms, TIME_FIELD)?],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Registers a persistent agent under `alias` with `definition` as
+    /// revision 1, all or nothing.
+    pub fn create(
+        &mut self,
+        agent: &NewAgent,
+        alias: &str,
+        definition: &AgentDefinition,
+        now_ms: u64,
+    ) -> Result<Revision, AgentError> {
+        validate(definition)?;
+        let transaction = self.immediate()?;
+        register_on(&transaction, agent)?;
+        bind_on(&transaction, alias, &agent.id, now_ms)?;
+        let revision = promote_on(&transaction, &agent.id, definition, now_ms)?;
+        transaction.commit()?;
+        Ok(revision)
+    }
+
+    /// Makes a registered agent persistent with `definition` as revision 1.
+    pub fn promote(
+        &mut self,
+        id: &AgentId,
+        definition: &AgentDefinition,
+        now_ms: u64,
+    ) -> Result<Revision, AgentError> {
+        validate(definition)?;
+        let transaction = self.immediate()?;
+        live_agent(&transaction, id)?;
+        let revision = promote_on(&transaction, id, definition, now_ms)?;
+        transaction.commit()?;
+        Ok(revision)
+    }
+
+    /// Stores `definition` as the revision after `expected`, refusing with
+    /// [`AgentError::RevisionConflict`] when another write landed first.
+    pub fn update(
+        &mut self,
+        id: &AgentId,
+        expected: u32,
+        definition: &AgentDefinition,
+        now_ms: u64,
+    ) -> Result<Revision, AgentError> {
+        validate(definition)?;
+        let transaction = self.immediate()?;
+        if !live_agent(&transaction, id)?.persistent {
+            return Err(AgentError::NotPersistent(*id));
+        }
+        let current = current_revision(&transaction, id)?.unwrap_or_default();
+        if current != expected {
+            return Err(AgentError::RevisionConflict { expected, current });
+        }
+        let revision = insert_revision(&transaction, id, current + 1, definition, now_ms)?;
+        transaction.commit()?;
+        Ok(revision)
+    }
+
+    pub fn current(&self, id: &AgentId) -> Result<Option<Revision>, AgentError> {
+        Ok(self.history(id, 1)?.pop())
+    }
+
+    /// Up to `limit` of the kept revisions, newest first.
+    pub fn history(&self, id: &AgentId, limit: usize) -> Result<Vec<Revision>, AgentError> {
+        let mut statement = self.database.connection().prepare_cached(&format!(
+            "SELECT {REVISION_COLUMNS} FROM agent_revisions
+             WHERE agent_id = ?1 ORDER BY revision DESC LIMIT ?2"
+        ))?;
+        let limit = u32::try_from(limit).map_or(MAX_REVISIONS, |limit| limit.min(MAX_REVISIONS));
+        let mut rows = statement.query(params![id.to_string(), limit])?;
+        let mut revisions = Vec::new();
+        while let Some(row) = rows.next()? {
+            revisions.push(revision_row(row)?);
+        }
+        Ok(revisions)
+    }
+
+    /// Binds a never-used alias. A live or retired alias refuses.
+    pub fn bind_alias(
+        &mut self,
+        alias: &str,
+        agent: &AgentId,
+        now_ms: u64,
+    ) -> Result<AliasBinding, AgentError> {
+        let transaction = self.immediate()?;
+        live_agent(&transaction, agent)?;
+        let binding = bind_on(&transaction, alias, agent, now_ms)?;
+        transaction.commit()?;
+        Ok(binding)
+    }
+
+    /// Turns `alias`'s live binding into a permanent tombstone.
+    pub fn retire_alias(&mut self, alias: &str, now_ms: u64) -> Result<AliasBinding, AgentError> {
+        let transaction = self.immediate()?;
+        let binding = match latest_binding(&transaction, alias)? {
+            Some(binding) if binding.retired_ms.is_none() => binding,
+            Some(_) => return Err(AgentError::AliasRetired(alias.to_owned())),
+            None => return Err(AgentError::UnknownAlias(alias.to_owned())),
+        };
+        transaction.execute(
+            "UPDATE agent_aliases SET retired_ms = ?3 WHERE alias = ?1 AND generation = ?2",
+            params![alias, binding.generation, to_i64(now_ms, TIME_FIELD)?],
+        )?;
+        transaction.commit()?;
+        Ok(AliasBinding {
+            retired_ms: Some(now_ms),
+            ..binding
+        })
+    }
+
+    /// Binds a retired alias to `new`, as the owner's explicit choice. The
+    /// tombstone must name `old`. The new generation takes mail only when
+    /// the sender names `new`'s id.
+    pub fn reclaim_alias(
+        &mut self,
+        alias: &str,
+        old: &AgentId,
+        new: &AgentId,
+        now_ms: u64,
+    ) -> Result<AliasBinding, AgentError> {
+        let transaction = self.immediate()?;
+        let tombstone = match latest_binding(&transaction, alias)? {
+            Some(binding) if binding.retired_ms.is_none() => {
+                return Err(AgentError::AliasLive(alias.to_owned()));
+            }
+            Some(binding) => binding,
+            None => return Err(AgentError::UnknownAlias(alias.to_owned())),
+        };
+        if tombstone.agent != *old || old == new {
+            return Err(AgentError::ReclaimMismatch {
+                alias: alias.to_owned(),
+                expected: *old,
+                actual: tombstone.agent,
+            });
+        }
+        live_agent(&transaction, new)?;
+        let binding = AliasBinding {
+            alias: alias.to_owned(),
+            generation: tombstone.generation + 1,
+            agent: *new,
+            requires_agent_id: true,
+            bound_ms: now_ms,
+            retired_ms: None,
+        };
+        insert_binding(&transaction, &binding)?;
+        transaction.commit()?;
+        Ok(binding)
+    }
+
+    /// What mail to `alias` reaches, optionally naming the agent id the
+    /// sender means.
+    pub fn resolve(&self, alias: &str, agent: Option<&AgentId>) -> Result<Resolution, AgentError> {
+        let connection = self.database.connection();
+        let binding = match agent {
+            Some(agent) => connection
+                .query_row(
+                    &format!(
+                        "SELECT {ALIAS_COLUMNS} FROM agent_aliases
+                         WHERE alias = ?1 AND agent_id = ?2 ORDER BY generation DESC LIMIT 1"
+                    ),
+                    params![alias, agent.to_string()],
+                    |row| Ok(alias_row(row)),
+                )
+                .optional()?
+                .transpose()?,
+            None => latest_binding(connection, alias)?,
+        };
+        let Some(binding) = binding else {
+            return Ok(Resolution::Unknown);
+        };
+        if binding.retired_ms.is_some() {
+            return Ok(Resolution::Retired {
+                agent: binding.agent,
+            });
+        }
+        if binding.requires_agent_id && agent.is_none() {
+            return Ok(Resolution::RequiresAgentId);
+        }
+        let agent =
+            agent_on(connection, &binding.agent)?.ok_or(AgentError::UnknownAgent(binding.agent))?;
+        Ok(Resolution::Agent { agent, binding })
+    }
+
+    /// `agent`'s live alias.
+    pub fn alias_of(&self, agent: &AgentId) -> Result<Option<AliasBinding>, AgentError> {
+        self.database
+            .connection()
+            .query_row(
+                &format!(
+                    "SELECT {ALIAS_COLUMNS} FROM agent_aliases
+                     WHERE agent_id = ?1 AND retired_ms IS NULL"
+                ),
+                [agent.to_string()],
+                |row| Ok(alias_row(row)),
+            )
+            .optional()?
+            .transpose()
+            .map_err(AgentError::from)
+    }
+
+    /// Binds `agent` to `session` when the current generation is `expected`
+    /// (`None`: never bound), answering the binding with the next generation.
+    /// Rebinding the same session still raises it, fencing the instance that
+    /// held the older one.
+    pub fn bind_conversation(
+        &mut self,
+        agent: &AgentId,
+        session: &SessionId,
+        expected: Option<u64>,
+        now_ms: u64,
+    ) -> Result<ConversationBinding, AgentError> {
+        let transaction = self.immediate()?;
+        if !live_agent(&transaction, agent)?.persistent {
+            return Err(AgentError::NotPersistent(*agent));
+        }
+        let current = conversation_on(&transaction, agent)?;
+        if current.as_ref().map(|binding| binding.generation) != expected {
+            return Err(AgentError::StaleGeneration { expected, current });
+        }
+        let binding = ConversationBinding {
+            agent: *agent,
+            session: *session,
+            generation: expected.map_or(1, |generation| generation + 1),
+            bound_ms: now_ms,
+        };
+        transaction.execute(
+            "INSERT INTO agent_conversations (agent_id, session_id, generation, bound_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (agent_id) DO UPDATE SET session_id = excluded.session_id,
+                 generation = excluded.generation, bound_ms = excluded.bound_ms",
+            params![
+                agent.to_string(),
+                session.to_string(),
+                to_i64(binding.generation, GENERATION_FIELD)?,
+                to_i64(now_ms, TIME_FIELD)?,
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(binding)
+    }
+
+    pub fn conversation(&self, agent: &AgentId) -> Result<Option<ConversationBinding>, AgentError> {
+        conversation_on(self.database.connection(), agent)
+    }
+
+    fn immediate(&mut self) -> Result<Transaction<'_>, AgentError> {
+        Ok(self
+            .database
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+}
+
+pub(crate) fn register_on(connection: &Connection, agent: &NewAgent) -> Result<(), AgentError> {
+    let inserted = connection.execute(
+        "INSERT INTO agents
+         (agent_id, node, origin_hub, persistent, generated, lifecycle, created_ms, seen_ms)
+         VALUES (?1, ?2, ?3, 0, ?4, 'active', ?5, ?5) ON CONFLICT (agent_id) DO NOTHING",
+        params![
+            agent.id.to_string(),
+            agent.node,
+            agent.origin_hub,
+            agent.generated,
+            to_i64(agent.created_ms, TIME_FIELD)?,
+        ],
+    )?;
+    if inserted == 0 {
+        return Err(AgentError::AgentExists(agent.id));
+    }
+    Ok(())
+}
+
+/// Binds an alias no generation ever used to `agent`.
+pub(crate) fn bind_on(
+    connection: &Connection,
+    alias: &str,
+    agent: &AgentId,
+    now_ms: u64,
+) -> Result<AliasBinding, AgentError> {
+    validate_alias(alias)?;
+    match latest_binding(connection, alias)? {
+        Some(binding) if binding.retired_ms.is_none() => {
+            return Err(AgentError::AliasTaken(alias.to_owned()));
+        }
+        Some(_) => return Err(AgentError::AliasRetired(alias.to_owned())),
+        None => {}
+    }
+    let binding = AliasBinding {
+        alias: alias.to_owned(),
+        generation: 1,
+        agent: *agent,
+        requires_agent_id: false,
+        bound_ms: now_ms,
+        retired_ms: None,
+    };
+    insert_binding(connection, &binding)?;
+    Ok(binding)
+}
+
+/// The newest generation of `alias`, live or a tombstone.
+pub(crate) fn latest_binding(
+    connection: &Connection,
+    alias: &str,
+) -> Result<Option<AliasBinding>, AgentError> {
+    connection
+        .query_row(
+            &format!(
+                "SELECT {ALIAS_COLUMNS} FROM agent_aliases
+                 WHERE alias = ?1 ORDER BY generation DESC LIMIT 1"
+            ),
+            [alias],
+            |row| Ok(alias_row(row)),
+        )
+        .optional()?
+        .transpose()
+        .map_err(AgentError::from)
+}
+
+pub(crate) fn agent_id(row: &Row<'_>, column: usize) -> Result<AgentId, SessionError> {
+    let value: String = row.get(column)?;
+    value
+        .parse()
+        .map_err(|error| SessionError::CorruptDatabaseValue {
+            field: AGENT_ID_FIELD,
+            reason: format!("{error}"),
+        })
+}
+
+fn validate_alias(alias: &str) -> Result<(), AgentError> {
+    if alias.is_empty() {
+        return Err(AgentError::InvalidAlias(EMPTY_ALIAS));
+    }
+    if alias.len() > MAX_ALIAS_BYTES {
+        return Err(AgentError::InvalidAlias(LONG_ALIAS));
+    }
+    Ok(())
+}
+
+fn insert_binding(connection: &Connection, binding: &AliasBinding) -> Result<(), AgentError> {
+    let has_alias = connection
+        .query_row(
+            "SELECT 1 FROM agent_aliases WHERE agent_id = ?1 AND retired_ms IS NULL",
+            [binding.agent.to_string()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if has_alias {
+        return Err(AgentError::AgentHasAlias(binding.agent));
+    }
+    connection.execute(
+        "INSERT INTO agent_aliases
+         (alias, generation, agent_id, requires_agent_id, bound_ms, retired_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+        params![
+            binding.alias,
+            binding.generation,
+            binding.agent.to_string(),
+            binding.requires_agent_id,
+            to_i64(binding.bound_ms, TIME_FIELD)?,
+        ],
+    )?;
+    Ok(())
+}
+
+fn agent_on(connection: &Connection, id: &AgentId) -> Result<Option<Agent>, AgentError> {
+    connection
+        .query_row(
+            &format!("SELECT {AGENT_COLUMNS} FROM agents WHERE agent_id = ?1"),
+            [id.to_string()],
+            |row| Ok(agent_row(row)),
+        )
+        .optional()?
+        .transpose()
+        .map_err(AgentError::from)
+}
+
+/// `id`'s record, refusing an unknown or retired agent.
+fn live_agent(connection: &Connection, id: &AgentId) -> Result<Agent, AgentError> {
+    match agent_on(connection, id)? {
+        None => Err(AgentError::UnknownAgent(*id)),
+        Some(agent) if agent.lifecycle == Lifecycle::Retired => Err(AgentError::AgentRetired(*id)),
+        Some(agent) => Ok(agent),
+    }
+}
+
+fn promote_on(
+    connection: &Connection,
+    id: &AgentId,
+    definition: &AgentDefinition,
+    now_ms: u64,
+) -> Result<Revision, AgentError> {
+    if current_revision(connection, id)?.is_some() {
+        return Err(AgentError::AlreadyPersistent(*id));
+    }
+    let persistent = connection.query_row(
+        "SELECT count(*) FROM agents WHERE persistent = 1 AND lifecycle <> 'retired'",
+        [],
+        |row| row.get(0),
+    )?;
+    if from_i64_usize(persistent, PERSISTENT_FIELD)? >= MAX_PERSISTENT_AGENTS {
+        return Err(AgentError::TooManyAgents {
+            maximum: MAX_PERSISTENT_AGENTS,
+        });
+    }
+    connection.execute(
+        "UPDATE agents SET persistent = 1 WHERE agent_id = ?1",
+        [id.to_string()],
+    )?;
+    insert_revision(connection, id, 1, definition, now_ms)
+}
+
+fn current_revision(connection: &Connection, id: &AgentId) -> Result<Option<u32>, AgentError> {
+    Ok(connection.query_row(
+        "SELECT max(revision) FROM agent_revisions WHERE agent_id = ?1",
+        [id.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+fn insert_revision(
+    connection: &Connection,
+    id: &AgentId,
+    revision: u32,
+    definition: &AgentDefinition,
+    now_ms: u64,
+) -> Result<Revision, AgentError> {
+    connection.execute(
+        &format!(
+            "INSERT INTO agent_revisions ({REVISION_COLUMNS})
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+        ),
+        params![
+            id.to_string(),
+            revision,
+            definition.cwd,
+            definition.model,
+            definition.profile,
+            definition.mode,
+            definition.inbound_policy,
+            definition.permission_ceiling,
+            definition.enabled,
+            definition.wake.max_concurrent.get(),
+            definition.wake.per_hour.get(),
+            definition.budget.as_ref().map(Value::to_string),
+            to_i64(now_ms, TIME_FIELD)?,
+        ],
+    )?;
+    if let Some(dropped) = revision.checked_sub(MAX_REVISIONS) {
+        connection.execute(
+            "DELETE FROM agent_revisions WHERE agent_id = ?1 AND revision <= ?2",
+            params![id.to_string(), dropped],
+        )?;
+    }
+    Ok(Revision {
+        agent: *id,
+        revision,
+        definition: definition.clone(),
+        created_ms: now_ms,
+    })
+}
+
+fn conversation_on(
+    connection: &Connection,
+    agent: &AgentId,
+) -> Result<Option<ConversationBinding>, AgentError> {
+    connection
+        .query_row(
+            "SELECT agent_id, session_id, generation, bound_ms FROM agent_conversations
+             WHERE agent_id = ?1",
+            [agent.to_string()],
+            |row| Ok(conversation_row(row)),
+        )
+        .optional()?
+        .transpose()
+        .map_err(AgentError::from)
+}
+
+fn validate(definition: &AgentDefinition) -> Result<(), AgentError> {
+    if !is_absolute(&definition.cwd) {
+        return Err(AgentError::InvalidDefinition(RELATIVE_CWD));
+    }
+    if definition.cwd.len() > MAX_CWD_BYTES {
+        return Err(AgentError::InvalidDefinition(LONG_CWD));
+    }
+    let required = [
+        definition.mode.as_str(),
+        &definition.inbound_policy,
+        &definition.permission_ceiling,
+    ];
+    if required.iter().any(|field| field.is_empty()) {
+        return Err(AgentError::InvalidDefinition(EMPTY_FIELD));
+    }
+    let optional = [&definition.model, &definition.profile];
+    if required
+        .into_iter()
+        .chain(optional.into_iter().flatten().map(String::as_str))
+        .any(|field| field.len() > MAX_DEFINITION_FIELD_BYTES)
+    {
+        return Err(AgentError::InvalidDefinition(LONG_FIELD));
+    }
+    match &definition.budget {
+        Some(budget) if !budget.is_object() => {
+            Err(AgentError::InvalidDefinition(BUDGET_NOT_OBJECT))
+        }
+        Some(budget) if budget.to_string().len() > MAX_BUDGET_BYTES => {
+            Err(AgentError::InvalidDefinition(LONG_BUDGET))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Absolute on a Unix or a Windows node: the hub cannot ask its own OS.
+fn is_absolute(path: &str) -> bool {
+    match path.as_bytes() {
+        [b'/', ..] | [b'\\', b'\\', ..] => true,
+        [drive, b':', b'\\' | b'/', ..] => drive.is_ascii_alphabetic(),
+        _ => false,
+    }
+}
+
+fn agent_row(row: &Row<'_>) -> Result<Agent, SessionError> {
+    Ok(Agent {
+        id: agent_id(row, 0)?,
+        node: row.get(1)?,
+        origin_hub: row.get(2)?,
+        persistent: row.get(3)?,
+        generated: row.get(4)?,
+        lifecycle: parse_column(row, 5, LIFECYCLE_FIELD)?,
+        created_ms: from_i64(row.get(6)?, TIME_FIELD)?,
+        seen_ms: from_i64(row.get(7)?, TIME_FIELD)?,
+    })
+}
+
+fn alias_row(row: &Row<'_>) -> Result<AliasBinding, SessionError> {
+    Ok(AliasBinding {
+        alias: row.get(0)?,
+        generation: row.get(1)?,
+        agent: agent_id(row, 2)?,
+        requires_agent_id: row.get(3)?,
+        bound_ms: from_i64(row.get(4)?, TIME_FIELD)?,
+        retired_ms: row
+            .get::<_, Option<i64>>(5)?
+            .map(|ms| from_i64(ms, TIME_FIELD))
+            .transpose()?,
+    })
+}
+
+fn conversation_row(row: &Row<'_>) -> Result<ConversationBinding, SessionError> {
+    let session: String = row.get(1)?;
+    Ok(ConversationBinding {
+        agent: agent_id(row, 0)?,
+        session: session
+            .parse()
+            .map_err(|error| SessionError::CorruptDatabaseValue {
+                field: SESSION_FIELD,
+                reason: format!("{error}"),
+            })?,
+        generation: from_i64(row.get(2)?, GENERATION_FIELD)?,
+        bound_ms: from_i64(row.get(3)?, TIME_FIELD)?,
+    })
+}
+
+fn revision_row(row: &Row<'_>) -> Result<Revision, SessionError> {
+    let wake = |index| -> Result<NonZeroU32, SessionError> {
+        NonZeroU32::new(row.get(index)?).ok_or_else(|| SessionError::CorruptDatabaseValue {
+            field: WAKE_FIELD,
+            reason: "zero".into(),
+        })
+    };
+    let budget = row
+        .get::<_, Option<String>>(11)?
+        .map(|budget| {
+            serde_json::from_str(&budget).map_err(|error| SessionError::CorruptDatabaseValue {
+                field: BUDGET_FIELD,
+                reason: error.to_string(),
+            })
+        })
+        .transpose()?;
+    Ok(Revision {
+        agent: agent_id(row, 0)?,
+        revision: row.get(1)?,
+        definition: AgentDefinition {
+            cwd: row.get(2)?,
+            model: row.get(3)?,
+            profile: row.get(4)?,
+            mode: row.get(5)?,
+            inbound_policy: row.get(6)?,
+            permission_ceiling: row.get(7)?,
+            enabled: row.get(8)?,
+            wake: WakeLimits {
+                max_concurrent: wake(9)?,
+                per_hour: wake(10)?,
+            },
+            budget,
+        },
+        created_ms: from_i64(row.get(12)?, TIME_FIELD)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use rusqlite::params;
+    use serde_json::json;
+    use tempfile::{TempDir, tempdir};
+    use test_case::test_case;
+
+    use super::{
+        AgentDefinition, AgentError, AgentRegistry, BUDGET_NOT_OBJECT, EMPTY_FIELD, LONG_ALIAS,
+        Lifecycle, MAX_ALIAS_BYTES, MAX_PERSISTENT_AGENTS, MAX_REVISIONS, NewAgent, RELATIVE_CWD,
+        Resolution, WakeLimits,
+    };
+    use crate::StateDir;
+    use crate::id::{AgentId, SessionId};
+
+    const ALIAS: &str = "ci-watcher";
+    const OTHER_ALIAS: &str = "release-watcher";
+    const NODE: &str = "laptop";
+    const HUB: &str = "hub";
+    const CWD: &str = "/home/user/project";
+    const WINDOWS_CWD: &str = r"C:\Users\user\project";
+    const MODE: &str = "build";
+    const POLICY: &str = "ask";
+    const CEILING: &str = "default";
+    const OTHER_MODEL: &str = "anthropic/claude-sonnet";
+    const NOW: u64 = 1_800_000_000_000;
+    const BINDERS: usize = 4;
+
+    enum History {
+        NeverBound,
+        Live,
+        Retired,
+        Reclaimed,
+    }
+
+    enum Expected {
+        Agent(Who),
+        Retired(Who),
+        RequiresAgentId,
+        Unknown,
+    }
+
+    enum Who {
+        Old,
+        New,
+    }
+
+    fn fixture() -> (TempDir, StateDir, AgentRegistry) {
+        let temp = tempdir().unwrap();
+        let state = StateDir::from_path(temp.path().to_owned());
+        let registry = AgentRegistry::open(&state).unwrap();
+        (temp, state, registry)
+    }
+
+    fn new_agent() -> NewAgent {
+        NewAgent {
+            id: AgentId::generate(),
+            node: NODE.into(),
+            origin_hub: HUB.into(),
+            generated: false,
+            created_ms: NOW,
+        }
+    }
+
+    fn definition() -> AgentDefinition {
+        AgentDefinition {
+            cwd: CWD.into(),
+            model: None,
+            profile: None,
+            mode: MODE.into(),
+            inbound_policy: POLICY.into(),
+            permission_ceiling: CEILING.into(),
+            enabled: true,
+            wake: WakeLimits {
+                max_concurrent: NonZeroU32::MIN,
+                per_hour: NonZeroU32::MIN,
+            },
+            budget: None,
+        }
+    }
+
+    fn persistent(registry: &mut AgentRegistry, alias: &str) -> AgentId {
+        let agent = new_agent();
+        registry.create(&agent, alias, &definition(), NOW).unwrap();
+        agent.id
+    }
+
+    #[test]
+    fn a_stale_revision_conflicts_and_keeps_the_current_one() {
+        let (_temp, _state, mut registry) = fixture();
+        let agent = persistent(&mut registry, ALIAS);
+        let changed = AgentDefinition {
+            model: Some(OTHER_MODEL.into()),
+            budget: Some(json!({ "daily_usd": 5 })),
+            ..definition()
+        };
+        assert_eq!(
+            registry.update(&agent, 1, &changed, NOW).unwrap().revision,
+            2
+        );
+        let conflict = registry.update(&agent, 1, &definition(), NOW);
+        assert!(matches!(
+            conflict,
+            Err(AgentError::RevisionConflict {
+                expected: 1,
+                current: 2
+            })
+        ));
+        let current = registry.current(&agent).unwrap().unwrap();
+        assert_eq!((current.revision, current.definition), (2, changed));
+        let history = registry.history(&agent, usize::MAX).unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .map(|revision| revision.revision)
+                .collect::<Vec<_>>(),
+            [2, 1]
+        );
+    }
+
+    #[test]
+    fn revisions_past_the_cap_drop_the_oldest() {
+        let (_temp, _state, mut registry) = fixture();
+        let agent = persistent(&mut registry, ALIAS);
+        for expected in 1..=MAX_REVISIONS {
+            registry
+                .update(&agent, expected, &definition(), NOW)
+                .unwrap();
+        }
+        let history = registry.history(&agent, usize::MAX).unwrap();
+        assert_eq!(history.len(), MAX_REVISIONS as usize);
+        assert_eq!(history[0].revision, MAX_REVISIONS + 1);
+        assert_eq!(history.last().unwrap().revision, 2);
+    }
+
+    #[test]
+    fn a_tombstone_is_permanent_and_only_an_explicit_reclaim_binds_it() {
+        let (_temp, _state, mut registry) = fixture();
+        let old = persistent(&mut registry, ALIAS);
+        let new = new_agent();
+        registry.register(&new).unwrap();
+        assert!(matches!(
+            registry.bind_alias(ALIAS, &new.id, NOW),
+            Err(AgentError::AliasTaken(_))
+        ));
+        assert!(matches!(
+            registry.reclaim_alias(ALIAS, &old, &new.id, NOW),
+            Err(AgentError::AliasLive(_))
+        ));
+        let tombstone = registry.retire_alias(ALIAS, NOW).unwrap();
+        assert_eq!((tombstone.agent, tombstone.retired_ms), (old, Some(NOW)));
+        assert!(matches!(
+            registry.bind_alias(ALIAS, &new.id, NOW),
+            Err(AgentError::AliasRetired(_))
+        ));
+        assert!(matches!(
+            registry.reclaim_alias(ALIAS, &new.id, &new.id, NOW),
+            Err(AgentError::ReclaimMismatch { .. })
+        ));
+        let reclaimed = registry.reclaim_alias(ALIAS, &old, &new.id, NOW).unwrap();
+        assert_eq!((reclaimed.generation, reclaimed.agent), (2, new.id));
+        assert!(reclaimed.requires_agent_id);
+        assert_eq!(registry.alias_of(&new.id).unwrap(), Some(reclaimed));
+        assert_eq!(registry.alias_of(&old).unwrap(), None);
+    }
+
+    #[test_case(History::NeverBound, None, Expected::Unknown; "never_bound")]
+    #[test_case(History::Live, None, Expected::Agent(Who::Old); "live_bare")]
+    #[test_case(History::Live, Some(Who::Old), Expected::Agent(Who::Old); "live_named")]
+    #[test_case(History::Retired, None, Expected::Retired(Who::Old); "retired_bare")]
+    #[test_case(History::Retired, Some(Who::Old), Expected::Retired(Who::Old); "retired_named")]
+    #[test_case(History::Reclaimed, None, Expected::RequiresAgentId; "reclaimed_bare")]
+    #[test_case(History::Reclaimed, Some(Who::New), Expected::Agent(Who::New); "reclaimed_naming_the_new_agent")]
+    #[test_case(History::Reclaimed, Some(Who::Old), Expected::Retired(Who::Old); "reclaimed_naming_the_old_agent")]
+    fn resolution_follows_the_alias_history(
+        history: History,
+        named: Option<Who>,
+        expected: Expected,
+    ) {
+        let (_temp, _state, mut registry) = fixture();
+        let old = new_agent();
+        let new = new_agent();
+        registry.register(&old).unwrap();
+        registry.register(&new).unwrap();
+        if !matches!(history, History::NeverBound) {
+            registry.bind_alias(ALIAS, &old.id, NOW).unwrap();
+        }
+        if matches!(history, History::Retired | History::Reclaimed) {
+            registry.retire_alias(ALIAS, NOW).unwrap();
+        }
+        if matches!(history, History::Reclaimed) {
+            registry
+                .reclaim_alias(ALIAS, &old.id, &new.id, NOW)
+                .unwrap();
+        }
+        let id = |who: &Who| match who {
+            Who::Old => old.id,
+            Who::New => new.id,
+        };
+        let named = named.as_ref().map(id);
+        match (&expected, registry.resolve(ALIAS, named.as_ref()).unwrap()) {
+            (Expected::Agent(who), Resolution::Agent { agent, binding }) => {
+                assert_eq!((agent.id, binding.agent), (id(who), id(who)));
+            }
+            (Expected::Retired(who), Resolution::Retired { agent }) => assert_eq!(agent, id(who)),
+            (Expected::RequiresAgentId, Resolution::RequiresAgentId)
+            | (Expected::Unknown, Resolution::Unknown) => {}
+            (_, resolved) => panic!("unexpected resolution {resolved:?}"),
+        }
+    }
+
+    #[test]
+    fn naming_an_agent_the_alias_never_bound_is_unknown() {
+        let (_temp, _state, mut registry) = fixture();
+        persistent(&mut registry, ALIAS);
+        let stranger = persistent(&mut registry, OTHER_ALIAS);
+        assert_eq!(
+            registry.resolve(ALIAS, Some(&stranger)).unwrap(),
+            Resolution::Unknown
+        );
+    }
+
+    #[test]
+    fn retiring_an_agent_tombstones_its_alias_for_good() {
+        let (_temp, _state, mut registry) = fixture();
+        let agent = persistent(&mut registry, ALIAS);
+        registry
+            .set_lifecycle(&agent, Lifecycle::Retired, NOW)
+            .unwrap();
+        assert_eq!(
+            registry.resolve(ALIAS, None).unwrap(),
+            Resolution::Retired { agent }
+        );
+        assert!(matches!(
+            registry.set_lifecycle(&agent, Lifecycle::Active, NOW),
+            Err(AgentError::AgentRetired(_))
+        ));
+        assert!(matches!(
+            registry.update(&agent, 1, &definition(), NOW),
+            Err(AgentError::AgentRetired(_))
+        ));
+        assert!(registry.persistent_agents().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_binders_fence_each_other() {
+        let (_temp, state, mut first) = fixture();
+        let agent = persistent(&mut first, ALIAS);
+        let mut second = AgentRegistry::open(&state).unwrap();
+        let session = SessionId::generate();
+        let bound = first
+            .bind_conversation(&agent, &session, None, NOW)
+            .unwrap();
+        assert_eq!(bound.generation, 1);
+        let refused = second.bind_conversation(&agent, &session, None, NOW);
+        assert!(matches!(
+            refused,
+            Err(AgentError::StaleGeneration { expected: None, current: Some(ref current) })
+                if *current == bound
+        ));
+        let rebound = second
+            .bind_conversation(&agent, &session, Some(1), NOW)
+            .unwrap();
+        assert_eq!(rebound.generation, 2);
+        assert!(matches!(
+            first.bind_conversation(&agent, &session, Some(1), NOW),
+            Err(AgentError::StaleGeneration { .. })
+        ));
+        assert_eq!(first.conversation(&agent).unwrap(), Some(rebound));
+    }
+
+    #[test]
+    fn racing_first_binds_admit_exactly_one() {
+        let (_temp, state, mut registry) = fixture();
+        let agent = persistent(&mut registry, ALIAS);
+        let barrier = Arc::new(Barrier::new(BINDERS));
+        let binders: Vec<_> = (0..BINDERS)
+            .map(|_| {
+                let state = state.clone();
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let mut registry = AgentRegistry::open(&state).unwrap();
+                    barrier.wait();
+                    registry
+                        .bind_conversation(&agent, &SessionId::generate(), None, NOW)
+                        .is_ok()
+                })
+            })
+            .collect();
+        let bound = binders
+            .into_iter()
+            .map(|binder| binder.join().unwrap())
+            .filter(|bound| *bound)
+            .count();
+        assert_eq!(bound, 1);
+    }
+
+    #[test]
+    fn persistent_agents_are_capped_and_retiring_frees_a_place() {
+        let (_temp, _state, mut registry) = fixture();
+        registry
+            .database
+            .connection()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 INSERT INTO agents (agent_id, node, origin_hub, persistent, generated,
+                     lifecycle, created_ms, seen_ms)
+                 SELECT 'seeded-' || i, ?2, ?3, 1, 0, 'active', ?4, ?4 FROM n",
+                params![
+                    i64::try_from(MAX_PERSISTENT_AGENTS - 1).unwrap(),
+                    NODE,
+                    HUB,
+                    NOW as i64
+                ],
+            )
+            .unwrap();
+        let last = persistent(&mut registry, OTHER_ALIAS);
+        let over = new_agent();
+        assert!(matches!(
+            registry.create(&over, ALIAS, &definition(), NOW),
+            Err(AgentError::TooManyAgents { .. })
+        ));
+        assert!(registry.agent(&over.id).unwrap().is_none());
+        registry
+            .set_lifecycle(&last, Lifecycle::Retired, NOW)
+            .unwrap();
+        registry.create(&over, ALIAS, &definition(), NOW).unwrap();
+    }
+
+    #[test]
+    fn promotion_makes_a_registration_persistent_once() {
+        let (_temp, _state, mut registry) = fixture();
+        let agent = new_agent();
+        registry.register(&agent).unwrap();
+        registry.bind_alias(ALIAS, &agent.id, NOW).unwrap();
+        assert!(matches!(
+            registry.bind_conversation(&agent.id, &SessionId::generate(), None, NOW),
+            Err(AgentError::NotPersistent(_))
+        ));
+        assert_eq!(
+            registry
+                .promote(&agent.id, &definition(), NOW)
+                .unwrap()
+                .revision,
+            1
+        );
+        assert!(registry.agent(&agent.id).unwrap().unwrap().persistent);
+        assert!(matches!(
+            registry.promote(&agent.id, &definition(), NOW),
+            Err(AgentError::AlreadyPersistent(_))
+        ));
+    }
+
+    #[test_case(|definition| definition.cwd = "project".into(), RELATIVE_CWD; "relative_cwd")]
+    #[test_case(|definition| definition.mode = String::new(), EMPTY_FIELD; "empty_mode")]
+    #[test_case(|definition| definition.budget = Some(json!(5)), BUDGET_NOT_OBJECT; "scalar_budget")]
+    fn invalid_definitions_are_refused(change: fn(&mut AgentDefinition), reason: &str) {
+        let (_temp, _state, mut registry) = fixture();
+        let mut invalid = definition();
+        change(&mut invalid);
+        let agent = new_agent();
+        assert!(matches!(
+            registry.create(&agent, ALIAS, &invalid, NOW),
+            Err(AgentError::InvalidDefinition(refused)) if refused == reason
+        ));
+        assert!(registry.agent(&agent.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_windows_cwd_is_absolute() {
+        let (_temp, _state, mut registry) = fixture();
+        let windows = AgentDefinition {
+            cwd: WINDOWS_CWD.into(),
+            ..definition()
+        };
+        registry.create(&new_agent(), ALIAS, &windows, NOW).unwrap();
+    }
+
+    #[test]
+    fn an_alias_past_the_bound_is_refused() {
+        let (_temp, _state, mut registry) = fixture();
+        let agent = new_agent();
+        registry.register(&agent).unwrap();
+        assert!(matches!(
+            registry.bind_alias(&"a".repeat(MAX_ALIAS_BYTES + 1), &agent.id, NOW),
+            Err(AgentError::InvalidAlias(LONG_ALIAS))
+        ));
+    }
+}
