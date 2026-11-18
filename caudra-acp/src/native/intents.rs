@@ -293,6 +293,23 @@ fn unblocked<T: Send + 'static>(
     Box::pin(smol::unblock(resolve))
 }
 
+impl NodeIntents {
+    /// Admits a session the link makes where this one works, answering the link's cap. The
+    /// host's own controllers make sessions uncapped.
+    fn admit_new(&self) -> Resolving<Option<PermissionMode>> {
+        let Some(connection) = self.policy.as_ref().map(|policy| policy().connection) else {
+            return Box::pin(future::ready(Ok(None)));
+        };
+        let cwd = self.session.cwd.clone();
+        unblocked(move || {
+            connection
+                .admit_new(&cwd)
+                .map(|()| Some(connection.max_permission_mode))
+                .map_err(|refused| refused.message)
+        })
+    }
+}
+
 /// Refuses `intent` on a host whose front end runs no Lua.
 fn without_lua<T: Send + 'static>(intent: &str) -> Resolving<T> {
     Box::pin(future::ready(Err(format!("{intent} {NO_HOST_LUA}"))))
@@ -365,11 +382,20 @@ impl HostIntents for NodeIntents {
         self.session.mode.set(mode);
     }
 
-    fn adopt_fork(&self, fork: ForkedSession) -> Resolving<SessionId> {
-        match &self.session.lua {
-            Some(lua) => lua.adopt_fork(fork),
-            None => without_lua(FORK_ADOPTION_INTENT),
-        }
+    /// The fork is a session the link makes, so the link adopts it as it starts any other: only
+    /// under `[link] allow_new_sessions`, in one of its roots, and no higher than its cap.
+    fn adopt_fork(&self, mut fork: ForkedSession) -> Resolving<SessionId> {
+        let Some(lua) = self.session.lua.clone() else {
+            return without_lua(FORK_ADOPTION_INTENT);
+        };
+        let admitting = self.admit_new();
+        Box::pin(async move {
+            if let Some(cap) = admitting.await? {
+                let mode = &mut fork.session.meta.permission_mode;
+                *mode = Some(capped_mode(mode.take().unwrap_or_else(|| cap.clone()), &cap));
+            }
+            lua.adopt_fork(fork).await
+        })
     }
 
     /// The fresh session is one the link makes, so the link starts it as it starts any other:
@@ -379,23 +405,10 @@ impl HostIntents for NodeIntents {
         let Some(lua) = self.session.lua.clone() else {
             return without_lua(IMPLEMENT_INTENT);
         };
-        let connection = self.policy.as_ref().map(|policy| policy().connection);
+        let admitting = self.admit_new();
         let cwd = self.session.cwd.clone();
         Box::pin(async move {
-            let max_permission_mode = match connection {
-                Some(connection) => {
-                    let cwd = cwd.clone();
-                    smol::unblock(move || {
-                        connection
-                            .admit_new(&cwd)
-                            .map(|()| connection.max_permission_mode)
-                            .map_err(|refused| refused.message)
-                    })
-                    .await
-                    .map(Some)?
-                }
-                None => None,
-            };
+            let max_permission_mode = admitting.await?;
             lua.implement(HostPlanHandoff {
                 input,
                 plan,

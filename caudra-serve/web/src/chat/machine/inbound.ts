@@ -4,7 +4,7 @@ import { UNSHOWN_TEXT } from "@/chat/reducer"
 import type { ChatEvent } from "@/chat/types"
 import { SELF_NODE } from "@/lib/node"
 import type { Msg } from "@/chat/machine/messages"
-import { changeNodeChat, deliverFrom, deliverSession, emit, type Ctx } from "@/chat/machine/ctx"
+import { changeNodeChat, deliverFrom, deliverSession, emit, live, sessionKey, type Ctx } from "@/chat/machine/ctx"
 import { promptEchoed } from "@/chat/machine/prompts"
 
 /** The shown session a child session belongs to, and the child, or null for a session of its own. */
@@ -21,8 +21,21 @@ export function deliverOwn(ctx: Ctx, key: string, sessionId: string, event: Chat
   else deliverFrom(ctx, key, child.parent, { type: "child", subagentId: child.subagentId, event })
 }
 
+/** Whether the session's own owner said it, over the channel open to it now. */
+function fromOwner(ctx: Ctx, { key, channel, sessionId }: { key: string; channel: number; sessionId: string }): boolean {
+  return live(ctx.m, key, channel) && sessionKey(ctx.m, sessionId) === key
+}
+
 export function handleInbound(ctx: Ctx, msg: Msg): boolean {
   switch (msg.type) {
+    case "RevertPending":
+      if (fromOwner(ctx, msg) && (ctx.world.sessionControls[msg.sessionId]?.pendingRevert ?? false) !== msg.pending) {
+        emit(ctx, { type: "SetRevertPending", sessionId: msg.sessionId, pending: msg.pending })
+      }
+      return true
+    case "GoalStateChanged":
+      if (fromOwner(ctx, msg)) emit(ctx, { type: "SetGoalState", sessionId: msg.sessionId, state: msg.state })
+      return true
     case "ReceivedUpdate": {
       const { update, sessionId } = msg
       if (update.sessionUpdate === "available_commands_update") {
@@ -67,6 +80,7 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
       return true
     case "SessionClosed":
       deliverFrom(ctx, msg.key, msg.sessionId, { type: "closed", worktree: msg.worktree })
+      if (fromOwner(ctx, msg) && ctx.world.sessionControls[msg.sessionId]?.goalState) emit(ctx, { type: "SetGoalState", sessionId: msg.sessionId, state: null })
       return true
     case "Unshown":
       deliverOwn(ctx, msg.key, msg.sessionId, { type: "notice", text: UNSHOWN_TEXT })

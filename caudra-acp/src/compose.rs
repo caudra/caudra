@@ -347,6 +347,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::asks::ClientProfile;
     use crate::methods::{META_FEATURES, session_meta};
     use crate::test_support::{PROMPT_ID, SECOND_PROMPT_ID, SELECTED_SPEC, TestServer, caller};
     use crate::translate::META_NAMESPACE;
@@ -597,7 +598,7 @@ mod tests {
         let mut test = TestServer::with_session();
         test.session_mut().remote = remote;
 
-        let meta = session_meta(test.session(), None, false);
+        let meta = session_meta(test.session(), None, &ClientProfile::default());
 
         meta[META_NAMESPACE][META_FEATURES]
             .as_array()

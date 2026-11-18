@@ -14,6 +14,7 @@ use caudra_storage::sessions::StoredPlanTarget;
 use caudra_workspace::{LocalDocumentRef, PlanRef, RecordScope, RecordedPath, WorkspaceSession};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tracing::warn;
 
 use crate::AgentMode;
 use crate::permissions::{
@@ -33,6 +34,8 @@ pub const WRITE_RESULT_PREFIX: &str = "caudra_plan_write:";
 /// What a person is shown in place of a remote plan's reference, which means
 /// nothing to them: a session has one plan.
 pub const SESSION_PLAN_LABEL: &str = "this session's plan";
+pub const IMPLEMENT_VERB: &str = "Implement";
+pub const IMPLEMENT_PLAN_PREFIX: &str = "Implement the plan";
 const WRITE_RECEIPT: &str = "Active plan saved.";
 const EMPTY_PLAN: &str = "empty";
 pub(crate) const WRITE_DENIED: &str =
@@ -107,6 +110,32 @@ impl PlanWriteResult {
 
     pub fn annotation(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self).map(|json| format!("{WRITE_RESULT_PREFIX}{json}"))
+    }
+}
+
+/// The line an implementation of the plan at `target` opens with, before the plan itself.
+pub fn implement_header(target: &PlanTarget) -> String {
+    match target {
+        PlanTarget::Local(path) => format!("{IMPLEMENT_PLAN_PREFIX} from `{}`.", path.display()),
+        PlanTarget::Remote(_) => format!("{IMPLEMENT_VERB} {SESSION_PLAN_LABEL}."),
+    }
+}
+
+/// The plan `written` names as the session holds it now, so an edit saved to its file after the
+/// agent wrote it is what runs. A file that no longer reads keeps what the agent wrote.
+pub async fn held_plan(written: PlanWriteResult) -> PlanWriteResult {
+    let PlanTarget::Local(path) = written.target().clone() else {
+        return written;
+    };
+    match smol::unblock(move || PlanFile::new(path)?.read()).await {
+        Ok(content) if !content.trim().is_empty() => {
+            PlanWriteResult::new(written.target().clone(), content)
+        }
+        Ok(_) => written,
+        Err(error) => {
+            warn!(%error, "the plan to implement no longer reads, so it runs as the agent wrote it");
+            written
+        }
     }
 }
 

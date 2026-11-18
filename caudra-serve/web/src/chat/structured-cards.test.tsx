@@ -290,15 +290,15 @@ describe("a call's header in each state, from the Rust card fixtures", () => {
     act(() => root.render(<ToolView item={{ type: "tool", key: "tool:estimate", id: "estimate", early: null, call: { ...BASE, toolName: "file_read", structured: { ...hintsOf("file_read"), annotation: "209 lines · ~2.1k tokens", resultTokens: 2_134 } } }} />))
     const trigger = container.querySelector<HTMLElement>('[data-testid="row-details"]')!
 
-    await act(async () => trigger.click())
+    await act(async () => trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })))
     const details = document.querySelector('[data-testid="row-details-panel"]')
     const shown = {
       line: container.querySelector(".tool-header")?.textContent,
       insideToggle: trigger.closest(".tool-toggle") !== null,
       expanded: trigger.getAttribute("aria-expanded"),
-      title: details?.querySelector("p")?.textContent,
+      title: details?.querySelector('[data-slot="dropdown-menu-label"]')?.textContent,
       facts: [...(details?.querySelectorAll("dt, dd") ?? [])].map((cell) => cell.textContent),
-      notes: [...(details?.querySelectorAll('[data-slot="popover-body"] > p') ?? [])].map((note) => note.textContent),
+      notes: [...(details?.querySelectorAll('p') ?? [])].map((note) => note.textContent),
     }
     act(() => root.unmount())
     container.remove()

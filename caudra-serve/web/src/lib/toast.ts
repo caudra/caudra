@@ -1,6 +1,7 @@
 import { toast } from "sonner"
 import type { Notifier } from "@/lib/notifier"
 import { undoHistory } from "@/lib/undo"
+import type { Update } from "@/store/status"
 
 const UNDO_TOAST_ID = "undo"
 
@@ -22,15 +23,17 @@ function showUndo(message: string, run: () => Promise<void>) {
   })
 }
 
-export function updateText(version: string): string {
-  return `The server now runs Caudra ${version}. Refresh to load it.`
+export const REBUILT_TEXT = "The server now runs another build of the Caudra web UI. Refresh to load it."
+
+export function updateText(update: Update): string {
+  return update.kind === "version" ? `The server now runs Caudra ${update.version}. Refresh to load it.` : REBUILT_TEXT
 }
 
 /** Stays until the page reloads, as the page was built for another version
- * than the server runs. One toast per version, however often it is shown. */
-export function updateToast(version: string) {
-  toast(updateText(version), {
-    id: `update:${version}`,
+ * or build than the server runs. One toast per update, however often it is shown. */
+export function updateToast(update: Update) {
+  toast(updateText(update), {
+    id: update.kind === "version" ? `update:${update.version}` : `update:build:${update.build}`,
     duration: Infinity,
     action: { label: "Refresh", onClick: () => location.reload() },
   })

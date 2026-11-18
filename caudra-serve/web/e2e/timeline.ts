@@ -60,14 +60,14 @@ export function textsInOrder(rows: Locator): Promise<string[]> {
   )
 }
 
-/** The menu of the latest turn drawn: the footer on the row furthest down. */
+/** The latest prompt's row menu, scrolling back to it when its turn is long. */
 export async function lastTurnMenu(page: Page): Promise<Locator> {
-  const footers = page.getByTestId("turn-usage")
-  await expect(footers.first()).toBeAttached()
-  const index = await footers.evaluateAll((elements) =>
+  const prompts = page.getByTestId("user-message")
+  await revealEarlier(page, prompts)
+  const index = await prompts.evaluateAll((elements) =>
     Math.max(...elements.map((element) => Number(element.closest<HTMLElement>("[data-row-index]")?.dataset.rowIndex)))
   )
-  return page.locator(`[data-row-index="${index}"]`).getByTestId("turn-usage").locator(".turn-menu")
+  return page.locator(`[data-row-index="${index}"]`).getByTestId("user-message").getByTestId("row-details")
 }
 
 /** Opens the latest call that is still closed, scrolling up to it from the end, and returns its card. */

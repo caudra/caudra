@@ -17,6 +17,8 @@ export interface ServerInfo {
   started_at: string
   /** Sessions go with the server, so no `caudra` it starts finds them. */
   ephemeral: boolean
+  /** The stamp of the web UI build the server embeds. */
+  web_ui?: string
 }
 
 export type Fetch = (path: string, init?: RequestInit) => Promise<Response>

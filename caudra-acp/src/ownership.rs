@@ -9,6 +9,7 @@ use caudra_providers::provider::BoxFuture;
 use caudra_storage::id::SessionRef;
 use caudra_storage::sessions::PermissionMode;
 
+use crate::asks::ClientProfile;
 use crate::claims::resolved_holder;
 use crate::errors::{being_removed, internal, invalid_params, invalid_request, not_served};
 use crate::lifecycle::{StartContext, requested_model, require_credentials};
@@ -81,12 +82,12 @@ impl Server {
             }
     }
 
-    /// The sessions the host shows, as the connection asking, keeping task guidance queues or
-    /// not by `task_queue`, is offered them, each named as its clients were last told.
+    /// The sessions the host shows, as the connection asking, whose client is `client`, is
+    /// offered them, each named as its clients were last told.
     pub(crate) fn list_served(
         &self,
         request: &ListSessionsRequest,
-        task_queue: bool,
+        client: &ClientProfile,
     ) -> Result<ListSessionsResponse, AcpError> {
         if request.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
             return Err(invalid_params(RELATIVE_CWD));
@@ -113,7 +114,7 @@ impl Server {
                     SessionInfo::new(id.clone(), state.cwd.clone())
                         .title(listed_title(told.title.value().map_or("", String::as_str)))
                         .updated_at(told.updated_at.take())
-                        .meta(methods::session_meta(state, None, task_queue)),
+                        .meta(methods::session_meta(state, None, client)),
                 )
             })
             .collect();

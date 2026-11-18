@@ -1,4 +1,3 @@
-import { cut } from "@/chat/budget"
 import { formatElapsed } from "@/chat/clock"
 import type { CountFact } from "@/chat/count-facts"
 import { turnUsage, type Turn, type UsageTotals } from "@/chat/turns"
@@ -24,8 +23,6 @@ interface Writer {
   thinking?: string
 }
 
-export const TURN_ACTIONS = "Turn actions"
-export const MENU_PROMPT_CHARS = 60
 const COMPACT = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 })
 const CENT = 0.01
 const REPLY_SEPARATOR = "\n\n"
@@ -69,11 +66,6 @@ export function turnFacts(transcript: Pick<Transcript, "turns" | "entities">, pr
     ...(durationMs === null ? {} : { durationMs }),
     ...(startedAt !== null ? { sentAt: startedAt } : {}),
   }
-}
-
-/** The name of a turn's menu, which says whose turn it is: a page lists many. */
-export function turnActionsLabel(prompt: string): string {
-  return `${TURN_ACTIONS} · ${cut(prompt.replace(/\s+/g, " ").trim(), MENU_PROMPT_CHARS)}`
 }
 
 function sameTokens(one: BilledTokens | undefined, other: BilledTokens | undefined): boolean {

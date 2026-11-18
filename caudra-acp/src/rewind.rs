@@ -11,6 +11,7 @@ use caudra_storage::media::MediaStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::anchor::{At, fork_anchor};
 use crate::dispatch::ext_response;
 use crate::errors::{
     control_error, internal, invalid_params, invalid_request, parse_params, session_ended,
@@ -37,12 +38,13 @@ pub(crate) const RETRY_BUSY: &str =
     "the session is running a turn or waiting on an answer, so it cannot retry";
 pub(crate) const RETRY_COMPACT: &str = "a retry runs a turn, so it cannot compact";
 
-/// The prompt a rewind or a fork goes back to before, named by the
-/// `messageId` its updates carry.
+/// Where a fork ends: before the prompt its updates name by `messageId`, or as far as `at`
+/// reaches.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct BeforeMessage {
-    message_id: MessageId,
+struct ForkPoint {
+    message_id: Option<MessageId>,
+    at: Option<At>,
 }
 
 /// What a rewind names, and what every attached connection hears it did.
@@ -73,8 +75,10 @@ struct RetryRequest {
 
 impl Server {
     pub(crate) fn fork_before(&mut self, caller: Caller, raw: Value) {
-        match parse_params::<BeforeMessage>(&raw) {
-            Ok(before) => self.fork_session(caller, raw, Some(before.message_id)),
+        let at = parse_params::<ForkPoint>(&raw)
+            .and_then(|point| fork_anchor(point.message_id, point.at).map_err(invalid_params));
+        match at {
+            Ok(at) => self.fork_session(caller, raw, Some(at)),
             Err(error) => self.respond(caller, Err(error)),
         }
     }
@@ -283,7 +287,7 @@ impl Retry {
 
 pub(crate) fn refusal(error: &RewindError) -> AcpError {
     match error {
-        RewindError::UnknownPrompt(_) => invalid_params(error),
+        RewindError::UnknownPrompt(_) | RewindError::UnknownAnchor(_) => invalid_params(error),
         RewindError::NoPrompt | RewindError::PromptsWaiting => invalid_request(&error.to_string()),
         RewindError::Busy => invalid_request(REWIND_BUSY),
         RewindError::Ended => session_ended(),
@@ -553,8 +557,8 @@ mod tests {
 
         let wrapped = json!({ "params": fork });
         assert_eq!(
-            parse_params::<BeforeMessage>(&wrapped).unwrap().message_id,
-            message_id
+            parse_params::<ForkPoint>(&wrapped).unwrap().message_id,
+            Some(message_id)
         );
         assert!(parse_params::<ForkSessionRequest>(&wrapped).is_ok());
     }

@@ -68,7 +68,9 @@ impl Alert {
         let turn_ended = matches!(before, PaneState::Working | PaneState::Blocked(_));
         match now {
             PaneState::Blocked(Some(BlockKind::Permission)) => Some(Self::Permission),
-            PaneState::Blocked(Some(BlockKind::Question) | None) => Some(Self::Question),
+            PaneState::Blocked(Some(BlockKind::Question | BlockKind::Plan) | None) => {
+                Some(Self::Question)
+            }
             PaneState::Done | PaneState::Idle if turn_ended => Some(Self::Finished),
             PaneState::Error if turn_ended => Some(Self::Failed),
             PaneState::Blocked(Some(BlockKind::Auth))
@@ -474,6 +476,7 @@ mod tests {
     const QUESTION: PaneState = PaneState::Blocked(Some(BlockKind::Question));
     const WAITING: PaneState = PaneState::Blocked(None);
     const SIGN_IN: PaneState = PaneState::Blocked(Some(BlockKind::Auth));
+    const PLAN: PaneState = PaneState::Blocked(Some(BlockKind::Plan));
     const NODE: &str = "self";
     const TITLE: &str = "Fix the flaky test";
     const LONG_TITLE_CHARS: usize = 5000;
@@ -625,6 +628,7 @@ mod tests {
     #[test_case(Some(PaneState::Working), PERMISSION, Some(Alert::Permission) ; "permission_asked")]
     #[test_case(Some(PaneState::Working), QUESTION, Some(Alert::Question) ; "question_asked")]
     #[test_case(Some(PaneState::Working), WAITING, Some(Alert::Question) ; "input_awaited")]
+    #[test_case(Some(PaneState::Working), PLAN, Some(Alert::Question) ; "plan_ready")]
     #[test_case(Some(PERMISSION), QUESTION, Some(Alert::Question) ; "question_after_permission")]
     #[test_case(Some(PaneState::Working), PaneState::Done, Some(Alert::Finished) ; "turn_finished")]
     #[test_case(Some(QUESTION), PaneState::Done, Some(Alert::Finished) ; "turn_finished_from_a_wait")]

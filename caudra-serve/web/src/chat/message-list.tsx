@@ -311,6 +311,7 @@ export const MessageList = memo(function MessageList({
         data-follow={state.mode}
         data-density={density}
         onKeyDownCapture={(event) => {
+          if (!event.currentTarget.contains(event.target as Node)) return
           if (keyContext(event.target, true).typing || inCapturedWindow(event.target) || (event.key === " " && (event.target as Element).closest(SPACE_CONTROLS))) {
             endIntent.current = null
             return
@@ -322,9 +323,11 @@ export const MessageList = memo(function MessageList({
           else dispatch({ type: "resumed" })
         }}
         onFocusCapture={(event) => {
+          if (!event.currentTarget.contains(event.target as Node)) return
           if (isAbove(scroller.current, event.target)) dispatch({ type: "released" })
         }}
         onWheelCapture={(event) => {
+          if (!event.currentTarget.contains(event.target as Node)) return
           if (event.ctrlKey || event.deltaY === 0) {
             endIntent.current = null
             return
@@ -332,10 +335,12 @@ export const MessageList = memo(function MessageList({
           if (event.deltaY > 0 || overflows(scroller.current)) input(event.deltaY, event.target)
         }}
         onTouchStartCapture={(event) => {
+          if (!event.currentTarget.contains(event.target as Node)) return
           endIntent.current = null
           touchStart.current = inCapturedWindow(event.target) ? null : event.touches[0]?.clientY ?? null
         }}
         onTouchMoveCapture={(event) => {
+          if (!event.currentTarget.contains(event.target as Node)) return
           const at = event.touches[0]?.clientY
           if (touchStart.current !== null && at !== undefined && Math.abs(at - touchStart.current) > TOUCH_SLOP_PX) {
             input(touchStart.current - at, event.target)
@@ -343,6 +348,7 @@ export const MessageList = memo(function MessageList({
           }
         }}
         onPointerDownCapture={(event) => {
+          if (!event.currentTarget.contains(event.target as Node)) return
           if (event.pointerType !== "touch" && event.target === scroller.current && event.nativeEvent.offsetX >= scroller.current.clientWidth) {
             dispatch({ type: "released" })
             input(0, event.target, true)
@@ -419,7 +425,7 @@ export const MessageList = memo(function MessageList({
           initialScrollIndex={restored < 0 ? undefined : { index: restored, viewOffset: opened.position!.offset }}
           ListHeaderComponent={LIST_TOP}
           estimatedHeaderSize={LIST_TOP_PX}
-          className="min-h-0 flex-1 overflow-y-auto"
+          className="isolate min-h-0 flex-1 overflow-y-auto"
           data-testid="message-list"
           {...TIMELINE_ROLE}
           aria-busy={running}

@@ -47,8 +47,8 @@ use super::{Broadcast, HeldRewinds, SessionSwaps, TEST_SUPPORT_MODEL, Unbound, d
 use super::{IdleWatch, PickHold};
 use crate::agent::aside::SessionAsides;
 use crate::agent::cache_warming::{WarmStop, WarmerRef};
-use crate::agent::holds_message;
 use crate::agent::task_runner::WorkflowHostContext;
+use crate::agent::{GoalStatus, holds_message};
 use crate::automation::handle::AutomationHandle;
 use crate::autopilot::AutopilotHandle;
 use crate::background::{BackgroundTasks, GuidanceAttachments, SessionWork, guidance_queued};
@@ -62,7 +62,8 @@ use crate::prompt::profile::SystemPromptProfile;
 use crate::restart::{HeldNotice, RestoredInterruption};
 #[cfg(debug_assertions)]
 use crate::session::BtwPrompt;
-use crate::session::changes::RestoreReport;
+use crate::session::anchor::HistoryAnchor;
+use crate::session::changes::{RestoreReport, RevertPending};
 #[cfg(debug_assertions)]
 use crate::session::choice::ModelChoice;
 use crate::session::choice::{PlanPlace, Reasoning};
@@ -533,15 +534,23 @@ impl InteractiveHandle {
                     reply.send(Ok(self.admit_goal(condition.trim())));
                 }
                 GoalRequest::Clear { reply } => {
+                    let dismissed = self.goal.dismiss();
+                    let finished = matches!(dismissed, Some(GoalStatus::Finished(_)));
+                    let cleared = dismissed.map(|goal| goal.condition().to_owned());
                     if let Some(autopilot) = &self.autopilot {
                         autopilot.drop_goal_ownership();
                     }
-                    let cleared = self.goal.clear().map(|goal| goal.condition.to_string());
                     if cleared.is_some() {
                         announce_goal(&self.host_events, None);
                     }
                     self.write_goal_log();
-                    reply.send(Ok(cleared));
+                    if finished && self.store.strong_count() > 0 {
+                        let saved = self.save_with(|_| {});
+                        smol::spawn(async move { reply.send(saved.await.map(|()| cleared)) })
+                            .detach();
+                    } else {
+                        reply.send(Ok(cleared));
+                    }
                 }
                 GoalRequest::SetContinuationLimit { limit, reply } => {
                     self.goal.set_continuation_limit(limit);
@@ -769,12 +778,8 @@ impl InteractiveHandle {
                 let picked = self.select_fast(fast).map_err(ControlError::Failed);
                 self.reply_picked(picked, reply);
             }
-            SessionCommand::Revert {
-                item_id,
-                mode,
-                reply,
-            } => {
-                let future = self.restore(RevertAction::Revert { item_id, mode });
+            SessionCommand::Revert { at, mode, reply } => {
+                let future = self.restore(RevertAction::Revert { at, mode });
                 smol::spawn(async move {
                     reply.send(restored(future.await));
                 })
@@ -821,12 +826,8 @@ impl InteractiveHandle {
                 reply.send(Ok(()));
             }
             SessionCommand::Peer { command, reply } => self.peer_command(command, reply),
-            SessionCommand::Fork {
-                item_id,
-                into,
-                reply,
-            } => {
-                let forking = self.fork(item_id, into);
+            SessionCommand::Fork { at, into, reply } => {
+                let forking = self.fork(at, into);
                 smol::spawn(async move { reply.send(forking.await) }).detach();
             }
             SessionCommand::Aside(request) => match &self.aside {
@@ -1243,6 +1244,7 @@ impl InteractiveHandle {
             settings: LiveSettings::default(),
             cache_warmer: WarmerRef::default(),
             stop_latch: Arc::default(),
+            revert_pending: Arc::default(),
             asides: None,
         };
         let resources = SessionResourceSlot::new(SessionReadResources {
@@ -1391,6 +1393,11 @@ impl InteractiveHandle {
 
     pub fn shares(&self) -> SessionShares {
         self.shares.clone()
+    }
+
+    /// Whether the session stands in a revert, as its record last said.
+    pub fn revert_pending(&self) -> &Arc<RevertPending> {
+        &self.shares.revert_pending
     }
 
     /// The session's registration with its peers, which follows it as it moves.
@@ -2193,7 +2200,7 @@ impl InteractiveHandle {
     }
 
     /// Forks the conversation as the session holds it, whole or as far as
-    /// the prompt committed as `before`, into the session `into` names, else
+    /// `at` reaches, into the session `into` names, else
     /// a new one under a lease of its own, as the TUI forks. A fork while a run
     /// goes leaves that run behind and drafts the prompt that started it, and
     /// one while a cancelled run is still ending is refused, as the TUI refuses it. What
@@ -2202,13 +2209,13 @@ impl InteractiveHandle {
     /// and workspace unless `into` places it elsewhere.
     pub fn fork(
         &self,
-        before: Option<MessageId>,
+        at: Option<HistoryAnchor>,
         into: Option<Box<ForkInto>>,
     ) -> impl Future<Output = Result<ForkedSession, ControlError>> + Send + 'static + use<> {
         let store = self.store.clone();
         let draining = self.cancels.draining();
         let fork = ForkRequest {
-            before,
+            at,
             into,
             permission_mode: self.permissions.mode(),
             running: self
@@ -2863,6 +2870,28 @@ mod tests {
         assert!(cancel.is_empty());
     }
 
+    #[test_case(false; "active_goal")]
+    #[test_case(true; "finished_result")]
+    fn goal_clear_returns_the_condition_it_removed(finished: bool) {
+        let (_temp, handle, _cancel) = control_handle();
+        let goal = handle.goal.set(CONTROL_LABEL).unwrap();
+        if finished {
+            handle.goal.apply_evaluation(
+                goal.generation,
+                GoalVerdict::Met,
+                Arc::from(CONTROL_ANSWER),
+            );
+        }
+        for expected in [Some(CONTROL_LABEL.to_owned()), None] {
+            let (reply, response) = ControlReply::channel();
+            handle
+                .request(SessionCommand::Goal(GoalRequest::Clear { reply }).into())
+                .unwrap();
+            assert_eq!(await_control(response).unwrap(), expected);
+            assert!(handle.goal.view().is_none());
+        }
+    }
+
     #[test]
     fn headless_goal_and_autopilot_controls_delegate_existing_state_changes() {
         let (_temp, mut handle, cancel) = control_handle();
@@ -3271,7 +3300,7 @@ mod tests {
             SessionCommand::Unrevert { reply }
         } else {
             SessionCommand::Revert {
-                item_id: ItemId::generate(),
+                at: ItemId::generate().into(),
                 mode: RestoreMode::Both,
                 reply,
             }
@@ -5307,12 +5336,20 @@ mod tests {
         });
     }
 
+    #[derive(Clone, Copy)]
+    enum ForkAt {
+        Whole,
+        BeforeLastPrompt,
+        FirstReply,
+    }
+
     /// D7 flipped the runtime's refusal: a spawned session forks itself,
-    /// whole or before a prompt, numbering its title as the TUI does and
-    /// keeping its permission mode.
-    #[test_case(false; "whole")]
-    #[test_case(true; "before_the_last_prompt")]
-    fn session_control_forks_the_stored_conversation(before_last: bool) {
+    /// whole, before a prompt or through a reply, numbering its title as the
+    /// TUI does and keeping its permission mode.
+    #[test_case(ForkAt::Whole; "whole")]
+    #[test_case(ForkAt::BeforeLastPrompt; "before_the_last_prompt")]
+    #[test_case(ForkAt::FirstReply; "through_the_first_reply")]
+    fn session_control_forks_the_stored_conversation(at: ForkAt) {
         const LATER: &str = "now rename it";
         smol::block_on(async {
             let session = WorkflowSession::new(false);
@@ -5323,17 +5360,22 @@ mod tests {
                 handle.queue.prompt(prompt(message)).unwrap();
                 within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             }
-            let later = {
+            let saved = {
                 let _turn = handle.mode_route.turn.lock().await;
-                let saved = crate::load_stored_session(session_id(), &session.state_dir).unwrap();
-                last_prompt(saved.messages()).unwrap()
+                crate::load_stored_session(session_id(), &session.state_dir).unwrap()
             };
-            let fork = |item_id| {
+            let first_reply = saved
+                .messages()
+                .iter()
+                .find(|item| matches!(item.kind, HistoryItemKind::AssistantText { .. }))
+                .unwrap()
+                .group_id;
+            let fork = |at| {
                 let (reply, response) = ControlReply::channel();
                 handle
                     .request(
                         SessionCommand::Fork {
-                            item_id,
+                            at,
                             into: None,
                             reply,
                         }
@@ -5342,18 +5384,27 @@ mod tests {
                     .unwrap();
                 response
             };
+            let anchor = match at {
+                ForkAt::Whole => None,
+                ForkAt::BeforeLastPrompt => Some(HistoryAnchor::Prompt {
+                    message: last_prompt(saved.messages()).unwrap(),
+                }),
+                ForkAt::FirstReply => Some(HistoryAnchor::Reply {
+                    message: first_reply,
+                }),
+            };
 
-            let forked = within(
+            let forked = within(NO_CONTROL_REPLY, fork(anchor).recv_async())
+                .await
+                .unwrap()
+                .unwrap();
+            let unknown = MessageId::generate();
+            let refused = within(
                 NO_CONTROL_REPLY,
-                fork(before_last.then_some(later)).recv_async(),
+                fork(Some(HistoryAnchor::Prompt { message: unknown })).recv_async(),
             )
             .await
-            .unwrap()
             .unwrap();
-            let unknown = MessageId::generate();
-            let refused = within(NO_CONTROL_REPLY, fork(Some(unknown)).recv_async())
-                .await
-                .unwrap();
             shutdown_interactive(handle).await;
 
             assert_ne!(forked.session.id, session_id());
@@ -5372,12 +5423,16 @@ mod tests {
                 })
                 .filter(|text| [PROMPT, LATER].contains(text))
                 .collect();
-            let expected = if before_last {
-                vec![PROMPT]
-            } else {
-                vec![PROMPT, LATER]
+            let (expected, draft) = match at {
+                ForkAt::Whole => (vec![PROMPT, LATER], None),
+                ForkAt::BeforeLastPrompt => (vec![PROMPT], Some(LATER)),
+                ForkAt::FirstReply => (vec![PROMPT], None),
             };
             assert_eq!(prompts, expected);
+            assert_eq!(
+                forked.draft.as_ref().map(|draft| draft.text.as_str()),
+                draft
+            );
             assert!(matches!(
                 refused,
                 Err(ControlError::Rewind(RewindError::UnknownPrompt(id))) if id == unknown
@@ -5415,7 +5470,7 @@ mod tests {
             handle
                 .request(
                     SessionCommand::Fork {
-                        item_id: None,
+                        at: None,
                         into: None,
                         reply,
                     }

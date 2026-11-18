@@ -33,7 +33,10 @@ use caudra_agent::headless::RewindError;
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
-use caudra_agent::session::changes::{RestoreStep, files_pending, resolve_revert_target};
+use caudra_agent::session::anchor::HistoryAnchor;
+use caudra_agent::session::changes::{
+    RestoreStep, RevertTarget, files_pending, resolve_anchor_target, resolve_revert_target,
+};
 use caudra_agent::session::control::{
     BEING_REMOVED, ClientState, ControlError, ControlReply, FORK_WHILE_CANCELLING, ForkInto,
     RecoveredQueue, RestoreOutcome, RestoreRefusal, Restored as RuntimeRestored, SessionCommand,
@@ -1616,7 +1619,10 @@ impl App {
     /// Reverts to `item_id` once the step it starts lands. A file revert previews first and
     /// runs when the same action is repeated; a conflict aborts both halves.
     pub fn revert_to(&mut self, item_id: ItemId, mode: RestoreMode) {
-        self.restore_natively(Restore::Revert { item_id, mode });
+        self.restore_natively(Restore::Revert {
+            at: item_id.into(),
+            mode,
+        });
     }
 
     pub fn unrevert(&mut self) {
@@ -1666,8 +1672,8 @@ impl App {
         let target = match restore {
             Restore::Rewind { .. } => rewound
                 .as_ref()
-                .map(|prompt| (prompt.first, RestoreMode::Conversation)),
-            Restore::Revert { item_id, mode } => Some((item_id, mode)),
+                .map(|prompt| (HistoryAnchor::from(prompt.first), RestoreMode::Conversation)),
+            Restore::Revert { at, mode } => Some((at, mode)),
             Restore::Unrevert => None,
         };
         let mut changes = self.changes.detach();
@@ -1677,9 +1683,9 @@ impl App {
         let (answer, restored) = flume::bounded(1);
         smol::spawn(async move {
             let step = match target {
-                Some((item_id, mode)) => {
+                Some((at, mode)) => {
                     changes
-                        .revert_session(&mut session, workspace.as_ref(), item_id, mode, &config)
+                        .revert_session(&mut session, workspace.as_ref(), &at, mode, &config)
                         .await
                 }
                 None => {
@@ -1759,11 +1765,7 @@ impl App {
         let (reply, answered) = ControlReply::channel();
         let command = match restore {
             Restore::Rewind { message } => SessionCommand::Rewind { message, reply },
-            Restore::Revert { item_id, mode } => SessionCommand::Revert {
-                item_id,
-                mode,
-                reply,
-            },
+            Restore::Revert { at, mode } => SessionCommand::Revert { at, mode, reply },
             Restore::Unrevert => SessionCommand::Unrevert { reply },
         };
         let asked = self
@@ -1936,7 +1938,13 @@ impl App {
     }
 
     pub fn fork_at(&self, source: DisplaySource) -> Result<ForkedSession, String> {
-        self.fork_at_item(source_target_id(source), None)
+        let current_head = crate::session_history_head(&self.state.session);
+        let target = resolve_revert_target(
+            self.state.session.messages(),
+            current_head,
+            source_target_id(source),
+        )?;
+        self.fork_to(target, None)
     }
 
     /// `/fork`: the whole visible conversation when idle, else everything
@@ -1950,29 +1958,33 @@ impl App {
     /// fresh one in this session's directory and workspace.
     pub(crate) fn control_fork(
         &mut self,
-        item_id: Option<ItemId>,
+        at: Option<HistoryAnchor>,
         into: Option<ForkInto>,
-    ) -> Result<ForkedSession, String> {
-        let busy = self.status == Status::Streaming || self.awaiting_input();
-        let item = item_id.or_else(|| {
-            if busy {
-                crate::active_session_history(&self.state.session)
-                    .ok()
-                    .and_then(|history| {
-                        history
-                            .iter()
-                            .rev()
-                            .find(|item| starts_run(&item.kind))
-                            .map(|item| item.id)
-                    })
-            } else {
-                crate::session_history_head(&self.state.session)
+    ) -> Result<ForkedSession, ControlError> {
+        let messages = self.state.session.messages();
+        let current_head = crate::session_history_head(&self.state.session);
+        let target = match at {
+            Some(at) => resolve_anchor_target(messages, current_head, &at)
+                .map_err(|error| ControlError::Rewind(error.into()))?,
+            None => {
+                let item = if self.status == Status::Streaming || self.awaiting_input() {
+                    crate::active_session_history(&self.state.session)
+                        .ok()
+                        .and_then(|history| {
+                            history
+                                .iter()
+                                .rev()
+                                .find(|item| starts_run(&item.kind))
+                                .map(|item| item.id)
+                        })
+                } else {
+                    current_head
+                };
+                let item = item.ok_or_else(|| ControlError::Failed(NOTHING_TO_FORK.into()))?;
+                resolve_revert_target(messages, current_head, item).map_err(ControlError::Failed)?
             }
-        });
-        let Some(item) = item else {
-            return Err(NOTHING_TO_FORK.into());
         };
-        let mut forked = self.fork_at_item(item, into)?;
+        let mut forked = self.fork_to(target, into).map_err(ControlError::Failed)?;
         if let Some(draft) = &forked.draft {
             forked.session.meta.input_draft = Some(draft.text.clone());
             forked.session.meta.input_draft_images =
@@ -1980,20 +1992,19 @@ impl App {
         }
         self.storage_writer
             .save_sync(Arc::new(forked.session.clone()))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ControlError::Failed(error.to_string()))?;
         Ok(forked)
     }
 
-    fn fork_at_item(
+    /// Forks into what `target` keeps of the conversation.
+    fn fork_to(
         &self,
-        item_id: ItemId,
+        target: RevertTarget,
         into: Option<ForkInto>,
     ) -> Result<ForkedSession, String> {
         if self.cancelling_run.is_some() {
             return Err(REVERT_BUSY_MSG.into());
         }
-        let current_head = crate::session_history_head(&self.state.session);
-        let target = resolve_revert_target(self.state.session.messages(), current_head, item_id)?;
         let ancestor = active_history_items(self.state.session.messages(), target.head)
             .map_err(|error| format!("Failed to read session history: {error}"))?;
         let ForkInto {

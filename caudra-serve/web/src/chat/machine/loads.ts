@@ -501,6 +501,9 @@ export function handleLoad(ctx: Ctx, msg: Msg): boolean {
       removeSession(ctx, msg.sessionId)
       emit(ctx, { type: "Done", request: msg.request })
       return true
+    case "DeletedSession":
+      removeSession(ctx, msg.sessionId)
+      return true
     case "CloseFailed":
       emit(ctx, { type: "Done", request: msg.request, error: msg.error })
       return true

@@ -40,7 +40,7 @@ use super::{
     SessionSwaps, SwapLedger, SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest,
     WorkStop, WorkTest, acknowledge_workflow_messages, announce_goal, announce_host,
     automatic_input, cancel_on_stop, cancel_session_run, completion_messages,
-    count_autopilot_continuation, goal_kickoff_input, held_plan, implement_message, let_flushes_go,
+    count_autopilot_continuation, goal_kickoff_input, implement_message, let_flushes_go,
     lock_selected, mail_unsettles, messaging_eligible, owe_save, peer_name,
     prepare_background_transition, publish_stored_permissions, record_aside_spend, record_keeper,
     record_plan, record_subagent_autopilot_spend, record_subagent_goal_usage, resting_continuation,
@@ -75,7 +75,7 @@ use crate::permissions::PermissionManager;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
 use crate::restart::{self, HeldNotice, Interruption, RestoredInterruption, RestoredWork};
 use crate::secrets::SecretVaults;
-use crate::session::changes::{ChangeStores, SessionChanges};
+use crate::session::changes::{ChangeStores, RevertPending, SessionChanges};
 use crate::session::control::{
     CancelTarget, ControlError, QueueItem, QueueRemoval, RemoteDirectoryChange, Transition,
     TransitionReceipt, UnsupportedControl, WorkspaceRebindTarget,
@@ -101,7 +101,7 @@ use crate::session::{
     SessionState, SessionStateChange, SidecarDeps, WorkStart, WorkflowStart, compact_between_runs,
 };
 use crate::task_guidance::TaskGuidance;
-use crate::tools::native::plan::PlanTarget;
+use crate::tools::native::plan::{self, PlanTarget};
 use crate::tools::{FileReadTracker, PathLocks, ToolAudience, ToolFilter};
 use crate::types::{BACKGROUND_EVENT_RUN_ID, CompactOutcome};
 use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkspaceRebind};
@@ -455,6 +455,9 @@ pub(super) async fn spawn_prepared_session(
     session_queue.restore(&store.session.meta);
     store.queue = Some(session_queue.clone());
     store.cancels = Some(Arc::clone(&cancels));
+    let revert_pending = Arc::new(RevertPending::default());
+    revert_pending.set(store.session.meta.pending_revert.is_some());
+    store.revert_pending = Some(Arc::clone(&revert_pending));
     let (limits, autopilot_fallback) = params
         .autopilot
         .take()
@@ -962,12 +965,14 @@ pub(super) async fn spawn_prepared_session(
         settings,
         cache_warmer: sidecars.warmer_ref(),
         stop_latch: Arc::default(),
+        revert_pending,
         #[cfg(debug_assertions)]
         asides: Some(aside.clone()),
     };
     let tab_reports = TabReportChannels::of(
         &params.tab,
         Arc::clone(&shares.stop_latch),
+        Arc::clone(&shares.revert_pending),
         restored_interruption.clone(),
     );
     let owed = OwedRuntimes {
@@ -3014,7 +3019,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             let (Some(continuation), Some((seq, plan))) = (&continuation, chosen) else {
                 return ControlFlow::Break(Cut::NextTurn);
             };
-            let plan = held_plan(plan).await;
+            let plan = plan::held_plan(plan).await;
             automatic_input(continuation, vec![implement_message(seq, &plan)])
         };
         let before = selection_news.selection();
@@ -3205,8 +3210,8 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
                         permissions,
                     };
                     match action {
-                        RevertAction::Revert { item_id, mode } => {
-                            store.revert(changes, files, item_id, mode, saving).await
+                        RevertAction::Revert { at, mode } => {
+                            store.revert(changes, files, &at, mode, saving).await
                         }
                         RevertAction::Unrevert => store.unrevert(changes, files, saving).await,
                     }
@@ -10949,7 +10954,7 @@ mod tests {
             let reverted = within(
                 RESTORE_BUSY,
                 command(&handle, |reply| SessionCommand::Revert {
-                    item_id: ItemId::generate(),
+                    at: ItemId::generate().into(),
                     mode: RestoreMode::Conversation,
                     reply,
                 }),
@@ -11007,7 +11012,7 @@ mod tests {
                     reply,
                 },
                 RestoreKind::Revert => SessionCommand::Revert {
-                    item_id,
+                    at: item_id.into(),
                     mode: RestoreMode::Conversation,
                     reply,
                 },
@@ -11120,6 +11125,40 @@ mod tests {
                 Some(message),
                 "{RESTORE_BESIDE_WORK}"
             );
+        });
+    }
+
+    /// A revert or unrevert whose save fails leaves its readers where the record still stands.
+    #[test_case(RestoreKind::Revert, false ; "a_failed_revert_leaves_none_pending")]
+    #[test_case(RestoreKind::Unrevert, true ; "a_failed_unrevert_keeps_the_revert_pending")]
+    fn a_restore_whose_save_fails_leaves_the_pending_revert_as_stored(
+        kind: RestoreKind,
+        pending_before: bool,
+    ) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let (handle, message) = spawn_after_a_prompt(&session).await;
+            let item = stored_prompt_item(&session.state_dir, message);
+            if pending_before {
+                restore_now(&handle, RestoreKind::Revert, item)
+                    .await
+                    .unwrap();
+            }
+            handle
+                .writer
+                .upgrade()
+                .unwrap()
+                .fail_next_save_sync(StorageError::Io(io::Error::other(EVENT_WRITE_FAILED)).into());
+
+            let outcome = restore_now(&handle, kind, item).await;
+            let pending = handle.revert_pending().get();
+            shutdown_interactive(handle).await;
+
+            assert!(
+                matches!(&outcome, Err(ControlError::Rewind(RewindError::Save(_)))),
+                "{outcome:?}"
+            );
+            assert_eq!(pending, pending_before);
         });
     }
 

@@ -130,6 +130,7 @@ function tidyDrafts(ctx: Ctx, sessionId: string, turnEnded: boolean) {
 }
 
 export function enqueue(ctx: Ctx, sessionId: string, event: ChatEvent) {
+  if (event.type === "reset") emit(ctx, { type: "DiscardReview", sessionId })
   if (event.type === "turn-ended") ctx.m.settledAsks = without(ctx.m.settledAsks, sessionId)
   if (event.type === "turn-ended" || event.type === "reset") tidyDrafts(ctx, sessionId, event.type === "turn-ended")
   ctx.m.queued = { sessionId, event, next: ctx.m.queued }

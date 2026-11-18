@@ -77,6 +77,10 @@ pub(crate) struct ServerInfo {
     /// Sessions live in a root that goes with the server, which a `caudra`
     /// started from a terminal does not find.
     pub ephemeral: bool,
+    /// The stamp of the web UI this server embeds, which changes with every
+    /// rebuild of its sources, where the version may not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_ui: Option<&'static str>,
 }
 
 #[derive(Deserialize)]

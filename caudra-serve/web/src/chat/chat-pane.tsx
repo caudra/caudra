@@ -7,6 +7,7 @@ import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 import { Composer } from "@/composer/composer"
 import { turnAnnouncement } from "@/chat/announce"
 import { AttentionSeat } from "@/chat/attention-seat"
+import { PlanReady } from "@/chat/plan-ready"
 import { ChatActions, offersSideQuestion } from "@/chat/chat-actions"
 import { ChildView, useChildMode } from "@/chat/children/child-view"
 import { ParentContext, useParentSource } from "@/chat/children/source"
@@ -175,7 +176,7 @@ function Session({ session }: { session: ChatSession }) {
     (messageId: string) => (
       <div className="turn-end">
         <TurnChanges sessionId={session.id} messageId={messageId} />
-        <TurnFooter sessionId={session.id} messageId={messageId} />
+        <TurnFooter messageId={messageId} />
       </div>
     ),
     [session.id]
@@ -202,6 +203,7 @@ function Session({ session }: { session: ChatSession }) {
   const seat = (
     <fieldset disabled={!writable} className="contents">
       <AttentionSeat sessionId={session.id} asks={session.asks} subagents={session.subagents} items={session.entities} answer={answer} openChild={(subagentId) => openChild(session.id, subagentId)} shownChild={child} />
+      <PlanReady sessionId={session.id} />
     </fieldset>
   )
   const childView = child !== null && <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={seatInChild ? seat : undefined} actions={covered ? actions : undefined} />

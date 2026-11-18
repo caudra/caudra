@@ -17,6 +17,7 @@ use caudra_agent::headless::SavedRun;
 use caudra_agent::session::SessionSnapshot;
 use caudra_agent::session::control::Controller;
 use caudra_agent::task_guidance::{GuidancePresence, TaskGuidance, TaskGuidanceChange};
+use caudra_agent::tools::native::plan::PlanWriteResult;
 use caudra_storage::id::ControllerId;
 use caudra_terminal_host::status::BlockKind;
 #[cfg(test)]
@@ -415,6 +416,11 @@ struct Audience {
     /// The run of the session itself in flight, whether a prompt or the
     /// agent started it.
     running: Option<u64>,
+    /// The plan the main agent finished while planning, which waits for the user to implement
+    /// or refine it.
+    ready_plan: Option<PlanWriteResult>,
+    /// Whether a client implements `ready_plan`, so no other may.
+    plan_claimed: bool,
     /// The connections told, since the latest turn started or ended, that
     /// they were sent nothing of an update.
     told_unshown: BTreeSet<ConnectionId>,
@@ -508,7 +514,10 @@ impl Audience {
         });
         let busy =
             self.turn.is_some() || self.running.is_some() || activity.running() || self.shells > 0;
-        activity.tell(session_state(waiting, busy), self.shells);
+        activity.tell(
+            session_state(waiting, busy, self.ready_plan.is_some()),
+            self.shells,
+        );
     }
 
     fn show_turn(&self, id: ConnectionId, queue: &Queue) {
@@ -1029,6 +1038,38 @@ impl Outbound {
         if audience.running.take_if(|run| *run < next).is_some() {
             audience.tell_activity();
         }
+    }
+
+    /// The main agent finished `plan` while planning, so it waits for the user.
+    pub(crate) fn plan_ready(&self, plan: PlanWriteResult) {
+        let mut audience = locked(&self.0);
+        audience.ready_plan = Some(plan);
+        audience.tell_activity();
+    }
+
+    /// The plan waits for the user no longer: a prompt, a switch out of Plan or a boundary
+    /// moved the session on.
+    pub(crate) fn plan_settled(&self) {
+        let mut audience = locked(&self.0);
+        audience.plan_claimed = false;
+        if audience.ready_plan.take().is_some() {
+            audience.tell_activity();
+        }
+    }
+
+    /// The plan waiting once the run that wrote it ended, for the one client that implements
+    /// it, until [`Self::release_plan`] hands it back or it settles.
+    pub(crate) fn claim_plan(&self) -> Option<PlanWriteResult> {
+        let mut audience = locked(&self.0);
+        let free = audience.running.is_none() && !audience.plan_claimed;
+        let plan = audience.ready_plan.clone().filter(|_| free)?;
+        audience.plan_claimed = true;
+        Some(plan)
+    }
+
+    /// The implementation that claimed the plan failed, so the plan waits for a client again.
+    pub(crate) fn release_plan(&self) {
+        locked(&self.0).plan_claimed = false;
     }
 
     pub(crate) fn attached(&self, connection: ConnectionId) -> bool {
@@ -2327,6 +2368,7 @@ pub(crate) fn next_request_id() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::thread;
 
     use agent_client_protocol_schema::v1::{
@@ -2336,6 +2378,7 @@ mod tests {
     };
     use caudra_agent::background::GuidanceAttachments;
     use caudra_agent::task_guidance::{GuidanceEnd, TaskGuidanceListing, WithdrawnGuidance};
+    use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::{QueueDelivery, QueueItemId};
     use serde_json::json;
     use smol::future;
@@ -2366,6 +2409,8 @@ mod tests {
     const WORKING_SESSION: &str = "working-session";
     const FIRST_RUN: u64 = 7;
     const NEXT_RUN: u64 = FIRST_RUN + 1;
+    const PLAN_FILE: &str = "/plans/plan.md";
+    const PLAN_TEXT: &str = "1. Do the thing";
     /// All [`WORKING`] does, as a connection that knows it is shown it.
     const WORKING_SHOWN: [&str; 4] = [ANNOUNCED, PROGRESSED, LIVE, FINISHED];
     /// Two subagents' frames in the order they are sent, the first ending.
@@ -3829,6 +3874,40 @@ mod tests {
         session.runs_ended_before(ended_before);
 
         assert_eq!(states(&told), expected);
+    }
+
+    #[test]
+    fn a_finished_plan_waits_once_its_run_ends_for_one_implementation_until_it_settles() {
+        let (_, session, _frames) = opened();
+        let told = watched(&session);
+        let plan = PlanWriteResult::new(
+            PlanTarget::Local(PathBuf::from(PLAN_FILE)),
+            PLAN_TEXT.to_owned(),
+        );
+
+        session.run_started(FIRST_RUN);
+        session.plan_ready(plan.clone());
+        let while_running = session.claim_plan();
+        session.runs_ended_before(FIRST_RUN + 1);
+        let claims = [session.claim_plan(), session.claim_plan()];
+        session.release_plan();
+        assert_eq!(
+            (while_running, claims, session.claim_plan()),
+            (None, [Some(plan.clone()), None], Some(plan))
+        );
+        session.plan_settled();
+        session.plan_settled();
+
+        assert_eq!(
+            states(&told),
+            [
+                PaneState::Idle,
+                PaneState::Working,
+                PaneState::Blocked(Some(BlockKind::Plan)),
+                PaneState::Idle,
+            ]
+        );
+        assert_eq!(session.claim_plan(), None);
     }
 
     #[test]

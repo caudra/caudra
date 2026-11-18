@@ -5,9 +5,10 @@ use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, ForkSessionRequest, NewSessionRequest, SessionId,
 };
 use caudra_agent::AgentMode;
+use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::ForkedSession;
 use caudra_providers::provider::BoxFuture;
-use caudra_storage::id::{MessageId, SessionId as CaudraSessionId, SessionRef};
+use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef};
 use caudra_storage::sessions::SessionLease;
 use flume::WeakSender;
 #[cfg(debug_assertions)]
@@ -407,7 +408,7 @@ impl Server {
         &self,
         caller: Caller,
         request: ForkSessionRequest,
-        item_id: Option<MessageId>,
+        at: Option<HistoryAnchor>,
     ) {
         let channel = match &self.ownership {
             SessionOwnership::Tabs(Some(channel)) => channel.clone(),
@@ -426,7 +427,7 @@ impl Server {
             state,
             caller,
             request,
-            item_id,
+            at,
             move |receipt, _policy| {
                 let expected = receipt.session.id;
                 Box::pin(async move {
@@ -460,13 +461,13 @@ impl Server {
                         .get(&caller.connection)
                         .map(|connection| connection.outbound.clone());
                     let specs = self.model_specs.get().to_vec();
-                    let task_queue = self.keeps_task_queues(caller.connection);
+                    let client = self.client_profile(caller.connection);
                     let state = self.opened_tab(&caller, &sid)?;
                     if let Some(connection) = connection {
                         state.outbound.join(&connection);
                     }
                     let response = methods::new_session_response(&sid.0)
-                        .meta(methods::session_meta(state, None, task_queue))
+                        .meta(methods::session_meta(state, None, &client))
                         .config_options(state.hand_over_options(&specs));
                     state.announce_commands();
                     Ok(AgentResponse::NewSessionResponse(response))
@@ -483,9 +484,9 @@ impl Server {
                     if !self.forks_from(&parent, &outbound) {
                         return Err(request_cancelled());
                     }
-                    let task_queue = self.keeps_task_queues(caller.connection);
+                    let client = self.client_profile(caller.connection);
                     let state = self.opened_tab(&caller, &sid)?;
-                    Ok(fork_response(state, &parent, &outbound, offer, task_queue))
+                    Ok(fork_response(state, &parent, &outbound, offer, &client))
                 });
                 self.respond(caller, result);
             }

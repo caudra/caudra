@@ -1,4 +1,4 @@
-import { CircleAlertIcon, CopyIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon } from "lucide-react"
+import { CircleAlertIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon } from "lucide-react"
 import { memo, useContext, useState } from "react"
 
 import type { TaskReport } from "@/acp/tasks"
@@ -13,8 +13,11 @@ import { toolKey } from "@/chat/draft"
 import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-source"
 import type { TimelineRow } from "@/chat/timeline"
 import { Markdown } from "@/chat/markdown"
+import { reviewParts } from "@/chat/review"
+import { ReviewCard } from "@/chat/review-card"
 import { messageDetails } from "@/chat/message-details"
-import { RowDetails, useRowDetailsKey } from "@/chat/row-details"
+import { useRowDetailsKey } from "@/chat/row-details"
+import { ChatRowMenu } from "@/chat/row-menu"
 import { Thinking } from "@/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
 import { BoundedText } from "@/chat/show-more"
@@ -23,7 +26,7 @@ import { WorkGroup } from "@/chat/tools/group"
 import { Qualifier, StateSlot } from "@/chat/tools/header"
 import { holdsAnswers, STATE_LABELS } from "@/chat/tools/model"
 import { ToolRow } from "@/chat/tools/row"
-import { ServicesContext, TranscriptContext, useItem, useMessageText, useTranscript } from "@/chat/transcript"
+import { ServicesContext, useItem, useMessageText, useTranscript } from "@/chat/transcript"
 import { secretQuestion } from "@/chat/question"
 import type { Ask, Execution, MessageItem, NoticeItem, ToolCallState, Transcript } from "@/chat/types"
 import { CodeBlock } from "@/chat/code-block"
@@ -33,7 +36,6 @@ import { MediaRow } from "@/media/row"
 import { mediaKey } from "@/media/model"
 import { PromptAttribution } from "@/composer/prompt-actions"
 import { TaskLink } from "@/orchestration/task-link"
-import { copy } from "@/lib/clipboard"
 import "@/chat/turn/turn.css"
 
 export const ANSWER_ASK = "Answer"
@@ -59,24 +61,21 @@ function messageOf(transcript: Transcript, id: string): MessageItem | undefined 
 
 /** The one reader of a message's text, so a chunk of it redraws nothing else. */
 const MessageText = memo(function MessageText({ id }: { id: string }) {
-  return <Markdown text={useMessageText(id)} streaming={useStreaming(id)} />
+  const text = useMessageText(id)
+  const streaming = useStreaming(id)
+  const role = useTranscript((shown) => messageOf(shown, id)?.role)
+  if (role !== "user") return <Markdown text={text} streaming={streaming} />
+  return reviewParts(text).map((part, index) => part.notes ? <ReviewCard key={index} notes={part.notes} /> : <Markdown key={index} text={part.text} streaming={streaming} />)
 })
 
-/** A prompt on a quiet ground, or an answer as flat prose; each copies
- * itself from an icon that shows on hover or focus, and always to a finger.
- * The icon comes first, so a finger's text can wrap around it. An answer's
- * ⋮ names the model that wrote it and its thinking level, where known. A
- * prompt draws none, since its actions are in its turn's footer. */
+/** A prompt on a quiet ground, or an answer as flat prose. */
 const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt: boolean }) {
   const { sessionId } = useContext(ServicesContext)
-  const transcript = useContext(TranscriptContext)
   const media = useTranscript((shown) => messageOf(shown, id)?.media)
   const model = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.model))
   const thinking = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.thinking))
   const details = messageDetails({ model, thinking })
-  const detailsKey = useRowDetailsKey(details)
-  const what = prompt ? "Prompt" : "Response"
-  const label = `Copy ${what.toLowerCase()}`
+  const detailsKey = useRowDetailsKey(details, true)
   return (
     <article
       className={prompt ? "chat-prompt" : "chat-reply"}
@@ -84,19 +83,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
       data-cite={prompt ? CITE_PROMPT : CITE_REPLY}
       {...detailsKey.row}
     >
-      <div className="chat-actions">
-        <Button
-          size="icon-xs"
-          variant="ghost"
-          className="text-muted-foreground"
-          title={label}
-          aria-label={label}
-          onClick={() => copy(messageOf(transcript.get(), id)?.text ?? "", what, true)}
-        >
-          <CopyIcon />
-        </Button>
-      </div>
-      <RowDetails {...details} label={what.toLowerCase()} placement="gutter" {...detailsKey.control} />
+      <ChatRowMenu rowKey={id} {...details} label={prompt ? "prompt" : "response"} placement="gutter" {...detailsKey.control} />
       {prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
       <MessageText id={id} />
       {media?.map((item) => <MediaRow key={mediaKey(item)} item={item} />)}

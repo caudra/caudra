@@ -542,3 +542,17 @@ test("reopening names its session, so a chat beside the shown one reopens its ow
     effects.expectExact([{ type: "AskWhereReopened", target: { node: SELF }, sessionId: SESSION }])
   )
 })
+
+test("a deleted session closes its chat, also one the page never loaded, and leaves other sessions open", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    message({ type: "DeletedSession", sessionId: SECOND_SESSION }),
+    effects.expectExact([{ type: "CloseChat", sessionId: SECOND_SESSION }]),
+    model((current) => expect(current.sessions[SESSION]?.readiness).toBe("ready")),
+    message({ type: "DeletedSession", sessionId: SESSION }),
+    effects.expect("CloseChat", { sessionId: SESSION }),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    model((current) => expect(current.sessions[SESSION]).toBeUndefined())
+  )
+})

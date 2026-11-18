@@ -21,6 +21,7 @@ import { createIntegrationsSlice, type IntegrationsState } from "@/store/integra
 import { createIntelSlice, type IntelState } from "@/store/intel"
 import { createNodesSlice, type NodesState } from "@/store/nodes"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
+import { createReviewSlice, type ReviewState } from "@/store/review"
 import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/store/sessions"
 import { createShellSlice, type ShellState } from "@/store/shell"
 import { createStatusSlice, type StatusDeps, type StatusState } from "@/store/status"
@@ -62,6 +63,7 @@ export type AppState = ShellState &
   ChatState &
   SessionsState &
   ProjectsState &
+  ReviewState &
   StatusState &
   TerminalsState &
   DevicesState &
@@ -73,7 +75,7 @@ export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
   Pick<SessionsDeps, "tabStorage"> &
   Partial<Pick<TerminalDeps, "openTerminalSocket">> &
-  Partial<Pick<StatusDeps, "bundleVersion" | "announceUpdate">> & {
+  Partial<Pick<StatusDeps, "bundleVersion" | "bundleBuild" | "announceUpdate">> & {
     /** Where the page is; the browser's own location when absent. */
     page?: PageLocation
     /** How the store tells the user something; nothing when absent. */
@@ -105,7 +107,8 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createConnectSlice(deps.fetch, deps.storage, page)(...slice),
     ...createSessionsSlice(deps)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
-    ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, announceUpdate: notify.update, ...deps })(...slice),
+    ...createReviewSlice(...slice),
+    ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, bundleBuild: null, announceUpdate: notify.update, ...deps })(...slice),
     ...createTerminalsSlice(deps)(...slice),
     ...createDevicesSlice(deps.fetch, deps.storage)(...slice),
     ...createDocsSlice(deps.fetch, deps.storage)(...slice),
@@ -114,6 +117,9 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createNodesSlice(deps.fetch, deps.storage)(...slice),
   }), { enabled: deps.dev ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {
+    for (const id of Object.keys(state.reviewNotes)) {
+      if (state.sessions[id]?.readiness === "closed" || (previous.sessions[id] && !state.sessions[id]) || state.connection === "signed-out") state.discardReview(id)
+    }
     if (state.connection === "online" && previous.connection !== "online") {
       state.resume()
       state.followEvents()

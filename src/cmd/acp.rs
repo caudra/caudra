@@ -77,8 +77,9 @@ impl Drop for SessionResources {
 }
 
 /// The Lua of one session `caudra acp` or `caudra serve` runs, which clicks the buffers its
-/// tools show. Such a host has no front end to open a fork in, so it runs a fork itself when
-/// its `forks` can, and refuses it otherwise.
+/// tools show, and clicks none with Lua plugins off. Such a host has no front end to open a fork
+/// or a fresh session in, so it runs one itself when its `forks` can, Lua or not, and refuses it
+/// otherwise.
 pub(super) struct SessionLua {
     pub(super) lua: EventHandle,
     pub(super) forks: HostForks,
@@ -236,12 +237,10 @@ fn runtime_resolver(
                             .event_handle()
                             .collect_prompt_slots(&config.agent),
                     ),
-                    host_lua: runs_lua.then(|| {
-                        Arc::new(SessionLua {
-                            lua: plugin_host.event_handle(),
-                            forks: Arc::clone(&forks),
-                        }) as Arc<dyn HostLua>
-                    }),
+                    host_lua: Some(Arc::new(SessionLua {
+                        lua: plugin_host.event_handle(),
+                        forks: Arc::clone(&forks),
+                    }) as Arc<dyn HostLua>),
                     prompt_profiles: Arc::new(PromptProfileCatalog::discover_user(
                         config.agent.builtin_skills.pstack,
                     )),

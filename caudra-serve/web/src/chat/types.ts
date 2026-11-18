@@ -34,7 +34,7 @@ export interface MessageItem {
   role: Role
   text: string
   media?: MediaItem[]
-  local?: "pending" | "echoed"
+  local?: "pending" | "accepted" | "echoed"
   durationMs?: number
   /** The model that wrote it, and its thinking level where it has one. */
   model?: string

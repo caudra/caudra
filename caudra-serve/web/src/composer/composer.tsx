@@ -19,6 +19,7 @@ import { BTW_FEATURE } from "@/acp/btw"
 import { QUEUE_LANES_FEATURE } from "@/acp/controls"
 import { MCP_RESOURCES_FEATURE } from "@/acp/mcp"
 import { Annotator } from "@/annotate/annotator"
+import { PendingReview } from "@/chat/review-panel"
 import { Attachments } from "@/composer/attachments"
 import {
   ATTACHMENTS_TOO_LARGE,
@@ -513,6 +514,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         }
         annotate={setAnnotating}
       />
+      <PendingReview key={session.id} sessionId={session.id} />
       {annotating && (
         <Annotator
           image={annotating}

@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_config::SnapshotsConfig;
 use caudra_providers::{
@@ -25,6 +25,7 @@ use caudra_workspace::{
     RevertDirection, RevertId, RevertPreview, RevertState, RevertStatus, UNREVEALED_ROOT,
     WorkspaceChangeService, WorkspaceSession,
 };
+use flume::{Receiver, Sender, TrySendError};
 use serde_json::Value;
 use tracing::warn;
 
@@ -32,6 +33,7 @@ use crate::StoredSession;
 use crate::agent::change_recording::{
     ChangeRecorder, ChangeSource, RecordClient, RecorderSlot, cover_records,
 };
+use crate::session::anchor::{AnchorError, HistoryAnchor};
 use crate::session::control::{RestoreMode, RestoreOutcome, RestoreRefusal};
 use crate::session_fork::before_prompt;
 
@@ -235,6 +237,47 @@ pub struct RestoreReport {
     pub conversation: Option<ConversationMove>,
 }
 
+/// Whether the session stands in a revert that Unrevert undoes, for readers that cannot read its
+/// record: its controllers, and copies of the session on other hosts.
+#[derive(Debug, Default)]
+pub struct RevertPending(Mutex<PendingState>);
+
+#[derive(Debug, Default)]
+struct PendingState {
+    pending: bool,
+    /// Who hears it move.
+    watchers: Vec<Sender<()>>,
+}
+
+impl RevertPending {
+    pub fn get(&self) -> bool {
+        self.state().pending
+    }
+
+    /// Holds `pending`, waking every watcher when that moved it.
+    pub fn set(&self, pending: bool) {
+        let mut state = self.state();
+        if state.pending == pending {
+            return;
+        }
+        state.pending = pending;
+        state
+            .watchers
+            .retain(|watcher| !matches!(watcher.try_send(()), Err(TrySendError::Disconnected(_))));
+    }
+
+    /// Wakes each time it moves.
+    pub fn watch(&self) -> Receiver<()> {
+        let (moved, moves) = flume::bounded(1);
+        self.state().watchers.push(moved);
+        moves
+    }
+
+    fn state(&self) -> MutexGuard<'_, PendingState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// What reconciling a session's file reverts at start left in its record, for a tab that shows
 /// the session and leaves the reconcile to the runtime that writes the record.
 #[derive(Clone)]
@@ -366,6 +409,16 @@ pub fn boundary_item<'a>(
                 .ok_or(UNKNOWN_BOUNDARY)
         })
         .transpose()
+}
+
+/// Where a revert at `at` takes a conversation whose head is `current_head`.
+pub fn resolve_anchor_target(
+    items: &[HistoryItem],
+    current_head: Option<ItemId>,
+    at: &HistoryAnchor,
+) -> Result<RevertTarget, AnchorError> {
+    let item_id = at.item(items, current_head)?;
+    resolve_revert_target(items, current_head, item_id).map_err(AnchorError::Target)
 }
 
 /// Where a revert at `item_id` takes a conversation whose head is
@@ -1068,21 +1121,24 @@ impl SessionChanges {
         }
     }
 
-    /// Reverts `session` to `item_id`: a file revert previews first and runs
+    /// Reverts `session` to `at`: a file revert previews first and runs
     /// when the same revert is asked again, and a conflict aborts both
     /// halves. The conversation half is left to the runtime.
     pub async fn revert_session(
         &mut self,
         session: &mut StoredSession,
         workspace: Option<&WorkspaceSession>,
-        item_id: ItemId,
+        at: &HistoryAnchor,
         mode: RestoreMode,
         config: &SnapshotsConfig,
     ) -> RestoreStep {
         let source = history_head(session);
-        let target = match resolve_revert_target(session.messages(), source, item_id) {
+        let target = match resolve_anchor_target(session.messages(), source, at) {
             Ok(target) => target,
-            Err(reason) => return RestoreStep::refused(RestoreRefusal::Target(reason)),
+            Err(error @ AnchorError::History(_)) => {
+                return RestoreStep::refused(RestoreRefusal::History(error.to_string()));
+            }
+            Err(error) => return RestoreStep::refused(RestoreRefusal::Target(error.to_string())),
         };
         let mut notice = None;
         if mode.restores_files() {
@@ -1270,12 +1326,21 @@ impl SessionChanges {
 
 #[cfg(test)]
 mod tests {
+    use caudra_providers::{ContentBlock, Message, Role};
     use test_case::test_case;
 
     use super::*;
 
     const MODEL: &str = "test/model";
     const CWD: &str = ".";
+    const PROMPT: &str = "fix the build";
+    const THOUGHT: &str = "reading";
+    const REPLY: &str = "on it";
+    const DONE: &str = "fixed";
+    const FIRST_CALL: &str = "call-first";
+    const SECOND_CALL: &str = "call-second";
+    const UNKNOWN_CALL: &str = "call-missing";
+    const INCOMPLETE: &str = "Tool result group is incomplete (1 unresolved tool calls)";
 
     #[test_case(true, [true, false] ; "runtimes_of_one_process_share_the_claim")]
     #[test_case(false, [true, true] ; "runtimes_of_two_processes_each_claim")]
@@ -1293,5 +1358,127 @@ mod tests {
         });
 
         assert_eq!(claimed, first);
+    }
+
+    fn call(id: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.into(),
+            name: "file_read".into(),
+            input: serde_json::json!({}),
+            thought_signature: None,
+        }
+    }
+
+    fn result(id: &str) -> ContentBlock {
+        ContentBlock::ToolResult {
+            tool_use_id: id.into(),
+            content: DONE.into(),
+            is_error: false,
+            output_ref: None,
+        }
+    }
+
+    /// A prompt, a reply that thinks, writes and calls two tools at once, then the results the
+    /// conversation got as `results` names them, and a closing reply once both came back.
+    fn conversation(results: &[&str]) -> Vec<HistoryItem> {
+        let mut messages = vec![
+            Message::user(PROMPT.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::thinking(THOUGHT.into(), None),
+                    ContentBlock::Text { text: REPLY.into() },
+                    call(FIRST_CALL),
+                    call(SECOND_CALL),
+                ],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: results.iter().map(|id| result(id)).collect(),
+                ..Default::default()
+            },
+        ];
+        if results.len() == 2 {
+            messages.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: DONE.into() }],
+                ..Default::default()
+            });
+        }
+        crate::History::new(messages).into_items()
+    }
+
+    fn find(items: &[HistoryItem], matches: fn(&HistoryItemKind) -> bool) -> ItemId {
+        items.iter().find(|item| matches(&item.kind)).unwrap().id
+    }
+
+    enum Kept {
+        Nothing,
+        Reply,
+        Thought,
+        BothResults,
+    }
+
+    #[test_case(|items| HistoryAnchor::Prompt { message: items[0].group_id }, Kept::Nothing ; "prompt")]
+    #[test_case(|items| HistoryAnchor::Reply { message: items[1].group_id }, Kept::Reply ; "agent")]
+    #[test_case(|items| HistoryAnchor::Thought { message: items[1].group_id, part: 0 }, Kept::Thought ; "thought_part")]
+    #[test_case(|_| HistoryAnchor::ToolCall { call_id: FIRST_CALL.into() }, Kept::BothResults ; "tool_call")]
+    fn a_revert_at_an_anchor_keeps_what_its_row_shows(
+        anchor: fn(&[HistoryItem]) -> HistoryAnchor,
+        kept: Kept,
+    ) {
+        let items = conversation(&[FIRST_CALL, SECOND_CALL]);
+        let head = items.last().map(|item| item.id);
+
+        let target = resolve_anchor_target(&items, head, &anchor(&items)).unwrap();
+
+        let (expected, draft) = match kept {
+            Kept::Nothing => (None, Some(PROMPT)),
+            Kept::Reply => (
+                Some(find(
+                    &items,
+                    |kind| matches!(kind, HistoryItemKind::AssistantText { text, .. } if text == REPLY),
+                )),
+                None,
+            ),
+            Kept::Thought => (
+                Some(find(&items, |kind| {
+                    matches!(kind, HistoryItemKind::Reasoning { .. })
+                })),
+                None,
+            ),
+            Kept::BothResults => (
+                Some(find(
+                    &items,
+                    |kind| matches!(kind, HistoryItemKind::ToolResult { call_id, .. } if call_id == SECOND_CALL),
+                )),
+                None,
+            ),
+        };
+        assert_eq!(target.head, expected);
+        assert_eq!(target.draft.map(|(text, _)| text).as_deref(), draft);
+    }
+
+    /// A call goes back only to its own result with every result of its batch beside it.
+    #[test_case(&[], FIRST_CALL, AnchorError::UnresolvedToolCall(FIRST_CALL.into()) ; "a_batch_with_no_results")]
+    #[test_case(&[FIRST_CALL], SECOND_CALL, AnchorError::UnresolvedToolCall(SECOND_CALL.into()) ; "the_missing_member_of_a_batch")]
+    #[test_case(&[FIRST_CALL], FIRST_CALL, AnchorError::Target(INCOMPLETE.into()) ; "a_call_beside_one_still_unresolved")]
+    #[test_case(&[FIRST_CALL, SECOND_CALL], UNKNOWN_CALL, AnchorError::NoToolCall(UNKNOWN_CALL.into()) ; "a_call_the_conversation_lacks")]
+    fn a_revert_at_a_call_it_cannot_go_back_to_is_refused(
+        results: &[&str],
+        call_id: &str,
+        expected: AnchorError,
+    ) {
+        let items = conversation(results);
+        let head = items.last().map(|item| item.id);
+        let at = HistoryAnchor::ToolCall {
+            call_id: call_id.into(),
+        };
+
+        assert_eq!(
+            resolve_anchor_target(&items, head, &at).err(),
+            Some(expected)
+        );
     }
 }

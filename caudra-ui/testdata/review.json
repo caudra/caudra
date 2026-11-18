@@ -1,0 +1,37 @@
+[
+  {
+    "name": "assistant markdown",
+    "notes": [{ "label": "assistant reply", "quote": "**Keep** the source.  \n- second line\t\n", "comment": "  Add a citation.\n  " }],
+    "compiled": "<review>\nAddress each note on my previous message.\n\n<note>\n> **Keep** the source.\n> - second line\nAdd a citation.\n</note>\n</review>"
+  },
+  {
+    "name": "all surfaces",
+    "notes": [
+      { "label": "your message", "quote": "Earlier prompt", "comment": "Keep this constraint." },
+      { "label": "thinking", "quote": "Maybe", "comment": "Check this." },
+      { "label": "tool call", "quote": "pwd", "comment": "Use the project directory." },
+      { "label": "tool result", "quote": "/tmp", "comment": "Wrong directory." }
+    ],
+    "compiled": "<review>\nAddress each note on my previous message.\n\n<note surface=\"your message\">\n> Earlier prompt\nKeep this constraint.\n</note>\n\n<note surface=\"thinking\">\n> Maybe\nCheck this.\n</note>\n\n<note surface=\"tool call\">\n> pwd\nUse the project directory.\n</note>\n\n<note surface=\"tool result\">\n> /tmp\nWrong directory.\n</note>\n</review>"
+  },
+  {
+    "name": "blank lines and CRLF",
+    "notes": [{ "label": "assistant reply", "quote": "first\r\n \t\r\nlast\r\n\r\n", "comment": "  One\nTwo  " }],
+    "compiled": "<review>\nAddress each note on my previous message.\n\n<note>\n> first\n>\n> last\n>\nOne\nTwo\n</note>\n</review>"
+  },
+  {
+    "name": "empty quote and unicode",
+    "notes": [{ "label": "tool result", "quote": "", "comment": "  No output: 日本語 λ.  " }],
+    "compiled": "<review>\nAddress each note on my previous message.\n\n<note surface=\"tool result\">\nNo output: 日本語 λ.\n</note>\n</review>"
+  },
+  {
+    "name": "no notes",
+    "notes": [],
+    "compiled": "<review>\nAddress each note on my previous message.\n</review>"
+  },
+  {
+    "name": "unicode whitespace matches Rust",
+    "notes": [{ "label": "assistant reply", "quote": "keep BOM\ufeff\ntrim NEL\u0085", "comment": "\u0085note\ufeff\u0085" }],
+    "compiled": "<review>\nAddress each note on my previous message.\n\n<note>\n> keep BOM\ufeff\n> trim NEL\nnote\ufeff\n</note>\n</review>"
+  }
+]

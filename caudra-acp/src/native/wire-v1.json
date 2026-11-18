@@ -35,9 +35,13 @@
     { "type": "set_thinking", "thinking": "high" },
     { "type": "set_fast", "fast": true },
     { "type": "rewind", "message": "msg_01jc000000e008000000000001" },
-    { "type": "revert", "item_id": "itm_01jc000000e008000000000001", "mode": "both" },
+    {
+      "type": "revert",
+      "at": { "kind": "thought", "message": "msg_01jc000000e008000000000001", "part": 1 },
+      "mode": "both"
+    },
     { "type": "unrevert" },
-    { "type": "fork", "item_id": null },
+    { "type": "fork", "at": { "kind": "prompt", "message": "msg_01jc000000e008000000000001" } },
     {
       "type": "clear_and_implement",
       "target": { "Local": "/projects/feature/plan.md" },
@@ -374,7 +378,8 @@
     { "type": "rewind_prompts_waiting" },
     { "type": "rewind_busy" },
     { "type": "rewind_ended" },
-    { "type": "rewind_unstored" }
+    { "type": "rewind_unstored" },
+    { "type": "rewind_unknown_anchor", "message": "call-1 is no tool call in the conversation" }
   ],
   "WireTaskTarget": [
     { "task_id": "task-1", "invocation_id": "i", "generation": 2 }

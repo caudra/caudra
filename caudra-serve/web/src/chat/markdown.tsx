@@ -279,7 +279,7 @@ export function Markdown({
     return () => observer.disconnect()
   }, [follow])
   return (
-    <div className="flex flex-col">
+    <div className="markdown-frame flex flex-col">
       <Streaming value={streaming}><div ref={host} className={cn("markdown relative min-w-0 break-words", className)} data-density={density} data-streaming={streaming || undefined}>
         {html ? (
           <Suspense fallback={<Block text={shown} ids={ids} skipHtml />}>

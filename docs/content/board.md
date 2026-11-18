@@ -56,7 +56,7 @@ A card can link any number of sessions, and a session can link any number of car
 - **Link to card…** in a session's menu picks a card of that session's repository.
 - An agent can link its own session with the `board` module of the [`code` tool](#agents).
 
-A chat's header shows the cards linked to its session. Clicking one opens the board with that card. Deleting a session removes its links and keeps the cards.
+A chat's header shows the cards linked to its session. Clicking one opens the board with that card. Deleting a session removes its links and keeps the cards, and open boards show the change at once.
 
 ## Commits, branches, and pull requests
 

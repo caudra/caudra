@@ -7,6 +7,16 @@ Use Review to mark passages of a reply and attach notes to them, then send every
 
 Approving tool calls before they run is separate from Review. See [Permissions](/docs/permissions/).
 
+## In the web UI
+
+Choose **Review passages** from a row's `⋮` menu. It works on prompts, replies, thinking, and tool rows, including child conversations. The panel shows markdown source lines. Tool rows have separate **Tool call** and **Tool result** choices. Tool results include only the output already loaded in the row.
+
+Drag or Shift-click to select lines, or use the arrow keys with Shift. `Ctrl+A` selects all lines. On a phone, tap the first line, turn on **Extend selection**, and tap the last line. Choose **Add note** or press Enter, then save with **Save** or `Ctrl+Enter`. Escape cancels the edit. Outside the editor, Escape closes the panel and keeps your notes. A note marker opens its note for editing or deletion. With the cursor on a marked line, `E` edits its first note.
+
+Notes stay pending across rows, tabs, and panes. The chip above the composer reopens them. **Send to composer**, or `Ctrl+S` in the panel, adds the notes as one collapsed paste without sending. The paste is saved with your draft and survives a page reload. **Discard notes** removes pending notes. Child-conversation notes go to the main session's composer. Closing the session, signing out, or replacing its conversation through rewind, restore, or reload drops pending notes.
+
+The sections below describe the terminal interface.
+
 ## Opening
 
 You can open Review in three ways:

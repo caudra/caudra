@@ -1215,10 +1215,37 @@ fn total_rows(lines: &[Line<'_>], width: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::messages::{REVIEW_LABELS, TOOL_RESULT_LABEL};
     use caudra_providers::ItemId;
+    use serde_json::Value;
     use test_case::test_case;
 
-    const TOOL_LABEL: &str = "tool result";
+    const TOOL_LABEL: &str = TOOL_RESULT_LABEL;
+
+    #[test]
+    fn review_compile_shared_fixture() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../../testdata/review.json")).unwrap();
+        for case in cases.as_array().unwrap() {
+            let notes: Vec<_> = case["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| {
+                    let label = REVIEW_LABELS
+                        .into_iter()
+                        .find(|label| entry["label"] == *label)
+                        .unwrap();
+                    note(
+                        entry["quote"].as_str().unwrap(),
+                        entry["comment"].as_str().unwrap(),
+                        label,
+                    )
+                })
+                .collect();
+            assert_eq!(compile(&notes), case["compiled"].as_str().unwrap());
+        }
+    }
 
     fn note(quote: &str, comment: &str, label: &'static str) -> ReviewNote {
         ReviewNote {

@@ -8,7 +8,9 @@ import { Clock } from "@/chat/clock-leaf"
 import { formatElapsed } from "@/chat/clock"
 import { useFollowingWindow } from "@/chat/following-window"
 import { messageDetails } from "@/chat/message-details"
-import { RowDetails, useRowDetailsKey } from "@/chat/row-details"
+import { useRowDetailsKey } from "@/chat/row-details"
+import { ChatRowMenu } from "@/chat/row-menu"
+import { keepFoldInSight, STICKY_HEADER, STICKY_SCOPE } from "@/chat/sticky"
 import { useStreaming } from "@/chat/streaming"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
 import { WindowControl } from "@/chat/tools/window"
@@ -33,7 +35,7 @@ export function Thinking({ item }: { item: MessageItem }) {
   const window = useFollowingWindow(body.slice(-THINKING_CHARS), live)
   const header = thoughtHeader(title, live)
   const details = messageDetails(item, live ? undefined : item.durationMs)
-  const detailsKey = useRowDetailsKey(details)
+  const detailsKey = useRowDetailsKey(details, true)
   useEffect(() => {
     if (!live) setExpanded(false)
   }, [live])
@@ -51,16 +53,24 @@ export function Thinking({ item }: { item: MessageItem }) {
     </>
   )
   return (
-    <section className="thought" data-testid="thought" data-cite={CITE_THINKING} {...detailsKey.row}>
-      <div className="thought-header">
+    <section className={`thought ${STICKY_SCOPE}`} data-testid="thought" data-cite={CITE_THINKING} {...detailsKey.row}>
+      <div className={`thought-header ${STICKY_HEADER}`}>
         {foldable ? (
-          <button type="button" className="thought-line" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          <button
+            type="button"
+            className="thought-line"
+            aria-expanded={expanded}
+            onClick={(event) => {
+              if (expanded) keepFoldInSight(event.currentTarget)
+              setExpanded(!expanded)
+            }}
+          >
             {line}
           </button>
         ) : (
           <div className="thought-line">{line}</div>
         )}
-        <RowDetails {...details} label={header} placement="gutter" {...detailsKey.control} />
+        <ChatRowMenu rowKey={item.key} {...details} label={header} placement="gutter" {...detailsKey.control} />
       </div>
       {expanded && body !== "" && (
         <div className="thought-body">

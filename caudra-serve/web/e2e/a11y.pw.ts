@@ -72,7 +72,7 @@ test("keyboard reaches every region with a visible focus, focus returns, motion 
   }
   await call.locator(".tool-toggle").first().focus()
   await page.keyboard.press("Shift+F10")
-  const callDetails = page.getByRole("dialog", { name: "Details" })
+  const callDetails = page.getByRole("menu", { name: "Row actions" })
   await expect(callDetails).toBeVisible()
   await expect(callDetails).toHaveAttribute("data-testid", "row-details-panel")
   await page.keyboard.press("Escape")

@@ -1,4 +1,5 @@
 import { Refused } from "@/lib/api"
+import type { RevertAnchor } from "@/acp/controls"
 import type { SessionPatch } from "@/sessions/api"
 import type { SessionPlacement } from "@/sessions/meta"
 
@@ -9,7 +10,7 @@ export const FORK_METHOD = "_caudra/session/fork"
 export const RENAMED_NOTIFICATION = "_caudra/session/renamed"
 export const RENAME_CLOSED = "Rename is available when the session is closed"
 export type RenameParams = { sessionId: string; title: string }
-export type ForkParams = { sessionId: string; cwd: string; mcpServers: []; messageId?: string }
+export type ForkParams = { sessionId: string; cwd: string; mcpServers: [] } & ({ messageId?: string; at?: never } | { at: RevertAnchor; messageId?: never })
 
 export function sessionFeatures(meta: unknown): string[] {
   const namespace = meta && typeof meta === "object" && "caudra" in meta ? meta.caudra : null

@@ -50,7 +50,7 @@ function drawn(item: MessageItem): HTMLElement {
 
 /** The names and figures the ⋮ of `host` shows once pressed. */
 async function shown(host: HTMLElement): Promise<string[]> {
-  await act(async () => host.querySelector<HTMLElement>(TRIGGER)!.click())
+  await act(async () => host.querySelector<HTMLElement>(TRIGGER)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })))
   return [...(document.querySelector(PANEL)?.querySelectorAll("dt, dd") ?? [])].map((cell) => cell.textContent ?? "")
 }
 
@@ -67,22 +67,22 @@ describe("what a reply's or a thought's details say", () => {
   test("a reply's ⋮ names the model that wrote it and its thinking level", async () => {
     const host = drawn(message("agent", { model: MODEL, thinking: THINKING }))
 
-    expect(host.querySelector(TRIGGER)?.getAttribute("aria-label")).toBe("Details for response")
+    expect(host.querySelector(TRIGGER)?.getAttribute("aria-label")).toBe("Actions for response")
     expect(await shown(host)).toEqual([TURN_LABELS.model, MODEL, TURN_LABELS.thinking, THINKING])
   })
 
   test.each<[string, MessageItem]>([
     ["a reply whose model is not known", message("agent")],
-    ["a prompt, whose actions are in its turn's footer", message("user", { model: MODEL, thinking: THINKING })],
-  ])("%s draws no ⋮", (_name, item) => {
-    expect(drawn(item).querySelector(TRIGGER)).toBeNull()
+    ["a prompt", message("user", { model: MODEL, thinking: THINKING })],
+  ])("%s has a menu even without facts", (_name, item) => {
+    expect(drawn(item).querySelector(TRIGGER)).not.toBeNull()
   })
 
   test("an ended thought's ⋮ says its model, its thinking level and how long it took", async () => {
     expect(await shown(drawn(message("thought", { model: MODEL, thinking: THINKING, durationMs: TOOK_MS })))).toEqual([TURN_LABELS.model, MODEL, TURN_LABELS.thinking, THINKING, DETAIL_LABELS.took, TOOK])
   })
 
-  test("a thought with nothing known draws no ⋮", () => {
-    expect(drawn(message("thought")).querySelector(TRIGGER)).toBeNull()
+  test("a thought with nothing known still has a Copy menu", () => {
+    expect(drawn(message("thought")).querySelector(TRIGGER)).not.toBeNull()
   })
 })

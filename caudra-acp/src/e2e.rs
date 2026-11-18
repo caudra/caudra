@@ -59,6 +59,7 @@ mod child_sessions;
 mod joins;
 mod lifetime;
 mod native;
+mod plans;
 mod questions;
 pub(crate) mod remote;
 mod reverts;

@@ -12,7 +12,9 @@ export const WORKFLOW_FEATURE = "workflow"
 export const AUTOMATION_FEATURE = "automation"
 export const GOAL_FEATURE = "goal"
 export const AUTOPILOT_FEATURE = "autopilot"
+export const GOAL_STATE_FEATURE = "goal/state"
 export const REVERT_FEATURE = "session/revert"
+export const REVERT_AT_FEATURE = "session/revertAt"
 export const UNREVERT_FEATURE = "session/unrevert"
 export const LIVE_SWITCH_FEATURE = "session/liveSwitch"
 export const RETRY_NOW_FEATURE = "session/retryNow"
@@ -33,7 +35,16 @@ export const WORKFLOW_CONTROL = "_caudra/workflow/control"
 export const AUTOMATION_CONTROL = "_caudra/automation/control"
 export const GOAL_CONTROL = "_caudra/goal/control"
 export const AUTOPILOT_CONTROL = "_caudra/autopilot/control"
+export const GOAL_STATE = "_caudra/goal/state"
 export const SESSION_REVERT = "_caudra/session/revert"
+export const REVERT_PENDING = "_caudra/session/revertPending"
+export const revertPendingSchema = z.object({ sessionId: z.string(), pending: z.boolean() })
+export const revertAnchorSchema = z.union([
+  z.strictObject({ messageId: z.string(), role: z.enum(["user", "agent"]) }),
+  z.strictObject({ messageId: z.string(), role: z.literal("thought"), part: z.number().int().nonnegative() }),
+  z.strictObject({ toolCallId: z.string() }),
+])
+export type RevertAnchor = z.infer<typeof revertAnchorSchema>
 export const SESSION_UNREVERT = "_caudra/session/unrevert"
 export const LIVE_SWITCH = "_caudra/session/liveSwitch"
 export const RETRY_NOW = "_caudra/session/retryNow"
@@ -91,6 +102,10 @@ export function sessionFeatureList(meta: unknown): string[] | null {
   return parsed.success ? parsed.data : null
 }
 
+export function pendingRevertOf(meta: unknown): boolean {
+  return z.boolean().catch(false).parse(caudraOf(meta)?.pendingRevert)
+}
+
 /** The run an update or response names in `_meta.caudra.runId`. */
 export function runIdOf(meta: unknown): number | null {
   const parsed = count.safeParse(caudraOf(meta)?.runId)
@@ -125,6 +140,22 @@ export const PLAN_CHOICE_CODE = -32600
 export const STOP_FAILED_KIND = "stopFailed"
 export const stopFailedText = (details: string) =>
   `The running work did not stop, so the Plan prompt did not run: ${details}. Send it again to retry.`
+/** Implements the plan a session finished in Plan, in it or in a fresh session. */
+export const SESSION_IMPLEMENT_PLAN = "_caudra/session/implementPlan"
+export const IMPLEMENT_PLAN_FEATURE = "session/implementPlan"
+/** What implementing a plan answers: for a fresh session, the session and why the plan did not come over whole. */
+export const implementedSchema = z.object({ sessionId: z.string().optional(), warning: z.string().optional() })
+/** The words of the TUI's own Plan complete form, so both offer the same choices. */
+export const PLAN_READY_TEXTS = {
+  title: "Plan complete",
+  implement: "Implement plan",
+  implementHint: "Keep current context, implement the plan",
+  clear: "Clear context and implement",
+  clearHint: "Start fresh session, then implement the plan",
+  refine: "Refine plan",
+  refineHint: "Dismiss and keep editing the plan",
+  failed: "Could not implement the plan",
+} as const
 /** How a prompt that would plan behind Build work goes in: next in the queue, or in place of that work. */
 export type PlanChoice = "queue" | "stop"
 /** The words of the TUI's own Plan choice, so both ask the same question. */
@@ -431,6 +462,7 @@ const goalAdmissionSchema = z.discriminatedUnion("status", [
 ])
 export const goalSetSchema = goalAdmissionSchema
 export const goalClearedSchema = z.object({ cleared: z.string().nullable() })
+export type GoalCleared = z.infer<typeof goalClearedSchema>
 export const autopilotReceiptSchema = z.object({ engaged: z.boolean(), goal: goalAdmissionSchema.nullable() })
 export const restoreOutcomeSchema = z.object({ status: z.enum(["applied", "rewound", "preview", "unchanged", "refused"]) })
 export type GoalAdmission = z.infer<typeof goalAdmissionSchema>
@@ -455,10 +487,60 @@ export function goalText(admission: GoalAdmission): string {
   }
 }
 
+/** What clearing the goal says, in one line, given whether the goal had finished before. */
+export function clearedText({ cleared }: GoalCleared, finished: boolean): string {
+  if (cleared === null) return "There was no goal to clear."
+  return finished ? "Goal result dismissed." : "Goal cleared."
+}
+
+export const GOAL_PHASES = ["running", "idle", "checking", "waiting", "stalled", "finished"] as const
+export const GOAL_VERDICTS = ["not_met", "met", "impossible"] as const
+export type GoalPhase = (typeof GOAL_PHASES)[number]
+export type GoalVerdict = (typeof GOAL_VERDICTS)[number]
+
+/** A phase or verdict this page does not know reads as null, so a newer owner's goal still shows. */
+const activeGoalSchema = z.object({
+  number: count,
+  condition: z.string(),
+  phase: z.enum(GOAL_PHASES).nullable().catch(null),
+  evaluations: count,
+  lastVerdict: z.enum(GOAL_VERDICTS).nullable().catch(null),
+  lastReason: z.string().nullable(),
+  kickoffPending: z.boolean(),
+  /** Unix milliseconds. */
+  setAtMs: count,
+})
+export const goalStateSchema = z.object({
+  /** Rises with each change the owner reports, until the owner's process restarts. */
+  revision: count,
+  goal: activeGoalSchema.nullable(),
+  autopilot: z.object({ engaged: z.boolean(), ownsGoal: z.boolean() }),
+})
+export const goalStateChangedSchema = goalStateSchema.extend({ sessionId: z.string() })
+export type ActiveGoal = z.infer<typeof activeGoalSchema>
+export type GoalState = z.infer<typeof goalStateSchema>
+export type GoalStateChanged = z.infer<typeof goalStateChangedSchema>
+
+export const NO_GOAL_STATE: GoalState = { revision: 0, goal: null, autopilot: { engaged: false, ownsGoal: false } }
+/** The revision of a state held across a lost connection, which whatever the owner says next replaces. */
+export const STALE_GOAL_REVISION = -1
+
+/** `next`, unless `held` is a later revision, so an answer sent before a notification never undoes it. */
+export function laterGoalState(held: GoalState | null, next: GoalState | null): GoalState | null {
+  return held !== null && next !== null && held.revision > next.revision ? held : next
+}
+
+/** The goal and autopilot a session's new, load, resume, or attach response
+ * reports in `_meta.caudra.goalState`, or null from a session without `goal/state`. */
+export function goalStateOf(meta: unknown): GoalState | null {
+  const parsed = goalStateSchema.safeParse(caudraOf(meta)?.goalState)
+  return parsed.success ? parsed.data : null
+}
+
 const RESTORE_TEXT: Record<RestoreStatus, string> = {
   applied: "Reverted.",
   rewound: "Reverted the conversation.",
-  preview: "The TUI shows a preview of the revert. Nothing changed yet.",
+  preview: "Revert preview ready. Nothing changed yet. Select Revert again to apply it.",
   unchanged: "Nothing to revert.",
   refused: "The session refused the revert.",
 }

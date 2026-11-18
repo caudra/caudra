@@ -133,6 +133,7 @@ use crate::automation::{
 };
 use crate::background::{JobOwner, accept_owned_job_event};
 use crate::backups::{database_migration_backup, permission_review_backup};
+use crate::board::bump_linked_board_clocks;
 use crate::id::{Id, IdKind, ItemId, MessageId, SessionId};
 use crate::media::MediaStore;
 use crate::retention::SessionFacts;
@@ -4364,6 +4365,7 @@ impl SessionDatabase {
             (None, None) if expected_write_version.is_none() => -1,
             (None, _) => return Err(StorageError::NotFound(id.to_string()).into()),
         };
+        bump_linked_board_clocks(&transaction, id)?;
         transaction.execute(
             "DELETE FROM sessions WHERE id = ?1",
             params![id.as_bytes().as_slice()],

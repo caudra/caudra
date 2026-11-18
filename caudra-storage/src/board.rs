@@ -50,6 +50,10 @@ const CLOCK_FIELD: &str = "board_clocks.clock";
 
 const BUMP_CLOCK: &str = "INSERT INTO board_clocks (repository, clock) VALUES (?1, 1) \
      ON CONFLICT (repository) DO UPDATE SET clock = clock + 1";
+const BUMP_LINKED_CLOCKS: &str = "INSERT INTO board_clocks (repository, clock) \
+     SELECT DISTINCT card.repository, 1 FROM board_card_sessions AS link \
+     JOIN board_cards AS card ON card.id = link.card_id WHERE link.session_id = ?1 \
+     ON CONFLICT (repository) DO UPDATE SET clock = clock + 1";
 const SELECT_CLOCK: &str = "SELECT clock FROM board_clocks WHERE repository = ?1";
 const SELECT_CLOCKS: &str = "SELECT repository, clock FROM board_clocks";
 
@@ -1010,6 +1014,15 @@ fn now(field: &'static str) -> Result<i64, SessionError> {
     to_i64(now_millis(), field)
 }
 
+/// Moves the clock of every board with a card linked to `session`, before
+/// deleting the session takes its links with it.
+pub(crate) fn bump_linked_board_clocks(
+    connection: &Connection,
+    session: SessionId,
+) -> rusqlite::Result<usize> {
+    connection.execute(BUMP_LINKED_CLOCKS, [session.as_bytes().as_slice()])
+}
+
 fn clock(connection: &Connection, repository: &str) -> Result<u64, BoardError> {
     let clock: Option<i64> = connection
         .query_row(SELECT_CLOCK, [repository], |row| row.get(0))
@@ -1305,6 +1318,10 @@ mod tests {
     const STALE_RETURNS_CURRENT: &str = "a stale edit must return the card as it is";
     const CASCADE: &str = "deleting a session must remove its links and keep the card";
     const FIRST_LINK_WINS: &str = "a link must keep how it was first made";
+    const DELETE_TICKS_LINKED: &str =
+        "deleting a session must bump the clock of each board its cards are on, once";
+    const UNLINKED_DELETE_KEEPS_CLOCKS: &str =
+        "deleting an unlinked session must leave every clock alone";
     const CLOCK_TICKS: &str = "every write must bump its repository's clock once";
     const CLOCK_PER_REPOSITORY: &str = "a write must leave other repositories' clocks alone";
     const FAILED_WRITE_KEEPS_CLOCK: &str = "a refused write must leave the clock alone";
@@ -1832,12 +1849,67 @@ mod tests {
         database
             .link_card_session(repository(), created.id, linked.id, LinkKind::Launched)
             .unwrap();
+        let mut expected = database.board_clock(repository()).unwrap();
 
         database.delete(linked.id, None).unwrap();
 
+        assert_ticked(&database, &mut expected);
         let cards = database.board(repository()).unwrap().cards;
         assert_eq!(cards.len(), 1, "{CASCADE}");
         assert!(cards[0].sessions.is_empty(), "{CASCADE}");
+    }
+
+    #[test]
+    fn deleting_a_session_ticks_each_board_its_cards_are_on_once() {
+        let (_temp, mut database) = open();
+        let linked = session(&mut database);
+        let other = Path::new(OTHER_REPOSITORY);
+        let elsewhere = database
+            .create_card(
+                other,
+                NewCard {
+                    title: THIRD.to_owned(),
+                    ..NewCard::default()
+                },
+            )
+            .unwrap();
+        for created in [card(&database, FIRST), card(&database, SECOND)] {
+            database
+                .link_card_session(repository(), created.id, linked.id, LinkKind::Manual)
+                .unwrap();
+        }
+        database
+            .link_card_session(other, elsewhere.id, linked.id, LinkKind::Manual)
+            .unwrap();
+        let before = database.board_clocks().unwrap();
+
+        database.delete(linked.id, None).unwrap();
+
+        let ticked = before
+            .into_iter()
+            .map(|(repository, clock)| (repository, clock + 1))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(
+            database.board_clocks().unwrap(),
+            ticked,
+            "{DELETE_TICKS_LINKED}"
+        );
+    }
+
+    #[test]
+    fn deleting_an_unlinked_session_leaves_every_clock_alone() {
+        let (_temp, mut database) = open();
+        let unlinked = session(&mut database);
+        card(&database, FIRST);
+        let before = database.board_clocks().unwrap();
+
+        database.delete(unlinked.id, None).unwrap();
+
+        assert_eq!(
+            database.board_clocks().unwrap(),
+            before,
+            "{UNLINKED_DELETE_KEEPS_CLOCKS}"
+        );
     }
 
     #[test]

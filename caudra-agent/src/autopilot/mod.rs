@@ -19,10 +19,13 @@ use caudra_config::AutopilotConfig;
 use caudra_providers::{Billing, Message};
 use caudra_storage::autopilot::{AutopilotEnd, StoredAutopilot, StoredAutopilotDecision};
 use caudra_storage::sessions::SessionMeta;
+use flume::{Receiver, Sender, TrySendError};
 use serde::Serialize;
 use tracing::warn;
 
-use crate::agent::{ResolvedEvaluator, last_announced, standing_notice as restated_notice};
+use crate::agent::{
+    ResolvedEvaluator, last_announced, next_goal_revision, standing_notice as restated_notice,
+};
 use crate::automation::clock::{Clock, SystemClock, Wake};
 use crate::prompt::{AUTOPILOT_ENDED_PROMPT, AUTOPILOT_ENGAGED_PROMPT, AUTOPILOT_MARKER};
 use crate::types::AutopilotEvent;
@@ -70,7 +73,16 @@ pub struct AutopilotHandle {
     clock: Arc<dyn Clock>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutopilotView {
+    pub engaged: bool,
+    pub owns_goal: bool,
+}
+
 struct State {
+    revision: u64,
+    watchers: Vec<Sender<()>>,
     engaged: bool,
     /// The latest engagement's number, `0` before the first.
     engagement: u32,
@@ -105,6 +117,8 @@ impl Default for AutopilotHandle {
 impl AutopilotHandle {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
         let state = State {
+            revision: 0,
+            watchers: Vec::new(),
             engaged: false,
             engagement: 0,
             owns_goal: false,
@@ -194,6 +208,7 @@ impl AutopilotHandle {
         }
         state.recent = recent.into();
         state.limits = limits;
+        state.changed();
     }
 
     /// The engagement as [`Self::from_meta`] reads it back, or `None` when
@@ -229,6 +244,7 @@ impl AutopilotHandle {
         let mut state = self.lock();
         if state.engaged {
             state.owns_goal |= owns_goal;
+            state.changed();
             return None;
         }
         state.engaged = true;
@@ -241,6 +257,7 @@ impl AutopilotHandle {
         state.claimed_questions.clear();
         state.plan_claimed = false;
         state.review_streak.reset();
+        state.changed();
         Some(AutopilotEvent::Engaged {
             engagement: state.engagement,
             goal,
@@ -265,6 +282,27 @@ impl AutopilotHandle {
         self.lock().engaged
     }
 
+    pub fn view(&self) -> AutopilotView {
+        self.versioned_view().1
+    }
+
+    pub fn versioned_view(&self) -> (u64, AutopilotView) {
+        let state = self.lock();
+        (
+            state.revision,
+            AutopilotView {
+                engaged: state.engaged,
+                owns_goal: state.owns_goal,
+            },
+        )
+    }
+
+    pub fn watch(&self) -> Receiver<()> {
+        let (changed, changes) = flume::bounded(1);
+        self.lock().watchers.push(changed);
+        changes
+    }
+
     /// Whether the active goal is the one autopilot set.
     pub fn owns_goal(&self) -> bool {
         self.lock().owns_goal
@@ -272,7 +310,9 @@ impl AutopilotHandle {
 
     /// The owned goal was replaced or cleared by hand. Autopilot stays.
     pub fn drop_goal_ownership(&self) {
-        self.lock().owns_goal = false;
+        let mut state = self.lock();
+        state.owns_goal = false;
+        state.changed();
     }
 
     /// Counts a continuation, or ends the engagement on the limit it reached.
@@ -432,6 +472,12 @@ impl AutopilotHandle {
 }
 
 impl State {
+    fn changed(&mut self) {
+        self.revision = next_goal_revision();
+        self.watchers
+            .retain(|watcher| !matches!(watcher.try_send(()), Err(TrySendError::Disconnected(_))));
+    }
+
     /// Takes up the engagement `stored` keeps, its clock running on from `now` while engaged.
     fn take_stored(&mut self, stored: &StoredAutopilot, now: Duration) {
         self.engaged = stored.engaged;
@@ -448,6 +494,7 @@ fn end_engagement(state: &mut State, reason: AutopilotEnd, now: Duration) -> Aut
     state.owns_goal = false;
     state.budget.pause(now);
     state.last_end = Some(reason.clone());
+    state.changed();
     AutopilotEvent::Ended {
         reason,
         engagement: state.engagement,
@@ -525,6 +572,30 @@ mod tests {
     const FORM: &str = "toolu_form";
     const OTHER_FORM: &str = "toolu_other_form";
     const FORMS_APART: &str = "a claim must neither block nor free another form";
+
+    #[test_case(false; "without_owned_goal")]
+    #[test_case(true; "with_owned_goal")]
+    fn autopilot_watchers_follow_engagement_ownership_and_end(owns_goal: bool) {
+        let handle = AutopilotHandle::default();
+        let changes = handle.watch();
+        let second = handle.watch();
+        handle.engage(owns_goal, None);
+        assert!(changes.try_recv().is_ok());
+        assert!(second.try_recv().is_ok());
+        assert_eq!(
+            handle.view(),
+            AutopilotView {
+                engaged: true,
+                owns_goal
+            }
+        );
+        handle.drop_goal_ownership();
+        assert!(changes.try_recv().is_ok());
+        assert!(!handle.view().owns_goal);
+        handle.end(STOPPED);
+        assert!(changes.try_recv().is_ok());
+        assert_eq!(handle.view(), AutopilotView::default());
+    }
 
     fn handle() -> (Arc<FakeClock>, AutopilotHandle) {
         let clock = FakeClock::new(START_MS);

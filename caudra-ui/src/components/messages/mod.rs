@@ -249,14 +249,26 @@ pub(crate) struct ReviewTarget {
 /// The default review surface. Notes carrying it compile without a surface
 /// attribute, so the constant is shared with the review modal.
 pub(crate) const ASSISTANT_LABEL: &str = "assistant reply";
+const USER_LABEL: &str = "your message";
+const THINKING_LABEL: &str = "thinking";
+const TOOL_CALL_LABEL: &str = "tool call";
+pub(crate) const TOOL_RESULT_LABEL: &str = "tool result";
+#[cfg(test)]
+pub(crate) const REVIEW_LABELS: [&str; 5] = [
+    ASSISTANT_LABEL,
+    USER_LABEL,
+    THINKING_LABEL,
+    TOOL_CALL_LABEL,
+    TOOL_RESULT_LABEL,
+];
 
 fn review_label(source: DisplaySource) -> &'static str {
     match source {
-        DisplaySource::User(_) => "your message",
+        DisplaySource::User(_) => USER_LABEL,
         DisplaySource::AssistantText(_) => ASSISTANT_LABEL,
-        DisplaySource::Reasoning(_) => "thinking",
-        DisplaySource::ToolCall { .. } => "tool call",
-        DisplaySource::ToolResult(_) => "tool result",
+        DisplaySource::Reasoning(_) => THINKING_LABEL,
+        DisplaySource::ToolCall { .. } => TOOL_CALL_LABEL,
+        DisplaySource::ToolResult(_) => TOOL_RESULT_LABEL,
     }
 }
 

@@ -1,4 +1,5 @@
 import { undoHistory } from "@/lib/undo"
+import type { Update } from "@/store/status"
 
 /** How the store tells the user something: toasts on the web, the
  * platform's own notices in the app. */
@@ -7,8 +8,8 @@ export interface Notifier {
   error: (text: string) => void
   /** Offers `undo`, already in the undo history, under `text`. */
   undo: (text: string, undo: () => Promise<void>) => void
-  /** Tells the user the server runs `version`, which this build was not made for. */
-  update: (version: string) => void
+  /** Tells the user the server runs a version or build this page was not made for. */
+  update: (update: Update) => void
 }
 
 export const SILENT: Notifier = {

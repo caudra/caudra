@@ -30,6 +30,7 @@ import {
   SessionList,
   SHOW_MORE,
 } from "@/sessions/session-list"
+import { deleteItemLabel, HELD_IN_TERMINAL } from "@/sessions/delete-sessions"
 import { selectedLabel } from "@/sessions/selection"
 import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "@/sessions/session-actions"
 import { RENAME_KEY } from "@/sessions/rename-form"
@@ -76,6 +77,7 @@ const MIDDLE = 1
 const MAIN_GROUP = "main"
 const MENU_ITEM = '[role="menuitem"]'
 const MENU = '[role="menu"]'
+const CONFIRM_DELETE = '[data-testid="confirm-delete-session"]'
 const AT: At = [60, 40]
 const UNLOADED_ACTIONS = "unloaded-actions"
 const ACTIONS_BUTTON = '[aria-label^="Actions for "]'
@@ -265,14 +267,15 @@ const sectionsOf = (container: HTMLElement) =>
   ])
 
 test("what needs the user lists first, pins keep their place while they work, and working sessions list above the rest", async () => {
-  const rows = ["idle", "busy", "asks", "failed", "pin"].map((id) => listedIn(id, APP))
-  const { store } = sessionsStore(heldAnswer, async () => onePage([...rows.slice(0, 4), { ...rows[4]!, pinned: true }]))
+  const rows = ["idle", "busy", "asks", "failed", "planned", "pin"].map((id) => listedIn(id, APP))
+  const { store } = sessionsStore(heldAnswer, async () => onePage([...rows.slice(0, 5), { ...rows[5]!, pinned: true }]))
   await store.getState().refreshSessions()
   store.setState({
     statuses: {
       busy: statusOf("busy", "working"),
       asks: statusOf("asks", { blocked: "permission" }),
       failed: statusOf("failed", "error"),
+      planned: statusOf("planned", { blocked: "plan" }),
       pin: statusOf("pin", "working"),
     },
   })
@@ -280,13 +283,14 @@ test("what needs the user lists first, pins keep their place while they work, an
   const container = mount(store, <SessionList />)
 
   expect(sectionsOf(container)).toEqual([
-    ["needs", ["asks", "failed"]],
+    ["needs", ["asks", "failed", "planned"]],
     ["pinned", ["pin"]],
     ["working", ["busy"]],
     ["recent", ["idle"]],
   ])
   expect(container.querySelector('[data-section="needs"] summary')).toBeNull()
   expect(container.querySelectorAll('[data-testid="sessions"] details[data-section]')).toHaveLength(3)
+  expect(container.querySelector(`${SESSION_ROW}[data-session-id="planned"] [data-testid="attention-pill"]`)?.textContent).toBe(ATTENTION_LABELS.plan)
 })
 
 test("working sessions keep their rows while a newer list reorders them, and one that starts working lists first", async () => {
@@ -1188,6 +1192,63 @@ test.each<[string, ChatPlacement]>([
   click([...document.querySelectorAll(MENU_ITEM)].find((element) => element.textContent === label) ?? null)
 
   expect(open.mock.calls.map(([session, placed]) => [session.id, placed])).toEqual([["s2", placement]])
+})
+
+async function openMenu(row: HTMLElement) {
+  act(() => {
+    row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }))
+  })
+  await loaded(document.body, MENU_ITEM)
+  await act(async () => undefined)
+}
+
+function menuItem(label: string): HTMLElement | null {
+  return [...document.querySelectorAll<HTMLElement>(MENU_ITEM)].find((element) => element.textContent?.startsWith(label)) ?? null
+}
+
+test("picked rows delete together from a picked row's menu or the selection bar, each after one confirmation", async () => {
+  const { store, container, row } = await listedRows()
+  const deleteSessions = mock(async (_rows: ListedSession[]) => undefined)
+  act(() => store.setState({ deleteSessions }))
+  clickWith(row("s3"), { ctrlKey: true })
+  clickWith(row("s1"), { metaKey: true })
+
+  await openMenu(row("s1"))
+  click(menuItem(deleteItemLabel(2)))
+  click(document.querySelector(CONFIRM_DELETE))
+  click(container.querySelector('[data-testid="delete-selected"]'))
+  click(document.querySelector(CONFIRM_DELETE))
+
+  expect(deleteSessions.mock.calls.map(([rows]) => rows.map((picked) => picked.id))).toEqual([
+    ["s3", "s1"],
+    ["s3", "s1"],
+  ])
+})
+
+test("a row outside the picked ones deletes alone", async () => {
+  const { store, row } = await listedRows()
+  const deleteSessions = mock(async (_rows: ListedSession[]) => undefined)
+  act(() => store.setState({ deleteSessions }))
+  clickWith(row("s3"), { ctrlKey: true })
+  clickWith(row("s1"), { metaKey: true })
+
+  await openMenu(row("s2"))
+  click(menuItem(deleteItemLabel(1)))
+  click(document.querySelector(CONFIRM_DELETE))
+
+  expect(deleteSessions.mock.calls.map(([rows]) => rows.map((picked) => picked.id))).toEqual([["s2"]])
+})
+
+test("a row a terminal holds offers no Delete, and says why", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST))
+  await store.getState().refreshSessions()
+  const container = mount(store, <SessionList />)
+
+  await openMenu(container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="s2"]`)!)
+  const item = menuItem(deleteItemLabel(1))
+
+  expect(item?.hasAttribute("data-disabled")).toBe(true)
+  expect(item?.textContent).toContain(HELD_IN_TERMINAL)
 })
 
 test.each<[string, At[], boolean]>([

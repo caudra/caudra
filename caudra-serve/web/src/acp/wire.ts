@@ -20,6 +20,7 @@ export const SUBAGENT_SPAWNED = "_caudra/subagent/spawned"
 export const SUBAGENT_PROGRESS = "_caudra/subagent/progress"
 export const SUBAGENT_FINISHED = "_caudra/subagent/finished"
 export const SESSION_CLOSE = "session/close"
+export const SESSION_DELETE = "session/delete"
 export const CHILD_WORK_METHODS = [
   SUBAGENT_SPAWNED,
   SUBAGENT_PROGRESS,

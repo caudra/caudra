@@ -33,7 +33,7 @@ const EVENT_FIELD = "event:"
 const DATA_FIELD = "data:"
 const EVENT_END = /\r?\n\r?\n/
 
-export type BlockKind = "permission" | "question" | "auth"
+export type BlockKind = "permission" | "question" | "auth" | "plan"
 /** What a session does, as the terminal around a TUI is told: `done` and
  * `error` are outcomes nobody looked at yet. */
 export type PaneState = "idle" | "working" | "done" | "error" | { blocked: BlockKind | null }

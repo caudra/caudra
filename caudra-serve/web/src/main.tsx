@@ -11,7 +11,9 @@ import { frameScheduler } from "@/lib/frame"
 import { takeLoginCode } from "@/lib/login-link"
 import { treatPenHoverAsMouse } from "@/lib/pen-hover"
 import { randomId } from "@/lib/random-id"
+import { recoverStaleBuild } from "@/lib/stale-build"
 import { toastNotifier } from "@/lib/toast"
+import { BUILD_META, pageBuild } from "@/lib/version"
 import { images } from "@/media/image-store"
 import { createAppStore, StoreContext } from "@/store"
 import { migrateStoredIds } from "@/store/stored-ids"
@@ -28,6 +30,16 @@ if (styleNonce) {
 }
 
 treatPenHoverAsMouse(window)
+
+const bundleBuild = pageBuild(document.querySelector<HTMLMetaElement>(`meta[name="${BUILD_META}"]`)?.content)
+recoverStaleBuild({
+  target: window,
+  fetch: (path, init) => fetch(path, init),
+  storage: sessionStorage,
+  now: Date.now,
+  reload: () => location.reload(),
+  pageBuild: bundleBuild,
+})
 
 function later(run: () => void, ms: number): () => void {
   const timer = setTimeout(run, ms)
@@ -48,6 +60,7 @@ const store = createAppStore({
   setTimeout: later,
   notify: toastNotifier,
   dev: import.meta.env.DEV,
+  bundleBuild,
 })
 store.subscribe((state, previous) => {
   if (state.connection === "signed-out" && previous.connection !== "signed-out") images.clear()

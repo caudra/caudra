@@ -197,6 +197,11 @@ export const PLAN_WAIT_STOP_PROMPT = "Plan in place of the background child."
 export const PLAN_WAIT_STOP_REPLY = "The plan ran once the background child stopped."
 export const PLAN_WAIT_FREED_PROMPT = "Plan once the browser stops the background child."
 export const PLAN_WAIT_FREED_REPLY = "The freed plan ran without the background child."
+export const PLAN_READY_PROMPT = "Write the plan for the browser's Plan complete check."
+export const PLAN_READY_REPLY = "The plan is written and waits for the browser."
+/** The plan the session writes, which the run that implements it opens with. */
+export const PLAN_READY_STEPS = "Carry out the browser's written plan."
+export const PLAN_READY_DONE = "The written plan is carried out."
 export const TASK_QUEUE_PROMPT = "Start a background child whose guidance waits."
 export const TASK_QUEUE_STARTED = "The guided child is running."
 export const TASK_QUEUE_CHILD = "Read slowly so guidance waits for this child."
@@ -355,6 +360,8 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: PLAN_WAIT_QUEUE_PROMPT, turns: [{ text: PLAN_WAIT_QUEUE_REPLY }] },
   { prompt: PLAN_WAIT_STOP_PROMPT, turns: [{ text: PLAN_WAIT_STOP_REPLY }] },
   { prompt: PLAN_WAIT_FREED_PROMPT, turns: [{ text: PLAN_WAIT_FREED_REPLY }] },
+  { prompt: PLAN_READY_PROMPT, turns: [{ tool: { name: "plan", arguments: { action: "write", content: PLAN_READY_STEPS } } }, { text: PLAN_READY_REPLY }] },
+  { prompt: PLAN_READY_STEPS, turns: [{ text: PLAN_READY_DONE }] },
   { prompt: TASK_QUEUE_PROMPT, turns: [
     { tool: { name: "task", arguments: { description: TASK_QUEUE_CHILD_LABEL, prompt: TASK_QUEUE_CHILD, background: true, model: "scripted/scripted" } } },
     { text: TASK_QUEUE_STARTED },

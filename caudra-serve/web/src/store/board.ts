@@ -61,6 +61,8 @@ export interface BoardState {
    * status or a session list naming it, to its card. One that fails for
    * want of the server stays for the next try. */
   linkSavedLaunches: () => void
+  /** Stops owing `session` a link to its card, as when it is deleted. */
+  forgetCardLink: (session: string) => void
 }
 
 export function createBoardSlice(fetch: Fetch, storage: TokenStorage, notify: Notifier): StateCreator<AppState, [], [], BoardState> {
@@ -75,6 +77,7 @@ export function createBoardSlice(fetch: Fetch, storage: TokenStorage, notify: No
       }
     }
     const forget = (session: string) => {
+      if (!Object.hasOwn(get().cardLinks, session)) return
       const { [session]: _linked, ...rest } = get().cardLinks
       keep(rest)
     }
@@ -125,6 +128,7 @@ export function createBoardSlice(fetch: Fetch, storage: TokenStorage, notify: No
           void link(pending, session).finally(() => linking.delete(session))
         }
       },
+      forgetCardLink: forget,
     }
   }
 }
