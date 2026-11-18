@@ -7,6 +7,7 @@ use caudra_agent::{
 };
 use caudra_config::InboundPolicy;
 use caudra_providers::{PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerMessageOrigin};
+use caudra_storage::messages::{Approval, Commission, CommissionState};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ratatui::{
@@ -56,6 +57,11 @@ const RESULT_LABEL: &str = "Result: ";
 const FROM_LABEL: &str = "From ";
 const REPLY_TARGET_LABEL: &str = "Reply target: ";
 const WORK_LABEL: &str = "Work: ";
+const NO_COMMISSIONS: &str = "This agent has no commissions";
+const DUE_LABEL: &str = "Due ";
+const PROGRESS_LABEL: &str = "Progress: ";
+const EVIDENCE_LABEL: &str = "Evidence: ";
+const REQUEST_LABEL: &str = "Request: ";
 pub(crate) const ON_MACHINE: &str = " on ";
 
 pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Line<'static>>, bool) {
@@ -200,6 +206,31 @@ pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Lin
             }
         }
         PeerOutput::Reported { work } => work_lines(work, &mut lines),
+        PeerOutput::Commission {
+            commission,
+            receipt,
+        } => {
+            commission_lines(commission, &mut lines);
+            if let Some(receipt) = receipt {
+                let (state, meaning) = receipt_state(&receipt.status);
+                lines.push(Line::from(vec![
+                    Span::styled(REQUEST_LABEL, theme.tool_dim),
+                    Span::styled(state, receipt_style(&receipt.status)),
+                    Span::styled(format!("{SEPARATOR}{meaning}"), theme.tool_dim),
+                ]));
+            }
+        }
+        PeerOutput::Commissions { commissions } if commissions.is_empty() => {
+            lines.push(Line::from(Span::styled(NO_COMMISSIONS, theme.tool_dim)));
+        }
+        PeerOutput::Commissions { commissions } => {
+            for commission in commissions {
+                if !lines.is_empty() {
+                    lines.push(Line::default());
+                }
+                commission_lines(commission, &mut lines);
+            }
+        }
         PeerOutput::Topics { topics } => {
             if topics.is_empty() {
                 lines.push(Line::from(Span::styled(NO_TOPICS, theme.tool_dim)));
@@ -436,6 +467,63 @@ fn work_lines(work: &AssignedWork, lines: &mut Vec<Line<'static>>) {
     }
 }
 
+fn commission_lines(commission: &Commission, lines: &mut Vec<Line<'static>>) {
+    let theme = theme::current();
+    let (state, style) = commission_state(commission);
+    lines.push(Line::from(vec![
+        Span::styled(commission.id.to_string(), theme.tool_path),
+        Span::styled(SEPARATOR, theme.tool_dim),
+        Span::styled(state, style),
+    ]));
+    if let Some(deadline) = commission
+        .deadline_ms
+        .and_then(|ms| i64::try_from(ms).ok())
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+    {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{DUE_LABEL}{}",
+                deadline.to_zoned(TimeZone::system()).strftime(SENT_FORMAT)
+            ),
+            theme.tool_dim,
+        )));
+    }
+    for (label, text) in [
+        (PROGRESS_LABEL, &commission.progress),
+        (REASON_LABEL, &commission.reason),
+        (RESULT_LABEL, &commission.result),
+    ] {
+        if let Some(text) = text {
+            lines.push(Line::from(vec![
+                Span::styled(label, theme.tool_dim),
+                Span::styled(literal(text, false), theme.tool),
+            ]));
+        }
+    }
+    for evidence in &commission.evidence {
+        lines.push(Line::from(vec![
+            Span::styled(EVIDENCE_LABEL, theme.tool_dim),
+            Span::styled(literal(evidence, false), theme.tool_path),
+        ]));
+    }
+}
+
+fn commission_state(commission: &Commission) -> (&'static str, Style) {
+    let theme = theme::current();
+    match (commission.state, commission.approval) {
+        (CommissionState::Requested, Approval::Pending) => {
+            ("Awaiting its owner's approval", theme.tool_warning)
+        }
+        (CommissionState::Requested, _) => ("Requested", theme.tool_dim),
+        (CommissionState::Accepted, _) => ("Accepted", theme.tool),
+        (CommissionState::InProgress, _) => ("In progress", theme.tool),
+        (CommissionState::Completed, _) => ("Completed", theme.tool_success),
+        (CommissionState::Failed, _) => ("Failed", theme.tool_error),
+        (CommissionState::Declined, _) => ("Declined", theme.tool_error),
+        (CommissionState::Cancelled, _) => ("Cancelled", theme.tool_error),
+    }
+}
+
 fn work_state(state: &str) -> (&'static str, Style) {
     let theme = theme::current();
     match state {
@@ -537,14 +625,17 @@ mod tests {
     use caudra_providers::{
         PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerAssignment, PeerAudience, PeerMessageOrigin,
     };
+    use caudra_storage::id::{AgentId, CommissionId};
+    use caudra_storage::messages::{Approval, Commission, CommissionState};
     use ratatui::text::Line;
     use test_case::test_case;
 
     use super::{
-        AUDIENCE_LABEL, BROADCAST, BROADCASTS, EMPTY, FROM_LABEL, GROUPS_LABEL, NAME_LABEL,
-        NO_MESSAGES, NO_RECIPIENTS, NO_TOPICS, NO_WORK, OLDER, ON_MACHINE, QUEUED_LABEL,
-        QUEUED_MEANING, REPLY_TARGET_LABEL, RESULT_LABEL, SEPARATOR, SKIPPED_LABEL, TARGET_LABEL,
-        TO_LABEL, TOPICS_LABEL, WITHHELD_LABEL, delivery, render,
+        AUDIENCE_LABEL, BROADCAST, BROADCASTS, EMPTY, EVIDENCE_LABEL, FROM_LABEL, GROUPS_LABEL,
+        NAME_LABEL, NO_COMMISSIONS, NO_MESSAGES, NO_RECIPIENTS, NO_TOPICS, NO_WORK, OLDER,
+        ON_MACHINE, PROGRESS_LABEL, QUEUED_LABEL, QUEUED_MEANING, REASON_LABEL, REPLY_TARGET_LABEL,
+        REQUEST_LABEL, RESULT_LABEL, SEPARATOR, SKIPPED_LABEL, TARGET_LABEL, TO_LABEL,
+        TOPICS_LABEL, WITHHELD_LABEL, delivery, render,
     };
     use crate::components::code_view::{BatchViews, RenderLimits, RowTarget, render_tool_content};
     use crate::theme;
@@ -571,6 +662,8 @@ mod tests {
     const WORK: &str = "steady-warm-heron";
     const PAUSED: &str = "paused";
     const RESULT: &str = "Fixed the flaky linker step.";
+    const EVIDENCE: &str = "commit 4f2c9e1";
+    const NOTE: &str = "Bisecting the toolchain";
     const ATTEMPT: u32 = 2;
     const MAX_ATTEMPTS: u32 = 3;
     const MACHINE: &str = "build-box";
@@ -863,6 +956,72 @@ mod tests {
             _ => theme.tool_warning,
         };
         assert_eq!(lines[0].spans[2].style, expected_style);
+    }
+
+    fn commission(state: CommissionState, approval: Approval) -> Commission {
+        Commission {
+            id: CommissionId::generate(),
+            requester: AgentId::generate(),
+            requester_route: TARGET.into(),
+            assignee: AgentId::generate(),
+            key: MESSAGE.into(),
+            state,
+            approval,
+            deadline_ms: None,
+            chain: None,
+            result: Some(RESULT.into()),
+            evidence: vec![EVIDENCE.into()],
+            reason: Some(REASON.into()),
+            progress: Some(NOTE.into()),
+            revision: 1,
+            mail_row: None,
+            work: None,
+            created_ms: 0,
+            updated_ms: 0,
+        }
+    }
+
+    #[test_case(CommissionState::Requested, Approval::Pending, "Awaiting its owner's approval"; "awaiting_approval")]
+    #[test_case(CommissionState::InProgress, Approval::None, "In progress"; "in_progress")]
+    #[test_case(CommissionState::Completed, Approval::None, "Completed"; "completed")]
+    #[test_case(CommissionState::Cancelled, Approval::None, "Cancelled"; "cancelled")]
+    fn commission_cards_show_state_outcome_and_evidence(
+        state: CommissionState,
+        approval: Approval,
+        label: &str,
+    ) {
+        let commission = commission(state, approval);
+        let id = commission.id.to_string();
+        let output = PeerOutput::Commission {
+            commission: Box::new(commission),
+            receipt: Some(SendReceipt {
+                status: "queued".into(),
+                message_id: MESSAGE.into(),
+                reason: None,
+            }),
+        };
+        let (lines, truncated) = render(&output, usize::MAX, WIDTH);
+        let drawn = text(&lines);
+        assert!(!truncated);
+        for expected in [
+            id.as_str(),
+            label,
+            &format!("{PROGRESS_LABEL}{NOTE}"),
+            &format!("{REASON_LABEL}{REASON}"),
+            &format!("{RESULT_LABEL}{RESULT}"),
+            &format!("{EVIDENCE_LABEL}{EVIDENCE}"),
+            REQUEST_LABEL,
+        ] {
+            assert!(drawn.contains(expected), "{drawn}");
+        }
+    }
+
+    #[test]
+    fn an_empty_commission_list_says_the_agent_has_none() {
+        let output = PeerOutput::Commissions {
+            commissions: Vec::new(),
+        };
+        assert_eq!(text(&render(&output, usize::MAX, WIDTH).0), NO_COMMISSIONS);
     }
 
     #[test]
@@ -1244,6 +1403,7 @@ mod tests {
             ingress: false,
             automation: None,
             assignment: None,
+            commission: None,
             sender_machine: None,
             thread: None,
         }
@@ -1350,12 +1510,12 @@ mod tests {
     fn delivered_work_assignments_name_their_work_group_and_attempt(external: bool) {
         let origin = PeerMessageOrigin {
             external,
-            assignment: Some(PeerAssignment {
+            assignment: Some(Box::new(PeerAssignment {
                 group: GROUP.into(),
                 work: WORK.into(),
                 attempt: ATTEMPT,
                 max_attempts: MAX_ATTEMPTS,
-            }),
+            })),
             ..delivered()
         };
         let drawn = delivered_text(&origin, BODY_LINES[0]);
@@ -1390,12 +1550,12 @@ mod tests {
             sender_handle: Some(HOSTILE.into()),
             reply_target: HOSTILE.into(),
             sender_machine: Some(HOSTILE.into()),
-            assignment: Some(PeerAssignment {
+            assignment: Some(Box::new(PeerAssignment {
                 group: HOSTILE.into(),
                 work: HOSTILE.into(),
                 attempt: ATTEMPT,
                 max_attempts: MAX_ATTEMPTS,
-            }),
+            })),
             ..delivered()
         };
         let (lines, _, search) = delivery(&origin, HOSTILE, WIDTH);

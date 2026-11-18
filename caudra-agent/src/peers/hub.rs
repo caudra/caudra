@@ -27,6 +27,7 @@ use caudra_storage::mail::{
     Admission as StoredAdmission, AdmissionStatus, InboxPage, InboxQuery, MailOutcome, OutcomeKind,
     Settlement,
 };
+use event_listener::Event;
 use futures_lite::future;
 use sha2::{Digest, Sha256};
 use tracing::warn;
@@ -44,6 +45,7 @@ use super::mail::{
 
 mod budget;
 mod command;
+mod commission;
 mod inbox;
 mod ledger;
 mod memory;
@@ -140,6 +142,8 @@ pub type MailTask = MailFuture<'static, ()>;
 pub type MailClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 /// Resolves once a wait the router makes is over.
 pub type MailTimer = Arc<dyn Fn() -> MailTask + Send + Sync>;
+/// Resolves once the hub's clock reaches the given millisecond.
+pub type MailDeadline = Arc<dyn Fn(u64) -> MailTask + Send + Sync>;
 /// The current roster of an instance in this process, read whenever the
 /// directory is, so it is never stale; `None` once the instance is gone.
 pub type RosterSource = Arc<dyn Fn() -> Option<Vec<PeerInfo>> + Send + Sync>;
@@ -639,6 +643,7 @@ pub struct RouterOptions {
     pub clock: MailClock,
     pub forward_timeout: MailTimer,
     pub drain_retry: MailTimer,
+    pub until: MailDeadline,
     pub max_sends_per_minute: usize,
     pub max_node_sends_per_minute: usize,
     pub max_recipient_sends_per_minute: usize,
@@ -650,6 +655,12 @@ impl Default for RouterOptions {
             clock: Arc::new(wall_ms),
             forward_timeout: timer(FORWARD_TIMEOUT),
             drain_retry: timer(DRAIN_RETRY_DELAY),
+            until: Arc::new(|deadline| {
+                let after = Duration::from_millis(deadline.saturating_sub(wall_ms()));
+                Box::pin(async move {
+                    Timer::after(after).await;
+                })
+            }),
             max_sends_per_minute: MAX_SENDS_PER_MINUTE,
             max_node_sends_per_minute: MAX_NODE_SENDS_PER_MINUTE,
             max_recipient_sends_per_minute: MAX_RECIPIENT_SENDS_PER_MINUTE,
@@ -738,6 +749,14 @@ struct Router<S> {
     options: RouterOptions,
     history: Option<HubHistory>,
     state: Mutex<RouterState<S>>,
+    /// Notified when a commission gains a deadline, or the router goes.
+    deadlines: Event,
+}
+
+impl<S> Drop for Router<S> {
+    fn drop(&mut self) {
+        self.deadlines.notify(usize::MAX);
+    }
 }
 
 struct RouterState<S> {
@@ -925,10 +944,12 @@ impl<S: MailStore> MailRouter<S> {
             warn!(%error, "mail pause switch not read");
             false
         });
-        Self(Arc::new(Router {
+        let watches = history.is_some();
+        let router = Arc::new(Router {
             hub,
             options,
             history,
+            deadlines: Event::new(),
             state: Mutex::new(RouterState {
                 store,
                 endpoints: BTreeMap::new(),
@@ -942,7 +963,11 @@ impl<S: MailStore> MailRouter<S> {
                 node_sends: HashMap::new(),
                 recipient_sends: HashMap::new(),
             }),
-        }))
+        });
+        if watches {
+            commission::watch_deadlines(Arc::downgrade(&router));
+        }
+        Self(router)
     }
 
     pub fn paused(&self) -> bool {
@@ -1194,6 +1219,7 @@ impl<S: MailStore> MailConnection<S> {
             MailFrame::Recall { id, route, read } => self.recall(id, &route, *read),
             MailFrame::Note { route, note } => self.note(&route, *note).map(|()| None),
             MailFrame::Publish { id, delivery } => self.publish(id, *delivery),
+            MailFrame::Commission { id, route, op } => self.commission(id, &route, *op),
             answer @ (MailFrame::Reviewed { id, .. } | MailFrame::Decided { id, .. }) => {
                 let mut state = lock(&router.state);
                 state.helloed(self.endpoint)?;
@@ -1219,7 +1245,9 @@ impl<S: MailStore> MailConnection<S> {
             | MailFrame::Charged { .. }
             | MailFrame::Worked { .. }
             | MailFrame::Recalled { .. }
-            | MailFrame::Published { .. } => Err(MailError::Protocol(HUB_FRAME)),
+            | MailFrame::Published { .. }
+            | MailFrame::Commissioned { .. }
+            | MailFrame::Revoke { .. } => Err(MailError::Protocol(HUB_FRAME)),
         }
     }
 }
@@ -2157,6 +2185,7 @@ impl<S: MailStore> RouterState<S> {
             })
             .ok_or((STATUS_REFUSED, NOT_ATTESTED))?;
         delivery.sender.node = Some(linked.node.clone());
+        delivery.commission = None;
         Ok(listed)
     }
 
@@ -2916,6 +2945,7 @@ mod tests {
             audience: PeerAudience::Direct,
             cause: None,
             chain: None,
+            commission: None,
         }
     }
 

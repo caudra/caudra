@@ -267,6 +267,7 @@ mod tests {
             sender_machine: None,
             delivery: None,
             thread: None,
+            commission: None,
         }
     }
 
@@ -279,12 +280,12 @@ mod tests {
     fn assignment() -> PeerMessageOrigin {
         PeerMessageOrigin {
             audience: topic(),
-            assignment: Some(PeerAssignment {
+            assignment: Some(Box::new(PeerAssignment {
                 group: GROUP.into(),
                 work: WORK.into(),
                 attempt: ATTEMPT,
                 max_attempts: MAX_ATTEMPTS,
-            }),
+            })),
             ..message()
         }
     }

@@ -189,7 +189,7 @@ fn experiment_scope(feature: Feature) -> &'static str {
              turns Lua off for one run."
         }
         Feature::CrossSessionMessaging => {
-            "Local [cross-session messaging](/docs/messaging/): the `list_sessions`, `send_message`, `publish_message`, `read_topic`, and `work_assignment` tools, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, live session inboxes, consumer groups, and the message history. Both processes must opt in."
+            "Local [cross-session messaging](/docs/messaging/): the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, live session inboxes, consumer groups, and the message history. Both processes must opt in."
         }
         Feature::Automations => {
             "[Automations](/docs/automations/): scripts that act on session events when their \

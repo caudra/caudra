@@ -987,6 +987,7 @@ mod tests {
             ingress: false,
             automation: None,
             assignment: None,
+            commission: None,
             sender_machine: None,
             thread: None,
         }
@@ -998,12 +999,12 @@ mod tests {
             audience: PeerAudience::Topic {
                 topic: TOPIC.into(),
             },
-            assignment: Some(PeerAssignment {
+            assignment: Some(Box::new(PeerAssignment {
                 group: GROUP.into(),
                 work: WORK.into(),
                 attempt: ATTEMPT,
                 max_attempts: MAX_ATTEMPTS,
-            }),
+            })),
             ..peer_message()
         }
     }

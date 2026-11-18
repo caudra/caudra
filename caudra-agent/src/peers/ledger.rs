@@ -16,6 +16,7 @@ use futures_lite::future;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use super::commission::{CommissionAnswer, CommissionOp};
 use super::mail::{LedgerFuture, MailFrame, MailLink, encode, fit_list};
 use super::{
     Attached, NO_HUB, PublishReceipt, Route, SendFailure, SendFailureKind, SkippedWork, WireMode,
@@ -345,6 +346,13 @@ impl Ledger {
     pub(super) fn recall(&self, read: HistoryRead) -> LedgerFuture<HistoryAnswer> {
         match self.link() {
             Some(link) => link.recall(self.route.clone(), read),
+            None => Box::pin(future::ready(Err(LedgerFailure::unavailable(NO_HUB)))),
+        }
+    }
+
+    pub(super) fn commission(&self, op: CommissionOp) -> LedgerFuture<CommissionAnswer> {
+        match self.link() {
+            Some(link) => link.commission(self.route.clone(), op),
             None => Box::pin(future::ready(Err(LedgerFailure::unavailable(NO_HUB)))),
         }
     }

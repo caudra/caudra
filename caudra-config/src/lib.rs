@@ -455,6 +455,7 @@ pub const CAUDRA_NATIVE_TOOL_NAMES: &[&str] = &[
     "batch",
     "browser",
     "code",
+    "commission",
     "html_render",
     "image_generate",
     "list_sessions",
@@ -2859,6 +2860,7 @@ impl ToolOutputLines {
                 "automation",
                 "batch",
                 "browser",
+                "commission",
                 "execution_environment",
                 "html_render",
                 "list_sessions",
@@ -8680,6 +8682,7 @@ allow = [\"list_issues\"]
     #[test_case("publish_message" ; "peer_publish")]
     #[test_case("read_topic" ; "peer_history")]
     #[test_case("work_assignment" ; "peer_work")]
+    #[test_case("commission" ; "peer_commission")]
     #[test_case("github.create_issue" ; "mcp_tool")]
     #[test_case("github.*" ; "mcp_server")]
     fn agent_disabled_tools_accepts(tool: &str) {

@@ -69,10 +69,12 @@ pub use work::{
 use work::{Assignments, check_memberships};
 
 pub use command::{PeerAnswer, PeerCommand};
+use commission::CommissionTag;
 
 #[cfg(all(test, unix))]
 mod agent_tests;
 mod command;
+pub mod commission;
 mod history;
 pub mod hub;
 mod hub_store;
@@ -923,7 +925,7 @@ impl Naming {
             external: delivery.sender.external,
             ingress: delivery.sender.ingress_token.is_some(),
             automation: delivery.sender.automation.clone(),
-            assignment,
+            assignment: assignment.map(Box::new),
             sender_machine,
             delivery: None,
             thread: delivery.chain.as_ref().map(|chain| {
@@ -932,6 +934,7 @@ impl Naming {
                     hop: chain.hop,
                 })
             }),
+            commission: delivery.commission.as_ref().map(CommissionTag::origin),
         }
     }
 }
@@ -1017,6 +1020,7 @@ impl Publication {
             audience: self.audience.clone(),
             cause: self.issued.cause.clone(),
             chain: None,
+            commission: None,
         }
     }
 
@@ -1175,6 +1179,10 @@ pub struct Delivery {
     /// hub overwrites whatever a sender put here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chain: Option<ChainStamp>,
+    /// The commission the hub attests this message carries. The hub
+    /// overwrites whatever a sender put here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commission: Option<CommissionTag>,
 }
 
 impl Sender {
@@ -1294,6 +1302,7 @@ impl Delivery {
             audience: PeerAudience::Topic { topic },
             cause: None,
             chain: None,
+            commission: None,
         };
         delivery.has_valid_metadata().then_some(delivery)
     }
@@ -2715,6 +2724,7 @@ impl PeerSession {
                 audience: PeerAudience::Direct,
                 cause: issued.cause,
                 chain: None,
+                commission: None,
             };
             (delivery, issued.epoch)
         };
@@ -4736,6 +4746,7 @@ mod tests {
             },
             cause: None,
             chain: None,
+            commission: None,
         }
     }
 

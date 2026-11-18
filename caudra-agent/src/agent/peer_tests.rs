@@ -13,7 +13,8 @@ mod peer_tests {
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AutopilotMessageKind, CacheKey, HistoryItem, HistoryItemKind, Message, Model, ModelInfo,
-        PeerAudience, PeerMessageOrigin, PeerThread, ProviderEvent, RequestOptions, StopReason, StreamResponse,
+        PeerAudience, PeerMessageOrigin, PeerThread, ProviderEvent, RequestOptions, StopReason,
+        StreamResponse,
     };
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::{PermissionMode, TitleSource};
@@ -192,6 +193,7 @@ mod peer_tests {
                 sender_machine: None,
                 delivery: None,
                 thread: Some(self.thread.clone()),
+                commission: None,
             }
         }
 

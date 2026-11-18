@@ -2124,7 +2124,9 @@ mod tests {
         AssignedWork, PeerSummary, PublishReceipt, QueuedWork, RecipientReceipt, SendReceipt,
     };
     use caudra_agent::restart::{StopCause, nudge};
-    use caudra_agent::tools::native::peers::{LIST_NAME, PUBLISH_NAME, SEND_NAME, WORK_NAME};
+    use caudra_agent::tools::native::peers::{
+        COMMISSION_NAME, LIST_NAME, PUBLISH_NAME, SEND_NAME, WORK_NAME,
+    };
     use caudra_agent::tools::{BATCH_TOOL_NAME, SHELL_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME};
     use caudra_agent::types::{Answerer, TodoPriority, TodoStatus};
     use caudra_agent::{
@@ -2140,6 +2142,8 @@ mod tests {
         estimate_tokens_cached, project_messages, token_label,
     };
     use caudra_storage::engine_decisions::StoredDecisionOutcome;
+    use caudra_storage::id::{AgentId, CommissionId};
+    use caudra_storage::messages::{Approval, Commission, CommissionState};
     use caudra_workspace::PlanRef;
     use ratatui::{Terminal, backend::TestBackend};
     use std::hint::black_box;
@@ -2948,10 +2952,36 @@ mod tests {
         }
     }
 
+    fn restored_commission() -> PeerOutput {
+        PeerOutput::Commissions {
+            commissions: vec![Commission {
+                id: CommissionId::generate(),
+                requester: AgentId::generate(),
+                requester_route: PEER_TARGET.into(),
+                assignee: AgentId::generate(),
+                key: PEER_MESSAGE.into(),
+                state: CommissionState::Completed,
+                approval: Approval::None,
+                deadline_ms: None,
+                chain: None,
+                result: Some(PEER_REASON.into()),
+                evidence: vec![PEER_WORK.into()],
+                reason: None,
+                progress: None,
+                revision: 1,
+                mail_row: None,
+                work: None,
+                created_ms: 0,
+                updated_ms: 0,
+            }],
+        }
+    }
+
     #[test_case(LIST_NAME, serde_json::json!({}), restored_discovery(), &[PEER_TARGET, SESSION_CWD, MAIN_NAME, PEER_TOPIC, PEER_GROUP]; "discovery")]
     #[test_case(SEND_NAME, serde_json::json!({"target": PEER_TARGET, "text": PEER_REASON}), restored_receipt(), &[PEER_TARGET, PEER_MESSAGE, PEER_REASON]; "receipt")]
     #[test_case(PUBLISH_NAME, serde_json::json!({"topic": PEER_TOPIC, "text": PEER_REASON}), restored_publication(), &[PEER_TARGET, PEER_MESSAGE, PEER_REASON, PEER_TOPIC, MAIN_NAME, PEER_GROUP, PEER_WORK]; "publication")]
     #[test_case(WORK_NAME, serde_json::json!({"action": "complete", "work": PEER_WORK}), restored_report(), &[PEER_WORK, PEER_GROUP, PEER_TOPIC, MAIN_NAME, PEER_REASON]; "work_report")]
+    #[test_case(COMMISSION_NAME, serde_json::json!({"action": "list"}), restored_commission(), &[PEER_REASON, PEER_WORK]; "commission_list")]
     fn restored_peers_keep_typed_cards_and_display_text_without_lua(
         tool: &str,
         input: serde_json::Value,
@@ -3675,6 +3705,7 @@ mod tests {
             ingress: false,
             automation: None,
             assignment: None,
+            commission: None,
             sender_machine: None,
             thread: None,
         };

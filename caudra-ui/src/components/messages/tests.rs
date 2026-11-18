@@ -3883,6 +3883,7 @@ fn peer_message_copies_as_its_own_fenced_section() {
             ingress: false,
             automation: None,
             assignment: None,
+            commission: None,
             sender_machine: None,
             thread: None,
         },

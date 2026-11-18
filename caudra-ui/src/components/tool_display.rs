@@ -51,9 +51,9 @@ use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
 use caudra_agent::decisions::NoteOutcome;
 use caudra_agent::prompt::profile::BUILTIN_PROFILE_NAME;
 use caudra_agent::tools::native::peers::{
-    LIST_NAME as LIST_SESSIONS_TOOL_NAME, PUBLISH_NAME as PUBLISH_MESSAGE_TOOL_NAME,
-    READ_NAME as READ_TOPIC_TOOL_NAME, SEND_NAME as SEND_MESSAGE_TOOL_NAME,
-    WORK_NAME as WORK_ASSIGNMENT_TOOL_NAME,
+    COMMISSION_NAME as COMMISSION_TOOL_NAME, LIST_NAME as LIST_SESSIONS_TOOL_NAME,
+    PUBLISH_NAME as PUBLISH_MESSAGE_TOOL_NAME, READ_NAME as READ_TOPIC_TOOL_NAME,
+    SEND_NAME as SEND_MESSAGE_TOOL_NAME, WORK_NAME as WORK_ASSIGNMENT_TOOL_NAME,
 };
 use caudra_agent::{
     ActivityChild, BatchToolStatus, BufferSnapshot, CallStage, IndexOutput, InstructionBlock,
@@ -931,6 +931,7 @@ pub(super) fn header_spans(
         LIST_SESSIONS_TOOL_NAME,
         READ_TOPIC_TOOL_NAME,
         WORK_ASSIGNMENT_TOOL_NAME,
+        COMMISSION_TOOL_NAME,
     ]
     .iter()
     .any(|peer_tool| names_tool(peer_tool, tool))

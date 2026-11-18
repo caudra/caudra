@@ -16,8 +16,9 @@ use super::groups::{
     self, COMMISSION_GROUP, Current, LEASE_MS, WorkOutcome, WorkState, Worker, apply_outcome,
     check_lease, lease_item, recover_expired, renew, work_name,
 };
-use super::{MessageAudience, MessageLogError, NewMessage, insert_message, json_list, sql_ms};
-use crate::StateDir;
+use super::{
+    MessageAudience, MessageLog, MessageLogError, NewMessage, insert_message, json_list, sql_ms,
+};
 use crate::agents::agent_id;
 use crate::chains::{ChainStamp, chain_stamp};
 use crate::id::{AgentId, CommissionId};
@@ -101,6 +102,8 @@ const TOO_MUCH_EVIDENCE: &str = "evidence holds at most 16 references";
 const LONG_EVIDENCE: &str = "an evidence reference is too long";
 const LONG_REASON: &str = "reason is too long";
 const LONG_PROGRESS: &str = "progress note is too long";
+const HOLDER_QUERY: &str = "SELECT c.commission_id, w.owner_route FROM commissions c
+     JOIN group_work w ON w.id = c.work_id WHERE w.state = 'leased'";
 
 // `requested` until the assignee accepts or declines it; `accepted` while its
 // item waits to be claimed; `in_progress` while the assignee holds the lease.
@@ -228,20 +231,95 @@ pub struct Claimed {
     pub lease_until_ms: u64,
 }
 
+/// The commissions of a [`MessageLog`]'s database, whose writer they share.
 /// Synchronous operations; callers must keep database work off async executors.
-pub struct Commissions {
-    database: SessionDatabase,
+pub struct Commissions<'a> {
+    database: &'a mut SessionDatabase,
 }
 
-impl Commissions {
-    pub fn open(state: &StateDir) -> Result<Self, SessionError> {
-        Ok(Self {
-            database: SessionDatabase::open_state(state)?,
-        })
+impl MessageLog {
+    pub fn commissions(&mut self) -> Commissions<'_> {
+        Commissions {
+            database: &mut self.database,
+        }
     }
+}
 
+impl Commissions<'_> {
     pub fn commission(&self, id: &CommissionId) -> Result<Option<Commission>, CommissionError> {
         Ok(commission_on(self.database.connection(), id)?)
+    }
+
+    /// Up to `limit` commissions `agent` requested or is assigned, most
+    /// recently changed first.
+    pub fn of_agent(
+        &self,
+        agent: &AgentId,
+        limit: usize,
+    ) -> Result<Vec<Commission>, CommissionError> {
+        let mut statement = self.database.connection().prepare(&format!(
+            "SELECT {COMMISSION_COLUMNS} {COMMISSION_FROM}
+             WHERE c.requester_id = ?1 OR c.assignee_id = ?1
+             ORDER BY c.updated_ms DESC, c.commission_id DESC LIMIT ?2"
+        ))?;
+        let rows = statement.query_map(
+            params![agent.to_string(), i64::try_from(limit).unwrap_or(i64::MAX)],
+            |row| Ok(commission_row(row)),
+        )?;
+        let mut commissions = Vec::new();
+        for row in rows {
+            commissions.push(row??);
+        }
+        Ok(commissions)
+    }
+
+    /// The earliest deadline of an unfinished commission.
+    pub fn next_deadline(&self) -> Result<Option<u64>, CommissionError> {
+        let earliest: Option<i64> = self.database.connection().query_row(
+            &format!(
+                "SELECT min(deadline_ms) FROM commissions
+                 WHERE deadline_ms IS NOT NULL AND state IN {OPEN_STATES}"
+            ),
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(earliest.map(|ms| from_i64(ms, TIME_FIELD)).transpose()?)
+    }
+
+    /// The route whose lease on `id` is live, if one is.
+    pub fn holder(&self, id: &CommissionId) -> Result<Option<String>, CommissionError> {
+        Ok(self
+            .database
+            .connection()
+            .query_row(
+                &format!("{HOLDER_QUERY} AND c.commission_id = ?1"),
+                [id.to_string()],
+                |row| row.get::<_, Option<String>>(1),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// The commissions whose deadline passed by `now_ms` while a lease on
+    /// them was live, with the routes holding them.
+    pub fn overdue_holders(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<(CommissionId, String)>, CommissionError> {
+        let mut statement = self.database.connection().prepare(&format!(
+            "{HOLDER_QUERY} AND c.deadline_ms IS NOT NULL AND c.deadline_ms <= ?1
+                 AND c.state IN {OPEN_STATES}"
+        ))?;
+        let rows = statement.query_map([sql_ms(now_ms)?], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        let mut holders = Vec::new();
+        for row in rows {
+            if let (id, Some(route)) = row? {
+                holders.push((parse_id(&id)?, route));
+            }
+        }
+        Ok(holders)
     }
 
     /// Records a request with its paused work item. The same key with the
@@ -1021,7 +1099,7 @@ mod tests {
     struct Fixture {
         _temp: TempDir,
         state: StateDir,
-        commissions: Commissions,
+        log: MessageLog,
         requester: AgentId,
         assignee: AgentId,
     }
@@ -1030,14 +1108,22 @@ mod tests {
         fn new() -> Self {
             let temp = tempdir().unwrap();
             let state = StateDir::from_path(temp.path().to_owned());
-            let commissions = Commissions::open(&state).unwrap();
+            let retention = Retention {
+                days: RETENTION_DAYS,
+                max_messages: MAX_MESSAGES,
+            };
+            let log = MessageLog::open(&state, &retention, NOW_MS).unwrap();
             Self {
                 _temp: temp,
                 state,
-                commissions,
+                log,
                 requester: AgentId::generate(),
                 assignee: AgentId::generate(),
             }
+        }
+
+        fn commissions(&mut self) -> Commissions<'_> {
+            self.log.commissions()
         }
 
         fn new_commission(&self, text: &str, needs_approval: bool) -> NewCommission {
@@ -1077,17 +1163,18 @@ mod tests {
 
         fn request(&mut self, needs_approval: bool) -> Commission {
             let new = self.new_commission(TEXT, needs_approval);
-            match self.commissions.request(&new, NOW_MS).unwrap() {
+            match self.commissions().request(&new, NOW_MS).unwrap() {
                 Requested::Created(commission) => commission,
                 Requested::Replayed(_) => panic!("a fresh key replayed"),
             }
         }
 
         fn claim(&mut self, commission: &Commission, worker: &str, now_ms: u64) -> String {
-            self.commissions
+            let assignee = self.assignee;
+            self.commissions()
                 .claim(
                     &commission.id,
-                    &self.assignee,
+                    &assignee,
                     &worker_named(worker),
                     commission.revision,
                     now_ms,
@@ -1106,13 +1193,13 @@ mod tests {
             }
             if matches!(stage, Stage::Cancelled) {
                 let cancelled = self
-                    .commissions
+                    .commissions()
                     .cancel(&id, commission.revision, REASON, NOW_MS)
                     .unwrap();
                 return (cancelled, token);
             }
             let accepted = self
-                .commissions
+                .commissions()
                 .accept(&id, &assignee, commission.revision, NOW_MS)
                 .unwrap();
             if matches!(stage, Stage::Accepted) {
@@ -1121,7 +1208,7 @@ mod tests {
             let token = self.claim(&accepted, WORKER, NOW_MS);
             if matches!(stage, Stage::Completed) {
                 let completed = self
-                    .commissions
+                    .commissions()
                     .complete(&id, &token, RESULT, &[], NOW_MS)
                     .unwrap();
                 return (completed, token);
@@ -1129,8 +1216,8 @@ mod tests {
             (self.current(&id), token)
         }
 
-        fn current(&self, id: &CommissionId) -> Commission {
-            self.commissions.commission(id).unwrap().unwrap()
+        fn current(&mut self, id: &CommissionId) -> Commission {
+            self.commissions().commission(id).unwrap().unwrap()
         }
 
         fn act(
@@ -1141,7 +1228,7 @@ mod tests {
             revision: u32,
             caller: AgentId,
         ) -> Result<Commission, CommissionError> {
-            let (id, store) = (commission.id, &mut self.commissions);
+            let (id, mut store) = (commission.id, self.commissions());
             match action {
                 Action::Approve => store.approve(&id, revision, NOW_MS),
                 Action::Reject => store.reject(&id, revision, REASON, NOW_MS),
@@ -1280,9 +1367,8 @@ mod tests {
         let events = MailEvents::open(&fixture.state).unwrap();
         let logged = events.after(0, usize::MAX).unwrap().len();
 
-        let again = fixture
-            .commissions
-            .request(&fixture.new_commission(text, false), NOW_MS);
+        let new = fixture.new_commission(text, false);
+        let again = fixture.commissions().request(&new, NOW_MS);
 
         match again {
             Ok(Requested::Replayed(commission)) => assert!(replayed && commission == first),
@@ -1327,7 +1413,7 @@ mod tests {
         assert_eq!(
             work_refusal(
                 fixture
-                    .commissions
+                    .commissions()
                     .renew(&id, &token, LAPSED_MS)
                     .unwrap_err()
             ),
@@ -1336,7 +1422,7 @@ mod tests {
         assert_eq!(
             work_refusal(
                 fixture
-                    .commissions
+                    .commissions()
                     .progress(&id, &token, NOTE, LAPSED_MS)
                     .unwrap_err()
             ),
@@ -1345,7 +1431,7 @@ mod tests {
         assert_eq!(
             work_refusal(
                 fixture
-                    .commissions
+                    .commissions()
                     .complete(&id, &token, RESULT, &[], LAPSED_MS)
                     .unwrap_err()
             ),
@@ -1364,18 +1450,18 @@ mod tests {
 
         assert!(stale(
             fixture
-                .commissions
+                .commissions()
                 .renew(&id, &old_token, LAPSED_MS)
                 .unwrap_err()
         ));
         assert!(stale(
             fixture
-                .commissions
+                .commissions()
                 .complete(&id, &old_token, RESULT, &[], LAPSED_MS)
                 .unwrap_err()
         ));
         let completed = fixture
-            .commissions
+            .commissions()
             .complete(&id, &new_token, RESULT, &[], LAPSED_MS)
             .unwrap();
         assert_eq!(completed.state, CommissionState::Completed);
@@ -1387,12 +1473,12 @@ mod tests {
         let mut fixture = Fixture::new();
         let (commission, token) = fixture.reach(Stage::InProgress);
         fixture
-            .commissions
+            .commissions()
             .cancel(&commission.id, commission.revision, REASON, NOW_MS)
             .unwrap();
 
         let late = fixture
-            .commissions
+            .commissions()
             .complete(&commission.id, &token, RESULT, &[], NOW_MS)
             .unwrap_err();
 
@@ -1418,5 +1504,52 @@ mod tests {
         ));
         assert!(log.groups().unwrap().is_empty());
         assert_eq!(fixture.current(&commission.id), commission);
+    }
+
+    #[test]
+    fn the_hub_finds_deadlines_holders_and_an_agents_commissions() {
+        let mut fixture = Fixture::new();
+        let new = NewCommission {
+            deadline_ms: Some(LAPSED_MS),
+            ..fixture.new_commission(TEXT, false)
+        };
+        let Requested::Created(requested) = fixture.commissions().request(&new, NOW_MS).unwrap()
+        else {
+            panic!("a fresh key replayed");
+        };
+        let id = requested.id;
+        let assignee = fixture.assignee;
+        let accepted = fixture
+            .commissions()
+            .accept(&id, &assignee, requested.revision, NOW_MS)
+            .unwrap();
+        assert_eq!(fixture.commissions().holder(&id).unwrap(), None);
+        fixture.claim(&accepted, WORKER, NOW_MS);
+        let route = worker_named(WORKER).route;
+
+        let commissions = fixture.commissions();
+        assert_eq!(commissions.next_deadline().unwrap(), Some(LAPSED_MS));
+        assert_eq!(commissions.holder(&id).unwrap(), Some(route.clone()));
+        assert!(commissions.overdue_holders(NOW_MS).unwrap().is_empty());
+        assert_eq!(
+            commissions.overdue_holders(LAPSED_MS).unwrap(),
+            [(id, route)]
+        );
+        for agent in [fixture.requester, fixture.assignee] {
+            let listed = fixture.commissions().of_agent(&agent, 1).unwrap();
+            assert_eq!(
+                listed.iter().map(|listed| listed.id).collect::<Vec<_>>(),
+                [id]
+            );
+        }
+        assert!(
+            fixture
+                .commissions()
+                .of_agent(&AgentId::generate(), 1)
+                .unwrap()
+                .is_empty()
+        );
+        fixture.commissions().expire(LAPSED_MS).unwrap();
+        assert_eq!(fixture.commissions().next_deadline().unwrap(), None);
     }
 }

@@ -376,7 +376,11 @@ fn run_read(
 impl<S> RouterState<S> {
     /// The session `route` names, once the host token `endpoint` said hello
     /// with shows it is one of that instance's.
-    fn attested_route(&self, endpoint: u64, route: &str) -> Result<Route, LedgerFailure> {
+    pub(super) fn attested_route(
+        &self,
+        endpoint: u64,
+        route: &str,
+    ) -> Result<Route, LedgerFailure> {
         let refused = |reason: &str| LedgerFailure::Refused {
             reason: reason.into(),
         };
@@ -409,7 +413,7 @@ impl<S: MailStore> RouterState<S> {
 }
 
 impl<S: MailStore> Router<S> {
-    fn ledger(&self) -> Result<&HubHistory, LedgerFailure> {
+    pub(super) fn ledger(&self) -> Result<&HubHistory, LedgerFailure> {
         self.history
             .as_ref()
             .ok_or_else(|| LedgerFailure::unavailable(NO_HUB_HISTORY))

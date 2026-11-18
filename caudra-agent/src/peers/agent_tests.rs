@@ -121,6 +121,7 @@ impl Receiver {
             },
             cause: None,
             chain: None,
+            commission: None,
         }
     }
 

@@ -200,6 +200,11 @@ fn entries(
                 ToolEffect::Mutating,
                 peers::WORK_DESCRIPTION,
             ),
+            entry(
+                peers::CommissionTool,
+                ToolEffect::Mutating,
+                peers::COMMISSION_DESCRIPTION,
+            ),
         ]);
     }
     entries

@@ -16,6 +16,7 @@ use event_listener::{Event, EventListener};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use super::commission::OwnedCommission;
 use super::ledger::{
     Ledger, LedgerFailure, UNEXPECTED_ANSWER, WorkAdmission, WorkAnswer, WorkClaim, WorkOp, picked,
 };
@@ -28,7 +29,7 @@ use crate::{AgentMode, DoneReason};
 pub const MAX_MEMBERSHIPS: usize = 8;
 pub const MAX_OUTCOME_BYTES: usize = 4 * 1024;
 /// How often an owner renews its lease, well inside the lease itself.
-const HEARTBEAT: Duration = Duration::from_secs(20);
+pub(super) const HEARTBEAT: Duration = Duration::from_secs(20);
 /// How often an idle member looks for work it may take.
 pub const WORK_POLL: Duration = Duration::from_secs(3);
 const MAX_OWNED: u32 = 16;
@@ -151,6 +152,8 @@ pub(super) struct Assignments {
     /// Disconnects once the history answers the pause a cancellation asked
     /// for, which the cancelled turn settles after.
     pausing: Option<flume::Receiver<Infallible>>,
+    /// The commission this registration holds the lease on.
+    pub(super) commission: Option<OwnedCommission>,
 }
 
 /// What became of this session's work, for its person rather than its model.
@@ -326,7 +329,7 @@ impl Assignments {
             .map(|work| (work.item.name.clone(), work.token.clone()))
     }
 
-    fn notify(&mut self, text: String, stop: bool) {
+    pub(super) fn notify(&mut self, text: String, stop: bool) {
         let notice = WorkNotice { text, stop };
         self.taps
             .retain(|tap| WorkTap::log(tap, |log| log.notice(notice.clone())));
@@ -405,6 +408,7 @@ impl SessionState {
     /// lease while that turn may still run.
     pub(super) fn close_work(&mut self) {
         self.release_offered();
+        self.work.commission = None;
         let busy = self.descriptor.busy;
         let Some(work) = self
             .work
@@ -1293,12 +1297,12 @@ pub(crate) mod unix_tests {
             let origin = claim.messages()[0].peer_event.clone().unwrap();
             assert_eq!(
                 origin.assignment,
-                Some(PeerAssignment {
+                Some(Box::new(PeerAssignment {
                     group: GROUP.into(),
                     work: work.clone(),
                     attempt: 1,
                     max_attempts: DEFAULT_MAX_ATTEMPTS,
-                })
+                }))
             );
             claim.commit();
             assert!(!worker.has_pending());

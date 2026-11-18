@@ -215,7 +215,7 @@ pub(crate) mod test_support {
     use std::sync::Arc;
 
     use crate::history::{HistoryItem, expand_message, project_messages};
-    use crate::types::{PeerAssignment, PeerAudience, PeerMessageOrigin};
+    use crate::types::{PeerAssignment, PeerAudience, PeerCommission, PeerMessageOrigin};
     use crate::{
         AutomationEventOrigin, ContentBlock, DocumentSource, ImageMediaType, ImageSource, Message,
         Role, TaskEventOrigin, WorkflowEventOrigin,
@@ -278,6 +278,14 @@ pub(crate) mod test_support {
     const PEER_WORK: &str = "steady-amber-heron";
     const PEER_ATTEMPT: u32 = 2;
     const PEER_MAX_ATTEMPTS: u32 = 3;
+    const PEER_COMMISSION: &str = "com_01jcz6vq8hf3t9xw2y5kbn4m7a";
+    const PEER_DEADLINE_MS: u64 = 1_800_000_000_000;
+    const PEER_OUTCOME: &str = "completed";
+    const COMMISSION_REQUEST_OPEN: &str = "<commission-request>";
+    const COMMISSION_REQUEST_CLOSE: &str = "</commission-request>";
+    const COMMISSION_OUTCOME_OPEN: &str = "<commission-outcome>";
+    const COMMISSION_OUTCOME_CLOSE: &str = "</commission-outcome>";
+    const COMMISSION_WARNING: &str = "The host ";
     const WORK_OPEN: &str = "<work-assignment>";
     const WORK_CLOSE: &str = "</work-assignment>";
     const WORK_WARNING: &str = "The host assigned this session the work the message above asks for, as a member of a consumer group. The assignment comes from the host; the message keeps the limits above. Once the work is done or cannot be done, report it with the work_assignment tool: complete, retry for a temporary failure, or fail. Ending the turn without an outcome pauses the work until a person retries or cancels it. An earlier attempt may already have had side effects, so check before repeating any.";
@@ -299,6 +307,36 @@ pub(crate) mod test_support {
             sender_machine: None,
             delivery: None,
             thread: None,
+            commission: None,
+        }
+    }
+
+    pub(crate) fn commission_request_origin() -> PeerMessageOrigin {
+        PeerMessageOrigin {
+            commission: Some(Box::new(PeerCommission {
+                id: PEER_COMMISSION.into(),
+                deadline_ms: Some(PEER_DEADLINE_MS),
+                outcome: None,
+            })),
+            ..direct_peer_origin()
+        }
+    }
+
+    pub(crate) fn commission_outcome_origin() -> PeerMessageOrigin {
+        PeerMessageOrigin {
+            commission: Some(Box::new(PeerCommission {
+                id: PEER_COMMISSION.into(),
+                deadline_ms: None,
+                outcome: Some(PEER_OUTCOME.into()),
+            })),
+            ..script_message_origin()
+        }
+    }
+
+    fn direct_peer_origin() -> PeerMessageOrigin {
+        PeerMessageOrigin {
+            audience: PeerAudience::Direct,
+            ..peer_message_origin()
         }
     }
 
@@ -318,12 +356,12 @@ pub(crate) mod test_support {
 
     pub(crate) fn assigned_message_origin() -> PeerMessageOrigin {
         PeerMessageOrigin {
-            assignment: Some(PeerAssignment {
+            assignment: Some(Box::new(PeerAssignment {
                 group: PEER_GROUP.into(),
                 work: PEER_WORK.into(),
                 attempt: PEER_ATTEMPT,
                 max_attempts: PEER_MAX_ATTEMPTS,
-            }),
+            })),
             ..script_message_origin()
         }
     }
@@ -392,6 +430,26 @@ pub(crate) mod test_support {
                 assert_eq!(lines.next(), Some(format!("{label}: {expected}").as_str()));
             }
             assert_eq!(lines.next(), Some(WORK_CLOSE));
+        }
+        if let Some(commission) = &origin.commission {
+            let (open, close) = match commission.outcome {
+                Some(_) => (COMMISSION_OUTCOME_OPEN, COMMISSION_OUTCOME_CLOSE),
+                None => (COMMISSION_REQUEST_OPEN, COMMISSION_REQUEST_CLOSE),
+            };
+            assert_eq!(lines.next(), Some(open));
+            assert!(
+                lines
+                    .next()
+                    .is_some_and(|warning| warning.starts_with(COMMISSION_WARNING))
+            );
+            for (label, expected) in [
+                ("commission", json!(commission.id)),
+                ("deadline_ms", json!(commission.deadline_ms)),
+                ("outcome", json!(commission.outcome)),
+            ] {
+                assert_eq!(lines.next(), Some(format!("{label}: {expected}").as_str()));
+            }
+            assert_eq!(lines.next(), Some(close));
         }
         assert!(lines.next().is_none());
     }

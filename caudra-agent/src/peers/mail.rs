@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_io::Timer;
-use caudra_storage::id::{AgentId, SessionId};
+use caudra_storage::id::{AgentId, CommissionId, SessionId};
 use caudra_storage::mail_journal::EnvelopeDigest;
 use caudra_storage::messages::{
     DeliveryRecord, GroupChange, GroupPolicy, StoredMessage, WorkDetail, WorkFilter, WorkGroup,
@@ -25,6 +25,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use tracing::warn;
 
+use super::commission::{CommissionAnswer, CommissionOp};
 use super::ledger::{
     HistoryAnswer, HistoryNote, HistoryRead, LedgerFailure, Publication, PublishRefusal,
     PublishRefusalKind, WorkAnswer, WorkOp,
@@ -223,6 +224,24 @@ pub enum MailFrame {
     Published {
         id: u64,
         result: Publication,
+    },
+    /// Runs `op` on the hub's commissions for the agent of the session
+    /// `route` names, after every frame the node sent before it.
+    Commission {
+        id: u64,
+        route: String,
+        op: Box<CommissionOp>,
+    },
+    Commissioned {
+        id: u64,
+        result: Result<Box<CommissionAnswer>, LedgerFailure>,
+    },
+    /// The hub voided the lease the session `route` names held on
+    /// `commission`, so the turn working on it stops.
+    Revoke {
+        route: String,
+        commission: CommissionId,
+        reason: String,
     },
 }
 
@@ -473,6 +492,12 @@ pub trait MailLink: Send + Sync {
         let _ = (route, read);
         Box::pin(async { Err(LedgerFailure::unavailable(HUB_LOST)) })
     }
+    /// Sends `op` on the hub's commissions for the session `route` names
+    /// before this returns, and answers the hub's result.
+    fn commission(&self, route: String, op: CommissionOp) -> LedgerFuture<CommissionAnswer> {
+        let _ = (route, op);
+        Box::pin(async { Err(LedgerFailure::unavailable(HUB_LOST)) })
+    }
     /// Tells the hub what became of a message for the session `route` names.
     fn note(&self, route: String, note: HistoryNote) {
         let _ = (route, note);
@@ -611,6 +636,7 @@ struct Calls {
     commands: Mutex<HashMap<u64, flume::Sender<CommandAnswer>>>,
     works: Mutex<HashMap<u64, LedgerReply<WorkAnswer>>>,
     recalls: Mutex<HashMap<u64, LedgerReply<HistoryAnswer>>>,
+    commissions: Mutex<HashMap<u64, LedgerReply<CommissionAnswer>>>,
     publications: Mutex<HashMap<u64, flume::Sender<Publication>>>,
     /// The tokens of the reviews the hub asked for, newest last.
     reviews: Mutex<VecDeque<(u64, SessionId, PeerReviewToken)>>,
@@ -750,6 +776,18 @@ async fn read(
             MailFrame::Worked { id, result } => Calls::answer(&calls.works, id, result),
             MailFrame::Recalled { id, result } => Calls::answer(&calls.recalls, id, result),
             MailFrame::Published { id, result } => Calls::answer(&calls.publications, id, result),
+            MailFrame::Commissioned { id, result } => {
+                Calls::answer(&calls.commissions, id, result);
+            }
+            MailFrame::Revoke {
+                route,
+                commission,
+                reason,
+            } => {
+                if let Some(host) = host.upgrade() {
+                    host.revoke_commission(&route, commission, &reason);
+                }
+            }
             MailFrame::Deliver {
                 id,
                 delivery,
@@ -819,12 +857,14 @@ async fn read(
             | MailFrame::Work { .. }
             | MailFrame::Recall { .. }
             | MailFrame::Note { .. }
-            | MailFrame::Publish { .. } => {
+            | MailFrame::Publish { .. }
+            | MailFrame::Commission { .. } => {
                 warn!("the messaging hub sent a frame only a node sends");
                 break;
             }
         }
     }
+    lock(&calls.commissions).clear();
     lock(&calls.lists).clear();
     lock(&calls.sends).clear();
     lock(&calls.claims).clear();
@@ -1018,6 +1058,24 @@ impl MailLink for MailClient {
         })
     }
 
+    fn commission(&self, route: String, op: CommissionOp) -> LedgerFuture<CommissionAnswer> {
+        let calls = Arc::clone(&self.calls);
+        let (id, answer) = calls.open(&calls.commissions);
+        let sent = queue(
+            &self.outbound,
+            MailFrame::Commission {
+                id,
+                route,
+                op: Box::new(op),
+            },
+        );
+        Box::pin(async move {
+            let answer = answered(sent, answer).await;
+            lock(&calls.commissions).remove(&id);
+            answer?.map(|answer| *answer)
+        })
+    }
+
     fn note(&self, route: String, note: HistoryNote) {
         let frame = MailFrame::Note {
             route,
@@ -1085,11 +1143,13 @@ mod tests {
     use caudra_config::InboundPolicy;
     use caudra_providers::PeerAudience;
     use caudra_storage::chains::ChainStamp;
-    use caudra_storage::id::{AgentId, SessionId};
-    use caudra_storage::messages::WorkOutcome;
+    use caudra_storage::id::{AgentId, CommissionId, SessionId};
+    use caudra_storage::messages::{Approval, Commission, CommissionState, WorkOutcome};
     use caudra_storage::sessions::PermissionMode;
     use futures_lite::io::Cursor;
     use test_case::test_case;
+
+    use crate::peers::commission::{CommissionAnswer, CommissionOp};
 
     use super::{
         HUB_LOST, LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand, MailError, MailFrame,
@@ -1155,6 +1215,7 @@ mod tests {
                 chain_id: CHAIN_ID.into(),
                 hop: HOP,
             }),
+            commission: None,
         }
     }
 
@@ -1208,6 +1269,65 @@ mod tests {
         }
     }
 
+    fn commission_op(op: CommissionOp) -> MailFrame {
+        MailFrame::Commission {
+            id: 12,
+            route: HOST.into(),
+            op: Box::new(op),
+        }
+    }
+
+    fn commissioned(answer: CommissionAnswer) -> MailFrame {
+        MailFrame::Commissioned {
+            id: 12,
+            result: Ok(Box::new(answer)),
+        }
+    }
+
+    fn stored_commission() -> Commission {
+        Commission {
+            id: CommissionId::generate(),
+            requester: AgentId::generate(),
+            requester_route: HOST.into(),
+            assignee: AgentId::generate(),
+            key: TURN_KEY.into(),
+            state: CommissionState::Completed,
+            approval: Approval::None,
+            deadline_ms: Some(ISSUED_MS),
+            chain: Some(ChainStamp {
+                chain_id: CHAIN_ID.into(),
+                hop: HOP,
+            }),
+            result: Some(TEXT.into()),
+            evidence: vec![WORK.into()],
+            reason: None,
+            progress: Some(TEXT.into()),
+            revision: 4,
+            mail_row: Some(1),
+            work: Some(WORK.into()),
+            created_ms: ISSUED_MS,
+            updated_ms: ISSUED_MS,
+        }
+    }
+
+    #[test_case(commission_op(CommissionOp::Request { target: format!("@{SENDER_NAME}"), key: TURN_KEY.into(), deadline_ms: Some(ISSUED_MS), delivery: Box::new(chained()) }); "commission_request")]
+    #[test_case(commission_op(CommissionOp::Show { commission: CommissionId::generate() }); "commission_show")]
+    #[test_case(commission_op(CommissionOp::List { limit: 20 }); "commission_list")]
+    #[test_case(commission_op(CommissionOp::Accept { commission: CommissionId::generate() }); "commission_accept")]
+    #[test_case(commission_op(CommissionOp::Decline { commission: CommissionId::generate(), reason: TEXT.into() }); "commission_decline")]
+    #[test_case(commission_op(CommissionOp::Claim { commission: CommissionId::generate() }); "commission_claim")]
+    #[test_case(commission_op(CommissionOp::Renew { commission: CommissionId::generate(), token: SETTLEMENT_NONCE.into() }); "commission_renew")]
+    #[test_case(commission_op(CommissionOp::Progress { commission: CommissionId::generate(), token: SETTLEMENT_NONCE.into(), note: TEXT.into() }); "commission_progress")]
+    #[test_case(commission_op(CommissionOp::Complete { commission: CommissionId::generate(), token: SETTLEMENT_NONCE.into(), result: TEXT.into(), evidence: vec![WORK.into()] }); "commission_complete")]
+    #[test_case(commission_op(CommissionOp::Fail { commission: CommissionId::generate(), token: SETTLEMENT_NONCE.into(), reason: TEXT.into() }); "commission_fail")]
+    #[test_case(commission_op(CommissionOp::Cancel { commission: CommissionId::generate(), reason: TEXT.into() }); "commission_cancel")]
+    #[test_case(commissioned(CommissionAnswer::Requested { commission: Box::new(stored_commission()), receipt: Some(SendReceipt::new(STATUS_QUEUED, MESSAGE_ID, None)) }); "commissioned_requested")]
+    #[test_case(commissioned(CommissionAnswer::Commission { commission: Box::new(stored_commission()) }); "commissioned_one")]
+    #[test_case(commissioned(CommissionAnswer::Commissions { commissions: vec![stored_commission()], cut: false }); "commissioned_list")]
+    #[test_case(commissioned(CommissionAnswer::Claimed { commission: Box::new(stored_commission()), token: SETTLEMENT_NONCE.into(), until_ms: ISSUED_MS }); "commissioned_claimed")]
+    #[test_case(commissioned(CommissionAnswer::Renewed { until_ms: ISSUED_MS }); "commissioned_renewed")]
+    #[test_case(MailFrame::Commissioned { id: 12, result: Err(LedgerFailure::Refused { reason: STALE_REVIEW.into() }) }; "commissioned_refused")]
+    #[test_case(MailFrame::Revoke { route: HOST.into(), commission: CommissionId::generate(), reason: TEXT.into() }; "revoke")]
     #[test_case(MailFrame::Hello { host: HOST.into() }; "hello")]
     #[test_case(MailFrame::List { id: 3 }; "list")]
     #[test_case(sent(); "sent")]
