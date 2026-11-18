@@ -145,6 +145,45 @@ caudra message tokens revoke mtk_01m74j70wseejvse8rx38arjz7
 
 `create` prints the secret, and with `--signed` the signing key, only this once, and warns on stderr to store them. The hub keeps only a hash of the secret, so a lost secret means a new token. A token's message reaches the recipient from `<LABEL> (webhook)`, with no reply target.
 
+## caudra agents
+
+`caudra agents` manages the hub's [persistent agents](/docs/messaging/#persistent-agents), which wake on mail into a conversation of their own. Agents live on the hub, so these commands need `caudra serve` running on this machine with messaging on. Name an agent by its id or its messaging name:
+
+```bash
+caudra agents create --alias release --cwd /home/me/src/app --inbound hold
+caudra agents list
+caudra agents edit release --model anthropic/claude-opus-5-5 --per-hour 20
+caudra agents pause release
+caudra agents retire release
+caudra agents reclaim release --old agt_01m7c3q9v0e5k8s2t4w6y8z0ab --new agt_01m7d8f2h4j6k8m0n2p4r6t8vw
+```
+
+| Command | Action |
+|---|---|
+| `list` | Show the agents that are not retired |
+| `show <AGENT>` | Show one agent, its definition, and its conversation |
+| `create --cwd <DIR>` | Create an agent that works in `DIR`, an absolute path on its machine |
+| `edit <AGENT>` | Change the current definition. With `--revision <N>`, change revision `N` and fail when another change replaced it |
+| `pause <AGENT>` | Stop waking the agent. Mail to it queues |
+| `resume <AGENT>` | Wake the agent again for the mail queued meanwhile |
+| `retire <AGENT>` | Retire the agent for good. Its messaging name then refuses mail |
+| `reclaim <NAME> --old <ID> --new <ID>` | Give a retired name to another agent. Senders must then add the new agent's id, as `@name#agt_…` |
+
+| Flag | Description |
+|------|-------------|
+| `--alias <NAME>` | With `create`, the messaging name the agent answers to. An agent created without one can reclaim a retired name later |
+| `--node <NODE>` | With `create`, the paired node the agent runs on, as `caudra serve nodes list` prints it. The hub's own machine by default |
+| `--cwd <DIR>` | The absolute directory the agent works in |
+| `--model <SPEC>` | The model a new conversation runs on. The node's default when unset. `edit --default-model` clears it |
+| `--profile <PROFILE>` | The [system prompt profile](/docs/system-prompts/) a new conversation opens with. `edit --default-profile` clears it |
+| `--inbound <accept\|auto\|hold\|refuse>` | The agent's [inbound policy](/docs/permissions/#cross-session-messages), `auto` by default |
+| `--ceiling <ask\|auto\|yolo>` | The most permissive permission mode the agent's conversation may run in, `ask` by default |
+| `--max-concurrent <N>` | Wakes that may run at once, 1 by default |
+| `--per-hour <N>` | Wakes an hour may start, 60 by default |
+| `--disabled` | With `create`, keep the agent from waking until `edit --enable` |
+| `--enable`, `--disable` | With `edit`, let the agent wake, or keep it from waking while its mail queues |
+| `--json` | Print each agent as one JSON object |
+
 ## Flags by run path
 
 | Flag | TUI | `--print` | SDK (`stream-json`) |

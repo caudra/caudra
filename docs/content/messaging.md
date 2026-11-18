@@ -66,6 +66,10 @@ Caudra presents an accepted message to the agent as a request from its sender. T
 
 Opening or closing the manager does not resume cancelled work. While the manager is open, in any view, an idle session starts no peer-triggered turn. It starts one after the manager closes. Work already running keeps its existing safe-boundary delivery behavior.
 
+### The inbox in the web UI
+
+**Inbox** in the [web UI](/docs/serve/#web-ui)'s **Settings** menu lists what waits at the hub across every linked machine. It groups the items under **Waiting for you**, for a persistent agent's conversation that waits on a permission, a question, or a sign-in, then **Held for review**, **Not delivered yet**, **Expired**, and **Undeliverable**. Each item names its sender, its recipient, the reason, and its age. A message from a webhook or another machine carries a badge. **Review** on a held message shows its text and approves or rejects it. The machine that holds the message decides with its own inbound policy. When the message changed there after you opened it, that machine refuses the decision, and the review shows the message as it is now. While the hub has messaging off, **Inbox** says so.
+
 ## Messaging names
 
 Every live session has a unique messaging name. Caudra generates it from three words, such as `@calm-proud-otter`, in the same style as plan names. A three-word name costs an agent fewer tokens to read and write than a word-based target. The name comes from the session id, so a resumed session answers to the same name without saving it.
@@ -81,6 +85,48 @@ A chosen name suits a fixed role. Scripts and other agents keep reaching `@ci-wa
 Agents address a session as `@ci-watcher` in `send_message`, and scripts use `caudra message send --to ci-watcher`. Each send looks the name up again, so the message reaches whichever live session holds the name at that moment.
 
 The session saves a chosen name and claims it again when you resume it, even if it has received nothing yet. If another live session of the same Caudra process holds the name by then, the resumed session answers to its generated name and shows a warning. This session in the peer manager lists both names. When a session in another process holds the name, the hub lists the resumed session without a name, under its word-based target, and the resumed session's process logs a warning. The session tries the chosen name again the next time you resume it. A session open twice at once answers to a second generated name in its second copy. `/rename` changes only the title, so renaming a session never changes its name. Forks and new sessions get a generated name of their own.
+
+## Persistent agents
+
+A persistent agent is a messaging name with a conversation of its own, which the hub opens when mail arrives for it. Use one for a role that must stay reachable while no Caudra process runs for it, such as an agent that owns your release process. Sessions, scripts, and webhooks send to its name as they send to any session.
+
+Create one on the hub's machine with [`caudra agents`](/docs/cli/#caudra-agents):
+
+```sh
+caudra agents create --alias release --cwd /home/me/src/app
+```
+
+The hub gives the agent a permanent id, such as `agt_01m7c3q9v0e5k8s2t4w6y8z0ab`, and pins it to one machine. That is the hub's own machine, unless `--node` names a [paired node](/docs/serve/#linked-processes-experimental). The id never passes to another agent, to a fork, or to a replacement session. A hub keeps at most 256 persistent agents.
+
+When mail reaches an agent with no live conversation, the hub wakes it. The pinned machine opens the agent's conversation in its `--cwd`, and the hub then delivers the mail to the conversation's inbox. The agent's inbound policy and your review apply to the message as they apply to any message, and the message never arrives as a prompt. The first wake creates the conversation, and each later wake opens the same one again. A reopened conversation keeps the model it was saved with. The inbound policy and the permission ceiling of the agent's current definition apply at every wake. The conversation stays open until you stop it.
+
+Only the server or a `caudra node` on the pinned machine opens the conversation, never a TUI. That process's [link policy](/docs/serve/#linked-processes-experimental) applies. A paused process or a `--cwd` outside its roots opens nothing, and the first wake also needs a process that takes new sessions. The mail stays queued at the hub, and the [inbox](#the-inbox-in-the-web-ui) shows why, in these cases:
+
+- The machine is not linked.
+- The machine is paused.
+- More than one process on the machine could open the conversation.
+- The agent is paused or disabled.
+
+By default an agent wakes once at a time and at most 60 times an hour. Set other limits with `--max-concurrent` and `--per-hour`. An agent's conversation saves each message before the hub deletes its copy, and a message held for your approval stays held across a restart of the agent's process.
+
+`caudra agents retire` retires an agent for good. Its messaging name then refuses mail with `This messaging name was retired`, so mail meant for the old agent never reaches another one. To give the name to a new agent, run `caudra agents reclaim` with both agent ids. Senders must then address the new agent as `@name#agt_…`, with its id, and the hub still refuses a plain `@name`.
+
+### Agents and the inbox over HTTP
+
+The hub serves its agents and its inbox under `/api`, with the same credential as the rest of the [API](/docs/serve/#api). A path that names an agent takes its id or its messaging name. Every route answers `503` with `{"reason": "mail_unavailable"}` while the hub has messaging off.
+
+| Route | What it does |
+|---|---|
+| `GET /api/agents` | Lists the agents that are not retired, each with its `agent`, `alias`, `revision`, and `conversation` |
+| `POST /api/agents` | Creates an agent from `{"alias", "node", "definition"}`. `alias` and `node` are optional |
+| `GET /api/agents/<agent>` | Returns one agent |
+| `PATCH /api/agents/<agent>` | Replaces the definition from `{"revision", "definition"}`. A `revision` that is no longer current gets `409` with `revision_conflict` |
+| `POST /api/agents/<agent>/pause`, `…/resume`, `…/retire` | Changes the agent's lifecycle |
+| `POST /api/agents/<agent>/reclaim` | Gives the agent the retired name in `{"alias", "old"}`, where `old` is the id of the retired agent |
+| `GET /api/inbox?before=…&limit=…&kinds=…` | Lists inbox items, newest first, 50 a page. Pass the answer's `next` as `before` for the next page. `kinds` is a comma-separated list of `held`, `queue_problem`, `expired`, `dead_lettered`, and `approval` |
+| `GET /api/inbox/events` | Streams an `inbox` event, as server-sent events, each time the inbox changes |
+| `GET /api/inbox/<row>/review` | Returns a held message's `text`, `summary`, `revision`, and `token` |
+| `POST /api/inbox/<row>/decision` | Sends `{"decision": "approve"}` or `"reject"`, with the review's `token` and `revision`. It gets `404` with `inbox_item_not_found` when the message is no longer held, and `409` with `stale_review` when it changed, `holder_unreachable` when its machine is not linked, or `decision_refused` when that machine's inbound policy refused |
 
 ## Topics and broadcasts
 

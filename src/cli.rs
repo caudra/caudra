@@ -963,7 +963,7 @@ pub enum AgentAction {
         /// The messaging name the agent answers to; without one it may reclaim a retired name later
         #[arg(long, value_name = "NAME", value_parser = parse_bare_handle)]
         alias: Option<String>,
-        /// The id of the node the agent runs on, as `caudra link nodes` prints it; the hub's own by default
+        /// The id of the node the agent runs on, as `caudra serve nodes list` prints it; the hub's own by default
         #[arg(long, value_name = "NODE")]
         node: Option<String>,
         /// The absolute directory the agent works in, on its node

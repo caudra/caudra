@@ -147,7 +147,7 @@ The server keeps each browser's record in `serve/devices.json` in the [state dir
 
 ### Webhooks (experimental)
 
-With experimental [cross-session messaging](/docs/messaging/) on, **Webhooks** in the sidebar's **Settings** menu manages the tokens that let programs post messages to the server, as [Webhooks and machine senders](/docs/messaging/#webhooks-and-machine-senders) describes. A new token's secret shows once, in the dialog that creates it.
+With experimental [cross-session messaging](/docs/messaging/) on, **Webhooks** in the sidebar's **Settings** menu manages the tokens that let programs post messages to the server, as [Webhooks and machine senders](/docs/messaging/#webhooks-and-machine-senders) describes. A new token's secret shows once, in the dialog that creates it. **Inbox** in the same menu lists the messages that wait at the server and reviews held ones, as [The inbox in the web UI](/docs/messaging/#the-inbox-in-the-web-ui) describes.
 
 ## Web UI
 
