@@ -6,9 +6,10 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use caudra_agent::AgentMode;
-use caudra_agent::peers::hub::{MailStore, QUEUED_AT_HUB, SqliteMailStore};
+use caudra_agent::peers::hub::{MailStore, NewMail, QUEUED_AT_HUB, SqliteMailStore};
 use caudra_agent::peers::mail::{
     CommandAnswer, LogChannel, MailCommand, MailFrame, read_frame, write_frame,
 };
@@ -25,6 +26,7 @@ use caudra_link::{
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{PermissionMode, StoredPeerControls};
 use futures_lite::future::block_on;
+use serde_json::Value;
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::time;
@@ -54,6 +56,9 @@ const NEVER_PINNED: &str = "the hub never pinned the recipient's alias";
 const NEVER_DELIVERED: &str = "the hub never delivered the queued mail";
 const NEVER_QUEUED: &str = "the recipient queued no message to claim";
 const COMMAND_ID: u64 = 1;
+/// Longer than the five minutes a sender may retry a message.
+const QUEUED_FOR: Duration = Duration::from_secs(10 * 60);
+const ISSUED_FIELD: &str = "issued_ms";
 
 fn mail_policy(services: &[LinkService]) -> Policy {
     Policy {
@@ -456,6 +461,30 @@ fn mail_to_an_unlinked_alias_waits_at_the_hub_until_it_links_again() {
     assert_eq!(held_reasons(&to), [HELD_REMOTE]);
 }
 
+/// Moves the mail queued for `alias` back by `age`, as though it had waited
+/// at the hub that long.
+fn age_queued_mail(rig: &Rig, alias: &str, age: Duration) {
+    let mut store = SqliteMailStore::open(&rig.hub.state_dir).unwrap();
+    let agent = store.pin(alias).unwrap().unwrap().agent;
+    let age_ms = age.as_millis() as u64;
+    for queued in store.queued(&agent).unwrap() {
+        let mut delivery: Value = serde_json::from_str(&queued.mail.delivery).unwrap();
+        let issued_ms = delivery[ISSUED_FIELD].as_u64().unwrap();
+        delivery[ISSUED_FIELD] = (issued_ms - age_ms).into();
+        store.delete(queued.id).unwrap();
+        store
+            .enqueue(&NewMail {
+                delivery: delivery.to_string(),
+                created_ms: queued.mail.created_ms - age_ms,
+                expires_ms: queued.mail.expires_ms - age_ms,
+                ..queued.mail
+            })
+            .unwrap();
+    }
+}
+
+/// The mail waited at the hub longer than its sender could retry it, which
+/// the recipient takes from the hub's queue all the same.
 #[test]
 fn mail_queued_for_an_alias_reaches_it_once_it_links_to_the_restarted_hub() {
     let rig = routing_mail(None);
@@ -476,6 +505,7 @@ fn mail_queued_for_an_alias_reaches_it_once_it_links_to_the_restarted_hub() {
         hub: rig.hub.restart_with_access(messaging(None)),
         token: rig.token,
     };
+    age_queued_mail(&rig, ALIAS, QUEUED_FOR);
     recipient.follow(&rig);
     recipient.link(&rig);
 

@@ -51,12 +51,14 @@ pub(super) mod tests {
     use test_case::test_case;
 
     use super::{INVALID_LABEL, MAX_LABEL_BYTES, parse_label};
-    use crate::peers::hub::{HubHistory, MailRouter, MemoryMailStore, RouterOptions, attach_local};
+    use crate::peers::hub::{
+        HubHistory, MailRouter, MemoryMailStore, QUEUED_AT_HUB, RouterOptions, attach_local,
+    };
     use crate::peers::mail::{CommandAnswer, MailCommand, SenderNode};
     use crate::peers::tests::{descriptor, directory};
     use crate::peers::{
         DUPLICATE, HELD_EXTERNAL, HELD_POLICY, INVALID_HANDLE, PeerHost, PeerSession,
-        PublishReceipt, RATE_EXCEEDED, REFUSED_POLICY, TEST_HISTORY_DIRECTORY, UNKNOWN_HANDLE,
+        PublishReceipt, REFUSED_POLICY, TEST_HISTORY_DIRECTORY, UNKNOWN_HANDLE,
     };
 
     const TEXT: &str = "Nightly build 1042 failed in the parser tests";
@@ -73,7 +75,6 @@ pub(super) mod tests {
     const QUEUED: &str = "queued";
     const HELD: &str = "held";
     const REFUSED: &str = "refused";
-    const RATE_LIMITED: &str = "rate_limited";
     const LOW_RATE: usize = 2;
     const LOW_FANOUT: usize = 1;
     const HUB_NODE: &str = "script-hub";
@@ -323,7 +324,7 @@ pub(super) mod tests {
                 (LABEL, TEXT, QUEUED, None),
                 (LABEL, TEXT, REFUSED, Some(DUPLICATE)),
                 (LABEL, OTHER_TEXT, QUEUED, None),
-                (LABEL, THIRD_TEXT, RATE_LIMITED, Some(RATE_EXCEEDED)),
+                (LABEL, THIRD_TEXT, QUEUED, Some(QUEUED_AT_HUB)),
                 (OTHER_LABEL, THIRD_TEXT, QUEUED, None),
             ] {
                 assert_eq!(

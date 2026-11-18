@@ -135,6 +135,7 @@ const FOREIGN_RECEIPT: &str = "The hub answered for another message";
 const RETRY_EXPIRED: &str = "Peer retry identity expired; do not retry as a new message";
 const FULL: &str = "Live inbox capacity reached; no older message was removed";
 const UNNAMEABLE: &str = "The receiver could not name the message in its conversation";
+const EXPIRED_DELIVERY: &str = "Peer message expired before it arrived, or the clocks differ";
 const RETRY_FULL: &str = "Live retry identity capacity reached; try again once older messages pass the five-minute retry window";
 const POLICY_FLOOR: &str = "Cannot weaken the project's configured inbound policy";
 const INVALID_TARGET: &str = "Invalid peer target; use an address returned by discovery";
@@ -874,7 +875,8 @@ enum ItemState {
 
 struct DedupEntry {
     fingerprint: [u8; 32],
-    issued_ms: u64,
+    /// When no retry or hub redelivery can present the message any more.
+    expires_ms: u64,
     receipt: SendReceipt,
 }
 
@@ -1461,18 +1463,22 @@ fn retired_key(name: &str) -> u64 {
     hasher.finish()
 }
 
+fn retry_expiry(issued_ms: u64) -> u64 {
+    issued_ms.saturating_add(RETRY_WINDOW.as_millis() as u64)
+}
+
 fn retry_expired(issued_ms: u64, now_ms: u64) -> bool {
-    now_ms.saturating_sub(issued_ms) > RETRY_WINDOW.as_millis() as u64
+    now_ms > retry_expiry(issued_ms)
 }
 
 /// Forgets identities no retry can still present, once the table is full.
 fn has_retry_room<V>(
     table: &mut HashMap<String, V>,
     now_ms: u64,
-    issued_ms: impl Fn(&V) -> u64,
+    expires_ms: impl Fn(&V) -> u64,
 ) -> bool {
     if table.len() >= MAX_DEDUP {
-        table.retain(|_, value| !retry_expired(issued_ms(value), now_ms));
+        table.retain(|_, value| now_ms <= expires_ms(value));
     }
     table.len() < MAX_DEDUP
 }
@@ -1970,13 +1976,14 @@ impl PeerHost {
     }
 
     /// Takes a delivery the hub hands this host and answers its receipt.
-    pub fn receive_mail(&self, delivery: Delivery) -> SendReceipt {
+    /// Mail the hub queued comes with `queued_until_ms`, when its queue drops it.
+    pub fn receive_mail(&self, delivery: Delivery, queued_until_ms: Option<u64>) -> SendReceipt {
         let message_id = delivery.message_id.clone();
         if delivery.sender.node.is_none() {
             return SendReceipt::new(STATUS_REFUSED, &message_id, Some(hub::NOT_ATTESTED));
         }
         self.0
-            .accept(delivery)
+            .accept(delivery, queued_until_ms)
             .unwrap_or_else(|reason| SendReceipt::new(STATUS_REFUSED, &message_id, Some(&reason)))
     }
 
@@ -2457,7 +2464,7 @@ impl PeerSession {
             } else {
                 let issued_ms = wall_ms();
                 if !has_retry_room(&mut state.outgoing, issued_ms, |outgoing| {
-                    outgoing.issued.issued_ms
+                    retry_expiry(outgoing.issued.issued_ms)
                 }) {
                     return Err(SendFailure::new(SendFailureKind::RateLimited, RETRY_FULL));
                 }
@@ -2669,7 +2676,7 @@ impl PeerSession {
         }
         let issued_ms = wall_ms();
         if !has_retry_room(&mut state.publications, issued_ms, |publication| {
-            publication.issued.issued_ms
+            retry_expiry(publication.issued.issued_ms)
         }) {
             return Err(SendFailure::new(SendFailureKind::RateLimited, RETRY_FULL));
         }
@@ -3776,9 +3783,12 @@ impl SessionInner {
         Ok(())
     }
 
+    /// Admits `delivery` while its sender may still retry it, or while the
+    /// hub's queue keeps it when it comes with `queued_until_ms`.
     fn receive(
         &self,
         delivery: Delivery,
+        queued_until_ms: Option<u64>,
         now: Instant,
         now_ms: u64,
     ) -> Result<SendReceipt, String> {
@@ -3796,15 +3806,21 @@ impl SessionInner {
         if !delivery.has_valid_metadata() {
             return Err("Invalid peer message metadata or text bounds".into());
         }
-        if retry_expired(delivery.issued_ms, now_ms)
-            || delivery.issued_ms.saturating_sub(now_ms) > CLOCK_SKEW.as_millis() as u64
-        {
+        let skew_ms = CLOCK_SKEW.as_millis() as u64;
+        let retry_expires_ms = retry_expiry(delivery.issued_ms);
+        let valid_until_ms = queued_until_ms.map_or(retry_expires_ms, |until_ms| {
+            until_ms.saturating_add(skew_ms)
+        });
+        if now_ms > valid_until_ms || delivery.issued_ms.saturating_sub(now_ms) > skew_ms {
             return Ok(SendReceipt::new(
                 STATUS_REFUSED,
                 &delivery.message_id,
-                Some("Peer message retry window expired or clock differs"),
+                Some(EXPIRED_DELIVERY),
             ));
         }
+        // A queued redelivery comes back soon after the hub lost its answer,
+        // so its identity is kept no longer than a live one's.
+        let dedup_expires_ms = valid_until_ms.min(retry_expiry(now_ms.max(delivery.issued_ms)));
         let encoded = serde_json::to_vec(&delivery).map_err(|error| error.to_string())?;
         let fingerprint = Sha256::digest(&encoded).into();
         let text: [u8; 32] = Sha256::digest(delivery.text.as_bytes()).into();
@@ -3823,7 +3839,7 @@ impl SessionInner {
             }
             return Ok(previous.receipt.clone());
         }
-        if !has_retry_room(&mut state.dedup, now_ms, |entry| entry.issued_ms) {
+        if !has_retry_room(&mut state.dedup, now_ms, |entry| entry.expires_ms) {
             return Ok(SendReceipt::new(
                 STATUS_RATE_LIMITED,
                 &delivery.message_id,
@@ -3908,14 +3924,17 @@ impl SessionInner {
                 None => SendReceipt::new(STATUS_RATE_LIMITED, &delivery.message_id, Some(FULL)),
             }
         };
-        state.dedup.insert(
-            dedup_key,
-            DedupEntry {
-                fingerprint,
-                issued_ms: delivery.issued_ms,
-                receipt: receipt.clone(),
-            },
-        );
+        // A message refused for now was never taken: its retry is judged again.
+        if receipt.status != STATUS_RATE_LIMITED {
+            state.dedup.insert(
+                dedup_key,
+                DedupEntry {
+                    fingerprint,
+                    expires_ms: dedup_expires_ms,
+                    receipt: receipt.clone(),
+                },
+            );
+        }
         Ok(receipt)
     }
 }
@@ -4101,7 +4120,11 @@ impl HostInner {
     }
 
     /// Hands `delivery` to the session its target names.
-    fn accept(&self, delivery: Delivery) -> Result<SendReceipt, String> {
+    fn accept(
+        &self,
+        delivery: Delivery,
+        queued_until_ms: Option<u64>,
+    ) -> Result<SendReceipt, String> {
         if !self.messaging {
             return Err(MESSAGING_OFF.into());
         }
@@ -4110,7 +4133,7 @@ impl HostInner {
             .get(&route.session)
             .and_then(Weak::upgrade);
         match session {
-            Some(session) => session.receive(delivery, Instant::now(), wall_ms()),
+            Some(session) => session.receive(delivery, queued_until_ms, Instant::now(), wall_ms()),
             None => Ok(SendReceipt::new(
                 STATUS_REFUSED,
                 &delivery.message_id,
@@ -4148,27 +4171,28 @@ mod tests {
     use crate::native::WirePeerCommand;
 
     use super::history::MessageHistory;
-    use super::hub::{ALIAS_HELD, LOOPBACK_LABEL, LOOPBACK_NODE};
+    use super::hub::{ALIAS_HELD, LOOPBACK_LABEL, LOOPBACK_NODE, MAIL_RETENTION};
     use super::mail::{MailFuture, MailLink};
     use super::script::tests::{hosted, script, script_hub, script_send};
     use super::{
-        AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOSED, DIRECT_PUBLICATION, DUPLICATE,
-        DedupEntry, Delivery, FULL, HANDLE_PREFIX, HELD_BLOCKED, HELD_COHORT, HELD_EXTERNAL,
-        HELD_INGRESS, HELD_POLICY, HELD_REMOTE, HISTORY_HELD, HandleClaim, HistoryChannel,
-        INVALID_HANDLE, INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HELD,
-        MAX_HISTORY_PAGE, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES, MAX_PROCESS_BYTES,
-        MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel, MessageIdentity,
-        MessageKey, MessageObserver, NAME_COLLISION, NEEDS_SERVE, NO_HUB, NOT_HELD, NOT_RECORDED,
-        NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender, Outgoing, PEER_WORDS,
-        POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision, PeerDecisionResult,
-        PeerDescriptor, PeerHost, PeerInfo, PeerSession, PeerStatus, PeerSummary, RATE_EXCEEDED,
-        RATE_WINDOW, REFUSED_POLICY, REJECTED, RETRY_FULL, RETRY_WINDOW, REUSED_REQUEST,
-        RecipientStatus, Route, SEND_BLOCKED, STALE_REVIEW, STALE_TARGET, STATUS_CONSUMED,
-        STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED,
-        STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendFailure, SendFailureKind,
-        SendOrigin, SendReceipt, Sender, SenderNode, StoredDelivery, TEST_HISTORY_DIRECTORY,
-        UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED, WireMode, generated_handles,
-        handle_address, handle_in_use, literal, lock, message_name, token,
+        AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOCK_SKEW, CLOSED, DIRECT_PUBLICATION,
+        DUPLICATE, DedupEntry, Delivery, EXPIRED_DELIVERY, FULL, HANDLE_PREFIX, HELD_BLOCKED,
+        HELD_COHORT, HELD_EXTERNAL, HELD_INGRESS, HELD_POLICY, HELD_REMOTE, HISTORY_HELD,
+        HandleClaim, HistoryChannel, INVALID_HANDLE, INVALID_TARGET, INVALID_TEXT, Issued,
+        MAX_BODY_BYTES, MAX_DEDUP, MAX_HELD, MAX_HISTORY_PAGE, MAX_MESSAGE_NAMES,
+        MAX_NAME_ATTEMPTS, MAX_PEER_NAMES, MAX_PROCESS_BYTES, MAX_SESSION_BYTES, MESSAGE_WORDS,
+        MESSAGING_OFF, MessageChannel, MessageIdentity, MessageKey, MessageObserver,
+        NAME_COLLISION, NEEDS_SERVE, NO_HUB, NOT_HELD, NOT_RECORDED, NOT_SUBSCRIBED, NameTable,
+        ObservedMessage, ObservedSender, Outgoing, PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED,
+        PeerCommand, PeerDecision, PeerDecisionResult, PeerDescriptor, PeerHost, PeerInfo,
+        PeerSession, PeerStatus, PeerSummary, RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY, REJECTED,
+        RETRY_FULL, RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, Route, SEND_BLOCKED,
+        STALE_REVIEW, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD,
+        STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN,
+        SendFailure, SendFailureKind, SendOrigin, SendReceipt, Sender, SenderNode, StoredDelivery,
+        TEST_HISTORY_DIRECTORY, UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED,
+        WireMode, generated_handles, handle_address, handle_in_use, literal, lock, message_name,
+        token,
         topics::{INVALID_PATTERN, INVALID_TOPIC},
         valid_handle, valid_name, wall_ms,
     };
@@ -4223,6 +4247,9 @@ mod tests {
     const SUBAGENT_NAME: &str = "explore";
     const SUBAGENTS_NOT_LISTED: usize = 3;
     const REMOTE_NODE: &str = "desktop";
+    const RETRY_MS: i64 = RETRY_WINDOW.as_millis() as i64;
+    const SKEW_MS: i64 = CLOCK_SKEW.as_millis() as i64;
+    const QUEUE_MS: i64 = MAIL_RETENTION.as_millis() as i64;
 
     pub(super) fn directory() -> TempDir {
         Builder::new()
@@ -4310,7 +4337,7 @@ mod tests {
         let (_directory, _host, session) = fixture(InboundPolicy::Hold);
         session
             .0
-            .receive(delivery(&session), Instant::now(), wall_ms())
+            .receive(delivery(&session), None, Instant::now(), wall_ms())
             .unwrap();
         let message_id = session.inbox_snapshot().unwrap().messages[0]
             .message_id
@@ -4455,7 +4482,7 @@ mod tests {
     fn receive_and_commit(session: &PeerSession, delivery: Delivery) -> PeerMessageOrigin {
         let receipt = session
             .0
-            .receive(delivery, Instant::now(), wall_ms())
+            .receive(delivery, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(receipt.status, QUEUED);
         let claim = session.claim().unwrap();
@@ -4506,7 +4533,7 @@ mod tests {
         for delivery in [held.clone(), delivery(&session)] {
             let receipt = session
                 .0
-                .receive(delivery, Instant::now(), wall_ms())
+                .receive(delivery, None, Instant::now(), wall_ms())
                 .unwrap();
             assert_eq!(receipt.status, HELD);
         }
@@ -4515,7 +4542,7 @@ mod tests {
         cap_name_tables(&session);
         let receipt = session
             .0
-            .receive(delivery(&session), Instant::now(), wall_ms())
+            .receive(delivery(&session), None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(receipt.status, HELD);
         {
@@ -4549,7 +4576,7 @@ mod tests {
         }
         let receipt = session
             .0
-            .receive(delivery, Instant::now(), wall_ms())
+            .receive(delivery, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(receipt.status, status);
         let state = lock(&session.0.state);
@@ -4578,7 +4605,7 @@ mod tests {
             }
         }
         reply.reply_to = Some(MESSAGE_NAME.into());
-        let result = session.0.receive(reply, Instant::now(), wall_ms());
+        let result = session.0.receive(reply, None, Instant::now(), wall_ms());
         if let Some(error) = error {
             assert_eq!(result.unwrap_err(), error);
             assert!(lock(&session.0.state).peer_names.live.is_empty());
@@ -4602,12 +4629,12 @@ mod tests {
         original.text = OTHER_TEXT.into();
         session
             .0
-            .receive(original, Instant::now(), wall_ms())
+            .receive(original, None, Instant::now(), wall_ms())
             .unwrap();
         session.claim().unwrap().commit();
         session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         let observation = claim.messages()[0].clone();
@@ -4650,11 +4677,11 @@ mod tests {
         }
         let first_receipt = session
             .0
-            .receive(first.clone(), Instant::now(), wall_ms())
+            .receive(first.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         let second_receipt = session
             .0
-            .receive(second.clone(), Instant::now(), wall_ms())
+            .receive(second.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(first_receipt.status, HELD);
         assert_eq!(second_receipt.status, HELD);
@@ -4677,11 +4704,14 @@ mod tests {
         assert_eq!(
             session
                 .0
-                .receive(second, Instant::now(), wall_ms())
+                .receive(second, None, Instant::now(), wall_ms())
                 .unwrap(),
             second_receipt
         );
-        let rejected = session.0.receive(first, Instant::now(), wall_ms()).unwrap();
+        let rejected = session
+            .0
+            .receive(first, None, Instant::now(), wall_ms())
+            .unwrap();
         assert_eq!(rejected.status, REFUSED);
         assert_eq!(rejected.message_id, MESSAGE_NAME);
         assert!(session.claim().is_none());
@@ -4695,7 +4725,7 @@ mod tests {
         record_outgoing(&session, &delivery.sender.route.target(), MESSAGE_NAME);
         session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         let received = &claim.messages()[0].peer_event.as_ref().unwrap().message_id;
@@ -4754,7 +4784,7 @@ mod tests {
         let (_directory, _host, session) = fixture(InboundPolicy::Auto);
         session
             .0
-            .receive(delivery(&session), Instant::now(), wall_ms())
+            .receive(delivery(&session), None, Instant::now(), wall_ms())
             .unwrap();
         session.suppress_wakes();
         let mut descriptor = session.descriptor();
@@ -4802,7 +4832,7 @@ mod tests {
         }
         let receipt = session
             .0
-            .receive(delivery, Instant::now(), wall_ms())
+            .receive(delivery, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(receipt.status, expected);
         assert_eq!(receipt.reason.as_deref(), reason);
@@ -4821,7 +4851,7 @@ mod tests {
         delivery.sender.mode = WireMode::from(&sender);
         session
             .0
-            .receive(delivery, Instant::now(), wall_ms())
+            .receive(delivery, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(session.has_pending(), automatic);
     }
@@ -4832,7 +4862,7 @@ mod tests {
         let delivery = delivery(&session);
         let expected = session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         let bytes = host.0.bytes.load(Ordering::Acquire);
         let claim = session.claim().unwrap();
@@ -4851,7 +4881,7 @@ mod tests {
         assert_eq!(
             session
                 .0
-                .receive(delivery.clone(), Instant::now(), wall_ms())
+                .receive(delivery.clone(), None, Instant::now(), wall_ms())
                 .unwrap(),
             expected
         );
@@ -4861,7 +4891,7 @@ mod tests {
         assert!(
             session
                 .0
-                .receive(changed, Instant::now(), wall_ms())
+                .receive(changed, None, Instant::now(), wall_ms())
                 .is_err()
         );
     }
@@ -4880,7 +4910,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         session.set_inbound(InboundPolicy::Hold).unwrap();
         assert!(session.claim().is_none());
@@ -4910,14 +4940,14 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         session.reject(&delivery.message_id).unwrap();
         assert_eq!(host.0.bytes.load(Ordering::Acquire), 0);
         assert_eq!(
             session
                 .0
-                .receive(delivery, Instant::now(), wall_ms())
+                .receive(delivery, None, Instant::now(), wall_ms())
                 .unwrap()
                 .status,
             REFUSED
@@ -4935,7 +4965,7 @@ mod tests {
         assert_eq!(
             session
                 .0
-                .receive(delivery.clone(), Instant::now(), wall_ms())
+                .receive(delivery.clone(), None, Instant::now(), wall_ms())
                 .unwrap()
                 .reason
                 .as_deref(),
@@ -4954,13 +4984,17 @@ mod tests {
         let (_directory, _host, session) = fixture(InboundPolicy::Auto);
         let now = Instant::now();
         let first = delivery(&session);
-        session.0.receive(first.clone(), now, wall_ms()).unwrap();
+        session
+            .0
+            .receive(first.clone(), None, now, wall_ms())
+            .unwrap();
         let claim = session.claim().unwrap();
         for index in 1..MAX_HELD {
             let receipt = session
                 .0
                 .receive(
                     delivery(&session),
+                    None,
                     now + RATE_WINDOW * index as u32,
                     wall_ms(),
                 )
@@ -4971,6 +5005,7 @@ mod tests {
             .0
             .receive(
                 delivery(&session),
+                None,
                 now + RATE_WINDOW * MAX_HELD as u32,
                 wall_ms(),
             )
@@ -4996,7 +5031,7 @@ mod tests {
             delivery.text = "x".repeat(MAX_BODY_BYTES);
             let receipt = session
                 .0
-                .receive(delivery, Instant::now(), wall_ms())
+                .receive(delivery, None, Instant::now(), wall_ms())
                 .unwrap();
             if receipt.status == RATE_LIMITED {
                 break;
@@ -5022,7 +5057,7 @@ mod tests {
         assert_eq!(
             other
                 .0
-                .receive(delivery(&other), Instant::now(), wall_ms())
+                .receive(delivery(&other), None, Instant::now(), wall_ms())
                 .unwrap()
                 .reason
                 .as_deref(),
@@ -5038,7 +5073,7 @@ mod tests {
             for _ in 0..CLAIM_BATCH {
                 let receipt = session
                     .0
-                    .receive(delivery(&session), Instant::now(), wall_ms())
+                    .receive(delivery(&session), None, Instant::now(), wall_ms())
                     .unwrap();
                 assert_eq!(receipt.status, QUEUED);
             }
@@ -5090,42 +5125,124 @@ mod tests {
             assert_eq!(
                 session
                     .0
-                    .receive(next(index), now, wall_ms())
+                    .receive(next(index), None, now, wall_ms())
                     .unwrap()
                     .status,
                 QUEUED
             );
         }
-        let limited = session.0.receive(next(LOW_RATE), now, wall_ms()).unwrap();
+        let limited = session
+            .0
+            .receive(next(LOW_RATE), None, now, wall_ms())
+            .unwrap();
         assert_eq!(limited.status, RATE_LIMITED);
         assert_eq!(limited.reason.as_deref(), Some(RATE_EXCEEDED));
         if one_sender {
-            let other = session.0.receive(delivery(&session), now, wall_ms());
+            let other = session.0.receive(delivery(&session), None, now, wall_ms());
             assert_eq!(other.unwrap().status, QUEUED);
         }
         assert_eq!(
             session
                 .0
-                .receive(next(LOW_RATE + 1), now + RATE_WINDOW, wall_ms())
+                .receive(next(LOW_RATE + 1), None, now + RATE_WINDOW, wall_ms())
                 .unwrap()
                 .status,
             QUEUED
         );
     }
 
-    #[test]
-    fn expired_retries_are_refused() {
+    fn fill_dedup(session: &PeerSession, count: usize, expires_ms: u64) {
+        lock(&session.0.state).dedup.extend((0..count).map(|index| {
+            let key = index.to_string();
+            let receipt = SendReceipt::new(QUEUED, &key, None);
+            let entry = DedupEntry {
+                fingerprint: [0; 32],
+                expires_ms,
+                receipt,
+            };
+            (key, entry)
+        }));
+    }
+
+    #[test_case(None, RETRY_MS + 1, REFUSED, Some(EXPIRED_DELIVERY); "a_live_delivery_past_the_retry_window")]
+    #[test_case(Some(QUEUE_MS), RETRY_MS + 1, QUEUED, None; "queued_mail_older_than_the_retry_window")]
+    #[test_case(Some(RETRY_MS), RETRY_MS + SKEW_MS, QUEUED, None; "queued_mail_within_clock_skew_of_its_expiry")]
+    #[test_case(Some(RETRY_MS), RETRY_MS + SKEW_MS + 1, REFUSED, Some(EXPIRED_DELIVERY); "queued_mail_past_its_expiry")]
+    #[test_case(Some(QUEUE_MS), -SKEW_MS - 1, REFUSED, Some(EXPIRED_DELIVERY); "queued_mail_issued_ahead_of_the_clock")]
+    fn deliveries_are_taken_only_until_they_expire(
+        queued_for_ms: Option<i64>,
+        age_ms: i64,
+        status: &str,
+        reason: Option<&str>,
+    ) {
         let (_directory, _host, session) = fixture(InboundPolicy::Auto);
-        let initial = delivery(&session);
-        let expired_ms = initial.issued_ms + RETRY_WINDOW.as_millis() as u64 + 1;
+        let delivery = delivery(&session);
+        let issued_ms = delivery.issued_ms;
+        let queued_until_ms =
+            queued_for_ms.map(|for_ms| issued_ms.checked_add_signed(for_ms).unwrap());
+        let now_ms = issued_ms.checked_add_signed(age_ms).unwrap();
+        let receipt = session
+            .0
+            .receive(delivery, queued_until_ms, Instant::now(), now_ms)
+            .unwrap();
         assert_eq!(
-            session
-                .0
-                .receive(initial, Instant::now(), expired_ms)
-                .unwrap()
-                .status,
-            REFUSED
+            (receipt.status.as_str(), receipt.reason.as_deref()),
+            (status, reason)
         );
+    }
+
+    #[test]
+    fn queued_mail_keeps_its_identity_while_a_full_table_forgets_expired_ones() {
+        let (_directory, _host, session) = fixture(InboundPolicy::Auto);
+        let mut queued = delivery(&session);
+        let now_ms = queued.issued_ms;
+        queued.issued_ms = now_ms.checked_add_signed(-2 * RETRY_MS).unwrap();
+        let queued_until_ms = now_ms.checked_add_signed(QUEUE_MS);
+        let first = session
+            .0
+            .receive(queued.clone(), queued_until_ms, Instant::now(), now_ms)
+            .unwrap();
+        fill_dedup(&session, MAX_DEDUP - 1, now_ms - 1);
+        let mut fresh = delivery(&session);
+        fresh.text = OTHER_TEXT.into();
+        session
+            .0
+            .receive(fresh, None, Instant::now(), now_ms)
+            .unwrap();
+
+        assert!(
+            lock(&session.0.state)
+                .dedup
+                .contains_key(&queued.dedup_key())
+        );
+        let again = session
+            .0
+            .receive(queued, queued_until_ms, Instant::now(), now_ms)
+            .unwrap();
+        assert_eq!(again, first);
+    }
+
+    /// The hub offers queued mail again once the recipient has room, and
+    /// the recipient takes it then rather than answering as before.
+    #[test]
+    fn a_delivery_refused_for_now_is_judged_again() {
+        let (_directory, host, session) = fixture(InboundPolicy::Auto);
+        let delivery = delivery(&session);
+        host.0.bytes.store(MAX_PROCESS_BYTES, Ordering::Release);
+        let full = session
+            .0
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
+            .unwrap();
+        host.0.bytes.store(0, Ordering::Release);
+        let taken = session
+            .0
+            .receive(delivery, None, Instant::now(), wall_ms())
+            .unwrap();
+        assert_eq!(
+            (full.status.as_str(), full.reason.as_deref()),
+            (RATE_LIMITED, Some(FULL))
+        );
+        assert_eq!(taken.status, QUEUED);
     }
 
     #[test_case(true, QUEUED; "expired_identities_are_forgotten")]
@@ -5134,24 +5251,12 @@ mod tests {
         let (_directory, _host, session) = fixture(InboundPolicy::Auto);
         let delivery = delivery(&session);
         let now_ms = delivery.issued_ms;
-        let issued_ms = if expired {
-            now_ms - RETRY_WINDOW.as_millis() as u64 - 1
-        } else {
-            now_ms
-        };
-        lock(&session.0.state).dedup = (0..MAX_DEDUP)
-            .map(|index| {
-                let key = index.to_string();
-                let receipt = SendReceipt::new(QUEUED, &key, None);
-                let entry = DedupEntry {
-                    fingerprint: [0; 32],
-                    issued_ms,
-                    receipt,
-                };
-                (key, entry)
-            })
-            .collect();
-        let receipt = session.0.receive(delivery, Instant::now(), now_ms).unwrap();
+        let expires_ms = if expired { now_ms - 1 } else { now_ms };
+        fill_dedup(&session, MAX_DEDUP, expires_ms);
+        let receipt = session
+            .0
+            .receive(delivery, None, Instant::now(), now_ms)
+            .unwrap();
         assert_eq!(receipt.status, status);
         let state = lock(&session.0.state);
         if expired {
@@ -5167,28 +5272,42 @@ mod tests {
         let (_directory, _host, session) = fixture(InboundPolicy::Auto);
         let first = delivery(&session);
         let now = Instant::now();
-        let receipt = session.0.receive(first.clone(), now, wall_ms()).unwrap();
+        let receipt = session
+            .0
+            .receive(first.clone(), None, now, wall_ms())
+            .unwrap();
         assert_eq!(receipt.status, QUEUED);
         assert_eq!(
-            session.0.receive(first.clone(), now, wall_ms()).unwrap(),
+            session
+                .0
+                .receive(first.clone(), None, now, wall_ms())
+                .unwrap(),
             receipt
         );
         let mut repeated = first.clone();
         repeated.message_id = token().unwrap();
-        let duplicate = session.0.receive(repeated.clone(), now, wall_ms()).unwrap();
+        let duplicate = session
+            .0
+            .receive(repeated.clone(), None, now, wall_ms())
+            .unwrap();
         assert_eq!(duplicate.status, REFUSED);
         assert_eq!(duplicate.reason.as_deref(), Some(DUPLICATE));
         let mut restarted = repeated.clone();
         restarted.message_id = token().unwrap();
         restarted.sender.route.generation = token().unwrap();
-        let restarted = session.0.receive(restarted, now, wall_ms()).unwrap();
+        let restarted = session.0.receive(restarted, None, now, wall_ms()).unwrap();
         assert_eq!(restarted.reason.as_deref(), Some(DUPLICATE));
         let mut other_sender = delivery(&session);
         other_sender.text = first.text.clone();
-        let other = session.0.receive(other_sender, now, wall_ms()).unwrap();
+        let other = session
+            .0
+            .receive(other_sender, None, now, wall_ms())
+            .unwrap();
         assert_eq!(other.status, QUEUED);
         repeated.message_id = token().unwrap();
-        let later = session.0.receive(repeated, now + RATE_WINDOW, wall_ms());
+        let later = session
+            .0
+            .receive(repeated, None, now + RATE_WINDOW, wall_ms());
         assert_eq!(later.unwrap().status, QUEUED);
     }
 
@@ -5410,7 +5529,7 @@ mod tests {
             collision.message_id = MESSAGE_NAME.into();
             receiver
                 .0
-                .receive(collision.clone(), Instant::now(), wall_ms())
+                .receive(collision.clone(), None, Instant::now(), wall_ms())
                 .unwrap();
             receiver.claim().unwrap().commit();
             let delivery = record_outgoing(&sender, &receiver.0.route.target(), MESSAGE_NAME);
@@ -5463,7 +5582,7 @@ mod tests {
         record_outgoing(&session, &counterpart, MESSAGE_NAME);
         session
             .0
-            .receive(incoming.clone(), Instant::now(), wall_ms())
+            .receive(incoming.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         let incoming_name = claim.messages()[0]
@@ -5485,7 +5604,7 @@ mod tests {
                 session.0.route.target()
             }
         });
-        let result = session.0.receive(followup, Instant::now(), wall_ms());
+        let result = session.0.receive(followup, None, Instant::now(), wall_ms());
         if let Some(error) = error {
             assert_eq!(result.unwrap_err(), error);
             assert!(session.claim().is_none());
@@ -5522,7 +5641,7 @@ mod tests {
         assert_eq!(
             session
                 .0
-                .receive(restored, Instant::now(), wall_ms())
+                .receive(restored, None, Instant::now(), wall_ms())
                 .unwrap_err(),
             UNKNOWN_REPLY
         );
@@ -5586,7 +5705,12 @@ mod tests {
             claim.commit();
             let mut changed = wire;
             changed.reply_sender = Some(first.0.route.target());
-            assert!(first.0.receive(changed, Instant::now(), wall_ms()).is_err());
+            assert!(
+                first
+                    .0
+                    .receive(changed, None, Instant::now(), wall_ms())
+                    .is_err()
+            );
             {
                 let mut state = lock(&second.0.state);
                 state.outgoing.get_mut(REQUEST_ID).unwrap().receipt =
@@ -5652,7 +5776,7 @@ mod tests {
             record_outgoing(&session, &other, MESSAGE_NAME);
             session
                 .0
-                .receive(incoming, Instant::now(), wall_ms())
+                .receive(incoming, None, Instant::now(), wall_ms())
                 .unwrap();
             let claim = session.claim().unwrap();
             let origin = claim.messages()[0].peer_event.clone().unwrap();
@@ -5771,7 +5895,7 @@ mod tests {
         let (_directory, host, session) = fixture(InboundPolicy::Auto);
         session
             .0
-            .receive(delivery(&session), Instant::now(), wall_ms())
+            .receive(delivery(&session), None, Instant::now(), wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         let bytes = host.0.bytes.load(Ordering::Acquire);
@@ -6242,7 +6366,7 @@ mod tests {
         delivery.sender.external_hold = external_hold;
         session
             .0
-            .receive(delivery, Instant::now(), wall_ms())
+            .receive(delivery, None, Instant::now(), wall_ms())
             .unwrap();
         let held = session.held();
         assert_eq!(held.first().map(|held| held.reason.as_str()), reason);
@@ -6275,7 +6399,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(session.held_count(), 1);
         assert!(session.approve(&delivery.message_id).is_err());
@@ -6305,7 +6429,7 @@ mod tests {
         }
         session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         let snapshot = session.inbox_snapshot().unwrap();
         assert_eq!(snapshot.messages.len(), 1);
@@ -6352,10 +6476,13 @@ mod tests {
         } else {
             second.message_id = OTHER_MESSAGE_NAME.into();
         }
-        session.0.receive(first, Instant::now(), wall_ms()).unwrap();
+        session
+            .0
+            .receive(first, None, Instant::now(), wall_ms())
+            .unwrap();
         let receipt = session
             .0
-            .receive(second.clone(), Instant::now(), wall_ms())
+            .receive(second.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         let snapshot = session.inbox_snapshot().unwrap();
         let first_summary = &snapshot.messages[0];
@@ -6391,7 +6518,7 @@ mod tests {
         }
         let retry = session
             .0
-            .receive(second.clone(), Instant::now(), wall_ms())
+            .receive(second.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         if decision == PeerDecision::Approve {
             assert_eq!(retry, receipt);
@@ -6443,7 +6570,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         let review = session.review_held(&delivery.message_id).unwrap();
         change(&session);
@@ -6473,7 +6600,7 @@ mod tests {
         let mut delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         let review = session.review_held(&delivery.message_id).unwrap();
         session.close();
@@ -6492,7 +6619,7 @@ mod tests {
         delivery.target = replacement.0.route.target();
         replacement
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         let current = replacement.review_held(&delivery.message_id).unwrap();
         assert_eq!(review.summary.message_id, current.summary.message_id);
@@ -6518,7 +6645,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         block(&session);
         let controls = session.controls();
@@ -6554,7 +6681,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         session.suppress_wakes();
         let review = session.review_held(&delivery.message_id).unwrap();
@@ -6587,7 +6714,7 @@ mod tests {
         for _ in 0..2 {
             session
                 .0
-                .receive(delivery(&session), Instant::now(), wall_ms())
+                .receive(delivery(&session), None, Instant::now(), wall_ms())
                 .unwrap();
         }
         let controls = session.controls();
@@ -6634,7 +6761,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         let review = session.review_held(&delivery.message_id).unwrap();
         let (proceed_tx, proceed_rx) = flume::bounded(1);
@@ -6682,7 +6809,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         let saved = expand_message(&claim.messages()[0], None);
@@ -6705,7 +6832,7 @@ mod tests {
         assert_eq!(
             session
                 .0
-                .receive(delivery, Instant::now(), wall_ms())
+                .receive(delivery, None, Instant::now(), wall_ms())
                 .unwrap()
                 .status,
             QUEUED
@@ -6723,7 +6850,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery, Instant::now(), wall_ms())
+            .receive(delivery, None, Instant::now(), wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         let mut stale = claim.messages()[0].clone();
@@ -6743,7 +6870,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery, Instant::now(), wall_ms())
+            .receive(delivery, None, Instant::now(), wall_ms())
             .unwrap();
         let claim = session.claim().unwrap();
         let observation = claim.messages()[0].clone();
@@ -6771,7 +6898,7 @@ mod tests {
             proceed_rx.recv().unwrap();
             let receipt = sender
                 .0
-                .receive(delivery, Instant::now(), wall_ms())
+                .receive(delivery, None, Instant::now(), wall_ms())
                 .unwrap();
             arrived_tx.send(receipt).unwrap();
         });
@@ -6880,7 +7007,7 @@ mod tests {
             publication.text = text.into();
             session
                 .0
-                .receive(publication.clone(), now, wall_ms())
+                .receive(publication.clone(), None, now, wall_ms())
                 .unwrap()
         };
         let refused = arrive(TEXT);
@@ -7143,7 +7270,10 @@ mod tests {
             let late = subscriber(&host, directory.path(), &[TOPIC_PATTERN], false);
             late.catch_up().await.unwrap();
             let delivery = lock(&late.0.state).inbox[0].delivery.clone();
-            let receipt = late.0.receive(delivery, Instant::now(), wall_ms()).unwrap();
+            let receipt = late
+                .0
+                .receive(delivery, None, Instant::now(), wall_ms())
+                .unwrap();
             assert_eq!(receipt.status, QUEUED);
             assert!(late.has_pending());
             assert_eq!(late.claim_wake().unwrap().messages().len(), 1);
@@ -7464,7 +7594,7 @@ mod tests {
         let delivery = delivery(&session);
         session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         after(&session);
         session.has_pending();
@@ -7501,7 +7631,10 @@ mod tests {
                 }
             );
             let live = caught_up.delivery.delivery.clone();
-            let receipt = late.0.receive(live, Instant::now(), wall_ms()).unwrap();
+            let receipt = late
+                .0
+                .receive(live, None, Instant::now(), wall_ms())
+                .unwrap();
             assert_eq!(receipt.status, STATUS_QUEUED);
             assert!(!late.has_pending());
             late.settle_consumed(&caught_up.key, AUTOMATION);
@@ -7517,7 +7650,7 @@ mod tests {
         let receive = |delivery: &Delivery| {
             session
                 .0
-                .receive(delivery.clone(), Instant::now(), wall_ms())
+                .receive(delivery.clone(), None, Instant::now(), wall_ms())
                 .unwrap();
         };
         receive(&delivery(&session));
@@ -7559,7 +7692,7 @@ mod tests {
         let delivery = delivery(&session);
         let receipt = session
             .0
-            .receive(delivery.clone(), Instant::now(), wall_ms())
+            .receive(delivery.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(receipt.status, STATUS_QUEUED);
         assert!(!session.has_pending());
@@ -7630,7 +7763,7 @@ mod tests {
             let first = observe(&session, Recorder::taking(AUTOMATION));
             session
                 .0
-                .receive(delivery(&session), Instant::now(), wall_ms())
+                .receive(delivery(&session), None, Instant::now(), wall_ms())
                 .unwrap();
             session
                 .release_consumed(&first.seen()[0].delivery)
@@ -7639,7 +7772,7 @@ mod tests {
             let second = observe(&session, Recorder::taking(OTHER_AUTOMATION));
             session
                 .0
-                .receive(delivery(&session), Instant::now(), wall_ms())
+                .receive(delivery(&session), None, Instant::now(), wall_ms())
                 .unwrap();
             let taken = second.seen().remove(0);
             session.settle_consumed(&taken.key, OTHER_AUTOMATION);
@@ -7656,7 +7789,7 @@ mod tests {
         let received = delivery(&session);
         session
             .0
-            .receive(received.clone(), Instant::now(), wall_ms())
+            .receive(received.clone(), None, Instant::now(), wall_ms())
             .unwrap();
         let key = MessageKey::of(&received);
         assert!(!session.return_consumed(&MessageKey::of(&delivery(&session))));
@@ -7803,7 +7936,7 @@ mod tests {
         }
         let receipt = session
             .0
-            .receive(delivery, Instant::now(), wall_ms())
+            .receive(delivery, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(
             (receipt.status.as_str(), receipt.reason.as_deref()),
@@ -8093,7 +8226,7 @@ mod tests {
         });
         let receipt = session
             .0
-            .receive(incoming, Instant::now(), wall_ms())
+            .receive(incoming, None, Instant::now(), wall_ms())
             .unwrap();
         assert_eq!(receipt.status, status);
         let held: Vec<_> = session.held().into_iter().map(|held| held.reason).collect();
@@ -8121,7 +8254,7 @@ mod tests {
         let (_directory, _host, holding) = fixture(InboundPolicy::Hold);
         holding
             .0
-            .receive(sent(&holding), Instant::now(), wall_ms())
+            .receive(sent(&holding), None, Instant::now(), wall_ms())
             .unwrap();
         let held = holding.inbox_snapshot().unwrap().messages;
         assert_eq!(held[0].sender_machine.as_deref(), machine);

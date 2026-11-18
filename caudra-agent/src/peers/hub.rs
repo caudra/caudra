@@ -28,13 +28,19 @@ use super::mail::{
 
 mod command;
 use super::{
-    Delivery, HANDLE_PREFIX, INVALID_HANDLE, INVALID_TARGET, MAX_SESSIONS, PeerHost, PeerInfo,
-    Route, STALE_TARGET, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
+    CLOSED, Delivery, HANDLE_PREFIX, INVALID_HANDLE, INVALID_TARGET, MAX_SESSIONS, PeerHost,
+    PeerInfo, Route, STALE_TARGET, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
     STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt, UNKNOWN_HANDLE, generated_handles, lock,
     parse_handle, valid_handle, valid_token, wall_ms,
 };
 
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a drain waits before it offers queued mail again to a recipient
+/// that could not take it yet.
+const DRAIN_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Offers in a row a drain makes before it leaves the mail for the next
+/// send to the alias or the next time it links.
+const MAX_DRAIN_RETRIES: usize = 10;
 pub const MAIL_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub const PIN_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub const MAX_AGENT_MAIL: usize = 1_000;
@@ -76,7 +82,7 @@ static LOOPBACKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Router<MemoryMailStore>>>
 pub type MailTask = MailFuture<'static, ()>;
 /// The wall clock in milliseconds.
 pub type MailClock = Arc<dyn Fn() -> u64 + Send + Sync>;
-/// Resolves once a forward waited as long as it may.
+/// Resolves once a wait the router makes is over.
 pub type MailTimer = Arc<dyn Fn() -> MailTask + Send + Sync>;
 /// The current roster of an instance in this process, read whenever the
 /// directory is, so it is never stale; `None` once the instance is gone.
@@ -246,6 +252,7 @@ impl MailStore for MemoryMailStore {
 pub struct RouterOptions {
     pub clock: MailClock,
     pub forward_timeout: MailTimer,
+    pub drain_retry: MailTimer,
     pub max_sends_per_minute: usize,
 }
 
@@ -253,14 +260,19 @@ impl Default for RouterOptions {
     fn default() -> Self {
         Self {
             clock: Arc::new(wall_ms),
-            forward_timeout: Arc::new(|| {
-                Box::pin(async {
-                    Timer::after(FORWARD_TIMEOUT).await;
-                })
-            }),
+            forward_timeout: timer(FORWARD_TIMEOUT),
+            drain_retry: timer(DRAIN_RETRY_DELAY),
             max_sends_per_minute: MAX_SENDS_PER_MINUTE,
         }
     }
+}
+
+fn timer(after: Duration) -> MailTimer {
+    Arc::new(move || {
+        Box::pin(async move {
+            Timer::after(after).await;
+        })
+    })
 }
 
 pub struct MailRouter<S: MailStore>(Arc<Router<S>>);
@@ -346,6 +358,20 @@ struct Forward {
     answer: flume::Receiver<SendReceipt>,
 }
 
+/// Where a drain's next step through an alias's queue left it.
+enum Next {
+    /// `row`, which `sender` sent, went to the alias's holder.
+    Offered {
+        row: i64,
+        sender: String,
+        forward: Forward,
+    },
+    /// What is left waits for senders the holder could not take mail from.
+    Deferred,
+    /// The drain ended: nothing is left, or nothing reaches the holder.
+    Ended,
+}
+
 enum QueueRefusal {
     Full,
     Store(String),
@@ -373,6 +399,17 @@ fn final_receipt(receipt: &SendReceipt, message_id: &str) -> bool {
             receipt.status.as_str(),
             STATUS_QUEUED | STATUS_HELD | STATUS_REFUSED | STATUS_RATE_LIMITED
         )
+}
+
+/// Whether queued mail stays queued after its recipient's `receipt`: the
+/// recipient was rate limited or full, or its session went before it could
+/// take the mail, which the alias's next session may.
+fn retryable(receipt: &SendReceipt) -> bool {
+    match receipt.status.as_str() {
+        STATUS_RATE_LIMITED => true,
+        STATUS_REFUSED => matches!(receipt.reason.as_deref(), Some(STALE_TARGET | CLOSED)),
+        _ => false,
+    }
 }
 
 /// Whether `peer` is one of `host`'s messaging sessions, as a roster may list it.
@@ -702,16 +739,14 @@ impl<S: MailStore> Router<S> {
                 waiter,
                 drain,
             } => {
-                let waited = async {
-                    let answer = self.within(async { waiter.recv_async().await.ok() }).await;
-                    lock(&self.state).waiters.remove(&row);
-                    answer.unwrap_or_else(|| receipt(STATUS_QUEUED, &message_id, QUEUED_AT_HUB))
-                };
+                // The drain outlives this answer while it waits to offer
+                // mail its recipient could not take yet.
                 if drain {
-                    future::zip(waited, Arc::clone(&self).drain(pin)).await.0
-                } else {
-                    waited.await
+                    smol::spawn(Arc::clone(&self).drain(pin)).detach();
                 }
+                let answer = self.within(async { waiter.recv_async().await.ok() }).await;
+                lock(&self.state).waiters.remove(&row);
+                answer.unwrap_or_else(|| receipt(STATUS_QUEUED, &message_id, QUEUED_AT_HUB))
             }
         }
     }
@@ -738,27 +773,51 @@ impl<S: MailStore> Router<S> {
     }
 
     /// Hands `pin`'s queued mail to its holder in row order, one at a time,
-    /// until none is left or a forward settles nothing.
+    /// until none is left or a forward settles nothing. Once the holder
+    /// cannot take a sender's mail yet, the drain passes over the rest of
+    /// that sender's mail, so it keeps its order, and offers it again after
+    /// a wait, a bounded number of times, unless a later send to the alias
+    /// drains first.
     fn drain(self: Arc<Self>, pin: AgentPin) -> MailTask {
         Box::pin(async move {
+            let mut deferred = HashSet::new();
+            let mut waits = 0;
             loop {
                 let now = (self.options.clock)();
-                let Some((row, forward)) = lock(&self.state).next_forward(&pin, now) else {
-                    return;
-                };
-                let settled = self.forwarded(forward).await;
-                let mut state = lock(&self.state);
-                let Some(settled) = settled else {
-                    state.stop_drain(&pin.agent);
-                    return;
-                };
-                if let Err(error) = state.store.delete(row) {
-                    warn!(%error, row, "delivered mail stays queued");
-                    state.stop_drain(&pin.agent);
-                    return;
-                }
-                if let Some((_, waiter)) = state.waiters.remove(&row) {
-                    let _ = waiter.try_send(settled);
+                let next = lock(&self.state).next_forward(&pin, now, &deferred);
+                match next {
+                    Next::Offered {
+                        row,
+                        sender,
+                        forward,
+                    } => match self.forwarded(forward).await {
+                        Some(answer) if retryable(&answer) => {
+                            lock(&self.state).waiters.remove(&row);
+                            deferred.insert(sender);
+                        }
+                        Some(answer) => {
+                            if !lock(&self.state).settle(&pin, row, answer) {
+                                return;
+                            }
+                        }
+                        None => {
+                            lock(&self.state).stop_drain(&pin.agent);
+                            return;
+                        }
+                    },
+                    Next::Deferred => {
+                        lock(&self.state).stop_drain(&pin.agent);
+                        if waits == MAX_DRAIN_RETRIES {
+                            return;
+                        }
+                        waits += 1;
+                        (self.options.drain_retry)().await;
+                        if !lock(&self.state).draining.insert(pin.agent) {
+                            return;
+                        }
+                        deferred.clear();
+                    }
+                    Next::Ended => return,
                 }
             }
         })
@@ -1032,7 +1091,14 @@ impl<S: MailStore> RouterState<S> {
             .map(|peer| (owner.endpoint, peer.target.clone()))
     }
 
-    fn forward(&mut self, endpoint: u64, delivery: Delivery) -> Option<Forward> {
+    /// Hands `delivery` to `endpoint`, as mail its queue keeps until
+    /// `queued_until_ms` when it has that.
+    fn forward(
+        &mut self,
+        endpoint: u64,
+        delivery: Delivery,
+        queued_until_ms: Option<u64>,
+    ) -> Option<Forward> {
         let linked = self.endpoints.get_mut(&endpoint)?;
         let id = linked.next_forward;
         linked.next_forward += 1;
@@ -1042,6 +1108,7 @@ impl<S: MailStore> RouterState<S> {
             .try_send(MailFrame::Deliver {
                 id,
                 delivery: Box::new(delivery),
+                queued_until_ms,
             })
             .ok()?;
         let (answer, answered) = flume::bounded(1);
@@ -1062,21 +1129,26 @@ impl<S: MailStore> RouterState<S> {
         }
     }
 
-    /// The next row of `pin`'s queue handed to its holder, or `None` once
-    /// there is none or no holder, which ends the drain.
-    fn next_forward(&mut self, pin: &AgentPin, now: u64) -> Option<(i64, Forward)> {
+    /// Hands its holder the first row of `pin`'s queue that no sender in
+    /// `deferred` sent.
+    fn next_forward(&mut self, pin: &AgentPin, now: u64, deferred: &HashSet<String>) -> Next {
         self.expire(now);
         loop {
-            let next = match self.store.queued(&pin.agent) {
-                Ok(queued) => queued.into_iter().next(),
-                Err(error) => {
-                    warn!(%error, alias = pin.alias, "queued mail not read");
-                    None
-                }
-            };
-            let Some((queued, (endpoint, route))) = next.zip(self.holder(pin)) else {
+            let rows = self.store.queued(&pin.agent).unwrap_or_else(|error| {
+                warn!(%error, alias = pin.alias, "queued mail not read");
+                Vec::new()
+            });
+            let waiting = !rows.is_empty();
+            let next = rows
+                .into_iter()
+                .find(|row| !deferred.contains(&row.mail.sender_route));
+            let holder = self.holder(pin);
+            if next.is_none() && waiting && holder.is_some() {
+                return Next::Deferred;
+            }
+            let Some((queued, (endpoint, route))) = next.zip(holder) else {
                 self.stop_drain(&pin.agent);
-                return None;
+                return Next::Ended;
             };
             let Ok(mut delivery) = serde_json::from_str::<Delivery>(&queued.mail.delivery) else {
                 warn!(row = queued.id, "unreadable queued mail dropped");
@@ -1088,12 +1160,39 @@ impl<S: MailStore> RouterState<S> {
             if let Err(error) = self.store.attempted(queued.id) {
                 warn!(%error, row = queued.id, "mail attempt not counted");
             }
-            let Some(forward) = self.forward(endpoint, delivery) else {
+            let Some(forward) = self.forward(endpoint, delivery, Some(queued.mail.expires_ms))
+            else {
                 self.stop_drain(&pin.agent);
-                return None;
+                return Next::Ended;
             };
-            return Some((queued.id, forward));
+            return Next::Offered {
+                row: queued.id,
+                sender: queued.mail.sender_route,
+                forward,
+            };
         }
+    }
+
+    /// Drops `row` of `pin`'s queue, which its holder answered for good, and
+    /// tells a sender still waiting. `false` once the drain ends instead.
+    fn settle(&mut self, pin: &AgentPin, row: i64, answer: SendReceipt) -> bool {
+        if answer.status == STATUS_REFUSED {
+            warn!(
+                row,
+                alias = pin.alias,
+                reason = answer.reason.as_deref(),
+                "queued mail its recipient refused is dropped"
+            );
+        }
+        if let Err(error) = self.store.delete(row) {
+            warn!(%error, row, "delivered mail stays queued");
+            self.stop_drain(&pin.agent);
+            return false;
+        }
+        if let Some((_, waiter)) = self.waiters.remove(&row) {
+            let _ = waiter.try_send(answer);
+        }
+        true
     }
 
     /// Ends `agent`'s drain; its waiting senders hear the mail is queued.
@@ -1158,7 +1257,7 @@ impl<S: MailStore> RouterState<S> {
             }) else {
                 return answer(STATUS_REFUSED, STALE_TARGET);
             };
-            return match self.forward(recipient, delivery) {
+            return match self.forward(recipient, delivery, None) {
                 Some(forward) => Admission::Forward(forward),
                 None => answer(STATUS_UNAVAILABLE, RECIPIENT_BACKLOG),
             };
@@ -1284,8 +1383,8 @@ pub(super) fn loopback(directory: &Path) -> MailRouter<MemoryMailStore> {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use caudra_config::{InboundPolicy, MessagingConfig};
     use caudra_providers::PeerAudience;
@@ -1294,23 +1393,30 @@ mod tests {
     use caudra_storage::messages::{GroupPolicy, WorkFilter};
     use caudra_storage::sessions::PermissionMode;
     use futures_lite::future;
+    use serde_json::Value;
     use tempfile::tempdir;
     use test_case::test_case;
 
     use super::command::NO_HUB_HISTORY;
     use super::{
-        ALIAS_HELD, AgentPin, ExternalSender, HELLO_FIRST, HUB_FULL, HUB_RATE_LIMITED, HUB_STORE,
-        HubHistory, MAIL_RETENTION, MAX_AGENT_MAIL, MAX_HUB_MAIL, MailConnection, MailCounts,
-        MailRouter, MailStore, MailTask, MemoryMailStore, NO_ANSWER, NOT_ATTESTED, NewMail,
-        QUEUED_AT_HUB, QueuedMail, RECIPIENT_BACKLOG, RouterOptions,
+        ALIAS_HELD, AgentPin, ExternalSender, HELLO_FIRST, HUB_FRAME, HUB_FULL, HUB_RATE_LIMITED,
+        HUB_STORE, HubHistory, MAIL_RETENTION, MAX_AGENT_MAIL, MAX_HUB_MAIL, MailConnection,
+        MailCounts, MailRouter, MailStore, MailTask, MemoryMailStore, NO_ANSWER, NOT_ATTESTED,
+        NewMail, QUEUED_AT_HUB, QueuedMail, RECIPIENT_BACKLOG, RouterOptions,
     };
+    #[cfg(unix)]
+    use crate::peers::PeerHost;
     use crate::peers::mail::{
-        CommandAnswer, LogChannel, MAIL_BACKLOG, MailCommand, MailError, MailFrame, SenderNode,
+        CommandAnswer, LogChannel, MAIL_BACKLOG, MAIL_VERSION, MailCommand, MailError, MailFrame,
+        SenderNode, decode,
     };
+    #[cfg(unix)]
+    use crate::peers::tests::{descriptor, directory};
     use crate::peers::{
-        Delivery, PeerInfo, PublishReceipt, Route, STALE_TARGET, STATUS_QUEUED,
-        STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt,
-        Sender, UNKNOWN_HANDLE, WireMode, handle_address, lock, token, wall_ms,
+        CLOSED, Delivery, EXPIRED_DELIVERY, FULL, HELD_REMOTE, PeerInfo, PublishReceipt,
+        RATE_EXCEEDED, REFUSED_POLICY, RETRY_WINDOW, Route, STALE_TARGET, STATUS_HELD,
+        STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN,
+        SendReceipt, Sender, UNKNOWN_HANDLE, WireMode, handle_address, lock, token, wall_ms,
     };
 
     const HUB: &str = "hub";
@@ -1329,6 +1435,8 @@ mod tests {
     const FORGED_NODE: &str = "forged";
     const ROUNDS: usize = 3;
     const DISK_FULL: &str = "database or disk is full";
+    const VERSION_FIELD: &str = "v";
+    const QUEUED_UNTIL_FIELD: &str = "queued_until_ms";
 
     enum Timeout {
         Never,
@@ -1338,6 +1446,8 @@ mod tests {
     struct Hub<S: MailStore = MemoryMailStore> {
         router: MailRouter<S>,
         clock: Arc<AtomicU64>,
+        /// Holds every drain's wait before it offers mail again, until dropped.
+        retry_gate: Mutex<Option<flume::Sender<()>>>,
     }
 
     impl Hub {
@@ -1368,6 +1478,10 @@ mod tests {
         fn default() -> Self {
             Self::new(Timeout::Never, super::MAX_SENDS_PER_MINUTE)
         }
+
+        fn queued(&self) -> usize {
+            lock(&self.router.0.state).store.queue.len()
+        }
     }
 
     impl<S: MailStore> Hub<S> {
@@ -1379,6 +1493,7 @@ mod tests {
         ) -> Self {
             let clock = Arc::new(AtomicU64::new(wall_ms()));
             let now = Arc::clone(&clock);
+            let (retry_gate, retried) = flume::unbounded::<()>();
             let options = RouterOptions {
                 clock: Arc::new(move || now.load(Ordering::Relaxed)),
                 forward_timeout: Arc::new(move || -> MailTask {
@@ -1387,16 +1502,28 @@ mod tests {
                         Timeout::Immediate => Box::pin(future::ready(())),
                     }
                 }),
+                drain_retry: Arc::new(move || -> MailTask {
+                    let retried = retried.clone();
+                    Box::pin(async move {
+                        let _ = retried.recv_async().await;
+                    })
+                }),
                 max_sends_per_minute,
             };
             Self {
                 router: MailRouter::build(store, node(HUB), options, history),
                 clock,
+                retry_gate: Mutex::new(Some(retry_gate)),
             }
         }
 
         fn advance(&self, by: u64) {
             self.clock.fetch_add(by, Ordering::Relaxed);
+        }
+
+        /// Ends every drain's wait, now and from now on.
+        fn retry(&self) {
+            lock(&self.retry_gate).take();
         }
     }
 
@@ -1517,9 +1644,13 @@ mod tests {
 
     impl<S: MailStore> Node<S> {
         fn link(hub: &Hub<S>, id: &str, handle: Option<&str>) -> Self {
+            Self::link_as(hub, id, route(&token().unwrap()), handle)
+        }
+
+        /// Links the instance whose one session is at `route`.
+        fn link_as(hub: &Hub<S>, id: &str, route: Route, handle: Option<&str>) -> Self {
             let (connection, frames) = hub.router.connect(node(id));
-            let host = token().unwrap();
-            let route = route(&host);
+            let host = route.host.clone();
             let mut linked = Self {
                 connection,
                 frames,
@@ -1564,16 +1695,30 @@ mod tests {
         }
 
         fn delivered(&self) -> (u64, Delivery) {
+            let (id, delivery, _) = self.delivered_until();
+            (id, delivery)
+        }
+
+        /// The next delivery, with when the hub's queue drops it.
+        fn delivered_until(&self) -> (u64, Delivery, Option<u64>) {
             match self.next() {
-                MailFrame::Deliver { id, delivery } => (id, *delivery),
+                MailFrame::Deliver {
+                    id,
+                    delivery,
+                    queued_until_ms,
+                } => (id, *delivery, queued_until_ms),
                 frame => panic!("expected a delivery, got {frame:?}"),
             }
         }
 
         fn answer(&self, id: u64, delivery: &Delivery) {
+            self.answer_with(id, delivery, STATUS_QUEUED, None);
+        }
+
+        fn answer_with(&self, id: u64, delivery: &Delivery, status: &str, reason: Option<&str>) {
             self.receive(MailFrame::Receipt {
                 id,
-                receipt: SendReceipt::new(STATUS_QUEUED, &delivery.message_id, None),
+                receipt: SendReceipt::new(status, &delivery.message_id, reason),
             });
         }
 
@@ -2076,5 +2221,168 @@ mod tests {
         reading.answer(id, &received);
         assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, None));
         assert_eq!(stalled.frames.len(), MAIL_BACKLOG);
+    }
+
+    #[test_case(true; "alias")]
+    #[test_case(false; "route")]
+    fn only_mail_the_hub_queued_carries_its_expiry(alias: bool) {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let target = if alias {
+            handle_address(ALIAS)
+        } else {
+            holder.route.target()
+        };
+        sender.send(&target, delivery(&sender.route));
+        let (id, received, queued_until_ms) = holder.delivered_until();
+        holder.answer(id, &received);
+        let expires_ms = hub.clock.load(Ordering::Relaxed) + MAIL_RETENTION.as_millis() as u64;
+        assert_eq!(queued_until_ms, alias.then_some(expires_ms));
+    }
+
+    #[test_case(""; "on_the_frame")]
+    #[test_case("/delivery"; "on_the_delivery")]
+    fn a_sender_cannot_mark_its_own_mail_as_queued(at: &str) {
+        let frame = MailFrame::Send {
+            id: CALL,
+            target: handle_address(ALIAS),
+            delivery: Box::new(delivery(&route(&token().unwrap()))),
+        };
+        let mut body = serde_json::to_value(frame).unwrap();
+        body[VERSION_FIELD] = MAIL_VERSION.into();
+        assert!(decode(&serde_json::to_vec(&body).unwrap()).is_ok());
+        body.pointer_mut(at)
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert(QUEUED_UNTIL_FIELD.into(), u64::MAX.into());
+        assert!(matches!(
+            decode(&serde_json::to_vec(&body).unwrap()),
+            Err(MailError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_node_cannot_hand_the_hub_a_delivery() {
+        let hub = Hub::default();
+        let sender = Node::link(&hub, NODE, None);
+        let forged = MailFrame::Deliver {
+            id: CALL,
+            delivery: Box::new(delivery(&sender.route)),
+            queued_until_ms: Some(u64::MAX),
+        };
+        let refused = sender.connection.receive(forged);
+        assert!(matches!(refused, Err(MailError::Protocol(reason)) if reason == HUB_FRAME));
+    }
+
+    #[test_case(STATUS_RATE_LIMITED, RATE_EXCEEDED; "rate_limited")]
+    #[test_case(STATUS_RATE_LIMITED, FULL; "full_inbox")]
+    #[test_case(STATUS_REFUSED, CLOSED; "closed_session")]
+    #[test_case(STATUS_REFUSED, STALE_TARGET; "gone_session")]
+    fn mail_its_recipient_cannot_take_yet_is_offered_again(status: &str, why: &str) {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let first = delivery(&sender.route);
+        sender.send(&handle_address(ALIAS), first.clone());
+        let (id, received) = holder.delivered();
+        holder.answer_with(id, &received, status, Some(why));
+        assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, Some(QUEUED_AT_HUB)));
+        assert_eq!(hub.queued(), 1);
+
+        hub.retry();
+
+        let (id, received) = holder.delivered();
+        assert_eq!(received.message_id, first.message_id);
+        holder.answer(id, &received);
+        let second = delivery(&sender.route);
+        sender.send(&handle_address(ALIAS), second.clone());
+        let (id, received) = holder.delivered();
+        assert_eq!(received.message_id, second.message_id);
+        holder.answer(id, &received);
+        assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, None));
+        assert_eq!(hub.queued(), 0);
+    }
+
+    /// Other senders' mail goes on while one sender's waits, which keeps
+    /// its order behind the mail the recipient could not take yet.
+    #[test]
+    fn mail_the_recipient_cannot_take_from_one_sender_holds_up_only_that_sender() {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let mut limited = Node::link(&hub, OTHER_NODE, None);
+        let mut other = Node::link(&hub, THIRD_NODE, None);
+        let first = delivery(&limited.route);
+        limited.send(&handle_address(ALIAS), first.clone());
+        let (id, received) = holder.delivered();
+        holder.answer_with(id, &received, STATUS_RATE_LIMITED, Some(RATE_EXCEEDED));
+        limited.sent();
+        let later = delivery(&limited.route);
+        limited.send(&handle_address(ALIAS), later.clone());
+        let unrelated = delivery(&other.route);
+        other.send(&handle_address(ALIAS), unrelated.clone());
+
+        loop {
+            let (id, received) = holder.delivered();
+            assert_ne!(received.message_id, later.message_id);
+            if received.message_id == unrelated.message_id {
+                holder.answer(id, &received);
+                break;
+            }
+            holder.answer_with(id, &received, STATUS_RATE_LIMITED, Some(RATE_EXCEEDED));
+        }
+        assert_eq!(reason(&other.sent()), (STATUS_QUEUED, None));
+        hub.retry();
+
+        for sent in [&first, &later] {
+            let (id, received) = holder.delivered();
+            assert_eq!(received.message_id, sent.message_id);
+            holder.answer(id, &received);
+        }
+    }
+
+    #[test_case(STATUS_HELD, HELD_REMOTE; "held")]
+    #[test_case(STATUS_REFUSED, REFUSED_POLICY; "refused_by_policy")]
+    #[test_case(STATUS_REFUSED, EXPIRED_DELIVERY; "expired")]
+    fn mail_its_recipient_answers_for_good_leaves_the_queue(status: &str, why: &str) {
+        let hub = Hub::default();
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
+        let (id, received) = holder.delivered();
+        holder.answer_with(id, &received, status, Some(why));
+        assert_eq!(reason(&sender.sent()), (status, Some(why)));
+        assert_eq!(hub.queued(), 0);
+    }
+
+    /// A host takes queued mail older than its sender's retry window, and
+    /// answers its redelivery, after the link lost its first answer, with
+    /// the receipt it gave first.
+    #[cfg(unix)]
+    #[test]
+    fn a_redelivery_after_the_link_dropped_gets_the_first_receipt() {
+        let directory = directory();
+        let host = PeerHost::unlinked_in(directory.path().to_owned(), Arc::default()).unwrap();
+        let session = host
+            .register(descriptor(directory.path(), InboundPolicy::Accept))
+            .unwrap();
+        let hub = Hub::default();
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let mut sent = delivery(&sender.route);
+        sent.issued_ms -= 2 * RETRY_WINDOW.as_millis() as u64;
+        let holder = Node::link_as(&hub, NODE, session.0.route.clone(), Some(ALIAS));
+        sender.send(&handle_address(ALIAS), sent);
+        let (_, forwarded, queued_until_ms) = holder.delivered_until();
+        let first = host.receive_mail(forwarded, queued_until_ms);
+        drop(holder);
+        assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, Some(QUEUED_AT_HUB)));
+
+        let holder = Node::link_as(&hub, NODE, session.0.route.clone(), Some(ALIAS));
+        let (id, redelivered, queued_until_ms) = holder.delivered_until();
+        let again = host.receive_mail(redelivered.clone(), queued_until_ms);
+        holder.answer(id, &redelivered);
+
+        assert_ne!(first.status, STATUS_REFUSED, "{first:?}");
+        assert_eq!(again, first);
     }
 }

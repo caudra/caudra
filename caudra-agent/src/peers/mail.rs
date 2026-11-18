@@ -90,9 +90,15 @@ pub enum MailFrame {
         id: u64,
         receipt: SendReceipt,
     },
+    /// `queued_until_ms` is when the hub's queue drops this mail, set only
+    /// for mail it held for an `@alias`. The node takes such mail until then
+    /// rather than within the sender's retry window. Only the hub sends this
+    /// frame, so no sender can set it.
     Deliver {
         id: u64,
         delivery: Box<Delivery>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queued_until_ms: Option<u64>,
     },
     Receipt {
         id: u64,
@@ -498,9 +504,13 @@ async fn read(
             MailFrame::Sent { id, receipt } => Calls::answer(&calls.sends, id, receipt),
             MailFrame::Claimed { id, refusal } => Calls::answer(&calls.claims, id, refusal),
             MailFrame::Answer { id, answer } => Calls::answer(&calls.commands, id, *answer),
-            MailFrame::Deliver { id, delivery } => {
+            MailFrame::Deliver {
+                id,
+                delivery,
+                queued_until_ms,
+            } => {
                 let receipt = match host.upgrade() {
-                    Some(host) => host.receive_mail(*delivery),
+                    Some(host) => host.receive_mail(*delivery, queued_until_ms),
                     None => {
                         SendReceipt::new(STATUS_REFUSED, &delivery.message_id, Some(STALE_TARGET))
                     }
