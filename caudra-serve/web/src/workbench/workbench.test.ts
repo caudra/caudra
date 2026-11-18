@@ -1,6 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test"
 import { z } from "zod"
-import { sourceUrl } from "@/media/client"
+import { sourceUrl } from "@/media/source"
 import { workbenchBinarySource } from "./binary-source"
 import { workbenchClient, WorkbenchError } from "./client"
 import {

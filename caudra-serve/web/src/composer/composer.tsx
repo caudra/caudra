@@ -76,14 +76,14 @@ import {
 import McpPicker from "@/mcp/picker"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
+import { lockedText, unsentText } from "@/headless/composer"
 import { moveKeyboardTo } from "@/lib/soft-keyboard"
 import { controlsOf, projectsOf, recall, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { ListedSession } from "@/sessions/api"
+import { browsable } from "@/workbench/model"
 
 import "@/composer/composer.css"
 
-export const HELD_PLACEHOLDER = "Open in another process. Take it over or close it there to continue."
-export const CLOSED_PLACEHOLDER = "Closed. Reopen it to go on."
 const PROMPT_PLACEHOLDER = "Ask Caudra. Enter sends, Shift+Enter adds a line."
 const DEFER_PLACEHOLDER = "Add a follow-up. Enter sends it next, after this run."
 const EDIT_PLACEHOLDER = "Edit the queued prompt."
@@ -168,15 +168,10 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const [knownFiles, setKnownFiles] = useState<ReadonlySet<string>>(() => new Set())
   const running = session.turn !== null
   const pending = pendingMode(session.configOptions, session.inForce)
-  const locked =
-    session.readiness === "held"
-      ? HELD_PLACEHOLDER
-      : session.readiness === "closed"
-        ? CLOSED_PLACEHOLDER
-        : null
+  const locked = lockedText(session.readiness)
   const trigger = dismissed || locked ? null : triggerAt(draft.text, cursor)
   const worktree = projectTree
-    ?.flatMap((project) => project.worktrees ?? [])
+    ?.flatMap(browsable)
     .filter((tree) => session.cwd === tree.root || session.cwd?.startsWith(`${tree.root}/`))
     .toSorted((a, b) => b.root.length - a.root.length)[0]
   const fileQuery = trigger?.kind === "mention" ? trigger.query : null
@@ -411,12 +406,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       setHistoryIndex(-1)
       setCursor(0)
       moveKeyboardTo(input.current)
-    } else if (hasPrompt(draft))
-      toast.error(
-        running && draft.text.trim().startsWith("/compact")
-          ? "/compact cannot wait in this session's queue. Send it once the run ends."
-          : "The message could not be sent. Check the connection and try again."
-      )
+    } else if (hasPrompt(draft)) toast.error(unsentText(running, draft.text))
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {

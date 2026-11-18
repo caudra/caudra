@@ -2,15 +2,31 @@ import { useState } from "react"
 
 import {
   interfaceLabel,
+  PAIR_INTERFACE_KEY,
+  pairInterfaceSchema,
   pickInterface,
-  rememberInterface,
-  rememberedInterface,
   type PairInterface,
 } from "@/lib/pair-interface"
 
 export const INTERFACE_LABEL = "Interface"
 
 const SELECT = "h-11 w-full min-w-0 rounded-md border bg-background px-3 text-base sm:text-sm"
+
+function rememberedInterface(): PairInterface | null {
+  try {
+    const stored = localStorage.getItem(PAIR_INTERFACE_KEY)
+    return stored === null ? null : pairInterfaceSchema.parse(JSON.parse(stored))
+  } catch {
+    return null
+  }
+}
+
+/** Keeps `choice` for the next pairing, unless browser storage refuses. */
+function rememberInterface(choice: PairInterface) {
+  try {
+    localStorage.setItem(PAIR_INTERFACE_KEY, JSON.stringify({ interface: choice.interface, address: choice.address }))
+  } catch {}
+}
 
 /** The index of the choice to show, starting at the one this browser last
  * picked, and its setter, which remembers the pick. */

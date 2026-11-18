@@ -11,26 +11,28 @@ import {
   answeredCountText,
   ASK_ABOUT,
   asideText,
+  askPosition,
   BACK,
   DEFERRED_QUESTION,
   DISMISS,
   LATER,
+  NEXT_ASK,
   NO_ANSWER,
   nextUnansweredText,
   PUT_ASIDE,
   SHOW_ASIDE,
   SKIP,
   STOP_AGENT,
+  SUBMIT,
   UNANSWERED_MARK,
 } from "@/chat/ask-words"
 import { askAbout, askAction, ASK_KEYS, attend, type AskAction } from "@/chat/attention"
 import { clarification } from "@/chat/clarify"
 import { SHOWN_LINES } from "@/chat/budget"
 import { askedBy } from "@/chat/attention"
-import { askPosition, AttentionSeat, NEXT_ASK } from "@/chat/attention-seat"
+import { AttentionSeat } from "@/chat/attention-seat"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import type { QuestionAsk } from "@/chat/question"
-import { SUBMIT } from "@/chat/question-card"
 import type { Ask, ChatSession, RequestId, Subagent, ToolItem, Transcript } from "@/chat/types"
 import { quietStore, SEAT_SESSION, seated, seatSession } from "@/test/seat"
 import { runAt, sessionOf } from "@/test/transcript"

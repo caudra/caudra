@@ -427,6 +427,7 @@ pub fn run(
         code_intel,
         link: _,
         connect,
+        push,
         forks,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
     let status = StatusFeed::new(Arc::new(PeerTerminals));
@@ -449,6 +450,7 @@ pub fn run(
         allowed_origins: serve.allowed_origins,
         connect,
         connect_network: None,
+        push,
     };
     let server = instance.serve(
         SocketAddr::new(bind, port),

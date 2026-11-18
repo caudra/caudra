@@ -31,7 +31,7 @@ use caudra_agent::worktree::{
 };
 use caudra_code_intel::hub as code_intel_hub;
 use caudra_config::CodeIntelConfig;
-use caudra_files::fs::watch::{DirWatch, Heard};
+use caudra_files::fs::watch::{DirWatch, Heard, Reach};
 use caudra_files::scm::ops;
 use caudra_files::scm::remote::NamedWebRemote;
 use caudra_files::scm::repo::Repo;
@@ -2188,6 +2188,38 @@ impl Projects {
             .ok_or_else(|| ProjectError::UnknownWorktree(id.to_owned()))
     }
 
+    /// The root the workbench browses by `id`, and how much of it a watch
+    /// covers: a listed worktree, else a listed project outside git, whose
+    /// watch keeps to its top folder when it holds the home folder.
+    pub(crate) fn browsable(&self, id: &str) -> Result<(PathBuf, Reach), ProjectError> {
+        self.browsable_within(id, home())
+    }
+
+    fn browsable_within(
+        &self,
+        id: &str,
+        home: Option<PathBuf>,
+    ) -> Result<(PathBuf, Reach), ProjectError> {
+        let home = home.map(|home| home.canonicalize().unwrap_or(home));
+        self.list()?
+            .into_iter()
+            .find_map(|project| match project.worktrees {
+                Some(worktrees) => worktrees
+                    .into_iter()
+                    .find(|worktree| worktree.id == id)
+                    .map(|worktree| (worktree.root, Reach::Tree)),
+                None if project.id == id => {
+                    let reach = match &home {
+                        Some(home) if home.starts_with(&project.root) => Reach::Top,
+                        _ => Reach::Tree,
+                    };
+                    Some((project.root, reach))
+                }
+                None => None,
+            })
+            .ok_or_else(|| ProjectError::UnknownWorktree(id.to_owned()))
+    }
+
     /// Every saved session working in the checkout at `root`, taken from the
     /// whole inventory, which holds the sessions the listing leaves out
     /// because their directory is gone, each with the directory it moves to
@@ -2729,6 +2761,7 @@ mod tests {
     use caudra_agent::worktree::git::recording::Recording;
     use caudra_agent::worktree::git::{Git, GitError};
     use caudra_agent::worktree::{Backend, GENERATED_BRANCH_PREFIX, WorktreeError};
+    use caudra_files::fs::watch::Reach;
     use caudra_files::scm::ops::INVALID_URL;
     use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::sessions::{
@@ -2866,6 +2899,7 @@ mod tests {
     const ODD_NAME: &str = "two  spaces ü";
     const UNICODE_BRANCH: &str = "feature/ünï-項目";
     const NOT_GIT: &str = "notes";
+    const HOME_IN_NOT_GIT: &str = "notes/home";
     const RELATIVE: &str = "some/where";
     const FOREIGN: &str = "/elsewhere";
     const BROWSED: &str = "browsed";
@@ -4745,6 +4779,31 @@ mod tests {
         assert!(matches!(
             fixture.projects.create(&added.id, None, None),
             Err(ProjectError::NotARepository(_))
+        ));
+    }
+
+    #[test_case(None, Reach::Tree ; "no_home")]
+    #[test_case(Some(NOT_GIT), Reach::Top ; "the_home_folder")]
+    #[test_case(Some(HOME_IN_NOT_GIT), Reach::Top ; "a_folder_above_home")]
+    #[test_case(Some(WORK_FOLDER), Reach::Tree ; "a_folder_beside_home")]
+    fn a_directory_outside_git_is_browsable_by_its_id(home: Option<&str>, reach: Reach) {
+        let fixture = Fixture::new();
+        let notes = fixture.path(NOT_GIT);
+        fs::create_dir_all(fixture.path(HOME_IN_NOT_GIT)).unwrap();
+        fs::create_dir_all(fixture.path(WORK_FOLDER)).unwrap();
+        let added = fixture.projects.add(&notes).unwrap();
+
+        let browsed = fixture
+            .projects
+            .browsable_within(&added.id, home.map(|home| fixture.path(home)))
+            .unwrap();
+
+        assert_eq!(browsed, (added.root, reach));
+        assert!(matches!(
+            fixture
+                .projects
+                .browsable(&path_id(&fixture.path(WORK_FOLDER))),
+            Err(ProjectError::UnknownWorktree(_))
         ));
     }
 

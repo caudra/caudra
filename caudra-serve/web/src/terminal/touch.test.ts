@@ -1,13 +1,9 @@
 import { expect, test } from "bun:test"
 
 import {
-  DEFAULT_FONT_SIZE,
   FLING_DECAY_MS,
   FLING_MIN_PX_PER_MS,
   IDLE,
-  keptFontSize,
-  MAX_FONT_SIZE,
-  MIN_FONT_SIZE,
   scrollsBack,
   SLOP_PX,
   step,
@@ -16,6 +12,7 @@ import {
   type Point,
   type TouchInput,
 } from "@/terminal/touch"
+import { DEFAULT_FONT_SIZE, keptFontSize, MAX_FONT_SIZE, MIN_FONT_SIZE } from "@/terminal/font-size"
 
 const CELL = 20
 const FRAME_MS = 16

@@ -1,4 +1,4 @@
-import { errorMessage } from "@/workbench/model"
+import { errorMessage } from "@/lib/error-message"
 import {
   TRANSCRIPT_PAGE_MESSAGES,
   type TranscriptPage,

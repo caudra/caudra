@@ -9,15 +9,14 @@ import { SHOWN_LINES } from "@/chat/budget"
 import { MODEL_OPTION } from "@/acp/wire"
 import {
   ChatPane,
-  CLOSED_PLACEHOLDER,
   closedNotice,
-  HELD_PLACEHOLDER,
   MACHINE_NOTICES,
   omittedNote,
   omittedSettingsNote,
   REOPEN,
 } from "@/chat/chat-pane"
 import { Markdown, WHOLE_PARSE_MS } from "@/chat/markdown"
+import { CLOSED_PLACEHOLDER, HELD_PLACEHOLDER } from "@/headless/composer"
 import { MessageList } from "@/chat/message-list"
 import { instanceRow, linkedNode, permission, INSTANCE, LINKED } from "@/chat/machine/fixtures"
 import { DeferredBody, LOAD_FULL, readablePreview } from "@/chat/deferred-output"

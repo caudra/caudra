@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Cursor, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
@@ -29,8 +30,8 @@ use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{Session, SessionDatabase, SessionLease};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
-    ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY,
-    CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, REFERRER_POLICY,
+    ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_ENCODING,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, REFERRER_POLICY,
 };
 use http::{HeaderName, HeaderValue, Method, Request, StatusCode};
 use serde_json::value::to_raw_value;
@@ -118,6 +119,11 @@ const VIDEO_TYPE: &str = "video/mp4";
 const INCLUDE_IGNORED: &str = "&include_ignored=true";
 const PLAY_TICKET: &str = "play-ticket";
 const SVG_FRAME_TICKET: &str = "svg-frame-ticket";
+const DOWNLOAD_TICKET: &str = "download-ticket";
+const ZIP_TYPE: &str = "application/zip";
+const BUILT_FILE: &str = "dist/out.js";
+const NESTED_DIR: &str = "new-directory";
+const GITIGNORE: &str = ".gitignore";
 const DIAGRAM: &str = "diagram.svg";
 const MAIN: &str = "main";
 const ORIGIN: &str = "origin";
@@ -209,6 +215,17 @@ impl Fixture {
         fs::write(root.path().join(FILE), ORIGINAL).unwrap();
         git(root.path(), &["add", FILE]);
         git(root.path(), &["commit", "-m", INITIAL]);
+        Self::serving(root, config)
+    }
+
+    /// A project outside git holding the fixture file, browsed by its id.
+    fn outside_git() -> Self {
+        let root = TempDir::new().unwrap();
+        fs::write(root.path().join(FILE), ORIGINAL).unwrap();
+        Self::serving(root, CodeIntelConfig::default())
+    }
+
+    fn serving(root: TempDir, config: CodeIntelConfig) -> Self {
         let (sender, receiver) = mpsc::channel();
         let server = TestServer::start_with_projects(SERVE_LIMITS, move |state| {
             let projects = projects_of(state).with_code_intel(config);
@@ -224,7 +241,11 @@ impl Fixture {
         });
         assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
         let project: Value = serde_json::from_str(&reply.body).unwrap();
-        let id = project["worktrees"][0]["id"].as_str().unwrap().to_owned();
+        let id = project["worktrees"][0]["id"]
+            .as_str()
+            .or(project["id"].as_str())
+            .unwrap()
+            .to_owned();
         Self {
             root,
             server,
@@ -2524,6 +2545,31 @@ fn watch_delivers_a_file_write_after_ready(_: ()) {
     });
 }
 
+#[test_case((); "outside_git")]
+fn a_project_outside_git_browses_edits_and_watches_without_git(_: ()) {
+    let fixture = Fixture::outside_git();
+    assert_eq!(fixture.json("tree")["entries"][0]["path"], FILE);
+    assert_eq!(fixture.get(&format!("read?path={FILE}")).body, ORIGINAL);
+    let status = fixture.get("git/status");
+    assert_eq!(
+        status.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        status.body
+    );
+    let ticket = fixture.ticket("watch");
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let mut socket = socket(&fixture, "watch", &ticket).await;
+        assert_eq!(frame(&mut socket).await["type"], "ready");
+        let saved = thread::scope(|scope| scope.spawn(|| fixture.post("write", json!({"path": FILE, "contents": CHANGED, "expected_hash": hash(ORIGINAL.as_bytes())}))).join().unwrap());
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+        changes_until(&mut socket, FILE).await;
+        socket.close(None).await.unwrap();
+    });
+    assert_eq!(fixture.read_file(), CHANGED);
+}
+
 /// The `changes` frames a watch sends until one lists `path`. A watch never
 /// starts over, so it never says `ready` twice.
 async fn changes_until(socket: &mut Socket, path: &str) -> Vec<Value> {
@@ -2616,6 +2662,7 @@ fn ticket_url(fixture: &Fixture, minting: &str, body: Value) -> String {
 
 #[test_case(PLAY_TICKET; "play")]
 #[test_case(SVG_FRAME_TICKET; "svg_frame")]
+#[test_case(DOWNLOAD_TICKET; "download")]
 fn ticket_endpoints_require_a_credential(minting: &str) {
     let fixture = Fixture::new();
     let reply = fixture
@@ -2702,6 +2749,158 @@ fn file_play_tickets_open_only_their_own_file(_: ()) {
     );
     assert_eq!(
         play(&url.replacen(INCLUDE_IGNORED, "", 1)),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[test_case((); "file_download")]
+fn a_file_downloads_as_an_attachment_until_sign_out(_: ()) {
+    let fixture = Fixture::new();
+    let device = fixture.server.device_id(&fixture.token);
+    let url = ticket_url(&fixture, DOWNLOAD_TICKET, json!({"path": FILE}));
+    assert!(url.starts_with(&fixture.url(&format!("download?path={FILE}&ticket="))));
+    let reply = fixture
+        .server
+        .send_without_origin(Method::GET, &url, |request| request);
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body, ORIGINAL);
+    assert_eq!(reply.headers[CONTENT_TYPE], OCTET_STREAM);
+    assert_eq!(
+        reply.headers[CONTENT_DISPOSITION],
+        format!("attachment; filename=\"{FILE}\"; filename*=UTF-8''{FILE}").as_str()
+    );
+    assert_eq!(reply.headers[CACHE_CONTROL], PLAYBACK_CACHE);
+    assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], SANDBOX);
+    fixture.server.sign_out(&device);
+    assert_eq!(
+        fixture
+            .server
+            .send_without_origin(Method::GET, &url, |request| request)
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// The entries of the zip archive `body`, under its top folder, which is
+/// `folder`.
+fn archived(body: &[u8], folder: &str) -> Vec<String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(body)).unwrap();
+    let mut names: Vec<String> = (0..archive.len())
+        .map(|index| {
+            archive
+                .by_index(index)
+                .unwrap()
+                .name()
+                .unwrap()
+                .into_owned()
+        })
+        .map(|name| {
+            name.strip_prefix(&format!("{folder}/"))
+                .unwrap_or_else(|| panic!("{name} is outside {folder}"))
+                .to_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+#[test_case("", false, &["", FILE, LINK, "new-directory/", NESTED_FILE]; "the_worktree_as_the_tree_shows_it")]
+#[test_case("", true, &["", GITIGNORE, "dist/", BUILT_FILE, FILE, LINK, "new-directory/", NESTED_FILE]; "the_worktree_with_ignored_files")]
+#[test_case(NESTED_DIR, false, &["", "nested.txt"]; "a_folder_in_it")]
+fn a_folder_downloads_as_a_zip_of_what_the_tree_shows_but_never_git(
+    path: &str,
+    include_ignored: bool,
+    expected: &[&str],
+) {
+    let fixture = Fixture::new();
+    for (file, contents) in [
+        (GITIGNORE, "dist/\n"),
+        (BUILT_FILE, ORIGINAL),
+        (NESTED_FILE, CHANGED),
+    ] {
+        let file = fixture.root.path().join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, contents).unwrap();
+    }
+    symlink(FILE, fixture.root.path().join(LINK)).unwrap();
+    let url = ticket_url(
+        &fixture,
+        DOWNLOAD_TICKET,
+        json!({"path": path, "include_ignored": include_ignored}),
+    );
+    let reply = fixture
+        .server
+        .send_raw(None, Method::GET, &url, |request| request);
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.headers[CONTENT_TYPE], ZIP_TYPE);
+    let folder = match path {
+        "" => fixture
+            .root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        path => path.to_owned(),
+    };
+    assert!(
+        reply.headers[CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with(&format!("attachment; filename=\"{folder}.zip\"")),
+        "{:?}",
+        reply.headers[CONTENT_DISPOSITION]
+    );
+    assert_eq!(archived(&reply.body, &folder), expected);
+    let mut archive = zip::ZipArchive::new(Cursor::new(&reply.body)).unwrap();
+    let nested = NESTED_FILE.strip_prefix(&format!("{NESTED_DIR}/")).unwrap();
+    let inside = match path {
+        "" => NESTED_FILE,
+        _ => nested,
+    };
+    let mut contents = String::new();
+    archive
+        .by_name(&format!("{folder}/{inside}"))
+        .unwrap()
+        .read_to_string(&mut contents)
+        .unwrap();
+    assert_eq!(contents, CHANGED);
+    if path.is_empty() {
+        let mut link = archive.by_name(&format!("{folder}/{LINK}")).unwrap();
+        assert!(link.is_symlink());
+        let mut target = String::new();
+        link.read_to_string(&mut target).unwrap();
+        assert_eq!(target, FILE);
+    }
+}
+
+#[test_case((); "scoped_download")]
+fn download_tickets_open_only_their_own_path(_: ()) {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root.path().join(NESTED_DIR)).unwrap();
+    fs::write(fixture.root.path().join(NESTED_FILE), CHANGED).unwrap();
+    assert_eq!(
+        fixture
+            .post(DOWNLOAD_TICKET, json!({"path": "../outside"}))
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let url = ticket_url(&fixture, DOWNLOAD_TICKET, json!({"path": NESTED_DIR}));
+    let status = |url: &str| {
+        fixture
+            .server
+            .send_without_origin(Method::GET, url, |request| request)
+            .status
+    };
+    assert_eq!(status(&url), StatusCode::OK);
+    assert_eq!(
+        status(&url.replacen(NESTED_DIR, FILE, 1)),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status(&url.replacen("&ticket=", &format!("{INCLUDE_IGNORED}&ticket="), 1)),
         StatusCode::UNAUTHORIZED
     );
 }

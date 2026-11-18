@@ -50,7 +50,7 @@ function card(app: AppStore): HTMLElement {
   const container = document.createElement("div")
   container.innerHTML = renderToStaticMarkup(
     <StoreContext.Provider value={app}>
-      <RailCard session={SESSION} pill="working" />
+      <RailCard session={SESSION} pill="working" onReveal={() => undefined} />
     </StoreContext.Provider>
   )
   return container
@@ -72,12 +72,11 @@ test("a loaded session's card names its first subagents, counts the rest and its
 
   expect(shown.textContent).toContain(ATTENTION_LABELS.working)
   expect(shown.textContent).toContain(STOPPING)
-  expect([...subagents.querySelectorAll("a")].map((link) => link.textContent)).toEqual(
+  expect([...subagents.querySelectorAll("button")].map((button) => button.textContent)).toEqual(
     Array.from({ length: CARD_SUBAGENTS }, (_, index) => `subagent ${index}`)
   )
   expect(subagents.textContent).toContain(moreSubagents(LISTED - CARD_SUBAGENTS + UNLISTED))
-  expect(shown.innerHTML).toContain(SHELL_LINE)
-  expect(shown.textContent).toContain(shellsLabel(SHELLS))
+  expect(shown.querySelector(`[${SHELL_LINE}] button`)?.textContent).toBe(shellsLabel(SHELLS))
   expect(shown.textContent).toContain(planProgress(1, 3))
   expect(shown.innerHTML).toContain(CONTEXT_LINE)
 })
@@ -123,7 +122,7 @@ test.each<[string, Partial<ListedSession>, string | null, string | null, string 
   const container = document.createElement("div")
   container.innerHTML = renderToStaticMarkup(
     <StoreContext.Provider value={store(IDLE, false)}>
-      <RailCard session={{ ...SESSION, ...fields }} pill={null} />
+      <RailCard session={{ ...SESSION, ...fields }} pill={null} onReveal={() => undefined} />
     </StoreContext.Provider>
   )
   const text = (selector: string) => container.querySelector(selector)?.lastChild?.textContent ?? null

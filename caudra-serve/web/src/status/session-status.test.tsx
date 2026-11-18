@@ -4,22 +4,12 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { SidebarProvider } from "@/components/ui/sidebar"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
-import {
-  IN_TERMINAL,
-  moreSubagents,
-  SessionHolder,
-  SessionSubagents,
-  shellsLabel,
-  subagentsLabel,
-} from "@/status/session-status"
+import { IN_TERMINAL, SessionHolder, shellsLabel, subagentsLabel } from "@/status/session-status"
 import type { PaneState, SessionStatus as Status } from "@/events/stream"
 import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
 
 const ID = "s1"
-const MARKUP_NAME = "<b>explore</b>"
 const STATUS_LINE = 'data-testid="session-status"'
-const SUBAGENTS = 'data-testid="subagents"'
-const SESSION_SHELLS = 'data-testid="session-shells"'
 const NOT_LISTED = 3
 const NODE = nodeIdSchema.parse("r".repeat(43))
 const NODE_SHORT = "rrrrrrrr…"
@@ -48,8 +38,8 @@ function render(app: AppStore, node: ReactNode): string {
   )
 }
 
-const status = (state: PaneState | null, holder: Status["holder"], subagents: Status["subagents"] = [], more = 0) => ({
-  [ID]: { session: ID, state, subagents, more, holder },
+const status = (state: PaneState | null, holder: Status["holder"]) => ({
+  [ID]: { session: ID, state, subagents: [], more: 0, holder },
 })
 
 test.each(["working", { blocked: "permission" }, "idle", "done"] as const)(
@@ -131,36 +121,4 @@ test.each([
   [NOT_LISTED, `${NOT_LISTED} shells running`],
 ])("%p shells read as %p", (count, label) => {
   expect(shellsLabel(count)).toBe(label)
-})
-
-test("subagents list by name as text, and the ones not listed are counted", () => {
-  const subagents = [{ id: "t1", name: MARKUP_NAME, started_at_ms: 0 }]
-
-  const markup = render(store(status("working", "server", subagents, NOT_LISTED)), <SessionSubagents id={ID} />)
-
-  expect(markup).toContain("&lt;b&gt;explore&lt;/b&gt;")
-  expect(markup).not.toContain(MARKUP_NAME)
-  expect(markup).toContain(moreSubagents(NOT_LISTED))
-  expect(markup).toContain('href="/sessions/s1?panel=tasks&amp;task=t1"')
-})
-
-test("a session that runs shells but no subagents lists the shells", () => {
-  const statuses = { [ID]: { ...status("working", "server")[ID]!, shells: NOT_LISTED } }
-
-  const markup = render(store(statuses), <SessionSubagents id={ID} />)
-
-  expect(markup).toContain(SESSION_SHELLS)
-  expect(markup).toContain(shellsLabel(NOT_LISTED))
-})
-
-test.each([
-  ["says nothing of its shells", undefined],
-  ["runs no shells", 0],
-])("a session without subagents that %s lists none", (_, shells) => {
-  const statuses = { [ID]: { ...status("working", "server")[ID]!, shells } }
-
-  const markup = render(store(statuses), <SessionSubagents id={ID} />)
-
-  expect(markup).not.toContain(SUBAGENTS)
-  expect(markup).not.toContain(SESSION_SHELLS)
 })

@@ -36,7 +36,8 @@ import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "@/sessions/session-actions"
 import { RENAME_KEY } from "@/sessions/rename-form"
 import { ARCHIVE, ARCHIVE_KEY, PIN_DRAG_TYPE } from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
-import { IN_TERMINAL, shellsLabel, STOPPING, subagentsLabel } from "@/status/session-status"
+import { IN_TERMINAL, moreSubagents, shellsLabel, STOPPING, subagentsLabel } from "@/status/session-status"
+import type { ChatTarget } from "@/chat/reveal"
 import type { SessionStatus } from "@/events/stream"
 import { createAppStore, GROUP_KEY, SESSIONS_SETTLE_MS, StoreContext, type AppStore, type TokenStorage } from "@/store"
 import type { InstanceTarget } from "@/nodes/routing"
@@ -590,15 +591,17 @@ test("Recent heads each day group its rows span, in their order, and draws no he
   expect(container.querySelector(RECENT_DIVIDER)).toBeNull()
 })
 
-test("the open row lists the shells its session runs in place of the counts", async () => {
+test("the open row counts its subagents and shells on one line, as every other row does", async () => {
   const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP)]))
   await store.getState().refreshSessions()
-  store.setState({ statuses: { busy: statusOf("busy", "working", 0, SHELLS) }, activeSessionId: "busy" })
+  store.setState({ statuses: { busy: statusOf("busy", "working", SUBAGENTS, SHELLS) }, activeSessionId: "busy" })
 
   const container = mount(store, <SessionList />)
+  const item = container.querySelector(SESSION_ROW)!.closest("li")!
 
-  expect(container.querySelector('[data-testid="session-shells"]')?.textContent).toBe(shellsLabel(SHELLS))
-  expect(container.querySelector(SHELL_COUNT)).toBeNull()
+  expect(item.querySelector(`${SUBAGENT_COUNT} ${SR_ONLY}`)?.textContent).toBe(subagentsLabel(SUBAGENTS))
+  expect(item.querySelector(`${SHELL_COUNT} ${SR_ONLY}`)?.textContent).toBe(shellsLabel(SHELLS))
+  expect(item.querySelector("ul")).toBeNull()
 })
 
 test("a session whose id an object's prototype answers to is not held", async () => {
@@ -1237,6 +1240,24 @@ test("a row outside the picked ones deletes alone", async () => {
   click(document.querySelector(CONFIRM_DELETE))
 
   expect(deleteSessions.mock.calls.map(([rows]) => rows.map((picked) => picked.id))).toEqual([["s2"]])
+})
+
+test("a row's menu lists what its session runs, and each shows it in the chat", async () => {
+  const { store, row } = await listedRows()
+  const revealInChat = mock((_session: { id: string }, _target: ChatTarget) => undefined)
+  const subagent = { id: "tsk_child", name: "explore the parser", started_at_ms: 0 }
+  act(() => store.setState({ revealInChat, statuses: { s2: { ...statusOf("s2", "working", SUBAGENTS, SHELLS), subagents: [subagent] } } }))
+
+  await openMenu(row("s2"))
+  expect(document.body.textContent).toContain(moreSubagents(SUBAGENTS))
+  click(menuItem(subagent.name))
+  await openMenu(row("s2"))
+  click(menuItem(shellsLabel(SHELLS)))
+
+  expect(revealInChat.mock.calls.map(([session, target]) => [session.id, target])).toEqual([
+    ["s2", { kind: "subagent", id: subagent.id }],
+    ["s2", { kind: "shell" }],
+  ])
 })
 
 test("a row a terminal holds offers no Delete, and says why", async () => {

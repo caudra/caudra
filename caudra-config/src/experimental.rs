@@ -5,7 +5,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use thiserror::Error;
 
 /// Indexed by [`Feature`] discriminant, so the enum and its config keys stay one list.
-const FEATURE_KEYS: [&str; 8] = [
+const FEATURE_KEYS: [&str; 9] = [
     "workflows",
     "sandboxes",
     "remote_workcell",
@@ -14,6 +14,7 @@ const FEATURE_KEYS: [&str; 8] = [
     "automations",
     "serve",
     "connect",
+    "push",
 ];
 
 /// A first-party capability that stays off until the user opts in through the
@@ -28,10 +29,11 @@ pub enum Feature {
     Automations,
     Serve,
     Connect,
+    Push,
 }
 
 impl Feature {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Workflows,
         Self::Sandboxes,
         Self::RemoteWorkcell,
@@ -40,6 +42,7 @@ impl Feature {
         Self::Automations,
         Self::Serve,
         Self::Connect,
+        Self::Push,
     ];
 
     pub fn key(self) -> &'static str {
@@ -61,10 +64,11 @@ impl Feature {
             Self::Automations => "automations",
             Self::Serve => "`caudra serve` and its web UI",
             Self::Connect => "`caudra connect` and its relay tunnel",
+            Self::Push => "push notifications from `caudra serve` to the mobile apps",
         }
     }
 
-    const fn bit(self) -> u8 {
+    const fn bit(self) -> u16 {
         1 << self as u8
     }
 }
@@ -78,7 +82,7 @@ impl fmt::Display for Feature {
 /// The experimental switches one process resolved at startup. Every flag is
 /// off unless the global `caudra.toml` turns it on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct FeatureFlags(u8);
+pub struct FeatureFlags(u16);
 
 impl FeatureFlags {
     pub const NONE: Self = Self(0);
@@ -201,6 +205,7 @@ mod tests {
     #[test_case(Feature::Automations, "experimental.automations"; "automations")]
     #[test_case(Feature::Serve, "experimental.serve"; "serve")]
     #[test_case(Feature::Connect, "experimental.connect"; "connect")]
+    #[test_case(Feature::Push, "experimental.push"; "push")]
     fn disabled_error_names_the_key(feature: Feature, key: &str) {
         let message = FeatureDisabled(feature).to_string();
         assert!(message.contains(&format!("`{key} = true`")), "{message}");

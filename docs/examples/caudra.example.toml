@@ -82,6 +82,10 @@ version = 6
 # Type: bool.
 # connect = false
 
+# Turn on push notifications from `caudra serve` to the mobile apps.
+# Type: bool.
+# push = false
+
 [ui]
 
 # Show splash animation on startup.
@@ -1421,6 +1425,16 @@ version = 6
 # and volume, never content.
 # Type: string. Default: unset.
 # relay = <string>
+
+[push]
+# Where `caudra serve` may send push notifications to the mobile apps. It needs
+# `push = true` under [experimental]. Only the global caudra.toml may hold this
+# table, and a change applies when the server starts.
+
+# Lets the server push to endpoints on LAN and tailnet addresses, such as a
+# self-hosted ntfy. Loopback and link-local addresses stay refused.
+# Type: bool.
+# allow_private_endpoints = false
 
 [browser]
 # The browser `caudra serve` runs for each project. Only the global caudra.toml

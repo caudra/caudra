@@ -6,7 +6,7 @@ import type { workbenchClient } from "./client"
 import { WorkbenchDialog } from "./dialogs"
 import { readDrafts } from "./drafts"
 import { useHostedWorkbench } from "./editors"
-import { errorMessage } from "./model"
+import { errorMessage } from "@/lib/error-message"
 import { defaultSelection, hasDraft, replacementResult, selectedFiles, selectedMatches, type ReplacementPreview, type ReplacementState } from "./replace-model"
 import type { ReplaceRequest } from "./schema"
 

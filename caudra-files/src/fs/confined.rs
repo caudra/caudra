@@ -17,6 +17,7 @@ pub const MAX_TREE_ENTRIES: usize = 10_000;
 const INVALID_PATH: &str = "Use a relative path without dot components or .git entries";
 const TOO_LARGE: &str = "File exceeds the 8 MiB limit";
 const BINARY: &str = "Binary files cannot be edited as text";
+const GIT_DIR: &str = ".git";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -50,6 +51,20 @@ pub struct Entry {
     pub modified_ms: Option<u64>,
 }
 
+/// An entry [`Root::walk`] found, by its path under the walked directory.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Walked {
+    pub path: String,
+    pub kind: WalkedKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WalkedKind {
+    Directory,
+    File,
+    Symlink,
+}
+
 #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryKind {
@@ -78,16 +93,7 @@ impl Root {
         }
         let mut entries = Vec::new();
         let mut truncated = false;
-        for entry in WalkBuilder::new(&path)
-            .max_depth(Some(1))
-            .hidden(!include_ignored)
-            .ignore(!include_ignored)
-            .git_ignore(!include_ignored)
-            .git_global(!include_ignored)
-            .git_exclude(!include_ignored)
-            .require_git(false)
-            .build()
-        {
+        for entry in shown(&path, include_ignored).max_depth(Some(1)).build() {
             let entry = entry.map_err(io::Error::other)?;
             if entry.depth() == 0 {
                 continue;
@@ -132,6 +138,49 @@ impl Root {
         }
         entries.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.path.cmp(&b.path)));
         Ok((entries, truncated))
+    }
+
+    /// Every entry the tree shows under the directory `relative`, at any
+    /// depth, parents before children, with paths relative to that directory.
+    /// Links are listed, never followed, and other special files are left out.
+    pub fn walk(
+        &self,
+        relative: &str,
+        include_ignored: bool,
+    ) -> Result<impl Iterator<Item = Result<Walked, Error>>, Error> {
+        let start = self.resolve(relative, include_ignored)?;
+        if !start.is_dir() {
+            return Err(io::Error::from(io::ErrorKind::NotADirectory).into());
+        }
+        let base = relative.to_owned();
+        let entries = shown(&start, include_ignored)
+            .filter_entry(|entry| !entry.file_name().eq_ignore_ascii_case(GIT_DIR))
+            .build()
+            .filter_map(move |entry| {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => return Some(Err(io::Error::other(error).into())),
+                };
+                let kind = match entry.file_type() {
+                    Some(kind) if kind.is_symlink() => WalkedKind::Symlink,
+                    Some(kind) if kind.is_dir() => WalkedKind::Directory,
+                    Some(kind) if kind.is_file() => WalkedKind::File,
+                    _ => return None,
+                };
+                let path = entry
+                    .path()
+                    .strip_prefix(&start)
+                    .ok()?
+                    .to_str()?
+                    .replace('\\', "/");
+                let full = if base.is_empty() {
+                    path.clone()
+                } else {
+                    format!("{base}/{path}")
+                };
+                (!path.is_empty() && validate(&full).is_ok()).then_some(Ok(Walked { path, kind }))
+            });
+        Ok(entries)
     }
 
     pub fn resolve(&self, relative: &str, include_ignored: bool) -> Result<PathBuf, Error> {
@@ -408,7 +457,7 @@ pub fn validate(relative: &str) -> Result<(), Error> {
     if relative.contains(['\\', ':', '\0'])
         || (!relative.is_empty()
             && relative.split('/').any(|part| {
-                part.is_empty() || part == "." || part == ".." || part.eq_ignore_ascii_case(".git")
+                part.is_empty() || part == "." || part == ".." || part.eq_ignore_ascii_case(GIT_DIR)
             }))
         || Path::new(relative)
             .components()
@@ -417,6 +466,19 @@ pub fn validate(relative: &str) -> Result<(), Error> {
         return Err(Error::Path);
     }
     Ok(())
+}
+
+/// A walk of `path` that shows what the tree shows: ignored and hidden
+/// entries only with `include_ignored`, whether or not git is there.
+fn shown(path: &Path, include_ignored: bool) -> WalkBuilder {
+    let mut walk = WalkBuilder::new(path);
+    walk.hidden(!include_ignored)
+        .ignore(!include_ignored)
+        .git_ignore(!include_ignored)
+        .git_global(!include_ignored)
+        .git_exclude(!include_ignored)
+        .require_git(false);
+    walk
 }
 
 fn modified_ms(metadata: &fs::Metadata) -> Option<u64> {
@@ -593,13 +655,17 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{Error, MAX_FILE_BYTES, Root};
+    use super::{Error, MAX_FILE_BYTES, Root, WalkedKind};
 
     const FILE: &str = "new.txt";
     const NESTED: &str = "a/b/new.txt";
     const CONTENTS: &str = "fresh\n";
     const ORIGINAL: &str = "original\n";
     const LINK: &str = "outside";
+    const IGNORE_FILE: &str = ".gitignore";
+    const IGNORED: &str = "build.log";
+    const HIDDEN: &str = ".hidden";
+    const GIT_CONFIG: &str = ".git/config";
 
     fn names(directory: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(directory)
@@ -676,5 +742,61 @@ mod tests {
             Err(Error::Escape)
         ));
         assert!(names(outside.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test_case(false, &[("a", WalkedKind::Directory), ("a/b", WalkedKind::Directory), (NESTED, WalkedKind::File), (LINK, WalkedKind::Symlink)]; "as_the_tree_shows")]
+    #[test_case(true, &[(IGNORE_FILE, WalkedKind::File), (HIDDEN, WalkedKind::File), ("a", WalkedKind::Directory), ("a/b", WalkedKind::Directory), (NESTED, WalkedKind::File), (IGNORED, WalkedKind::File), (LINK, WalkedKind::Symlink)]; "with_ignored_entries")]
+    fn walk_lists_what_the_tree_shows_but_never_git(
+        include_ignored: bool,
+        expected: &[(&str, WalkedKind)],
+    ) {
+        let directory = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        for (path, contents) in [
+            (NESTED, CONTENTS),
+            (IGNORE_FILE, "*.log\n"),
+            (IGNORED, CONTENTS),
+            (HIDDEN, CONTENTS),
+            (GIT_CONFIG, CONTENTS),
+        ] {
+            let path = directory.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        symlink(outside.path(), directory.path().join(LINK)).unwrap();
+        let root = Root::new(directory.path()).unwrap();
+
+        let mut walked: Vec<(String, WalkedKind)> = root
+            .walk("", include_ignored)
+            .unwrap()
+            .map(|entry| entry.map(|entry| (entry.path, entry.kind)).unwrap())
+            .collect();
+        walked.sort();
+
+        let expected: Vec<(String, WalkedKind)> = expected
+            .iter()
+            .map(|(path, kind)| ((*path).to_owned(), *kind))
+            .collect();
+        assert_eq!(walked, expected);
+    }
+
+    #[test]
+    fn walk_of_a_folder_names_entries_under_it() {
+        let directory = TempDir::new().unwrap();
+        fs::create_dir_all(directory.path().join("a/b")).unwrap();
+        fs::write(directory.path().join(NESTED), CONTENTS).unwrap();
+        let root = Root::new(directory.path()).unwrap();
+
+        let walked: Vec<String> = root
+            .walk("a", false)
+            .unwrap()
+            .map(|entry| entry.unwrap().path)
+            .collect();
+
+        assert_eq!(walked, ["b", "b/new.txt"]);
+        assert!(
+            matches!(root.walk(NESTED, false), Err(Error::Io(error)) if error.kind() == ErrorKind::NotADirectory)
+        );
     }
 }

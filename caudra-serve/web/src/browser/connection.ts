@@ -1,4 +1,4 @@
-import { errorMessage } from "@/workbench/model"
+import { errorMessage } from "@/lib/error-message"
 import type { Viewer, ViewerEvents } from "./client"
 import type { ClientMessage } from "./schema"
 

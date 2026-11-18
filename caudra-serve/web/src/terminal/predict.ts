@@ -1,4 +1,4 @@
-import type { PromptState } from "@/terminal/osc"
+import type { PromptState } from "@/terminal/signals"
 
 /** When the page shows typing before the shell echoes it: as the round trip
  * warrants, always, or never. */

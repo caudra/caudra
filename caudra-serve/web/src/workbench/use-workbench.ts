@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react"
 
 import { WorkbenchError, type workbenchClient } from "./client"
 import { readDrafts, writeDrafts } from "./drafts"
-import { dirty, errorMessage, receiveSnapshot, savedDocument, saveFailure, snapshot, type Document } from "./model"
+import { errorMessage } from "@/lib/error-message"
+import { dirty, receiveSnapshot, savedDocument, saveFailure, snapshot, type Document } from "./model"
 import type { GitStatus, Tree, WorkbenchEvent } from "./schema"
 
 const RECONNECT_DELAY = 1500
@@ -24,8 +25,9 @@ const FIRST_BATCH: Batch = { sequence: 0, moved: 0, paths: new Set(), git: true,
 /** The tree, status and open files of the worktree `key` names, with drafts
  * kept in this tab's session storage under that key. While `active`, a watch
  * keeps them current: it pushes the git status and says which paths changed,
- * and only those are read again. */
-export function useWorkbench(key: string, client: ReturnType<typeof workbenchClient>, active: boolean) {
+ * and only those are read again. Outside a `repository` there is no status
+ * to read. */
+export function useWorkbench(key: string, client: ReturnType<typeof workbenchClient>, active: boolean, repository = true) {
   const [children, setChildren] = useState<Record<string, Tree>>({})
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [includeIgnored, setIncludeIgnored] = useState(false)
@@ -153,10 +155,10 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     if (ready.current) return
     await Promise.all([
       refresh(changed),
-      client.status().then(setStatus, (error: unknown) => setError(errorMessage(error))),
+      repository && client.status().then(setStatus, (error: unknown) => setError(errorMessage(error))),
       ...Object.keys(docs.current).filter(path => !changed || changed.has(path)).map(path => read(path)),
     ])
-  }, [client, read, refresh])
+  }, [client, read, refresh, repository])
 
   useEffect(() => {
     generation.current++

@@ -1,7 +1,8 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test"
 
 import { nodeIdSchema } from "@/lib/node"
-import { fetchImage, SESSION_FIELD, type ImageRead } from "./client"
+import { fetchImage, type ImageRead } from "./client"
+import { SESSION_FIELD } from "./source"
 import { imageKey, imageStore, readImage, type ImageLoad } from "./image-store"
 import type { ImageSource } from "./model"
 

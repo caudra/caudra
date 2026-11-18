@@ -1,3 +1,4 @@
+import { ACTIVE_TASKS } from "@/acp/tasks"
 import { formatElapsed } from "@/chat/clock"
 import { Markdown } from "@/chat/markdown"
 import { ChildControls } from "@/chat/subagent-card"
@@ -5,8 +6,6 @@ import { TodoRow } from "@/chat/todos/row"
 import { JsonTree } from "@/chat/tools/bodies/json-tree"
 import { Details, Entries, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
 import { TaskLink } from "@/orchestration/task-link"
-
-const ACTIVE_TASKS = new Set(["queued", "running", "cancelling"])
 
 export function TodoBody({ value }: BodyProps<OutputOf<"TodoList">>) {
   return (

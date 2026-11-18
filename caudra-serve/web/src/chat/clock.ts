@@ -74,19 +74,3 @@ export function createClock(env: ClockEnv): Clock {
     },
   }
 }
-
-let shared: Clock | null = null
-
-/** The page's one clock. */
-export function pageClock(): Clock {
-  shared ??= createClock({
-    now: () => Date.now(),
-    every: (tick, ms) => {
-      const timer = setInterval(tick, ms)
-      return () => clearInterval(timer)
-    },
-    hidden: () => document.hidden,
-    onVisibility: (changed) => document.addEventListener("visibilitychange", changed),
-  })
-  return shared
-}

@@ -5,22 +5,27 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { emptySession } from "@/chat/reducer"
 import { SidebarProvider } from "@/components/ui/sidebar"
+import { TooltipProvider } from "@/components/ui/tooltip"
 import { projectGroup, projectsPath, worktreeGroup, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { appRouter, type AppRouter } from "@/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
-import { notInGit, OUTSIDE_GIT, PICK_WORKTREE } from "./model"
+import { notARepository, OUTSIDE_PROJECTS, PICK_WORKTREE } from "./model"
+import WorkbenchHosts from "./hosts"
 import WorkbenchPanel from "./panel"
 import WorkbenchPicker from "./picker"
 
 const MAIN = "/work/app"
 const LINKED = "/work/app.worktrees/login"
 const NOTES = "/work/notes"
+const ELSEWHERE = "/tmp/scratch"
 const HOME = "/"
 const PANEL = "changes"
 const SESSION = "s1"
 const UNAVAILABLE = '[data-testid="workbench-unavailable"]'
 const CHOICE = '[data-testid="worktree-choice"]'
 const WORKTREE_ROW = '[data-testid="worktree"]'
+const CHANGES_OUTSIDE_GIT = '[data-testid="changes-outside-git"]'
+const ALL_SURFACES = { panel: true, caudra: true, center: true }
 const QUICK_OPEN_INPUT = 'input[aria-label="File name"]'
 
 const worktree = (id: string, root: string, branch: string, main: boolean): Worktree => ({ id, root, branch, main, sessions: [] })
@@ -71,7 +76,7 @@ async function mount(store: AppStore, router: AppRouter, children: ReactNode) {
     root.render(
       <RouterContextProvider router={router}>
         <StoreContext.Provider value={store}>
-          <SidebarProvider>{children}</SidebarProvider>
+          <TooltipProvider><SidebarProvider>{children}</SidebarProvider></TooltipProvider>
         </StoreContext.Provider>
       </RouterContextProvider>
     )
@@ -87,16 +92,12 @@ function clickRow(selector: string) {
   act(() => row!.click())
 }
 
-test.each([
-  ["nothing picked", null, PICK_WORKTREE],
-  ["a picked project outside git", projectGroup(NOT_GIT), notInGit(NOT_GIT.name)],
-])("with %s, the panel says why and lists the worktrees to pick", async (_, group, reason) => {
+test("with nothing picked, the panel says why and lists the worktrees to pick", async () => {
   const store = await listed()
-  if (group) act(() => store.getState().pickProject(group))
   await mount(store, routerAt(HOME), <WorkbenchPanel />)
 
   const unavailable = document.querySelector(UNAVAILABLE)!
-  expect(unavailable.textContent).toContain(reason)
+  expect(unavailable.textContent).toContain(PICK_WORKTREE)
   expect(unavailable.querySelector(`${WORKTREE_ROW} button[title="${LINKED}"]`)).not.toBeNull()
   expect(unavailable.querySelector('[data-testid="all-projects"]')).toBeNull()
 })
@@ -115,17 +116,36 @@ test("picking a worktree in the panel leaves the open session for that worktree"
   expect(document.querySelector(UNAVAILABLE)).toBeNull()
 })
 
-async function sessionOutsideGit(group: SessionGroup | null): Promise<AppStore> {
+test.each([
+  ["a picked project outside git", projectGroup(NOT_GIT), null],
+  ["a session in a project outside git", null, NOTES],
+])("%s shows its files, and Changes says it is not a Git repository", async (_, group, cwd) => {
   const store = await listed()
   act(() => {
     store.getState().pickProject(group)
-    store.setState({ sessions: { [SESSION]: emptySession(SESSION, NOTES) } })
+    if (cwd) store.setState({ sessions: { [SESSION]: emptySession(SESSION, cwd) } })
+  })
+  await mount(store, routerAt(cwd ? `/sessions/${SESSION}?panel=${PANEL}` : `${HOME}?panel=${PANEL}`), <>
+    <WorkbenchHosts withCurrent surfaces={ALL_SURFACES} />
+    <WorkbenchPanel />
+  </>)
+  await settle()
+
+  expect(document.querySelector(UNAVAILABLE)).toBeNull()
+  expect(document.querySelector(CHANGES_OUTSIDE_GIT)?.textContent).toBe(notARepository(NOT_GIT.name))
+})
+
+async function sessionOutsideProjects(group: SessionGroup | null): Promise<AppStore> {
+  const store = await listed()
+  act(() => {
+    store.getState().pickProject(group)
+    store.setState({ sessions: { [SESSION]: emptySession(SESSION, ELSEWHERE) } })
   })
   return store
 }
 
-test("with a session outside git, the panel and Quick open show the picked worktree", async () => {
-  const store = await sessionOutsideGit(worktreeGroup(LOGIN))
+test("with a session outside every project, the panel and Quick open show the picked worktree", async () => {
+  const store = await sessionOutsideProjects(worktreeGroup(LOGIN))
   await mount(store, routerAt(`/sessions/${SESSION}?panel=${PANEL}`), <>
     <WorkbenchPanel />
     <WorkbenchPicker kind="quick" close={() => undefined} />
@@ -137,11 +157,11 @@ test("with a session outside git, the panel and Quick open show the picked workt
   expect(document.body.textContent).toContain(LINKED)
 })
 
-test("with a session outside git and every project listed, the panel says why", async () => {
-  const store = await sessionOutsideGit(null)
+test("with a session outside every project and every project listed, the panel says why", async () => {
+  const store = await sessionOutsideProjects(null)
   await mount(store, routerAt(`/sessions/${SESSION}?panel=${PANEL}`), <WorkbenchPanel />)
 
-  expect(document.querySelector(UNAVAILABLE)?.textContent).toContain(OUTSIDE_GIT)
+  expect(document.querySelector(UNAVAILABLE)?.textContent).toContain(OUTSIDE_PROJECTS)
 })
 
 test("Quick open with no worktree lists the worktrees, and a pick turns it into Quick open there", async () => {

@@ -4,7 +4,7 @@ import { ExternalLinkIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { ContextMenuItem } from "@/components/ui/context-menu"
 import type { workbenchClient } from "../client"
-import { errorMessage } from "../model"
+import { errorMessage } from "@/lib/error-message"
 import type { CommitDetail } from "../schema"
 
 /** How many commits' details each worktree keeps, the most recently read. */

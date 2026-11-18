@@ -1,85 +1,57 @@
 import { CircleCheckIcon, CircleDashedIcon } from "lucide-react"
 import { useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react"
 
-import type { AskAnswer } from "@/acp/connection"
 import {
-  DEFERRED_ANSWER,
   QUESTION_ACCEPTED_REPLY,
   QUESTION_DECLINED_REPLY,
   questionReply,
   secretReply,
   type AskedQuestion,
 } from "@/acp/controls"
-import { AskFooter, NoteBox, type AskSeat, type FooterAction, type FooterNote } from "@/chat/ask-actions"
+import { AskFooter, NoteBox, type FooterNote } from "@/chat/ask-actions"
 import {
   ANSWERED_MARK,
   answeredCountText,
   BACK,
-  DISMISS,
-  DISMISS_HINT,
-  LATER,
-  LATER_HINT,
-  NEXT,
-  NEXT_HINT,
+  DECLINE,
+  DONE,
+  KEEP_EVERYWHERE,
+  LABEL_SEPARATOR,
   NO_ANSWER,
+  OPEN,
+  OTHER,
+  SAVE,
+  SUBMIT,
   nextUnansweredText,
-  PUT_ASIDE,
-  PUT_ASIDE_HINT,
   REVIEW_LABEL,
   SEND,
   SEND_ANYWAY,
-  TIP_DISMISS,
-  TIP_LATER,
-  TIP_NEXT,
   TIP_NEXT_UNANSWERED,
-  TIP_PUT_ASIDE,
   TIP_SEND_ANYWAY,
   UNANSWERED_MARK,
 } from "@/chat/ask-words"
 import { brief } from "@/chat/budget"
 import {
-  askDraftKey,
-  draftLabels,
-  freshAskDraft,
-  isDeferred,
   isTyped,
   nextUnanswered,
   openableUrl,
   pick,
   questionAnswers,
+  questionTitle,
   REQUIRED_TEXT,
   secretQuestion,
   takesNote,
-  type AskDraft,
   type QuestionAsk,
   type QuestionDraft,
 } from "@/chat/question"
 import { BoundedText } from "@/chat/show-more"
-import type { RequestId } from "@/chat/types"
 import { Button } from "@/components/ui/button"
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { dismissAction, laterAction, type Answer, type AskSeat } from "@/headless/asks"
+import { useQuestionDraft } from "@/headless/question-form"
 import { moveKeyboardTo } from "@/lib/soft-keyboard"
 import { cn } from "@/lib/utils"
-import { useApp } from "@/store"
-
-type Answer = (requestId: RequestId, answer: AskAnswer) => void
-
-export const SUBMIT = "Answer"
-const DECLINE = "Decline"
-const SAVE = "Save"
-const DONE = "Done"
-const OPEN = "Open"
-const OTHER = "Other"
-const KEEP_EVERYWHERE = "Keep it for all sessions"
-const AGENT_ASKS = "The agent asks"
-const SUBAGENT_ASKS = "A subagent asks"
-const LABEL_SEPARATOR = ", "
-
-function title(ask: QuestionAsk): string {
-  if (ask.source !== null) return ask.source.message
-  return ask.subagentId === null ? AGENT_ASKS : SUBAGENT_ASKS
-}
 
 function AnsweredMark({ answered }: { answered: boolean }) {
   const Icon = answered ? CircleCheckIcon : CircleDashedIcon
@@ -191,7 +163,7 @@ function LinkCard({ ask, url, answer, seat }: { ask: QuestionAsk; url: string; a
     <Card size="sm" className="attention-card" data-testid="question-card">
       <CardHeader>
         <CardTitle>
-          <BoundedText text={title(ask)} className="font-sans whitespace-pre-wrap" />
+          <BoundedText text={questionTitle(ask)} className="font-sans whitespace-pre-wrap" />
         </CardTitle>
       </CardHeader>
       <CardContent className="text-sm break-all">
@@ -211,20 +183,6 @@ function LinkCard({ ask, url, answer, seat }: { ask: QuestionAsk; url: string; a
       </AskFooter>
     </Card>
   )
-}
-
-/** Later on the agent's own question it waits on; Next on one put off, where another waits. */
-function laterAction(ask: QuestionAsk, answer: Answer, seat: AskSeat): FooterAction | null {
-  if (ask.replaced || ask.source !== null) return null
-  if (isDeferred(ask)) return seat.next && { label: NEXT, tip: TIP_NEXT, hint: NEXT_HINT, run: seat.next }
-  if (ask.delivery?.kind !== "deferrable") return null
-  return { label: LATER, tip: TIP_LATER, hint: LATER_HINT, run: () => answer(ask.requestId, DEFERRED_ANSWER) }
-}
-
-/** Dismiss sends the note along; a question put off is put aside instead, as nothing waits on it. */
-function dismissAction(ask: QuestionAsk, answer: Answer, seat: AskSeat, note: string): FooterAction {
-  if (isDeferred(ask)) return { label: PUT_ASIDE, tip: TIP_PUT_ASIDE, hint: PUT_ASIDE_HINT, run: seat.putAside }
-  return { label: DISMISS, tip: TIP_DISMISS, hint: DISMISS_HINT, run: () => answer(ask.requestId, questionReply(null, note)) }
 }
 
 /** What the form would send, question by question, before it goes with some unanswered. */
@@ -250,20 +208,12 @@ function Review({ questions, labels }: { questions: AskedQuestion[]; labels: str
  * unanswered one until none is left; Enter in a field does the same. Send
  * anyway shows what would go before it sends. */
 function FormCard({ ask, answer, seat }: { ask: QuestionAsk; answer: Answer; seat: AskSeat }) {
-  const key = askDraftKey(ask)
-  const editAsk = useApp((state) => state.editAsk)
-  const draft = useApp((state) => state.askDrafts[seat.sessionId]?.[key]) ?? freshAskDraft(ask)
-  const edit = (change: Partial<AskDraft>) => editAsk(seat.sessionId, key, change)
+  const { draft, edit, several, labels, answered, left, reviewing } = useQuestionDraft(seat.sessionId, ask)
   const [missing, setMissing] = useState<number[]>([])
   const noteId = useId()
   const note: FooterNote | null = takesNote(ask) ? { id: noteId, draft, edit } : null
   const noteText = note === null ? "" : draft.note
   const form = useRef<HTMLFormElement>(null)
-  const several = ask.questions.length > 1
-  const labels = draftLabels(ask.questions, draft.answers)
-  const answered = labels.map((picked) => picked.length > 0)
-  const left = several ? answered.filter((each) => !each).length : 0
-  const reviewing = draft.reviewing && left > 0
   const fields = () => [...(form.current?.querySelectorAll<HTMLElement>("fieldset") ?? [])]
   const reveal = (index: number) => {
     const field = fields()[index]
@@ -309,7 +259,7 @@ function FormCard({ ask, answer, seat }: { ask: QuestionAsk; answer: Answer; sea
       <form ref={form} onSubmit={submit} onKeyDown={keyDown} noValidate className="contents">
         <CardHeader>
           <CardTitle>
-            <BoundedText text={title(ask)} className="font-sans whitespace-pre-wrap" />
+            <BoundedText text={questionTitle(ask)} className="font-sans whitespace-pre-wrap" />
           </CardTitle>
           {several && (
             <CardAction className="text-xs whitespace-nowrap text-muted-foreground tabular-nums" data-testid="ask-progress">

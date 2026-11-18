@@ -213,6 +213,24 @@ impl TestServer {
         )
     }
 
+    /// [`Self::start_with_access`], whose event stream learns session status
+    /// from `status`.
+    pub(crate) fn start_with_access_and_status(access: Access, status: StatusFeed) -> Self {
+        let (state, state_dir) = fresh_state();
+        Self::start_over(
+            LOOPBACK,
+            state,
+            state_dir,
+            SERVE_LIMITS,
+            SOCKET_LIMITS,
+            access,
+            echo(),
+            projects_of,
+            status,
+            offline(),
+        )
+    }
+
     /// A server over the state directory another one left, as after a restart.
     pub(crate) fn restart(self) -> Self {
         self.restart_with_access(Access::default())

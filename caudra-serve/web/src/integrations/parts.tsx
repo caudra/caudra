@@ -1,5 +1,5 @@
 import { useContext, useEffect, type ReactNode } from "react"
-import { linkable } from "@/chat/markdown"
+import { linkable } from "@/chat/markdown-blocks"
 import { MarkdownPreviewBody } from "@/media/markdown-preview"
 import { ShellContext } from "@/components/shell"
 import { Button } from "@/components/ui/button"

@@ -62,6 +62,10 @@ export function lastUsed(iso: string, now: number): string {
   return now - Date.parse(iso) < HOUR_MS ? RECENT : formatTime(iso)
 }
 
+export function pushText(service: string): string {
+  return `Notifications through ${service}`
+}
+
 function DeviceRow({ device }: { device: Device }) {
   const signOut = useApp((state) => state.signOutDevice)
   return (
@@ -86,6 +90,11 @@ function DeviceRow({ device }: { device: Device }) {
             <span className="text-xs text-muted-foreground" data-testid="device-expires">
               Expires {formatTime(device.expires_at)}
             </span>
+            {device.push && (
+              <span className="text-xs text-muted-foreground" data-testid="device-push">
+                {pushText(device.push)}
+              </span>
+            )}
           </>
         )}
       </div>

@@ -1,4 +1,5 @@
-import { LINK_STYLE, linkable, Markdown } from "@/chat/markdown"
+import { LINK_STYLE, Markdown } from "@/chat/markdown"
+import { linkable } from "@/chat/markdown-blocks"
 import { JsonTree } from "@/chat/tools/bodies/json-tree"
 import { Entries, Text, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
 

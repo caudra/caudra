@@ -1,10 +1,10 @@
-import { toast } from "sonner"
 import { z } from "zod"
 import type { StateCreator } from "zustand/vanilla"
 
 import { boardApi } from "@/board/api"
 import { tabId, worktreeRef, type CenterTab, type TabId, type WorktreeRef } from "@/center/model"
 import { nodeIdSchema } from "@/lib/node"
+import type { Notifier } from "@/lib/notifier"
 import { randomId } from "@/lib/random-id"
 import type { AppState } from "@/store"
 import { DEVICE_TOKEN, failureText, type Fetch, type TokenStorage } from "@/store/shell"
@@ -65,7 +65,7 @@ export interface BoardState {
   forgetCardLink: (session: string) => void
 }
 
-export function createBoardSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], BoardState> {
+export function createBoardSlice(fetch: Fetch, storage: TokenStorage, notify: Notifier): StateCreator<AppState, [], [], BoardState> {
   return (set, get) => {
     const linking = new Set<string>()
     const keep = (cardLinks: Record<string, PendingLink>) => {
@@ -90,7 +90,7 @@ export function createBoardSlice(fetch: Fetch, storage: TokenStorage): StateCrea
         const refused = error instanceof WorkbenchError && error.status < SERVER_ERROR_STATUS
         if (refused) forget(session)
         const text = failureText(error, get().refresh)
-        if (refused && text !== null) toast.error(text)
+        if (refused && text !== null) notify.error(text)
         else console.debug("Caudra will link the session to its card again", error)
       }
     }

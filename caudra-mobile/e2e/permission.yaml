@@ -1,0 +1,22 @@
+appId: ${APP_ID}
+---
+- tapOn:
+    id: prompt
+- setClipboard: ${PERMISSION_PROMPT}
+- pasteText
+- hideKeyboard
+- waitForAnimationToEnd
+- tapOn:
+    id: send
+    retryTapIfNoChange: true
+- extendedWaitUntil:
+    visible:
+      id: permission-allow_once
+    timeout: 30000
+- tapOn:
+    id: permission-allow_once
+- extendedWaitUntil:
+    visible: ${PERMISSION_REPLY}
+    timeout: 30000
+- assertNotVisible:
+    id: permission-allow_once

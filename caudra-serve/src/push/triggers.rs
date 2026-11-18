@@ -1,0 +1,704 @@
+//! When the server pushes: a session asks for permission or an answer, which
+//! a plan choice also is, finishes its turn, or fails. It watches what the
+//! event streams show of the server's own sessions and of each linked node's,
+//! and pushes to each subscribed device whose app holds no ACP socket open,
+//! as an app with one open shows the change itself.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use caudra_storage::StateDir;
+use caudra_storage::id::SessionId;
+use caudra_storage::sessions::SessionDatabase;
+use caudra_terminal_host::status::{BlockKind, PaneState};
+use jiff::Timestamp;
+use serde::Serialize;
+use tokio::task;
+use tokio::time;
+use tokio_util::sync::CancellationToken;
+
+use super::{Delivery, Message, Registration, Topic, WebPush};
+use crate::acp_socket::Sockets;
+use crate::devices::{DeviceId, Devices};
+use crate::events::StatusFeed;
+use crate::link::LinkHub;
+use crate::node::SELF_NODE;
+
+/// How long the push service keeps a message for a device that is offline.
+pub(super) const KEEP_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// Each device gets at most this many pushes in [`RATE_WINDOW`]; the rest
+/// are dropped, as the app shows every session once opened.
+const RATE_BURST: usize = 6;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Tries of one push a throttled or failing push service gets.
+const MAX_ATTEMPTS: u32 = 4;
+/// The wait before the second try, doubled for each try after, when the
+/// push service names none.
+const FIRST_BACKOFF: Duration = Duration::from_secs(5);
+/// Well inside the push payload limit with the JSON around it.
+const MAX_TITLE_CHARS: usize = 200;
+const TITLE_ELLIPSIS: char = '…';
+pub(super) const UNTITLED: &str = "Caudra session";
+pub(super) const APP_URL_PREFIX: &str = "caudra://n/";
+pub(super) const SESSION_SEGMENT: &str = "/s/";
+pub(super) const PERMISSION_BODY: &str = "Asks for permission";
+const QUESTION_BODY: &str = "Waits for your answer";
+pub(super) const FINISHED_BODY: &str = "Finished its turn";
+const FAILED_BODY: &str = "Stopped with an error";
+
+/// What a push tells of a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Alert {
+    Permission,
+    /// A question, a form, or a plan to choose.
+    Question,
+    Finished,
+    Failed,
+}
+
+impl Alert {
+    /// What the move of a session from `before` to `now` tells its user. A
+    /// session seen for the first time tells nothing, so a restart or a
+    /// node linking again repeats no push. A turn ends from work or a wait:
+    /// a session the server hosts goes back to idle, a terminal's pane
+    /// tells it is done.
+    pub(crate) fn of(before: Option<PaneState>, now: PaneState) -> Option<Self> {
+        let before = before.filter(|&before| before != now)?;
+        let turn_ended = matches!(before, PaneState::Working | PaneState::Blocked(_));
+        match now {
+            PaneState::Blocked(Some(BlockKind::Permission)) => Some(Self::Permission),
+            PaneState::Blocked(Some(BlockKind::Question | BlockKind::Plan) | None) => {
+                Some(Self::Question)
+            }
+            PaneState::Done | PaneState::Idle if turn_ended => Some(Self::Finished),
+            PaneState::Error if turn_ended => Some(Self::Failed),
+            PaneState::Blocked(Some(BlockKind::Auth))
+            | PaneState::Idle
+            | PaneState::Working
+            | PaneState::Done
+            | PaneState::Error => None,
+        }
+    }
+
+    fn body(self) -> &'static str {
+        match self {
+            Self::Permission => PERMISSION_BODY,
+            Self::Question => QUESTION_BODY,
+            Self::Finished => FINISHED_BODY,
+            Self::Failed => FAILED_BODY,
+        }
+    }
+}
+
+/// What the app shows, and opens on a tap.
+#[derive(Serialize)]
+struct Payload<'a> {
+    id: String,
+    title: &'a str,
+    body: &'static str,
+    url: String,
+}
+
+/// Lets each device have [`RATE_BURST`] pushes in any [`RATE_WINDOW`].
+#[derive(Default)]
+struct RateLimit {
+    sent: HashMap<DeviceId, VecDeque<Instant>>,
+}
+
+impl RateLimit {
+    fn admit(&mut self, device: &DeviceId, now: Instant) -> bool {
+        let sent = self.sent.entry(device.clone()).or_default();
+        while sent
+            .front()
+            .is_some_and(|&at| now.duration_since(at) >= RATE_WINDOW)
+        {
+            sent.pop_front();
+        }
+        if sent.len() >= RATE_BURST {
+            return false;
+        }
+        sent.push_back(now);
+        true
+    }
+
+    fn forget_all_but(&mut self, devices: &[DeviceId]) {
+        self.sent.retain(|device, _| devices.contains(device));
+    }
+}
+
+/// The wait before try `attempt + 1` when the push service named none.
+fn backoff(attempt: u32) -> Duration {
+    FIRST_BACKOFF * 2u32.pow(attempt)
+}
+
+/// Pushes to the apps as sessions change, until the server stops.
+pub(crate) struct Notifier {
+    pub push: Arc<WebPush>,
+    pub devices: Arc<Devices>,
+    pub sockets: Arc<Sockets>,
+    pub feed: StatusFeed,
+    pub links: Option<Arc<LinkHub>>,
+    pub state_dir: StateDir,
+}
+
+/// Where a session runs and what it does.
+type Seen = HashMap<SessionId, (String, PaneState)>;
+
+type Pending = Arc<Mutex<HashMap<(DeviceId, SessionId), Arc<CancellationToken>>>>;
+
+struct PendingDelivery {
+    pending: Pending,
+    key: (DeviceId, SessionId),
+    stop: Arc<CancellationToken>,
+}
+
+impl PendingDelivery {
+    fn start(
+        pending: &Pending,
+        device: DeviceId,
+        session: SessionId,
+        stop: &CancellationToken,
+    ) -> Self {
+        let key = (device, session);
+        let stop = Arc::new(stop.child_token());
+        if let Some(previous) = pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), Arc::clone(&stop))
+        {
+            previous.cancel();
+        }
+        Self {
+            pending: Arc::clone(pending),
+            key,
+            stop,
+        }
+    }
+}
+
+impl Drop for PendingDelivery {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if pending
+            .get(&self.key)
+            .is_some_and(|stop| Arc::ptr_eq(stop, &self.stop))
+        {
+            pending.remove(&self.key);
+        }
+    }
+}
+
+impl Notifier {
+    pub(crate) fn start(self, stop: CancellationToken) {
+        tokio::spawn(Arc::new(self).run(stop));
+    }
+
+    /// The server's own sessions alert on every change their host told,
+    /// however fast a turn ran. A linked node's only tell their state as
+    /// it is now, so they alert on what changed between two wake-ups.
+    async fn run(self: Arc<Self>, stop: CancellationToken) {
+        let mut linked = self.linked();
+        let mut limit = RateLimit::default();
+        let pending = Pending::default();
+        loop {
+            tokio::select! {
+                () = self.feed.alerted() => {}
+                () = linked_alerts(self.links.as_deref()) => {}
+                () = stop.cancelled() => break,
+            }
+            let now = self.linked();
+            for transition in self.feed.take_transitions() {
+                if now.contains_key(&transition.session) {
+                    continue;
+                }
+                if let Some(alert) = Alert::of(Some(transition.before), transition.now) {
+                    self.alert(
+                        transition.session,
+                        SELF_NODE,
+                        alert,
+                        &mut limit,
+                        &pending,
+                        &stop,
+                    );
+                }
+            }
+            for (session, (node, state)) in &now {
+                let before = linked.get(session).map(|(_, state)| *state);
+                if let Some(alert) = Alert::of(before, *state) {
+                    self.alert(*session, node, alert, &mut limit, &pending, &stop);
+                }
+            }
+            linked = now;
+        }
+    }
+
+    /// Each online linked node's sessions, which win over the server's own
+    /// as the event streams show them.
+    fn linked(&self) -> Seen {
+        self.links
+            .as_deref()
+            .map(LinkHub::statuses)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|status| !status.offline)
+            .filter_map(|status| Some((status.session, (status.node, status.state?))))
+            .collect()
+    }
+
+    /// Pushes `alert` of `session` on `node` to each subscribed device with
+    /// no ACP socket open, within its rate.
+    fn alert(
+        self: &Arc<Self>,
+        session: SessionId,
+        node: &str,
+        alert: Alert,
+        limit: &mut RateLimit,
+        pending: &Pending,
+        stop: &CancellationToken,
+    ) {
+        let subscribed = self.devices.push_registrations(Timestamp::now());
+        limit.forget_all_but(
+            &subscribed
+                .iter()
+                .map(|(device, _)| device.clone())
+                .collect::<Vec<_>>(),
+        );
+        let now = Instant::now();
+        let recipients: Vec<_> = subscribed
+            .into_iter()
+            .filter(|(device, _)| !self.sockets.device_open(device))
+            .filter(|(device, _)| {
+                let admitted = limit.admit(device, now);
+                if !admitted {
+                    tracing::debug!(%device, %session, ?alert, "dropped a push past the device's rate");
+                }
+                admitted
+            })
+            .map(|(device, registration)| {
+                let delivery = PendingDelivery::start(pending, device.clone(), session, stop);
+                (device, registration, delivery)
+            })
+            .collect();
+        if recipients.is_empty() {
+            return;
+        }
+        let notifier = Arc::clone(self);
+        let node = node.to_owned();
+        tokio::spawn(async move {
+            let title = notifier.title(session).await;
+            let payload = match payload(session, &node, &title, alert) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    tracing::error!(%error, %session, "could not encode a push");
+                    return;
+                }
+            };
+            let topic = Topic::of(&session.to_string());
+            for (device, registration, delivery) in recipients {
+                let notifier = Arc::clone(&notifier);
+                let (payload, topic) = (payload.clone(), topic.clone());
+                tokio::spawn(async move {
+                    notifier
+                        .deliver(
+                            &device,
+                            &registration,
+                            &payload,
+                            topic,
+                            alert,
+                            &delivery.stop,
+                        )
+                        .await;
+                });
+            }
+        });
+    }
+
+    /// The session's title in the server's store, which also holds those
+    /// of the processes sharing its state; [`UNTITLED`] for one it lacks.
+    async fn title(&self, session: SessionId) -> String {
+        let state_dir = self.state_dir.clone();
+        let read = task::spawn_blocking(move || {
+            SessionDatabase::open_read_only_nonblocking(&state_dir)
+                .and_then(|database| database.session_title(session))
+        })
+        .await;
+        match read {
+            Ok(Ok(Some(title))) if !title.trim().is_empty() => title,
+            Ok(Ok(_)) => UNTITLED.to_owned(),
+            Ok(Err(error)) => {
+                tracing::debug!(%error, %session, "could not read a session's title for a push");
+                UNTITLED.to_owned()
+            }
+            Err(error) => {
+                tracing::debug!(%error, %session, "reading a session's title did not finish");
+                UNTITLED.to_owned()
+            }
+        }
+    }
+
+    /// Sends one push, trying again while the push service throttles or
+    /// fails, at most [`MAX_ATTEMPTS`] times. A subscription the service
+    /// says is gone is forgotten.
+    async fn deliver(
+        &self,
+        device: &DeviceId,
+        registration: &Registration,
+        payload: &[u8],
+        topic: Topic,
+        alert: Alert,
+        stop: &CancellationToken,
+    ) {
+        let service = registration.service();
+        let subscription = match registration.subscription() {
+            Ok(subscription) => subscription,
+            Err(error) => {
+                tracing::warn!(%device, service, %error, "a kept push subscription no longer reads");
+                return;
+            }
+        };
+        let message = Message {
+            payload,
+            ttl: KEEP_FOR,
+            topic: Some(topic),
+        };
+        for attempt in 0..MAX_ATTEMPTS {
+            if stop.is_cancelled() {
+                return;
+            }
+            if attempt > 0
+                && !self
+                    .devices
+                    .has_push(device, &registration.endpoint, Timestamp::now())
+            {
+                tracing::debug!(%device, service, attempt, "stopped retrying a push whose subscription was removed or replaced");
+                return;
+            }
+            let wait = match self.push.send(&subscription, &message).await {
+                Ok(Delivery::Delivered) => {
+                    tracing::debug!(%device, service, ?alert, attempt, "pushed to a device");
+                    return;
+                }
+                Ok(Delivery::Gone) => {
+                    tracing::info!(%device, service, "a device's push subscription is gone, so it is forgotten");
+                    self.devices.forget_push(device, &registration.endpoint);
+                    return;
+                }
+                Ok(Delivery::TooLarge) => {
+                    tracing::error!(%device, service, bytes = payload.len(), "a push service refused a push as too large");
+                    return;
+                }
+                Ok(Delivery::Rejected { status }) => {
+                    tracing::warn!(%device, service, %status, "a push service refused a push");
+                    return;
+                }
+                Ok(Delivery::Retry { after }) => after.unwrap_or_else(|| backoff(attempt)),
+                Err(error) => {
+                    tracing::warn!(%device, service, %error, "could not push to a device");
+                    return;
+                }
+            };
+            if attempt + 1 == MAX_ATTEMPTS {
+                break;
+            }
+            tracing::debug!(%device, service, attempt, ?wait, "a push service asked for a later try");
+            tokio::select! {
+                () = time::sleep(wait) => {}
+                () = stop.cancelled() => return,
+            }
+        }
+        tracing::warn!(%device, service, attempts = MAX_ATTEMPTS, "gave up a push the push service kept refusing");
+    }
+}
+
+/// Wakes as a linked node's sessions change; never without links.
+async fn linked_alerts(links: Option<&LinkHub>) {
+    match links {
+        Some(links) => links.alerted().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The JSON a push carries, `title` cut short enough that it fits.
+fn payload(
+    session: SessionId,
+    node: &str,
+    title: &str,
+    alert: Alert,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let title: String = if title.chars().count() > MAX_TITLE_CHARS {
+        title
+            .chars()
+            .take(MAX_TITLE_CHARS - 1)
+            .chain([TITLE_ELLIPSIS])
+            .collect()
+    } else {
+        title.to_owned()
+    };
+    serde_json::to_vec(&Payload {
+        id: session.to_string(),
+        title: &title,
+        body: alert.body(),
+        url: format!("{APP_URL_PREFIX}{node}{SESSION_SEGMENT}{session}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::iter;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use caudra_storage::id::SessionId;
+    use caudra_terminal_host::status::{BlockKind, PaneState};
+    use http::StatusCode;
+    use jiff::Timestamp;
+    use serde_json::Value;
+    use test_case::test_case;
+    use tokio::runtime::Builder;
+    use tokio::time;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{
+        APP_URL_PREFIX, Alert, FAILED_BODY, FIRST_BACKOFF, MAX_ATTEMPTS, MAX_TITLE_CHARS, Notifier,
+        PERMISSION_BODY, Pending, PendingDelivery, RATE_BURST, RATE_WINDOW, RateLimit,
+        SESSION_SEGMENT, backoff, payload,
+    };
+    use crate::acp_socket::{SOCKET_LIMITS, Sockets};
+    use crate::devices::{DEVICE_LIFETIME, DeviceId};
+    use crate::push::service_tests::{PushService, Subscriber, WAIT};
+    use crate::push::{Registration, Topic, WebPush};
+    use crate::test_server::{TestServer, no_status};
+
+    const PERMISSION: PaneState = PaneState::Blocked(Some(BlockKind::Permission));
+    const QUESTION: PaneState = PaneState::Blocked(Some(BlockKind::Question));
+    const WAITING: PaneState = PaneState::Blocked(None);
+    const SIGN_IN: PaneState = PaneState::Blocked(Some(BlockKind::Auth));
+    const PLAN: PaneState = PaneState::Blocked(Some(BlockKind::Plan));
+    const NODE: &str = "self";
+    const TITLE: &str = "Fix the flaky test";
+    const LONG_TITLE_CHARS: usize = 5000;
+    const LONG_TITLE_CHAR: char = '\u{1F600}';
+    /// What the mobile apps take in one push.
+    const MAX_APP_PAYLOAD_BYTES: usize = 3 * 1024;
+    const DEVICE_BYTES: usize = 16;
+    const ONE_DEVICE: u8 = 1;
+    const OTHER_DEVICE: u8 = 2;
+    const ID_FIELD: &str = "id";
+    const TITLE_FIELD: &str = "title";
+    const BODY_FIELD: &str = "body";
+    const URL_FIELD: &str = "url";
+    const REPLACEMENT_ENDPOINT: &str = "https://push.example.test/replaced";
+    const NO_ATTEMPT: &str = "the first push attempt never arrived";
+
+    #[derive(Clone, Copy)]
+    enum DuringAttempt {
+        Unchanged,
+        SignOut,
+        Unsubscribe,
+        Replace,
+        Supersede,
+    }
+
+    #[test_case(DuringAttempt::SignOut ; "signed_out")]
+    #[test_case(DuringAttempt::Unsubscribe ; "unsubscribed")]
+    #[test_case(DuringAttempt::Replace ; "replaced")]
+    #[test_case(DuringAttempt::Supersede ; "superseded")]
+    #[test_case(DuringAttempt::Unchanged ; "still_subscribed")]
+    fn push_checks_before_retry(change: DuringAttempt) {
+        let service = PushService::start_held(vec![StatusCode::SERVICE_UNAVAILABLE]);
+        let server = TestServer::start();
+        let token = server.device_token();
+        let device = DeviceId::try_from(server.device_id(&token)).unwrap();
+        let devices = Arc::clone(server.server.auth.devices());
+        let registration: Registration =
+            serde_json::from_value(Subscriber::new().registration(&service.endpoint)).unwrap();
+        let now = Timestamp::now();
+        assert!(
+            devices
+                .set_push(&device, Some(registration.clone()), now)
+                .unwrap()
+        );
+        assert!(devices.has_push(&device, &registration.endpoint, now));
+        assert!(!devices.has_push(&device, &registration.endpoint, now + DEVICE_LIFETIME));
+        let notifier = Notifier {
+            push: Arc::new(
+                WebPush::local(server.state_dir.persistent_path(), service.roots.clone()).unwrap(),
+            ),
+            devices: Arc::clone(&devices),
+            sockets: Arc::new(Sockets::new(SOCKET_LIMITS)),
+            feed: no_status(),
+            links: None,
+            state_dir: server.state_dir.clone(),
+        };
+        let pending = Pending::default();
+        let stop = CancellationToken::new();
+        let session = SessionId::generate();
+        let delivery = PendingDelivery::start(&pending, device.clone(), session, &stop);
+        let task_device = device.clone();
+        let mut replacement = registration.clone();
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let task = runtime.spawn(async move {
+            notifier
+                .deliver(
+                    &task_device,
+                    &registration,
+                    &[],
+                    Topic::of(&session.to_string()),
+                    Alert::Permission,
+                    &delivery.stop,
+                )
+                .await;
+        });
+        let attempted = service.received.recv_timeout(WAIT).expect(NO_ATTEMPT);
+        let newer = match change {
+            DuringAttempt::Unchanged => None,
+            DuringAttempt::SignOut => {
+                assert!(devices.sign_out(&device).unwrap());
+                None
+            }
+            DuringAttempt::Unsubscribe => {
+                assert!(devices.set_push(&device, None, Timestamp::now()).unwrap());
+                None
+            }
+            DuringAttempt::Replace => {
+                replacement.endpoint = REPLACEMENT_ENDPOINT.to_owned();
+                assert!(
+                    devices
+                        .set_push(&device, Some(replacement), Timestamp::now())
+                        .unwrap()
+                );
+                None
+            }
+            DuringAttempt::Supersede => {
+                Some(PendingDelivery::start(&pending, device, session, &stop))
+            }
+        };
+        drop(attempted);
+        if matches!(change, DuringAttempt::Unchanged) {
+            drop(service.received.recv_timeout(WAIT).expect(NO_ATTEMPT));
+        }
+        runtime.block_on(async { time::timeout(WAIT, task).await.unwrap().unwrap() });
+        assert!(service.received.try_recv().is_err());
+        drop(newer);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[test_case(true ; "older_finishes_first")]
+    #[test_case(false ; "newer_finishes_first")]
+    fn push_supersession_is_per_device_and_session(older_finishes_first: bool) {
+        let pending = Pending::default();
+        let stop = CancellationToken::new();
+        let session = SessionId::generate();
+        let older = PendingDelivery::start(&pending, device(ONE_DEVICE), session, &stop);
+        let other_device = PendingDelivery::start(&pending, device(OTHER_DEVICE), session, &stop);
+        let other_session =
+            PendingDelivery::start(&pending, device(ONE_DEVICE), SessionId::generate(), &stop);
+        let newer = PendingDelivery::start(&pending, device(ONE_DEVICE), session, &stop);
+        assert!(older.stop.is_cancelled());
+        assert!(!newer.stop.is_cancelled());
+        assert!(!other_device.stop.is_cancelled());
+        assert!(!other_session.stop.is_cancelled());
+        if older_finishes_first {
+            drop(older);
+            let latest = PendingDelivery::start(&pending, device(ONE_DEVICE), session, &stop);
+            assert!(newer.stop.is_cancelled());
+            drop(latest);
+            drop(newer);
+        } else {
+            drop(newer);
+            assert!(older.stop.is_cancelled());
+            drop(older);
+        }
+        drop(other_device);
+        drop(other_session);
+        assert!(pending.lock().unwrap().is_empty());
+    }
+
+    fn device(fill: u8) -> DeviceId {
+        DeviceId::try_from(URL_SAFE_NO_PAD.encode([fill; DEVICE_BYTES])).unwrap()
+    }
+
+    #[test_case(Some(PaneState::Working), PERMISSION, Some(Alert::Permission) ; "permission_asked")]
+    #[test_case(Some(PaneState::Working), QUESTION, Some(Alert::Question) ; "question_asked")]
+    #[test_case(Some(PaneState::Working), WAITING, Some(Alert::Question) ; "input_awaited")]
+    #[test_case(Some(PaneState::Working), PLAN, Some(Alert::Question) ; "plan_ready")]
+    #[test_case(Some(PERMISSION), QUESTION, Some(Alert::Question) ; "question_after_permission")]
+    #[test_case(Some(PaneState::Working), PaneState::Done, Some(Alert::Finished) ; "turn_finished")]
+    #[test_case(Some(QUESTION), PaneState::Done, Some(Alert::Finished) ; "turn_finished_from_a_wait")]
+    #[test_case(Some(PaneState::Working), PaneState::Error, Some(Alert::Failed) ; "run_failed")]
+    #[test_case(Some(PERMISSION), PERMISSION, None ; "still_asking")]
+    #[test_case(None, PERMISSION, None ; "first_seen_asking")]
+    #[test_case(None, PaneState::Done, None ; "first_seen_done")]
+    #[test_case(Some(PaneState::Idle), PaneState::Done, None ; "done_without_a_turn")]
+    #[test_case(Some(PaneState::Done), PaneState::Error, None ; "failed_without_a_turn")]
+    #[test_case(Some(PaneState::Done), PaneState::Working, None ; "work_started")]
+    #[test_case(Some(PaneState::Working), PaneState::Idle, Some(Alert::Finished) ; "hosted_turn_finished")]
+    #[test_case(Some(PERMISSION), PaneState::Idle, Some(Alert::Finished) ; "hosted_turn_finished_from_a_wait")]
+    #[test_case(Some(PaneState::Working), SIGN_IN, None ; "sign_in_needed")]
+    fn alert_follows_the_session(
+        before: Option<PaneState>,
+        now: PaneState,
+        expected: Option<Alert>,
+    ) {
+        assert_eq!(Alert::of(before, now), expected);
+    }
+
+    #[test_case(RATE_BURST, Duration::ZERO, false ; "burst_spent")]
+    #[test_case(RATE_BURST - 1, Duration::ZERO, true ; "within_burst")]
+    #[test_case(RATE_BURST, RATE_WINDOW, true ; "window_passed")]
+    fn rate_limit_admits(sent: usize, later: Duration, admitted: bool) {
+        let mut limit = RateLimit::default();
+        let start = Instant::now();
+        for _ in 0..sent {
+            assert!(limit.admit(&device(ONE_DEVICE), start));
+        }
+
+        assert_eq!(limit.admit(&device(ONE_DEVICE), start + later), admitted);
+        assert!(limit.admit(&device(OTHER_DEVICE), start + later));
+    }
+
+    #[test_case(0, FIRST_BACKOFF ; "first")]
+    #[test_case(1, FIRST_BACKOFF * 2 ; "doubled")]
+    #[test_case(MAX_ATTEMPTS - 2, FIRST_BACKOFF * 4 ; "before_the_last_try")]
+    fn backoff_doubles(attempt: u32, expected: Duration) {
+        assert_eq!(backoff(attempt), expected);
+    }
+
+    #[test_case(Alert::Permission, PERMISSION_BODY ; "permission")]
+    #[test_case(Alert::Failed, FAILED_BODY ; "failure")]
+    fn payload_names_the_session(alert: Alert, body: &str) {
+        let session = SessionId::generate();
+
+        let sent: Value =
+            serde_json::from_slice(&payload(session, NODE, TITLE, alert).unwrap()).unwrap();
+
+        assert_eq!(sent[ID_FIELD], session.to_string());
+        assert_eq!(sent[TITLE_FIELD], TITLE);
+        assert_eq!(sent[BODY_FIELD], body);
+        assert_eq!(
+            sent[URL_FIELD],
+            format!("{APP_URL_PREFIX}{NODE}{SESSION_SEGMENT}{session}")
+        );
+    }
+
+    #[test]
+    fn payload_cuts_a_long_title_to_fit_the_app() {
+        let title: String = iter::repeat_n(LONG_TITLE_CHAR, LONG_TITLE_CHARS).collect();
+
+        let sent = payload(SessionId::generate(), NODE, &title, Alert::Finished).unwrap();
+
+        let read: Value = serde_json::from_slice(&sent).unwrap();
+        assert!(sent.len() <= MAX_APP_PAYLOAD_BYTES, "{}", sent.len());
+        assert_eq!(
+            read[TITLE_FIELD].as_str().unwrap().chars().count(),
+            MAX_TITLE_CHARS
+        );
+    }
+}

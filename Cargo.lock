@@ -1732,6 +1732,7 @@ dependencies = [
  "qrcode",
  "rcgen",
  "reqwest",
+ "ring",
  "rustix",
  "rustls",
  "rustls-native-certs",
@@ -1755,6 +1756,7 @@ dependencies = [
  "workcell-code-intel",
  "workspace-hack",
  "x509-parser",
+ "zip",
 ]
 
 [[package]]

@@ -1,15 +1,39 @@
 import type { DiffTarget } from "@/center/model"
+import { errorMessage } from "@/lib/error-message"
 import { inProject, placeLabel, type Project, type Worktree } from "@/projects/api"
 import type { FileRead } from "./client"
 import type { GitEntry, GitStatus, Tree, TreeEntry } from "./schema"
 
 export const SHORT_HASH = 7
 export const PICK_WORKTREE = "Pick a project or worktree to browse its files and changes."
-export const OUTSIDE_GIT =
-  "This session runs outside a Git worktree. Pick a project or worktree to browse its files and changes. The session keeps running."
+export const OUTSIDE_PROJECTS =
+  "This session runs outside every listed project. Pick a project or worktree to browse its files and changes. The session keeps running."
 
-export function notInGit(label: string): string {
-  return `${label} is not in a Git repository. Pick a worktree to browse its files and changes.`
+export function notListed(label: string): string {
+  return `${label} is not in a listed project. Pick a project or worktree to browse its files and changes.`
+}
+
+export function notARepository(name: string): string {
+  return `${name} is not a Git repository, so there are no changes to show.`
+}
+
+/** The folder of each project outside git, one object per listing, so a
+ * store selector that answers it stays stable. */
+const folders = new WeakMap<Project, Worktree>()
+
+/** `project` as the workbench browses it: as a folder when it is outside git. */
+export function folderOf(project: Project): Worktree {
+  let folder = folders.get(project)
+  if (!folder) {
+    folder = { id: project.id, root: project.root, branch: null, main: true, sessions: project.sessions, node: project.node, instance: project.instance, folder: true }
+    folders.set(project, folder)
+  }
+  return folder
+}
+
+/** The checkouts of `project`, or the project itself as a folder outside git. */
+export function browsable(project: Project): Worktree[] {
+  return project.worktrees ?? [folderOf(project)]
 }
 
 export type TreeRow = TreeEntry & { label: string; depth: number; parents: string[]; expanded: boolean }
@@ -26,7 +50,7 @@ export type Document = {
 }
 
 export function selectedWorktree(projects: Project[] | null, sessionId: string | null, cwd: string | null, instance?: string): Worktree | null {
-  const worktrees = projects?.flatMap(project => project.worktrees ?? []).filter(tree => instance === undefined || tree.instance === instance) ?? []
+  const worktrees = projects?.flatMap(browsable).filter(tree => instance === undefined || tree.instance === instance) ?? []
   const listed = worktrees.find(tree => sessionId !== null && tree.sessions.some(session => session.id === sessionId))
   if (listed) return listed
   return worktrees.filter(tree => cwd === tree.root || cwd?.startsWith(`${tree.root}/`))
@@ -48,7 +72,7 @@ export function boardWorktree(worktree: Worktree | null, places: { projects: Pro
 export function noWorktreeReason(projects: Project[] | null, sessionId: string | null, cwd: string | null): string | null {
   if (sessionId === null && cwd === null) return PICK_WORKTREE
   if (projects === null) return null
-  return cwd === null || sessionId !== null ? OUTSIDE_GIT : notInGit(placeLabel(cwd, projects))
+  return cwd === null || sessionId !== null ? OUTSIDE_PROJECTS : notListed(placeLabel(cwd, projects))
 }
 
 export function fileLocation(value: string): { path: string; line: number } {
@@ -141,8 +165,4 @@ export function savedDocument(document: Document, contents: string, hash: string
 export function saveFailure(document: Document, error: unknown): Document {
   const conflict = error instanceof Error && "status" in error && error.status === 412
   return { ...document, saving: false, issue: conflict ? "conflict" : document.issue, error: conflict ? null : errorMessage(error) }
-}
-
-export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
