@@ -1,4 +1,5 @@
-const CODE_PARAMETER = "code"
+import { loginCode } from "@/lib/login-code"
+
 const SUPPORTED_PROTOCOLS = ["http:", "https:"]
 
 export const NOT_A_LINK = "Paste the whole sign-in link, starting with http:// or https://"
@@ -16,7 +17,7 @@ export function parsePairingLink(text: string): PairingLink {
   if (!URL.canParse(trimmed)) throw new Error(NOT_A_LINK)
   const url = new URL(trimmed)
   if (!SUPPORTED_PROTOCOLS.includes(url.protocol)) throw new Error(NOT_A_LINK)
-  const code = new URLSearchParams(url.hash.slice(1)).get(CODE_PARAMETER)
+  const code = loginCode(url.hash)
   if (!code) throw new Error(NO_CODE)
   return { origin: url.origin, code }
 }
