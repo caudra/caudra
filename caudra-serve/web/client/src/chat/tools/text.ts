@@ -2,19 +2,18 @@ import type { ToolCallContent } from "@agentclientprotocol/sdk"
 
 import type { ToolOutput } from "@/acp/structured"
 import { isOpen } from "@/chat/calls"
-import { shownCommand } from "@/chat/tools/model"
+import { copyValue, shownCommand } from "@/chat/tools/model"
 import type { ToolCallState } from "@/chat/types"
 
 const PART_SEPARATOR = "\n\n"
 const COMMAND_PROMPT = "$ "
-const JSON_INDENT = 2
 
 function joined(parts: readonly (string | null | undefined)[], separator = "\n"): string | null {
   const kept = parts.filter((part): part is string => !!part)
   return kept.length === 0 ? null : kept.join(separator)
 }
 
-/** What a settled output says as plain text, where a phone shows it as such. */
+/** What a settled output says as plain text, for a client that shows it as such. */
 export function outputText(output: ToolOutput): string | null {
   if ("Plain" in output) return output.Plain.text
   if ("Markdown" in output) return output.Markdown.text
@@ -46,11 +45,6 @@ function contentText(content: readonly ToolCallContent[]): string | null {
   )
 }
 
-function rawText(raw: unknown): string | null {
-  if (raw === undefined || raw === null) return null
-  return typeof raw === "string" ? raw : JSON.stringify(raw, null, JSON_INDENT)
-}
-
 /** What an opened call shows as monospace text: the command it runs, then
  * what it prints while it runs, else its settled output, else what the
  * agent sent of it. */
@@ -58,6 +52,6 @@ export function toolBodyText(call: ToolCallState): string {
   const command = shownCommand(call)
   const output = call.structured?.output
   const settled = output === undefined || "deferred" in output ? null : outputText(output)
-  const printed = isOpen(call.execution) ? call.tail : (settled ?? contentText(call.content) ?? rawText(call.rawOutput))
+  const printed = isOpen(call.execution) ? call.tail : (settled ?? contentText(call.content) ?? copyValue(call.rawOutput))
   return joined([command === null ? null : `${COMMAND_PROMPT}${command}`, printed], PART_SEPARATOR) ?? ""
 }

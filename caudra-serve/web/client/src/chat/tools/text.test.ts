@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test"
 import type { ToolOutput } from "@/acp/structured"
 import type { Execution, ToolCallState } from "@/chat/types"
 
-import { outputText, toolBodyText } from "./tool-text"
+import { outputText, toolBodyText } from "./text"
 
 const COMMAND = "ls -la"
 const STDOUT = "a.txt"
