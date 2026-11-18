@@ -16,7 +16,9 @@ import { SendToSheet, type ShareTarget } from "~/intents/send-to"
 import { SHARE_LIMITS, sharedDraft } from "~/intents/shared-draft"
 import { appShortcuts, recentSessions } from "~/intents/shortcuts"
 import { chatHref, newSessionHref } from "~/navigation/routes"
+import type { ServerConnection } from "~/servers/connection"
 import { nativeNotifier } from "~/servers/notifier"
+import { useServers } from "~/servers/provider"
 import { intents, type SharedContent } from "../../modules/intents"
 
 /** How many of the latest sessions the Send to sheet offers. */
@@ -30,13 +32,13 @@ function appScheme(): string {
 }
 
 /** Keeps the launcher's shortcuts to the latest sessions of the server shown. */
-function useAppShortcuts(store: AppStore | null) {
+function useAppShortcuts(server: ServerConnection | null) {
   useEffect(() => {
     if (!intents) return
     const scheme = appScheme()
     let shown = ""
     const update = (listed: ListedSession[] | null) => {
-      const shortcuts = appShortcuts(listed, scheme)
+      const shortcuts = appShortcuts(server === null ? null : { id: server.id, listed }, scheme)
       const key = JSON.stringify(shortcuts)
       if (key === shown) return
       shown = key
@@ -46,11 +48,11 @@ function useAppShortcuts(store: AppStore | null) {
         console.warn("Caudra could not update its shortcuts", error)
       }
     }
-    update(store?.getState().listed ?? null)
-    return store?.subscribe((state, previous) => {
+    update(server?.store.getState().listed ?? null)
+    return server?.store.subscribe((state, previous) => {
       if (state.listed !== previous.listed) update(state.listed)
     })
-  }, [store])
+  }, [server])
 }
 
 /** Fills the composer `target` names with `shared`, then opens it. */
@@ -95,7 +97,7 @@ function ShareSheet({ store, shared, done }: { store: AppStore; shared: SharedCo
 export function IntentsInbox() {
   const store = useContext(StoreContext)
   const [shared, setShared] = useState<SharedContent | null>(null)
-  useAppShortcuts(store)
+  useAppShortcuts(useServers().active)
 
   useEffect(() => {
     if (!intents) return

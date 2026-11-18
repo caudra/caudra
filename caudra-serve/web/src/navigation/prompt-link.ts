@@ -8,7 +8,7 @@ const SCHEMED = /^([a-z][a-z\d+.-]*):\/\/(.*)$/is
 const WEB_SCHEMES = new Set(["http", "https"])
 const INVALID_SEGMENT = /[/?#\\\u0000-\u001f]/
 const EDGE_SLASHES = /^\/+|\/+$/g
-const LINK_KEYS = ["prompt", "node", "project"] as const
+const LINK_KEYS = ["prompt", "node", "project", "server"] as const
 
 /** A link that opens the new session screen with `prompt` waiting for the
  * session it starts, on `node` and in `project` when it names them. */
@@ -19,12 +19,14 @@ export interface NewSessionLink {
   project?: string
 }
 
-/** A link that opens a session's chat with `prompt` in its composer. */
+/** A link that opens a session's chat with `prompt` in its composer, on
+ * the paired server `server` names when it names one. */
 export interface SessionLink {
   kind: "session"
   node: NodeId
   session: string
   prompt: string
+  server?: string
 }
 
 /** A link that fills a composer. It never sends: the user reads the prompt and sends it. */
@@ -40,6 +42,11 @@ function single(value: string | string[] | undefined): string | undefined {
 /** The prompt a link carries, or "" when it carries none. */
 export function linkedPrompt(params: LinkParams): string {
   return single(params.prompt) ?? ""
+}
+
+/** The paired server a link names, or undefined when it names none. */
+export function linkedServer(params: LinkParams): string | undefined {
+  return single(params.server)?.trim() || undefined
 }
 
 /** What a new session link asks for: its prompt, and its node and project
@@ -103,12 +110,13 @@ export function parsePromptLink(value: string): PromptLink | null {
   const node = nodeIdSchema.safeParse(decoded(match[1]!))
   const session = decoded(match[2]!)
   if (!node.success || session === null) return null
-  return { kind: "session", node: node.data, session, prompt: linkedPrompt(params) }
+  const server = linkedServer(params)
+  return { kind: "session", node: node.data, session, prompt: linkedPrompt(params), ...(server === undefined ? {} : { server }) }
 }
 
 /** The link that opens `link`, under `scheme`. */
 export function promptLinkUrl(link: PromptLink, scheme = PROMPT_LINK_SCHEME): string {
-  const query = Object.entries(link.kind === "new" ? { prompt: link.prompt, node: link.node, project: link.project } : { prompt: link.prompt })
+  const query = Object.entries(link.kind === "new" ? { prompt: link.prompt, node: link.node, project: link.project } : { prompt: link.prompt, server: link.server })
     .filter((entry): entry is [string, string] => entry[1] !== undefined && entry[1] !== "")
     .map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
     .join("&")

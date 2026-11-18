@@ -9,7 +9,7 @@ import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 import { lastPrompt } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
-import { linkedPrompt } from "@/navigation/prompt-link"
+import { linkedPrompt, linkedServer } from "@/navigation/prompt-link"
 import { sessionLabel } from "@/sessions/api"
 import { sessionWritable, useApp, type AppState } from "@/store"
 import { AttentionSeat } from "~/asks/attention"
@@ -19,6 +19,7 @@ import { MediaScopeContext, type MediaScope } from "~/chat/media"
 import { MessageList } from "~/chat/message-list"
 import { Composer } from "~/composer/composer"
 import { PlanChoiceSheet } from "~/composer/plan-choice"
+import { LinkedServer } from "~/intents/linked-server"
 import { useLinkedPrompt } from "~/intents/use-linked-prompt"
 import type { ServerConnection } from "~/servers/connection"
 import { ConnectionNote } from "~/servers/connection-note"
@@ -89,10 +90,12 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
 }
 
 export default function Chat() {
-  const params = useLocalSearchParams<{ node: string; session: string; prompt?: string }>()
+  const params = useLocalSearchParams<{ node: string; session: string; prompt?: string; server?: string }>()
   return (
-    <ServerScreen>
-      {(connection) => <SessionChat connection={connection} node={nodeIdSchema.parse(params.node)} sessionId={params.session} prompt={linkedPrompt(params)} />}
-    </ServerScreen>
+    <LinkedServer server={linkedServer(params)}>
+      <ServerScreen>
+        {(connection) => <SessionChat connection={connection} node={nodeIdSchema.parse(params.node)} sessionId={params.session} prompt={linkedPrompt(params)} />}
+      </ServerScreen>
+    </LinkedServer>
   )
 }

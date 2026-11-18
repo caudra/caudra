@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test"
 
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
-import { linkedPlace, newSessionLink, parsePromptLink, promptLinkUrl, type PromptLink } from "@/navigation/prompt-link"
+import { linkedPlace, linkedServer, newSessionLink, parsePromptLink, promptLinkUrl, type PromptLink } from "@/navigation/prompt-link"
 
 const LINKED = nodeIdSchema.parse("L".repeat(43))
+const SERVER = "srv-7f3a"
 const PROMPT = "Fix the flaky test & explain why: 100% sure?"
 const APP = { id: "p-app", name: "app", root: "/work/app" }
 const DOCS = { id: "p-docs", name: "docs", root: "/work/docs" }
@@ -56,6 +57,8 @@ describe("prompt links", () => {
     { kind: "new", prompt: "line one\nline two" },
     { kind: "session", node: LINKED, session: "s 1", prompt: PROMPT },
     { kind: "session", node: SELF_NODE, session: "s1", prompt: "" },
+    { kind: "session", node: LINKED, session: "s1", prompt: PROMPT, server: SERVER },
+    { kind: "session", node: SELF_NODE, session: "s1", prompt: "", server: SERVER },
   ])("builds a link that reads back the same: %j", (link) => {
     expect(parsePromptLink(promptLinkUrl(link))).toEqual(link)
   })
@@ -63,6 +66,12 @@ describe("prompt links", () => {
   test("builds under the scheme it is given and leaves out what is empty", () => {
     expect(promptLinkUrl({ kind: "new", prompt: "" }, "caudra-debug")).toBe("caudra-debug://new")
     expect(promptLinkUrl({ kind: "session", node: SELF_NODE, session: "s1", prompt: "a b" })).toBe("caudra://n/self/s/s1?prompt=a%20b")
+  })
+
+  test("a session link names its server, and a blank server names none", () => {
+    expect(promptLinkUrl({ kind: "session", node: SELF_NODE, session: "s1", prompt: "", server: SERVER })).toBe(`caudra://n/self/s/s1?server=${SERVER}`)
+    expect(parsePromptLink("caudra://n/self/s/s1?server=%20")).toEqual({ kind: "session", node: SELF_NODE, session: "s1", prompt: "" })
+    expect(linkedServer({ server: [` ${SERVER} `, "other"] })).toBe(SERVER)
   })
 
   test("reads router params, taking the first of repeated values", () => {

@@ -20,14 +20,23 @@ export function recentSessions(listed: readonly ListedSession[], count: number):
   return listed.toSorted((first, second) => updated(second) - updated(first)).slice(0, count)
 }
 
-/** The launcher's shortcuts: New session, then the latest sessions of the server shown, as links under `scheme`. */
-export function appShortcuts(listed: readonly ListedSession[] | null, scheme: string): AppShortcut[] {
+/** The paired server shown, by its id, and the sessions it lists. */
+export interface ShownServer {
+  id: string
+  listed: readonly ListedSession[] | null
+}
+
+/** The launcher's shortcuts: New session, then the latest sessions of the server shown, as links under
+ * `scheme` that name that server, so they never open a session on another. */
+export function appShortcuts(shown: ShownServer | null, scheme: string): AppShortcut[] {
+  const newSession = { id: NEW_SESSION_SHORTCUT, label: NEW_SESSION_LABEL, url: promptLinkUrl({ kind: "new", prompt: "" }, scheme) }
+  if (shown === null) return [newSession]
   return [
-    { id: NEW_SESSION_SHORTCUT, label: NEW_SESSION_LABEL, url: promptLinkUrl({ kind: "new", prompt: "" }, scheme) },
-    ...recentSessions(listed ?? [], SHORTCUT_SESSIONS).map((session) => ({
+    newSession,
+    ...recentSessions(shown.listed ?? [], SHORTCUT_SESSIONS).map((session) => ({
       id: `${SESSION_SHORTCUT_PREFIX}${session.id}`,
       label: sessionLabel(session, null).replace(SPACES, " ").trim() || session.id,
-      url: promptLinkUrl({ kind: "session", node: nodeOf(session), session: session.id, prompt: "" }, scheme),
+      url: promptLinkUrl({ kind: "session", node: nodeOf(session), session: session.id, prompt: "", server: shown.id }, scheme),
     })),
   ]
 }
