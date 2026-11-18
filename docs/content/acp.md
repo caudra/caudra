@@ -565,13 +565,13 @@ Handles identify one snapshot. Live snapshots share a bounded cache of 64 entrie
 
 ### Additional events
 
-`_caudra/event` carries `{sessionId, runId, eventId?, event}`. These notifications go only to opted-in connections. They describe live activity and do not replay after reload.
+`_caudra/event` carries `{sessionId, runId, eventId?, event}`. These notifications go only to opted-in connections. They describe live activity and do not replay after reload, except decisions, as the table says.
 
 | Event | Shape of `event` |
 | --- | --- |
 | Shell live output | `{type: "shellOutput", toolCallId, tail, bytes}`. `tail` replaces the displayed tail and holds at most 64 KiB. `bytes` counts the accumulated text. |
 | Tool annotation and shell ETA changes | `{type: "tool_annotation", id, annotation}`. An empty annotation clears it. |
-| Decision activity | `{type: "decision", feature, mode, outcome, summary, details, anchor, screening?}` or `{type: "decision_pending" \| "decision_settled", feature, anchor, cause?, details?, phase?}`. |
+| Decision activity | `{type: "decision", feature, label, mode, outcome, summary, details, anchor, screening?, chip, tone}` or `{type: "decision_pending" \| "decision_settled", feature, label, anchor, cause?, details?, phase?, chip?, tone?}`. `label` is the feature's configuration key, and `chip` is the TUI's chip text without its `◆` or trailing `…`. `tone` is `shadow`, `acted`, or `loud` on a decision, `pending` on a wait, and `quiet` on a settle whose chip stays. A settle without `chip` removes the wait. When a session loads, each saved decision replays with a `null` `runId` right after the update for the row it belongs to. `_meta.caudra.showDecisions` on new, load, resume, and fork responses carries the session's `ui.show_decisions` from when it opened. |
 | Turn usage | `{type: "turnUsage", usage, costUsd, model, provider}` for each completed model response. The existing prompt response still reports the whole prompted turn. |
 | Side-call usage | `{type: "model_usage", usage, cost, billing, provider, model, purpose, account?}`. |
 | Thinking duration | `{type: "thinkingDuration", messageId, durationMs}` when a live thinking segment ends. |
