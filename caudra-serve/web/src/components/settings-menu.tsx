@@ -1,5 +1,5 @@
 import { useRef } from "react"
-import { KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SettingsIcon } from "lucide-react"
+import { KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SettingsIcon, WebhookIcon } from "lucide-react"
 
 import { EFFECTS, setEffects, useEffects, type Effects } from "@/components/effects"
 import { useShell, type Shell } from "@/components/shell"
@@ -23,19 +23,21 @@ import { useDocsNavigation } from "@/docs/navigation"
 import { SHELL_KEYS } from "@/lib/keybindings"
 import { serverVersion } from "@/lib/server-status"
 import type { PaletteAction } from "@/palette/palette"
-import { useApp } from "@/store"
+import { useApp, webhooksOn } from "@/store"
 
 export const SETTINGS = "Settings"
 const RELEASE_NOTES = "Release notes"
 
-/** What the settings menu does, for the palette. A server out of reach lists no devices or nodes. */
-export function settingsActions(shell: Shell, online: boolean): PaletteAction[] {
+/** What the settings menu does, for the palette. A server out of reach lists no devices or nodes,
+ * and one without messaging no webhooks. */
+export function settingsActions(shell: Shell, online: boolean, webhooks: boolean): PaletteAction[] {
   return [
     ...(online
       ? [
           { id: "devices", label: "Open Devices", run: shell.openDevices },
           { id: "nodes", label: "Open Nodes", run: shell.openNodes },
           { id: "integrations", label: "Open Integrations", run: shell.openIntegrations },
+          ...(webhooks ? [{ id: "webhooks", label: "Open Webhooks", run: shell.openWebhooks }] : []),
         ]
       : []),
     ...THEMES.map(([theme, label]) => ({ id: `theme-${theme}`, label: `Theme: ${label}`, run: () => setTheme(theme) })),
@@ -46,8 +48,9 @@ export function settingsActions(shell: Shell, online: boolean): PaletteAction[] 
 /** The page's settings and the server's administration, behind one button. `iconOnly` is the
  * button of the collapsed sidebar. */
 export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
-  const { openHelp, openDevices, openNodes, openIntegrations } = useShell()
+  const { openHelp, openDevices, openNodes, openIntegrations, openWebhooks } = useShell()
   const online = useApp((state) => state.connection === "online")
+  const webhooks = useApp(webhooksOn)
   const version = useApp(serverVersion)
   const versionNumber = useApp((state) => state.info?.version ?? null)
   const docs = useDocsNavigation()
@@ -134,6 +137,12 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
           <PlugIcon />
           Integrations…
         </DropdownMenuItem>
+        {webhooks && (
+          <DropdownMenuItem disabled={!online} onSelect={opens(openWebhooks)} data-testid="open-webhooks">
+            <WebhookIcon />
+            Webhooks…
+          </DropdownMenuItem>
+        )}
         <DropdownMenuSeparator />
         <DropdownMenuItem
           className="text-xs text-muted-foreground"

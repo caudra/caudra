@@ -24,6 +24,7 @@ export interface Shell {
   openDevices: () => void
   openNodes: () => void
   openIntegrations: () => void
+  openWebhooks: () => void
   openIssues: () => void
 }
 

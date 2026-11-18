@@ -25,6 +25,7 @@ import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/st
 import { createShellSlice, type ShellState } from "@/store/shell"
 import { createStatusSlice, type StatusDeps, type StatusState } from "@/store/status"
 import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/store/terminals"
+import { createWebhooksSlice, type WebhooksState } from "@/store/webhooks"
 
 const DEVTOOLS_NAME = "caudra"
 
@@ -44,11 +45,12 @@ export * from "@/store/sessions"
 export * from "@/store/shell"
 export * from "@/store/status"
 export * from "@/store/terminals"
+export * from "@/store/webhooks"
 
 /** The page's one store: the server connection, the chat over it, the
  * sessions the sidebar lists, the projects and worktrees it groups them
  * under, what each session does, the terminals beside the chat, the
- * browsers signed in, and the nodes linked. */
+ * browsers signed in, the nodes linked, and the hub's webhook tokens. */
 export type AppState = ShellState &
   BoardState &
   BrowserState &
@@ -67,7 +69,8 @@ export type AppState = ShellState &
   IntegrationsState &
   IntelState &
   DocsState &
-  NodesState
+  NodesState &
+  WebhooksState
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
   Pick<SessionsDeps, "tabStorage"> &
@@ -95,17 +98,19 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createIntegrationsSlice(deps.fetch, deps.storage)(...slice),
     ...createIntelSlice(deps.storage)(...slice),
     ...createNodesSlice(deps.fetch, deps.storage)(...slice),
+    ...createWebhooksSlice(deps.fetch, deps.storage)(...slice),
   }), { enabled: import.meta.env?.DEV ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {
     if (state.connection === "online" && previous.connection !== "online") {
       state.resume()
       state.followEvents()
+      void state.refreshWebhooks()
     }
     if (state.statuses !== previous.statuses || state.known !== previous.known || state.cardLinks !== previous.cardLinks) state.linkSavedLaunches()
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopEvents()
       images.clear()
-      store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, search: null })
+      store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, webhooksError: null, search: null })
     }
   })
   return store

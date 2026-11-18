@@ -43,9 +43,10 @@ import {
   type Keybinding,
 } from "@/lib/keybindings"
 import { NodesPanel } from "@/nodes/nodes-panel"
+import { WebhooksPanel } from "@/webhooks/webhooks-panel"
 import { usePanel } from "@/router"
 import type { ListedSession } from "@/sessions/api"
-import { useApp } from "@/store"
+import { useApp, webhooksOn } from "@/store"
 import { undoHistory } from "@/lib/undo"
 import { undoFailed } from "@/lib/toast"
 import { recordVisit } from "@/palette/ranking"
@@ -98,7 +99,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const [creating, setCreating] = useState(false)
   const [newTab, setNewTab] = useState(false)
   const [starting, setStarting] = useState(false)
-  const [sheet, setSheet] = useState<"devices" | "nodes" | "integrations" | "issues" | null>(null)
+  const [sheet, setSheet] = useState<"devices" | "nodes" | "integrations" | "webhooks" | "issues" | null>(null)
   const worktree = useWorktree()
   const boardTree = useBoardWorktree(worktree)
   const openPullRequests = useOpenPullRequests()
@@ -119,6 +120,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       openDevices: () => setSheet("devices"),
       openNodes: () => setSheet("nodes"),
       openIntegrations: () => setSheet("integrations"),
+      openWebhooks: () => setSheet("webhooks"),
       openIssues: () => setSheet("issues"),
     }),
     []
@@ -127,6 +129,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const docs = useDocsNavigation()
   const { toggleSidebar } = useSidebar()
   const online = useApp((state) => state.connection === "online")
+  const webhooks = useApp(webhooksOn)
   const activeGroup = useApp((state) => state.center.activeGroup)
   const openUntitled = useApp((state) => state.openUntitled)
   const shownTab = useApp((state) => activeTab(state.center))
@@ -326,7 +329,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
               { id: "new-file", label: NEW_FILE, run: () => openUntitled(activeGroup) },
               ...(editorShown ? [{ id: "change-language", label: CHANGE_LANGUAGE, run: () => chooseLanguage(shownTab) }] : []),
               ...chatActions,
-              ...settingsActions(shell, online),
+              ...settingsActions(shell, online, webhooks),
               ...(online && boardTree ? [{ id: "open-board", label: "Open board", run: () => openInTab.board(worktreeRefOf(boardTree)) }] : []),
               ...(online ? [{ id: "pull-requests", label: `${requestsNoun.charAt(0).toUpperCase()}${requestsNoun.slice(1)}s`, run: () => openPullRequests(worktree?.remote ? { host: worktree.remote.host, repo: worktree.remote.path } : undefined) }] : []),
               ...(online && integrations && issueConnections(integrations).length > 0 ? [{ id: "issues", label: "Find an issue", run: shell.openIssues }] : []),
@@ -342,6 +345,11 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       <NodesPanel
         open={sheet === "nodes"}
         onOpenChange={(open) => setSheet(open ? "nodes" : null)}
+        onCloseAutoFocus={returnFromSheet}
+      />
+      <WebhooksPanel
+        open={sheet === "webhooks"}
+        onOpenChange={(open) => setSheet(open ? "webhooks" : null)}
         onCloseAutoFocus={returnFromSheet}
       />
       {sheet === "integrations" && <Suspense fallback={null}><IntegrationsDialog open onOpenChange={open => setSheet(open ? "integrations" : null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}

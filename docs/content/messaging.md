@@ -137,6 +137,8 @@ A program that cannot run `caudra`, such as a CI service or a home automation sy
 caudra message tokens create --label nightly-ci --to @ci-watcher --topic 'ci.**'
 ```
 
+In the [web UI](/docs/serve/#web-ui), **Webhooks** in the sidebar's **Settings** menu lists, creates, changes, and revokes the same tokens. It shows a new token's secret and signing key once, in the dialog that creates the token. The menu offers **Webhooks** only while the hub has messaging on.
+
 The token reaches only the messaging names and topic patterns it lists. `POST /api/mail/send` sends to one name, and `POST /api/mail/publish` publishes on one topic:
 
 ```sh
