@@ -11,10 +11,10 @@ import type { Ask, ChatSession, Subagent } from "@/chat/types"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 import { DelegationCard, SHOWN_STEPS } from "./delegation-card"
-import { applyLive, newConversation, type ChildConversation } from "./reconcile"
+import { applyLive, newConversation, type ChildConversation } from "@/chat/children/reconcile"
 import { ParentContext } from "./source"
-import { delegationKey } from "./session"
-import { BRIEF, CHILD_STATES, DELEGATED, DELEGATING, earlierSteps, ENDINGS, GUIDANCE_QUEUED, IN_BACKGROUND, NEEDS_ANSWER, STOPPING, thinkingText, tokensText, toolCountText } from "./words"
+import { delegationKey } from "@/chat/children/session"
+import { BRIEF, CHILD_STATES, DELEGATED, DELEGATING, earlierSteps, ENDINGS, GUIDANCE_QUEUED, IN_BACKGROUND, NEEDS_ANSWER, STOPPING, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
 
 const PARENT = "parent"
 const CHILD = "tsk_find-the-callers"

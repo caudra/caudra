@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { Markdown } from "@/chat/markdown"
+import { Markdown } from "#web/chat/markdown"
 import { createMediaResolver, inspectRemoteMedia, MediaResolver, MEDIA_BUSY, MEDIA_TOO_LARGE, MEDIA_UNAVAILABLE, MEDIA_UNSUPPORTED, TICKET_LIFETIME_MS } from "./remote"
 
 const SOURCE = { kind: "integration", host: "forge.example.test", repo: "team/project" }

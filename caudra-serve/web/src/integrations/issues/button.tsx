@@ -1,5 +1,5 @@
-import { Button } from "@/components/ui/button"
-import { useShell } from "@/components/shell"
+import { Button } from "#web/components/ui/button"
+import { useShell } from "#web/components/shell"
 import { useIntegrations } from "../use-integrations"
 import { issueConnections } from "./model"
 

@@ -1,12 +1,12 @@
 import { useContext, useEffect, useRef, useState } from "react"
 
 import { type DeferredOutput, type OutputPage, toolOutputSchema, toolPreviewSchema, structuredEventSchema } from "@/acp/structured"
-import { BoundedText } from "@/chat/show-more"
-import { JsonTree } from "@/chat/tools/bodies/json-tree"
-import { byteSize, Caption, ExitInHeader } from "@/chat/tools/bodies/kit"
-import { OutputBody } from "@/chat/tools/bodies/output"
+import { BoundedText } from "#web/chat/show-more"
+import { JsonTree } from "#web/chat/tools/bodies/json-tree"
+import { byteSize, Caption, ExitInHeader } from "#web/chat/tools/bodies/kit"
+import { OutputBody } from "#web/chat/tools/bodies/output"
 import { ServicesContext } from "@/chat/transcript"
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 
 const MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 /** How much of the first page a preview reads out. */

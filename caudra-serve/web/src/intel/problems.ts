@@ -1,5 +1,5 @@
 import { pathDiagnostics, type IntelHostState } from "@/store/intel"
-import type { Diagnostic, Diagnostics, Position } from "./schema"
+import type { Diagnostic, Diagnostics, Position } from "@/intel/schema"
 
 export const SEVERITIES = { error: "Error", warning: "Warning", information: "Information", hint: "Hint" } as const
 export type Problem = { path: string; diagnostic: Diagnostic }

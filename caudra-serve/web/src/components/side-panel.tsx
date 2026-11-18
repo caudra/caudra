@@ -2,8 +2,8 @@ import { cn } from "cn"
 import { XIcon } from "lucide-react"
 import { useId, type ComponentProps, type ReactNode } from "react"
 
-import { Button } from "@/components/ui/button"
-import { usePhoneLayout } from "@/hooks/use-mobile"
+import { Button } from "#web/components/ui/button"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
 
 export function SidePanel({ title, description, closeLabel, onClose, className, children, onKeyDown, ...props }: Omit<ComponentProps<"aside">, "title"> & {
   title: ReactNode

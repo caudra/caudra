@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, expect, test } from "bun:test"
 
-import { componentStart, deleteWordOnCtrlW } from "@/lib/word-delete"
+import { componentStart, deleteWordOnCtrlW } from "#web/lib/word-delete"
 
 const MARK = "^"
 const STOPPED_SHORT = "a press stopped somewhere the marks do not"

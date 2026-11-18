@@ -38,10 +38,11 @@ use std::time::{Duration, Instant};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, Hello, Holder, Inventory, InventorySession, Message, Policy,
-    ProcessKind, StatusActivity, StatusSubagent,
+    ProcessKind, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
+use caudra_link::todos::TodoSummary;
 use caudra_link::transport::{Frames, VerifiedLocalFrames};
 use caudra_link::{
     Acceptor, AddressKind, ChannelKind, CloseCode, Driver, HubAddress, HubAuthenticator,
@@ -49,7 +50,7 @@ use caudra_link::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-use caudra_terminal_host::status::{BlockKind, PaneState, PaneSubagent};
+use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
@@ -213,6 +214,7 @@ async fn blocking<T: Send + 'static>(
 
 /// One process of a node with a link open.
 struct Attached {
+    inventoried: bool,
     instance: Locator,
     process_kind: ProcessKind,
     pid: u32,
@@ -242,6 +244,7 @@ enum Carries {
 
 /// A session a node announced, as it last told it.
 struct Announced {
+    title: String,
     holder: Holder,
     pid: u32,
     state: Option<PaneState>,
@@ -723,6 +726,8 @@ impl LinkHub {
                             activity.subagents.iter().map(pane_subagent).collect(),
                             activity.more,
                             activity.shells,
+                            activity.running_shells.iter().map(pane_shell).collect(),
+                            activity.todos.clone(),
                         ),
                         None => status,
                     };
@@ -755,6 +760,22 @@ impl LinkHub {
         (!announced.offline).then_some(announced.state).flatten()
     }
 
+    /// Whether every process on node `node` that tells its sessions told
+    /// them and none of them holds `session` any more. A mail-only link
+    /// tells none.
+    pub(crate) fn session_closed(&self, node: &str, session: SessionId) -> bool {
+        self.linked().get(node).is_some_and(|node| {
+            let mut listing = node
+                .instances
+                .iter()
+                .filter(|instance| instance.carries != Carries::Mail)
+                .peekable();
+            !node.sessions.contains_key(&session)
+                && listing.peek().is_some()
+                && listing.all(|instance| instance.inventoried)
+        })
+    }
+
     /// The sessions announced by processes that share the server's state,
     /// so that they save them in the server's own store.
     pub(crate) fn sharing_state(&self) -> Vec<SessionId> {
@@ -778,6 +799,12 @@ impl LinkHub {
     /// push notifier, which then compares the states it saw.
     pub(crate) async fn alerted(&self) {
         self.changed.alerts().await;
+    }
+
+    /// Wakes as links, their sessions, or their states change, for the
+    /// live notifier.
+    pub(crate) async fn live_changed(&self) {
+        self.changed.live().await;
     }
 
     /// Adds the process `hello` names to node `id`, in place of a link it
@@ -818,6 +845,7 @@ impl LinkHub {
                 .close(CloseCode::Superseded);
         }
         node.instances.push(Attached {
+            inventoried: false,
             instance: hello.instance.clone(),
             process_kind: hello.process_kind.clone(),
             pid: hello.pid,
@@ -908,7 +936,10 @@ impl LinkHub {
                 }) => {
                     self.tell(id, instance, &session, |announced| {
                         announced.state = parse_state(&state);
-                        announced.activity = activity;
+                        announced.activity = activity.map(|mut activity| {
+                            activity.todos = activity.todos.map(TodoSummary::bounded);
+                            activity
+                        });
                     });
                     Ok(())
                 }
@@ -978,12 +1009,13 @@ impl LinkHub {
         };
         let Some(attached) = node
             .instances
-            .iter()
+            .iter_mut()
             .find(|attached| attached.instance == *instance)
             .filter(|attached| attached.carries != Carries::Mail)
         else {
             return;
         };
+        attached.inventoried = true;
         let pid = attached.pid;
         let listed_before = listed(&node.sessions);
         let mut kept: BTreeMap<SessionId, (Option<PaneState>, Option<StatusActivity>, bool)> =
@@ -1013,6 +1045,7 @@ impl LinkHub {
             node.sessions.insert(
                 session,
                 Announced {
+                    title: announced.title,
                     holder: announced.holder,
                     pid,
                     state,
@@ -1206,6 +1239,14 @@ fn pane_subagent(subagent: &StatusSubagent) -> PaneSubagent {
         id: subagent.id.clone(),
         name: subagent.name.clone(),
         started_at_ms: subagent.started_at_ms.0,
+    }
+}
+
+fn pane_shell(shell: &StatusShell) -> PaneShell {
+    PaneShell {
+        call_id: shell.call_id.clone(),
+        subagent: shell.subagent.clone(),
+        task: shell.task.clone(),
     }
 }
 

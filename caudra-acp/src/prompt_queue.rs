@@ -2,7 +2,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use agent_client_protocol_schema::v1::{ContentBlock, Error as AcpError, SessionId};
+use agent_client_protocol_schema::v1::{
+    AgentResponse, ContentBlock, Error as AcpError, PromptResponse, SessionId, StopReason,
+};
 use caudra_agent::session::control::{
     ControlError, QueueAdmission, QueueAttachments, QueueLane, QueueListing, QueuePrompt,
     QueueRequest, QueuedMode, SessionCommand,
@@ -23,7 +25,7 @@ use crate::owner::{Owner, tell};
 use crate::server::Server;
 use crate::session::{SessionState, Submission};
 use crate::translate::prompt_blocks;
-use crate::turn::{Delivery, Prompt, PromptDirective, fresh_message};
+use crate::turn::{Delivery, Prompt, PromptDirective};
 
 pub(crate) const QUEUE_LIST: &str = "_caudra/queue/list";
 pub(crate) const META_QUEUE: &str = "queue";
@@ -432,26 +434,38 @@ impl SessionState {
         &self,
         caller: Caller,
         directive: PromptDirective,
-        blocks: &[ContentBlock],
+        prepare: impl FnOnce(MessageId) -> Result<Submission, AcpError>,
     ) -> Result<(), AcpError> {
-        {
-            let pending = locked(&self.pending);
+        let group = directive.message.unwrap_or_else(MessageId::generate);
+        let submission = prepare(group);
+        let delivery = directive.delivery;
+        let plan_choice = directive.plan_choice;
+        let (submission, controller) = {
+            let mut pending = locked(&self.pending);
+            if let Some(group) = directive.message {
+                if pending.turns.duplicate(group, &caller, &self.outbound) {
+                    return Ok(());
+                }
+                if self.owner.handle().holds_message(group) {
+                    // History remembers the message, not the original ACP outcome or usage.
+                    self.outbound.reply(
+                        caller,
+                        Ok(AgentResponse::PromptResponse(PromptResponse::new(
+                            StopReason::EndTurn,
+                        ))),
+                    );
+                    return Ok(());
+                }
+            }
             if pending.agent_gone {
                 return Err(session_ended());
             }
-            pending.turns.admits(directive.delivery)?;
-        }
-        fresh_message(self.owner.handle(), directive.message, None)?;
-        let group = directive.message.unwrap_or_else(MessageId::generate);
-        let submission = self.submission(blocks, Some(group))?;
-        let delivery = directive.delivery;
-        let plan_choice = directive.plan_choice;
-        let compact = matches!(submission, Submission::Compact);
-        if compact && delivery == Delivery::Steer {
-            return Err(invalid_request(STEER_COMPACT));
-        }
-        let controller = {
-            let mut pending = locked(&self.pending);
+            pending.turns.admits(delivery)?;
+            let submission = submission?;
+            let compact = matches!(submission, Submission::Compact);
+            if compact && delivery == Delivery::Steer {
+                return Err(invalid_request(STEER_COMPACT));
+            }
             let controller = pending.turns.controller(caller.connection, &self.outbound);
             pending.turns.push(Prompt::new(
                 group,
@@ -460,7 +474,7 @@ impl SessionState {
                 controller.clone(),
                 compact,
             ))?;
-            controller
+            (submission, controller)
         };
         let admitting: AdmissionFuture = match submission {
             Submission::Compact => Box::pin(self.owner.command(move |reply| {
@@ -930,6 +944,44 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test_case(Delivery::Start ; "start")]
+    #[test_case(Delivery::Queue ; "queue")]
+    fn a_resend_during_preparation_shares_one_submission(delivery: Delivery) {
+        let mut test = TestServer::with_session();
+        let inputs = AgentQueue::attach(test.session_mut().headless_mut());
+        let (events, _hub) = test.pumped_hub();
+        let state = test.session();
+        let message = MessageId::generate();
+        let directive = || {
+            let mut directive = PromptDirective::of(None).unwrap();
+            directive.message = Some(message);
+            directive.delivery = delivery;
+            directive
+        };
+        let caller = |id| Caller {
+            connection: ConnectionId::TEST,
+            request: RequestId::Number(id),
+        };
+        let blocks = [ContentBlock::from(RUNNING)];
+        state
+            .queue_prompt(caller(PROMPT_ID), directive(), |group| {
+                state.queue_prompt(caller(SECOND_PROMPT_ID), directive(), |id| {
+                    state.submission(&blocks, Some(id))
+                })?;
+                state.submission(&blocks, Some(group))
+            })
+            .unwrap();
+        assert_eq!(inputs.queue.entries().len(), 1);
+        inputs.started_turn(&test, &events, TURN_RUN);
+        events.send(run_event(TURN_RUN, done())).unwrap();
+        let frames = until_answered(&test, &[PROMPT_ID, SECOND_PROMPT_ID]);
+        assert_eq!(answer(&frames, PROMPT_ID)["result"]["stopReason"], END_TURN);
+        assert_eq!(
+            answer(&frames, PROMPT_ID)["result"],
+            answer(&frames, SECOND_PROMPT_ID)["result"]
+        );
     }
 
     /// A prompt a takeover refused after the take put in the held lane still has its

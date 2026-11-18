@@ -4,21 +4,21 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
-import { AppSidebar } from "@/components/app-sidebar"
-import { DrawerToggle, ShellContext, type Shell } from "@/components/shell"
-import { SidebarProvider } from "@/components/ui/sidebar"
-import { TooltipProvider } from "@/components/ui/tooltip"
+import { AppSidebar } from "#web/components/app-sidebar"
+import { DrawerToggle, ShellContext, type Shell } from "#web/components/shell"
+import { SidebarProvider } from "#web/components/ui/sidebar"
+import { TooltipProvider } from "#web/components/ui/tooltip"
 import { EVENTS_PATH, type SessionStatus } from "@/events/stream"
 import { type ListedSession, type SessionPage } from "@/sessions/api"
-import { badgeCount, CARD_DELAY_MS, MAX_BADGE, markerLabel } from "@/sessions/session-rail"
-import { ROW_CARD_DELAY_MS } from "@/sessions/session-row"
-import { ALL_PROJECTS } from "@/projects/project-tree"
-import { ELSEWHERE, SCOPE as SCOPE_WORDS } from "@/projects/scope-picker"
+import { badgeCount, CARD_DELAY_MS, MAX_BADGE, markerLabel } from "#web/sessions/session-rail"
+import { ROW_CARD_DELAY_MS } from "#web/sessions/session-row"
+import { ALL_PROJECTS } from "#web/projects/project-tree"
+import { ELSEWHERE, SCOPE as SCOPE_WORDS } from "#web/projects/scope-picker"
 import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
-import { appRouter } from "@/router"
-import { NO_SESSIONS } from "@/sessions/session-list"
+import { appRouter } from "#web/router"
+import { NO_SESSIONS } from "#web/sessions/session-list"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
-import { drag } from "@/test/touch"
+import { drag } from "#web/test/touch"
 
 const APP = "/work/app"
 const LISTED: ListedSession = { id: "s1", cwd: APP, title: null, name: "fix the build" }
@@ -65,6 +65,7 @@ const SHELL: Shell = {
   newSession: mock(),
   openHelp: mock(),
   openDevices: mock(),
+  openAccounts: mock(),
   openNodes: mock(),
   openIntegrations: mock(),
   openWebhooks: mock(),

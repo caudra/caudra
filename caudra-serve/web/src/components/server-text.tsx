@@ -1,6 +1,6 @@
 import { Fragment } from "react"
 
-import { serverTextSpans } from "@/lib/server-text"
+import { serverTextSpans } from "#web/lib/server-text"
 
 export function ServerText({ message }: { message: string }) {
   return serverTextSpans(message).map(({ text, code }, index) =>

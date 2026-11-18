@@ -10,12 +10,12 @@ import {
 } from "react"
 import { FileTextIcon, ImageIcon } from "lucide-react"
 
-import { useNear } from "@/chat/near"
+import { useNear } from "#web/chat/near"
 import { parseImageCaption } from "./caption"
 import { LOADING_IMAGE, mediaError } from "./client"
 import { useMedia, useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { imageKey, images, readImage } from "./image-store"
-import type { ImageMedia, MediaItem } from "./model"
+import type { ImageMedia, MediaItem } from "@/media/model"
 
 const HtmlPreview = lazy(() => import("./html-preview"))
 const DEFAULT_ASPECT = 4 / 3

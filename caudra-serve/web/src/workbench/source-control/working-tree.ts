@@ -1,7 +1,7 @@
 import { useEffect } from "react"
 
 import type { HostedWorkbench } from "../editors"
-import type { Tree } from "../schema"
+import type { Tree } from "@/workbench/schema"
 
 export const NOT_IN_WORKTREE = "Not in the working tree"
 

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useState } from "react"
 import { useRouter } from "@tanstack/react-router"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
+import { Badge } from "#web/components/ui/badge"
+import { Button } from "#web/components/ui/button"
 import { useApp } from "@/store"
 import { AddToChat, textAttachment } from "../change-requests/add-to-chat"
 import { ExternalLink, IntegrationFailure, IntegrationMarkdown, PersonLabel } from "../parts"
@@ -9,7 +9,7 @@ import { useIntegrationRead } from "../use-read"
 import { issueText } from "./model"
 import { IntegrationContentProvider } from "../content"
 
-const SessionStarter = lazy(() => import("@/sessions/session-starter"))
+const SessionStarter = lazy(() => import("#web/sessions/session-starter"))
 export const ATTACHMENT_REFUSED = "Caudra started the session. The issue is too large to attach, so add a shorter excerpt to its chat."
 
 export function IssueDetailPane({ connection, issueKey, repo, close, onBusyChange }: { connection: string; issueKey: string; repo?: string; close: () => void; onBusyChange: (busy: boolean) => void }) {

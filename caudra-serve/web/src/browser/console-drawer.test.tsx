@@ -2,9 +2,9 @@ import { afterEach, expect, test } from "bun:test"
 import { act, useState } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { ConsoleSheet } from "@/browser/console-drawer"
-import type { ConsoleLine } from "@/browser/console"
-import { drag, settled, type At } from "@/test/touch"
+import { ConsoleSheet } from "#web/browser/console-drawer"
+import type { ConsoleLine } from "#web/browser/console"
+import { drag, settled, type At } from "#web/test/touch"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean

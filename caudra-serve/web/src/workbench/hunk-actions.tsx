@@ -1,13 +1,13 @@
 import { useState } from "react"
 
-import { HUNK_KEYS, hunkLines, keyText } from "@/diff/hunk"
-import { lineCount, type DiffStructure, type HunkRef } from "@/diff/model"
-import type { DiffViewProps } from "@/diff/view"
-import { undoToast } from "@/lib/toast"
-import type { workbenchClient } from "./client"
+import { HUNK_KEYS, hunkLines, keyText } from "#web/diff/hunk"
+import { lineCount, type DiffStructure, type HunkRef } from "#web/diff/model"
+import type { DiffViewProps } from "#web/diff/view"
+import { undoToast } from "#web/lib/toast"
+import type { workbenchClient } from "@/workbench/client"
 import type { ActionDialog } from "./dialogs"
 import { errorMessage } from "@/lib/error-message"
-import type { HunkAction, HunkRequest } from "./schema"
+import type { HunkAction, HunkRequest } from "@/workbench/schema"
 
 export const UNSAVED_HUNK = "Save or undo your edits to this file before you stage, unstage, or revert a hunk of it."
 const LABELS: Record<HunkAction, string> = { stage: "Stage", unstage: "Unstage", revert: "Revert" }

@@ -1,6 +1,6 @@
 import { useContext, useLayoutEffect, useState } from "react"
 
-import { FollowOutput } from "@/chat/follow-output"
+import { FollowOutput } from "#web/chat/follow-output"
 
 /** While `holding`, the element the returned ref is given never gets shorter
  * than the tallest it has been, so a running call's output cannot pull what

@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react"
 import { ExternalLinkIcon } from "lucide-react"
 
-import { Button } from "@/components/ui/button"
-import { ContextMenuItem } from "@/components/ui/context-menu"
-import type { workbenchClient } from "../client"
+import { Button } from "#web/components/ui/button"
+import { ContextMenuItem } from "#web/components/ui/context-menu"
+import type { workbenchClient } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
-import type { CommitDetail } from "../schema"
+import type { CommitDetail } from "@/workbench/schema"
 
 /** How many commits' details each worktree keeps, the most recently read. */
 const MAX_CACHED = 200

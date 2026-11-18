@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { APPEAL, CAP_NOTICE, CONTACT_LABEL, FLOODED_LOG, FOREIGN_CERTIFICATE, KNOWN_NETWORKS, MORE_FOREIGN, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_URL, type ConnectStatus } from "../src/connect/api"
+import { APPEAL, CAP_NOTICE, CONTACT_LABEL, FLOODED_LOG, FOREIGN_CERTIFICATE, KNOWN_NETWORKS, MORE_FOREIGN, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_URL, type ConnectStatus } from "../client/src/connect/api"
 import { openSettings } from "./settings"
 
 const exec = promisify(execFile)

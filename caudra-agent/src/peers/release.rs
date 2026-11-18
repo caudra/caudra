@@ -167,7 +167,7 @@ mod tests {
     fn listed() -> (PeerHost, PeerPresence) {
         let host = PeerHost::listed().unwrap();
         let mut presence = host.show(SessionId::generate()).unwrap();
-        presence.report(PeerStatus::new(PaneState::Idle, Vec::new(), 0));
+        presence.report(PeerStatus::new(PaneState::Idle, Vec::new(), Vec::new()));
         (host, presence)
     }
 

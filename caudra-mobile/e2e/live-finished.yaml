@@ -1,0 +1,15 @@
+appId: ${APP_ID}
+---
+# The unpinned turn ends with its alert and no card; opening the alert sends the queued unfollow.
+- runFlow:
+    file: notification-shade.yaml
+    env:
+      SHADE_TEXT: "Finished its turn"
+- assertNotVisible: "3 of 3 done"
+- tapOn: "Finished its turn"
+- extendedWaitUntil:
+    visible: ${LIVE_DONE}
+    timeout: 30000
+- assertVisible:
+    id: chat
+- assertVisible: "Follow"

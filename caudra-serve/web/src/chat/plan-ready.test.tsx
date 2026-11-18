@@ -3,10 +3,10 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { IMPLEMENT_PLAN_FEATURE, PLAN_READY_TEXTS, SESSION_IMPLEMENT_PLAN } from "@/acp/controls"
-import { PlanReady } from "@/chat/plan-ready"
+import { PlanReady } from "#web/chat/plan-ready"
 import type { PaneState } from "@/events/stream"
 import { StoreContext, type AppStore } from "@/store"
-import { listing, opened, SESSION, until, type OwnerAgent } from "@/test/owner-agent"
+import { listing, opened, SESSION, until, type OwnerAgent } from "#web/test/owner-agent"
 
 const CARD = '[data-testid="plan-ready"]'
 const FRESH = "fresh-session"

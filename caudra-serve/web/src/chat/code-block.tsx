@@ -3,15 +3,15 @@ import { memo, useContext, useEffect, useLayoutEffect, useMemo, useState, type C
 import type { ThemedTokenWithVariants } from "shiki"
 
 import { clipText } from "@/chat/budget"
-import { More } from "@/chat/show-more"
-import { Button } from "@/components/ui/button"
-import { useCopied } from "@/hooks/use-copied"
-import { FollowOutput } from "@/chat/follow-output"
-import { useHighlightNear } from "@/chat/highlight-near"
+import { More } from "#web/chat/show-more"
+import { Button } from "#web/components/ui/button"
+import { useCopied } from "#web/hooks/use-copied"
+import { FollowOutput } from "#web/chat/follow-output"
+import { useHighlightNear } from "#web/chat/highlight-near"
 import { Streaming } from "@/chat/streaming"
-import type { incrementalHighlight } from "@/chat/highlight"
-import { useNestingDepth } from "@/chat/tools/nesting"
-import { cn } from "@/lib/utils"
+import type { incrementalHighlight } from "#web/chat/highlight"
+import { useNestingDepth } from "#web/chat/tools/nesting"
+import { cn } from "#web/lib/utils"
 
 const CodeLine = memo(function CodeLine({ line, number }: { line: ThemedTokenWithVariants[]; number?: number }) {
   return (
@@ -50,7 +50,7 @@ export const CodeBlock = memo(function CodeBlock({
   useEffect(() => {
     if (!near) return
     let current = true
-    void import("@/chat/highlight")
+    void import("#web/chat/highlight")
       .then(async (module) => {
         if (!current) return null
         if (!streaming) return module.highlight(shown, language)

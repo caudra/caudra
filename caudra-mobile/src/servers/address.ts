@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { bestFailure, transportFailure, type ConnectionFailure } from "@/connection/diagnosis"
 
 export const ADDRESSES_PATH = "/api/addresses"
 /** How long a direct or Tailscale address, or the one that last worked, has to answer. */
@@ -53,17 +54,21 @@ export function probeOrder(addresses: readonly Address[], lastWorking: string | 
 }
 
 /**
- * The first of `candidates` that answers `probe` within its time, or null.
+ * The first answering address, or the most useful failure if none answers.
  * Every probe starts at once, so an address further down costs no extra wait
  * once those before it have failed.
  */
 export async function firstReachable(
   candidates: readonly Candidate[],
-  probe: (candidate: Candidate) => Promise<boolean>
-): Promise<string | null> {
-  const outcomes = candidates.map((candidate) => probe(candidate).catch(() => false))
+  probe: (candidate: Candidate) => Promise<ConnectionFailure | null>
+): Promise<{ url: string; failure: null } | { url: null; failure: ConnectionFailure }> {
+  const outcomes = candidates.map((candidate) => probe(candidate).catch(transportFailure))
+  let failure: ConnectionFailure = "unreachable"
   for (const [index, outcome] of outcomes.entries()) {
-    if (await outcome) return candidates[index]!.url
+    const reason = await outcome
+    // Probes send no token. A 401 identifies a candidate, not a revoked device.
+    if (reason === null || reason === "signed-out") return { url: candidates[index]!.url, failure: null }
+    failure = bestFailure(failure, reason)
   }
-  return null
+  return { url: null, failure }
 }

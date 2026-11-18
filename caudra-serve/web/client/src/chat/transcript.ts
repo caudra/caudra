@@ -1,0 +1,131 @@
+import { createContext, useContext, useMemo, useRef, useSyncExternalStore } from "react"
+
+import type { EditRequest, ChangeView } from "@/acp/changes"
+import type { OutputPage } from "@/acp/structured"
+import { isOpen } from "@/chat/calls"
+import { EMPTY_TRANSCRIPT } from "@/chat/reducer"
+import { rowDeriver, type TimelineRow } from "@/chat/timeline"
+import type { ChatItem, ToolCallState, ToolItem, Transcript } from "@/chat/types"
+import { StoreContext } from "@/store"
+
+/** A transcript a view reads piece by piece: each reader hears every change
+ * and draws again only when the piece it picked did. */
+export interface TranscriptSource {
+  subscribe: (heard: () => void) => () => void
+  get: () => Transcript
+}
+
+/** What rows ask of the session around them. It changes only when the
+ * session or what it may do changes, never as its transcript does. */
+export interface ChatServices {
+  showDecisions?: boolean
+  sessionId?: string
+  rootSessionId?: string
+  childConversation?: boolean
+  outputPage?: (id: string, handle: string, offset: number) => Promise<OutputPage>
+  stopChild?: (id: string, kind: "subagent" | "task") => Promise<void>
+  /** One edit's change as the server diffs it, or null where it cannot. */
+  editDiff?: (request: EditRequest) => Promise<ChangeView | null>
+}
+
+const NEVER_CHANGES = () => () => undefined
+const NO_KEYS: readonly string[] = []
+const LIVE_FIELD: keyof ToolCallState = "tail"
+
+const NO_TRANSCRIPT: TranscriptSource = { subscribe: NEVER_CHANGES, get: () => EMPTY_TRANSCRIPT }
+export const TranscriptContext = createContext<TranscriptSource>(NO_TRANSCRIPT)
+export const ServicesContext = createContext<ChatServices>({})
+
+/** A transcript that never changes. */
+export function fixedTranscript(transcript: Transcript): TranscriptSource {
+  return { subscribe: NEVER_CHANGES, get: () => transcript }
+}
+
+/** The transcript of the store's session `sessionId`. */
+export function useSessionTranscript(sessionId: string): TranscriptSource {
+  const store = useContext(StoreContext)!
+  return useMemo(
+    () => ({ subscribe: store.subscribe, get: () => store.getState().sessions[sessionId] ?? EMPTY_TRANSCRIPT }),
+    [store, sessionId]
+  )
+}
+
+/** What `pick` reads of `source`, the same value until `same` says it changed. */
+export function usePicked<T>(source: TranscriptSource, pick: (transcript: Transcript) => T, same: (a: T, b: T) => boolean = Object.is): T {
+  const held = useRef<{ value: T } | null>(null)
+  const read = () => {
+    const next = pick(source.get())
+    if (held.current !== null && same(held.current.value, next)) return held.current.value
+    held.current = { value: next }
+    return next
+  }
+  return useSyncExternalStore(source.subscribe, read, read)
+}
+
+/** What `pick` reads of the transcript around the component. */
+export function useTranscript<T>(pick: (transcript: Transcript) => T, same?: (a: T, b: T) => boolean): T {
+  return usePicked(useContext(TranscriptContext), pick, same)
+}
+
+export function useItem(key: string): ChatItem | undefined {
+  return useTranscript((transcript) => transcript.entities[key])
+}
+
+/** Whether two states of a call differ in more than the tail it prints while it runs. */
+function sameBesideTail(a: ChatItem | undefined, b: ChatItem | undefined): boolean {
+  if (a === b) return true
+  if (a?.type !== "tool" || b?.type !== "tool" || a.early !== b.early || a.decisions !== b.decisions) return false
+  const fields = new Set([...Object.keys(a.call), ...Object.keys(b.call)])
+  fields.delete(LIVE_FIELD)
+  return [...fields].every((field) => a.call[field as keyof ToolCallState] === b.call[field as keyof ToolCallState])
+}
+
+/** The item `key` names, kept as it was while a call's live tail is all that
+ * changed: the window that draws the tail reads it with `useLiveTail`. */
+export function useShownItem(key: string): ChatItem | undefined {
+  return useTranscript((transcript) => transcript.entities[key], sameBesideTail)
+}
+
+/** What the call `key` printed so far, while it is still open. */
+export function useLiveTail(key: string): string {
+  return useTranscript((transcript) => {
+    const item = transcript.entities[key]
+    return item?.type === "tool" && isOpen(item.call.execution) ? (item.call.tail ?? "") : ""
+  })
+}
+
+/** The text of the message `key`, which only the leaf that draws it reads. */
+export function useMessageText(key: string): string {
+  return useTranscript((transcript) => {
+    const item = transcript.entities[key]
+    return item?.type === "message" ? item.text : ""
+  })
+}
+
+/** The calls the subagent `id` made, as item keys. */
+export function useChildCalls(id: string): readonly string[] {
+  return useTranscript((transcript) => transcript.children[id] ?? NO_KEYS)
+}
+
+function sameItems(a: readonly ChatItem[], b: readonly ChatItem[]): boolean {
+  return a.length === b.length && a.every((item, index) => item === b[index])
+}
+
+/** The calls `keys` name, the same array until one of them changes. */
+export function useTools(keys: readonly string[]): readonly ToolItem[] {
+  return useTranscript(
+    (transcript) =>
+      keys.flatMap((key) => {
+        const item = transcript.entities[key]
+        return item?.type === "tool" ? [item] : []
+      }),
+    sameItems
+  )
+}
+
+/** The rows of `source`, the same array until a row is added, removed, or reshaped. */
+export function useRows(source: TranscriptSource): readonly TimelineRow[] {
+  const { showDecisions = true } = useContext(ServicesContext)
+  const derive = useMemo(() => rowDeriver(showDecisions), [source, showDecisions])
+  return usePicked(source, derive)
+}

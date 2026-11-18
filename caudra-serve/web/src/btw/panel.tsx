@@ -11,14 +11,14 @@ import {
   type BtwExchange,
   type BtwStep
 } from "@/btw/reducer"
-import { Markdown } from "@/chat/markdown"
-import { Thinking } from "@/chat/thinking"
-import { SidePanel, SidePanelBody, SidePanelFooter } from "@/components/side-panel"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Textarea } from "@/components/ui/textarea"
-import { useClickOutside } from "@/hooks/use-click-outside"
-import { moveKeyboardTo } from "@/lib/soft-keyboard"
+import { Markdown } from "#web/chat/markdown"
+import { Thinking } from "#web/chat/thinking"
+import { SidePanel, SidePanelBody, SidePanelFooter } from "#web/components/side-panel"
+import { Badge } from "#web/components/ui/badge"
+import { Button } from "#web/components/ui/button"
+import { Textarea } from "#web/components/ui/textarea"
+import { useClickOutside } from "#web/hooks/use-click-outside"
+import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { chatOpenFor, sessionFeatures, useApp } from "@/store"
 import { btwAboutOpen } from "@/store/btw"
 

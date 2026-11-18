@@ -1,6 +1,6 @@
 import { Text } from "@codemirror/state"
 
-import { parseConflicts } from "@/workbench/conflict-markers"
+import { parseConflicts } from "#web/workbench/conflict-markers"
 import type { FileConflict, MergeRegion } from "@/workbench/schema"
 
 /** Past this many line pairs a region is too large to look for a combination in. */

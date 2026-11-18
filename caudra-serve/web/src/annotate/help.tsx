@@ -1,4 +1,4 @@
-import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { EDITOR_KEYS, KEY_GROUPS, MAC, keyLabel, keysOf } from "./keys"
 
 export const HELP_TITLE = "Image editor shortcuts"

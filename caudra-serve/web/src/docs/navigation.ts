@@ -1,7 +1,7 @@
 import { useRouter } from "@tanstack/react-router"
 
 import { placeSearch, type DocsPlace } from "@/docs/address"
-import { usePanel } from "@/router"
+import { usePanel } from "#web/router"
 import { useApp } from "@/store"
 
 /** Moves the Docs panel, and its link with it. */

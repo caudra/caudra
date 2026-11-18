@@ -10,14 +10,14 @@ import {
   RefreshCwIcon
 } from "lucide-react"
 
-import { usePanel } from "@/router"
-import { FollowOutput } from "@/chat/follow-output"
+import { usePanel } from "#web/router"
+import { FollowOutput } from "#web/chat/follow-output"
 import { useMediaTarget } from "./context"
 import { frameTicket, mediaError, mediaRequest } from "./client"
-import { previewLink, type HtmlMedia } from "./model"
-import { mediaUrl } from "./schema"
+import { previewLink, type HtmlMedia } from "@/media/model"
+import { mediaUrl } from "@/media/schema"
 import { frameHeight, frameTheme, FRAME_DEFAULT_HEIGHT } from "./frame-messages"
-import { useCopied } from "@/hooks/use-copied"
+import { useCopied } from "#web/hooks/use-copied"
 
 const RESIZE_CORNER = 24
 

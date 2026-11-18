@@ -1,8 +1,8 @@
 import { useMemo, type ReactNode } from "react"
 
-import { CodeBlock } from "@/chat/code-block"
-import { FileLink, LineLink } from "@/chat/file-link"
-import { Entries, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
+import { CodeBlock } from "#web/chat/code-block"
+import { FileLink, LineLink } from "#web/chat/file-link"
+import { Entries, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 
 /** The inline flag a Rust pattern turns case off with, which JavaScript takes as a flag instead. */
 const IGNORE_CASE = "(?i)"

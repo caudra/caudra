@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react"
 
 import type { Worktree } from "@/projects/api"
-import type { workbenchClient } from "./client"
+import type { workbenchClient } from "@/workbench/client"
 import type { Workbench } from "./use-workbench"
 
 /** A worktree's open files and tree, which its host keeps for the tabs and panels that show them. */

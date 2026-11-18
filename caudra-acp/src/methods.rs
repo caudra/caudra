@@ -51,6 +51,7 @@ const MODES: [(&str, &str); 2] = [(MODE_BUILD, "Build"), (MODE_PLAN, "Plan")];
 pub(crate) const META_FEATURES: &str = "features";
 /// A prompt may carry a PDF as an `application/pdf` blob resource.
 pub(crate) const PROMPT_PDF_FEATURE: &str = "prompt/pdf";
+const PROMPT_RETRY_FEATURE: &str = "promptRetry";
 /// A side question may start a new thread. A session's owner that keeps its
 /// own threads never offers it.
 const BTW_NEW_THREAD_FEATURE: &str = "btw/newThread";
@@ -67,6 +68,9 @@ const TASK_BACKGROUND_FEATURE: &str = "task/background";
 /// one's sessions read as they did.
 pub(crate) const REVERT_AT_FEATURE: &str = "session/revertAt";
 pub(crate) const META_PENDING_REVERT: &str = "pendingRevert";
+/// Whether a structured client draws the decision engine's decisions, as the session's
+/// `[ui] show_decisions` said when it opened.
+const META_SHOW_DECISIONS: &str = "showDecisions";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
 pub(crate) const FEATURES: [&str; 27] = [
@@ -135,6 +139,9 @@ pub(crate) fn session_meta(
         let handle = state.owner.handle();
         caudra[META_GOAL_STATE] = json!(GoalState::read(&handle.goal, handle.autopilot.as_ref()));
     }
+    if client.structured {
+        caudra[META_SHOW_DECISIONS] = json!(state.show_decisions);
+    }
     caudra[META_FEATURES] = json!(features);
     meta
 }
@@ -149,6 +156,7 @@ fn session_features(
     FEATURES
         .into_iter()
         .chain(SESSION_CONTROLS)
+        .chain([PROMPT_RETRY_FEATURE])
         .chain([BTW_NEW_THREAD_FEATURE, BTW_CLARIFY_FEATURE])
         .chain(client.task_queue.then_some(TASK_QUEUE_FEATURE))
         .chain(client.structured.then_some(REVERT_AT_FEATURE))
@@ -156,9 +164,8 @@ fn session_features(
         .chain(client.task_queue.then_some(IMPLEMENT_PLAN_FEATURE))
         .filter(|feature| {
             let requires: &[UnsupportedControl] = match *feature {
-                "queue" | "queue/messageId" | "queue/lanes" | "queue/details" => {
-                    &[UnsupportedControl::Queue]
-                }
+                "queue" | "queue/messageId" | "queue/lanes" | "queue/details"
+                | PROMPT_RETRY_FEATURE => &[UnsupportedControl::Queue],
                 "queue/place" | "queue/send" | "queue/replace" | "queue/content" => {
                     &[UnsupportedControl::Queue, UnsupportedControl::QueuedPrompts]
                 }
@@ -482,6 +489,18 @@ mod tests {
     }
 
     #[test_case(true => true ; "a_host_that_holds_a_prompt_for_it")]
+    #[test_case(false => false ; "a_host_without_queue_control")]
+    fn prompt_retry_is_a_session_feature(queue: bool) -> bool {
+        let test = TestServer::with_session();
+        let capabilities = ControlCapabilities::matching(|capability| {
+            queue || *capability != UnsupportedControl::Queue
+        });
+        let features = session_features(test.session(), &capabilities, &ClientProfile::default());
+        assert!(!FEATURES.contains(&PROMPT_RETRY_FEATURE));
+        features.contains(&PROMPT_RETRY_FEATURE)
+    }
+
+    #[test_case(true => true ; "a_host_that_holds_a_prompt_for_it")]
     #[test_case(false => false ; "a_tab_linked_to_another_host")]
     fn the_plan_choice_feature_follows_the_control(holds_plan_choice: bool) -> bool {
         let test = TestServer::with_session();
@@ -552,6 +571,25 @@ mod tests {
         let meta = session_meta(test.session(), None, &client);
 
         meta[META_NAMESPACE].get(META_PENDING_REVERT).cloned()
+    }
+
+    #[test_case(true, true => Some(json!(true)) ; "a_structured_client_of_a_session_that_shows_them")]
+    #[test_case(true, false => Some(json!(false)) ; "a_structured_client_of_a_session_that_hides_them")]
+    #[test_case(false, true => None ; "a_plain_client_reads_as_before")]
+    fn show_decisions_rides_on_a_structured_clients_session_meta(
+        structured: bool,
+        shown: bool,
+    ) -> Option<Value> {
+        let mut test = TestServer::with_session();
+        test.session_mut().show_decisions = shown;
+        let client = ClientProfile {
+            structured,
+            ..ClientProfile::default()
+        };
+
+        let meta = session_meta(test.session(), None, &client);
+
+        meta[META_NAMESPACE].get(META_SHOW_DECISIONS).cloned()
     }
 
     #[test_case(true, true => true; "structured_owner")]

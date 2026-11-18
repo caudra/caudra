@@ -4,7 +4,7 @@ import * as React from "react"
 import { cn } from "cn"
 import { Tooltip as TooltipPrimitive } from "radix-ui"
 
-import { passOnEscape } from "@/components/ui/escape"
+import { passOnEscape } from "#web/components/ui/escape"
 
 const CLOSED = "closed"
 

@@ -1,4 +1,5 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test"
+import { renderToStaticMarkup } from "react-dom/server"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
@@ -14,15 +15,15 @@ import {
   type OwnerQueue,
   type OwnerQueueItem,
 } from "@/acp/controls"
-import { ACTION_LABELS, COLLAPSE_LABEL, DISMISS_LABEL, MOVE_CHAIN_LIMIT, MOVES_WAIT_TEXT, ROW_MENU_LABEL, sectionHeading } from "@/composer/lanes"
-import { QueueTray, type TrayHandle } from "@/composer/queue-tray"
-import { AREA_ATTRIBUTE } from "@/composer/sortable"
-import { SendButton, SendHints } from "@/composer/send-button"
+import { ACTION_LABELS, EDITING_TEXT, SECTION_NAMES, TOGETHER_LABEL, COLLAPSE_LABEL, DISMISS_LABEL, MOVE_CHAIN_LIMIT, MOVES_WAIT_TEXT, ROW_MENU_LABEL, sectionHeading } from "@/composer/lanes"
+import { QueueTray, type TrayHandle } from "#web/composer/queue-tray"
+import { AREA_ATTRIBUTE } from "#web/composer/sortable"
+import { SendButton, SendHints } from "#web/composer/send-button"
 import { hintText, NEXT_LABEL, SEND_LABEL } from "@/composer/send-keys"
-import { KEEPS_KEYBOARD } from "@/lib/soft-keyboard"
+import { KEEPS_KEYBOARD } from "#web/lib/soft-keyboard"
 import { controlsOf, noticeOf, StoreContext, type AppStore } from "@/store"
-import { FEATURES, listing, opened, placing, REVISION, SESSION, until, type OwnerAgent } from "@/test/owner-agent"
-import { tap, touch } from "@/test/touch"
+import { FEATURES, listing, opened, PHONE, placing, REVISION, SESSION, until, type OwnerAgent } from "#web/test/owner-agent"
+import { tap, touch } from "#web/test/touch"
 
 const ROW = '[data-testid="owner-queued-prompt"]'
 const ANNOUNCEMENT = '[data-testid="queue-announcement"]'
@@ -504,4 +505,26 @@ test.each([
   act(() => root.render(<SendHints replace={replace} />))
 
   expect([...container.querySelectorAll("span")].map((hint) => hint.textContent)).toEqual(actions.map(hintText))
+})
+
+test("the owner's queue shows each lane, who queued each prompt, and an entry open in the TUI", async () => {
+  const [store] = await opened()
+  store.getState().receiveOwnerQueue(SESSION, {
+    revision: REVISION + 1,
+    delivery: "batch",
+    items: [
+      { id: 1, messageId: "m1", lane: "steer", controller: { id: "c1", label: PHONE }, summary: "use the cache", editing: false },
+      { id: 2, messageId: "m2", lane: "queue", controller: null, summary: "then the docs", editing: false },
+      { id: 3, messageId: null, lane: "held", controller: null, summary: "later", editing: true },
+    ],
+  })
+
+  store.getInitialState = store.getState
+  const html = renderToStaticMarkup(
+    <StoreContext.Provider value={store}><QueueTray sessionId={SESSION} returnFocus={() => undefined} /></StoreContext.Provider>
+  )
+
+  for (const shown of [SECTION_NAMES.guide, SECTION_NAMES.next, SECTION_NAMES.held, PHONE, EDITING_TEXT, TOGETHER_LABEL, 'aria-pressed="true"']) {
+    expect(html).toContain(shown)
+  }
 })

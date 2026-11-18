@@ -1,4 +1,4 @@
-import type { DocumentSymbol, Position } from "./schema"
+import type { DocumentSymbol, Position } from "@/intel/schema"
 import { comparePosition } from "./problems"
 
 export function flattenSymbols(symbols: DocumentSymbol[], depth = 0): { symbol: DocumentSymbol; depth: number }[] {

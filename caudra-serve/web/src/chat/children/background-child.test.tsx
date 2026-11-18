@@ -6,10 +6,10 @@ import { emptySession } from "@/chat/reducer"
 import type { Readiness, Subagent } from "@/chat/types"
 import { BACKGROUND_FEATURE, type BackgroundAnswer } from "@/orchestration/model"
 import { createAppStore, StoreContext } from "@/store"
-import { listing, opened, SESSION, until } from "@/test/owner-agent"
+import { listing, opened, SESSION, until } from "#web/test/owner-agent"
 
 import { BackgroundChild } from "./background-child"
-import { BACKGROUND_CHILD, BACKGROUND_FAILED, BACKGROUND_WHILE_STOPPING, BACKGROUNDING_CHILD, CHILD_STATES, ENDINGS, notRunningText } from "./words"
+import { BACKGROUND_CHILD, BACKGROUND_FAILED, BACKGROUND_WHILE_STOPPING, BACKGROUNDING_CHILD, CHILD_STATES, ENDINGS, notRunningText } from "@/chat/children/words"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 

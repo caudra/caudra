@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
-import { DETECT_LANGUAGE_PATH, guessable, guessLanguage, MAX_GUESS_BYTES } from "@/workbench/guess"
-import { named } from "@/workbench/language"
+import { DETECT_LANGUAGE_PATH, guessable, guessLanguage, MAX_GUESS_BYTES } from "#web/workbench/guess"
+import { named } from "#web/workbench/language"
 
 const LINE = "value = compute(first, second, third)"
 const STORAGE = { getItem: () => null, setItem: () => {}, removeItem: () => {} }

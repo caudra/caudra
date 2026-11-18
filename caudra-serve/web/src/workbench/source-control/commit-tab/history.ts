@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 
-import type { GraphSource } from "../../schema"
+import type { GraphSource } from "@/workbench/schema"
 import type { Client } from "../commit-detail"
 import { ALL_SOURCE } from "../graph/graph-source"
 import { MAX_SEEK_PAGES, PAGE } from "../graph/use-graph"

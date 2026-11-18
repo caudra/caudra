@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { DEFAULT_LAYOUT, draggedWidths, panelSearch, readLayout, saveLayout, type PanelSearch } from "@/lib/layout"
+import { DEFAULT_LAYOUT, draggedWidths, panelSearch, readLayout, saveLayout, type PanelSearch } from "#web/lib/layout"
 
 test("deep links accept only known panels and bounded string selections", () => {
   expect(panelSearch({ panel: "files", file: "src/main.ts", cwd: "/untrusted" })).toEqual({ panel: "files", file: "src/main.ts" })

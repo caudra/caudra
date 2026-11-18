@@ -1,4 +1,4 @@
-import { byteSize } from "@/chat/tools/bodies/kit"
+import { byteSize } from "#web/chat/tools/bodies/kit"
 import type { MailToken, NewMailToken, TokenChange, TokenPolicy, TokenSettings } from "@/webhooks/api"
 
 const MIB = 1024 * 1024

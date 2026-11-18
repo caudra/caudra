@@ -2,9 +2,9 @@ import { expect, test } from "bun:test"
 import type { ReactNode } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
-import { SidebarProvider } from "@/components/ui/sidebar"
+import { SidebarProvider } from "#web/components/ui/sidebar"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
-import { IN_TERMINAL, SessionHolder, shellsLabel, subagentsLabel } from "@/status/session-status"
+import { IN_TERMINAL, SessionHolder, shellsLabel, subagentsLabel } from "#web/status/session-status"
 import type { PaneState, SessionStatus as Status } from "@/events/stream"
 import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
 

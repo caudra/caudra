@@ -1,6 +1,6 @@
 import { createElement, type ReactNode } from "react"
 
-import type { AskSeat } from "@/chat/ask-actions"
+import type { AskSeat } from "#web/chat/ask-actions"
 import { emptySession, reduce } from "@/chat/reducer"
 import type { Ask, ChatEvent, ChatSession } from "@/chat/types"
 import { createAppStore, StoreContext, type AppStore } from "@/store"

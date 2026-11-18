@@ -1,6 +1,6 @@
 import { useEffect } from "react"
 import { activeTab } from "@/center/model"
-import { dispatchKey, editorContext, keyContext } from "@/lib/keybindings"
+import { dispatchKey, editorContext, keyContext } from "#web/lib/keybindings"
 import { useApp } from "@/store"
 
 export function useIntelKeys() {

@@ -1,4 +1,4 @@
-import { ProjectTree } from "@/projects/project-tree"
+import { ProjectTree } from "#web/projects/project-tree"
 
 /** Every machine's projects and worktrees, where the page has no worktree to show. */
 export function WorktreeChoice() {

@@ -1,6 +1,6 @@
 import { useRef, type MouseEvent, type PointerEvent } from "react"
 
-import { SLOP_PX, type Point } from "@/lib/edge-swipe"
+import { SLOP_PX, type Point } from "#web/lib/edge-swipe"
 
 export const SETTLE_EASING = "cubic-bezier(0.32, 0.72, 0, 1)"
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"]'

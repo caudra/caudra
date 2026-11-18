@@ -4,7 +4,7 @@ import { act, createElement } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
-import { DENSITY_KEY, foldsAway, setDensity, standsOut, useDensity, type Density } from "@/chat/density"
+import { DENSITY_KEY, foldsAway, setDensity, standsOut, useDensity, type Density } from "#web/chat/density"
 import { toolKey } from "@/chat/draft"
 import { chatStory, chunk, effects, given, message, model, says, SELF, selfReady, SESSION, type ChatStep } from "@/chat/machine/fixtures"
 import type { ChatModel } from "@/chat/machine/model"

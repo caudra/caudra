@@ -1,9 +1,9 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 
 import type { CenterTab } from "@/center/model"
-import { leaveNeedsAsking, useLeaveGuard } from "@/components/leave-guard"
+import { leaveNeedsAsking, useLeaveGuard } from "#web/components/leave-guard"
 import { EMPTY_DRAFT } from "@/composer/draft"
 import { SELF_NODE } from "@/lib/node"
 import { StoreContext, type AppStore } from "@/store"
@@ -61,7 +61,8 @@ test.each([
 
 test("the guard has the browser ask before an unload that would lose work, and only then", async () => {
   let shown = state()
-  const store = { getState: () => shown } as unknown as AppStore
+  const flush = mock(() => {})
+  const store = { getState: () => ({ ...shown, untitled: { flush } }) } as unknown as AppStore
   function Guard() {
     useLeaveGuard()
     return null
@@ -83,7 +84,10 @@ test("the guard has the browser ask before an unload that would lose work, and o
   const calm = unload()
   shown = state({ tabs: [TERMINAL] })
   const asked = unload()
+  window.dispatchEvent(new Event("pagehide"))
   act(() => root.unmount())
+  window.dispatchEvent(new Event("pagehide"))
 
+  expect(flush).toHaveBeenCalledTimes(1)
   expect([calm, asked, unload()]).toEqual([false, true, false])
 })

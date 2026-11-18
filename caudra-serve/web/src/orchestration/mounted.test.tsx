@@ -14,7 +14,7 @@ import { FROM_AGENT_TEXT, GUIDANCE_RETURNED_TEXT } from "@/composer/task-lanes"
 import { createAppStore, returnedOf, StoreContext, type AppState, type StoreDeps } from "@/store"
 import { Guide } from "./guide"
 import { Transcript } from "./transcript"
-import { TRANSCRIPT_FEATURE, TRANSCRIPT_TAIL_FEATURE, type TranscriptPosition } from "./model"
+import { TRANSCRIPT_FEATURE, TRANSCRIPT_TAIL_FEATURE, type TranscriptPosition } from "@/orchestration/model"
 
 const SESSION = "parent"
 const HALF_WRITTEN = "Also check"

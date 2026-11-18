@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test"
 import { createAppStore } from "@/store"
 import { emptyIntelHost, pathDiagnostics, putDiagnostics } from "@/store/intel"
-import { AUTO_COMPLETION_KEY, INTEL_KEY } from "./settings"
-import type { Diagnostics } from "./schema"
+import { AUTO_COMPLETION_KEY, INTEL_KEY } from "@/intel/settings"
+import type { Diagnostics } from "@/intel/schema"
 
 const PATH = "__proto__"
 const REPORT: Diagnostics = { path: PATH, scope: "disk", items: [], truncated: false }

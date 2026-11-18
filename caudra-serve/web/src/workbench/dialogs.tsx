@@ -1,8 +1,8 @@
 import { useState, type ReactNode } from "react"
 
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
+import { Button } from "#web/components/ui/button"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { Input } from "#web/components/ui/input"
 import { errorMessage } from "@/lib/error-message"
 
 export type ActionDialog = {

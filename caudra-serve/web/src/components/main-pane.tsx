@@ -1,12 +1,12 @@
 import { lazy, Suspense, type ReactNode } from "react"
 import type { ChatPlacement } from "@/center/model"
-import { ServerText } from "@/components/server-text"
-import { NEW_SESSION } from "@/components/shell"
+import { ServerText } from "#web/components/server-text"
+import { NEW_SESSION } from "#web/components/shell"
 import type { NodeId } from "@/lib/node"
-import { serverSummary } from "@/lib/server-status"
+import { serverSummary } from "#web/lib/server-status"
 import { useApp } from "@/store"
 
-const SessionStarter = lazy(() => import("@/sessions/session-starter"))
+const SessionStarter = lazy(() => import("#web/sessions/session-starter"))
 
 const SIGN_IN =
   "Run `caudra serve` and open the link it prints to sign in. On another device, open a link `caudra serve pair` prints."

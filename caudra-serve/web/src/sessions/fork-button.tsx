@@ -1,5 +1,5 @@
 import { XIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import { controlsOf, useApp } from "@/store"
 
 /** What the owner warned of when it forked this session, until dismissed. */

@@ -63,20 +63,20 @@ import {
   type QueueMode,
   type QueueMove,
 } from "@/composer/lanes"
-import { AREA_ATTRIBUTE, ROW_ATTRIBUTE, SECTION_ATTRIBUTE, useQueueDrag } from "@/composer/sortable"
-import { focusDropped, useAnnouncer } from "@/composer/use-announcer"
-import { Button } from "@/components/ui/button"
+import { AREA_ATTRIBUTE, ROW_ATTRIBUTE, SECTION_ATTRIBUTE, useQueueDrag } from "#web/composer/sortable"
+import { focusDropped, useAnnouncer } from "#web/composer/use-announcer"
+import { Button } from "#web/components/ui/button"
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuShortcut,
   DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
-import { selectedMode } from "@/controls/model"
-import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
-import { useSmallScreen } from "@/hooks/use-mobile"
-import { isTextField } from "@/lib/soft-keyboard"
+} from "#web/components/ui/dropdown-menu"
+import { selectedMode } from "#web/controls/model"
+import { Sheet, SheetContent, SheetTitle } from "#web/components/ui/sheet"
+import { useSmallScreen } from "#web/hooks/use-mobile"
+import { isTextField } from "#web/lib/soft-keyboard"
 import { chatOpenFor, controlsOf, movesFull, noticeOf, sessionFeatures, shownQueue, StoreContext, useApp } from "@/store"
 
 const CHANGE_FAILED = "Could not update the queue."

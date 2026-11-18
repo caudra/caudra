@@ -1,11 +1,11 @@
 import type { ComponentProps } from "react"
 
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import { BACKGROUND_FEATURE, type BackgroundAnswer } from "@/orchestration/model"
 import { sessionFeatures, useApp, type AppState } from "@/store"
 
-import { taskEndWord } from "./session"
-import { BACKGROUND_CHILD, BACKGROUND_FAILED, BACKGROUND_WHILE_STOPPING, BACKGROUNDING_CHILD, notRunningText } from "./words"
+import { taskEndWord } from "@/chat/children/session"
+import { BACKGROUND_CHILD, BACKGROUND_FAILED, BACKGROUND_WHILE_STOPPING, BACKGROUNDING_CHILD, notRunningText } from "@/chat/children/words"
 
 /** Whether `sessionId` offers to move its child `subagentId` to the
  * background: the session takes requests and lists the feature, and the

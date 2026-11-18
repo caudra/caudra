@@ -4,7 +4,7 @@ import {
   type TranscriptPage,
   type TranscriptPosition,
   type TranscriptSaved
-} from "./model"
+} from "@/orchestration/model"
 
 const MISSING_PAGING = "The server omitted transcript paging details. Update Caudra on the server."
 

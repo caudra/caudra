@@ -22,6 +22,7 @@ use thiserror::Error;
 use crate::{
     CloseCode, HubAddress, LinkError, PublicIdentity, PublicKey, Result, WIRE_VERSION,
     identity::{Locator, random_id},
+    todos::TodoSummary,
 };
 
 pub const MAX_CONTROL_MESSAGE: usize = 16 * 1024;
@@ -271,13 +272,32 @@ pub struct StatusSubagent {
     pub started_at_ms: Counter,
 }
 
+/// A shell command a session runs, by the tool call that started it, as a
+/// status tells it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusShell {
+    pub call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+}
+
 /// What a session runs beside its state: the subagents it lists, oldest
-/// first, how many more it runs, and its shell commands still running.
+/// first, how many more it runs, how many shell commands it runs, the newest
+/// of those it lists, oldest first, and its todo list. Nodes before the shell
+/// list send none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusActivity {
     pub subagents: Vec<StatusSubagent>,
     pub more: usize,
     pub shells: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_shells: Vec<StatusShell>,
+    /// Absent from a node too old to tell it, and where the agent never
+    /// wrote a list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todos: Option<TodoSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

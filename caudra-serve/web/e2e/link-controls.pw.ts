@@ -8,7 +8,7 @@ import { lastLogged, loggedSince } from "./actions"
 import { checkMachineChip } from "./menus"
 import { trayRows } from "./queue"
 import { heldBy, startTui, watchLinkStatuses } from "./tui"
-import { instanceKey } from "../src/nodes/routing"
+import { instanceKey } from "../client/src/nodes/routing"
 import { HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
 
 const exec = promisify(execFile)

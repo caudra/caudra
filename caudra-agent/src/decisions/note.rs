@@ -5,6 +5,7 @@ use caudra_storage::engine_decisions::{
     StoredDecisionAnchor, StoredDecisionOutcome, StoredEngineDecision,
 };
 use serde::{Serialize, Serializer};
+use serde_json::Value;
 
 use super::{DecisionFeature, Decisions, ScreeningVerdict, candidate_text};
 use crate::{AgentEvent, EventSender};
@@ -135,6 +136,23 @@ impl DecisionNote {
             },
             screening: self.screening.map(|verdict| verdict.as_str().to_owned()),
         }
+    }
+
+    /// The note `row` was stored from, unless this build cannot name its
+    /// feature or mode.
+    pub fn from_stored(row: &StoredEngineDecision) -> Option<Self> {
+        Some(Self {
+            feature: DecisionFeature::from_name(&row.feature)?,
+            mode: serde_json::from_value(Value::from(row.mode.as_str())).ok()?,
+            outcome: row.outcome.into(),
+            summary: row.summary.clone(),
+            details: row.details.clone(),
+            anchor: match &row.anchor {
+                StoredDecisionAnchor::History(len) => NoteAnchor::History(*len),
+                StoredDecisionAnchor::Tool(id) => NoteAnchor::Tool(id.clone()),
+            },
+            screening: row.screening.as_deref().and_then(ScreeningVerdict::parse),
+        })
     }
 }
 
@@ -620,6 +638,7 @@ mod tests {
             }
         );
         assert_eq!(NoteOutcome::from(stored.outcome), note.outcome);
+        assert_eq!(DecisionNote::from_stored(&stored), Some(note));
     }
 
     fn sink_for(mode: FeatureMode) -> (NoteSink, Decisions, Receiver<Envelope>, TempDir) {

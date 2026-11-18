@@ -8,7 +8,7 @@ import {
   reloadIfStale,
   servedBuild,
   type StaleBuildDeps,
-} from "@/lib/stale-build"
+} from "#web/lib/stale-build"
 
 const PAGE_BUILD = "a".repeat(64)
 const NEW_BUILD = "b".repeat(64)

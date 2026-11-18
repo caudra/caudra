@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 
-import type { workbenchClient } from "../client"
+import type { workbenchClient } from "@/workbench/client"
 import type { HostedWorkbench } from "../editors"
 import { errorMessage } from "@/lib/error-message"
-import type { GitRefs, Stash } from "../schema"
+import type { GitRefs, Stash } from "@/workbench/schema"
 import type { Batch } from "../use-workbench"
 import { keyOf } from "../use-worktree"
 import type { Sync } from "./model"

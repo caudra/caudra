@@ -2,9 +2,9 @@ import { describe, expect, test } from "bun:test"
 import type { CreateElicitationRequest, ElicitationSchema, RequestPermissionRequest } from "@agentclientprotocol/sdk"
 import { renderToStaticMarkup } from "react-dom/server"
 
-import { FormCard, PermissionCard } from "@/chat/ask-card"
+import { FormCard, PermissionCard } from "#web/chat/ask-card"
 import type { Ask } from "@/chat/types"
-import { LONE_SEAT, seated } from "@/test/seat"
+import { LONE_SEAT, seated } from "#web/test/seat"
 
 /** The `session/request_permission` frames `caudra serve` sent in Ask mode for
  * a file edit and a file write outside the project and a deleting shell

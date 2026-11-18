@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
-import type { SearchLink } from "@/lib/layout"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { Input } from "#web/components/ui/input"
+import type { SearchLink } from "#web/lib/layout"
 import type { Worktree } from "@/projects/api"
-import { sendSearch } from "./client"
+import { sendSearch } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
 import { useOpenInTab } from "./open"
 import { Replacements } from "./replace"
-import type { SearchRequest, WorkbenchEvent } from "./schema"
+import type { SearchRequest, WorkbenchEvent } from "@/workbench/schema"
 import { keyOf, useNoWorktreeReason, useWorkbenchClient, useWorktree, worktreeRefOf } from "./use-worktree"
 import { WorktreeChoice } from "./worktree-choice"
 import "./workbench.css"
@@ -96,7 +96,7 @@ function Picker({ worktree, kind, link = {}, close, busy, setBusy }: { worktree:
           flush()
           setPhase(event.truncated ? "Result limit reached. Narrow your search." : event.cancelled ? "Search cancelled" : "Search complete")
         } else if (event.type === "error") { setError(event.error); setPhase("Search failed") }
-      }).then(next => {
+      }, window.location.origin).then(next => {
         connection = next
         socket.current = next
         if (disposed) { next.close(); return }

@@ -7,14 +7,14 @@ import {
   DialogDescription,
   DialogHeader,
   DialogTitle,
-} from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
+} from "#web/components/ui/dialog"
+import { Input } from "#web/components/ui/input"
 import { docsApi, hitPlace, hitTitle, PALETTE_HITS, type DocsHit } from "@/docs/api"
-import { useDocsNavigation } from "@/docs/navigation"
+import { useDocsNavigation } from "#web/docs/navigation"
 import { SELF_NODE } from "@/lib/node"
-import { rankSessions, readVisits } from "@/palette/ranking"
+import { rankSessions, readVisits } from "#web/palette/ranking"
 import { checkouts } from "@/projects/api"
-import { usePick } from "@/projects/project-tree"
+import { usePick } from "#web/projects/project-tree"
 import {
   sessionsApi,
   type ListedSession,
@@ -22,14 +22,14 @@ import {
   type SessionMatch,
   type SessionSearch,
 } from "@/sessions/api"
-import { INDEXING, Snippet } from "@/sessions/session-list"
+import { INDEXING, Snippet } from "#web/sessions/session-list"
 import { everyProject, useApp } from "@/store"
-import { useOpenInTab } from "@/workbench/open"
-import { useWorkbenchClient, useWorktree, worktreeRefOf } from "@/workbench/use-worktree"
+import { useOpenInTab } from "#web/workbench/open"
+import { useWorkbenchClient, useWorktree, worktreeRefOf } from "#web/workbench/use-worktree"
 import { activeTab, worktreeKey } from "@/center/model"
-import { intelRuntime } from "@/intel/runtime"
-import { searchSymbols, symbolQuery } from "@/intel/symbol-search"
-import { exactnessLabel } from "@/intel/completion"
+import { intelRuntime } from "#web/intel/runtime"
+import { searchSymbols, symbolQuery } from "#web/intel/symbol-search"
+import { exactnessLabel } from "#web/intel/completion"
 import type { Symbol } from "@/intel/schema"
 
 const SEARCH_DELAY = 180

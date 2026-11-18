@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react"
 import { z } from "zod"
-import { useNear } from "@/chat/near"
+import { useNear } from "#web/chat/near"
 import { DEVICE_TOKEN } from "@/store/shell"
 
 export const MEDIA_UNAVAILABLE = "Media unavailable"

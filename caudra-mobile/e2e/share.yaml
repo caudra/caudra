@@ -1,0 +1,43 @@
+appId: ${APP_ID}
+---
+# scripts/e2e.ts shares SHARE_TEXT just before this flow, as another app would:
+#   adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT <text> <app id>
+- extendedWaitUntil:
+    visible:
+      id: send-to
+    timeout: 30000
+- assertVisible: ${SHARE_TEXT}
+- tapOn:
+    id: share-session-${SESSION_ID}
+- extendedWaitUntil:
+    visible:
+      id: prompt
+      text: .*${SHARE_TEXT}.*
+    timeout: 30000
+- back
+- extendedWaitUntil:
+    visible:
+      id: sessions
+    timeout: 30000
+# A launcher shortcut opens the same kind of link as this one.
+- openLink: ${PROMPT_LINK}
+- extendedWaitUntil:
+    visible:
+      id: new-session-draft
+    timeout: 30000
+- assertVisible: ${LINK_PROMPT}
+- extendedWaitUntil:
+    visible:
+      id: start-session
+      enabled: true
+    timeout: 30000
+- tapOn:
+    id: start-session
+- extendedWaitUntil:
+    visible:
+      id: prompt
+      text: ${LINK_PROMPT}
+    timeout: 30000
+- back
+- assertVisible:
+    id: sessions

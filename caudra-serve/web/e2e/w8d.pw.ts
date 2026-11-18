@@ -6,8 +6,8 @@ import { promisify } from "node:util"
 
 import { BTW_ANSWER, BTW_FOLLOWUP, BTW_FOLLOWUP_ANSWER, BTW_HOLD, BTW_HOLD_TEXT, BTW_QUESTION, BTW_THOUGHT_BODY, BTW_THOUGHT_TITLE, W8D_PROMPT, W8D_REPLY, W8D_SHELL_PROMPT, W8D_SHELL_REPLY } from "./model"
 import { chatAction, clickOutside } from "./menus"
-import { BTW_STOPPED } from "../src/btw/reducer"
-import { thoughtHeader } from "../src/chat/reasoning-summary"
+import { BTW_STOPPED } from "../client/src/btw/reducer"
+import { thoughtHeader } from "../client/src/chat/reasoning-summary"
 import { ABOUT_CHANGES, unreportedEditsExplanation } from "../src/changes/tree"
 import { startSession } from "./actions"
 

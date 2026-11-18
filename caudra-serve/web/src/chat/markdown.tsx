@@ -20,22 +20,22 @@ import { ImageIcon } from "lucide-react"
 import ReactMarkdown, { type Components, type ExtraProps, type Options } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import remarkMath from "remark-math"
-import { CodeBlock } from "@/chat/code-block"
+import { CodeBlock } from "#web/chat/code-block"
 
 import { clipText } from "@/chat/budget"
-import { DocsLinks, followDocsLink } from "@/docs/links"
-import { FollowOutput } from "@/chat/follow-output"
+import { DocsLinks, followDocsLink } from "#web/docs/links"
+import { FollowOutput } from "#web/chat/follow-output"
 import { mathDelimiters, remarkMathGuards } from "@/chat/math-syntax"
 import { linkable, markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
 import { Streaming } from "@/chat/streaming"
-import { More } from "@/chat/show-more"
-import { rehypeTaskStates } from "@/chat/task-states"
-import { cn } from "@/lib/utils"
-import { useMediaCwd, useMediaTarget } from "@/media/context"
+import { More } from "#web/chat/show-more"
+import { rehypeTaskStates } from "#web/chat/task-states"
+import { cn } from "#web/lib/utils"
+import { useMediaCwd, useMediaTarget } from "#web/media/context"
 import { markdownImagePath } from "@/media/model"
-import { ImageThumbnail } from "@/media/row"
-import { MediaResolver, RemoteImage, RemoteVideo } from "@/media/remote"
-import "@/chat/streaming.css"
+import { ImageThumbnail } from "#web/media/row"
+import { MediaResolver, RemoteImage, RemoteVideo } from "#web/media/remote"
+import "#web/chat/streaming.css"
 
 export { markdownBlocks } from "@/chat/markdown-blocks"
 
@@ -46,9 +46,9 @@ export const LINK_STYLE = "text-primary underline underline-offset-2"
 export const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkMathGuards]
 const DOCUMENT_PLUGINS = [remarkGfm]
 const DOCUMENT_REHYPE_PLUGINS = [rehypeTaskStates]
-const Diagram = lazy(() => import("@/chat/mermaid"))
-const MathText = lazy(() => import("@/chat/math"))
-const HtmlMarkdown = lazy(() => import("@/chat/html-markdown"))
+const Diagram = lazy(() => import("#web/chat/mermaid"))
+const MathText = lazy(() => import("#web/chat/math"))
+const HtmlMarkdown = lazy(() => import("#web/chat/html-markdown"))
 
 function Pre({ children }: { children?: ReactNode }) {
   const streaming = useContext(Streaming)

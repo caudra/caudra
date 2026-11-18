@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { nodeIdSchema, nodePrefix } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { createAppStore, StoreContext } from "@/store"
-import type { workbenchClient } from "./client"
+import type { workbenchClient } from "@/workbench/client"
 import golden from "./fixtures/golden.json"
 import { useWorkbenchClient } from "./use-worktree"
 

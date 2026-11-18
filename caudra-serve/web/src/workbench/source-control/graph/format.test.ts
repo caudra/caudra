@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { REQUEST } from "@/integrations/testing"
+import { REQUEST } from "#web/integrations/testing"
 import {
   baseText, commitCount, fetchedText, isMerged, labelTitle, requestTitle, MAX_DIVERGENCE, NO_REF_STATES, refLabels, refStates, relativeTime, splitRemoteBranch,
   type BaseState, type BranchState, type Label, type Ref, type RefStates,

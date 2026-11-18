@@ -15,7 +15,7 @@ use axum::body::Body;
 use caudra_agent::native::{NATIVE_PROTOCOL_VERSION, check_version};
 use caudra_link::control::{
     ADDRESSES_FEATURE, Control, Counter, Holder, InventorySession, Message, StatusActivity,
-    StatusSubagent,
+    StatusShell, StatusSubagent,
 };
 use caudra_link::identity::random_id;
 use caudra_link::{
@@ -809,6 +809,16 @@ fn status(session: SessionId, revision: Counter, activity: &Activity) -> Message
                 .collect(),
             more: activity.more,
             shells: activity.shells,
+            running_shells: activity
+                .running_shells
+                .iter()
+                .map(|shell| StatusShell {
+                    call_id: shell.call_id.clone(),
+                    subagent: shell.subagent.clone(),
+                    task: shell.task.clone(),
+                })
+                .collect(),
+            todos: activity.todos.clone(),
         }),
     }
 }
@@ -835,8 +845,10 @@ mod tests {
     use std::sync::Arc;
 
     use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
-    use caudra_link::control::{Counter, ProcessKind};
+    use caudra_agent::peers::{MAX_LABEL_BYTES, MAX_LISTED_SHELLS};
+    use caudra_link::control::{Counter, MAX_CONTROL_MESSAGE, ProcessKind};
     use caudra_link::identity::random_id;
+    use caudra_link::todos::{MAX_LIVE_TODOS, MAX_TODO_CHARS, TodoState, TodoSummary};
     use caudra_link::transport::{WebSocketTransport, memory_pair};
     use caudra_link::{
         AddressKind, ChannelKind, CloseCode, HubAddress, HubPin, HubPins, HubTrust, Invitation,
@@ -844,6 +856,7 @@ mod tests {
     };
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::PermissionMode;
+    use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
     use futures_util::{FutureExt, future::BoxFuture};
     use rcgen::generate_simple_self_signed;
     use rustls::{ServerConfig, crypto::ring::default_provider, pki_types::PrivatePkcs8KeyDer};
@@ -857,7 +870,8 @@ mod tests {
     use tokio_tungstenite::accept_async_with_config;
     use url::Url;
 
-    use super::{Moves, NodeSession, admit_native, hear};
+    use super::{Moves, NodeSession, admit_native, hear, status};
+    use crate::events::{Activity, MAX_LISTED_SUBAGENTS};
     use crate::link::headless::NodePolicy;
     use crate::link::policy::LiveNodePolicy;
     use crate::link::tests::link_hub;
@@ -875,6 +889,48 @@ mod tests {
     const SAVE_DEADLINE: Duration = Duration::from_secs(10);
     const LOOPBACK: &str = "127.0.0.1:0";
     const CERTIFICATE_NAME: &str = "untrusted.example";
+    /// Four bytes in UTF-8, which JSON writes as they are.
+    const WIDEST_CHARACTER: &str = "😀";
+
+    /// The largest status this server sends fits a control message: as many
+    /// subagents, shells and todo items as it lists, under names, ids and
+    /// texts as long as it keeps, each character as wide as UTF-8 writes one.
+    #[test]
+    fn the_largest_status_fits_a_control_message() {
+        let widest = |length: usize| WIDEST_CHARACTER.repeat(length);
+        let subagents = (0..=MAX_LISTED_SUBAGENTS)
+            .map(|_| PaneSubagent {
+                id: random_id().unwrap().to_string(),
+                name: widest(MAX_LABEL_BYTES),
+                started_at_ms: u64::MAX,
+            })
+            .collect();
+        let shells = (0..=MAX_LISTED_SHELLS)
+            .map(|_| PaneShell {
+                call_id: widest(MAX_LABEL_BYTES),
+                subagent: Some(widest(MAX_LABEL_BYTES)),
+                task: Some(widest(MAX_LABEL_BYTES)),
+            })
+            .collect();
+        let texts = vec![widest(MAX_TODO_CHARS * 2); MAX_LIVE_TODOS * 2];
+        let activity = Activity {
+            shells: usize::MAX,
+            todos: Some(TodoSummary::of(&texts, |text| {
+                (text.as_str(), TodoState::InProgress)
+            })),
+            ..Activity::new(
+                PaneState::Blocked(Some(BlockKind::Permission)),
+                subagents,
+                shells,
+            )
+        };
+
+        let encoded = status(SessionId::generate(), Counter(u64::MAX), &activity)
+            .encode()
+            .unwrap();
+
+        assert!(encoded.len() <= MAX_CONTROL_MESSAGE, "{}", encoded.len());
+    }
 
     struct NotedPins {
         trust: HubTrust,

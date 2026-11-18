@@ -1,6 +1,7 @@
 import type { z } from "zod"
 
 import { Refused, signedIn, type Send } from "@/lib/api"
+import { fromBase64 } from "@/lib/base64"
 import type { NodeId } from "@/lib/node"
 import { instancePath } from "@/nodes/routing"
 import { SignedOut } from "@/store/shell"
@@ -10,9 +11,9 @@ import {
   mediaUrl,
   playTicketSchema,
   svgFrameTicketSchema
-} from "./schema"
-import type { ImageSource, MediaSource } from "./model"
-import { SESSION_FIELD, sourceUrl, type MediaWorktree } from "./source"
+} from "@/media/schema"
+import type { ImageSource, MediaSource } from "@/media/model"
+import { SESSION_FIELD, sourceUrl, type MediaWorktree } from "@/media/source"
 
 export const UNAVAILABLE = "No longer available"
 export const LOADING_IMAGE = "Loading image…"
@@ -145,7 +146,7 @@ export async function fetchImage(
     // A reader that gives up in the same task, as a remounting view does, stops the decode.
     await Promise.resolve()
     signal.throwIfAborted()
-    const blob = new Blob([Uint8Array.from(atob(source.data), (char) => char.charCodeAt(0))], {
+    const blob = new Blob([fromBase64(source.data)], {
       type: source.media_type
     })
     return { blob, etag: null }

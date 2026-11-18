@@ -2,9 +2,9 @@ import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as Reac
 
 import type { QueueLane } from "@/acp/controls"
 import { isBarrier, SECTIONS, type DropTarget, type Section, type TrayItem } from "@/composer/lanes"
-import { pointOf, useClickGuard } from "@/lib/drag"
-import type { Point } from "@/lib/edge-swipe"
-import { useLongPress } from "@/lib/long-press"
+import { pointOf, useClickGuard } from "#web/lib/drag"
+import type { Point } from "#web/lib/edge-swipe"
+import { useLongPress } from "#web/lib/long-press"
 
 export const ROW_ATTRIBUTE = "data-queue-row"
 export const SECTION_ATTRIBUTE = "data-queue-section"

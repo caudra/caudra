@@ -4,8 +4,8 @@ import { BotIcon } from "lucide-react"
 
 import type { OpenTarget } from "@/chat/machine/messages"
 import { useApp } from "@/store"
-import type { workbenchClient } from "../../client"
-import type { CommitOrigin } from "../../schema"
+import type { workbenchClient } from "@/workbench/client"
+import type { CommitOrigin } from "@/workbench/schema"
 
 /** The session that made a commit, as a chat tab opens it. */
 export type OriginTarget = OpenTarget

@@ -1,7 +1,7 @@
 import { worktreeKey, type TabId, type WorktreeTab } from "@/center/model"
-import { usePhoneLayout } from "@/hooks/use-mobile"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useApp } from "@/store"
-import { useOpenInTab } from "@/workbench/open"
+import { useOpenInTab } from "#web/workbench/open"
 import { enclosingSymbols } from "./symbols"
 import { useSymbols } from "./use-symbols"
 

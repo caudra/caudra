@@ -6,7 +6,7 @@ import { TASK_QUEUE_CHANGED, TASK_QUEUE_FEATURE, TASK_QUEUE_LIST, TASK_QUEUE_REF
 import { DISMISS_LABEL, EDIT_CANCEL, EDIT_SAVE, EDITING_TEXT, positionLabel, sectionHeading } from "@/composer/lanes"
 import { FROM_AGENT_TEXT, GUIDANCE_ROW_MENU_LABEL } from "@/composer/task-lanes"
 import { controlsOf, StoreContext, type AppStore } from "@/store"
-import { listing, opened, REVISION, SESSION, until, type OwnerAgent } from "@/test/owner-agent"
+import { listing, opened, REVISION, SESSION, until, type OwnerAgent } from "#web/test/owner-agent"
 import { GuidanceTray } from "./guidance-tray"
 
 const TASK = "task-3"

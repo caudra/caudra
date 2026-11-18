@@ -5,12 +5,12 @@ import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { toolOutputSchema, structuredEventNotificationSchema, type StructuredTool } from "@/acp/structured"
-import { OutputBody } from "@/chat/tools/bodies/output"
+import { OutputBody } from "#web/chat/tools/bodies/output"
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import { rowDeriver, type GroupRow } from "@/chat/timeline"
-import { DETAILS_TITLE } from "@/chat/row-details"
+import { DETAILS_TITLE } from "#web/chat/row-details"
 import { DETAIL_LABELS, PROVENANCE_LABELS, RESULT_TOKENS, STATE_LABELS, type Tier } from "@/chat/tools/model"
-import { REVIEW_APPROVAL, ToolView } from "@/chat/tools/row"
+import { REVIEW_APPROVAL, ToolView } from "#web/chat/tools/row"
 import { workSummary } from "@/chat/tools/summary"
 import type { ChatEvent, ChatSession, Execution, Provenance, ToolCallState, ToolItem } from "@/chat/types"
 import { runAt } from "@/test/transcript"
@@ -85,8 +85,8 @@ describe("structured cards", () => {
     expect(item.call.structured?.card).toEqual(card)
     expect(item.call.structured?.annotation).toBe("about 2s")
     expect(item.call.structured?.output).toEqual({ Plain: { text: "done" } })
-    expect(item.call.decisions?.[0]).toMatchObject({
-      type: "decision",
+    expect(item.decisions?.[0]).toMatchObject({
+      state: "settled",
       summary: "Read-only command"
     })
   })

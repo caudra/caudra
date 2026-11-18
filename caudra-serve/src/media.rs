@@ -680,10 +680,10 @@ mod tests {
     const ENCODED_INSTANCE: &str = "instance%2Fone+%26two";
     const TICKET_FIELD: &str = "ticket";
     const FIXTURE_EXPIRY: i64 = 1_800_000_000;
-    const FRAME_FIXTURE: &str = "web/src/media/frame-ticket.json";
-    const PLAY_FIXTURE: &str = "web/src/media/play-ticket.json";
-    const SVG_FRAME_FIXTURE: &str = "web/src/media/svg-frame-ticket.json";
-    const DOWNLOAD_FIXTURE: &str = "web/src/media/download-ticket.json";
+    const FRAME_FIXTURE: &str = "web/client/src/media/frame-ticket.json";
+    const PLAY_FIXTURE: &str = "web/client/src/media/play-ticket.json";
+    const SVG_FRAME_FIXTURE: &str = "web/client/src/media/svg-frame-ticket.json";
+    const DOWNLOAD_FIXTURE: &str = "web/client/src/media/download-ticket.json";
     const SESSION_FIELD: &str = "in_session";
     const MALFORMED_SESSION: &str = "not-a-session";
 

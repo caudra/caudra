@@ -44,8 +44,8 @@ import {
   SESSION_REVERT,
   UNREVERT_FEATURE,
   WORKFLOW_FEATURE,
-} from "../src/acp/controls"
-import { MENU_LABELS, NEXT_LABEL } from "../src/composer/send-keys"
+} from "../client/src/acp/controls"
+import { MENU_LABELS, NEXT_LABEL } from "../client/src/composer/send-keys"
 import { DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES } from "../src/chat/density"
 import { AUTOPILOT_LABEL, CLEAR_GOAL_LABEL, GOAL_CONDITION_LABEL, GOAL_STATUS } from "../src/controls/model"
 

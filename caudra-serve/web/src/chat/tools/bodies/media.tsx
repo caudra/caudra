@@ -1,9 +1,9 @@
-import { FileLink } from "@/chat/file-link"
-import type { BodyProps, OutputOf } from "@/chat/tools/bodies/kit"
-import { captionLine, savedImageNote } from "@/media/caption"
-import { useMedia } from "@/media/context"
+import { FileLink } from "#web/chat/file-link"
+import type { BodyProps, OutputOf } from "#web/chat/tools/bodies/kit"
+import { captionLine, savedImageNote } from "#web/media/caption"
+import { useMedia } from "#web/media/context"
 import { outputMedia, type MediaItem } from "@/media/model"
-import { MediaRow } from "@/media/row"
+import { MediaRow } from "#web/media/row"
 
 /** The path the call that made an image named, as `view_image` takes it. */
 function inputPath(input: unknown): string | undefined {

@@ -2,7 +2,7 @@ import { afterEach, expect, jest, test } from "bun:test"
 import { act, useState } from "react"
 
 import type { ChangeRequest, Integrations, Repo } from "@/integrations/schema"
-import { CONNECTION, DESCRIPTOR, HOST, REPO, REQUEST } from "@/integrations/testing"
+import { CONNECTION, DESCRIPTOR, HOST, REPO, REQUEST } from "#web/integrations/testing"
 import { mountInApp, unmountAll } from "../testing"
 import { connectedRepos, MAX_REQUEST_PAGES, readGraphRequests, REQUESTS_INTERVAL_MS, useGraphRequests, type RequestRepo } from "./requests"
 

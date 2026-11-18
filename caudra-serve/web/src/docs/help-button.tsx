@@ -1,11 +1,11 @@
 import type { ComponentProps } from "react"
 import { CircleHelpIcon } from "lucide-react"
 
-import { Button } from "@/components/ui/button"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { Button } from "#web/components/ui/button"
+import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { docsAddress } from "@/docs/address"
-import { useDocsNavigation } from "@/docs/navigation"
-import topics from "@/docs/topics.json"
+import { useDocsNavigation } from "#web/docs/navigation"
+import topics from "#web/docs/topics.json"
 
 export type HelpTopic = keyof typeof topics
 

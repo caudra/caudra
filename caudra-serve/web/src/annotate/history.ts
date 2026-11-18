@@ -1,4 +1,4 @@
-import type { Mark } from "./marks"
+import type { Mark } from "@/annotate/marks"
 
 /** The marks now, with the lists undo and redo go back and forward to. */
 export type History = { list: Mark[]; past: Mark[][]; future: Mark[][] }

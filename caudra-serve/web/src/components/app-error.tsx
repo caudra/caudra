@@ -1,7 +1,7 @@
 import type { ErrorComponentProps } from "@tanstack/react-router"
 import { RotateCwIcon } from "lucide-react"
 
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 
 /** Stands in for the whole page once rendering it threw, as when a part of
  * it fails to load. */

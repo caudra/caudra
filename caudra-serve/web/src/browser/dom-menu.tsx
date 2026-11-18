@@ -1,7 +1,7 @@
 import { DropdownMenu } from "radix-ui"
-import { copy } from "@/lib/clipboard"
+import { copy } from "#web/lib/clipboard"
 import type { FrameMenu } from "./dom-messages"
-import type { DomTarget } from "./schema"
+import type { DomTarget } from "@/browser/schema"
 
 export const MENU_ITEM =
   "flex min-h-11 items-center rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40 sm:min-h-8"

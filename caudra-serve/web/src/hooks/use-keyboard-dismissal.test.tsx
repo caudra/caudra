@@ -2,10 +2,10 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { useKeyboardDismissal } from "@/hooks/use-keyboard-dismissal"
-import { SLOP_PX } from "@/lib/edge-swipe"
-import { LONG_PRESS_MS } from "@/lib/long-press"
-import { KEEPS_KEYBOARD, KEYBOARD_SURFACE } from "@/lib/soft-keyboard"
+import { useKeyboardDismissal } from "#web/hooks/use-keyboard-dismissal"
+import { SLOP_PX } from "#web/lib/edge-swipe"
+import { LONG_PRESS_MS } from "#web/lib/long-press"
+import { KEEPS_KEYBOARD, KEYBOARD_SURFACE } from "#web/lib/soft-keyboard"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean

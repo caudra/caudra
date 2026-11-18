@@ -137,6 +137,23 @@
 .tool-action {
   margin-left: 0.25rem;
 }
+.decision-chips {
+  position: relative;
+  margin-left: auto;
+  display: block;
+  max-width: 100%;
+  min-height: 0;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+.decision-chips .tool-chip { display: inline-block; }
+.decision-chips .tool-spinner { display: inline-block; vertical-align: middle; }
+.tool-chip:is([data-tone="quiet"], [data-tone="shadow"]) { opacity: 0.7; }
+.tool-chip:is([data-tone="pending"], [data-tone="acted"]) { color: var(--primary); }
+.tool-chip[data-tone="loud"] { color: var(--tool-warning); }
+@media (max-width: 1023px), (pointer: coarse) {
+  .decision-chips::after { content: ""; position: absolute; inset: 50% 0 auto; transform: translateY(-50%); min-height: 44px; }
+}
 .tool-clock {
   flex: none;
   width: 3.5rem;

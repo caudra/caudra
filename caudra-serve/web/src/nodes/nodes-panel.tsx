@@ -10,10 +10,10 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
   AlertDialogTrigger,
-} from "@/components/ui/alert-dialog"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
+} from "#web/components/ui/alert-dialog"
+import { Badge } from "#web/components/ui/badge"
+import { Button } from "#web/components/ui/button"
+import { Input } from "#web/components/ui/input"
 import {
   Sheet,
   SheetBody,
@@ -23,11 +23,11 @@ import {
   SheetFooter,
   SheetHeader,
   SheetTitle,
-} from "@/components/ui/sheet"
-import { HelpButton } from "@/docs/help-button"
-import { formatTime, type PanelSheet } from "@/devices/devices-panel"
+} from "#web/components/ui/sheet"
+import { HelpButton } from "#web/docs/help-button"
+import { formatTime, type PanelSheet } from "#web/devices/devices-panel"
 import { TUI_GRANT, type LinkedNode, type NodeInstance, type NodePolicy } from "@/nodes/api"
-import { PairDialog } from "@/nodes/pair-dialog"
+import { PairDialog } from "#web/nodes/pair-dialog"
 import type { ProcessKind } from "@/events/stream"
 import { OFFLINE, ONLINE, PAUSED, useApp } from "@/store"
 

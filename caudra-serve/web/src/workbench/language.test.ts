@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { detect, extensionFor, language, named } from "@/workbench/language"
+import { detect, extensionFor, language, named } from "#web/workbench/language"
 
 test.each([
   ["Cargo.toml", "toml"],

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { coalescedRead, transcriptReader, type TranscriptWindow } from "./refresh"
-import type { TranscriptPage, TranscriptPosition, TranscriptSaved } from "./model"
+import type { TranscriptPage, TranscriptPosition, TranscriptSaved } from "@/orchestration/model"
 
 export function useRemote<T>(load: () => Promise<T>, revision: number | string) {
   const [result, setResult] = useState<{

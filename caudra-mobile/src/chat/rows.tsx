@@ -16,7 +16,7 @@ import { mediaKey, outputMedia, type MediaItem } from "@/media/model"
 import { Markdown } from "~/markdown/markdown"
 import { MONO } from "~/markdown/fonts"
 import { MediaView } from "~/chat/media"
-import { toolBodyText } from "~/chat/tool-text"
+import { toolBodyText } from "@/chat/tools/text"
 import { OpenFileAction } from "~/workbench/open-file-action"
 
 const STATE_GLYPHS: Record<Exclude<Execution, "running" | "cancelling">, string> = {

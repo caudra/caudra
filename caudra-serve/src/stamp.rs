@@ -10,8 +10,9 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 /// Every file and directory under `web` that a built web UI's contents depend on.
-pub const FRONTEND_INPUTS: [&str; 9] = [
+pub const FRONTEND_INPUTS: [&str; 10] = [
     "src",
+    "client",
     "public",
     "index.html",
     "package.json",
@@ -76,7 +77,7 @@ mod tests {
     use super::*;
 
     /// `scripts/test-web-ui-stamp.py` pins the same digest for the same tree.
-    const FIXTURE_DIGEST: &str = "0228fcd963cb962a17726b3446b26227a040fc0e73c7d04f5179377342365988";
+    const FIXTURE_DIGEST: &str = "e2946386ee0698785bf792f75b4c3ef3efa4cef8afc4ac4efbc2cca8de4cb720";
     const FIXTURE_SOURCES: &str = "src";
     const FIXTURE_VERSION: &str = "0.0.0-fixture";
     const NEXT_VERSION: &str = "0.0.1-fixture";

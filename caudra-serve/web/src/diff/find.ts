@@ -1,7 +1,7 @@
 import { SearchQuery } from "@codemirror/search"
 import { Text } from "@codemirror/state"
 
-import { MAX_MATCHES, type Match } from "@/workbench/occurrences"
+import { MAX_MATCHES, type Match } from "#web/workbench/occurrences"
 import { splitAlignment, unifiedLayout, type DiffModel, type Side } from "./model"
 
 const LINE_BREAK = /\r?\n/

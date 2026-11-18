@@ -1,4 +1,4 @@
-import type { ChangeRequest, RequestRef } from "../schema"
+import type { ChangeRequest, RequestRef } from "@/integrations/schema"
 
 export type Sweep = readonly string[] | null
 export type SweepEvent = { type: "start" | "enter"; key: string; eligible: boolean } | { type: "cancel" | "release" }

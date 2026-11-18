@@ -10,11 +10,11 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger
-} from "@/components/ui/dropdown-menu"
-import { MachineName } from "@/nodes/machine"
+} from "#web/components/ui/dropdown-menu"
+import { MachineName } from "#web/nodes/machine"
 import { sayUnavailable } from "./control"
 import type { BrowserTab } from "./page"
-import type { ViewerKind } from "./schema"
+import type { ViewerKind } from "@/browser/schema"
 import { SendToMenu, type SendTarget } from "./send-to"
 
 export const BROWSER_MENU = "Browser menu"

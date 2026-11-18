@@ -1,7 +1,7 @@
 import { useContext, useEffect } from "react"
 
 import { hasPrompt } from "@/composer/draft"
-import { textField } from "@/lib/word-delete"
+import { textField } from "#web/lib/word-delete"
 import { StoreContext, type AppState } from "@/store"
 
 /** Whether closing or reloading the page now likely comes from a slip, such as `Ctrl+W` meant to delete a word: a chat
@@ -29,7 +29,12 @@ export function useLeaveGuard() {
       event.preventDefault()
       event.returnValue = ""
     }
+    const flush = () => store.getState().untitled.flush()
     window.addEventListener("beforeunload", ask)
-    return () => window.removeEventListener("beforeunload", ask)
+    window.addEventListener("pagehide", flush)
+    return () => {
+      window.removeEventListener("beforeunload", ask)
+      window.removeEventListener("pagehide", flush)
+    }
   }, [store])
 }

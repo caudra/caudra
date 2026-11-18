@@ -1,0 +1,305 @@
+import { z } from "zod"
+
+import { isWorktreeTab, type CenterTab } from "@/center/model"
+import { Refused, signedIn } from "@/lib/api"
+import type { Fetch, TokenStorage } from "@/store/shell"
+import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
+import { baseName, within } from "@/lib/paths"
+import { instancePath } from "@/nodes/routing"
+
+export const PLACE_SEPARATOR = " · "
+export const NO_PROJECTS = "No projects yet."
+export type CloneRequest = { id: string; https_url: string; ssh_url: string | null; parent: string; name?: string }
+
+export function projectsPath(node?: NodeId): string {
+  return `${nodePrefix(node)}/projects`
+}
+
+export function projectPath(projectId: string, node?: NodeId): string {
+  return `${projectsPath(node)}/${encodeURIComponent(projectId)}`
+}
+
+export function projectWorktreesPath(projectId: string, node?: NodeId): string {
+  return `${projectPath(projectId, node)}/worktrees`
+}
+
+export function foldersPath(node?: NodeId): string {
+  return `${nodePrefix(node)}/folders`
+}
+
+export function worktreePath(worktreeId: string, node?: NodeId): string {
+  return `${nodePrefix(node)}/worktrees/${encodeURIComponent(worktreeId)}`
+}
+
+/** A project's or a worktree's row: its root, and where the server lists
+ * every session grouped under it, in any directory below the root. */
+export interface SessionGroup {
+  root: string
+  sessions: string
+  /** The node the row is on, the server's own when absent. */
+  node?: NodeId
+  instance?: string
+}
+
+export function projectGroup(project: Project): SessionGroup {
+  const sessions = `${projectPath(project.id, project.node)}/sessions`
+  return { root: project.root, sessions, ...(project.node ? { node: project.node, instance: project.instance } : {}) }
+}
+
+export function worktreeGroup(worktree: Worktree): SessionGroup {
+  const sessions = `${worktreePath(worktree.id, worktree.node)}/sessions`
+  return { root: worktree.root, sessions, ...(worktree.node ? { node: worktree.node, instance: worktree.instance } : {}) }
+}
+
+export interface ProjectSession {
+  id: string
+  title: string
+  cwd: string
+  updated_at: number
+}
+
+/** A checkout of a project's repository. */
+export interface Worktree {
+  id: string
+  root: string
+  branch: string | null
+  remote?: { host: string; path: string } | null
+  remotes?: { name: string; host: string; path: string }[]
+  /** The main checkout, which is never removed. */
+  main: boolean
+  sessions: ProjectSession[]
+  /** The node that listed it, the server's own when absent. */
+  node?: NodeId
+  instance?: string
+  /** A project outside git, which the workbench browses without source control. */
+  folder?: true
+}
+
+/** A directory sessions work in or a user added, a git repository once
+ * under its main checkout. */
+export interface Project {
+  id: string
+  root: string
+  name: string
+  /** Every checkout, the main one first; `null` outside git. */
+  worktrees: Worktree[] | null
+  /** The sessions in none of its checkouts. */
+  sessions: ProjectSession[]
+  /** The node that listed it, the server's own when absent. */
+  node?: NodeId
+  instance?: string
+}
+
+export function worktreeName(worktree: Worktree): string {
+  return worktree.branch ?? baseName(worktree.root)
+}
+
+export interface Place {
+  root: string
+  label: string
+}
+
+/** A directory to work in: a worktree of a repository, or a project outside git. */
+export interface Checkout {
+  label: string
+  group: SessionGroup
+  project: Project
+}
+
+/** Each repository's worktrees, the main one first, and each project outside git. */
+export function checkouts(projects: Project[]): Checkout[] {
+  return projects.flatMap((project) =>
+    project.worktrees === null
+      ? [{ label: project.name, group: projectGroup(project), project }]
+      : project.worktrees.map((tree) => ({
+          label: `${project.name}${PLACE_SEPARATOR}${worktreeName(tree)}`,
+          group: worktreeGroup(tree),
+          project,
+        }))
+  )
+}
+
+/** The project or checkout that holds `cwd`, by the longest root that
+ * holds it, named by its project and its checkout's branch. */
+export function placeOf(cwd: string, projects: Project[]): Place | null {
+  let found: Place | null = null
+  for (const project of projects) {
+    const places = [
+      { root: project.root, label: project.name },
+      ...(project.worktrees ?? []).map((tree) => ({ root: tree.root, label: `${project.name}${PLACE_SEPARATOR}${worktreeName(tree)}` })),
+    ]
+    for (const place of places) {
+      if (within(place.root, cwd) && place.root.length >= (found?.root.length ?? 0)) found = place
+    }
+  }
+  return found
+}
+
+/** Where `cwd` is, as {@link placeOf} names it, else the directory's own name. */
+export function placeLabel(cwd: string, projects: Project[]): string {
+  return placeOf(cwd, projects)?.label ?? baseName(cwd)
+}
+
+/** The project and checkout that hold `directory`, by the longest root that
+ * holds it, a checkout's over its project's. A linked worktree outside its
+ * main checkout still finds its project. */
+export function checkoutAt(directory: string, projects: Project[]): { project: Project; worktree?: Worktree } | undefined {
+  let found: { project: Project; worktree?: Worktree; root: string } | undefined
+  for (const project of projects) {
+    for (const worktree of [undefined, ...(project.worktrees ?? [])]) {
+      const root = worktree?.root ?? project.root
+      if (within(root, directory) && root.length >= (found?.root.length ?? 0)) found = { project, worktree, root }
+    }
+  }
+  return found
+}
+
+/** The roots of a repository's checkouts, or the project's own outside git. */
+export function checkoutRoots(project: Project): string[] {
+  return project.worktrees?.map((tree) => tree.root) ?? [project.root]
+}
+
+/** Whether `cwd` is in the project, in its directory or one of its checkouts. */
+export function inProject(project: Project, cwd: string): boolean {
+  return [project.root, ...checkoutRoots(project)].some((root) => within(root, cwd))
+}
+
+function projectRow(group: SessionGroup, projects: Project[]): Project | undefined {
+  return projects.find((project) => project.instance === group.instance && projectGroup(project).sessions === group.sessions)
+}
+
+/** The project whose row, or one of whose checkouts' rows, `group` is. */
+export function groupProject(group: SessionGroup, projects: Project[]): Project | undefined {
+  return projects.find(
+    (project) => project.instance === group.instance && [projectGroup(project), ...(project.worktrees ?? []).map(worktreeGroup)].some((row) => row.sessions === group.sessions)
+  )
+}
+
+/** Whether the row `group` lists sessions in `cwd`. A project's row lists
+ * those in each of its checkouts too. */
+export function groupHolds(group: SessionGroup, cwd: string, projects: Project[]): boolean {
+  const project = projectRow(group, projects)
+  return project === undefined ? within(group.root, cwd) : inProject(project, cwd)
+}
+
+/** The rows of `projects` that hold `cwd`, the checkouts' first, the
+ * innermost first. */
+export function groupsHolding(cwd: string, projects: Project[]): SessionGroup[] {
+  const trees = projects.flatMap((project) => (project.worktrees ?? []).map(worktreeGroup)).filter((row) => within(row.root, cwd))
+  const rows = projects.filter((project) => inProject(project, cwd)).map(projectGroup)
+  return [...trees.sort((a, b) => b.root.length - a.root.length), ...rows.sort((a, b) => b.root.length - a.root.length)]
+}
+
+/** Whether a listed checkout, or a project outside git, holds `cwd`. */
+export function covers(projects: Project[], cwd: string): boolean {
+  return projects.flatMap(checkoutRoots).some((root) => within(root, cwd))
+}
+
+function listedKey(row: { id: string; instance?: string }): string {
+  return `${row.instance ?? ""}/${row.id}`
+}
+
+/** Which tabs on `node` showed what its listing `before` held and `after`
+ * no longer does: a gone checkout's files, diffs, graph, commits and
+ * merges, a gone project's browser, and the chats of the sessions in a gone
+ * project, wherever `cwdOf` places them. */
+export function goneTabs(
+  node: NodeId,
+  before: Project[],
+  after: Project[],
+  cwdOf: (session: string) => string | undefined
+): (tab: CenterTab) => boolean {
+  const kept = new Set(after.flatMap((project) => [project, ...(project.worktrees ?? [])].map(listedKey)))
+  const projects = before.filter((project) => !kept.has(listedKey(project)))
+  const trees = new Set(before.flatMap((project) => project.worktrees ?? []).map(listedKey).filter((key) => !kept.has(key)))
+  return (tab) => {
+    if (!("node" in tab) || tab.node !== node) return false
+    if (isWorktreeTab(tab)) return trees.has(listedKey({ id: tab.worktree, instance: tab.instance }))
+    if (tab.kind === "browser" || tab.kind === "browser-new") return projects.some((project) => project.id === tab.project)
+    if (tab.kind !== "chat") return false
+    const cwd = cwdOf(tab.session)
+    return cwd !== undefined && projects.some((project) => project.instance === tab.instance && inProject(project, cwd))
+  }
+}
+
+const blockerSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("session"), id: z.string(), name: z.string(), state: z.enum(["working", "stopping", "open", "elsewhere"]) }),
+  z.object({ kind: z.literal("file"), path: z.string() }),
+  z.object({ kind: z.literal("terminal"), id: z.number() }),
+])
+
+/** What keeps a removal from going ahead, as a refusal names it. */
+export type Blocker = z.infer<typeof blockerSchema>
+
+const blockedSchema = z.object({ blockers: z.array(blockerSchema) })
+
+/** The blockers a refusal names, none for any other error. */
+export function blockersOf(error: unknown): Blocker[] {
+  if (!(error instanceof Refused)) return []
+  return blockedSchema.safeParse(error.details).data?.blockers ?? []
+}
+
+const foldersSchema = z.object({
+  path: z.string(),
+  parent: z.string().nullable(),
+  repository: z.boolean(),
+  folders: z.array(z.object({ name: z.string(), repository: z.boolean() })),
+  truncated: z.boolean(),
+  home: z.string().nullish(),
+  roots: z.array(z.string()).nullish(),
+})
+
+/** One folder of a machine, its subfolders, and where a browser of them starts. */
+export type Folders = z.infer<typeof foldersSchema>
+
+export interface ProjectsApi {
+  clone: (request: CloneRequest) => Promise<Project>
+  cancelClone: (id: string) => Promise<void>
+  list: () => Promise<Project[]>
+  add: (path: string) => Promise<Project>
+  /** The subfolders of `path`, or of the machine's home or first root when absent. */
+  folders: (path: string | undefined, hidden: boolean) => Promise<Folders>
+  /** Hides the project, archives its sessions, and closes its sessions, terminals and browser. */
+  remove: (projectId: string) => Promise<void>
+  /** A worktree on `branch`, or on a branch named for it when empty. */
+  createWorktree: (projectId: string, branch: string, base?: string, upstream?: string) => Promise<Worktree>
+  removeWorktree: (worktreeId: string) => Promise<void>
+}
+
+const JSON_BODY = { "Content-Type": "application/json" }
+
+/** What `node` listed, naming the node when it is not the server's own. */
+export function placed(project: Project, node: NodeId, instance?: string): Project {
+  if (node === SELF_NODE) return project
+  return { ...project, node, instance, worktrees: project.worktrees?.map((tree) => ({ ...tree, node, instance })) ?? null }
+}
+
+/** Reads and changes a node's projects, as the signed-in browser. */
+export function projectsApi(fetch: Fetch, storage: TokenStorage, node: NodeId, instance?: string): ProjectsApi {
+  const signed = signedIn(fetch, storage)
+  const send = (path: string, init?: RequestInit) => signed(instancePath(path, instance), init)
+  async function post<T>(path: string, body: object): Promise<T> {
+    const response = await send(path, { method: "POST", headers: JSON_BODY, body: JSON.stringify(body) })
+    return (await response.json()) as T
+  }
+  return {
+    clone: async request => placed(await post(`${projectsPath(node)}/clone`, request), node, instance),
+    cancelClone: async id => { await send(`${projectsPath(node)}/clone/${encodeURIComponent(id)}`, { method: "DELETE" }) },
+    list: async () => ((await (await send(projectsPath(node))).json()) as Project[]).map((project) => placed(project, node, instance)),
+    add: async (path) => placed(await post(projectsPath(node), { path }), node, instance),
+    folders: async (path, hidden) => {
+      const query = new URLSearchParams({ ...(path === undefined ? {} : { path }), hidden: String(hidden) })
+      return foldersSchema.parse(await (await send(`${foldersPath(node)}?${query}`)).json())
+    },
+    remove: async (projectId) => {
+      await send(projectPath(projectId, node), { method: "DELETE" })
+    },
+    createWorktree: async (projectId, branch, base, upstream) => {
+      const created = await post<Worktree>(projectWorktreesPath(projectId, node), { branch, ...(base ? { base } : {}), ...(upstream ? { upstream } : {}) })
+      return node === SELF_NODE ? created : { ...created, node, instance }
+    },
+    removeWorktree: async (worktreeId) => {
+      await send(worktreePath(worktreeId, node), { method: "DELETE" })
+    },
+  }
+}

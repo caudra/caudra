@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 
-import type { Board, BoardCard } from "./api"
+import type { Board, BoardCard } from "@/board/api"
 import { boardMarkdown, cardMarkdown } from "./markdown"
 import { NO_FILTER } from "./model"
 

@@ -1,9 +1,9 @@
 import { useEffect, useSyncExternalStore } from "react"
 
-import { requestNames } from "@/integrations/change-requests/naming"
-import { connectionForHost, descriptorForHost, normalizeHost } from "@/integrations/connection"
+import { requestNames } from "#web/integrations/change-requests/naming"
+import { connectionForHost, descriptorForHost, normalizeHost } from "#web/integrations/connection"
 import type { ChangeRequest, Integrations, Repo } from "@/integrations/schema"
-import { useIntegrations } from "@/integrations/use-integrations"
+import { useIntegrations } from "#web/integrations/use-integrations"
 import type { Worktree } from "@/projects/api"
 import { useApp } from "@/store"
 

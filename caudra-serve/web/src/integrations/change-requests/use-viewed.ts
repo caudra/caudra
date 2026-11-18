@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 import { useApp } from "@/store"
-import type { RequestRef, ViewedFile } from "../schema"
+import type { RequestRef, ViewedFile } from "@/integrations/schema"
 import { settleViewed, VIEWED_BATCH_MS, viewedRange, viewedValue, type ViewedEdit } from "./extras-model"
 
 export const VIEWED_FAILED = "Could not update viewed files"

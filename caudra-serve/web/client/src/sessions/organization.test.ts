@@ -1,0 +1,355 @@
+import { expect, test } from "bun:test"
+
+import { emptySession } from "@/chat/reducer"
+import type { Ask } from "@/chat/types"
+import { PLACE_SEPARATOR, placeLabel } from "@/projects/api"
+import { listedSession, type ListedSession } from "@/sessions/api"
+import {
+  activity,
+  age,
+  attention,
+  byWorkingOrder,
+  JUST_NOW,
+  organize,
+  pinOrder,
+  PLACE_HUES,
+  placeHue,
+  planProgress,
+  planProgressOf,
+  railRows,
+  recentGroup,
+  recentGroups,
+  rollUp,
+  section,
+  shownOrder,
+  stepped,
+  workingOrder,
+  type Attention,
+  type RecentGroup,
+  type Section,
+} from "@/sessions/organization"
+import type { SessionStatus, TodoSummary } from "@/events/stream"
+
+const ROW: ListedSession = { id: "session", cwd: "/work/app", title: "Title", name: "Prompt" }
+const status = (state: SessionStatus["state"]): SessionStatus => ({
+  session: ROW.id,
+  state,
+  holder: "server",
+  subagents: [],
+  more: 0,
+})
+
+test.each([
+  [{ blocked: "permission" }, "approval"],
+  [{ blocked: "question" }, "input"],
+  [{ blocked: "plan" }, "plan"],
+  ["working", "working"],
+  ["error", "failed"],
+  ["idle", "unseen"],
+] as const)("attention priority for %j", (state, expected) => {
+  expect(attention(status(state), undefined, true)).toBe(expected)
+})
+
+test("approval wins over working, failure and unseen completion, and an unfinished plan asks for nothing", () => {
+  const session = {
+    ...emptySession(ROW.id, ROW.cwd),
+    failure: "failed",
+    plan: [{ content: "Review", priority: "high" as const, status: "pending" as const }],
+  }
+  expect(attention(status({ blocked: "permission" }), session, true)).toBe("approval")
+  expect(attention(status("working"), session, true)).toBe("working")
+  expect(attention(status("idle"), session, true)).toBe("failed")
+  expect(attention(status("idle"), { ...session, failure: null }, true)).toBe("unseen")
+  expect(attention(status("idle"), { ...session, failure: null }, false)).toBeNull()
+})
+
+const TOLD_TODOS: TodoSummary = {
+  items: [
+    { text: "Read", status: "completed" },
+    { text: "Edit", status: "in_progress" },
+    { text: "Test", status: "pending" },
+    { text: "Ship", status: "pending" },
+  ],
+  first: 0,
+  done: 1,
+  total: 4,
+  cancelled: 0,
+  focus: 1,
+}
+const LOADED_PLAN = [
+  { content: "Review", priority: "high" as const, status: "completed" as const },
+  { content: "Merge", priority: "high" as const, status: "pending" as const },
+]
+
+test.each<[string, Partial<SessionStatus>, boolean, string | null]>([
+  ["the loaded transcript's list over the status's", { todos: TOLD_TODOS }, true, planProgress(1, 2)],
+  ["the status's list while the transcript is not loaded", { todos: TOLD_TODOS }, false, planProgress(1, 4)],
+  ["nothing from a holder that went offline", { todos: TOLD_TODOS, offline: true }, false, null],
+  ["nothing for a list the agent emptied", { todos: { ...TOLD_TODOS, items: [], done: 0, total: 0 } }, false, null],
+  ["nothing where neither has a list", {}, false, null],
+])("plan progress reads %s", (_, told, loaded, expected) => {
+  const sessions = loaded ? { [ROW.id]: { ...emptySession(ROW.id, ROW.cwd), plan: LOADED_PLAN } } : {}
+
+  expect(planProgressOf({ statuses: { [ROW.id]: { ...status("working"), ...told } }, sessions }, ROW.id)).toBe(expected)
+})
+
+const PERMISSION: Ask = { kind: "permission", requestId: 1, toolCall: { toolCallId: "tool" }, options: [], replaced: false }
+
+test("a finished plan waits behind an open ask and a turn this page started, and before failure", () => {
+  const asking = { ...emptySession(ROW.id, ROW.cwd), failure: "failed" }
+  expect(attention(status({ blocked: "plan" }), asking, true)).toBe("plan")
+  expect(attention(status({ blocked: "plan" }), { ...asking, asks: [PERMISSION] }, true)).toBe("approval")
+  expect(attention(status({ blocked: "plan" }), { ...asking, turn: { promptId: null } }, true)).toBe("working")
+})
+
+test("a holder that went offline says nothing of what its session does", () => {
+  expect(attention({ ...status({ blocked: "permission" }), offline: true })).toBeNull()
+})
+
+test.each<[Partial<ListedSession>, Attention | null, Section]>([
+  [{ pinned: true }, "approval", "needs"],
+  [{ pinned: true }, "input", "needs"],
+  [{ pinned: true }, "plan", "needs"],
+  [{ pinned: true }, "failed", "needs"],
+  [{ pinned: true }, "working", "pinned"],
+  [{ pinned: true }, "unseen", "pinned"],
+  [{}, "working", "working"],
+  [{}, "unseen", "recent"],
+  [{}, null, "recent"],
+  [{ archivedAt: 123, pinned: true }, "working", "archived"],
+])("each session has one attention section", (fields, pill, expected) => {
+  expect(section({ ...ROW, ...fields }, pill)).toBe(expected)
+})
+
+test("pins sort by persisted order without mutating input", () => {
+  const rows = [
+    { ...ROW, id: "last", pinOrder: 9 },
+    { ...ROW, id: "first", pinOrder: -2 },
+    { ...ROW, id: "unset", pinOrder: null },
+  ]
+  expect([...rows].sort(pinOrder).map((row) => row.id)).toEqual(["first", "last", "unset"])
+  expect(rows[0]?.id).toBe("last")
+})
+
+test("a session is placed by the longest root that holds it, not a shared path prefix", () => {
+  const projects = [
+    {
+      id: "app",
+      name: "App",
+      root: "/work/app",
+      sessions: [],
+      worktrees: [
+        { id: "main", root: "/work/app", branch: "main", main: true, sessions: [] },
+        { id: "linked", root: "/work/app/linked", branch: "feature", main: false, sessions: [] },
+        { id: "detached", root: "/work/detached", branch: null, main: false, sessions: [] },
+      ],
+    },
+    { id: "notes", name: "Notes", root: "/work/notes", sessions: [], worktrees: null },
+  ]
+  expect(
+    ["/work/app", "/work/app/linked/src", "/work/detached", "/work/notes/a", "/work/apple"].map((cwd) =>
+      placeLabel(cwd, projects)
+    )
+  ).toEqual([
+    `App${PLACE_SEPARATOR}main`,
+    `App${PLACE_SEPARATOR}feature`,
+    `App${PLACE_SEPARATOR}detached`,
+    "Notes",
+    "apple",
+  ])
+})
+
+const NOW = Date.parse("2026-11-10T12:00:00Z")
+test.each([
+  ["2026-11-10T11:59:30Z", JUST_NOW],
+  ["2026-11-10T11:55:00Z", "5m"],
+  ["2026-11-10T09:00:00Z", "3h"],
+  ["2026-11-08T12:00:00Z", "2d"],
+  ["2026-10-20T12:00:00Z", "3w"],
+  ["2024-11-10T12:00:00Z", "2y"],
+  ["not a time", null],
+])("a session updated at %s is aged %p", (updatedAt, expected) => {
+  expect(age(updatedAt, NOW)).toBe(expected)
+})
+
+test("ACP arrangements accept the discovery contract and tolerate old servers", () => {
+  const base = { sessionId: ROW.id, cwd: ROW.cwd }
+  expect(
+    listedSession({
+      ...base,
+      _meta: { caudra: { pinned: true, pinOrder: -2, archivedAt: "2026-01-01T00:00:00Z" } },
+    })
+  ).toMatchObject({ pinned: true, pinOrder: -2, archivedAt: 1767225600 })
+  expect(section(listedSession(base), null)).toBe("recent")
+  expect(
+    listedSession({
+      ...base,
+      _meta: { caudra: { pinned: true, pinOrder: "bad", archivedAt: "bad" } },
+    })
+  ).toMatchObject({ pinned: true, pinOrder: null, archivedAt: null })
+})
+
+test.each<[(Attention | null)[], Attention | null]>([
+  [["working", "unseen", "failed", "input", "approval"], "approval"],
+  [["working", "unseen", "failed", "input", "plan"], "input"],
+  [["working", "unseen", "failed", "plan"], "plan"],
+  [["working", "unseen", "failed"], "failed"],
+  [["working", null, "unseen"], "unseen"],
+  [[null, "working"], "working"],
+  [[null], null],
+  [[], null],
+])("many sessions %j roll up to %s", (pills, expected) => {
+  expect(rollUp(pills)).toBe(expected)
+})
+
+test("many sessions mark what the most pressing of them want and count what the reachable ones run", () => {
+  const running = (session: string, state: SessionStatus["state"], offline = false): SessionStatus => ({
+    ...status(state),
+    session,
+    subagents: [{ id: `${session}-task`, name: "task", started_at_ms: 0 }],
+    more: 1,
+    shells: 1,
+    offline,
+  })
+  const statuses = { a: running("a", "working"), b: running("b", "working"), gone: running("gone", "working", true) }
+
+  expect(activity({ statuses, sessions: {}, unseenSessions: {} }, ["a", "b", "gone", "idle"])).toEqual({
+    pill: "working",
+    count: 2,
+    subagents: 4,
+    shells: 2,
+  })
+  expect(activity({ statuses, sessions: {}, unseenSessions: {} }, [])).toEqual({ pill: null, count: 0, subagents: 0, shells: 0 })
+})
+
+test("rows show what needs the user, the pins in their order, what works and then the rest", () => {
+  const row = (id: string, fields: Partial<ListedSession> = {}): ListedSession => ({ ...ROW, id, ...fields })
+  const pills: Record<string, Attention> = { busy: "working", asks: "input" }
+  const rows = [
+    row("idle"),
+    row("busy"),
+    row("late-pin", { pinned: true, pinOrder: 2 }),
+    row("asks"),
+    row("gone", { archivedAt: 1 }),
+    row("early-pin", { pinned: true, pinOrder: 1 }),
+  ]
+
+  const shown = shownOrder(organize(rows, (id) => pills[id] ?? null))
+
+  expect(shown.map((shownRow) => shownRow.id)).toEqual(["asks", "early-pin", "late-pin", "busy", "idle"])
+})
+
+test.each<[string, Record<string, Attention>, [Section, string[]][]]>([
+  [
+    "marks what needs the user, the pins in their order, what works and what finished unseen",
+    { asks: "input", done: "unseen", busy: "working", gone: "unseen" },
+    [
+      ["needs", ["asks"]],
+      ["pinned", ["early-pin", "late-pin"]],
+      ["working", ["busy"]],
+      ["recent", ["done"]],
+    ],
+  ],
+  ["marks only the pins while every session rests", {}, [["pinned", ["early-pin", "late-pin"]]]],
+])("a collapsed sidebar %s", (_, pills, expected) => {
+  const row = (id: string, fields: Partial<ListedSession> = {}): ListedSession => ({ ...ROW, id, ...fields })
+  const rows = [
+    row("idle"),
+    row("done"),
+    row("busy"),
+    row("late-pin", { pinned: true, pinOrder: 2 }),
+    row("asks"),
+    row("gone", { archivedAt: 1 }),
+    row("early-pin", { pinned: true, pinOrder: 1 }),
+  ]
+  const pill = (id: string) => pills[id] ?? null
+
+  const groups = railRows(organize(rows, pill), pill)
+
+  expect(groups.map((group) => [group.section, group.rows.map((marked) => marked.id)])).toEqual(expected)
+})
+
+test.each<[string, string[], string[], string[]]>([
+  ["a session that starts working goes first", ["a", "b"], ["b", "c", "a"], ["c", "a", "b"]],
+  ["a session that stops working leaves, and the rest keep their order", ["a", "b", "c"], ["c", "a"], ["a", "c"]],
+  ["sessions that start together keep their given order", [], ["b", "a"], ["b", "a"]],
+  ["sessions that start as others stop go first", ["a", "b"], ["d", "b", "c"], ["d", "c", "b"]],
+])("%s", (_, previous, working, expected) => {
+  expect(workingOrder(previous, working)).toEqual(expected)
+})
+
+test.each([
+  ["the same sessions in another order", ["b", "a"]],
+  ["no session at all", []],
+])("the working order stays the same array for %s", (_, working) => {
+  const previous = working.toSorted()
+
+  expect(workingOrder(previous, working)).toBe(previous)
+})
+
+test("rows follow the working order, and rows it lacks go last in their own order", () => {
+  const rows = ["late", "first", "unknown", "second", "other"].map((id): ListedSession => ({ ...ROW, id }))
+
+  const ordered = byWorkingOrder(rows, ["first", "second", "late"])
+
+  expect(ordered.map((row) => row.id)).toEqual(["first", "second", "late", "unknown", "other"])
+})
+
+test.each<[string | null, -1 | 1, string]>([
+  ["a", 1, "b"],
+  ["c", 1, "a"],
+  ["a", -1, "c"],
+  [null, 1, "a"],
+  ["elsewhere", -1, "c"],
+])("from %s, a step of %d opens %s", (from, direction, expected) => {
+  const rows = ["a", "b", "c"].map((id) => ({ ...ROW, id }))
+
+  expect(stepped(rows, from, direction)?.id).toBe(expected)
+  expect(stepped([], from, direction)).toBeNull()
+})
+
+const CHECKOUTS = 64
+
+test("a checkout gets the same colour every time, and many checkouts use every colour", () => {
+  const roots = Array.from({ length: CHECKOUTS }, (_, index) => `/work/project-${index}`)
+
+  expect(roots.map((root) => placeHue("self", root))).toEqual(roots.map((root) => placeHue("self", root)))
+  expect(new Set(roots.map((root) => placeHue("self", root))).size).toBe(PLACE_HUES.length)
+})
+
+const LOCAL_NOW = new Date(2026, 10, 16, 0, 30).getTime()
+
+test.each<[string, string | undefined, RecentGroup]>([
+  ["later today", new Date(2026, 10, 16, 23, 0).toISOString(), "Today"],
+  ["just after midnight", new Date(2026, 10, 16, 0, 0).toISOString(), "Today"],
+  ["just before midnight", new Date(2026, 10, 15, 23, 59).toISOString(), "Yesterday"],
+  ["two days back", new Date(2026, 10, 14, 12, 0).toISOString(), "This week"],
+  ["eight days back", new Date(2026, 10, 8, 0, 0).toISOString(), "This week"],
+  ["nine days back", new Date(2026, 10, 7, 23, 59).toISOString(), "Older"],
+  ["no time", undefined, "Older"],
+  ["an unreadable time", "soon", "Older"],
+])("a row updated %s lists under its day group", (_case, updatedAt, group) => {
+  expect(recentGroup(updatedAt, LOCAL_NOW)).toBe(group)
+})
+
+test("rows group in runs of their order", () => {
+  const at = (id: string, day: number): ListedSession => ({ id, cwd: "/work/app", title: null, name: id, updatedAt: new Date(2026, 10, day, 12).toISOString() })
+  const rows = [at("a", 16), at("b", 16), at("c", 15), at("d", 1), at("e", 16)]
+
+  expect(recentGroups(rows, LOCAL_NOW).map(({ group, rows }) => [group, rows.map((row) => row.id)])).toEqual([
+    ["Today", ["a", "b"]],
+    ["Yesterday", ["c"]],
+    ["Older", ["d"]],
+    ["Today", ["e"]],
+  ])
+})
+
+test("a session's listing parses its latest prompt and model", () => {
+  const listed = listedSession({
+    sessionId: "s1",
+    cwd: "/work/app",
+    _meta: { caudra: { model: "a/b", firstPrompt: "first", lastPrompt: "last" } },
+  })
+
+  expect([listed.firstPrompt, listed.lastPrompt, listed.model]).toEqual(["first", "last", "a/b"])
+})

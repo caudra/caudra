@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react"
 
-import { Input } from "@/components/ui/input"
+import { Input } from "#web/components/ui/input"
 import { LabelChip } from "./lane"
 
 type LabelInputProps = {

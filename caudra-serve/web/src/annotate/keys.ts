@@ -1,5 +1,5 @@
-import { matchesKey } from "@/lib/keybindings"
-import type { MarkColor } from "./marks"
+import { matchesKey } from "#web/lib/keybindings"
+import type { MarkColor } from "@/annotate/marks"
 
 export const MAC = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform ?? "")
 /** Keys named by where they sit, so digits and `<` `>` work on any layout, as in Excalidraw. */

@@ -7993,6 +7993,7 @@ mod tests {
                 let (mut client, features) = attach(&mut runtime, &ctx, &served).await;
                 let features = features.as_array().unwrap();
                 assert!(features.contains(&json!("session/fork")));
+                assert!(features.contains(&json!("promptRetry")));
                 for absent in [WORKFLOW_FEATURE, AUTOMATION_FEATURE] {
                     assert!(
                         !features.contains(&json!(absent)),
@@ -8005,7 +8006,7 @@ mod tests {
                     .collect();
                 for feature in features {
                     let (method, mut params) = match feature.as_str().unwrap() {
-                        "queue/messageId" | "prompt/pdf" | "prompt/planChoice"
+                        "queue/messageId" | "prompt/pdf" | "prompt/planChoice" | "promptRetry"
                         | "session/new/model" | "session/compact" | "btw/shared"
                         | "session/fork" => continue,
                         "queue" | "queue/details" => ("_caudra/queue/list", json!({})),

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { Glob } from "bun"
 import { readFileSync } from "node:fs"
 
-import { PHONE_LAYOUT_PX, SMALL_SCREEN_PX } from "@/lib/breakpoints"
+import { PHONE_LAYOUT_PX, SMALL_SCREEN_PX } from "#web/lib/breakpoints"
 
 const ROOT_PX = 16
 const SOURCES = new URL("..", import.meta.url).pathname

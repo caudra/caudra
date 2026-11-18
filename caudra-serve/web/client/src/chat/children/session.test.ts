@@ -1,0 +1,196 @@
+import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
+
+import type { SubagentReport } from "@/acp/meta"
+import { emptySession, guidanceQueuedText, itemsOf, reduce } from "@/chat/reducer"
+import type { ChatEvent, ChatSession } from "@/chat/types"
+import type { TranscriptPage } from "@/orchestration/model"
+import { taskListResultSchema } from "@/sessions/meta"
+
+import { childReads, delegatedAt, reduceChildren } from "./session"
+import { cardKind } from "./vendor/links"
+
+const PARENT = "parent"
+const CHILD = "tsk_find-the-callers"
+const OTHER = "map-the-callees"
+const DELEGATING_CALL = "delegate"
+const SNAPSHOT = "snapshot-1"
+const LABEL = "Find the callers"
+const FIRST_GUIDANCE = "Look in the tests too."
+const SECOND_GUIDANCE = "Skip the vendored code."
+const THIRD_GUIDANCE = "Skip vendor/ and dist/."
+const NOW = 1_000
+
+const fixtureTask = taskListResultSchema.parse(JSON.parse(readFileSync(new URL("../../../../src/sessions/fixtures/acp/task-list-result.json", import.meta.url), "utf8"))).tasks[0]
+
+function spawned(more: Partial<SubagentReport> = {}): ChatEvent {
+  return { type: "subagent", report: { sessionId: PARENT, subagentId: CHILD, label: LABEL, state: "working", ...more } }
+}
+
+/** The parent after `events`, as the machine applies them: the reducer, then the children. */
+function after(events: readonly ChatEvent[], session: ChatSession = emptySession(PARENT, null)): ChatSession {
+  return reduceChildren(reduce(session, events, NOW), events, NOW, session.readiness === "ready")
+}
+
+/** A whole saved transcript of one message that the read `read` got. */
+function wholePage(read: ChatSession["childConversations"][string]["history"]["reading"]): ChatEvent {
+  const page: TranscriptPage = {
+    taskId: CHILD,
+    invocationId: "invocation-1",
+    updates: [{ sessionUpdate: "user_message_chunk", messageId: "prompt", content: { type: "text", text: "List every caller." }, _meta: { caudra: { messageIndex: 0 } } }],
+    nextCursor: null,
+    prevCursor: null,
+    total: 1,
+    snapshotId: SNAPSHOT,
+    snapshotChanged: false,
+    stableIds: true,
+    start: 0,
+    end: 1,
+    saved: [],
+    settled: [],
+    finished: false,
+    dropped: false,
+  }
+  return { type: "child-page", subagentId: CHILD, read: read!, page }
+}
+
+describe("a parent's children", () => {
+  test("a child with a session of its own draws on the call that started it, and a child without one keeps its row", () => {
+    const streaming = after([spawned({ childSessionId: `${PARENT}/${CHILD}`, parentToolCallId: DELEGATING_CALL })])
+    const vendor = after([spawned()])
+
+    expect(streaming.entities[`subagent:${CHILD}`]).toBeUndefined()
+    expect(streaming.delegations[DELEGATING_CALL]).toBe(CHILD)
+    expect(vendor.entities[`subagent:${CHILD}`]?.type).toBe("subagent")
+  })
+
+  test("a child that ends reads its saved tail again, to learn whether the transcript is whole", () => {
+    let session = after([spawned({ childSessionId: `${PARENT}/${CHILD}`, parentToolCallId: DELEGATING_CALL })])
+    session = { ...session, readiness: "ready" }
+    const first = childReads(session)
+    session = after([wholePage(first.reads[0].read)], first.session)
+    expect(childReads(session).reads).toEqual([])
+
+    session = after([spawned({ state: "completed" })], session)
+
+    expect(childReads(session).reads.map(({ subagentId }) => subagentId)).toEqual([CHILD])
+  })
+
+  test("the task list gives a child its start by the server's clock, how it ended, and what it reported", () => {
+    const streaming = after([spawned({ childSessionId: `${PARENT}/${CHILD}`, parentToolCallId: DELEGATING_CALL })], { ...emptySession(PARENT, null), readiness: "ready" })
+    const replayed = reduceChildren(reduce(emptySession(PARENT, null), [spawned()], null), [spawned()], null, false)
+    const blocked = { ...fixtureTask, task_id: CHILD, call_id: DELEGATING_CALL, background: false, state: "blocked" }
+
+    const listed = after([{ type: "tasks", tasks: [blocked] }], { ...replayed, subagents: replayed.subagents.map((row) => ({ ...row, childSessionId: `${PARENT}/${CHILD}` })) })
+
+    expect(streaming.subagents[0].startedAt).toBe(NOW)
+    expect(replayed.subagents[0].startedAt).toBeUndefined()
+    expect(listed.subagents[0]).toMatchObject({ state: "completed", blocked: true, startedAt: fixtureTask.created_at * 1000, reports: fixtureTask.reports })
+  })
+
+  test.each([
+    ["succeeded", "completed"],
+    ["failed", "failed"],
+    ["interrupted", "failed"],
+    ["cancelled", "stopped"],
+    ["running", "working"],
+  ] as const)("a listed task %s is a child %s", (state, expected) => {
+    const session = after([{ type: "tasks", tasks: [{ ...fixtureTask, task_id: CHILD, background: false, state }] }])
+
+    expect(session.subagents[0].state).toBe(expected)
+  })
+
+  test("guidance stays queued until the child's conversation shows it taking it, and a later one supersedes it", () => {
+    const queued = (id: number, text: string, superseded: number | null = null): ChatEvent => ({
+      type: "structured",
+      notification: { sessionId: PARENT, runId: null, event: { type: "task_guidance_queued", task_id: CHILD, id, text, interrupt: false, superseded } },
+    })
+    const takes = (text: string): ChatEvent => ({ type: "child", subagentId: CHILD, event: { type: "update", update: { sessionUpdate: "user_message_chunk", messageId: "guided", content: { type: "text", text } } } })
+    let session = after([spawned({ childSessionId: `${PARENT}/${CHILD}`, parentToolCallId: DELEGATING_CALL })])
+
+    session = after([queued(1, FIRST_GUIDANCE), queued(2, SECOND_GUIDANCE)], session)
+    expect(session.subagents[0].queuedGuidance?.map(({ id }) => id)).toEqual([1, 2])
+    session = after([queued(3, THIRD_GUIDANCE, 2)], session)
+    expect(session.subagents[0].queuedGuidance?.map(({ id }) => id)).toEqual([1, 3])
+    session = after([takes(FIRST_GUIDANCE), takes(THIRD_GUIDANCE)], session)
+    expect(session.subagents[0].queuedGuidance).toBeUndefined()
+  })
+
+  test("the notice of queued guidance names the child by its label", () => {
+    const session = after([
+      spawned(),
+      { type: "structured", notification: { sessionId: PARENT, runId: null, event: { type: "task_guidance_queued", task_id: CHILD, id: 1, text: FIRST_GUIDANCE, interrupt: false, superseded: null } } },
+    ])
+
+    expect(itemsOf(session).some((item) => item.type === "notice" && item.text === guidanceQueuedText(LABEL))).toBe(true)
+  })
+
+  test("a stop shows until the child ends or the stop is refused, and never once it ended", () => {
+    const stopping = (value: boolean): ChatEvent => ({ type: "child-stopping", subagentId: CHILD, stopping: value })
+    const working = after([spawned()])
+
+    expect(after([stopping(true)], working).subagents[0].stopping).toBe(true)
+    expect(after([stopping(true), stopping(false)], working).subagents[0].stopping).toBeUndefined()
+    expect(after([stopping(true), spawned({ state: "stopped" })], working).subagents[0].stopping).toBeUndefined()
+    expect(after([spawned({ state: "stopped" }), stopping(true)], working).subagents[0].stopping).toBeUndefined()
+  })
+
+  test("a background agent task stays on the task surface, and a foreground one gets its card", () => {
+    const background = { ...fixtureTask, task_id: "background", call_id: "background-call", background: true }
+    const foreground = { ...fixtureTask, task_id: "foreground", call_id: "foreground-call", background: false }
+
+    const session = after([{ type: "tasks", tasks: [background, foreground] }], { ...emptySession(PARENT, null), childTier: "sessions" })
+
+    expect(session.delegations).toEqual({ "foreground-call": "foreground" })
+    expect(Object.keys(session.childConversations)).toEqual(["foreground"])
+  })
+
+  test("a listed child no spawned told of waits for its page, and one whose page cannot be read draws as a Vendor child", () => {
+    const listed = { ...fixtureTask, task_id: CHILD, call_id: DELEGATING_CALL, background: false, state: "succeeded" }
+    const waiting = after([{ type: "tasks", tasks: [listed] }], { ...emptySession(PARENT, null), readiness: "ready" })
+    const { session: reading } = childReads(waiting)
+
+    const failed = after([{ type: "child-page-failed", subagentId: CHILD }], reading)
+
+    expect(waiting.delegations).toEqual({})
+    expect(failed.delegations).toEqual({ [DELEGATING_CALL]: CHILD })
+    expect(cardKind(failed.subagents[0])).toBe("vendor")
+    expect(failed.childConversations).toEqual({})
+  })
+})
+
+describe("a spawned that names the start and the delegating session", () => {
+  const SERVER_START = 400
+
+  test.each<[string, Partial<SubagentReport>, number | null, number | undefined]>([
+    ["live, the server's start wins over this page's clock", { startedAt: SERVER_START }, NOW, SERVER_START],
+    ["on a replay, the server's start is known at once", { startedAt: SERVER_START }, null, SERVER_START],
+    ["live, an older server's child starts by this page's clock", {}, NOW, NOW],
+    ["on a replay, an older server's start waits for the task list", {}, null, undefined],
+  ])("%s", (_name, more, now, started) => {
+    const events = [spawned(more)]
+    expect(reduceChildren(reduce(emptySession(PARENT, null), events, now), events, now, false).subagents[0].startedAt).toBe(started)
+  })
+
+  test.each<[string, string | undefined, string, string | undefined]>([
+    ["a nested child is found at its call in the delegating child's session", `${PARENT}/${OTHER}`, `${PARENT}/${OTHER}`, CHILD],
+    ["a nested child is not found at a root call of the same id", `${PARENT}/${OTHER}`, PARENT, undefined],
+    ["a first-level child is found at the root's call", PARENT, PARENT, CHILD],
+    ["an older server's child is found at its call in any session", undefined, `${PARENT}/${OTHER}`, CHILD],
+  ])("%s", (_name, parentSessionId, shownIn, found) => {
+    const session = after([spawned({ childSessionId: `${PARENT}/${CHILD}`, parentToolCallId: DELEGATING_CALL, parentSessionId })])
+
+    expect(delegatedAt(session, shownIn, DELEGATING_CALL)).toBe(found)
+  })
+})
+
+describe("a child's prefill", () => {
+  const frame: ChatEvent = { type: "child", subagentId: CHILD, event: { type: "prefill", progress: { processed: 1_000, total: 4_000, cache: 0 }, at: NOW } }
+
+  test.each<[string, ChatEvent[], boolean]>([
+    ["a frame keeps its own key", [frame], true],
+    ["a reload after a frame in the same batch starts without it", [frame, { type: "reset" }], false],
+  ])("%s", (_name, events, kept) => {
+    expect(Object.hasOwn(after(events).childPrefill, CHILD)).toBe(kept)
+  })
+})

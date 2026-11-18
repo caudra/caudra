@@ -25,9 +25,11 @@ android {
 
 dependencies {
     implementation project(':expo-modules-core')
-    implementation "androidx.core:core-ktx:1.13.1"
+    implementation "androidx.core:core-ktx:1.17.0"
     implementation "org.unifiedpush.android:connector:3.0.9"
     implementation "org.unifiedpush.android:embedded-fcm-distributor:3.0.0"
+    testImplementation "junit:junit:4.13.2"
+    testImplementation "org.json:json:20180813"
 }
 
 def safeExtGet(prop, fallback) {

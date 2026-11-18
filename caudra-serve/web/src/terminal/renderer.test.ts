@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
-import type { Gpu } from "@/lib/gpu"
-import { rendererChoice, rendererFor, type Renderer } from "@/terminal/renderer"
+import type { Gpu } from "#web/lib/gpu"
+import { rendererChoice, rendererFor, type Renderer } from "#web/terminal/renderer"
 
 test.each<[Gpu, Renderer]>([
   ["hardware", "webgl"],

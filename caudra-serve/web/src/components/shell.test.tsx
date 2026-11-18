@@ -2,9 +2,9 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { AppMenu, NEW_SESSION, SEARCH_EVERYTHING, ShellContext, type Shell } from "@/components/shell"
-import { EXIT_FULL_SCREEN, FULL_SCREEN } from "@/hooks/use-fullscreen"
-import { APP_MENU } from "@/lib/menu-labels"
+import { AppMenu, NEW_SESSION, SEARCH_EVERYTHING, ShellContext, type Shell } from "#web/components/shell"
+import { EXIT_FULL_SCREEN, FULL_SCREEN } from "#web/hooks/use-fullscreen"
+import { APP_MENU } from "#web/lib/menu-labels"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 declare global {

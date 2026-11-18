@@ -2,8 +2,8 @@ import { SquareTerminalIcon } from "lucide-react"
 import { useState } from "react"
 
 import type { ChatSession, Holder, TakeOverWhen } from "@/chat/types"
-import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Button } from "@/components/ui/button"
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "#web/components/ui/alert"
+import { Button } from "#web/components/ui/button"
 import { useApp } from "@/store"
 
 export const HELD_DETAIL = "Close the session in that process, then open it here to continue."

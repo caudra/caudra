@@ -5,7 +5,7 @@ import { promisify } from "node:util"
 
 import { CHILD_A_LABEL, CHILD_A_WAIT, CHILDREN_PROMPT, HOLD_PROMPT, HOLD_STATUS } from "./model"
 import { closeConversation, delegationCard, jumpToLatest, openConversation, shoot } from "./timeline"
-import { MS_PER_SECOND, percentOf, rateLabel } from "../src/chat/prefill"
+import { MS_PER_SECOND, percentOf, rateLabel } from "../client/src/chat/prefill"
 import { PREFILL_FACTS, PROCESSING_PROMPT, prefillText } from "../src/status/prefill-words"
 import { startSession } from "./actions"
 

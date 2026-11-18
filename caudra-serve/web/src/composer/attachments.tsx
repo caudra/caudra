@@ -2,7 +2,7 @@ import { FileTextIcon, GlobeIcon, LinkIcon, PencilIcon, TextQuoteIcon, XIcon } f
 import { useEffect, useRef } from "react"
 
 import { WITH_MARKS, type Attachment, type ImageAttachment } from "@/composer/draft"
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 
 const THUMBNAIL_SIZE = 40
 const QUOTE_PREVIEW_CHARS = 120

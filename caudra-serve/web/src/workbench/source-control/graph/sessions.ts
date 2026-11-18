@@ -1,5 +1,6 @@
 import { nodeOf, type NodeId } from "@/lib/node"
-import { holds, type Project, type Worktree } from "@/projects/api"
+import { within } from "@/lib/paths"
+import type { Project, Worktree } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { ROLL_UP, sessionAttention, type Attention } from "@/sessions/organization"
 import type { AppState } from "@/store"
@@ -37,7 +38,7 @@ export function branchSessions(projects: readonly Project[], worktree: Pick<Work
   for (const [id, pill] of Object.entries(pills)) {
     const session = known[id]
     if (!session) continue
-    const tree = trees.filter(tree => holds(tree.root, session.cwd)).reduce<Worktree | null>((inner, tree) => inner && inner.root.length >= tree.root.length ? inner : tree, null)
+    const tree = trees.filter(tree => within(tree.root, session.cwd)).reduce<Worktree | null>((inner, tree) => inner && inner.root.length >= tree.root.length ? inner : tree, null)
     if (!tree) continue
     const found = { session, pill }
     if (tree.branch !== null) branches.set(tree.branch, [...branches.get(tree.branch) ?? [], found])

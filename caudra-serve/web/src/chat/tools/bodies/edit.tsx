@@ -1,15 +1,15 @@
 import { useContext, useMemo, useRef, useState } from "react"
 
 import { clipText } from "@/chat/budget"
-import { ChangeDiff, useEditView } from "@/chat/change-diff"
-import { FileLink } from "@/chat/file-link"
-import { More } from "@/chat/show-more"
-import { Entries, LiveOutput, NotApplied, Text, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
+import { ChangeDiff, useEditView } from "#web/chat/change-diff"
+import { FileLink } from "#web/chat/file-link"
+import { More } from "#web/chat/show-more"
+import { Entries, LiveOutput, NotApplied, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { PROBLEM_LABELS } from "@/chat/tools/model"
 import { ServicesContext } from "@/chat/transcript"
-import { DiffPending } from "@/diff/pending"
+import { DiffPending } from "#web/diff/pending"
 import { outputMedia } from "@/media/model"
-import { MediaRow } from "@/media/row"
+import { MediaRow } from "#web/media/row"
 
 /** Past this many characters, an edit shows as text rather than as a diff. */
 const MAX_DIFF_CHARS = 256 * 1024

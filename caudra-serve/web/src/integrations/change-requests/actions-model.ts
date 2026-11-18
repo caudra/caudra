@@ -1,4 +1,4 @@
-import type { Capabilities, ChangeRequestDetail, MergeInput, Repo } from "../schema"
+import type { Capabilities, ChangeRequestDetail, MergeInput, Repo } from "@/integrations/schema"
 
 export const METHOD_LABELS: Record<MergeInput["method"], string> = { merge: "Merge commit", squash: "Squash and merge", rebase: "Rebase and merge" }
 const METHOD_KEY = "caudra.integration.merge-method:"

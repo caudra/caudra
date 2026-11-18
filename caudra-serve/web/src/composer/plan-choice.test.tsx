@@ -3,9 +3,9 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { PLAN_CHOICE_FEATURE, PLAN_CHOICE_KIND, PLAN_CHOICE_TEXTS, type PlanChoice } from "@/acp/controls"
-import { Composer } from "@/composer/composer"
+import { Composer } from "#web/composer/composer"
 import { StoreContext, type AppStore } from "@/store"
-import { listing, notices, opened, SESSION, until, type OwnerAgent } from "@/test/owner-agent"
+import { listing, notices, opened, SESSION, until, type OwnerAgent } from "#web/test/owner-agent"
 
 const PROMPT = "session/prompt"
 const TEXT = "Plan the migration."

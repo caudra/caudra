@@ -1,6 +1,6 @@
 import { expect, mock, test } from "bun:test"
 
-import type { CommitDetail } from "../schema"
+import type { CommitDetail } from "@/workbench/schema"
 import { commitDetail, knownCommitDetail, type Client } from "./commit-detail"
 
 const ID = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"

@@ -4,8 +4,8 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { createAppStore, DEVICE_TOKEN, StoreContext, webhooksOn, type AppStore } from "@/store"
 import { INVALID_TOKEN, REFUSED_SETTINGS, tokenPath, TOKENS_PATH, type MailToken, type NewMailToken } from "@/webhooks/api"
-import { DEFAULT_SETTINGS, LABEL_REQUIRED, SCOPE_REQUIRED } from "@/webhooks/model"
-import { CreateWebhook, MESSAGING_OFF, NO_WEBHOOKS, POLICIES, SHOWN_ONCE, WebhookList } from "@/webhooks/webhooks-panel"
+import { DEFAULT_SETTINGS, LABEL_REQUIRED, SCOPE_REQUIRED } from "#web/webhooks/model"
+import { CreateWebhook, MESSAGING_OFF, NO_WEBHOOKS, POLICIES, SHOWN_ONCE, WebhookList } from "#web/webhooks/webhooks-panel"
 
 const SECRET = "secret-0123456789abcdef"
 const SIGNING_KEY = "signing-key-fedcba9876543210"

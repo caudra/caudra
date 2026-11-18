@@ -1,7 +1,7 @@
 import { useContext, useLayoutEffect, useMemo } from "react"
 import katex from "katex"
 import "katex/dist/katex.min.css"
-import { FollowOutput } from "@/chat/follow-output"
+import { FollowOutput } from "#web/chat/follow-output"
 
 const MAX_MATH_CHARS = 8192
 const MAX_MATH_EM = 50

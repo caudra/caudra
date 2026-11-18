@@ -1,8 +1,8 @@
 import { useMemo, useState } from "react"
 
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { HexView } from "@/hex/hex-view"
-import type { HexSource } from "@/hex/source"
+import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
+import { HexView } from "#web/hex/hex-view"
+import type { HexSource } from "#web/hex/source"
 import { PANE, SIDES, type BinarySideName, type BinarySource } from "./source"
 
 export const JUMP_TO_DIFFERENCE = "Jump to first difference"

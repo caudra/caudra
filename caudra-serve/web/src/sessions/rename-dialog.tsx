@@ -1,12 +1,12 @@
 import { lazy, Suspense, useContext, useEffect } from "react"
 
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { useFocusReturn } from "@/hooks/use-focus-return"
-import { RENAME_SESSION } from "@/lib/menu-labels"
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { useFocusReturn } from "#web/hooks/use-focus-return"
+import { RENAME_SESSION } from "#web/lib/menu-labels"
 import type { ListedSession } from "@/sessions/api"
 import { StoreContext, useApp } from "@/store"
 
-const RenameSession = lazy(() => import("@/sessions/rename-form"))
+const RenameSession = lazy(() => import("#web/sessions/rename-form"))
 
 /** The chat tab that shows the session `id`. */
 const chatTabOf = (id: string) => `[data-testid="chat-tab"][data-session-id="${CSS.escape(id)}"]`

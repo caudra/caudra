@@ -12,9 +12,9 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
   AlertDialogTrigger,
-} from "@/components/ui/alert-dialog"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
+} from "#web/components/ui/alert-dialog"
+import { Badge } from "#web/components/ui/badge"
+import { Button } from "#web/components/ui/button"
 import {
   Dialog,
   DialogBody,
@@ -25,8 +25,8 @@ import {
   DialogHeader,
   DialogTitle,
   DialogTrigger,
-} from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
+} from "#web/components/ui/dialog"
+import { Input } from "#web/components/ui/input"
 import {
   Sheet,
   SheetBody,
@@ -36,13 +36,13 @@ import {
   SheetFooter,
   SheetHeader,
   SheetTitle,
-} from "@/components/ui/sheet"
-import { formatTime, type PanelSheet } from "@/devices/devices-panel"
-import { HelpButton } from "@/docs/help-button"
-import { useCopied } from "@/hooks/use-copied"
+} from "#web/components/ui/sheet"
+import { formatTime, type PanelSheet } from "#web/devices/devices-panel"
+import { HelpButton } from "#web/docs/help-button"
+import { useCopied } from "#web/hooks/use-copied"
 import { failureText, useApp, webhooksOn } from "@/store"
 import type { CreatedMailToken, MailToken, NewMailToken, TokenPolicy } from "@/webhooks/api"
-import { changeOf, formOf, limitsText, parseForm, type TokenForm } from "@/webhooks/model"
+import { changeOf, formOf, limitsText, parseForm, type TokenForm } from "#web/webhooks/model"
 
 export const WEBHOOKS_DETAIL =
   "A webhook token lets a program, such as a CI service, post messages to this hub over HTTP. Each token reaches only the messaging names and topic patterns it lists."

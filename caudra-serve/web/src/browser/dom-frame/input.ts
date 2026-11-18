@@ -1,6 +1,6 @@
 import type { FrameMessage, Hover } from "../dom-messages"
 import { clickCounter, keyMessage, modifiers, mouseButton, wheelDelta } from "../input"
-import type { DomInput, DomTarget } from "../schema"
+import type { DomInput, DomTarget } from "@/browser/schema"
 import { MAX_HOVER_LABEL_CHARS, MAX_LINK_CHARS, MAX_MENU_TEXT_CHARS } from "./limits"
 
 const LOCAL_SCROLL_HOLD_MS = 400

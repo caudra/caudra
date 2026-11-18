@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test, type Mock } from "bun:test"
 
-import { COARSE_POINTER, hideKeyboard, isTextField, moveKeyboardTo, wouldOpenKeyboard } from "@/lib/soft-keyboard"
+import { COARSE_POINTER, hideKeyboard, isTextField, moveKeyboardTo, wouldOpenKeyboard } from "#web/lib/soft-keyboard"
 
 let media: Mock<typeof matchMedia>
 let coarse = true

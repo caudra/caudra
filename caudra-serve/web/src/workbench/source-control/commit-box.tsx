@@ -1,9 +1,9 @@
 import { CheckIcon, ChevronDownIcon } from "lucide-react"
 
-import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import { Textarea } from "@/components/ui/textarea"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { Button } from "#web/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { Textarea } from "#web/components/ui/textarea"
+import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { commitLabel, type CommitMode } from "./model"
 
 const MAC = /Mac|iPhone|iPad/.test(globalThis.navigator?.platform ?? "")

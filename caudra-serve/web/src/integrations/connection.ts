@@ -1,4 +1,4 @@
-import type { Connection, Integrations } from "./schema"
+import type { Connection, Integrations } from "@/integrations/schema"
 
 export function normalizeHost(host: string): string { return host.trim().toLowerCase() }
 export function sameHost(left: string | null | undefined, right: string | null | undefined): boolean {

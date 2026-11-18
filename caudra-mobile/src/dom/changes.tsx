@@ -6,9 +6,9 @@ import type { DOMProps } from "expo/dom"
 import { useEffect, useRef, useState } from "react"
 
 import type { ChangeDiff as TurnDiff } from "@/acp/changes"
-import { ChangeDiff } from "@/chat/change-diff"
-import { changedFilesLabel, changeTotals, changeTree, unreportedEditsExplanation, type ChangeNode } from "@/changes/tree"
-import { DiffPending } from "@/diff/pending"
+import { ChangeDiff } from "#web/chat/change-diff"
+import { changedFilesLabel, changeTotals, changeTree, unreportedEditsExplanation, type ChangeNode } from "#web/changes/tree"
+import { DiffPending } from "#web/diff/pending"
 import type { ChangeSection } from "~/workbench/changes"
 
 const KIND_MARKS = { added: "A", modified: "M", deleted: "D" } as const

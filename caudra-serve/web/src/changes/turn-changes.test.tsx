@@ -3,10 +3,10 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CHANGES_FEATURE, turnChangesSchema, type TurnChanges as Changes } from "@/acp/changes"
-import { TurnChanges } from "@/changes/turn-changes"
-import { ABOUT_CHANGES, changedFilesLabel, MAY_MISS_EDITS } from "@/changes/tree"
+import { TurnChanges } from "#web/changes/turn-changes"
+import { ABOUT_CHANGES, changedFilesLabel, MAY_MISS_EDITS } from "#web/changes/tree"
 import { createAppStore, StoreContext } from "@/store"
-import { fakeIntersections, restoreIntersections } from "@/test/intersection"
+import { fakeIntersections, restoreIntersections } from "#web/test/intersection"
 
 const SESSION = "s1"
 const MESSAGE = "m1"

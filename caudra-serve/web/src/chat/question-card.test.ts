@@ -3,8 +3,8 @@ import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import type { AskedQuestion } from "@/acp/controls"
-import { QuestionCard } from "@/chat/question-card"
-import { LONE_SEAT, seated } from "@/test/seat"
+import { QuestionCard } from "#web/chat/question-card"
+import { LONE_SEAT, seated } from "#web/test/seat"
 
 const SECRET_NAME = "DEPLOY_TOKEN"
 const MASKED = 'type="password"'

@@ -5,23 +5,23 @@ import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "cn"
 import { Slot } from "radix-ui"
 
-import { useFocusReturn } from "@/hooks/use-focus-return"
-import { useDragToDismiss } from "@/lib/drag-dismiss"
-import { usePhoneLayout } from "@/hooks/use-mobile"
-import { Button } from "@/components/ui/button"
-import { Separator } from "@/components/ui/separator"
+import { useFocusReturn } from "#web/hooks/use-focus-return"
+import { useDragToDismiss } from "#web/lib/drag-dismiss"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { Button } from "#web/components/ui/button"
+import { Separator } from "#web/components/ui/separator"
 import {
   Sheet,
   SheetContent,
   SheetDescription,
   SheetHeader,
   SheetTitle,
-} from "@/components/ui/sheet"
+} from "#web/components/ui/sheet"
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
-} from "@/components/ui/tooltip"
+} from "#web/components/ui/tooltip"
 import { PanelLeftIcon } from "lucide-react"
 
 const SIDEBAR_WIDTH = "16rem"

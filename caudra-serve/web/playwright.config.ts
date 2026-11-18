@@ -3,7 +3,7 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 
 import { EFFECTS_KEY } from "./src/components/effects"
-import { ACTION_LOG_FLAG } from "./src/lib/action-log"
+import { ACTION_LOG_FLAG } from "./client/src/lib/action-log"
 
 const EXPECT_TIMEOUT_MS = 15_000
 const DEVICE_SPECS = /(mobile|a11y)\.pw\.ts$/

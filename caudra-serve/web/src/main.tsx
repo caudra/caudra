@@ -1,4 +1,4 @@
-import "@/lib/zod-jitless"
+import "#web/lib/zod-jitless"
 import { setNonce } from "get-nonce"
 import { StrictMode } from "react"
 import { createRoot } from "react-dom/client"
@@ -6,17 +6,18 @@ import { createRoot } from "react-dom/client"
 import "./index.css"
 import { RouterProvider } from "@tanstack/react-router"
 import { openAcpSocket, socketUrl } from "@/acp/socket"
-import { appRouter, routerSessionRoute, syncSessionRoute } from "@/router"
+import { appRouter, routerSessionRoute, syncSessionRoute, takePromptLink } from "#web/router"
 import { frameScheduler } from "@/lib/frame"
-import { takeLoginCode } from "@/lib/login-link"
-import { treatPenHoverAsMouse } from "@/lib/pen-hover"
+import { takeLoginCode } from "#web/lib/login-link"
+import { treatPenHoverAsMouse } from "#web/lib/pen-hover"
 import { randomId } from "@/lib/random-id"
-import { recoverStaleBuild } from "@/lib/stale-build"
-import { toastNotifier } from "@/lib/toast"
+import { recoverStaleBuild } from "#web/lib/stale-build"
+import { toastNotifier } from "#web/lib/toast"
 import { BUILD_META, pageBuild } from "@/lib/version"
-import { images } from "@/media/image-store"
+import { images } from "#web/media/image-store"
+import { beforeSignOut, subscription } from "#web/push/browser"
 import { createAppStore, StoreContext } from "@/store"
-import { migrateStoredIds } from "@/store/stored-ids"
+import { migrateStoredIds } from "#web/store/stored-ids"
 
 if (import.meta.env.DEV) {
   void import("react-grab")
@@ -59,14 +60,19 @@ const store = createAppStore({
   newPromptId: randomId,
   setTimeout: later,
   notify: toastNotifier,
+  beforeSignOut,
   dev: import.meta.env.DEV,
   bundleBuild,
 })
 store.subscribe((state, previous) => {
-  if (state.connection === "signed-out" && previous.connection !== "signed-out") images.clear()
+  if (state.connection === "signed-out" && previous.connection !== "signed-out") {
+    images.clear()
+    void subscription().then((sub) => sub?.unsubscribe()).catch(() => undefined)
+  }
 })
 const redeem = () => void store.getState().connect(takeLoginCode())
 syncSessionRoute(router, store)
+takePromptLink(router, store, location.href)
 addEventListener("hashchange", redeem)
 void store.getState().connect(loginCode)
 store.getState().watch()

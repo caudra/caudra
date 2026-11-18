@@ -1,12 +1,13 @@
 import { useState } from "react"
 import { Linking, Platform, Pressable, ScrollView, Switch, Text, View } from "react-native"
 import Constants from "expo-constants"
-import { Stack } from "expo-router"
+import { router, Stack } from "expo-router"
 import { useStore } from "zustand"
 
 import { errorMessage } from "@/lib/error-message"
 import { usePush } from "~/push/provider"
 import type { PushStatus } from "~/push/registration"
+import type { PromotionStatus } from "../../modules/push"
 import { useServers } from "~/servers/provider"
 import type { ServerRecord } from "~/servers/registry"
 import { confirmSignOut, SIGN_OUT } from "~/servers/sign-out"
@@ -25,6 +26,17 @@ const OPEN_SETTINGS = Platform.select({ ios: "Open iOS Settings", default: "Open
 const SEND_TEST = "Send test notification"
 const LOCAL_TEST_DETAIL = "This posts a notification on this phone. It does not test delivery from your server."
 const NOT_SUPPORTED = "Push is not available on this platform yet."
+const LIVE_PROGRESS = "Live progress"
+const FOLLOW_TURNS = "Show progress of messages sent from this phone"
+const FOLLOW_TURNS_DETAIL = "An ongoing notification shows the session's todos until its turn ends. Follow in a chat shows it for any session."
+const COUNTS_ONLY = "Counts only"
+const COUNTS_ONLY_DETAIL = "The card says how many todos are done, not what they are."
+const OPEN_PROMOTION = "Open live update settings"
+const PROMOTION: Record<PromotionStatus, string> = {
+  allowed: "Android may show the card as a chip in the status bar.",
+  blocked: "Android keeps the card out of the status bar. Allow live updates for Caudra to show it there.",
+  unsupported: "This Android version shows the card as an ordinary notification.",
+}
 const STATUS: Record<PushStatus, string> = {
   off: "Notifications off",
   starting: "Registering with the push service…",
@@ -80,6 +92,31 @@ function ServerSettings({ server }: { server: ServerRecord }) {
   )
 }
 
+function LiveProgressSettings() {
+  const manager = usePush()
+  const settings = useStore(manager.liveSettings)
+  const promotion = useStore(manager.device, (device) => device.promotion)
+  return (
+    <View className="gap-3">
+      <Text className="text-lg font-semibold text-foreground">{LIVE_PROGRESS}</Text>
+      <View className="flex-row items-center justify-between gap-4">
+        <Text className="flex-1 text-foreground">{FOLLOW_TURNS}</Text>
+        <Switch testID="live-follow-turns" accessibilityLabel={FOLLOW_TURNS} value={settings.followTurns} onValueChange={(followTurns) => manager.setLiveSettings({ ...settings, followTurns })} />
+      </View>
+      <Text className="text-muted-foreground">{FOLLOW_TURNS_DETAIL}</Text>
+      <View className="flex-row items-center justify-between gap-4">
+        <Text className="flex-1 text-foreground">{COUNTS_ONLY}</Text>
+        <Switch testID="live-counts-only" accessibilityLabel={COUNTS_ONLY} value={settings.countsOnly} onValueChange={(countsOnly) => manager.setLiveSettings({ ...settings, countsOnly })} />
+      </View>
+      <Text className="text-muted-foreground">{COUNTS_ONLY_DETAIL}</Text>
+      <Text testID="live-promotion" className="text-muted-foreground">{PROMOTION[promotion]}</Text>
+      {promotion === "blocked" && <Pressable testID="live-promotion-settings" onPress={() => push?.openPromotionSettings()}>
+        <Text className="text-primary">{OPEN_PROMOTION}</Text>
+      </Pressable>}
+    </View>
+  )
+}
+
 export default function SettingsScreen() {
   const { registry } = useServers()
   const manager = usePush()
@@ -104,6 +141,9 @@ export default function SettingsScreen() {
   return (
     <ScrollView className="flex-1 bg-background" contentContainerClassName="gap-6 p-4 pb-12">
       <Stack.Screen options={{ title: TITLE }} />
+      {activeId && <Pressable accessibilityRole="button" className="min-h-11 justify-center rounded-md border border-border px-4" onPress={() => router.push("/usage")}>
+        <Text className="text-foreground">Usage</Text>
+      </Pressable>}
       <View className="gap-3">
         <Text className="text-xl font-semibold text-foreground">{NOTIFICATIONS}</Text>
         {!SUPPORTED && <Text className="text-muted-foreground">{NOT_SUPPORTED}</Text>}
@@ -123,6 +163,7 @@ export default function SettingsScreen() {
           <Text className="text-muted-foreground">{LOCAL_TEST_DETAIL}</Text>
           {error && <Text className="text-destructive">{error}</Text>}
         </>}
+        {push && <LiveProgressSettings />}
       </View>
       <View className="gap-3">
         <Text className="text-xl font-semibold text-foreground">{PAIRED_SERVERS}</Text>

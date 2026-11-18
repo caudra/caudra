@@ -1,9 +1,9 @@
 import { useLayoutEffect, useRef, useState } from "react"
 import { TerminalIcon } from "lucide-react"
-import { Badge } from "@/components/ui/badge"
-import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet"
-import { usePhoneLayout } from "@/hooks/use-mobile"
-import { useDragToDismiss } from "@/lib/drag-dismiss"
+import { Badge } from "#web/components/ui/badge"
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from "#web/components/ui/sheet"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { useDragToDismiss } from "#web/lib/drag-dismiss"
 import { Control } from "./control"
 import { levelCounts, shownLines, type ConsoleFilter, type ConsoleLine } from "./console"
 

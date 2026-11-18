@@ -18,8 +18,8 @@ import {
   type InboxItem,
   type InboxPage,
 } from "@/inbox/api"
-import { COMMISSION_DECIDED, EMPTY_INBOX, InboxList, MESSAGING_OFF } from "@/inbox/inbox-panel"
-import { SECTIONS, WEBHOOK_LABEL } from "@/inbox/model"
+import { COMMISSION_DECIDED, EMPTY_INBOX, InboxList, MESSAGING_OFF } from "#web/inbox/inbox-panel"
+import { SECTIONS, WEBHOOK_LABEL } from "#web/inbox/model"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
 
 const NOT_FOUND = 404

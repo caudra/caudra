@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react"
 import { GlobeIcon } from "lucide-react"
 
+import { fromBase64 } from "@/lib/base64"
+
 const MAX_ICON_BYTES = 65_536
 const MAX_DATA_URL_LENGTH = 90_000
 const ICON_PIXELS = 32
@@ -12,9 +14,9 @@ export function faviconBlob(source: string | null): Blob | null {
   const match = source.match(RASTER_DATA)
   if (!match) return null
   try {
-    const raw = atob(match[2])
-    if (!raw.length || raw.length > MAX_ICON_BYTES) return null
-    return new Blob([Uint8Array.from(raw, (char) => char.charCodeAt(0))], {
+    const bytes = fromBase64(match[2])
+    if (!bytes.length || bytes.length > MAX_ICON_BYTES) return null
+    return new Blob([bytes], {
       type: match[1].toLowerCase()
     })
   } catch {

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from "react"
 
 import { untitledTitle, type CenterTab, type TabId } from "@/center/model"
-import { dispatchKey, keyContext } from "@/lib/keybindings"
+import { dispatchKey, keyContext } from "#web/lib/keybindings"
 import { useApp } from "@/store"
 import { guessable, guessLanguage } from "./guess"
 import { detect } from "./language"

@@ -1,10 +1,10 @@
 import { useRef } from "react"
-import { InboxIcon, KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SettingsIcon, WebhookIcon } from "lucide-react"
+import { GaugeIcon, InboxIcon, KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SettingsIcon, WebhookIcon } from "lucide-react"
 
-import { EFFECTS, setEffects, useEffects, type Effects } from "@/components/effects"
-import { useShell, type Shell } from "@/components/shell"
-import { setTheme, THEMES, useTheme, type Theme } from "@/components/theme"
-import { Button } from "@/components/ui/button"
+import { EFFECTS, setEffects, useEffects, type Effects } from "#web/components/effects"
+import { useShell, type Shell } from "#web/components/shell"
+import { setTheme, THEMES, useTheme, type Theme } from "#web/components/theme"
+import { Button } from "#web/components/ui/button"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -15,14 +15,15 @@ import {
   DropdownMenuSeparator,
   DropdownMenuShortcut,
   DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
-import { useSidebar } from "@/components/ui/sidebar"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+} from "#web/components/ui/dropdown-menu"
+import { useSidebar } from "#web/components/ui/sidebar"
+import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { releaseNotesPlace } from "@/docs/address"
-import { useDocsNavigation } from "@/docs/navigation"
-import { SHELL_KEYS } from "@/lib/keybindings"
-import { serverVersion } from "@/lib/server-status"
-import type { PaletteAction } from "@/palette/palette"
+import { useDocsNavigation } from "#web/docs/navigation"
+import { SHELL_KEYS } from "#web/lib/keybindings"
+import { serverVersion } from "#web/lib/server-status"
+import type { PaletteAction } from "#web/palette/palette"
+import { NotificationSetting } from "#web/push/settings-item"
 import { useApp, webhooksOn } from "@/store"
 
 export const SETTINGS = "Settings"
@@ -35,6 +36,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
     ...(online
       ? [
           { id: "devices", label: "Open Devices", run: shell.openDevices },
+          { id: "accounts", label: "Open Accounts", run: shell.openAccounts },
           { id: "nodes", label: "Open Nodes", run: shell.openNodes },
           { id: "integrations", label: "Open Integrations", run: shell.openIntegrations },
           { id: "inbox", label: "Open Inbox", run: shell.openInbox },
@@ -49,7 +51,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
 /** The page's settings and the server's administration, behind one button. `iconOnly` is the
  * button of the collapsed sidebar. */
 export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
-  const { openHelp, openDevices, openNodes, openIntegrations, openWebhooks, openInbox } = useShell()
+  const { openHelp, openDevices, openAccounts, openNodes, openIntegrations, openWebhooks, openInbox } = useShell()
   const online = useApp((state) => state.connection === "online")
   const webhooks = useApp(webhooksOn)
   const version = useApp(serverVersion)
@@ -126,9 +128,14 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
           Keyboard shortcuts
           <DropdownMenuShortcut>{SHELL_KEYS.help}</DropdownMenuShortcut>
         </DropdownMenuItem>
+        <NotificationSetting online={online} />
         <DropdownMenuItem disabled={!online} onSelect={opens(openDevices)} data-testid="open-devices">
           <MonitorSmartphoneIcon />
           Devices…
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={!online} onSelect={opens(openAccounts)} data-testid="open-accounts">
+          <GaugeIcon />
+          Accounts…
         </DropdownMenuItem>
         <DropdownMenuItem disabled={!online} onSelect={opens(openNodes)} data-testid="open-nodes">
           <NetworkIcon />

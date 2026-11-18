@@ -1,9 +1,9 @@
 import { memo } from "react"
 
 import type { ToolOutput } from "@/acp/structured"
-import { JsonTree } from "@/chat/tools/bodies/json-tree"
-import { kindOf, MAX_NESTING, Text } from "@/chat/tools/bodies/kit"
-import { bodyOf } from "@/chat/tools/bodies/registry"
+import { JsonTree } from "#web/chat/tools/bodies/json-tree"
+import { kindOf, MAX_NESTING, Text } from "#web/chat/tools/bodies/kit"
+import { bodyOf } from "#web/chat/tools/bodies/registry"
 
 export const TOO_DEEP = "Calls nested deeper than this are not shown."
 

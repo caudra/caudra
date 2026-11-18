@@ -336,6 +336,7 @@ mod tests {
     const CANCEL_ID: i64 = 82;
     const RETRY_REWIND: &str = "the retry's rewind";
     const CANCELLED: &str = "cancelled";
+    const END_TURN: &str = "end_turn";
 
     fn before_prompt() -> BeforePrompt {
         BeforePrompt {
@@ -599,7 +600,7 @@ mod tests {
     #[test_case(None, PROMPT_TEXT.into() ; "sent_to_start_a_turn")]
     #[test_case(Some(DELIVERY_QUEUE), PROMPT_TEXT.into() ; "sent_to_the_queue")]
     #[test_case(None, format!("/{COMPACT_COMMAND}") ; "a_compaction")]
-    fn a_prompt_under_the_id_of_a_message_the_conversation_holds_is_refused(
+    fn a_prompt_under_a_stored_message_id_is_acknowledged_without_running(
         delivery: Option<&str>,
         text: String,
     ) {
@@ -613,11 +614,9 @@ mod tests {
 
         test.server.handle_message(request(SESSION_PROMPT, prompt));
 
-        let refused = test.next_message();
-        assert_eq!(refused["error"]["code"], code(ErrorCode::InvalidParams));
         assert_eq!(
-            refused["error"]["message"],
-            format!("{STORED_MESSAGE}: {earlier}")
+            test.next_message()["result"],
+            json!({"stopReason": END_TURN})
         );
         assert!(!test.session().busy());
     }

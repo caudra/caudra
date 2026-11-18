@@ -1,17 +1,17 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 
-import type { BinarySource } from "@/binary/source"
-import { BINARY_CHANGED } from "@/binary/summary"
-import { DiffPending } from "@/diff/pending"
-import type { DiffViewProps } from "@/diff/view"
+import type { BinarySource } from "#web/binary/source"
+import { BINARY_CHANGED } from "#web/binary/summary"
+import { DiffPending } from "#web/diff/pending"
+import type { DiffViewProps } from "#web/diff/view"
 import { workbenchBinarySource } from "./binary-source"
-import type { CachedDiff, workbenchClient } from "./client"
+import type { CachedDiff, workbenchClient } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
-import type { BinarySides, DiffQuery, FileDiff } from "./schema"
+import type { BinarySides, DiffQuery, FileDiff } from "@/workbench/schema"
 
 const DiffView = lazy(() => import("./diff-view"))
-const BinaryDiff = lazy(async () => ({ default: (await import("@/binary/diff")).BinaryDiff }))
-const BinaryHex = lazy(async () => ({ default: (await import("@/binary/hex")).BinaryHex }))
+const BinaryDiff = lazy(async () => ({ default: (await import("#web/binary/diff")).BinaryDiff }))
+const BinaryHex = lazy(async () => ({ default: (await import("#web/binary/hex")).BinaryHex }))
 
 type Client = ReturnType<typeof workbenchClient>
 export type DiffState = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; value: FileDiff }

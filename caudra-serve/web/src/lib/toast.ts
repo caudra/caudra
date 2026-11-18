@@ -44,6 +44,7 @@ export function undoFailed(error: unknown) {
 }
 
 export const toastNotifier: Notifier = {
+  success: (text) => toast.success(text),
   message: (text) => {
     toast(text)
   },

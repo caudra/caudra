@@ -6,11 +6,11 @@ import { createRoot, type Root } from "react-dom/client"
 import { tabId } from "@/center/model"
 import type { BrowserNews } from "@/events/stream"
 import { SELF_NODE } from "@/lib/node"
-import { appRouter } from "@/router"
+import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { useBrowserDiscovery } from "./discovery"
 import type { BrowserTab } from "./page"
-import type { Tab } from "./schema"
+import type { Tab } from "@/browser/schema"
 
 const PROJECT = "app"
 const SHOWN: BrowserTab = { kind: "browser", node: SELF_NODE, project: PROJECT, page: "page-1" }

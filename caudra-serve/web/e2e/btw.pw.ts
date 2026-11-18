@@ -7,7 +7,7 @@ import { expect, test, type Page } from "@playwright/test"
 import { BTW_ANSWER, BTW_FOLLOWUP, BTW_FOLLOWUP_ANSWER, BTW_QUESTION, IMAGE_PROMPT, IMAGE_REPLY, NODE_PROMPT, NODE_REPLY } from "./model"
 import { chatAction } from "./menus"
 import { heldBy, startTui, watchLinkStatuses } from "./tui"
-import { TERMINAL_ASKER } from "../src/btw/reducer"
+import { TERMINAL_ASKER } from "../client/src/btw/reducer"
 
 const exec = promisify(execFile)
 const DEVICE_TOKEN = "caudra-device-token"

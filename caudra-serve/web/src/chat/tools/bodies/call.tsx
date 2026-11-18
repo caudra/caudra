@@ -2,16 +2,18 @@ import { useMemo } from "react"
 
 import type { DeferredOutput, StructuredTool, ToolOutput } from "@/acp/structured"
 import { isOpen } from "@/chat/calls"
-import { CodeBlock } from "@/chat/code-block"
-import { DeferredBody } from "@/chat/deferred-output"
-import { Markdown } from "@/chat/markdown"
+import { CodeBlock } from "#web/chat/code-block"
+import { headerDecisions } from "@/chat/decisions"
+import { DeferredBody } from "#web/chat/deferred-output"
+import { Markdown } from "#web/chat/markdown"
 import { Streaming } from "@/chat/streaming"
-import { ToolContent } from "@/chat/tool-content"
-import { LiveOutput, NotApplied } from "@/chat/tools/bodies/kit"
-import { OutputBody } from "@/chat/tools/bodies/output"
+import { ToolContent } from "#web/chat/tool-content"
+import { LiveOutput, NotApplied } from "#web/chat/tools/bodies/kit"
+import { OutputBody } from "#web/chat/tools/bodies/output"
+import { CallDecisionContext, DecisionDetails } from "#web/chat/tools/decisions"
 import { shownCommand, type Tier } from "@/chat/tools/model"
 import { toolEntry, type ToolEntry } from "@/chat/tools/registry"
-import { LiveWindow } from "@/chat/tools/window"
+import { LiveWindow } from "#web/chat/tools/window"
 import type { ToolItem } from "@/chat/types"
 
 const COMMAND_LANGUAGE = "shellscript"
@@ -57,7 +59,8 @@ export function CallBody({ item, tier }: { item: ToolItem; tier: Tier }) {
   const ended = !isOpen(call.execution) && call.execution !== "unknown"
   const proposed = shown?.kind === "output" && shown.proposed
   return (
-    <>
+    <CallDecisionContext value={item}>
+      <DecisionDetails decisions={headerDecisions(item)} />
       {command && (
         <Streaming value={drafting}>
           <CodeBlock text={command} language={COMMAND_LANGUAGE} />
@@ -84,11 +87,6 @@ export function CallBody({ item, tier }: { item: ToolItem; tier: Tier }) {
           call.content.map((content, index) => <ToolContent key={index} content={content} />)
         )}
       </LiveWindow>
-      {call.decisions?.map((decision) => (
-        <p key={decision.feature} title={decision.details?.join("\n")} className="text-xs text-muted-foreground">
-          {decision.type === "decision" ? decision.summary : `${decision.feature} · ${decision.phase ?? "queued"}`}
-        </p>
-      ))}
-    </>
+    </CallDecisionContext>
   )
 }

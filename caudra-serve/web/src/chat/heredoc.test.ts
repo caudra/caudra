@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 
-import { closes, openedBy } from "@/chat/heredoc"
+import { closes, openedBy } from "#web/chat/heredoc"
 
 interface Case {
   name: string

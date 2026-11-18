@@ -1,7 +1,7 @@
 import { PanelRightIcon } from "lucide-react"
 
-import { Button } from "@/components/ui/button"
-import { usePanel } from "@/router"
+import { Button } from "#web/components/ui/button"
+import { usePanel } from "#web/router"
 
 export function PanelToggle() {
   const { panel, setPanel } = usePanel()

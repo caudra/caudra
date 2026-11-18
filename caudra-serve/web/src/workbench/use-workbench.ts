@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 
-import { WorkbenchError, type workbenchClient } from "./client"
+import { WorkbenchError, type workbenchClient } from "@/workbench/client"
 import { readDrafts, writeDrafts } from "./drafts"
 import { errorMessage } from "@/lib/error-message"
-import { dirty, receiveSnapshot, savedDocument, saveFailure, snapshot, type Document } from "./model"
-import type { GitStatus, Tree, WorkbenchEvent } from "./schema"
+import { within } from "@/lib/paths"
+import { dirty, receiveSnapshot, savedDocument, saveFailure, snapshot, type Document } from "@/workbench/model"
+import type { GitStatus, Tree, WorkbenchEvent } from "@/workbench/schema"
 
 const RECONNECT_DELAY = 1500
 const MAX_RECONNECT_DELAY = 15_000
@@ -131,7 +132,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     })().catch(error => {
       if (current !== generation.current) return
       if (path && error instanceof WorkbenchError && error.status === 404) {
-        setChildren(children => Object.fromEntries(Object.entries(children).filter(([loaded]) => loaded !== path && !loaded.startsWith(`${path}/`))))
+        setChildren(children => Object.fromEntries(Object.entries(children).filter(([loaded]) => !within(path, loaded))))
         return
       }
       setError(errorMessage(error))
@@ -214,7 +215,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
           if (event.type === "changes") sync(event)
           if (event.type === "git") setStatus(event.status)
           if (event.type === "error") setWatch(event.error)
-        }, includeIgnored)
+        }, window.location.origin, includeIgnored)
         if (disposed) { next.close(); return }
         socket = next
         next.addEventListener("close", reconnect)

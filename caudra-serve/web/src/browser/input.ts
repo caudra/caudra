@@ -1,4 +1,4 @@
-import type { ClientMessage } from "./schema"
+import type { ClientMessage } from "@/browser/schema"
 
 type Size = { width: number; height: number }
 type Rect = Size & { left: number; top: number }

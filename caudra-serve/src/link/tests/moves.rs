@@ -120,7 +120,7 @@ impl Sharing {
         let host = PeerHost::listed().unwrap();
         let mut presence = host.show(session).unwrap();
         if listed {
-            presence.report(PeerStatus::new(PaneState::Idle, Vec::new(), 0));
+            presence.report(PeerStatus::new(PaneState::Idle, Vec::new(), Vec::new()));
         }
         let asked = host.take_releases();
         let served = Served {
@@ -447,7 +447,7 @@ async fn a_hub_that_does_not_share_the_state_cannot_move_a_session() {
     let held = SessionId::generate();
     let terminal = PeerHost::listed().unwrap();
     let mut presence = terminal.show(held).unwrap();
-    presence.report(PeerStatus::new(PaneState::Idle, Vec::new(), 0));
+    presence.report(PeerStatus::new(PaneState::Idle, Vec::new(), Vec::new()));
     let asked = terminal.take_releases();
     let stop = CancellationToken::new();
     let dialer = dialer_holding(

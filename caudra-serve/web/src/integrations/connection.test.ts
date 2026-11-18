@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { tabId } from "@/center/model"
-import { integrationsClient } from "./client"
+import { integrationsClient } from "@/integrations/client"
 import { connectionForHost, descriptorForHost, normalizeHost, sameHost } from "./connection"
 import { CONNECTION, DESCRIPTOR, HOST, REQUEST } from "./testing"
 

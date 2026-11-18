@@ -4,35 +4,35 @@ import { useRouter } from "@tanstack/react-router"
 import { useShallow } from "zustand/react/shallow"
 import { useDefaultLayout } from "react-resizable-panels"
 
-import { useBrowserDiscovery } from "@/browser/discovery"
-import type { BrowserTab } from "@/browser/page"
-import { CloseTabsDialog } from "@/center/close-tabs"
-import { CenterContext, useCenter, type TabBarEdges } from "@/center/context"
+import { useBrowserDiscovery } from "#web/browser/discovery"
+import type { BrowserTab } from "#web/browser/page"
+import { CloseTabsDialog } from "#web/center/close-tabs"
+import { CenterContext, useCenter, type TabBarEdges } from "#web/center/context"
 import { activeTab, focusedSession, groupOf, type CenterTab, type ChatTab, type LayoutNode, type TabId } from "@/center/model"
-import { TabGroupView } from "@/center/tab-group"
-import { ChatPane } from "@/chat/chat-pane"
-import { MainPane, NewChat } from "@/components/main-pane"
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
-import { useIntelKeys } from "@/intel/keys"
+import { TabGroupView } from "#web/center/tab-group"
+import { ChatPane } from "#web/chat/chat-pane"
+import { MainPane, NewChat } from "#web/components/main-pane"
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
+import { useIntelKeys } from "#web/intel/keys"
 import { nodeOf } from "@/lib/node"
-import { routedSession, useLeaveSession, useOpenSession } from "@/router"
+import { routedSession, useLeaveSession, useOpenSession } from "#web/router"
 import { linkedMachines, servesTerminals, useApp } from "@/store"
 
-const Home = lazy(() => import("@/home/home"))
-const IntelSurfaces = lazy(() => import("@/intel/surfaces"))
-const TerminalView = lazy(() => import("@/terminal/terminal-view").then((module) => ({ default: module.TerminalView })))
-const BrowserPage = lazy(() => import("@/browser/page"))
-const FileTab = lazy(() => import("@/workbench/file-tab"))
-const UntitledTab = lazy(() => import("@/workbench/untitled-tab"))
-const LanguagePicker = lazy(() => import("@/workbench/language-picker"))
-const SaveAsDialog = lazy(() => import("@/workbench/save-as-dialog"))
-const DiffTab = lazy(() => import("@/workbench/diff-tab"))
-const GraphTab = lazy(() => import("@/workbench/source-control/graph-tab"))
-const BoardTab = lazy(() => import("@/board/board-tab"))
-const CommitTab = lazy(() => import("@/workbench/source-control/commit-tab"))
-const MergeTab = lazy(() => import("@/merge/merge-tab"))
-const ChangeRequestTab = lazy(() => import("@/integrations/change-requests/tab"))
-const PullRequestsTab = lazy(() => import("@/integrations/change-requests/search-tab"))
+const Home = lazy(() => import("#web/home/home"))
+const IntelSurfaces = lazy(() => import("#web/intel/surfaces"))
+const TerminalView = lazy(() => import("#web/terminal/terminal-view").then((module) => ({ default: module.TerminalView })))
+const BrowserPage = lazy(() => import("#web/browser/page"))
+const FileTab = lazy(() => import("#web/workbench/file-tab"))
+const UntitledTab = lazy(() => import("#web/workbench/untitled-tab"))
+const LanguagePicker = lazy(() => import("#web/workbench/language-picker"))
+const SaveAsDialog = lazy(() => import("#web/workbench/save-as-dialog"))
+const DiffTab = lazy(() => import("#web/workbench/diff-tab"))
+const GraphTab = lazy(() => import("#web/workbench/source-control/graph-tab"))
+const BoardTab = lazy(() => import("#web/board/board-tab"))
+const CommitTab = lazy(() => import("#web/workbench/source-control/commit-tab"))
+const MergeTab = lazy(() => import("#web/merge/merge-tab"))
+const ChangeRequestTab = lazy(() => import("#web/integrations/change-requests/tab"))
+const PullRequestsTab = lazy(() => import("#web/integrations/change-requests/search-tab"))
 const HOST_CLASS = "flex min-h-0 min-w-0 flex-1 flex-col"
 const MIN_PANE = "160px"
 const LOADING = "p-6 text-sm text-muted-foreground"
@@ -142,7 +142,7 @@ function TabContent({ id }: { id: TabId }) {
     case "chat-new":
       return (
         <MainPane>
-          <NewChat placement={{ bind: id }} node={tab.node} instance={tab.instance} cwd={tab.cwd} prompt={offered} complete={(session) => launched(id, session)} />
+          <NewChat placement={{ bind: id }} node={tab.node} instance={tab.instance} cwd={tab.cwd} prompt={offered ?? tab.prompt} complete={(session) => launched(id, session)} />
         </MainPane>
       )
     case "change-request":

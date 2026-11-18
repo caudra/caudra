@@ -2,30 +2,33 @@ import { BotIcon, SquareIcon } from "lucide-react"
 import { memo, useContext, useMemo, useState, type ComponentProps, type ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
-import { Clock } from "@/chat/clock-leaf"
-import { Markdown } from "@/chat/markdown"
-import { useRowDetailsKey } from "@/chat/row-details"
-import { ChatRowMenu } from "@/chat/row-menu"
-import { measureHeader, STICKY_HEADER, STICKY_SCOPE } from "@/chat/sticky"
-import { Details } from "@/chat/tools/bodies/kit"
-import { Qualifier, StateSlot } from "@/chat/tools/header"
-import { useHeldHeight } from "@/chat/tools/held-height"
+import { Clock } from "#web/chat/clock-leaf"
+import { Markdown } from "#web/chat/markdown"
+import { useRowDetailsKey } from "#web/chat/row-details"
+import { ChatRowMenu } from "#web/chat/row-menu"
+import { measureHeader, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
+import { Details } from "#web/chat/tools/bodies/kit"
+import { Qualifier, StateSlot } from "#web/chat/tools/header"
+import { useHeldHeight } from "#web/chat/tools/held-height"
 import { headerOf, toolDetails } from "@/chat/tools/model"
-import { Nest, useNestingDepth } from "@/chat/tools/nesting"
+import { Nest, useNestingDepth } from "#web/chat/tools/nesting"
+import { toolIcons } from "#web/chat/tools/icons"
 import { toolEntry } from "@/chat/tools/registry"
+import { headerDecisions } from "@/chat/decisions"
+import { DecisionChips, DecisionDetails } from "#web/chat/tools/decisions"
 import { formatCost } from "@/chat/turn/facts"
 import { transcriptKeys, type Turns } from "@/chat/turns"
 import type { Subagent, ToolCallState, ToolItem, Transcript } from "@/chat/types"
 import { GUIDANCE_CAME_BACK } from "@/composer/task-lanes"
-import { Button } from "@/components/ui/button"
-import { cn } from "@/lib/utils"
+import { Button } from "#web/components/ui/button"
+import { cn } from "#web/lib/utils"
 import { returnedOf, useApp } from "@/store"
 
 import { BackgroundChild } from "./background-child"
-import { childSessionOf } from "./session"
+import { childSessionOf } from "@/chat/children/session"
 import { ParentContext, useDelegated, useParent, useStanding, useSubagent } from "./source"
-import { childEnding, type Standing } from "./standing"
-import { BRIEF, DELEGATED, DELEGATING, earlierSteps, ENDINGS, OPEN_CONVERSATION, thinkingText, tokensText, toolCountText } from "./words"
+import { childEnding, type Standing } from "@/chat/children/standing"
+import { BRIEF, DELEGATED, DELEGATING, earlierSteps, ENDINGS, OPEN_CONVERSATION, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
 import "./children.css"
 
 /** How many of a child's latest steps its card lists; the rest it counts. */
@@ -120,7 +123,7 @@ export function StandingIcons({ standing }: { standing: Standing }) {
 /** One call of a child, as a line of its card, with what goes under it. */
 export function StepLine({ call, children }: { call: ToolCallState; children?: ReactNode }) {
   const parts = useMemo(() => headerOf(call), [call])
-  const Icon = toolEntry(call.structured?.card?.family, call.toolName).icon
+  const Icon = toolIcons[toolEntry(call.structured?.card?.family, call.toolName).icon]
   return (
     <li data-testid="delegation-step" data-status={call.execution}>
       <div className="tool-header delegation-step" data-tone={parts.tone ?? undefined}>
@@ -228,11 +231,13 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
         <span className="tool-verb">{working && !subagent?.background ? DELEGATING : DELEGATED}</span>
         <span className="tool-target delegation-label" title={label}>{label}</span>
         <Qualifier text={standing.word} hidden />
+        {item && <DecisionChips decisions={headerDecisions(item)} />}
         {subagent && <ChildTime subagent={subagent} />}
         {item && <ChatRowMenu rowKey={item.key} {...details} label={label} placement="trailing" {...menu.control} />}
       </>
     }>
       {subagent && <ChildFacts subagent={subagent} />}
+      {item && <DecisionDetails decisions={headerDecisions(item)} />}
       {subagent?.prompt && (
         <div className="delegation-brief">
           <Details title={BRIEF}>

@@ -26,8 +26,8 @@ import {
 } from "./model"
 import { trayRows } from "./queue"
 import { heldBy, startTui, watchLinkStatuses, type Tui } from "./tui"
-import { asideText, DEFERRED_QUESTION, EDIT_NOTE, NEXT, PUT_ASIDE, SHOW_ASIDE } from "../src/chat/ask-words"
-import { ACTION_LABELS, ROW_MENU_LABEL } from "../src/composer/lanes"
+import { asideText, DEFERRED_QUESTION, EDIT_NOTE, NEXT, PUT_ASIDE, SHOW_ASIDE } from "../client/src/chat/ask-words"
+import { ACTION_LABELS, ROW_MENU_LABEL } from "../client/src/composer/lanes"
 
 const exec = promisify(execFile)
 const TUI_TIMEOUT = 30_000

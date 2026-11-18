@@ -1,7 +1,7 @@
-import { LINK_STYLE, Markdown } from "@/chat/markdown"
+import { LINK_STYLE, Markdown } from "#web/chat/markdown"
 import { linkable } from "@/chat/markdown-blocks"
-import { JsonTree } from "@/chat/tools/bodies/json-tree"
-import { Entries, Text, type BodyProps, type OutputOf } from "@/chat/tools/bodies/kit"
+import { JsonTree } from "#web/chat/tools/bodies/json-tree"
+import { Entries, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 
 type Block = OutputOf<"Mcp">["blocks"][number]
 

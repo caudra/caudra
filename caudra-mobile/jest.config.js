@@ -12,8 +12,12 @@ const TRANSFORMED = [
   "@expo",
   "react-navigation",
   "@react-navigation",
+  "standard-navigation",
   "@agentclientprotocol/sdk",
+  "uniwind",
 ]
+const SCRIPTS = "\\.[jt]sx?$"
+const [babelJest, babelOptions] = require("jest-expo/jest-preset").transform[SCRIPTS]
 
 module.exports = {
   preset: "jest-expo",
@@ -21,13 +25,15 @@ module.exports = {
   setupFilesAfterEnv: ["<rootDir>/jest.setup.js"],
   testMatch: ["<rootDir>/src/**/*.test.tsx"],
   modulePaths: [appModules],
+  transform: { [SCRIPTS]: [babelJest, { ...babelOptions, plugins: [path.join(__dirname, "jest.dynamic-import.js")] }] },
   transformIgnorePatterns: [
     `/node_modules/(?!(${TRANSFORMED.join("|")}))`,
     "/node_modules/react-native-reanimated/plugin/",
     "/node_modules/@react-native/babel-preset/",
   ],
   moduleNameMapper: {
-    "^@/(.*)$": "<rootDir>/../caudra-serve/web/src/$1",
+    "^@/(.*)$": "<rootDir>/../caudra-serve/web/client/src/$1",
+    "^#web/(.*)$": "<rootDir>/../caudra-serve/web/src/$1",
     "^~/(.*)$": "<rootDir>/src/$1",
     "^react-native-keyboard-controller$": "react-native-keyboard-controller/jest",
     ...Object.fromEntries(

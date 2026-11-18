@@ -1,7 +1,7 @@
 import { EditorSelection, type StateCommand } from "@codemirror/state"
 import type { KeyBinding } from "@codemirror/view"
 
-import { componentStart } from "@/lib/word-delete"
+import { componentStart } from "#web/lib/word-delete"
 
 /** A text field's `Ctrl+W` in an editor: each selection goes, or else the path component before its cursor, or the line
  * break when the cursor starts a line. */

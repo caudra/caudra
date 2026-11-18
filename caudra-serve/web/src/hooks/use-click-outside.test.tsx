@@ -2,7 +2,7 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { act, useRef } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { useClickOutside } from "@/hooks/use-click-outside"
+import { useClickOutside } from "#web/hooks/use-click-outside"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean

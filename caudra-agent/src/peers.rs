@@ -32,7 +32,7 @@ pub use caudra_storage::messages::{
 use caudra_storage::messages::{MessageAudience, MessageSender, NewMessage, StoredMessage};
 use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
 use caudra_storage::{derived_phrase, random_task_id};
-use caudra_terminal_host::status::{PaneState, PaneSubagent};
+use caudra_terminal_host::status::{PaneShell, PaneState, PaneSubagent};
 use event_listener::Event;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -108,6 +108,8 @@ const MAX_PROCESS_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SESSIONS: usize = 64;
 /// The subagents a session lists, so a full roster fits one frame.
 const MAX_LISTED_SUBAGENTS: usize = 8;
+/// The shell commands a session lists; the rest it only counts.
+pub const MAX_LISTED_SHELLS: usize = 8;
 const MAX_DEDUP: usize = 1024;
 /// The longest session title or subagent name a peer lists.
 pub const MAX_LABEL_BYTES: usize = 256;
@@ -285,13 +287,21 @@ pub struct PeerStatus {
     /// The subagents still running that are not listed.
     #[serde(default, skip_serializing_if = "crate::types::is_zero")]
     pub more: usize,
-    /// The shell executions still running, in a turn or in the background.
+    /// The shell commands still running, in a turn or in the background.
     #[serde(default, skip_serializing_if = "crate::types::is_zero")]
     pub shells: usize,
+    /// The newest of them, oldest first, at most [`MAX_LISTED_SHELLS`].
+    /// Builds before the list never send it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_shells: Vec<PaneShell>,
 }
 
 impl PeerStatus {
-    pub fn new(state: PaneState, mut subagents: Vec<PaneSubagent>, shells: usize) -> Self {
+    pub fn new(
+        state: PaneState,
+        mut subagents: Vec<PaneSubagent>,
+        running_shells: Vec<PaneShell>,
+    ) -> Self {
         let more = subagents.len().saturating_sub(MAX_LISTED_SUBAGENTS);
         subagents.truncate(MAX_LISTED_SUBAGENTS);
         for subagent in &mut subagents {
@@ -301,15 +311,30 @@ impl PeerStatus {
             state,
             subagents,
             more,
-            shells,
+            shells: running_shells.len(),
+            running_shells: listed_shells(running_shells),
         }
     }
 
-    /// Lists none of the subagents, only how many run.
+    /// Lists none of the subagents or shells, only how many run.
     fn without_subagents(&mut self) {
         self.more += self.subagents.len();
         self.subagents.clear();
+        self.running_shells.clear();
     }
+}
+
+/// The newest [`MAX_LISTED_SHELLS`] of `shells`, oldest first, with their
+/// ids cut to what a peer may list.
+pub fn listed_shells(mut shells: Vec<PaneShell>) -> Vec<PaneShell> {
+    shells.drain(..shells.len().saturating_sub(MAX_LISTED_SHELLS));
+    for shell in &mut shells {
+        bound_label(&mut shell.call_id);
+        for id in shell.subagent.iter_mut().chain(shell.task.iter_mut()) {
+            bound_label(id);
+        }
+    }
+    shells
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4845,7 +4870,7 @@ mod tests {
     use caudra_storage::id::{CommissionId, SessionId};
     use caudra_storage::messages::{CommissionState, HistoryChannel, ReportKind};
     use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
-    use caudra_terminal_host::status::{PaneState, PaneSubagent};
+    use caudra_terminal_host::status::{PaneShell, PaneState, PaneSubagent};
     use futures_lite::future::poll_once;
     use tempfile::{Builder, TempDir};
     use test_case::test_case;
@@ -4936,6 +4961,7 @@ mod tests {
     const RETRY_MS: i64 = RETRY_WINDOW.as_millis() as i64;
     const SKEW_MS: i64 = CLOCK_SKEW.as_millis() as i64;
     const QUEUE_MS: i64 = MAIL_RETENTION.as_millis() as i64;
+    const SHELLS_NOT_LISTED: usize = 2;
 
     pub(super) fn directory() -> TempDir {
         Builder::new()
@@ -6875,7 +6901,7 @@ mod tests {
                 name: SUBAGENT_NAME.into(),
                 started_at_ms: 0,
             }],
-            0,
+            Vec::new(),
         )
     }
 
@@ -6893,6 +6919,16 @@ mod tests {
         );
     }
 
+    fn running_shells(count: usize) -> Vec<PaneShell> {
+        (0..count)
+            .map(|index| PaneShell {
+                call_id: index.to_string(),
+                subagent: None,
+                task: None,
+            })
+            .collect()
+    }
+
     #[test]
     fn a_messaging_roster_says_what_each_session_does() {
         let (_directory, host, session) = fixture(InboundPolicy::Auto);
@@ -6907,11 +6943,12 @@ mod tests {
 
     #[test]
     fn a_status_without_running_shells_reads_as_one_from_an_older_terminal() {
-        let idle = PeerStatus::new(PaneState::Idle, Vec::new(), 0);
+        let idle = PeerStatus::new(PaneState::Idle, Vec::new(), Vec::new());
 
         let written = serde_json::to_value(&idle).unwrap();
 
         assert!(written.get("shells").is_none());
+        assert!(written.get("running_shells").is_none());
         assert_eq!(serde_json::from_value::<PeerStatus>(written).unwrap(), idle);
     }
 
@@ -6926,19 +6963,29 @@ mod tests {
             })
             .collect();
 
-        let status = PeerStatus::new(PaneState::Working, subagents, 0);
+        let status = PeerStatus::new(PaneState::Working, subagents, Vec::new());
 
         assert_eq!(status.subagents.len(), super::MAX_LISTED_SUBAGENTS);
         assert_eq!(status.more, SUBAGENTS_NOT_LISTED);
     }
 
+    #[test]
+    fn a_status_counts_every_shell_and_lists_the_newest() {
+        let running = running_shells(super::MAX_LISTED_SHELLS + SHELLS_NOT_LISTED);
+
+        let status = PeerStatus::new(PaneState::Working, Vec::new(), running.clone());
+
+        assert_eq!(status.shells, running.len());
+        assert_eq!(status.running_shells, running[SHELLS_NOT_LISTED..].to_vec());
+    }
+
     #[test_case(working(); "a_new_subagent")]
-    #[test_case(PeerStatus::new(PaneState::Idle, Vec::new(), 0); "a_new_state")]
-    #[test_case(PeerStatus::new(PaneState::Working, Vec::new(), 2); "running_shells")]
+    #[test_case(PeerStatus::new(PaneState::Idle, Vec::new(), Vec::new()); "a_new_state")]
+    #[test_case(PeerStatus::new(PaneState::Working, Vec::new(), running_shells(2)); "running_shells")]
     fn a_presence_lists_each_change(status: PeerStatus) {
         let (_directory, host, session) = fixture(InboundPolicy::Auto);
         let mut presence = host.show(session.session_id()).unwrap();
-        presence.report(PeerStatus::new(PaneState::Working, Vec::new(), 0));
+        presence.report(PeerStatus::new(PaneState::Working, Vec::new(), Vec::new()));
 
         presence.report(status.clone());
 

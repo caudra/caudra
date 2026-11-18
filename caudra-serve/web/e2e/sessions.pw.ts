@@ -1,10 +1,10 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
+import { expect, test, type Locator } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import type { RevertAnchor } from "../src/acp/controls"
+import type { RevertAnchor } from "../client/src/acp/controls"
 import { appAction } from "./menus"
 import {
   HOLD_PROMPT,
@@ -15,37 +15,12 @@ import {
   SMOKE_REPLY,
 } from "./model"
 import { sessionAfter, startSession } from "./actions"
+import { captureSessionSocket, closeSession } from "./session-socket"
 
 const exec = promisify(execFile)
 const SEARCH_WORD = "woven-saffron"
 const MAIN_BRANCH = "session-main"
 const ONE_DELETE = /^Delete “.+”\?$/
-type TestWindow = Window & { sessionSocket?: WebSocket }
-
-async function rpc(page: Page, method: string, params: Record<string, unknown>) {
-  return page.evaluate(
-    ({ method, params }) =>
-      new Promise((resolve, reject) => {
-        const socket = (window as TestWindow).sessionSocket!
-        const id = `e2e-${crypto.randomUUID()}`
-        const timer = setTimeout(() => {
-          socket.removeEventListener("message", hear)
-          reject(new Error("ACP fixture request timed out"))
-        }, 15_000)
-        const hear = (event: MessageEvent) => {
-          const message = JSON.parse(event.data)
-          if (message.id !== id) return
-          clearTimeout(timer)
-          socket.removeEventListener("message", hear)
-          if (message.error) reject(new Error(JSON.stringify(message.error)))
-          else resolve(message.result)
-        }
-        socket.addEventListener("message", hear)
-        socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
-      }),
-    { method, params }
-  )
-}
 
 test("manage conversations, search messages, fork and finish a background turn", async ({
   page,
@@ -76,15 +51,7 @@ test("manage conversations, search messages, fork and finish a background turn",
       if (message.method === "_caudra/session/fork") forks.push(message.params)
     })
   )
-  await page.addInitScript(() => {
-    const Native = window.WebSocket
-    window.WebSocket = class extends Native {
-      constructor(url: string | URL, protocols?: string | string[]) {
-        super(url, protocols)
-        if (String(url).endsWith("/api/acp?node=self")) (window as TestWindow).sessionSocket = this
-      }
-    }
-  })
+  await captureSessionSocket(page)
   const { stdout } = await exec(runtime.binary, ["serve"], {
     env: runtime.env,
     cwd: runtime.project,
@@ -126,7 +93,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   await input.press("Enter")
   await expect(chatOf(second).getByText(IMAGE_REPLY, { exact: true })).toBeVisible()
   await expect(chatOf(second)).toHaveAttribute("data-busy", "false")
-  await rpc(page, "session/close", { sessionId: first })
+  await closeSession(page, first)
 
   const phone = info.project.name === "phone"
   const sidebar = async () => {

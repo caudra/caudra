@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import type { GitRefs, GitStatus } from "../schema"
+import type { GitRefs, GitStatus } from "@/workbench/schema"
 import { isTree } from "./file-view"
 import { changeLines, changePaths, changeRows, changeTitle, commitBlocker, commitLabel, groupEntries, linePaths, primaryCommit, syncState, type CommitMode, type Sync } from "./model"
 

@@ -18,6 +18,8 @@ export interface Scenario {
 
 export const SMOKE_PROMPT = "Read the local fixture for the web smoke test."
 export const SMOKE_REPLY = "The local fixture says hello. The scripted reply is complete."
+export const DECISION_PROMPT = "Check the documentation for Caudra configuration and print the fixture result."
+export const DECISION_REPLY = "The configuration check finished."
 export const CHANGE_REQUEST_COMPOSED = { title: "Add a farewell function", body: "## Summary\n- Add a reusable farewell function.\n\n## Testing\n- Review the new function." }
 export const IMAGE_PROMPT = "Inspect the pasted composer image."
 export const IMAGE_REPLY = "The pasted image reached the scripted model."
@@ -52,6 +54,10 @@ export const ORCHESTRATION_FIRST = "The child saved its first checkpoint."
 export const ORCHESTRATION_LATEST = "The child saved its latest checkpoint."
 export const ORCHESTRATION_WAIT = "The child is waiting for browser guidance."
 export const ORCHESTRATION_PAGE_MESSAGES = 50
+export const SHELL_REVEAL_PROMPT = "Start a background command, then one in the turn, for the shell link check."
+export const SHELL_REVEAL_BACKGROUND = "sleep 600"
+export const SHELL_REVEAL_RELEASE = "shell-reveal.release"
+export const SHELL_REVEAL_REPLY = "The command in the turn ended."
 const ORCHESTRATION_CHECKPOINTS = 28
 export const CHILDREN_PROMPT = "Start two children for the browser child-session check."
 export const CHILDREN_REPLY = "Both children reported back."
@@ -152,6 +158,22 @@ export const TODOS_PARENT_REPLY = "The child kept its own todo list."
 export const TODOS_CHILD_PROMPT = "Write the child's todo list for the browser todo check."
 export const TODOS_CHILD_LABEL = "Plan the fix"
 const TODOS_CHILD_REPLY = "The child's todo list is written."
+/** A turn that writes its todo list in three steps, waiting for a release after each, for the phone's live card. */
+export const LIVE_PROMPT = "Keep a todo list while the phone shows live progress."
+export const LIVE_FIRST = "The live progress turn waits after its first todo."
+const LIVE_SECOND = "The live progress turn waits after its second todo."
+const LIVE_THIRD = "The live progress turn waits with every todo done."
+export const LIVE_DONE = "The live progress turn has finished."
+export const LIVE_AGAIN_PROMPT = "Show live progress again until the turn ends."
+const LIVE_TEXTS = ["Read the parser", "Fix the bug", "Run the tests"]
+const liveTodos = (done: number) => ({ todos: LIVE_TEXTS.map((content, at) => ({ content, status: at < done ? "completed" : at === done ? "in_progress" : "pending", priority: "medium" })) })
+const LIVE_TURNS: ScriptedTurn[] = [
+  { tool: { name: "todo_write", arguments: liveTodos(1) } },
+  { text: LIVE_FIRST, hold: true, tool: { name: "todo_write", arguments: liveTodos(2) } },
+  { text: LIVE_SECOND, hold: true, tool: { name: "todo_write", arguments: liveTodos(3) } },
+  { text: LIVE_THIRD, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+  { text: LIVE_DONE },
+]
 export const TODOS_CHILD_ITEMS = [
   { content: "Find the callers", status: "in_progress", priority: "high" },
   { content: "Map the callees", status: "pending", priority: "medium" },
@@ -250,6 +272,15 @@ export const SCENARIOS: Scenario[] = [{
     { text: SMOKE_REPLY },
   ],
 },
+  { prompt: DECISION_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: 'return "configuration fixture"' } } },
+    { text: DECISION_REPLY },
+  ] },
+  { prompt: SHELL_REVEAL_PROMPT, turns: [
+    { tool: { name: "shell", arguments: { command: SHELL_REVEAL_BACKGROUND, background: true } } },
+    { tool: { name: "shell", arguments: { command: `until [ -e ${SHELL_REVEAL_RELEASE} ]; do sleep 0.1; done` } } },
+    { text: SHELL_REVEAL_REPLY },
+  ] },
   { prompt: ORCHESTRATION_PROMPT, turns: [
     { tool: { name: "task", arguments: { description: ORCHESTRATION_LABEL, prompt: ORCHESTRATION_CHILD, background: true, model: "scripted/scripted" } } },
     { text: "The orchestration child is running." },
@@ -335,6 +366,8 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: TODOS_PROMPT, turns: [{ tool: { name: "todo_write", parts: [TODOS_ARGUMENTS.slice(0, TODOS_CUT), TODOS_ARGUMENTS.slice(TODOS_CUT)] } }, { text: TODOS_REPLY }] },
   { prompt: TODOS_NEXT_PROMPT, turns: [{ text: TODOS_NEXT_REPLY }] },
   { prompt: TODOS_PARENT_PROMPT, turns: [{ tool: childTask(TODOS_CHILD_LABEL, TODOS_CHILD_PROMPT) }, { text: TODOS_PARENT_REPLY }] },
+  { prompt: LIVE_PROMPT, turns: LIVE_TURNS },
+  { prompt: LIVE_AGAIN_PROMPT, turns: LIVE_TURNS },
   { prompt: TODOS_CHILD_PROMPT, turns: [{ tool: { name: "todo_write", arguments: { todos: TODOS_CHILD_ITEMS } } }, { text: TODOS_CHILD_REPLY }] },
   { prompt: BTW_QUESTION, turns: [{ thinking: BTW_THINKING, text: BTW_ANSWER }] },
   { prompt: BTW_FOLLOWUP, turns: [{ text: BTW_FOLLOWUP_ANSWER }] },
@@ -422,9 +455,10 @@ export function scriptedModel(record: (entry: unknown) => void) {
     async fetch(request) {
       const url = new URL(request.url)
       if (url.pathname === "/release" && request.method === "POST") {
+        const count = held.size
         for (const release of held) release()
         held.clear()
-        return Response.json({ released: true })
+        return Response.json({ released: true, count })
       }
       if (url.pathname === SLOTS_PATH && request.method === "POST") {
         for (const [slot, value] of Object.entries(await request.json() as Record<string, string | null>)) {
@@ -434,6 +468,14 @@ export function scriptedModel(record: (entry: unknown) => void) {
         return Response.json({ slots: slots.size })
       }
       if (url.pathname.endsWith("/models")) return Response.json({ data: [{ id: "scripted", object: "model" }] })
+      if (url.pathname === "/v1/decisions" && request.method === "POST") {
+        const { model, questions } = await request.json() as { model: string; questions: { name: string; type: string; choices?: { value: string }[] }[] }
+        const answers = questions.map(({ name, type, choices }) => choices ? {
+          name, type, choice: "caudra-docs", confidence: 1,
+          probabilities: choices.map(({ value }) => ({ value, probability: Number(value === "caudra-docs") })),
+        } : { name, type, probability: 1 })
+        return Response.json({ model, answers, usage: { input_tokens: 10, output_tokens: 1 } })
+      }
       if (!url.pathname.endsWith("/chat/completions") || request.method !== "POST") return new Response("Not found", { status: 404 })
       const body = await request.json() as CompletionRequest
       const promptIndex = body.messages.findLastIndex((message) => message.role === "user" && SCENARIOS.some((scenario) => text(message).includes(scenario.prompt)))

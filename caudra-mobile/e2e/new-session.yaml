@@ -1,0 +1,33 @@
+appId: ${APP_ID}
+---
+# The runner opens the session list first.
+- extendedWaitUntil:
+    visible:
+      id: sessions
+    timeout: 30000
+- tapOn:
+    id: new-session
+- extendedWaitUntil:
+    visible:
+      id: start-session
+      enabled: true
+    timeout: 30000
+- tapOn:
+    id: start-session
+- extendedWaitUntil:
+    visible:
+      id: prompt
+    timeout: 30000
+- tapOn:
+    id: prompt
+- setClipboard: ${NEW_SESSION_PROMPT}
+- pasteText
+- hideKeyboard
+- waitForAnimationToEnd
+- runFlow: send.yaml
+- extendedWaitUntil:
+    visible: ${NEW_SESSION_REPLY}
+    timeout: 30000
+- back
+- assertVisible:
+    id: sessions

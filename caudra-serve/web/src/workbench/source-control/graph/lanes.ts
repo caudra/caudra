@@ -1,4 +1,4 @@
-import type { GitGraph } from "../../schema"
+import type { GitGraph } from "@/workbench/schema"
 
 export type GraphRow = GitGraph["layout"]["rows"][number]
 export type LaneColor = GraphRow["color"]

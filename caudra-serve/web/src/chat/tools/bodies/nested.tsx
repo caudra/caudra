@@ -2,27 +2,30 @@ import { useContext, useMemo } from "react"
 
 import { toolOutputSchema } from "@/acp/structured"
 import { brief } from "@/chat/budget"
-import { CodeBlock } from "@/chat/code-block"
-import { RowDetails, useRowDetailsKey } from "@/chat/row-details"
-import { CopyMenuItem } from "@/chat/row-menu"
-import { STICKY_SCOPE } from "@/chat/sticky"
+import { CodeBlock } from "#web/chat/code-block"
+import { RowDetails, useRowDetailsKey } from "#web/chat/row-details"
+import { CopyMenuItem } from "#web/chat/row-menu"
+import { STICKY_SCOPE } from "#web/chat/sticky"
 import { copyValue } from "@/chat/tools/model"
-import { Entries, kindOf, Text, type OutputKind } from "@/chat/tools/bodies/kit"
-import { FallbackBody, OutputBody } from "@/chat/tools/bodies/output"
-import { ToolHeader } from "@/chat/tools/header"
+import { Entries, kindOf, Text, type OutputKind } from "#web/chat/tools/bodies/kit"
+import { FallbackBody, OutputBody } from "#web/chat/tools/bodies/output"
+import { ToolHeader } from "#web/chat/tools/header"
+import { DecisionDetails } from "#web/chat/tools/decisions"
 import { clockOf, exitLabel, foundNothing, isFailure, outputProblem, PROBLEM_LABELS, provenanceParts, rowName, STATE_LABELS, toolDetails, verbFor, type HeaderParts, type LeftBehind, type Tone } from "@/chat/tools/model"
-import { Nest } from "@/chat/tools/nesting"
-import { useOpen } from "@/chat/tools/pins"
-import { ProvenanceNote } from "@/chat/tools/provenance"
+import { Nest } from "#web/chat/tools/nesting"
+import { useOpen } from "#web/chat/tools/pins"
+import { ProvenanceNote } from "#web/chat/tools/provenance"
+import { toolIcons } from "#web/chat/tools/icons"
 import { toolEntry } from "@/chat/tools/registry"
 import { ServicesContext } from "@/chat/transcript"
-import type { Execution, Provenance } from "@/chat/types"
+import type { Decision, Execution, Provenance } from "@/chat/types"
 
 /** Outputs made to be looked at, and the todo list, which a call inside another one shows open. */
 const SHOWN_OUTPUTS: ReadonlySet<OutputKind> = new Set(["Image", "SavedImage", "HtmlRender", "TodoList"])
 
 /** A call made inside another one, by a batch or a snippet, in the shape the row draws. */
 export interface NestedCall {
+  decisions?: readonly Decision[]
   tool: string
   execution: Execution
   target: string
@@ -78,7 +81,8 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
     <section className={`tool ${STICKY_SCOPE}`} data-testid="nested-call" data-nested data-status={call.execution} data-tool={call.tool} data-provenance={call.provenance} {...detailsKey.row}>
       <ToolHeader
         parts={shown}
-        icon={entry.icon}
+        decisions={call.decisions}
+        icon={toolIcons[entry.icon]}
         open={open}
         onToggle={() => setOpen(!open)}
         details={<RowDetails {...details} label={rowName(shown)} placement="trailing" {...detailsKey.control}><CopyMenuItem kind={call.tool === "shell" && call.source ? "copyCommand" : "copyInput"} noun={call.tool === "shell" && call.source ? "Command" : "Input"} text={call.source?.code ?? copyValue(call.input)} /><CopyMenuItem kind="copyOutput" noun="Output" text={copyValue(call.output ?? call.error)} /></RowDetails>}
@@ -86,6 +90,7 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
       {open && (
         <Nest>
           <div className="tool-body">
+            <DecisionDetails decisions={call.decisions} />
             {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
             {output ? <OutputBody output={output} depth={depth + 1} scope={scope} input={call.input} /> : call.output !== undefined && <FallbackBody value={call.output} />}
             {call.error && <Text text={call.error} />}

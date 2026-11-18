@@ -3,7 +3,8 @@ import { appendFile, chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
-import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, NODE_PROMPT, NODE_REPLY, scriptedModel } from "../../caudra-serve/web/e2e/model"
+import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY } from "../../caudra-serve/web/e2e/model"
+import { liveCard, textBounds, type LiveCard } from "./live-card"
 
 const ROOT = await mkdtemp(join(tmpdir(), "mobile-e2e-"))
 const MOBILE = resolve(import.meta.dirname, "..")
@@ -16,6 +17,29 @@ const ADB = join(SDK, "platform-tools/adb")
 const MAESTRO = process.env.MAESTRO_BIN ?? join(homedir(), ".maestro/bin/maestro")
 const BINARY = join(ROOT, "caudra")
 const PROJECT = join(ROOT, "project")
+const SHARE_TEXT = "https://example.test/shared-from-another-app"
+const LINK_PROMPT = "Summarize the fixture file"
+/** "1" when the image must promote the live card to a status bar chip, "0" when it must not; unset only reports it. */
+const PROMOTED = process.env.MOBILE_LIVE_PROMOTED
+const LIVE_WAIT_MS = 60_000
+const POLL_MS = 500
+const AM_KILL_WAIT_MS = 5_000
+const DISMISSED = "refused a live push: DISMISSED"
+/** The card's text while its first todo runs, which live-swipe.yaml opens the shade on. */
+const SWIPED_TEXT = "Now: Fix the bug"
+/** Where the swipe ends, as a share of the screen's width, and how long it takes: a slow, full swipe the shade reads as a dismissal. */
+const SWIPE_END = 0.95
+const SWIPE_MS = 300
+const ONGOING_CHECK = "the card is ongoing"
+const PROMOTION_CHECK = PROMOTED === "1" ? "the card is promoted" : PROMOTED === "0" ? "the card is not promoted" : "promotion (MOBILE_LIVE_PROMOTED is unset)"
+const CHIP_CHECK = "the chip shows the todo count"
+const UNPIN_CHECK = "Unpin holds across process death"
+const SWIPE_CHECK = "a swipe holds across process death"
+const REVIEW_CHECK = "Review opens the chat"
+const END_CHECK = "the card ends with its turn"
+const LIVE_CHECKS = [ONGOING_CHECK, PROMOTION_CHECK, CHIP_CHECK, UNPIN_CHECK, SWIPE_CHECK, REVIEW_CHECK, END_CHECK]
+/** The live card checks that passed, in order, for the summary: which ones run depends on the device's image. */
+const ran: string[] = []
 const env = {
   ...process.env,
   CAUDRA_NAMESPACE: NAMESPACE,
@@ -129,6 +153,139 @@ async function cleanup() {
   for (const port of reversed) await run(ADB, ["-s", SERIAL, "reverse", "--remove", port]).catch(console.error)
   await Promise.all(["config", "state", "data", "cache", "project", "caudra"].map((path) => rm(join(ROOT, path), { recursive: true, force: true })))
 }
+/** Polls `probe` until it finds something, failing after `ms`. */
+async function until<T>(what: string, probe: () => Promise<T | null | false>, ms = LIVE_WAIT_MS): Promise<T> {
+  const deadline = Date.now() + ms
+  for (;;) {
+    const found = await probe()
+    if (found) return found
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}; artifacts: ${ROOT}`)
+    await Bun.sleep(POLL_MS)
+  }
+}
+
+async function card(): Promise<LiveCard | null> {
+  return liveCard(await run(ADB, ["-s", SERIAL, "shell", "dumpsys", "notification", "--noredact"]), APP)
+}
+
+async function cardAt(progress: number): Promise<LiveCard> {
+  const shown = await until(`the live card at ${progress}`, async () => { const found = await card(); return found?.progress === progress && found })
+  if (!shown.ongoing) throw new Error(`The live card is not ongoing: ${JSON.stringify(shown)}`)
+  passed(ONGOING_CHECK)
+  if (PROMOTED !== undefined) {
+    if (shown.promoted !== (PROMOTED === "1")) throw new Error(`The live card's promotion is not ${PROMOTED}: ${JSON.stringify(shown)}`)
+    passed(PROMOTION_CHECK)
+  }
+  // Only Android 16 and later carry the chip, and a promoted card always does.
+  if (shown.chip !== null || PROMOTED === "1") {
+    if (!shown.chip?.startsWith(`${progress}/`)) throw new Error(`The live card's chip does not read ${progress}/n: ${JSON.stringify(shown)}`)
+    passed(CHIP_CHECK)
+  }
+  console.log(`Live card: ${JSON.stringify(shown)}`)
+  return shown
+}
+
+function passed(check: string) {
+  if (!ran.includes(check)) ran.push(check)
+}
+
+function liveSummary(): string {
+  const skipped = LIVE_CHECKS.filter((check) => !ran.includes(check))
+  return `Live card checks passed: ${ran.join("; ") || "none"}. Not run: ${skipped.join("; ") || "none"}.`
+}
+
+/** Lets the scripted model's held turn go on, once it holds one. */
+async function release() {
+  await until("a held model turn", async () => {
+    const answer = await fetch(`http://127.0.0.1:${model.port}/release`, { method: "POST" })
+    return ((await answer.json()) as { count: number }).count > 0
+  })
+}
+
+/** Kills the backgrounded app the way Android reclaims memory, never with force-stop, which would stop its push receiver too. */
+async function killApp() {
+  const pid = () => run(ADB, ["-s", SERIAL, "shell", "pidof", APP]).then((output) => output.trim(), () => null)
+  await run(ADB, ["-s", SERIAL, "shell", "am", "kill", APP])
+  if (await until("am kill to end the app", async () => (await pid()) === null, AM_KILL_WAIT_MS).catch(() => false)) return
+  // `am kill` spares a process Android does not count as cached, as after a card's dismissal starts it. The low-memory
+  // killer does not wait for that, and neither does a kill from the app's own user.
+  const running = await pid()
+  if (running) await run(ADB, ["-s", SERIAL, "shell", "run-as", APP, "kill", "-9", running])
+  await until("the app's process to end", async () => (await pid()) === null)
+}
+
+/** Swipes the card away across the open shade, as a person would, and closes the shade once it is gone. */
+async function swipeCard() {
+  const shown = textBounds(await run(ADB, ["-s", SERIAL, "exec-out", "uiautomator", "dump", "/dev/tty"]), SWIPED_TEXT)
+  if (!shown) throw new Error(`The shade does not show "${SWIPED_TEXT}"; artifacts: ${ROOT}`)
+  const width = Number(/(\d+)x\d+/.exec(await run(ADB, ["-s", SERIAL, "shell", "wm", "size"]))?.[1])
+  const y = String(Math.round((shown.top + shown.bottom) / 2))
+  await run(ADB, ["-s", SERIAL, "shell", "input", "swipe", String(shown.left), y, String(Math.round(width * SWIPE_END)), y, String(SWIPE_MS)])
+  await until("the swiped card to leave the shade", async () => !(await card()))
+  await run(ADB, ["-s", SERIAL, "shell", "cmd", "statusbar", "collapse"])
+}
+
+/** Kills the app, lets the turn go on, and checks that the dismissed card stays gone after process death. */
+async function staysDismissed(how: string) {
+  if (await card()) throw new Error(`${how} left the live card`)
+  await killApp()
+  await run(ADB, ["-s", SERIAL, "logcat", "-c"])
+  await release()
+  await until(`the card dismissed by ${how} to refuse its next push`, async () => (await run(ADB, ["-s", SERIAL, "logcat", "-d", "-s", "CaudraLive:I"])).includes(DISMISSED))
+  if (await card()) throw new Error(`A card dismissed by ${how} came back after process death`)
+}
+
+/** The live card through process death, Unpin, a swipe, its Review action, and the end of a turn. */
+async function liveFlows(maestroArgs: string[]) {
+  const flow = (name: string, prompt = LIVE_PROMPT) => run(MAESTRO, [...maestroArgs, "-e", `LIVE_PROMPT_TEXT=${prompt}`, join(MOBILE, `e2e/${name}.yaml`)], true)
+  try {
+    await flow("live-start")
+    await cardAt(1)
+    await killApp()
+    await release()
+    await cardAt(2)
+    await flow("live-unpin")
+    await staysDismissed("Unpin")
+    passed(UNPIN_CHECK)
+    await release()
+    await flow("live-finished")
+
+    await flow("live-start", LIVE_AGAIN_PROMPT)
+    await cardAt(1)
+    await killApp()
+    await flow("live-swipe")
+    await swipeCard()
+    await staysDismissed("a swipe")
+    passed(SWIPE_CHECK)
+    await release()
+    await release()
+    await flow("live-finished")
+
+    await flow("live-start", LIVE_AGAIN_PROMPT)
+    await cardAt(1)
+    await flow("live-review")
+    passed(REVIEW_CHECK)
+    for (const progress of [1, 2, 3]) {
+      await cardAt(progress)
+      await release()
+    }
+    await until("the live card to end with its turn", async () => !(await card()))
+    await flow("live-finished")
+    passed(END_CHECK)
+  } finally {
+    console.log(liveSummary())
+  }
+}
+
+/**
+ * Opens `path` in the app. Starting an activity preserves existing pairings and does not force-stop push receivers,
+ * but it leaves open a notification shade that a failed flow left over it, so that closes first.
+ */
+async function openApp(path: string) {
+  await run(ADB, ["-s", SERIAL, "shell", "cmd", "statusbar", "collapse"])
+  await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", `${SCHEME}://${path}`, APP])
+}
+
 let stopping: Promise<void> | undefined
 const stop = () => stopping ??= cleanup()
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => { void stop().finally(() => process.exit(1)) })
@@ -164,16 +321,23 @@ try {
     APP_ID: APP, PAIRING_LINK: await pairingLink(), SESSION_ID: session,
     CHAT_PROMPT: IMAGE_PROMPT, CHAT_REPLY: IMAGE_REPLY,
     PERMISSION_PROMPT: NODE_PROMPT, PERMISSION_REPLY: NODE_REPLY,
-    HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
+    HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, LIVE_FIRST, LIVE_DONE, NEW_SESSION_PROMPT: SMOKE_PROMPT, NEW_SESSION_REPLY: SMOKE_REPLY, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
+    SHARE_TEXT, LINK_PROMPT, PROMPT_LINK: `${SCHEME}://new?prompt=${encodeURIComponent(LINK_PROMPT)}`,
   }
   console.log(`Mobile e2e on ${SERIAL}; artifacts: ${ROOT}`)
-  // Starting an activity preserves existing pairings and does not force-stop push receivers.
-  await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", `${SCHEME}:///pair`, APP])
+  await openApp("/pair")
   const maestroArgs = ["--device", SERIAL, "test", "--debug-output", ROOT, ...Object.entries(values).flatMap(([key, value]) => ["-e", `${key}=${value}`])]
   try {
     await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/flow.yaml")], true)
+    await liveFlows(maestroArgs)
+    // The last live flow leaves a chat open, with its composer focused, so Back would only close the keyboard.
+    await openApp("/")
+    await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/new-session.yaml")], true)
+    // Maestro cannot send a share, so another app's share comes from adb before the flow that answers it.
+    await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.SEND", "-t", "text/plain", "--es", "android.intent.extra.TEXT", SHARE_TEXT, APP])
+    await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/share.yaml")], true)
   } finally {
-    await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", `${SCHEME}:///`, APP])
+    await openApp("/")
     await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/cleanup.yaml")], true).catch(() => {
       console.error(`Could not forget the test pairing. Remove ${new URL(origin).host} in the app's settings.`)
     })

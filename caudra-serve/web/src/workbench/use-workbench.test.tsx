@@ -2,9 +2,9 @@ import { afterEach, expect, jest, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import type { FileRead, workbenchClient } from "./client"
+import type { FileRead, workbenchClient } from "@/workbench/client"
 import { readDrafts } from "./drafts"
-import type { GitStatus, WorkbenchEvent } from "./schema"
+import type { GitStatus, WorkbenchEvent } from "@/workbench/schema"
 import { useWorkbench, WATCH_COALESCE, type Workbench } from "./use-workbench"
 
 const KEY = "self:w1"
@@ -33,10 +33,11 @@ afterEach(() => {
 /** A client that records each request and lets the test speak for the watch. */
 function fakeClient() {
   const requests: string[] = []
-  const watch = { tell: (_event: WorkbenchEvent) => undefined as void }
+  const watch = { tell: (_event: WorkbenchEvent) => undefined as void, origin: "" }
   const client = {
-    connect: async (_kind: "watch" | "search", onEvent: (event: WorkbenchEvent) => void) => {
+    connect: async (_kind: "watch" | "search", onEvent: (event: WorkbenchEvent) => void, origin: string) => {
       requests.push("watch")
+      watch.origin = origin
       watch.tell = onEvent
       return Object.assign(new EventTarget(), { close: () => undefined })
     },
@@ -97,6 +98,7 @@ test("the watch pushes the git status, so it is never read", async () => {
   const { client, requests, watch } = fakeClient()
   const workbench = await render(client, true)
   await act(async () => { watch.tell({ type: "ready" }); watch.tell({ type: "git", status: STATUS }) })
+  expect(watch.origin).toBe(window.location.origin)
   expect(workbench.current?.status).toEqual(STATUS)
   await act(async () => { await workbench.current?.settle() })
   expect(requests).not.toContain(STATUS_READ)

@@ -14,7 +14,7 @@ use agent_client_protocol_schema::v1::{
     StateUpdate, SubagentSessionCapabilities, SubagentUpdate, ToolCallId, ToolCallUpdate,
     ToolCallUpdateFields,
 };
-use caudra_agent::background::{self, BackgroundTasks, ShellExecutions, TaskSnapshot};
+use caudra_agent::background::{self, BackgroundTasks, TaskSnapshot};
 use caudra_agent::card::Tense;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
@@ -1328,12 +1328,14 @@ impl TaskWatch {
     }
 }
 
-/// Tells `outbound` how many shells the session runs each time that may
-/// have changed, until the pump that spawned it drops it.
-pub(crate) async fn watch_shells(shells: ShellExecutions, outbound: Outbound) {
+/// Tells `outbound` the shell commands the session runs, background jobs
+/// included, each time that may have changed, until the pump that spawned
+/// it drops it.
+pub(crate) async fn watch_shells(background: BackgroundTasks, outbound: Outbound) {
+    let shells = background.shells();
     loop {
-        let changed = shells.listen();
-        outbound.shells_running(shells.snapshot().active_count());
+        let changed = future::or(shells.listen(), background.listen());
+        outbound.shells_running(shells.snapshot().running(background.snapshot().cards()));
         changed.await;
     }
 }

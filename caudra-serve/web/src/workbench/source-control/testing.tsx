@@ -2,14 +2,14 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { TooltipProvider } from "@/components/ui/tooltip"
-import { ShellContext } from "@/components/shell"
+import { TooltipProvider } from "#web/components/ui/tooltip"
+import { ShellContext } from "#web/components/shell"
 import { EVENTS_PATH } from "@/events/stream"
 import { randomId } from "@/lib/random-id"
-import { appRouter } from "@/router"
+import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import type { HostedWorkbench } from "../editors"
-import type { GitStatus, Tree } from "../schema"
+import type { GitStatus, Tree } from "@/workbench/schema"
 import { SourceControl } from "."
 
 declare global {
@@ -57,7 +57,7 @@ export async function mountInApp(node: ReactNode, prepare: (store: AppStore) => 
   await act(async () => root.render(
     <RouterContextProvider router={router}>
       <StoreContext.Provider value={store}>
-        <ShellContext.Provider value={{ openPalette: () => {}, newSession: () => {}, openHelp: () => {}, openDevices: () => {}, openNodes: () => {}, openIntegrations: () => {}, openWebhooks: () => {}, openInbox: () => {}, openIssues: () => {} }}>
+        <ShellContext.Provider value={{ openPalette: () => {}, newSession: () => {}, openHelp: () => {}, openDevices: () => {}, openAccounts: () => {}, openNodes: () => {}, openIntegrations: () => {}, openWebhooks: () => {}, openInbox: () => {}, openIssues: () => {} }}>
           <TooltipProvider>{node}</TooltipProvider>
         </ShellContext.Provider>
       </StoreContext.Provider>

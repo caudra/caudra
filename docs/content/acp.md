@@ -111,7 +111,7 @@ Plan mode in ACP uses the same state-directory plan files as the TUI and the SDK
 
 ### Rewind, retry, and fork (experimental)
 
-A session can go back to before one of its prompts, named by the `messageId` its `user_message_chunk` carries when a load replays it. A client can choose that id when it sends the prompt, in `_meta.caudra.messageId`, so it can rewind to the prompt before any reload. The id is a Caudra message id, such as `msg_01k8zpx2scfn79y451pb1x9sfp`, or the bare base58 form older clients sent. Any other value fails with `invalid_params`, an id of another kind such as a `ses_` session id included. So does an id the conversation already holds or a waiting prompt already has. A retry may reuse the id of the prompt it rewinds.
+A rewind takes the `messageId` from the prompt's `user_message_chunk`. A client can choose that ID in `_meta.caudra.messageId` when sending the prompt, so it can rewind before reloading. Use a Caudra message ID such as `msg_01k8zpx2scfn79y451pb1x9sfp` or the bare base58 form older clients sent. Other values, including `ses_` session IDs, fail with `invalid_params`. A [resent prompt](#prompts-cancellation-and-steering) with the same message ID does not run again. An explicit `_caudra/session/retry` can reuse the ID of the prompt it rewinds.
 
 | Method | What it does |
 | --- | --- |
@@ -368,6 +368,8 @@ When a skill and an MCP prompt share a name, the skill wins, and `compact` wins 
 
 ## Prompts, cancellation, and steering
 
+To retry `session/prompt` after a disconnect, check for `promptRetry` in the session's `_meta.caudra.features`, then resend with the same `_meta.caudra.messageId` in that session. If the original is queued or running, both requests get its answer. The session keeps its latest 256 answers and returns the original result for those IDs. If only the session history still holds the message, the retry gets `stopReason: "end_turn"` without the original usage. None of these retries runs the prompt again.
+
 Every prompt has an id. Caudra takes it from the request's `_meta.promptId` when that is a string and generates one otherwise. An id longer than 128 bytes is refused with an invalid-params error that names the limit. Every `session/update` the turn sends carries it in `_meta.caudra.promptId`, beside `controller`, the `{id, label}` of the connection that sent the prompt, and `runId`, the run that took the prompt in. The `user_message_chunk` that shows the prompt to other connections carries them too. The prompt response carries `_meta.caudra` with `promptId`, `durationMs`, and `usage`, the turn's token usage in full. A turn Caudra starts on its own, such as the one that reports a finished background task, answers no prompt, and its updates carry no `promptId`. A prompt sent while it runs waits for it to end. Caudra starts a turn of its own for a finished background task or workflow, a [message from another session](/docs/headless/#cross-session-messaging), a goal check-in, an automation, or to resume a turn a restart cut off. A prompt or steer that is waiting always starts first.
 
 A `resource_link` block whose `file://` URI names a file in the session's working directory reaches the agent as an [@ mention](/docs/context/#mention-a-file-with) of that file does in the TUI. Caudra reads the file when the prompt is sent and puts its contents in the request ahead of the prompt. A link to a file outside the working directory, or to one that does not exist, fails with `invalid_params` and `a file resource link must name a file in the session's directory: <uri>`. A link to a directory, or with another scheme, reaches the agent as the text `[Resource: <uri>]`. A link to a PDF attaches the file, as a [PDF mention](/docs/context/#mention-a-file-with) does. A linked PDF that would take the prompt past the 16 MiB or page limits below reaches the model as a note, and the turn still starts.
@@ -414,7 +416,7 @@ A prompt sent with `_meta.caudra.delivery: "queue"` while a turn runs waits in t
 - `session/cancel` drops the prompts its connection queued behind the cancelled run and answers each one `cancelled`. Prompts other connections queued stay, as [Shared native queues and boundaries](#shared-native-queues-and-boundaries) describes. A cancel whose `_meta.caudra.runId` names a turn Caudra started on its own stops only that turn, and the queued prompts run next. A prompt sent after the cancel waits for the next turn. `session/close` answers every prompt `cancelled`, except in a session a TUI tab runs, where it only detaches the connection. `$/cancel_request` naming a queued prompt removes it and answers only that one `cancelled`.
 - A queued prompt stays in the queue when the connection that sent it closes, as when a browser tab reloads. Every connection still lists it, and it runs in its turn. This holds in a native session that an ACP host shares too.
 - `/compact` sent while a turn runs waits in the `compact` lane. Its prompt is answered when the compaction ends, as [Slash commands](#slash-commands) describes. A compaction that fails answers it with an error.
-- A prompt whose `_meta.caudra.messageId` a pending prompt already has is refused with `invalid_params`.
+- Resending a queued prompt with the same [`_meta.caudra.messageId`](#prompts-cancellation-and-steering) waits for its answer without adding another queue entry.
 
 When the session is in Plan mode while work started outside Plan still runs, such as a Build turn or a subagent, the TUI asks a person whether a new prompt waits for that work or stops it. A client that sets `clientCapabilities._meta["caudra/planChoice"]: true` in `initialize` makes that choice itself with `_meta.caudra.planChoice` on `session/prompt`:
 
@@ -565,13 +567,13 @@ Handles identify one snapshot. Live snapshots share a bounded cache of 64 entrie
 
 ### Additional events
 
-`_caudra/event` carries `{sessionId, runId, eventId?, event}`. These notifications go only to opted-in connections. They describe live activity and do not replay after reload.
+`_caudra/event` carries `{sessionId, runId, eventId?, event}`. These notifications go only to opted-in connections. They describe live activity and do not replay after reload, except decisions, as the table says.
 
 | Event | Shape of `event` |
 | --- | --- |
 | Shell live output | `{type: "shellOutput", toolCallId, tail, bytes}`. `tail` replaces the displayed tail and holds at most 64 KiB. `bytes` counts the accumulated text. |
 | Tool annotation and shell ETA changes | `{type: "tool_annotation", id, annotation}`. An empty annotation clears it. |
-| Decision activity | `{type: "decision", feature, mode, outcome, summary, details, anchor, screening?}` or `{type: "decision_pending" \| "decision_settled", feature, anchor, cause?, details?, phase?}`. |
+| Decision activity | `{type: "decision", feature, label, mode, outcome, summary, details, anchor, screening?, chip, tone}` or `{type: "decision_pending" \| "decision_settled", feature, label, anchor, cause?, details?, phase?, chip?, tone?}`. `label` is the feature's configuration key, and `chip` is the TUI's chip text without its `◆` or trailing `…`. `tone` is `shadow`, `acted`, or `loud` on a decision, `pending` on a wait, and `quiet` on a settle whose chip stays. A settle without `chip` removes the wait. When a session loads, each saved decision replays with a `null` `runId` right after the update for the row it belongs to. `_meta.caudra.showDecisions` on new, load, resume, and fork responses carries the session's `ui.show_decisions` from when it opened. |
 | Turn usage | `{type: "turnUsage", usage, costUsd, model, provider}` for each completed model response. The existing prompt response still reports the whole prompted turn. |
 | Side-call usage | `{type: "model_usage", usage, cost, billing, provider, model, purpose, account?}`. |
 | Thinking duration | `{type: "thinkingDuration", messageId, durationMs}` when a live thinking segment ends. |

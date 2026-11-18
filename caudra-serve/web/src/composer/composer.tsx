@@ -18,9 +18,9 @@ import { PDF_FEATURE, NEWER_SERVER } from "@/acp/composer"
 import { BTW_FEATURE } from "@/acp/btw"
 import { QUEUE_LANES_FEATURE } from "@/acp/controls"
 import { MCP_RESOURCES_FEATURE } from "@/acp/mcp"
-import { Annotator } from "@/annotate/annotator"
-import { PendingReview } from "@/chat/review-panel"
-import { Attachments } from "@/composer/attachments"
+import { Annotator } from "#web/annotate/annotator"
+import { PendingReview } from "#web/chat/review-panel"
+import { Attachments } from "#web/composer/attachments"
 import {
   ATTACHMENTS_TOO_LARGE,
   EMPTY_DRAFT,
@@ -29,7 +29,6 @@ import {
   MAX_ATTACHMENT_BYTES,
   MAX_TEXT_BYTES,
   draftRefusal,
-  fileMention,
   hasPrompt,
   readAttachment,
   largePaste,
@@ -48,19 +47,16 @@ import {
   editedEntry,
   promptDefers
 } from "@/composer/lanes"
-import { PlanChoiceDialog } from "@/composer/plan-choice"
-import { QueueTray, type TrayHandle } from "@/composer/queue-tray"
-import { SendButton, SendHints } from "@/composer/send-button"
+import { PlanChoiceDialog } from "#web/composer/plan-choice"
+import { QueueTray, type TrayHandle } from "#web/composer/queue-tray"
+import { SendButton, SendHints } from "#web/composer/send-button"
 import { SEND_DELIVERY, sendActionOf, type SendAction } from "@/composer/send-keys"
-import { Pickers } from "@/composer/pickers"
-import { pendingMode, pendingModeText } from "@/controls/model"
-import { ForkWarning } from "@/sessions/fork-button"
+import { Pickers } from "#web/composer/pickers"
+import { pendingMode, pendingModeText } from "#web/controls/model"
+import { ForkWarning } from "#web/sessions/fork-button"
 import {
-  commandSuggestions,
-  complete,
-  sessionSuggestions,
+  completeDraft,
   tokenRanges,
-  triggerAt,
   type Suggestion,
   type TokenRange
 } from "@/composer/suggestions"
@@ -72,17 +68,17 @@ import {
   resourceSuggestions,
   useMcpResources,
   type McpTarget
-} from "@/mcp/resources"
-import McpPicker from "@/mcp/picker"
-import { Button } from "@/components/ui/button"
-import { Textarea } from "@/components/ui/textarea"
+} from "#web/mcp/resources"
+import McpPicker from "#web/mcp/picker"
+import { Button } from "#web/components/ui/button"
+import { Textarea } from "#web/components/ui/textarea"
 import { lockedText, unsentText } from "@/headless/composer"
-import { moveKeyboardTo } from "@/lib/soft-keyboard"
-import { controlsOf, projectsOf, recall, sessionFeatures, StoreContext, useApp } from "@/store"
+import { useSuggestions } from "@/headless/use-suggestions"
+import { moveKeyboardTo } from "#web/lib/soft-keyboard"
+import { controlsOf, recall, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { ListedSession } from "@/sessions/api"
-import { browsable } from "@/workbench/model"
 
-import "@/composer/composer.css"
+import "#web/composer/composer.css"
 
 const PROMPT_PLACEHOLDER = "Ask Caudra. Enter sends, Shift+Enter adds a line."
 const DEFER_PLACEHOLDER = "Add a follow-up. Enter sends it next, after this run."
@@ -92,7 +88,6 @@ const QUEUE_COMMAND = "/queue"
 const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
 const NO_HISTORY: string[] = []
-const SEARCH_DELAY_MS = 120
 const BTW_PROMPT = /^\/btw(?:\s+([\s\S]*))?$/
 const BTW_COMMAND: AvailableCommand = {
   name: "btw",
@@ -131,8 +126,6 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     [btw, listedCommands]
   )
   const listed = useApp((state) => state.listed ?? NO_SESSIONS)
-  const projectTree = useApp((state) => projectsOf(state, session.node))
-  const findFiles = useApp((state) => state.findFiles)
   const history = useApp((state) => state.promptHistory[session.id] ?? NO_HISTORY)
   const storageError = useApp((state) => state.draftStorageError)
   const pdf = useApp((state) => sessionFeatures(state, session.id).includes(PDF_FEATURE))
@@ -146,6 +139,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const saveQueueEdit = useApp((state) => state.saveQueueEdit)
   const cancelQueueEdit = useApp((state) => state.cancelQueueEdit)
   const stop = useApp((state) => state.stop)
+  const later = useApp((state) => sendsLater(state, session.id))
+  const sendable = ready || later
   const mcp = useApp((state) => sessionFeatures(state, session.id).includes(MCP_RESOURCES_FEATURE))
   const mcpRead = useApp((state) => state.mcpRead)
   const updateAttachment = useApp((state) => state.updateAttachment)
@@ -163,17 +158,11 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const [selected, setSelected] = useState(0)
   const [historyIndex, setHistoryIndex] = useState(-1)
   const [reading, setReading] = useState(0)
-  const [paths, setPaths] = useState<string[]>([])
-  const [filesError, setFilesError] = useState<string | null>(null)
   const [knownFiles, setKnownFiles] = useState<ReadonlySet<string>>(() => new Set())
   const running = session.turn !== null
   const pending = pendingMode(session.configOptions, session.inForce)
   const locked = lockedText(session.readiness)
-  const trigger = dismissed || locked ? null : triggerAt(draft.text, cursor)
-  const worktree = projectTree
-    ?.flatMap(browsable)
-    .filter((tree) => session.cwd === tree.root || session.cwd?.startsWith(`${tree.root}/`))
-    .toSorted((a, b) => b.root.length - a.root.length)[0]
+  const { trigger, suggestions: listSuggestions, paths, filesError } = useSuggestions(session, draft.text, dismissed || locked ? null : cursor, commands, listed)
   const fileQuery = trigger?.kind === "mention" ? trigger.query : null
   const resources = useMcpResources(session.id, fileQuery !== null || mcpOpen)
   const known = useMemo(
@@ -207,29 +196,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   }, [draft.text])
 
   useEffect(() => {
-    setPaths([])
-    setFilesError(null)
-    if (fileQuery === null || !worktree || !session.cwd) return
-    const prefix = session.cwd === worktree.root ? "" : `${session.cwd.slice(worktree.root.length + 1)}/`
-    const abort = new AbortController()
-    const timer = setTimeout(() => {
-      void findFiles(worktree.id, fileQuery, abort.signal, worktree.node)
-        .then((found) => {
-          if (abort.signal.aborted) return
-          const visible = found.filter((path) => path.startsWith(prefix)).map((path) => path.slice(prefix.length))
-          setPaths(visible)
-          setKnownFiles((previous) => new Set([...previous, ...visible]))
-        })
-        .catch(() => {
-          if (!abort.signal.aborted)
-            setFilesError("File suggestions are unavailable. You can still type a path.")
-        })
-    }, SEARCH_DELAY_MS)
-    return () => {
-      clearTimeout(timer)
-      abort.abort()
-    }
-  }, [fileQuery, worktree?.id, session.cwd, findFiles])
+    if (paths.length) setKnownFiles((previous) => new Set([...previous, ...paths]))
+  }, [paths])
 
   function attach(attachments: Attachment[]) {
     const current = store.getState().drafts[session.id] ?? EMPTY_DRAFT
@@ -299,20 +267,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     }
   }
 
-  const suggestions: Suggestion[] = !trigger
-    ? []
-    : trigger.kind === "command"
-      ? commandSuggestions(commands, trigger.query)
-      : [
-          ...paths.map((path) => ({
-            id: path,
-            label: path,
-            detail: "File",
-            insert: `@${path.includes(" ") ? JSON.stringify(path) : path}`
-          })),
-          ...resourceSuggestions(resources, trigger.query),
-          ...sessionSuggestions(listed, trigger.query, session.id)
-        ]
+  const suggestions = listSuggestions(fileQuery === null ? [] : resourceSuggestions(resources, fileQuery))
   const activeIndex = Math.min(selected, Math.max(0, suggestions.length - 1))
 
   useEffect(() => {
@@ -336,30 +291,15 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       void attachResource(resource)
       return
     }
-    if (suggestion.detail === "File" && session.cwd) {
-      const attachment = fileMention(session.cwd, suggestion.id)
-      if (!attachment) {
-        toast.error("Choose a file inside this session's worktree.")
-        return
-      }
-      const text = draft.text.slice(0, trigger.start) + draft.text.slice(trigger.end)
-      const next = { text, attachments: [...draft.attachments, attachment] }
-      const refusal = draftRefusal(next)
-      if (refusal) {
-        toast.error(refusal)
-        return
-      }
-      setDraft(session.id, next)
-      setCursor(trigger.start)
-      setDismissed(true)
-      requestAnimationFrame(() => {
-        input.current?.focus()
-        input.current?.setSelectionRange(trigger.start, trigger.start)
-      })
+    const next = completeDraft(draft, trigger, suggestion, session.cwd)
+    if (!next.draft) {
+      toast.error(next.error)
       return
     }
-    const next = complete(draft.text, trigger, suggestion.insert)
-    updateText(next.text, next.cursor)
+    if (next.draft.attachments !== draft.attachments) {
+      setDraft(session.id, next.draft)
+      setCursor(next.cursor)
+    } else updateText(next.draft.text, next.cursor)
     setDismissed(true)
     requestAnimationFrame(() => {
       input.current?.focus()
@@ -376,18 +316,18 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   }
 
   function submit(action: SendAction = "next") {
-    if (!ready || reading > 0) return
+    if (!sendable || reading > 0) return
     if (queueEdit && !editGone) {
-      void save()
+      if (ready) void save()
       return
     }
-    if (draft.text.trim() === QUEUE_COMMAND) {
+    if (ready && draft.text.trim() === QUEUE_COMMAND) {
       if (tray.current?.focus()) setDraft(session.id, { ...draft, text: "" })
       else toast(NOTHING_QUEUED)
       return
     }
     if (action === "replace" && !lanes && defers) return
-    const aside = btw ? BTW_PROMPT.exec(draft.text.trim()) : null
+    const aside = ready && btw ? BTW_PROMPT.exec(draft.text.trim()) : null
     if (aside) {
       setDraft(session.id, { ...draft, text: "" })
       setCursor(0)
@@ -395,7 +335,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       if (aside[1]?.trim()) void askBtw(session.id, aside[1].trim())
       return
     }
-    const refusal = draftRefusal(draft)
+    const refusal = sendRefusal(store.getState(), session.id, draft)
     if (refusal) {
       toast.error(refusal)
       return
@@ -676,7 +616,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             <SendButton
               defers={defers && locked === null}
               replace={lanes}
-              disabled={!ready || !hasPrompt(draft) || reading > 0}
+              disabled={!sendable || !hasPrompt(draft) || reading > 0}
               send={submit}
             />
           )}

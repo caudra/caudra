@@ -1,8 +1,8 @@
 import type { ReactNode } from "react"
 
-import { useFollowingWindow } from "@/chat/following-window"
+import { useFollowingWindow } from "#web/chat/following-window"
 import { useLiveTail } from "@/chat/transcript"
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 
 export const FOLLOWING = "Following"
 export const PAUSED = "Paused"

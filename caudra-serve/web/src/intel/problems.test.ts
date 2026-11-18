@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { emptyIntelHost, putDiagnostics } from "@/store/intel"
 import { DEFAULT_FILTER, filterProblems, groupByPath, intelStatus, nextProblem, problemCounts, problems } from "./problems"
-import type { Diagnostic, Diagnostics } from "./schema"
+import type { Diagnostic, Diagnostics } from "@/intel/schema"
 
 const MESSAGE = "missing ;"
 const diagnostic = (line: number, severity: Diagnostic["severity"] = "error"): Diagnostic => ({ range: { start: { line, character: 4 }, end: { line, character: 4 } }, severity, message: MESSAGE, source: "syntax", code: "missing", exactness: "exact", provider: "graph" })

@@ -1,12 +1,12 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react"
 
-import { decode, defaultEncoding, type Encoding } from "@/binary/encoding"
-import { EncodingPicker, READING } from "@/binary/text"
-import { HexView } from "@/hex/hex-view"
-import { rangeSource } from "@/hex/source"
-import type { workbenchClient } from "./client"
+import { decode, defaultEncoding, type Encoding } from "#web/binary/encoding"
+import { EncodingPicker, READING } from "#web/binary/text"
+import { HexView } from "#web/hex/hex-view"
+import { rangeSource } from "#web/hex/source"
+import type { workbenchClient } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
-import { type Snapshot } from "./model"
+import { type Snapshot } from "@/workbench/model"
 
 const CodeEditor = lazy(() => import("./code-editor"))
 

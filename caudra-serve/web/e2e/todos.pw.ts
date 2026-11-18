@@ -5,7 +5,7 @@ import { promisify } from "node:util"
 
 import { TODO_ITEMS, TODOS_CHILD_ITEMS, TODOS_CHILD_LABEL, TODOS_NEXT_PROMPT, TODOS_NEXT_REPLY, TODOS_PARENT_PROMPT, TODOS_PARENT_REPLY, TODOS_PROMPT, TODOS_REPLY } from "./model"
 import { delegationCard, openConversation, shoot } from "./timeline"
-import { HIDE_TODOS, TODOS } from "../src/chat/todos/model"
+import { HIDE_TODOS, TODOS } from "../client/src/chat/todos/model"
 import { startSession } from "./actions"
 
 const SHOTS = "g3-todos"
@@ -14,11 +14,13 @@ const TOGGLE = "Alt+t"
 const DRAFTED = "1/1"
 const WRITTEN = "1/3"
 const CHILD_PROGRESS = "0/2"
+/** What a session's card says of `TODO_ITEMS`. */
+const CARD_PROGRESS = "1 of 3 steps"
 const WORKING = TODO_ITEMS[1].content
 /** The reply, and the same reply again after Caudra reminds the model that items are still open. */
 const TODOS_REPLIES = 2
 
-async function openSession(page: Page): Promise<{ modelOrigin: string }> {
+async function openSession(page: Page): Promise<{ modelOrigin: string; project: string }> {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -100,6 +102,23 @@ test("the strip's chip follows the list as the model writes it, only the reader 
   await page.reload()
   await expect(chip).toContainText(WRITTEN, { timeout: 15_000 })
   await expect(page.getByTestId("todo-panel")).toHaveCount(0)
+})
+
+test("a session's card counts the steps its status tells while its transcript is not loaded", async ({ page }, info) => {
+  test.skip(info.project.use.isMobile === true, "the card opens on hover")
+  test.setTimeout(120_000)
+  const runtime = await openSession(page)
+  const written = new URL(page.url()).pathname.split("/").pop()!
+  await send(page, TODOS_PROMPT)
+  await expect(page.getByTestId("status-strip").getByTestId("todo-chip")).toContainText(DRAFTED, { timeout: 15_000 })
+  await page.request.post(`${runtime.modelOrigin}/release`)
+  await expect(page.getByText(TODOS_REPLY, { exact: true })).toHaveCount(TODOS_REPLIES, { timeout: 15_000 })
+
+  await page.getByTestId("sidebar-buttons").getByRole("button", { name: "New session", exact: true }).click()
+  await startSession(page, runtime.project)
+  await page.reload()
+  await page.locator(`[data-testid="session-row"][data-session-id="${written}"]`).hover()
+  await expect(page.getByTestId("rail-card").getByTestId("card-plan")).toHaveText(CARD_PROGRESS, { timeout: 15_000 })
 })
 
 test("a child's conversation shows its own list, named for its task", async ({ page }, info) => {

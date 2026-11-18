@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useState } from "react"
 import { ChevronDownIcon, ChevronUpIcon } from "lucide-react"
 import { worktreeKey } from "@/center/model"
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import { useApp } from "@/store"
 import type { IntelPanel } from "@/store/intel"
-import { useOpenInTab } from "@/workbench/open"
+import { useOpenInTab } from "#web/workbench/open"
 import { exactnessLabel } from "./completion"
 import { comparePosition, groupByPath } from "./problems"
 import { ResultList } from "./result-list"
 import { intelRuntime } from "./runtime"
-import type { Location } from "./schema"
+import type { Location } from "@/intel/schema"
 import { useSourceLines } from "./source-lines"
 
 export default function ReferencesPeek({ request, revealed }: { request: Extract<IntelPanel, { kind: "references" }>; revealed: () => void }) {

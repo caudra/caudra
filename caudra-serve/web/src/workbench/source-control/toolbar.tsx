@@ -2,16 +2,16 @@ import { useState } from "react"
 import { cn } from "cn"
 import { ArrowDownIcon, ArrowUpIcon, ChevronDownIcon, CloudDownloadIcon, CloudUploadIcon, MoreHorizontalIcon, RefreshCwIcon } from "lucide-react"
 
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent,
   DropdownMenuSubTrigger, DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { useNow } from "@/hooks/use-now"
-import type { workbenchClient } from "../client"
+} from "#web/components/ui/dropdown-menu"
+import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
+import { useNow } from "#web/hooks/use-now"
+import type { workbenchClient } from "@/workbench/client"
 import type { ActionDialog } from "../dialogs"
-import type { Stash, StashRequest } from "../schema"
+import type { Stash, StashRequest } from "@/workbench/schema"
 import { viewLabel } from "./file-view"
 import { fetchedText } from "./graph/format"
 import { SYNC_BLOCKED, syncLabel, type Sync } from "./model"

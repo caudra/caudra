@@ -3,12 +3,12 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act, type MouseEvent, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { TooltipProvider } from "@/components/ui/tooltip"
+import { TooltipProvider } from "#web/components/ui/tooltip"
 import { DOCS_PATH, type DocsContents, type DocsFound, type DocsPage } from "@/docs/api"
-import { HelpButton } from "@/docs/help-button"
-import { followDocsLink } from "@/docs/links"
-import DocsPanel, { NO_SECTIONS, SIGN_IN } from "@/docs/panel"
-import { appRouter, usePanel } from "@/router"
+import { HelpButton } from "#web/docs/help-button"
+import { followDocsLink } from "#web/docs/links"
+import DocsPanel, { NO_SECTIONS, SIGN_IN } from "#web/docs/panel"
+import { appRouter, usePanel } from "#web/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 const SETTLE_TIMEOUT_MS = 2000

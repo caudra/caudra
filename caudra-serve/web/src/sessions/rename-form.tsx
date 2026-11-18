@@ -1,8 +1,8 @@
 import { useState, type FormEvent } from "react"
 
-import { Button } from "@/components/ui/button"
-import { DialogBody, DialogFooter, DialogForm } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
+import { Button } from "#web/components/ui/button"
+import { DialogBody, DialogFooter, DialogForm } from "#web/components/ui/dialog"
+import { Input } from "#web/components/ui/input"
 import type { ListedSession } from "@/sessions/api"
 import { useApp } from "@/store"
 

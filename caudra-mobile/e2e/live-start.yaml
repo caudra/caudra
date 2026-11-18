@@ -1,0 +1,27 @@
+appId: ${APP_ID}
+---
+# Sends a prompt whose turn writes todos and waits, then leaves the app for the live card.
+- tapOn:
+    id: prompt
+- setClipboard: ${LIVE_PROMPT_TEXT}
+- pasteText
+- hideKeyboard
+- waitForAnimationToEnd
+- runFlow: send.yaml
+# The second run's session already shows the first todo's reply, so only an emptied composer proves this prompt went.
+- extendedWaitUntil:
+    notVisible:
+      id: prompt
+      text: ${LIVE_PROMPT_TEXT}
+    timeout: 10000
+- extendedWaitUntil:
+    visible: ${LIVE_FIRST}
+    timeout: 30000
+- assertVisible: "Unpin"
+- pressKey: Home
+- waitForAnimationToEnd
+- runFlow:
+    file: notification-shade.yaml
+    env:
+      SHADE_TEXT: "Now: Fix the bug"
+- pressKey: Back

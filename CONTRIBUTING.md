@@ -136,6 +136,7 @@ Builds need the Android SDK in `ANDROID_HOME`, by default `~/Android/sdk`, and J
 | `src/` | The `caudra` binary: the command line, its subcommands, and startup |
 | `caudra-*/` | The workspace crates, such as `caudra-agent` for the agent loop, `caudra-ui` for the terminal UI, and `caudra-providers` for model providers |
 | `caudra-serve/web/` | The web UI that `caudra serve` embeds |
+| `caudra-serve/web/client/src/` | The web UI's DOM-free code, which the app shares: `@/` in both, while `#web/` names the web's own `src/` |
 | `caudra-mobile/` | The Android and iOS app, which shares code with the web UI |
 | `docs/content/` | Canonical user docs, which also ship inside the binary |
 | `docs/navigation.json` | Shared docs navigation groups and ordering |

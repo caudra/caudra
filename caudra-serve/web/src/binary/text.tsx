@@ -3,7 +3,7 @@ import { lazy, Suspense, useEffect, useId, useMemo, useState } from "react"
 import { decode, defaultEncoding, ENCODING_LABELS, ENCODINGS, type Encoding } from "./encoding"
 import { PANE, SIDES, type BinarySideName, type BinarySource } from "./source"
 
-const DiffView = lazy(() => import("@/diff/view"))
+const DiffView = lazy(() => import("#web/diff/view"))
 
 export const ENCODING = "Encoding"
 export const READING = "Reading the bytes…"

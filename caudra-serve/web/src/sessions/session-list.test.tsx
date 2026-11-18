@@ -5,12 +5,12 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { BTW_CLARIFY_FEATURE, type AskedQuestion } from "@/acp/controls"
 import type { ChatPlacement } from "@/center/model"
-import { AttentionSeat } from "@/chat/attention-seat"
+import { AttentionSeat } from "#web/chat/attention-seat"
 import { emptySession } from "@/chat/reducer"
 import type { Ask } from "@/chat/types"
-import { APP_TITLE, documentTitle } from "@/lib/document-title"
-import { SidebarProvider } from "@/components/ui/sidebar"
-import { LONG_PRESS_MS } from "@/lib/long-press"
+import { APP_TITLE, documentTitle } from "#web/lib/document-title"
+import { SidebarProvider } from "#web/components/ui/sidebar"
+import { LONG_PRESS_MS } from "#web/lib/long-press"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { undoHistory } from "@/lib/undo"
 import { PLACE_SEPARATOR, type Project, type SessionGroup } from "@/projects/api"
@@ -29,20 +29,20 @@ import {
   SEARCH_LABEL,
   SessionList,
   SHOW_MORE,
-} from "@/sessions/session-list"
-import { deleteItemLabel, HELD_IN_TERMINAL } from "@/sessions/delete-sessions"
-import { selectedLabel } from "@/sessions/selection"
-import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "@/sessions/session-actions"
-import { RENAME_KEY } from "@/sessions/rename-form"
-import { ARCHIVE, ARCHIVE_KEY, PIN_DRAG_TYPE } from "@/sessions/session-row"
+} from "#web/sessions/session-list"
+import { deleteItemLabel, HELD_IN_TERMINAL } from "#web/sessions/delete-sessions"
+import { selectedLabel } from "#web/sessions/selection"
+import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "#web/sessions/session-actions"
+import { RENAME_KEY } from "#web/sessions/rename-form"
+import { ARCHIVE, ARCHIVE_KEY, PIN_DRAG_TYPE } from "#web/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
-import { IN_TERMINAL, moreSubagents, shellsLabel, STOPPING, subagentsLabel } from "@/status/session-status"
+import { IN_TERMINAL, moreSubagents, shellsLabel, STOPPING, subagentsLabel } from "#web/status/session-status"
 import type { ChatTarget } from "@/chat/reveal"
 import type { SessionStatus } from "@/events/stream"
 import { createAppStore, GROUP_KEY, SESSIONS_SETTLE_MS, StoreContext, type AppStore, type TokenStorage } from "@/store"
 import type { InstanceTarget } from "@/nodes/routing"
-import { SEAT_SESSION, seatSession } from "@/test/seat"
-import { hold, lift, tap, type At } from "@/test/touch"
+import { SEAT_SESSION, seatSession } from "#web/test/seat"
+import { hold, lift, tap, type At } from "#web/test/touch"
 
 const HELD_PATH = heldPath()
 const TITLE_INPUT = 'input[aria-label="Session title"]'
@@ -1246,7 +1246,8 @@ test("a row's menu lists what its session runs, and each shows it in the chat", 
   const { store, row } = await listedRows()
   const revealInChat = mock((_session: { id: string }, _target: ChatTarget) => undefined)
   const subagent = { id: "tsk_child", name: "explore the parser", started_at_ms: 0 }
-  act(() => store.setState({ revealInChat, statuses: { s2: { ...statusOf("s2", "working", SUBAGENTS, SHELLS), subagents: [subagent] } } }))
+  const newest = { call_id: "call-newest", task: "task-newest" }
+  act(() => store.setState({ revealInChat, statuses: { s2: { ...statusOf("s2", "working", SUBAGENTS, SHELLS), subagents: [subagent], running_shells: [{ call_id: "call-older" }, newest] } } }))
 
   await openMenu(row("s2"))
   expect(document.body.textContent).toContain(moreSubagents(SUBAGENTS))
@@ -1256,7 +1257,7 @@ test("a row's menu lists what its session runs, and each shows it in the chat", 
 
   expect(revealInChat.mock.calls.map(([session, target]) => [session.id, target])).toEqual([
     ["s2", { kind: "subagent", id: subagent.id }],
-    ["s2", { kind: "shell" }],
+    ["s2", { kind: "shell", shell: newest }],
   ])
 })
 
@@ -1299,7 +1300,7 @@ test("a finger resting on a row before its actions loaded opens them once they a
   jest.useFakeTimers()
   const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST))
   // A module of its own, so its lazy actions have not loaded yet, as on a phone whose sidebar first opens.
-  const { SessionRow } = await import(`@/sessions/session-row?${UNLOADED_ACTIONS}`)
+  const { SessionRow } = await import(`#web/sessions/session-row?${UNLOADED_ACTIONS}`)
   const container = mount(store, <SessionRow session={listedIn("s2", APP)} />)
   const finger = { target: container.querySelector<HTMLElement>(SESSION_ROW)! }
 

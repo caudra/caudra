@@ -11,7 +11,7 @@ import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 
 import { tabId } from "@/center/model"
-import { TerminalItems } from "@/center/tab-menu"
+import { TerminalItems } from "#web/center/tab-menu"
 import {
   ContextMenu,
   ContextMenuContent,
@@ -20,24 +20,24 @@ import {
   ContextMenuSeparator,
   ContextMenuShortcut,
   ContextMenuTrigger,
-} from "@/components/ui/context-menu"
-import { copiedLabel, copy, copyText, sayCopied, sizeOf } from "@/lib/clipboard"
+} from "#web/components/ui/context-menu"
+import { copiedLabel, copy, copyText, sayCopied, sizeOf } from "#web/lib/clipboard"
 import type { NodeId } from "@/lib/node"
-import { pressedWithoutPointer } from "@/lib/drag"
-import { COARSE_POINTER, moveKeyboardTo } from "@/lib/soft-keyboard"
+import { pressedWithoutPointer } from "#web/lib/drag"
+import { COARSE_POINTER, moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { terminalTab, useApp } from "@/store"
-import { COPY, PASTE, SELECT_ALL, onMac, opensMenu, pasteHint, pasteKeys, pasteRefused, pastesOnKey } from "@/terminal/clipboard"
-import { HIDE_KEYBOARD, KEY_ROW, SHOW_KEYBOARD, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
+import { COPY, PASTE, SELECT_ALL, onMac, opensMenu, pasteHint, pasteKeys, pasteRefused, pastesOnKey } from "#web/terminal/clipboard"
+import { HIDE_KEYBOARD, KEY_ROW, SHOW_KEYBOARD, extraKeyBytes, withControl, type ExtraKey } from "#web/terminal/extra-keys"
 import { silenceNotice, type TerminalLink } from "@/terminal/link"
 import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
-import { linkHandler } from "@/terminal/links"
-import { measuredSize, renderService } from "@/terminal/measure"
+import { linkHandler } from "#web/terminal/links"
+import { measuredSize, renderService } from "#web/terminal/measure"
 import { refusedText } from "@/terminal/open"
-import { attachOsc, PromptMarks, type TerminalNotification } from "@/terminal/osc"
-import { PredictionOverlay } from "@/terminal/overlay"
+import { attachOsc, PromptMarks, type TerminalNotification } from "#web/terminal/osc"
+import { PredictionOverlay } from "#web/terminal/overlay"
 import { type Grid, type PredictEvent, shown as predicted, startPredictor, step } from "@/terminal/predict"
-import { pageRenderer } from "@/terminal/renderer"
-import { attachTouch, REDUCED_MOTION, scrollsBack, turnWheel } from "@/terminal/touch"
+import { pageRenderer } from "#web/terminal/renderer"
+import { attachTouch, REDUCED_MOTION, scrollsBack, turnWheel } from "#web/terminal/touch"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
 const SCROLLBACK_LINES = 5000

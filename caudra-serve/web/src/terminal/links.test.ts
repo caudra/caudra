@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import type { FileRef } from "@/terminal/file-links"
-import { linkHandler, NEW_TAB, NO_OPENER } from "@/terminal/links"
+import { linkHandler, NEW_TAB, NO_OPENER } from "#web/terminal/links"
 
 const WEB_PAGE = "https://caudra.ai/docs/serve/"
 const PLAIN_WEB_PAGE = "http://localhost:4980/"

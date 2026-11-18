@@ -11,14 +11,14 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
-} from "@/components/ui/alert-dialog"
+} from "#web/components/ui/alert-dialog"
 import { browserProjectKey, isWorktreeTab, type CenterTab } from "@/center/model"
 import { terminalLabel } from "@/terminal/api"
 import { nodeOf } from "@/lib/node"
 import { baseName } from "@/lib/paths"
 import { goneTabs, inProject, worktreeName, type Project, type Worktree } from "@/projects/api"
-import { JumpLink, type Jump } from "@/projects/jump"
-import { usePanel, useLeaveSession } from "@/router"
+import { JumpLink, type Jump } from "#web/projects/jump"
+import { usePanel, useLeaveSession } from "#web/router"
 import { sessionAttention } from "@/sessions/organization"
 import { useApp, type AppState } from "@/store"
 import { SHORT_HASH } from "@/workbench/model"

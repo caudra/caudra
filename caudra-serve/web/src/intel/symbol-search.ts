@@ -1,5 +1,5 @@
 import type { IntelRuntime } from "./runtime"
-import type { Symbol } from "./schema"
+import type { Symbol } from "@/intel/schema"
 import { flattenSymbols } from "./symbols"
 
 export function symbolQuery(query: string): { scope: "document" | "workspace"; text: string } | null {

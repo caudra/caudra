@@ -2,9 +2,9 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test"
 
 import { nodeIdSchema } from "@/lib/node"
 import { fetchImage, type ImageRead } from "./client"
-import { SESSION_FIELD } from "./source"
+import { SESSION_FIELD } from "@/media/source"
 import { imageKey, imageStore, readImage, type ImageLoad } from "./image-store"
-import type { ImageSource } from "./model"
+import type { ImageSource } from "@/media/model"
 
 const PNG = "image/png"
 const FIRST_TAG = '"first"'

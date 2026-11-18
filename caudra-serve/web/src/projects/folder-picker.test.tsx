@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { SELF_NODE } from "@/lib/node"
 import { parentPath } from "@/lib/paths"
 import { foldersPath, type Folders, type Project } from "@/projects/api"
-import { FolderPicker, HOME, NO_FOLDERS } from "@/projects/folder-picker"
+import { FolderPicker, HOME, NO_FOLDERS } from "#web/projects/folder-picker"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 const HOME_DIR = "/home/me"

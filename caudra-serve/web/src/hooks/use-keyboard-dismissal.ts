@@ -1,8 +1,8 @@
 import { useEffect } from "react"
 
-import { SLOP_PX } from "@/lib/edge-swipe"
-import { LONG_PRESS_MS } from "@/lib/long-press"
-import { hideKeyboard, INTERACTIVE, isTextField, KEEPS_KEYBOARD, KEYBOARD_SURFACES } from "@/lib/soft-keyboard"
+import { SLOP_PX } from "#web/lib/edge-swipe"
+import { LONG_PRESS_MS } from "#web/lib/long-press"
+import { hideKeyboard, INTERACTIVE, isTextField, KEEPS_KEYBOARD, KEYBOARD_SURFACES } from "#web/lib/soft-keyboard"
 
 type Touch = { x: number; y: number; time: number; target: EventTarget | null; moved: boolean }
 

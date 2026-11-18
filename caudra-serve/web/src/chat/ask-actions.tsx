@@ -17,13 +17,13 @@ import {
   TIP_NOTE,
   TIP_STOP,
 } from "@/chat/ask-words"
-import { actionKey, ASK_KEYS, NOTE_BOX, type AskAction } from "@/chat/attention"
-import { clarification, clarifiedTask } from "@/chat/clarify"
+import { actionKey, ASK_KEYS, NOTE_BOX, type AskAction } from "#web/chat/attention"
+import { clarification, clarifiedTask } from "#web/chat/clarify"
 import type { AskDraft } from "@/chat/question"
 import type { Ask } from "@/chat/types"
-import { Button } from "@/components/ui/button"
-import { CardFooter } from "@/components/ui/card"
-import { Textarea } from "@/components/ui/textarea"
+import { Button } from "#web/components/ui/button"
+import { CardFooter } from "#web/components/ui/card"
+import { Textarea } from "#web/components/ui/textarea"
 import { useStopFromAsk, type AskSeat, type FooterAction } from "@/headless/asks"
 import { sessionFeatures, useApp } from "@/store"
 

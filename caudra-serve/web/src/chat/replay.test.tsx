@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import type { AcpSocket } from "@/acp/socket"
 import { CLIENT_CAPABILITIES } from "@/acp/wire"
-import { MessageList } from "@/chat/message-list"
+import { MessageList } from "#web/chat/message-list"
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import { fixedTranscript } from "@/chat/transcript"
 import type { ChatSession, ToolCallState } from "@/chat/types"
@@ -23,8 +23,8 @@ interface Recorded {
   frame: Record<string, unknown> & { id?: number | string; method?: string }
 }
 
-async function recording(): Promise<Recorded[]> {
-  const text = await Bun.file(RECORDING).text()
+async function recording(file = RECORDING): Promise<Recorded[]> {
+  const text = await Bun.file(file).text()
   return text
     .split("\n")
     .filter((line) => line.trim() !== "")
@@ -205,6 +205,18 @@ function updateFirst(frames: Recorded[]): Recorded[] {
 }
 
 describe("a recorded second tab", () => {
+  test("cold replay places decisions as their hosts arrive, even when the session hides them", async () => {
+    const frames = await recording(new URL("./fixtures/decisions-replay.jsonl", import.meta.url))
+    const { store } = attachedStore(frames)
+    store.getState().resume()
+    const session = await until(store, s => s.readiness === "ready")
+    expect(itemsOf(session).map(item => [item.key, item.decisions?.map(d => [d.subject, d.chip])])).toEqual([
+      ["user:prompt", [["turn", "recalled"]]],
+      ["tool:root", [["root", "would rerank"], ["root:0", "may write"]]],
+      ["agent:reply", undefined],
+    ])
+    expect(store.getState().sessionControls[session.id]?.showDecisions).toBe(false)
+  })
   test("renders the prompt, the reply, and the finished shell card, and ends idle", async () => {
     const { session, markup } = await replay(await recording())
 

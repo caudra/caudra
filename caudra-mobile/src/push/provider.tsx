@@ -7,14 +7,19 @@ import { createStore } from "zustand/vanilla"
 
 import type { Send } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
+import { parsePushRoute } from "@/push/route"
+import type { AppStore } from "@/store"
 import { chatHref, SETTINGS_ROUTE } from "~/navigation/routes"
 import { apnsEnvironment, apnsSubscriber } from "~/push/apns"
+import { createLive, within, type Live } from "~/push/live"
 import { createRegistration, VAPID_PATH, type Registration, type RegistrationDeps } from "~/push/registration"
-import { parsePushRoute } from "~/push/route"
 import type { Registry } from "~/servers/registry"
-import { applePush, push, type Distributor, type OpenedNotification } from "../../modules/push"
+import { applePush, push, type Distributor, type LiveSettings, type OpenedNotification, type PromotionStatus } from "../../modules/push"
 
 const NOTIFICATION_PERMISSION_API = 33
+/** The live payload schema the Android card renders. */
+const LIVE_SCHEMA = 1
+const NO_LIVE_SETTINGS: LiveSettings = { followTurns: false, countsOnly: false }
 const PUSH_CHECK_TIMEOUT_MS = 15_000
 const NOT_PROVIDED = "usePush needs a PushProvider"
 const SERVER_REMOVED = "This server is no longer paired."
@@ -23,6 +28,7 @@ const EXPLAIN_BODY = Platform.select({
   ios: "Caudra can notify you when a session needs an answer or finishes while you are away. iOS will ask for permission. Notification content is encrypted before it leaves your server.",
   default: "Caudra can notify you when a session needs an answer or finishes while you are away. Android will ask for permission, then may ask you to choose a push service. Notification content is encrypted before it leaves your server.",
 })
+const ONLINE = "online"
 const CONTINUE = "Continue"
 const NOT_NOW = "Not now"
 
@@ -33,10 +39,15 @@ const notifications = push ?? applePush
 interface PushDevice {
   allowed: boolean
   service: Distributor | null
+  promotion: PromotionStatus
 }
 
 function readDevice(): PushDevice {
-  return { allowed: !!push?.notificationsAllowed(), service: push?.distributors().find((item) => item.saved) ?? null }
+  return {
+    allowed: !!push?.notificationsAllowed(),
+    service: push?.distributors().find((item) => item.saved) ?? null,
+    promotion: push?.promotionStatus() ?? "unsupported",
+  }
 }
 
 /** How server `id` asks this platform's push service for a subscription. */
@@ -47,12 +58,15 @@ function platformDeps(id: string): Omit<RegistrationDeps, "storage" | "request">
     unregister: () => push?.unregisterInstance(id),
     subscription: () => push?.subscriptionFor(id) ?? null,
     kind: () => readDevice().service?.embedded ? "fcm" : "unifiedpush",
+    live: LIVE_SCHEMA,
   }
 }
 
 export function createPushManager(registry: Registry, requestFor: (id: string) => Send | undefined) {
   const registrations = new Map<string, Registration>()
+  const lives = new Map<string, Live>()
   const device = createStore<PushDevice>(readDevice)
+  const liveSettings = createStore<LiveSettings>(() => push?.liveSettings() ?? NO_LIVE_SETTINGS)
   let distributor: Promise<string | null> | null = null
   if (applePush) readAgain()
 
@@ -70,6 +84,21 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
     })
     registrations.set(id, found)
     return found
+  }
+
+  /** Server `id`'s live card follows; null where the phone shows no live card. */
+  function live(id: string): Live | null {
+    if (!push) return null
+    let found = lives.get(id)
+    if (!found) {
+      found = createLive({ instance: id, request: request(id), native: push })
+      lives.set(id, found)
+    }
+    return found
+  }
+
+  function sendsLive(id: string): boolean {
+    return !!push && registration(id).state.getState().enabled === true
   }
 
   function readAgain() {
@@ -102,6 +131,34 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
     device,
     readAgain,
     registration,
+    live,
+    liveSettings,
+    setLiveSettings(next: LiveSettings) {
+      push?.setLiveSettings(next.followTurns, next.countsOnly)
+      liveSettings.setState(next)
+    },
+    /** Follows a turn this phone starts, waiting a little so the server knows before the prompt arrives. */
+    async followTurn(id: string, node: string, session: string) {
+      const follows = live(id)
+      if (follows && liveSettings.getState().followTurns && sendsLive(id)) await within(follows.follow(node, session))
+    },
+    /** Sends the unfollows of dismissed cards still queued, and drops those of servers no longer paired. */
+    flushUnfollows() {
+      if (!push) return
+      const paired = new Set(registry.state.getState().servers.map(({ id }) => id))
+      const pending = push.pendingUnfollows()
+      for (const { instance, node, session, gen } of pending) {
+        if (!paired.has(instance)) push.acknowledgeUnfollow(instance, node, session, gen)
+      }
+      for (const id of paired) {
+        const mine = pending.filter((item) => item.instance === id)
+        if (mine.length > 0) void live(id)?.flush(mine)
+      }
+    },
+    /** Drops the follows server `id` no longer holds, as after it restarted. */
+    syncLive(id: string) {
+      if (sendsLive(id)) void live(id)?.reconcile().catch((error: unknown) => console.warn("Caudra could not check its live cards", error))
+    },
     /** Whether server `id` sends push: it answers with its push key only then. */
     async sendsPush(id: string) {
       try {
@@ -131,6 +188,7 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
     forget(id: string) {
       void registration(id).forget()
       registrations.delete(id)
+      lives.delete(id)
     },
     async changeService() {
       const selected = await push?.pickDistributor()
@@ -153,7 +211,8 @@ export function usePush(): PushManager {
   return manager
 }
 
-export function PushProvider({ manager, registry, show, children }: { manager: PushManager; registry: Registry; show: (id: string) => void; children: ReactNode }) {
+/** `shown` is the store of the server shown, whose reconnect sends the unfollows a lost connection left queued. */
+export function PushProvider({ manager, registry, show, shown, children }: { manager: PushManager; registry: Registry; show: (id: string) => void; shown?: AppStore | null; children: ReactNode }) {
   const servers = useStore(registry.state, (state) => state.servers)
   const activeId = useStore(registry.state, (state) => state.activeId)
   const navigation = useRootNavigationState()
@@ -171,6 +230,11 @@ export function PushProvider({ manager, registry, show, children }: { manager: P
         setOpened(notifications.takeOpenedNotification() ?? event)
         return
       }
+      if (event.type === "unfollowed" || event.type === "followEnded") {
+        manager.live(event.instance)?.ended(event.node, event.session, event.gen)
+        if (event.type === "unfollowed") manager.flushUnfollows()
+        return
+      }
       const item = manager.registration(event.instance)
       if (event.type === "registered") void item.registered(event)
       else if (event.type === "unregistered") void item.unregistered()
@@ -180,21 +244,28 @@ export function PushProvider({ manager, registry, show, children }: { manager: P
     for (const id of push?.takeUnregistered() ?? []) {
       if (paired(id)) void manager.registration(id).unregistered()
     }
+    manager.flushUnfollows()
     const lifecycle = AppState.addEventListener("change", (state) => {
       if (state !== "active") return
       const pending = notifications.takeOpenedNotification()
       if (pending) setOpened(pending)
       manager.readAgain()
+      manager.flushUnfollows()
+      for (const { id } of registry.state.getState().servers) manager.syncLive(id)
     })
     return () => { subscription.remove(); lifecycle.remove() }
   }, [manager, registry])
+
+  useEffect(() => shown?.subscribe((state, previous) => {
+    if (state.connection === ONLINE && previous.connection !== ONLINE) manager.flushUnfollows()
+  }), [manager, shown])
 
   useEffect(() => {
     if (!notifications) return
     const paired = (id: string) => registry.state.getState().servers.some((server) => server.id === id)
     for (const { id } of servers.filter((server) => !initialized.current.has(server.id))) {
       initialized.current.add(id)
-      if (manager.registration(id).state.getState().enabled !== null) void manager.start(id)
+      if (manager.registration(id).state.getState().enabled !== null) void manager.start(id).then(() => manager.syncLive(id))
       else void manager.sendsPush(id).then((sends) => { if (sends && paired(id)) setExplain((current) => [...current, id]) })
     }
     setExplain((current) => current.filter(paired))
@@ -207,7 +278,7 @@ export function PushProvider({ manager, registry, show, children }: { manager: P
     if (!route && opened.path !== SETTINGS_ROUTE) { setOpened(null); return }
     if (activeId !== opened.instance) { show(opened.instance); return }
     setOpened(null)
-    router.push(route ? chatHref(route.node, route.session) : SETTINGS_ROUTE)
+    router.navigate(route ? chatHref(route.node, route.session) : SETTINGS_ROUTE)
   }, [opened, navigation?.key, activeId, servers, show])
 
   async function answer(enabled: boolean) {

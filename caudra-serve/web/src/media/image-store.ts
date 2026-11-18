@@ -1,5 +1,5 @@
 import { fetchImage, type ImageRead, type ImageTarget } from "./client"
-import { mediaKey, type ImageSource } from "./model"
+import { mediaKey, type ImageSource } from "@/media/model"
 
 const MAX_IMAGES = 200
 const MAX_BYTES = 64 * 1024 * 1024

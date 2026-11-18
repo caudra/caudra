@@ -3,7 +3,7 @@ import { Decoration, EditorView, keymap, showTooltip, ViewPlugin, type Decoratio
 import { exactnessLabel } from "./completion"
 import { positionAt } from "./positions"
 import type { IntelRuntime } from "./runtime"
-import type { Position, Symbol } from "./schema"
+import type { Position, Symbol } from "@/intel/schema"
 
 export function references(runtime: IntelRuntime, path: string, position: Position, signal?: AbortSignal) {
   return runtime.query("references", { path, ...position, includeDeclaration: false }, { signal })

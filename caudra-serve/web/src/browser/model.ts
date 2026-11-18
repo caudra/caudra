@@ -1,5 +1,6 @@
 import type { Project } from "@/projects/api"
-import type { BrowserStatus, ClientMessage, InstallProgress, Tab } from "./schema"
+import type { BrowserStatus, ClientMessage, InstallProgress, Tab } from "@/browser/schema"
+import { within } from "@/lib/paths"
 
 const INSTALLING = new Set<InstallProgress["state"]>(["resolving", "downloading", "unpacking"])
 
@@ -22,8 +23,7 @@ export function selectedProject(
   session: string | null,
   cwd: string | null
 ) {
-  const contains = (root: string) =>
-    cwd === root || !!cwd?.startsWith(root.replace(/\/$/, "") + "/")
+  const contains = (root: string) => cwd !== null && within(root, cwd)
   return (
     projects?.find(
       (project) =>

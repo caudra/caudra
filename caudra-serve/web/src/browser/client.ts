@@ -5,7 +5,7 @@ import {
   frameHeaderSchema, installProgressSchema, portSchema, regionHeaderSchema, serverMessageSchema,
   statusSchema, ticketReplySchema, type ClientMessage, type Flavor, type FrameHeader,
   type RegionHeader, type ServerMessage, type ViewerKind,
-} from "./schema"
+} from "@/browser/schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
 
 export const VIEWER_PROTOCOL = "caudra.browser"

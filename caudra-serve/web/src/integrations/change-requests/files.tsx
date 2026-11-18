@@ -1,23 +1,23 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react"
 import { InfoIcon } from "lucide-react"
-import { Button } from "@/components/ui/button"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { Button } from "#web/components/ui/button"
+import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { useApp } from "@/store"
-import { lineCount, type Side } from "@/diff/model"
-import type { LineWidget } from "@/diff/view"
+import { lineCount, type Side } from "#web/diff/model"
+import type { LineWidget } from "#web/diff/view"
 import { IntegrationFailure } from "../parts"
-import type { Capabilities, ChangedFile, ChangeRequestDetail, RequestRef, Thread, ViewedFile, ViewedState } from "../schema"
+import type { Capabilities, ChangedFile, ChangeRequestDetail, RequestRef, Thread, ViewedFile, ViewedState } from "@/integrations/schema"
 import { useIntegrationRead } from "../use-read"
 import { DraftCommentForm, PendingComment } from "./review"
-import { EMPTY_REVIEW } from "./drafts"
+import { EMPTY_REVIEW } from "@/integrations/change-requests/drafts"
 import { ReviewThread } from "./threads"
 import type { WriteAction } from "./use-write"
 import { useViewed } from "./use-viewed"
 import { integrationBinarySource } from "./binary-source"
 
-const DiffView = lazy(() => import("@/diff/view"))
-const BinaryDiff = lazy(() => import("@/binary/diff").then(module => ({ default: module.BinaryDiff })))
-const BinaryHex = lazy(() => import("@/binary/hex").then(module => ({ default: module.BinaryHex })))
+const DiffView = lazy(() => import("#web/diff/view"))
+const BinaryDiff = lazy(() => import("#web/binary/diff").then(module => ({ default: module.BinaryDiff })))
+const BinaryHex = lazy(() => import("#web/binary/hex").then(module => ({ default: module.BinaryHex })))
 export const BINARY_DIFF = "Binary file changed. A text diff is not available."
 export const LARGE_DIFF = "This file is too large to show a text diff."
 const MAX_DIFF_CHARACTERS = 1_048_576

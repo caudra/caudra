@@ -3,16 +3,16 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { attachmentsWaiting } from "@/browser/target"
-import { CenterArea } from "@/center/center-area"
+import { attachmentsWaiting } from "#web/browser/target"
+import { CenterArea } from "#web/center/center-area"
 import { activeTab, chatTab, chatTabId, HOME_TAB, tabId } from "@/center/model"
-import { sessionTitle } from "@/chat/chat-pane"
+import { sessionTitle } from "#web/chat/chat-pane"
 import { emptySession } from "@/chat/reducer"
-import { TooltipProvider } from "@/components/ui/tooltip"
+import { TooltipProvider } from "#web/components/ui/tooltip"
 import { contextAttachment } from "@/composer/draft"
-import { ALL_TABS, TAB_SWITCHER } from "@/lib/menu-labels"
+import { ALL_TABS, TAB_SWITCHER } from "#web/lib/menu-labels"
 import { SELF_NODE } from "@/lib/node"
-import { appRouter } from "@/router"
+import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, terminalTab, type AppStore } from "@/store"
 
 const FIRST = terminalTab(1, SELF_NODE)
@@ -97,7 +97,7 @@ test("opening and closing Problems keeps the tab portal mounted", async () => {
   await mount(store)
   const content = document.querySelector(SIGN_IN)
   await act(async () => {
-    await import("@/intel/surfaces")
+    await import("#web/intel/surfaces")
     store.getState().setIntelPanel({ kind: "problems", worktree: { node: SELF_NODE, worktree: "w1" } })
   })
   expect(document.querySelector(SIGN_IN) === content).toBe(true)
@@ -225,7 +225,7 @@ test("a chat tab names its whole title and directory in its tooltip, and its ses
   expect(document.querySelector(TITLE_INPUT)).toBeNull()
 
   await act(async () => {
-    await import("@/sessions/rename-form")
+    await import("#web/sessions/rename-form")
     store.getState().setRenaming(SESSION)
   })
 

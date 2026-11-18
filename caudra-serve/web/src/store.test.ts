@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test"
 
 import { EVENTS_PATH } from "@/events/stream"
-import { serverSummary, serverVersion } from "@/lib/server-status"
+import { CONNECTION_NOTES } from "@/connection/diagnosis"
+import { serverSummary, serverVersion } from "#web/lib/server-status"
 import {
   createAppStore,
   DEVICE_TOKEN,
@@ -114,6 +115,27 @@ test("a refused link opened while signed out stays shown", async () => {
     connection: "signed-out",
     refusal: REFUSED,
   })
+})
+
+test("pairing keeps the login's Origin refusal when the unsigned info request returns 401", async () => {
+  const store = createShellStore(async (path) => path === LOGIN_PATH
+    ? new Response("Only a page this server served, or one [serve] allowed_origins lists, may do this\n", { status: FORBIDDEN })
+    : new Response(null, { status: UNAUTHORIZED }), storage(null))
+  await store.getState().connect(FRESH_CODE)
+  expect(store.getState()).toMatchObject({ connection: "signed-out", refusal: CONNECTION_NOTES.origin })
+})
+
+test("pairing reports a TLS failure and clears it when the server answers", async () => {
+  let ready = false
+  const store = createShellStore(async () => {
+    if (!ready) throw new Error("self-signed certificate")
+    return Response.json(INFO)
+  }, storage(null))
+  await store.getState().connect(FRESH_CODE)
+  expect(store.getState()).toMatchObject({ connection: "unreachable", connectionFailure: "tls" })
+  ready = true
+  await store.getState().refresh()
+  expect(store.getState()).toMatchObject({ connection: "online", connectionFailure: null })
 })
 
 test("a check that signs the browser out drops an earlier refusal", async () => {

@@ -4,11 +4,11 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { BTW_ASK, BTW_CANCEL, BTW_ENDED } from "@/acp/btw"
 import { GOAL_CONTROL, LIVE_SWITCH, SESSION_REVERT, WORKFLOW_CONTROL } from "@/acp/controls"
-import { DENSITY_GROUP } from "@/chat/density"
-import { fromText, PromptAttribution } from "@/composer/prompt-actions"
-import { ENGAGE_AUTOPILOT, GOAL_CONDITION_LABEL } from "@/controls/model"
-import ControlsPanel from "@/controls/panel"
-import { ForkWarning } from "@/sessions/fork-button"
+import { DENSITY_GROUP } from "#web/chat/density"
+import { fromText, PromptAttribution } from "#web/composer/prompt-actions"
+import { ENGAGE_AUTOPILOT, GOAL_CONDITION_LABEL } from "#web/controls/model"
+import ControlsPanel from "#web/controls/panel"
+import { ForkWarning } from "#web/sessions/fork-button"
 import { StoreContext, type AppStore } from "@/store"
 import {
   ADOPTION_DOES_NOT_ADVERTISE_A_FORK_WITHOUT_OWNER_HANDOFF,
@@ -18,7 +18,7 @@ import {
   PHONE,
   SESSION,
   until,
-} from "@/test/owner-agent"
+} from "#web/test/owner-agent"
 
 const WORKFLOW_RUN = "run-1"
 const TASK_ID = "native-task"

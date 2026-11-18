@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { CountDetails } from "@/chat/count-details"
+import { CountDetails } from "#web/chat/count-details"
 
 const TITLE = "Exact counts"
 const FACTS = [{ label: "Input", value: "1,200" }]

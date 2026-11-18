@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import type { DropTarget, Section } from "@/composer/lanes"
-import { dragPlan, slotAt, travel, type DragPlan, type SectionLayout, type Travel } from "@/composer/sortable"
+import { dragPlan, slotAt, travel, type DragPlan, type SectionLayout, type Travel } from "#web/composer/sortable"
 
 const LAYOUT: SectionLayout[] = [
   { section: "guide", top: 0, bottom: 60, rows: [{ id: 1, top: 20, bottom: 60 }] },

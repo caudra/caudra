@@ -3,19 +3,19 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { CenterContext } from "@/center/context"
+import { CenterContext } from "#web/center/context"
 import { HOME_TAB, DEFAULT_LAYOUT, tabId, worktreeKey, type CenterTab, type TabId } from "@/center/model"
-import { TabActionItems, useTabBindings } from "@/center/tab-menu"
+import { TabActionItems, useTabBindings } from "#web/center/tab-menu"
 import { emptySession } from "@/chat/reducer"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { EVENTS_PATH } from "@/events/stream"
-import { EDITOR_KEYS, TAB_KEYS, type Keybinding } from "@/lib/keybindings"
+import { EDITOR_KEYS, TAB_KEYS, type Keybinding } from "#web/lib/keybindings"
 import { SELF_NODE } from "@/lib/node"
-import { appRouter } from "@/router"
+import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
-import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "@/workbench/editors"
-import { MINIMAP } from "@/workbench/minimap-button"
-import { WRAP } from "@/workbench/wrap-button"
+import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "#web/workbench/editors"
+import { MINIMAP } from "#web/workbench/minimap-button"
+import { WRAP } from "#web/workbench/wrap-button"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)

@@ -4,7 +4,7 @@ import { WorkbenchError } from "@/workbench/client"
 import type { Document } from "@/workbench/model"
 import type { IntelClient, IntelSocket } from "./client"
 import { IntelRuntime } from "./runtime"
-import { inputSchema, type Capabilities, type Diagnostics, type IntelEvent, type IntelInput, type Reply, type Status } from "./schema"
+import { inputSchema, type Capabilities, type Diagnostics, type IntelEvent, type IntelInput, type Reply, type Status } from "@/intel/schema"
 
 const PATH = "main.rs"
 const TEXT = "fn main() {}"

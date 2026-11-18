@@ -1,6 +1,6 @@
 import { Fragment, useMemo, type ReactNode } from "react"
 import { useDefaultLayout } from "react-resizable-panels"
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
 
 /** The storage id of the split between a browser tab's page and its console and DevTools, which
  * every browser tab shares, one layout for each set of open panes. */

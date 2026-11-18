@@ -1,8 +1,8 @@
 import { useState } from "react"
 
-import { useMachineNotes, useNewTabItems, type NewTabItem } from "@/center/new-tab-items"
+import { useMachineNotes, useNewTabItems, type NewTabItem } from "#web/center/new-tab-items"
 import type { GroupId } from "@/center/model"
-import { ListPicker } from "@/components/list-picker"
+import { ListPicker } from "#web/components/list-picker"
 import { NO_PROJECTS } from "@/projects/api"
 
 export const NEW_PICKER_TITLE = "New"

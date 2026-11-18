@@ -28,11 +28,30 @@ After it signs in, the app asks the server for every address that reaches it: it
 
 When it starts, or after it lost the server, the app first tries the address that worked last. Then it tries the local and Tailscale addresses, waiting up to 3 seconds for each, and then the connect address, waiting up to 10 seconds. A phone paired at home therefore reaches the server through the relay when you leave, and reaches it directly again once it loses the relay. Linked nodes pick addresses the same way, as [Address fallback](/docs/connect/#address-fallback) describes.
 
+If the secure connection fails after you turn on Connect, allow a few minutes for the certificate. If the server refuses the origin, try a fresh pairing link or check `[serve] allowed_origins`. The app also reports timeouts and sign-outs. For a sign-out, tap **Pair again**. When you connect to an older server, the app warns if the version is too old and explains which controls need an upgrade.
+
 ## Use the app
 
-- **Sessions.** The list updates as sessions start, work, and finish. Tap one to open its chat.
-- **Chat.** Replies, reasoning, and tool cards stream as they run. Permission requests and questions open as sheets. While a turn runs, **Stop** ends it, and the composer queues a follow-up or guides the running turn.
+- **Sessions.** Tap a session to open its chat. In **New session**, choose a project and model. If you have several machines, instances, or worktrees, choose where to run it. **Start session** opens the chat.
+- **Chat.** Replies, reasoning, and tool cards stream as they run. Code blocks show syntax colors for supported languages. Permission requests and questions open as sheets. While a turn runs, **Stop** ends it, and the composer queues a follow-up or guides the running turn.
+- **Composer.** Type `/` for commands or `@` to mention a file or session. Attach a file, choose a photo, or take one with the camera.
 - **Changes, Terminal.** The chat's header opens the files each turn changed, as diffs, and a terminal in the session's directory. A file in a tool card or in **Changes** opens in an editor.
+
+### Usage
+
+Open **Usage** in **Settings** to see each account's quota windows, reset times, and the age of its last reading. **Refresh** asks the server for new readings. In a chat on the paired server, the header gauge shows the lowest remaining quota among the model provider's accounts when a reading is available. Tap it to open **Usage** with the session's totals. Linked nodes do not report quotas here.
+
+### Share to Caudra
+
+On Android, choose **Caudra** in another app's share menu. In **Send to**, choose **New session** or a recent chat. The shared text and supported files go into the draft for you to review before sending.
+
+A link such as `caudra://new?prompt=Review%20the%20tests` opens **New session** with a draft for the chat you start. To open an existing chat on a particular paired server, use `caudra://n/<node>/s/<session>?server=<server-id>`. Add `&prompt=<encoded-text>` to fill its composer. Links never send the draft. Touch and hold the Caudra launcher icon for **New session** and up to three recent chats on the selected server.
+
+### Offline sending and saved chats
+
+If you send while disconnected, the message waits above the composer. **Edit** puts it back in the composer and **Cancel** removes it. When the chat reconnects, waiting messages go out in order. A retry does not start a second turn. On an older server, a message that may have gone out before the connection dropped waits for you to **Resend** or **Cancel** it.
+
+Until the server answers, the app shows a dated copy of the session list and up to five recent chats. The outbox and saved chats stay in private files for each server. Android backup excludes them. Forgetting a server erases its files, including messages still waiting to go out. The app also erases them when the server signs the phone out.
 
 ## Push notifications (experimental)
 
@@ -53,11 +72,19 @@ The server sends a notification when a session it runs, or a session of a [linke
 - Finishes its turn
 - Stops with an error
 
-The notification's title is the session's title. Tapping it opens that session's chat. The server sends none to a phone while the app is open and connected to it.
+When a turn ends while subagents or shell commands still run in the background, the finished notification waits until the last of them ends. If a new turn starts first, that turn's own end sends it. If a linked session goes offline while the notification waits, the server keeps it for up to 15 minutes.
 
-A device gets at most 6 notifications a minute, and the server drops the rest. When the push service answers that it is busy or failing, the server tries up to 4 times, waiting 5, 10, and then 20 seconds between tries, or as long as the push service asks, up to 1 hour. The push service keeps an undelivered notification for 1 day. A newer notification for the same session replaces one the phone has not received yet.
+Each alert shows the session title. Tap it to open the chat. The server skips alerts while the app is connected, except when a session you follow finishes or fails. You can receive that alert as soon as you put the app in the background.
+
+A device gets at most 6 alerts a minute, and the server drops the rest. When the push service answers that it is busy or failing, the server tries up to 4 times, waiting 5, 10, and then 20 seconds between tries, or as long as the push service asks, up to 1 hour. The push service keeps an undelivered alert for 1 day. A newer alert for the same session replaces one the phone has not received yet.
 
 **Devices** shows which push service a phone uses, such as `Notifications through ntfy.sh`. Signing a phone out deletes its subscription. When the push service answers that the subscription is gone, the server deletes it too.
+
+### Live progress on Android
+
+With notifications on, a turn you start on the phone gets a progress card that updates even after you close the app. It shows the session state, running subagent and shell counts, and the current todo and progress when available. Tap **Follow** in another session's header to show its card. **Unpin** in the header or on the card stops updates, as does swiping the card away. Otherwise the card closes when the turn and its background work finish.
+
+In **Settings**, under **Live progress**, turn off **Show progress of messages sent from this phone** to follow only the sessions you choose. **Counts only** hides todo text on the card. On Android 16, Android can promote the card to a Live Update with a status bar chip. If promotion is blocked, tap **Open live update settings** to allow it. Earlier versions show an ongoing notification.
 
 ### Push services on Android
 
@@ -71,8 +98,11 @@ The server sends each notification as [Web Push](https://www.rfc-editor.org/rfc/
 
 - The phone's subscription address, which identifies the app on that phone
 - When each notification is sent, and its size
-- A hash of the session ID, as the topic that lets a newer notification replace an older one
+- The `Topic` header, a hash that lets a newer push replace an undelivered one. Live progress uses a different topic from alerts for the same session
+- Delivery headers such as `Urgency` and `TTL`, which says how long the service can keep the message
 - The server's public signing key and `https://caudra.ai` as the contact, which [VAPID](https://www.rfc-editor.org/rfc/rfc8292) requires
+
+Frequent live updates reveal when work happens, even though the service sees only ciphertext for the session state and todo text. **Counts only** changes what the phone displays, not what the push service sees.
 
 The signing key lives in `serve/push/vapid.pk8` in the [state directory](/docs/configuration/#directory-layout), readable only by your user.
 

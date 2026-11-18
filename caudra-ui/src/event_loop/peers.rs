@@ -703,10 +703,9 @@ impl SessionRuntime {
         if self.presence.is_none() {
             return;
         }
-        let shells = self
-            .app
-            .session_tasks()
-            .map_or(0, |tasks| tasks.shells_snapshot().active_count());
+        let shells = self.app.session_tasks().map_or_else(Vec::new, |tasks| {
+            tasks.shells_snapshot().running(tasks.snapshot().cards())
+        });
         let status = PeerStatus::new(
             self.pane_status().state,
             self.app.running_subagents(),
@@ -2845,7 +2844,7 @@ mod tests {
         fn take_over(runtime: &SessionRuntime, when: ReleaseWhen) -> TakeOver {
             let host = PeerHost::listed().unwrap();
             let mut presence = host.show(runtime.id()).unwrap();
-            presence.report(PeerStatus::new(PaneState::Idle, Vec::new(), 0));
+            presence.report(PeerStatus::new(PaneState::Idle, Vec::new(), Vec::new()));
             let releases = host.take_releases();
             let (request, answer) =
                 ReleaseRequest::new(runtime.id(), when, SystemTime::now() + WAIT);

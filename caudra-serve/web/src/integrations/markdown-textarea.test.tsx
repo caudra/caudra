@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { act, useState } from "react"
-import HtmlMarkdown from "@/chat/html-markdown"
+import HtmlMarkdown from "#web/chat/html-markdown"
 import { tabId } from "@/center/model"
 import { IntegrationContentProvider } from "./content"
 import { MarkdownTextarea } from "./markdown-textarea"
 import { COMPLETION_DELAY_MS, COMPLETION_LIMIT } from "./completion"
 import { cleanup, CONNECTION, DESCRIPTOR, HOST, mount, REPO } from "./testing"
-import type { Capabilities } from "./schema"
+import type { Capabilities } from "@/integrations/schema"
 
 const CAPABILITIES: Capabilities = { ...DESCRIPTOR.capabilities, mentions: true, reference_sigils: [{ sigil: "#", kinds: ["issue", "change_request"] }, { sigil: "!", kinds: ["change_request"] }], autolinks: [{ form: "number", sigil: "#", kinds: ["issue", "change_request"], url: "https://{host}/{repo}/issues/{number}" }] }
 const TITLE = "Fix reconnect"

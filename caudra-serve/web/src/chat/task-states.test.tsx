@@ -2,8 +2,8 @@ import { expect, test } from "bun:test"
 import { renderToStaticMarkup } from "react-dom/server"
 import { prerender } from "react-dom/static"
 
-import { Markdown, MarkdownDocument } from "@/chat/markdown"
-import { CANCELLED_LABEL, DOING_LABEL } from "@/chat/task-states"
+import { Markdown, MarkdownDocument } from "#web/chat/markdown"
+import { CANCELLED_LABEL, DOING_LABEL } from "#web/chat/task-states"
 
 type Renderer = (text: string) => Promise<string>
 

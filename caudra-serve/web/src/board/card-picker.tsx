@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState } from "react"
 import { toast } from "sonner"
 
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { useFocusReturn } from "@/hooks/use-focus-return"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { useFocusReturn } from "#web/hooks/use-focus-return"
 import type { workbenchClient } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
-import { boardApi, type Board, type BoardApi, type BoardCard } from "./api"
+import { boardApi, type Board, type BoardApi, type BoardCard } from "@/board/api"
 import { PickList } from "./pick-list"
 
 type CardPickerProps = {

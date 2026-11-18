@@ -1,10 +1,10 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react"
 import { ChevronLeftIcon, ChevronRightIcon, PanelRightIcon, XIcon } from "lucide-react"
 
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
-import { usePanel } from "@/router"
+import { Dialog, DialogContent, DialogTitle } from "#web/components/ui/dialog"
+import { usePanel } from "#web/router"
 import { imageCache } from "./image-cache"
-import { mediaKey, type MediaItem } from "./model"
+import { mediaKey, type MediaItem } from "@/media/model"
 import ImageViewer from "./image-viewer"
 
 const Preview = lazy(() => import("./preview"))

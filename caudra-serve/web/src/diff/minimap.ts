@@ -3,8 +3,8 @@ import { BlockType, EditorView } from "@codemirror/view"
 import { syntaxTree } from "@codemirror/language"
 import type { Tree } from "@lezer/common"
 
-import { minimapHighlight, MinimapFrame, paintLine, palette, rowTop, type Canvas, type Palette, type Surface } from "@/workbench/minimap-frame"
-import { CHAR_WIDTH, MAX_COLUMNS, MIN_EDITOR_WIDTH, pixelViewport, ROW_HEIGHT, type Layout } from "@/workbench/minimap-layout"
+import { minimapHighlight, MinimapFrame, paintLine, palette, rowTop, type Canvas, type Palette, type Surface } from "#web/workbench/minimap-frame"
+import { CHAR_WIDTH, MAX_COLUMNS, MIN_EDITOR_WIDTH, pixelViewport, ROW_HEIGHT, type Layout } from "#web/workbench/minimap-layout"
 import { deletedLines, isSeparator } from "./editor"
 import type { DiffModel, LineKind, Side } from "./model"
 

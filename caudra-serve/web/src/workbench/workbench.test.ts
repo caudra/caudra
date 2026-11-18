@@ -2,12 +2,12 @@ import { describe, expect, spyOn, test } from "bun:test"
 import { z } from "zod"
 import { sourceUrl } from "@/media/source"
 import { workbenchBinarySource } from "./binary-source"
-import { workbenchClient, WorkbenchError } from "./client"
+import { workbenchClient, WorkbenchError } from "@/workbench/client"
 import {
   caudraMountsSchema, commandSchema, commitDetailSchema, diffSchema, rangeSchema, errorSchema, eventSchema, graphSchema, hashSchema,
   originsSchema, quickOpenSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, treeSchema,
   undoCommitSchema, type GraphQuery,
-} from "./schema"
+} from "@/workbench/schema"
 
 const HASH = "d".repeat(64)
 const TOKEN = "test-device-token"

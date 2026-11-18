@@ -1,4 +1,4 @@
-import { EDITOR_KEYS } from "@/lib/keybindings"
+import { EDITOR_KEYS } from "#web/lib/keybindings"
 import { useWordWrap } from "./word-wrap-setting"
 
 export const WRAP = "Wrap"

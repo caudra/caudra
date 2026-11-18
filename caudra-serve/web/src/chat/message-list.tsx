@@ -1,25 +1,26 @@
 import { LegendList, type LegendListRef } from "@legendapp/list/react"
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 
-import { CITE_CONVERSATION } from "@/chat/cite-source"
-import { useDensity } from "@/chat/density"
-import { AT_END_PX, follow, FOLLOWING, JUMP_TO_LATEST, LIST_TOP_PX, SCROLL_INPUT_MS, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "@/chat/follow"
-import { FollowOutput } from "@/chat/follow-output"
-import { inCapturedWindow } from "@/chat/following-window"
-import { NearRoot } from "@/chat/near"
+import { CITE_CONVERSATION } from "#web/chat/cite-source"
+import { useDensity } from "#web/chat/density"
+import { AT_END_PX, follow, FOLLOWING, JUMP_TO_LATEST, LIST_TOP_PX, SCROLL_INPUT_MS, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "#web/chat/follow"
+import { FollowOutput } from "#web/chat/follow-output"
+import { inCapturedWindow } from "#web/chat/following-window"
+import { NearRoot } from "#web/chat/near"
 import { itemsOf } from "@/chat/reducer"
 import { lastRowOf } from "@/chat/reveal"
 import { ConversationRunning } from "@/chat/streaming"
 import { rowText, type TimelineRow } from "@/chat/timeline"
-import { TimelineItem } from "@/chat/timeline-row"
+import { TimelineItem } from "#web/chat/timeline-row"
+import { openRow } from "#web/chat/tools/pins"
 import { TranscriptContext, usePicked, useRows, useTranscript, type TranscriptSource } from "@/chat/transcript"
 import { lastPrompt } from "@/chat/turns"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { dispatchKey, keyContext } from "@/lib/keybindings"
-import { MediaProvider } from "@/media/context"
+import { Button } from "#web/components/ui/button"
+import { Input } from "#web/components/ui/input"
+import { dispatchKey, keyContext } from "#web/lib/keybindings"
+import { MediaProvider } from "#web/media/context"
 import { sessionMedia } from "@/media/model"
-import "@/chat/timeline.css"
+import "#web/chat/timeline.css"
 
 const ESTIMATED_ROW_PX = 90
 const DRAW_DISTANCE_PX = 400
@@ -111,6 +112,7 @@ export const MessageList = memo(function MessageList({
   running = false,
   turnFooter,
   reveal,
+  expand = false,
   onRevealed
 }: {
   transcript: TranscriptSource
@@ -122,6 +124,8 @@ export const MessageList = memo(function MessageList({
   turnFooter?: (messageId: string) => ReactNode
   /** Items to scroll to, the last one shown, and then to call `onRevealed`. */
   reveal?: readonly string[]
+  /** Whether the row scrolled to opens, and the item of `reveal` it shows with it. */
+  expand?: boolean
   onRevealed?: () => void
 }) {
   const rows = useRows(transcript)
@@ -193,9 +197,14 @@ export const MessageList = memo(function MessageList({
     if (!reveal?.length) return
     const index = lastRowOf(rows, reveal)
     if (index < 0) return
+    if (expand) {
+      const row = rows[index]!
+      const opened = row.kind === "work-group" ? [row.key, ...row.ids.filter((id) => reveal.includes(id))] : [row.key]
+      for (const key of opened) openRow(`${sessionId}:${key}`)
+    }
     goTo(index)
     onRevealed?.()
-  }, [reveal, rows, goTo, onRevealed])
+  }, [reveal, expand, rows, sessionId, goTo, onRevealed])
   const media = useCallback(() => sessionMedia(itemsOf(transcript.get())), [transcript])
   useLayoutEffect(() => {
     const added = rows.length - seen.current.rows

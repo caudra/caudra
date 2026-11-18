@@ -1,4 +1,5 @@
 import { MAX_IMAGE_BYTES, type ImageAttachment } from "@/composer/draft"
+import { fromBase64 } from "@/lib/base64"
 import {
   LABEL_PADDING_FONTS,
   MARK_COLORS,
@@ -11,7 +12,7 @@ import {
   type Mark,
   type Measure,
   type Size
-} from "./marks"
+} from "@/annotate/marks"
 
 export const MARKS_FAILED = "Could not draw the marks on the image. Try again."
 export const MARKED_IMAGE_TOO_LARGE =
@@ -37,7 +38,7 @@ const HIGHLIGHT_ALPHA = 0.25
 export type Picture = { mimeType: string; data: string }
 
 export function pictureBlob({ mimeType, data }: Picture): Blob {
-  return new Blob([Uint8Array.from(atob(data), (char) => char.charCodeAt(0))], { type: mimeType })
+  return new Blob([fromBase64(data)], { type: mimeType })
 }
 
 const labelFont = (font: number) => `600 ${font}px ${FONT_FAMILY}`

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
-import { EMPTY_OVERVIEW, fetchOverview, mergeOverviews, type Located, type Overview, type OverviewScope } from "@/home/api"
+import { EMPTY_OVERVIEW, fetchOverview, mergeOverviews, type Located, type Overview, type OverviewScope } from "#web/home/api"
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { groupProject, projectGroup, type SessionGroup } from "@/projects/api"
 import { everyProject, machineReachable, useApp, type AppState } from "@/store"

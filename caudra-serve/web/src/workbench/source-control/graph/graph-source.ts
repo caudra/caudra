@@ -2,7 +2,7 @@ import { useMemo, useSyncExternalStore } from "react"
 import { z } from "zod"
 
 import { worktreeKey, type WorktreeRef } from "@/center/model"
-import { graphSourceSchema, type GitRefs, type GraphSource } from "../../schema"
+import { graphSourceSchema, type GitRefs, type GraphSource } from "@/workbench/schema"
 
 /** The localStorage key of each worktree's graph source, which the panel's graph and the graph tab share. */
 export const GRAPH_SOURCE_KEY = "caudra-graph-source"

@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import type { Project, Worktree } from "@/projects/api"
-import PlacePicker from "@/sessions/place-picker"
+import PlacePicker from "#web/sessions/place-picker"
 import type { SessionPlace } from "@/sessions/place"
 import { createAppStore, NO_NEW_SESSIONS, StoreContext } from "@/store"
 

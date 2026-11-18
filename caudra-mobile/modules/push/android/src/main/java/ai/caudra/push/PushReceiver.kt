@@ -1,5 +1,7 @@
 package ai.caudra.push
 
+import android.app.ActivityManager
+import android.app.ActivityManager.RunningAppProcessInfo
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -21,7 +23,7 @@ import org.unifiedpush.android.connector.data.PushEndpoint
 import org.unifiedpush.android.connector.data.PushMessage
 
 private const val TAG = "CaudraPush"
-private const val PREFERENCES = "ai.caudra.push"
+internal const val PREFERENCES = "ai.caudra.push"
 private const val ENDPOINT = "endpoint"
 private const val P256DH = "p256dh"
 private const val AUTH = "auth"
@@ -128,9 +130,29 @@ class PushReceiver : PushService() {
       Log.w(TAG, "dropped a push the connector could not decrypt")
       return
     }
-    runCatching { PushNotifications.notify(this, JSONObject(String(message.content)), instance) }.onFailure { Log.e(TAG, "could not show a push", it) }
+    runCatching {
+      val payload = JSONObject(String(message.content))
+      when (delivery(payload, inForeground())) {
+        Delivery.LIVE_CARD -> LiveCards.receive(this, payload, instance)
+        Delivery.ALERT -> PushNotifications.notify(this, payload, instance)
+        Delivery.SHOWN_IN_APP -> Log.i(TAG, "left out an alert while the app is in the foreground")
+      }
+    }.onFailure { Log.e(TAG, "could not show a push", it) }
   }
 }
+
+internal enum class Delivery { LIVE_CARD, ALERT, SHOWN_IN_APP }
+
+/** Where a push goes: a live card always updates, and an alert stays out of the shade while the app shows it already. */
+internal fun delivery(payload: JSONObject, foreground: Boolean): Delivery = when {
+  payload.optString("kind") == LIVE_KIND -> Delivery.LIVE_CARD
+  foreground -> Delivery.SHOWN_IN_APP
+  else -> Delivery.ALERT
+}
+
+/** Whether one of the app's activities is in front of the user, unlocked. */
+private fun inForeground(): Boolean =
+  RunningAppProcessInfo().also(ActivityManager::getMyMemoryState).importance == RunningAppProcessInfo.IMPORTANCE_FOREGROUND
 
 internal object PushNotifications {
   fun test(context: Context, instance: String) {
@@ -142,11 +164,14 @@ internal object PushNotifications {
     manager.activeNotifications.filter { it.tag?.startsWith("$instance:") == true }.forEach { manager.cancel(it.tag, it.id) }
   }
 
+  fun permitted(context: Context): Boolean {
+    val allowed = Build.VERSION.SDK_INT < NOTIFICATION_PERMISSION_API || ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    if (!allowed) Log.w(TAG, "notifications are not allowed")
+    return allowed
+  }
+
   fun notify(context: Context, payload: JSONObject, instance: String) {
-    if (Build.VERSION.SDK_INT >= NOTIFICATION_PERMISSION_API && ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-      Log.w(TAG, "notifications are not allowed")
-      return
-    }
+    if (!permitted(context)) return
     val manager = NotificationManagerCompat.from(context)
     manager.createNotificationChannel(NotificationChannel(CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH))
     val title = payload.optString("title")
@@ -164,7 +189,7 @@ internal object PushNotifications {
     manager.notify(tag, NOTIFICATION_ID, notification)
   }
 
-  private fun openIntent(context: Context, path: String, instance: String): PendingIntent {
+  fun openIntent(context: Context, path: String, instance: String): PendingIntent {
     val intent = Intent(context, PushOpenActivity::class.java)
       .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       .setData(Uri.Builder().scheme("caudra-push").authority(instance).appendPath(path).build())

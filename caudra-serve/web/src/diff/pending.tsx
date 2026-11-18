@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { LoaderCircleIcon } from "lucide-react"
 
-import { cn } from "@/lib/utils"
+import { cn } from "#web/lib/utils"
 
 /** How long a diff may take before it says so, which a quick one never does. */
 export const PENDING_DELAY = 150

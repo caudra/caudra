@@ -3,17 +3,17 @@ import { act, Profiler } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
-import { Markdown } from "@/chat/markdown"
+import { Markdown } from "#web/chat/markdown"
 import { markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
 import { mathDelimiters } from "@/chat/math-syntax"
 import { thoughtHeader } from "@/chat/reasoning-summary"
 import { ConversationRunning } from "@/chat/streaming"
-import { LIVE_REASONING, Thinking } from "@/chat/thinking"
-import { FOLLOWING, PAUSED, RESUME } from "@/chat/tools/window"
+import { LIVE_REASONING, Thinking } from "#web/chat/thinking"
+import { FOLLOWING, PAUSED, RESUME } from "#web/chat/tools/window"
 import { TranscriptContext, fixedTranscript } from "@/chat/transcript"
 import { sessionOf } from "@/test/transcript"
 import type { MessageItem } from "@/chat/types"
-import { useHighlightNear } from "@/chat/highlight-near"
+import { useHighlightNear } from "#web/chat/highlight-near"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 

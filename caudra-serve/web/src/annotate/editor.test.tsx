@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import AnnotateEditor from "./editor"
 import { HELP_TITLE } from "./help"
-import type { Mark } from "./marks"
+import type { Mark } from "@/annotate/marks"
 
 const IMAGE = { mimeType: "image/png", data: "iVBORw0KGgo=" }
 const BITMAP = { width: 1280, height: 800 }

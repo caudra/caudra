@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { SearchQuery } from "@codemirror/search"
 import { EditorState, Text } from "@codemirror/state"
 
-import { MAX_MATCHES } from "@/workbench/occurrences"
+import { MAX_MATCHES } from "#web/workbench/occurrences"
 import { findMatches, type DiffMode } from "./find"
 import { deletedFindRows, findMarks, setFindMarks, FIND_CURRENT } from "./find-highlights"
 import { FOLDS } from "./fixtures"

@@ -3,10 +3,10 @@ import { readFileSync } from "node:fs"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { structuredEventSchema, structuredTool, toolOutputSchema, type BatchEntry, type CardHints } from "@/acp/structured"
-import { OutputBody } from "@/chat/tools/bodies/output"
+import { OutputBody } from "#web/chat/tools/bodies/output"
 import { ABANDONED_FINISHED, ARGUMENTS_CHANGED, PROVENANCE_LABELS, STATE_LABELS } from "@/chat/tools/model"
-import { ABANDON_REASONS, ABANDONED_EFFECTS, provenanceNote, REVISED_NOTE } from "@/chat/tools/provenance"
-import { ToolView } from "@/chat/tools/row"
+import { ABANDON_REASONS, ABANDONED_EFFECTS, provenanceNote, REVISED_NOTE } from "#web/chat/tools/provenance"
+import { ToolView } from "#web/chat/tools/row"
 import type { ToolCallState } from "@/chat/types"
 import { runAt } from "@/test/transcript"
 

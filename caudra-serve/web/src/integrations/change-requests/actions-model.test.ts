@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import type { ChangeRequestDetail } from "../schema"
+import type { ChangeRequestDetail } from "@/integrations/schema"
 import { DESCRIPTOR, DETAIL } from "../testing"
 import { defaultMethod, methodStorageKey, primaryAction } from "./actions-model"
 import { closeSummary, quickActions, requestKey, sweepModel } from "./sweep-model"

@@ -7,7 +7,7 @@ import {
   domTargetSchema,
   MAX_DOM_REGIONS,
   type ServerMessage
-} from "./schema"
+} from "@/browser/schema"
 
 const MAX_PENDING_MESSAGES = 64
 const MAX_PENDING_BYTES = 16 * 1024 * 1024

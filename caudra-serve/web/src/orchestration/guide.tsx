@@ -2,13 +2,13 @@ import { useLayoutEffect, useReducer, useRef, useState, type ReactNode } from "r
 
 import { SEND_KEYS, SEND_SHORTCUTS, sendActionOf } from "@/composer/send-keys"
 import { GUIDANCE_RETURNED_TEXT, RETURNED_SEPARATOR } from "@/composer/task-lanes"
-import { Button } from "@/components/ui/button"
-import { Textarea } from "@/components/ui/textarea"
+import { Button } from "#web/components/ui/button"
+import { Textarea } from "#web/components/ui/textarea"
 import { controlsOf, returnedOf, useApp } from "@/store"
 import { errorMessage } from "@/lib/error-message"
 import { GuidanceTray } from "./guidance-tray"
-import { GUIDANCE_SENT, GUIDE_FIELD, REPLACE, REPLACE_CURRENT, SEND_GUIDANCE, guidanceReason, guideTransition, type GuideTarget } from "./model"
-import { moveKeyboardTo } from "@/lib/soft-keyboard"
+import { GUIDANCE_SENT, GUIDE_FIELD, REPLACE, REPLACE_CURRENT, SEND_GUIDANCE, guidanceReason, guideTransition, type GuideTarget } from "@/orchestration/model"
+import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 
 export function Guide({
   sessionId,

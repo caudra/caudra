@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { picked } from "@/sessions/selection"
+import { picked } from "#web/sessions/selection"
 
 const ORDER = ["a", "b", "c", "d"]
 

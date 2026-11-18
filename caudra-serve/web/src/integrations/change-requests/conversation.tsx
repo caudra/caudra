@@ -1,5 +1,5 @@
 import { ExternalLink, IntegrationMarkdown, PersonLabel } from "../parts"
-import type { ChangeRequestDetail } from "../schema"
+import type { ChangeRequestDetail } from "@/integrations/schema"
 import { conversationItems } from "./model"
 import { CommentContent, Description, SubjectReactions } from "./editing"
 

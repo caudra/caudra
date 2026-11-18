@@ -5,7 +5,7 @@ import { tabId, worktreeKey, type CenterTab } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import { terminalTab, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./editors"
-import type { Document } from "./model"
+import type { Document } from "@/workbench/model"
 import { NO_OPEN_EDITORS, OPEN_EDITORS_SPLIT, WithOpenEditors } from "./open-editors"
 import { mountInApp, unmountAll } from "./source-control/testing"
 

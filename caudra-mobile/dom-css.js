@@ -4,6 +4,7 @@ const path = require("node:path")
 
 const WEB_SOURCE = path.resolve(__dirname, "../caudra-serve/web/src")
 const WEB_CSS = path.join(WEB_SOURCE, "index.css")
+const SHARED_SOURCE = path.resolve(__dirname, "../caudra-serve/web/client/src")
 const DOM_SOURCE = path.resolve(__dirname, "src/dom")
 const OUTPUT = path.join(DOM_SOURCE, "web.css")
 const EVERY_FILE = "**/*"
@@ -18,6 +19,7 @@ async function buildDomCss() {
     sources: [
       ...compiler.sources,
       { base: WEB_SOURCE, pattern: EVERY_FILE, negated: false },
+      { base: SHARED_SOURCE, pattern: EVERY_FILE, negated: false },
       { base: DOM_SOURCE, pattern: EVERY_FILE, negated: false },
     ],
   })

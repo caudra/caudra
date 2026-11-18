@@ -23,8 +23,8 @@ import {
   type WorkflowEntry,
   type WorkflowRun,
 } from "@/acp/controls"
-import { DENSITIES, DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES, setDensity, useDensity } from "@/chat/density"
-import { SidePanel, SidePanelBody } from "@/components/side-panel"
+import { DENSITIES, DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES, setDensity, useDensity } from "#web/chat/density"
+import { SidePanel, SidePanelBody } from "#web/components/side-panel"
 import {
   AUTOPILOT_LABEL,
   CLEAR_GOAL_LABEL,
@@ -44,15 +44,15 @@ import {
   runActions,
   setAtText,
   UNDO_REVERT_LABEL,
-} from "@/controls/model"
-import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE, useControl } from "@/controls/parts"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Toggle } from "@/components/ui/toggle"
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { useClickOutside } from "@/hooks/use-click-outside"
-import { hideKeyboard } from "@/lib/soft-keyboard"
+} from "#web/controls/model"
+import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE, useControl } from "#web/controls/parts"
+import { Badge } from "#web/components/ui/badge"
+import { Button } from "#web/components/ui/button"
+import { Input } from "#web/components/ui/input"
+import { Toggle } from "#web/components/ui/toggle"
+import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
+import { useClickOutside } from "#web/hooks/use-click-outside"
+import { hideKeyboard } from "#web/lib/soft-keyboard"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 
 export const AUTOPILOT_STOPPED_TEXT = "Autopilot stopped."

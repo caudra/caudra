@@ -160,6 +160,22 @@ impl LinkHub {
         nodes.sort_by(|first, second| first.label.cmp(&second.label));
         Ok(WireDirectory { nodes })
     }
+
+    pub(crate) fn session_title(&self, node: &str, session: SessionId) -> Option<String> {
+        let (projects, announced) = {
+            let linked = self.linked();
+            let node = linked.get(node)?;
+            let announced = node.sessions.get(&session)?.title.clone();
+            (node.watched.projects(), announced)
+        };
+        projects
+            .and_then(|projects| {
+                told_titles(&projects).into_iter().find_map(|(id, title)| {
+                    (id == session && !title.trim().is_empty()).then_some(title)
+                })
+            })
+            .or_else(|| (!announced.trim().is_empty()).then_some(announced))
+    }
 }
 
 /// The title of each session the `projects` event data `projects` embeds.

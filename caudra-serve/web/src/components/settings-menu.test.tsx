@@ -3,17 +3,18 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { EFFECTS_KEY, REDUCED_EFFECTS, setEffects, useAppliedEffects } from "@/components/effects"
-import { SettingsMenu, settingsActions, SETTINGS } from "@/components/settings-menu"
-import type { Shell } from "@/components/shell"
-import { Shortcuts } from "@/components/shortcuts"
-import { setTheme, THEME_KEY, useAppliedTheme } from "@/components/theme"
-import { SidebarProvider } from "@/components/ui/sidebar"
-import { TooltipProvider } from "@/components/ui/tooltip"
-import { appRouter } from "@/router"
+import { EFFECTS_KEY, REDUCED_EFFECTS, setEffects, useAppliedEffects } from "#web/components/effects"
+import { SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
+import type { Shell } from "#web/components/shell"
+import { Shortcuts } from "#web/components/shortcuts"
+import { setTheme, THEME_KEY, useAppliedTheme } from "#web/components/theme"
+import { SidebarProvider } from "#web/components/ui/sidebar"
+import { TooltipProvider } from "#web/components/ui/tooltip"
+import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore, type ServerInfo, type WebhookListing } from "@/store"
 
 const DEVICES = "Devices"
+const ACCOUNTS = "Accounts"
 const NODES = "Nodes"
 const INTEGRATIONS = "Integrations"
 const WEBHOOKS = "Webhooks"
@@ -172,12 +173,13 @@ test("picking effects saves them, and Full keeps blurs and animations on a brows
   expect(document.documentElement.hasAttribute(REDUCED_EFFECTS)).toBe(false)
 })
 
-test.each([DEVICES, NODES, INTEGRATIONS, INBOX, WEBHOOKS])("%s opens its dialog, which returns the keyboard to the settings button", async (title) => {
+test.each([DEVICES, NODES, INTEGRATIONS, ACCOUNTS, INBOX, WEBHOOKS])("%s opens its dialog, which returns the keyboard to the settings button", async (title) => {
   await mount("online", null, NO_TOKENS)
   await openMenu()
 
   await select(menuItem(title))
-  if (title === INTEGRATIONS) await act(async () => { await import("@/integrations/settings-dialog") })
+  if (title === INTEGRATIONS) await act(async () => { await import("#web/integrations/settings-dialog") })
+  if (title === ACCOUNTS) await act(async () => { await import("#web/accounts/panel") })
   await settle()
 
   const opened = sheet(title)
@@ -209,13 +211,13 @@ test("a server out of reach greys out Devices and Nodes, in the menu and the pal
 })
 
 test("the palette opens Devices and Nodes only while the server answers, and sets the theme and effects", () => {
-  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openNodes: mock(), openIntegrations: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock() }
+  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openAccounts: mock(), openNodes: mock(), openIntegrations: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock() }
   const labels = (online: boolean, webhooks = false) => settingsActions(shell, online, webhooks).map((action) => action.label)
   const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
   const run = (label: string) => settingsActions(shell, false, false).find((action) => action.label === label)!.run()
 
-  expect(labels(true)).toEqual(["Open Devices", "Open Nodes", "Open Integrations", "Open Inbox", ...page])
-  expect(labels(true, true)).toEqual(["Open Devices", "Open Nodes", "Open Integrations", "Open Inbox", "Open Webhooks", ...page])
+  expect(labels(true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", "Open Integrations", "Open Inbox", ...page])
+  expect(labels(true, true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", "Open Integrations", "Open Inbox", "Open Webhooks", ...page])
   expect(labels(false, true)).toEqual(page)
   settingsActions(shell, true, false).find((action) => action.label === "Open Nodes")!.run()
   expect(shell.openNodes).toHaveBeenCalledTimes(1)

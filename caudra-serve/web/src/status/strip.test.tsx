@@ -5,7 +5,7 @@ import { emptySession } from "@/chat/reducer"
 import { TODOS, todosOf } from "@/chat/todos/model"
 import type { ChatSession } from "@/chat/types"
 import { READY } from "@/status/activity"
-import { contextPercent, StatusStrip } from "@/status/strip"
+import { contextPercent, StatusStrip } from "#web/status/strip"
 import { createAppStore, StoreContext } from "@/store"
 
 const CONTEXT = { used: 50_000, size: 200_000 }

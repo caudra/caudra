@@ -1,1 +1,1 @@
-export { default } from "@/diff/view"
+export { default } from "#web/diff/view"

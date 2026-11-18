@@ -4,7 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { chatTab, DEFAULT_LAYOUT, tabId } from "@/center/model"
-import { SidebarProvider } from "@/components/ui/sidebar"
+import { SidebarProvider } from "#web/components/ui/sidebar"
 import type { SessionStatus } from "@/events/stream"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
@@ -22,11 +22,11 @@ import {
   type Project,
   type Worktree,
 } from "@/projects/api"
-import { OPEN_BOARD, ProjectTree } from "@/projects/project-tree"
-import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES, WORKTREE_REMOVAL_EFFECT, type RemovalState } from "@/projects/remove-project"
-import { appRouter, type AppRouter } from "@/router"
+import { OPEN_BOARD, ProjectTree } from "#web/projects/project-tree"
+import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES, WORKTREE_REMOVAL_EFFECT, type RemovalState } from "#web/projects/remove-project"
+import { appRouter, type AppRouter } from "#web/router"
 import type { ListedSession } from "@/sessions/api"
-import { shellsLabel, subagentsLabel } from "@/status/session-status"
+import { shellsLabel, subagentsLabel } from "#web/status/session-status"
 import { createAppStore, OFFLINE, StoreContext, terminalTab, type AppStore } from "@/store"
 
 const PROJECTS_PATH = projectsPath()

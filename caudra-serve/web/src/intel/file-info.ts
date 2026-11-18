@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react"
 import { useApp } from "@/store"
-import { hostedWorkbench, useHosted, type HostedWorkbench } from "@/workbench/editors"
+import { hostedWorkbench, useHosted, type HostedWorkbench } from "#web/workbench/editors"
 import { fileInfo } from "./client"
 
 type Info = Awaited<ReturnType<typeof fileInfo>>

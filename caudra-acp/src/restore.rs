@@ -1,18 +1,25 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionInfoUpdate, SessionUpdate};
 use caudra_agent::agent::estimate_message_tokens;
 use caudra_agent::tools::ToolRegistry;
+use caudra_agent::tools::native::batch::child_parent;
 use caudra_agent::tools::native::plan::PlanTarget;
-use caudra_agent::{AgentMode, History, StoredSession, ToolOutput, open_stored_session};
+use caudra_agent::types::TodoItem;
+use caudra_agent::{
+    AgentMode, History, StoredSession, ToolOutput, open_stored_session, stored_todos,
+};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{
     HistoryItem, TokenUsage, active_history_items, resolve_history_head, settle_session,
+    transcript_history_items,
 };
+use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredEngineDecision};
 use caudra_storage::id::{MessageId, SessionId, SessionRef};
 use caudra_storage::media::MediaStore;
 use caudra_storage::permission_state::PermissionRuleRecord;
@@ -41,7 +48,15 @@ pub(crate) struct Restored {
     /// What each user turn spent, by its prompt, for the turns that made a
     /// request since that was kept.
     pub(crate) turn_totals: HashMap<MessageId, TurnTotals>,
+    /// What the decision engine decided for the main agent, oldest first.
+    pub(crate) decisions: Vec<StoredEngineDecision>,
+    /// The transcript items a compaction left out of `history`, which a
+    /// decision's place in the transcript counts.
+    pub(crate) archived: usize,
     pub(crate) history: Vec<HistoryItem>,
+    /// The todo list the transcript last committed, read across its
+    /// compaction seams. `None` where it never wrote one.
+    pub(crate) todos: Option<Vec<TodoItem>>,
     /// Only set when the session recorded an absolute cwd.
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) usage: TokenUsage,
@@ -64,7 +79,26 @@ pub(crate) struct Restored {
     pub(crate) updated_at: u64,
 }
 
+/// What storage keeps beside a conversation, which its replay shows with it.
+pub(crate) struct Kept<'a> {
+    pub(crate) outputs: &'a HashMap<String, Arc<ToolOutput>>,
+    pub(crate) records: &'a HashMap<String, ToolCallRecord>,
+    pub(crate) turn_totals: &'a HashMap<MessageId, TurnTotals>,
+    pub(crate) decisions: &'a [StoredEngineDecision],
+    pub(crate) archived: usize,
+}
+
 impl Restored {
+    pub(crate) fn kept(&self) -> Kept<'_> {
+        Kept {
+            outputs: &self.outputs,
+            records: &self.records,
+            turn_totals: &self.turn_totals,
+            decisions: &self.decisions,
+            archived: self.archived,
+        }
+    }
+
     /// The stored name the client is told once the session is open, unless
     /// the session was never named.
     pub(crate) fn info(&self) -> Option<SessionInfoUpdate> {
@@ -117,7 +151,17 @@ pub(crate) fn load_history_from(
 ) -> Result<Restored, AcpError> {
     let session = open_stored_session(session_id, storage)
         .map_err(|error| stored_not_found(session_id, &error))?;
-    restored(&session)
+    restored(&session, stored_decisions(storage, session_id))
+}
+
+/// The main agent's decisions storage keeps for `session_id`.
+pub(crate) fn stored_decisions(
+    storage: &StateDir,
+    session_id: SessionId,
+) -> Vec<StoredEngineDecision> {
+    let stored = SessionDatabase::open_read_only(storage)
+        .and_then(|database| database.load_engine_decisions(session_id));
+    main_decisions(stored, session_id)
 }
 
 /// Reads a stored session on a read-only connection, recording nothing, so
@@ -128,20 +172,43 @@ pub(crate) fn read_history_from(
     storage: &StateDir,
     session_id: SessionId,
 ) -> Result<Restored, AcpError> {
-    let session: StoredSession = SessionDatabase::open_read_only(storage)
-        .and_then(|database| database.load(session_id))
-        .map_err(|error| match error {
-            SessionError::Storage(StorageError::NotFound(_)) => {
-                stored_not_found(session_id, &error)
-            }
-            error => internal(&error),
-        })?;
-    restored(&session)
+    let (session, decisions) = read_stored(storage, session_id).map_err(|error| match error {
+        SessionError::Storage(StorageError::NotFound(_)) => stored_not_found(session_id, &error),
+        error => internal(&error),
+    })?;
+    restored(&session, main_decisions(decisions, session_id))
+}
+
+/// A stored session read on a read-only connection, and the decisions kept
+/// beside it, which a restore goes on without when they cannot be read.
+fn read_stored(
+    storage: &StateDir,
+    session_id: SessionId,
+) -> Result<(StoredSession, StoredDecisions), SessionError> {
+    let database = SessionDatabase::open_read_only(storage)?;
+    let session = database.load(session_id)?;
+    Ok((session, database.load_engine_decisions(session_id)))
+}
+
+type StoredDecisions = Result<Vec<StoredEngineDecision>, SessionError>;
+
+/// The main agent's decisions, or none when they cannot be read: they are for
+/// display alone, so a restore goes on without them.
+fn main_decisions(stored: StoredDecisions, session_id: SessionId) -> Vec<StoredEngineDecision> {
+    stored
+        .map(|rows| rows.into_iter().filter(|row| row.agent.is_none()).collect())
+        .unwrap_or_else(|error| {
+            warn!(%error, %session_id, "decision rows unreadable; restoring without them");
+            Vec::new()
+        })
 }
 
 /// What `session` holds as it would be restored. Remote cwd stays logical; only
 /// local legacy relative recordings fall back to the caller's cwd when replayed.
-pub(crate) fn restored(session: &StoredSession) -> Result<Restored, AcpError> {
+pub(crate) fn restored(
+    session: &StoredSession,
+    decisions: Vec<StoredEngineDecision>,
+) -> Result<Restored, AcpError> {
     let recorded = if session
         .workspace_binding()
         .is_some_and(|binding| !binding.is_local())
@@ -157,10 +224,31 @@ pub(crate) fn restored(session: &StoredSession) -> Result<Restored, AcpError> {
         session.meta.pending_revert.is_some(),
     );
     let history = active_history_items(session.messages(), head).map_err(|e| internal(&e))?;
+    let todos = transcript_history_items(session.messages(), head)
+        .inspect_err(|error| warn!(%error, "the transcript's todo list was not read"))
+        .ok()
+        .and_then(|transcript| {
+            stored_todos(transcript.iter(), |call_id| {
+                session.tool_outputs().get(call_id).map(Arc::as_ref)
+            })
+        });
+    let archived = if decisions
+        .iter()
+        .any(|row| matches!(row.anchor, StoredDecisionAnchor::History(_)))
+    {
+        transcript_history_items(session.messages(), head).map_or(0, |transcript| {
+            transcript.len().saturating_sub(history.len())
+        })
+    } else {
+        0
+    };
     Ok(Restored {
+        todos,
         outputs: session.tool_outputs().clone(),
         records: session.tool_records().clone(),
         turn_totals: session.turn_totals().clone(),
+        decisions,
+        archived,
         cwd: recorded,
         usage: session.token_usage,
         by_model: session.usage_by_model().clone(),
@@ -189,27 +277,97 @@ pub(crate) fn replay(
     history: &History,
     cwd: &Path,
     storage: &StateDir,
-    outputs: &HashMap<String, Arc<ToolOutput>>,
-    records: &HashMap<String, ToolCallRecord>,
-    turn_totals: &HashMap<MessageId, TurnTotals>,
+    kept: &Kept<'_>,
 ) -> Vec<SessionUpdate> {
-    let mut updates = translate::replay_history(
+    let (mut updates, ends) = translate::replay_history_ends(
         registry,
         history,
         cwd,
         paths::home().as_deref(),
         Some(&MediaStore::new(storage)),
     );
+    carry_decisions(&mut updates, &ends, history, kept);
     structured::replay(
         &mut updates,
-        outputs,
-        records,
+        kept.outputs,
+        kept.records,
         history,
         registry,
         &structured::policy(cwd),
     );
-    carry_turn_totals(&mut updates, turn_totals);
+    carry_turn_totals(&mut updates, kept.turn_totals);
     updates
+}
+
+/// Puts each stored decision on the update it follows: a call's on the
+/// update that starts the call, a batch child's on its batch's, and a turn's
+/// on the last update shown of the messages before the transcript item it
+/// was made at, or on the first update when none is. One whose call or turn
+/// the replay does not show, or whose feature this build cannot name, is left
+/// out. `ends` counts the updates shown once each message is.
+fn carry_decisions(
+    updates: &mut [SessionUpdate],
+    ends: &[usize],
+    history: &History,
+    kept: &Kept<'_>,
+) {
+    if kept.decisions.is_empty() {
+        return;
+    }
+    let mut calls = HashMap::new();
+    for (at, update) in updates.iter().enumerate() {
+        if let SessionUpdate::ToolCall(call) = update {
+            calls.entry(call.tool_call_id.to_string()).or_insert(at);
+        }
+    }
+    let item_ends: Option<Vec<usize>> = translate::message_spans(history).map(|spans| {
+        spans
+            .iter()
+            .scan(0, |items, (_, len)| {
+                *items += len;
+                Some(*items)
+            })
+            .collect()
+    });
+    for row in kept.decisions {
+        let Some(event) = structured::stored_decision(row) else {
+            continue;
+        };
+        let shown = match &row.anchor {
+            StoredDecisionAnchor::Tool(id) => call_update(&calls, id).map(|at| at + 1),
+            StoredDecisionAnchor::History(len) => item_ends
+                .as_ref()
+                .zip(len.checked_sub(kept.archived))
+                .map(|(item_ends, items)| {
+                    let messages = item_ends.partition_point(|end| *end <= items);
+                    messages.checked_sub(1).map_or(0, |last| ends[last])
+                }),
+        };
+        let Some(shown) = shown else {
+            continue;
+        };
+        let (before, after) = updates.split_at_mut(shown);
+        let carried = before
+            .iter_mut()
+            .rev()
+            .chain(after)
+            .any(|update| structured::carry_decision(update, event.clone()));
+        debug_assert!(
+            carried,
+            "a replay with a decision's place has an update to carry it"
+        );
+    }
+}
+
+/// Where the update that starts `call_id` stands, a batch child's being its
+/// batch's.
+fn call_update(calls: &HashMap<String, usize>, mut call_id: &str) -> Option<usize> {
+    loop {
+        if let Some(at) = calls.get(call_id) {
+            return Some(*at);
+        }
+        call_id = child_parent(call_id)?;
+    }
 }
 
 /// Puts on the last update of each replayed user turn the totals storage
@@ -285,21 +443,20 @@ pub(crate) fn replay_stored(
     request_cwd: &Path,
     tab: bool,
 ) -> Result<Vec<SessionUpdate>, AcpError> {
-    let stored: Result<StoredSession, SessionError> =
-        SessionDatabase::open_read_only(storage).and_then(|database| database.load(session));
-    let restored = match stored {
+    let mut restored = match read_stored(storage, session) {
         Err(SessionError::Storage(StorageError::NotFound(_))) if tab => return Ok(Vec::new()),
-        stored => restored(&stored.map_err(|error| internal(&error))?)?,
+        stored => {
+            let (stored, decisions) = stored.map_err(|error| internal(&error))?;
+            restored(&stored, main_decisions(decisions, session))?
+        }
     };
-    let history = History::restored(restored.history).map_err(|e| internal(&e))?;
+    let history = History::restored(mem::take(&mut restored.history)).map_err(|e| internal(&e))?;
     Ok(replay(
         registry,
         &history,
         restored.cwd.as_deref().unwrap_or(request_cwd),
         storage,
-        &restored.outputs,
-        &restored.records,
-        &restored.turn_totals,
+        &restored.kept(),
     ))
 }
 
@@ -388,9 +545,15 @@ mod tests {
     use std::fs::File;
     use std::thread;
 
+    use agent_client_protocol_schema::v1::SessionId as AcpSessionId;
+    use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
     use caudra_agent::permissions::PermissionRequest;
-    use caudra_agent::tools::ToolEffect;
-    use caudra_agent::{BatchToolEntry, BatchToolStatus, PatchedFile, ToolAccounting, ToolOutput};
+    use caudra_agent::tools::{TODOWRITE_TOOL_NAME, ToolEffect};
+    use caudra_agent::types::{TodoPriority, TodoStatus};
+    use caudra_agent::{
+        AgentEvent, BatchToolEntry, BatchToolStatus, PatchedFile, ToolAccounting, ToolOutput,
+    };
+    use caudra_config::decisions::FeatureMode;
     use caudra_providers::{
         ContentBlock as MsgBlock, Message, ReasoningSource, ReasoningTransport, Role,
         expand_message,
@@ -405,6 +568,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::outbound::{ConnectionId, Frame, Outbound};
     use crate::test_support::{
         FRAME_TIMEOUT, OFFLINE_SPEC, PLAN_FILE, SELECTED_SPEC, history_items, stored_local_plan,
     };
@@ -578,6 +742,26 @@ mod tests {
     fn replayed_call(tool: &str, output: ToolOutput, record: ToolCallRecord) -> Value {
         let tmp = TempDir::new().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let mut session = stored_call(tool, output);
+        session.amend_tool_record(RECORDED_CALL, |kept| *kept = record);
+        session.save(&storage).unwrap();
+
+        replay_stored(
+            &ToolRegistry::default(),
+            &storage,
+            session.id,
+            Path::new(PROJECT),
+            false,
+        )
+        .unwrap()
+        .iter()
+        .map(|update| serde_json::to_value(update).unwrap())
+        .rfind(|update| update["toolCallId"] == RECORDED_CALL)
+        .unwrap()
+    }
+
+    /// A session whose one call to `tool` ended with `output`.
+    fn stored_call(tool: &str, output: ToolOutput) -> StoredSession {
         let mut session = StoredSession::new(SELECTED_SPEC, PROJECT);
         session.replace_messages(history_items(&[
             Message::user(RESTORED_PROMPT.into()),
@@ -603,21 +787,33 @@ mod tests {
             },
         ]));
         session.insert_tool_output(RECORDED_CALL.into(), output);
-        session.amend_tool_record(RECORDED_CALL, |kept| *kept = record);
+        session
+    }
+
+    /// A loaded session starts from the todo list its transcript last
+    /// committed, and from none where it never wrote one.
+    #[test_case(Some(TodoStatus::InProgress) ; "a_written_list")]
+    #[test_case(None ; "no_list")]
+    fn a_loaded_session_reads_the_todo_list_it_committed(written: Option<TodoStatus>) {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let todos = written.map(|status| {
+            vec![TodoItem {
+                content: RESTORED_PROMPT.into(),
+                status,
+                priority: TodoPriority::default(),
+            }]
+        });
+        let output = todos.clone().map_or_else(
+            || ToolOutput::Plain(RECORDED_OUTPUT.into()),
+            ToolOutput::TodoList,
+        );
+        let mut session = stored_call(TODOWRITE_TOOL_NAME, output);
         session.save(&storage).unwrap();
 
-        replay_stored(
-            &ToolRegistry::default(),
-            &storage,
-            session.id,
-            Path::new(PROJECT),
-            false,
-        )
-        .unwrap()
-        .iter()
-        .map(|update| serde_json::to_value(update).unwrap())
-        .rfind(|update| update["toolCallId"] == RECORDED_CALL)
-        .unwrap()
+        let restored = load_history_from(&storage, session.id).unwrap();
+
+        assert_eq!(restored.todos, todos);
     }
 
     fn replied() -> Message {
@@ -673,14 +869,18 @@ mod tests {
             &history,
             Path::new(PROJECT),
             &storage,
-            &HashMap::new(),
-            &HashMap::new(),
-            &kept,
+            &Kept {
+                outputs: &HashMap::new(),
+                records: &HashMap::new(),
+                turn_totals: &kept,
+                decisions: &[],
+                archived: 0,
+            },
         );
 
         let carried: Vec<_> = updates
             .iter_mut()
-            .map(structured::take_turn_totals)
+            .map(|update| structured::take_carried(update).pop())
             .collect();
         let totals = |prompt: MessageId, cost_usd: Option<f64>, duration_ms: Option<u64>| {
             Some(json!({
@@ -710,6 +910,182 @@ mod tests {
             ],
             "{EACH_TURN_ENDS_WITH_ITS_TOTALS}"
         );
+    }
+
+    const DECIDED_AT_MS: u64 = 1_767_225_600_000;
+    const SUBAGENT: &str = "task-1";
+    const GONE_CALL: &str = "gone-call";
+    const AT_THE_START: &str = "checked the goal";
+    const ON_THE_CALL: &str = "warned of writes";
+    const ON_A_CHILD: &str = "reranked a child's results";
+    const ON_THE_TURN: &str = "recalled 2 notes";
+    const ON_A_GONE_CALL: &str = "pointed at omitted lines";
+    const FOR_A_SUBAGENT: &str = "routed the task";
+    const USER_CHUNK: &str = "user_message_chunk";
+    const AGENT_CHUNK: &str = "agent_message_chunk";
+    const CALL_STARTED: &str = "tool_call";
+    const CALL_UPDATED: &str = "tool_call_update";
+    const REPLAYED_SESSION: &str = "replayed";
+
+    fn decided(feature: DecisionFeature, summary: &str, anchor: NoteAnchor) -> DecisionNote {
+        DecisionNote::new(
+            feature,
+            FeatureMode::Enforce,
+            NoteOutcome::Acted,
+            summary,
+            Vec::new(),
+            anchor,
+        )
+    }
+
+    /// Every line a client, `structured` or not, is replayed of `session`.
+    fn replay_lines(storage: &StateDir, session: SessionId, structured: bool) -> Vec<Value> {
+        let updates = replay_stored(
+            &ToolRegistry::default(),
+            storage,
+            session,
+            Path::new(PROJECT),
+            false,
+        )
+        .unwrap();
+        let (loader, frames) = Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+        loader.structured(structured);
+        let mut replay = loader.reserve_load().unwrap();
+        replay.hold(&AcpSessionId::from(REPLAYED_SESSION), updates);
+        replay.send();
+        frames
+            .queue
+            .drain()
+            .filter_map(|frame| match frame {
+                Frame::Replay(line) => Some(serde_json::from_str(&line).unwrap()),
+                Frame::Line { .. } | Frame::End => None,
+            })
+            .collect()
+    }
+
+    /// A line as the update kind it sends or the summary of the decision it
+    /// tells.
+    fn told(line: &Value) -> String {
+        let params = &line["params"];
+        params["update"]["sessionUpdate"]
+            .as_str()
+            .or_else(|| params["event"]["summary"].as_str())
+            .unwrap_or_else(|| panic!("{line}"))
+            .to_owned()
+    }
+
+    /// Each stored decision follows the update that hosts it, as the event
+    /// its note sent live: a call's and its batch children's the call's
+    /// start, a turn's the last update before the item it was made at, and
+    /// one made before anything the first update. One whose call is gone and
+    /// a subagent's are left out, and a plain client is replayed as before.
+    #[test]
+    fn a_replay_tells_each_stored_decision_after_the_update_that_hosts_it() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let mut session = StoredSession::new(SELECTED_SPEC, PROJECT);
+        let items = history_items(&[
+            Message::user(RESTORED_PROMPT.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![MsgBlock::ToolUse {
+                    id: RECORDED_CALL.into(),
+                    name: RECORDED_TOOL.into(),
+                    input: json!({}),
+                    thought_signature: None,
+                }],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![MsgBlock::ToolResult {
+                    tool_use_id: RECORDED_CALL.into(),
+                    content: RECORDED_OUTPUT.into(),
+                    is_error: false,
+                    output_ref: None,
+                }],
+                ..Default::default()
+            },
+            replied(),
+        ]);
+        let reply = items.last().unwrap().group_id;
+        let before_reply = items
+            .iter()
+            .position(|item| item.group_id == reply)
+            .unwrap();
+        session.replace_messages(items);
+        session.save(&storage).unwrap();
+        let plain = replay_lines(&storage, session.id, false);
+        let child = format!("{RECORDED_CALL}:0");
+        let shown = [
+            decided(
+                DecisionFeature::GoalPrescreen,
+                AT_THE_START,
+                NoteAnchor::History(0),
+            ),
+            decided(
+                DecisionFeature::ShellEffect,
+                ON_THE_CALL,
+                NoteAnchor::Tool(RECORDED_CALL.into()),
+            ),
+            decided(
+                DecisionFeature::SourceCodeContext,
+                ON_A_CHILD,
+                NoteAnchor::Tool(child),
+            ),
+            decided(
+                DecisionFeature::MemoryRecall,
+                ON_THE_TURN,
+                NoteAnchor::History(before_reply),
+            ),
+        ];
+        let gone = decided(
+            DecisionFeature::OutputPointers,
+            ON_A_GONE_CALL,
+            NoteAnchor::Tool(GONE_CALL.into()),
+        );
+        let subagents = decided(
+            DecisionFeature::SubagentRouting,
+            FOR_A_SUBAGENT,
+            NoteAnchor::Tool(RECORDED_CALL.into()),
+        );
+        let rows: Vec<_> = shown
+            .iter()
+            .chain([&gone])
+            .map(|note| note.stored(DECIDED_AT_MS, None))
+            .chain([subagents.stored(DECIDED_AT_MS, Some(SUBAGENT.into()))])
+            .collect();
+        SessionDatabase::open(&storage)
+            .unwrap()
+            .insert_engine_decisions(session.id, &rows)
+            .unwrap();
+
+        let lines = replay_lines(&storage, session.id, true);
+
+        assert_eq!(
+            lines.iter().map(told).collect::<Vec<_>>(),
+            [
+                USER_CHUNK,
+                AT_THE_START,
+                CALL_STARTED,
+                ON_THE_CALL,
+                ON_A_CHILD,
+                CALL_UPDATED,
+                ON_THE_TURN,
+                AGENT_CHUNK,
+            ]
+        );
+        let replayed: Vec<_> = lines
+            .iter()
+            .filter(|line| line["method"] == structured::EVENT_METHOD)
+            .map(|line| line["params"]["event"].clone())
+            .collect();
+        let live: Vec<_> = shown
+            .into_iter()
+            .map(|note| structured::event(&AgentEvent::from(note)).unwrap())
+            .collect();
+        assert_eq!(replayed, live);
+        assert_eq!(replay_lines(&storage, session.id, false), plain);
     }
 
     #[test_case(true; "missing_local_file")]

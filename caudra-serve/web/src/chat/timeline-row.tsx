@@ -2,41 +2,42 @@ import { CircleAlertIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon
 import { memo, useContext, useState } from "react"
 
 import type { TaskReport } from "@/acp/tasks"
-import { attend } from "@/chat/attention"
+import { attend } from "#web/chat/attention"
 import { brief } from "@/chat/budget"
 import { isOpen } from "@/chat/calls"
-import { ChildFrame, COMPACT_LINK, Facts } from "@/chat/children/delegation-card"
-import { observationParts } from "@/chat/children/observation"
-import { VendorCard } from "@/chat/children/vendor/card"
+import { ChildFrame, COMPACT_LINK, Facts } from "#web/chat/children/delegation-card"
+import { observationParts } from "#web/chat/children/observation"
+import { VendorCard } from "#web/chat/children/vendor/card"
 import { projected } from "@/chat/children/vendor/ids"
 import { toolKey } from "@/chat/draft"
-import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-source"
+import { CITE_PROMPT, CITE_REPLY } from "#web/chat/cite-source"
 import type { TimelineRow } from "@/chat/timeline"
-import { Markdown } from "@/chat/markdown"
+import { Markdown } from "#web/chat/markdown"
 import { reviewParts } from "@/chat/review"
-import { ReviewCard } from "@/chat/review-card"
-import { messageDetails } from "@/chat/message-details"
-import { useRowDetailsKey } from "@/chat/row-details"
-import { ChatRowMenu } from "@/chat/row-menu"
-import { Thinking } from "@/chat/thinking"
+import { ReviewCard } from "#web/chat/review-card"
+import { messageDetails } from "#web/chat/message-details"
+import { useRowDetailsKey } from "#web/chat/row-details"
+import { ChatRowMenu } from "#web/chat/row-menu"
+import { Thinking } from "#web/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
-import { BoundedText } from "@/chat/show-more"
-import { ChildControls } from "@/chat/subagent-card"
-import { WorkGroup } from "@/chat/tools/group"
-import { Qualifier, StateSlot } from "@/chat/tools/header"
+import { BoundedText } from "#web/chat/show-more"
+import { ChildControls } from "#web/chat/subagent-card"
+import { WorkGroup } from "#web/chat/tools/group"
+import { DecisionChips } from "#web/chat/tools/decisions"
+import { Qualifier, StateSlot } from "#web/chat/tools/header"
 import { holdsAnswers, STATE_LABELS } from "@/chat/tools/model"
-import { ToolRow } from "@/chat/tools/row"
+import { ToolRow } from "#web/chat/tools/row"
 import { ServicesContext, useItem, useMessageText, useTranscript } from "@/chat/transcript"
 import { secretQuestion } from "@/chat/question"
 import type { Ask, Execution, MessageItem, NoticeItem, ToolCallState, Transcript } from "@/chat/types"
-import { CodeBlock } from "@/chat/code-block"
-import { DeferredBody } from "@/chat/deferred-output"
-import { Button } from "@/components/ui/button"
-import { MediaRow } from "@/media/row"
+import { CodeBlock } from "#web/chat/code-block"
+import { DeferredBody } from "#web/chat/deferred-output"
+import { Button } from "#web/components/ui/button"
+import { MediaRow } from "#web/media/row"
 import { mediaKey } from "@/media/model"
-import { PromptAttribution } from "@/composer/prompt-actions"
-import { TaskLink } from "@/orchestration/task-link"
-import "@/chat/turn/turn.css"
+import { PromptAttribution } from "#web/composer/prompt-actions"
+import { TaskLink } from "#web/orchestration/task-link"
+import "#web/chat/turn/turn.css"
 
 export const ANSWER_ASK = "Answer"
 export const ASK_CLOSED = "Closed"
@@ -72,6 +73,7 @@ const MessageText = memo(function MessageText({ id }: { id: string }) {
 const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt: boolean }) {
   const { sessionId } = useContext(ServicesContext)
   const media = useTranscript((shown) => messageOf(shown, id)?.media)
+  const decisions = useTranscript((shown) => messageOf(shown, id)?.decisions)
   const model = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.model))
   const thinking = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.thinking))
   const details = messageDetails({ model, thinking })
@@ -87,6 +89,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
       {prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
       <MessageText id={id} />
       {media?.map((item) => <MediaRow key={mediaKey(item)} item={item} />)}
+      <DecisionChips decisions={decisions} />
     </article>
   )
 })
@@ -106,6 +109,7 @@ export function NoticeRow({ item }: { item: NoticeItem }) {
     <p className="chat-notice" data-testid="notice" data-ended={item.ended}>
       <Icon aria-hidden />
       <span className="min-w-0 flex-1 whitespace-pre-wrap">{item.text}</span>
+      <DecisionChips decisions={item.decisions} />
     </p>
   )
 }
@@ -212,18 +216,20 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
   const [expanded, setExpanded] = useState(false)
   if (item === undefined) return null
   switch (item.type) {
+    case "decision":
+      return <DecisionChips decisions={item.decisions} />
     case "notice":
       return <NoticeRow item={item} />
     case "compaction":
       return (
-        <p className="border-y py-2 text-center text-xs text-muted-foreground" role="status">
+        <div className="border-y py-2 text-center text-xs text-muted-foreground"><span role="status">
           {item.complete ? "Context compacted" : "Compacting context…"}
-        </p>
+        </span><DecisionChips decisions={item.decisions} /></div>
       )
     case "subagent":
       return <VendorCard subagent={item.subagent} />
     case "task":
-      return <BackgroundTaskRow task={item.task} />
+      return <><BackgroundTaskRow task={item.task} /><DecisionChips decisions={item.decisions} /></>
     case "ask":
       return <AskRow ask={item.ask} settled={item.settled} answer={item.answer} />
     case "deferred-event":

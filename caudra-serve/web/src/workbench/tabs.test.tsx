@@ -5,19 +5,19 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { HOME_TAB, tabId, worktreeKey, type CenterTab, type WorktreeTab } from "@/center/model"
-import { fallbackStructure } from "@/diff/model"
+import { fallbackStructure } from "#web/diff/model"
 import { EVENTS_PATH } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Worktree } from "@/projects/api"
-import { appRouter } from "@/router"
+import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import DiffTab from "./diff-tab"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "./editors"
 import FileTab from "./file-tab"
 import { BINARY_FILE, VIEW_AS_TEXT } from "./binary-file"
 import { ADD_AS_PROJECT, CONFIG_AS_TYPED, LOOSE_TEXT, LOOSE_UNSERVED } from "./hosted-tab"
-import type { Document } from "./model"
-import type { GitStatus } from "./schema"
+import type { Document } from "@/workbench/model"
+import type { GitStatus } from "@/workbench/schema"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)

@@ -1,7 +1,7 @@
-import type { BinarySideName, BinarySource } from "@/binary/source"
+import type { BinarySideName, BinarySource } from "#web/binary/source"
 import type { RevisionSource } from "@/media/model"
-import type { workbenchClient } from "./client"
-import type { BinarySides, DiffQuery } from "./schema"
+import type { workbenchClient } from "@/workbench/client"
+import type { BinarySides, DiffQuery } from "@/workbench/schema"
 
 /** The sides of the worktree diff `query` names, read through `client`'s `git/blob`. */
 export function workbenchBinarySource(client: ReturnType<typeof workbenchClient>, query: DiffQuery, sides: BinarySides): BinarySource {

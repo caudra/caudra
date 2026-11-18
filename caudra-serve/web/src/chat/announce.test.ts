@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { NEEDS_ANSWER, TURN_CANCELLED, TURN_FAILED, TURN_FINISHED, turnAnnouncement } from "@/chat/announce"
+import { NEEDS_ANSWER, TURN_CANCELLED, TURN_FAILED, TURN_FINISHED, turnAnnouncement } from "#web/chat/announce"
 import { emptySession, STOPPED_TEXT } from "@/chat/reducer"
 import type { ChatSession } from "@/chat/types"
 import { sessionOf } from "@/test/transcript"

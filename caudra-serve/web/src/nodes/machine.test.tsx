@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
-import { MachineChip, MachineName, REACH_TEXT } from "@/nodes/machine"
+import { MachineChip, MachineName, REACH_TEXT } from "#web/nodes/machine"
 import { createAppStore, machineOf, StoreContext, type AppStore, type Reach } from "@/store"
 
 const SESSION = "s1"

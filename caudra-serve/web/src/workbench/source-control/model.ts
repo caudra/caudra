@@ -1,5 +1,5 @@
-import { changeTree, type ChangeNode } from "@/changes/tree"
-import type { GitEntry, GitRefs, GitStatus } from "../schema"
+import { changeTree, type ChangeNode } from "#web/changes/tree"
+import type { GitEntry, GitRefs, GitStatus } from "@/workbench/schema"
 
 export type GroupKey = "conflicts" | "staged" | "unstaged"
 export type Status = GitEntry["status"]

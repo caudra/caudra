@@ -804,6 +804,31 @@ pub(crate) fn replay_history_indexed(
     from: usize,
     indexed: bool,
 ) -> Vec<SessionUpdate> {
+    replay_messages(registry, history, cwd, home, media, from, indexed).0
+}
+
+/// What [`replay_history`] shows, and how many of its updates are shown once
+/// each message is.
+pub(crate) fn replay_history_ends(
+    registry: &ToolRegistry,
+    history: &History,
+    cwd: &Path,
+    home: Option<&Path>,
+    media: Option<&MediaStore>,
+) -> (Vec<SessionUpdate>, Vec<usize>) {
+    replay_messages(registry, history, cwd, home, media, 0, false)
+}
+
+fn replay_messages(
+    registry: &ToolRegistry,
+    history: &History,
+    cwd: &Path,
+    home: Option<&Path>,
+    media: Option<&MediaStore>,
+    from: usize,
+    indexed: bool,
+) -> (Vec<SessionUpdate>, Vec<usize>) {
+    let mut ends = Vec::with_capacity(history.len());
     let ids = message_ids(history);
     let mut replay = Replay {
         registry,
@@ -835,8 +860,9 @@ pub(crate) fn replay_history_indexed(
         if index < from {
             replay.updates.truncate(shown);
         }
+        ends.push(replay.updates.len());
     }
-    replay.updates
+    (replay.updates, ends)
 }
 
 struct Replay<'a> {

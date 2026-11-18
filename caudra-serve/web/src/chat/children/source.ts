@@ -5,8 +5,8 @@ import type { TranscriptSource } from "@/chat/transcript"
 import type { ChatItem, ChatSession, Subagent } from "@/chat/types"
 import { StoreContext, taskWaiting, useApp } from "@/store"
 
-import { delegatedAt } from "./session"
-import { childAsking, childStanding, DELEGATING_TOOL, type Standing } from "./standing"
+import { delegatedAt } from "@/chat/children/session"
+import { childAsking, childStanding, DELEGATING_TOOL, type Standing } from "@/chat/children/standing"
 
 /** The session whose children the rows around them belong to, read piece by piece. */
 export interface ParentSource {

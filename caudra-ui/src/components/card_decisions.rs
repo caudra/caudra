@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use caudra_agent::decisions::{
-    DecisionFeature, NoteAnchor, NoteOutcome, PendingPhase, ScreeningVerdict,
+    DecisionFeature, NoteAnchor, NoteOutcome, PendingPhase, ScreeningVerdict, Tone,
 };
 use caudra_agent::{format_live_duration, format_settled_duration};
 use ratatui::style::{Modifier, Style};
@@ -32,8 +32,6 @@ const MANY_DECISIONS: &str = "decisions";
 /// What a row says when every decision on it came to nothing.
 const ALL_QUIET: &str = "checked";
 const CHILD_SEPARATOR: char = ':';
-const QUEUED: &str = "waiting to screen";
-const RETRYING: &str = "retrying screening";
 
 /// What a decision is about: a call, drawn on the card that draws the call,
 /// or the turn, drawn on the row the transcript ended on when it was asked.
@@ -177,18 +175,13 @@ impl CardDecision {
     }
 
     fn chip(&self) -> Chip {
-        let words = chip_words(&self.feature);
+        let words = self.feature.chip_words();
         let (lead, said, clock, tone) = match &self.state {
             DecisionState::Pending { since, phase } => {
                 let waited = live_elapsed(*since);
-                let said = match phase {
-                    Some(PendingPhase::Queued) => QUEUED,
-                    Some(PendingPhase::Retrying) => RETRYING,
-                    None => words.pending,
-                };
                 (
                     spinner_str(waited.as_millis()),
-                    format!("{said}{PENDING_SUFFIX}"),
+                    format!("{}{PENDING_SUFFIX}", words.waiting(*phase)),
                     Some(format_live_duration(waited)),
                     Tone::Pending,
                 )
@@ -199,15 +192,7 @@ impl CardDecision {
                 screening,
                 ..
             } => {
-                let (said, tone) = match (outcome, screening) {
-                    (NoteOutcome::Shadow, _) => (words.shadow, Tone::Shadow),
-                    (NoteOutcome::Acted | NoteOutcome::FellBack, Some(verdict)) => {
-                        (verdict.label(), Tone::Loud)
-                    }
-                    (NoteOutcome::Acted, None) if words.loud => (words.acted, Tone::Loud),
-                    (NoteOutcome::Acted, None) => (words.acted, Tone::Acted),
-                    (NoteOutcome::FellBack, None) => (words.failed, Tone::Loud),
-                };
+                let (said, tone) = words.settled(*outcome, *screening);
                 (
                     DECISION_PREFIX,
                     said.to_owned(),
@@ -330,20 +315,11 @@ pub fn skipped(
 /// Whether a wait that ends with nothing to do leaves a quiet chip. A turn's
 /// does, wherever it sits; a call's own goes, since its card says the rest.
 pub fn keeps_quiet(subject: &DecisionSubject, feature: &DecisionFeature) -> bool {
-    *subject == DecisionSubject::Turn
-        || matches!(
-            feature,
-            DecisionFeature::MemoryRecall
-                | DecisionFeature::SkillSuggestions
-                | DecisionFeature::GoalPrescreen
-                | DecisionFeature::QuestionToolNudge
-                | DecisionFeature::MemoryNudge
-                | DecisionFeature::CompactionRetention
-        )
+    *subject == DecisionSubject::Turn || feature.keeps_quiet_on_call()
 }
 
 fn quiet_text(feature: &DecisionFeature, cause: Option<&str>, details: &[String]) -> String {
-    let words = chip_words(feature).quiet;
+    let words = feature.chip_words().quiet;
     let summary = match cause {
         Some(cause) => format!("{cause}{DECISION_SEPARATOR}{words}"),
         None => words.to_owned(),
@@ -459,7 +435,7 @@ impl Chips {
         self.spans.push(separator);
         self.spans.push(Span::styled(
             format!("{}{}", chip.lead, chip.words),
-            chip.tone.style(),
+            tone_style(chip.tone),
         ));
         if let Some(clock) = chip.clock {
             self.spans.push(Span::styled(
@@ -598,156 +574,13 @@ pub fn decision_text(
     text
 }
 
-/// How loud a chip is, quietest first, so the loudest present colours a
-/// header that only counts them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Tone {
-    Quiet,
-    Shadow,
-    Pending,
-    Acted,
-    Loud,
-}
-
-impl Tone {
-    fn style(self) -> Style {
-        let theme = theme::current();
-        match self {
-            Self::Quiet | Self::Shadow => theme.status_dim.add_modifier(Modifier::DIM),
-            Self::Pending => theme.spinner,
-            Self::Acted => theme.accent,
-            Self::Loud => theme.tool_warning,
-        }
-    }
-}
-
-/// What a feature's chip says while it waits, once it acted, in shadow, when
-/// the engine failed, and when it found nothing to do. `loud` features act by
-/// warning the reader, so an acted chip warns too.
-struct ChipWords {
-    pending: &'static str,
-    acted: &'static str,
-    shadow: &'static str,
-    failed: &'static str,
-    quiet: &'static str,
-    loud: bool,
-}
-
-const fn words(
-    pending: &'static str,
-    acted: &'static str,
-    shadow: &'static str,
-    failed: &'static str,
-    quiet: &'static str,
-) -> ChipWords {
-    ChipWords {
-        pending,
-        acted,
-        shadow,
-        failed,
-        quiet,
-        loud: false,
-    }
-}
-
-const fn loud(words: ChipWords) -> ChipWords {
-    ChipWords {
-        loud: true,
-        ..words
-    }
-}
-
-const RANKING: ChipWords = words(
-    "ranking",
-    "ranked",
-    "would rank",
-    "ranking failed",
-    "kept the order",
-);
-const DECIDING: ChipWords = words(
-    "deciding",
-    "decided",
-    "would decide",
-    "decision failed",
-    "no change",
-);
-
-fn chip_words(feature: &DecisionFeature) -> ChipWords {
-    match feature {
-        DecisionFeature::SourceCodeContext => words(
-            "reranking",
-            "reranked",
-            "would rerank",
-            "rerank failed",
-            "kept the order",
-        ),
-        DecisionFeature::MemorySearch | DecisionFeature::HistorySearch => RANKING,
-        DecisionFeature::MemoryDuplicates => words(
-            "checking duplicates",
-            "may duplicate",
-            "would flag duplicates",
-            "duplicate check failed",
-            "no duplicates",
-        ),
-        DecisionFeature::AutoScreening => loud(words(
-            "screening",
-            "asked you",
-            "would ask",
-            "screening failed",
-            "no concerns",
-        )),
-        DecisionFeature::ShellEffect => loud(words(
-            "checking writes",
-            "may write",
-            "would warn",
-            "write check failed",
-            "no writes",
-        )),
-        DecisionFeature::ContentScreening => words(
-            "screening result",
-            "screening result",
-            "would flag",
-            "screening failed",
-            "nothing flagged",
-        ),
-        DecisionFeature::OutputPointers => words(
-            "finding omitted lines",
-            "pointed",
-            "would point",
-            "pointing failed",
-            "no pointers",
-        ),
-        DecisionFeature::SubagentRouting => words(
-            "routing",
-            "routed",
-            "would route",
-            "routing failed",
-            "kept the route",
-        ),
-        DecisionFeature::MemoryRecall => words(
-            "recalling notes",
-            "recalled",
-            "would recall",
-            "recall failed",
-            "no notes",
-        ),
-        DecisionFeature::SkillSuggestions => deciding("matching skills", "no skill"),
-        DecisionFeature::GoalPrescreen => deciding("checking goal", "goal checked"),
-        DecisionFeature::QuestionToolNudge => deciding("checking question", "no nudge"),
-        DecisionFeature::MemoryNudge => deciding("checking for a correction", "no correction"),
-        DecisionFeature::CompactionRetention => deciding("picking results to keep", "kept as is"),
-        DecisionFeature::Workflow | DecisionFeature::Code | DecisionFeature::PermissionAdvice => {
-            DECIDING
-        }
-    }
-}
-
-/// [`DECIDING`] with words of its own for the wait and for a quiet answer.
-const fn deciding(pending: &'static str, quiet: &'static str) -> ChipWords {
-    ChipWords {
-        pending,
-        quiet,
-        ..DECIDING
+fn tone_style(tone: Tone) -> Style {
+    let theme = theme::current();
+    match tone {
+        Tone::Quiet | Tone::Shadow => theme.status_dim.add_modifier(Modifier::DIM),
+        Tone::Pending => theme.spinner,
+        Tone::Acted => theme.accent,
+        Tone::Loud => theme.tool_warning,
     }
 }
 
@@ -762,7 +595,7 @@ mod tests {
     use super::{
         ALL_QUIET, CardDecision, DecisionState, DecisionSubject, MANY_DECISIONS, ONE_DECISION,
         Tone, about, children, chip_spans, details, keeps_quiet, quiet, record, row_chips, section,
-        settle, settle_all, skipped,
+        settle, settle_all, skipped, tone_style,
     };
     use crate::animation::test_clock::{FrozenClock, FrozenSpinner};
     use crate::components::DECISION_SEPARATOR;
@@ -991,7 +824,7 @@ mod tests {
             text(&chips.spans),
             format!(" {DECISION_PREFIX}3 {MANY_DECISIONS}")
         );
-        assert_eq!(chips.spans[1].style, Tone::Loud.style());
+        assert_eq!(chips.spans[1].style, tone_style(Tone::Loud));
     }
 
     #[test]
@@ -1139,7 +972,7 @@ mod tests {
             text(&chips.spans),
             format!(" {DECISION_PREFIX}{ALL_QUIET} {WAITED_TEXT}")
         );
-        assert_eq!(chips.spans[1].style, Tone::Quiet.style());
+        assert_eq!(chips.spans[1].style, tone_style(Tone::Quiet));
 
         let [(lines, searched)] = details(&decisions).try_into().unwrap();
         let title = format!(

@@ -1,13 +1,13 @@
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { ShellContext } from "@/components/shell"
-import { TooltipProvider } from "@/components/ui/tooltip"
+import { ShellContext } from "#web/components/shell"
+import { TooltipProvider } from "#web/components/ui/tooltip"
 import { randomId } from "@/lib/random-id"
-import { appRouter } from "@/router"
+import { appRouter } from "#web/router"
 import { createAppStore, StoreContext } from "@/store"
 import type { Fetch } from "@/store/shell"
-import type { ChangeRequest, ChangeRequestDetail, Connection, Descriptor } from "./schema"
+import type { ChangeRequest, ChangeRequestDetail, Connection, Descriptor } from "@/integrations/schema"
 
 export const HOST = "forge.example.test"
 export const REPO = "team/project"
@@ -57,7 +57,7 @@ export async function mount(node: ReactNode, fetch: Fetch, openIntegrations = ()
   mounted.push(root)
   await act(async () => root.render(
     <RouterContextProvider router={router}><StoreContext.Provider value={store}>
-      <ShellContext.Provider value={{ openPalette: () => {}, newSession: () => {}, openHelp: () => {}, openDevices: () => {}, openNodes: () => {}, openIntegrations, openWebhooks: () => {}, openInbox: () => {}, openIssues: () => {} }}>
+      <ShellContext.Provider value={{ openPalette: () => {}, newSession: () => {}, openHelp: () => {}, openDevices: () => {}, openAccounts: () => {}, openNodes: () => {}, openIntegrations, openWebhooks: () => {}, openInbox: () => {}, openIssues: () => {} }}>
         <TooltipProvider>{node}</TooltipProvider>
       </ShellContext.Provider>
     </StoreContext.Provider></RouterContextProvider>,

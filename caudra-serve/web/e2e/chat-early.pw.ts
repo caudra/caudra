@@ -6,10 +6,10 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { HOLD_PROMPT, HOLD_STATUS } from "./model"
-import { ABANDONED_FINISHED, ARGUMENTS_CHANGED, EARLY_NOTE, PROVENANCE_LABELS, RESULT_TOKENS, STARTED_LABELS, STATE_LABELS } from "../src/chat/tools/model"
+import { ABANDONED_FINISHED, ARGUMENTS_CHANGED, EARLY_NOTE, PROVENANCE_LABELS, RESULT_TOKENS, STARTED_LABELS, STATE_LABELS } from "../client/src/chat/tools/model"
 import { ABANDON_REASONS, ABANDONED_EFFECTS, REVISED_NOTE } from "../src/chat/tools/provenance"
-import { ALL_ABANDONED } from "../src/chat/tools/summary"
-import { TURN_DETAILS, TURN_LABELS } from "../src/chat/turn/facts"
+import { ALL_ABANDONED } from "../client/src/chat/tools/summary"
+import { TURN_DETAILS, TURN_LABELS } from "../client/src/chat/turn/facts"
 import { startSession } from "./actions"
 
 /** The recorded wire of one early turn, as `caudra-acp` sent it to a structured client: live, then on reload. */

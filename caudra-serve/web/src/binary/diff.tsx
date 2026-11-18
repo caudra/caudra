@@ -1,14 +1,14 @@
 import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
 
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import { svgDataUrl } from "@/media/client"
+import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
+import { svgDataUrl } from "#web/media/client"
 import { previewKind, type MediaItem, type MediaSource, type PreviewKind } from "@/media/model"
-import "@/media/media.css"
+import "#web/media/media.css"
 import { readableAsText } from "./encoding"
 import { SIDES, type BinarySideName, type BinarySource } from "./source"
 import { BinarySummary, formatBytes } from "./summary"
 
-const Preview = lazy(() => import("@/media/preview"))
+const Preview = lazy(() => import("#web/media/preview"))
 const BinaryText = lazy(async () => ({ default: (await import("./text")).BinaryText }))
 
 export const MODE_LABELS = { preview: "Preview", "2-up": "2-up", swipe: "Swipe", onion: "Onion skin", difference: "Difference", hex: "Hex", text: "Text" }

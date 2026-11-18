@@ -1,8 +1,7 @@
 //! When the server pushes: a session asks for permission or an answer, which
 //! a plan choice also is, finishes its turn, or fails. It watches what the
 //! event streams show of the server's own sessions and of each linked node's,
-//! and pushes to each subscribed device whose app holds no ACP socket open,
-//! as an app with one open shows the change itself.
+//! and pushes to subscribed browsers and apps without an open ACP socket.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,7 +17,8 @@ use tokio::task;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use super::{Delivery, Message, Registration, Topic, WebPush};
+use super::live::wake_at;
+use super::{Delivery, Live, Message, Registration, Timing, Topic, Urgency, WebPush};
 use crate::acp_socket::Sockets;
 use crate::devices::{DeviceId, Devices};
 use crate::events::StatusFeed;
@@ -29,7 +29,7 @@ use crate::node::SELF_NODE;
 pub(super) const KEEP_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// Each device gets at most this many pushes in [`RATE_WINDOW`]; the rest
 /// are dropped, as the app shows every session once opened.
-const RATE_BURST: usize = 6;
+pub(super) const RATE_BURST: usize = 6;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// Tries of one push a throttled or failing push service gets.
 const MAX_ATTEMPTS: u32 = 4;
@@ -134,33 +134,130 @@ fn backoff(attempt: u32) -> Duration {
 
 /// Pushes to the apps as sessions change, until the server stops.
 pub(crate) struct Notifier {
+    pub live: Arc<Live>,
     pub push: Arc<WebPush>,
     pub devices: Arc<Devices>,
     pub sockets: Arc<Sockets>,
     pub feed: StatusFeed,
     pub links: Option<Arc<LinkHub>>,
-    pub state_dir: StateDir,
 }
 
-/// Where a session runs and what it does.
-type Seen = HashMap<SessionId, (String, PaneState)>;
+/// What a linked node's session does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Linked {
+    node: String,
+    state: PaneState,
+    /// The subagents and shells it runs.
+    background: usize,
+}
 
-type Pending = Arc<Mutex<HashMap<(DeviceId, SessionId), Arc<CancellationToken>>>>;
+type Seen = HashMap<SessionId, Linked>;
 
-struct PendingDelivery {
+/// Whether `state` is a session at rest, its turn over.
+fn resting(state: PaneState) -> bool {
+    matches!(state, PaneState::Idle | PaneState::Done)
+}
+
+/// The turn ends whose [`Alert::Finished`] waits for the session's
+/// subagents and shells to end, each with the node it runs on.
+#[derive(Default)]
+struct Deferred(HashMap<(String, SessionId), Option<Instant>>);
+
+enum Progress {
+    Seen(PaneState, usize),
+    Closed,
+    Unknown,
+}
+
+impl Deferred {
+    /// What `session` on `node` alerts as it moves from `before` to `now`
+    /// with `background` subagents and shells running. A finish while any
+    /// run waits instead. A move out of rest drops a waiting finish, as a
+    /// new turn alerts its own end.
+    fn moved(
+        &mut self,
+        session: SessionId,
+        node: &str,
+        before: Option<PaneState>,
+        now: PaneState,
+        background: usize,
+    ) -> Option<Alert> {
+        let key = (node.to_owned(), session);
+        if !resting(now) {
+            self.0.remove(&key);
+        }
+        let alert = Alert::of(before, now)?;
+        if alert == Alert::Finished && background > 0 {
+            self.0.insert(key, None);
+            return None;
+        }
+        Some(alert)
+    }
+
+    /// The waiting finishes now due, where the session rests with nothing
+    /// left running. `doing` tells each session's state and background
+    /// work. An unknown session has one card lease to report back.
+    fn due(
+        &mut self,
+        now: Instant,
+        doing: impl Fn(&str, SessionId) -> Progress,
+    ) -> Vec<(SessionId, String)> {
+        let mut due = Vec::new();
+        self.0.retain(|(node, session), expires| {
+            if expires.is_some_and(|at| now >= at) {
+                return false;
+            }
+            match doing(node, *session) {
+                Progress::Seen(state, 0) if resting(state) => {
+                    due.push((*session, node.clone()));
+                    false
+                }
+                Progress::Seen(state, _) => {
+                    *expires = None;
+                    resting(state)
+                }
+                Progress::Closed => false,
+                Progress::Unknown => {
+                    expires.get_or_insert(now + Timing::STANDARD.lease);
+                    true
+                }
+            }
+        });
+        due
+    }
+
+    fn expires(&self) -> Option<Instant> {
+        self.0.values().flatten().copied().min()
+    }
+}
+
+/// What a push tells, so a live update never cancels an alert's retries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Channel {
+    Alert,
+    Live,
+}
+
+/// The pushes a newer one of the same key supersedes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PendingKey {
+    pub device: DeviceId,
+    pub node: String,
+    pub session: SessionId,
+    pub channel: Channel,
+}
+
+pub(super) type Pending = Arc<Mutex<HashMap<PendingKey, Arc<CancellationToken>>>>;
+
+pub(super) struct PendingDelivery {
     pending: Pending,
-    key: (DeviceId, SessionId),
-    stop: Arc<CancellationToken>,
+    key: PendingKey,
+    pub(super) stop: Arc<CancellationToken>,
 }
 
 impl PendingDelivery {
-    fn start(
-        pending: &Pending,
-        device: DeviceId,
-        session: SessionId,
-        stop: &CancellationToken,
-    ) -> Self {
-        let key = (device, session);
+    /// Starts the delivery of `key`, which cancels the one it supersedes.
+    pub(super) fn start(pending: &Pending, key: PendingKey, stop: &CancellationToken) -> Self {
         let stop = Arc::new(stop.child_token());
         if let Some(previous) = pending
             .lock()
@@ -196,38 +293,68 @@ impl Notifier {
 
     /// The server's own sessions alert on every change their host told,
     /// however fast a turn ran. A linked node's only tell their state as
-    /// it is now, so they alert on what changed between two wake-ups.
+    /// it is now, so they alert on what changed between two wake-ups. A
+    /// turn that ends with subagents or shells still running tells it
+    /// finished once they end.
     async fn run(self: Arc<Self>, stop: CancellationToken) {
         let mut linked = self.linked();
         let mut limit = RateLimit::default();
+        let mut deferred = Deferred::default();
         let pending = Pending::default();
         loop {
             tokio::select! {
                 () = self.feed.alerted() => {}
                 () = linked_alerts(self.links.as_deref()) => {}
+                () = wake_at(deferred.expires()) => {}
                 () = stop.cancelled() => break,
             }
             let now = self.linked();
+            let mut alerts = Vec::new();
             for transition in self.feed.take_transitions() {
                 if now.contains_key(&transition.session) {
                     continue;
                 }
-                if let Some(alert) = Alert::of(Some(transition.before), transition.now) {
-                    self.alert(
-                        transition.session,
-                        SELF_NODE,
-                        alert,
-                        &mut limit,
-                        &pending,
-                        &stop,
-                    );
-                }
+                let alert = deferred.moved(
+                    transition.session,
+                    SELF_NODE,
+                    Some(transition.before),
+                    transition.now,
+                    transition.background,
+                );
+                alerts.extend(alert.map(|alert| (transition.session, SELF_NODE.to_owned(), alert)));
             }
-            for (session, (node, state)) in &now {
-                let before = linked.get(session).map(|(_, state)| *state);
-                if let Some(alert) = Alert::of(before, *state) {
-                    self.alert(*session, node, alert, &mut limit, &pending, &stop);
+            for (session, seen) in &now {
+                let before = linked.get(session).map(|linked| linked.state);
+                let alert =
+                    deferred.moved(*session, &seen.node, before, seen.state, seen.background);
+                alerts.extend(alert.map(|alert| (*session, seen.node.clone(), alert)));
+            }
+            let finished = deferred.due(Instant::now(), |node, session| {
+                if let Some(seen) = now.get(&session).filter(|seen| seen.node == node) {
+                    Progress::Seen(seen.state, seen.background)
+                } else if node == SELF_NODE {
+                    self.feed
+                        .activity(session)
+                        .map_or(Progress::Closed, |activity| {
+                            Progress::Seen(activity.state, activity.background())
+                        })
+                } else if self
+                    .links
+                    .as_ref()
+                    .is_some_and(|links| links.session_closed(node, session))
+                {
+                    Progress::Closed
+                } else {
+                    Progress::Unknown
                 }
+            });
+            alerts.extend(
+                finished
+                    .into_iter()
+                    .map(|(session, node)| (session, node, Alert::Finished)),
+            );
+            for (session, node, alert) in alerts {
+                self.alert(session, &node, alert, &mut limit, &pending, &stop);
             }
             linked = now;
         }
@@ -242,12 +369,25 @@ impl Notifier {
             .unwrap_or_default()
             .into_iter()
             .filter(|status| !status.offline)
-            .filter_map(|status| Some((status.session, (status.node, status.state?))))
+            .filter_map(|status| {
+                let background = status
+                    .subagents
+                    .len()
+                    .saturating_add(status.more)
+                    .saturating_add(status.shells.unwrap_or_default());
+                Some((
+                    status.session,
+                    Linked {
+                        state: status.state?,
+                        node: status.node,
+                        background,
+                    },
+                ))
+            })
             .collect()
     }
 
-    /// Pushes `alert` of `session` on `node` to each subscribed device with
-    /// no ACP socket open, within its rate.
+    /// Browsers check for a focused tab when they receive the alert.
     fn alert(
         self: &Arc<Self>,
         session: SessionId,
@@ -267,7 +407,7 @@ impl Notifier {
         let now = Instant::now();
         let recipients: Vec<_> = subscribed
             .into_iter()
-            .filter(|(device, _)| !self.sockets.device_open(device))
+            .filter(|(device, registration)| registration.receives_alert(self.sockets.device_open(device), alert, || self.live.receives_end(device, node, session, now)))
             .filter(|(device, _)| {
                 let admitted = limit.admit(device, now);
                 if !admitted {
@@ -276,8 +416,13 @@ impl Notifier {
                 admitted
             })
             .map(|(device, registration)| {
-                let delivery = PendingDelivery::start(pending, device.clone(), session, stop);
-                (device, registration, delivery)
+                let key = PendingKey {
+                    device: device.clone(),
+                    node: node.to_owned(),
+                    session,
+                    channel: Channel::Alert,
+                };
+                (device, registration, PendingDelivery::start(pending, key, stop))
             })
             .collect();
         if recipients.is_empty() {
@@ -286,7 +431,7 @@ impl Notifier {
         let notifier = Arc::clone(self);
         let node = node.to_owned();
         tokio::spawn(async move {
-            let title = notifier.title(session).await;
+            let title = notifier.live.title(&node, session).await;
             let payload = match payload(session, &node, &title, alert) {
                 Ok(payload) => payload,
                 Err(error) => {
@@ -299,116 +444,127 @@ impl Notifier {
                 let notifier = Arc::clone(&notifier);
                 let (payload, topic) = (payload.clone(), topic.clone());
                 tokio::spawn(async move {
-                    notifier
-                        .deliver(
-                            &device,
-                            &registration,
-                            &payload,
-                            topic,
-                            alert,
-                            &delivery.stop,
-                        )
-                        .await;
+                    let message = Message {
+                        payload: &payload,
+                        ttl: KEEP_FOR,
+                        topic: Some(topic),
+                        urgency: Urgency::High,
+                    };
+                    deliver(
+                        &notifier.push,
+                        &notifier.devices,
+                        &device,
+                        &registration,
+                        &message,
+                        None,
+                        &delivery.stop,
+                    )
+                    .await;
                 });
             }
         });
     }
+}
 
-    /// The session's title in the server's store, which also holds those
-    /// of the processes sharing its state; [`UNTITLED`] for one it lacks.
-    async fn title(&self, session: SessionId) -> String {
-        let state_dir = self.state_dir.clone();
-        let read = task::spawn_blocking(move || {
-            SessionDatabase::open_read_only_nonblocking(&state_dir)
-                .and_then(|database| database.session_title(session))
-        })
-        .await;
-        match read {
-            Ok(Ok(Some(title))) if !title.trim().is_empty() => title,
-            Ok(Ok(_)) => UNTITLED.to_owned(),
-            Ok(Err(error)) => {
-                tracing::debug!(%error, %session, "could not read a session's title for a push");
-                UNTITLED.to_owned()
-            }
-            Err(error) => {
-                tracing::debug!(%error, %session, "reading a session's title did not finish");
-                UNTITLED.to_owned()
-            }
+/// The title from the node that holds the session, or [`UNTITLED`] if it has none.
+pub(super) async fn session_title(
+    state_dir: &StateDir,
+    links: Option<&LinkHub>,
+    node: &str,
+    session: SessionId,
+) -> String {
+    if node != SELF_NODE {
+        return links
+            .and_then(|links| links.session_title(node, session))
+            .unwrap_or_else(|| UNTITLED.to_owned());
+    }
+    let state_dir = state_dir.clone();
+    let read = task::spawn_blocking(move || {
+        SessionDatabase::open_read_only_nonblocking(&state_dir)
+            .and_then(|database| database.session_title(session))
+    })
+    .await;
+    match read {
+        Ok(Ok(Some(title))) if !title.trim().is_empty() => title,
+        Ok(Ok(_)) => UNTITLED.to_owned(),
+        Ok(Err(error)) => {
+            tracing::debug!(%error, %session, "could not read a session's title for a push");
+            UNTITLED.to_owned()
+        }
+        Err(error) => {
+            tracing::debug!(%error, %session, "reading a session's title did not finish");
+            UNTITLED.to_owned()
         }
     }
+}
 
-    /// Sends one push, trying again while the push service throttles or
-    /// fails, at most [`MAX_ATTEMPTS`] times. A subscription the service
-    /// says is gone is forgotten.
-    async fn deliver(
-        &self,
-        device: &DeviceId,
-        registration: &Registration,
-        payload: &[u8],
-        topic: Topic,
-        alert: Alert,
-        stop: &CancellationToken,
-    ) {
-        let service = registration.service();
-        let subscription = match registration.subscription() {
-            Ok(subscription) => subscription,
+/// Sends one push, trying again while the push service throttles or fails,
+/// at most [`MAX_ATTEMPTS`] times and never past `until`. A subscription the
+/// service says is gone is forgotten.
+pub(super) async fn deliver(
+    push: &WebPush,
+    devices: &Arc<Devices>,
+    device: &DeviceId,
+    registration: &Registration,
+    message: &Message<'_>,
+    until: Option<Instant>,
+    stop: &CancellationToken,
+) {
+    let service = registration.service();
+    let subscription = match registration.subscription() {
+        Ok(subscription) => subscription,
+        Err(error) => {
+            tracing::warn!(%device, service, %error, "a kept push subscription no longer reads");
+            return;
+        }
+    };
+    let urgency = message.urgency;
+    for attempt in 0..MAX_ATTEMPTS {
+        if stop.is_cancelled() {
+            return;
+        }
+        if attempt > 0 && !devices.has_push(device, &registration.endpoint, Timestamp::now()) {
+            tracing::debug!(%device, service, attempt, "stopped retrying a push whose subscription was removed or replaced");
+            return;
+        }
+        let wait = match push.send(&subscription, message).await {
+            Ok(Delivery::Delivered) => {
+                tracing::debug!(%device, service, ?urgency, attempt, "pushed to a device");
+                return;
+            }
+            Ok(Delivery::Gone) => {
+                tracing::info!(%device, service, "a device's push subscription is gone, so it is forgotten");
+                devices.forget_push(device, &registration.endpoint);
+                return;
+            }
+            Ok(Delivery::TooLarge) => {
+                tracing::error!(%device, service, bytes = message.payload.len(), "a push service refused a push as too large");
+                return;
+            }
+            Ok(Delivery::Rejected { status }) => {
+                tracing::warn!(%device, service, %status, "a push service refused a push");
+                return;
+            }
+            Ok(Delivery::Retry { after }) => after.unwrap_or_else(|| backoff(attempt)),
             Err(error) => {
-                tracing::warn!(%device, service, %error, "a kept push subscription no longer reads");
+                tracing::warn!(%device, service, %error, "could not push to a device");
                 return;
             }
         };
-        let message = Message {
-            payload,
-            ttl: KEEP_FOR,
-            topic: Some(topic),
-        };
-        for attempt in 0..MAX_ATTEMPTS {
-            if stop.is_cancelled() {
-                return;
-            }
-            if attempt > 0
-                && !self
-                    .devices
-                    .has_push(device, &registration.endpoint, Timestamp::now())
-            {
-                tracing::debug!(%device, service, attempt, "stopped retrying a push whose subscription was removed or replaced");
-                return;
-            }
-            let wait = match self.push.send(&subscription, &message).await {
-                Ok(Delivery::Delivered) => {
-                    tracing::debug!(%device, service, ?alert, attempt, "pushed to a device");
-                    return;
-                }
-                Ok(Delivery::Gone) => {
-                    tracing::info!(%device, service, "a device's push subscription is gone, so it is forgotten");
-                    self.devices.forget_push(device, &registration.endpoint);
-                    return;
-                }
-                Ok(Delivery::TooLarge) => {
-                    tracing::error!(%device, service, bytes = payload.len(), "a push service refused a push as too large");
-                    return;
-                }
-                Ok(Delivery::Rejected { status }) => {
-                    tracing::warn!(%device, service, %status, "a push service refused a push");
-                    return;
-                }
-                Ok(Delivery::Retry { after }) => after.unwrap_or_else(|| backoff(attempt)),
-                Err(error) => {
-                    tracing::warn!(%device, service, %error, "could not push to a device");
-                    return;
-                }
-            };
-            if attempt + 1 == MAX_ATTEMPTS {
-                break;
-            }
-            tracing::debug!(%device, service, attempt, ?wait, "a push service asked for a later try");
-            tokio::select! {
-                () = time::sleep(wait) => {}
-                () = stop.cancelled() => return,
-            }
+        if attempt + 1 == MAX_ATTEMPTS {
+            break;
         }
-        tracing::warn!(%device, service, attempts = MAX_ATTEMPTS, "gave up a push the push service kept refusing");
+        if until.is_some_and(|until| Instant::now() + wait >= until) {
+            tracing::debug!(%device, service, attempt, ?wait, "dropped a push whose next try would come after it lapsed");
+            return;
+        }
+        tracing::debug!(%device, service, attempt, ?wait, "a push service asked for a later try");
+        tokio::select! {
+            () = time::sleep(wait) => {}
+            () = stop.cancelled() => return,
+        }
     }
+    tracing::warn!(%device, service, attempts = MAX_ATTEMPTS, "gave up a push the push service kept refusing");
 }
 
 /// Wakes as a linked node's sessions change; never without links.
@@ -419,6 +575,19 @@ async fn linked_alerts(links: Option<&LinkHub>) {
     }
 }
 
+/// `title`, cut to its first characters and an ellipsis when longer than
+/// `max_chars`.
+pub(super) fn shortened(title: &str, max_chars: usize) -> String {
+    if title.chars().nth(max_chars).is_none() {
+        return title.to_owned();
+    }
+    title
+        .chars()
+        .take(max_chars - 1)
+        .chain([TITLE_ELLIPSIS])
+        .collect()
+}
+
 /// The JSON a push carries, `title` cut short enough that it fits.
 fn payload(
     session: SessionId,
@@ -426,15 +595,7 @@ fn payload(
     title: &str,
     alert: Alert,
 ) -> Result<Vec<u8>, serde_json::Error> {
-    let title: String = if title.chars().count() > MAX_TITLE_CHARS {
-        title
-            .chars()
-            .take(MAX_TITLE_CHARS - 1)
-            .chain([TITLE_ELLIPSIS])
-            .collect()
-    } else {
-        title.to_owned()
-    };
+    let title = shortened(title, MAX_TITLE_CHARS);
     serde_json::to_vec(&Payload {
         id: session.to_string(),
         title: &title,
@@ -462,15 +623,16 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        APP_URL_PREFIX, Alert, FAILED_BODY, FIRST_BACKOFF, MAX_ATTEMPTS, MAX_TITLE_CHARS, Notifier,
-        PERMISSION_BODY, Pending, PendingDelivery, RATE_BURST, RATE_WINDOW, RateLimit,
-        SESSION_SEGMENT, backoff, payload,
+        APP_URL_PREFIX, Alert, Channel, Deferred, FAILED_BODY, FIRST_BACKOFF, KEEP_FOR,
+        MAX_ATTEMPTS, MAX_TITLE_CHARS, PERMISSION_BODY, Pending, PendingDelivery, PendingKey,
+        Progress, RATE_BURST, RATE_WINDOW, RateLimit, SESSION_SEGMENT, Timing, backoff, deliver,
+        payload,
     };
-    use crate::acp_socket::{SOCKET_LIMITS, Sockets};
     use crate::devices::{DEVICE_LIFETIME, DeviceId};
+    use crate::node::SELF_NODE;
     use crate::push::service_tests::{PushService, Subscriber, WAIT};
-    use crate::push::{Registration, Topic, WebPush};
-    use crate::test_server::{TestServer, no_status};
+    use crate::push::{Message, Registration, Topic, Urgency, WebPush};
+    use crate::test_server::TestServer;
 
     const PERMISSION: PaneState = PaneState::Blocked(Some(BlockKind::Permission));
     const QUESTION: PaneState = PaneState::Blocked(Some(BlockKind::Question));
@@ -478,6 +640,7 @@ mod tests {
     const SIGN_IN: PaneState = PaneState::Blocked(Some(BlockKind::Auth));
     const PLAN: PaneState = PaneState::Blocked(Some(BlockKind::Plan));
     const NODE: &str = "self";
+    const LINKED_NODE: &str = "laptop";
     const TITLE: &str = "Fix the flaky test";
     const LONG_TITLE_CHARS: usize = 5000;
     const LONG_TITLE_CHAR: char = '\u{1F600}';
@@ -500,6 +663,7 @@ mod tests {
         Unsubscribe,
         Replace,
         Supersede,
+        Lapse,
     }
 
     #[test_case(DuringAttempt::SignOut ; "signed_out")]
@@ -507,6 +671,7 @@ mod tests {
     #[test_case(DuringAttempt::Replace ; "replaced")]
     #[test_case(DuringAttempt::Supersede ; "superseded")]
     #[test_case(DuringAttempt::Unchanged ; "still_subscribed")]
+    #[test_case(DuringAttempt::Lapse ; "lapsed")]
     fn push_checks_before_retry(change: DuringAttempt) {
         let service = PushService::start_held(vec![StatusCode::SERVICE_UNAVAILABLE]);
         let server = TestServer::start();
@@ -523,42 +688,43 @@ mod tests {
         );
         assert!(devices.has_push(&device, &registration.endpoint, now));
         assert!(!devices.has_push(&device, &registration.endpoint, now + DEVICE_LIFETIME));
-        let notifier = Notifier {
-            push: Arc::new(
-                WebPush::local(server.state_dir.persistent_path(), service.roots.clone()).unwrap(),
-            ),
-            devices: Arc::clone(&devices),
-            sockets: Arc::new(Sockets::new(SOCKET_LIMITS)),
-            feed: no_status(),
-            links: None,
-            state_dir: server.state_dir.clone(),
-        };
+        let push =
+            WebPush::local(server.state_dir.persistent_path(), service.roots.clone()).unwrap();
         let pending = Pending::default();
         let stop = CancellationToken::new();
         let session = SessionId::generate();
-        let delivery = PendingDelivery::start(&pending, device.clone(), session, &stop);
+        let key = pending_key(device.clone(), session, Channel::Alert);
+        let delivery = PendingDelivery::start(&pending, key.clone(), &stop);
         let task_device = device.clone();
+        let task_devices = Arc::clone(&devices);
         let mut replacement = registration.clone();
         let runtime = Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .unwrap();
+        let until = matches!(change, DuringAttempt::Lapse).then(Instant::now);
         let task = runtime.spawn(async move {
-            notifier
-                .deliver(
-                    &task_device,
-                    &registration,
-                    &[],
-                    Topic::of(&session.to_string()),
-                    Alert::Permission,
-                    &delivery.stop,
-                )
-                .await;
+            let message = Message {
+                payload: &[],
+                ttl: KEEP_FOR,
+                topic: Some(Topic::of(&session.to_string())),
+                urgency: Urgency::High,
+            };
+            deliver(
+                &push,
+                &task_devices,
+                &task_device,
+                &registration,
+                &message,
+                until,
+                &delivery.stop,
+            )
+            .await;
         });
         let attempted = service.received.recv_timeout(WAIT).expect(NO_ATTEMPT);
         let newer = match change {
-            DuringAttempt::Unchanged => None,
+            DuringAttempt::Unchanged | DuringAttempt::Lapse => None,
             DuringAttempt::SignOut => {
                 assert!(devices.sign_out(&device).unwrap());
                 None
@@ -576,9 +742,7 @@ mod tests {
                 );
                 None
             }
-            DuringAttempt::Supersede => {
-                Some(PendingDelivery::start(&pending, device, session, &stop))
-            }
+            DuringAttempt::Supersede => Some(PendingDelivery::start(&pending, key, &stop)),
         };
         drop(attempted);
         if matches!(change, DuringAttempt::Unchanged) {
@@ -592,22 +756,26 @@ mod tests {
 
     #[test_case(true ; "older_finishes_first")]
     #[test_case(false ; "newer_finishes_first")]
-    fn push_supersession_is_per_device_and_session(older_finishes_first: bool) {
+    fn push_supersession_is_per_device_session_and_channel(older_finishes_first: bool) {
         let pending = Pending::default();
         let stop = CancellationToken::new();
         let session = SessionId::generate();
-        let older = PendingDelivery::start(&pending, device(ONE_DEVICE), session, &stop);
-        let other_device = PendingDelivery::start(&pending, device(OTHER_DEVICE), session, &stop);
-        let other_session =
-            PendingDelivery::start(&pending, device(ONE_DEVICE), SessionId::generate(), &stop);
-        let newer = PendingDelivery::start(&pending, device(ONE_DEVICE), session, &stop);
+        let start = |fill, session, channel| {
+            PendingDelivery::start(&pending, pending_key(device(fill), session, channel), &stop)
+        };
+        let older = start(ONE_DEVICE, session, Channel::Alert);
+        let other_device = start(OTHER_DEVICE, session, Channel::Alert);
+        let other_session = start(ONE_DEVICE, SessionId::generate(), Channel::Alert);
+        let live = start(ONE_DEVICE, session, Channel::Live);
+        let newer = start(ONE_DEVICE, session, Channel::Alert);
         assert!(older.stop.is_cancelled());
         assert!(!newer.stop.is_cancelled());
         assert!(!other_device.stop.is_cancelled());
         assert!(!other_session.stop.is_cancelled());
+        assert!(!live.stop.is_cancelled());
         if older_finishes_first {
             drop(older);
-            let latest = PendingDelivery::start(&pending, device(ONE_DEVICE), session, &stop);
+            let latest = start(ONE_DEVICE, session, Channel::Alert);
             assert!(newer.stop.is_cancelled());
             drop(latest);
             drop(newer);
@@ -618,7 +786,17 @@ mod tests {
         }
         drop(other_device);
         drop(other_session);
+        drop(live);
         assert!(pending.lock().unwrap().is_empty());
+    }
+
+    fn pending_key(device: DeviceId, session: SessionId, channel: Channel) -> PendingKey {
+        PendingKey {
+            device,
+            node: NODE.to_owned(),
+            session,
+            channel,
+        }
     }
 
     fn device(fill: u8) -> DeviceId {
@@ -648,6 +826,144 @@ mod tests {
         expected: Option<Alert>,
     ) {
         assert_eq!(Alert::of(before, now), expected);
+    }
+
+    #[test_case(SELF_NODE ; "hosted")]
+    #[test_case(LINKED_NODE ; "linked")]
+    fn finished_with_no_background_work_alerts_at_once(node: &str) {
+        let mut deferred = Deferred::default();
+        let session = SessionId::generate();
+
+        let alert = deferred.moved(session, node, Some(PaneState::Working), PaneState::Idle, 0);
+
+        assert_eq!(alert, Some(Alert::Finished));
+        assert!(
+            deferred
+                .due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0))
+                .is_empty()
+        );
+    }
+
+    #[test_case(SELF_NODE ; "hosted")]
+    #[test_case(LINKED_NODE ; "linked")]
+    fn finished_waits_for_the_last_background_run(node: &str) {
+        let mut deferred = Deferred::default();
+        let session = SessionId::generate();
+
+        let alert = deferred.moved(session, node, Some(PaneState::Working), PaneState::Idle, 2);
+        let while_one_runs =
+            deferred.due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 1));
+        let once_none_runs =
+            deferred.due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0));
+
+        assert_eq!(alert, None);
+        assert!(while_one_runs.is_empty());
+        assert_eq!(once_none_runs, [(session, node.to_owned())]);
+        assert!(
+            deferred
+                .due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0))
+                .is_empty()
+        );
+    }
+
+    #[test_case(true ; "reconnect_before_expiry")]
+    #[test_case(false ; "lease_expires")]
+    fn deferred_finish_survives_a_short_disconnect(reconnects: bool) {
+        let mut deferred = Deferred::default();
+        let session = SessionId::generate();
+        deferred.moved(
+            session,
+            LINKED_NODE,
+            Some(PaneState::Working),
+            PaneState::Idle,
+            1,
+        );
+        let start = Instant::now();
+        assert!(deferred.due(start, |_, _| Progress::Unknown).is_empty());
+        let expires = start + Timing::STANDARD.lease;
+        assert_eq!(deferred.expires(), Some(expires));
+        let back = if reconnects { start } else { expires };
+        let alerted = deferred.due(back, |_, _| Progress::Seen(PaneState::Idle, 0));
+        assert_eq!(alerted.len(), usize::from(reconnects));
+        assert!(deferred.expires().is_none());
+    }
+
+    #[test_case(true ; "new_turn_told")]
+    #[test_case(false ; "new_turn_seen_working")]
+    fn a_new_turn_drops_the_waiting_finish(told: bool) {
+        let mut deferred = Deferred::default();
+        let session = SessionId::generate();
+        deferred.moved(
+            session,
+            SELF_NODE,
+            Some(PaneState::Working),
+            PaneState::Idle,
+            1,
+        );
+
+        if told {
+            let started = deferred.moved(
+                session,
+                SELF_NODE,
+                Some(PaneState::Idle),
+                PaneState::Working,
+                1,
+            );
+            assert_eq!(started, None);
+        } else {
+            assert!(
+                deferred
+                    .due(Instant::now(), |_, _| Progress::Seen(PaneState::Working, 1))
+                    .is_empty()
+            );
+        }
+
+        assert!(
+            deferred
+                .due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_closed_session_drops_the_waiting_finish() {
+        let mut deferred = Deferred::default();
+        let session = SessionId::generate();
+        deferred.moved(
+            session,
+            SELF_NODE,
+            Some(PaneState::Working),
+            PaneState::Idle,
+            1,
+        );
+
+        assert!(
+            deferred
+                .due(Instant::now(), |_, _| Progress::Closed)
+                .is_empty()
+        );
+        assert!(
+            deferred
+                .due(Instant::now(), |_, _| Progress::Seen(PaneState::Idle, 0))
+                .is_empty()
+        );
+    }
+
+    #[test_case(PaneState::Error, Alert::Failed ; "failed")]
+    #[test_case(PERMISSION, Alert::Permission ; "permission")]
+    #[test_case(QUESTION, Alert::Question ; "question")]
+    fn alerts_other_than_finished_never_wait(now: PaneState, expected: Alert) {
+        let mut deferred = Deferred::default();
+
+        let alert = deferred.moved(
+            SessionId::generate(),
+            SELF_NODE,
+            Some(PaneState::Working),
+            now,
+            1,
+        );
+
+        assert_eq!(alert, Some(expected));
     }
 
     #[test_case(RATE_BURST, Duration::ZERO, false ; "burst_spent")]

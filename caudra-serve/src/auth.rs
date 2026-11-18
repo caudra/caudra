@@ -921,6 +921,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::Access;
+    use crate::accounts::{ACCOUNTS_PATH, ACCOUNTS_REFRESH_PATH};
     use crate::acp_socket::TICKET_PATH;
     use crate::addresses::ADDRESSES_PATH;
     use crate::connect::{CONNECT_DISABLE_PATH, CONNECT_PATH};
@@ -943,7 +944,7 @@ pub(crate) mod tests {
     use crate::projects::{
         self, PROJECT_PATH, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH,
     };
-    use crate::push::{SELF_PUSH_PATH, VAPID_PATH};
+    use crate::push::{FOLLOW_PATH, FOLLOWS_PATH, SELF_PUSH_PATH, VAPID_PATH};
     use crate::remote_media::{MEDIA_PATH, TICKETS_PATH};
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
     use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
@@ -988,11 +989,16 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 63] = [
+    const HUB_ROUTES: [(Method, &str); 68] = [
+        (Method::GET, ACCOUNTS_PATH),
+        (Method::POST, ACCOUNTS_REFRESH_PATH),
         (Method::GET, ADDRESSES_PATH),
         (Method::GET, VAPID_PATH),
         (Method::PUT, SELF_PUSH_PATH),
         (Method::DELETE, SELF_PUSH_PATH),
+        (Method::GET, FOLLOWS_PATH),
+        (Method::PUT, FOLLOW_PATH),
+        (Method::DELETE, FOLLOW_PATH),
         (Method::GET, CONNECT_PATH),
         (Method::POST, CONNECT_PATH),
         (Method::DELETE, CONNECT_PATH),

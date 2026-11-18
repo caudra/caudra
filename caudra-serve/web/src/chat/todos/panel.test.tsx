@@ -3,9 +3,9 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { HIDE_TODOS, panelTitle, TODOS, type Todo } from "@/chat/todos/model"
-import { TodoChip, TodoList, TodoPanel } from "@/chat/todos/panel"
-import { showTodoSheet, TODO_PANEL_KEY as STORED_KEY, todoSource, useTodoSheet } from "@/chat/todos/panel-setting"
-import { TODO_STATUS_LABELS } from "@/chat/todos/row"
+import { TodoChip, TodoList, TodoPanel } from "#web/chat/todos/panel"
+import { showTodoSheet, TODO_PANEL_KEY as STORED_KEY, todoSource, useTodoSheet } from "#web/chat/todos/panel-setting"
+import { TODO_STATUS_LABELS } from "#web/chat/todos/row"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean

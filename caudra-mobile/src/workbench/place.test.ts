@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test"
 
-import type { ToolCallState } from "@/chat/types"
-import { callFile, worktreeFile } from "./place"
+import { worktreeFile } from "./place"
 
 const ROOT = "/home/me/project"
 
@@ -34,15 +33,4 @@ test.each<[string, string, string | null, string | null]>([
 
 test("a root given with a trailing slash still holds its files", () => {
   expect(worktreeFile(`${ROOT}/a.txt`, null, `${ROOT}/`)).toBe("a.txt")
-})
-
-test.each<[string, Pick<ToolCallState, "kind" | "rawInput">, string | null]>([
-  ["a read's file", { kind: "read", rawInput: { filePath: "src/a.ts" } }, "src/a.ts"],
-  ["an edit's file", { kind: "edit", rawInput: { path: "b.md" } }, "b.md"],
-  ["a snake-cased argument", { kind: "edit", rawInput: { file_path: "c.md" } }, "c.md"],
-  ["no file for a search", { kind: "search", rawInput: { path: "src" } }, null],
-  ["no file for an empty path", { kind: "read", rawInput: { filePath: "" } }, null],
-  ["no file without arguments", { kind: "read", rawInput: null }, null],
-])("%s", (_, call, expected) => {
-  expect(callFile(call)).toBe(expected)
 })

@@ -1,6 +1,7 @@
 //! `caudra serve`: one Caudra web server per user, on a tokio runtime of its
 //! own beside the smol agent side.
 
+mod accounts;
 mod acp_socket;
 mod addresses;
 pub mod agents;
@@ -105,6 +106,9 @@ use url::{Host, Url};
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
 
+#[cfg(test)]
+use accounts::AccountSource;
+use accounts::Accounts;
 use acp_socket::{SocketLimits, Sockets};
 #[cfg(feature = "web-ui")]
 use assets::web_ui_build;
@@ -121,7 +125,7 @@ use node::{LocalNode, Node, NodeState, Nodes, SELF_PREFIX};
 #[cfg(not(feature = "web-ui"))]
 use placeholder::web_ui_build;
 use projects::{Changing, WORKTREE_LIFETIME};
-use push::Notifier;
+use push::{Live, LiveNotifier, Notifier, Timing};
 use routes::{AppState, ServerInfo};
 use take_over::{Releaser, TakeOvers};
 
@@ -532,6 +536,9 @@ pub struct Access {
     /// place of the server's links.
     #[cfg(test)]
     pub(crate) releaser: Option<Arc<dyn Releaser>>,
+    /// Where the accounts list reads from, in place of the providers' registry.
+    #[cfg(test)]
+    pub(crate) accounts: Option<Arc<dyn AccountSource>>,
 }
 
 /// Cross-session messaging, while that experiment is on: the server routes
@@ -598,6 +605,7 @@ impl Server {
         )?;
         let auth = Arc::new(Auth::new(Secret::generate()?, devices));
         let push = push::sender(&state_dir.persistent_path().join(SERVE_DIRECTORY), &access);
+        let accounts = Arc::new(Accounts::new(accounts::source(&access)));
         let pair_interfaces = pair_interfaces(bound, dual_stack);
         let link_addresses: Vec<_> = pair_interfaces
             .iter()
@@ -655,6 +663,13 @@ impl Server {
         #[cfg(test)]
         let releaser = access.releaser.clone().or(releaser);
         let take_overs = TakeOvers::new(releaser);
+        let live = Arc::new(Live::new(
+            status.clone(),
+            links.as_ref().ok().cloned(),
+            state_dir.clone(),
+            Timing::STANDARD,
+            Timestamp::now,
+        ));
         let (serving, signals, events) = {
             let _context = runtime.enter();
             let events = EventHub::start(
@@ -669,13 +684,19 @@ impl Server {
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
             if let Ok(push) = &push {
                 Notifier {
+                    live: Arc::clone(&live),
                     push: Arc::clone(push),
                     devices: Arc::clone(auth.devices()),
                     sockets: Arc::clone(&sockets),
                     feed: status.clone(),
                     links: links.as_ref().ok().cloned(),
-                    state_dir: state_dir.clone(),
                 }
+                .start(stop.clone());
+                LiveNotifier::new(
+                    Arc::clone(&live),
+                    Arc::clone(push),
+                    Arc::clone(auth.devices()),
+                )
                 .start(stop.clone());
             }
             let serving = Serving {
@@ -745,6 +766,8 @@ impl Server {
             listens_beyond_loopback,
             connect: Arc::clone(&connect),
             push,
+            live,
+            accounts,
         });
         connect.serve(router.clone(), stop.clone(), runtime.handle().clone());
         if let Some(instance) = &serving.claim {

@@ -2,10 +2,10 @@ import { useContext } from "react"
 
 import { EMPTY_DRAFT, joinedDrafts } from "@/composer/draft"
 import { RETURNED_SEPARATOR } from "@/composer/task-lanes"
-import { Button } from "@/components/ui/button"
+import { Button } from "#web/components/ui/button"
 import { returnedOf, StoreContext, useApp } from "@/store"
 
-import { MOVE_TO_COMPOSER, UNREAD_GUIDANCE } from "./words"
+import { MOVE_TO_COMPOSER, UNREAD_GUIDANCE } from "@/chat/children/words"
 
 /** Guidance this page sent that task `taskId` gave back unread while no
  * message box of its own could take it, which the person can move to the

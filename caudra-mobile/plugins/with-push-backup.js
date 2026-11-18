@@ -11,6 +11,7 @@ const EXCLUSIONS = [
   ["sharedpref", "ai.caudra.push.xml"],
   ["database", "unifiedpush-connector"],
   ["database", "unifiedpush-connector-journal"],
+  ["file", "servers/"],
 ]
 const EXCLUDE_XML = EXCLUSIONS.map(([domain, path]) => `    <exclude domain="${domain}" path="${path}" />`).join("\n")
 

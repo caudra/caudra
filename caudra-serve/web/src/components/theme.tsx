@@ -1,6 +1,6 @@
 import { useEffect } from "react"
 
-import { choiceSetting } from "@/lib/choice-setting"
+import { choiceSetting } from "#web/lib/choice-setting"
 
 export const THEMES = [
   ["light", "Light"],

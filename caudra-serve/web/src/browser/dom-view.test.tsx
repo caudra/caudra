@@ -3,7 +3,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import type { Window as TestWindow } from "happy-dom"
 import DomView, { type DomViewConnection } from "./dom-view"
-import type { ClientMessage } from "./schema"
+import type { ClientMessage } from "@/browser/schema"
 import type { DomMessage, ToFrame } from "./dom-messages"
 
 const TARGET = { doc: "d", generation: 2, node: 7, fx: 0.5, fy: 0.5 }

@@ -1,12 +1,12 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react"
 
-import { usePanel } from "@/router"
+import { usePanel } from "#web/router"
 import { useApp } from "@/store"
 import { EMPTY_TRANSCRIPT, itemsOf } from "@/chat/reducer"
 import { useMediaTarget } from "./context"
 import { mediaError, mediaRequest } from "./client"
-import { previewKind, sessionMedia, type MediaItem } from "./model"
-import { mediaUrl } from "./schema"
+import { previewKind, sessionMedia, type MediaItem } from "@/media/model"
+import { mediaUrl } from "@/media/schema"
 const Preview = lazy(() => import("./preview"))
 
 export default function PreviewPanel() {

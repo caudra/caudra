@@ -10,11 +10,11 @@ import { Terminal as XTerm } from "@xterm/xterm"
 import { useDOMImperativeHandle, type DOMImperativeFactory, type DOMProps } from "expo/dom"
 import { useEffect, useRef, useState, type Ref } from "react"
 
+import { fromBase64 } from "@/lib/base64"
 import type { TerminalSize } from "@/terminal/api"
-import { KEY_ROW, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
-import { measuredSize, renderService } from "@/terminal/measure"
-import { attachTouch, scrollsBack, turnWheel } from "@/terminal/touch"
-import { fromBase64 } from "~/terminal/bytes"
+import { KEY_ROW, extraKeyBytes, withControl, type ExtraKey } from "#web/terminal/extra-keys"
+import { measuredSize, renderService } from "#web/terminal/measure"
+import { attachTouch, scrollsBack, turnWheel } from "#web/terminal/touch"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", "Droid Sans Mono", monospace'
 const SCROLLBACK_LINES = 5000

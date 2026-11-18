@@ -1,6 +1,6 @@
 import { useEffect, useState, type RefObject } from "react"
 
-import { toggleSetting } from "@/lib/toggle-setting"
+import { toggleSetting } from "#web/lib/toggle-setting"
 
 export const SPLIT_KEY = "caudra-diff-split"
 /** The storage key of the old side's share of a split diff, in percent. */

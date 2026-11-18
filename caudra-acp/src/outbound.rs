@@ -18,8 +18,11 @@ use caudra_agent::session::SessionSnapshot;
 use caudra_agent::session::control::Controller;
 use caudra_agent::task_guidance::{GuidancePresence, TaskGuidance, TaskGuidanceChange};
 use caudra_agent::tools::native::plan::PlanWriteResult;
+use caudra_agent::types::{TodoItem, ToolDoneEvent, ToolOutput};
+use caudra_agent::{HistorySnapshot, stored_todos};
+use caudra_link::todos::TodoSummary;
 use caudra_storage::id::ControllerId;
-use caudra_terminal_host::status::BlockKind;
+use caudra_terminal_host::status::{BlockKind, PaneShell};
 #[cfg(test)]
 use flume::Receiver;
 use serde::Serialize;
@@ -33,7 +36,7 @@ pub(crate) use self::child_states::KEPT_CHILDREN;
 pub(crate) use self::queue::{Frame, Frames, Written};
 use self::queue::{Pushed, Queue, Reserved, Shaped, ShapedReplay};
 use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer};
-use crate::activity::{Activity, ActivitySink, session_state};
+use crate::activity::{Activity, ActivitySink, session_state, todo_summary};
 use crate::claims::SESSION_CLOSED_METHOD;
 use crate::errors::{not_served, replay_changed, still_replaying};
 use crate::locked;
@@ -411,8 +414,14 @@ struct Audience {
     info: Option<(SessionId, SessionInfoUpdate)>,
     /// `None` where nobody is told what the session does.
     activity: Option<Activity>,
-    /// The shell executions the session runs, in a turn or in the background.
-    shells: usize,
+    /// The shell commands the session runs, in a turn or in the background.
+    shells: Vec<PaneShell>,
+    /// The todo list the main agent last committed, kept for a sink told
+    /// later. `None` while it never wrote one.
+    todos: Option<TodoSummary>,
+    /// What the main agent's todo updates returned by call ID, so a replaced
+    /// history reads back the list it last committed.
+    todo_calls: HashMap<String, Arc<ToolOutput>>,
     /// The run of the session itself in flight, whether a prompt or the
     /// agent started it.
     running: Option<u64>,
@@ -512,12 +521,27 @@ impl Audience {
             Ask::Open { rendering, .. } => Some(rendering.block()),
             Ask::Answered => None,
         });
-        let busy =
-            self.turn.is_some() || self.running.is_some() || activity.running() || self.shells > 0;
+        let busy = self.turn.is_some()
+            || self.running.is_some()
+            || activity.running()
+            || self.shells.iter().any(|shell| shell.task.is_none());
         activity.tell(
             session_state(waiting, busy, self.ready_plan.is_some()),
-            self.shells,
+            &self.shells,
+            self.todos.as_ref(),
         );
+    }
+
+    fn set_todos(&mut self, todos: Option<&[TodoItem]>) {
+        let summary = todos.map(todo_summary);
+        if self.todos == summary {
+            return;
+        }
+        self.todos = summary;
+        if let Some(activity) = self.activity.as_mut() {
+            activity.todos_changed();
+            self.tell_activity();
+        }
     }
 
     fn show_turn(&self, id: ConnectionId, queue: &Queue) {
@@ -1017,7 +1041,50 @@ impl Outbound {
         }
     }
 
-    pub(crate) fn shells_running(&self, shells: usize) {
+    /// The main agent's call `done` finished, which commits its todo list
+    /// when it updated one.
+    pub(crate) fn todo_call_done(&self, done: &ToolDoneEvent) {
+        let Some(todos) = done.output.todo_update(done.is_error) else {
+            return;
+        };
+        let mut audience = locked(&self.0);
+        audience
+            .todo_calls
+            .insert(done.id.clone(), Arc::new(done.output.clone()));
+        audience.set_todos(Some(todos));
+    }
+
+    /// The session opened on `todos`, the list its stored history last
+    /// committed, `outputs` holding what its stored calls returned.
+    pub(crate) fn todos_restored(
+        &self,
+        outputs: &HashMap<String, Arc<ToolOutput>>,
+        todos: Option<&[TodoItem]>,
+    ) {
+        let mut audience = locked(&self.0);
+        audience.todo_calls.extend(
+            outputs
+                .iter()
+                .filter(|(_, output)| output.todo_update(false).is_some())
+                .map(|(id, output)| (id.clone(), Arc::clone(output))),
+        );
+        audience.set_todos(todos);
+    }
+
+    /// The session's history was replaced by `history`, as a revert, an
+    /// unrevert or a rewind does, which commits the list it last committed.
+    pub(crate) fn todos_reread(&self, history: &HistorySnapshot) {
+        let mut audience = locked(&self.0);
+        let todos = stored_todos(
+            history.archived.iter().chain(history.messages.iter()),
+            |call_id| audience.todo_calls.get(call_id).map(Arc::as_ref),
+        );
+        audience.set_todos(todos.as_deref());
+    }
+
+    /// The session runs `shells`. Only those no background task runs keep it
+    /// working.
+    pub(crate) fn shells_running(&self, shells: Vec<PaneShell>) {
         let mut audience = locked(&self.0);
         audience.shells = shells;
         audience.tell_activity();
@@ -2343,21 +2410,24 @@ fn session_notification(
     }
 }
 
-/// The lines of a replay: each update, and after the last of a turn the
-/// totals it carried, as the event a structured client reads them from.
+/// The lines of a replay: each update, then the events it carried, the
+/// decisions it hosts and, after the last of a turn, the turn's totals, as
+/// the events a structured client reads them from.
 fn replay_lines(sid: &SessionId, updates: Vec<SessionUpdate>) -> Vec<Line> {
     updates
         .into_iter()
         .flat_map(|mut update| {
-            let totals = structured::take_turn_totals(&mut update).and_then(|totals| {
-                frame(Notification {
-                    method: Arc::from(structured::EVENT_METHOD),
-                    params: Some(json!({ "sessionId": sid, "runId": null, "event": totals })),
-                })
-            });
+            let carried = structured::take_carried(&mut update)
+                .into_iter()
+                .filter_map(|event| {
+                    frame(Notification {
+                        method: Arc::from(structured::EVENT_METHOD),
+                        params: Some(json!({ "sessionId": sid, "runId": null, "event": event })),
+                    })
+                });
             frame(session_notification(sid, update, None))
                 .into_iter()
-                .chain(totals)
+                .chain(carried)
         })
         .collect()
 }
@@ -2407,6 +2477,9 @@ mod tests {
     const FINISHED: &str = "finished";
     const SUBAGENT_FIELD: &str = "subagentId";
     const WORKING_SESSION: &str = "working-session";
+    const SHELL_CALL: &str = "shell-call";
+    const BACKGROUND_CALL: &str = "background-shell-call";
+    const BACKGROUND_TASK: &str = "background-shell-task";
     const FIRST_RUN: u64 = 7;
     const NEXT_RUN: u64 = FIRST_RUN + 1;
     const PLAN_FILE: &str = "/plans/plan.md";
@@ -3819,20 +3892,51 @@ mod tests {
         );
     }
 
+    fn foreground_shell() -> PaneShell {
+        PaneShell {
+            call_id: SHELL_CALL.into(),
+            subagent: None,
+            task: None,
+        }
+    }
+
+    fn background_shell() -> PaneShell {
+        PaneShell {
+            call_id: BACKGROUND_CALL.into(),
+            subagent: None,
+            task: Some(BACKGROUND_TASK.into()),
+        }
+    }
+
+    fn told_shells(told: &Mutex<Vec<SessionActivity>>) -> Vec<Vec<PaneShell>> {
+        locked(told)
+            .iter()
+            .map(|activity| activity.shells.clone())
+            .collect()
+    }
+
     #[test]
-    fn running_shells_are_told_as_their_count_changes() {
+    fn running_shells_are_told_as_they_change() {
+        let (_, session, _frames) = opened();
+        let told = watched(&session);
+        let both = vec![foreground_shell(), background_shell()];
+
+        session.shells_running(both.clone());
+        session.shells_running(both.clone());
+        session.shells_running(Vec::new());
+
+        assert_eq!(told_shells(&told), [Vec::new(), both, Vec::new()]);
+    }
+
+    #[test]
+    fn a_shell_a_background_task_runs_is_told_but_keeps_the_session_idle() {
         let (_, session, _frames) = opened();
         let told = watched(&session);
 
-        session.shells_running(2);
-        session.shells_running(2);
-        session.shells_running(0);
+        session.shells_running(vec![background_shell()]);
 
-        let shells: Vec<usize> = locked(&told)
-            .iter()
-            .map(|activity| activity.shells)
-            .collect();
-        assert_eq!(shells, [0, 2, 0]);
+        assert_eq!(states(&told), [PaneState::Idle, PaneState::Idle]);
+        assert_eq!(told_shells(&told), [Vec::new(), vec![background_shell()]]);
     }
 
     #[test]
@@ -3916,7 +4020,7 @@ mod tests {
         let told = watched(&session);
         let pending = PendingState::default();
 
-        session.shells_running(1);
+        session.shells_running(vec![foreground_shell()]);
         let id = session
             .ask(
                 &pending,
@@ -3927,7 +4031,7 @@ mod tests {
             )
             .unwrap();
         session.forget(&pending, id);
-        session.shells_running(0);
+        session.shells_running(Vec::new());
 
         assert_eq!(
             states(&told),
@@ -3944,15 +4048,11 @@ mod tests {
     #[test]
     fn a_sink_reported_to_later_hears_the_shells_already_running() {
         let (_, session, _frames) = opened();
-        session.shells_running(1);
+        session.shells_running(vec![foreground_shell()]);
 
         let told = watched(&session);
 
-        let shells: Vec<usize> = locked(&told)
-            .iter()
-            .map(|activity| activity.shells)
-            .collect();
-        assert_eq!(shells, [1]);
+        assert_eq!(told_shells(&told), [vec![foreground_shell()]]);
     }
 
     /// A connection cut off at its budget is asked nothing more: a request

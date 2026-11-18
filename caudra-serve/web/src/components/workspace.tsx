@@ -2,31 +2,31 @@ import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState, type Compo
 import { AppWindowIcon, BookOpenIcon, FileIcon, GitBranchIcon, ListTreeIcon, ViewIcon, XIcon } from "lucide-react"
 import { usePanelRef } from "react-resizable-panels"
 
-import { CenterArea } from "@/center/center-area"
+import { CenterArea } from "#web/center/center-area"
 import { isWorktreeTab } from "@/center/model"
-import { AppSidebar } from "@/components/app-sidebar"
-import { AppMenu, DrawerToggle } from "@/components/shell"
-import { Button } from "@/components/ui/button"
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
-import { useSidebar } from "@/components/ui/sidebar"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
-import { HelpButton, isHelpTopic } from "@/docs/help-button"
-import { DocsLinks } from "@/docs/links"
-import { useDocsNavigation } from "@/docs/navigation"
-import { isEdgeSwipe, type Point } from "@/lib/edge-swipe"
-import { draggedWidths, PANEL_IDS, readLayout, saveLayout, SIDEBAR_RAIL_PX, type PanelSelection } from "@/lib/layout"
-import { undoToast } from "@/lib/toast"
-import { usePanel } from "@/router"
+import { AppSidebar } from "#web/components/app-sidebar"
+import { AppMenu, DrawerToggle } from "#web/components/shell"
+import { Button } from "#web/components/ui/button"
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
+import { useSidebar } from "#web/components/ui/sidebar"
+import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
+import { HelpButton, isHelpTopic } from "#web/docs/help-button"
+import { DocsLinks } from "#web/docs/links"
+import { useDocsNavigation } from "#web/docs/navigation"
+import { isEdgeSwipe, type Point } from "#web/lib/edge-swipe"
+import { draggedWidths, PANEL_IDS, readLayout, saveLayout, SIDEBAR_RAIL_PX, type PanelSelection } from "#web/lib/layout"
+import { undoToast } from "#web/lib/toast"
+import { usePanel } from "#web/router"
 import { useApp } from "@/store"
-import { useCaudraFilesView } from "@/workbench/files-view-setting"
+import { useCaudraFilesView } from "#web/workbench/files-view-setting"
 import { fileLocation } from "@/workbench/model"
-import { useWorktree, worktreeRefOf } from "@/workbench/use-worktree"
+import { useWorktree, worktreeRefOf } from "#web/workbench/use-worktree"
 
-const WorkbenchPanel = lazy(() => import("@/workbench/panel"))
-const WorkbenchHosts = lazy(() => import("@/workbench/hosts"))
-const PreviewPanel = lazy(() => import("@/media/preview-panel"))
-const OrchestrationPanel = lazy(() => import("@/orchestration/panel"))
-const DocsPanel = lazy(() => import("@/docs/panel"))
+const WorkbenchPanel = lazy(() => import("#web/workbench/panel"))
+const WorkbenchHosts = lazy(() => import("#web/workbench/hosts"))
+const PreviewPanel = lazy(() => import("#web/media/preview-panel"))
+const OrchestrationPanel = lazy(() => import("#web/orchestration/panel"))
+const DocsPanel = lazy(() => import("#web/docs/panel"))
 export const PANELS = {
   chat: { label: "Tabs", icon: AppWindowIcon },
   files: { label: "Files", icon: FileIcon },

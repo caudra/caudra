@@ -8,7 +8,7 @@ import {
   TURN_CONTINUES,
   interruptedDetail,
   interruptedTitle,
-} from "@/chat/interrupted-banner"
+} from "#web/chat/interrupted-banner"
 
 const TASK = "task-1"
 const CUT_OFF_TURN = "Caudra stopped while this session was working, cutting off its turn."

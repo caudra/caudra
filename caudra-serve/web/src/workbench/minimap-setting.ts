@@ -1,4 +1,4 @@
-import { toggleSetting } from "@/lib/toggle-setting"
+import { toggleSetting } from "#web/lib/toggle-setting"
 
 export const MINIMAP_KEY = "caudra-editor-minimap"
 

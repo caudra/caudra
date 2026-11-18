@@ -3,7 +3,7 @@ import { act } from "react"
 import { toast } from "sonner"
 import { tabId } from "@/center/model"
 import { undoHistory } from "@/lib/undo"
-import type { Capabilities, ChangedFile, ChangeRequestDetail, Check, Thread } from "../schema"
+import type { Capabilities, ChangedFile, ChangeRequestDetail, Check, Thread } from "@/integrations/schema"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, LATER, mount, REPO, TIME } from "../testing"
 import { checkText, requestText, textAttachment, threadText } from "./add-to-chat"
 import { LARGE_DIFF } from "./files"
@@ -138,7 +138,7 @@ test("draft comments survive section changes, support undo, and submit as one re
 })
 
 test("pending line comments and review drafts render document Markdown", async () => {
-  await import("@/chat/html-markdown")
+  await import("#web/chat/html-markdown")
   const comment = { id: "draft", path: PATH, side: "new" as const, line: 2, start_line: null, body: MARKDOWN_BODY }
   const { store } = await mount(<><PendingComment comment={comment} /><ReviewForm tabId={TAB_ID} request={TAB} write={{ busy: false, run: async () => true }} /></>, async () => Response.json({}))
   await act(async () => { store.getState().setReviewDraft(TAB_ID, { verdict: "comment", body: "", comments: [comment] }) })
@@ -254,7 +254,7 @@ test("file revisions load on expansion and show renames with a real diff", async
 test.each(["binary", "too_large"])("%s revisions do not show a text diff", async kind => {
   const { reads } = await setup({ files: [{ ...FILE, binary: kind === "binary" }], tooLarge: kind === "too_large" })
   await showFile()
-  if (kind === "binary") await act(async () => { await import("@/binary/hex") })
+  if (kind === "binary") await act(async () => { await import("#web/binary/hex") })
   expect(document.body.textContent).toContain(kind === "binary" ? "Before" : LARGE_DIFF)
   expect(document.querySelector(`[aria-label="Diff for ${PATH}"]`)).toBeNull()
   expect(reads.some(path => path.includes("/file?"))).toBe(true)

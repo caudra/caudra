@@ -4,12 +4,12 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { prerender } from "react-dom/static"
 
 import { SHOWN_CHARS } from "@/chat/budget"
-import { Markdown, markdownBlocks } from "@/chat/markdown"
+import { Markdown, markdownBlocks } from "#web/chat/markdown"
 import { linkable } from "@/chat/markdown-blocks"
 import { thoughtHeader } from "@/chat/reasoning-summary"
-import { MessageList } from "@/chat/message-list"
+import { MessageList } from "#web/chat/message-list"
 import { sourceOf } from "@/test/transcript"
-import { ToolContent } from "@/chat/tool-content"
+import { ToolContent } from "#web/chat/tool-content"
 import type { Role } from "@/chat/types"
 
 const RECORDING = new URL("./fixtures/second-tab.jsonl", import.meta.url)

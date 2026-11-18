@@ -5,8 +5,8 @@ import { exactnessLabel } from "./completion"
 import { references } from "./navigation"
 import { offsetAt, positionAt } from "./positions"
 import type { IntelRuntime } from "./runtime"
-import { copyText } from "@/lib/clipboard"
-import type { Position } from "./schema"
+import { copyText } from "#web/lib/clipboard"
+import type { Position } from "@/intel/schema"
 
 export function intelHover(runtime: IntelRuntime, path: string, peek?: (position: Position) => void) {
   const lifetime = new AbortController()

@@ -1,12 +1,14 @@
 //! What each session a shared host runs is doing, told to whoever shows it:
 //! a turn running, a question or permission request waiting on an answer,
-//! and the subagents still running.
+//! the subagents still running, and the main agent's todo list.
 
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol_schema::v1::SessionId;
-use caudra_terminal_host::status::{BlockKind, PaneState, PaneSubagent};
+use caudra_agent::types::{TodoItem, TodoStatus};
+use caudra_link::todos::{TodoState, TodoSummary};
+use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
 
 /// What one session is doing, as it changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,8 +17,12 @@ pub struct SessionActivity {
     pub state: PaneState,
     /// Oldest first.
     pub subagents: Vec<PaneSubagent>,
-    /// The shell executions still running, in a turn or in the background.
-    pub shells: usize,
+    /// The shell commands still running, in a turn or in the background,
+    /// oldest first.
+    pub shells: Vec<PaneShell>,
+    /// The list the main agent last committed, `None` while it never wrote
+    /// one. An emptied list is an empty summary.
+    pub todos: Option<TodoSummary>,
 }
 
 /// What a sink hears of one session: what it does each time that changes,
@@ -39,8 +45,10 @@ pub(crate) struct Activity {
     session: SessionId,
     sink: ActivitySink,
     subagents: Vec<PaneSubagent>,
-    told: Option<(PaneState, usize)>,
-    subagents_moved: bool,
+    told: Option<(PaneState, Vec<PaneShell>)>,
+    /// Whether a subagent started or ended, or the todo list changed, since
+    /// the sink was last told.
+    moved: bool,
 }
 
 impl Activity {
@@ -50,8 +58,12 @@ impl Activity {
             sink,
             subagents: Vec::new(),
             told: None,
-            subagents_moved: false,
+            moved: false,
         }
+    }
+
+    pub(crate) fn todos_changed(&mut self) {
+        self.moved = true;
     }
 
     pub(crate) fn subagent_started(&mut self, id: &str, name: &str) {
@@ -63,7 +75,7 @@ impl Activity {
             name: name.to_owned(),
             started_at_ms: wall_ms(),
         });
-        self.subagents_moved = true;
+        self.moved = true;
     }
 
     /// Whether a subagent the session started still runs.
@@ -74,22 +86,33 @@ impl Activity {
     pub(crate) fn subagent_ended(&mut self, id: &str) {
         let before = self.subagents.len();
         self.subagents.retain(|subagent| subagent.id != id);
-        self.subagents_moved |= self.subagents.len() != before;
+        self.moved |= self.subagents.len() != before;
     }
 
-    /// Tells the sink `state` and how many `shells` run, unless it was told
-    /// both already and no subagent started or ended since.
-    pub(crate) fn tell(&mut self, state: PaneState, shells: usize) {
-        if self.told == Some((state, shells)) && !self.subagents_moved {
+    /// Tells the sink `state`, the `shells` that run and `todos`, unless it
+    /// was told the first two already and nothing it lists moved since.
+    pub(crate) fn tell(
+        &mut self,
+        state: PaneState,
+        shells: &[PaneShell],
+        todos: Option<&TodoSummary>,
+    ) {
+        if self
+            .told
+            .as_ref()
+            .is_some_and(|told| told.0 == state && told.1 == shells)
+            && !self.moved
+        {
             return;
         }
-        self.told = Some((state, shells));
-        self.subagents_moved = false;
+        self.told = Some((state, shells.to_vec()));
+        self.moved = false;
         (self.sink)(ActivityChange::Doing(SessionActivity {
             session: self.session.0.to_string(),
             state,
             subagents: self.subagents.clone(),
-            shells,
+            shells: shells.to_vec(),
+            todos: todos.cloned(),
         }));
     }
 
@@ -121,6 +144,19 @@ pub(crate) fn session_state(
         None if plan_waits => PaneState::Blocked(Some(BlockKind::Plan)),
         None => PaneState::Idle,
     }
+}
+
+/// What a status tells of the whole todo list `todos`.
+pub(crate) fn todo_summary(todos: &[TodoItem]) -> TodoSummary {
+    TodoSummary::of(todos, |todo| {
+        let state = match todo.status {
+            TodoStatus::Pending => TodoState::Pending,
+            TodoStatus::InProgress => TodoState::InProgress,
+            TodoStatus::Completed => TodoState::Completed,
+            TodoStatus::Cancelled => TodoState::Cancelled,
+        };
+        (&todo.content, state)
+    })
 }
 
 fn wall_ms() -> u64 {

@@ -1,34 +1,35 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react"
 
 import type { EditRequest } from "@/acp/changes"
-import { TurnChanges } from "@/changes/turn-changes"
+import { TurnChanges } from "#web/changes/turn-changes"
 import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 
-import { Composer } from "@/composer/composer"
-import { turnAnnouncement } from "@/chat/announce"
-import { AttentionSeat } from "@/chat/attention-seat"
-import { PlanReady } from "@/chat/plan-ready"
-import { ChatActions, offersSideQuestion } from "@/chat/chat-actions"
-import { ChildView, useChildMode } from "@/chat/children/child-view"
-import { ParentContext, useParentSource } from "@/chat/children/source"
-import { CiteSelection } from "@/chat/cite"
+import { Composer } from "#web/composer/composer"
+import { HeldPrompts } from "#web/composer/held-prompts"
+import { turnAnnouncement } from "#web/chat/announce"
+import { AttentionSeat } from "#web/chat/attention-seat"
+import { PlanReady } from "#web/chat/plan-ready"
+import { ChatActions, offersSideQuestion } from "#web/chat/chat-actions"
+import { ChildView, useChildMode } from "#web/chat/children/child-view"
+import { ParentContext, useParentSource } from "#web/chat/children/source"
+import { CiteSelection } from "#web/chat/cite"
 import { brief } from "@/chat/budget"
-import { InterruptedBanner } from "@/chat/interrupted-banner"
-import { MessageList } from "@/chat/message-list"
+import { InterruptedBanner } from "#web/chat/interrupted-banner"
+import { MessageList } from "#web/chat/message-list"
 import { revealKeys } from "@/chat/reveal"
 import { NO_TODOS, todosOf } from "@/chat/todos/model"
-import { TodoPanel } from "@/chat/todos/panel"
-import { SessionControlsPanel } from "@/controls/button"
+import { TodoPanel } from "#web/chat/todos/panel"
+import { SessionControlsPanel } from "#web/controls/button"
 import { ServicesContext, useSessionTranscript, type ChatServices } from "@/chat/transcript"
-import { TurnFooter } from "@/chat/turn/footer"
+import { TurnFooter } from "#web/chat/turn/footer"
 import { lastPrompt } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
+import { Button } from "#web/components/ui/button"
+import { Input } from "#web/components/ui/input"
 import { baseName } from "@/lib/paths"
-import { HeldBanner } from "@/sessions/held-banner"
-import { RenameSessionDialog } from "@/sessions/rename-dialog"
-import { StatusStrip } from "@/status/strip"
+import { HeldBanner } from "#web/sessions/held-banner"
+import { RenameSessionDialog } from "#web/sessions/rename-dialog"
+import { StatusStrip } from "#web/status/strip"
 import {
   chatConnectionOf,
   linkEndedText,
@@ -39,8 +40,8 @@ import {
   type Reach,
 } from "@/store"
 
-export { omittedNote, omittedSettingsNote } from "@/composer/pickers"
-const BtwPanel = lazy(() => import("@/btw/panel"))
+export { omittedNote, omittedSettingsNote } from "#web/composer/pickers"
+const BtwPanel = lazy(() => import("#web/btw/panel"))
 const CWD_PLACEHOLDER = "/path/to/project"
 export const LOADING_SESSION = "Loading the session…"
 export const UNTITLED_SESSION = "New session"
@@ -164,14 +165,16 @@ function Session({ session }: { session: ChatSession }) {
   const editDiff = useApp((state) => state.editDiff)
   const answer = useApp((state) => state.answer)
   const transcript = useSessionTranscript(session.id)
+  const showDecisions = useApp(state => state.sessionControls[session.id]?.showDecisions ?? true)
   const services = useMemo<ChatServices>(
     () => ({
       sessionId: session.id,
+      showDecisions,
       outputPage: (id, handle, offset) => outputPage(session.id, id, handle, offset),
       stopChild: ready ? (id, kind) => stopChild(session.id, id, kind) : undefined,
       editDiff: (request: EditRequest) => editDiff(session.id, request),
     }),
-    [session.id, outputPage, stopChild, editDiff, ready]
+    [session.id, outputPage, stopChild, editDiff, ready, showDecisions]
   )
   const turnFooter = useCallback(
     (messageId: string) => (
@@ -226,7 +229,7 @@ function Session({ session }: { session: ChatSession }) {
         <div className="relative flex min-h-0 flex-1">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={covered} data-testid="parent-lane">
             <ServicesContext value={services}>
-              <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} reveal={reveal} onRevealed={revealed} />
+              <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} reveal={reveal} expand={revealing?.kind === "shell" && revealing.shell?.subagent === undefined} onRevealed={revealed} />
             </ServicesContext>
             <TodoPanel id={todoPanel} items={todos} task={null} />
             <div className="flex flex-col gap-2 px-4 empty:hidden">
@@ -242,6 +245,7 @@ function Session({ session }: { session: ChatSession }) {
                 </p>
               )}
               {!seatInChild && seat}
+              <HeldPrompts sessionId={session.id} />
             </div>
             <StatusStrip session={session} todoPanel={todoPanel} todos={todos} actions={covered ? undefined : actions} />
             <Composer session={session} ready={ready} />

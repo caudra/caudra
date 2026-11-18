@@ -9,6 +9,7 @@ import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 import { lastPrompt } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
+import { linkedPrompt, linkedServer } from "@/navigation/prompt-link"
 import { sessionLabel } from "@/sessions/api"
 import { sessionWritable, useApp, type AppState } from "@/store"
 import { AttentionSeat } from "~/asks/attention"
@@ -16,10 +17,15 @@ import { ActivityLine } from "~/chat/activity"
 import { LoadFailure } from "~/chat/load-failure"
 import { MediaScopeContext, type MediaScope } from "~/chat/media"
 import { MessageList } from "~/chat/message-list"
+import { useSavedTranscript } from "~/chat/saved-transcript"
 import { Composer } from "~/composer/composer"
 import { PlanChoiceSheet } from "~/composer/plan-choice"
+import { FollowAction } from "~/push/follow-action"
+import { LinkedServer } from "~/intents/linked-server"
+import { useLinkedPrompt } from "~/intents/use-linked-prompt"
 import type { ServerConnection } from "~/servers/connection"
 import { ConnectionNote } from "~/servers/connection-note"
+import { SavedCopyNote } from "~/servers/saved-copy-note"
 import { ServerScreen } from "~/servers/server-screen"
 import { ChatActions } from "~/workbench/chat-actions"
 
@@ -52,10 +58,12 @@ function loadFailure(state: AppState, sessionId: string): string | null {
   return state.sessions[sessionId]?.failure ?? (state.activeSessionId === sessionId ? state.chatError : null)
 }
 
-function SessionChat({ connection, node, sessionId }: { connection: ServerConnection; node: NodeId; sessionId: string }) {
+function SessionChat({ connection, node, sessionId, prompt }: { connection: ServerConnection; node: NodeId; sessionId: string; prompt: string }) {
+  useLinkedPrompt(sessionId, prompt)
   const listed = useApp((state) => state.known[sessionId])
   const session = useApp((state) => state.sessions[sessionId])
   const failure = useApp((state) => loadFailure(state, sessionId))
+  const savedAt = useSavedTranscript(sessionId)
   const title = listed ? sessionLabel(listed, session?.title) : (session?.title ?? sessionId)
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
@@ -69,8 +77,14 @@ function SessionChat({ connection, node, sessionId }: { connection: ServerConnec
 
   return (
     <KeyboardAvoidingView testID="chat" behavior="padding" keyboardVerticalOffset={headerHeight - insets.bottom} style={FILL}>
-      <Stack.Screen options={{ title, headerRight: ({ tintColor }) => <ChatActions sessionId={sessionId} tint={tintColor} /> }} />
+      <Stack.Screen options={{ title, headerRight: ({ tintColor }) => (
+        <View className="flex-row">
+          <FollowAction server={connection.id} node={node} session={sessionId} tint={tintColor} />
+          <ChatActions sessionId={sessionId} tint={tintColor} />
+        </View>
+      ) }} />
       <ConnectionNote connection={connection} />
+      {savedAt !== null && <SavedCopyNote savedAt={savedAt} />}
       {failure !== null && <LoadFailure failure={failure} sessionId={sessionId} node={node} />}
       {session !== undefined ? (
         <Conversation session={session} />
@@ -86,6 +100,12 @@ function SessionChat({ connection, node, sessionId }: { connection: ServerConnec
 }
 
 export default function Chat() {
-  const params = useLocalSearchParams<{ node: string; session: string }>()
-  return <ServerScreen>{(connection) => <SessionChat connection={connection} node={nodeIdSchema.parse(params.node)} sessionId={params.session} />}</ServerScreen>
+  const params = useLocalSearchParams<{ node: string; session: string; prompt?: string; server?: string }>()
+  return (
+    <LinkedServer server={linkedServer(params)}>
+      <ServerScreen>
+        {(connection) => <SessionChat connection={connection} node={nodeIdSchema.parse(params.node)} sessionId={params.session} prompt={linkedPrompt(params)} />}
+      </ServerScreen>
+    </LinkedServer>
+  )
 }

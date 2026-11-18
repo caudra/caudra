@@ -1,8 +1,8 @@
 import { Fragment, useState, type ReactNode } from "react"
 import { useDefaultLayout, usePanelRef } from "react-resizable-panels"
 
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
-import { useTouchTargets } from "@/hooks/use-mobile"
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
+import { useTouchTargets } from "#web/hooks/use-mobile"
 
 const ROW_PX = 22
 const TOUCH_PX = 44

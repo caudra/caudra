@@ -14,7 +14,7 @@ import {
 import { MOVE_CHAIN_LIMIT } from "@/composer/lanes"
 import { RETURNED_SEPARATOR, rowIdOf } from "@/composer/task-lanes"
 import { controlsOf, returnedOf, shownTaskQueue, taskWaiting, type AppStore, type TokenStorage } from "@/store"
-import { listing, opened, OwnerAgent, REVISION, SESSION, until } from "@/test/owner-agent"
+import { listing, opened, OwnerAgent, REVISION, SESSION, until } from "#web/test/owner-agent"
 
 const TASK = "task-7"
 const OTHER_TASK = "task-8"

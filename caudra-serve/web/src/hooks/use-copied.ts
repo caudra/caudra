@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { toast } from "sonner"
 
-import { copiedLabel, copyText, couldNotCopy } from "@/lib/clipboard"
+import { copiedLabel, copyText, couldNotCopy } from "#web/lib/clipboard"
 
 /** A copy button's own feedback. After a copy, `said` tells what it copied,
  * as `copiedLabel` words it, for the button's title and accessible name

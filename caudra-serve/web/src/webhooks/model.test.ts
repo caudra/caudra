@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import type { MailToken } from "@/webhooks/api"
-import { changeOf, COUNT_INVALID, DEFAULT_SETTINGS, formOf, LABEL_REQUIRED, LABEL_TOO_LONG, limitsText, parseForm, SCOPE_REQUIRED, SIZE_INVALID, type TokenForm } from "@/webhooks/model"
+import { changeOf, COUNT_INVALID, DEFAULT_SETTINGS, formOf, LABEL_REQUIRED, LABEL_TOO_LONG, limitsText, parseForm, SCOPE_REQUIRED, SIZE_INVALID, type TokenForm } from "#web/webhooks/model"
 
 const MIB = 1024 * 1024
 const TOKEN: MailToken = {

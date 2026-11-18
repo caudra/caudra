@@ -6,7 +6,7 @@ import { brief } from "@/chat/budget"
 import { commandOf } from "@/chat/tools/model"
 import { rejects, shownOptions, UNTITLED_ASK, type Answer, type PermissionAsk } from "@/headless/asks"
 import { Buttons, ErrorText, SheetButton } from "~/asks/controls"
-import { CodeBlock } from "~/markdown/markdown"
+import { CodeBlock } from "~/markdown/code-block"
 
 const JSON_INDENT = 2
 

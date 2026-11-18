@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { finishes, isEdgeSwipe, rubberBand, settleSwipe, type Point, type Settle } from "@/lib/edge-swipe"
+import { finishes, isEdgeSwipe, rubberBand, settleSwipe, type Point, type Settle } from "#web/lib/edge-swipe"
 
 const WIDTH = 400
 

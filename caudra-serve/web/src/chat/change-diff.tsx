@@ -1,12 +1,12 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react"
 
 import type { ChangeView, EditRequest } from "@/acp/changes"
-import { DiffLayoutToggle } from "@/diff/layout-toggle"
-import { DiffPending } from "@/diff/pending"
-import { useSplitFits } from "@/diff/split-setting"
-import { useSmallScreen } from "@/hooks/use-mobile"
+import { DiffLayoutToggle } from "#web/diff/layout-toggle"
+import { DiffPending } from "#web/diff/pending"
+import { useSplitFits } from "#web/diff/split-setting"
+import { useSmallScreen } from "#web/hooks/use-mobile"
 
-const DiffView = lazy(() => import("@/diff/view"))
+const DiffView = lazy(() => import("#web/diff/view"))
 /** Edits whose diffs this page keeps, so a card scrolled back into view does not ask again. */
 const KEPT_VIEWS = 64
 const views = new Map<string, Promise<ChangeView | null>>()

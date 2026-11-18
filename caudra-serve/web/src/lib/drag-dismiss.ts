@@ -1,7 +1,7 @@
 import { useEffect, useRef, type PointerEvent } from "react"
 
-import { afterTransform, dragRefused, intentOf, pointOf, sampled, scrollsAlong, SETTLE_EASING, settleDuration, shownOffset, speed, TRANSLATE, useClickGuard, type Axis, type Sample } from "@/lib/drag"
-import { finishes, rubberBand, type Point } from "@/lib/edge-swipe"
+import { afterTransform, dragRefused, intentOf, pointOf, sampled, scrollsAlong, SETTLE_EASING, settleDuration, shownOffset, speed, TRANSLATE, useClickGuard, type Axis, type Sample } from "#web/lib/drag"
+import { finishes, rubberBand, type Point } from "#web/lib/edge-swipe"
 
 const NO_TRANSITION = "none"
 

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { rankSessions, readVisits, recordVisit } from "@/palette/ranking"
+import { rankSessions, readVisits, recordVisit } from "#web/palette/ranking"
 
 const NOW = 1_800_000_000_000
 const ROWS = [

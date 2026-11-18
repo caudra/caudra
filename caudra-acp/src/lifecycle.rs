@@ -64,12 +64,14 @@ use crate::owner::{Owner, SessionView};
 use crate::policy::ConnectionPolicy;
 use crate::restore::{
     Restored, load_history_from, replay, restored, restored_cost, restored_mode, restored_plan,
-    restored_usage, stored_bytes, stored_model,
+    restored_usage, stored_bytes, stored_decisions, stored_model,
 };
 use crate::server::{Incoming, SharedMcp, TabAutomations, TabMcp, TabParams, TabWorkspace};
 use crate::session::{LiveMode, SessionState, selected_mode_id};
 use crate::translate::META_NAMESPACE;
-use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked, methods};
+use crate::{
+    AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked, methods, structured,
+};
 
 const SESSION_IN_USE_ERROR_CODE: i32 = -32001;
 const START_THREAD: &str = "acp-start";
@@ -1069,7 +1071,7 @@ impl Starter<'_> {
             other => other,
         };
         let mut restored = match &prepared {
-            Some(prepared) => restored(prepared)?,
+            Some(prepared) => restored(prepared, stored_decisions(&ctx.storage, session.id()))?,
             None => {
                 #[cfg(test)]
                 reached(ctx, session, StartStep::ReadingHistory);
@@ -1289,9 +1291,7 @@ impl Starter<'_> {
                     &history,
                     restored.cwd.as_deref().unwrap_or(&cwd),
                     &ctx.storage,
-                    &restored.outputs,
-                    &restored.records,
-                    &restored.turn_totals,
+                    &restored.kept(),
                 );
                 replayed.hold(&SessionId::from(session.to_string()), updates);
                 (Some(replayed), emit::START_RESUME, load_response)
@@ -1330,6 +1330,9 @@ impl Starter<'_> {
                 ),
             })
             .await?;
+        state
+            .outbound
+            .todos_restored(&restored.outputs, restored.todos.as_deref());
         if let Some(replayed) = replayed {
             replayed.send();
         }
@@ -1416,6 +1419,7 @@ impl Starter<'_> {
         let shares_mcp = shared.is_some();
         let handle = spawn_agent(prepared?, &cwd, launch.mcp_servers, remote, shared).await?;
         let mcp = handle.mcp.clone();
+        let show_decisions = structured::ui_config(&cwd).show_decisions;
         let mut state = SessionState {
             goal_changes: Default::default(),
             cwd: handle.remote_cwd().map(PathBuf::from).unwrap_or(cwd),
@@ -1436,6 +1440,7 @@ impl Starter<'_> {
             thinking: launch.thinking,
             fast: launch.fast,
             boolean_options: self.ctx.client.boolean_options,
+            show_decisions,
             updates: self.ctx.client.updates.clone(),
             child_tier: self.ctx.client.child_tier,
             children: Children::default(),

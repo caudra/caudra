@@ -1,11 +1,12 @@
 import { PROTOCOL_VERSION, type AnyMessage } from "@agentclientprotocol/sdk"
 
+import { TEST_PAGE } from "@/test/page"
 import { CANCEL_FEATURE, COMPACT_FEATURE, QUEUE_LANES_FEATURE, QUEUE_LIST, type OwnerQueue } from "@/acp/controls"
 import type { AcpSocket } from "@/acp/socket"
 import { createAppStore, type AppStore } from "@/store"
 import type { TokenStorage } from "@/store/shell"
 import { itemsOf } from "@/chat/reducer"
-import { toastNotifier } from "@/lib/toast"
+import { toastNotifier } from "#web/lib/toast"
 
 export const SESSION = "s1"
 export const REVISION = 3
@@ -132,6 +133,7 @@ export async function until(check: () => boolean) {
 
 export async function opened(agent = new OwnerAgent(), storage: TokenStorage = NO_STORAGE): Promise<[AppStore, OwnerAgent]> {
   const store = createAppStore({
+    page: TEST_PAGE,
     fetch: async () => Response.json({ ticket: "ticket" }),
     storage,
     openSocket: async () => agent.socket(),

@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from "react"
 import { CheckIcon, CloudIcon, GitBranchIcon, PlusIcon, TagIcon } from "lucide-react"
 
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
-import type { GitRefs } from "../schema"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { Input } from "#web/components/ui/input"
+import type { GitRefs } from "@/workbench/schema"
 
 /** Switch to a branch, or create one, at `from` or else the current commit.
  * An empty name asks for one. */
