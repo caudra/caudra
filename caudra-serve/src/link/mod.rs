@@ -706,6 +706,12 @@ impl LinkHub {
         self.changed.alerts().await;
     }
 
+    /// Wakes as links, their sessions, or their states change, for the
+    /// live notifier.
+    pub(crate) async fn live_changed(&self) {
+        self.changed.live().await;
+    }
+
     /// Adds the process `hello` names to node `id`, in place of a link it
     /// had open before, and names a paired node as its hello does when it
     /// has no name yet. Its initial policy is registered with the process.

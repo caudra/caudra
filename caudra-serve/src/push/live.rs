@@ -1,0 +1,543 @@
+//! The live card: each device that follows a session gets a small snapshot
+//! of its turn as it changes, which replaces the one before, and a last
+//! push when the turn ends. Every follower gets them, whether its app holds
+//! an ACP socket open or not, as an open socket proves nothing about the
+//! card.
+
+use std::collections::HashMap;
+use std::future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use caudra_link::todos::TodoSummary;
+use caudra_storage::StateDir;
+use caudra_storage::id::SessionId;
+use caudra_storage::sessions::SessionDatabase;
+use caudra_terminal_host::status::{BlockKind, PaneState};
+use jiff::Timestamp;
+use serde::Serialize;
+use tokio::sync::Notify;
+use tokio::task;
+use tokio::time;
+use tokio_util::sync::CancellationToken;
+
+use super::follows::{
+    Due, FollowKey, Followed, Observed, Phase, Snapshot, Step, Timing, TooManyFollows, Tracker,
+    Unfollowed,
+};
+use super::triggers::{
+    APP_URL_PREFIX, Channel, Pending, PendingDelivery, PendingKey, SESSION_SEGMENT, deliver,
+    session_title, shortened,
+};
+use super::{LIVE_VERSION, Message, Registration, Topic, WebPush};
+use crate::devices::{DeviceId, Devices};
+use crate::events::{SessionStatus, StatusFeed};
+use crate::link::LinkHub;
+use crate::node::SELF_NODE;
+
+pub(super) const LIVE_KIND: &str = "live";
+/// Short against the card's lease: a snapshot the device missed for two
+/// minutes is better replaced than shown late.
+pub(super) const LIVE_TTL: Duration = Duration::from_secs(120);
+/// How long a session's title is reused, so one generated during the first
+/// turn still reaches the card.
+const TITLE_FRESH: Duration = Duration::from_secs(30);
+const MAX_LIVE_TITLE_CHARS: usize = 120;
+/// What a live payload is held to, well inside the push limit, by leaving
+/// out the items farthest from the focus.
+pub(super) const LIVE_BUDGET_BYTES: usize = 2867;
+const TOPIC_SEPARATOR: char = '\0';
+
+/// The follows, and where the server sees their sessions.
+pub(crate) struct Live {
+    tracker: Mutex<Tracker>,
+    changed: Notify,
+    feed: StatusFeed,
+    links: Option<Arc<LinkHub>>,
+    state_dir: StateDir,
+    timing: Timing,
+    clock: fn() -> Timestamp,
+}
+
+impl Live {
+    /// Follows that `timing` paces, their snapshots dated by `clock`.
+    pub(crate) fn new(
+        feed: StatusFeed,
+        links: Option<Arc<LinkHub>>,
+        state_dir: StateDir,
+        timing: Timing,
+        clock: fn() -> Timestamp,
+    ) -> Self {
+        Self {
+            tracker: Mutex::default(),
+            changed: Notify::new(),
+            feed,
+            links,
+            state_dir,
+            timing,
+            clock,
+        }
+    }
+
+    pub(super) fn follow(&self, key: FollowKey) -> Result<u64, TooManyFollows> {
+        let generation = self.tracker().follow(key, Instant::now(), (self.clock)())?;
+        self.changed.notify_one();
+        Ok(generation)
+    }
+
+    pub(super) fn unfollow(&self, key: &FollowKey, generation: Option<u64>) -> Unfollowed {
+        self.tracker().unfollow(key, generation)
+    }
+
+    pub(super) fn followed(&self, device: &DeviceId) -> Vec<Followed> {
+        self.tracker().followed(device)
+    }
+
+    /// Whether `session` is open on `node`, or stored on the server's own.
+    pub(super) async fn knows(&self, node: &str, session: SessionId) -> bool {
+        if node != SELF_NODE {
+            return self
+                .linked()
+                .iter()
+                .any(|status| status.node == node && status.session == session && !status.offline);
+        }
+        if self.feed.activity(session).is_some() {
+            return true;
+        }
+        let state_dir = self.state_dir.clone();
+        let stored = task::spawn_blocking(move || {
+            SessionDatabase::open_read_only_nonblocking(&state_dir)
+                .and_then(|database| database.write_version(session))
+        })
+        .await;
+        match stored {
+            Ok(Ok(version)) => version.is_some(),
+            Ok(Err(error)) => {
+                tracing::debug!(%error, %session, "could not look up a session to follow");
+                false
+            }
+            Err(error) => {
+                tracing::debug!(%error, %session, "looking up a session to follow did not finish");
+                false
+            }
+        }
+    }
+
+    fn step(&self, reachable: impl Fn(&DeviceId) -> bool) -> Step {
+        let linked = self.linked();
+        self.tracker().step(
+            &self.timing,
+            Instant::now(),
+            (self.clock)(),
+            reachable,
+            |node, session| self.observe(&linked, node, session),
+        )
+    }
+
+    fn observe(&self, linked: &[SessionStatus], node: &str, session: SessionId) -> Observed {
+        if node == SELF_NODE {
+            return self
+                .feed
+                .activity(session)
+                .map_or(Observed::Closed, |activity| {
+                    Observed::Seen(Snapshot::of_activity(&activity))
+                });
+        }
+        linked
+            .iter()
+            .find(|status| status.node == node && status.session == session && !status.offline)
+            .and_then(Snapshot::of_status)
+            .map_or(Observed::Unknown, Observed::Seen)
+    }
+
+    fn linked(&self) -> Vec<SessionStatus> {
+        self.links
+            .as_deref()
+            .map(LinkHub::statuses)
+            .unwrap_or_default()
+    }
+
+    async fn woken(&self) {
+        tokio::select! {
+            () = self.feed.live_changed() => {}
+            () = linked_changed(self.links.as_deref()) => {}
+            () = self.changed.notified() => {}
+        }
+    }
+
+    fn tracker(&self) -> MutexGuard<'_, Tracker> {
+        self.tracker.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+async fn linked_changed(links: Option<&LinkHub>) {
+    match links {
+        Some(links) => links.live_changed().await,
+        None => future::pending().await,
+    }
+}
+
+async fn wake_at(at: Option<Instant>) {
+    match at {
+        Some(at) => time::sleep_until(at.into()).await,
+        None => future::pending().await,
+    }
+}
+
+/// Pushes each follower's due snapshots, until the server stops.
+pub(crate) struct LiveNotifier {
+    live: Arc<Live>,
+    push: Arc<WebPush>,
+    devices: Arc<Devices>,
+    titles: Mutex<HashMap<SessionId, (String, Instant)>>,
+}
+
+impl LiveNotifier {
+    pub(crate) fn new(live: Arc<Live>, push: Arc<WebPush>, devices: Arc<Devices>) -> Self {
+        Self {
+            live,
+            push,
+            devices,
+            titles: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn start(self, stop: CancellationToken) {
+        tokio::spawn(Arc::new(self).run(stop));
+    }
+
+    async fn run(self: Arc<Self>, stop: CancellationToken) {
+        let pending = Pending::default();
+        let mut next = None;
+        loop {
+            tokio::select! {
+                () = self.live.woken() => {}
+                () = wake_at(next) => {}
+                () = stop.cancelled() => break,
+            }
+            let now = Timestamp::now();
+            self.live.tracker().retain_devices(|device| {
+                self.devices.while_signed_in(device, now, || ()).is_some()
+            });
+            let registrations: HashMap<DeviceId, Registration> = self
+                .devices
+                .push_registrations(now)
+                .into_iter()
+                .filter(|(_, registration)| registration.renders_live())
+                .collect();
+            let step = self.live.step(|device| registrations.contains_key(device));
+            next = step.next;
+            for due in step.due {
+                let Some(registration) = registrations.get(&due.key.device).cloned() else {
+                    continue;
+                };
+                let key = PendingKey {
+                    device: due.key.device.clone(),
+                    node: due.key.node.clone(),
+                    session: due.key.session,
+                    channel: Channel::Live,
+                };
+                let delivery = PendingDelivery::start(&pending, key, &stop);
+                let notifier = Arc::clone(&self);
+                tokio::spawn(async move { notifier.send(due, registration, delivery).await });
+            }
+        }
+    }
+
+    async fn send(&self, due: Due, registration: Registration, delivery: PendingDelivery) {
+        let title = self.title(due.key.session).await;
+        let payload = match encode(&due, &title) {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::error!(%error, session = %due.key.session, "could not encode a live push");
+                return;
+            }
+        };
+        let message = Message {
+            payload: &payload,
+            ttl: LIVE_TTL,
+            topic: Some(topic(&due.key.node, due.key.session)),
+            urgency: due.urgency,
+        };
+        deliver(
+            &self.push,
+            &self.devices,
+            &due.key.device,
+            &registration,
+            &message,
+            Some(due.until),
+            &delivery.stop,
+        )
+        .await;
+    }
+
+    /// The session's title, read again once it is [`TITLE_FRESH`] old.
+    async fn title(&self, session: SessionId) -> String {
+        if let Some((title, _)) = self
+            .titles()
+            .get(&session)
+            .filter(|(_, read)| read.elapsed() < TITLE_FRESH)
+        {
+            return title.clone();
+        }
+        let read = session_title(&self.live.state_dir, session).await;
+        let mut titles = self.titles();
+        titles.retain(|_, (_, at)| at.elapsed() < TITLE_FRESH);
+        titles.insert(session, (read.clone(), Instant::now()));
+        read
+    }
+
+    fn titles(&self) -> MutexGuard<'_, HashMap<SessionId, (String, Instant)>> {
+        self.titles.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The `Topic` a newer live push replaces an undelivered older one under,
+/// apart from the session's alerts.
+pub(super) fn topic(node: &str, session: SessionId) -> Topic {
+    Topic::of(&format!(
+        "{LIVE_KIND}{TOPIC_SEPARATOR}{node}{TOPIC_SEPARATOR}{session}"
+    ))
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum LiveState {
+    Working,
+    Blocked,
+    Ended,
+}
+
+/// What the app's live card renders.
+#[derive(Serialize)]
+struct LivePayload<'a> {
+    v: u32,
+    kind: &'static str,
+    node: &'a str,
+    session: String,
+    #[serde(rename = "gen")]
+    generation: u64,
+    rev: u64,
+    state: LiveState,
+    reason: Option<BlockKind>,
+    title: &'a str,
+    subagents: usize,
+    shells: usize,
+    todos: Option<&'a TodoSummary>,
+    url: String,
+    expires: i64,
+}
+
+/// The JSON of `due`, held to [`LIVE_BUDGET_BYTES`] by leaving out the
+/// todo items farthest from the focus. The counts still cover the whole
+/// list.
+pub(super) fn encode(due: &Due, title: &str) -> Result<Vec<u8>, serde_json::Error> {
+    let title = shortened(title, MAX_LIVE_TITLE_CHARS);
+    let (state, reason) = match (due.phase, due.snapshot.state) {
+        (Phase::Ended, _) => (LiveState::Ended, None),
+        (Phase::Running, PaneState::Blocked(kind)) => (LiveState::Blocked, kind),
+        (Phase::Running, _) => (LiveState::Working, None),
+    };
+    let FollowKey { node, session, .. } = &due.key;
+    let mut todos = due.snapshot.todos.clone();
+    loop {
+        let encoded = serde_json::to_vec(&LivePayload {
+            v: LIVE_VERSION,
+            kind: LIVE_KIND,
+            node,
+            session: session.to_string(),
+            generation: due.generation,
+            rev: due.rev,
+            state,
+            reason,
+            title: &title,
+            subagents: due.snapshot.subagents,
+            shells: due.snapshot.shells,
+            todos: todos.as_ref(),
+            url: format!("{APP_URL_PREFIX}{node}{SESSION_SEGMENT}{session}"),
+            expires: due.expires,
+        })?;
+        if encoded.len() <= LIVE_BUDGET_BYTES || !todos.as_mut().is_some_and(drop_peripheral) {
+            return Ok(encoded);
+        }
+    }
+}
+
+/// Leaves out the listed item farthest from the focus, false when none is
+/// left.
+fn drop_peripheral(todos: &mut TodoSummary) -> bool {
+    if todos.items.is_empty() {
+        return false;
+    }
+    let last = todos.first + todos.items.len() - 1;
+    let focus = todos.focus.unwrap_or(todos.first);
+    if last.abs_diff(focus) >= focus.abs_diff(todos.first) {
+        todos.items.pop();
+    } else {
+        todos.items.remove(0);
+        todos.first += 1;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::iter;
+    use std::time::Instant;
+
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use caudra_link::todos::{MAX_LIVE_TODOS, MAX_TODO_CHARS, TodoState, TodoSummary};
+    use caudra_storage::id::SessionId;
+    use caudra_terminal_host::status::{BlockKind, PaneState};
+    use serde_json::{Value, json};
+    use test_case::test_case;
+
+    use super::{LIVE_BUDGET_BYTES, encode, topic};
+    use crate::devices::DeviceId;
+    use crate::push::encryption::MAX_PAYLOAD_BYTES;
+    use crate::push::follows::{Due, FollowKey, Phase, Snapshot};
+    use crate::push::{TOPIC_BYTES, Topic, Urgency};
+
+    const NODE: &str = "self";
+    const TITLE: &str = "Fix the flaky test";
+    const DEVICE: &str = "AQEBAQEBAQEBAQEBAQEBAQ";
+    const GENERATION: u64 = 1_795_000_000_000;
+    const REV: u64 = 1_795_000_000_123;
+    const EXPIRES: i64 = 1_795_000_900;
+    const WIDE_CHAR: char = '\u{1F600}';
+    const LONG_LIST: usize = 30;
+    const LONG_TITLE_CHARS: usize = 5000;
+    const SUBAGENTS: usize = 2;
+    const SHELLS: usize = 1;
+
+    fn due(phase: Phase, state: PaneState, todos: Option<TodoSummary>) -> Due {
+        Due {
+            key: FollowKey {
+                device: DeviceId::try_from(DEVICE.to_owned()).unwrap(),
+                node: NODE.to_owned(),
+                session: SessionId::generate(),
+            },
+            generation: GENERATION,
+            rev: REV,
+            phase,
+            snapshot: Snapshot {
+                state,
+                todos,
+                subagents: SUBAGENTS,
+                shells: SHELLS,
+            },
+            urgency: Urgency::Normal,
+            expires: EXPIRES,
+            until: Instant::now(),
+        }
+    }
+
+    fn list(states: &[TodoState], text: &str) -> TodoSummary {
+        let items: Vec<(&str, TodoState)> = states.iter().map(|state| (text, *state)).collect();
+        TodoSummary::of(&items, |(text, state)| (*text, *state))
+    }
+
+    #[test]
+    fn payload_has_the_documented_shape() {
+        let todos = list(
+            &[
+                TodoState::Completed,
+                TodoState::InProgress,
+                TodoState::Pending,
+            ],
+            TITLE,
+        );
+        let due = due(Phase::Running, PaneState::Working, Some(todos.clone()));
+        let session = due.key.session;
+
+        let sent: Value = serde_json::from_slice(&encode(&due, TITLE).unwrap()).unwrap();
+
+        assert_eq!(
+            sent,
+            json!({
+                "v": 1,
+                "kind": "live",
+                "node": NODE,
+                "session": session.to_string(),
+                "gen": GENERATION,
+                "rev": REV,
+                "state": "working",
+                "reason": null,
+                "title": TITLE,
+                "subagents": SUBAGENTS,
+                "shells": SHELLS,
+                "todos": {
+                    "items": [
+                        {"text": TITLE, "status": "completed"},
+                        {"text": TITLE, "status": "in_progress"},
+                        {"text": TITLE, "status": "pending"},
+                    ],
+                    "first": 0,
+                    "done": 1,
+                    "total": 3,
+                    "cancelled": 0,
+                    "focus": 1,
+                },
+                "url": format!("caudra://n/{NODE}/s/{session}"),
+                "expires": EXPIRES,
+            })
+        );
+    }
+
+    #[test_case(Phase::Running, PaneState::Blocked(Some(BlockKind::Permission)), "blocked", json!("permission") ; "permission")]
+    #[test_case(Phase::Running, PaneState::Blocked(Some(BlockKind::Plan)), "blocked", json!("plan") ; "plan")]
+    #[test_case(Phase::Running, PaneState::Blocked(None), "blocked", Value::Null ; "waiting")]
+    #[test_case(Phase::Ended, PaneState::Idle, "ended", Value::Null ; "ended")]
+    #[test_case(Phase::Ended, PaneState::Blocked(Some(BlockKind::Question)), "ended", Value::Null ; "ended_while_asking")]
+    fn payload_names_the_state(phase: Phase, state: PaneState, named: &str, reason: Value) {
+        let sent: Value =
+            serde_json::from_slice(&encode(&due(phase, state, None), TITLE).unwrap()).unwrap();
+
+        assert_eq!(sent["state"], named);
+        assert_eq!(sent["reason"], reason);
+        assert_eq!(sent["todos"], Value::Null);
+    }
+
+    #[test_case(0 ; "focus_at_the_start")]
+    #[test_case(LONG_LIST / 2 ; "focus_mid_list")]
+    #[test_case(LONG_LIST - 1 ; "focus_at_the_end")]
+    fn payload_leaves_out_far_items_to_fit(focus: usize) {
+        let mut states = vec![TodoState::Completed; LONG_LIST];
+        states[focus] = TodoState::InProgress;
+        states[focus + 1..].fill(TodoState::Pending);
+        let wide: String = iter::repeat_n(WIDE_CHAR, MAX_TODO_CHARS * 2).collect();
+        let title: String = iter::repeat_n(WIDE_CHAR, LONG_TITLE_CHARS).collect();
+        let todos = list(&states, &wide);
+        assert_eq!(todos.items.len(), MAX_LIVE_TODOS);
+
+        let encoded = encode(
+            &due(Phase::Running, PaneState::Working, Some(todos.clone())),
+            &title,
+        )
+        .unwrap();
+
+        let sent: Value = serde_json::from_slice(&encoded).unwrap();
+        let told = &sent["todos"];
+        let first = usize::try_from(told["first"].as_u64().unwrap()).unwrap();
+        let listed = told["items"].as_array().unwrap().len();
+        assert!(encoded.len() <= LIVE_BUDGET_BYTES, "{}", encoded.len());
+        assert!(encoded.len() < MAX_PAYLOAD_BYTES);
+        assert!(listed > 0 && listed < MAX_LIVE_TODOS, "{listed}");
+        assert!((first..first + listed).contains(&focus));
+        assert_eq!(told["total"], todos.total);
+        assert_eq!(told["done"], todos.done);
+        assert_eq!(told["focus"], focus);
+    }
+
+    #[test]
+    fn live_topic_is_apart_from_the_alert_topic() {
+        let session = SessionId::generate();
+
+        let live = topic(NODE, session);
+
+        assert_ne!(live, Topic::of(&session.to_string()));
+        assert_ne!(live, topic(NODE, SessionId::generate()));
+        assert_eq!(URL_SAFE_NO_PAD.decode(live.0).unwrap().len(), TOPIC_BYTES);
+    }
+}

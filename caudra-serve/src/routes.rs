@@ -45,7 +45,7 @@ use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
 use crate::pairing::{self, DEVICE_INVITATIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
-use crate::push::{self, PushOff, WebPush};
+use crate::push::{self, Live, PushOff, WebPush};
 use crate::remote_media;
 use crate::websocket;
 use crate::{Ingress, Peer, SIGNED_IN_LINE, print_line};
@@ -128,6 +128,7 @@ pub(crate) struct AppState {
     pub listens_beyond_loopback: bool,
     pub connect: Arc<Connect>,
     pub push: Result<Arc<WebPush>, PushOff>,
+    pub live: Arc<Live>,
     pub accounts: Arc<Accounts>,
 }
 

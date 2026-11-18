@@ -5,6 +5,8 @@
 mod api;
 mod encryption;
 mod endpoint;
+mod follows;
+mod live;
 #[cfg(test)]
 mod service_tests;
 mod triggers;
@@ -39,9 +41,11 @@ use encryption::{AUTH_BYTES, MAX_PAYLOAD_BYTES, PUBLIC_KEY_BYTES, check_public_k
 use endpoint::Endpoint;
 use vapid::Vapid;
 
-pub(crate) use api::{PushOff, routes};
 #[cfg(test)]
-pub(crate) use api::{SELF_PUSH_PATH, VAPID_PATH};
+pub(crate) use api::{FOLLOW_PATH, FOLLOWS_PATH, SELF_PUSH_PATH, VAPID_PATH};
+pub(crate) use api::{PushOff, routes};
+pub(crate) use follows::Timing;
+pub(crate) use live::{Live, LiveNotifier};
 pub(crate) use triggers::Notifier;
 
 const HTTPS: &str = "https";
@@ -51,6 +55,10 @@ const MAX_ENDPOINT_BYTES: usize = 1024;
 const TTL: &str = "ttl";
 const URGENCY: &str = "urgency";
 const URGENCY_HIGH: &str = "high";
+const URGENCY_NORMAL: &str = "normal";
+/// The live payload schema this server sends, which an app names as the
+/// newest it renders when it registers.
+const LIVE_VERSION: u32 = 1;
 const TOPIC: &str = "topic";
 const AES128GCM: &str = "aes128gcm";
 const OCTET_STREAM: &str = "application/octet-stream";
@@ -164,9 +172,17 @@ pub(crate) struct Registration {
     pub p256dh: String,
     pub auth: String,
     pub kind: PushKind,
+    /// The newest live payload schema the app renders. An app that sends
+    /// none gets no live pushes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<u32>,
 }
 
 impl Registration {
+    pub(crate) fn renders_live(&self) -> bool {
+        self.live.is_some_and(|version| version >= LIVE_VERSION)
+    }
+
     pub(crate) fn subscription(&self) -> Result<Subscription, PushError> {
         if self.endpoint.len() > MAX_ENDPOINT_BYTES {
             return Err(PushError::EndpointTooLong);
@@ -195,11 +211,28 @@ impl Topic {
     }
 }
 
+/// How soon the push service should wake the device for a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Urgency {
+    Normal,
+    High,
+}
+
+impl Urgency {
+    fn header(self) -> &'static str {
+        match self {
+            Self::Normal => URGENCY_NORMAL,
+            Self::High => URGENCY_HIGH,
+        }
+    }
+}
+
 pub(crate) struct Message<'a> {
     pub payload: &'a [u8],
     /// How long the push service keeps the message for an offline device.
     pub ttl: Duration,
     pub topic: Option<Topic>,
+    pub urgency: Urgency,
 }
 
 /// What the push service did with a message.
@@ -356,7 +389,7 @@ fn request(
     let request = client
         .post(endpoint.clone())
         .header(TTL, message.ttl.as_secs())
-        .header(URGENCY, URGENCY_HIGH)
+        .header(URGENCY, message.urgency.header())
         .header(CONTENT_ENCODING, AES128GCM)
         .header(CONTENT_TYPE, OCTET_STREAM)
         .header(AUTHORIZATION, authorization)
@@ -418,14 +451,15 @@ mod tests {
     use http::{Method, StatusCode};
     use jiff::Timestamp;
     use reqwest::Client;
+    use serde_json::json;
     use test_case::test_case;
     use url::Url;
 
     use super::encryption::tests::{UA_PUBLIC, UNCOMPRESSED_POINT};
     use super::{
-        AES128GCM, AUTH_BYTES, Delivery, MAX_RETRY_AFTER, Message, OCTET_STREAM, PUBLIC_KEY_BYTES,
-        PushError, Subscription, TOPIC, TTL, Topic, URGENCY, URGENCY_HIGH, delivery, request,
-        undelivered,
+        AES128GCM, AUTH_BYTES, Delivery, LIVE_VERSION, MAX_RETRY_AFTER, Message, OCTET_STREAM,
+        PUBLIC_KEY_BYTES, PushError, Registration, Subscription, TOPIC, TTL, Topic, URGENCY,
+        URGENCY_HIGH, URGENCY_NORMAL, Urgency, delivery, request, undelivered,
     };
 
     const ENDPOINT: &str = "https://updates.push.services.mozilla.com/wpush/v2/gAAAA";
@@ -454,6 +488,12 @@ mod tests {
     const COMPRESSED_POINT_TAG: u8 = 0x03;
     const COORDINATE_FILL: u8 = 1;
     const GARBLED: &str = "not base64!";
+    const ENDPOINT_FIELD: &str = "endpoint";
+    const P256DH_FIELD: &str = "p256dh";
+    const AUTH_FIELD: &str = "auth";
+    const KIND_FIELD: &str = "kind";
+    const LIVE_FIELD: &str = "live";
+    const UNIFIED_PUSH: &str = "unifiedpush";
 
     fn point() -> Vec<u8> {
         URL_SAFE_NO_PAD.decode(UA_PUBLIC).unwrap()
@@ -517,12 +557,14 @@ mod tests {
         assert!(!shown.contains(CAPABILITY), "{shown}");
     }
 
-    #[test]
-    fn push_request_carries_the_web_push_headers() {
+    #[test_case(Urgency::High, URGENCY_HIGH ; "high")]
+    #[test_case(Urgency::Normal, URGENCY_NORMAL ; "normal")]
+    fn push_request_carries_the_web_push_headers(urgency: Urgency, header: &str) {
         let message = Message {
             payload: PAYLOAD,
             ttl: Duration::from_secs(TTL_SECONDS),
             topic: Some(Topic::of(SESSION)),
+            urgency,
         };
         let endpoint = Url::parse(ENDPOINT).unwrap();
 
@@ -541,12 +583,33 @@ mod tests {
         assert_eq!(built.method(), Method::POST);
         assert_eq!(built.url(), &endpoint);
         assert_eq!(headers[TTL], TTL_SECONDS.to_string().as_str());
-        assert_eq!(headers[URGENCY], URGENCY_HIGH);
+        assert_eq!(headers[URGENCY], header);
         assert_eq!(headers[CONTENT_ENCODING], AES128GCM);
         assert_eq!(headers[CONTENT_TYPE], OCTET_STREAM);
         assert_eq!(headers[AUTHORIZATION], VAPID_HEADER);
         assert_eq!(topic.len(), BASE64URL_TOPIC_CHARS);
         assert!(URL_SAFE_NO_PAD.decode(topic).is_ok());
+    }
+
+    #[test_case(None, false ; "older_app")]
+    #[test_case(Some(0), false ; "no_live_schema")]
+    #[test_case(Some(LIVE_VERSION), true ; "current_schema")]
+    #[test_case(Some(LIVE_VERSION + 1), true ; "newer_app")]
+    fn registration_names_the_live_schema_it_renders(live: Option<u32>, renders: bool) {
+        let mut sent = json!({
+            ENDPOINT_FIELD: ENDPOINT,
+            P256DH_FIELD: URL_SAFE_NO_PAD.encode(point()),
+            AUTH_FIELD: URL_SAFE_NO_PAD.encode(AUTH),
+            KIND_FIELD: UNIFIED_PUSH,
+        });
+        if let Some(live) = live {
+            sent[LIVE_FIELD] = json!(live);
+        }
+
+        let registration: Registration = serde_json::from_value(sent.clone()).unwrap();
+
+        assert_eq!(registration.renders_live(), renders);
+        assert_eq!(serde_json::to_value(&registration).unwrap(), sent);
     }
 
     #[test_case(URL_SAFE_NO_PAD.encode(point()), URL_SAFE_NO_PAD.encode(AUTH) ; "unpadded")]

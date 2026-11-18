@@ -117,7 +117,7 @@ use node::{LocalNode, Node, NodeState, Nodes, SELF_PREFIX};
 #[cfg(not(feature = "web-ui"))]
 use placeholder::web_ui_build;
 use projects::{Changing, WORKTREE_LIFETIME};
-use push::Notifier;
+use push::{Live, LiveNotifier, Notifier, Timing};
 use routes::{AppState, ServerInfo};
 use take_over::TakeOvers;
 
@@ -627,6 +627,13 @@ impl Server {
             .enable_all()
             .build()?;
         let take_overs = TakeOvers::new(status.terminals());
+        let live = Arc::new(Live::new(
+            status.clone(),
+            links.as_ref().ok().cloned(),
+            state_dir.clone(),
+            Timing::STANDARD,
+            Timestamp::now,
+        ));
         let (serving, signals, events) = {
             let _context = runtime.enter();
             let events = EventHub::start(
@@ -648,6 +655,12 @@ impl Server {
                     links: links.as_ref().ok().cloned(),
                     state_dir: state_dir.clone(),
                 }
+                .start(stop.clone());
+                LiveNotifier::new(
+                    Arc::clone(&live),
+                    Arc::clone(push),
+                    Arc::clone(auth.devices()),
+                )
                 .start(stop.clone());
             }
             let serving = Serving {
@@ -707,6 +720,7 @@ impl Server {
             listens_beyond_loopback,
             connect: Arc::clone(&connect),
             push,
+            live,
             accounts,
         });
         connect.serve(router.clone(), stop.clone(), runtime.handle().clone());

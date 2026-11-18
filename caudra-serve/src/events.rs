@@ -126,6 +126,11 @@ fn listed(mut subagents: Vec<PaneSubagent>) -> (Vec<PaneSubagent>, usize) {
 }
 
 impl Activity {
+    /// The subagents and shells still running, in the turn or after it.
+    pub(crate) fn background(&self) -> usize {
+        self.subagents.len() + self.more + self.shells
+    }
+
     /// `state`, with the first [`MAX_LISTED_SUBAGENTS`] of `subagents`
     /// listed under names cut to what a peer may list, and the rest counted.
     pub fn new(state: PaneState, subagents: Vec<PaneSubagent>, shells: usize) -> Self {
@@ -182,18 +187,24 @@ struct Feed {
     terminals: Arc<dyn TerminalSessions>,
 }
 
-/// Wakes the event streams and the push notifier each on its own, so
-/// neither takes the other's wake-up.
+/// Wakes the event streams, the push notifier and the live notifier each on
+/// its own, so none takes another's wake-up.
 #[derive(Default)]
 pub(crate) struct Changes {
     streams: Notify,
     alerts: Notify,
+    live: Notify,
 }
 
 impl Changes {
     pub(crate) fn notify_one(&self) {
         self.streams.notify_one();
         self.alerts.notify_one();
+        self.live.notify_one();
+    }
+
+    pub(crate) async fn live(&self) {
+        self.live.notified().await;
     }
 
     pub(crate) async fn streams(&self) {
@@ -216,6 +227,8 @@ pub(crate) struct Transition {
     pub session: SessionId,
     pub before: PaneState,
     pub now: PaneState,
+    /// The subagents and shells running as it moved.
+    pub background: usize,
 }
 
 impl StatusFeed {
@@ -232,6 +245,7 @@ impl StatusFeed {
     /// change on, so a host may call it under its own locks.
     pub fn hosted(&self, session: SessionId, activity: Activity) {
         let now = activity.state;
+        let background = activity.background();
         let before = self
             .hosted_sessions()
             .insert(
@@ -251,6 +265,7 @@ impl StatusFeed {
                 session,
                 before,
                 now,
+                background,
             });
         }
         self.0.changed.notify_one();
@@ -274,6 +289,11 @@ impl StatusFeed {
     /// Wakes as a session the server hosts changes, for the push notifier.
     pub(crate) async fn alerted(&self) {
         self.0.changed.alerts().await;
+    }
+
+    /// Wakes as a session the server hosts changes, for the live notifier.
+    pub(crate) async fn live_changed(&self) {
+        self.0.changed.live().await;
     }
 
     /// Every state change of a hosted session since the last call, oldest

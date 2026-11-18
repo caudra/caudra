@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fs;
+use std::iter;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,6 +15,7 @@ use axum::body::{Body, to_bytes};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_config::PushConfig;
+use caudra_link::todos::{TodoState, TodoSummary};
 use caudra_storage::id::SessionId;
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
@@ -34,21 +36,28 @@ use tokio::net::TcpListener;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
 
 use super::api::{
-    NOT_A_DEVICE, PUSH_DISABLED, PUSH_UNAVAILABLE, PushOff, SELF_PUSH_PATH,
-    UNREADABLE_SUBSCRIPTION, VAPID_PATH,
+    FOLLOW_PATH, FOLLOWS_PATH, NEWER_FOLLOW, NOT_A_DEVICE, PUSH_DISABLED, PUSH_UNAVAILABLE,
+    PushOff, SELF_PUSH_PATH, TOO_MANY_FOLLOWS, UNKNOWN_SESSION, UNREADABLE_SUBSCRIPTION,
+    VAPID_PATH,
 };
 use super::encryption::tests::{UNCOMPRESSED_POINT, open};
 use super::encryption::{AUTH_BYTES, PUBLIC_KEY_BYTES};
+use super::follows::{FollowKey, MAX_FOLLOWS, Timing};
+use super::live::{LIVE_KIND, LIVE_TTL, topic};
 use super::triggers::{
-    APP_URL_PREFIX, FINISHED_BODY, KEEP_FOR, PERMISSION_BODY, SESSION_SEGMENT, UNTITLED,
+    APP_URL_PREFIX, FINISHED_BODY, KEEP_FOR, PERMISSION_BODY, RATE_BURST, SESSION_SEGMENT, UNTITLED,
 };
 use super::vapid::KEY_DIRECTORY;
-use super::{AES128GCM, TOPIC, TTL, URGENCY, URGENCY_HIGH};
+use super::{
+    AES128GCM, Live, LiveNotifier, Registration, TOPIC, TTL, Topic, URGENCY, URGENCY_HIGH,
+    URGENCY_NORMAL, WebPush,
+};
 use crate::Access;
 use crate::connect::provider;
-use crate::devices::DEVICES_PATH;
+use crate::devices::{DEVICES_PATH, DeviceId};
 use crate::events::{Activity, StatusFeed};
 use crate::instance::SERVE_DIRECTORY;
 use crate::node::SELF_NODE;
@@ -82,6 +91,7 @@ const TITLE_FIELD: &str = "title";
 const BODY_FIELD: &str = "body";
 const URL_FIELD: &str = "url";
 const PERMISSION: PaneState = PaneState::Blocked(Some(BlockKind::Permission));
+const PERMISSION_REASON: &str = "permission";
 const NO_PUSH: &str = "the push service received nothing";
 const NEVER_FORGOTTEN: &str = "the gone subscription was kept";
 const JSON_CONTENT_TYPE: &str = "application/json";
@@ -89,6 +99,38 @@ const REASON_FIELD: &str = "reason";
 const MESSAGE_FIELD: &str = "message";
 const DISABLED_REASON: &str = "disabled";
 const UNAVAILABLE_REASON: &str = "unavailable";
+const LIVE_FIELD: &str = "live";
+const LIVE_SCHEMA: u32 = 1;
+const KIND_OF_PUSH: &str = "kind";
+const GENERATION_FIELD: &str = "generation";
+const GEN_FIELD: &str = "gen";
+const REV_FIELD: &str = "rev";
+const STATE_FIELD: &str = "state";
+const REASON_OF_BLOCK: &str = "reason";
+const EXPIRES_FIELD: &str = "expires";
+const SHELLS_FIELD: &str = "shells";
+const TODOS_FIELD: &str = "todos";
+const DONE_FIELD: &str = "done";
+const FOLLOWS_FIELD: &str = "follows";
+const NODE_FIELD: &str = "node";
+const SESSION_FIELD: &str = "session";
+const WORKING: &str = "working";
+const BLOCKED: &str = "blocked";
+const ENDED: &str = "ended";
+const NODE_PLACEHOLDER: &str = "{node}";
+const SESSION_PLACEHOLDER: &str = "{session}";
+const LINKED_NODE: &str = "laptop";
+const GENERATION_QUERY: &str = "generation";
+const NOW_SECONDS: i64 = 1_795_000_000;
+const NOW_MILLIS: u64 = 1_795_000_000_000;
+const TODO_TEXT: &str = "step";
+const TODOS: usize = 3;
+/// Every change is sent at once, and a turn ends soon after it rests.
+const FAST: Timing = Timing {
+    spacing: Duration::ZERO,
+    end_grace: Duration::from_millis(50),
+    ..Timing::STANDARD
+};
 
 /// A push as the service received it.
 pub(super) struct Received {
@@ -218,6 +260,13 @@ impl Subscriber {
             &URL_SAFE_NO_PAD.encode(&self.public),
             UNIFIED_PUSH,
         )
+    }
+
+    /// A registration whose app renders the live card.
+    fn live_registration(&self, endpoint: &str) -> Value {
+        let mut registration = self.registration(endpoint);
+        registration[LIVE_FIELD] = json!(LIVE_SCHEMA);
+        registration
     }
 
     /// The payload of `pushed`, as the app reads it.
@@ -420,6 +469,9 @@ fn push_vapid_key_is_an_uncompressed_point() {
 #[test_case(Method::GET, VAPID_PATH, PushOff::Disabled ; "vapid_disabled")]
 #[test_case(Method::PUT, SELF_PUSH_PATH, PushOff::Disabled ; "subscribe_disabled")]
 #[test_case(Method::DELETE, SELF_PUSH_PATH, PushOff::Disabled ; "unsubscribe_disabled")]
+#[test_case(Method::GET, FOLLOWS_PATH, PushOff::Disabled ; "follows_disabled")]
+#[test_case(Method::PUT, FOLLOW_PATH, PushOff::Disabled ; "follow_disabled")]
+#[test_case(Method::DELETE, FOLLOW_PATH, PushOff::Disabled ; "unfollow_disabled")]
 #[test_case(Method::GET, VAPID_PATH, PushOff::Unavailable ; "vapid_unavailable")]
 #[test_case(Method::PUT, SELF_PUSH_PATH, PushOff::Unavailable ; "subscribe_unavailable")]
 #[test_case(Method::DELETE, SELF_PUSH_PATH, PushOff::Unavailable ; "unsubscribe_unavailable")]
@@ -464,4 +516,301 @@ fn push_routes_answer_off(method: Method, path: &str, off: PushOff) {
     if matches!(off, PushOff::Disabled) {
         assert!(!keys.exists());
     }
+}
+
+fn fixed_clock() -> Timestamp {
+    Timestamp::from_second(NOW_SECONDS).unwrap()
+}
+
+fn follow_path(node: &str, session: SessionId) -> String {
+    FOLLOW_PATH
+        .replace(NODE_PLACEHOLDER, node)
+        .replace(SESSION_PLACEHOLDER, &session.to_string())
+}
+
+fn follow(server: &TestServer, token: &str, node: &str, session: SessionId) -> (StatusCode, Value) {
+    let reply = server.send(Method::PUT, &follow_path(node, session), |request| {
+        request.bearer_auth(token)
+    });
+    let body = serde_json::from_str(&reply.body).unwrap_or(Value::String(reply.body));
+    (reply.status, body)
+}
+
+fn followed(server: &TestServer, token: &str) -> Value {
+    let reply = server.send(Method::GET, FOLLOWS_PATH, |request| {
+        request.bearer_auth(token)
+    });
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    serde_json::from_str::<Value>(&reply.body).unwrap()[FOLLOWS_FIELD].clone()
+}
+
+fn todos(done: usize) -> TodoSummary {
+    let states: Vec<TodoState> = (0..TODOS)
+        .map(|index| {
+            if index < done {
+                TodoState::Completed
+            } else {
+                TodoState::Pending
+            }
+        })
+        .collect();
+    TodoSummary::of(&states, |state| (TODO_TEXT, *state))
+}
+
+fn doing(status: &StatusFeed, session: SessionId, state: PaneState, shells: usize, done: usize) {
+    status.hosted(
+        session,
+        Activity {
+            todos: Some(todos(done)),
+            ..Activity::new(state, Vec::new(), shells)
+        },
+    );
+}
+
+/// A live notifier on its own follows, paced by [`FAST`] and dated by
+/// [`fixed_clock`], pushing to `service`.
+fn live_notifier(
+    server: &TestServer,
+    service: &PushService,
+    feed: &StatusFeed,
+    stop: &CancellationToken,
+) -> (Arc<Live>, Runtime) {
+    let live = Arc::new(Live::new(
+        feed.clone(),
+        None,
+        server.state_dir.clone(),
+        FAST,
+        fixed_clock,
+    ));
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let push = WebPush::local(server.state_dir.persistent_path(), service.roots.clone()).unwrap();
+    let _context = runtime.enter();
+    LiveNotifier::new(
+        Arc::clone(&live),
+        Arc::new(push),
+        Arc::clone(server.server.auth.devices()),
+    )
+    .start(stop.clone());
+    (live, runtime)
+}
+
+/// Gives device `device` a fresh subscription, as each can open one push.
+fn resubscribe(server: &TestServer, device: &DeviceId, endpoint: &str) -> Subscriber {
+    let subscriber = Subscriber::new();
+    let registration: Registration =
+        serde_json::from_value(subscriber.live_registration(endpoint)).unwrap();
+    assert!(
+        server
+            .server
+            .auth
+            .devices()
+            .set_push(device, Some(registration), Timestamp::now())
+            .unwrap()
+    );
+    subscriber
+}
+
+#[test]
+fn live_push_follows_a_turn_to_its_end() {
+    let service = PushService::start(Vec::new());
+    let server = TestServer::start_with_access(service.access());
+    let token = server.device_token();
+    let device = DeviceId::try_from(server.device_id(&token)).unwrap();
+    let feed = no_status();
+    let stop = CancellationToken::new();
+    let (live, _runtime) = live_notifier(&server, &service, &feed, &stop);
+    let session = SessionId::generate();
+    let subscriber = resubscribe(&server, &device, &service.endpoint);
+    doing(&feed, session, PaneState::Idle, 0, 0);
+    let generation = live
+        .follow(FollowKey {
+            device: device.clone(),
+            node: SELF_NODE.to_owned(),
+            session,
+        })
+        .unwrap();
+
+    doing(&feed, session, PaneState::Working, 1, 0);
+    let first = service.received.recv_timeout(WAIT).expect(NO_PUSH);
+    let started = subscriber.read(&first);
+    let subscriber = resubscribe(&server, &device, &service.endpoint);
+    doing(&feed, session, PERMISSION, 1, 1);
+    let second = service.received.recv_timeout(WAIT).expect(NO_PUSH);
+    let progressed = subscriber.read(&second);
+    let subscriber = resubscribe(&server, &device, &service.endpoint);
+    doing(&feed, session, PaneState::Idle, 0, TODOS);
+    let last = service.received.recv_timeout(WAIT).expect(NO_PUSH);
+    let ended = subscriber.read(&last);
+
+    let live_topic = topic(SELF_NODE, session);
+    for (pushed, urgency) in [
+        (&first, URGENCY_HIGH),
+        (&second, URGENCY_NORMAL),
+        (&last, URGENCY_HIGH),
+    ] {
+        assert_eq!(pushed.headers[TTL], LIVE_TTL.as_secs().to_string().as_str());
+        assert_eq!(pushed.headers[URGENCY], urgency);
+        assert_eq!(pushed.headers[TOPIC], live_topic.0.as_str());
+    }
+    assert_ne!(live_topic, Topic::of(&session.to_string()));
+    assert_eq!(started[KIND_OF_PUSH], LIVE_KIND);
+    assert_eq!(started[GEN_FIELD], generation);
+    assert_eq!(started[REV_FIELD], NOW_MILLIS);
+    assert_eq!(
+        started[EXPIRES_FIELD],
+        NOW_SECONDS + i64::try_from(FAST.lease.as_secs()).unwrap()
+    );
+    assert_eq!(started[STATE_FIELD], WORKING);
+    assert_eq!(started[SHELLS_FIELD], 1);
+    assert_eq!(started[TITLE_FIELD], UNTITLED);
+    assert_eq!(started[TODOS_FIELD][DONE_FIELD], 0);
+    assert_eq!(progressed[REV_FIELD], NOW_MILLIS + 1);
+    assert_eq!(progressed[STATE_FIELD], BLOCKED);
+    assert_eq!(progressed[REASON_OF_BLOCK], PERMISSION_REASON);
+    assert_eq!(progressed[TODOS_FIELD][DONE_FIELD], 1);
+    assert_eq!(ended[STATE_FIELD], ENDED);
+    assert_eq!(ended[GEN_FIELD], generation);
+    assert_eq!(ended[TODOS_FIELD][DONE_FIELD], TODOS);
+    assert!(live.followed(&device).is_empty());
+    stop.cancel();
+}
+
+#[test]
+fn live_pushes_leave_the_alert_budget_alone() {
+    let service = PushService::start(Vec::new());
+    let status = no_status();
+    let sessions = [SessionId::generate(), SessionId::generate()];
+    for session in sessions {
+        doing(&status, session, PaneState::Working, 0, 0);
+    }
+    let server = TestServer::start_with_access_and_status(service.access(), status.clone());
+    let token = server.device_token();
+    let device = DeviceId::try_from(server.device_id(&token)).unwrap();
+    let stop = CancellationToken::new();
+    let (live, _runtime) = live_notifier(&server, &service, &status, &stop);
+    let subscriber = Subscriber::new();
+    subscribe(
+        &server,
+        &token,
+        &subscriber.live_registration(&service.endpoint),
+    );
+    for session in sessions {
+        live.follow(FollowKey {
+            device: device.clone(),
+            node: SELF_NODE.to_owned(),
+            session,
+        })
+        .unwrap();
+    }
+
+    for shells in 1..=RATE_BURST + 1 {
+        for session in sessions {
+            doing(&status, session, PaneState::Working, shells, 0);
+            let pushed = service.received.recv_timeout(WAIT).expect(NO_PUSH);
+            assert_eq!(pushed.headers[TTL], LIVE_TTL.as_secs().to_string().as_str());
+        }
+    }
+    doing(&status, sessions[0], PERMISSION, 0, 0);
+
+    let alert = iter::from_fn(|| service.received.recv_timeout(WAIT).ok())
+        .find(|pushed| pushed.headers[TTL] == KEEP_FOR.as_secs().to_string().as_str())
+        .expect(NO_PUSH);
+    assert_eq!(subscriber.read(&alert)[BODY_FIELD], PERMISSION_BODY);
+    stop.cancel();
+}
+
+#[test]
+fn follow_api_follows_a_known_session_and_unfollows_by_generation() {
+    let service = PushService::start(Vec::new());
+    let status = no_status();
+    let session = SessionId::generate();
+    doing(&status, session, PaneState::Idle, 0, 0);
+    let server = TestServer::start_with_access_and_status(service.access(), status);
+    let token = server.device_token();
+
+    let (unknown, said) = follow(&server, &token, SELF_NODE, SessionId::generate());
+    let (unlinked, _) = follow(&server, &token, LINKED_NODE, session);
+    let (first, older) = follow(&server, &token, SELF_NODE, session);
+    let (again, newer) = follow(&server, &token, SELF_NODE, session);
+    let listed = followed(&server, &token);
+    let unfollow = |generation: &Value| {
+        let path = format!(
+            "{}?{GENERATION_QUERY}={generation}",
+            follow_path(SELF_NODE, session)
+        );
+        server.send(Method::DELETE, &path, |request| request.bearer_auth(&token))
+    };
+    let stale = unfollow(&older[GENERATION_FIELD]);
+    let current = unfollow(&newer[GENERATION_FIELD]);
+
+    assert_eq!(unknown, StatusCode::NOT_FOUND);
+    assert_eq!(said, UNKNOWN_SESSION);
+    assert_eq!(unlinked, StatusCode::NOT_FOUND);
+    assert_eq!(first, StatusCode::OK);
+    assert_eq!(again, StatusCode::OK);
+    assert!(newer[GENERATION_FIELD].as_u64() > older[GENERATION_FIELD].as_u64());
+    assert_eq!(
+        listed,
+        json!([{
+            NODE_FIELD: SELF_NODE,
+            SESSION_FIELD: session.to_string(),
+            GENERATION_FIELD: newer[GENERATION_FIELD],
+        }])
+    );
+    assert_eq!(stale.status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(stale.body, NEWER_FOLLOW);
+    assert_eq!(current.status, StatusCode::NO_CONTENT);
+    assert_eq!(followed(&server, &token), json!([]));
+}
+
+#[test]
+fn follow_api_holds_a_device_to_its_follows() {
+    let service = PushService::start(Vec::new());
+    let status = no_status();
+    let sessions: Vec<SessionId> = (0..=MAX_FOLLOWS).map(|_| SessionId::generate()).collect();
+    for &session in &sessions {
+        doing(&status, session, PaneState::Idle, 0, 0);
+    }
+    let server = TestServer::start_with_access_and_status(service.access(), status);
+    let token = server.device_token();
+    let other = server.device_token();
+
+    for &session in &sessions[..MAX_FOLLOWS] {
+        assert_eq!(
+            follow(&server, &token, SELF_NODE, session).0,
+            StatusCode::OK
+        );
+    }
+    let (refused, said) = follow(&server, &token, SELF_NODE, sessions[MAX_FOLLOWS]);
+    let (elsewhere, _) = follow(&server, &other, SELF_NODE, sessions[MAX_FOLLOWS]);
+
+    assert_eq!(refused, StatusCode::CONFLICT);
+    assert_eq!(said[REASON_FIELD], TOO_MANY_FOLLOWS);
+    assert_eq!(elsewhere, StatusCode::OK);
+    assert_eq!(followed(&server, &other).as_array().unwrap().len(), 1);
+}
+
+#[test_case(Method::PUT ; "follow")]
+#[test_case(Method::GET ; "list")]
+#[test_case(Method::DELETE ; "unfollow")]
+fn follow_api_needs_a_device(method: Method) {
+    let service = PushService::start(Vec::new());
+    let status = no_status();
+    let session = SessionId::generate();
+    doing(&status, session, PaneState::Idle, 0, 0);
+    let server = TestServer::start_with_access_and_status(service.access(), status);
+    let secret = server.server.secret().expose().to_owned();
+    let path = match method {
+        Method::GET => FOLLOWS_PATH.to_owned(),
+        _ => follow_path(SELF_NODE, session),
+    };
+
+    let reply = server.send(method, &path, |request| request.bearer_auth(secret));
+
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(reply.body, NOT_A_DEVICE);
 }

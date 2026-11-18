@@ -53,6 +53,8 @@ The server sends a notification when a session it runs, or a session of a [linke
 - Finishes its turn
 - Stops with an error
 
+When a turn ends while subagents or shell commands still run in the background, the finished notification waits until the last of them ends. If a new turn starts first, that turn's own end sends it.
+
 The notification's title is the session's title. Tapping it opens that session's chat. The server sends none to a phone while the app is open and connected to it.
 
 A device gets at most 6 notifications a minute, and the server drops the rest. When the push service answers that it is busy or failing, the server tries up to 4 times, waiting 5, 10, and then 20 seconds between tries, or as long as the push service asks, up to 1 hour. The push service keeps an undelivered notification for 1 day. A newer notification for the same session replaces one the phone has not received yet.
