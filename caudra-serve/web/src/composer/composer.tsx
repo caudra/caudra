@@ -52,7 +52,7 @@ import { QueueTray, type TrayHandle } from "#web/composer/queue-tray"
 import { SendButton, SendHints } from "#web/composer/send-button"
 import { SEND_DELIVERY, sendActionOf, type SendAction } from "@/composer/send-keys"
 import { Pickers } from "#web/composer/pickers"
-import { pendingMode, pendingModeText } from "#web/controls/model"
+import { pendingMode, pendingModeText } from "@/controls/model"
 import { ForkWarning } from "#web/sessions/fork-button"
 import {
   completeDraft,

@@ -1,35 +1,14 @@
-import { useCallback, useState, type ReactNode } from "react"
+import { useState, type ReactNode } from "react"
 
 import { EFFORT_OPTION, MODEL_OPTION } from "@/acp/wire"
-import { failure, optionChoices } from "#web/controls/model"
+import { optionChoices, SWITCHED_TEXT } from "@/controls/model"
+import { useControl, type Said } from "@/headless/use-control"
 import { Button } from "#web/components/ui/button"
 import { controlsOf, useApp } from "@/store"
 
-export const SWITCHED_TEXT = "Switched. The next request uses it."
 export const RETRYING_NOW_TEXT = "Retrying now."
 const KEEP = ""
 const MS_PER_SECOND = 1000
-
-type Said = { text: string; failed: boolean } | null
-
-/** Runs one control at a time and keeps what it said: its result, or the
- * owner's refusal in its own words. */
-export function useControl() {
-  const [said, setSaid] = useState<Said>(null)
-  const [pending, setPending] = useState(false)
-  const run = useCallback(async (action: () => Promise<string | null>) => {
-    setPending(true)
-    try {
-      const text = await action()
-      setSaid(text === null ? null : { text, failed: false })
-    } catch (error) {
-      setSaid({ text: failure(error), failed: true })
-    } finally {
-      setPending(false)
-    }
-  }, [])
-  return { said, pending, run }
-}
 
 export function SaidLine({ said }: { said: Said }) {
   if (said === null) return null

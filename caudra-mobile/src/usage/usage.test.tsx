@@ -10,7 +10,7 @@ import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { StoreContext } from "@/store"
 import UsageScreen from "~/app/usage"
 import { quietStore } from "~/test/quiet-store"
-import { UsageGauge } from "~/usage/gauge"
+import { UsageChip, usageLabel } from "~/usage/gauge"
 
 const SESSION = "chat"
 const NOW = new Date("2026-11-18T13:00:00Z")
@@ -84,15 +84,22 @@ test("an older server explains why account usage is missing", async () => {
   expect(screen.getByRole("alert")).toHaveTextContent("This server is too old for account usage. Update Caudra on the computer.")
 })
 
-test("the gauge opens Usage for its session at the lowest known quota", async () => {
+test("the usage chip opens Usage for its session at the lowest known quota", async () => {
   const { store } = setup()
-  await render(<StoreContext value={store}><UsageGauge sessionId={SESSION} /></StoreContext>)
-  await fireEvent.press(screen.getByRole("button", { name: "Usage: Anthropic, 12% left" }))
+  await render(<StoreContext value={store}><UsageChip sessionId={SESSION} /></StoreContext>)
+  await fireEvent.press(await screen.findByRole("button", { name: usageLabel(null, { name: "Anthropic", left: 12 }) }))
   expect(router.push).toHaveBeenCalledWith({ pathname: "/usage", params: { session: SESSION } })
 })
 
-test.each([["unqualified", SELF_NODE], ["other/model", SELF_NODE], ["anthropic/model", LINKED]] as const)("the gauge hides for %s on %s", async (model, node) => {
+test("the usage chip shows how full the context is beside the quota", async () => {
+  const { store } = setup()
+  store.setState({ sessions: { [SESSION]: { ...store.getState().sessions[SESSION]!, usage: { used: 50_000, size: 200_000 } } } })
+  await render(<StoreContext value={store}><UsageChip sessionId={SESSION} /></StoreContext>)
+  expect(await screen.findByRole("button", { name: usageLabel(25, { name: "Anthropic", left: 12 }) })).toHaveTextContent("25% · 12% left")
+})
+
+test.each([["unqualified", SELF_NODE], ["other/model", SELF_NODE], ["anthropic/model", LINKED]] as const)("the usage chip hides for %s on %s without context usage", async (model, node) => {
   const { store } = setup(model, node)
-  await render(<StoreContext value={store}><UsageGauge sessionId={SESSION} /></StoreContext>)
+  await render(<StoreContext value={store}><UsageChip sessionId={SESSION} /></StoreContext>)
   expect(screen.queryByRole("button")).toBeNull()
 })

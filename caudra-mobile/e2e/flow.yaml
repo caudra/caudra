@@ -2,5 +2,6 @@ appId: ${APP_ID}
 ---
 - runFlow: pairing.yaml
 - runFlow: chat.yaml
+- runFlow: controls.yaml
 - runFlow: permission.yaml
 - runFlow: push-tap.yaml

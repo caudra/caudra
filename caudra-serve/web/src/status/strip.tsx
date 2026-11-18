@@ -1,5 +1,6 @@
 import { memo, useLayoutEffect, useRef, type ReactNode } from "react"
 
+import { contextPercent } from "@/accounts/usage"
 import { Clock } from "#web/chat/clock-leaf"
 import { NO_PREFILL } from "@/chat/prefill"
 import type { Todo } from "@/chat/todos/model"
@@ -17,15 +18,10 @@ import "#web/status/strip.css"
 
 export const USAGE_DETAILS = "Session usage"
 export const UNPRICED_TURNS = "Some turns have no reported price."
-const PERCENT = 100
 /** The turn waits on the reader, whose ask the strip names rather than a prefill. */
 const WAITING: ActivityKind = "waiting"
 
 type Usage = ChatSession["usage"]
-
-export function contextPercent(usage: NonNullable<Usage>): number {
-  return usage.size > 0 ? Math.min(PERCENT, Math.round((usage.used / usage.size) * PERCENT)) : 0
-}
 
 /** How full the context window is, as a bar and a share. */
 export function Gauge({ usage }: { usage: NonNullable<Usage> }) {

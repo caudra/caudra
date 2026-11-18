@@ -73,7 +73,7 @@ import {
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from "#web/components/ui/dropdown-menu"
-import { selectedMode } from "#web/controls/model"
+import { selectedMode } from "@/controls/model"
 import { Sheet, SheetContent, SheetTitle } from "#web/components/ui/sheet"
 import { useSmallScreen } from "#web/hooks/use-mobile"
 import { isTextField } from "#web/lib/soft-keyboard"

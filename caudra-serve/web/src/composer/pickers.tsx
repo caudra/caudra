@@ -6,6 +6,7 @@ import { modelGroups } from "@/composer/catalog"
 
 import { omittedCount } from "@/acp/meta"
 import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
+import { CHOOSE_MODEL, NO_MATCHING_MODELS, SEARCH_MODELS, SETTINGS_NOTE } from "@/controls/model"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
@@ -121,12 +122,12 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
       </DialogTrigger>
       <DialogContent className="max-h-[85dvh]">
         <DialogHeader>
-          <DialogTitle>Choose a model</DialogTitle>
+          <DialogTitle>{CHOOSE_MODEL}</DialogTitle>
           <DialogDescription>Models available on this server.</DialogDescription>
         </DialogHeader>
         <Input
-          aria-label="Search models"
-          placeholder="Search models…"
+          aria-label={SEARCH_MODELS}
+          placeholder={`${SEARCH_MODELS}…`}
           value={search}
           onChange={(event) => setSearch(event.target.value)}
           className="shrink-0"
@@ -174,7 +175,7 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
                 </ul>
               </li>
             ))}
-            {groups.length === 0 && <li className="p-3 text-sm text-muted-foreground">No matching models.</li>}
+            {groups.length === 0 && <li className="p-3 text-sm text-muted-foreground">{NO_MATCHING_MODELS}</li>}
           </ul>
         </DialogBody>
       </DialogContent>
@@ -225,7 +226,7 @@ export function Pickers({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Session settings</DialogTitle>
-            <DialogDescription>Changes apply to the next prompt.</DialogDescription>
+            <DialogDescription>{SETTINGS_NOTE}</DialogDescription>
           </DialogHeader>
           <DialogBody className="flex flex-col gap-3">
             <Options sessionId={sessionId} options={options} ready={ready} />

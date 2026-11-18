@@ -7,8 +7,8 @@ import { newTerminalRefusal, StoreContext, useApp } from "@/store"
 import { changesHref, terminalHref } from "~/navigation/routes"
 import { nativeNotifier } from "~/servers/notifier"
 import { runningShell, startedShell } from "~/terminal/pick"
+import { icons } from "~/ui/icons"
 import { HeaderAction } from "~/workbench/header-action"
-import { UsageGauge } from "~/usage/gauge"
 
 const CHANGES = "Changes"
 const TERMINAL = "Terminal"
@@ -45,9 +45,8 @@ export function ChatActions({ sessionId, tint }: { sessionId: string; tint: Colo
 
   return (
     <View className="flex-row">
-      <UsageGauge sessionId={sessionId} tint={tint} />
-      <HeaderAction testID="chat-changes" label={CHANGES} tint={tint} onPress={() => router.push(changesHref(node, sessionId))} />
-      {shellCwd !== null && <HeaderAction testID="chat-terminal" label={TERMINAL} tint={tint} disabled={starting} onPress={() => void showShell(shellCwd)} />}
+      <HeaderAction testID="chat-changes" label={CHANGES} icon={icons.changes} tint={tint} onPress={() => router.push(changesHref(node, sessionId))} />
+      {shellCwd !== null && <HeaderAction testID="chat-terminal" label={TERMINAL} icon={icons.terminal} tint={tint} disabled={starting} onPress={() => void showShell(shellCwd)} />}
     </View>
   )
 }

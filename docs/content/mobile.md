@@ -39,6 +39,7 @@ If the secure connection fails after you turn on Connect, allow a few minutes fo
 
 ### Move a session from the computer
 
+- **Session controls.** A row of buttons above the message box shows the model, effort, Plan or Build, and the permission mode. Each opens a sheet of choices, and a choice applies to the next prompt. While a turn runs, a new model or effort also applies to the running turn's next request. The **Goal** button sets, replaces, or clears the session's goal and shows its status. The **Autopilot** button turns autopilot on or off. The row shows only the controls the session offers. Scroll it sideways when it holds more buttons than fit.
 A session that a TUI on the computer holds open takes no prompts on the phone. Above the composer, a note names the holder and its process, such as `Open in a TUI (pid 1234)`. On Linux and macOS, the note offers two moves to the server:
 
 - **Move to server** asks the TUI to let go once its current turn ends. The app shows the wait.
@@ -50,7 +51,7 @@ Sessions of a TUI [linked](/docs/serve/#link-a-tui) to the server need no move. 
 
 ### Usage
 
-Open **Usage** in **Settings** to see each account's quota windows, reset times, and the age of its last reading. **Refresh** asks the server for new readings. In a chat on the paired server, the header gauge shows the lowest remaining quota among the model provider's accounts when a reading is available. Tap it to open **Usage** with the session's totals. Linked nodes do not report quotas here.
+Open **Usage** in **Settings** to see each account's quota windows, reset times, and the age of its last reading. **Refresh** asks the server for new readings. In a chat, the usage button above the message box shows how full the session's context is. On the paired server, it also shows the lowest remaining quota among the model provider's accounts when a reading is available. Tap it to open **Usage** with the session's totals. Linked nodes do not report quotas here.
 
 ### Share to Caudra
 

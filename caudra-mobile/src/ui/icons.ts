@@ -3,6 +3,7 @@ import ArchiveIcon from "lucide-react-native/icons/archive"
 import ArrowUpIcon from "lucide-react-native/icons/arrow-up"
 import BotIcon from "lucide-react-native/icons/bot"
 import BrainIcon from "lucide-react-native/icons/brain"
+import CameraIcon from "lucide-react-native/icons/camera"
 import CheckIcon from "lucide-react-native/icons/check"
 import ClipboardListIcon from "lucide-react-native/icons/clipboard-list"
 import CpuIcon from "lucide-react-native/icons/cpu"
@@ -10,6 +11,7 @@ import FileDiffIcon from "lucide-react-native/icons/file-diff"
 import GaugeIcon from "lucide-react-native/icons/gauge"
 import GitBranchIcon from "lucide-react-native/icons/git-branch"
 import HandIcon from "lucide-react-native/icons/hand"
+import ImageIcon from "lucide-react-native/icons/image"
 import ListOrderedIcon from "lucide-react-native/icons/list-ordered"
 import MessageCircleQuestionIcon from "lucide-react-native/icons/message-circle-question-mark"
 import MessageSquareIcon from "lucide-react-native/icons/message-square"
@@ -35,6 +37,8 @@ export const icons = {
   send: ArrowUpIcon,
   stop: SquareIcon,
   attach: PaperclipIcon,
+  camera: CameraIcon,
+  photos: ImageIcon,
   queue: ListOrderedIcon,
   next: ArrowUpIcon,
   guide: MessageSquareIcon,

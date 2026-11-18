@@ -4,7 +4,7 @@ import { Pressable, Text } from "react-native"
 import { Icon, type IconProps } from "~/ui/icon"
 
 const BUTTON = "min-h-[44px] min-w-[44px] flex-row items-center justify-center rounded-md"
-const CHIP = "gap-1.5 border border-border px-3 py-1"
+const CHIP = "max-w-60 gap-1.5 border border-border px-3 py-1"
 
 type IconButtonProps = Pick<IconProps, "icon" | "size" | "testID"> & {
   label: string
@@ -28,7 +28,7 @@ export function IconButton({ icon, size, label, hint, onPress, disabled = false,
       className={`${BUTTON} ${chipLabel ? CHIP : ""} ${disabled ? "opacity-50" : "active:bg-accent"}`}
     >
       <Icon icon={icon} size={size} />
-      {chipLabel && <Text className="shrink text-sm font-medium text-foreground">{chipLabel}</Text>}
+      {chipLabel && <Text numberOfLines={1} className="shrink text-sm font-medium text-foreground">{chipLabel}</Text>}
       {chevron && <Icon icon={ChevronDownIcon} size="sm" className="text-muted-foreground" />}
     </Pressable>
   )

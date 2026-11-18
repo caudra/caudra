@@ -5,7 +5,7 @@ import { emptySession } from "@/chat/reducer"
 import { TODOS, todosOf } from "@/chat/todos/model"
 import type { ChatSession } from "@/chat/types"
 import { READY } from "@/status/activity"
-import { contextPercent, StatusStrip } from "#web/status/strip"
+import { StatusStrip } from "#web/status/strip"
 import { createAppStore, StoreContext } from "@/store"
 
 const CONTEXT = { used: 50_000, size: 200_000 }
@@ -34,14 +34,6 @@ function stripOf(session: ChatSession): string {
     </StoreContext>
   )
 }
-
-test.each([
-  [CONTEXT, 25],
-  [{ used: 1, size: 0 }, 0],
-  [{ used: 300, size: 200 }, 100],
-])("context %p is %p% full", (usage, percent) => {
-  expect(contextPercent(usage)).toBe(percent)
-})
 
 test("an idle session with nothing reported says only that it is ready", () => {
   const markup = stripOf(idle)

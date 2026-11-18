@@ -1,4 +1,5 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
+import type { LucideIcon } from "lucide-react-native"
 import { useContext, useState } from "react"
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native"
 
@@ -16,7 +17,11 @@ import { controlsOf, sendRefusal, sendsLater, sessionFeatures, StoreContext, use
 import { ClosedNote, HeldNote } from "~/composer/held-note"
 import { HeldPrompts } from "~/composer/held-prompts"
 import { PICK_SOURCES, pickAttachment, type PickSource } from "~/composer/pick-attachment"
+import { ComposerToolbar } from "~/composer/toolbar"
 import { nativeNotifier } from "~/servers/notifier"
+import { Icon } from "~/ui/icon"
+import { IconButton } from "~/ui/icon-button"
+import { icons } from "~/ui/icons"
 
 const PROMPT_PLACEHOLDER = "Ask Caudra"
 const DEFER_PLACEHOLDER = "Add a follow-up. Next waits for this run, Guide joins it."
@@ -25,20 +30,24 @@ const MAX_INPUT_LINES_CLASS = "max-h-40"
 const NO_QUEUE_LANE = "held"
 const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
+const SOURCE_ICONS: Record<PickSource, LucideIcon> = { Camera: icons.camera, Photos: icons.photos, File: icons.attach }
 
-function ComposerButton({ label, hint, onPress, disabled, tone, testID }: { label: string; hint?: string; onPress: () => void; disabled: boolean; tone: "primary" | "outline"; testID: string }) {
+function ComposerButton({ label, icon, hint, onPress, disabled, tone, testID }: { label: string; icon: LucideIcon; hint?: string; onPress: () => void; disabled: boolean; tone: "primary" | "outline"; testID: string }) {
   const primary = tone === "primary"
+  const foreground = primary ? "text-primary-foreground" : "text-foreground"
   return (
     <Pressable
       testID={testID}
       accessibilityRole="button"
       accessibilityLabel={label}
       accessibilityHint={hint}
+      accessibilityState={{ disabled }}
       disabled={disabled}
       onPress={onPress}
-      className={`min-h-11 justify-center rounded-md px-4 ${primary ? "bg-primary" : "border border-border"} ${disabled ? "opacity-50" : ""}`}
+      className={`min-h-11 flex-row items-center justify-center gap-1.5 rounded-md px-4 ${primary ? "bg-primary" : "border border-border"} ${disabled ? "opacity-50" : ""}`}
     >
-      <Text className={`text-sm font-medium ${primary ? "text-primary-foreground" : "text-foreground"}`}>{label}</Text>
+      <Icon icon={icon} size="sm" className={foreground} />
+      <Text className={`text-sm font-medium ${foreground}`}>{label}</Text>
     </Pressable>
   )
 }
@@ -133,6 +142,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       {trigger && (
         <SuggestionList items={suggestions()} choose={choose} empty={filesError ?? (trigger.kind === "command" ? "No matching commands." : "No matching files or sessions.")} />
       )}
+      {locked === null && <ComposerToolbar session={session} ready={ready} />}
       <TextInput
         selection={selection}
         placeholderTextColorClassName="accent-muted-foreground"
@@ -154,18 +164,18 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         placeholder={locked ?? (defers ? DEFER_PLACEHOLDER : PROMPT_PLACEHOLDER)}
         className={`min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground ${MAX_INPUT_LINES_CLASS}`}
       />
-      <View className="flex-row flex-wrap items-center justify-end gap-2">
+      <View className="flex-row flex-wrap items-center gap-1">
         {locked === null && PICK_SOURCES.map((source) => (
-          <Pressable key={source} accessibilityRole="button" accessibilityLabel={source} disabled={reading} onPress={() => void attach(source)} className="min-h-11 justify-center px-2">
-            <Text className="text-sm text-foreground">{source}</Text>
-          </Pressable>
+          <IconButton key={source} icon={SOURCE_ICONS[source]} label={source} disabled={reading} onPress={() => void attach(source)} />
         ))}
-        {running && locked === null && <ComposerButton testID="stop" label={STOP_LABEL} onPress={() => stop(session.id)} disabled={!ready} tone="outline" />}
+        <View className="flex-1" />
+        {running && locked === null && <IconButton testID="stop" icon={icons.stop} label={STOP_LABEL} onPress={() => stop(session.id)} disabled={!ready} />}
         {defers && locked === null && (
-          <ComposerButton testID="guide" label={MENU_LABELS.guide} hint={SEND_TIPS.guide} onPress={() => send("guide")} disabled={!ready || !sendable} tone="outline" />
+          <ComposerButton testID="guide" icon={icons.guide} label={MENU_LABELS.guide} hint={SEND_TIPS.guide} onPress={() => send("guide")} disabled={!ready || !sendable} tone="outline" />
         )}
         <ComposerButton
           testID="send"
+          icon={defers ? icons.next : icons.send}
           label={defers ? NEXT_LABEL : SEND_LABEL}
           hint={defers ? SEND_TIPS.next : undefined}
           onPress={() => send("next")}

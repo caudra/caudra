@@ -3,6 +3,8 @@ import { Modal, Pressable, ScrollView, Text, View } from "react-native"
 import { KeyboardAvoidingView } from "react-native-keyboard-controller"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 
+import type { Said } from "@/headless/use-control"
+
 const FILL = { flex: 1 }
 const SHEET_GAP_PX = 12
 const CLOSE_LABEL = "Close"
@@ -41,13 +43,16 @@ export function SheetButton({ label, onPress, tone = "outline", disabled = false
 }
 
 /** A choice among options: a radio, or a checkbox where several may be picked. */
-export function OptionRow({ label, description, picked, many, onPress }: { label: string; description?: string | null; picked: boolean; many: boolean; onPress: () => void }) {
+export function OptionRow({ label, description, picked, many, disabled = false, onPress }: { label: string; description?: string | null; picked: boolean; many: boolean; disabled?: boolean; onPress: () => void }) {
   return (
     <Pressable
       accessibilityRole={many ? "checkbox" : "radio"}
-      accessibilityState={{ checked: picked }}
+      accessibilityLabel={label}
+      accessibilityHint={description ?? undefined}
+      accessibilityState={{ checked: picked, disabled }}
+      disabled={disabled}
       onPress={onPress}
-      className="min-h-11 flex-row items-start gap-3 py-1"
+      className={`min-h-11 flex-row items-start gap-3 py-1 ${disabled ? "opacity-50" : ""}`}
     >
       <Text className="text-base text-primary">{many ? (picked ? CHECKED : UNCHECKED) : picked ? PICKED : UNPICKED}</Text>
       <View className="min-w-0 flex-1">
@@ -64,6 +69,12 @@ export function ErrorText({ text }: { text: string | null | undefined }) {
       {text}
     </Text>
   ) : null
+}
+
+/** What a control said last: its result, or the refusal in the owner's words. */
+export function SaidLine({ said }: { said: Said }) {
+  if (said === null) return null
+  return said.failed ? <ErrorText text={said.text} /> : <Text accessibilityLiveRegion="polite" className="text-xs text-muted-foreground">{said.text}</Text>
 }
 
 export function Buttons({ children }: { children: ReactNode }) {

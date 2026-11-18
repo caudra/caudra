@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { lowestLeft, readingAge, resetText, sessionUsage } from "@/accounts/usage"
+import { contextPercent, lowestLeft, readingAge, resetText, sessionUsage } from "@/accounts/usage"
 import { NO_USAGE } from "@/chat/turns"
 
 test("reset time distinguishes an elapsed window from one with no reset date", () => {
@@ -27,4 +27,12 @@ test("unpriced usage still shows the session's reported token counts", () => {
   expect(sessionUsage(NO_USAGE)).toEqual([])
   expect(sessionUsage({ ...NO_USAGE, reports: 1, inputTokens: 123 })).toContainEqual({ label: "Input", value: "123" })
   expect(sessionUsage({ ...NO_USAGE, reports: 1 }).some(fact => fact.label === "Cost")).toBe(false)
+})
+
+test.each([
+  [{ used: 50_000, size: 200_000 }, 25],
+  [{ used: 1, size: 0 }, 0],
+  [{ used: 300, size: 200 }, 100],
+])("context %p is %p% full", (usage, percent) => {
+  expect(contextPercent(usage)).toBe(percent)
 })

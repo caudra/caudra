@@ -26,26 +26,32 @@ import {
 import { DENSITIES, DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES, setDensity, useDensity } from "#web/chat/density"
 import { SidePanel, SidePanelBody } from "#web/components/side-panel"
 import {
+  AUTOPILOT_HINT,
   AUTOPILOT_LABEL,
+  AUTOPILOT_SETS_GOAL,
+  AUTOPILOT_STATES,
+  AUTOPILOT_STOPPED_TEXT,
+  CANCEL_LABEL,
   CLEAR_GOAL_LABEL,
   DISMISS_GOAL_LABEL,
   ENGAGE_AUTOPILOT,
   GOAL_CONDITION_LABEL,
+  GOAL_LABEL,
+  GOAL_PLACEHOLDER,
   IDLE_HINT,
   NEW_GOAL_LABEL,
   REPLACE_GOAL_LABEL,
+  REPLACE_GOAL_SUBMIT,
   SET_BY_AUTOPILOT,
   SET_GOAL_LABEL,
   STOP_AUTOPILOT,
   checksText,
   goalStatus,
   lastCheckText,
-  mergedRuns,
-  runActions,
-  setAtText,
-  UNDO_REVERT_LABEL,
-} from "#web/controls/model"
-import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE, useControl } from "#web/controls/parts"
+} from "@/controls/model"
+import { mergedRuns, runActions, setAtText, UNDO_REVERT_LABEL } from "#web/controls/model"
+import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE } from "#web/controls/parts"
+import { useControl } from "@/headless/use-control"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
@@ -55,7 +61,6 @@ import { useClickOutside } from "#web/hooks/use-click-outside"
 import { hideKeyboard } from "#web/lib/soft-keyboard"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 
-export const AUTOPILOT_STOPPED_TEXT = "Autopilot stopped."
 export const WORKFLOW_STARTED_TEXT = "Workflow started."
 export const AUTOMATIONS_PAUSED_TEXT = "Automations paused."
 export const AUTOMATIONS_RESUMED_TEXT = "Automations resumed."
@@ -93,7 +98,7 @@ function GoalForm({
         value={condition}
         onChange={(event) => setCondition(event.target.value)}
         aria-label={GOAL_CONDITION_LABEL}
-        placeholder="What counts as done"
+        placeholder={GOAL_PLACEHOLDER}
         autoFocus={autoFocus}
         className="text-base md:text-sm"
       />
@@ -108,7 +113,6 @@ function GoalForm({
 }
 
 const BADGES: Partial<Record<GoalPhase, "destructive" | "outline">> = { stalled: "destructive", finished: "outline" }
-const REPLACE_SUBMIT = "Replace goal"
 
 /** The owner's goal: its condition, how it stands, and Replace and Clear goal,
  * or once it finished, its result with New goal and Dismiss. */
@@ -141,12 +145,12 @@ function GoalCard({ sessionId, state, goal, disabled, act }: { sessionId: string
         <GoalForm
           condition={editing.condition}
           setCondition={(condition) => setDraft({ number: goal.number, condition })}
-          submit={finished ? SET_GOAL_LABEL : REPLACE_SUBMIT}
+          submit={finished ? SET_GOAL_LABEL : REPLACE_GOAL_SUBMIT}
           disabled={disabled}
           autoFocus
           extra={
             <Button type="button" variant="ghost" className="min-h-11" onClick={() => setDraft(null)}>
-              Cancel
+              {CANCEL_LABEL}
             </Button>
           }
           onSubmit={(condition) => act(() => setGoal(sessionId, condition))}
@@ -218,13 +222,13 @@ function AutopilotSwitch({ sessionId, engaged, pursue, disabled, act }: { sessio
         <BotIcon aria-hidden />
         {AUTOPILOT_LABEL}
         <span className="text-muted-foreground" data-testid="autopilot-state">
-          {engaged ? "On" : "Off"}
+          {engaged ? AUTOPILOT_STATES.on : AUTOPILOT_STATES.off}
         </span>
       </Toggle>
       {!engaged && (
         <p className="text-xs text-muted-foreground">
-          Answers prompts, questions, and plans for you, so the session keeps working on its own.
-          {pursue !== null && " Turning it on also sets the goal you typed."}
+          {AUTOPILOT_HINT}
+          {pursue !== null && AUTOPILOT_SETS_GOAL}
         </p>
       )}
     </div>
@@ -246,7 +250,7 @@ function GoalControls({ sessionId, ready, goal, autopilot, synced }: { sessionId
   const shown = state?.goal ?? null
   const pursue = goal && shown === null && condition.trim() ? condition.trim() : null
   return (
-    <ControlSection title={goal ? "Goal" : AUTOPILOT_LABEL}>
+    <ControlSection title={goal ? GOAL_LABEL : AUTOPILOT_LABEL}>
       {state === null && runtime.goal !== null && <p className="text-xs text-muted-foreground">{runtime.goal}</p>}
       {goal && state !== null && shown !== null && <GoalCard sessionId={sessionId} state={state} goal={shown} disabled={disabled} act={act} />}
       {goal && shown === null && (

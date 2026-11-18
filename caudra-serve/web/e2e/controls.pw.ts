@@ -47,7 +47,7 @@ import {
 } from "../client/src/acp/controls"
 import { MENU_LABELS, NEXT_LABEL } from "../client/src/composer/send-keys"
 import { DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES } from "../src/chat/density"
-import { AUTOPILOT_LABEL, CLEAR_GOAL_LABEL, GOAL_CONDITION_LABEL, GOAL_STATUS } from "../src/controls/model"
+import { AUTOPILOT_LABEL, CLEAR_GOAL_LABEL, GOAL_CONDITION_LABEL, GOAL_STATUS } from "../client/src/controls/model"
 
 const NOT_OFFERED = [
   WORKFLOW_FEATURE,

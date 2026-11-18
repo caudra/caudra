@@ -39,8 +39,8 @@ import {
   goalStatus,
   goalSummary,
   lastCheckText,
-  setAtText,
-} from "#web/controls/model"
+} from "@/controls/model"
+import { setAtText } from "#web/controls/model"
 import ControlsPanel from "#web/controls/panel"
 import { controlsOf, StoreContext, type AppStore } from "@/store"
 import { NO_CONTROLS } from "@/store/controls"
