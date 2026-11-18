@@ -1,6 +1,7 @@
 //! `caudra serve`: one Caudra web server per user, on a tokio runtime of its
 //! own beside the smol agent side.
 
+mod accounts;
 mod acp_socket;
 mod addresses;
 #[cfg(feature = "web-ui")]
@@ -97,6 +98,9 @@ use url::{Host, Url};
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
 
+use accounts::Accounts;
+#[cfg(test)]
+use accounts::AccountSource;
 use acp_socket::{SocketLimits, Sockets};
 #[cfg(feature = "web-ui")]
 use assets::web_ui_build;
@@ -516,6 +520,9 @@ pub struct Access {
     /// these authorities issued.
     #[cfg(test)]
     pub(crate) push_roots: Option<String>,
+    /// Where the accounts list reads from, in place of the providers' registry.
+    #[cfg(test)]
+    pub(crate) accounts: Option<Arc<dyn AccountSource>>,
 }
 
 /// What the clients of one listener may hold: how long a connection lasts,
@@ -574,6 +581,7 @@ impl Server {
         )?;
         let auth = Arc::new(Auth::new(Secret::generate()?, devices));
         let push = push::sender(&state_dir.persistent_path().join(SERVE_DIRECTORY), &access);
+        let accounts = Arc::new(Accounts::new(accounts::source(&access)));
         let pair_interfaces = pair_interfaces(bound, dual_stack);
         let link_addresses: Vec<_> = pair_interfaces
             .iter()
@@ -699,6 +707,7 @@ impl Server {
             listens_beyond_loopback,
             connect: Arc::clone(&connect),
             push,
+            accounts,
         });
         connect.serve(router.clone(), stop.clone(), runtime.handle().clone());
         if let Some(instance) = &serving.claim {

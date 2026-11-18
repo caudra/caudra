@@ -1,0 +1,629 @@
+//! `GET /api/accounts`: every provider account `/accounts` in the TUI lists,
+//! with where its quota stands, and `POST /api/accounts/refresh`, which asks
+//! every subscription for a new reading, as `Ctrl+R` there does, and answers
+//! before they do. The list never carries a credential, a masked key, an
+//! environment variable, or an account's email or id at its provider.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use axum::extract::State;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use caudra_config::providers::{ProvidersConfig, resolve_display_name};
+use caudra_providers::accounts::{
+    AccountKind, AccountStatus, AccountTier, PoolStatus, QuotaWindow, fetch_account_usage,
+    listed_providers, pool_status,
+};
+use caudra_providers::{AgentError, Timeouts};
+use caudra_storage::accounts::AccountSelection;
+use caudra_storage::auth::now_millis;
+use futures_lite::future;
+use http::StatusCode;
+use jiff::Timestamp;
+use serde::Serialize;
+use tokio::task;
+
+use crate::Access;
+use crate::routes::AppState;
+
+pub(crate) const ACCOUNTS_PATH: &str = "/api/accounts";
+pub(crate) const ACCOUNTS_REFRESH_PATH: &str = "/api/accounts/refresh";
+const FULL_PERCENT: f32 = 100.0;
+const MILLIS_PER_SECOND: u64 = 1_000;
+
+/// Where the accounts and their quota readings come from.
+pub(crate) trait AccountSource: Send + Sync {
+    /// Every listed provider's accounts. Blocks on storage.
+    fn pools(&self) -> Vec<ProviderPool>;
+    /// Asks the provider for the account's quota and records what it
+    /// reports. Blocks until the provider answers.
+    fn read_quota(&self, provider: &str, account: &str) -> Result<(), AgentError>;
+}
+
+pub(crate) struct ProviderPool {
+    /// The name the user knows the provider by, as `/login` lists it.
+    pub display: String,
+    pub pool: PoolStatus,
+}
+
+/// The accounts the TUI's `/accounts` reads, in the providers' registry.
+struct Registry;
+
+impl AccountSource for Registry {
+    fn pools(&self) -> Vec<ProviderPool> {
+        let config = ProvidersConfig::load();
+        listed_providers()
+            .into_iter()
+            .filter_map(|provider| match pool_status(&provider, None) {
+                Ok(pool) => Some(ProviderPool {
+                    display: resolve_display_name(&provider, config.get(&provider)),
+                    pool,
+                }),
+                Err(error) => {
+                    tracing::warn!(%provider, %error, "provider left out of the accounts list");
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn read_quota(&self, provider: &str, account: &str) -> Result<(), AgentError> {
+        future::block_on(fetch_account_usage(provider, account, Timeouts::default())).map(drop)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn source(access: &Access) -> Arc<dyn AccountSource> {
+    access
+        .accounts
+        .clone()
+        .unwrap_or_else(|| Arc::new(Registry))
+}
+
+#[cfg(not(test))]
+pub(crate) fn source(_: &Access) -> Arc<dyn AccountSource> {
+    Arc::new(Registry)
+}
+
+pub(crate) struct Accounts {
+    source: Arc<dyn AccountSource>,
+    refreshing: AtomicBool,
+}
+
+impl Accounts {
+    pub(crate) fn new(source: Arc<dyn AccountSource>) -> Self {
+        Self {
+            source,
+            refreshing: AtomicBool::new(false),
+        }
+    }
+
+    /// Asks every signed-in subscription for a new reading off the workers,
+    /// one after another, unless an earlier refresh is still asking.
+    fn refresh(self: Arc<Self>) {
+        if self.refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let refreshing = Refreshing(self);
+        task::spawn_blocking(move || {
+            let source = &refreshing.0.source;
+            for (provider, account) in subscriptions(&source.pools()) {
+                if let Err(error) = source.read_quota(&provider, &account) {
+                    tracing::warn!(%provider, %account, %error, "no new quota reading");
+                }
+            }
+        });
+    }
+}
+
+/// Lets the next refresh start once this one ends, however it ends.
+struct Refreshing(Arc<Accounts>);
+
+impl Drop for Refreshing {
+    fn drop(&mut self) {
+        self.0.refreshing.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
+pub(crate) struct AccountsList {
+    pub providers: Vec<ProviderAccounts>,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
+pub(crate) struct ProviderAccounts {
+    /// The provider's id, such as `anthropic`.
+    pub provider: String,
+    pub name: String,
+    /// Auto chooses the account, else one is pinned.
+    pub auto: bool,
+    /// The selection comes from `--account` or `CAUDRA_ACCOUNT`.
+    pub overridden: bool,
+    pub switch_below: u8,
+    pub prefer_below: u8,
+    pub accounts: Vec<Account>,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
+pub(crate) struct Account {
+    pub name: String,
+    pub kind: Kind,
+    pub state: AccountState,
+    pub pinned: bool,
+    /// A key Auto may move a conversation onto once every subscription is spent.
+    pub fallback: bool,
+    pub plan: Option<String>,
+    /// Percent left in the tightest window that counts, when one is known.
+    pub left_percent: Option<u8>,
+    pub windows: Vec<Window>,
+    pub observed_at: Option<Timestamp>,
+    /// Seconds since `observed_at` by the server's clock, which a device
+    /// whose clock is off reads better than the time.
+    pub reading_age_secs: Option<u64>,
+    pub rate_limited_until: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Kind {
+    Subscription,
+    ApiKey,
+    Keyless,
+    SignedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AccountState {
+    Healthy,
+    Low,
+    Spent,
+    SignedOut,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
+pub(crate) struct Window {
+    /// Such as `5h`, `weekly`, or `weekly opus`.
+    pub label: String,
+    /// 0 once the window has reset.
+    pub used_percent: f32,
+    pub resets_at: Option<Timestamp>,
+}
+
+pub(crate) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(ACCOUNTS_PATH, get(list))
+        .route(ACCOUNTS_REFRESH_PATH, post(refresh))
+}
+
+async fn list(State(state): State<Arc<AppState>>) -> Result<Json<AccountsList>, StatusCode> {
+    let accounts = Arc::clone(&state.accounts);
+    task::spawn_blocking(move || listing(accounts.source.pools(), now_millis()))
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::error!(%error, "the accounts list did not finish");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+}
+
+async fn refresh(State(state): State<Arc<AppState>>) -> StatusCode {
+    Arc::clone(&state.accounts).refresh();
+    StatusCode::ACCEPTED
+}
+
+/// The providers with an account, as they stand at `now_ms`.
+fn listing(pools: Vec<ProviderPool>, now_ms: u64) -> AccountsList {
+    AccountsList {
+        providers: pools
+            .into_iter()
+            .filter(|pool| !pool.pool.accounts.is_empty())
+            .map(|ProviderPool { display, pool }| {
+                let pinned = match &pool.selection {
+                    AccountSelection::Pinned(name) => Some(name.as_str()),
+                    AccountSelection::Auto => None,
+                };
+                ProviderAccounts {
+                    accounts: pool
+                        .accounts
+                        .iter()
+                        .map(|account| listed(account, pinned, now_ms))
+                        .collect(),
+                    auto: pinned.is_none(),
+                    provider: pool.provider,
+                    name: display,
+                    overridden: pool.overridden,
+                    switch_below: pool.switch_below,
+                    prefer_below: pool.prefer_below,
+                }
+            })
+            .collect(),
+    }
+}
+
+fn listed(account: &AccountStatus, pinned: Option<&str>, now_ms: u64) -> Account {
+    let kind = match account.kind {
+        AccountKind::Subscription => Kind::Subscription,
+        AccountKind::StoredKey | AccountKind::EnvKey | AccountKind::ConfigKey => Kind::ApiKey,
+        AccountKind::Keyless => Kind::Keyless,
+        AccountKind::SignedOut => Kind::SignedOut,
+    };
+    let state = match (kind, account.tier) {
+        (Kind::SignedOut, _) => AccountState::SignedOut,
+        (_, AccountTier::Healthy) => AccountState::Healthy,
+        (_, AccountTier::Low) => AccountState::Low,
+        (_, AccountTier::Spent) => AccountState::Spent,
+    };
+    let observed = (account.observed_at > 0).then_some(account.observed_at);
+    Account {
+        name: account.name.clone(),
+        kind,
+        state,
+        pinned: pinned == Some(account.name.as_str()),
+        fallback: account.fallback,
+        plan: account.identity.plan.clone(),
+        left_percent: account.left_percent,
+        windows: account
+            .windows
+            .iter()
+            .map(|reading| window(reading, now_ms))
+            .collect(),
+        observed_at: observed.and_then(timestamp),
+        reading_age_secs: observed
+            .map(|observed_at| now_ms.saturating_sub(observed_at) / MILLIS_PER_SECOND),
+        rate_limited_until: account.blocked_until.and_then(timestamp),
+    }
+}
+
+fn window(reading: &QuotaWindow, now_ms: u64) -> Window {
+    Window {
+        label: reading.kind.label(),
+        used_percent: FULL_PERCENT - reading.left_percent(now_ms),
+        resets_at: reading.resets_at.and_then(timestamp),
+    }
+}
+
+/// Every signed-in subscription, as `(provider, account)`. Keys report no
+/// quota to ask for.
+fn subscriptions(pools: &[ProviderPool]) -> Vec<(String, String)> {
+    pools
+        .iter()
+        .flat_map(|ProviderPool { pool, .. }| {
+            pool.accounts
+                .iter()
+                .filter(|account| account.kind == AccountKind::Subscription)
+                .map(|account| (pool.provider.clone(), account.name.clone()))
+        })
+        .collect()
+}
+
+fn timestamp(millis: u64) -> Option<Timestamp> {
+    Timestamp::from_millisecond(i64::try_from(millis).ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::mpsc::{self, Sender};
+    use std::time::Duration;
+
+    use caudra_config::providers::SwitchStrategy;
+    use caudra_providers::Billing;
+    use caudra_providers::accounts::WindowKind;
+    use caudra_storage::accounts::{AccountIdentity, AccountName};
+    use http::Method;
+    use serde_json::Value;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::test_server::TestServer;
+
+    const PROVIDER: &str = "anthropic";
+    const DISPLAY: &str = "Anthropic";
+    const SUBSCRIPTION: &str = "work";
+    const KEY: &str = "spare";
+    const MASKED_KEY: &str = "sk-ant-...WXYZ";
+    const ENV_VAR: &str = "ANTHROPIC_API_KEY";
+    const EMAIL: &str = "ada@example.com";
+    const SUBJECT: &str = "org-0042";
+    const PLAN: &str = "max";
+    const NOW_MS: u64 = 1_800_000_000_000;
+    const READING_AGE_SECS: u64 = 90;
+    const HOUR_MS: u64 = 3_600_000;
+    const FIVE_HOUR_USED: f32 = 30.0;
+    const LEFT_PERCENT: u8 = 70;
+    const WEEKLY_USED: f32 = 97.0;
+    const SWITCH_BELOW: u8 = 5;
+    const PREFER_BELOW: u8 = 20;
+    const WAIT: Duration = Duration::from_secs(10);
+    /// Every field an account lists. One more is a decision to review, as
+    /// none may carry a credential.
+    const ACCOUNT_FIELDS: [&str; 11] = [
+        "fallback",
+        "kind",
+        "left_percent",
+        "name",
+        "observed_at",
+        "pinned",
+        "plan",
+        "rate_limited_until",
+        "reading_age_secs",
+        "state",
+        "windows",
+    ];
+
+    struct Fixture {
+        pools: Vec<PoolStatus>,
+        asked: Mutex<Sender<(String, String)>>,
+    }
+
+    impl AccountSource for Fixture {
+        fn pools(&self) -> Vec<ProviderPool> {
+            self.pools
+                .iter()
+                .map(|pool| ProviderPool {
+                    display: DISPLAY.to_owned(),
+                    pool: pool.clone(),
+                })
+                .collect()
+        }
+
+        fn read_quota(&self, provider: &str, account: &str) -> Result<(), AgentError> {
+            self.asked
+                .lock()
+                .unwrap()
+                .send((provider.to_owned(), account.to_owned()))
+                .unwrap();
+            Ok(())
+        }
+    }
+
+    fn account(name: &str, kind: AccountKind, tier: AccountTier) -> AccountStatus {
+        AccountStatus {
+            name: name.to_owned(),
+            kind,
+            billing: match kind {
+                AccountKind::Subscription => Billing::Subscription,
+                _ => Billing::Api,
+            },
+            fallback: false,
+            configured: true,
+            identity: AccountIdentity {
+                subject: Some(SUBJECT.to_owned()),
+                email: Some(EMAIL.to_owned()),
+                organization: None,
+                plan: Some(PLAN.to_owned()),
+            },
+            masked_key: (kind != AccountKind::Subscription).then(|| MASKED_KEY.to_owned()),
+            env_var: (kind == AccountKind::EnvKey).then(|| ENV_VAR.to_owned()),
+            windows: Vec::new(),
+            observed_at: 0,
+            blocked_until: None,
+            tier,
+            left_percent: None,
+            tightest_window: None,
+        }
+    }
+
+    fn reading() -> AccountStatus {
+        AccountStatus {
+            windows: vec![
+                QuotaWindow {
+                    kind: WindowKind::FiveHour,
+                    used_percent: FIVE_HOUR_USED,
+                    resets_at: Some(NOW_MS + HOUR_MS),
+                    length_secs: None,
+                },
+                QuotaWindow {
+                    kind: WindowKind::Weekly,
+                    used_percent: WEEKLY_USED,
+                    resets_at: Some(NOW_MS - HOUR_MS),
+                    length_secs: None,
+                },
+            ],
+            observed_at: NOW_MS - READING_AGE_SECS * MILLIS_PER_SECOND,
+            left_percent: Some(LEFT_PERCENT),
+            ..account(
+                SUBSCRIPTION,
+                AccountKind::Subscription,
+                AccountTier::Healthy,
+            )
+        }
+    }
+
+    fn pool(selection: AccountSelection, accounts: Vec<AccountStatus>) -> PoolStatus {
+        PoolStatus {
+            provider: PROVIDER.to_owned(),
+            selection,
+            overridden: false,
+            strategy: SwitchStrategy::default(),
+            switch_below: SWITCH_BELOW,
+            prefer_below: PREFER_BELOW,
+            accounts,
+        }
+    }
+
+    fn serving(pools: Vec<PoolStatus>) -> (TestServer, mpsc::Receiver<(String, String)>) {
+        let (asked, was_asked) = mpsc::channel();
+        let fixture = Fixture {
+            pools,
+            asked: Mutex::new(asked),
+        };
+        let server = TestServer::start_with_access(Access {
+            accounts: Some(Arc::new(fixture)),
+            ..Access::default()
+        });
+        (server, was_asked)
+    }
+
+    fn both_kinds() -> Vec<PoolStatus> {
+        vec![pool(
+            AccountSelection::Auto,
+            vec![
+                reading(),
+                account(KEY, AccountKind::EnvKey, AccountTier::Healthy),
+            ],
+        )]
+    }
+
+    #[test_case(Method::GET, ACCOUNTS_PATH ; "list")]
+    #[test_case(Method::POST, ACCOUNTS_REFRESH_PATH ; "refresh")]
+    fn accounts_need_a_sign_in(method: Method, path: &str) {
+        let (server, _) = serving(both_kinds());
+
+        let refused = server.send(method, path, |request| request);
+
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn accounts_list_no_credential() {
+        let (server, _) = serving(both_kinds());
+        let token = server.device_token();
+
+        let reply = server.send(Method::GET, ACCOUNTS_PATH, |request| {
+            request.bearer_auth(&token)
+        });
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        let accounts = body["providers"][0]["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 2);
+        for account in accounts {
+            let mut fields: Vec<&str> = account
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            fields.sort_unstable();
+            assert_eq!(fields, ACCOUNT_FIELDS);
+        }
+        for secret in [MASKED_KEY, ENV_VAR, EMAIL, SUBJECT] {
+            assert!(!reply.body.contains(secret), "{secret} in {}", reply.body);
+        }
+    }
+
+    #[test]
+    fn refresh_is_accepted_and_asks_for_a_reading() {
+        let (server, was_asked) = serving(both_kinds());
+        let token = server.device_token();
+
+        let reply = server.send(Method::POST, ACCOUNTS_REFRESH_PATH, |request| {
+            request.bearer_auth(&token)
+        });
+
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        assert_eq!(
+            was_asked.recv_timeout(WAIT).unwrap(),
+            (PROVIDER.to_owned(), SUBSCRIPTION.to_owned())
+        );
+    }
+
+    #[test]
+    fn only_subscriptions_are_asked_for_a_reading() {
+        let pools: Vec<ProviderPool> = both_kinds()
+            .into_iter()
+            .map(|pool| ProviderPool {
+                display: DISPLAY.to_owned(),
+                pool,
+            })
+            .collect();
+
+        assert_eq!(
+            subscriptions(&pools),
+            [(PROVIDER.to_owned(), SUBSCRIPTION.to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_reading_lists_each_window_and_its_age() {
+        let pinned = pool(
+            AccountSelection::Pinned(AccountName::new(SUBSCRIPTION).unwrap()),
+            vec![reading()],
+        );
+
+        let listed = listing(
+            vec![ProviderPool {
+                display: DISPLAY.to_owned(),
+                pool: pinned,
+            }],
+            NOW_MS,
+        );
+
+        let expected = AccountsList {
+            providers: vec![ProviderAccounts {
+                provider: PROVIDER.to_owned(),
+                name: DISPLAY.to_owned(),
+                auto: false,
+                overridden: false,
+                switch_below: SWITCH_BELOW,
+                prefer_below: PREFER_BELOW,
+                accounts: vec![Account {
+                    name: SUBSCRIPTION.to_owned(),
+                    kind: Kind::Subscription,
+                    state: AccountState::Healthy,
+                    pinned: true,
+                    fallback: false,
+                    plan: Some(PLAN.to_owned()),
+                    left_percent: Some(LEFT_PERCENT),
+                    windows: vec![
+                        Window {
+                            label: WindowKind::FiveHour.label(),
+                            used_percent: FIVE_HOUR_USED,
+                            resets_at: timestamp(NOW_MS + HOUR_MS),
+                        },
+                        Window {
+                            label: WindowKind::Weekly.label(),
+                            used_percent: 0.0,
+                            resets_at: timestamp(NOW_MS - HOUR_MS),
+                        },
+                    ],
+                    observed_at: timestamp(NOW_MS - READING_AGE_SECS * MILLIS_PER_SECOND),
+                    reading_age_secs: Some(READING_AGE_SECS),
+                    rate_limited_until: None,
+                }],
+            }],
+        };
+        assert_eq!(listed, expected);
+    }
+
+    #[test_case(AccountKind::Subscription, AccountTier::Low, Kind::Subscription, AccountState::Low ; "low_subscription")]
+    #[test_case(AccountKind::ConfigKey, AccountTier::Spent, Kind::ApiKey, AccountState::Spent ; "spent_key")]
+    #[test_case(AccountKind::SignedOut, AccountTier::Healthy, Kind::SignedOut, AccountState::SignedOut ; "signed_out")]
+    fn each_account_says_its_kind_and_state(
+        kind: AccountKind,
+        tier: AccountTier,
+        expected_kind: Kind,
+        expected_state: AccountState,
+    ) {
+        let listed = listed(&account(KEY, kind, tier), None, NOW_MS);
+
+        assert_eq!(
+            (
+                listed.kind,
+                listed.state,
+                listed.observed_at,
+                listed.reading_age_secs
+            ),
+            (expected_kind, expected_state, None, None)
+        );
+    }
+
+    #[test]
+    fn a_provider_without_accounts_is_left_out() {
+        let empty = ProviderPool {
+            display: DISPLAY.to_owned(),
+            pool: pool(AccountSelection::Auto, Vec::new()),
+        };
+
+        assert!(listing(vec![empty], NOW_MS).providers.is_empty());
+    }
+}

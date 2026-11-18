@@ -1708,6 +1708,7 @@ dependencies = [
  "caudra-files",
  "caudra-integrations",
  "caudra-link",
+ "caudra-providers",
  "caudra-proxy",
  "caudra-relay",
  "caudra-storage",

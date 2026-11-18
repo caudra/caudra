@@ -22,6 +22,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use crate::accounts::{self, Accounts};
 use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH};
 use crate::addresses;
 #[cfg(feature = "web-ui")]
@@ -127,6 +128,7 @@ pub(crate) struct AppState {
     pub listens_beyond_loopback: bool,
     pub connect: Arc<Connect>,
     pub push: Result<Arc<WebPush>, PushOff>,
+    pub accounts: Arc<Accounts>,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -153,6 +155,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(connect::routes())
         .merge(push::routes())
         .merge(addresses::routes())
+        .merge(accounts::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),

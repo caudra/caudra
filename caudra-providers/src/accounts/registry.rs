@@ -415,10 +415,21 @@ pub(crate) fn slug_state(slug: &str) -> Result<Arc<SlugState>, AgentError> {
     ))
 }
 
-/// The providers `/accounts` lists: `current` first, then the order Auto
-/// moves conversations across, then every other provider with a stored or
-/// configured account.
+/// The providers `/accounts` lists: `current` first, then
+/// [`listed_providers`].
 pub fn account_providers(current: &str) -> Vec<String> {
+    let mut providers = vec![current.to_owned()];
+    for provider in listed_providers() {
+        if !providers.contains(&provider) {
+            providers.push(provider);
+        }
+    }
+    providers
+}
+
+/// The order Auto moves conversations across, then every other provider
+/// with a stored or configured account.
+pub fn listed_providers() -> Vec<String> {
     let config = ProvidersConfig::load();
     let stored = registry_storage()
         .map(|dir| {
@@ -435,7 +446,7 @@ pub fn account_providers(current: &str) -> Vec<String> {
         .map(|(slug, _)| slug)
         .collect();
     configured.sort();
-    let mut providers = vec![current.to_owned()];
+    let mut providers = Vec::new();
     for provider in config
         .provider_order()
         .iter()
