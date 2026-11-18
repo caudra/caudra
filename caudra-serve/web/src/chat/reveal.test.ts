@@ -3,7 +3,7 @@ import type { SessionUpdate } from "@agentclientprotocol/sdk"
 
 import { vendorCardKey } from "@/chat/children/vendor/ids"
 import { emptySession, reduce } from "@/chat/reducer"
-import { lastRowOf, revealKeys } from "@/chat/reveal"
+import { childOf, lastRowOf, newestShell, revealKeys, type ChatTarget } from "@/chat/reveal"
 import { deriveRows } from "@/chat/timeline"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 
@@ -44,7 +44,36 @@ test("shells are the running shell calls and the background commands that have n
     task("job"), task("queued", "queued"), task("built", "completed")
   )
 
-  expect(revealKeys(working, { kind: "shell" })).toEqual(["tool:running", "task:job", "task:queued"])
+  expect(revealKeys(working, { kind: "shell", shell: null })).toEqual(["tool:running", "task:job", "task:queued"])
+})
+
+test.each([
+  ["its call", { call_id: "running" }, ["tool:running"]],
+  ["its background task, then its call", { call_id: "started", task: "job" }, ["task:job", "tool:started"]],
+  ["its subagent's call", { call_id: "inside", subagent: CHILD }, ["tool:delegate"]],
+  ["every running shell when the chat has not shown it yet", { call_id: "unseen" }, ["tool:running", "task:job"]],
+])("a named shell is found at %s", (_name, named, keys) => {
+  const working = {
+    ...session(prompt("u1"), says({ sessionUpdate: "tool_call", toolCallId: "delegate", title: "task", status: "in_progress" }), shell("started"), done("started"), task("job"), shell("running")),
+    delegations: { delegate: CHILD },
+  }
+
+  expect(revealKeys(working, { kind: "shell", shell: named })).toEqual(keys)
+})
+
+test("the newest shell a status names is the last it lists", () => {
+  expect(newestShell({ running_shells: [{ call_id: "older" }, { call_id: "newer", task: "job" }] })).toEqual({ call_id: "newer", task: "job" })
+  expect(newestShell({})).toBeNull()
+  expect(newestShell(undefined)).toBeNull()
+})
+
+test.each([
+  [{ kind: "subagent", id: CHILD }, CHILD],
+  [{ kind: "shell", shell: { call_id: "inside", subagent: CHILD } }, CHILD],
+  [{ kind: "shell", shell: { call_id: "own" } }, null],
+  [{ kind: "shell", shell: null }, null],
+] satisfies [ChatTarget, string | null][])("%o opens the conversation %p", (target, child) => {
+  expect(childOf(target)).toBe(child)
 })
 
 test("the last row that shows one of the keys is found, inside a run of calls too", () => {

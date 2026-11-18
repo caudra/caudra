@@ -52,6 +52,10 @@ export const ORCHESTRATION_FIRST = "The child saved its first checkpoint."
 export const ORCHESTRATION_LATEST = "The child saved its latest checkpoint."
 export const ORCHESTRATION_WAIT = "The child is waiting for browser guidance."
 export const ORCHESTRATION_PAGE_MESSAGES = 50
+export const SHELL_REVEAL_PROMPT = "Start a background command, then one in the turn, for the shell link check."
+export const SHELL_REVEAL_BACKGROUND = "sleep 600"
+export const SHELL_REVEAL_RELEASE = "shell-reveal.release"
+export const SHELL_REVEAL_REPLY = "The command in the turn ended."
 const ORCHESTRATION_CHECKPOINTS = 28
 export const CHILDREN_PROMPT = "Start two children for the browser child-session check."
 export const CHILDREN_REPLY = "Both children reported back."
@@ -250,6 +254,11 @@ export const SCENARIOS: Scenario[] = [{
     { text: SMOKE_REPLY },
   ],
 },
+  { prompt: SHELL_REVEAL_PROMPT, turns: [
+    { tool: { name: "shell", arguments: { command: SHELL_REVEAL_BACKGROUND, background: true } } },
+    { tool: { name: "shell", arguments: { command: `until [ -e ${SHELL_REVEAL_RELEASE} ]; do sleep 0.1; done` } } },
+    { text: SHELL_REVEAL_REPLY },
+  ] },
   { prompt: ORCHESTRATION_PROMPT, turns: [
     { tool: { name: "task", arguments: { description: ORCHESTRATION_LABEL, prompt: ORCHESTRATION_CHILD, background: true, model: "scripted/scripted" } } },
     { text: "The orchestration child is running." },

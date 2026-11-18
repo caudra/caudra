@@ -55,6 +55,14 @@ export interface HeldBy {
   pid: number
 }
 
+/** A shell command a session runs, by the tool call that started it, in
+ * `subagent`'s conversation when set, and as background task `task` when set. */
+export interface RunningShell {
+  call_id: string
+  subagent?: string
+  task?: string
+}
+
 /** One session as the server tells it. `holder` is null once the session
  * is open nowhere; `state` is null where its holder does not say. */
 export interface SessionStatus {
@@ -67,6 +75,8 @@ export interface SessionStatus {
   more: number
   /** The shell commands still running, absent where the holder does not say. */
   shells?: number
+  /** The newest of them, oldest first, absent where the holder does not say. */
+  running_shells?: RunningShell[]
   holder: Holder | null
   /** The server closed the session, which has not stopped yet. */
   stopping?: boolean

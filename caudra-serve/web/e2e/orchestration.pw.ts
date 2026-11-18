@@ -110,7 +110,7 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     await modelReached(ORCHESTRATION_WAIT)
     await expect.poll(() => saves.some((save) => save.messages > ORCHESTRATION_PAGE_MESSAGES)).toBe(true)
     const desktop = info.project.name === "desktop"
-    const timeline = page.getByTestId("timeline")
+    const timeline = page.getByTestId("parent-lane").getByTestId("timeline")
     await expect(timeline).toHaveAttribute("data-follow", "following")
     if (!desktop) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
     const row = page.locator('[data-testid="session-row"][data-active="true"]')
@@ -128,7 +128,11 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
       await expect(row).toBeHidden()
     }
     await expect(timeline).toHaveAttribute("data-follow", "released")
-    await expect(delegationCard(page, { label: ORCHESTRATION_LABEL })).toBeInViewport()
+    const started = delegationCard(page, { label: ORCHESTRATION_LABEL })
+    await expect(started).toBeInViewport()
+    const conversation = page.locator(`[data-testid="child-view"][data-child="${await started.getAttribute("data-child")}"]`)
+    await expect(conversation).toBeVisible()
+    await closeConversation(conversation)
     await page.getByRole("button", { name: new RegExp(`^${JUMP_TO_LATEST}`) }).click()
     if (desktop) await page.getByRole("button", { name: "Open right panel" }).click()
     await page

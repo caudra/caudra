@@ -3,12 +3,13 @@ import { CpuIcon, LoaderCircleIcon, SquareTerminalIcon } from "lucide-react"
 
 import { doneCount, todosOf } from "@/chat/todos/model"
 import { modelsOf } from "@/chat/machine/selectors"
-import type { ChatTarget } from "@/chat/reveal"
+import { newestShell, type ChatTarget } from "@/chat/reveal"
 import { formatTokens } from "@/chat/turn/facts"
 import { useNow } from "@/hooks/use-now"
 import { nodeOf } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
+import { useRevealInChat } from "@/sessions/reveal"
 import { age, ATTENTION_LABELS, PLACE_HUES, placeHue, type Attention } from "@/sessions/organization"
 import { modelShortName, placeRoot, TONES, useSessionLabel } from "@/sessions/session-row"
 import { moreSubagents, SessionHolder, shellsLabel, STOPPING, useSessionStatus } from "@/status/session-status"
@@ -42,7 +43,7 @@ export function planProgress(done: number, total: number): string {
 export function RailCard({ session, pill, onReveal }: { session: ListedSession; pill: Attention | null; onReveal: () => void }) {
   const now = useNow()
   const status = useSessionStatus(session.id)
-  const revealInChat = useApp((state) => state.revealInChat)
+  const revealInChat = useRevealInChat()
   const reveal = (target: ChatTarget) => {
     onReveal()
     revealInChat(session, target)
@@ -93,7 +94,7 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
       {shells > 0 && (
         <p className={DETAIL} data-testid="card-shells">
           <SquareTerminalIcon aria-hidden />
-          <button type="button" className={JUMP} onClick={() => reveal({ kind: "shell" })}>
+          <button type="button" className={JUMP} onClick={() => reveal({ kind: "shell", shell: newestShell(status) })}>
             {shellsLabel(shells)}
           </button>
         </p>
