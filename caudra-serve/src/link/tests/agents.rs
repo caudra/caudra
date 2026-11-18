@@ -204,7 +204,7 @@ fn open(peers: &PeerHost, opened: &Mutex<Opened>, params: &Value, controller: &s
     let peer = PeerAgent {
         id: agent,
         alias: params["alias"].as_str().map(str::to_owned),
-        inbound: None,
+        inbound: serde_json::from_value(params["revision"]["inboundPolicy"].clone()).ok(),
     };
     let session = peers
         .register_agent(descriptor, &MessagingConfig::default(), None, &peer)
@@ -282,6 +282,11 @@ impl AgentMachine {
     fn agent(&self, rig: &Rig, alias: Option<&str>) -> AgentView {
         create(rig, alias, Some(self.id.clone()), self.definition())
     }
+
+    /// [`Self::agent`], holding every message for the owner's review.
+    fn holding_agent(&self, rig: &Rig, alias: Option<&str>) -> AgentView {
+        create(rig, alias, Some(self.id.clone()), holding(&self.cwd()))
+    }
 }
 
 fn definition(cwd: &Path) -> AgentDefinition {
@@ -299,6 +304,13 @@ fn definition(cwd: &Path) -> AgentDefinition {
         },
         budget: None,
         subscriptions: Default::default(),
+    }
+}
+
+fn holding(cwd: &Path) -> AgentDefinition {
+    AgentDefinition {
+        inbound_policy: HOLD_INBOUND.to_owned(),
+        ..definition(cwd)
     }
 }
 
@@ -413,7 +425,7 @@ fn mail_wakes_an_agent_on_its_node_into_its_inbox() {
     mail(&sender, ALIAS);
 
     let woken = host.session();
-    eventually(NEVER_DELIVERED, || !woken.held().is_empty());
+    eventually(NEVER_DELIVERED, || woken.has_pending());
     let (params, controller) = host.opens().pop().unwrap();
     assert!(controller.starts_with(MAIL_CONTROLLER), "{controller}");
     assert_eq!(params["agentId"], agent.agent.id.to_string());
@@ -439,7 +451,7 @@ fn a_conversation_woken_again_after_it_stopped_is_the_same_one() {
     let watcher = sender.register(None);
     mail(&sender, ALIAS);
     let first = host.session();
-    eventually(NEVER_DELIVERED, || !first.held().is_empty());
+    eventually(NEVER_DELIVERED, || first.has_pending());
     let stopped = first.session_id();
     drop(first);
     host.stop_conversations();
@@ -448,7 +460,7 @@ fn a_conversation_woken_again_after_it_stopped_is_the_same_one() {
     mail(&sender, ALIAS);
 
     eventually(NEVER_WOKEN, || host.opens().len() == 2);
-    eventually(NEVER_DELIVERED, || !host.session().held().is_empty());
+    eventually(NEVER_DELIVERED, || host.session().has_pending());
     let opens: Vec<Value> = host.opens().into_iter().map(|(params, _)| params).collect();
     assert_eq!(opens[0]["conversationId"], opens[1]["conversationId"]);
     assert_eq!(
@@ -478,7 +490,7 @@ fn a_paused_hub_wakes_no_agent_until_it_resumes() {
     assert!(listed_inbox(&rig).paused);
     assert!(host.opens().is_empty());
     assert!(!pause(MAIL_RESUME_PATH).paused);
-    eventually(NEVER_DELIVERED, || !host.session().held().is_empty());
+    eventually(NEVER_DELIVERED, || host.session().has_pending());
     assert!(!listed_inbox(&rig).paused);
 }
 
@@ -560,7 +572,7 @@ fn the_inbox_lists_held_mail_whose_decision_goes_to_its_holder() {
     let host = AgentHost::new(machine.peers.clone());
     let _node = machine.start(&host);
     rig.until_online(&machine.id, true);
-    let agent = machine.agent(&rig, Some(ALIAS));
+    let agent = machine.holding_agent(&rig, Some(ALIAS));
     let sender = Machine::linked(&rig);
     let mut versions = StatusStream::at(&rig, INBOX_EVENTS_PATH);
     let opened = inbox_version(&mut versions, &rig, 0);
@@ -602,7 +614,7 @@ fn a_decision_on_mail_no_longer_held_is_not_found() {
     let host = AgentHost::new(machine.peers.clone());
     let _node = machine.start(&host);
     rig.until_online(&machine.id, true);
-    machine.agent(&rig, Some(ALIAS));
+    machine.holding_agent(&rig, Some(ALIAS));
     let sender = Machine::linked(&rig);
     mail(&sender, ALIAS);
     let woken = host.session();
@@ -651,7 +663,7 @@ fn mail_wakes_an_agent_pinned_to_the_hubs_own_node_on_its_own_host() {
             .identity()
             .public(),
     );
-    let agent = create(&rig, Some(ALIAS), None, definition(&cwd));
+    let agent = create(&rig, Some(ALIAS), None, holding(&cwd));
     let sender = Machine::linked(&rig);
 
     mail(&sender, ALIAS);
@@ -674,7 +686,7 @@ fn a_restarted_node_process_wakes_the_same_conversation_without_a_duplicate() {
     let first_host = AgentHost::new(machine.peers.clone());
     let first_node = machine.start(&first_host);
     rig.until_online(&machine.id, true);
-    machine.agent(&rig, Some(ALIAS));
+    machine.holding_agent(&rig, Some(ALIAS));
     let sender = Machine::linked(&rig);
     mail(&sender, ALIAS);
     let first = first_host.session();
@@ -838,11 +850,7 @@ impl Commissioning {
         let host = AgentHost::new(machine.peers.clone());
         let node = machine.start(&host);
         rig.until_online(&machine.id, true);
-        let definition = AgentDefinition {
-            inbound_policy: HOLD_INBOUND.to_owned(),
-            ..machine.definition()
-        };
-        create(&rig, Some(ALIAS), Some(machine.id.clone()), definition);
+        machine.holding_agent(&rig, Some(ALIAS));
         let sender = Machine::linked(&rig);
         let requester = sender.register(Some(REQUESTER_ALIAS));
         eventually(NEVER_LINKED, || block_on(requester.list()).is_ok());
@@ -984,8 +992,15 @@ fn a_rejected_commission_needs_a_reason_and_mails_its_requester() {
         ),
         (CommissionState::Declined, Some(REJECTION))
     );
-    eventually(NEVER_CLAIMED, || !commissioning.requester.held().is_empty());
-    let outcome = commissioning.requester.held().remove(0).text;
+    let mut outcome = String::new();
+    eventually(NEVER_CLAIMED, || {
+        commissioning.requester.claim().is_some_and(|claim| {
+            outcome = format!("{:?}", claim.messages()[0]);
+            claim.commit();
+            true
+        })
+    });
+    assert!(commissioning.requester.held().is_empty());
     assert!(
         outcome.contains(&id.to_string())
             && outcome.contains(CommissionState::Declined.as_str())

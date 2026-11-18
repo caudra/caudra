@@ -2628,7 +2628,7 @@ mod tests {
     #[cfg(unix)]
     use crate::peers::tests::{descriptor, directory};
     use crate::peers::{
-        CLOSED, Delivery, EXPIRED_DELIVERY, FULL, HELD_REMOTE, MessageKey, PeerInfo,
+        CLOSED, Delivery, EXPIRED_DELIVERY, FULL, HELD_INGRESS, MessageKey, PeerInfo,
         PublishReceipt, RATE_EXCEEDED, REFUSED_POLICY, RETRY_WINDOW, Route, STALE_TARGET,
         STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE,
         STATUS_UNKNOWN, SendReceipt, Sender, UNKNOWN_HANDLE, WireMode, handle_address, lock, token,
@@ -4028,7 +4028,7 @@ mod tests {
         }
     }
 
-    #[test_case(STATUS_HELD, HELD_REMOTE; "held")]
+    #[test_case(STATUS_HELD, HELD_INGRESS; "held")]
     #[test_case(STATUS_REFUSED, REFUSED_POLICY; "refused_by_policy")]
     #[test_case(STATUS_REFUSED, EXPIRED_DELIVERY; "expired")]
     fn mail_its_recipient_answers_for_good_leaves_the_queue(status: &str, why: &str) {

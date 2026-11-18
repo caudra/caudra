@@ -503,11 +503,12 @@ version = 6
 
 [agent.messaging]
 
-# Inbound cross-session messages: `auto` accepts only compatible trusted peers,
-# `accept` allows wider delivery, `hold` requires approval, `refuse` rejects
-# messages. Project settings may only tighten policy: accept < auto < hold <
-# refuse. Needs `experimental.cross_session_messaging`. Accepting messages can
-# start billable turns.
+# Inbound cross-session messages: `auto` accepts every agent session linked to
+# your hub and holds scripts and webhooks, `accept` also delivers scripts,
+# `hold` requires approval, `refuse` rejects messages. Project settings may
+# only tighten policy: accept < auto < hold < refuse. Needs
+# `experimental.cross_session_messaging`. Accepting messages can start billable
+# turns.
 # Type: string.
 # inbound = "auto"
 

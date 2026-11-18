@@ -123,12 +123,10 @@ const CLOCK_SKEW: Duration = Duration::from_secs(30);
 const CLOSED: &str = "The peer session is closed";
 const REFUSED_POLICY: &str = "Inbound messaging is refused by receiver policy";
 const HELD_POLICY: &str = "Receiver policy requires local approval";
-const HELD_COHORT: &str = "Automatic delivery requires Ask permissions, matching Plan/Build mode, and the same canonical workspace";
 const HELD_BLOCKED: &str = "Receiver is blocked; local input must resume it";
 const HELD_EXTERNAL: &str = "Automatic delivery admits only sessions; a script's message needs approval or the inbound policy accept";
 pub const HELD_INGRESS: &str =
     "The hub holds a machine's message for approval unless its ingress token accepts it";
-pub const HELD_REMOTE: &str = "Automatic delivery admits only sessions on this machine; a message from another machine needs approval or the inbound policy accept";
 pub const NO_HUB: &str = "Messaging needs a running hub. Start `caudra serve` on this machine, or pair this machine with one using `caudra link`.";
 pub const NEEDS_SERVE: &str =
     "Messaging needs the experimental serve switch too: set `serve = true` under [experimental]";
@@ -765,7 +763,7 @@ impl InboxItem {
         ObservedMessage {
             key: MessageKey::of(&self.delivery),
             audience: self.delivery.audience.clone(),
-            sender: match (sender.external, &sender.automation) {
+            sender: match (self.delivery.unanswerable(), &sender.automation) {
                 (true, _) => ObservedSender::Script {
                     label: sender.name.clone(),
                 },
@@ -927,7 +925,7 @@ impl Naming {
             sender_handle: delivery.sender.handle.clone(),
             reply_target,
             reply_to,
-            external: delivery.sender.external,
+            external: delivery.unanswerable(),
             ingress: delivery.sender.ingress_token.is_some(),
             automation: delivery.sender.automation.clone(),
             assignment: assignment.map(Box::new),
@@ -1288,6 +1286,16 @@ impl Delivery {
 
     fn same_message(&self, other: &Self) -> bool {
         self.message_id == other.message_id && self.sender.route == other.sender.route
+    }
+
+    /// Whether nothing can reply to the sender: a script outside every
+    /// session, or the hub telling a requester how its commission finished.
+    fn unanswerable(&self) -> bool {
+        self.sender.external
+            || self
+                .commission
+                .as_ref()
+                .is_some_and(|tag| tag.outcome.is_some())
     }
 
     /// A stored topic message as `target` would have received it live.
@@ -1730,24 +1738,20 @@ fn validate_descriptor(descriptor: &PeerDescriptor) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `auto` admits `sender` without review: both sessions share a
-/// canonical workspace and Plan or Build mode under Ask permissions. A script
-/// runs outside every session, so it never qualifies.
-fn same_cohort(
-    mode: WireMode,
-    canonical_cwd: Option<&Path>,
-    permission_mode: &PermissionMode,
-    sender: &Sender,
-) -> bool {
+/// Whether `auto` admits `sender` without review: one owner links every
+/// agent session to the hub, so any session the hub attests qualifies, on
+/// any machine. A script or a machine's ingress runs outside every session,
+/// and a ReadOnly session sends nothing.
+fn attested_session(sender: &Sender) -> bool {
     !sender.external
-        && matches!(
-            (&sender.mode, mode),
-            (WireMode::Build, WireMode::Build) | (WireMode::Plan, WireMode::Plan)
-        )
-        && canonical_cwd.is_some()
-        && canonical_cwd == sender.canonical_cwd.as_deref()
-        && *permission_mode == PermissionMode::Ask
-        && sender.permission_mode == PermissionMode::Ask
+        && sender.ingress_token.is_none()
+        && !sender.external_hold
+        && sender.mode != WireMode::ReadOnly
+}
+
+/// Whether `auto` reads a stored message from `sender` in the history.
+fn automatically_readable(sender: &MessageSender) -> bool {
+    Sender::from_history(sender).is_some_and(|sender| attested_session(&sender))
 }
 
 /// Why an inbound policy keeps what a sender sent from reaching the session
@@ -1757,10 +1761,8 @@ fn same_cohort(
 pub enum PolicyHold {
     /// `hold` and `refuse` admit nothing on their own.
     Policy,
-    /// `auto` admits no script.
+    /// `auto` admits only agent sessions, never a script.
     Script,
-    /// `auto` admits only sessions of its automatic cohort.
-    Cohort,
 }
 
 impl PolicyHold {
@@ -1768,20 +1770,18 @@ impl PolicyHold {
         match self {
             Self::Policy => HELD_POLICY,
             Self::Script => HELD_EXTERNAL,
-            Self::Cohort => HELD_COHORT,
         }
     }
 }
 
 /// Why `inbound` holds what `sender` sent for review, if it does.
-fn policy_hold(inbound: &InboundPolicy, sender: &Sender, same_cohort: bool) -> Option<PolicyHold> {
+fn policy_hold(inbound: &InboundPolicy, sender: &Sender) -> Option<PolicyHold> {
     match inbound {
         InboundPolicy::Accept if sender.external_hold => Some(PolicyHold::Script),
         InboundPolicy::Accept => None,
         InboundPolicy::Hold | InboundPolicy::Refuse => Some(PolicyHold::Policy),
-        InboundPolicy::Auto if sender.external => Some(PolicyHold::Script),
-        InboundPolicy::Auto if same_cohort => None,
-        InboundPolicy::Auto => Some(PolicyHold::Cohort),
+        InboundPolicy::Auto if attested_session(sender) => None,
+        InboundPolicy::Auto => Some(PolicyHold::Script),
     }
 }
 
@@ -2963,10 +2963,7 @@ impl PeerSession {
             .into_iter()
             .filter_map(|stored| {
                 let sender = &stored.message.sender;
-                if !every_message
-                    && !Sender::from_history(sender)
-                        .is_some_and(|sender| state.same_cohort(&sender))
-                {
+                if !every_message && !automatically_readable(sender) {
                     withheld += 1;
                     return None;
                 }
@@ -3695,7 +3692,7 @@ impl SessionState {
             recipients: Vec::new(),
         };
         let preferred = message_id(&delivery.message_id);
-        let alias = (!delivery.sender.external && delivery.sender.handle.is_none())
+        let alias = (!delivery.unanswerable() && delivery.sender.handle.is_none())
             .then(|| self.peer_names.name(sender.as_str(), None, peer_name))
             .transpose()?;
         let name = self.message_names.name(
@@ -3796,24 +3793,22 @@ impl SessionState {
             return Some(blocker);
         }
         if approved_epoch == Some(self.epoch)
-            || delivery.commission.as_ref().is_some_and(|tag| tag.approved)
+            || delivery
+                .commission
+                .as_ref()
+                .is_some_and(|tag| tag.approved || tag.outcome.is_some())
         {
             return None;
         }
-        policy_hold(
-            &self.descriptor.inbound,
-            &delivery.sender,
-            self.same_cohort(&delivery.sender),
-        )
-        .map(|hold| match hold {
-            PolicyHold::Cohort if !self.same_node(&delivery.sender) => HELD_REMOTE,
+        policy_hold(&self.descriptor.inbound, &delivery.sender).map(|hold| match hold {
             PolicyHold::Script if delivery.sender.external_hold => HELD_INGRESS,
             hold => hold.reason(),
         })
     }
 
-    /// Whether stored messages may be read without a cohort check: `accept`
-    /// reads every message, `auto` only what it would admit without review.
+    /// Whether stored messages may be read without checking their senders:
+    /// `accept` reads every message, `auto` only what it would admit without
+    /// review.
     fn reads_every_message(&self) -> Result<bool, String> {
         self.ensure_open()?;
         match self.descriptor.inbound {
@@ -3821,16 +3816,6 @@ impl SessionState {
             InboundPolicy::Auto => Ok(false),
             InboundPolicy::Hold | InboundPolicy::Refuse => Err(HISTORY_HELD.into()),
         }
-    }
-
-    fn same_cohort(&self, sender: &Sender) -> bool {
-        self.same_node(sender)
-            && same_cohort(
-                WireMode::from(&self.descriptor.mode),
-                self.canonical_cwd.as_deref(),
-                &self.descriptor.permission_mode,
-                sender,
-            )
     }
 
     /// Whether `sender` is on this machine: the hub attests it is, or it
@@ -4582,8 +4567,8 @@ mod tests {
     };
     use caudra_providers::{Message, PeerAudience, PeerMessageOrigin, expand_message};
     use caudra_storage::agents::DEFAULT_MAX_HOPS;
-    use caudra_storage::id::SessionId;
-    use caudra_storage::messages::HistoryChannel;
+    use caudra_storage::id::{CommissionId, SessionId};
+    use caudra_storage::messages::{CommissionState, HistoryChannel};
     use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
     use caudra_terminal_host::status::{PaneState, PaneSubagent};
     use futures_lite::future::poll_once;
@@ -4592,30 +4577,32 @@ mod tests {
 
     use crate::native::WirePeerCommand;
 
+    use super::commission::CommissionTag;
     use super::hub::{
         ALIAS_HELD, HOP_LIMIT, HubHistory, LOOPBACK_LABEL, LOOPBACK_NODE, MAIL_RETENTION,
         MailRouter, MemoryMailStore, RouterOptions,
     };
     use super::mail::{MailFuture, MailLink};
-    use super::script::tests::{hosted, script, script_hub, script_send};
+    use super::script::tests::{hosted, script, script_hub, script_publish, script_send};
     use super::{
         AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOCK_SKEW, CLOSED, DIRECT_PUBLICATION,
         DUPLICATE, DedupEntry, Delivery, EXPIRED_DELIVERY, FULL, HANDLE_PREFIX, HELD_BLOCKED,
-        HELD_COHORT, HELD_EXTERNAL, HELD_INGRESS, HELD_POLICY, HELD_REMOTE, HISTORY_HELD,
-        HandleClaim, INVALID_HANDLE, INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES,
-        MAX_DEDUP, MAX_HELD, MAX_HISTORY_PAGE, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS,
-        MAX_PEER_NAMES, MAX_PROCESS_BYTES, MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF,
-        MessageChannel, MessageIdentity, MessageKey, MessageObserver, NAME_COLLISION, NEEDS_SERVE,
-        NO_HUB, NOT_HELD, NOT_RECORDED, NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender,
-        Outgoing, PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision,
-        PeerDecisionResult, PeerDescriptor, PeerHost, PeerInfo, PeerSession, PeerStatus,
-        PeerSummary, PublishReceipt, RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY, REJECTED,
-        RETRY_FULL, RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, Route, SEND_BLOCKED,
-        STALE_REVIEW, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD,
-        STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN,
-        SendFailure, SendFailureKind, SendOrigin, SendReceipt, Sender, SenderNode, StoredDelivery,
-        UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED, WireMode, generated_handles,
-        handle_address, handle_in_use, literal, lock, message_name, token,
+        HELD_EXTERNAL, HELD_INGRESS, HELD_POLICY, HISTORY_HELD, HandleClaim, INVALID_HANDLE,
+        INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HELD,
+        MAX_HISTORY_PAGE, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES, MAX_PROCESS_BYTES,
+        MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel, MessageIdentity,
+        MessageKey, MessageObserver, NAME_COLLISION, NEEDS_SERVE, NO_HUB, NOT_HELD, NOT_RECORDED,
+        NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender, Outgoing, PEER_WORDS,
+        POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision, PeerDecisionResult,
+        PeerDescriptor, PeerHost, PeerInfo, PeerSession, PeerStatus, PeerSummary, PublishReceipt,
+        RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY, REJECTED, RETRY_FULL, RETRY_WINDOW,
+        REUSED_REQUEST, RecipientStatus, Route, SEND_BLOCKED, STALE_REVIEW, STALE_TARGET,
+        STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED,
+        STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendFailure,
+        SendFailureKind, SendOrigin, SendReceipt, Sender, SenderNode, StoredDelivery,
+        UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED, WireMode,
+        automatically_readable, generated_handles, handle_address, handle_in_use, literal, lock,
+        message_name, token,
         topics::{INVALID_PATTERN, INVALID_TOPIC},
         valid_handle, valid_name, wall_ms,
     };
@@ -5227,54 +5214,164 @@ mod tests {
         assert!(session.claim().is_some());
     }
 
-    #[test_case(InboundPolicy::Auto, PermissionMode::Ask, WireMode::Build, true, QUEUED, None; "automatic_cohort")]
-    #[test_case(InboundPolicy::Auto, PermissionMode::Auto, WireMode::Build, true, HELD, Some(HELD_COHORT); "auto_permissions_held")]
-    #[test_case(InboundPolicy::Auto, PermissionMode::Yolo, WireMode::Build, true, HELD, Some(HELD_COHORT); "yolo_permissions_held")]
-    #[test_case(InboundPolicy::Auto, PermissionMode::Ask, WireMode::Plan, true, HELD, Some(HELD_COHORT); "plan_to_build_held")]
-    #[test_case(InboundPolicy::Auto, PermissionMode::Ask, WireMode::Build, false, HELD, Some(HELD_COHORT); "different_workspace_held")]
-    #[test_case(InboundPolicy::Hold, PermissionMode::Ask, WireMode::Build, true, HELD, Some(HELD_POLICY); "hold_requires_review")]
-    #[test_case(InboundPolicy::Refuse, PermissionMode::Ask, WireMode::Build, true, REFUSED, Some(REFUSED_POLICY); "refuse_not_admitted")]
-    #[test_case(InboundPolicy::Accept, PermissionMode::Yolo, WireMode::Plan, false, QUEUED, None; "accept_overrides_cohort")]
-    #[test_case(InboundPolicy::Accept, PermissionMode::Ask, WireMode::ReadOnly, true, REFUSED, Some(REFUSED_POLICY); "readonly_cannot_send")]
-    fn admission_policy(
+    /// Who sent a message, as the hub attests it.
+    #[derive(Clone, Copy)]
+    enum Origin {
+        SameWorkspace,
+        OtherWorkspaceAndMode,
+        RemoteMachine,
+        ReadOnlySession,
+        IngressToken,
+        HeldIngressToken,
+        Script,
+        CommissionRequest,
+        ApprovedCommissionRequest,
+        CommissionOutcome,
+    }
+
+    /// `delivery` as the hub delivers it from `origin`.
+    fn sent_from(mut delivery: Delivery, origin: Origin) -> Delivery {
+        let remote = SenderNode {
+            id: REMOTE_NODE.into(),
+            label: REMOTE_NODE.into(),
+        };
+        let commission = |approved, outcome| CommissionTag {
+            id: CommissionId::generate(),
+            deadline_ms: None,
+            outcome,
+            approved,
+            finish: None,
+        };
+        match origin {
+            Origin::SameWorkspace => {}
+            Origin::OtherWorkspaceAndMode => {
+                delivery.sender.canonical_cwd = None;
+                delivery.sender.mode = WireMode::Plan;
+                delivery.sender.permission_mode = PermissionMode::Yolo;
+            }
+            Origin::RemoteMachine => delivery.sender.node = Some(remote),
+            Origin::ReadOnlySession => delivery.sender.mode = WireMode::ReadOnly,
+            Origin::IngressToken | Origin::HeldIngressToken => {
+                delivery.sender.external = true;
+                delivery.sender.ingress_token = Some(INGRESS_TOKEN.into());
+                delivery.sender.external_hold = matches!(origin, Origin::HeldIngressToken);
+            }
+            Origin::Script => delivery.sender.external = true,
+            Origin::CommissionRequest | Origin::ApprovedCommissionRequest => {
+                delivery.sender.node = Some(remote);
+                delivery.commission = Some(commission(
+                    matches!(origin, Origin::ApprovedCommissionRequest),
+                    None,
+                ));
+            }
+            Origin::CommissionOutcome => {
+                delivery.sender.node = Some(remote);
+                delivery.sender.canonical_cwd = None;
+                delivery.commission = Some(commission(false, Some(CommissionState::Completed)));
+            }
+        }
+        delivery
+    }
+
+    #[test_case(InboundPolicy::Auto, Origin::SameWorkspace, QUEUED, None; "auto_same_workspace")]
+    #[test_case(InboundPolicy::Auto, Origin::OtherWorkspaceAndMode, QUEUED, None; "auto_other_workspace_and_mode")]
+    #[test_case(InboundPolicy::Auto, Origin::RemoteMachine, QUEUED, None; "auto_remote_machine")]
+    #[test_case(InboundPolicy::Auto, Origin::ReadOnlySession, REFUSED, Some(REFUSED_POLICY); "auto_read_only_session")]
+    #[test_case(InboundPolicy::Auto, Origin::IngressToken, HELD, Some(HELD_EXTERNAL); "auto_ingress_token")]
+    #[test_case(InboundPolicy::Auto, Origin::HeldIngressToken, HELD, Some(HELD_INGRESS); "auto_held_ingress_token")]
+    #[test_case(InboundPolicy::Auto, Origin::Script, HELD, Some(HELD_EXTERNAL); "auto_script")]
+    #[test_case(InboundPolicy::Auto, Origin::CommissionRequest, QUEUED, None; "auto_commission_request")]
+    #[test_case(InboundPolicy::Auto, Origin::ApprovedCommissionRequest, QUEUED, None; "auto_approved_commission_request")]
+    #[test_case(InboundPolicy::Auto, Origin::CommissionOutcome, QUEUED, None; "auto_commission_outcome")]
+    #[test_case(InboundPolicy::Accept, Origin::SameWorkspace, QUEUED, None; "accept_same_workspace")]
+    #[test_case(InboundPolicy::Accept, Origin::OtherWorkspaceAndMode, QUEUED, None; "accept_other_workspace_and_mode")]
+    #[test_case(InboundPolicy::Accept, Origin::RemoteMachine, QUEUED, None; "accept_remote_machine")]
+    #[test_case(InboundPolicy::Accept, Origin::ReadOnlySession, REFUSED, Some(REFUSED_POLICY); "accept_read_only_session")]
+    #[test_case(InboundPolicy::Accept, Origin::IngressToken, QUEUED, None; "accept_ingress_token")]
+    #[test_case(InboundPolicy::Accept, Origin::HeldIngressToken, HELD, Some(HELD_INGRESS); "accept_held_ingress_token")]
+    #[test_case(InboundPolicy::Accept, Origin::Script, QUEUED, None; "accept_script")]
+    #[test_case(InboundPolicy::Accept, Origin::CommissionRequest, QUEUED, None; "accept_commission_request")]
+    #[test_case(InboundPolicy::Accept, Origin::ApprovedCommissionRequest, QUEUED, None; "accept_approved_commission_request")]
+    #[test_case(InboundPolicy::Accept, Origin::CommissionOutcome, QUEUED, None; "accept_commission_outcome")]
+    #[test_case(InboundPolicy::Hold, Origin::SameWorkspace, HELD, Some(HELD_POLICY); "hold_same_workspace")]
+    #[test_case(InboundPolicy::Hold, Origin::OtherWorkspaceAndMode, HELD, Some(HELD_POLICY); "hold_other_workspace_and_mode")]
+    #[test_case(InboundPolicy::Hold, Origin::RemoteMachine, HELD, Some(HELD_POLICY); "hold_remote_machine")]
+    #[test_case(InboundPolicy::Hold, Origin::ReadOnlySession, REFUSED, Some(REFUSED_POLICY); "hold_read_only_session")]
+    #[test_case(InboundPolicy::Hold, Origin::IngressToken, HELD, Some(HELD_POLICY); "hold_ingress_token")]
+    #[test_case(InboundPolicy::Hold, Origin::HeldIngressToken, HELD, Some(HELD_POLICY); "hold_held_ingress_token")]
+    #[test_case(InboundPolicy::Hold, Origin::Script, HELD, Some(HELD_POLICY); "hold_script")]
+    #[test_case(InboundPolicy::Hold, Origin::CommissionRequest, HELD, Some(HELD_POLICY); "hold_commission_request")]
+    #[test_case(InboundPolicy::Hold, Origin::ApprovedCommissionRequest, QUEUED, None; "hold_approved_commission_request")]
+    #[test_case(InboundPolicy::Hold, Origin::CommissionOutcome, QUEUED, None; "hold_commission_outcome")]
+    #[test_case(InboundPolicy::Refuse, Origin::SameWorkspace, REFUSED, Some(REFUSED_POLICY); "refuse_same_workspace")]
+    #[test_case(InboundPolicy::Refuse, Origin::OtherWorkspaceAndMode, REFUSED, Some(REFUSED_POLICY); "refuse_other_workspace_and_mode")]
+    #[test_case(InboundPolicy::Refuse, Origin::RemoteMachine, REFUSED, Some(REFUSED_POLICY); "refuse_remote_machine")]
+    #[test_case(InboundPolicy::Refuse, Origin::ReadOnlySession, REFUSED, Some(REFUSED_POLICY); "refuse_read_only_session")]
+    #[test_case(InboundPolicy::Refuse, Origin::IngressToken, REFUSED, Some(REFUSED_POLICY); "refuse_ingress_token")]
+    #[test_case(InboundPolicy::Refuse, Origin::HeldIngressToken, REFUSED, Some(REFUSED_POLICY); "refuse_held_ingress_token")]
+    #[test_case(InboundPolicy::Refuse, Origin::Script, REFUSED, Some(REFUSED_POLICY); "refuse_script")]
+    #[test_case(InboundPolicy::Refuse, Origin::CommissionRequest, REFUSED, Some(REFUSED_POLICY); "refuse_commission_request")]
+    #[test_case(InboundPolicy::Refuse, Origin::ApprovedCommissionRequest, REFUSED, Some(REFUSED_POLICY); "refuse_approved_commission_request")]
+    #[test_case(InboundPolicy::Refuse, Origin::CommissionOutcome, REFUSED, Some(REFUSED_POLICY); "refuse_commission_outcome")]
+    fn inbound_policy_admits_by_origin(
         policy: InboundPolicy,
-        permission: PermissionMode,
-        mode: WireMode,
-        same_cwd: bool,
+        origin: Origin,
         expected: &str,
         reason: Option<&str>,
     ) {
         let (_directory, _host, session) = fixture(policy);
-        let mut delivery = delivery(&session);
-        delivery.sender.permission_mode = permission;
-        delivery.sender.mode = mode;
-        if !same_cwd {
-            delivery.sender.canonical_cwd = None;
-        }
+        let delivery = sent_from(delivery(&session), origin);
         let receipt = session
             .0
             .receive(delivery, None, None, Instant::now(), wall_ms())
             .unwrap();
-        assert_eq!(receipt.status, expected);
-        assert_eq!(receipt.reason.as_deref(), reason);
+        assert_eq!(
+            (receipt.status.as_str(), receipt.reason.as_deref()),
+            (expected, reason)
+        );
     }
 
-    #[test_case(AgentMode::Build, AgentMode::Build, true; "build_matches")]
-    #[test_case(AgentMode::Plan(PathBuf::from("plan-a")), AgentMode::Plan(PathBuf::from("plan-b")), true; "plan_matches")]
-    #[test_case(AgentMode::Plan(PathBuf::from("plan")), AgentMode::Build, false; "build_to_plan_held")]
-    #[test_case(AgentMode::ReadOnly, AgentMode::Build, false; "readonly_receiver_held")]
-    fn matching_receiver_mode(receiver: AgentMode, sender: AgentMode, automatic: bool) {
+    #[test_case(AgentMode::Build; "build")]
+    #[test_case(AgentMode::Plan(PathBuf::from("plan")); "plan")]
+    #[test_case(AgentMode::ReadOnly; "read_only")]
+    fn auto_admits_a_session_whatever_the_receiver_mode(receiver: AgentMode) {
         let (_directory, _host, session) = fixture(InboundPolicy::Auto);
         let mut descriptor = session.descriptor();
         descriptor.mode = receiver;
         session.update(descriptor).unwrap();
-        let mut delivery = delivery(&session);
-        delivery.sender.mode = WireMode::from(&sender);
+        session
+            .0
+            .receive(delivery(&session), None, None, Instant::now(), wall_ms())
+            .unwrap();
+        assert!(session.has_pending());
+    }
+
+    #[test]
+    fn commission_outcome_names_no_reply_target() {
+        let (_directory, _host, session) = fixture(InboundPolicy::Auto);
+        let delivery = sent_from(delivery(&session), Origin::CommissionOutcome);
         session
             .0
             .receive(delivery, None, None, Instant::now(), wall_ms())
             .unwrap();
-        assert_eq!(session.has_pending(), automatic);
+        let claim = session.claim().unwrap();
+        let origin = claim.messages()[0].peer_event.clone().unwrap();
+        assert!(origin.external && origin.reply_target.is_empty());
+    }
+
+    #[test_case(Origin::SameWorkspace, true; "same_workspace")]
+    #[test_case(Origin::OtherWorkspaceAndMode, true; "other_workspace_and_mode")]
+    #[test_case(Origin::RemoteMachine, true; "remote_machine")]
+    #[test_case(Origin::ReadOnlySession, false; "read_only_session")]
+    #[test_case(Origin::IngressToken, false; "ingress_token")]
+    #[test_case(Origin::HeldIngressToken, false; "held_ingress_token")]
+    #[test_case(Origin::Script, false; "script")]
+    #[test_case(Origin::CommissionRequest, true; "commission_request")]
+    #[test_case(Origin::CommissionOutcome, true; "commission_outcome")]
+    fn auto_reads_history_by_origin(origin: Origin, readable: bool) {
+        let (_directory, _host, session) = fixture(InboundPolicy::Auto);
+        let stored = sent_from(delivery(&session), origin).sender.history_entry();
+        assert_eq!(automatically_readable(&stored), readable);
     }
 
     #[test]
@@ -7794,14 +7891,14 @@ mod tests {
     #[test_case(PeerDecision::Reject, false; "rejection_counts_as_seen")]
     fn a_held_caught_up_message_follows_its_review(decision: PeerDecision, wakes: bool) {
         smol::block_on(async {
-            let (directory, host, session) = fixture(InboundPolicy::Auto);
+            let (directory, host, session) = fixture(InboundPolicy::Hold);
             session
                 .set_subscriptions(patterns(&[TOPIC_PATTERN]), false)
                 .unwrap();
             publish_each(&planner(&host, directory.path()), &[TEXT]).await;
             session.catch_up().await.unwrap();
             let held = session.held();
-            assert_eq!(held[0].reason, HELD_COHORT);
+            assert_eq!(held[0].reason, HELD_POLICY);
             let review = session.review_held(&held[0].message_id).unwrap();
             session.decide_held(&review.token, decision).unwrap();
             assert_eq!(session.has_pending(), wakes);
@@ -7836,8 +7933,8 @@ mod tests {
         });
     }
 
-    #[test_case(InboundPolicy::Accept, Ok((2, 0)); "accept_reads_every_message")]
-    #[test_case(InboundPolicy::Auto, Ok((1, 1)); "auto_withholds_other_cohorts")]
+    #[test_case(InboundPolicy::Accept, Ok((3, 0)); "accept_reads_every_message")]
+    #[test_case(InboundPolicy::Auto, Ok((2, 1)); "auto_withholds_only_scripts")]
     #[test_case(InboundPolicy::Hold, Err(HISTORY_HELD); "hold_reads_nothing")]
     #[test_case(InboundPolicy::Refuse, Err(HISTORY_HELD); "refuse_reads_nothing")]
     fn stored_messages_are_read_under_the_inbound_policy(
@@ -7848,6 +7945,10 @@ mod tests {
             let (directory, host, publisher) = publisher_fixture(MessagingConfig::default());
             publish_each(&publisher, &[TEXT]).await;
             publish_each(&planner(&host, directory.path()), &[OTHER_TEXT]).await;
+            let hub = script_hub(directory.path(), &MessagingConfig::default());
+            script(&hub, script_publish(SCRIPT_LABEL, TOPIC, TEXT))
+                .await
+                .unwrap();
             let reader = host
                 .register(descriptor(directory.path(), inbound))
                 .unwrap();
@@ -7861,7 +7962,7 @@ mod tests {
                 topics
                     .ok()
                     .map(|topics| (topics[0].topic.clone(), topics[0].messages)),
-                expected.ok().map(|_| (TOPIC.to_owned(), 2))
+                expected.ok().map(|_| (TOPIC.to_owned(), 3))
             );
         });
     }
@@ -8165,8 +8266,7 @@ mod tests {
         let _claimed = session.claim().unwrap();
         let queued = delivery(&session);
         receive(&queued);
-        let mut held = delivery(&session);
-        held.sender.canonical_cwd = None;
+        let held = sent_from(delivery(&session), Origin::Script);
         receive(&held);
         let waiting = [
             (MessageKey::of(&queued), false),
@@ -8424,8 +8524,8 @@ mod tests {
         });
     }
 
-    #[test_case(InboundPolicy::Auto, true, STATUS_QUEUED, None; "auto_admits_its_cohort")]
-    #[test_case(InboundPolicy::Auto, false, STATUS_HELD, Some(HELD_COHORT); "auto_holds_other_cohorts")]
+    #[test_case(InboundPolicy::Auto, true, STATUS_QUEUED, None; "auto_admits_its_workspace")]
+    #[test_case(InboundPolicy::Auto, false, STATUS_QUEUED, None; "auto_admits_other_workspaces")]
     #[test_case(InboundPolicy::Hold, true, STATUS_HELD, Some(HELD_POLICY); "hold_holds_every_sender")]
     #[test_case(InboundPolicy::Accept, false, STATUS_QUEUED, None; "accept_admits_every_sender")]
     fn marked_senders_are_judged_as_their_session(
@@ -8743,16 +8843,11 @@ mod tests {
         );
     }
 
-    #[test_case(None, InboundPolicy::Auto, QUEUED, None; "unattested_local_sender_under_auto")]
-    #[test_case(Some(LOOPBACK_NODE), InboundPolicy::Auto, QUEUED, None; "sender_on_this_machine_under_auto")]
-    #[test_case(Some(REMOTE_NODE), InboundPolicy::Auto, HELD, Some(HELD_REMOTE); "sender_on_another_machine_under_auto")]
-    #[test_case(Some(REMOTE_NODE), InboundPolicy::Accept, QUEUED, None; "sender_on_another_machine_under_accept")]
-    fn automatic_delivery_admits_only_this_machine(
-        node: Option<&str>,
-        inbound: InboundPolicy,
-        status: &str,
-        reason: Option<&str>,
-    ) {
+    #[test_case(None, InboundPolicy::Auto; "unattested_local_sender_under_auto")]
+    #[test_case(Some(LOOPBACK_NODE), InboundPolicy::Auto; "sender_on_this_machine_under_auto")]
+    #[test_case(Some(REMOTE_NODE), InboundPolicy::Auto; "sender_on_another_machine_under_auto")]
+    #[test_case(Some(REMOTE_NODE), InboundPolicy::Accept; "sender_on_another_machine_under_accept")]
+    fn automatic_delivery_admits_every_machine(node: Option<&str>, inbound: InboundPolicy) {
         let (_directory, _host, session) = fixture(inbound);
         let mut incoming = delivery(&session);
         incoming.sender.node = node.map(|id| SenderNode {
@@ -8763,9 +8858,8 @@ mod tests {
             .0
             .receive(incoming, None, None, Instant::now(), wall_ms())
             .unwrap();
-        assert_eq!(receipt.status, status);
-        let held: Vec<_> = session.held().into_iter().map(|held| held.reason).collect();
-        assert_eq!(held, Vec::from_iter(reason.map(str::to_owned)));
+        assert_eq!(receipt.status, QUEUED);
+        assert!(session.held().is_empty());
     }
 
     #[test_case(None, None; "unattested_local_sender")]

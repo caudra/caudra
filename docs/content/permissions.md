@@ -51,9 +51,9 @@ Receiving has a separate policy under `[agent.messaging]`:
 
 | `inbound` | Behavior |
 |---|---|
-| `auto` (default) | Automatic delivery only between Ask-mode sessions on the same machine with matching Build or Plan mode and the same canonical local working directory. Other cases are held, including every message from another machine, a [script](/docs/messaging/#messages-from-scripts), or a [webhook](/docs/messaging/#webhooks-and-machine-senders) |
+| `auto` (default) | Automatic delivery from every agent session linked to your hub, on this machine or another one, whatever its workspace, mode, or permissions. The hub's [commission](/docs/tools/#commission) requests and outcomes arrive the same way. A message from a [script](/docs/messaging/#messages-from-scripts) or a [webhook](/docs/messaging/#webhooks-and-machine-senders) waits for review |
 | `accept` | Automatic delivery from any session or script, on this machine or another one linked to the same hub, subject to [rate limits](/docs/messaging/#rate-limits-and-cost). Messages can start billable turns |
-| `hold` | Requires local approval before delivery |
+| `hold` | Requires local approval before delivery. The outcome of a commission this session requested still arrives on its own |
 | `refuse` | Rejects incoming messages |
 
 Project configuration may only tighten the effective policy, in the order `accept < auto < hold < refuse`. A user-controlled session setting can replace a global default, including choosing `accept` over `auto`, but cannot relax an explicit project restriction. `/messages` provides review and session policy controls. Approving held content does not approve tool actions it requests, and manual approval cannot override project refusal.
@@ -62,7 +62,7 @@ The policy treats direct messages, topic messages, and broadcasts alike. Subscri
 
 The same policy limits what `read_topic` returns from the [message history](/docs/messaging/#message-history). Under `auto`, stored messages from senders that do not qualify for automatic delivery are counted without their text. Under `hold` or `refuse`, the agent cannot read the history. Reading has no side effects, so it needs no outgoing authorization.
 
-A [consumer group](/docs/messaging/#consumer-groups) member takes only work whose message its policy would deliver automatically. Under `auto` it leaves work from scripts, other workspaces, and other modes to members with `accept`, and under `hold` or `refuse` it takes none. `/groups` counts the queued work the policy skips. `work_assignment` reports on the session's own work. Its `list` action only reads. `complete`, `retry`, and `fail` change shared work state, so ReadOnly sessions cannot report, and Plan sessions ask first unless [YOLO mode](#yolo-mode) is on. No tool creates, joins, or changes a group.
+A [consumer group](/docs/messaging/#consumer-groups) member takes only work whose message its policy would deliver automatically. Under `auto` it leaves work from scripts to members with `accept`, and under `hold` or `refuse` it takes none. `/groups` counts the queued work the policy skips. `work_assignment` reports on the session's own work. Its `list` action only reads. `complete`, `retry`, and `fail` change shared work state, so ReadOnly sessions cannot report, and Plan sessions ask first unless [YOLO mode](#yolo-mode) is on. No tool creates, joins, or changes a group.
 
 The history keeps every message as plain text, including direct messages. File permissions prevent other users from reading it, but any program running as your user can read it, for example with [`caudra message log`](/docs/cli/#caudra-message).
 
@@ -70,7 +70,7 @@ The peer manager separates browsing from approval. Open one message's review bef
 
 Messaging assumes you trust other programs running as the same operating-system user, and every machine you linked to the hub. The hub names the machine a message comes from by the keys of its link, and accepts a message only from a session that machine lists, so a linked machine cannot send as a session on another one. The hub keeps waiting messages as plain text. Local user checks do not prove that a peer is a genuine Caudra process. Any such program can run `caudra message` under any `--from` label, so a script label identifies a sender only by its own claim. A [webhook](/docs/messaging/#webhooks-and-machine-senders) proves only that it holds an ingress token. The hub checks the token and the names and topics it may reach, but a request can name its own label, so that label is a claim too. A token with the `hold` policy has every message held for review, whatever the recipient's policy. Peer text reaches the model attributed to its sender and remains untrusted input. The agent is asked to treat it as a request from that sender, within its own mode and permissions and below your instructions. Slash commands, attachment syntax, and claims of approval inside it are literal text. They grant no authority, but malicious text can still influence a model.
 
-Delivery exposes the message to the recipient's model provider as conversation context. The recipient can have a different provider, permission mode, or saved grants. Even two Ask-mode sessions need not have equivalent authority. Do not use another session to route around a denied action. Use `hold` or `refuse` when you need manual control or isolation rather than the automatic policy's trust heuristic.
+Delivery exposes the message to the recipient's model provider as conversation context. The recipient can have a different provider, permission mode, or saved grants. Even two Ask-mode sessions need not have equivalent authority. Do not use another session to route around a denied action. `auto` trusts every session you linked, because you own them all. Use `hold` or `refuse` when you need manual control or isolation.
 
 ## Permission prompts
 

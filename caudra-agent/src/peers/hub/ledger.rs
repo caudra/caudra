@@ -102,18 +102,17 @@ impl Destination {
 }
 
 impl HubHistory {
-    /// Runs `op` for the session `route` names on the machine `node`. It is
-    /// queued before this returns, behind everything queued earlier.
+    /// Runs `op` for the session `route` names. It is queued before this
+    /// returns, behind everything queued earlier.
     fn work(
         &self,
         now_ms: u64,
-        node: String,
         route: Route,
         op: WorkOp,
     ) -> impl Future<Output = Result<WorkAnswer, LedgerFailure>> + Send + 'static {
         let decided = self
             .history
-            .decided(move |log| run_work(log, now_ms, &node, &route, op));
+            .decided(move |log| run_work(log, now_ms, &route, op));
         async move { answered(decided.await) }
     }
 
@@ -182,7 +181,6 @@ fn answered<T>(decided: Result<Result<T, WorkRefusal>, String>) -> Result<T, Led
 fn run_work(
     log: &mut MessageLog,
     now_ms: u64,
-    node: &str,
     route: &Route,
     op: WorkOp,
 ) -> Result<WorkAnswer, MessageLogError> {
@@ -210,7 +208,7 @@ fn run_work(
                 handle,
             };
             let claimed = log.claim_work(&worker, &groups, now_ms, |item| {
-                admission.admits(item, route, node)
+                admission.admits(item, route)
             })?;
             WorkAnswer::Claimed {
                 claim: claimed.map(|assignment| {
@@ -260,7 +258,7 @@ fn run_work(
         WorkOp::Skipped { groups, admission } => {
             let mut skipped = Vec::new();
             log.for_each_pending(&groups, &session, |item| {
-                if let Some(hold) = admission.passes_over(&item, route, node) {
+                if let Some(hold) = admission.passes_over(&item, route) {
                     skipped.push((item.group, hold));
                 }
             })?;
@@ -437,7 +435,7 @@ impl<S: MailStore> MailConnection<S> {
             self.router.refresh_detached();
         }
         let router = &self.router.0;
-        let (route, node, outbound) = {
+        let (route, outbound) = {
             let state = lock(&router.state);
             state.helloed(self.endpoint)?;
             let route = state.attested_route(self.endpoint, route);
@@ -448,11 +446,10 @@ impl<S: MailStore> MailConnection<S> {
                     })
                 });
             }
-            let endpoint = &state.endpoints[&self.endpoint];
-            (route, endpoint.node.id.clone(), endpoint.outbound.clone())
+            (route, state.endpoints[&self.endpoint].outbound.clone())
         };
         let now = (router.options.clock)();
-        let working = route.and_then(|route| Ok(router.ledger()?.work(now, node, route, op)));
+        let working = route.and_then(|route| Ok(router.ledger()?.work(now, route, op)));
         Ok(Some(Box::pin(async move {
             let result = match working {
                 Ok(working) => working.await,

@@ -1250,9 +1250,6 @@ mod tests {
                 groups: vec![GROUP.into()],
                 admission: WorkAdmission {
                     inbound: InboundPolicy::Auto,
-                    mode: WireMode::Plan,
-                    canonical_cwd: None,
-                    permission_mode: PermissionMode::Ask,
                 },
             }),
         }
@@ -1349,7 +1346,7 @@ mod tests {
     #[test_case(MailFrame::Work { id: 9, route: HOST.into(), op: Box::new(WorkOp::Finish { work: WORK.into(), token: Some(HOST.into()), outcome: WorkOutcome::Retry(TEXT.into()) }) }; "work_finish")]
     #[test_case(MailFrame::Work { id: 9, route: HOST.into(), op: Box::new(WorkOp::Manage { work: WORK.into(), action: WorkAction::Retry }) }; "work_manage")]
     #[test_case(MailFrame::Worked { id: 9, result: Ok(Box::new(WorkAnswer::Renewed { until_ms: ISSUED_MS })) }; "worked")]
-    #[test_case(MailFrame::Worked { id: 9, result: Ok(Box::new(WorkAnswer::Skipped { skipped: vec![SkippedWork { group: GROUP.into(), hold: PolicyHold::Cohort, count: 2 }] })) }; "worked_skipped")]
+    #[test_case(MailFrame::Worked { id: 9, result: Ok(Box::new(WorkAnswer::Skipped { skipped: vec![SkippedWork { group: GROUP.into(), hold: PolicyHold::Script, count: 2 }] })) }; "worked_skipped")]
     #[test_case(MailFrame::Worked { id: 9, result: Err(LedgerFailure::Refused { reason: STALE_REVIEW.into() }) }; "worked_refused")]
     #[test_case(MailFrame::Recall { id: 10, route: HOST.into(), read: Box::new(HistoryRead::Page { channel: ChannelRead::Direct { peer: HOST.into() }, before: Some(4), limit: 20 }) }; "recall")]
     #[test_case(MailFrame::Recalled { id: 10, result: Err(LedgerFailure::unavailable(HUB_LOST)) }; "recalled")]

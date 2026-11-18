@@ -3,7 +3,6 @@
 //! and their answers. Each names the session it acts for by route, which the
 //! hub attests by the host token of the channel it arrives on.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use caudra_config::InboundPolicy;
@@ -11,7 +10,6 @@ use caudra_storage::messages::{
     ChannelSummary, DeliveryRecord, HistoryVersion, StoredMessage, TopicSummary, WorkGroup,
     WorkItem, WorkOutcome, WorkState,
 };
-use caudra_storage::sessions::PermissionMode;
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -19,8 +17,8 @@ use tracing::warn;
 use super::commission::{CommissionAnswer, CommissionOp};
 use super::mail::{LedgerFuture, MailFrame, MailLink, encode, fit_list};
 use super::{
-    Attached, NO_HUB, PublishReceipt, Route, SendFailure, SendFailureKind, SkippedWork, WireMode,
-    WorkAction, lock,
+    Attached, NO_HUB, PublishReceipt, Route, SendFailure, SendFailureKind, SkippedWork, WorkAction,
+    lock,
 };
 
 pub(super) const UNEXPECTED_ANSWER: &str =
@@ -100,9 +98,6 @@ pub enum WorkOp {
 #[serde(deny_unknown_fields)]
 pub struct WorkAdmission {
     pub(super) inbound: InboundPolicy,
-    pub(super) mode: WireMode,
-    pub(super) canonical_cwd: Option<PathBuf>,
-    pub(super) permission_mode: PermissionMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

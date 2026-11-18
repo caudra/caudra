@@ -14,8 +14,7 @@ use caudra_agent::peers::mail::{
     CommandAnswer, LogChannel, MailCommand, MailFrame, read_frame, write_frame,
 };
 use caudra_agent::peers::{
-    HELD_REMOTE, NO_HUB, PeerDescriptor, PeerHost, PeerInfo, PeerSession, STATUS_HELD,
-    STATUS_QUEUED, handle_address,
+    NO_HUB, PeerDescriptor, PeerHost, PeerInfo, PeerSession, STATUS_QUEUED, handle_address,
 };
 use caudra_config::{InboundPolicy, LinkConfig, LinkService, MessagingConfig};
 use caudra_link::control::Policy;
@@ -321,10 +320,6 @@ fn pinned(rig: &Rig, alias: &str) -> String {
     node.unwrap()
 }
 
-fn held_reasons(session: &PeerSession) -> Vec<String> {
-    session.held().into_iter().map(|held| held.reason).collect()
-}
-
 pub(super) fn routing_mail(host: Option<PeerHost>) -> Rig {
     Rig::around(TestServer::start_with_access(messaging(host)))
 }
@@ -337,17 +332,6 @@ pub(super) fn messaging(host: Option<PeerHost>) -> Access {
         }),
         ..Access::default()
     }
-}
-
-/// The machine a held message says its sender is on, if another.
-fn held_machines(session: &PeerSession) -> Vec<Option<String>> {
-    session
-        .inbox_snapshot()
-        .unwrap()
-        .messages
-        .into_iter()
-        .map(|held| held.sender_machine)
-        .collect()
 }
 
 /// The machine the message `session` claims next says its sender is on, if another.
@@ -372,8 +356,9 @@ fn sessions_on_linked_machines_message_each_other_through_their_hub() {
 
     let receipt = block_on(from.send(&target, TEXT, None, REQUEST)).unwrap();
 
-    assert_eq!(receipt.status, STATUS_HELD);
-    assert_eq!(held_reasons(&to), [HELD_REMOTE]);
+    assert_eq!(receipt.status, STATUS_QUEUED);
+    assert!(to.held().is_empty());
+    assert!(claimed_machine(&to).is_some());
 }
 
 #[test]
@@ -388,13 +373,13 @@ fn the_servers_own_sessions_take_mail_from_linked_machines() {
 
     let receipt = block_on(from.send(&target, TEXT, None, REQUEST)).unwrap();
 
-    assert_eq!(receipt.status, STATUS_HELD);
-    assert_eq!(held_reasons(&to), [HELD_REMOTE]);
+    assert_eq!(receipt.status, STATUS_QUEUED);
+    assert!(to.held().is_empty());
     let label = rig.node(&sender.id).unwrap()[LABEL_FIELD]
         .as_str()
         .unwrap()
         .to_owned();
-    assert_eq!(held_machines(&to), [Some(label)]);
+    assert_eq!(claimed_machine(&to), Some(label));
 }
 
 #[test]
@@ -457,8 +442,8 @@ fn mail_to_an_unlinked_alias_waits_at_the_hub_until_it_links_again() {
         (receipt.status.as_str(), receipt.reason.as_deref()),
         (STATUS_QUEUED, Some(QUEUED_AT_HUB))
     );
-    eventually(NEVER_DELIVERED, || !to.held().is_empty());
-    assert_eq!(held_reasons(&to), [HELD_REMOTE]);
+    eventually(NEVER_DELIVERED, || to.has_pending());
+    assert!(to.held().is_empty());
 }
 
 /// Moves the mail queued for `alias` back by `age`, as though it had waited
@@ -509,8 +494,8 @@ fn mail_queued_for_an_alias_reaches_it_once_it_links_to_the_restarted_hub() {
     recipient.follow(&rig);
     recipient.link(&rig);
 
-    eventually(NEVER_DELIVERED, || !to.held().is_empty());
-    assert_eq!(held_reasons(&to), [HELD_REMOTE]);
+    eventually(NEVER_DELIVERED, || to.has_pending());
+    assert!(to.held().is_empty());
 }
 
 fn log_of(topic: &str) -> MailCommand {

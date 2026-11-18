@@ -481,7 +481,7 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
-| `inbound` | string | `auto` | - | Inbound cross-session messages: `auto` accepts only compatible trusted peers, `accept` allows wider delivery, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Needs `experimental.cross_session_messaging`. Accepting messages can start billable turns |
+| `inbound` | string | `auto` | - | Inbound cross-session messages: `auto` accepts every agent session linked to your hub and holds scripts and webhooks, `accept` also delivers scripts, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Needs `experimental.cross_session_messaging`. Accepting messages can start billable turns |
 | `inbound_per_minute` | usize | `64` | 1 | Most peer messages a session admits per minute from all senders together. Project settings may only lower it |
 | `sender_per_minute` | usize | `16` | 1 | Most peer messages a session admits per minute from one sending session. Project settings may only lower it |
 | `publish_per_minute` | usize | `16` | 1 | Most topic and broadcast publications a session sends per minute. Project settings may only lower it |

@@ -791,8 +791,8 @@ pub struct PeerMessageOrigin {
     /// The sender's `@name`, or a word target when it has no messaging name.
     pub reply_target: String,
     pub reply_to: Option<String>,
-    /// Sent by a script outside every session, which has no session id and
-    /// nothing can reply to.
+    /// Sent from outside every session, by a script or by the hub reporting
+    /// how a commission finished, so nothing can reply to it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub external: bool,
     /// Posted through a hub ingress token, by a webhook rather than a script

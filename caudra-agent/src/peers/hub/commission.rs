@@ -261,8 +261,9 @@ fn request_tag(commission: &Commission, approved: bool) -> CommissionTag {
 }
 
 /// The hub's mail to the requester of a finished `commission`, sent from a
-/// fresh route nothing listens on, so nothing can reply to it. `assignee` is
-/// the alias the assignee holds.
+/// fresh route nothing listens on, so nothing can reply to it. It is no
+/// script's message: the requester knows it by its commission tag, which only
+/// the hub sets. `assignee` is the alias the assignee holds.
 fn outcome_delivery(
     commission: &Commission,
     assignee: Option<String>,
@@ -283,7 +284,7 @@ fn outcome_delivery(
             canonical_cwd: None,
             mode: WireMode::Build,
             permission_mode: PermissionMode::Ask,
-            external: true,
+            external: false,
             automation: None,
             node: Some(hub.clone()),
             ingress_token: None,
@@ -1185,7 +1186,7 @@ mod tests {
 
     /// A session the hub granted `handle`, listed at the hub before this answers.
     async fn named(host: &PeerHost, cwd: &Path, handle: &str) -> PeerSession {
-        let descriptor = descriptor(cwd, InboundPolicy::Accept);
+        let descriptor = descriptor(cwd, InboundPolicy::Auto);
         host.reserve_handle(descriptor.session_id, handle)
             .await
             .unwrap();
@@ -1288,7 +1289,9 @@ mod tests {
             assert_eq!(done.state, CommissionState::Completed);
             assert_eq!(fixture.assignee.held_commission(), None);
             let outcome = next_message(&fixture.requester).await;
-            let tag = outcome.peer_event.clone().unwrap().commission.unwrap();
+            let event = outcome.peer_event.clone().unwrap();
+            assert!(event.external && event.reply_target.is_empty(), "{event:?}");
+            let tag = event.commission.unwrap();
             assert_eq!(
                 (tag.id, tag.outcome.as_deref()),
                 (id.to_string(), Some(CommissionState::Completed.as_str()))
@@ -1299,7 +1302,9 @@ mod tests {
                 "{shown}"
             );
             let mailed = fixture
-                .recorded(|message| message.sender.name == OUTCOME_SENDER)
+                .recorded(|message| {
+                    message.sender.name == OUTCOME_SENDER && !message.sender.external
+                })
                 .await;
             assert_eq!(mailed, 1, "{ONE_MAIL}");
             let shown = fixture.requester.commission(id).await.unwrap();

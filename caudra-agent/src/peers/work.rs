@@ -22,7 +22,7 @@ use super::ledger::{
 };
 use super::{
     Delivery, PeerHost, PeerSession, PolicyHold, Route, Sender, SessionInner, SessionState,
-    WireMode, WorkCursor, WorkReported, lock, policy_hold, same_cohort, valid_handle, wall_ms,
+    WireMode, WorkCursor, WorkReported, lock, policy_hold, valid_handle, wall_ms,
 };
 use crate::{AgentMode, DoneReason};
 
@@ -242,21 +242,16 @@ pub(super) fn tally(skipped: Vec<(String, PolicyHold)>) -> Vec<SkippedWork> {
 }
 
 impl WorkAdmission {
-    /// Whether the session `route` names on the machine `node` may take `item`.
-    pub(super) fn admits(&self, item: &WorkItem, route: &Route, node: &str) -> bool {
+    /// Whether the session `route` names may take `item`.
+    pub(super) fn admits(&self, item: &WorkItem, route: &Route) -> bool {
         self.publisher(item, route)
-            .is_some_and(|sender| self.hold(&sender, node).is_none())
+            .is_some_and(|sender| policy_hold(&self.inbound, &sender).is_none())
     }
 
     /// Why the inbound policy passes over `item`, if it does.
-    pub(super) fn passes_over(
-        &self,
-        item: &WorkItem,
-        route: &Route,
-        node: &str,
-    ) -> Option<PolicyHold> {
+    pub(super) fn passes_over(&self, item: &WorkItem, route: &Route) -> Option<PolicyHold> {
         self.publisher(item, route)
-            .and_then(|sender| self.hold(&sender, node))
+            .and_then(|sender| policy_hold(&self.inbound, &sender))
     }
 
     /// The publisher of `item`, unless it is a ReadOnly session, whose work
@@ -265,21 +260,6 @@ impl WorkAdmission {
         Delivery::from_history(item.message.clone(), route)
             .map(|delivery| delivery.sender)
             .filter(|sender| sender.mode != WireMode::ReadOnly)
-    }
-
-    fn hold(&self, sender: &Sender, node: &str) -> Option<PolicyHold> {
-        let same_node = sender.node.as_ref().is_none_or(|sent| sent.id == node);
-        policy_hold(
-            &self.inbound,
-            sender,
-            same_node
-                && same_cohort(
-                    self.mode,
-                    self.canonical_cwd.as_deref(),
-                    &self.permission_mode,
-                    sender,
-                ),
-        )
     }
 }
 
@@ -366,15 +346,12 @@ impl SessionState {
         self.approval_blocker().is_none()
             && self.reports_work()
             && sender.mode != WireMode::ReadOnly
-            && policy_hold(&self.descriptor.inbound, sender, self.same_cohort(sender)).is_none()
+            && policy_hold(&self.descriptor.inbound, sender).is_none()
     }
 
     fn admission(&self) -> WorkAdmission {
         WorkAdmission {
             inbound: self.descriptor.inbound.clone(),
-            mode: WireMode::from(&self.descriptor.mode),
-            canonical_cwd: self.canonical_cwd.clone(),
-            permission_mode: self.descriptor.permission_mode.clone(),
         }
     }
 
@@ -1469,7 +1446,7 @@ pub(crate) mod unix_tests {
     }
 
     #[test_case(InboundPolicy::Accept, true; "accept")]
-    #[test_case(InboundPolicy::Auto, true; "auto_in_cohort")]
+    #[test_case(InboundPolicy::Auto, true; "auto")]
     #[test_case(InboundPolicy::Hold, false; "hold")]
     #[test_case(InboundPolicy::Refuse, false; "refuse")]
     fn members_take_only_work_their_inbound_policy_admits(inbound: InboundPolicy, takes: bool) {
@@ -1482,7 +1459,7 @@ pub(crate) mod unix_tests {
     }
 
     #[test_case(InboundPolicy::Accept, &[]; "accept_skips_nothing")]
-    #[test_case(InboundPolicy::Auto, &[(PolicyHold::Script, 1), (PolicyHold::Cohort, 1)]; "auto_skips_scripts_and_other_cohorts")]
+    #[test_case(InboundPolicy::Auto, &[(PolicyHold::Script, 1)]; "auto_skips_only_scripts")]
     #[test_case(InboundPolicy::Hold, &[(PolicyHold::Policy, 3)]; "hold_skips_all")]
     #[test_case(InboundPolicy::Refuse, &[(PolicyHold::Policy, 3)]; "refuse_skips_all")]
     fn skipped_work_counts_what_the_inbound_policy_passes_over(
@@ -1707,14 +1684,10 @@ pub(crate) mod unix_tests {
         page.iter().map(|(_, item)| item.name.as_str()).collect()
     }
 
-    #[test_case(InboundPolicy::Auto, false, true; "auto_in_cohort")]
-    #[test_case(InboundPolicy::Auto, true, false; "auto_elsewhere")]
-    #[test_case(InboundPolicy::Accept, true, true; "accept_elsewhere")]
-    fn members_judge_marked_publications_as_their_session(
-        inbound: InboundPolicy,
-        elsewhere: bool,
-        takes: bool,
-    ) {
+    #[test_case(InboundPolicy::Auto, false; "auto_same_workspace")]
+    #[test_case(InboundPolicy::Auto, true; "auto_elsewhere")]
+    #[test_case(InboundPolicy::Accept, true; "accept_elsewhere")]
+    fn members_judge_marked_publications_as_their_session(inbound: InboundPolicy, elsewhere: bool) {
         smol::block_on(async {
             let other = directory();
             let (directory, host, publisher) = grouped().await;
@@ -1726,12 +1699,10 @@ pub(crate) mod unix_tests {
             let worker = member(&host, cwd, inbound);
             let automation = SendOrigin::Automation(AUTOMATION.into());
             publish_as(&publisher, &automation, 0).await.unwrap();
-            assert_eq!(worker.acquire_work().await.unwrap(), takes);
-            if takes {
-                let claim = worker.claim_wake().unwrap();
-                let origin = claim.messages()[0].peer_event.clone().unwrap();
-                assert_eq!(origin.automation.as_deref(), Some(AUTOMATION));
-            }
+            assert!(worker.acquire_work().await.unwrap());
+            let claim = worker.claim_wake().unwrap();
+            let origin = claim.messages()[0].peer_event.clone().unwrap();
+            assert_eq!(origin.automation.as_deref(), Some(AUTOMATION));
         });
     }
 

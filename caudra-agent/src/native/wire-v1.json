@@ -156,7 +156,7 @@
     {"type": "named", "peers": [{"target": "@reviewer", "title": "Review", "handle": "reviewer", "cwd": "/work/project", "busy": false, "blocked": false, "inbound": "auto", "topics": ["ci.*"], "broadcasts": true, "groups": ["triage"]}]},
     {"type": "listed", "peers": [{"target": "@reviewer", "session_id": "ses_01m74j70wpepgtc2za8j73va84", "name": "Review", "handle": "reviewer", "cwd": "/work/project", "busy": false, "blocked": false, "inbound": "auto", "status": {"state": "working", "shells": 1}}]},
     {"type": "owned_work", "work": [{"work": "w-1", "group": "triage", "state": "leased", "attempt": 1, "max_attempts": 3, "topic": "ci.failures", "publisher": "@ci"}]},
-    {"type": "skipped_work", "skipped": [{"group": "triage", "hold": "policy", "count": 2}, {"group": "triage", "hold": "script", "count": 1}, {"group": "release", "hold": "cohort", "count": 3}]},
+    {"type": "skipped_work", "skipped": [{"group": "triage", "hold": "policy", "count": 2}, {"group": "triage", "hold": "script", "count": 1}]},
     {"type": "consumer_groups", "groups": [{"name": "triage", "patterns": ["ci.*"], "policy": {"concurrency": 2, "max_attempts": 3, "max_backlog": 100}, "paused": false, "created_ms": 36000000, "counts": {"pending": 1, "active": 1, "paused": 0, "completed": 4, "failed": 0, "cancelled": 0}}]},
     {"type": "done"},
     {"type": "decided", "result": "queued"},

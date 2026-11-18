@@ -249,7 +249,7 @@ wire_struct!(
 
 wire_unit_enum!(
     #[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
-    WirePolicyHold from PolicyHold { Policy, Script, Cohort }
+    WirePolicyHold from PolicyHold { Policy, Script }
 );
 
 wire_struct!(

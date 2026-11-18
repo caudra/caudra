@@ -3130,10 +3130,10 @@ fn policy_rank(policy: &InboundPolicy) -> u8 {
 fn policy_description(policy: &InboundPolicy) -> &'static str {
     match policy {
         InboundPolicy::Auto => {
-            "Automatic eligibility requires the same canonical workspace, matching Build/Plan mode, and Ask permissions; it does not establish equivalent authority."
+            "Delivers from every agent session linked to your hub, on any machine, and holds scripts and webhooks for approval. Senders may run with other permissions."
         }
         InboundPolicy::Accept => {
-            "Delivers from any local session, subject to rate limits and safety boundaries; every accepted message may start a billable turn."
+            "Delivers from any session or script, subject to rate limits and safety boundaries; every accepted message may start a billable turn."
         }
         InboundPolicy::Hold => "Holds arrivals for explicit local approval.",
         InboundPolicy::Refuse => "Rejects new arrivals; existing held messages are not deleted.",

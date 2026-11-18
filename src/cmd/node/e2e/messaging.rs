@@ -8,9 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use caudra_agent::AgentMode;
-use caudra_agent::peers::{
-    HELD_REMOTE, PeerDescriptor, PeerHost, PeerSession, STATUS_HELD, SendReceipt,
-};
+use caudra_agent::peers::{PeerDescriptor, PeerHost, PeerSession, STATUS_QUEUED, SendReceipt};
 use caudra_config::config_file::CONFIG_VERSION;
 use caudra_config::{InboundPolicy, LinkConfig, global_config_path};
 use caudra_serve::{Access, HeadlessNode, LinkStore, Messaging, NOT_THE_HUB, NodeLabel, pair_hub};
@@ -76,15 +74,15 @@ fn send(from: &PeerSession, to: &PeerSession) -> SendReceipt {
     smol::block_on(from.send(&target, TEXT, None, REQUEST)).unwrap()
 }
 
-/// Why `session` holds each message, and the machine it says its sender is on.
-fn held(session: &PeerSession) -> Vec<(String, Option<String>)> {
-    session
-        .inbox_snapshot()
-        .unwrap()
-        .messages
-        .into_iter()
-        .map(|held| (held.reason, held.sender_machine))
-        .collect()
+/// The machine the message `session` takes next says its sender is on.
+fn claimed_machine(session: &PeerSession) -> Option<String> {
+    let claim = session.claim().unwrap();
+    let machine = claim.messages()[0]
+        .peer_event
+        .as_ref()
+        .and_then(|origin| origin.sender_machine.clone());
+    claim.commit();
+    machine
 }
 
 fn messaging_on() -> Access {
@@ -290,13 +288,10 @@ fn a_node_with_messaging_on_mails_the_hubs_sessions_attested_as_its_machine() {
             .map(str::to_owned);
         assert_eq!(
             [sent.status.as_str(), answered.status.as_str()],
-            [STATUS_HELD; 2]
+            [STATUS_QUEUED; 2]
         );
-        assert_eq!(held(&on_hub), [(HELD_REMOTE.to_owned(), label)]);
-        let from_hub = held(&on_node);
-        assert_eq!(from_hub.len(), 1);
-        assert_eq!(from_hub[0].0, HELD_REMOTE);
-        assert!(from_hub[0].1.is_some(), "{from_hub:?}");
+        assert_eq!(claimed_machine(&on_hub), label);
+        assert!(claimed_machine(&on_node).is_some());
         assert!(stopped.is_ok(), "{stopped:?}");
     });
 }

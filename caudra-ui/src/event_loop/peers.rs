@@ -85,8 +85,7 @@ pub(super) const INBOUND_SET: &str = "Inbound peer policy for this session:";
 const SKIPS: &str = "skips ";
 const SKIPPED_HELD: &str = "under the inbound policy";
 const SKIPPED_SCRIPTS: &str = "from scripts";
-const SKIPPED_COHORT: &str = "from sessions in another workspace or mode";
-const AUTO_SKIPS_WORK: &str = "Inbound auto takes consumer-group work only from sessions in this workspace with the same Plan or Build mode and Ask permissions, so work from scripts and other sessions waits for a member under accept. Run /messages inbound accept to take it here";
+const AUTO_SKIPS_WORK: &str = "Inbound auto takes consumer-group work only from agent sessions, so work from scripts waits for a member under accept. Run /messages inbound accept to take it here";
 const HELD_SKIPS_WORK: &str = "Inbound hold and refuse take no consumer-group work, so it waits for other members. Run /messages inbound accept or auto to take it here";
 const RELEASE_WAITS: &str =
     "The web server asked to move this session to it. It closes here when the current turn ends.";
@@ -1201,7 +1200,6 @@ fn skip_label(hold: &PolicyHold) -> &'static str {
     match hold {
         PolicyHold::Policy => SKIPPED_HELD,
         PolicyHold::Script => SKIPPED_SCRIPTS,
-        PolicyHold::Cohort => SKIPPED_COHORT,
     }
 }
 
@@ -2469,7 +2467,7 @@ mod tests {
     use super::{
         AUTO_SKIPS_WORK, BROADCASTS_OFF, BROADCASTS_ON, Departure, GROUP_PAUSED, HELD_SKIPS_WORK,
         JOINED, LOAD_STOPPED, Load, MEMBER_MARK, MEMBERS_LEGEND, MISSING_GROUPS, NO_GROUPS,
-        NO_OWNED_WORK, NO_TOPICS, NON_MEMBER_MARK, OWNED_WORK, RETRY_REPEATS, SKIPPED_COHORT,
+        NO_OWNED_WORK, NO_TOPICS, NON_MEMBER_MARK, OWNED_WORK, RETRY_REPEATS, SKIPPED_HELD,
         SKIPPED_SCRIPTS, SKIPS, SubscriptionRequest, TOPICS_LABEL, WORK_INDENT, departure,
         ensure_load, groups_overview, joined_notice, lists_status, managed_line, peer_blocked,
         poll_due, poll_load, subscription_request, subscriptions_summary,
@@ -2543,8 +2541,8 @@ mod tests {
             &words(&[GROUP, GONE_GROUP]),
             &[held_work()],
             &[
+                skipped(PolicyHold::Policy, 1),
                 skipped(PolicyHold::Script, 2),
-                skipped(PolicyHold::Cohort, 1),
             ],
             &InboundPolicy::Auto,
         );
@@ -2554,7 +2552,7 @@ mod tests {
         assert!(!lines[1].ends_with(GROUP_PAUSED));
         assert_eq!(
             lines[2],
-            format!("{WORK_INDENT}{SKIPS}2 {SKIPPED_SCRIPTS}, 1 {SKIPPED_COHORT}")
+            format!("{WORK_INDENT}{SKIPS}1 {SKIPPED_HELD}, 2 {SKIPPED_SCRIPTS}")
         );
         assert!(lines[3].starts_with(&format!("{NON_MEMBER_MARK}{OTHER_GROUP}")));
         assert!(lines[3].ends_with(GROUP_PAUSED));

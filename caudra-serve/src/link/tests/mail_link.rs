@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use caudra_agent::peers::{NO_HUB, PeerHost, PeerSession, STATUS_HELD, STATUS_QUEUED};
+use caudra_agent::peers::{NO_HUB, PeerHost, PeerSession, STATUS_QUEUED};
 use caudra_config::{LinkConfig, LinkService};
 use caudra_link::CloseCode;
 use caudra_link::control::Policy;
@@ -145,7 +145,7 @@ fn a_process_messages_through_its_paired_hub_without_showing_as_a_node() {
 
     let statuses = process.exchange(&in_tui);
 
-    assert_eq!(statuses, [STATUS_HELD, STATUS_HELD]);
+    assert_eq!(statuses, [STATUS_QUEUED, STATUS_QUEUED]);
     let node = rig.node(&node_id(store.identity().public())).unwrap();
     assert_eq!(
         (&node[ONLINE_FIELD], &node[INSTANCES_FIELD]),
