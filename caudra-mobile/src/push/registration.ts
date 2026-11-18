@@ -36,6 +36,8 @@ export interface RegistrationDeps {
   unregister(): void
   subscription(): Subscription | null
   kind(): "fcm" | "unifiedpush" | "apns"
+  /** The live payload schema this phone renders as a card, when it renders one. */
+  live?: number
 }
 
 /** What a server that refuses push answers with its 409. */
@@ -102,7 +104,7 @@ export function createRegistration(deps: RegistrationDeps) {
     await request(PUSH_PATH, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ endpoint: subscription.endpoint, p256dh: subscription.p256dh, auth: subscription.auth, kind: deps.kind() }),
+      body: JSON.stringify({ endpoint: subscription.endpoint, p256dh: subscription.p256dh, auth: subscription.auth, kind: deps.kind(), live: deps.live }),
     })
     if (generation === epoch) status("on")
   }

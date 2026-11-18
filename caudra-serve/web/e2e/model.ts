@@ -152,6 +152,22 @@ export const TODOS_PARENT_REPLY = "The child kept its own todo list."
 export const TODOS_CHILD_PROMPT = "Write the child's todo list for the browser todo check."
 export const TODOS_CHILD_LABEL = "Plan the fix"
 const TODOS_CHILD_REPLY = "The child's todo list is written."
+/** A turn that writes its todo list in three steps, waiting for a release after each, for the phone's live card. */
+export const LIVE_PROMPT = "Keep a todo list while the phone shows live progress."
+export const LIVE_FIRST = "The live progress turn waits after its first todo."
+const LIVE_SECOND = "The live progress turn waits after its second todo."
+const LIVE_THIRD = "The live progress turn waits with every todo done."
+export const LIVE_DONE = "The live progress turn has finished."
+export const LIVE_AGAIN_PROMPT = "Show live progress again until the turn ends."
+const LIVE_TEXTS = ["Read the parser", "Fix the bug", "Run the tests"]
+const liveTodos = (done: number) => ({ todos: LIVE_TEXTS.map((content, at) => ({ content, status: at < done ? "completed" : at === done ? "in_progress" : "pending", priority: "medium" })) })
+const LIVE_TURNS: ScriptedTurn[] = [
+  { tool: { name: "todo_write", arguments: liveTodos(1) } },
+  { text: LIVE_FIRST, hold: true, tool: { name: "todo_write", arguments: liveTodos(2) } },
+  { text: LIVE_SECOND, hold: true, tool: { name: "todo_write", arguments: liveTodos(3) } },
+  { text: LIVE_THIRD, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+  { text: LIVE_DONE },
+]
 export const TODOS_CHILD_ITEMS = [
   { content: "Find the callers", status: "in_progress", priority: "high" },
   { content: "Map the callees", status: "pending", priority: "medium" },
@@ -335,6 +351,8 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: TODOS_PROMPT, turns: [{ tool: { name: "todo_write", parts: [TODOS_ARGUMENTS.slice(0, TODOS_CUT), TODOS_ARGUMENTS.slice(TODOS_CUT)] } }, { text: TODOS_REPLY }] },
   { prompt: TODOS_NEXT_PROMPT, turns: [{ text: TODOS_NEXT_REPLY }] },
   { prompt: TODOS_PARENT_PROMPT, turns: [{ tool: childTask(TODOS_CHILD_LABEL, TODOS_CHILD_PROMPT) }, { text: TODOS_PARENT_REPLY }] },
+  { prompt: LIVE_PROMPT, turns: LIVE_TURNS },
+  { prompt: LIVE_AGAIN_PROMPT, turns: LIVE_TURNS },
   { prompt: TODOS_CHILD_PROMPT, turns: [{ tool: { name: "todo_write", arguments: { todos: TODOS_CHILD_ITEMS } } }, { text: TODOS_CHILD_REPLY }] },
   { prompt: BTW_QUESTION, turns: [{ thinking: BTW_THINKING, text: BTW_ANSWER }] },
   { prompt: BTW_FOLLOWUP, turns: [{ text: BTW_FOLLOWUP_ANSWER }] },
@@ -422,9 +440,10 @@ export function scriptedModel(record: (entry: unknown) => void) {
     async fetch(request) {
       const url = new URL(request.url)
       if (url.pathname === "/release" && request.method === "POST") {
+        const count = held.size
         for (const release of held) release()
         held.clear()
-        return Response.json({ released: true })
+        return Response.json({ released: true, count })
       }
       if (url.pathname === SLOTS_PATH && request.method === "POST") {
         for (const [slot, value] of Object.entries(await request.json() as Record<string, string | null>)) {

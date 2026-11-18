@@ -17,12 +17,16 @@ import { ActivityLine } from "~/chat/activity"
 import { LoadFailure } from "~/chat/load-failure"
 import { MediaScopeContext, type MediaScope } from "~/chat/media"
 import { MessageList } from "~/chat/message-list"
+import { useSavedTranscript } from "~/chat/saved-transcript"
 import { Composer } from "~/composer/composer"
 import { PlanChoiceSheet } from "~/composer/plan-choice"
+import { FollowAction } from "~/push/follow-action"
+import { usePush } from "~/push/provider"
 import { LinkedServer } from "~/intents/linked-server"
 import { useLinkedPrompt } from "~/intents/use-linked-prompt"
 import type { ServerConnection } from "~/servers/connection"
 import { ConnectionNote } from "~/servers/connection-note"
+import { SavedCopyNote } from "~/servers/saved-copy-note"
 import { ServerScreen } from "~/servers/server-screen"
 import { ChatActions } from "~/workbench/chat-actions"
 
@@ -30,7 +34,7 @@ const LOADING = "Loading…"
 const READY = "ready"
 const FILL = { flex: 1 }
 
-function Conversation({ session }: { session: ChatSession }) {
+function Conversation({ session, beforeSend }: { session: ChatSession; beforeSend: () => Promise<void> }) {
   const writable = useApp((state) => sessionWritable(state, session.id))
   const ready = writable && session.readiness === READY
   const running = session.turn !== null
@@ -44,7 +48,7 @@ function Conversation({ session }: { session: ChatSession }) {
           <MessageList sessionId={session.id} running={running} />
           <ActivityLine session={session} />
         </AttentionSeat>
-        <Composer session={session} ready={ready} />
+        <Composer session={session} ready={ready} beforeSend={beforeSend} />
         <PlanChoiceSheet sessionId={session.id} />
       </View>
     </MediaScopeContext>
@@ -60,9 +64,12 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
   const listed = useApp((state) => state.known[sessionId])
   const session = useApp((state) => state.sessions[sessionId])
   const failure = useApp((state) => loadFailure(state, sessionId))
+  const savedAt = useSavedTranscript(sessionId)
   const title = listed ? sessionLabel(listed, session?.title) : (session?.title ?? sessionId)
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
+  const push = usePush()
+  const followTurn = useCallback(() => push.followTurn(connection.id, node, sessionId), [push, connection.id, node, sessionId])
 
   useFocusEffect(
     useCallback(() => {
@@ -73,11 +80,17 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
 
   return (
     <KeyboardAvoidingView testID="chat" behavior="padding" keyboardVerticalOffset={headerHeight - insets.bottom} style={FILL}>
-      <Stack.Screen options={{ title, headerRight: ({ tintColor }) => <ChatActions sessionId={sessionId} tint={tintColor} /> }} />
+      <Stack.Screen options={{ title, headerRight: ({ tintColor }) => (
+        <View className="flex-row">
+          <FollowAction server={connection.id} node={node} session={sessionId} tint={tintColor} />
+          <ChatActions sessionId={sessionId} tint={tintColor} />
+        </View>
+      ) }} />
       <ConnectionNote connection={connection} />
+      {savedAt !== null && <SavedCopyNote savedAt={savedAt} />}
       {failure !== null && <LoadFailure failure={failure} sessionId={sessionId} node={node} />}
       {session !== undefined ? (
-        <Conversation session={session} />
+        <Conversation session={session} beforeSend={followTurn} />
       ) : (
         failure === null && (
           <Text testID="chat-loading" className="p-4 text-sm text-muted-foreground">

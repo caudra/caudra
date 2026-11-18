@@ -1,0 +1,19 @@
+appId: ${APP_ID}
+---
+# Unpins the card from the notification shade while the app's process is dead.
+- swipe:
+    start: 50%, 0%
+    end: 50%, 75%
+    duration: 400
+- extendedWaitUntil:
+    visible: "Now: Run the tests"
+    timeout: 60000
+- swipe:
+    from:
+      text: "Now: Run the tests"
+    direction: DOWN
+- tapOn: "(?i)unpin"
+- extendedWaitUntil:
+    notVisible: "Now: Run the tests"
+    timeout: 10000
+- pressKey: Back

@@ -1,0 +1,26 @@
+appId: ${APP_ID}
+---
+# Sends a prompt whose turn writes todos and waits, then leaves the app for the live card.
+- tapOn:
+    id: prompt
+- setClipboard: ${LIVE_PROMPT_TEXT}
+- pasteText
+- hideKeyboard
+- waitForAnimationToEnd
+- tapOn:
+    id: send
+    retryTapIfNoChange: true
+- extendedWaitUntil:
+    visible: ${LIVE_FIRST}
+    timeout: 30000
+- assertVisible: "Unpin"
+- pressKey: Home
+- waitForAnimationToEnd
+- swipe:
+    start: 50%, 0%
+    end: 50%, 75%
+    duration: 400
+- extendedWaitUntil:
+    visible: "Now: Fix the bug"
+    timeout: 60000
+- pressKey: Back

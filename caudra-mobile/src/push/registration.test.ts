@@ -59,6 +59,14 @@ describe("push registration", () => {
     expect(JSON.parse(String(put.init?.body))).toEqual({ ...SUBSCRIPTION, kind: "unifiedpush" })
   })
 
+  test("names the live card schema only when the phone renders the card", async () => {
+    const { registration, deps, requests } = setup()
+    deps.subscription = () => SUBSCRIPTION
+    deps.live = 1
+    await registration.start()
+    expect(JSON.parse(String(requests[1]?.init?.body))).toEqual({ ...SUBSCRIPTION, kind: "unifiedpush", live: 1 })
+  })
+
   test("restores a native endpoint delivered while JavaScript was stopped", async () => {
     const { registration, deps, requests } = setup()
     deps.subscription = () => SUBSCRIPTION

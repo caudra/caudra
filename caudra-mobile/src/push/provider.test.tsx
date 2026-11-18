@@ -21,6 +21,10 @@ jest.mock("../../modules/push", () => ({
     addListener: () => ({ remove: () => undefined }),
     takeOpenedNotification: () => null,
     takeUnregistered: () => [],
+    takePendingUnfollows: () => [],
+    liveSettings: () => ({ followTurns: true, countsOnly: false }),
+    promotionStatus: () => "unsupported",
+    follows: () => [],
   },
 }))
 

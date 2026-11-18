@@ -12,7 +12,8 @@ import { featureNotice } from "@/connection/compatibility"
 import { unsentText } from "@/headless/composer"
 import { useSuggestions } from "@/headless/use-suggestions"
 import type { ListedSession } from "@/sessions/api"
-import { controlsOf, sessionFeatures, StoreContext, useApp } from "@/store"
+import { controlsOf, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
+import { HeldPrompts } from "~/composer/held-prompts"
 import { PICK_SOURCES, pickAttachment, type PickSource } from "~/composer/pick-attachment"
 import { nativeNotifier } from "~/servers/notifier"
 
@@ -65,11 +66,12 @@ function Waiting({ sessionId }: { sessionId: string }) {
 /** The message box: Send while the session is idle; while a run goes on,
  * Send waits for it, Guide joins it before its next model request, and Stop
  * ends it. */
-export function Composer({ session, ready }: { session: ChatSession; ready: boolean }) {
+export function Composer({ session, ready, beforeSend }: { session: ChatSession; ready: boolean; beforeSend?: () => Promise<void> }) {
   const store = useContext(StoreContext)!
   const [cursor, setCursor] = useState<number | null>(null)
   const [selection, setSelection] = useState<{ start: number; end: number }>()
   const [reading, setReading] = useState(false)
+  const [sending, setSending] = useState(false)
   const draft = useApp((state) => state.drafts[session.id] ?? EMPTY_DRAFT)
   const setDraft = useApp((state) => state.setDraft)
   const submitDraft = useApp((state) => state.submitDraft)
@@ -77,7 +79,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const running = session.turn !== null
   const defers = useApp((state) => promptDefers(running, controlsOf(state, session.id).queue))
   const locked = LOCKED_TEXT[session.readiness] ?? null
-  const sendable = ready && !reading && hasPrompt(draft)
+  const later = useApp((state) => sendsLater(state, session.id))
+  const sendable = (ready || later) && !reading && !sending && hasPrompt(draft)
   const commands = useApp((state) => state.commands[session.id] ?? NO_COMMANDS)
   const listed = useApp((state) => state.listed ?? NO_SESSIONS)
   const pdfNotice = useApp((state) => featureNotice(sessionFeatures(state, session.id), PDF_FEATURE, "PDF attachments"))
@@ -109,14 +112,23 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     }
   }
 
-  function send(action: SendAction) {
-    const refusal = draftRefusal(draft)
-    if (refusal) nativeNotifier.error(refusal)
-    else if (!submitDraft(session.id, draft, SEND_DELIVERY[action])) nativeNotifier.error(unsentText(running, draft.text))
+  async function send(action: SendAction) {
+    const refusal = sendRefusal(store.getState(), session.id, draft)
+    if (refusal) return nativeNotifier.error(refusal)
+    if (beforeSend) {
+      setSending(true)
+      try {
+        await beforeSend()
+      } finally {
+        setSending(false)
+      }
+    }
+    if (!submitDraft(session.id, draft, SEND_DELIVERY[action])) nativeNotifier.error(unsentText(running, draft.text))
   }
 
   return (
     <View testID="composer" className="gap-2 border-t border-border bg-background px-3 py-2">
+      <HeldPrompts sessionId={session.id} />
       <Waiting sessionId={session.id} />
       {draft.attachments.length > 0 && (
         <ScrollView horizontal keyboardShouldPersistTaps="handled" className="grow-0">
@@ -138,7 +150,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         testID="prompt"
         accessibilityLabel="Message"
         multiline
-        editable={locked === null}
+        editable={locked === null && !sending}
         value={draft.text}
         onChangeText={(text) => {
           setSelection(undefined)
@@ -161,13 +173,13 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         ))}
         {running && locked === null && <ComposerButton testID="stop" label={STOP_LABEL} onPress={() => stop(session.id)} disabled={!ready} tone="outline" />}
         {defers && locked === null && (
-          <ComposerButton testID="guide" label={MENU_LABELS.guide} hint={SEND_TIPS.guide} onPress={() => send("guide")} disabled={!sendable} tone="outline" />
+          <ComposerButton testID="guide" label={MENU_LABELS.guide} hint={SEND_TIPS.guide} onPress={() => void send("guide")} disabled={!ready || !sendable} tone="outline" />
         )}
         <ComposerButton
           testID="send"
           label={defers ? NEXT_LABEL : SEND_LABEL}
           hint={defers ? SEND_TIPS.next : undefined}
-          onPress={() => send("next")}
+          onPress={() => void send("next")}
           disabled={!sendable}
           tone="primary"
         />

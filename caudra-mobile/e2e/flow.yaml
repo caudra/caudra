@@ -4,4 +4,3 @@ appId: ${APP_ID}
 - runFlow: chat.yaml
 - runFlow: permission.yaml
 - runFlow: push-tap.yaml
-- runFlow: new-session.yaml

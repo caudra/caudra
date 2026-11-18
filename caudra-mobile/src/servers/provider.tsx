@@ -11,6 +11,7 @@ import { createConnection, type ConnectionDeps, type ServerConnection } from "~/
 import { nativeNotifier } from "~/servers/notifier"
 import { parsePairingLink } from "~/servers/pairing-link"
 import type { Registry, ServerRecord } from "~/servers/registry"
+import { serverFiles, sweepServerFiles } from "~/servers/server-files"
 import { createPushManager, PushProvider } from "~/push/provider"
 
 /** How long signing out waits on a server before the app forgets it all the same. */
@@ -48,8 +49,10 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
   const backgrounded = useRef(false)
   const [notifications] = useState(() => createPushManager(registry, (id) => connectionFor(id)?.request))
 
+  useEffect(() => sweepServerFiles(registry.state.getState().servers.map((server) => server.id)), [registry])
+
   function connect(server: ServerRecord, changed: ConnectionDeps["changed"]): ServerConnection {
-    return createConnection(server, { storage: registry.storageFor(server.id), notify: nativeNotifier, changed })
+    return createConnection(server, { storage: registry.storageFor(server.id), notify: nativeNotifier, changed, files: serverFiles(server.id) })
   }
 
   function connectionFor(id: string): ServerConnection | null {
@@ -106,6 +109,7 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
     const { connection: reached, connectionFailure, refusal } = connection.store.getState()
     if (reached !== "online") {
       connection.suspend()
+      serverFiles(server.id).wipe()
       registry.remove(server.id)
       throw new Error(refusal?.trim() || CONNECTION_NOTES[connectionFailure ?? (reached === "signed-out" ? "signed-out" : "unreachable")])
     }
@@ -119,6 +123,7 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
     notifications.forget(id)
     connections.get(id)?.suspend()
     connections.delete(id)
+    serverFiles(id).wipe()
     registry.remove(id)
   }
 

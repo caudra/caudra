@@ -21,7 +21,7 @@ import org.unifiedpush.android.connector.data.PushEndpoint
 import org.unifiedpush.android.connector.data.PushMessage
 
 private const val TAG = "CaudraPush"
-private const val PREFERENCES = "ai.caudra.push"
+internal const val PREFERENCES = "ai.caudra.push"
 private const val ENDPOINT = "endpoint"
 private const val P256DH = "p256dh"
 private const val AUTH = "auth"
@@ -128,7 +128,10 @@ class PushReceiver : PushService() {
       Log.w(TAG, "dropped a push the connector could not decrypt")
       return
     }
-    runCatching { PushNotifications.notify(this, JSONObject(String(message.content)), instance) }.onFailure { Log.e(TAG, "could not show a push", it) }
+    runCatching {
+      val payload = JSONObject(String(message.content))
+      if (payload.optString("kind") == LIVE_KIND) LiveCards.receive(this, payload, instance) else PushNotifications.notify(this, payload, instance)
+    }.onFailure { Log.e(TAG, "could not show a push", it) }
   }
 }
 
@@ -142,11 +145,14 @@ internal object PushNotifications {
     manager.activeNotifications.filter { it.tag?.startsWith("$instance:") == true }.forEach { manager.cancel(it.tag, it.id) }
   }
 
+  fun permitted(context: Context): Boolean {
+    val allowed = Build.VERSION.SDK_INT < NOTIFICATION_PERMISSION_API || ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    if (!allowed) Log.w(TAG, "notifications are not allowed")
+    return allowed
+  }
+
   fun notify(context: Context, payload: JSONObject, instance: String) {
-    if (Build.VERSION.SDK_INT >= NOTIFICATION_PERMISSION_API && ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-      Log.w(TAG, "notifications are not allowed")
-      return
-    }
+    if (!permitted(context)) return
     val manager = NotificationManagerCompat.from(context)
     manager.createNotificationChannel(NotificationChannel(CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH))
     val title = payload.optString("title")
@@ -164,7 +170,7 @@ internal object PushNotifications {
     manager.notify(tag, NOTIFICATION_ID, notification)
   }
 
-  private fun openIntent(context: Context, path: String, instance: String): PendingIntent {
+  fun openIntent(context: Context, path: String, instance: String): PendingIntent {
     val intent = Intent(context, PushOpenActivity::class.java)
       .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       .setData(Uri.Builder().scheme("caudra-push").authority(instance).appendPath(path).build())

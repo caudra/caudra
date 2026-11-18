@@ -77,6 +77,7 @@ help:
 		'  make web-dev        Serve the web UI with hot reload against a running caudra serve' \
 		'  make mobile-check   Typecheck and test the mobile app, and check the packages it shares with the web' \
 		'  make mobile-android Build the debug Android APK and check it holds no Google Play services code' \
+		'  make mobile-android-test  Run the Android push module'"'"'s JVM unit tests' \
 		'  make mobile-android-install  Install the debug APK on the device ANDROID_SERIAL names' \
 		'  make mobile-android-dev  Build the release-like dev APK, signed with the key keystore.properties names' \
 		'  make mobile-page-size-check  Check the native libraries of MOBILE_APK load on 16 KB pages' \
@@ -245,7 +246,7 @@ MOBILE_DEV_APK := $(MOBILE_DIR)/android/app/build/outputs/apk/release/app-releas
 MOBILE_APK ?= $(MOBILE_DEBUG_APK)
 GOOGLE_PROPRIETARY_CLASSES := ^C .*[[:space:]](com\.google\.firebase|com\.google\.android\.gms)\.
 
-.PHONY: mobile-check mobile-android mobile-android-dev mobile-apk-check mobile-page-size-check mobile-android-install mobile-e2e
+.PHONY: mobile-check mobile-android mobile-android-test mobile-android-dev mobile-apk-check mobile-page-size-check mobile-android-install mobile-e2e
 mobile-check:
 	cd $(WEB_DIR) && $(BUN) install --frozen-lockfile
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run scripts/check-shared-deps.ts && $(BUN) run typecheck && $(BUN) test && $(BUN) run test:components
@@ -254,6 +255,10 @@ mobile-android:
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=debug $(BUN) x expo prebuild --platform android --no-install
 	cd $(MOBILE_DIR)/android && ANDROID_HOME=$(ANDROID_HOME) ./gradlew assembleDebug -PreactNativeArchitectures=$(MOBILE_ABIS)
 	$(MAKE) mobile-apk-check
+
+mobile-android-test:
+	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=debug $(BUN) x expo prebuild --platform android --no-install
+	cd $(MOBILE_DIR)/android && ANDROID_HOME=$(ANDROID_HOME) ./gradlew :push:testDebugUnitTest
 
 mobile-android-dev:
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=dev $(BUN) x expo prebuild --platform android --no-install

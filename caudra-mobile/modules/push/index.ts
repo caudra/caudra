@@ -20,11 +20,35 @@ export interface OpenedNotification {
   instance: string
 }
 
+/** A session this phone follows on one server, under the generation the server gave its follow. */
+export interface LiveFollow {
+  node: string
+  session: string
+  gen: number
+}
+
+/** A card the user unpinned or swiped away while JavaScript was stopped, still to be unfollowed on its server. */
+export interface PendingUnfollow extends LiveFollow {
+  instance: string
+}
+
+export interface LiveSettings {
+  /** Whether a turn started from this phone shows a live card. */
+  followTurns: boolean
+  /** Whether the card leaves out todo text. */
+  countsOnly: boolean
+}
+
+/** Whether Android may promote the card to a status bar chip: only Android 16 and later can. */
+export type PromotionStatus = "allowed" | "blocked" | "unsupported"
+
 export type PushEvent = { instance: string } & (
   | ({ type: "registered" } & Subscription)
   | { type: "failed"; reason: string }
   | { type: "unregistered" }
   | ({ type: "opened" } & OpenedNotification)
+  | { type: "unfollowed"; node: string; session: string }
+  | { type: "followEnded"; node: string; session: string }
 )
 
 /** This install's Web Push keys for one server, base64url: its P-256 public key, uncompressed, and that server's auth secret. */
@@ -50,6 +74,16 @@ interface PushModule extends NotificationEvents {
   takeUnregistered(): string[]
   pickDistributor(): Promise<string | null>
   notificationsAllowed(): boolean
+  /** Lets live pushes of follow `gen` (or a newer one) show a card. */
+  armFollow(instance: string, node: string, session: string, gen: number): void
+  /** Forgets the follow and cancels its card. */
+  disarmFollow(instance: string, node: string, session: string): void
+  follows(instance: string): LiveFollow[]
+  takePendingUnfollows(): PendingUnfollow[]
+  liveSettings(): LiveSettings
+  setLiveSettings(followTurns: boolean, countsOnly: boolean): void
+  promotionStatus(): PromotionStatus
+  openPromotionSettings(): void
 }
 
 /** iOS: APNs, which a relay turns into a Web Push endpoint. It only ever emits `opened` events. */

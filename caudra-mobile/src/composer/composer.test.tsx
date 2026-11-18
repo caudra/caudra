@@ -1,9 +1,10 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
-import { fireEvent, render, screen } from "@testing-library/react-native"
+import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { getDocumentAsync } from "expo-document-picker"
 import { launchCameraAsync, launchImageLibraryAsync, requestCameraPermissionsAsync } from "expo-image-picker"
 
 import { PDF_FEATURE } from "@/acp/composer"
+import { WAITS_FOR_CONNECTION } from "@/chat/outbox"
 import { emptySession } from "@/chat/reducer"
 import type { ChatSession, Readiness } from "@/chat/types"
 import { ATTACHMENTS_TOO_LARGE, MAX_ATTACHMENTS, type Attachment } from "@/composer/draft"
@@ -29,10 +30,10 @@ function session(readiness: Readiness, turn: ChatSession["turn"] = null): ChatSe
   return { ...emptySession(SESSION, null), readiness, turn }
 }
 
-async function renderComposer(shown: ChatSession, store = quietStore()) {
+async function renderComposer(shown: ChatSession, store = quietStore(), beforeSend?: () => Promise<void>) {
   await render(
     <StoreContext value={store}>
-      <Composer session={shown} ready={shown.readiness === "ready"} />
+      <Composer session={shown} ready={shown.readiness === "ready"} beforeSend={beforeSend} />
     </StoreContext>
   )
 }
@@ -79,6 +80,52 @@ test("Send hands the typed prompt to the store", async () => {
   await fireEvent.changeText(screen.getByTestId("prompt"), PROMPT)
   await fireEvent.press(screen.getByTestId("send"))
   expect(submitDraft).toHaveBeenCalledWith(SESSION, expect.objectContaining({ text: PROMPT }), SEND_DELIVERY.next)
+})
+
+test("Send follows the session for its live card before it hands the prompt over", async () => {
+  const store = quietStore()
+  const order: string[] = []
+  const submitDraft = jest.fn<AppState["submitDraft"]>(() => { order.push("submit"); return true })
+  store.setState({ submitDraft })
+  let followed: () => void = () => undefined
+  await renderComposer(session("ready"), store, () => new Promise<void>((resolve) => { order.push("follow"); followed = resolve }))
+
+  await fireEvent.changeText(screen.getByTestId("prompt"), PROMPT)
+  await fireEvent.press(screen.getByTestId("send"))
+  expect(order).toEqual(["follow"])
+  expect(screen.getByTestId("send")).toBeDisabled()
+  await act(async () => followed())
+  expect(order).toEqual(["follow", "submit"])
+})
+
+test("a prompt sent before the chat connects waits with Edit and Cancel, and Edit puts it back in the box", async () => {
+  const store = quietStore()
+  store.getState().openSaved({ ...emptySession(SESSION, "/repo"), readiness: "ready" })
+  await renderComposer(store.getState().sessions[SESSION]!, store)
+
+  await fireEvent.changeText(screen.getByTestId("prompt"), PROMPT)
+  await fireEvent.press(screen.getByTestId("send"))
+  expect(screen.getByTestId("held-prompts")).toHaveTextContent(PROMPT, { exact: false })
+  expect(screen.getByTestId("held-status")).toHaveTextContent(WAITS_FOR_CONNECTION)
+  expect(screen.getByTestId("prompt")).toHaveProp("value", "")
+
+  await fireEvent.press(screen.getByTestId("held-edit"))
+  expect(screen.queryByTestId("held-prompts")).toBeNull()
+  expect(screen.getByTestId("prompt")).toHaveProp("value", PROMPT)
+  expect(store.getState().outbox).toEqual([])
+})
+
+test("Cancel drops a waiting prompt", async () => {
+  const store = quietStore()
+  store.getState().openSaved({ ...emptySession(SESSION, "/repo"), readiness: "ready" })
+  await renderComposer(store.getState().sessions[SESSION]!, store)
+
+  await fireEvent.changeText(screen.getByTestId("prompt"), PROMPT)
+  await fireEvent.press(screen.getByTestId("send"))
+  await fireEvent.press(screen.getByTestId("held-cancel"))
+  expect(screen.queryByTestId("held-prompts")).toBeNull()
+  expect(store.getState().outbox).toEqual([])
+  expect(screen.getByTestId("prompt")).toHaveProp("value", "")
 })
 
 test("tapping a slash command completes the token under the cursor and keeps the rest", async () => {

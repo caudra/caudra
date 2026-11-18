@@ -3,7 +3,8 @@ import { appendFile, chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
-import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, NODE_PROMPT, NODE_REPLY, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY } from "../../caudra-serve/web/e2e/model"
+import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY } from "../../caudra-serve/web/e2e/model"
+import { liveCard, type LiveCard } from "./live-card"
 
 const ROOT = await mkdtemp(join(tmpdir(), "mobile-e2e-"))
 const MOBILE = resolve(import.meta.dirname, "..")
@@ -18,6 +19,11 @@ const BINARY = join(ROOT, "caudra")
 const PROJECT = join(ROOT, "project")
 const SHARE_TEXT = "https://example.test/shared-from-another-app"
 const LINK_PROMPT = "Summarize the fixture file"
+/** "1" when the image must promote the live card to a status bar chip, "0" when it must not; unset only reports it. */
+const PROMOTED = process.env.MOBILE_LIVE_PROMOTED
+const LIVE_WAIT_MS = 60_000
+const POLL_MS = 500
+const DISMISSED = "refused a live push: DISMISSED"
 const env = {
   ...process.env,
   CAUDRA_NAMESPACE: NAMESPACE,
@@ -131,6 +137,69 @@ async function cleanup() {
   for (const port of reversed) await run(ADB, ["-s", SERIAL, "reverse", "--remove", port]).catch(console.error)
   await Promise.all(["config", "state", "data", "cache", "project", "caudra"].map((path) => rm(join(ROOT, path), { recursive: true, force: true })))
 }
+/** Polls `probe` until it finds something, failing after `ms`. */
+async function until<T>(what: string, probe: () => Promise<T | null | false>, ms = LIVE_WAIT_MS): Promise<T> {
+  const deadline = Date.now() + ms
+  for (;;) {
+    const found = await probe()
+    if (found) return found
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}; artifacts: ${ROOT}`)
+    await Bun.sleep(POLL_MS)
+  }
+}
+
+async function card(): Promise<LiveCard | null> {
+  return liveCard(await run(ADB, ["-s", SERIAL, "shell", "dumpsys", "notification", "--noredact"]), APP)
+}
+
+async function cardAt(progress: number): Promise<LiveCard> {
+  const shown = await until(`the live card at ${progress}`, async () => { const found = await card(); return found?.progress === progress && found })
+  if (!shown.ongoing) throw new Error(`The live card is not ongoing: ${JSON.stringify(shown)}`)
+  if (PROMOTED !== undefined && shown.promoted !== (PROMOTED === "1")) throw new Error(`The live card's promotion is not ${PROMOTED}: ${JSON.stringify(shown)}`)
+  console.log(`Live card: ${JSON.stringify(shown)}`)
+  return shown
+}
+
+/** Lets the scripted model's held turn go on, once it holds one. */
+async function release() {
+  await until("a held model turn", async () => {
+    const answer = await fetch(`http://127.0.0.1:${model.port}/release`, { method: "POST" })
+    return ((await answer.json()) as { count: number }).count > 0
+  })
+}
+
+/** Kills the backgrounded app the way Android reclaims memory, never with force-stop, which would stop its push receiver too. */
+async function killApp() {
+  await run(ADB, ["-s", SERIAL, "shell", "am", "kill", APP])
+  await until("the app's process to end", () => run(ADB, ["-s", SERIAL, "shell", "pidof", APP]).then(() => false, () => true))
+}
+
+/** The live card through process death, Unpin, and the end of a turn. */
+async function liveFlows(maestroArgs: string[]) {
+  const flow = (name: string, prompt = LIVE_PROMPT) => run(MAESTRO, [...maestroArgs, "-e", `LIVE_PROMPT_TEXT=${prompt}`, join(MOBILE, `e2e/${name}.yaml`)], true)
+  await flow("live-start")
+  await cardAt(1)
+  await killApp()
+  await release()
+  await cardAt(2)
+  await flow("live-unpin")
+  if (await card()) throw new Error("Unpin left the live card")
+  await killApp()
+  await run(ADB, ["-s", SERIAL, "logcat", "-c"])
+  await release()
+  await until("the unpinned card to refuse its next push", async () => (await run(ADB, ["-s", SERIAL, "logcat", "-d", "-s", "CaudraLive:I"])).includes(DISMISSED))
+  if (await card()) throw new Error("An unpinned card came back after process death")
+  await release()
+  await flow("live-finished")
+  await flow("live-start", LIVE_AGAIN_PROMPT)
+  for (const progress of [1, 2, 3]) {
+    await cardAt(progress)
+    await release()
+  }
+  await until("the live card to end with its turn", async () => !(await card()))
+  await flow("live-finished")
+}
+
 let stopping: Promise<void> | undefined
 const stop = () => stopping ??= cleanup()
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => { void stop().finally(() => process.exit(1)) })
@@ -166,7 +235,7 @@ try {
     APP_ID: APP, PAIRING_LINK: await pairingLink(), SESSION_ID: session,
     CHAT_PROMPT: IMAGE_PROMPT, CHAT_REPLY: IMAGE_REPLY,
     PERMISSION_PROMPT: NODE_PROMPT, PERMISSION_REPLY: NODE_REPLY,
-    HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, NEW_SESSION_PROMPT: SMOKE_PROMPT, NEW_SESSION_REPLY: SMOKE_REPLY, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
+    HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, LIVE_FIRST, LIVE_DONE, NEW_SESSION_PROMPT: SMOKE_PROMPT, NEW_SESSION_REPLY: SMOKE_REPLY, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
     SHARE_TEXT, LINK_PROMPT, PROMPT_LINK: `${SCHEME}://new?prompt=${encodeURIComponent(LINK_PROMPT)}`,
   }
   console.log(`Mobile e2e on ${SERIAL}; artifacts: ${ROOT}`)
@@ -175,6 +244,8 @@ try {
   const maestroArgs = ["--device", SERIAL, "test", "--debug-output", ROOT, ...Object.entries(values).flatMap(([key, value]) => ["-e", `${key}=${value}`])]
   try {
     await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/flow.yaml")], true)
+    await liveFlows(maestroArgs)
+    await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/new-session.yaml")], true)
     // Maestro cannot send a share, so another app's share comes from adb before the flow that answers it.
     await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.SEND", "-t", "text/plain", "--es", "android.intent.extra.TEXT", SHARE_TEXT, APP])
     await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/share.yaml")], true)

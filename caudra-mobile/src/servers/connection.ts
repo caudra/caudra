@@ -11,12 +11,13 @@ import { frameScheduler } from "@/lib/frame"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Notifier } from "@/lib/notifier"
 import { randomId } from "@/lib/random-id"
-import { createAppStore, INFO_PATH, LOGIN_PATH, type AppStore, type Fetch, type SessionRoute, type TokenStorage } from "@/store"
+import { createAppStore, INFO_PATH, LOGIN_PATH, type AppState, type AppStore, type Fetch, type SessionRoute, type TokenStorage } from "@/store"
 import type { PageLocation } from "@/store/connect"
 import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddresses, probeOrder, type Address, type Candidate } from "~/servers/address"
 import { createGate } from "~/servers/gate"
 import { parsePairingLink } from "~/servers/pairing-link"
 import type { ServerRecord } from "~/servers/registry"
+import type { ServerFiles } from "~/servers/server-files"
 import { USER_AGENT } from "~/runtime/user-agent"
 import { chatHref } from "~/navigation/routes"
 
@@ -25,6 +26,8 @@ const USER_AGENT_HEADER = "User-Agent"
 const NO_ADDRESS = "The server has no address to reach it at"
 const REPROBE_FIRST_MS = 2000
 const REPROBE_MAX_MS = 60_000
+/** How long the app waits after a change before it saves its copy of the server again. */
+const SNAPSHOT_SAVE_MS = 5000
 
 export type AddressChange = Partial<Pick<ServerRecord, "addresses" | "lastWorking">>
 
@@ -52,11 +55,22 @@ export interface ConnectionDeps {
   notify: Notifier
   /** Hears the addresses the server listed, and the one that last answered. */
   changed: (change: AddressChange) => void
+  files: Pick<ServerFiles, "outbox" | "snapshot">
 }
 
 function later(run: () => void, ms: number): () => void {
   const timer = setTimeout(run, ms)
   return () => clearTimeout(timer)
+}
+
+/** Whether what the saved copy keeps changed: the list, or a transcript that loaded or whose run ended. */
+function copyChanged(state: AppState, previous: AppState): boolean {
+  if (state.listed !== previous.listed) return true
+  if (state.sessions === previous.sessions) return false
+  return Object.values(state.sessions).some((session) => {
+    const before = previous.sessions[session.id]
+    return session.readiness === "ready" && session.turn === null && (before?.readiness !== "ready" || before.turn !== null)
+  })
 }
 
 async function probe({ url, timeoutMs }: Candidate): Promise<ConnectionFailure | null> {
@@ -69,7 +83,7 @@ async function probe({ url, timeoutMs }: Candidate): Promise<ConnectionFailure |
   }
 }
 
-export function createConnection(server: ServerRecord, { storage, notify, changed }: ConnectionDeps): ServerConnection {
+export function createConnection(server: ServerRecord, { storage, notify, changed, files }: ConnectionDeps): ServerConnection {
   const initial = server.lastWorking ?? server.addresses[0]?.url
   if (initial === undefined) throw new Error(NO_ADDRESS)
   let origin = new URL(initial)
@@ -82,6 +96,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   let picking: Promise<void> | null = null
   let cancelReprobe: (() => void) | null = null
   let reprobeMs = REPROBE_FIRST_MS
+  let cancelSave: (() => void) | null = null
   const gate = createGate()
   const sockets = new Set<AcpSocket>()
   const probeFailure = createStore<ConnectionFailure | null>(() => null)
@@ -147,7 +162,19 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     setTimeout: later,
     notify,
     dev: __DEV__,
+    outbox: files.outbox,
+    snapshotCache: files.snapshot,
   })
+
+  store.subscribe((state, previous) => {
+    if (copyChanged(state, previous)) cancelSave ??= later(saveCopy, SNAPSHOT_SAVE_MS)
+  })
+
+  function saveCopy() {
+    cancelSave?.()
+    cancelSave = null
+    store.getState().saveSnapshot()
+  }
 
   store.subscribe((state, previous) => {
     if (state.connection === previous.connection) return
@@ -264,6 +291,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
       await learnAddresses()
     },
     suspend: () => {
+      saveCopy()
       awake = false
       stopReprobing()
       gate.close()
