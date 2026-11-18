@@ -36,6 +36,7 @@ mod peer_tests {
     use crate::peers::screening_testing::{FLAGGED, screening, source};
     use crate::peers::{
         PeerDecision, PeerDescriptor, PeerHost, PeerSession, ScreenerSource, SendReceipt,
+        WorkSource,
     };
     use crate::permissions::{
         PermissionAnswer, PermissionLifetime, PermissionManager, PermissionRisk,
@@ -510,6 +511,48 @@ mod peer_tests {
             );
             assert_eq!(decisions.is_tainted(), tainted);
             assert_eq!(fixture.receiver.held_count(), held);
+        });
+    }
+
+    #[test_case(FeatureMode::Advise, true, true; "advise_offers_and_taints")]
+    #[test_case(FeatureMode::Enforce, false, false; "enforce_parks_without_taint")]
+    #[test_case(FeatureMode::Shadow, true, false; "shadow_never_taints")]
+    fn flagged_group_work_taints_the_session_once_the_model_reads_it(
+        mode: FeatureMode,
+        offered: bool,
+        tainted: bool,
+    ) {
+        smol::block_on(async {
+            let engine_directory = TempDir::new().unwrap();
+            let (decisions, _) = screening(engine_directory.path(), Some(mode), FLAGGED);
+            let group = WorkSource::new().await;
+            let worker = group.screened_member(&decisions);
+            group.publish().await;
+            worker.acquire_work().await.unwrap();
+            worker.screened().await;
+            let provider = MockProvider::new(vec![
+                text_response(StopReason::EndTurn),
+                text_response(StopReason::EndTurn),
+            ]);
+            let requests = Arc::clone(&provider.captured_messages);
+            let mut history = History::default();
+            let (mut agent, _events) = make_agent(provider, &mut history);
+            agent.peers = Some(worker.clone());
+            agent.config.generate_titles = false;
+            agent.permissions.set_decisions(Some(decisions.clone()));
+            assert_eq!(
+                agent.run(default_input()).await.unwrap(),
+                DoneReason::EndTurn
+            );
+            drop(agent);
+            let read = requests.lock().unwrap().iter().flatten().any(|message| {
+                message
+                    .peer_event
+                    .as_ref()
+                    .is_some_and(|origin| origin.screening.is_some())
+            });
+            assert_eq!(read, offered);
+            assert_eq!(decisions.is_tainted(), tainted);
         });
     }
 

@@ -20,7 +20,7 @@ use super::super::ledger::{
 };
 use super::super::mail::{MailError, MailFrame};
 use super::super::topics::pattern_matches;
-use super::super::work::tally;
+use super::super::work::{parked_by_screening, tally};
 use super::super::{
     Delivery, HANDLE_PREFIX, INVALID_TARGET, NOT_RECORDED, PeerInfo, PublishReceipt,
     RecipientReceipt, Route, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED,
@@ -210,14 +210,21 @@ fn run_work(
             let claimed = log.claim_work(&worker, &groups, now_ms, |item| {
                 admission.admits(item, route)
             })?;
-            WorkAnswer::Claimed {
-                claim: claimed.map(|assignment| {
-                    Box::new(WorkClaim {
-                        item: assignment.work,
-                        token: assignment.token,
-                    })
-                }),
-            }
+            let claim =
+                match claimed {
+                    Some(assignment) => {
+                        let released = log.work_detail(&assignment.work.name)?.attempts.iter().any(
+                            |attempt| attempt.detail.as_deref().is_some_and(parked_by_screening),
+                        );
+                        Some(Box::new(WorkClaim {
+                            item: assignment.work,
+                            token: assignment.token,
+                            released,
+                        }))
+                    }
+                    None => None,
+                };
+            WorkAnswer::Claimed { claim }
         }
         WorkOp::Release { work, token } => {
             log.release_work(&work, &token, now_ms)?;

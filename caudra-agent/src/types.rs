@@ -1432,6 +1432,22 @@ pub enum PeerOutput {
 }
 
 impl PeerOutput {
+    /// Whether it carries what other agents wrote: stored messages, work
+    /// outcomes, or commission requests, notes, and results.
+    pub fn carries_peer_text(&self) -> bool {
+        match self {
+            Self::History { .. }
+            | Self::Work { .. }
+            | Self::Reported { .. }
+            | Self::Commission { .. }
+            | Self::Commissions { .. } => true,
+            Self::Sessions { .. }
+            | Self::Sent { .. }
+            | Self::Published { .. }
+            | Self::Topics { .. } => false,
+        }
+    }
+
     pub fn annotation(&self) -> String {
         match self {
             Self::Sessions { sessions } => counted(sessions.len(), PEER_SESSION_NOUN),

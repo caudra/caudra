@@ -3590,16 +3590,20 @@ impl PeerSession {
         Ok(())
     }
 
-    /// Waits until no message here waits for content screening.
+    /// Waits until no message or work here waits for content screening.
     #[cfg(test)]
     pub(crate) async fn screened(&self) {
         loop {
             let changed = self.0.host.changed.listen();
-            if !lock(&self.0.state)
-                .inbox
-                .iter()
-                .any(|item| matches!(item.state, ItemState::Screening))
-            {
+            let waiting = {
+                let state = lock(&self.0.state);
+                state.work.screening()
+                    || state
+                        .inbox
+                        .iter()
+                        .any(|item| matches!(item.state, ItemState::Screening))
+            };
+            if !waiting {
                 return;
             }
             changed.await;
@@ -4198,25 +4202,7 @@ impl SessionInner {
             settlement: entry.settlement,
             screen_hold: None,
         };
-        let key = ScreenKey::of(&item.delivery);
-        let judgement = match state.screening() {
-            None => Some(judge(None, None)),
-            Some((_, mode)) if let Some(verdict) = self.host.screener.cached(&key) => {
-                Some(judge(Some(&verdict), Some(&mode)))
-            }
-            Some((screener, mode)) => {
-                match self.host.screener.submit(
-                    key,
-                    &item.delivery,
-                    screener,
-                    Weak::clone(&self.this),
-                ) {
-                    Submitted::Waiting => None,
-                    Submitted::Refused(verdict) => Some(judge(Some(&verdict), Some(&mode))),
-                }
-            }
-        };
-        if let Some(judgement) = judgement {
+        if let Some(judgement) = self.judgement(state, &item.delivery) {
             state.admit_screened(&mut item, judgement);
         }
         let receipt = item.receipt();
@@ -4228,17 +4214,42 @@ impl SessionInner {
         Ok(Some(receipt))
     }
 
+    /// What screening means for `delivery` now: its cached verdict, or none
+    /// while a screener checks it and tells this session once it is done.
+    fn judgement(&self, state: &SessionState, delivery: &Delivery) -> Option<Judgement> {
+        let key = ScreenKey::of(delivery);
+        match state.screening() {
+            None => Some(judge(None, None)),
+            Some((_, mode)) if let Some(verdict) = self.host.screener.cached(&key) => {
+                Some(judge(Some(&verdict), Some(&mode)))
+            }
+            Some((screener, mode)) => {
+                match self
+                    .host
+                    .screener
+                    .submit(key, delivery, screener, Weak::clone(&self.this))
+                {
+                    Submitted::Waiting => None,
+                    Submitted::Refused(verdict) => Some(judge(Some(&verdict), Some(&mode))),
+                }
+            }
+        }
+    }
+
     /// Moves the message `key` names from screening to a turn or to the
     /// owner's review, as `verdict` means under the mode in force now. A
     /// `verdict` of `None` means screening turned off before it found one.
     fn screened(&self, key: &ScreenKey, verdict: Option<&MailVerdict>) {
         let mut state = lock(&self.state);
+        let mode = state.screening().map(|(_, mode)| mode);
+        if state.screened_work(key, judge(verdict, mode.as_ref())) {
+            self.host.changed.notify(usize::MAX);
+        }
         let Some(index) = state.inbox.iter().position(|item| {
             matches!(item.state, ItemState::Screening) && ScreenKey::of(&item.delivery) == *key
         }) else {
             return;
         };
-        let mode = state.screening().map(|(_, mode)| mode);
         let Some(mut item) = state.inbox.remove(index) else {
             return;
         };

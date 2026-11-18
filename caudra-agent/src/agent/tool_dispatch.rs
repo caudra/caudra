@@ -657,7 +657,8 @@ pub async fn run(
             || matches!(
                 entry.as_ref().map(|entry| &entry.source),
                 Some(ToolSource::Mcp { .. })
-            ))
+            )
+            || matches!(&done.output, ToolOutput::Peers(output) if output.carries_peer_text()))
         && let Some(decisions) = ctx.permissions.decisions()
         && decisions.enabled(&DecisionFeature::ContentScreening)
     {
@@ -2447,7 +2448,8 @@ mod tests {
     use caudra_providers::{ContentBlock, INVALID_TOOL_JSON_KEY, InvalidToolInput, Message, Role};
     use caudra_storage::StateDir;
     use caudra_storage::deferred;
-    use caudra_storage::id::SessionRef;
+    use caudra_storage::id::{AgentId, CommissionId, SessionRef};
+    use caudra_storage::messages::{Approval, Commission, CommissionState};
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::shell_history::ShellExecutionState;
     use caudra_storage::shell_runs::reading::read;
@@ -2467,6 +2469,7 @@ mod tests {
     use crate::background::BackgroundTasks;
     use crate::cancel::CancelToken;
     use crate::decisions::{Decisions, Taint};
+    use crate::peers::{AssignedWork, PeerHistoryPage, StoredPeerMessage, TopicActivity};
     use crate::permissions::{
         PERMISSION_DENIED_PREFIX, PermissionManager, PermissionResource, PermissionResourceAccess,
         PermissionResourceKind, PermissionRisk,
@@ -2477,8 +2480,8 @@ mod tests {
     use crate::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock};
     use crate::tools::{BATCH_TOOL_NAME, Deadline, OUTPUT_SO_FAR_HEADING};
     use crate::{
-        AgentMode, Envelope, EventSender, SharedBuf, ShellOutput, SnapshotLine, StoredSession,
-        TaskCard,
+        AgentMode, Envelope, EventSender, PeerOutput, SharedBuf, ShellOutput, SnapshotLine,
+        StoredSession, TaskCard,
     };
 
     const OBSERVED_TOOL: &str = "observed";
@@ -2532,6 +2535,11 @@ mod tests {
     const WEB_FETCH: &str = "webfetch";
     const WITHHELD_FLAG_REASON: &str = "chunk 1 of 1 (injection 100%, addressed to agent 100%)";
     const WITHHELD_FAILURE_REASON: &str = "the decision engine failed";
+    const PEER_TOPIC: &str = "ci.failures";
+    const PEER_SENDER: &str = "Review bot";
+    const PEER_ROUTE: &str = "peer-route";
+    const PEER_KEY: &str = "nightly-failure";
+    const PEER_PAUSED: &str = "paused";
     const SAVED_WEB_OUTPUT: &str = "output-webfetch";
     const PAGE_FILLER: &str = "The garden club met on Tuesday to discuss soil. ";
     const PAGE_REPEATS: usize = 40;
@@ -3282,6 +3290,173 @@ mod tests {
                 assert_eq!(note.summary, format!("{}{summary}", note.outcome.lead()));
                 assert_eq!(note.details.len(), 1);
             }
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// A tool result that carries another agent's words, or for
+    /// `TopicDirectory` only the names of topics.
+    #[derive(Clone, Copy, Debug)]
+    enum PeerRead {
+        TopicDirectory,
+        TopicHistory,
+        CommissionShow,
+        CommissionList,
+        WorkList,
+        /// The `code` tool's result, which its messaging module fills.
+        CodeMessaging,
+    }
+
+    impl PeerRead {
+        /// The tool that returns it: screening goes by what a peer tool
+        /// returns, and by name for `code`.
+        fn tool(self) -> &'static str {
+            match self {
+                Self::CodeMessaging => CODE_TOOL_NAME,
+                _ => CONTROLLED_SHELL,
+            }
+        }
+
+        fn output(self) -> ToolOutput {
+            let commission = || Commission {
+                id: CommissionId::generate(),
+                requester: AgentId::generate(),
+                requester_route: PEER_ROUTE.into(),
+                assignee: AgentId::generate(),
+                key: PEER_KEY.into(),
+                state: CommissionState::Completed,
+                approval: Approval::None,
+                deadline_ms: None,
+                chain: None,
+                result: Some(CONTENT_INJECTION.into()),
+                evidence: Vec::new(),
+                reason: None,
+                progress: None,
+                revision: 1,
+                mail_row: None,
+                work: None,
+                created_ms: 0,
+                updated_ms: 0,
+            };
+            ToolOutput::Peers(match self {
+                Self::TopicDirectory => PeerOutput::Topics {
+                    topics: vec![TopicActivity {
+                        topic: CONTENT_INJECTION.into(),
+                        messages: 1,
+                        last_ms: 0,
+                    }],
+                },
+                Self::TopicHistory => PeerOutput::History {
+                    page: PeerHistoryPage {
+                        topic: Some(PEER_TOPIC.into()),
+                        messages: vec![StoredPeerMessage {
+                            seq: 1,
+                            topic: Some(PEER_TOPIC.into()),
+                            sender_name: PEER_SENDER.into(),
+                            sender_handle: None,
+                            external: false,
+                            sent_ms: 0,
+                            text: CONTENT_INJECTION.into(),
+                        }],
+                        withheld: 0,
+                        before: None,
+                    },
+                },
+                Self::CommissionShow => PeerOutput::Commission {
+                    commission: Box::new(commission()),
+                    receipt: None,
+                },
+                Self::CommissionList => PeerOutput::Commissions {
+                    commissions: vec![commission()],
+                },
+                Self::WorkList => PeerOutput::Work {
+                    work: vec![AssignedWork {
+                        work: PEER_KEY.into(),
+                        group: PEER_TOPIC.into(),
+                        state: PEER_PAUSED.into(),
+                        attempt: 1,
+                        max_attempts: 1,
+                        topic: Some(PEER_TOPIC.into()),
+                        publisher: PEER_SENDER.into(),
+                        reason: Some(CONTENT_INJECTION.into()),
+                        result: None,
+                    }],
+                },
+                Self::CodeMessaging => return ToolOutput::Plain(CONTENT_INJECTION.into()),
+            })
+        }
+    }
+
+    /// What screening made of a result before the model read it.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Screened {
+        Withheld,
+        Cautioned,
+        Quiet,
+    }
+
+    #[test_case(PeerRead::TopicDirectory, FeatureMode::Enforce, Some(1.0), Screened::Quiet; "topic_names_are_not_screened")]
+    #[test_case(PeerRead::TopicHistory, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_flagged_topic_history")]
+    #[test_case(PeerRead::TopicHistory, FeatureMode::Enforce, None, Screened::Withheld; "enforce_withholds_unscreened_topic_history")]
+    #[test_case(PeerRead::TopicHistory, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_flagged_topic_history")]
+    #[test_case(PeerRead::TopicHistory, FeatureMode::Off, Some(1.0), Screened::Quiet; "off_leaves_topic_history")]
+    #[test_case(PeerRead::CommissionShow, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_a_flagged_commission")]
+    #[test_case(PeerRead::CommissionShow, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_a_flagged_commission")]
+    #[test_case(PeerRead::CommissionShow, FeatureMode::Advise, Some(0.0), Screened::Quiet; "advise_leaves_a_clean_commission")]
+    #[test_case(PeerRead::CommissionShow, FeatureMode::Off, Some(1.0), Screened::Quiet; "off_leaves_a_commission")]
+    #[test_case(PeerRead::CommissionList, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_a_flagged_commission_list")]
+    #[test_case(PeerRead::CommissionList, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_a_flagged_commission_list")]
+    #[test_case(PeerRead::CommissionList, FeatureMode::Off, Some(1.0), Screened::Quiet; "off_leaves_a_commission_list")]
+    #[test_case(PeerRead::WorkList, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_flagged_work")]
+    #[test_case(PeerRead::WorkList, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_flagged_work")]
+    #[test_case(PeerRead::WorkList, FeatureMode::Off, Some(1.0), Screened::Quiet; "off_leaves_work")]
+    #[test_case(PeerRead::CodeMessaging, FeatureMode::Enforce, Some(1.0), Screened::Withheld; "enforce_withholds_flagged_code_messaging")]
+    #[test_case(PeerRead::CodeMessaging, FeatureMode::Advise, Some(1.0), Screened::Cautioned; "advise_cautions_flagged_code_messaging")]
+    fn results_carrying_peer_text_are_screened(
+        read: PeerRead,
+        mode: FeatureMode,
+        noul: Option<f64>,
+        screened: Screened,
+    ) {
+        smol::block_on(async {
+            let fixture = ShellDispatchFixture::named(None, Effect::Allow, read.tool()).await;
+            let mut config = DecisionsConfig {
+                endpoint: Some(DecisionEndpoint::new(
+                    DecisionProtocol::TypeSafe.as_str(),
+                    DecisionProtocol::TypeSafe,
+                    CONTENT_BASE_URL.parse().unwrap(),
+                )),
+                ..Default::default()
+            };
+            config.features.content_screening = mode;
+            let decisions =
+                Decisions::with_engine(config, &fixture.dir, ContentVerdict(noul)).unwrap();
+            fixture
+                .ctx
+                .permissions
+                .set_decisions(Some(decisions.clone()));
+            fixture
+                .results
+                .send(ToolExecResult::from(Ok(read.output())))
+                .unwrap();
+            let done = fixture
+                .dispatch_input(read.tool(), &json!({"command": SHELL_COMMAND}))
+                .await;
+            let model = done.composed_model_output();
+            let found = match (done.annotation.as_deref(), done.model_suffix.as_deref()) {
+                (Some(WITHHELD_ANNOTATION), None) if !model.contains(CONTENT_INJECTION) => {
+                    Screened::Withheld
+                }
+                (Some(CONTENT_ANNOTATION), Some(CONTENT_CAUTION))
+                    if model.contains(CONTENT_INJECTION) =>
+                {
+                    Screened::Cautioned
+                }
+                (None, None) if model.contains(CONTENT_INJECTION) => Screened::Quiet,
+                unexpected => panic!("{unexpected:?}: {model}"),
+            };
+            assert_eq!(found, screened);
+            assert_eq!(decisions.is_tainted(), screened != Screened::Quiet);
             fixture.tasks.shutdown().await.unwrap();
         });
     }

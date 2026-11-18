@@ -98,6 +98,10 @@ pub enum WorkOp {
 #[serde(deny_unknown_fields)]
 pub struct WorkAdmission {
     pub(super) inbound: InboundPolicy,
+    /// The member screens what it takes, so `auto` lets it take a script's
+    /// work, which it parks for its owner unless screening finds it clean.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) screens: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +146,10 @@ pub enum WorkAnswer {
 pub struct WorkClaim {
     pub item: WorkItem,
     pub token: String,
+    /// A person retried the item after content screening parked it, which
+    /// releases it to a member with its caution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub released: bool,
 }
 
 /// Why the hub did not run an operation: it refused the change, or could

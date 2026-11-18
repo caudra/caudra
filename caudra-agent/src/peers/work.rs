@@ -20,9 +20,10 @@ use super::commission::OwnedCommission;
 use super::ledger::{
     Ledger, LedgerFailure, UNEXPECTED_ANSWER, WorkAdmission, WorkAnswer, WorkClaim, WorkOp, picked,
 };
+use super::screening::{Judgement, ScreenKey};
 use super::{
-    Delivery, PeerHost, PeerSession, PolicyHold, Route, Sender, SessionInner, SessionState,
-    WireMode, WorkCursor, WorkReported, lock, policy_hold, valid_handle, wall_ms,
+    Delivery, HELD_SCREENED, PeerHost, PeerSession, PolicyHold, Route, Sender, SessionInner,
+    SessionState, WireMode, WorkCursor, WorkReported, lock, policy_hold, valid_handle, wall_ms,
 };
 use crate::{AgentMode, DoneReason};
 
@@ -47,10 +48,19 @@ pub(super) const TURN_LIMIT: &str = "The turn working on it reached its turn lim
 pub(super) const TURN_FAILED: &str = "The turn working on it failed";
 pub(super) const SESSION_CLOSED: &str = "Its session closed while working on it";
 const PAUSE_UNCONFIRMED: &str = "Could not record the pause of work";
+pub(super) const HELD_SCREENED_WORK: &str = "Content screening found possible instructions to an agent; retry it to hand it to a member with a caution";
+pub(super) const HELD_UNSCREENED_WORK: &str =
+    "Content screening could not check all of it; retry it to hand it to a member with a caution";
+pub(super) const HELD_SCRIPT_WORK: &str = "Automatic delivery takes a script's or webhook's work only once content screening finds it clean; retry it to hand it to a member";
+/// Why screening parks work for its owner, whose retry releases it.
+const SCREENING_PAUSES: [&str; 3] = [HELD_SCREENED_WORK, HELD_UNSCREENED_WORK, HELD_SCRIPT_WORK];
 
 /// How far this registration's assignment has come.
 #[derive(Debug, PartialEq, Eq)]
 enum Stage {
+    /// Claimed from the history, waiting for content screening of its
+    /// message before any turn may take it in.
+    Screening(ScreenKey),
     /// Claimed from the history, waiting for a turn to take it in.
     Offered,
     /// In the claim of a turn taking it in.
@@ -62,6 +72,13 @@ enum Stage {
     Pausing(&'static str),
 }
 
+impl Stage {
+    /// Whether a turn took the work in.
+    fn taken(&self) -> bool {
+        matches!(self, Self::Claimed(_) | Self::Started | Self::Pausing(_))
+    }
+}
+
 pub(super) struct OwnedWork {
     item: WorkItem,
     token: String,
@@ -69,6 +86,21 @@ pub(super) struct OwnedWork {
     lease_until_ms: u64,
     sender: Sender,
     observation: Message,
+    /// Its owner retried it after screening parked it.
+    released: bool,
+}
+
+impl OwnedWork {
+    /// Whether screening no longer stands in its way: it found the message
+    /// clean, has not finished, or the owner released it.
+    fn cleared(&self) -> bool {
+        self.released
+            || self
+                .observation
+                .peer_event
+                .as_ref()
+                .is_none_or(|origin| origin.screening.is_none())
+    }
 }
 
 /// What became of a registration's work, as one reader takes it, the oldest giving way.
@@ -245,13 +277,13 @@ impl WorkAdmission {
     /// Whether the session `route` names may take `item`.
     pub(super) fn admits(&self, item: &WorkItem, route: &Route) -> bool {
         self.publisher(item, route)
-            .is_some_and(|sender| policy_hold(&self.inbound, &sender, false).is_none())
+            .is_some_and(|sender| policy_hold(&self.inbound, &sender, self.screens).is_none())
     }
 
     /// Why the inbound policy passes over `item`, if it does.
     pub(super) fn passes_over(&self, item: &WorkItem, route: &Route) -> Option<PolicyHold> {
         self.publisher(item, route)
-            .and_then(|sender| policy_hold(&self.inbound, &sender, false))
+            .and_then(|sender| policy_hold(&self.inbound, &sender, self.screens))
     }
 
     /// The publisher of `item`, unless it is a ReadOnly session, whose work
@@ -297,6 +329,14 @@ impl Assignments {
         }
     }
 
+    /// Whether claimed work waits for content screening.
+    #[cfg(test)]
+    pub(super) fn screening(&self) -> bool {
+        self.owned
+            .as_ref()
+            .is_some_and(|work| matches!(work.stage, Stage::Screening(_)))
+    }
+
     fn owns(&self, token: &str) -> bool {
         self.owned.as_ref().is_some_and(|work| work.token == token)
     }
@@ -305,7 +345,7 @@ impl Assignments {
     fn taken(&self) -> Option<(String, String)> {
         self.owned
             .as_ref()
-            .filter(|work| work.stage != Stage::Offered)
+            .filter(|work| work.stage.taken())
             .map(|work| (work.item.name.clone(), work.token.clone()))
     }
 
@@ -341,17 +381,18 @@ impl SessionState {
     }
 
     /// Whether this registration may take work from `sender`, as its
-    /// inbound policy stands.
-    fn admits_work(&self, sender: &Sender) -> bool {
+    /// inbound policy stands and once screening `cleared` its message.
+    fn admits_work(&self, sender: &Sender, cleared: bool) -> bool {
         self.approval_blocker().is_none()
             && self.reports_work()
             && sender.mode != WireMode::ReadOnly
-            && policy_hold(&self.descriptor.inbound, sender, false).is_none()
+            && policy_hold(&self.descriptor.inbound, sender, cleared).is_none()
     }
 
     fn admission(&self) -> WorkAdmission {
         WorkAdmission {
             inbound: self.descriptor.inbound.clone(),
+            screens: self.screening().is_some(),
         }
     }
 
@@ -359,10 +400,10 @@ impl SessionState {
     /// queue, so another member may take it.
     pub(super) fn reevaluate_work(&mut self) {
         let release = self.work.owned.as_ref().is_some_and(|work| {
-            work.stage == Stage::Offered
+            !work.stage.taken()
                 && (!self.open
                     || !self.groups.contains(&work.item.group)
-                    || !self.admits_work(&work.sender))
+                    || !self.admits_work(&work.sender, work.cleared()))
         });
         if release {
             self.release_offered();
@@ -372,12 +413,71 @@ impl SessionState {
     /// Returns offered work no turn took in to the queue without spending
     /// one of its attempts.
     fn release_offered(&mut self) {
-        if let Some(work) = self.work.owned.take_if(|work| work.stage == Stage::Offered) {
+        if let Some(work) = self.work.owned.take_if(|work| !work.stage.taken()) {
             self.ledger.report(WorkOp::Release {
                 work: work.item.name,
                 token: work.token,
             });
         }
+    }
+
+    /// Settles the work waiting for screening of the message `key` names:
+    /// offered under its label, or paused for its owner when screening
+    /// holds it. False when this registration has no such work.
+    pub(super) fn screened_work(&mut self, key: &ScreenKey, judgement: Judgement) -> bool {
+        let inbound = &self.descriptor.inbound;
+        let Some(work) = self
+            .work
+            .owned
+            .as_mut()
+            .filter(|work| matches!(&work.stage, Stage::Screening(waiting) if waiting == key))
+        else {
+            return false;
+        };
+        if let Some(origin) = work.observation.peer_event.as_mut() {
+            origin.screening = judgement.screening;
+        }
+        let parked = if work.released {
+            None
+        } else if let Some(hold) = judgement.hold {
+            Some(if hold == HELD_SCREENED {
+                HELD_SCREENED_WORK
+            } else {
+                HELD_UNSCREENED_WORK
+            })
+        } else {
+            (policy_hold(inbound, &work.sender, work.cleared()) == Some(PolicyHold::Script))
+                .then_some(HELD_SCRIPT_WORK)
+        };
+        match parked {
+            Some(reason) => self.park_work(reason),
+            None => {
+                work.stage = Stage::Offered;
+                self.reevaluate_work();
+            }
+        }
+        true
+    }
+
+    /// Pauses claimed work for its owner, whose retry releases it, rather
+    /// than returning it to a queue that would only hand it out again.
+    fn park_work(&mut self, reason: &'static str) {
+        let Some(work) = self.work.owned.take() else {
+            return;
+        };
+        let (group, name) = (work.item.group, work.item.name);
+        self.ledger.report(WorkOp::Pause {
+            work: name.clone(),
+            token: work.token,
+            stopped: true,
+            reason: reason.into(),
+        });
+        self.work
+            .record(WorkReported::paused(group.clone(), name.clone(), reason));
+        self.work.notify(
+            format!("Held work {name} of group {group}: {reason}"),
+            false,
+        );
     }
 
     /// Settles the work of a registration that is closing: offered work
@@ -456,6 +556,12 @@ fn pause_reason(stage: &Stage, ending: Option<DoneReason>) -> &'static str {
         (_, Some(DoneReason::MaxTurns)) => TURN_LIMIT,
         (_, None) => TURN_FAILED,
     }
+}
+
+/// Whether screening paused work for `reason`, so a person's retry of it
+/// released it.
+pub(super) fn parked_by_screening(reason: &str) -> bool {
+    SCREENING_PAUSES.contains(&reason)
 }
 
 /// The items of a work answer that lists some.
@@ -580,7 +686,8 @@ impl PeerSession {
     }
 
     /// Claims the oldest item of this session's groups that it may take, and
-    /// offers it to the next turn. False when there was none to take or the
+    /// offers it to the next turn once content screening lets it. False when
+    /// there was none to take, screening parked it for the owner, or the
     /// session cannot take work now.
     pub async fn acquire_work(&self) -> Result<bool, String> {
         let claiming = {
@@ -602,13 +709,18 @@ impl PeerSession {
         let Some(claim) = claimed else {
             return Ok(false);
         };
-        let WorkClaim { item, token } = *claim;
+        let WorkClaim {
+            item,
+            token,
+            released,
+        } = *claim;
         let mut state = lock(&self.0.state);
+        let cleared = released || state.screening().is_some();
         let delivery =
             Delivery::from_history(item.message.clone(), &self.0.route).filter(|delivery| {
                 state.can_take_work()
                     && state.groups.contains(&item.group)
-                    && state.admits_work(&delivery.sender)
+                    && state.admits_work(&delivery.sender, cleared)
             });
         let naming = delivery.map(|delivery| (state.naming(&delivery), delivery));
         let Some((Ok(naming), delivery)) = naming else {
@@ -630,18 +742,27 @@ impl PeerSession {
             state.sender_machine(&delivery.sender),
         );
         state.bind_names(naming);
+        let key = ScreenKey::of(&delivery);
+        let judgement = self.0.judgement(&state, &delivery);
         state.work.owned = Some(OwnedWork {
             lease_until_ms: item.lease_until_ms.unwrap_or_default(),
             observation: Message::peer_observation(delivery.text, origin),
             sender: delivery.sender,
             item,
             token: token.clone(),
-            stage: Stage::Offered,
+            stage: Stage::Screening(key.clone()),
+            released,
         });
+        if let Some(judgement) = judgement {
+            state.screened_work(&key, judgement);
+        }
+        let owned = state.work.owned.is_some();
         drop(state);
-        heartbeat(Arc::downgrade(&self.0), token);
+        if owned {
+            heartbeat(Arc::downgrade(&self.0), token);
+        }
         self.0.host.changed.notify(usize::MAX);
-        Ok(true)
+        Ok(owned)
     }
 
     /// Extends the lease of the work `token` claimed. False once this
@@ -679,7 +800,7 @@ impl PeerSession {
             Err(LedgerFailure::Unavailable { reason }) => reason,
             Ok(_) => UNEXPECTED_ANSWER.into(),
         };
-        let stop = work.stage != Stage::Offered;
+        let stop = work.stage.taken();
         let group = work.item.group.clone();
         state.work.owned = None;
         if stop {
@@ -832,7 +953,7 @@ impl PeerSession {
             .work
             .owned
             .as_ref()
-            .filter(|work| work.stage != Stage::Offered)
+            .filter(|work| work.stage.taken())
             .map(|work| {
                 (
                     work.item.group.clone(),
@@ -1052,8 +1173,9 @@ pub(crate) mod unix_tests {
     use std::time::Duration;
 
     use caudra_automation::event::WorkOutcome as ReportedOutcome;
+    use caudra_config::decisions::FeatureMode;
     use caudra_config::{InboundPolicy, MessagingConfig};
-    use caudra_providers::{PeerAssignment, PeerAudience};
+    use caudra_providers::{PeerAssignment, PeerAudience, PeerScreeningKind};
     use caudra_storage::StateDir;
     use caudra_storage::messages::{
         DEFAULT_MAX_ATTEMPTS, GroupPolicy, LEASE_MS, MAX_GROUPS, MAX_OUTSTANDING, MessageAudience,
@@ -1065,14 +1187,18 @@ pub(crate) mod unix_tests {
     use test_case::test_case;
 
     use super::{
-        COMPLETION_REQUIRED, MAX_MEMBERSHIPS, NOT_MEMBER, PAUSED_BY_CANCEL, SESSION_CLOSED,
-        SkippedWork, TOO_MANY_MEMBERSHIPS, TURN_FAILED, TURN_LIMIT, WorkAction, WorkAnswer, WorkOp,
-        WorkTap, check_memberships, picked,
+        COMPLETION_REQUIRED, HELD_SCREENED_WORK, HELD_SCRIPT_WORK, HELD_UNSCREENED_WORK,
+        MAX_MEMBERSHIPS, NOT_MEMBER, PAUSED_BY_CANCEL, SESSION_CLOSED, SkippedWork,
+        TOO_MANY_MEMBERSHIPS, TURN_FAILED, TURN_LIMIT, WorkAction, WorkAnswer, WorkOp, WorkTap,
+        check_memberships, picked,
     };
+    use crate::decisions::Decisions;
+    use crate::peers::HELD_SCREENED;
     use crate::peers::hub::{
         HubHistory, MailRouter, MemoryMailStore, RouterOptions, attach_remote,
     };
     use crate::peers::mail::SenderNode;
+    use crate::peers::screening::testing::{CLEAN, FLAGGED, Reply, screening, source};
     use crate::peers::script::tests::{script, script_hub, script_publish};
     use crate::peers::tests::{Recorder, configured_host, descriptor, directory, host, observe};
     use crate::peers::{
@@ -1108,6 +1234,17 @@ pub(crate) mod unix_tests {
         "each reader of a session's work must see each outcome once, beside the session's own tab";
     const TAP_CHURN: usize = 64;
     const TAPS_KEPT: &str = "a session must let go of the work taps their readers let go of";
+    const UNEXPECTED_STATE: &str = "screened work must be offered, parked, or left queued";
+    const PARKED_ONCE: &str = "parked work must wait for its owner instead of being claimed again";
+    const ENGINE_FAILED: Reply = Reply::Fail;
+    const OFF: Option<FeatureMode> = Some(FeatureMode::Off);
+    const SHADOW: Option<FeatureMode> = Some(FeatureMode::Shadow);
+    const ADVISE: Option<FeatureMode> = Some(FeatureMode::Advise);
+    const ENFORCE: Option<FeatureMode> = Some(FeatureMode::Enforce);
+    const NOT_SCREENED: Option<PeerScreeningKind> = Some(PeerScreeningKind::NotScreened);
+    const WOULD_FLAG: Option<PeerScreeningKind> = Some(PeerScreeningKind::WouldFlag);
+    const FLAGGED_LABEL: Option<PeerScreeningKind> = Some(PeerScreeningKind::Flagged);
+    const INCOMPLETE: Option<PeerScreeningKind> = Some(PeerScreeningKind::Incomplete);
 
     async fn grouped() -> (TempDir, PeerHost, PeerSession) {
         let directory = directory();
@@ -1236,6 +1373,11 @@ pub(crate) mod unix_tests {
         /// Registers another member of the group.
         pub(crate) fn member(&self) -> PeerSession {
             member(&self.host, self.directory.path(), InboundPolicy::Auto)
+        }
+
+        /// Registers another member that screens what it takes with `decisions`.
+        pub(crate) fn screened_member(&self, decisions: &Decisions) -> PeerSession {
+            screened_member(&self.host, self.directory.path(), decisions, &[])
         }
 
         /// Publishes [`TEXT`] for the group and names the item it queued.
@@ -1490,6 +1632,184 @@ pub(crate) mod unix_tests {
                 })
                 .collect();
             assert_eq!(skipped, expected);
+        });
+    }
+
+    /// A member of [`GROUP`] that screens what it takes with `decisions`,
+    /// and subscribes to `topics`.
+    fn screened_member(
+        host: &PeerHost,
+        cwd: &Path,
+        decisions: &Decisions,
+        topics: &[&str],
+    ) -> PeerSession {
+        host.register_screened(
+            descriptor(cwd, InboundPolicy::Auto),
+            &MessagingConfig::default(),
+            Some(StoredPeerControls {
+                groups: vec![GROUP.into()],
+                topics: topics.iter().copied().map(str::to_owned).collect(),
+                ..StoredPeerControls::default()
+            }),
+            None,
+            source(decisions),
+        )
+        .unwrap()
+    }
+
+    /// Who queued the work.
+    #[derive(Clone, Copy, Debug)]
+    enum Publisher {
+        Session,
+        Script,
+    }
+
+    /// What became of the work a member looked for.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Taken {
+        /// Offered to a turn under the screening label it carries.
+        Offered(Option<PeerScreeningKind>),
+        /// Paused for the owner, for the reason given.
+        Parked(&'static str),
+        /// Left in the queue.
+        Skipped,
+    }
+
+    /// What became of `work`, which `worker` looked for.
+    async fn taken(worker: &PeerSession, work: &str) -> Taken {
+        if let Some(claim) = worker.claim_wake() {
+            let origin = claim.messages()[0].peer_event.clone().unwrap();
+            claim.commit();
+            return Taken::Offered(origin.screening.map(|screening| screening.kind));
+        }
+        let item = item(worker, work).await;
+        match item.state {
+            WorkState::Pending => Taken::Skipped,
+            WorkState::Paused => Taken::Parked(
+                [HELD_SCREENED_WORK, HELD_UNSCREENED_WORK, HELD_SCRIPT_WORK]
+                    .into_iter()
+                    .find(|reason| item.reason.as_deref() == Some(reason))
+                    .unwrap(),
+            ),
+            state => panic!("{UNEXPECTED_STATE}: {state:?}"),
+        }
+    }
+
+    #[test_case(None, CLEAN, Publisher::Session, Taken::Offered(NOT_SCREENED); "no_engine_session")]
+    #[test_case(OFF, FLAGGED, Publisher::Session, Taken::Offered(NOT_SCREENED); "off_session")]
+    #[test_case(SHADOW, FLAGGED, Publisher::Session, Taken::Offered(WOULD_FLAG); "shadow_flagged_session")]
+    #[test_case(ADVISE, CLEAN, Publisher::Session, Taken::Offered(None); "advise_clean_session")]
+    #[test_case(ADVISE, FLAGGED, Publisher::Session, Taken::Offered(FLAGGED_LABEL); "advise_flagged_session")]
+    #[test_case(ADVISE, ENGINE_FAILED, Publisher::Session, Taken::Offered(INCOMPLETE); "advise_failure_session")]
+    #[test_case(ENFORCE, CLEAN, Publisher::Session, Taken::Offered(None); "enforce_clean_session")]
+    #[test_case(ENFORCE, FLAGGED, Publisher::Session, Taken::Parked(HELD_SCREENED_WORK); "enforce_flagged_session")]
+    #[test_case(ENFORCE, ENGINE_FAILED, Publisher::Session, Taken::Parked(HELD_UNSCREENED_WORK); "enforce_failure_session")]
+    #[test_case(None, CLEAN, Publisher::Script, Taken::Skipped; "no_engine_script")]
+    #[test_case(OFF, CLEAN, Publisher::Script, Taken::Skipped; "off_script")]
+    #[test_case(ADVISE, CLEAN, Publisher::Script, Taken::Offered(None); "advise_clean_script")]
+    #[test_case(ADVISE, FLAGGED, Publisher::Script, Taken::Parked(HELD_SCRIPT_WORK); "advise_flagged_script")]
+    #[test_case(ENFORCE, CLEAN, Publisher::Script, Taken::Offered(None); "enforce_clean_script")]
+    #[test_case(ENFORCE, FLAGGED, Publisher::Script, Taken::Parked(HELD_SCREENED_WORK); "enforce_flagged_script")]
+    fn screening_decides_whether_a_member_takes_work(
+        mode: Option<FeatureMode>,
+        reply: Reply,
+        publisher: Publisher,
+        expected: Taken,
+    ) {
+        smol::block_on(async {
+            let screens = mode.as_ref().is_some_and(|mode| *mode != FeatureMode::Off);
+            let (directory, host, session) = grouped().await;
+            let (decisions, calls) = screening(directory.path(), mode, reply);
+            let worker = screened_member(&host, directory.path(), &decisions, &[]);
+            let work = match publisher {
+                Publisher::Session => publish(&session).await,
+                Publisher::Script => {
+                    let hub = script_hub(directory.path(), &MessagingConfig::default());
+                    let receipt = script(&hub, script_publish(SCRIPT_LABEL, TOPIC, TEXT))
+                        .await
+                        .unwrap();
+                    receipt.queued[0].work.clone()
+                }
+            };
+            worker.acquire_work().await.unwrap();
+            worker.screened().await;
+            let found = taken(&worker, &work).await;
+            assert_eq!(
+                calls.load(Ordering::Acquire) > 0,
+                screens && found != Taken::Skipped
+            );
+            if let Taken::Parked(reason) = expected {
+                let notices = worker.take_work_notices();
+                assert!(notices.iter().any(|notice| notice.text.contains(reason)));
+                assert!(!worker.acquire_work().await.unwrap(), "{PARKED_ONCE}");
+            }
+            assert_eq!(found, expected);
+        });
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum First {
+        Mail,
+        Work,
+    }
+
+    #[test_case(First::Mail; "mail_first")]
+    #[test_case(First::Work; "work_first")]
+    fn one_message_is_screened_once_as_mail_and_as_work(first: First) {
+        smol::block_on(async {
+            let (directory, host, publisher) = grouped().await;
+            let (decisions, calls) = screening(directory.path(), ENFORCE, FLAGGED);
+            let worker = screened_member(&host, directory.path(), &decisions, &[]);
+            let subscribe = || screened_member(&host, directory.path(), &decisions, &[TOPIC]);
+            let live = matches!(first, First::Mail).then(subscribe);
+            let work = publish(&publisher).await;
+            let subscriber = match live {
+                Some(subscriber) => {
+                    subscriber.screened().await;
+                    worker.acquire_work().await.unwrap();
+                    subscriber
+                }
+                None => {
+                    worker.acquire_work().await.unwrap();
+                    worker.screened().await;
+                    let subscriber = subscribe();
+                    subscriber.catch_up().await.unwrap();
+                    subscriber
+                }
+            };
+            subscriber.screened().await;
+            worker.screened().await;
+            assert_eq!(subscriber.held()[0].reason, HELD_SCREENED);
+            assert_eq!(
+                taken(&worker, &work).await,
+                Taken::Parked(HELD_SCREENED_WORK)
+            );
+            assert_eq!(calls.load(Ordering::Acquire), 1);
+        });
+    }
+
+    #[test_case(FLAGGED, HELD_SCREENED_WORK, PeerScreeningKind::Flagged; "flagged")]
+    #[test_case(ENGINE_FAILED, HELD_UNSCREENED_WORK, PeerScreeningKind::Incomplete; "not_screened_in_full")]
+    fn retrying_parked_work_releases_it_with_its_caution(
+        reply: Reply,
+        reason: &'static str,
+        label: PeerScreeningKind,
+    ) {
+        smol::block_on(async {
+            let (directory, host, publisher) = grouped().await;
+            let (decisions, calls) = screening(directory.path(), ENFORCE, reply);
+            let worker = screened_member(&host, directory.path(), &decisions, &[]);
+            let work = publish(&publisher).await;
+            worker.acquire_work().await.unwrap();
+            worker.screened().await;
+            assert_eq!(taken(&worker, &work).await, Taken::Parked(reason));
+            let screened = calls.load(Ordering::Acquire);
+            worker.manage_work(&work, WorkAction::Retry).await.unwrap();
+            let other = screened_member(&host, directory.path(), &decisions, &[]);
+            assert!(other.acquire_work().await.unwrap());
+            other.screened().await;
+            assert_eq!(taken(&other, &work).await, Taken::Offered(Some(label)));
+            assert_eq!(calls.load(Ordering::Acquire), screened);
         });
     }
 

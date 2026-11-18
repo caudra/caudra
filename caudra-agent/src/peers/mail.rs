@@ -1277,6 +1277,7 @@ mod tests {
                 groups: vec![GROUP.into()],
                 admission: WorkAdmission {
                     inbound: InboundPolicy::Auto,
+                    screens: true,
                 },
             }),
         }

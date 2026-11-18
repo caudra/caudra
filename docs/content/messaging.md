@@ -237,7 +237,7 @@ caudra --name fixer-1 --group build-fixes
 caudra message publish --topic ci.failures --from nightly-ci "Build 1042 failed on linux"
 ```
 
-A member takes work from a script publication like this one only under the `accept` inbound policy, which `/messages inbound accept` sets. See [Messages from scripts](#messages-from-scripts). Joining with `--group` or `/groups join` warns when the session's policy skips some work, and `/groups` counts the queued items it skips in each group.
+A member takes work from a script publication like this one under the `accept` inbound policy, which `/messages inbound accept` sets, or under `auto` once [content screening](/docs/permissions/#screening-received-messages) finds it clean. See [Messages from scripts](#messages-from-scripts). Joining with `--group` or `/groups join` warns when the session's policy skips some work, and `/groups` counts the queued items it skips in each group.
 
 Every member shares the group's policy. It names the topic patterns, how many items members work on at once, how many attempts an item gets, and how many unfinished items the group holds. Members cannot change it, and agents have no tool to create, join, or change a group. Groups and their work belong to your user on this machine, so every project sees the same ones.
 
@@ -250,7 +250,7 @@ stateDiagram-v2
     leased --> completed: complete
     leased --> pending: retry, or the lease ran out
     leased --> failed: fail, or no attempts left
-    leased --> paused: the turn ended without an outcome, or you cancelled it
+    leased --> paused: the turn ended without an outcome, you cancelled it, or screening held it
     pending --> paused: you paused it
     paused --> pending: you retried it
     failed --> pending: you retried it
@@ -260,7 +260,7 @@ stateDiagram-v2
 
 ### How a member works on an item
 
-A live member looks for work while it idles and holds one item at a time across all its groups. Members are TUI sessions, and [headless and ACP sessions](/docs/headless/#cross-session-messaging) opened with saved memberships. A member takes only an item whose message its [inbound policy](/docs/permissions/#cross-session-messages) would deliver automatically, so under `auto` it leaves script publications to members with `accept`. A member never takes an item from its own publication, and a ReadOnly session takes none because its agent cannot report an outcome. The item starts a turn of its own as a work assignment that names the group, the work item, and the attempt. A `--print` run never takes work.
+A live member looks for work while it idles and holds one item at a time across all its groups. Members are TUI sessions, and [headless and ACP sessions](/docs/headless/#cross-session-messaging) opened with saved memberships. A member takes only an item whose message its [inbound policy](/docs/permissions/#cross-session-messages) would deliver automatically, so under `auto` it leaves script publications to members with `accept` unless it screens them. With [content screening](/docs/permissions/#screening-received-messages) on, the member screens the item before its turn starts. Under `enforce`, an item that screening flags or could not check in full is paused for you, as is script work under `auto` that screening does not find clean, with a notice that names the reason. A member never takes an item from its own publication, and a ReadOnly session takes none because its agent cannot report an outcome. The item starts a turn of its own as a work assignment that names the group, the work item, and the attempt. A `--print` run never takes work.
 
 The member holds a 120-second lease on the item and renews it every 20 seconds while its turn runs, including waits for the model, a tool, or your permission review. The agent reports the outcome with the `work_assignment` tool:
 
