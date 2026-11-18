@@ -109,21 +109,28 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     ).toBeVisible()
     await modelReached(ORCHESTRATION_WAIT)
     await expect.poll(() => saves.some((save) => save.messages > ORCHESTRATION_PAGE_MESSAGES)).toBe(true)
-    if (info.project.name === "desktop") {
-      const row = page.locator('[data-testid="session-row"][data-active="true"]')
-      const timeline = page.getByTestId("timeline")
-      await expect(row.getByTestId("subagent-count")).toBeVisible()
-      await expect(row.locator("xpath=ancestor::li[1]").locator("ul")).toHaveCount(0)
-      await expect(timeline).toHaveAttribute("data-follow", "following")
+    const desktop = info.project.name === "desktop"
+    const timeline = page.getByTestId("timeline")
+    await expect(timeline).toHaveAttribute("data-follow", "following")
+    if (!desktop) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
+    const row = page.locator('[data-testid="session-row"][data-active="true"]')
+    const item = row.locator("xpath=ancestor::li[1]")
+    await expect(row.getByTestId("subagent-count")).toBeVisible()
+    await expect(item.locator("ul")).toHaveCount(0)
+    if (desktop) {
       await row.hover()
       const card = page.getByTestId("rail-card")
       await card.getByRole("button", { name: ORCHESTRATION_LABEL }).click()
       await expect(card).toBeHidden()
-      await expect(timeline).toHaveAttribute("data-follow", "released")
-      await expect(delegationCard(page, { label: ORCHESTRATION_LABEL })).toBeInViewport()
-      await page.getByRole("button", { name: new RegExp(`^${JUMP_TO_LATEST}`) }).click()
-      await page.getByRole("button", { name: "Open right panel" }).click()
+    } else {
+      await item.getByRole("button", { name: /^Actions for / }).click()
+      await page.getByRole("menuitem", { name: ORCHESTRATION_LABEL }).click()
+      await expect(row).toBeHidden()
     }
+    await expect(timeline).toHaveAttribute("data-follow", "released")
+    await expect(delegationCard(page, { label: ORCHESTRATION_LABEL })).toBeInViewport()
+    await page.getByRole("button", { name: new RegExp(`^${JUMP_TO_LATEST}`) }).click()
+    if (desktop) await page.getByRole("button", { name: "Open right panel" }).click()
     await page
       .getByRole("navigation", {
         name: info.project.name === "desktop" ? "Right panel" : "Workspace",

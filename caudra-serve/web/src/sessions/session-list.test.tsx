@@ -36,7 +36,8 @@ import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "@/sessions/session-actions"
 import { RENAME_KEY } from "@/sessions/rename-form"
 import { ARCHIVE, ARCHIVE_KEY, PIN_DRAG_TYPE } from "@/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
-import { IN_TERMINAL, shellsLabel, STOPPING, subagentsLabel } from "@/status/session-status"
+import { IN_TERMINAL, moreSubagents, shellsLabel, STOPPING, subagentsLabel } from "@/status/session-status"
+import type { ChatTarget } from "@/chat/reveal"
 import type { SessionStatus } from "@/events/stream"
 import { createAppStore, GROUP_KEY, SESSIONS_SETTLE_MS, StoreContext, type AppStore, type TokenStorage } from "@/store"
 import type { InstanceTarget } from "@/nodes/routing"
@@ -1239,6 +1240,24 @@ test("a row outside the picked ones deletes alone", async () => {
   click(document.querySelector(CONFIRM_DELETE))
 
   expect(deleteSessions.mock.calls.map(([rows]) => rows.map((picked) => picked.id))).toEqual([["s2"]])
+})
+
+test("a row's menu lists what its session runs, and each shows it in the chat", async () => {
+  const { store, row } = await listedRows()
+  const revealInChat = mock((_session: { id: string }, _target: ChatTarget) => undefined)
+  const subagent = { id: "tsk_child", name: "explore the parser", started_at_ms: 0 }
+  act(() => store.setState({ revealInChat, statuses: { s2: { ...statusOf("s2", "working", SUBAGENTS, SHELLS), subagents: [subagent] } } }))
+
+  await openMenu(row("s2"))
+  expect(document.body.textContent).toContain(moreSubagents(SUBAGENTS))
+  click(menuItem(subagent.name))
+  await openMenu(row("s2"))
+  click(menuItem(shellsLabel(SHELLS)))
+
+  expect(revealInChat.mock.calls.map(([session, target]) => [session.id, target])).toEqual([
+    ["s2", { kind: "subagent", id: subagent.id }],
+    ["s2", { kind: "shell" }],
+  ])
 })
 
 test("a row a terminal holds offers no Delete, and says why", async () => {
