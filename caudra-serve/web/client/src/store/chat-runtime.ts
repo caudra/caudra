@@ -3,6 +3,7 @@ import type { StoreApi } from "zustand/vanilla"
 
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
 import { STALE_GOAL_REVISION } from "@/acp/controls"
+import { peerCommission } from "@/acp/meta"
 import type { OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { chatTab } from "@/center/model"
@@ -253,7 +254,11 @@ export function createChatRuntime(
       btwStarted: (started) => get().receiveBtw(started.sessionId, { type: "started", started }),
       btwUpdate: (update) => get().receiveBtw(update.sessionId, { type: "update", update }),
       btwEnded: (ended) => get().receiveBtw(ended.sessionId, { type: "ended", ended }),
-      update: ({ sessionId, update, _meta }) => dispatch({ type: "ReceivedUpdate", ...over, sessionId, update, meta: _meta }),
+      update: ({ sessionId, update, _meta }) => {
+        dispatch({ type: "ReceivedUpdate", ...over, sessionId, update, meta: _meta })
+        const commission = update.sessionUpdate === "user_message_chunk" ? peerCommission(update._meta) : null
+        if (commission !== null) get().heardOfCommission(commission)
+      },
       ask: (sessionId, ask, signal) =>
         new Promise((resolve) => {
           const requestId = scopedRequestId(key, ask.requestId)

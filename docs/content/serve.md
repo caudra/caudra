@@ -492,9 +492,11 @@ Subagent rows in the sidebar and **Open in Tasks** on chat cards open the same p
 
 ### Commissions (experimental)
 
-With [agent messaging](/docs/messaging/#commissions) on, a `commission` tool call in the chat shows a card for the commission. The card names the assignee and the machine it runs on, such as `@builder on studio`, and shows its state and the latest report or result. The **Tasks** panel adds **Remote commissions** under the session's tasks, listing every commission the session's agent requested.
+With [agent messaging](/docs/messaging/#commissions) on, a `commission` tool call in the chat shows a card for the commission. The card names the assignee and the machine it runs on, such as `@builder on studio`, and shows its state and the latest report or result. The card reads the commission from the hub again each time the hub reports a change, and each time a report or outcome on it reaches the chat, so **Watch** appears once a machine starts on it. The **Tasks** panel adds **Remote commissions** under the session's tasks, listing every commission the session's agent requested.
 
 **Watch** on a card, or on a commission in the [inbox](/docs/messaging/#the-inbox-in-the-web-ui), opens a read-only view of the assignee's work. Its title reads `Remote · @assignee on <machine> · <commission id> · untrusted agent output`. The view shows the assignee's messages and tool calls as they arrive, with a line where each attempt starts and ends. It shows only the commission's part of the assignee's session. **Show whole conversation** shows the rest of that session too. The view has no composer. Closing it leaves the work running.
+
+**Live work** under **Watch** shows the same messages and tool calls inside the card, with **Guide** and **Cancel commission**. The card connects to the assignee's session when you expand it, and disconnects when you collapse it.
 
 When the view cannot show the work live, it reads `Live view unavailable:` and the reason. The reason can be that no machine has started the commission, that its machine is offline or not linked, that the session is private, or that the Caudra on that machine is too old. A session that stopped shows the conversation it saved. The hub's state and the commission's notes stay shown in every case.
 

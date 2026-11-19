@@ -50,10 +50,15 @@ export function useSessionTranscript(sessionId: string): TranscriptSource {
   )
 }
 
-/** The transcript of the commission the owner watches, empty while none is shown. */
-export function useWatchedTranscript(): TranscriptSource {
+/** The transcript of the commission the owner watches in the sheet, or of the
+ * one whose work a card shows under it when `inline` names it; empty while
+ * none is shown. */
+export function useWatchedTranscript(inline?: string): TranscriptSource {
   const store = useContext(StoreContext)!
-  return useMemo(() => ({ subscribe: store.subscribe, get: () => store.getState().watching?.transcript ?? EMPTY_TRANSCRIPT }), [store])
+  return useMemo(() => {
+    const watched = () => (inline === undefined ? store.getState().watching : store.getState().inlineWatches[inline])
+    return { subscribe: store.subscribe, get: () => watched()?.transcript ?? EMPTY_TRANSCRIPT }
+  }, [store, inline])
 }
 
 /** What `pick` reads of `source`, the same value until `same` says it changed. */
