@@ -352,7 +352,7 @@ fn a_live_terminal_keeps_widened_authority_and_closes_with_a_narrowing_reason(pa
 }
 
 /// Stops a node when the test that started it ends.
-struct StopOnDrop(CancellationToken);
+pub(super) struct StopOnDrop(CancellationToken);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
@@ -444,7 +444,7 @@ impl RunningNode {
     }
 }
 
-fn state_dir(state: &TempDir) -> StateDir {
+pub(super) fn state_dir(state: &TempDir) -> StateDir {
     StateDir::from_path(state.path().canonicalize().unwrap())
 }
 
@@ -462,7 +462,7 @@ fn tree(state: &Path) -> PathBuf {
     root
 }
 
-fn parts(
+pub(super) fn parts(
     state_dir: &StateDir,
     root: &Path,
     services: BTreeSet<LinkService>,
@@ -483,12 +483,14 @@ fn parts(
         hubs: Vec::new(),
         auto_local,
         label: None,
+        peer_host: None,
+        mail_hub: None,
     }
 }
 
 /// Starts a node from `parts` as `caudra node` does, and answers what stops
 /// it, what it printed, and what its stop came to.
-fn run(
+pub(super) fn run(
     store: LinkStore,
     parts: NodeParts,
 ) -> (StopOnDrop, String, Receiver<Result<(), NodeError>>) {

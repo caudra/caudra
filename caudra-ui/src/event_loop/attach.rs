@@ -26,6 +26,7 @@ use flume::{Receiver, Sender};
 use futures_lite::future::Boxed;
 use tracing::{info, warn};
 
+use super::watch::{CommissionDesk, Placed, Steered};
 use super::{EventLoop, SessionRuntime, SpawnCtx};
 use crate::AppSession;
 use crate::agent::{AgentHandles, ModelSlot, RemoteAttach};
@@ -33,6 +34,7 @@ use crate::app::App;
 use crate::components::attach_picker::{state_words, title_or_untitled};
 use crate::components::command::SourceValue;
 use crate::components::command::grammar::Source;
+use crate::components::commission_watch::CommissionWatch;
 use crate::components::{Action, DisplayMessage, DisplayRole, PlanHandoff};
 use crate::input_document::InputDraft;
 use crate::repaint::Dirty;
@@ -99,9 +101,20 @@ impl fmt::Display for SessionAddress {
     }
 }
 
+/// How a remote tab holds its session: as a controller, or only watching it, which the host
+/// refuses every change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Control,
+    Observe,
+}
+
 /// Opens the session an address names on the process that runs it, as a remote tab's copy.
-pub type TabAttacher =
-    Arc<dyn Fn(SessionAddress, TabParams) -> Boxed<Result<NativeAttachment, String>> + Send + Sync>;
+pub type TabAttacher = Arc<
+    dyn Fn(SessionAddress, TabParams, Access) -> Boxed<Result<NativeAttachment, String>>
+        + Send
+        + Sync,
+>;
 
 /// Hands a session this process runs to the server of its state directory, which takes it
 /// over as a browser's take-over does, as `ReleaseWhen` says, and names where it runs there.
@@ -128,8 +141,8 @@ pub(super) struct Listed {
 
 /// What opens remote tabs, and the attachments and moves still on their way to a tab.
 pub(super) struct Attachments {
-    attacher: Option<TabAttacher>,
-    lister: Option<AttachLister>,
+    pub(super) attacher: Option<TabAttacher>,
+    pub(super) lister: Option<AttachLister>,
     listed_tx: Sender<Listed>,
     pub(super) listed: Receiver<Listed>,
     /// The slash palette asked the hubs, and their answer is still on its way.
@@ -144,6 +157,12 @@ pub(super) struct Attachments {
     implemented_tx: Sender<ImplementedOnHost>,
     pub(super) implemented: Receiver<ImplementedOnHost>,
     leases: Option<RemoteLeases>,
+    /// The hub's commissions as their owner sees them, `None` without a server on this machine.
+    pub(super) desk: Option<Arc<dyn CommissionDesk>>,
+    pub(super) placed_tx: Sender<Placed>,
+    pub(super) placed: Receiver<Placed>,
+    pub(super) steered_tx: Sender<Steered>,
+    pub(super) steered: Receiver<Steered>,
 }
 
 /// A fork the host of a remote tab's session made and runs, or why it made none.
@@ -165,6 +184,25 @@ pub(super) struct TabStart {
     draft: Option<ForkDraft>,
     notice: Option<String>,
     replaces: Option<SessionAddress>,
+    /// The commission a read-only tab watches, which only an observing attach opens.
+    pub(super) watch: Option<Box<CommissionWatch>>,
+}
+
+impl TabStart {
+    pub(super) fn watching(watch: CommissionWatch) -> Self {
+        Self {
+            watch: Some(Box::new(watch)),
+            ..Self::default()
+        }
+    }
+
+    fn access(&self) -> Access {
+        if self.watch.is_some() {
+            Access::Observe
+        } else {
+            Access::Control
+        }
+    }
 }
 
 /// A move to the server that ended: where the session runs now, or why it stayed.
@@ -249,6 +287,8 @@ impl Attachments {
         let (moved_tx, moved) = flume::unbounded();
         let (forked_tx, forked) = flume::unbounded();
         let (implemented_tx, implemented) = flume::unbounded();
+        let (placed_tx, placed) = flume::unbounded();
+        let (steered_tx, steered) = flume::unbounded();
         Self {
             attacher,
             lister,
@@ -265,7 +305,16 @@ impl Attachments {
             implemented_tx,
             implemented,
             leases: None,
+            desk: None,
+            placed_tx,
+            placed,
+            steered_tx,
+            steered,
         }
+    }
+
+    pub(super) fn with_desk(self, desk: Option<Arc<dyn CommissionDesk>>) -> Self {
+        Self { desk, ..self }
     }
 
     fn lease(&mut self, storage: &StateDir, id: SessionId) -> Result<Arc<SessionLease>, String> {
@@ -344,7 +393,7 @@ impl EventLoop<'_> {
     }
 
     /// [`Self::attach_session`], starting the tab from `start`.
-    fn open_remote(&mut self, index: usize, address: SessionAddress, start: TabStart) {
+    pub(super) fn open_remote(&mut self, index: usize, address: SessionAddress, start: TabStart) {
         if let Some(shown) = self.position(address.session) {
             self.focused = shown;
             if self.sessions[shown].reattaching {
@@ -457,6 +506,7 @@ impl EventLoop<'_> {
         info!(%address, "opening a remote tab's session again after its link dropped");
         let start = TabStart {
             notice: Some(REOPENED.to_owned()),
+            watch: runtime.app.commission_watch.clone(),
             ..TabStart::default()
         };
         self.spawn_attach(index, address, start, Some(lease));
@@ -486,7 +536,7 @@ impl EventLoop<'_> {
             ..TabParams::default()
         };
         let attach = RemoteAttach::new(&mut tab);
-        let opening = attacher(address.clone(), tab);
+        let opening = attacher(address.clone(), tab, start.access());
         let attached = self.ctx.attachments.attached_tx.clone();
         info!(%address, "attaching a remote tab");
         smol::spawn(async move {
@@ -627,6 +677,7 @@ impl EventLoop<'_> {
             info!(%address, "a remote tab closed or opened again before its reopening landed");
             return;
         }
+        let watch = attached.start.watch.clone();
         match (self.remote_runtime(attached), dropped) {
             (Ok((runtime, actions, notice)), dropped) => {
                 let index = match (dropped, replacing) {
@@ -654,11 +705,14 @@ impl EventLoop<'_> {
                     .flash(format!("{LINK_LOST}: {error}. {RETRY_ATTACH} {address}"));
             }
             (Err(error), None) => {
-                warn!(%address, %error, "a remote tab did not attach");
+                warn!(%address, %error, watching = watch.is_some(), "a remote tab did not attach");
                 let index = replacing.unwrap_or(self.focused);
-                self.sessions[index]
-                    .app
-                    .flash(format!("{ATTACH_FAILED} {address}: {error}"));
+                match watch {
+                    Some(watch) => self.unwatchable(watch.opener, &watch.unavailable(&error)),
+                    None => self.sessions[index]
+                        .app
+                        .flash(format!("{ATTACH_FAILED} {address}: {error}")),
+                }
             }
         }
     }
@@ -735,11 +789,15 @@ impl EventLoop<'_> {
     }
 
     /// Lets go of every remote tab, whose sessions run on where their hosts run them, and names
-    /// them in the order they stood, for the next generation of the loop to attach again.
+    /// them in the order they stood, for the next generation of the loop to attach again. A tab
+    /// that only watched a commission closes, as attaching it again would take control.
     pub(super) fn detach_remote_tabs(&mut self) -> Vec<SessionAddress> {
         let mut detached: Vec<_> = (0..self.sessions.len())
             .rev()
-            .filter_map(|index| self.detach(index))
+            .filter_map(|index| {
+                let watching = self.sessions[index].app.commission_watch.is_some();
+                self.detach(index).filter(|_| !watching)
+            })
             .collect();
         detached.reverse();
         detached
@@ -767,7 +825,13 @@ impl EventLoop<'_> {
             model,
             permissions,
             opened,
-            start: TabStart { draft, notice, .. },
+            start:
+                TabStart {
+                    draft,
+                    notice,
+                    watch,
+                    ..
+                },
             reopens,
         }: Attached,
     ) -> Result<(SessionRuntime, Vec<Action>, Option<String>), String> {
@@ -791,6 +855,7 @@ impl EventLoop<'_> {
             .ctx
             .remote_app(session, &model, permissions, handles.mcp_reader())?;
         handles.attach_app(&mut app);
+        app.commission_watch = watch;
         let actions = app.reload_after_cut(&snapshot);
         if let Some(draft) = draft {
             compose(&mut app, draft);
@@ -853,16 +918,19 @@ mod tests {
     use caudra_providers::provider::Provider;
     use caudra_providers::{HistoryItemKind, Message};
     use caudra_storage::StateDir;
-    use caudra_storage::id::SessionId;
+    use caudra_storage::id::{AgentId, CommissionId, SessionId};
+    use caudra_storage::messages::{Approval, Commission, CommissionLive, CommissionState};
     use caudra_storage::sessions::{SessionLease, StoredMode};
     use caudra_storage::version::UpdateChannel;
     use caudra_terminal_host::status::PaneState;
     use crossterm::event::KeyCode;
     use flume::Sender;
+    use futures_lite::future::Boxed;
     use test_case::test_case;
 
+    use super::super::watch::{CommissionDesk, DeskError, OwnerCommission};
     use super::{
-        ATTACH_FAILED, ATTACH_USAGE, AttachLister, Attachments, DETACHED, DETAIL_SEPARATOR,
+        ATTACH_FAILED, ATTACH_USAGE, Access, AttachLister, Attachments, DETACHED, DETAIL_SEPARATOR,
         FORK_FAILED, ForkedOnHost, IMPLEMENT_FAILED, LINK_LOST, MOVE_FAILED, NO_ATTACHER, NO_MOVER,
         NOT_LISTED, NOT_REMOTE, REOPENED, RUNS_ELSEWHERE, ServerMover, SessionAddress, TabAttacher,
         completions,
@@ -872,6 +940,10 @@ mod tests {
     use crate::app::{App, Msg};
     use crate::components::attach_picker::state_words;
     use crate::components::command::{CommandPalette, SourceValue};
+    use crate::components::commission_watch::{
+        CommissionWatch, GUIDED, LIVE_VIEW_READ_ONLY_UNSUPPORTED, NO_STEERING, NOT_WATCHING, Steer,
+        UNAVAILABLE, UNKNOWN_MACHINE, UNTRUSTED, Unavailable, WHOLE_SESSION, WatchRequest,
+    };
     use crate::components::{Action, ExitRequest, PlanHandoff, Status, key, test_model};
     use crate::event_loop::config_reload::tests::tab_roots_only;
     use crate::event_loop::tests::{
@@ -982,9 +1054,9 @@ mod tests {
             let (opener, links) = remote_opener_cut(&self.host);
             let attacher = attacher_over(opener);
             let asked = Arc::clone(asked);
-            let counted: TabAttacher = Arc::new(move |address, tab| {
+            let counted: TabAttacher = Arc::new(move |address, tab, access| {
                 asked.fetch_add(1, Ordering::SeqCst);
-                attacher(address, tab)
+                attacher(address, tab, access)
             });
             (counted, links)
         }
@@ -1005,7 +1077,7 @@ mod tests {
     }
 
     fn attacher_over(opener: TabOpener) -> TabAttacher {
-        Arc::new(move |address: SessionAddress, tab| {
+        Arc::new(move |address: SessionAddress, tab, _| {
             opener(
                 Open::Running {
                     session: address.session,
@@ -1538,7 +1610,7 @@ mod tests {
         drop(tabs);
 
         let attacher: TabAttacher = if unreachable {
-            Arc::new(|_, _| Box::pin(async { Err(NODE_UNREACHABLE.into()) }))
+            Arc::new(|_, _, _| Box::pin(async { Err(NODE_UNREACHABLE.into()) }))
         } else {
             hosted.attacher()
         };
@@ -2043,5 +2115,235 @@ mod tests {
     #[test_case("node-key/not-an-id" ; "bad_session")]
     fn a_malformed_address_is_refused_with_the_usage(written: &str) {
         assert_eq!(written.parse::<SessionAddress>(), Err(ATTACH_USAGE));
+    }
+
+    const ASSIGNEE: &str = "builder";
+    const GUIDANCE_TEXT: &str = "use the release branch";
+    const WATCH_NEVER_OPENED: &str = "the commission's live view never opened";
+    const NOTHING_SAID: &str = "the tab never said why the live view did not open";
+
+    fn watched_commission(live: Option<&SessionAddress>) -> Commission {
+        Commission {
+            id: CommissionId::generate(),
+            requester: AgentId::generate(),
+            requester_route: String::new(),
+            assignee: AgentId::generate(),
+            key: String::new(),
+            state: CommissionState::InProgress,
+            approval: Approval::None,
+            deadline_ms: None,
+            chain: None,
+            result: None,
+            evidence: Vec::new(),
+            reason: None,
+            progress: None,
+            revision: 1,
+            mail_row: None,
+            work: None,
+            created_ms: 0,
+            updated_ms: 0,
+            live: live.map(|address| {
+                Box::new(CommissionLive {
+                    route: String::new(),
+                    session: address.session.to_string(),
+                    node: address.node.clone(),
+                    generation: String::new(),
+                    attempt: 1,
+                    claimed_ms: 0,
+                    finished_ms: None,
+                })
+            }),
+        }
+    }
+
+    fn watch(commission: Commission) -> Action {
+        Action::WatchCommission(Box::new(WatchRequest {
+            commission: commission.id,
+            seen: Some(Box::new(commission)),
+            assignee: Some(ASSIGNEE.into()),
+        }))
+    }
+
+    /// `attacher`, recording how each attach asked to hold its session.
+    fn recording(attacher: TabAttacher, asked: &Arc<Mutex<Vec<Access>>>) -> TabAttacher {
+        let asked = Arc::clone(asked);
+        Arc::new(move |address, tab, access| {
+            asked.lock().unwrap().push(access);
+            attacher(address, tab, access)
+        })
+    }
+
+    fn notices(event_loop: &mut EventLoop<'_>, index: usize) -> String {
+        let chat = event_loop.sessions[index].app.main_chat();
+        (0..chat.message_count())
+            .filter_map(|index| chat.message_at(index))
+            .map(|message| message.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn watching_a_claimed_commission_opens_its_session_read_only_under_the_header() {
+        let hosted = Hosted::start();
+        let address = hosted.address();
+        let commission = watched_commission(Some(&address));
+        let id = commission.id;
+        let asked = Arc::new(Mutex::new(Vec::new()));
+
+        with_loop(
+            Some(recording(hosted.attacher(), &asked)),
+            None,
+            |event_loop| {
+                let opener = event_loop.sessions[0].id();
+                event_loop.dispatch(0, vec![watch(commission)]);
+                drive_while(event_loop, |event_loop| event_loop.sessions.len() == 1);
+
+                assert_eq!(event_loop.sessions.len(), 2, "{WATCH_NEVER_OPENED}");
+                assert_eq!(*asked.lock().unwrap(), [Access::Observe]);
+                let tab = &event_loop.sessions[1];
+                assert_eq!(tab.remote.as_ref(), Some(&address));
+                let watching = tab.app.commission_watch.as_deref().unwrap();
+                assert_eq!(watching.opener, opener);
+                assert_eq!(
+                    watching.header().to_string(),
+                    format!(
+                        "Remote · @{ASSIGNEE} on {UNKNOWN_MACHINE} · {id} · {UNTRUSTED} · {WHOLE_SESSION}"
+                    )
+                );
+            },
+        );
+        hosted.stop();
+    }
+
+    #[test]
+    fn a_commission_no_attempt_claimed_says_why_without_attaching() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let refusing: TabAttacher = Arc::new(|_, _, _| Box::pin(async { Err(String::new()) }));
+        let commission = watched_commission(None);
+
+        with_loop(Some(recording(refusing, &asked)), None, |event_loop| {
+            event_loop.dispatch(0, vec![watch(commission)]);
+            drive_while(event_loop, |event_loop| flashed(event_loop, 0).is_none());
+
+            assert!(asked.lock().unwrap().is_empty());
+            assert_eq!(event_loop.sessions.len(), 1);
+            let said = notices(event_loop, 0);
+            assert!(said.contains(UNAVAILABLE), "{NOTHING_SAID}: {said}");
+            assert!(said.contains(Unavailable::NotLive.reason()), "{said}");
+        });
+    }
+
+    #[test]
+    fn a_host_that_cannot_open_read_only_leaves_no_tab_and_says_so() {
+        let address = SessionAddress {
+            node: NODE.to_owned(),
+            session: SessionId::generate(),
+        };
+        let refusing: TabAttacher =
+            Arc::new(|_, _, _| Box::pin(async { Err(LIVE_VIEW_READ_ONLY_UNSUPPORTED.to_owned()) }));
+
+        with_loop(Some(refusing), None, |event_loop| {
+            event_loop.dispatch(0, vec![watch(watched_commission(Some(&address)))]);
+            drive_while(event_loop, |event_loop| flashed(event_loop, 0).is_none());
+
+            assert_eq!(event_loop.sessions.len(), 1);
+            let said = notices(event_loop, 0);
+            assert!(
+                said.contains(LIVE_VIEW_READ_ONLY_UNSUPPORTED),
+                "{NOTHING_SAID}: {said}"
+            );
+        });
+    }
+
+    /// The owner's hub, answering every steer and recording it.
+    struct Desk {
+        on_hub: bool,
+        steered: Mutex<Vec<String>>,
+    }
+
+    impl CommissionDesk for Desk {
+        fn on_hub(&self) -> bool {
+            self.on_hub
+        }
+
+        fn show(&self, _: CommissionId) -> Boxed<Result<OwnerCommission, DeskError>> {
+            Box::pin(async { Err(DeskError::NotTheHub) })
+        }
+
+        fn guide(
+            &self,
+            _: CommissionId,
+            text: String,
+            interrupt: bool,
+        ) -> Boxed<Result<(), DeskError>> {
+            self.steered
+                .lock()
+                .unwrap()
+                .push(format!("{text}{}", if interrupt { "!" } else { "" }));
+            Box::pin(async { Ok(()) })
+        }
+
+        fn cancel(&self, _: CommissionId, reason: String) -> Boxed<Result<(), DeskError>> {
+            self.steered.lock().unwrap().push(reason);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test_case(true, Ok(GUIDED) ; "owner_on_the_hub")]
+    #[test_case(false, Err(NO_STEERING) ; "neither_owner_nor_requester")]
+    fn a_watching_tab_steers_as_the_owner_only_on_the_hub(on_hub: bool, said: Result<&str, &str>) {
+        let desk = Arc::new(Desk {
+            on_hub,
+            steered: Mutex::default(),
+        });
+        let (runtime, mut ctx): (_, SpawnCtx) = idle_runtime_with_context();
+        ctx.attachments = Attachments::new(None, None, None).with_desk(Some(desk.clone()));
+        let reload = tab_roots_only(&PathBuf::from(&runtime.app.state.session.cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+        let opener = event_loop.sessions[0].id();
+        event_loop.sessions[0].app.commission_watch = Some(Box::new(CommissionWatch {
+            commission: CommissionId::generate(),
+            assignee: ASSIGNEE.into(),
+            machine: NODE_LABEL.into(),
+            opener,
+        }));
+
+        event_loop.dispatch(
+            0,
+            vec![Action::SteerCommission(Steer::Guide {
+                text: GUIDANCE_TEXT.into(),
+                interrupt: false,
+            })],
+        );
+        drive_while(&mut event_loop, |event_loop| {
+            flashed(event_loop, 0).is_none()
+        });
+
+        let flash = flashed(&event_loop, 0).unwrap();
+        match said {
+            Ok(said) => {
+                assert_eq!(flash, said);
+                assert_eq!(*desk.steered.lock().unwrap(), [GUIDANCE_TEXT]);
+            }
+            Err(why) => {
+                assert!(flash.ends_with(why), "{flash}");
+                assert!(desk.steered.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn steering_a_tab_that_watches_nothing_says_how_to_watch() {
+        with_loop(None, None, |event_loop| {
+            event_loop.dispatch(
+                0,
+                vec![Action::SteerCommission(Steer::Cancel {
+                    reason: GUIDANCE_TEXT.into(),
+                })],
+            );
+
+            assert_eq!(flashed(event_loop, 0).as_deref(), Some(NOT_WATCHING));
+        });
     }
 }

@@ -12,6 +12,7 @@ pub mod gateway;
 pub mod history;
 pub mod hosted;
 pub mod js;
+pub mod messaging;
 pub mod module;
 pub mod names;
 pub mod output;
@@ -40,6 +41,7 @@ pub const CODE_LANGUAGE: &str = "typescript";
 pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &history::DOC,
     &board::DOC,
+    &messaging::DOC,
     &crate::mcp::code::module::DOC,
     &decide::DOC,
     &tool_module::IMAGE_DOC,

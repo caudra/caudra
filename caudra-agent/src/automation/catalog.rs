@@ -48,10 +48,11 @@ pub const UNAVAILABLE_IN_SDK: &str = "is unavailable in SDK sessions";
 const MESSAGING_FIELD: &str = "messaging";
 /// The triggers an SDK session cannot serve: it shows no prompt for `needs_input` to wait on,
 /// and its automations take no peer messages or group work.
-const SDK_REFUSED_TRIGGERS: [(TriggerKind, &str); 3] = [
+const SDK_REFUSED_TRIGGERS: [(TriggerKind, &str); 4] = [
     (TriggerKind::NeedsInput, "needs_input"),
     (TriggerKind::MessageReceived, "message_received"),
     (TriggerKind::WorkFinished, "work_finished"),
+    (TriggerKind::CommissionFinished, "commission_finished"),
 ];
 
 /// A loadable script. `source` is the exact text hashed into `entry.digest`, so what the user
@@ -573,7 +574,7 @@ fn check_topics(meta: &AutomationMeta) -> Result<(), String> {
     Ok(())
 }
 
-/// The switches besides `automations` that a script needs: cross-session messaging for its
+/// The switches besides `automations` that a script needs: agent messaging for its
 /// messaging triggers and capabilities, and workflows for `workflow_finished` and the workflows
 /// it starts.
 pub fn needed_features(meta: &AutomationMeta) -> Vec<Feature> {
@@ -581,7 +582,9 @@ pub fn needed_features(meta: &AutomationMeta) -> Vec<Feature> {
         || meta.triggers.iter().any(|trigger| {
             matches!(
                 trigger,
-                Trigger::MessageReceived(_) | Trigger::WorkFinished { .. }
+                Trigger::MessageReceived(_)
+                    | Trigger::WorkFinished { .. }
+                    | Trigger::CommissionFinished { .. }
             )
         });
     let workflows = !meta.workflows.is_empty()
@@ -590,7 +593,7 @@ pub fn needed_features(meta: &AutomationMeta) -> Vec<Feature> {
             .iter()
             .any(|trigger| matches!(trigger, Trigger::WorkflowFinished { .. }));
     [
-        (Feature::CrossSessionMessaging, messaging),
+        (Feature::AgentMessaging, messaging),
         (Feature::Workflows, workflows),
     ]
     .into_iter()
@@ -1089,11 +1092,12 @@ mod tests {
         );
     }
 
-    #[test_case(r#"triggers: [{ kind: "message_received" }]"#, Feature::CrossSessionMessaging; "message_received")]
-    #[test_case(r#"triggers: [{ kind: "work_finished" }]"#, Feature::CrossSessionMessaging; "work_finished")]
-    #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { reply: true }"#, Feature::CrossSessionMessaging; "reply")]
-    #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { send: ["*"] }"#, Feature::CrossSessionMessaging; "send")]
-    #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { publish: ["broadcast"] }"#, Feature::CrossSessionMessaging; "publish")]
+    #[test_case(r#"triggers: [{ kind: "message_received" }]"#, Feature::AgentMessaging; "message_received")]
+    #[test_case(r#"triggers: [{ kind: "work_finished" }]"#, Feature::AgentMessaging; "work_finished")]
+    #[test_case(r#"triggers: [{ kind: "commission_finished" }]"#, Feature::AgentMessaging; "commission_finished")]
+    #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { reply: true }"#, Feature::AgentMessaging; "reply")]
+    #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { send: ["*"] }"#, Feature::AgentMessaging; "send")]
+    #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { publish: ["broadcast"] }"#, Feature::AgentMessaging; "publish")]
     #[test_case(r#"triggers: [{ kind: "workflow_finished" }]"#, Feature::Workflows; "workflow_finished")]
     #[test_case(r#"triggers: [{ kind: "armed" }], workflows: ["review-changes"]"#, Feature::Workflows; "start_workflow")]
     fn a_script_needs_each_feature_it_uses(fields: &str, feature: Feature) {
@@ -1124,7 +1128,7 @@ mod tests {
     }
 
     #[test_case(r#"triggers: [{ kind: "idle" }, { kind: "schedule", every: "5m" }]"#, &[]; "session_triggers")]
-    #[test_case(r#"triggers: [{ kind: "message_received" }, { kind: "workflow_finished" }]"#, &[Feature::CrossSessionMessaging, Feature::Workflows]; "both")]
+    #[test_case(r#"triggers: [{ kind: "message_received" }, { kind: "workflow_finished" }]"#, &[Feature::AgentMessaging, Feature::Workflows]; "both")]
     fn a_header_needs_only_the_switches_it_uses(fields: &str, expected: &[Feature]) {
         let meta = parse_meta(&script(NAME, fields)).unwrap();
 
@@ -1134,6 +1138,7 @@ mod tests {
     #[test_case(r#"triggers: [{ kind: "armed" }, { kind: "needs_input" }]"#, "triggers[1]: needs_input"; "needs_input")]
     #[test_case(r#"triggers: [{ kind: "message_received" }]"#, "triggers[0]: message_received"; "message_received")]
     #[test_case(r#"triggers: [{ kind: "work_finished" }]"#, "triggers[0]: work_finished"; "work_finished")]
+    #[test_case(r#"triggers: [{ kind: "commission_finished" }]"#, "triggers[0]: commission_finished"; "commission_finished")]
     #[test_case(r#"triggers: [{ kind: "armed" }], messaging: { reply: true }"#, MESSAGING_FIELD; "messaging")]
     fn an_sdk_session_refuses_what_only_the_tui_serves(fields: &str, unavailable: &str) {
         let fixture = Fixture::new();

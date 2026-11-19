@@ -18,14 +18,18 @@ use caudra_storage::id::ControllerId;
 use caudra_storage::sessions::StoredPeerControls;
 use event_listener::{Event, EventListener};
 use futures_lite::future;
+use serde_json::json;
 use smol::Task;
 use tracing::warn;
 
 use crate::AgentMode;
 use crate::automation::handle::AutomationHandle;
 use crate::headless::{Live, peer_name};
-use crate::peers::{PeerDescriptor, PeerHost, PeerSession};
+use crate::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, ScreenerSource, SpanSink};
 use crate::permissions::PermissionManager;
+
+const MAIL_SURFACE_KEY: &str = "surface";
+const MAIL_SURFACE: &str = "peer_mail";
 
 /// What only a session's front end and its other controllers know of whether its peer may take
 /// messages and work. They set it, and the session's runtime tells its peers.
@@ -195,15 +199,20 @@ impl PeerSteward {
     }
 
     /// While the session runs, keeps its peers told of a changed hold and calls `stop` when the
-    /// history takes back the item a turn works on.
-    fn watch(self: &Arc<Self>, stop: impl Fn() + Send + 'static) -> Task<()> {
+    /// history takes back the item a turn works on, or guidance interrupts its commission.
+    fn watch(self: &Arc<Self>, stop: impl Fn(RunStop) + Send + 'static) -> Task<()> {
         let steward = Arc::clone(self);
         smol::spawn(async move {
             loop {
                 let changed = steward.peer.notified();
                 let held = steward.changed();
-                if steward.peer.take_stop() && steward.busy.load(Ordering::Acquire) {
-                    stop();
+                let running = steward.busy.load(Ordering::Acquire);
+                let lost = steward.peer.take_stop() && running;
+                if lost {
+                    stop(RunStop::Lost);
+                }
+                if steward.peer.take_interrupt(running && !lost) {
+                    stop(RunStop::Guided);
                 }
                 steward.sync();
                 future::or(changed, held).await;
@@ -216,8 +225,18 @@ impl PeerSteward {
     }
 }
 
-/// Stops the run working on an item the history took back from `peer`.
-pub(crate) type PeerStop = Arc<dyn Fn(&PeerSession) + Send + Sync>;
+/// Why the run working on `peer`'s work stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunStop {
+    /// The history took back the item it works on.
+    Lost,
+    /// Guidance on its commission stops only its step: the work and the
+    /// queue behind the run stay.
+    Guided,
+}
+
+/// Stops the run working on `peer`'s work.
+pub(crate) type PeerStop = Arc<dyn Fn(&PeerSession, RunStop) + Send + Sync>;
 
 /// What the session registers its peer with, each time it does.
 pub(crate) struct PeerRegistrar {
@@ -227,7 +246,11 @@ pub(crate) struct PeerRegistrar {
     pub(crate) mode: Arc<ArcSwap<AgentMode>>,
     pub(crate) permissions: Arc<PermissionManager>,
     pub(crate) automations: Live<AutomationHandle>,
+    /// The persistent agent the session runs as.
+    pub(crate) agent: Option<PeerAgent>,
     pub(crate) stop: PeerStop,
+    /// Publishes the commission markers the registration writes.
+    pub(crate) spans: SpanSink,
 }
 
 impl PeerRegistrar {
@@ -241,16 +264,39 @@ impl PeerRegistrar {
         notices: &mut Vec<PeerNotice>,
     ) -> Option<LivePeer> {
         let session_id = descriptor.session_id;
-        let peer = self
-            .host
-            .register_with_controls(descriptor, &self.messaging, controls)
+        let permissions = Arc::clone(&self.permissions);
+        let screener: ScreenerSource = Arc::new(move || {
+            let decisions = permissions.decisions()?;
+            Some((
+                decisions,
+                permissions.decision_context(json!({MAIL_SURFACE_KEY: MAIL_SURFACE})),
+            ))
+        });
+        let registered = self.host.register_screened(
+            descriptor,
+            &self.messaging,
+            controls,
+            self.agent.as_ref(),
+            screener,
+        );
+        let peer = registered
             .inspect_err(|error| {
-                warn!(%error, session = %session_id, "cross-session messaging registration unavailable");
+                warn!(%error, session = %session_id, "agent messaging registration unavailable");
                 notices.push(PeerNotice::Unregistered(error.clone()));
             })
             .ok()?;
+        if self.agent.is_some() {
+            let restoring = peer.clone();
+            smol::spawn(async move {
+                if let Err(error) = restoring.restore_admitted().await {
+                    warn!(%error, session = %session_id, "kept hub mail not restored; the hub delivers it again");
+                }
+            })
+            .detach();
+        }
+        peer.set_span_sink(Arc::clone(&self.spans));
         if let Err(error) = peer.claim_handle() {
-            warn!(%error, session = %session_id, "cross-session messaging name unavailable");
+            warn!(%error, session = %session_id, "agent messaging name unavailable");
             notices.push(PeerNotice::Unnamed(error));
         }
         if let Some(automations) = self.automations.current() {
@@ -265,7 +311,7 @@ impl PeerRegistrar {
             Arc::clone(&self.permissions),
         );
         let stop = Arc::clone(&self.stop);
-        let watch = steward.watch(move || stop(&peer));
+        let watch = steward.watch(move |why| stop(&peer, why));
         Some(LivePeer {
             steward,
             _watch: watch,
@@ -477,7 +523,7 @@ impl PeerSlot {
         Self(Arc::new(SlotInner {
             state: Mutex::new(SlotState {
                 live: Some(LivePeer {
-                    _watch: steward.watch(|| {}),
+                    _watch: steward.watch(|_| {}),
                     steward,
                 }),
                 ..SlotState::default()
@@ -637,8 +683,8 @@ mod tests {
             let steward = steward(held.worker.clone(), None);
             steward.started(true, false);
             let (stopped, stops) = flume::bounded(1);
-            let _watch = steward.watch(move || {
-                let _ = stopped.try_send(());
+            let _watch = steward.watch(move |why| {
+                let _ = stopped.try_send(why);
             });
 
             held.lose().await;
@@ -647,7 +693,31 @@ mod tests {
                 Timer::after(DEADLINE).await;
                 panic!("{STOPPED} within {DEADLINE:?}");
             };
-            future::or(async { stops.recv_async().await.unwrap() }, deadline).await;
+            let why = future::or(async { stops.recv_async().await.unwrap() }, deadline).await;
+            assert_eq!(why, RunStop::Lost, "{STOPPED}");
+        });
+    }
+
+    #[test]
+    fn guidance_stops_only_the_running_step() {
+        smol::block_on(async {
+            let held = held_work().await;
+            let steward = steward(held.worker.clone(), None);
+            steward.started(true, false);
+            let (stopped, stops) = flume::bounded(1);
+            let _watch = steward.watch(move |why| {
+                let _ = stopped.try_send(why);
+            });
+
+            held.worker.interrupt_turn();
+
+            let deadline = async {
+                Timer::after(DEADLINE).await;
+                panic!("{STOPPED} within {DEADLINE:?}");
+            };
+            let why = future::or(async { stops.recv_async().await.unwrap() }, deadline).await;
+            assert_eq!(why, RunStop::Guided, "{STOPPED}");
+            assert!(held.worker.take_interrupted(), "{STOPPED}");
         });
     }
 }

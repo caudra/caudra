@@ -17,6 +17,7 @@ use flume::{RecvTimeoutError as PatternRecvError, Sender as ChannelSender};
 use caudra_acp::STOP_WITHIN;
 use caudra_agent::command::{self, CustomCommand};
 use caudra_agent::decisions::{Decisions, resolve_active_decisions};
+use caudra_agent::headless;
 use caudra_agent::peers::topics::add_patterns;
 use caudra_agent::peers::{MAX_MEMBERSHIPS, PeerHost, TOO_MANY_MEMBERSHIPS};
 use caudra_agent::permissions::pattern_recognition::{PatternCandidate, RecognitionExclusion};
@@ -31,6 +32,7 @@ use caudra_config::{Config, Feature, SkillPacks, StorageConfig};
 use caudra_lua::PluginHost;
 use caudra_providers::model::Model;
 use caudra_sandbox::InstanceRecord;
+use caudra_serve::MailLink;
 use caudra_storage::history_search::HistoryScope;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::sweep::{SweepPolicy, sweep_if_due};
@@ -53,6 +55,7 @@ use caudra_workcell::editor_adapter::{
 };
 use caudra_workcell::{PatternObligationKind, RemoteConnectionStatus};
 
+use super::commissions::OwnerDesk;
 use super::worktree::{self, Executed, Handled};
 use super::{ConfigFlags, LuaLayers, load_recorded_settings, resolve_config, settings_reloader};
 use super::{Finish, restart};
@@ -98,8 +101,8 @@ const RELOCATION_DESTINATION_CHANGED: &str =
 const RELOCATION_ROLLBACK_FAILED: &str =
     "Could not restore the original working directory; the UI was not restarted";
 const PROJECT_ENV_PATH: &str = ".caudra/.env";
-const MESSAGING_UNAVAILABLE: &str = "Cross-session messaging unavailable";
-const LAUNCH_NEEDS_LOCAL_MESSAGING: &str = "--name, --topic, and --receive-broadcasts need cross-session messaging, which only local sessions support";
+const MESSAGING_UNAVAILABLE: &str = "Agent messaging unavailable";
+const LAUNCH_NEEDS_LOCAL_MESSAGING: &str = "--name, --topic, and --receive-broadcasts need agent messaging, which only local sessions support";
 const RELOCATION_ENV_RESTART: &str =
     "Run caudra --continue from the destination to load its environment safely";
 const RELOCATION_USAGE_UNCHANGED: &str = "Historical project usage attribution was left unchanged";
@@ -908,6 +911,23 @@ fn project_env_present(cwd: &Path) -> bool {
     }
 }
 
+/// The messaging host of a `--print` run or an SDK session, linked to the hub
+/// that holds this machine's mail when one does. A run in a sandbox messages
+/// no one.
+fn linked_messaging(
+    remote: bool,
+    config: &Config,
+    storage: &StateDir,
+) -> (Option<Arc<PeerHost>>, Option<MailLink>) {
+    let host = (!remote)
+        .then(|| headless::messaging_host(config.agent.features))
+        .flatten();
+    let mail = host
+        .as_deref()
+        .and_then(|host| MailLink::start(storage, &config.link, host));
+    (host, mail)
+}
+
 /// Holds `name` for the session before the UI starts, so a conflict stops
 /// startup instead of leaving scripts to address an unnamed session.
 fn reserve_launch_name(host: &PeerHost, session: &mut AppSession, name: &str) -> Result<()> {
@@ -1643,6 +1663,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             .collect_prompt_slots(&stack.config.agent);
         let timeouts = stack.timeouts();
         let features = cli.startup.features;
+        let (peer_host, _mail_link) =
+            linked_messaging(workcell_runtime.is_remote(), &stack.config, &storage);
         crate::sdk_mode::run(crate::sdk_mode::SdkParams {
             cli,
             model: stack.model,
@@ -1671,6 +1693,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             }),
             automations: stack.config.automations,
             autopilot: stack.config.autopilot,
+            peer_host,
         })
         .context("run sdk mode")?;
         super::sandbox::remember_session_source(
@@ -1698,6 +1721,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             .map(caudra_providers::ThinkingConfig::from)
             .unwrap_or_default();
         let timeouts = stack.timeouts();
+        let (peer_host, _mail_link) =
+            linked_messaging(workcell_runtime.is_remote(), &stack.config, &storage);
         return crate::print::run(
             &stack.model,
             initial_prompt,
@@ -1728,6 +1753,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             workcell_runtime.remote_project_context().cloned(),
             workcell_runtime.local_documents().cloned(),
             cli.autopilot.then_some(stack.config.autopilot),
+            peer_host,
         )
         .map(Finish::Exit)
         .context("run print mode");
@@ -1796,11 +1822,11 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     } else {
         // A sandboxed TUI runs here, so it lists its sessions, but takes no messages.
         let features = if workcell_runtime.is_remote() {
-            cli.startup.features.without(Feature::CrossSessionMessaging)
+            cli.startup.features.without(Feature::AgentMessaging)
         } else {
             cli.startup.features
         };
-        match PeerHost::start_listed(features, &stack.config.agent.messaging) {
+        match PeerHost::start_listed(features) {
             Ok(host) => host.map(Arc::new),
             Err(error) if messaging_flags => {
                 return Err(eyre!("{MESSAGING_UNAVAILABLE}: {error}"));
@@ -1949,6 +1975,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             &storage,
             &cli.link,
             &link_state,
+            peer_host.as_deref(),
             &mut warnings,
         );
         let opener: caudra_ui::TabOpener = {
@@ -1962,6 +1989,12 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 attacher,
                 lister,
                 mover,
+                commission_desk: stack
+                    .config
+                    .agent
+                    .features
+                    .enabled(Feature::Serve)
+                    .then(|| OwnerDesk::shared(storage.clone())),
                 attach: std::mem::take(&mut attach),
                 models_listed,
                 model,
@@ -4501,11 +4534,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     mod launch_messaging {
-        use std::fs::Permissions;
-        use std::os::unix::fs::PermissionsExt;
-        use std::path::Path;
         use std::sync::Arc;
 
         use caudra_agent::History;
@@ -4515,7 +4544,7 @@ mod tests {
         use caudra_storage::messages::WorkRefusal;
         use caudra_storage::sessions::StoredPeerControls;
         use caudra_ui::AppSession;
-        use tempfile::{Builder, TempDir};
+        use tempfile::TempDir;
         use test_case::test_case;
 
         use super::super::{add_groups, join_launch_groups, reserve_launch_name, subscribe_launch};
@@ -4527,16 +4556,6 @@ mod tests {
         const LAUNCH_GROUP: &str = "reviewers";
         const STORED_GROUP: &str = "auditors";
         const RESUMED_PROMPT: &str = "Fix the parser";
-        const PRIVATE_MODE: u32 = 0o700;
-        /// Short enough that peer socket paths fit the Unix limit.
-        const PEER_PARENT: &str = "/tmp";
-
-        fn peer_directory() -> TempDir {
-            Builder::new()
-                .permissions(Permissions::from_mode(PRIVATE_MODE))
-                .tempdir_in(Path::new(PEER_PARENT).canonicalize().unwrap())
-                .unwrap()
-        }
 
         fn peer_host(directory: &TempDir) -> PeerHost {
             PeerHost::start_in(directory.path().to_owned(), Arc::default()).unwrap()
@@ -4545,7 +4564,7 @@ mod tests {
         #[test_case(false; "new_session")]
         #[test_case(true; "resumed_session")]
         fn launch_name_is_saved_and_titles_only_a_new_session(resumed: bool) {
-            let directory = peer_directory();
+            let directory = TempDir::new().unwrap();
             let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
             if resumed {
                 session.replace_messages(
@@ -4570,7 +4589,7 @@ mod tests {
 
         #[test]
         fn launch_name_conflict_stops_startup_before_naming_the_session() {
-            let directory = peer_directory();
+            let directory = TempDir::new().unwrap();
             let holder_host = peer_host(&directory);
             let mut holder = AppSession::new(TEST_MODEL, TEST_CWD);
             reserve_launch_name(&holder_host, &mut holder, LAUNCH_NAME).unwrap();
@@ -4648,7 +4667,7 @@ mod tests {
         #[test_case(&[], false; "no_groups_change_nothing")]
         #[test_case(&[LAUNCH_GROUP], true; "unknown_group_stops_startup")]
         fn launch_groups_must_exist_before_the_session_joins(launched: &[&str], refused: bool) {
-            let directory = peer_directory();
+            let directory = TempDir::new().unwrap();
             let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
             let joined = join_launch_groups(&peer_host(&directory), &mut session, &owned(launched));
             assert_eq!(

@@ -1,6 +1,6 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
-import { modeInForce, omittedCount } from "@/acp/meta"
+import { modeInForce, omittedCount, peerCommission } from "@/acp/meta"
 import { attribution, type Attribution, type StructuredEvent, type StructuredNotification } from "@/acp/structured"
 import { executionOf, isOpen } from "@/chat/calls"
 import { childCallId, splitChildId } from "@/chat/child-calls"
@@ -161,10 +161,11 @@ function writerOf(draft: Draft, messageId: string): Attribution {
   return {}
 }
 
-function appendText(draft: Draft, role: Role, messageId: string | null, text: string, media: MediaItem[], by: Attribution) {
+function appendText(draft: Draft, role: Role, messageId: string | null, text: string, media: MediaItem[], by: Attribution, commission: string | null = null) {
   if (text === "" && media.length === 0) {
     return
   }
+  const reported = commission === null ? {} : { commission }
   const last = messageId === null ? draft.entities[lastKey(draft.turns.done()) ?? ""] : undefined
   const key =
     messageId === null
@@ -175,13 +176,13 @@ function appendText(draft: Draft, role: Role, messageId: string | null, text: st
   const message = draft.entities[key] as MessageItem | undefined
   if (message === undefined) {
     const writer = role === "agent" && messageId !== null && by.model === undefined ? writerOf(draft, messageId) : by
-    put(draft, { type: "message", key, role, text, ...(media.length ? { media } : {}), ...(role === "user" ? {} : writer) })
+    put(draft, { type: "message", key, role, text, ...(media.length ? { media } : {}), ...(role === "user" ? reported : writer) })
     return
   }
   const merged = media.length ? { media: [...new Map([...(message.media ?? []), ...media].map(item => [mediaKey(item), item])).values()] } : {}
   put(draft, message.local === "pending" || message.local === "accepted"
     ? { ...message, local: "echoed", text, ...merged }
-    : { ...message, text: message.text + text, ...merged, ...(role === "user" ? {} : by) })
+    : { ...message, text: message.text + text, ...merged, ...(role === "user" ? reported : by) })
 }
 
 /** Shows every open call whose maker `ended` names as one the server never
@@ -382,7 +383,8 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
             update.messageId ?? null,
             blockText(update.content),
             update.sessionUpdate === "user_message_chunk" ? promptMedia(update.content, update._meta) : [],
-            attribution(update._meta)
+            attribution(update._meta),
+            update.sessionUpdate === "user_message_chunk" ? peerCommission(update._meta) : null
           )
           return
         case "tool_call":

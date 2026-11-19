@@ -12,16 +12,15 @@ use caudra_acp::{
     AcpHost, AcpParams, Activity, ActivityChange, ActivitySink, ConnectionPolicy,
     IdleClose as HostClose, NativeAttachment, Open, PolicySource, RemotePolicy, TabParams,
 };
-use caudra_agent::peers::{self, PeerInfo, ReleaseFailure, ReleaseWhen};
 use caudra_agent::worktree::{Backend, CLOSING_WITHIN};
+use caudra_config::Feature;
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
-    Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, ListedSession,
-    LiveNodePolicy, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice, Projects,
+    Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, LiveNodePolicy,
+    Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice, Projects,
     RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed,
-    TerminalSessions, VERSION, find_interface, grant_tui, invite_node, no_interface_line,
-    no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line, revoke_node,
-    sessions_may_run,
+    VERSION, find_interface, grant_tui, invite_node, no_interface_line, no_pair_line, node_lines,
+    pair_lines, pair_screen, pid_line, print_line, revoke_node, sessions_may_run,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
@@ -284,9 +283,36 @@ impl AcpConnector for SharedHost {
         Some(connection.into())
     }
 
+    fn connect_agent(
+        &self,
+        input: AcpInput,
+        output: AcpOutput,
+        max_line: usize,
+        controller: String,
+    ) -> Option<u64> {
+        if self.stopping() {
+            return None;
+        }
+        let host = self.host();
+        let connection = host.as_ref()?.connect_agent_host(
+            input,
+            output,
+            max_line,
+            controller,
+            self.policy.clone(),
+        );
+        Some(connection.into())
+    }
+
     /// Joins the running `session` for a hub's native client, refused once the stop began,
-    /// while the host does not serve the session, or while it runs above the link's cap.
-    fn join_native(&self, session: SessionId, controller: String) -> Option<NativeJoin> {
+    /// while the host does not serve the session, or while it runs above the link's cap. A
+    /// `read_only` client only observes the session.
+    fn join_native(
+        &self,
+        session: SessionId,
+        controller: String,
+        read_only: bool,
+    ) -> Option<NativeJoin> {
         if self.stopping() {
             return None;
         }
@@ -298,7 +324,7 @@ impl AcpConnector for SharedHost {
         let controllers = Arc::clone(&self.controllers);
         Some(Box::pin(async move {
             let attachment = joining.await.map_err(|error| error.to_string())?;
-            let link = NativeLink::admit(attachment, policy)?;
+            let link = NativeLink::admit(attachment, policy, read_only)?;
             let serving: NativeServing = Box::new(move |input, output| {
                 Box::pin(async move { link.serve(&controllers, controller, input, output).await })
             });
@@ -313,49 +339,6 @@ impl AcpConnector for SharedHost {
             return Ok(());
         };
         Ok(smol::block_on(host.shutdown())?)
-    }
-}
-
-/// The sessions the TUIs of this user list through their peer hosts, with
-/// what each does.
-pub(super) struct PeerTerminals;
-
-impl TerminalSessions for PeerTerminals {
-    fn listed(&self) -> Vec<ListedSession> {
-        listed_sessions(smol::block_on(peers::list_sessions()))
-    }
-
-    fn release(
-        &self,
-        session: SessionId,
-        holder: u32,
-        when: ReleaseWhen,
-        within: Duration,
-    ) -> Result<Option<i64>, ReleaseFailure> {
-        smol::block_on(peers::release_session(session, holder, when, within))
-    }
-}
-
-/// The sessions a peer listing found, as the status stream shows them.
-pub(super) fn listed_sessions(listing: Result<Vec<PeerInfo>, String>) -> Vec<ListedSession> {
-    match listing {
-        Ok(listed) => listed
-            .into_iter()
-            .map(|peer| ListedSession {
-                id: peer.session_id,
-                activity: peer.status.map(|status| {
-                    let mut activity =
-                        StatusActivity::new(status.state, status.subagents, status.running_shells);
-                    activity.more = activity.more.saturating_add(status.more);
-                    activity.shells = status.shells;
-                    activity
-                }),
-            })
-            .collect(),
-        Err(error) => {
-            tracing::debug!(%error, "no terminal lists its sessions");
-            Vec::new()
-        }
     }
 }
 
@@ -431,8 +414,10 @@ pub fn run(
         connect,
         push,
         forks,
+        peer_host,
+        messaging,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
-    let status = StatusFeed::new(Arc::new(PeerTerminals));
+    let status = StatusFeed::default();
     let host = host_running_forks(params, storage.clone(), Some(told_to(&status)), &forks);
     let host = Arc::new(SharedHost::new(host));
     let projects = Projects::new(
@@ -452,6 +437,14 @@ pub fn run(
         allowed_origins: serve.allowed_origins,
         connect,
         connect_network: None,
+        messaging: cli
+            .startup
+            .features
+            .enabled(Feature::AgentMessaging)
+            .then(|| Messaging {
+                host: peer_host.as_deref().cloned(),
+                config: messaging,
+            }),
         push,
     };
     let server = instance.serve(
@@ -1153,7 +1146,7 @@ mod tests {
                 Access::default(),
                 host,
                 projects,
-                StatusFeed::new(Arc::new(PeerTerminals)),
+                StatusFeed::default(),
                 docs::library,
             )
             .unwrap();

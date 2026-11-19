@@ -744,6 +744,7 @@ impl TestServer {
             replaying: None,
             policy: None,
             policy_source: None,
+            agent_host: None,
         };
         let mut server = Server {
             connections: HashMap::from([(ConnectionId::TEST, connection)]),
@@ -765,6 +766,7 @@ impl TestServer {
             drained: None,
             activity: None,
             native_opens: HashMap::new(),
+            agent_sessions: HashMap::new(),
         };
         server.model_specs.set(Vec::new());
         Self {
@@ -964,6 +966,7 @@ impl TestServer {
             replaying: None,
             policy: None,
             policy_source: None,
+            agent_host: None,
         };
         self.server.connections.insert(id, connection);
         (id, frames.queue)

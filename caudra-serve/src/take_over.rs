@@ -18,6 +18,7 @@ use caudra_storage::sessions::{
 };
 use caudra_storage::{StateDir, StorageError};
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use futures_util::future::BoxFuture;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,7 +28,6 @@ use tokio::time::{self, Instant};
 use crate::ServeError;
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
 use crate::client::Client;
-use crate::events::TerminalSessions;
 use crate::instance::{read_record, record_path};
 use crate::lifetime::Lifetime;
 use crate::link::spawn_blocking;
@@ -252,10 +252,22 @@ pub(crate) struct TakenOver {
     write_version: Option<i64>,
 }
 
-/// The terminals a take-over asks, and the sessions one is under way for,
-/// one at a time each.
+/// Asks the process of this machine that holds a session to let go of it.
+pub(crate) trait Releaser: Send + Sync {
+    /// Asks the holder of `session` to let go of it as `when` says, waiting
+    /// up to `within`. Answers the write version of the holder's last save.
+    fn release(
+        &self,
+        session: SessionId,
+        when: ReleaseWhen,
+        within: Duration,
+    ) -> BoxFuture<'_, Result<Option<i64>, ReleaseFailure>>;
+}
+
+/// What asks the holders a take-over asks, none where nothing can, and the
+/// sessions one is under way for, one at a time each.
 pub(crate) struct TakeOvers {
-    terminals: Arc<dyn TerminalSessions>,
+    releaser: Option<Arc<dyn Releaser>>,
     under_way: Arc<Mutex<HashSet<SessionId>>>,
 }
 
@@ -287,9 +299,9 @@ enum Holding {
 }
 
 impl TakeOvers {
-    pub(crate) fn new(terminals: Arc<dyn TerminalSessions>) -> Self {
+    pub(crate) fn new(releaser: Option<Arc<dyn Releaser>>) -> Self {
         Self {
-            terminals,
+            releaser,
             under_way: Arc::default(),
         }
     }
@@ -328,10 +340,10 @@ impl TakeOvers {
             return Err(TakeOverRefusal::Unsupported);
         }
         let under_way = self.start(session)?;
-        let terminals = Arc::clone(&self.terminals);
+        let releaser = self.releaser.clone();
         task::spawn(async move {
             let _under_way = under_way;
-            let handing = hand_over(terminals, session, when, &state_dir, &directories, host);
+            let handing = hand_over(releaser, session, when, &state_dir, &directories, host);
             time::timeout(HAND_OVER_WITHIN, handing)
                 .await
                 .unwrap_or(Err(TakeOverRefusal::Stalled))
@@ -349,7 +361,7 @@ impl TakeOvers {
 /// is what opens here, where the session works once no removal is moving
 /// it, and is closed again should no page attach to it in time.
 async fn hand_over(
-    terminals: Arc<dyn TerminalSessions>,
+    releaser: Option<Arc<dyn Releaser>>,
     session: SessionId,
     when: ReleaseWhen,
     state_dir: &StateDir,
@@ -369,11 +381,13 @@ async fn hand_over(
         Holding::Elsewhere(None) => return Err(TakeOverRefusal::Unsupported),
         Holding::Elsewhere(Some(pid)) => pid,
     };
+    let Some(releaser) = releaser else {
+        return Err(TakeOverRefusal::NotTerminal(pid));
+    };
     let within = deadline
         .saturating_duration_since(Instant::now())
         .saturating_sub(LEASE_MARGIN);
-    let answer =
-        task::spawn_blocking(move || terminals.release(session, pid, when, within)).await?;
+    let answer = releaser.release(session, when, within).await;
     let (saved, past_deadline) = match answer {
         Ok(saved) => (saved, TakeOverRefusal::TimedOut(pid)),
         Err(ReleaseFailure::TimedOut) => (None, TakeOverRefusal::TimedOut(pid)),
@@ -694,7 +708,6 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::events::{ListedSession, StatusFeed};
     use crate::sessions::HostSessions;
     use crate::sessions::tests::{LeaseHolder, seed};
     use crate::test_server::{Reply, TestServer, projects_of, self_path};
@@ -745,7 +758,7 @@ mod tests {
     struct Terminal {
         lets: Lets,
         holder: Mutex<Option<LeaseHolder>>,
-        asked: Mutex<Vec<(SessionId, u32, ReleaseWhen)>>,
+        asked: Mutex<Vec<(SessionId, ReleaseWhen)>>,
         /// How long the last ask gave the terminal.
         given: Mutex<Option<Duration>>,
         gate: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
@@ -765,19 +778,38 @@ mod tests {
         }
     }
 
-    impl TerminalSessions for Terminal {
-        fn listed(&self) -> Vec<ListedSession> {
-            Vec::new()
-        }
+    /// Asks `.0` off the runtime's workers, as it blocks.
+    struct Asking(Arc<Terminal>);
 
+    impl Releaser for Asking {
         fn release(
             &self,
             session: SessionId,
-            holder: u32,
+            when: ReleaseWhen,
+            within: Duration,
+        ) -> BoxFuture<'_, Result<Option<i64>, ReleaseFailure>> {
+            let terminal = Arc::clone(&self.0);
+            Box::pin(async move {
+                task::spawn_blocking(move || terminal.answer(session, when, within))
+                    .await
+                    .unwrap()
+            })
+        }
+    }
+
+    fn asking(terminal: &Arc<Terminal>) -> Arc<dyn Releaser> {
+        Arc::new(Asking(Arc::clone(terminal)))
+    }
+
+    impl Terminal {
+        /// Notes the ask, then answers as `lets` says. Blocks.
+        fn answer(
+            &self,
+            session: SessionId,
             when: ReleaseWhen,
             within: Duration,
         ) -> Result<Option<i64>, ReleaseFailure> {
-            self.asked.lock().unwrap().push((session, holder, when));
+            self.asked.lock().unwrap().push((session, when));
             *self.given.lock().unwrap() = Some(within);
             if self.asks.fetch_add(1, Ordering::SeqCst) == 0
                 && let Some((entered, open)) = &self.gate
@@ -986,10 +1018,12 @@ mod tests {
         terminal: &Arc<Terminal>,
         projects: impl FnOnce(&StateDir) -> Projects,
     ) -> (TestServer, SessionId, Opener) {
-        let feed = StatusFeed::new(Arc::clone(terminal) as Arc<dyn TerminalSessions>);
         let opener = Opener::default();
-        let server =
-            TestServer::start_with_projects_and_status(Arc::new(opener.clone()), projects, feed);
+        let server = TestServer::start_releasing(
+            Arc::new(opener.clone()),
+            projects,
+            asking(terminal),
+        );
         opener.0.state_dir.set(server.state_dir.clone()).unwrap();
         let session = seed(&server.state_dir, server.state_dir.path(), PROMPT);
         (server, session, opener)
@@ -1035,13 +1069,13 @@ mod tests {
             go: true,
         }));
         let (server, session) = serve(&terminal);
-        let pid = hold(&server, &terminal, session);
+        hold(&server, &terminal, session);
         let token = server.device_token();
 
         let reply = take_over(&server, &token, session, said);
 
         assert_eq!(taken_over(&reply), TakenOver::at(stored(&server, session)));
-        assert_eq!(*terminal.asked.lock().unwrap(), [(session, pid, when)]);
+        assert_eq!(*terminal.asked.lock().unwrap(), [(session, when)]);
     }
 
     /// A terminal that answers but keeps the lease, or never answers, leaves
@@ -1298,7 +1332,7 @@ mod tests {
     fn take_overs_past_the_limit_are_refused_before_they_wait() {
         let terminal = Arc::new(Terminal::new(Lets::Fails(ReleaseFailure::NotListed)));
         let (server, session, opener) = serve_opening(&terminal);
-        let take_overs = TakeOvers::new(Arc::clone(&terminal) as Arc<dyn TerminalSessions>);
+        let take_overs = TakeOvers::new(Some(asking(&terminal)));
         let _under_way: Vec<UnderWay> = (0..MAX_TAKE_OVERS)
             .map(|_| take_overs.start(SessionId::generate()).unwrap())
             .collect();
@@ -1466,9 +1500,7 @@ mod tests {
         });
         let (server, session, opener) = serve_opening(&terminal);
         hold(&server, &terminal, session);
-        let take_overs = Arc::new(TakeOvers::new(
-            Arc::clone(&terminal) as Arc<dyn TerminalSessions>
-        ));
+        let take_overs = Arc::new(TakeOvers::new(Some(asking(&terminal))));
         let host = || Arc::new(opener.clone());
         let directories = || projects_of(&server.state_dir).directories();
 

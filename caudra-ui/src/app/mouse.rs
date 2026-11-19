@@ -987,6 +987,12 @@ impl App {
                                 return Vec::new();
                             }
                             if self.active_chat == 0
+                                && let Some(request) =
+                                    self.chats[0].commission_hit_at(event.row, area)
+                            {
+                                return vec![Action::WatchCommission(Box::new(request))];
+                            }
+                            if self.active_chat == 0
                                 && let Some(task_id) = self.task_id_at(event.row, area)
                                 && self.focus_task(&task_id).is_ok()
                             {

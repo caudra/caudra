@@ -91,6 +91,7 @@ pub(super) fn trigger_text(kind: TriggerKind) -> &'static str {
         TriggerKind::MessageReceived => "message_received",
         TriggerKind::WorkFinished => "work_finished",
         TriggerKind::WorkflowFinished => "workflow_finished",
+        TriggerKind::CommissionFinished => "commission_finished",
         TriggerKind::Schedule => "schedule",
     }
 }

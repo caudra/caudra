@@ -41,6 +41,12 @@ If the secure connection fails after you turn on Connect, allow a few minutes fo
 
 Open **Usage** in **Settings** to see each account's quota windows, reset times, and the age of its last reading. **Refresh** asks the server for new readings. In a chat on the paired server, the header gauge shows the lowest remaining quota among the model provider's accounts when a reading is available. Tap it to open **Usage** with the session's totals. Linked nodes do not report quotas here.
 
+### Inbox
+
+With [agent messaging](/docs/messaging/) on, **Inbox** at the top of the home screen lists what waits at the hub, grouped as in the [web UI's inbox](/docs/messaging/#the-inbox-in-the-web-ui). It reads the hub again whenever the hub says the inbox changed. Approve or reject a commission, giving a reason for a rejection, and **Dismiss** one that failed. **Review** on a held message shows its text, then **Release** or **Reject** it. **Retry** or **Cancel** paused group work.
+
+**Show every commission** lists the hub's commissions. A commission that is accepted or in progress takes guidance, with **Interrupt its current step** to stop the assignee's current step, and **Cancel** asks for a reason. The live view of an assignee's work is only in the [web UI](/docs/serve/#commissions-experimental).
+
 ### Share to Caudra
 
 On Android, choose **Caudra** in another app's share menu. In **Send to**, choose **New session** or a recent chat. The shared text and supported files go into the draft for you to review before sending.
@@ -72,6 +78,8 @@ The server sends a notification when a session it runs, or a session of a [linke
 - Finishes its turn
 - Stops with an error
 
+With [agent messaging](/docs/messaging/) on, the server also sends one when something new waits in the hub's [inbox](/docs/messaging/#the-inbox-in-the-web-ui) for your review, such as a held message, a commission to approve, or group work that content screening paused. It names the agent or group, or how many items wait, and never the text. Tapping it opens the app's [inbox](#inbox).
+
 When a turn ends while subagents or shell commands still run in the background, the finished notification waits until the last of them ends. If a new turn starts first, that turn's own end sends it. If a linked session goes offline while the notification waits, the server keeps it for up to 15 minutes.
 
 Each alert shows the session title. Tap it to open the chat. The server skips alerts while the app is connected, except when a session you follow finishes or fails. You can receive that alert as soon as you put the app in the background.
@@ -82,7 +90,7 @@ A device gets at most 6 alerts a minute, and the server drops the rest. When the
 
 ### Live progress on Android
 
-With notifications on, a turn you start on the phone gets a progress card that updates even after you close the app. It shows the session state, running subagent and shell counts, and the current todo and progress when available. A session held by a terminal shows only its state. Tap **Follow** in another session's header to show its card. **Unpin** in the header or on the card stops updates, as does swiping the card away. Otherwise the card closes when the turn and its background work finish.
+With notifications on, a turn you start on the phone gets a progress card that updates even after you close the app. It shows the session state, running subagent and shell counts, and the current todo and progress when available. Tap **Follow** in another session's header to show its card. **Unpin** in the header or on the card stops updates, as does swiping the card away. Otherwise the card closes when the turn and its background work finish.
 
 In **Settings**, under **Live progress**, turn off **Show progress of messages sent from this phone** to follow only the sessions you choose. **Counts only** hides todo text on the card. On Android 16, Android can promote the card to a Live Update with a status bar chip. If promotion is blocked, tap **Open live update settings** to allow it. Earlier versions show an ongoing notification.
 

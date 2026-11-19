@@ -755,46 +755,63 @@ impl HostModule for ToolModule {
 
     fn prepare(&self, _ctx: &ToolContext, call: ScriptCall) -> Prepared {
         let doc = self.backing.doc;
-        let Some(method) = self
+        match self
             .backing
             .methods
             .iter()
             .find(|method| method.member == call.name)
-        else {
-            return Prepared::Plan(Err(ScriptError::new(
-                ScriptErrorKind::Attribute,
-                doc.no_member(&call.name),
-            )));
-        };
-        let called_as = format!("{}.{}", doc.namespace, method.member);
-        let params: Vec<&str> = doc
-            .member(method.member)
-            .map(MemberDoc::param_names)
-            .unwrap_or_default();
-        let arguments = match bind(&called_as, &params, &call) {
-            Ok(arguments) => arguments,
-            Err(error) => return Prepared::Plan(Err(error)),
-        };
-        let mut input: Map<String, Value> = arguments
-            .iter()
-            .filter(|(_, value)| !value.is_null())
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
-        if let Some(action) = method.action {
-            input.insert(ACTION_FIELD.to_owned(), Value::String(action.to_owned()));
+        {
+            Some(method) => tool_call(doc, method.member, self.backing.tool, method.action, &call),
+            None => no_member(doc, &call),
         }
-        Prepared::Tool(Box::new(ToolCallPlan {
-            row: CodeCall {
-                server: doc.namespace.to_owned(),
-                tool: method.member.to_owned(),
-                called_as,
-                input: Value::Object(arguments),
-                ..CodeCall::default()
-            },
-            tool: self.backing.tool,
-            input: Value::Object(input),
-        }))
     }
+}
+
+/// What a snippet calling a member `doc` lacks is told.
+pub(super) fn no_member(doc: &ModuleDoc, call: &ScriptCall) -> Prepared {
+    Prepared::Plan(Err(ScriptError::new(
+        ScriptErrorKind::Attribute,
+        doc.no_member(&call.name),
+    )))
+}
+
+/// `call` of `member` as the input of `tool`: each parameter is the tool's field of the same
+/// name, and `action`, when the tool has several, its `action` field.
+pub(super) fn tool_call(
+    doc: &ModuleDoc,
+    member: &str,
+    tool: &'static str,
+    action: Option<&str>,
+    call: &ScriptCall,
+) -> Prepared {
+    let called_as = format!("{}.{member}", doc.namespace);
+    let params: Vec<&str> = doc
+        .member(member)
+        .map(MemberDoc::param_names)
+        .unwrap_or_default();
+    let arguments = match bind(&called_as, &params, call) {
+        Ok(arguments) => arguments,
+        Err(error) => return Prepared::Plan(Err(error)),
+    };
+    let mut input: Map<String, Value> = arguments
+        .iter()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    if let Some(action) = action {
+        input.insert(ACTION_FIELD.to_owned(), Value::String(action.to_owned()));
+    }
+    Prepared::Tool(Box::new(ToolCallPlan {
+        row: CodeCall {
+            server: doc.namespace.to_owned(),
+            tool: member.to_owned(),
+            called_as,
+            input: Value::Object(arguments),
+            ..CodeCall::default()
+        },
+        tool,
+        input: Value::Object(input),
+    }))
 }
 
 /// What a snippet receives for a hosted tool's card when the tool offered nothing richer: the
@@ -831,6 +848,7 @@ pub fn output_value(output: &ToolOutput) -> Option<Value> {
                 .collect::<Map<String, Value>>(),
             "commands": commands,
         })),
+        ToolOutput::Peers(output) => Some(output.model_value()),
         _ => None,
     }
 }

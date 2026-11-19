@@ -10,8 +10,8 @@ use serde_json::{Map, Value};
 use crate::args::{ArgsError, SMOKE_STRING, resolve, smoke_args};
 use crate::engine::{EngineError, FiringEnd, FiringError, Program, called_host_functions};
 use crate::event::{
-    Admission, ArmedReason, Audience, Delivery, Event, EventDetail, GoalFinishedDetail,
-    GoalVerdict, IdleDetail, InputKind, MessageDetail, PauseReason, SenderKind, SessionStatus,
+    Admission, ArmedReason, Audience, CommissionFinishedDetail, CommissionOutcome, Delivery,
+    Event, EventDetail, GoalFinishedDetail, GoalVerdict, IdleDetail, InputKind, MessageDetail, PauseReason, SenderKind, SessionStatus,
     SessionView, StartedBy, TurnOutcome, WorkFinishedDetail, WorkState, WorkView,
     WorkflowFinishedDetail, WorkflowStatus,
 };
@@ -204,6 +204,23 @@ fn canned_event(meta: &AutomationMeta, trigger: &Trigger, now_ms: i64) -> Event 
                 scratch_dir: None,
                 agents: SMOKE_COUNT,
                 tokens: 0,
+            })
+        }
+        Trigger::CommissionFinished { assignees, states } => {
+            let state = first(states, CommissionOutcome::Completed);
+            let completed = state == CommissionOutcome::Completed;
+            EventDetail::CommissionFinished(CommissionFinishedDetail {
+                commission: SMOKE_ID.to_owned(),
+                assignee: Some(
+                    assignees
+                        .first()
+                        .map_or_else(|| SMOKE_PEER.to_owned(), |pattern| sender_matching(pattern)),
+                ),
+                state,
+                result: completed.then(text),
+                reason: (!completed).then(text),
+                evidence: vec![text()],
+                chain: Some(SMOKE_ID.to_owned()),
             })
         }
         Trigger::Schedule(_) => EventDetail::Schedule {

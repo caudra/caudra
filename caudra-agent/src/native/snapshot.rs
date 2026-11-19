@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::sessions::PermissionMode;
 use serde::{Deserialize, Serialize, de};
@@ -256,6 +257,8 @@ wire_struct!(WireSessionState from SessionState {
     asides: Vec<WireOpenAside>,
     #[serde(default, skip_serializing_if = "WireWakeSuppression::is_free")]
     wakes: WireWakeSuppression,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commission: Option<CommissionSpan>,
 });
 
 wire_struct!(
@@ -387,6 +390,9 @@ impl WireSessionState {
                     .retain(|ask| ask.request_id != *request_id);
             }
             WireEvent::Aside(aside) => self.follow_aside(aside),
+            WireEvent::CommissionSpan(span) => {
+                self.commission = span.kind.opens().then_some(**span);
+            }
             _ => {}
         }
     }
@@ -471,7 +477,8 @@ impl WireSessionState {
 pub(crate) mod tests {
     use std::iter;
 
-    use caudra_storage::id::ControllerId;
+    use caudra_storage::commission_spans::SpanKind;
+    use caudra_storage::id::{CommissionId, ControllerId, ItemId};
     use caudra_storage::tool_calls::AbandonReason;
     use serde_json::Value;
     use test_case::test_case;
@@ -676,6 +683,16 @@ pub(crate) mod tests {
             ),
             published(NEXT_RUN, started(LATER_ASIDE)),
             published(
+                NEXT_RUN,
+                AgentEvent::CommissionSpan(Box::new(CommissionSpan {
+                    anchor: ItemId::generate(),
+                    commission: CommissionId::generate(),
+                    attempt: 1,
+                    kind: SpanKind::Claim,
+                    at_ms: 0,
+                })),
+            ),
+            published(
                 LATER_RUN,
                 AgentEvent::CompactionDone {
                     rewrite_generation: REWRITE_GENERATION,
@@ -735,6 +752,7 @@ pub(crate) mod tests {
     #[test_case("/state/pending_asks" ; "pending_asks")]
     #[test_case("/state/asides" ; "asides")]
     #[test_case("/state/wakes" ; "wakes")]
+    #[test_case("/state/commission" ; "commission")]
     fn a_snapshot_folded_with_the_events_after_it_matches_the_later_snapshot(section: &str) {
         let (at_attach, folded, taken) = folded_and_taken();
         assert_ne!(

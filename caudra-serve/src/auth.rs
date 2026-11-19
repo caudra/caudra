@@ -621,7 +621,7 @@ pub(crate) fn random_token() -> Result<String, ServeError> {
 
 /// Whether `text` is what [`random_token`] returns: the base64url encoding
 /// of exactly that many bytes.
-fn is_token(text: &str) -> bool {
+pub(crate) fn is_token(text: &str) -> bool {
     URL_SAFE_NO_PAD
         .decode(text)
         .is_ok_and(|bytes| bytes.len() == TOKEN_BYTES)
@@ -786,6 +786,18 @@ pub(crate) async fn require_same_origin(
     next: Next,
 ) -> Response {
     if admits_origin(&state, &request) {
+        return next.run(request).await;
+    }
+    foreign_origin(&request)
+}
+
+/// Machine callers omit Origin. Browser callers must still name an admitted origin.
+pub(crate) async fn require_ingress_origin(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !request.headers().contains_key(ORIGIN) || admits_origin(&state, &request) {
         return next.run(request).await;
     }
     foreign_origin(&request)

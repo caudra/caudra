@@ -43,9 +43,12 @@ import {
   type Keybinding,
 } from "#web/lib/keybindings"
 import { NodesPanel } from "#web/nodes/nodes-panel"
+import { WebhooksPanel } from "#web/webhooks/webhooks-panel"
+import { InboxPanel } from "#web/inbox/inbox-panel"
+import { WatchSheet } from "#web/watch/watch-sheet"
 import { usePanel } from "#web/router"
 import type { ListedSession } from "@/sessions/api"
-import { StoreContext, useApp } from "@/store"
+import { StoreContext, useApp, webhooksOn } from "@/store"
 import { undoHistory } from "@/lib/undo"
 import { undoFailed } from "#web/lib/toast"
 import { recordVisit } from "#web/palette/ranking"
@@ -65,6 +68,7 @@ import { CHANGE_LANGUAGE } from "#web/workbench/language-names"
 import { useWordWrap } from "#web/workbench/word-wrap-setting"
 import { useLeaveGuard } from "#web/components/leave-guard"
 import { DELETE_WORD_KEY, deleteWordOnCtrlW } from "#web/lib/word-delete"
+import { followInboxRequests, openedForInbox } from "#web/push/open-inbox"
 
 const WorkbenchPicker = lazy(() => import("#web/workbench/picker"))
 const Palette = lazy(() => import("#web/palette/palette"))
@@ -97,7 +101,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const [picker, setPicker] = useState<PickerKind | null>(null)
   const [palette, setPalette] = useState(false)
   const [newTab, setNewTab] = useState(false)
-  const [sheet, setSheet] = useState<"devices" | "nodes" | "accounts" | "integrations" | "issues" | null>(null)
+  const [sheet, setSheet] = useState<"devices" | "nodes" | "accounts" | "integrations" | "webhooks" | "inbox" | "issues" | null>(null)
   const worktree = useWorktree()
   const boardTree = useBoardWorktree(worktree)
   const openPullRequests = useOpenPullRequests()
@@ -122,6 +126,8 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       openAccounts: () => setSheet("accounts"),
       openNodes: () => setSheet("nodes"),
       openIntegrations: () => setSheet("integrations"),
+      openWebhooks: () => setSheet("webhooks"),
+      openInbox: () => setSheet("inbox"),
       openIssues: () => setSheet("issues"),
     }),
     []
@@ -130,6 +136,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const docs = useDocsNavigation()
   const { toggleSidebar } = useSidebar()
   const online = useApp((state) => state.connection === "online")
+  const webhooks = useApp(webhooksOn)
   const activeGroup = useApp((state) => state.center.activeGroup)
   const openUntitled = useApp((state) => state.openUntitled)
   const shownTab = useApp((state) => activeTab(state.center))
@@ -152,6 +159,13 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   useEffect(() => {
     window.addEventListener("keydown", deleteWordOnCtrlW)
     return () => window.removeEventListener("keydown", deleteWordOnCtrlW)
+  }, [])
+  useEffect(() => {
+    if (openedForInbox(window.location.search)) {
+      setSheet("inbox")
+      window.history.replaceState(window.history.state, "", window.location.pathname)
+    }
+    return followInboxRequests(navigator.serviceWorker, () => setSheet("inbox"))
   }, [])
   const step = (rows: ListedSession[], direction: -1 | 1) => {
     const row = stepped(rows, active, direction)
@@ -329,7 +343,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
               { id: "new-file", label: NEW_FILE, run: () => openUntitled(activeGroup) },
               ...(editorShown ? [{ id: "change-language", label: CHANGE_LANGUAGE, run: () => chooseLanguage(shownTab) }] : []),
               ...chatActions,
-              ...settingsActions(shell, online),
+              ...settingsActions(shell, online, webhooks),
               ...(online && boardTree ? [{ id: "open-board", label: "Open board", run: () => openInTab.board(worktreeRefOf(boardTree)) }] : []),
               ...(online ? [{ id: "pull-requests", label: `${requestsNoun.charAt(0).toUpperCase()}${requestsNoun.slice(1)}s`, run: () => openPullRequests(worktree?.remote ? { host: worktree.remote.host, repo: worktree.remote.path } : undefined) }] : []),
               ...(online && integrations && issueConnections(integrations).length > 0 ? [{ id: "issues", label: "Find an issue", run: shell.openIssues }] : []),
@@ -347,6 +361,17 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         onOpenChange={(open) => setSheet(open ? "nodes" : null)}
         onCloseAutoFocus={returnFromSheet}
       />
+      <WebhooksPanel
+        open={sheet === "webhooks"}
+        onOpenChange={(open) => setSheet(open ? "webhooks" : null)}
+        onCloseAutoFocus={returnFromSheet}
+      />
+      <InboxPanel
+        open={sheet === "inbox"}
+        onOpenChange={(open) => setSheet(open ? "inbox" : null)}
+        onCloseAutoFocus={returnFromSheet}
+      />
+      <WatchSheet />
       {sheet === "integrations" && <Suspense fallback={null}><IntegrationsDialog open onOpenChange={open => setSheet(open ? "integrations" : null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       {sheet === "issues" && <Suspense fallback={null}><IssuesDialog close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       {sheet === "accounts" && <Suspense fallback={null}><AccountsPanel close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}

@@ -19,6 +19,7 @@ use super::{Adoption, AdoptionPolicy, Broadcast, RemoteEnvironment, RunStarts, S
 use crate::agent::change_recording::RecorderSlot;
 use crate::autopilot::AutopilotHandle;
 use crate::decisions::Decisions;
+use crate::peers::PeerHost;
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::PromptProfileCatalog;
@@ -64,6 +65,8 @@ pub struct HeadlessParams {
     pub local_documents: Option<Arc<LocalDocumentStore>>,
     /// The run's autopilot, which answers the prompts no one is present for.
     pub autopilot: Option<AutopilotHandle>,
+    /// What the run messages other sessions through, while it does.
+    pub peer_host: Option<Arc<PeerHost>>,
 }
 
 /// What a front end showing the session in a tab of its own asks of the runtime beyond what a

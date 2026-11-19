@@ -50,6 +50,12 @@ export function useSessionTranscript(sessionId: string): TranscriptSource {
   )
 }
 
+/** The transcript of the commission the owner watches, empty while none is shown. */
+export function useWatchedTranscript(): TranscriptSource {
+  const store = useContext(StoreContext)!
+  return useMemo(() => ({ subscribe: store.subscribe, get: () => store.getState().watching?.transcript ?? EMPTY_TRANSCRIPT }), [store])
+}
+
 /** What `pick` reads of `source`, the same value until `same` says it changed. */
 export function usePicked<T>(source: TranscriptSource, pick: (transcript: Transcript) => T, same: (a: T, b: T) => boolean = Object.is): T {
   const held = useRef<{ value: T } | null>(null)

@@ -5,6 +5,7 @@
 #[path = "sessions/account_switches.rs"]
 pub mod account_switches;
 pub mod accounts;
+pub mod agents;
 pub mod auth;
 #[path = "sessions/automation.rs"]
 pub mod automation;
@@ -15,8 +16,11 @@ pub mod backups;
 pub mod board;
 #[path = "sessions/cache_warming.rs"]
 pub mod cache_warming;
+pub mod chains;
 pub mod changelog;
 pub mod checkout;
+#[path = "sessions/commission_spans.rs"]
+pub mod commission_spans;
 pub mod commit_origins;
 pub mod commit_spool;
 pub mod decision_log;
@@ -36,6 +40,10 @@ pub mod integrations;
 pub mod learning;
 pub mod local_documents;
 pub mod log;
+pub mod mail;
+pub mod mail_events;
+pub mod mail_ingress;
+pub mod mail_journal;
 pub mod mcp_trust;
 pub mod media;
 pub mod memory_journal;

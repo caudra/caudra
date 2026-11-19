@@ -19,12 +19,13 @@ use caudra_agent::session::control::{ForkedSession, HostImplemented};
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::{
     BrowserConfig, CodeIntelConfig, ConnectConfig, Feature, FeatureFlags, LinkConfig,
-    ProviderConfig, PushConfig, ServeConfig, WorktreesConfig, load_permissions,
+    MessagingConfig, ProviderConfig, PushConfig, ServeConfig, WorktreesConfig, load_permissions,
 };
 use caudra_lua::{EventHandle, PluginHost};
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
 use caudra_providers::provider::available_model_specs;
+use caudra_serve::MailLink;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::StoredMode;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -285,6 +286,10 @@ pub fn run(model_arg: Option<&str>, cli: &Cli) -> Result<()> {
     let storage = StateDir::resolve().context("resolve data directory")?;
     let _instance = hold_instance(&storage).context("register this Caudra as running")?;
     let served = prepare(model_arg, cli, storage, setup::MODE_ACP, started)?;
+    let _mail_link = served
+        .peer_host
+        .as_deref()
+        .and_then(|host| MailLink::start(&served.storage, &served.link, host));
     caudra_acp::run(served.params)
 }
 
@@ -306,6 +311,10 @@ pub(super) struct Served {
     /// Where `caudra serve` pushes to the mobile apps, while the experiment is on.
     pub push: Option<PushConfig>,
     pub forks: HostForks,
+    /// What the sessions message through, while that experiment is on and it
+    /// started.
+    pub peer_host: Option<Arc<PeerHost>>,
+    pub messaging: MessagingConfig,
 }
 
 /// The ephemeral state root and the log sink, held for their `Drop`.
@@ -397,6 +406,7 @@ pub(super) fn prepare(
     let stored_tools = stored_tools(cli.startup.features)?;
     let accounts = accounts(model_arg, &config.provider, &storage);
     let forks = HostForks::default();
+    let peer_host = headless::messaging_host(config.agent.features);
     Ok(Served {
         params: AcpParams {
             model,
@@ -415,10 +425,7 @@ pub(super) fn prepare(
                 cli.no_jit,
                 cli.no_snapshots,
                 HostReach {
-                    peer_host: headless::messaging_host(
-                        config.agent.features,
-                        &config.agent.messaging,
-                    ),
+                    peer_host: peer_host.clone(),
                     forks: Arc::clone(&forks),
                 },
             ),
@@ -444,6 +451,8 @@ pub(super) fn prepare(
             .enabled(Feature::Push)
             .then_some(config.push),
         forks,
+        peer_host,
+        messaging: config.agent.messaging,
     })
 }
 

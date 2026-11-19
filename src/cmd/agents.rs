@@ -1,0 +1,300 @@
+//! `caudra agents`: the persistent agents of the hub this machine's server
+//! runs, reached as `caudra message tokens` reaches its ingress tokens.
+
+use std::io::{self, Write};
+use std::num::NonZeroU32;
+
+use caudra_agent::peers::handle_address;
+use caudra_serve::agents::{
+    AgentView, CreateAgent, EditAgent, LifecycleChange, ReclaimAlias, change_agent, create_agent,
+    edit_agent, list_agents, reclaim_alias, show_agent,
+};
+use caudra_storage::StateDir;
+use caudra_storage::agents::{AgentDefinition, WakeLimits};
+use clap::ValueEnum;
+use color_eyre::Result;
+use color_eyre::eyre::{Context, bail, eyre};
+
+use super::message::{SEPARATOR, local_time};
+use crate::cli::{AgentAction, AgentDefinitionArgs, AgentTarget, CeilingArg, Cli, InboundArg};
+
+const LOCAL_ONLY: &str = "persistent agents live on this machine's hub; drop --ephemeral and any remote Workcell selector";
+const NO_AGENTS: &str = "No persistent agents";
+const NO_DEFINITION: &str = "the hub holds no definition for this agent";
+const BUILD_MODE: &str = "build";
+const DEFAULT_INBOUND: InboundArg = InboundArg::Auto;
+const DEFAULT_CEILING: CeilingArg = CeilingArg::Ask;
+const DEFAULT_MAX_CONCURRENT: NonZeroU32 = NonZeroU32::MIN;
+const DEFAULT_PER_HOUR: NonZeroU32 = NonZeroU32::new(60).unwrap();
+const NODE_LABEL: &str = "node";
+const REVISION_LABEL: &str = "revision";
+const MODEL_LABEL: &str = "model";
+const PROFILE_LABEL: &str = "profile";
+const INBOUND_LABEL: &str = "inbound";
+const CEILING_LABEL: &str = "ceiling";
+const DISABLED: &str = "disabled";
+const CONVERSATION_LABEL: &str = "conversation";
+const GENERATION_LABEL: &str = "generation";
+const NAMED_BY_ID: &str = "senders name its id";
+const CREATED_LABEL: &str = "created";
+
+pub fn run(action: AgentAction, cli: &Cli) -> Result<()> {
+    if cli.workcell.is_set() || cli.ephemeral {
+        bail!(LOCAL_ONLY);
+    }
+    let state = StateDir::resolve().context("resolve data directory")?;
+    on_hub(&state, action, &mut io::stdout().lock())
+}
+
+fn on_hub(state: &StateDir, action: AgentAction, out: &mut impl Write) -> Result<()> {
+    let (view, json) = match action {
+        AgentAction::List { json } => {
+            let agents = list_agents(state)?;
+            if agents.is_empty() && !json {
+                writeln!(out, "{NO_AGENTS}")?;
+            }
+            return agents
+                .iter()
+                .try_for_each(|agent| write_agent(out, agent, json));
+        }
+        AgentAction::Show(AgentTarget { agent, json }) => (show_agent(state, &agent)?, json),
+        AgentAction::Create {
+            alias,
+            node,
+            cwd,
+            definition,
+            disabled,
+            json,
+        } => {
+            let request = CreateAgent {
+                alias,
+                node,
+                definition: new_definition(cwd, definition, !disabled),
+            };
+            (create_agent(state, &request)?, json)
+        }
+        AgentAction::Edit {
+            target,
+            revision,
+            cwd,
+            definition,
+            default_model,
+            default_profile,
+            enable,
+            disable,
+        } => {
+            let current = show_agent(state, &target.agent)?
+                .revision
+                .ok_or_else(|| eyre!(NO_DEFINITION))?;
+            let mut changed = edited(current.definition, definition);
+            if let Some(cwd) = cwd {
+                changed.cwd = cwd;
+            }
+            if default_model {
+                changed.model = None;
+            }
+            if default_profile {
+                changed.profile = None;
+            }
+            if enable || disable {
+                changed.enabled = enable;
+            }
+            let request = EditAgent {
+                revision: revision.unwrap_or(current.revision),
+                definition: changed,
+            };
+            (edit_agent(state, &target.agent, &request)?, target.json)
+        }
+        AgentAction::Pause(target) => lifecycle(state, target, LifecycleChange::Pause)?,
+        AgentAction::Resume(target) => lifecycle(state, target, LifecycleChange::Resume)?,
+        AgentAction::Retire(target) => lifecycle(state, target, LifecycleChange::Retire)?,
+        AgentAction::Reclaim {
+            alias,
+            old,
+            new,
+            json,
+        } => {
+            let request = ReclaimAlias { alias, old };
+            (reclaim_alias(state, &new.to_string(), &request)?, json)
+        }
+    };
+    write_agent(out, &view, json)
+}
+
+fn lifecycle(
+    state: &StateDir,
+    target: AgentTarget,
+    change: LifecycleChange,
+) -> Result<(AgentView, bool)> {
+    Ok((change_agent(state, &target.agent, change)?, target.json))
+}
+
+/// A build-mode definition working in `cwd`, with what `args` sets and the
+/// defaults for the rest.
+fn new_definition(cwd: String, args: AgentDefinitionArgs, enabled: bool) -> AgentDefinition {
+    let defaults = AgentDefinition {
+        cwd,
+        model: None,
+        profile: None,
+        mode: BUILD_MODE.to_owned(),
+        inbound_policy: name(DEFAULT_INBOUND),
+        permission_ceiling: name(DEFAULT_CEILING),
+        enabled,
+        wake: WakeLimits {
+            max_concurrent: DEFAULT_MAX_CONCURRENT,
+            per_hour: DEFAULT_PER_HOUR,
+        },
+        budget: None,
+        subscriptions: Default::default(),
+    };
+    edited(defaults, args)
+}
+
+fn edited(definition: AgentDefinition, args: AgentDefinitionArgs) -> AgentDefinition {
+    AgentDefinition {
+        model: args.model.or(definition.model),
+        profile: args.profile.or(definition.profile),
+        inbound_policy: args.inbound.map_or(definition.inbound_policy, name),
+        permission_ceiling: args.ceiling.map_or(definition.permission_ceiling, name),
+        wake: WakeLimits {
+            max_concurrent: args
+                .max_concurrent
+                .unwrap_or(definition.wake.max_concurrent),
+            per_hour: args.per_hour.unwrap_or(definition.wake.per_hour),
+        },
+        ..definition
+    }
+}
+
+/// The name the hub stores for `value`, as clap spells it.
+fn name(value: impl ValueEnum) -> String {
+    value
+        .to_possible_value()
+        .map(|possible| possible.get_name().to_owned())
+        .unwrap_or_default()
+}
+
+fn write_agent(out: &mut impl Write, agent: &AgentView, json: bool) -> Result<()> {
+    if json {
+        writeln!(out, "{}", serde_json::to_string(agent)?)?;
+    } else {
+        writeln!(out, "{}", render(agent))?;
+    }
+    Ok(())
+}
+
+fn render(view: &AgentView) -> String {
+    let agent = &view.agent;
+    let mut parts = vec![agent.id.to_string()];
+    if let Some(alias) = &view.alias {
+        parts.push(handle_address(&alias.alias));
+        if alias.requires_agent_id {
+            parts.push(NAMED_BY_ID.to_owned());
+        }
+    }
+    parts.push(agent.lifecycle.to_string());
+    parts.push(format!("{NODE_LABEL} {}", agent.node));
+    if let Some(revision) = &view.revision {
+        let definition = &revision.definition;
+        parts.push(format!("{REVISION_LABEL} {}", revision.revision));
+        parts.push(definition.cwd.clone());
+        if let Some(model) = &definition.model {
+            parts.push(format!("{MODEL_LABEL} {model}"));
+        }
+        if let Some(profile) = &definition.profile {
+            parts.push(format!("{PROFILE_LABEL} {profile}"));
+        }
+        parts.push(format!("{INBOUND_LABEL} {}", definition.inbound_policy));
+        parts.push(format!("{CEILING_LABEL} {}", definition.permission_ceiling));
+        if !definition.enabled {
+            parts.push(DISABLED.to_owned());
+        }
+    }
+    if let Some(conversation) = &view.conversation {
+        parts.push(format!(
+            "{CONVERSATION_LABEL} {} ({GENERATION_LABEL} {})",
+            conversation.session, conversation.generation
+        ));
+    }
+    parts.push(format!("{CREATED_LABEL} {}", local_time(agent.created_ms)));
+    parts.join(SEPARATOR)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use test_case::test_case;
+
+    use super::{BUILD_MODE, DEFAULT_PER_HOUR, edited, name, new_definition};
+    use crate::cli::{AgentAction, CeilingArg, Cli, Command, InboundArg};
+
+    const CWD: &str = "/work/agent";
+    const MODEL: &str = "anthropic/claude-test";
+
+    fn parsed(args: &[&str]) -> Option<AgentAction> {
+        match Cli::try_parse_from(args).ok()?.command? {
+            Command::Agents { action } => Some(action),
+            _ => None,
+        }
+    }
+
+    #[test_case(&["caudra", "agents", "edit", "deployer", "--model", MODEL], true; "model")]
+    #[test_case(&["caudra", "agents", "edit", "@deployer", "--disable"], true; "disable")]
+    #[test_case(&["caudra", "agents", "edit", "deployer", "--default-model"], true; "default_model")]
+    #[test_case(&["caudra", "agents", "edit", "deployer"], false; "no_change")]
+    #[test_case(&["caudra", "agents", "edit", "deployer", "--enable", "--disable"], false; "enable_and_disable")]
+    #[test_case(&["caudra", "agents", "edit", "not a name", "--disable"], false; "invalid_agent")]
+    #[test_case(&["caudra", "agents", "reclaim", "deployer", "--old", "deployer", "--new", "x"], false; "reclaim_needs_ids")]
+    fn agent_commands_parse_only_when_complete(args: &[&str], accepted: bool) {
+        assert_eq!(parsed(args).is_some(), accepted);
+    }
+
+    #[test]
+    fn an_edit_keeps_what_its_flags_leave_unset() {
+        let Some(AgentAction::Create { definition, .. }) = parsed(&[
+            "caudra",
+            "agents",
+            "create",
+            "--cwd",
+            CWD,
+            "--inbound",
+            "hold",
+        ]) else {
+            panic!("create did not parse");
+        };
+        let created = new_definition(CWD.to_owned(), definition, true);
+        let Some(AgentAction::Edit { definition, .. }) = parsed(&[
+            "caudra",
+            "agents",
+            "edit",
+            "deployer",
+            "--model",
+            MODEL,
+            "--ceiling",
+            "yolo",
+        ]) else {
+            panic!("edit did not parse");
+        };
+
+        let changed = edited(created, definition);
+
+        assert_eq!(
+            (
+                changed.cwd.as_str(),
+                changed.mode.as_str(),
+                changed.model.as_deref(),
+                changed.inbound_policy,
+                changed.permission_ceiling,
+                changed.wake.per_hour,
+            ),
+            (
+                CWD,
+                BUILD_MODE,
+                Some(MODEL),
+                name(InboundArg::Hold),
+                name(CeilingArg::Yolo),
+                DEFAULT_PER_HOUR,
+            )
+        );
+    }
+}

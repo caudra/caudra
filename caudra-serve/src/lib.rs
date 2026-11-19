@@ -4,11 +4,13 @@
 mod accounts;
 mod acp_socket;
 mod addresses;
+pub mod agents;
 #[cfg(feature = "web-ui")]
 mod assets;
 mod auth;
 mod browser;
 mod client;
+pub mod commissions;
 mod compression;
 mod connect;
 mod detect_language;
@@ -17,11 +19,15 @@ mod docs;
 mod events;
 mod grouped;
 mod holder;
+mod inbox;
 mod instance;
 mod integrations;
 mod interfaces;
 mod lifetime;
 mod link;
+mod mail_ingress;
+pub mod mail_stream;
+pub mod mail_tokens;
 mod media;
 mod node;
 mod pairing;
@@ -68,13 +74,15 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::serve::{Listener, ListenerExt, TapIo};
+use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
-use caudra_config::{ConnectConfig, PushConfig};
+use caudra_config::{ConnectConfig, MessagingConfig, PushConfig};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use caudra_integrations::connection::Http;
 use caudra_integrations::transport::Transport;
 use caudra_storage::{StateDir, StorageError};
+pub use client::Client as ServeClient;
 use http::StatusCode;
 use hyper::server::conn::http1;
 use hyper::service::Service;
@@ -82,6 +90,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use hyper_util::service::TowerToHyperService;
 use jiff::Timestamp;
+use mail_ingress::MailIngress;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
@@ -119,11 +128,12 @@ use placeholder::web_ui_build;
 use projects::{Changing, WORKTREE_LIFETIME};
 use push::{Live, LiveNotifier, Notifier, Timing};
 use routes::{AppState, ServerInfo};
-use take_over::TakeOvers;
+use take_over::{Releaser, TakeOvers};
 
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError, NativeJoin, NativeServing};
 pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT};
 pub use browser::over_socket_reach;
+pub use caudra_link::{CloseCode, LinkError};
 #[cfg(debug_assertions)]
 pub use connect::{CA_FILE_VAR, RELAY_ADDRESS_VAR};
 pub use connect::{
@@ -131,17 +141,20 @@ pub use connect::{
     connect_enable, connect_forget, connect_location_change, connect_rotate,
     connect_rotation_preview, connect_status,
 };
-pub use events::{Activity, ListedSession, MAX_LISTED_SUBAGENTS, StatusFeed, TerminalSessions};
+pub use events::{Activity, MAX_LISTED_SUBAGENTS, StatusFeed};
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 pub use interfaces::{PairChoice, find_interface};
 pub use link::{
     HeadlessNode, LinkPhase, LinkStore, LinkWatch, LinkedControl, LinkedHubStatus, LinkedProcess,
-    LiveNodePolicy, NO_HUB_LINE, NO_NODES_LINE, NO_PAIRED_HUB_LINE, NODE_PAIR_LINE,
-    NODE_READY_LINE, NodeError, NodeLabel, NodeParts, NodePolicy, PolicySnapshot,
-    ProcessLinkStatus, SHELL_HISTORY_LINE, grant_tui, hub_lines, hub_status, invite_node,
-    node_lines, pair_hub, remove_hub, revoke_node,
+    LiveNodePolicy, MAIL_OFF, MailHubError, MailLink, NO_HUB_LINE, NO_NODES_LINE,
+    NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE, NODE_READY_LINE, NOT_A_SUBSCRIBE_TOKEN,
+    NOT_THE_HUB, NodeError, NodeLabel, NodeParts, NodePolicy, PolicySnapshot, ProcessLinkStatus,
+    SHELL_HISTORY_LINE, change_mail_token, create_mail_subscription, create_mail_token, grant_tui,
+    hub_lines, hub_reach, hub_status, invite_node, mail_command, mail_subscriptions, mail_tokens,
+    node_lines, pair_hub, pause_mail, remove_hub, remove_mail_subscription, revoke_mail_token,
+    revoke_node,
 };
 pub use projects::Projects;
 pub use removals::{Holders, HostClaim, IdleClose};
@@ -508,21 +521,35 @@ pub struct Server {
 /// its own that may send it requests that change something, and the
 /// `caudra connect` relay, `None` while the experiment is off, and how to
 /// reach it, from the environment when `None`, and where the server may push
-/// to the mobile apps, `None` while that experiment is off.
+/// to the mobile apps, `None` while that experiment is off. With `messaging`,
+/// it routes mail between linked processes too.
 #[derive(Default)]
 pub struct Access {
     pub allowed_hosts: Vec<Host<String>>,
     pub allowed_origins: Vec<String>,
     pub connect: Option<ConnectConfig>,
     pub connect_network: Option<RelayNetwork>,
+    pub messaging: Option<Messaging>,
     pub push: Option<PushConfig>,
     /// Pushes only to a push service on loopback whose certificate one of
     /// these authorities issued.
     #[cfg(test)]
     pub(crate) push_roots: Option<String>,
+    /// What asks a session's holder to let go of it for a take-over, in
+    /// place of the server's links.
+    #[cfg(test)]
+    pub(crate) releaser: Option<Arc<dyn Releaser>>,
     /// Where the accounts list reads from, in place of the providers' registry.
     #[cfg(test)]
     pub(crate) accounts: Option<Arc<dyn AccountSource>>,
+}
+
+/// Agent messaging, while that experiment is on: the server routes
+/// mail between the messaging sessions of the processes linked to it, its
+/// own `host`'s among them once that started.
+pub struct Messaging {
+    pub host: Option<PeerHost>,
+    pub config: MessagingConfig,
 }
 
 /// What the clients of one listener may hold: how long a connection lasts,
@@ -596,6 +623,12 @@ impl Server {
                 tracing::warn!(reason = %unavailable, "the server starts without linking");
                 print_warning(format_args!("{WARNING}{unavailable}"));
             });
+        if let (Ok(links), Some(messaging)) = (&links, &access.messaging) {
+            links.route_mail(&messaging.config);
+            if let Some(host) = &messaging.host {
+                links.host_mail(host);
+            }
+        }
         let links_at_stop = links.as_ref().ok().cloned();
         let connect = Arc::new(Connect::new(
             access.connect,
@@ -626,7 +659,13 @@ impl Server {
             .thread_name(THREAD_NAME)
             .enable_all()
             .build()?;
-        let take_overs = TakeOvers::new(status.terminals());
+        let releaser = links
+            .as_ref()
+            .ok()
+            .map(|links| Arc::clone(links) as Arc<dyn Releaser>);
+        #[cfg(test)]
+        let releaser = access.releaser.clone().or(releaser);
+        let take_overs = TakeOvers::new(releaser);
         let live = Arc::new(Live::new(
             status.clone(),
             links.as_ref().ok().cloned(),
@@ -704,8 +743,21 @@ impl Server {
                 feed: status,
             };
             links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
+            links.wake_agents(Arc::clone(&own_node), runtime.handle().clone());
+        }
+        let mail = links.as_ref().ok().and_then(|links| {
+            let router = links.mail_router()?;
+            Some(Arc::new(MailIngress::new(
+                state_dir.clone(),
+                router,
+                links.own_mail_node(),
+            )))
+        });
+        if let Some(mail) = &mail {
+            runtime.spawn(Arc::clone(mail).sweep_until(stop.clone()));
         }
         let router = routes::router(AppState {
+            mail,
             auth: Arc::clone(&auth),
             info,
             docs,

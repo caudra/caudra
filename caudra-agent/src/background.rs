@@ -6420,7 +6420,7 @@ mod tests {
                 .execute(&fixture.ctx)
                 .await;
             assert!(!result.is_error);
-            assert!(result.model_output.is_none());
+            assert_eq!(result.model_output.is_none(), details);
             let output = result.output.unwrap();
             let crate::ToolOutput::Tasks(cards) = &output else {
                 panic!("expected task cards")
@@ -6563,7 +6563,8 @@ mod tests {
                 .execute(&fixture.ctx)
                 .await;
             assert!(!result.is_error);
-            assert!(result.model_output.is_none());
+            let model: Value = serde_json::from_str(&result.model_output.unwrap()).unwrap();
+            assert_eq!(model["tasks"], json!([]));
             let output = result.output.unwrap();
             assert!(matches!(&output, ToolOutput::Tasks(cards) if cards.is_empty()));
             assert_eq!(

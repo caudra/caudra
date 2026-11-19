@@ -28,6 +28,21 @@ test("a completed sender-only prompt is accepted, and its first later echo repla
   expect(refused.entities[key]).toMatchObject({ local: "pending", text })
 })
 
+test("a peer's report or outcome names the commission it is about, and a plain prompt names none", () => {
+  const commission = "com_01m74j70wseejvse8rx38arjz7"
+  const reported = "msg_01m7n544gbeywrkpdz4j4s6c3c"
+  const plain = "msg_01m7n544gbeywrkpdz4j4s6c3d"
+  const chunk = (messageId: string, meta?: Record<string, unknown>): ChatEvent => ({
+    type: "update",
+    update: { sessionUpdate: "user_message_chunk", messageId, content: { type: "text", text: "Halfway there" }, ...(meta ? { _meta: meta } : {}) },
+  })
+
+  const session = reduce(emptySession(SESSION, DIR), [chunk(reported, { caudra: { peerCommission: commission } }), chunk(plain)])
+
+  expect(session.entities[`user:${reported}`]).toMatchObject({ role: "user", commission })
+  expect(session.entities[`user:${plain}`]).not.toHaveProperty("commission")
+})
+
 test("a refused answer reopens the pending card and shows why until its native answer arrives", () => {
   const ask: Ask = { kind: "permission", requestId: REQUEST, toolCall: { toolCallId: "tool" }, options: [], replaced: false }
   const answered = reduce(emptySession(SESSION, DIR), [{ type: "ask", ask }, { type: "ask-settled", requestId: REQUEST }])

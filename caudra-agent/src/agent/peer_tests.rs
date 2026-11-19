@@ -7,13 +7,16 @@ mod peer_tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use caudra_config::decisions::FeatureMode;
     use caudra_config::{
-        Effect, Feature, FeatureFlags, InboundPolicy, PermissionRule, PermissionsConfig, ToolKey,
+        Effect, Feature, FeatureFlags, InboundPolicy, MessagingConfig, PermissionRule,
+        PermissionsConfig, ToolKey,
     };
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AutopilotMessageKind, CacheKey, HistoryItem, HistoryItemKind, Message, Model, ModelInfo,
-        PeerAudience, PeerMessageOrigin, ProviderEvent, RequestOptions, StopReason, StreamResponse,
+        PeerAudience, PeerMessageOrigin, PeerScreening, PeerScreeningKind, PeerThread,
+        ProviderEvent, RequestOptions, StopReason, StreamResponse,
     };
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::{PermissionMode, TitleSource};
@@ -30,7 +33,11 @@ mod peer_tests {
         tool_use_response,
     };
     use crate::autopilot::AutopilotHandle;
-    use crate::peers::{PeerDescriptor, PeerHost, PeerSession, SendReceipt};
+    use crate::peers::screening_testing::{FLAGGED, screening, source};
+    use crate::peers::{
+        PeerDecision, PeerDescriptor, PeerHost, PeerSession, ScreenerSource, SendReceipt,
+        WorkSource,
+    };
     use crate::permissions::{
         PermissionAnswer, PermissionLifetime, PermissionManager, PermissionRisk,
         StructuredPermissionEffect,
@@ -58,7 +65,6 @@ mod peer_tests {
     const PEER_SECOND_TURN: &str = "Preserve the review tail.";
     const PEER_ONE_TURN: u32 = 1;
     const PEER_QUEUED: &str = "queued";
-    const PEER_HELD: &str = "held";
     const PEER_REFUSED: &str = "refused";
     const PEER_MISSING: &str = "the isolated host must discover its live recipient";
     const PEER_PENDING: &str = "an unconsumed peer message must remain claimable";
@@ -83,10 +89,17 @@ mod peer_tests {
         target: String,
         reply_target: String,
         reply_to: String,
+        /// Where the sender's messages sit: one past the message it took in.
+        thread: Box<PeerThread>,
     }
 
     impl PeerFixture {
         async fn new() -> Self {
+            Self::screening_with(None).await
+        }
+
+        /// A fixture whose receiver screens what it receives through `screener`.
+        async fn screening_with(screener: Option<ScreenerSource>) -> Self {
             let directory = Builder::new()
                 .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
                 .tempdir()
@@ -104,7 +117,17 @@ mod peer_tests {
                 busy: false,
             };
             let sender = host.register(descriptor(PEER_SENDER)).unwrap();
-            let receiver = host.register(descriptor(PEER_RECEIVER)).unwrap();
+            let receiver = match screener {
+                Some(screener) => host.register_screened(
+                    descriptor(PEER_RECEIVER),
+                    &MessagingConfig::default(),
+                    None,
+                    None,
+                    screener,
+                ),
+                None => host.register(descriptor(PEER_RECEIVER)),
+            }
+            .unwrap();
             let target = sender
                 .list_named()
                 .await
@@ -135,6 +158,15 @@ mod peer_tests {
                 .message_id
                 .clone();
             assert_eq!(reply_to, earlier.message_id);
+            let earlier_thread = claim.messages()[0]
+                .peer_event
+                .as_ref()
+                .and_then(|origin| origin.thread.clone())
+                .unwrap();
+            let thread = Box::new(PeerThread {
+                hop: earlier_thread.hop + 1,
+                ..*earlier_thread
+            });
             claim.commit();
             Self {
                 directory,
@@ -143,6 +175,7 @@ mod peer_tests {
                 target,
                 reply_target,
                 reply_to,
+                thread,
             }
         }
 
@@ -174,8 +207,17 @@ mod peer_tests {
                 reply_target: self.reply_target.clone(),
                 reply_to,
                 external: false,
+                ingress: false,
                 automation: None,
                 assignment: None,
+                sender_machine: None,
+                delivery: None,
+                thread: Some(self.thread.clone()),
+                commission: None,
+                screening: Some(Box::new(PeerScreening {
+                    kind: PeerScreeningKind::NotScreened,
+                    details: Vec::new(),
+                })),
             }
         }
 
@@ -195,7 +237,7 @@ mod peer_tests {
             agent.peers = Some(self.sender.clone());
             agent.session_id = Some(self.sender.session_id().into());
             agent.host_cwd = None;
-            agent.config.features = FeatureFlags::NONE.with(Feature::CrossSessionMessaging);
+            agent.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
             agent.tool_filter = ToolFilter::Only(vec![SEND_NAME.into()]);
             agent.permissions = Arc::new(PermissionManager::new_nonpersistent(
                 PermissionsConfig {
@@ -275,10 +317,10 @@ mod peer_tests {
         });
     }
 
-    /// YOLO answers for the plan too, so the send goes out unreviewed. A
-    /// standing deny still refuses it, and the receiver's own policy still
-    /// holds a message from a YOLO session.
-    #[test_case(Effect::Allow, Some(PEER_HELD); "sends_without_review")]
+    /// YOLO answers for the plan too, so the send goes out unreviewed and
+    /// the receiver's `auto` policy delivers it. A standing deny still
+    /// refuses it.
+    #[test_case(Effect::Allow, Some(PEER_QUEUED); "sends_without_review")]
     #[test_case(Effect::Deny, None; "preserves_deny")]
     fn peer_plan_dispatch_under_yolo_skips_review(effect: Effect, status: Option<&str>) {
         smol::block_on(async {
@@ -317,7 +359,7 @@ mod peer_tests {
             };
             assert_eq!(sent, status);
             assert_eq!(done.is_error, status.is_none());
-            assert!(fixture.receiver.claim().is_none());
+            assert_eq!(fixture.receiver.claim().is_some(), status.is_some());
         });
     }
 
@@ -399,7 +441,7 @@ mod peer_tests {
             agent.peers = Some(fixture.sender.clone());
             agent.session_id = Some(fixture.sender.session_id().into());
             agent.host_cwd = None;
-            agent.config.features = FeatureFlags::NONE.with(Feature::CrossSessionMessaging);
+            agent.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
             agent.tool_filter = ToolFilter::Only(vec![LIST_NAME.into()]);
             native::register(&agent.registry, agent.config.features).unwrap();
             agent.tools = json!([{"name": LIST_NAME, "input_schema": ListSessions.schema()}]);
@@ -412,7 +454,7 @@ mod peer_tests {
                 })
                 .expect(PEER_TOOL_RESULT);
             assert!(!done.is_error, "{}", done.output.as_text());
-            let ToolOutput::Peers(PeerOutput::Sessions { sessions }) = &done.output else {
+            let ToolOutput::Peers(PeerOutput::Sessions { sessions, .. }) = &done.output else {
                 panic!("{PEER_TOOL_RESULT}");
             };
             assert_eq!(sessions.len(), 1);
@@ -430,6 +472,88 @@ mod peer_tests {
             message: String::new(),
             ..default_input()
         }
+    }
+
+    #[test_case(FeatureMode::Advise, false, true; "advise_taints_on_delivery")]
+    #[test_case(FeatureMode::Enforce, true, true; "owner_release_taints")]
+    #[test_case(FeatureMode::Enforce, false, false; "a_hold_never_taints")]
+    #[test_case(FeatureMode::Shadow, false, false; "shadow_never_taints")]
+    fn flagged_peer_mail_taints_the_session_once_the_model_reads_it(
+        mode: FeatureMode,
+        release: bool,
+        tainted: bool,
+    ) {
+        smol::block_on(async {
+            let engine_directory = TempDir::new().unwrap();
+            let held = usize::from(mode == FeatureMode::Enforce && !release);
+            let (decisions, _) = screening(engine_directory.path(), Some(mode), FLAGGED);
+            let fixture = PeerFixture::screening_with(Some(source(&decisions))).await;
+            fixture.queue(PEER_ATTACK).await;
+            fixture.receiver.screened().await;
+            if release {
+                let held = fixture.receiver.held();
+                let review = fixture.receiver.review_held(&held[0].message_id).unwrap();
+                fixture
+                    .receiver
+                    .decide_held(&review.token, PeerDecision::Approve)
+                    .unwrap();
+            }
+            let mut history = History::default();
+            let (mut agent, _events) = make_agent(
+                MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+                &mut history,
+            );
+            fixture.bind(&mut agent);
+            agent.permissions.set_decisions(Some(decisions.clone()));
+            assert_eq!(
+                agent.run(default_input()).await.unwrap(),
+                DoneReason::EndTurn
+            );
+            assert_eq!(decisions.is_tainted(), tainted);
+            assert_eq!(fixture.receiver.held_count(), held);
+        });
+    }
+
+    #[test_case(FeatureMode::Advise, true, true; "advise_offers_and_taints")]
+    #[test_case(FeatureMode::Enforce, false, false; "enforce_parks_without_taint")]
+    #[test_case(FeatureMode::Shadow, true, false; "shadow_never_taints")]
+    fn flagged_group_work_taints_the_session_once_the_model_reads_it(
+        mode: FeatureMode,
+        offered: bool,
+        tainted: bool,
+    ) {
+        smol::block_on(async {
+            let engine_directory = TempDir::new().unwrap();
+            let (decisions, _) = screening(engine_directory.path(), Some(mode), FLAGGED);
+            let group = WorkSource::new().await;
+            let worker = group.screened_member(&decisions);
+            group.publish().await;
+            worker.acquire_work().await.unwrap();
+            worker.screened().await;
+            let provider = MockProvider::new(vec![
+                text_response(StopReason::EndTurn),
+                text_response(StopReason::EndTurn),
+            ]);
+            let requests = Arc::clone(&provider.captured_messages);
+            let mut history = History::default();
+            let (mut agent, _events) = make_agent(provider, &mut history);
+            agent.peers = Some(worker.clone());
+            agent.config.generate_titles = false;
+            agent.permissions.set_decisions(Some(decisions.clone()));
+            assert_eq!(
+                agent.run(default_input()).await.unwrap(),
+                DoneReason::EndTurn
+            );
+            drop(agent);
+            let read = requests.lock().unwrap().iter().flatten().any(|message| {
+                message
+                    .peer_event
+                    .as_ref()
+                    .is_some_and(|origin| origin.screening.is_some())
+            });
+            assert_eq!(read, offered);
+            assert_eq!(decisions.is_tainted(), tainted);
+        });
     }
 
     #[test_case(InboundPolicy::Auto, true; "queued_human_input")]
@@ -807,7 +931,7 @@ mod peer_tests {
                 let mut agent = agent.with_peer_checkpoint();
                 assert_eq!(agent.run(peer_input()).await.unwrap(), DoneReason::EndTurn);
                 assert!(!agent.inject_peer_messages());
-                fixture.receiver.checkpoint(&[]);
+                fixture.receiver.checkpoint(&[], &[]);
                 assert!(!agent.inject_peer_messages());
                 assert!(!fixture.receiver.has_pending());
                 assert_eq!(
@@ -839,7 +963,7 @@ mod peer_tests {
                 })
                 .collect();
             assert_eq!(saved_origins, [&origin]);
-            fixture.receiver.checkpoint(&saved);
+            fixture.receiver.checkpoint(&saved, &[]);
             assert!(fixture.receiver.claim().is_none());
             assert_eq!(fixture.queue(text).await, origin);
             assert!(fixture.receiver.claim().is_none());

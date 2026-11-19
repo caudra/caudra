@@ -46,7 +46,7 @@ Labels are partial evidence, not a complete evaluation dataset. Tool-search actu
 
 ## caudra message
 
-Send and read [cross-session messages](/docs/messaging/#messages-from-scripts) from scripts without starting an agent. This experimental command needs `experimental.cross_session_messaging` and runs on Linux and macOS:
+Send and read [agent messages](/docs/messaging/#messages-from-scripts) from scripts without starting an agent. This experimental command needs `experimental.agent_messaging`, except for [`check`](#check-the-setup):
 
 ```bash
 caudra message publish --topic ci.failures "Build 1042 failed"
@@ -55,6 +55,8 @@ caudra message send --to @ci-watcher < report.txt
 caudra message log --topic 'ci.*' --limit 50 --json
 ```
 
+Every subcommand runs on the [hub](/docs/messaging/#the-hub) that holds this machine's mail. That is the `caudra serve` running on this machine, unless `[link] mail_hub` names a paired hub. Otherwise the command opens a link of its own to the paired hub that `mail_hub` names, or to the only paired hub. Without a hub, it fails with `Messaging needs a running hub`. With several paired hubs, no local server, and no `mail_hub`, it fails and names the key to set.
+
 `publish` sends to the live sessions subscribed to one concrete topic. `broadcast` sends to the live sessions that opted in to broadcasts. Both reach at most `max_fanout` sessions, and the receipt counts the rest as skipped. `send` sends to the live session that holds a [messaging name](/docs/messaging/#messaging-names), given with or without its `@`. The text is the last argument. Without it, the command reads stdin, which must not be a terminal. The text must be UTF-8 within 32 KiB, and one trailing line ending on stdin is dropped.
 
 | Flag | Description |
@@ -62,7 +64,7 @@ caudra message log --topic 'ci.*' --limit 50 --json
 | `--from <LABEL>` | The sender name recipients see, `script` by default. Rate limits and duplicate checks count each label as one sender |
 | `--json` | Print the receipt as one JSON object |
 
-Each send prints a receipt with one line per recipient and its [delivery status](/docs/messaging/#delivery-receipts-and-lifetime). `publish` and `broadcast` exit 0 once the message is recorded, even when no live session receives it. A recorded topic message remains available for catch-up. `send` exits 1 unless the recipient queued or held the message. Usage errors exit 2. Other failures exit 1, such as a disabled experiment, an unknown name, or a history that cannot record the message.
+Each send prints a receipt with one line per recipient and its [delivery status](/docs/messaging/#delivery-receipts-and-lifetime). `publish` and `broadcast` exit 0 once the message is recorded, even when no live session receives it. A recorded topic message remains available for catch-up. `send` exits 1 unless the recipient queued or held the message. Usage errors exit 2. Other failures exit 1, such as a disabled experiment, no hub, an unknown name, or a history that cannot record the message.
 
 `log` prints recorded messages oldest first, the newest 20 by default:
 
@@ -74,7 +76,7 @@ Each send prints a receipt with one line per recipient and its [delivery status]
 | `-n`, `--limit <COUNT>` | How many of the newest messages to print, from 1 to 1000 |
 | `--json` | One JSON object per message with `seq`, `message_id`, `sent_ms`, `kind`, `topic`, `sender`, `text`, `reply_to`, and `recipients` |
 
-The filters cannot be combined. Without one, `log` prints messages of every kind, direct messages included. JSON output leaves out session ids. `caudra message` uses this machine's persistent storage, so it rejects `--ephemeral` and remote Workcell selectors.
+The filters cannot be combined. Without one, `log` prints messages of every kind, direct messages included. `log`, `group`, and `work` read the hub's history. JSON output leaves out session ids. `caudra message` rejects `--ephemeral` and remote Workcell selectors.
 
 A topic publication that feeds [consumer groups](/docs/messaging/#consumer-groups) also lists the work item it queued for each group. Its `--json` receipt holds them in `queued`.
 
@@ -110,6 +112,138 @@ caudra message work retry bright-calm-river
 | `--json` | One JSON object per group or work item, without session ids |
 
 A state is one of `pending`, `leased`, `pausing`, `paused`, `completed`, `failed`, or `cancelled`. `work retry` warns on stderr when the item already ran, because its earlier attempts may have had effects. A refused change, such as deleting a group with unfinished work, exits 1 with the reason.
+
+### Ingress tokens from the shell
+
+`caudra message tokens` manages the ingress tokens that let a webhook post messages to the hub. Tokens live on the hub, so these commands need `caudra serve` running on this machine with messaging on. On a machine without one, they fail and say to run the command on the hub's machine:
+
+```bash
+caudra message tokens create --label home-assistant --to @house-agent --topic 'home.*'
+caudra message tokens list
+caudra message tokens change mtk_01m74j70wseejvse8rx38arjz7 --policy accept
+caudra message tokens revoke mtk_01m74j70wseejvse8rx38arjz7
+```
+
+| Command | Action |
+|---|---|
+| `tokens list` | Show every token with its label, policy, scopes, limits, and last use. It never shows a secret |
+| `tokens create --label <LABEL>` | Create a token and print its secret once |
+| `tokens change <ID>` | Change the label, scopes, policy, or limits given. `--to` or `--topic` replaces every scope |
+| `tokens revoke <ID>` | Refuse the token's requests from then on. Messages it already sent stay queued |
+
+| Flag | Description |
+|------|-------------|
+| `--label <LABEL>` | The sender name recipients see for the token's messages |
+| `--to <NAME>` | A messaging name the token may send to. Repeat for more |
+| `--topic <PATTERN>` | A topic pattern the token may publish to. Repeat for more |
+| `--policy <hold\|accept>` | `hold`, the default, holds every message for review. `accept` lets each recipient's inbound policy decide |
+| `--rate <N>` | Requests a minute, 60 by default |
+| `--daily-messages <N>` | Messages a day, 1,000 by default |
+| `--daily-bytes <BYTES>` | Message bytes a day, 32 MiB by default |
+| `--daily-usd <USD>` | US dollars at list price that the agent turns the token's messages start may spend a day. No limit by default |
+| `--signed` | With `create`, also require an HMAC signature on each request, made with a signing key printed once |
+| `--subscribe` | With `create`, make a token that only [streams the hub's events](/docs/messaging/#stream-events-to-a-program) and can never send. It takes no `--to`, `--topic`, or `--signed` |
+| `--json` | Print each token as one JSON object. With `create`, the object holds the secret and any signing key |
+
+`create` prints the secret, and with `--signed` the signing key, only this once, and warns on stderr to store them. The hub keeps only a hash of the secret, so a lost secret means a new token. A token's message reaches the recipient from `<LABEL> (webhook)`, with no reply target.
+
+### Event subscriptions from the shell
+
+`caudra message subscriptions` manages the subscriptions through which a subscribe token [streams the hub's events](/docs/messaging/#stream-events-to-a-program). Like tokens, they live on the hub and need `caudra serve` running on this machine with messaging on:
+
+```bash
+caudra message subscriptions create mtk_01m74j70wseejvse8rx38arjz7 --kind held --kind undelivered
+caudra message subscriptions list mtk_01m74j70wseejvse8rx38arjz7
+caudra message subscriptions remove mtk_01m74j70wseejvse8rx38arjz7 sub_01m74j70wseejvse8rx38arjz7
+```
+
+| Command | Action |
+|---|---|
+| `subscriptions list <TOKEN>` | Show the token's subscriptions with their filters, the newest acknowledged event, and the generation of the latest stream |
+| `subscriptions create <TOKEN>` | Open a subscription that starts after the newest event. A token holds at most 4 |
+| `subscriptions remove <TOKEN> <ID>` | Remove the subscription, which ends its stream and drops its acknowledgement |
+
+| Flag | Description |
+|------|-------------|
+| `--kind <KIND>` | With `create`, only events of this kind: `commission`, `commission_note`, `topic`, `held`, or `undelivered`. Repeat for more |
+| `--topic <PATTERN>` | With `create`, only events on topics this pattern matches. Repeat for more |
+| `--agent <AGENT>` | With `create`, only events about this agent, by id or messaging name. Repeat for more. With `--topic`, an event that matches either passes |
+| `--json` | Print each subscription as one JSON object |
+
+A refused command, such as a subscription for a token that can send, exits 1 with the reason.
+
+### Pause the hub
+
+`caudra message pause` stops the hub of this machine's server from delivering queued mail and waking agents. It keeps queueing what arrives. `caudra message resume` delivers what waited. Both need `caudra serve` running on this machine with messaging on.
+
+### Check the setup
+
+`caudra message check` checks what messaging needs on this machine and prints one line for each check, starting with `ok`, `note`, `warning`, or `error`. A line that fails says how to fix it. It exits 1 when any line is an error, else 0. Unlike the other subcommands, it runs with `experimental.agent_messaging` off. [Check your setup](/docs/messaging/#check-your-setup) lists what it checks:
+
+```bash
+caudra message check
+```
+
+## caudra agents
+
+`caudra agents` manages the hub's [persistent agents](/docs/messaging/#persistent-agents), which wake on mail into a conversation of their own. Agents live on the hub, so these commands need `caudra serve` running on this machine with messaging on. Name an agent by its id or its messaging name:
+
+```bash
+caudra agents create --alias release --cwd /home/me/src/app --inbound hold
+caudra agents list
+caudra agents edit release --model anthropic/claude-opus-5-5 --per-hour 20
+caudra agents pause release
+caudra agents retire release
+caudra agents reclaim release --old agt_01m7c3q9v0e5k8s2t4w6y8z0ab --new agt_01m7d8f2h4j6k8m0n2p4r6t8vw
+```
+
+| Command | Action |
+|---|---|
+| `list` | Show the agents that are not retired |
+| `show <AGENT>` | Show one agent, its definition, and its conversation |
+| `create --cwd <DIR>` | Create an agent that works in `DIR`, an absolute path on its machine |
+| `edit <AGENT>` | Change the current definition. With `--revision <N>`, change revision `N` and fail when another change replaced it |
+| `pause <AGENT>` | Stop waking the agent. Mail to it queues |
+| `resume <AGENT>` | Wake the agent again for the mail queued meanwhile |
+| `retire <AGENT>` | Retire the agent for good. Its messaging name then refuses mail |
+| `reclaim <NAME> --old <ID> --new <ID>` | Give a retired name to another agent. Senders must then add the new agent's id, as `@name#agt_…` |
+
+| Flag | Description |
+|------|-------------|
+| `--alias <NAME>` | With `create`, the messaging name the agent answers to. An agent created without one can reclaim a retired name later |
+| `--node <NODE>` | With `create`, the paired node the agent runs on, as `caudra serve nodes list` prints it. The hub's own machine by default |
+| `--cwd <DIR>` | The absolute directory the agent works in |
+| `--model <SPEC>` | The model a new conversation runs on. The node's default when unset. `edit --default-model` clears it |
+| `--profile <PROFILE>` | The [system prompt profile](/docs/system-prompts/) a new conversation opens with. `edit --default-profile` clears it |
+| `--inbound <accept\|auto\|hold\|refuse>` | The agent's [inbound policy](/docs/permissions/#cross-session-messages), `auto` by default |
+| `--ceiling <ask\|auto\|yolo>` | The most permissive permission mode the agent's conversation may run in, `ask` by default |
+| `--max-concurrent <N>` | Wakes that may run at once, 1 by default |
+| `--per-hour <N>` | Wakes an hour may start, 60 by default |
+| `--disabled` | With `create`, keep the agent from waking until `edit --enable` |
+| `--enable`, `--disable` | With `edit`, let the agent wake, or keep it from waking while its mail queues |
+| `--json` | Print each agent as one JSON object |
+
+## caudra commissions
+
+`caudra commissions` reads and acts on the hub's [commissions](/docs/messaging/#commissions) as you, never as an agent. Commissions live on the hub, so these commands need `caudra serve` running on this machine with messaging on:
+
+```bash
+caudra commissions list --awaiting-approval
+caudra commissions show com_01m74j70wseejvse8rx38arjz7
+caudra commissions approve com_01m74j70wseejvse8rx38arjz7
+caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first" --interrupt
+```
+
+| Command | Action |
+|---|---|
+| `list` | Show commissions, newest request first, the newest 20 by default. `--state`, `--awaiting-approval`, and `--agent` filter them, and `-n` prints up to 200 |
+| `show <ID>` | Show one commission, the text of its request, and its latest notes |
+| `approve <ID>` | Approve a request that waits for your approval. The assignee still accepts it |
+| `reject <ID> --reason <TEXT>` | Reject a request that waits for your approval. Its requester reads why |
+| `guide <ID> <TEXT>` | Send the assignee of an accepted or running commission your [guidance](/docs/messaging/#guidance). With `--interrupt`, also stop the step it works on |
+| `cancel <ID> --reason <TEXT>` | Cancel an unfinished commission, which stops the assignee's work on it. Its requester reads why |
+
+`approve`, `reject`, `guide`, and `cancel` act on the current revision, or on the one `--revision <N>` names, and fail when another change replaced it. `--json` prints each commission as one JSON object.
 
 ## Flags by run path
 
@@ -164,10 +298,10 @@ A state is one of `pending`, `leased`, `pausing`, `paused`, `completed`, `failed
 | `--exit-on-done` | Exit when the agent finishes (TUI automation wrappers) |
 | `--link <HUB>` | Link this TUI only to the paired hubs named by ID or label (repeatable). Overrides `[link] hubs`, leaving `auto_local` unchanged. Needs `experimental.serve`. See [Link a TUI](/docs/serve/#link-a-tui) |
 | `--attach <NODE/SESSION>` | Open the session another node runs in a remote tab (repeatable). Needs `experimental.serve` and a link to a hub that reaches the node. An update restart reopens your local tabs only, so attach remote sessions again with `/attach`. See [Attach a TUI to a session](/docs/serve/#attach-a-tui-to-a-session) |
-| `--name <NAME>` | Give the initial TUI session this [messaging name](/docs/messaging/#messaging-names) instead of a generated one. Needs `experimental.cross_session_messaging` |
-| `--topic <PATTERN>` | Subscribe the initial TUI session to a [topic pattern](/docs/messaging/#topics-and-broadcasts), in addition to its saved ones (repeatable). Needs `experimental.cross_session_messaging` |
-| `--receive-broadcasts` | Opt the initial TUI session in to [broadcasts](/docs/messaging/#topics-and-broadcasts). Needs `experimental.cross_session_messaging` |
-| `--group <GROUP>` | Let the initial TUI session take work from an existing [consumer group](/docs/messaging/#consumer-groups), in addition to its saved memberships (repeatable). Startup fails when the group does not exist. Needs `experimental.cross_session_messaging` |
+| `--name <NAME>` | Give the initial TUI session this [messaging name](/docs/messaging/#messaging-names) instead of a generated one. Needs `experimental.agent_messaging` |
+| `--topic <PATTERN>` | Subscribe the initial TUI session to a [topic pattern](/docs/messaging/#topics-and-broadcasts), in addition to its saved ones (repeatable). Needs `experimental.agent_messaging` |
+| `--receive-broadcasts` | Opt the initial TUI session in to [broadcasts](/docs/messaging/#topics-and-broadcasts). Needs `experimental.agent_messaging` |
+| `--group <GROUP>` | Let the initial TUI session take work from an existing [consumer group](/docs/messaging/#consumer-groups), in addition to its saved memberships (repeatable). Startup fails when the group does not exist. Needs `experimental.agent_messaging` |
 | `--automation <NAME[=JSON\|@FILE]>` | Arm an [automation](/docs/automations/#arm-one) in the initial TUI session (repeatable, once per name). `NAME=JSON` gives its args as a JSON object, and `NAME=@FILE` reads the object from a file. Without args, the stored args or the defaults apply. SDK hosts arm with the [`automation_arm` control](/docs/headless/#arming) instead. Needs `experimental.automations` |
 | `--autopilot` | Engage [autopilot](/docs/autopilot/) in the session Caudra starts with. With `-p`, a `/goal <condition>` prompt becomes the goal autopilot owns. `/reload` and `/cd` keep the engagement and its budget. Refused by `caudra acp` |
 | `--allowed-tools <LIST>` | Comma-separated allow list (PascalCase or snake_case) |

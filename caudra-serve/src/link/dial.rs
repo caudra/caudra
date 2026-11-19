@@ -5,6 +5,8 @@
 //! dialed again, however often it fails. A refusal of the node's own link
 //! storage ends every dial at once, since waiting never clears it.
 
+#[cfg(unix)]
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 #[cfg(unix)]
@@ -15,7 +17,10 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
+use caudra_config::LinkService;
 use caudra_link::control::{Counter, Hello, Message, ProcessKind};
+#[cfg(unix)]
+use caudra_link::control::{LOCAL_CONTROL_SERVICE, Policy};
 use caudra_link::identity::random_id;
 use caudra_link::transport::WebSocketTransport;
 use caudra_link::{
@@ -29,8 +34,11 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+#[cfg(unix)]
+use super::channels::serve_control;
 use super::channels::{Served, serve_link};
 use super::controls::{LinkActivity, LinkPhase};
+use super::mail::NodeMail;
 use super::policy::LiveNodePolicy;
 use super::{blocking, now_ms};
 use crate::print_line;
@@ -177,6 +185,18 @@ pub(crate) enum Hub {
     Local(PathBuf),
 }
 
+impl Hub {
+    /// Whether it serves the state this process shares, so it may ask Moves
+    /// of the sessions the process holds.
+    fn shares_state(&self) -> bool {
+        match self {
+            Self::Paired { .. } => false,
+            #[cfg(unix)]
+            Self::Local(_) => true,
+        }
+    }
+}
+
 impl fmt::Display for Hub {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -229,11 +249,13 @@ pub(crate) struct Dialer {
     pub activity: LinkActivity,
     /// What it serves each hub, made anew for every link.
     pub served: Box<dyn Fn() -> Served + Send + Sync>,
+    /// How its messaging sessions reach the hub that holds their mail.
+    pub mail: Option<NodeMail>,
     pub stop: CancellationToken,
 }
 
 /// One try at linking, and what it came to.
-enum Tried {
+pub(super) enum Tried {
     Linked(Box<Session>),
     /// The hub's pin went, no longer allows a link, or the hub said it
     /// revoked the node.
@@ -263,7 +285,7 @@ impl Dialer {
             let admitted = self.policy.snapshot().revision;
             self.activity.phase(&hub, LinkPhase::Connecting);
             let tried = tokio::select! {
-                tried = self.try_link(&hub) => tried?,
+                tried = dial(&self.store, &hub) => tried?,
                 () = self.stop.cancelled() => return Ok(HubEnd::Stopped),
                 () = self.policy.disabled_since(admitted) => continue,
             };
@@ -313,94 +335,6 @@ impl Dialer {
         }
     }
 
-    /// Dials `hub` once. Fails only when the node's link storage refuses.
-    async fn try_link(&self, hub: &Hub) -> Result<Tried, LinkError> {
-        let session = match hub {
-            Hub::Paired { id, .. } => {
-                let pin = match self.store.load_pin(id).await {
-                    Ok(Some(pin)) => pin,
-                    Ok(None) => return Ok(Tried::Ended(HubEnd::Removed)),
-                    Err(error) => return unreachable(error),
-                };
-                if pin.authorize(now_ms()).is_err() {
-                    return Ok(Tried::Ended(HubEnd::Revoked));
-                }
-                let mut result = Err(LinkError::Closed(CloseCode::LinkLost));
-                for address in dial_order(&pin) {
-                    let connect = async {
-                        let url = Url::parse(&address.url).map_err(|_| LinkError::Invitation)?;
-                        WebSocketTransport.dial_address(&url, &address.kind).await
-                    };
-                    let deadline = if address.kind == AddressKind::Connect {
-                        HANDSHAKE_DEADLINE
-                    } else {
-                        DIRECT_CONNECT_TIMEOUT
-                    };
-                    let dialed = time::timeout(deadline, connect)
-                        .await
-                        .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)));
-                    result = match dialed {
-                        Ok(frames) => {
-                            Session::reconnect(
-                                frames,
-                                &self.store.identity,
-                                &*self.store,
-                                id,
-                                now_ms(),
-                            )
-                            .await
-                        }
-                        Err(error) => Err(error),
-                    };
-                    match &result {
-                        Ok(_) => {
-                            let mut current = match self.store.load_pin(id).await {
-                                Ok(Some(current)) => current,
-                                Ok(None) => return Ok(Tried::Ended(HubEnd::Removed)),
-                                Err(error) => return unreachable(error),
-                            };
-                            if current.url != address.url || current.url_kind != address.kind {
-                                current.url = address.url;
-                                current.url_kind = address.kind;
-                                if let Err(error) = self.store.save_pin(&current).await {
-                                    return unreachable(error);
-                                }
-                            }
-                            break;
-                        }
-                        Err(error)
-                            if error.is_storage_refusal()
-                                || matches!(error, LinkError::Closed(CloseCode::Revoked)) =>
-                        {
-                            break;
-                        }
-                        Err(_) => {}
-                    }
-                }
-                result
-            }
-            #[cfg(unix)]
-            Hub::Local(path) => {
-                let frames = match socket::dial(path).await {
-                    Ok(frames) => frames,
-                    Err(error) => return unreachable(error),
-                };
-                Session::local(frames, &self.store.identity, true).await
-            }
-        };
-        match (session, hub) {
-            (Ok(session), _) => Ok(Tried::Linked(Box::new(session))),
-            (Err(LinkError::Closed(CloseCode::Revoked)), Hub::Paired { id, .. }) => {
-                self.revoked(id).await.map(Tried::Ended)
-            }
-            (Err(error), _) if error.is_storage_refusal() => Err(error),
-            (Err(error), _) => {
-                tracing::debug!(%hub, %error, "a hub dropped the handshake");
-                Ok(Tried::Unreachable(error))
-            }
-        }
-    }
-
     /// Serves `hub` over `session` until the link drops, then `None`, or
     /// until the node stops, the hub's pin goes, or the hub closes the link
     /// because it revoked the node.
@@ -430,7 +364,21 @@ impl Dialer {
         };
         let mut driven = tokio::spawn(driver);
         let _opened = self.activity.linked(hub, link.clone());
-        let served = (self.served)();
+        let mailing = self
+            .mail
+            .as_ref()
+            .filter(|_| {
+                self.policy
+                    .snapshot()
+                    .policy
+                    .services
+                    .contains(&LinkService::Mail)
+            })
+            .and_then(|mail| mail.open(hub, &link, self.hello.instance.to_string()));
+        let mut served = (self.served)();
+        if !hub.shares_state() {
+            served.moves.releases = None;
+        }
         let mut serving = tokio::spawn({
             let link = link.clone();
             let policy = self.policy.clone();
@@ -452,7 +400,7 @@ impl Dialer {
         let end = tokio::select! {
             ended = &mut driven => match (ended, hub) {
                 (Ok(Err(LinkError::Closed(CloseCode::Revoked))), Hub::Paired { id, .. }) => {
-                    self.revoked(id).await.map(Some)
+                    revoked(&self.store, id).await.map(Some)
                 }
                 _ => Ok(None),
             },
@@ -474,6 +422,9 @@ impl Dialer {
             let _ = driven.await;
         }
         serving.abort();
+        if let Some(mailing) = mailing {
+            mailing.abort();
+        }
         end
     }
 
@@ -497,18 +448,203 @@ impl Dialer {
         }
     }
 
-    /// Notes hub `id` as revoked here, off the runtime's workers, so the
-    /// node never dials it again and `caudra link status` says so. Fails
-    /// only when the node's link storage refuses: the link ends either way.
-    async fn revoked(&self, id: &str) -> Result<HubEnd, LinkError> {
-        let (store, hub) = (Arc::clone(&self.store), id.to_owned());
-        match blocking(move || store.revoke(&hub)).await.flatten() {
-            Err(error) if error.is_storage_refusal() => return Err(error),
-            Err(error) => tracing::warn!(hub = id, %error, "could not note a hub as revoked"),
-            Ok(()) => {}
+    /// Keeps a local-control link to the server whose socket is at `path`,
+    /// which shares this process's state, while no normal link to it may
+    /// open: always, unless `normal` says the process links to it, and then
+    /// while linking is off. Dials again with backoff while no server
+    /// answers, and never starts one.
+    #[cfg(unix)]
+    pub(crate) async fn control(self: Arc<Self>, path: PathBuf, normal: bool) {
+        let resumed = || async {
+            if normal {
+                self.policy.enabled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let mut backoff = Backoff::default();
+        let mut epoch = 0;
+        loop {
+            if normal {
+                tokio::select! {
+                    () = self.policy.disabled() => {}
+                    () = self.stop.cancelled() => return,
+                }
+            }
+            epoch += 1;
+            let linked = tokio::select! {
+                linked = self.serve_control(&path, epoch) => linked,
+                () = self.stop.cancelled() => return,
+                () = resumed() => continue,
+            };
+            if linked {
+                backoff = Backoff::default();
+            }
+            tokio::select! {
+                () = time::sleep(backoff.next_wait()) => {}
+                () = self.stop.cancelled() => return,
+                () = resumed() => {}
+            }
         }
-        Ok(HubEnd::Revoked)
     }
+
+    /// Links to the server at `path` once over a local-control link, and
+    /// serves it until the link ends. Whether it linked.
+    #[cfg(unix)]
+    async fn serve_control(&self, path: &Path, epoch: u64) -> bool {
+        let session = match socket::dial(path).await {
+            Ok(frames) => Session::local(frames, &self.store.identity, true).await,
+            Err(error) => Err(error),
+        };
+        let session = match session {
+            Ok(session) => session,
+            Err(error) => {
+                tracing::debug!(%error, "no server of this state took a local-control link");
+                return false;
+            }
+        };
+        let options = LinkOptions {
+            addresses: Vec::new(),
+            hello: Hello {
+                policy: Policy {
+                    services: BTreeSet::from([LOCAL_CONTROL_SERVICE.to_owned()]),
+                    ..Policy::default()
+                },
+                ..self.hello.clone()
+            },
+            link_epoch: Counter(epoch),
+            authorize: Arc::new(|_| Ok(())),
+        };
+        let (link, driver) = match Link::start(session, options) {
+            Ok(started) => started,
+            Err(error) => {
+                tracing::warn!(%error, "a local-control link did not start");
+                return false;
+            }
+        };
+        let mut driven = tokio::spawn(driver);
+        let served = (self.served)();
+        tokio::select! {
+            _ = &mut driven => {}
+            error = serve_control(&link, &served) => {
+                tracing::debug!(%error, "stopped serving a local-control link");
+            }
+        }
+        if !driven.is_finished() {
+            link.close(CloseCode::Normal);
+            let _ = driven.await;
+        }
+        true
+    }
+}
+
+/// Dials `hub` once, the server of this state over its socket only once that
+/// server proves it runs as this user. Fails only when the node's link
+/// storage refuses.
+pub(super) async fn dial(store: &Arc<LinkStore>, hub: &Hub) -> Result<Tried, LinkError> {
+    match hub {
+        Hub::Paired { id, .. } => dial_paired(store, id).await,
+        #[cfg(unix)]
+        Hub::Local(path) => {
+            let session = match socket::dial(path).await {
+                Ok(frames) => Session::local(frames, &store.identity, true).await,
+                Err(error) => return unreachable(error),
+            };
+            handshaken(session, hub)
+        }
+    }
+}
+
+/// Dials paired hub `id` once, at each address it has in turn until one
+/// takes the handshake, and keeps that address as the one to dial first.
+/// Fails only when the node's link storage refuses.
+pub(super) async fn dial_paired(store: &Arc<LinkStore>, id: &str) -> Result<Tried, LinkError> {
+    let pin = match store.load_pin(id).await {
+        Ok(Some(pin)) => pin,
+        Ok(None) => return Ok(Tried::Ended(HubEnd::Removed)),
+        Err(error) => return unreachable(error),
+    };
+    if pin.authorize(now_ms()).is_err() {
+        return Ok(Tried::Ended(HubEnd::Revoked));
+    }
+    let mut result = Err(LinkError::Closed(CloseCode::LinkLost));
+    for address in dial_order(&pin) {
+        let connect = async {
+            let url = Url::parse(&address.url).map_err(|_| LinkError::Invitation)?;
+            WebSocketTransport.dial_address(&url, &address.kind).await
+        };
+        let deadline = if address.kind == AddressKind::Connect {
+            HANDSHAKE_DEADLINE
+        } else {
+            DIRECT_CONNECT_TIMEOUT
+        };
+        let dialed = time::timeout(deadline, connect)
+            .await
+            .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)));
+        result = match dialed {
+            Ok(frames) => Session::reconnect(frames, &store.identity, &**store, id, now_ms()).await,
+            Err(error) => Err(error),
+        };
+        match &result {
+            Ok(_) => {
+                let mut current = match store.load_pin(id).await {
+                    Ok(Some(current)) => current,
+                    Ok(None) => return Ok(Tried::Ended(HubEnd::Removed)),
+                    Err(error) => return unreachable(error),
+                };
+                if current.url != address.url || current.url_kind != address.kind {
+                    current.url = address.url;
+                    current.url_kind = address.kind;
+                    if let Err(error) = store.save_pin(&current).await {
+                        return unreachable(error);
+                    }
+                }
+                break;
+            }
+            Err(error)
+                if error.is_storage_refusal()
+                    || matches!(error, LinkError::Closed(CloseCode::Revoked)) =>
+            {
+                break;
+            }
+            Err(_) => {}
+        }
+    }
+    match result {
+        Err(LinkError::Closed(CloseCode::Revoked)) => revoked(store, id).await.map(Tried::Ended),
+        result => handshaken(
+            result,
+            &Hub::Paired {
+                id: id.to_owned(),
+                label: pin.label,
+            },
+        ),
+    }
+}
+
+/// What a handshake with `hub` came to.
+fn handshaken(session: Result<Session, LinkError>, hub: &Hub) -> Result<Tried, LinkError> {
+    match session {
+        Ok(session) => Ok(Tried::Linked(Box::new(session))),
+        Err(error) if error.is_storage_refusal() => Err(error),
+        Err(error) => {
+            tracing::debug!(%hub, %error, "a hub dropped the handshake");
+            Ok(Tried::Unreachable(error))
+        }
+    }
+}
+
+/// Notes hub `id` as revoked here, off the runtime's workers, so the node
+/// never dials it again and `caudra link status` says so. Fails only when
+/// the node's link storage refuses: the link ends either way.
+async fn revoked(store: &Arc<LinkStore>, id: &str) -> Result<HubEnd, LinkError> {
+    let (store, hub) = (Arc::clone(store), id.to_owned());
+    match blocking(move || store.revoke(&hub)).await.flatten() {
+        Err(error) if error.is_storage_refusal() => return Err(error),
+        Err(error) => tracing::warn!(hub = id, %error, "could not note a hub as revoked"),
+        Ok(()) => {}
+    }
+    Ok(HubEnd::Revoked)
 }
 
 fn dial_order(pin: &HubPin) -> Vec<HubAddress> {
@@ -543,7 +679,7 @@ fn unreachable(error: LinkError) -> Result<Tried, LinkError> {
 /// Capped exponential backoff with jitter: each ceiling doubles up to
 /// [`LAST_RETRY`], and each wait is drawn from the upper half of its
 /// ceiling, so nodes that lost a hub together do not dial it together.
-struct Backoff {
+pub(super) struct Backoff {
     ceiling: Duration,
 }
 
@@ -556,7 +692,7 @@ impl Default for Backoff {
 }
 
 impl Backoff {
-    fn next_wait(&mut self) -> Duration {
+    pub(super) fn next_wait(&mut self) -> Duration {
         let ceiling = self.ceiling;
         self.ceiling = ceiling.saturating_mul(2).min(LAST_RETRY);
         let half = ceiling / 2;

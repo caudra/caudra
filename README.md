@@ -384,7 +384,7 @@ Each one links to its documentation. Experimental items are marked and stay off 
 - [Herdr integration](https://caudra.ai/docs/worktrees/#herdr-integration)
 - [Orca integration](https://caudra.ai/docs/worktrees/#orca-integration)
 - [Workcell tools, also a standalone MCP server](https://github.com/caudra/caudra/tree/main/workcell)
-- [Cross-session messaging](https://caudra.ai/docs/messaging/) (experimental)
+- [Agent messaging](https://caudra.ai/docs/messaging/) (experimental)
 - [Lua extensions](https://caudra.ai/docs/plugins/) (experimental)
 - [Remote Workcell workspaces](https://caudra.ai/docs/remote-workspaces/) (experimental)
 

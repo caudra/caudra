@@ -7,12 +7,12 @@ use caudra_storage::id::{SessionId, SessionRef};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use super::{Attached, Linked, PolicyView};
+use super::{Attached, Carries, Linked, PolicyView};
 use crate::node::NOT_SERVED;
 use crate::projects::ProjectError;
 use crate::terminal::TerminalRefusal;
 
-const CONTROL_PAUSED: &str = "Remote control is paused";
+pub(super) const CONTROL_PAUSED: &str = "Remote control is paused";
 const NEW_SESSIONS_OFF: &str = "this machine lets a hub reach only the sessions it already runs, since [link] allow_new_sessions is off";
 const SESSION_OUTSIDE_ROOTS: &str =
     "is outside every directory [link] roots lets a hub start sessions in";
@@ -169,11 +169,24 @@ impl Selection {
 }
 
 impl Linked {
-    /// The process that announced `session`, while it is linked.
-    pub(super) fn holder(&self, session: SessionId) -> Option<&Attached> {
-        let announced = self.sessions.get(&session).filter(|told| !told.offline)?;
+    /// The processes whose links carry channels.
+    pub(super) fn serving(&self) -> impl Iterator<Item = &Attached> {
         self.instances
             .iter()
+            .filter(|attached| attached.carries == Carries::Channels)
+    }
+
+    /// Whether `instance` is linked for local control only.
+    pub(super) fn controls_only(&self, instance: &Locator) -> bool {
+        self.instances
+            .iter()
+            .any(|attached| attached.instance == *instance && attached.carries == Carries::Control)
+    }
+
+    /// The process that announced `session`, while its link carries channels.
+    pub(super) fn holder(&self, session: SessionId) -> Option<&Attached> {
+        let announced = self.sessions.get(&session).filter(|told| !told.offline)?;
+        self.serving()
             .find(|attached| attached.instance == announced.holder.instance)
     }
 
@@ -187,16 +200,14 @@ impl Linked {
         if let Some(instance) = &selection.instance {
             let instance = Locator::parse(instance).map_err(|_| RoutingRefusal::UnknownInstance)?;
             let attached = self
-                .instances
-                .iter()
+                .serving()
                 .find(|attached| attached.instance == instance)
                 .ok_or(RoutingRefusal::UnknownInstance)?;
             return Ok(attached);
         }
         if let Some(owner) = owner {
             let attached = self
-                .instances
-                .iter()
+                .serving()
                 .find(|attached| attached.instance == owner.holder.instance)
                 .filter(|_| !owner.offline)
                 .ok_or(RoutingRefusal::OfflineInstance)?;
@@ -207,11 +218,33 @@ impl Linked {
                 }),
             };
         }
+        self.admitted(selection, selection.session.is_some())
+    }
+
+    /// The process that opens a persistent agent's conversation in `cwd`,
+    /// `new` when it was never opened: one that starts sessions it did not
+    /// announce, so never a TUI, and the only one the policy admits.
+    pub(super) fn agent_host(&self, cwd: &str, new: bool) -> Result<&Attached, RoutingRefusal> {
+        let selection = Selection {
+            cwd: Some(cwd.to_owned()),
+            new_session: new,
+            mutation: true,
+            ..Selection::default()
+        };
+        self.admitted(&selection, true)
+    }
+
+    /// The one serving process `selection` admits, where a TUI serves only
+    /// the sessions it announced and so never one `unannounced` asks for.
+    fn admitted(
+        &self,
+        selection: &Selection,
+        unannounced: bool,
+    ) -> Result<&Attached, RoutingRefusal> {
         let mut admitted = None;
         let mut candidates = Vec::new();
-        for attached in &self.instances {
-            let reason = if selection.session.is_some() && attached.process_kind == ProcessKind::Tui
-            {
+        for attached in self.serving() {
+            let reason = if unannounced && attached.process_kind == ProcessKind::Tui {
                 Some(SESSION_NOT_SERVED.to_owned())
             } else {
                 selection.reason(&attached.policy)
@@ -227,8 +260,7 @@ impl Linked {
         }
         let refusal = if let Some(service) = selection.service
             && self
-                .instances
-                .iter()
+                .serving()
                 .all(|attached| !attached.policy.services.contains(service.name()))
         {
             RoutingRefusal::ServiceDenied {

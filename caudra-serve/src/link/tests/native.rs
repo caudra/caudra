@@ -35,6 +35,7 @@ use url::Url;
 use super::{CWD, FIRST_EPOCH, MODEL, NoSessions, WAIT, WEBSOCKET_SCHEME, link_hub};
 use crate::acp_socket::{NativeJoin, NativeServing};
 use crate::link::channels::{NodeSession, Served, SessionSource, serve_link};
+use crate::link::moves::Moves;
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, hello, now_ms};
 use crate::node::{AcpClient, Node};
@@ -75,7 +76,12 @@ impl Node for Echo {
         future::ready(StatusCode::NO_CONTENT.into_response()).boxed()
     }
 
-    fn join_native(&self, session: SessionId, controller: String) -> Option<NativeJoin> {
+    fn join_native(
+        &self,
+        session: SessionId,
+        controller: String,
+        _read_only: bool,
+    ) -> Option<NativeJoin> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -191,11 +197,16 @@ impl NativeLink {
             node: Arc::clone(&host) as _,
             sessions,
             holder: Holder {
-                instance,
+                instance: instance.clone(),
                 kind: ProcessKind::Headless,
             },
             projects: Arc::new(projects_of(&StateDir::from_path(node_root))),
             node_key: node_key.clone(),
+            moves: Moves {
+                instance,
+                tenures: Arc::default(),
+                releases: None,
+            },
         };
         tokio::spawn(
             async move { serve_link(node_link, &hub_key, served, None, None, None).await },

@@ -48,6 +48,8 @@ pub(crate) const AUTOSCROLL_ORIGIN: &str = "\u{2295}";
 
 struct ViewLayout {
     msg_area: Rect,
+    /// The fixed line naming whose untrusted output a commission's live view shows.
+    watch_header_area: Rect,
     banner_area: Rect,
     bottom_area: Rect,
     status_area: Rect,
@@ -102,6 +104,7 @@ impl App {
             PointerShape::Text,
         );
         self.render_messages(frame, &layout, render_chat);
+        self.render_watch_header(frame, layout.watch_header_area);
         self.render_update_banner(frame, layout.banner_area);
         self.render_bottom_panel(frame, &layout);
         self.render_splits(frame, &layout);
@@ -324,6 +327,11 @@ impl App {
             Constraint::Length(bottom_height),
         ])
         .areas(inner);
+        let [watch_header_area, msg_region] = Layout::vertical([
+            Constraint::Length(u16::from(self.commission_watch.is_some())),
+            Constraint::Min(1),
+        ])
+        .areas(msg_region);
         let msg_area = message_content_area(msg_region);
 
         let panel_reqs = if bottom_takeover {
@@ -367,6 +375,7 @@ impl App {
 
         ViewLayout {
             msg_area,
+            watch_header_area: message_content_area(watch_header_area),
             banner_area,
             bottom_area,
             status_area: main_content_area(status_area),
@@ -392,6 +401,15 @@ impl App {
         self.chats[render_chat].set_view(self.view);
         self.chats[render_chat].set_accent(accent);
         self.chats[render_chat].view(frame, layout.msg_area, self.selection_state.is_some(), true);
+    }
+
+    fn render_watch_header(&self, frame: &mut Frame, area: Rect) {
+        if let Some(watch) = &self.commission_watch
+            && area.height > 0
+        {
+            grab_scope!("watch_header", area);
+            frame.render_widget(watch.header(), area);
+        }
     }
 
     /// Drawn before the bottom panel, so the composer's popups, which open

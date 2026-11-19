@@ -4,7 +4,7 @@
 //! node's sessions, and how often its lists changed, told to the hub on
 //! control as they change.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::mem;
 use std::path::Path;
@@ -38,6 +38,7 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use super::controls::LinkActivity;
 use super::dial::Hub;
 use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
+use super::moves::{Asked, Moves};
 use super::policy::{LiveNodePolicy, PolicySnapshot};
 use super::registry::node_id;
 use super::{
@@ -115,6 +116,8 @@ pub(crate) struct Served {
     pub projects: Arc<Projects>,
     /// The node's own key, which a native channel's session address names.
     pub node_key: String,
+    /// What it answers a Move from the server of its state with.
+    pub moves: Moves,
 }
 
 impl Served {
@@ -197,7 +200,10 @@ pub(crate) async fn serve_link(
         future::or(accepting, disabled),
         future::or(
             future::or(policies, tell_changes(&link, &served.projects)),
-            future::or(announce(&link, &served), hear(&link, pins.as_deref(), &hub)),
+            future::or(
+                announce(&link, &served),
+                hear(&link, pins.as_deref(), &hub, &served.moves),
+            ),
         ),
     )
     .await;
@@ -227,8 +233,14 @@ async fn serve_channel(
         let host = served.native_host();
         return serve_native(header, responder, host, control, policy, activity).await;
     }
-    let acp = kind == ChannelKind::Acp.as_str();
-    let opened = if acp || kind == ChannelKind::Http.as_str() {
+    let agent = kind == ChannelKind::Agent.as_str();
+    let acp = agent || kind == ChannelKind::Acp.as_str();
+    let paused = agent
+        && policy.as_ref().is_some_and(|(policy, _)| {
+            let snapshot = policy.subscribe().borrow().clone();
+            snapshot.paused || !snapshot.enabled
+        });
+    let opened = if !paused && (acp || kind == ChannelKind::Http.as_str()) {
         responder.accept().await
     } else {
         responder
@@ -248,7 +260,7 @@ async fn serve_channel(
         .map(|(activity, hub)| activity.client(&hub));
     let serving = async {
         if acp {
-            serve_acp(channel, served.node.as_ref(), header.controller).await;
+            serve_acp(channel, served.node.as_ref(), header.controller, agent).await;
         } else {
             serve_http(channel, Arc::clone(&served.node), hub).await;
         }
@@ -271,16 +283,25 @@ async fn serve_channel(
 }
 
 /// Bridges an ACP channel to the node's host through two pipes, as a
-/// browser socket is, until the host's side ends.
-async fn serve_acp(channel: Channel, node: &dyn Node, controller: String) {
+/// browser socket is, until the host's side ends. An `agent` channel is the
+/// hub's agent host, which a host that opens no agent never serves.
+async fn serve_acp(channel: Channel, node: &dyn Node, controller: String, agent: bool) {
     let (input, mut to_host) = piper::pipe(PIPE_CAPACITY);
     let (mut from_host, output) = piper::pipe(PIPE_CAPACITY);
-    node.connect_acp(AcpClient {
+    let client = AcpClient {
         input: Box::new(BufReader::new(input)),
         output: Box::new(output),
         max_line: SOCKET_LIMITS.max_frame_bytes,
         controller,
-    });
+    };
+    if agent {
+        if !node.connect_agent(client) {
+            tracing::debug!("refused the hub's agent host: this host opens no agent");
+            return;
+        }
+    } else {
+        node.connect_acp(client);
+    }
     let (from_hub, mut to_hub) = split(channel);
     let upstream = async {
         let _ = copy(from_hub, &mut to_host).await;
@@ -308,13 +329,18 @@ pub(super) async fn serve_native(
 ) {
     let live = policy.as_ref().map(|(policy, _)| policy);
     let joined = match admitted_now(&header, &host, live).await {
-        Ok(session) => match host.node.join_native(session, header.controller.clone()) {
-            Some(joining) => joining.await.map_err(|error| {
-                tracing::debug!(%error, %session, "the host refused a native channel");
-                CloseCode::PolicyDenied
-            }),
-            None => Err(CloseCode::PolicyDenied),
-        },
+        Ok(session) => {
+            match host
+                .node
+                .join_native(session, header.controller.clone(), header.read_only)
+            {
+                Some(joining) => joining.await.map_err(|error| {
+                    tracing::debug!(%error, %session, "the host refused a native channel");
+                    CloseCode::PolicyDenied
+                }),
+                None => Err(CloseCode::PolicyDenied),
+            }
+        }
         Err(code) => Err(code),
     };
     let serving = match joined {
@@ -362,16 +388,19 @@ pub(super) fn native_address(node_key: &str, session: SessionId) -> String {
 }
 
 /// Opens a `native` channel over `link` to `session` on the node whose key
-/// is `node_key`, as controller `controller`.
+/// is `node_key`, as controller `controller`, which only observes the session
+/// when `read_only`.
 pub(super) async fn open_native(
     link: &Link,
     node_key: &str,
     session: SessionId,
     controller: &str,
+    read_only: bool,
 ) -> Result<Channel, LinkError> {
     let header = OpenHeader {
         session: Some(native_address(node_key, session)),
         native_version: Some(NATIVE_PROTOCOL_VERSION),
+        read_only,
         ..OpenHeader::new(
             ChannelKind::Native,
             random_id()?.to_string(),
@@ -501,6 +530,12 @@ async fn serve_http(channel: Channel, node: Arc<dyn Node>, hub: String) {
     }
 }
 
+/// Serves the server of this process's state over `link`, a local-control
+/// link, until it ends: what the process holds, and each Move it asks.
+pub(super) async fn serve_control(link: &Link, served: &Served) -> LinkError {
+    future::or(announce(link, served), hear(link, None, "", &served.moves)).await
+}
+
 /// Tells the hub the node's sessions, then what changes, until the link
 /// ends. Over a link that negotiated `native`, each session the node's own
 /// store saved is told once, after the inventory that lists it.
@@ -514,6 +549,7 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
         Err(error) => return error,
     };
     let mut told: BTreeMap<SessionId, NodeSession> = BTreeMap::new();
+    let mut told_tenures = HashMap::new();
     let mut told_saved: HashSet<SessionId> = HashSet::new();
     let mut revision = 0;
     let mut ticks = time::interval(ANNOUNCE_EVERY);
@@ -549,10 +585,11 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
                 .map(|session| (session.id, session.title.clone(), session.project.clone()))
                 .collect::<Vec<_>>()
         };
+        let tenures = served.moves.tenures.hold(current.keys().copied());
         let mut told_now = Ok(());
-        if revision == 0 || listed(&told) != listed(&current) {
+        if revision == 0 || listed(&told) != listed(&current) || told_tenures != tenures {
             revision += 1;
-            told_now = inventory(&current, &served.holder, Counter(revision))
+            told_now = inventory(&current, &tenures, &served.holder, Counter(revision))
                 .into_iter()
                 .try_for_each(|part| control.send(part));
         }
@@ -580,6 +617,7 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
             return error;
         }
         told = current;
+        told_tenures = tenures;
         told_saved = saved;
     }
 }
@@ -643,6 +681,7 @@ async fn tell_changes(link: &Link, projects: &Projects) -> LinkError {
 /// message's limit. A session too large for a part of its own is left out.
 fn inventory(
     sessions: &BTreeMap<SessionId, NodeSession>,
+    tenures: &HashMap<SessionId, Counter>,
     holder: &Holder,
     revision: Counter,
 ) -> Vec<Message> {
@@ -661,6 +700,7 @@ fn inventory(
             project: session.project.clone(),
             holder: holder.clone(),
             private: false,
+            epoch: tenures.get(&session.id).copied().unwrap_or(Counter(0)),
         };
         current.push(entry.clone());
         if part(parts.len(), false, current.clone()).encode().is_ok() {
@@ -683,8 +723,9 @@ fn inventory(
     parts
 }
 
-/// Notes each control message the hub sends until the link ends.
-async fn hear(link: &Link, pins: Option<&dyn HubPins>, hub: &str) -> LinkError {
+/// Notes each control message the hub sends until the link ends, and
+/// answers each Move it asks with `moves`.
+async fn hear(link: &Link, pins: Option<&dyn HubPins>, hub: &str, moves: &Moves) -> LinkError {
     let negotiated = match link.ready().await {
         Ok(negotiated) => negotiated,
         Err(error) => return error,
@@ -697,14 +738,44 @@ async fn hear(link: &Link, pins: Option<&dyn HubPins>, hub: &str) -> LinkError {
         return error;
     }
     let mut control = link.control();
+    let mut asked_moves = JoinSet::new();
     loop {
-        match control.recv().await {
+        let heard = tokio::select! {
+            heard = control.recv() => heard,
+            Some(_) = asked_moves.join_next() => continue,
+        };
+        match heard {
             Ok(Message::Addresses { addresses }) => {
                 if let Some(pins) = pins
                     && let Err(error) = save_addresses(pins, hub, addresses).await
                 {
                     return error;
                 }
+            }
+            Ok(Message::Move {
+                op_id,
+                session,
+                from_instance,
+                expected_epoch,
+                deadline_ms,
+                when,
+                ..
+            }) => {
+                let asked = Asked {
+                    session,
+                    from_instance,
+                    expected_epoch,
+                    deadline_ms,
+                    when,
+                };
+                let (answering, control) = (moves.clone(), link.control());
+                asked_moves.spawn(async move {
+                    let answered = Message::move_result(op_id, asked.answer(&answering).await)
+                        .and_then(|answer| control.send(answer));
+                    if let Err(error) = answered {
+                        tracing::debug!(%error, "could not answer a Move");
+                    }
+                });
             }
             Ok(message) => tracing::debug!(?message, "heard a control message from the hub"),
             Err(error) => return error,
@@ -807,7 +878,7 @@ mod tests {
     use tokio_tungstenite::accept_async_with_config;
     use url::Url;
 
-    use super::{NodeSession, admit_native, hear, status};
+    use super::{Moves, NodeSession, admit_native, hear, status};
     use crate::events::{Activity, MAX_LISTED_SUBAGENTS};
     use crate::link::headless::NodePolicy;
     use crate::link::policy::LiveNodePolicy;
@@ -981,7 +1052,12 @@ mod tests {
             let link = link.clone();
             let pins = Arc::clone(&pins);
             let hub_id = hub_id.clone();
-            async move { hear(&link, Some(pins.as_ref()), &hub_id).await }
+            let moves = Moves {
+                instance: random_id().unwrap(),
+                tenures: Arc::default(),
+                releases: None,
+            };
+            async move { hear(&link, Some(pins.as_ref()), &hub_id, &moves).await }
         });
         timeout(SAVE_DEADLINE, changes.changed())
             .await

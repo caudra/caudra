@@ -16,7 +16,7 @@ use color_eyre::eyre::Context;
 use super::HeldToExit;
 use super::acp::{self, Served, ServedGuards};
 use super::link::failed;
-use super::serve::{PeerTerminals, SharedHost, told_to};
+use super::serve::{SharedHost, told_to};
 use crate::cli::Cli;
 use crate::setup;
 
@@ -90,6 +90,8 @@ fn node_parts(
         connect: _,
         push: _,
         forks: _,
+        peer_host,
+        messaging: _,
     } = served;
     let roots = match (roots.is_empty(), link.roots.is_empty()) {
         (false, _) => roots,
@@ -103,7 +105,7 @@ fn node_parts(
         max_permission_mode: link.max_permission_mode,
         services: link.services,
     });
-    let status = StatusFeed::new(Arc::new(PeerTerminals));
+    let status = StatusFeed::default();
     let host = caudra_acp::host(params, storage.clone(), Some(told_to(&status)));
     let host = Arc::new(SharedHost::for_hubs(host, policy.clone()));
     let projects = Projects::new(
@@ -126,6 +128,8 @@ fn node_parts(
         hubs: if hubs.is_empty() { link.hubs } else { hubs },
         auto_local: link.auto_local,
         label: name,
+        peer_host: peer_host.as_deref().cloned(),
+        mail_hub: link.mail_hub,
     };
     Ok((parts, guards))
 }

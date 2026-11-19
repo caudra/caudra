@@ -44,6 +44,12 @@ export function caudraMeta(meta: unknown): CaudraMeta {
   }
 }
 
+/** The commission a peer's report or outcome is about, on the user message
+ * that delivered it, which the owner watches from there. */
+export function peerCommission(meta: unknown): string | null {
+  return text(record(record(meta)?.caudra)?.peerCommission)
+}
+
 /** How many items of a list the host left out of the browser's line limit,
  * by the count under its owner's `_meta.caudra`. */
 export function omittedCount(meta: unknown): number | null {

@@ -1,5 +1,7 @@
-use super::*;
+use caudra_storage::id::{CommissionId, SessionId};
 use test_case::test_case;
+
+use super::*;
 
 const REPEAT_WORDS_ONE_LEFT: &str = "alpha ";
 
@@ -435,6 +437,61 @@ fn run_cmdline_executes_builtin(cmdline: &str) {
     let actions = app.run_cmdline(cmdline, 0).unwrap();
 
     assert!(matches!(&actions[..], [Action::RequestNewSession]));
+}
+
+const WATCH_GUIDANCE: &str = "use the release branch";
+
+#[test]
+fn a_tab_watching_a_commission_sends_what_is_typed_as_guidance() {
+    let mut app = test_app();
+    app.commission_watch = Some(Box::new(CommissionWatch {
+        commission: CommissionId::generate(),
+        assignee: "@builder".into(),
+        machine: "laptop".into(),
+        opener: SessionId::generate(),
+    }));
+
+    let actions = type_and_submit(&mut app, WATCH_GUIDANCE);
+
+    assert!(
+        matches!(
+            &actions[..],
+            [Action::SteerCommission(Steer::Guide { text, interrupt: false })] if text == WATCH_GUIDANCE
+        ),
+        "{}",
+        actions.len()
+    );
+}
+
+#[test_case(&format!("/watch guide {WATCH_GUIDANCE}"), Steer::Guide { text: WATCH_GUIDANCE.into(), interrupt: false } ; "guide")]
+#[test_case(&format!("/watch interrupt {WATCH_GUIDANCE}"), Steer::Guide { text: WATCH_GUIDANCE.into(), interrupt: true } ; "interrupt")]
+#[test_case(&format!("/watch cancel {WATCH_GUIDANCE}"), Steer::Cancel { reason: WATCH_GUIDANCE.into() } ; "cancel")]
+fn watch_steers_the_commission_the_tab_watches(cmdline: &str, steer: Steer) {
+    let mut app = test_app();
+    app.features = FeatureFlags::NONE.with(Feature::Serve);
+
+    let actions = app.run_cmdline(cmdline, 0).unwrap();
+
+    assert!(
+        matches!(&actions[..], [Action::SteerCommission(steered)] if *steered == steer),
+        "{}",
+        actions.len()
+    );
+}
+
+#[test]
+fn watch_with_a_commission_id_opens_its_live_view() {
+    let mut app = test_app();
+    app.features = FeatureFlags::NONE.with(Feature::Serve);
+    let commission = CommissionId::generate();
+
+    let actions = app.run_cmdline(&format!("/watch {commission}"), 0).unwrap();
+
+    assert!(
+        matches!(&actions[..], [Action::WatchCommission(request)] if request.commission == commission && request.seen.is_none()),
+        "{}",
+        actions.len()
+    );
 }
 
 #[test]

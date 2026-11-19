@@ -38,9 +38,9 @@ A session is recorded once it holds something worth keeping, such as a prompt, a
 typed draft, or a queued message. Starting Caudra and quitting leaves no session
 behind, so the picker and `caudra --continue` skip it.
 
-## Cross-session messaging
+## Agent messaging {#cross-session-messaging}
 
-Live sessions on one machine can message each other, and scripts can message them, while the experimental `cross_session_messaging` switch is on. See [Cross-session messaging](/docs/messaging/).
+While the experimental `agent_messaging` switch is on, sessions and persistent agents on your linked machines can message each other and commission work. Scripts and webhooks can message them too. See [Agent messaging](/docs/messaging/).
 
 ## Background tasks
 

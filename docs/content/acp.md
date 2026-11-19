@@ -109,6 +109,14 @@ MCP servers the editor passes on `session/new` and `session/load` join the serve
 
 Plan mode in ACP uses the same state-directory plan files as the TUI and the SDK (`…/projects/<project-id>/plans/<slug>.md`). A session keeps one plan across mode switches, so returning to plan revises the same document.
 
+### Observing a session (experimental)
+
+`_caudra/session/observe` shows a session without controlling it. It takes `sessionId`, and optionally `commission`, a `com_` id. Caudra replays the conversation, then sends the session's updates live while it runs here. The answer is `{sessionId, live, commission, spans}`. `live` is `false` for a session that does not run here. Caudra then reads it from storage and sends nothing more. Observing never starts a session, resumes a cut-off turn, or takes its lease.
+
+An observing connection is never asked a permission or a question. Caudra refuses its prompts, queue changes, cancels, setting changes, and answers with `invalid_request` and `data.kind: "observing"`. A `session/close` stops it observing, and a `session/load` attaches it as any other client. A session another process runs private fails with `data.kind: "private"`.
+
+While a session works on a [commission](/docs/messaging/#commissions), every update it sends carries `_meta.caudra.commission`, and a replay marks the updates it worked on the same way. Each claim, resume, release, revoke, or finish of a commission sends `_caudra/commission/span` with `sessionId`, `commission`, `attempt`, `kind`, and `atMs`. With `commission`, an observer gets only that commission's markers and the updates that carry it, and `spans` lists its markers. Without it, an observer sees the whole conversation.
+
 ### Rewind, retry, and fork (experimental)
 
 A rewind takes the `messageId` from the prompt's `user_message_chunk`. A client can choose that ID in `_meta.caudra.messageId` when sending the prompt, so it can rewind before reloading. Use a Caudra message ID such as `msg_01k8zpx2scfn79y451pb1x9sfp` or the bare base58 form older clients sent. Other values, including `ses_` session IDs, fail with `invalid_params`. A [resent prompt](#prompts-cancellation-and-steering) with the same message ID does not run again. An explicit `_caudra/session/retry` can reuse the ID of the prompt it rewinds.
@@ -518,6 +526,7 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `session/rewind` | `_caudra/session/rewind` and `_caudra/session/rewound` |
 | `session/retry` | `_caudra/session/retry` |
 | `session/rename` | `_caudra/session/rename` and `_caudra/session/renamed` |
+| `session/observe` | [`_caudra/session/observe`](#observing-a-session-experimental) and `_caudra/commission/span` |
 | `session/list/arrangement` | `pinned`, `pinOrder`, and `archivedAt` on `session/list` entries, and its `archived` filter |
 | `models/favorite` | `_caudra/models/favorite` and `favorite` in the [model catalog](#model-catalog) |
 | `task/guide` | `_caudra/task/guide` |

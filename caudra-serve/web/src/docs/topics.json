@@ -4,5 +4,6 @@
   "preview": "serve#media-and-html-previews-experimental",
   "tasks": "serve#background-work-experimental",
   "nodes": "serve#nodes-in-the-web-ui",
-  "devices": "serve#devices"
+  "devices": "serve#devices",
+  "webhooks": "messaging#webhooks-and-machine-senders"
 }

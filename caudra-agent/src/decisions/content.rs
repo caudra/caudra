@@ -11,6 +11,7 @@ use futures_lite::future;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::admission::Lane;
 use super::state::{MAX_STATE_BYTES, redact_decision_text};
 use super::{
     DecisionContext, DecisionFeature, DecisionReceipt, DecisionState, Decisions, PendingPhase,
@@ -339,6 +340,25 @@ impl Screening {
     }
 }
 
+/// What screening found in a text, before any mode acts on it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContentVerdict {
+    Clean,
+    Flagged(Vec<Flag>),
+    Unscreened(Unscreened),
+}
+
+/// What screening the chunks of one text found.
+struct Inspection {
+    flags: Vec<Flag>,
+    receipts: Vec<DecisionReceipt>,
+    failure: Option<Unscreened>,
+    /// Some failure is news to the session.
+    fresh: bool,
+    screened: usize,
+    total: usize,
+}
+
 /// A chunk of the redacted text, and where it sits in it.
 struct Chunk {
     index: usize,
@@ -360,6 +380,8 @@ enum Judged {
 /// retries, it says so until screening ends.
 struct Progress<'a> {
     report: &'a (dyn Fn(Option<PendingPhase>) + Sync),
+    /// The slots screening waits for.
+    lane: Lane,
     state: Mutex<ProgressState>,
 }
 
@@ -401,59 +423,23 @@ impl Decisions {
             return Screening::Quiet;
         }
         let mode = self.mode(&DecisionFeature::ContentScreening).clone();
-        let Some(questions) = questions::CONTENT.as_ref() else {
-            return Screening::Quiet;
-        };
-        let Some(chunks) = chunks(text) else {
-            return Screening::unscreened(&mode, Unscreened::TooLarge);
-        };
-        let total = chunks.len();
-        let thresholds = &self.config().thresholds;
         let enforce = mode == FeatureMode::Enforce;
-        let progress = Progress {
-            report: progress,
-            state: Mutex::default(),
-        };
-        let started = Instant::now();
-        let budget = started.checked_add(SCREENING_BUDGET).unwrap_or(started);
-        let mut flags = Vec::new();
-        let mut receipts = Vec::new();
-        let mut failure = None;
-        let mut fresh = false;
-        let mut screened = 0;
-        for group in screening_order(chunks).chunks(CONCURRENT_CHUNKS) {
-            let judged = join_answered(group.iter().map(|chunk| async {
-                Ok::<_, Infallible>(
-                    self.screen_chunk(chunk, questions, context, budget, &progress)
-                        .await,
-                )
-            }))
+        let inspection = match self
+            .inspect(text, context, progress, Lane::ToolResult, enforce)
             .await
-            .unwrap_or_else(|never| match never {});
-            for (chunk, judged) in group.iter().zip(judged) {
-                match judged {
-                    Some(Judged::Answered { response, receipt }) => {
-                        screened += 1;
-                        if let Some(flag) = flag(&response, chunk.index, total, thresholds) {
-                            flags.push(flag);
-                            receipts.extend(receipt);
-                        }
-                    }
-                    Some(Judged::Failed {
-                        unscreened,
-                        fresh: news,
-                    }) => {
-                        fresh |= news;
-                        failure.get_or_insert(unscreened);
-                    }
-                    None => {}
-                }
-            }
-            if !flags.is_empty() || (enforce && failure.is_some()) {
-                break;
-            }
-        }
-        flags.sort_by_key(|flag| flag.chunk);
+        {
+            None => return Screening::Quiet,
+            Some(Err(unscreened)) => return Screening::unscreened(&mode, unscreened),
+            Some(Ok(inspection)) => inspection,
+        };
+        let Inspection {
+            flags,
+            receipts,
+            failure,
+            fresh,
+            screened,
+            total,
+        } = inspection;
         match mode {
             FeatureMode::Enforce if !flags.is_empty() => Screening::Withheld {
                 receipts,
@@ -473,6 +459,105 @@ impl Decisions {
             FeatureMode::Shadow if !flags.is_empty() => Screening::Shadow(flags),
             FeatureMode::Shadow | FeatureMode::Off => Screening::Quiet,
         }
+    }
+
+    /// Screens inbound peer mail through the slots mail may hold, whatever
+    /// the mode. `None` when content screening is off or has no engine.
+    pub async fn screen_mail(
+        &self,
+        text: &str,
+        context: &DecisionContext,
+    ) -> Option<ContentVerdict> {
+        if !self.enabled(&DecisionFeature::ContentScreening) {
+            return None;
+        }
+        let inspection = match self
+            .inspect(text, context, &|_| {}, Lane::Mail, true)
+            .await?
+        {
+            Err(unscreened) => return Some(ContentVerdict::Unscreened(unscreened)),
+            Ok(inspection) => inspection,
+        };
+        Some(if !inspection.flags.is_empty() {
+            ContentVerdict::Flagged(inspection.flags)
+        } else if let Some(failure) = inspection.failure {
+            ContentVerdict::Unscreened(failure)
+        } else if inspection.screened < inspection.total {
+            ContentVerdict::Unscreened(Unscreened::Partial {
+                screened: inspection.screened,
+                total: inspection.total,
+            })
+        } else {
+            ContentVerdict::Clean
+        })
+    }
+
+    /// Screens the chunks of `text` until one is flagged, or one fails when
+    /// `stop_on_failure`. `None` without a question set; `Err` when the text
+    /// is too large to screen.
+    async fn inspect(
+        &self,
+        text: &str,
+        context: &DecisionContext,
+        progress: &(dyn Fn(Option<PendingPhase>) + Sync),
+        lane: Lane,
+        stop_on_failure: bool,
+    ) -> Option<Result<Inspection, Unscreened>> {
+        let questions = questions::CONTENT.as_ref()?;
+        let Some(chunks) = chunks(text) else {
+            return Some(Err(Unscreened::TooLarge));
+        };
+        let total = chunks.len();
+        let thresholds = &self.config().thresholds;
+        let progress = Progress {
+            report: progress,
+            lane,
+            state: Mutex::default(),
+        };
+        let started = Instant::now();
+        let budget = started.checked_add(SCREENING_BUDGET).unwrap_or(started);
+        let mut inspection = Inspection {
+            flags: Vec::new(),
+            receipts: Vec::new(),
+            failure: None,
+            fresh: false,
+            screened: 0,
+            total,
+        };
+        for group in screening_order(chunks).chunks(CONCURRENT_CHUNKS) {
+            let judged = join_answered(group.iter().map(|chunk| async {
+                Ok::<_, Infallible>(
+                    self.screen_chunk(chunk, questions, context, budget, &progress)
+                        .await,
+                )
+            }))
+            .await
+            .unwrap_or_else(|never| match never {});
+            for (chunk, judged) in group.iter().zip(judged) {
+                match judged {
+                    Some(Judged::Answered { response, receipt }) => {
+                        inspection.screened += 1;
+                        if let Some(flag) = flag(&response, chunk.index, total, thresholds) {
+                            inspection.flags.push(flag);
+                            inspection.receipts.extend(receipt);
+                        }
+                    }
+                    Some(Judged::Failed {
+                        unscreened,
+                        fresh: news,
+                    }) => {
+                        inspection.fresh |= news;
+                        inspection.failure.get_or_insert(unscreened);
+                    }
+                    None => {}
+                }
+            }
+            if !inspection.flags.is_empty() || (stop_on_failure && inspection.failure.is_some()) {
+                break;
+            }
+        }
+        inspection.flags.sort_by_key(|flag| flag.chunk);
+        Some(Ok(inspection))
     }
 
     /// Asks the engine about one chunk through a screening slot, once more
@@ -521,13 +606,13 @@ impl Decisions {
         let state = chunk_state(&chunk.text);
         let mut fresh = false;
         loop {
-            let admission = match self.try_admit() {
+            let admission = match self.try_admit(progress.lane) {
                 Some(admission) => admission,
                 None => {
                     progress.update(|waits| waits.queued += 1);
                     let waiting = Instant::now();
                     let until = budget.min(waiting + ADMISSION_WAIT);
-                    let admission = self.admit(until).await;
+                    let admission = self.admit(progress.lane, until).await;
                     trace.queued += waiting.elapsed();
                     progress.update(|waits| waits.queued -= 1);
                     match admission {

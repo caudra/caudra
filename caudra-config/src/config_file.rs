@@ -9,13 +9,13 @@ use thiserror::Error;
 use toml::de::{DeTable, Deserializer as TomlDeserializer, Error as TomlError};
 
 use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersion};
-use crate::experimental::FeatureFlags;
+use crate::experimental::{Feature, FeatureFlags};
 use crate::interpolation::{self, ConfigTextError, InterpolationError, Lookup};
 use crate::migration::{self, ArrayRename, ConfigFormat, MigrationError, ReadError, Step, Upgrade};
 use crate::{CODE_TOOL_NAME, PROJECT_DIR, RawConfig};
 
 pub const CONFIG_FILE: &str = "caudra.toml";
-pub const CONFIG_VERSION: u32 = 6;
+pub const CONFIG_VERSION: u32 = 7;
 pub const CONFIG_FORMAT: ConfigFormat = ConfigFormat {
     file: CONFIG_FILE,
     latest: CONFIG_VERSION,
@@ -45,6 +45,11 @@ pub const CONFIG_FORMAT: ConfigFormat = ConfigFormat {
             why: Some(IMAGE_MODEL_WHY),
             apply: upgrade_from_5,
         },
+        Step {
+            from: 6,
+            why: Some(AGENT_MESSAGING_WHY),
+            apply: upgrade_from_6,
+        },
     ],
     requires_version: false,
 };
@@ -67,6 +72,8 @@ const CONTINUATION_TURNS_WHY: &str =
     "truncation is now a steering rule, limited by `agent.steering.rules.truncation.max_attempts`";
 const SHELL_ETA_WHY: &str = "shell ETAs come from a local model now, switched by `agent.shell_eta`";
 const IMAGE_MODEL_WHY: &str = "the image model is now `images.model`, as `<backend>/<model>`";
+const AGENT_MESSAGING_WHY: &str =
+    "messaging now also reaches persistent agents, other machines, and webhooks";
 const CODE_REQUIRED_WHY: &str = "`code`, which replaced `python_execution` and `mcp`, cannot be disabled; turn off a module's tool group instead";
 /// `code` and the tools it replaced, which could be disabled while they were
 /// tools of their own.
@@ -288,6 +295,14 @@ fn upgrade_from_5(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
     Ok(())
 }
 
+fn upgrade_from_6(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    upgrade.rename_key(
+        &[EXPERIMENTAL_KEY],
+        "cross_session_messaging",
+        Feature::AgentMessaging.key(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -339,8 +354,8 @@ workflows = true
     const LEGACY_GLOBAL_UPGRADED: &str = "\
 # My Caudra config
 
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 1 → 6.
-version = 6
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 1 → 7.
+version = 7
 
 [ui.tool_output_lines]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `ui.tool_output_lines.python_execution` to `code`, because the `code` tool now runs plain computation.
@@ -382,7 +397,7 @@ disabled_tools = [\"code_refs\", \"mcp\", \"code\"]
 ";
     const LEGACY_PROJECT_UPGRADED: &str = "\
 # Added by Caudra 9.9.9 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 6
+version = 7
 
 [agent]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `code_refs` to `source_code_refs` in `agent.disabled_tools`, because the code-graph tools are now `source_code_context` and `source_code_refs`.
@@ -393,8 +408,8 @@ disabled_tools = [\"source_code_refs\"]
     const AUTOPILOT_V3: &str =
         "version = 3\n\n[experimental]\nautopilot = true\nworkflows = true\n";
     const AUTOPILOT_V3_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 3 → 6.
-version = 6
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 3 → 7.
+version = 7
 
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.autopilot`, because autopilot is no longer experimental.
@@ -403,8 +418,8 @@ workflows = true
 ";
     const EXECUTION_V4: &str = "version = 4\n\n[agent]\ntask_execution = \"sync\"\nshell_execution = \"async\"\nshell_async_threshold_secs = 300\ntodo_reminder = false\n";
     const EXECUTION_V4_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 4 → 6.
-version = 6
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 4 → 7.
+version = 7
 
 [agent]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `agent.task_execution`, because the model now chooses per task whether it runs in the background.
@@ -415,7 +430,18 @@ version = 6
 # shell_async_threshold_secs = 300
 todo_reminder = false
 ";
-    const EVERY_FLAG: &str = "[experimental]\nworkflows = true\nsandboxes = true\nremote_workcell = true\nlua_plugins = true\ncross_session_messaging = true\nautomations = true\nserve = true\nconnect = true\npush = true\n";
+    const MESSAGING_V6: &str =
+        "version = 6\n\n[experimental]\ncross_session_messaging = true\nserve = true\n";
+    const MESSAGING_V6_UPGRADED: &str = "\
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 6 → 7.
+version = 7
+
+[experimental]
+# Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `experimental.cross_session_messaging` to `agent_messaging`, because messaging now also reaches persistent agents, other machines, and webhooks.
+agent_messaging = true
+serve = true
+";
+    const EVERY_FLAG: &str = "[experimental]\nworkflows = true\nsandboxes = true\nremote_workcell = true\nlua_plugins = true\nagent_messaging = true\nautomations = true\nserve = true\nconnect = true\npush = true\n";
 
     fn write(contents: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -440,12 +466,12 @@ todo_reminder = false
     }
 
     #[test_case("", FeatureFlags::NONE; "empty_file")]
-    #[test_case("version = 6\n[experimental]\n", FeatureFlags::NONE; "empty_table")]
+    #[test_case("version = 7\n[experimental]\n", FeatureFlags::NONE; "empty_table")]
     #[test_case("[experimental]\nworkflows = false\n", FeatureFlags::NONE; "explicit_false")]
     #[test_case("[experimental]\nlua_plugins = true\n", FeatureFlags::NONE.with(Feature::LuaPlugins); "one_flag")]
-    #[test_case("[experimental]\ncross_session_messaging = false\n", FeatureFlags::NONE; "messaging_false")]
-    #[test_case("[experimental]\ncross_session_messaging = true\n", FeatureFlags::NONE.with(Feature::CrossSessionMessaging); "messaging_only")]
-    #[test_case("[experimental]\nworkflows = true\ncross_session_messaging = false\n", FeatureFlags::NONE.with(Feature::Workflows); "messaging_independent_of_workflows")]
+    #[test_case("[experimental]\nagent_messaging = false\n", FeatureFlags::NONE; "messaging_false")]
+    #[test_case("[experimental]\nagent_messaging = true\n", FeatureFlags::NONE.with(Feature::AgentMessaging); "messaging_only")]
+    #[test_case("[experimental]\nworkflows = true\nagent_messaging = false\n", FeatureFlags::NONE.with(Feature::Workflows); "messaging_independent_of_workflows")]
     #[test_case("[experimental]\nautomations = false\n", FeatureFlags::NONE; "automations_false")]
     #[test_case("[experimental]\nautomations = true\n", FeatureFlags::NONE.with(Feature::Automations); "automations_alone_enables_no_messaging_or_workflows")]
     fn global_flags_resolve(contents: &str, expected: FeatureFlags) {
@@ -465,7 +491,7 @@ todo_reminder = false
     #[test]
     fn settings_share_the_file_with_flags() {
         let (_dir, path) = write(
-            "version = 6\nalways_fast = true\n[experimental]\nworkflows = true\n[ui]\nscrollbar = false\n",
+            "version = 7\nalways_fast = true\n[experimental]\nworkflows = true\n[ui]\nscrollbar = false\n",
         );
         let loaded = load_global_config(&path).unwrap();
         assert!(loaded.features.enabled(Feature::Workflows));
@@ -474,7 +500,7 @@ todo_reminder = false
     }
 
     #[test_case(""; "missing_flag")]
-    #[test_case("[experimental]\ncross_session_messaging = false\n"; "disabled_flag")]
+    #[test_case("[experimental]\nagent_messaging = false\n"; "disabled_flag")]
     fn inbound_accept_does_not_enable_messaging(flags: &str) {
         let (_dir, path) = write(&format!("{flags}[agent.messaging]\ninbound = 'accept'\n"));
         let loaded = load_global_config(&path).unwrap();
@@ -492,9 +518,9 @@ todo_reminder = false
     }
 
     #[test_case("[experimental]\nworkflow = true\n", "unknown field `workflow`"; "unknown_flag")]
-    #[test_case("version = 6\n[experimental]\nworkflows = 1\n", "line 3"; "non_bool_flag")]
-    #[test_case("version = 6\nexperimental = true\n", "line 2"; "flag_table_not_a_table")]
-    #[test_case("version = 6\n[ui]\nsho_thinking = true\n", "line 3"; "unknown_setting_keeps_its_line")]
+    #[test_case("version = 7\n[experimental]\nworkflows = 1\n", "line 3"; "non_bool_flag")]
+    #[test_case("version = 7\nexperimental = true\n", "line 2"; "flag_table_not_a_table")]
+    #[test_case("version = 7\n[ui]\nsho_thinking = true\n", "line 3"; "unknown_setting_keeps_its_line")]
     fn invalid_global_files_are_refused(contents: &str, expected: &str) {
         let (_dir, path) = write(contents);
         let error = load_global_config(&path).unwrap_err();
@@ -502,7 +528,7 @@ todo_reminder = false
         assert!(error.to_string().contains(expected), "{error}");
     }
 
-    #[test_case("version = 7\n", "newer"; "newer_version")]
+    #[test_case("version = 8\n", "newer"; "newer_version")]
     #[test_case("version = 0\n", "version"; "invalid_version")]
     #[test_case("[ui\n", "line 1"; "syntax_error")]
     fn unreadable_formats_are_refused_with_the_path(contents: &str, expected: &str) {
@@ -519,8 +545,8 @@ todo_reminder = false
 
     #[test_case("[experimental]\n"; "empty_table")]
     #[test_case(EVERY_FLAG; "enabled_flags")]
-    #[test_case("[experimental]\ncross_session_messaging = true\n"; "messaging_enabled")]
-    #[test_case("[experimental]\ncross_session_messaging = false\n"; "messaging_disabled")]
+    #[test_case("[experimental]\nagent_messaging = true\n"; "messaging_enabled")]
+    #[test_case("[experimental]\nagent_messaging = false\n"; "messaging_disabled")]
     #[test_case("[experimental]\nautomations = true\n"; "automations_enabled")]
     fn project_files_cannot_hold_experiments(contents: &str) {
         let dir = tempfile::tempdir().unwrap();
@@ -538,7 +564,7 @@ todo_reminder = false
         let dir = tempfile::tempdir().unwrap();
         let path = project_config_path(dir.path());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "version = 6\n[agent]\ntodo_reminder = false\n").unwrap();
+        fs::write(&path, "version = 7\n[agent]\ntodo_reminder = false\n").unwrap();
         assert_eq!(
             load_project_config(&path).unwrap().agent.todo_reminder,
             Some(false)
@@ -572,7 +598,7 @@ todo_reminder = false
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            format!("version = 6\n[ui]\ntheme = \"{open}{MISSING_THEME}}}\"\n"),
+            format!("version = 7\n[ui]\ntheme = \"{open}{MISSING_THEME}}}\"\n"),
         )
         .unwrap();
         let error = if scope == GLOBAL_SCOPE {
@@ -711,6 +737,23 @@ todo_reminder = false
                 .agent
                 .todo_reminder,
             Some(false)
+        );
+    }
+
+    #[test]
+    fn the_messaging_switch_keeps_its_value_under_the_new_name() {
+        let (_dir, path) = write(MESSAGING_V6);
+
+        let migrated = migrate(MESSAGING_V6, &CONFIG_FORMAT, &test_stamp()).unwrap();
+        let text = migrated.text.unwrap();
+
+        assert_eq!(text, MESSAGING_V6_UPGRADED);
+        assert_eq!(validate_global(&path, &text), Ok(()));
+        assert_eq!(
+            load_global_config(&path).unwrap().features,
+            FeatureFlags::NONE
+                .with(Feature::AgentMessaging)
+                .with(Feature::Serve)
         );
     }
 

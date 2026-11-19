@@ -188,14 +188,14 @@ fn experiment_scope(feature: Feature) -> &'static str {
              and project `init.lua`, and the `caudra-plugin-dev` skill. `--no-plugins` still \
              turns Lua off for one run."
         }
-        Feature::CrossSessionMessaging => {
-            "Local [cross-session messaging](/docs/messaging/): the `list_sessions`, `send_message`, `publish_message`, `read_topic`, and `work_assignment` tools, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, live session inboxes, consumer groups, and the message history. Both processes must opt in."
+        Feature::AgentMessaging => {
+            "[Agent messaging](/docs/messaging/): the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, session inboxes, persistent agents, webhooks, consumer groups, and the message history. It needs `serve` too, and every participating process must opt in."
         }
         Feature::Automations => {
             "[Automations](/docs/automations/): scripts that act on session events when their \
              conditions hold, within the limits in [`[automations]`](#automations), and the \
              `caudra-automation-dev` skill. Messaging triggers and actions also need \
-             `cross_session_messaging`, and workflow triggers and actions also need `workflows`."
+             `agent_messaging`, and workflow triggers and actions also need `workflows`."
         }
         Feature::Serve => {
             "The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. \

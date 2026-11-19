@@ -155,8 +155,18 @@ FROM "#,
 #[cfg(test)]
 pub(crate) use rebuild_bindings;
 
+macro_rules! trigger_kinds {
+    (v57) => {
+        "'armed', 'idle', 'needs_input', 'goal_finished', 'message_received', 'work_finished', 'workflow_finished', 'schedule'"
+    };
+    (current) => {
+        concat!($crate::automation::trigger_kinds!(v57), ", 'commission_finished'")
+    };
+}
+pub(crate) use trigger_kinds;
+
 macro_rules! tables {
-    ($scopes:ident, $actions:ident) => {
+    ($scopes:ident, $triggers:ident, $actions:ident) => {
         concat!(
             $crate::automation::bindings_table!($scopes),
             r#"
@@ -170,13 +180,25 @@ CREATE TABLE automation_sources (
     source     TEXT NOT NULL,
     PRIMARY KEY(session_id, digest)
 ) STRICT;
+"#,
+            $crate::automation::firings_table!($triggers),
+            $crate::automation::actions_table!($actions)
+        )
+    };
+}
 
+macro_rules! firings_table {
+    ($triggers:ident) => {
+        concat!(
+            r#"
 CREATE TABLE automation_firings (
     fire_id           TEXT PRIMARY KEY,
     session_id        BLOB NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     automation        TEXT NOT NULL,
     digest            TEXT NOT NULL,
-    trigger_kind      TEXT NOT NULL CHECK(trigger_kind IN ('armed', 'idle', 'needs_input', 'goal_finished', 'message_received', 'work_finished', 'workflow_finished', 'schedule')),
+    trigger_kind      TEXT NOT NULL CHECK(trigger_kind IN ("#,
+            $crate::automation::trigger_kinds!($triggers),
+            r#")),
     trigger_index     INTEGER NOT NULL CHECK(trigger_index >= 0),
     event_key         TEXT,
     consumed          INTEGER NOT NULL CHECK(consumed IN (0, 1)),
@@ -209,11 +231,11 @@ CREATE TABLE automation_firings (
 CREATE INDEX automation_firings_by_automation ON automation_firings(session_id, automation, queued_ms);
 CREATE INDEX automation_firings_pending ON automation_firings(session_id, queued_ms)
     WHERE status IN ('queued', 'deferred', 'running');
-"#,
-            $crate::automation::actions_table!($actions)
+"#
         )
     };
 }
+pub(crate) use firings_table;
 
 macro_rules! action_kinds {
     (v44) => {
@@ -295,14 +317,76 @@ FROM "#,
 #[cfg(test)]
 pub(crate) use rebuild_actions;
 
+/// The column schema 22 added to `automation_firings`, which a rebuild adds the same way so the
+/// table reads as a fresh database's.
+macro_rules! firing_delivery_column {
+    () => {
+        "ALTER TABLE automation_firings ADD COLUMN delivery TEXT CHECK(delivery IS NULL OR json_valid(delivery));\n"
+    };
+}
+pub(crate) use firing_delivery_column;
+
+/// Moves every firing into a fresh `automation_firings` whose CHECK allows `$triggers`, and its
+/// actions with it, since renaming the parent repoints the actions' foreign key at the old table.
+macro_rules! rebuild_firings {
+    ($triggers:ident, $firings:literal, $actions:literal) => {
+        concat!(
+            "DROP INDEX automation_actions_queued;\nALTER TABLE automation_actions RENAME TO ",
+            $actions,
+            ";\nDROP INDEX automation_firings_by_automation;\nDROP INDEX automation_firings_pending;\n",
+            "ALTER TABLE automation_firings RENAME TO ",
+            $firings,
+            ";\n",
+            $crate::automation::firings_table!($triggers),
+            $crate::automation::firing_delivery_column!(),
+            r#"
+INSERT INTO automation_firings (
+    fire_id, session_id, automation, digest, trigger_kind, trigger_index, event_key, consumed,
+    status, reason, error_kind, error_message, error_line, error_column, repeats, attempts,
+    operations, state_outcome, event_cut, patch_cut, queued_ms, deferred_until_ms, started_ms,
+    finished_ms, event, state_patch, delivery
+)
+SELECT fire_id, session_id, automation, digest, trigger_kind, trigger_index, event_key, consumed,
+    status, reason, error_kind, error_message, error_line, error_column, repeats, attempts,
+    operations, state_outcome, event_cut, patch_cut, queued_ms, deferred_until_ms, started_ms,
+    finished_ms, event, state_patch, delivery
+FROM "#,
+            $firings,
+            ";\n",
+            $crate::automation::actions_table!(current),
+            r#"
+INSERT INTO automation_actions (
+    fire_id, seq, kind, source_line, source_column, request_hash, request_cut, status, result_cut,
+    error, target, delivery, expires_ms, turn_outcome, turn_cost, started_ms, finished_ms,
+    delivered_ms, request, result
+)
+SELECT fire_id, seq, kind, source_line, source_column, request_hash, request_cut, status, result_cut,
+    error, target, delivery, expires_ms, turn_outcome, turn_cost, started_ms, finished_ms,
+    delivered_ms, request, result
+FROM "#,
+            $actions,
+            ";\nDROP TABLE ",
+            $actions,
+            ";\nDROP TABLE ",
+            $firings,
+            ";\n"
+        )
+    };
+}
+#[cfg(test)]
+pub(crate) use rebuild_firings;
+
 /// The bindings of every automation a session armed, the script versions its
 /// firings ran, the firings, and the actions each took. Small columns come
 /// before the bodies so reading a row's status or `bytes` never walks its
 /// overflow pages. Byte bounds live in this module rather than in CHECKs, so
 /// raising one needs no table rebuild.
-pub(crate) const TABLES: &str = tables!(current, current);
-/// The original CHECKs, widened by the schema 37 and 45 rebuilds.
-pub(crate) const TABLES_V21: &str = tables!(v36, v44);
+pub(crate) const TABLES: &str = tables!(current, current, current);
+/// The original CHECKs, widened by the schema 37, 45 and 58 rebuilds.
+pub(crate) const TABLES_V21: &str = tables!(v36, v57, v44);
+/// Schema 58: firings take the `commission_finished` trigger.
+pub(crate) const COMMISSION_TRIGGER_MIGRATION: &str =
+    rebuild_firings!(current, "automation_firings_v57", "automation_actions_v57");
 pub(crate) const BUNDLED_SCOPE_MIGRATION: &str = rebuild_bindings!(v44, "automation_bindings_v36");
 pub(crate) const SESSION_SCOPE_MIGRATION: &str = concat!(
     rebuild_bindings!(current, "automation_bindings_v44"),
@@ -371,6 +455,7 @@ text_enum! {
         WorkFinished = "work_finished",
         WorkflowFinished = "workflow_finished",
         Schedule = "schedule",
+        CommissionFinished = "commission_finished",
     }
 }
 

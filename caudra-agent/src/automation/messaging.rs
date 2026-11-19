@@ -1,9 +1,9 @@
-//! Automations in cross-session messaging. The runtime sends, settles, gives back, releases and
+//! Automations in agent messaging. The runtime sends, settles, gives back, releases and
 //! reads the work the session published through a [`Messaging`], which [`PeerSession`]
 //! implements, while the session's [`Observer`] turns each message the session receives into
-//! `message_received` events. The observer runs under the session's state lock: it reads the
-//! snapshot of armed triggers the actor last published, never blocks, and only `try_send`s to the
-//! actor.
+//! `message_received` events, and the hub's outcome mail into `commission_finished` ones. The
+//! observer runs under the session's state lock: it reads the snapshot of armed triggers the
+//! actor last published, never blocks, and only `try_send`s to the actor.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -12,7 +12,8 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use caudra_automation::catalog::CatalogEntry;
 use caudra_automation::event::{
-    Admission, Audience, Delivery, Event, EventDetail, MessageDetail, SenderKind,
+    Admission, Audience, CommissionFinishedDetail, Delivery, Event, EventDetail,
+    MAX_COMMISSION_EVIDENCE, MAX_COMMISSION_TEXT_BYTES, MessageDetail, SenderKind, cap_text,
 };
 use caudra_automation::host::{
     ActionReply, ActionRequest, Failure, FailureKind, HostError, HostResult, PublishReceipt,
@@ -28,15 +29,17 @@ use super::handle::Command;
 use super::host::not_in_this_build;
 use super::manager::{Topics, spelled};
 use crate::peers::{
-    HistoryVersion, MessageKey, MessageObserver, ObservedMessage, ObservedSender, PeerSession,
-    PublishReceipt as PeerPublishReceipt, STATUS_CONSUMED, STATUS_HELD, STATUS_QUEUED,
-    STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, SendFailure, SendFailureKind,
-    SendOrigin, SendReceipt as PeerSendReceipt, StoredDelivery, WorkCursor, WorkItem,
+    FinishedCommission, HistoryVersion, MessageKey, MessageObserver, ObservedMessage,
+    ObservedSender, PeerSession, PublishReceipt as PeerPublishReceipt, STATUS_CONSUMED,
+    STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE,
+    SendFailure, SendFailureKind, SendOrigin, SendReceipt as PeerSendReceipt, StoredDelivery,
+    WorkCursor, WorkItem,
 };
 
 const EVENT_KEY_SEPARATOR: char = ':';
+const COMMISSION_KEY_PREFIX: &str = "commission";
 const REQUEST_ID_PREFIX: &str = "automation";
-pub const NO_MESSAGING: &str = "cross-session messaging is off in this session";
+pub const NO_MESSAGING: &str = "agent messaging is off in this session";
 pub const NO_REPLY_SENDER: &str = "the consumed message names no sender to reply to";
 
 pub type MessagingFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -92,11 +95,11 @@ pub enum ReleaseError {
     Refused(String),
 }
 
-/// What the observers match against: the armed automations with a `message_received` trigger
-/// in name order and the pause latch, which the actor publishes, and whether a session is
-/// attached, which the handle sets before the actor learns of it, so the replay of an observer
-/// installed right after may take messages. A consuming trigger takes one only while a session
-/// is attached and the latch is clear.
+/// What the observers match against: the armed automations with a `message_received` or
+/// `commission_finished` trigger in name order and the pause latch, which the actor publishes,
+/// and whether a session is attached, which the handle sets before the actor learns of it, so
+/// the replay of an observer installed right after may take messages. A consuming trigger takes
+/// one only while a session is attached and the latch is clear.
 #[derive(Default)]
 pub(super) struct Watching {
     pub(super) attached: bool,
@@ -232,6 +235,9 @@ impl MessageObserver for Observer {
         if watching.armed.is_empty() {
             return None;
         }
+        if let Some(finished) = &message.commission {
+            self.commission_finished(&watching, finished);
+        }
         let event = EventDetail::MessageReceived(message_detail(message));
         let mut takes = watching.attached && !watching.paused && !message.held;
         let mut matches = Vec::new();
@@ -271,6 +277,55 @@ impl MessageObserver for Observer {
             .try_send(Command::Observed(Box::new(observed)))
             .is_ok();
         taker.filter(|_| sent)
+    }
+}
+
+impl Observer {
+    /// Hands the actor a finished commission that one of the armed triggers matches. The actor
+    /// fires each commission's ending once, however often its outcome mail is offered.
+    fn commission_finished(&self, watching: &Watching, finished: &FinishedCommission) {
+        let detail = EventDetail::CommissionFinished(commission_detail(finished));
+        let matched = watching
+            .armed
+            .iter()
+            .any(|(_, entry)| first_match(&entry.meta.triggers, &detail, &Topics).is_some());
+        let EventDetail::CommissionFinished(detail) = detail else {
+            return;
+        };
+        if matched {
+            let _ = self
+                .commands
+                .try_send(Command::CommissionFinished(Box::new(detail)));
+        }
+    }
+}
+
+/// The event key a commission's ending is deduplicated by.
+pub(super) fn commission_event_key(detail: &CommissionFinishedDetail) -> String {
+    format!(
+        "{COMMISSION_KEY_PREFIX}{EVENT_KEY_SEPARATOR}{}{EVENT_KEY_SEPARATOR}{}",
+        detail.commission,
+        spelled(detail.state)
+    )
+}
+
+/// `finished` as the event carries it, the assignee's words untrusted and bounded.
+fn commission_detail(finished: &FinishedCommission) -> CommissionFinishedDetail {
+    let bounded =
+        |text: &String| Untrusted::text(cap_text(text.clone(), MAX_COMMISSION_TEXT_BYTES).0);
+    CommissionFinishedDetail {
+        commission: finished.id.to_string(),
+        assignee: finished.assignee.clone(),
+        state: finished.state,
+        result: finished.result.as_ref().map(bounded),
+        reason: finished.reason.as_ref().map(bounded),
+        evidence: finished
+            .evidence
+            .iter()
+            .take(MAX_COMMISSION_EVIDENCE)
+            .map(bounded)
+            .collect(),
+        chain: finished.chain.clone(),
     }
 }
 

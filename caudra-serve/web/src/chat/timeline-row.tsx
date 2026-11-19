@@ -38,6 +38,7 @@ import { MediaRow } from "#web/media/row"
 import { mediaKey } from "@/media/model"
 import { PromptAttribution } from "#web/composer/prompt-actions"
 import { TaskLink } from "#web/orchestration/task-link"
+import { CommissionCard } from "#web/watch/commission-card"
 import "#web/chat/turn/turn.css"
 
 export const ANSWER_ASK = "Answer"
@@ -78,6 +79,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
   const decisions = useTranscript((shown) => messageOf(shown, id)?.decisions)
   const model = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.model))
   const thinking = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.thinking))
+  const commission = useTranscript((shown) => (prompt ? messageOf(shown, id)?.commission : undefined))
   const details = messageDetails({ model, thinking })
   const detailsKey = useRowDetailsKey(details, true)
   return (
@@ -91,6 +93,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
       {prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
       <MessageText id={id} />
       {media?.map((item) => <MediaRow key={mediaKey(item)} item={item} />)}
+      {commission && <CommissionCard id={commission} />}
       <DecisionChips decisions={decisions} />
     </article>
   )

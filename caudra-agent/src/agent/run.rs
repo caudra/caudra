@@ -22,8 +22,8 @@ use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
     AutopilotMessageKind, Billing, CacheKey, ContentBlock, DOCUMENT_TOKENS_PER_PAGE,
     DocumentSource, HistoryItem, HistoryItemKind, Message, Model, ModelError, ModelPurpose,
-    ReasoningSource, RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse,
-    ThinkingConfig, Timeouts, TokenUsage, UserOrigin, estimate_tokens_cached,
+    PeerScreeningKind, ReasoningSource, RequestOptions, Role, StandingReminderKind, StopReason,
+    StreamResponse, ThinkingConfig, Timeouts, TokenUsage, UserOrigin, estimate_tokens_cached,
 };
 
 use super::cache_warming::{CacheWarmer, FinishedRequest, WarmStop, Warmable, prefix_fingerprint};
@@ -37,8 +37,9 @@ use super::goal::{
 };
 use super::goal_progress::{GoalPace, GoalTurn, Judgement, MAX_GOAL_WAITS, turn_fingerprint};
 use super::history::{
-    CANCEL_MARKER, History, SHUTDOWN_MARKER, sanitize_cancelled_history, sanitize_failed_history,
-    sanitize_shutdown_history, settle_failed_attempt, user_request,
+    CANCEL_MARKER, GUIDED_MARKER, History, SHUTDOWN_MARKER, sanitize_cancelled_history,
+    sanitize_failed_history, sanitize_guided_history, sanitize_shutdown_history,
+    settle_failed_attempt, user_request,
 };
 use super::instructions::LoadedInstructions;
 use super::live_switch::LiveSwitch;
@@ -482,7 +483,7 @@ impl AgentParams {
     /// Only a local main run reaches the session's peers, and only while the
     /// session is open to messaging.
     fn peer_session(&self) -> Option<PeerSession> {
-        let local_main = self.config.features.enabled(Feature::CrossSessionMessaging)
+        let local_main = self.config.features.enabled(Feature::AgentMessaging)
             && self.audience == ToolAudience::MAIN
             && self.root_tool_use_id.is_none()
             && self.workspace_session.is_none()
@@ -1184,7 +1185,13 @@ impl<'h> Agent<'h> {
         // Every frontend enters here, so busy time is measured here; a turn
         // that failed was still busy.
         let busy_since = Instant::now();
+        if let Some(peers) = &self.peers {
+            peers.resume_commission();
+        }
         let mut result = self.run_retrying(peer_wake).await;
+        if let Some(peers) = &self.peers {
+            peers.end_turn();
+        }
         if let Some(suggestion) = skill_suggestion {
             suggestion.label(self.history).await;
         }
@@ -1202,6 +1209,10 @@ impl<'h> Agent<'h> {
         if top_level {
             caudra_otel::emit::active_time(busy_since.elapsed());
         }
+        let guided = self
+            .peers
+            .as_ref()
+            .is_some_and(PeerSession::take_interrupted);
         let reason = match result {
             Ok(reason) => reason,
             Err(AgentError::Cancelled) => {
@@ -1209,12 +1220,22 @@ impl<'h> Agent<'h> {
                     .background
                     .as_ref()
                     .is_some_and(BackgroundTasks::interrupting);
+                let (history, rollback_len) = (&mut *self.history, self.rollback_len);
                 let (closed, marker) = if shutdown {
-                    let closed = sanitize_shutdown_history(self.history, self.rollback_len);
-                    (closed, SHUTDOWN_MARKER)
+                    (
+                        sanitize_shutdown_history(history, rollback_len),
+                        SHUTDOWN_MARKER,
+                    )
+                } else if guided {
+                    (
+                        sanitize_guided_history(history, rollback_len),
+                        GUIDED_MARKER,
+                    )
                 } else {
-                    let closed = sanitize_cancelled_history(self.history, self.rollback_len);
-                    (closed, CANCEL_MARKER)
+                    (
+                        sanitize_cancelled_history(history, rollback_len),
+                        CANCEL_MARKER,
+                    )
                 };
                 if closed {
                     let _ = self.event_tx.send(AgentEvent::Injected {
@@ -1269,15 +1290,16 @@ impl<'h> Agent<'h> {
                 return Err(e);
             }
         };
-        if matches!(reason, DoneReason::MaxTurns | DoneReason::Cancelled)
-            && let Some(background) = &self.background
-        {
+        let stopped = match reason {
+            DoneReason::MaxTurns => true,
+            DoneReason::Cancelled => !guided,
+            _ => false,
+        };
+        if stopped && let Some(background) = &self.background {
             background.suppress_wakes();
         }
         self.settle_peer_work(Some(reason)).await;
-        if matches!(reason, DoneReason::MaxTurns | DoneReason::Cancelled)
-            || steering::lock(&self.steering).turn_limit_reached(self.config.max_turns)
-        {
+        if stopped || steering::lock(&self.steering).turn_limit_reached(self.config.max_turns) {
             self.suppress_peer_wakes();
         }
         self.close_peer_session();
@@ -1637,6 +1659,7 @@ impl<'h> Agent<'h> {
             return false;
         };
         for message in claim.messages() {
+            self.taint_from(message);
             self.push_injected(message.clone());
         }
         if self.checkpoint_peer_delivery {
@@ -1646,6 +1669,26 @@ impl<'h> Agent<'h> {
         }
         self.publish_prepared_context();
         true
+    }
+
+    /// A peer message the model reads with a screening caution taints the
+    /// session as a flagged or unscreened tool result does.
+    fn taint_from(&self, message: &Message) {
+        let Some(screening) = message
+            .peer_event
+            .as_ref()
+            .and_then(|origin| origin.screening.as_deref())
+        else {
+            return;
+        };
+        let Some(decisions) = self.permissions.decisions() else {
+            return;
+        };
+        match screening.kind {
+            PeerScreeningKind::Flagged => decisions.mark_flagged(),
+            PeerScreeningKind::Incomplete => decisions.mark_unscreened(),
+            PeerScreeningKind::NotScreened | PeerScreeningKind::WouldFlag => {}
+        }
     }
 
     fn suppress_peer_wakes(&self) {
@@ -1962,10 +2005,15 @@ impl<'h> Agent<'h> {
     /// both count.
     fn record_spend(&self, usage: TokenUsage, cost: Option<f64>, billing: Billing) {
         self.goal.record_usage(usage, cost, billing);
-        self.record_autopilot_spend(cost, billing);
+        self.record_cost(cost, billing);
     }
 
-    fn record_autopilot_spend(&self, cost: Option<f64>, billing: Billing) {
+    /// Spend an engaged autopilot and the session's messaging budgets both
+    /// count.
+    fn record_cost(&self, cost: Option<f64>, billing: Billing) {
+        if let Some(peers) = &self.peers {
+            peers.spend(cost);
+        }
         if let Some(ended) = self
             .engaged_autopilot()
             .and_then(|autopilot| autopilot.record_spend(cost, billing, &autopilot.limits()))
@@ -3550,7 +3598,7 @@ impl<'h> Agent<'h> {
         self.total_usage += result.usage;
         self.goal
             .record_usage_for(goal.generation, result.usage, result.cost, result.billing);
-        self.record_autopilot_spend(result.cost, result.billing);
+        self.record_cost(result.cost, result.billing);
         let reason: Arc<str> = Arc::from(result.reason.as_str());
         let guidance = if result.verdict == GoalVerdict::Impossible {
             Box::pin(self.second_opinion(&goal, evaluation, &reason)).await
@@ -4126,7 +4174,7 @@ impl<'h> Agent<'h> {
             failure.cost,
             failure.billing,
         );
-        self.record_autopilot_spend(failure.cost, failure.billing);
+        self.record_cost(failure.cost, failure.billing);
         let message = failure.error.to_string();
         let logged = self.goal.log_evaluation(
             goal.goal,

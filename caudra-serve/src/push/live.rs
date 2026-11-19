@@ -26,8 +26,8 @@ use super::follows::{
     Unfollowed,
 };
 use super::triggers::{
-    APP_URL_PREFIX, Channel, Pending, PendingDelivery, PendingKey, SESSION_SEGMENT, deliver,
-    session_title, shortened,
+    APP_URL_PREFIX, Channel, Pending, PendingDelivery, PendingKey, SESSION_SEGMENT, Subject,
+    deliver, session_title, shortened,
 };
 use super::{LIVE_VERSION, Message, Registration, Topic, WebPush};
 use crate::devices::{DeviceId, Devices};
@@ -93,6 +93,10 @@ impl Live {
         result
     }
 
+    pub(super) fn state_dir(&self) -> &StateDir {
+        &self.state_dir
+    }
+
     pub(super) fn followed(&self, device: &DeviceId) -> Vec<Followed> {
         self.tracker().followed(device)
     }
@@ -129,45 +133,31 @@ impl Live {
 
     fn step(&self, reachable: impl Fn(&DeviceId) -> bool) -> Step {
         let linked = self.linked();
-        let mut tracker = self.tracker();
-        let step = tracker.step(
+        self.tracker().step(
             &self.timing,
             Instant::now(),
             (self.clock)(),
             reachable,
             |node, session| self.observe(&linked, node, session),
-        );
-        self.feed.follow_terminals(
-            tracker
-                .active()
-                .filter(|key| key.node == SELF_NODE)
-                .map(|key| key.session),
-        );
-        step
+        )
     }
 
+    /// A session of the server's own node that it does not host is held by
+    /// a terminal, which tells what it does over its link.
     fn observe(&self, linked: &[SessionStatus], node: &str, session: SessionId) -> Observed {
-        if node == SELF_NODE {
-            if let Some(activity) = self.feed.activity(session) {
-                return Observed::Seen(Snapshot::of_activity(&activity));
-            }
-            return self
-                .feed
-                .terminal_state(session)
-                .map_or(Observed::Closed, |state| {
-                    Observed::Seen(Snapshot {
-                        state,
-                        todos: None,
-                        subagents: 0,
-                        shells: 0,
-                    })
-                });
+        if node == SELF_NODE
+            && let Some(activity) = self.feed.activity(session)
+        {
+            return Observed::Seen(Snapshot::of_activity(&activity));
         }
-        linked
+        let seen = linked
             .iter()
-            .find(|status| status.node == node && status.session == session && !status.offline)
-            .and_then(Snapshot::of_status)
-            .map_or(Observed::Unknown, Observed::Seen)
+            .find(|status| status.node == node && status.session == session && !status.offline);
+        match seen.and_then(Snapshot::of_status) {
+            Some(snapshot) => Observed::Seen(snapshot),
+            None if node == SELF_NODE => Observed::Closed,
+            None => Observed::Unknown,
+        }
     }
 
     fn linked(&self) -> Vec<SessionStatus> {
@@ -270,8 +260,10 @@ impl LiveNotifier {
                 };
                 let key = PendingKey {
                     device: due.key.device.clone(),
-                    node: due.key.node.clone(),
-                    session: due.key.session,
+                    subject: Subject::Session {
+                        node: due.key.node.clone(),
+                        session: due.key.session,
+                    },
                     channel: Channel::Live,
                 };
                 let delivery = PendingDelivery::start(&pending, key, &stop);
@@ -427,16 +419,22 @@ mod tests {
 
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use caudra_link::control::ProcessKind;
     use caudra_link::todos::{MAX_LIVE_TODOS, MAX_TODO_CHARS, TodoState, TodoSummary};
+    use caudra_storage::StateDir;
     use caudra_storage::id::SessionId;
     use caudra_terminal_host::status::{BlockKind, PaneState};
+    use jiff::Timestamp;
     use serde_json::{Value, json};
+    use tempfile::tempdir;
     use test_case::test_case;
 
-    use super::{LIVE_BUDGET_BYTES, drop_peripheral, encode, topic};
+    use super::{LIVE_BUDGET_BYTES, Live, drop_peripheral, encode, topic};
     use crate::devices::DeviceId;
+    use crate::events::{HeldBy, SessionStatus, StatusFeed};
+    use crate::node::SELF_NODE;
     use crate::push::encryption::MAX_PAYLOAD_BYTES;
-    use crate::push::follows::{Due, FollowKey, Phase, Snapshot};
+    use crate::push::follows::{Due, FollowKey, Observed, Phase, Snapshot, Timing};
     use crate::push::{TOPIC_BYTES, Topic, Urgency};
 
     const NODE: &str = "self";
@@ -450,6 +448,9 @@ mod tests {
     const LONG_TITLE_CHARS: usize = 5000;
     const SUBAGENTS: usize = 2;
     const SHELLS: usize = 1;
+    const TERMINAL_NODE: &str = "terminal-node";
+    const TERMINAL_INSTANCE: &str = "terminal";
+    const TERMINAL_PID: u32 = 42;
 
     fn due(phase: Phase, state: PaneState, todos: Option<TodoSummary>) -> Due {
         Due {
@@ -471,6 +472,40 @@ mod tests {
             expires: EXPIRES,
             until: Instant::now(),
         }
+    }
+
+    /// A session a terminal of the server's state holds, as its link tells it.
+    fn in_terminal(session: SessionId, offline: bool) -> SessionStatus {
+        let held_by = HeldBy {
+            node: TERMINAL_NODE.to_owned(),
+            instance: TERMINAL_INSTANCE.to_owned(),
+            kind: ProcessKind::Tui,
+            pid: TERMINAL_PID,
+        };
+        SessionStatus::held(session, held_by, Some(PaneState::Working), offline)
+            .running(Vec::new(), 0, SHELLS, Vec::new(), None)
+            .in_local_terminal()
+    }
+
+    #[test_case(false, Observed::Seen(Snapshot { state: PaneState::Working, todos: None, subagents: 0, shells: SHELLS }) ; "held")]
+    #[test_case(true, Observed::Closed ; "after_its_terminal_went")]
+    fn a_terminal_session_of_the_own_node_is_followed_through_its_link(
+        offline: bool,
+        expected: Observed,
+    ) {
+        let state = tempdir().unwrap();
+        let live = Live::new(
+            StatusFeed::default(),
+            None,
+            StateDir::from_path(state.path().to_owned()),
+            Timing::STANDARD,
+            Timestamp::now,
+        );
+        let session = SessionId::generate();
+
+        let observed = live.observe(&[in_terminal(session, offline)], SELF_NODE, session);
+
+        assert_eq!(observed, expected);
     }
 
     fn list(states: &[TodoState], text: &str) -> TodoSummary {

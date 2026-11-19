@@ -24,8 +24,8 @@ use ratatui::widgets::{Clear, Paragraph};
 use smol::Task;
 
 use crate::components::list_picker::{DISABLED_DIM, PickerItem};
-use crate::components::{SHORT_LIST_MATCH_THREADS, match_spans};
 use crate::components::mcp_completion::{AsyncAsk, CompletionAsk, complete};
+use crate::components::{SHORT_LIST_MATCH_THREADS, match_spans};
 use crate::input_document::char_to_byte;
 use crate::pointer;
 use crate::repaint::Dirty;
@@ -595,7 +595,12 @@ impl CommandPalette {
         mcp_prompts: &[McpPromptInfo],
         lua_commands: &[LuaCommandInfo],
     ) -> Nucleo<CommandItem> {
-        let nucleo = Nucleo::new(Config::DEFAULT, Arc::new(|| {}), SHORT_LIST_MATCH_THREADS, 1);
+        let nucleo = Nucleo::new(
+            Config::DEFAULT,
+            Arc::new(|| {}),
+            SHORT_LIST_MATCH_THREADS,
+            1,
+        );
         let injector = nucleo.injector();
 
         for item in Self::items(
@@ -1952,10 +1957,10 @@ mod tests {
     }
 
     #[test_case("/workflow", Feature::Workflows; "workflow")]
-    #[test_case("/peers", Feature::CrossSessionMessaging; "peers")]
-    #[test_case("/messages", Feature::CrossSessionMessaging; "messages")]
-    #[test_case("/topics", Feature::CrossSessionMessaging; "topics")]
-    #[test_case("/groups", Feature::CrossSessionMessaging; "groups")]
+    #[test_case("/peers", Feature::AgentMessaging; "peers")]
+    #[test_case("/messages", Feature::AgentMessaging; "messages")]
+    #[test_case("/topics", Feature::AgentMessaging; "topics")]
+    #[test_case("/groups", Feature::AgentMessaging; "groups")]
     #[test_case("/deep-research", Feature::Workflows; "workflow_shortcut")]
     #[test_case("/automations", Feature::Automations; "automations")]
     #[test_case("/sandbox", Feature::Sandboxes; "sandbox")]

@@ -20,6 +20,7 @@ use crate::compose::COMPOSE_FEATURE;
 use crate::goal_state::{GOAL_STATE_FEATURE, GoalState, META_GOAL_STATE};
 use crate::implement::IMPLEMENT_PLAN_FEATURE;
 use crate::notices::NOTICES_FEATURE;
+use crate::observe::OBSERVE_FEATURE;
 use crate::session::SessionState;
 use crate::task_queue::TASK_QUEUE_FEATURE;
 use crate::translate::META_NAMESPACE;
@@ -74,7 +75,7 @@ pub(crate) const META_PENDING_REVERT: &str = "pendingRevert";
 const META_SHOW_DECISIONS: &str = "showDecisions";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
-pub(crate) const FEATURES: [&str; 27] = [
+pub(crate) const FEATURES: [&str; 28] = [
     "queue",
     "queue/messageId",
     "queue/place",
@@ -102,6 +103,7 @@ pub(crate) const FEATURES: [&str; 27] = [
     COMPOSE_FEATURE,
     PLAN_CHOICE_FEATURE,
     TASK_BACKGROUND_FEATURE,
+    OBSERVE_FEATURE,
 ];
 
 const SESSION_CONTROLS: [&str; 12] = [

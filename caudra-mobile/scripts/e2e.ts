@@ -300,7 +300,7 @@ try {
   await mkdir(config, { mode: 0o700 })
   await copyFile(process.env.CAUDRA_BIN ?? resolve(MOBILE, "../target/debug/caudra"), BINARY)
   await writeFile(join(PROJECT, "fixture.txt"), "Hello from the local fixture.\n")
-  await writeFile(join(config, "caudra.toml"), `version = 6\n[experimental]\nserve = true\npush = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n`)
+  await writeFile(join(config, "caudra.toml"), `version = 7\n[experimental]\nserve = true\npush = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n`)
   await writeFile(join(config, "permissions.toml"), `version = 2\n[file_write]\nask = true\n`)
   await writeFile(join(config, "providers.toml"), `version = 1\n[scripted]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:${model.port}/v1"\napi_key = "local-test-only"\ndiscover_models = false\n[[scripted.models]]\nid = "scripted"\ncontext_window = 128000\nmax_output_tokens = 4096\n`)
   const server = child(BINARY, ["serve", "--port", "0", "--no-plugins"])

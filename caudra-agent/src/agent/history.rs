@@ -19,6 +19,9 @@ pub(crate) const CANCEL_MARKER: &str = "[Cancelled by user]";
 /// Ends a run Caudra's own shutdown cut off, which the next open resumes
 /// rather than treating as the user's cancel.
 pub const SHUTDOWN_MARKER: &str = "[Interrupted: Caudra shut down]";
+/// Ends a run that guidance on its commission stopped, which the guidance
+/// right after it explains, so no resume drops it.
+pub(crate) const GUIDED_MARKER: &str = "[Interrupted: guidance arrived on the commission]";
 /// Opens the marker a run that died mid-turn leaves behind. A prefix rather than a fixed
 /// string because the marker names the failure, which is the whole reason it exists.
 pub(crate) const RUN_FAILED_PREFIX: &str = "[Run failed: ";
@@ -890,6 +893,10 @@ pub(crate) fn sanitize_cancelled_history(history: &mut History, rollback_len: us
 
 pub(crate) fn sanitize_shutdown_history(history: &mut History, rollback_len: usize) -> bool {
     close_run_with_marker(history, rollback_len, SHUTDOWN_MARKER)
+}
+
+pub(crate) fn sanitize_guided_history(history: &mut History, rollback_len: usize) -> bool {
+    close_run_with_marker(history, rollback_len, GUIDED_MARKER)
 }
 
 /// Records a run killed by an error its retry budget could not absorb. Without it the transcript

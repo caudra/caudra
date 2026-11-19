@@ -93,6 +93,27 @@ fn done_is_recorded_without_effects_after_the_actions_before_it() {
     }
 }
 
+#[test_case(r#"{ kind: "commission_finished" }"#; "every_commission")]
+#[test_case(r#"{ kind: "commission_finished", assignees: ["@review-*"], states: ["deadline_exceeded"] }"#; "a_late_reviewer")]
+fn a_commission_trigger_smoke_runs_on_an_event_it_matches(trigger: &str) {
+    let source = format!(
+        r#"export const meta = {{ name: "commissions", description: "Logs finished commissions", triggers: [{trigger}] }};
+log(event.state + " " + (event.assignee ?? "") + " " + event.evidence.length);
+"#
+    );
+    let report = validated(&source).expect(MUST_VALIDATE);
+    let [smoke] = report.smoke.as_slice() else {
+        panic!("{MUST_VALIDATE}: {report:?}");
+    };
+    assert_eq!(smoke.run.outcome.end, FiringEnd::Completed);
+    let trigger = &report.meta.triggers[0];
+    let event = canned_event(&report.meta, trigger, NOW_MS);
+    assert_eq!(
+        first_match(&report.meta.triggers, &event.detail, &ExactTopics),
+        Some(0)
+    );
+}
+
 #[test]
 fn each_trigger_smoke_runs_on_an_event_its_options_match() {
     let report = validated(EVERY_TRIGGER).expect(MUST_VALIDATE);

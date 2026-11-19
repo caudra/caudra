@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { documentSchema, htmlRenderSchema, storedMediaSchema } from "../media/schema"
+import { commissionStateSchema } from "@/inbox/api"
 
 export const STRUCTURED_OUTPUT_CAPABILITY = { "caudra/structuredOutput": 1 } as const
 export const STRUCTURED_OUTPUT_INLINE_BYTES = 256 * 1024
@@ -114,6 +115,14 @@ export const taskCardSchema = z.strictObject({
   output_ref: z.strictObject({ id: z.string(), byte_count: count, line_count: count }).optional(),
   result_preview: z.string().optional(), result_truncated: z.boolean(), reports: strings.optional(), reports_truncated: z.boolean(), duration_ms: count.optional(),
 })
+/** A commission as an agent's tool saw it: the fields a card shows, of
+ * text the assignee wrote, which is untrusted. */
+export const peerCommissionSchema = z.object({
+  id: z.string(), assignee: z.string(), state: commissionStateSchema, approval: z.string(),
+  result: z.string().nullable(), reason: z.string().nullable(), progress: z.string().nullable(), revision: count,
+  live: z.object({ session: z.string(), node: z.string(), attempt: count }).optional(),
+})
+const peerNoteSchema = z.object({ seq: count, kind: z.string(), body: z.string(), created_ms: count })
 const peers = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("sessions"), sessions: z.array(json) }),
   z.strictObject({ kind: z.literal("sent"), target: z.string(), receipt: json }),
@@ -122,6 +131,8 @@ const peers = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("history"), page: json }),
   z.strictObject({ kind: z.literal("work"), work: z.array(json) }),
   z.strictObject({ kind: z.literal("reported"), work: json }),
+  z.strictObject({ kind: z.literal("commission"), commission: peerCommissionSchema, receipt: json.nullable(), notes: z.array(peerNoteSchema).optional(), alias: z.string().optional() }),
+  z.strictObject({ kind: z.literal("commissions"), commissions: z.array(peerCommissionSchema) }),
 ])
 export const workflowRunSchema = z.strictObject({
   run_id: z.string(), display_name: z.string(), workflow_name: z.string(),

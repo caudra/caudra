@@ -25,6 +25,7 @@ use super::decide::DecisionsModule;
 use super::declarations::declarations;
 use super::history::HistoryModule;
 use super::hosted::HostedCall;
+use super::messaging::MessagingModule;
 use super::module::{
     AbsentModule, CallFailure, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
     ToolCallPlan,
@@ -248,6 +249,7 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
     let mut modules: Vec<Arc<dyn HostModule>> = vec![
         Arc::new(HistoryModule::for_session(ctx)),
         Arc::new(BoardModule::for_session(ctx)),
+        Arc::new(MessagingModule::for_session(ctx)),
         mcp,
         Arc::new(DecisionsModule::new(ctx.permissions.decisions())),
         Arc::new(ToolModule::image(ctx)),

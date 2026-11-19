@@ -20,8 +20,9 @@ use caudra_providers::{
     HistoryItem, TokenUsage, active_history_items, resolve_history_head, settle_session,
     transcript_history_items,
 };
+use caudra_storage::commission_spans::{self, CommissionSpan};
 use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredEngineDecision};
-use caudra_storage::id::{MessageId, SessionId, SessionRef};
+use caudra_storage::id::{CommissionId, MessageId, SessionId, SessionRef};
 use caudra_storage::media::MediaStore;
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::sessions::{
@@ -54,6 +55,8 @@ pub(crate) struct Restored {
     pub(crate) decisions: Vec<StoredEngineDecision>,
     /// The logs whose rows draw the session's notices.
     pub(crate) notices: NoticeLogs,
+    /// Where the session worked on commissions, oldest first.
+    pub(crate) spans: Vec<CommissionSpan>,
     /// The transcript items a compaction left out of `history`, which a
     /// decision's and a notice's place in the transcript counts.
     pub(crate) archived: usize,
@@ -90,6 +93,7 @@ pub(crate) struct Kept<'a> {
     pub(crate) turn_totals: &'a HashMap<MessageId, TurnTotals>,
     pub(crate) decisions: &'a [StoredEngineDecision],
     pub(crate) notices: &'a NoticeLogs,
+    pub(crate) spans: &'a [CommissionSpan],
     pub(crate) archived: usize,
 }
 
@@ -101,6 +105,7 @@ impl Restored {
             turn_totals: &self.turn_totals,
             decisions: &self.decisions,
             notices: &self.notices,
+            spans: &self.spans,
             archived: self.archived,
         }
     }
@@ -158,7 +163,12 @@ pub(crate) fn load_history_from(
     let session = open_stored_session(session_id, storage)
         .map_err(|error| stored_not_found(session_id, &error))?;
     let (decisions, notices) = stored_logs(storage, session_id);
-    restored(&session, decisions, notices)
+    restored(
+        &session,
+        decisions,
+        notices,
+        stored_spans(storage, session_id),
+    )
 }
 
 /// The main agent's decisions storage keeps for `session_id`, and the logs
@@ -179,6 +189,22 @@ pub(crate) fn stored_logs(
     }
 }
 
+/// The commission markers storage keeps for `session_id`.
+pub(crate) fn stored_spans(storage: &StateDir, session_id: SessionId) -> Vec<CommissionSpan> {
+    let stored = SessionDatabase::open_read_only(storage)
+        .and_then(|database| database.load_commission_spans(session_id));
+    readable_spans(stored, session_id)
+}
+
+/// The markers, or none when they cannot be read: they are for display
+/// alone, so a restore goes on without them.
+fn readable_spans(stored: StoredSpans, session_id: SessionId) -> Vec<CommissionSpan> {
+    stored.unwrap_or_else(|error| {
+        warn!(%error, %session_id, "commission markers unreadable; restoring without them");
+        Vec::new()
+    })
+}
+
 /// Reads a stored session on a read-only connection, recording nothing, so
 /// a read never writes to a session another process holds. Only a session
 /// or store that is not there is not found; a store that cannot be read is
@@ -187,14 +213,19 @@ pub(crate) fn read_history_from(
     storage: &StateDir,
     session_id: SessionId,
 ) -> Result<Restored, AcpError> {
-    let (session, decisions, notices) =
+    let (session, decisions, notices, spans) =
         read_stored(storage, session_id).map_err(|error| match error {
             SessionError::Storage(StorageError::NotFound(_)) => {
                 stored_not_found(session_id, &error)
             }
             error => internal(&error),
         })?;
-    restored(&session, main_decisions(decisions, session_id), notices)
+    restored(
+        &session,
+        main_decisions(decisions, session_id),
+        notices,
+        readable_spans(spans, session_id),
+    )
 }
 
 /// A stored session read on a read-only connection, and the decisions and
@@ -203,17 +234,19 @@ pub(crate) fn read_history_from(
 fn read_stored(
     storage: &StateDir,
     session_id: SessionId,
-) -> Result<(StoredSession, StoredDecisions, NoticeLogs), SessionError> {
+) -> Result<(StoredSession, StoredDecisions, NoticeLogs, StoredSpans), SessionError> {
     let database = SessionDatabase::open_read_only(storage)?;
     let session = database.load(session_id)?;
     Ok((
         session,
         database.load_engine_decisions(session_id),
         NoticeLogs::read(&database, session_id),
+        database.load_commission_spans(session_id),
     ))
 }
 
 type StoredDecisions = Result<Vec<StoredEngineDecision>, SessionError>;
+type StoredSpans = Result<Vec<CommissionSpan>, SessionError>;
 
 /// The main agent's decisions, or none when they cannot be read: they are for
 /// display alone, so a restore goes on without them.
@@ -232,6 +265,7 @@ pub(crate) fn restored(
     session: &StoredSession,
     decisions: Vec<StoredEngineDecision>,
     notices: NoticeLogs,
+    spans: Vec<CommissionSpan>,
 ) -> Result<Restored, AcpError> {
     let recorded = if session
         .workspace_binding()
@@ -274,6 +308,7 @@ pub(crate) fn restored(
         turn_totals: session.turn_totals().clone(),
         decisions,
         notices,
+        spans,
         archived,
         cwd: recorded,
         usage: session.token_usage,
@@ -314,6 +349,7 @@ pub(crate) fn replay(
     );
     carry_decisions(&mut updates, &ends, history, kept);
     carry_notices(&mut updates, &ends, history, kept);
+    carry_commissions(&mut updates, &ends, history, kept.spans);
     structured::replay(
         &mut updates,
         kept.outputs,
@@ -373,6 +409,48 @@ fn carry_decisions(
             carried,
             "a replay with a decision's place has an update to carry it"
         );
+    }
+}
+
+/// Names on each replayed update the commission its message belongs to: the
+/// one whose stretch its first item falls in, or the one a peer's message
+/// requests or reports on. `ends` counts the updates shown once each message is.
+fn carry_commissions(
+    updates: &mut [SessionUpdate],
+    ends: &[usize],
+    history: &History,
+    spans: &[CommissionSpan],
+) {
+    let firsts: Vec<_> = history
+        .active_items()
+        .chunk_by(|a, b| a.group_id == b.group_id)
+        .map(|group| group[0].id)
+        .collect();
+    if firsts.len() != history.len() {
+        return;
+    }
+    let mut stretches: Vec<(CommissionId, Vec<_>)> = Vec::new();
+    for span in spans {
+        if !stretches.iter().any(|(id, _)| *id == span.commission) {
+            stretches.push((
+                span.commission,
+                commission_spans::stretches(spans, span.commission),
+            ));
+        }
+    }
+    let mut start = 0;
+    for ((message, first), end) in history.as_slice().iter().zip(firsts).zip(ends) {
+        let commission = stretches
+            .iter()
+            .find(|(_, stretches)| commission_spans::within(stretches, first))
+            .map(|(id, _)| id.to_string())
+            .or_else(|| Some(message.peer_event.as_ref()?.commission.as_ref()?.id.clone()));
+        if let Some(commission) = commission {
+            for update in &mut updates[start..*end] {
+                structured::extend(update, json!({ translate::META_COMMISSION: commission }));
+            }
+        }
+        start = *end;
     }
 }
 
@@ -507,8 +585,13 @@ pub(crate) fn replay_stored(
     let mut restored = match read_stored(storage, session) {
         Err(SessionError::Storage(StorageError::NotFound(_))) if tab => return Ok(Vec::new()),
         stored => {
-            let (stored, decisions, notices) = stored.map_err(|error| internal(&error))?;
-            restored(&stored, main_decisions(decisions, session), notices)?
+            let (stored, decisions, notices, spans) = stored.map_err(|error| internal(&error))?;
+            restored(
+                &stored,
+                main_decisions(decisions, session),
+                notices,
+                readable_spans(spans, session),
+            )?
         }
     };
     let history = History::restored(mem::take(&mut restored.history)).map_err(|e| internal(&e))?;
@@ -519,6 +602,25 @@ pub(crate) fn replay_stored(
         storage,
         &restored.kept(),
     ))
+}
+
+/// The updates replaying session `session` as stored, read without starting it or recording
+/// that it was opened, with the commission markers it holds. No runtime names its tools, so
+/// their calls show as any tool's do.
+pub(crate) fn observe_stored(
+    storage: &StateDir,
+    session: SessionId,
+) -> Result<(Vec<SessionUpdate>, Vec<CommissionSpan>), AcpError> {
+    let mut restored = read_history_from(storage, session)?;
+    let history = History::restored(mem::take(&mut restored.history)).map_err(|e| internal(&e))?;
+    let updates = replay(
+        &ToolRegistry::default(),
+        &history,
+        restored.cwd.as_deref().unwrap_or(Path::new("")),
+        storage,
+        &restored.kept(),
+    );
+    Ok((updates, restored.spans))
 }
 
 /// The model the session was recorded on, unless policy now forbids it or it
@@ -623,6 +725,7 @@ mod tests {
     use caudra_storage::account_switches::StoredAccountSwitch;
     use caudra_storage::auth::now_millis;
     use caudra_storage::autopilot::StoredAutopilotEngagement;
+    use caudra_storage::commission_spans::SpanKind;
     use caudra_storage::goal_log::{GoalEvaluationOutcome, StoredGoalEvaluation};
     use caudra_storage::sessions::{SESSIONS_DB_LOCK_FILE, Session};
     use caudra_storage::tool_calls::{AbandonReason, Abandonment, Provenance};
@@ -941,6 +1044,7 @@ mod tests {
                 turn_totals: &kept,
                 decisions: &[],
                 notices: &NoticeLogs::default(),
+                spans: &[],
                 archived: 0,
             },
         );
@@ -981,6 +1085,68 @@ mod tests {
             ],
             "{EACH_TURN_ENDS_WITH_ITS_TOTALS}"
         );
+    }
+
+    const REQUESTING_PEER: &str = "planner";
+    const PEER_MESSAGE: &str = "pmsg_brisk-calm-otter";
+    const NAMED_EACH_COMMISSION: &str =
+        "a replayed update names the commission its message worked on, and no other update any";
+
+    /// An observer reading a stored session reads, without starting it, each update named for
+    /// the commission whose span its message falls in or whose request it is, and the markers.
+    #[test]
+    fn an_observed_stored_session_names_the_commission_each_update_worked_on() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let commission = CommissionId::generate();
+        let mut requested = Message::user(FOLLOW_UP.into());
+        requested.peer_event = Some(
+            serde_json::from_value(json!({
+                "message_id": PEER_MESSAGE,
+                "sender_name": REQUESTING_PEER,
+                "reply_target": REQUESTING_PEER,
+                "reply_to": null,
+                "commission": { "id": commission },
+            }))
+            .unwrap(),
+        );
+        let items = history_items(&[
+            Message::user(RESTORED_PROMPT.into()),
+            replied(),
+            requested,
+            replied(),
+            Message::user(RESTORED_PROMPT.into()),
+            replied(),
+        ]);
+        let marker = |at: usize, kind| CommissionSpan {
+            anchor: items[at].id,
+            commission,
+            attempt: 1,
+            kind,
+            at_ms: DECIDED_AT_MS,
+        };
+        let spans = vec![marker(2, SpanKind::Claim), marker(4, SpanKind::Finish)];
+        let mut session = StoredSession::new(SELECTED_SPEC, PROJECT);
+        session.replace_messages(items);
+        session.save(&storage).unwrap();
+        SessionDatabase::open(&storage)
+            .unwrap()
+            .insert_commission_spans(session.id, &spans)
+            .unwrap();
+
+        let (updates, read) = observe_stored(&storage, session.id).unwrap();
+
+        let named: Vec<_> = updates
+            .iter()
+            .map(|update| structured::commission_of(update).map(str::to_owned))
+            .collect();
+        let ours = Some(commission.to_string());
+        assert_eq!(
+            named,
+            [None, None, ours.clone(), ours, None, None],
+            "{NAMED_EACH_COMMISSION}"
+        );
+        assert_eq!(read, spans);
     }
 
     const DECIDED_AT_MS: u64 = 1_767_225_600_000;
@@ -1282,6 +1448,7 @@ mod tests {
                         turn_totals: &HashMap::new(),
                         decisions: &[],
                         notices: &logs,
+                        spans: &[],
                         archived: 0,
                     },
                 ),
