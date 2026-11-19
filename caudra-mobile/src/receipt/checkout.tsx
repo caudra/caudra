@@ -1,0 +1,72 @@
+import { useCallback, useMemo } from "react"
+import { Text, View } from "react-native"
+import { fetchOverview } from "@/home/api"
+import { dirty, NOTES, readCheckout, readReview, type Checkout } from "@/receipt/review"
+import { useApp } from "@/store"
+import { workbenchClient } from "@/workbench/client"
+import type { Worktree } from "@/projects/api"
+import type { NodeId } from "@/lib/node"
+import type { ServerConnection } from "~/servers/connection"
+import { ReceiptFile } from "./files"
+import { useRead } from "./read"
+import { ForgeReview } from "./review"
+
+const RECENT_COMMITS = 20
+
+function sameCheckout(a: Checkout, b: Checkout) {
+  return !!a.head && a.head === b.head && a.branch === b.branch && b.status.branch === a.branch
+}
+
+function GroupFiles({ git, local, draft }: { git: ReturnType<typeof workbenchClient>; local: Checkout; draft: (text: string) => void }) {
+  const { status } = local
+  async function verifyHead() {
+    if (!local.head) throw new Error(NOTES.noRevision)
+    if (!sameCheckout(local, await readCheckout(git))) throw new Error(NOTES.moved)
+  }
+  return <>
+    <Text accessibilityRole="header" className="font-medium text-foreground">{NOTES.uncommitted}</Text>
+    <Text className="text-muted-foreground">{dirty(status) ? NOTES.working : NOTES.none}</Text>
+    {(["conflicts", "staged", "unstaged", "untracked"] as const).map(group => status[group].map(file =>
+      <ReceiptFile key={`${group}:${file.path}`} path={file.path} label={`${file.path} · ${group}`} revision={`${local.head}, uncommitted, ${group}`} draft={draft} load={async () => {
+        await verifyHead()
+        const { value } = await git.diff({ target: group === "staged" ? "staged" : "working", path: file.path, from: file.from })
+        await verifyHead()
+        return { edits: value.structure ? [{ before: value.old, after: value.new, structure: value.structure }] : [], incomplete: !value.structure }
+      }} />))}
+    {status.truncated && <Text className="text-muted-foreground">{NOTES.truncated}</Text>}
+  </>
+}
+
+export function CheckoutReceipt({ connection, tree, node, session, draft }: {
+  connection: Pick<ServerConnection, "request">; tree: Worktree; node: NodeId; session: string; draft: (text: string) => void
+}) {
+  const { id, instance } = tree
+  const git = useMemo(() => workbenchClient(id, { node, instance, fetch: connection.request, token: () => null }), [connection, node, instance, id])
+  const forge = useApp(state => state.integrationsClient)
+  const snapshot = useRead(useCallback(() => readCheckout(git), [git]))
+  const overview = useRead(useCallback(() => fetchOverview(connection.request, { node, instance }, { worktree: id }, RECENT_COMMITS), [connection, node, instance, id]))
+  const commit = overview?.value?.commits.find(commit => commit.origin?.session === session)
+  const local = snapshot?.value
+  const verified = useRead(useCallback(async () => {
+    if (!local) return null
+    const review = await readReview(forge, local)
+    if (!review.checks?.length) return { review, local }
+    const current = await readCheckout(git)
+    if (!sameCheckout(local, current)) {
+      return { review: { ...review, stale: NOTES.moved }, local }
+    }
+    return { review: dirty(current.status) ? { ...review, stale: NOTES.edits } : review, local: current }
+  }, [forge, git, local]))
+  if (!local) return <Text className="text-muted-foreground">{snapshot?.error ? `${NOTES.unknownCheckout} · ${snapshot.error}` : NOTES.loadingCheckout}</Text>
+  const current = verified?.value?.local ?? local
+  const { upstream } = current
+  return <View className="gap-2">
+    <Text accessibilityRole="header" className="text-lg font-medium text-foreground">{NOTES.checkout}</Text>
+    <Text selectable className="text-foreground">{local.branch ?? NOTES.detached} · {local.head ?? NOTES.noRevision}</Text>
+    {commit && <Text selectable className="text-muted-foreground">Recent session commit: {commit.id} · {commit.summary}</Text>}
+    <Text className="text-muted-foreground">{upstream ? `${upstream.ahead} ahead, ${upstream.behind} behind ${upstream.name}` : NOTES.noUpstream}</Text>
+    <GroupFiles local={current} git={git} draft={draft} />
+    <Text accessibilityRole="header" className="text-lg font-medium text-foreground">{NOTES.pr}</Text>
+    {verified?.value ? <ForgeReview review={verified.value.review} draft={draft} /> : <Text className="text-muted-foreground">{verified?.error ? `${NOTES.checks}: ${NOTES.unknown} · ${verified.error}` : NOTES.loadingPr}</Text>}
+  </View>
+}

@@ -17,10 +17,10 @@ use crate::change_requests::ChangeRequests;
 use crate::connection::Connection;
 use crate::model::{
     AutoMerge, ChangeRequest, ChangeRequestDetail, ChangeRequestRef, ChangeStats, ChangedFile,
-    ChangedFiles, Check, CheckConclusion, CheckStatus, CheckoutSource, Comment, FileRevisions,
-    FileStatus, ListQuery, MergeMethod, Mergeable, Page, Permissions, Person, RepoRef, Repository,
-    Review, ReviewDecision, ReviewVerdict, Reviewer, ReviewerOutcome, SearchQuery, SearchResult,
-    Side, StateFilter, Thread, Viewer,
+    ChangedFiles, Check, CheckConclusion, CheckStatus, CheckoutSource, Checks, Comment,
+    FileRevisions, FileStatus, ListQuery, MergeMethod, Mergeable, Page, Permissions, Person,
+    RepoRef, Repository, Review, ReviewDecision, ReviewVerdict, Reviewer, ReviewerOutcome,
+    SearchQuery, SearchResult, Side, StateFilter, Thread, Viewer,
 };
 
 pub(super) const PULLS: &str = "pulls";
@@ -246,7 +246,7 @@ impl ChangeRequests for Forge {
         &self,
         connection: &Connection,
         change: &ChangeRequestRef,
-    ) -> Result<Vec<Check>, IntegrationError> {
+    ) -> Result<Checks, IntegrationError> {
         let api = Api::new(connection)?;
         let pull = pull(&api, change)?;
         let mut checks: Vec<Check> = combined_status(&api, &change.repo, &pull.head.sha)?
@@ -258,7 +258,10 @@ impl ChangeRequests for Forge {
         if version::server(&api, self.flavor)?.approves_runs() {
             checks.extend(waiting_checks(&api, &change.repo, &pull.head.sha)?);
         }
-        Ok(checks)
+        Ok(Checks {
+            tested_sha: Some(pull.head.sha),
+            items: checks,
+        })
     }
 
     fn files(

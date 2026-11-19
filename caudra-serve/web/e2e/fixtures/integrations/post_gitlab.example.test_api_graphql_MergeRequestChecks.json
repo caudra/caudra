@@ -5,6 +5,7 @@
       "project": {
         "mergeRequest": {
           "headPipeline": {
+            "sha": "c0ffee0000000000000000000000000000000007",
             "stages": {
               "nodes": [
                 {

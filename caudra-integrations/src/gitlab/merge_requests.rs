@@ -22,9 +22,9 @@ use crate::connection::Connection;
 use crate::model::{
     AutoMerge, ChangeRequest, ChangeRequestDetail, ChangeRequestRef, ChangeRequestState,
     ChangeStats, ChangedFile, ChangedFiles, Check, CheckConclusion, CheckStatus, CheckoutSource,
-    CloneUrls, Comment, FileRevisions, FileStatus, ListQuery, MergeMethod, Page, Permissions,
-    ReactionGroup, RepoRef, Repository, ReviewDecision, ReviewVerdict, Reviewer, ReviewerOutcome,
-    SearchQuery, SearchResult, Side, StateFilter, Thread, Viewer,
+    Checks, CloneUrls, Comment, FileRevisions, FileStatus, ListQuery, MergeMethod, Page,
+    Permissions, ReactionGroup, RepoRef, Repository, ReviewDecision, ReviewVerdict, Reviewer,
+    ReviewerOutcome, SearchQuery, SearchResult, Side, StateFilter, Thread, Viewer,
 };
 
 pub(super) const PROJECTS: &str = "projects";
@@ -114,7 +114,7 @@ const NOT_FOUND: &str = "was not found";
 pub(super) const CHECKS: Document = Document {
     operation: "MergeRequestChecks",
     text: "query MergeRequestChecks($project: ID!, $iid: String!) { project(fullPath: $project) { \
-           mergeRequest(iid: $iid) { headPipeline { stages { nodes { name jobs { nodes { \
+           mergeRequest(iid: $iid) { headPipeline { sha stages { nodes { name jobs { nodes { \
            name status allowFailure retried webPath startedAt finishedAt } } } } } } } }",
 };
 
@@ -322,7 +322,7 @@ impl ChangeRequests for GitLab {
         &self,
         connection: &Connection,
         change: &ChangeRequestRef,
-    ) -> Result<Vec<Check>, IntegrationError> {
+    ) -> Result<Checks, IntegrationError> {
         let api = Api::new(connection)?;
         let staged = api.query::<ProjectData<HeadPipeline>, _>(
             &CHECKS,
@@ -340,8 +340,13 @@ impl ChangeRequests for GitLab {
                     .ok_or_else(|| not_found(change))?
                     .head_pipeline;
                 Ok(pipeline
-                    .and_then(|pipeline| pipeline.stages)
-                    .map(|stages| job_checks(connection, stages.nodes))
+                    .map(|pipeline| Checks {
+                        tested_sha: pipeline.sha,
+                        items: pipeline
+                            .stages
+                            .map(|stages| job_checks(connection, stages.nodes))
+                            .unwrap_or_default(),
+                    })
                     .unwrap_or_default())
             }
             Err(
@@ -349,9 +354,11 @@ impl ChangeRequests for GitLab {
             ) => Err(error),
             Err(_) => Ok(merge_request(&api, change)?
                 .head_pipeline
-                .map(pipeline_check)
-                .into_iter()
-                .collect()),
+                .map(|pipeline| Checks {
+                    tested_sha: pipeline.sha.clone(),
+                    items: vec![pipeline_check(pipeline)],
+                })
+                .unwrap_or_default()),
         }
     }
 

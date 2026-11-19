@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { SignedOut, UNAUTHORIZED } from "@/store/shell"
+import { Refused } from "@/lib/api"
 import {
   changeRequestSchema, changeRequestsSchema, checkoutSourceSchema, checksSchema, commentSchema, connectionSchema, detailSchema, errorSchema, filesSchema, fileRevisionsSchema,
   integrationsSchema, issueDetailSchema, issuesSchema, labelsSchema, mentionsSchema, ownersSchema, participantsSchema, referencesSchema, repositoriesSchema,
@@ -11,6 +12,10 @@ import {
 type Options = { token: () => string | null; fetch?: (path: string, init?: RequestInit) => Promise<Response> }
 type Query = Record<string, string | number | undefined>
 const PREFIX = "/api/integrations"
+
+export function branchRequests(client: Pick<ReturnType<typeof integrationsClient>, "changeRequests">, repo: Repo, branch: string) {
+  return client.changeRequests(repo, { branch, state: "all" })
+}
 
 export function integrationsClient(options: Options) {
   const fetch = options.fetch ?? globalThis.fetch.bind(globalThis)
@@ -28,7 +33,7 @@ export function integrationsClient(options: Options) {
       try { parsed = JSON.parse(body) } catch {}
       const error = errorSchema.safeParse(parsed)
       if (error.success) throw new IntegrationError(error.data)
-      throw new Error(body || `${response.status} ${response.statusText}`)
+      throw new Refused(body || `${response.status} ${response.statusText}`, response.status)
     }
     return response
   }

@@ -224,7 +224,7 @@ mod tests {
     use crate::change_requests::{ChangeRequests, ViewedFiles};
     use crate::connection::Connection;
     use crate::model::{
-        ChangeRequest, ChangeRequestDetail, ChangeRequestRef, ChangedFile, ChangedFiles, Check,
+        ChangeRequest, ChangeRequestDetail, ChangeRequestRef, ChangedFile, ChangedFiles, Checks,
         FileRevisions, FileStatus, ListQuery, MAX_VIEWED_PATHS, Page, RepoRef, Repository, Thread,
         ViewedState,
     };
@@ -289,11 +289,7 @@ mod tests {
             unused()
         }
 
-        fn checks(
-            &self,
-            _: &Connection,
-            _: &ChangeRequestRef,
-        ) -> Result<Vec<Check>, IntegrationError> {
+        fn checks(&self, _: &Connection, _: &ChangeRequestRef) -> Result<Checks, IntegrationError> {
             unused()
         }
 

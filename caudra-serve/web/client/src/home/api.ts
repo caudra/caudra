@@ -1,9 +1,8 @@
 import { z } from "zod"
 
-import { Refused, signedIn } from "@/lib/api"
+import { Refused, type Send } from "@/lib/api"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 import { instancePath } from "@/nodes/routing"
-import type { Fetch, TokenStorage } from "@/store/shell"
 
 const NOT_FOUND = 404
 
@@ -51,10 +50,10 @@ export type OverviewScope = { project: string } | { worktree: string } | null
 
 /** A node's newest commits and open board cards, each named with the node.
  * A node too old to answer has none. */
-export async function fetchOverview(fetch: Fetch, storage: TokenStorage, where: Located, scope: OverviewScope, limit: number): Promise<Overview> {
+export async function fetchOverview(send: Send, where: Located, scope: OverviewScope, limit: number): Promise<Overview> {
   const query = new URLSearchParams({ commits: String(limit), cards: String(limit), ...scope })
   try {
-    const response = await signedIn(fetch, storage)(instancePath(`${nodePrefix(where.node)}/overview?${query}`, where.instance))
+    const response = await send(instancePath(`${nodePrefix(where.node)}/overview?${query}`, where.instance))
     const { commits, cards } = overviewSchema.parse(await response.json())
     const placed = where.node === SELF_NODE ? { node: SELF_NODE } : where
     return { commits: commits.map((commit) => ({ ...commit, ...placed })), cards: cards.map((card) => ({ ...card, ...placed })) }

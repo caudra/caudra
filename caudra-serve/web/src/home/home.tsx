@@ -7,7 +7,7 @@ import { groupOf, type CenterTab, type TabId, type WorktreeRef } from "@/center/
 import { HOME_LABEL } from "#web/center/tab-menu"
 import { NEW_SESSION, ShellContext } from "#web/components/shell"
 import { Button } from "#web/components/ui/button"
-import type { OverviewCard, OverviewCommit } from "#web/home/api"
+import type { OverviewCard, OverviewCommit } from "@/home/api"
 import { homePlaces, homeSessions, projectName, scopeName, type HomePlace, type HomeState } from "#web/home/model"
 import { useOverview } from "#web/home/use-overview"
 import { usePhoneLayout } from "#web/hooks/use-mobile"

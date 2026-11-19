@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 
-import { EMPTY_OVERVIEW, fetchOverview, mergeOverviews, type OverviewCard, type OverviewCommit } from "#web/home/api"
+import { EMPTY_OVERVIEW, fetchOverview, mergeOverviews, type OverviewCard, type OverviewCommit } from "./api"
+import { signedIn } from "@/lib/api"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 
 const NODE = nodeIdSchema.parse("r".repeat(43))
@@ -24,7 +25,7 @@ test("a node's overview names the node and instance it came from, asked through 
     return Response.json({ commits: [COMMIT], cards: [CARD] })
   }
 
-  const overview = await fetchOverview(fetch as typeof globalThis.fetch, STORAGE, { node: NODE, instance: INSTANCE }, { project: "app" }, 5)
+  const overview = await fetchOverview(signedIn(fetch as typeof globalThis.fetch, STORAGE), { node: NODE, instance: INSTANCE }, { project: "app" }, 5)
 
   expect(asked).toHaveLength(1)
   expect(asked[0]).toContain(`/api/n/${NODE}/overview?`)
@@ -36,7 +37,7 @@ test("a node's overview names the node and instance it came from, asked through 
 test("a node too old to have an overview has an empty one", async () => {
   const fetch = async () => new Response("not found", { status: 404 })
 
-  expect(await fetchOverview(fetch as unknown as typeof globalThis.fetch, STORAGE, { node: NODE }, null, 5)).toEqual(EMPTY_OVERVIEW)
+  expect(await fetchOverview(signedIn(fetch as unknown as typeof globalThis.fetch, STORAGE), { node: NODE }, null, 5)).toEqual(EMPTY_OVERVIEW)
 })
 
 test("overviews merge newest first, at most the limit of each", () => {

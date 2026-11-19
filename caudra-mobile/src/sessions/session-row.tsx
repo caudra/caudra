@@ -6,9 +6,11 @@ import { nodeOf, SELF_NODE } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import { outcomeLine, sessionLabel, type ListedSession } from "@/sessions/api"
 import { ATTENTION_LABELS, needsUser, sessionAttention } from "@/sessions/organization"
-import { BLOCKERS, blockerDetail, waited, waitingSince } from "@/sessions/triage"
+import { BLOCKERS, blockerDetail, finishedSinceLooked, waited, waitingSince } from "@/sessions/triage"
 import { nodeLabel, projectsOf, useApp, type AppState } from "@/store"
 import { chatHref } from "~/navigation/routes"
+import { receiptHref } from "~/receipt/link"
+import { RECEIPT_LABEL } from "@/receipt/review"
 import { SwipeRow } from "~/sessions/swipe-row"
 import { icons } from "~/ui/icons"
 
@@ -39,6 +41,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
   const place = useApp((state) => placeLine(state, session))
   const changeSession = useApp((state) => state.changeSession)
   const waiting = needsUser(pill)
+  const finished = useApp(state => finishedSinceLooked(session, pill, state.looked)) || (pill === null && !!session.lastReply)
   const since = waiting ? waitingSince(session, heard) : null
   const blocker = waiting && pill !== null ? [BLOCKERS[pill], since === null ? null : waited(since, Date.now())].filter(Boolean).join(PLACE_SEPARATOR) : null
   const outcome = outcomeLine(session, title)
@@ -87,6 +90,9 @@ export function SessionRow({ session }: { session: ListedSession }) {
           {place}
         </Text>
       </Pressable>
+      {finished && <Pressable accessibilityRole="button" accessibilityLabel={`${RECEIPT_LABEL}: ${title}`} testID={`receipt-${session.id}`} className="min-h-11 justify-center px-4" onPress={() => router.push(receiptHref(nodeOf(session), session.id))}>
+        <Text className="text-sm text-primary">{RECEIPT_LABEL}</Text>
+      </Pressable>}
     </SwipeRow>
   )
 }

@@ -5,7 +5,7 @@ use crate::IntegrationError;
 use crate::connection::Connection;
 use crate::model::{
     AutoMergeChange, BranchUpdate, ChangeRequest, ChangeRequestDetail, ChangeRequestEdit,
-    ChangeRequestRef, ChangeStats, ChangedFiles, Check, CheckoutSource, Comment, FileRevisions,
+    ChangeRequestRef, ChangeStats, ChangedFiles, CheckoutSource, Checks, Comment, FileRevisions,
     Label, LabelChange, ListQuery, Listing, MergeSubmission, NewChangeRequest, Page, Participant,
     ReactionChange, RepoRef, Repository, Review, ReviewSubmission, ReviewerChange, SearchQuery,
     SearchResult, TargetState, Thread, ViewedFile,
@@ -41,7 +41,7 @@ pub trait ChangeRequests: Send + Sync {
         &self,
         connection: &Connection,
         change: &ChangeRequestRef,
-    ) -> Result<Vec<Check>, IntegrationError>;
+    ) -> Result<Checks, IntegrationError>;
 
     fn files(
         &self,

@@ -187,6 +187,7 @@ pub(super) struct DiffRefs {
 
 #[derive(Deserialize)]
 pub(super) struct Pipeline {
+    pub sha: Option<String>,
     pub status: String,
     pub web_url: Option<String>,
     pub created_at: Option<Timestamp>,
@@ -570,6 +571,7 @@ pub(super) struct HeadPipeline {
 
 #[derive(Deserialize)]
 pub(super) struct StagedPipeline {
+    pub sha: Option<String>,
     pub stages: Option<NodeList<Stage>>,
 }
 

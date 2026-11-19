@@ -584,7 +584,7 @@ fn checks_are_jobs_by_stage_without_retried_ones() {
     fake.operation(
         GRAPHQL,
         CHECKS,
-        &json!({ "data": { "project": { "mergeRequest": { "headPipeline": { "stages": { "nodes": [
+        &json!({ "data": { "project": { "mergeRequest": { "headPipeline": { "sha": HEAD, "stages": { "nodes": [
             { "name": "test", "jobs": { "nodes": [
                 { "name": "unit", "status": "SUCCESS", "allowFailure": false, "retried": false, "webPath": "/octo/hello/-/jobs/1" },
                 { "name": "unit", "status": "FAILED", "allowFailure": false, "retried": true },
@@ -595,6 +595,8 @@ fn checks_are_jobs_by_stage_without_retried_ones() {
 
     let checks = GitLab.checks(&connection, &change()).unwrap();
 
+    assert_eq!(checks.tested_sha.as_deref(), Some(HEAD));
+    let checks = checks.items;
     let names: Vec<_> = checks
         .iter()
         .map(|check| (check.name.as_str(), check.conclusion))
@@ -619,6 +621,7 @@ fn checks_fall_back_to_the_pipeline_when_the_query_fails() {
 
     let checks = GitLab.checks(&connection, &change()).unwrap();
 
+    let checks = checks.items;
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0].name, "Pipeline");
     assert_eq!(

@@ -24,10 +24,10 @@ use crate::change_requests::ChangeRequests;
 use crate::connection::Connection;
 use crate::model::{
     ChangeRequest, ChangeRequestDetail, ChangeRequestRef, ChangeRequestState, ChangeStats,
-    ChangedFile, ChangedFiles, Check, CheckConclusion, CheckStatus, CheckoutSource, CloneUrls,
-    FileRevisions, FileStatus, ListQuery, Page, Participant, Permissions, Person, RepoRef,
-    Repository, Review, ReviewState, ReviewVerdict, Reviewer, ReviewerOutcome, SearchQuery,
-    SearchResult, Side, StateFilter, Thread, Viewer,
+    ChangedFile, ChangedFiles, Check, CheckConclusion, CheckStatus, CheckoutSource, Checks,
+    CloneUrls, FileRevisions, FileStatus, ListQuery, Page, Participant, Permissions, Person,
+    RepoRef, Repository, Review, ReviewState, ReviewVerdict, Reviewer, ReviewerOutcome,
+    SearchQuery, SearchResult, Side, StateFilter, Thread, Viewer,
 };
 
 pub(super) const REPOS: &str = "repos";
@@ -283,7 +283,7 @@ impl ChangeRequests for GitHub {
         &self,
         connection: &Connection,
         change: &ChangeRequestRef,
-    ) -> Result<Vec<Check>, IntegrationError> {
+    ) -> Result<Checks, IntegrationError> {
         let api = Api::new(connection)?;
         let (owner, name) = owner_and_name(&change.repo)?;
         let pull = pull(&api, change)?;
@@ -308,7 +308,10 @@ impl ChangeRequests for GitHub {
         checks.extend(combined.statuses.into_iter().map(status_check));
         let waiting = waiting_checks(&api, change, &pull, &checks)?;
         checks.extend(waiting);
-        Ok(checks)
+        Ok(Checks {
+            tested_sha: Some(pull.head.sha),
+            items: checks,
+        })
     }
 
     fn files(

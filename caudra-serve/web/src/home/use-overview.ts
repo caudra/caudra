@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
-import { EMPTY_OVERVIEW, fetchOverview, mergeOverviews, type Located, type Overview, type OverviewScope } from "#web/home/api"
+import { EMPTY_OVERVIEW, fetchOverview, mergeOverviews, type Located, type Overview, type OverviewScope } from "@/home/api"
+import { signedIn } from "@/lib/api"
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { groupProject, projectGroup, type SessionGroup } from "@/projects/api"
 import { everyProject, machineReachable, useApp, type AppState } from "@/store"
@@ -51,7 +52,7 @@ export function useOverview(shown: boolean, limit: number): { overview: Overview
     if (!shown) return
     let current = true
     const rows = asked.map((row) => JSON.parse(row) as Asked)
-    void Promise.allSettled(rows.map(({ scope, ...where }) => fetchOverview(fetch, localStorage, where, scope, limit))).then((results) => {
+    void Promise.allSettled(rows.map(({ scope, ...where }) => fetchOverview(signedIn(fetch, localStorage), where, scope, limit))).then((results) => {
       if (!current) return
       const answered = results.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []))
       const failed = results.find((result) => result.status === "rejected")

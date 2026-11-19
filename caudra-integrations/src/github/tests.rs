@@ -501,6 +501,8 @@ fn checks_merge_check_runs_and_commit_statuses() {
         .checks(&connection(&fake, PUBLIC), &change())
         .unwrap();
 
+    assert_eq!(checks.tested_sha.as_deref(), Some(HEAD));
+    let checks = checks.items;
     assert_eq!(checks.len(), 2);
     assert_eq!(checks[0].conclusion, Some(CheckConclusion::Failure));
     assert_eq!(checks[0].summary.as_deref(), Some("2 tests failed"));
@@ -2221,6 +2223,7 @@ fn runs_waiting_for_approval_show_as_checks() {
         .checks(&connection(&fake, PUBLIC), &change())
         .unwrap();
 
+    let checks = checks.items;
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0].name, WORKFLOW);
     assert_eq!(checks[0].conclusion, Some(CheckConclusion::ActionRequired));

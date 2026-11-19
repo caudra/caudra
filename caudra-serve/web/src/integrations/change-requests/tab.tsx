@@ -6,6 +6,7 @@ import { useApp } from "@/store"
 import { ExternalLink, IntegrationFailure, IntegrationMarkdown, PersonLabel } from "../parts"
 import { connectionForHost } from "../connection"
 import type { Check } from "@/integrations/schema"
+import { failedCheck } from "@/receipt/review"
 import { useIntegrationRead } from "../use-read"
 import { useIntegrations } from "../use-integrations"
 import { AddToChat, checkText, requestText } from "./add-to-chat"
@@ -27,11 +28,11 @@ function Checks({ data, error }: { data: { items: Check[] } | null; error: unkno
     {!data && !error && <p role="status">Loading checks…</p>}
     {data?.items.length === 0 && <p>No checks.</p>}
     <ul className="space-y-3">{data?.items.map((check, index) => {
-      const Icon = check.status !== "completed" ? ClockIcon : check.conclusion === "success" ? CheckCircleIcon : ["failure", "timed_out", "action_required"].includes(check.conclusion ?? "") ? XCircleIcon : CircleMinusIcon
+      const Icon = check.status !== "completed" ? ClockIcon : check.conclusion === "success" ? CheckCircleIcon : failedCheck(check) ? XCircleIcon : CircleMinusIcon
       return <li key={`${check.name}:${index}`} className="space-y-2 rounded border p-3">
         <div className="flex items-center gap-2"><Icon aria-hidden className="size-4" /><ExternalLink url={check.url}>{check.name}</ExternalLink><span className="text-xs">{(check.conclusion ?? check.status).replaceAll("_", " ")}</span></div>
         {check.summary && <IntegrationMarkdown text={check.summary} />}
-        {["failure", "timed_out", "action_required"].includes(check.conclusion ?? "") && <AddToChat name={`Check ${check.name}`} text={checkText(check)} />}
+        {failedCheck(check) && <AddToChat name={`Check ${check.name}`} text={checkText(check)} />}
       </li>
     })}</ul>
   </>

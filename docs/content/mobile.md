@@ -52,6 +52,12 @@ If the secure connection fails after you turn on Connect, allow a few minutes fo
 - **Session controls.** A row of buttons above the message box shows the model, effort, Plan or Build, and the permission mode. Each opens a sheet of choices, and a choice applies to the next prompt. While a turn runs, the model or effort sheet stays open after a choice, and **Switch now** moves the running turn to it from its next request, where the session supports it. The **Goal** button sets, replaces, or clears the session's goal and shows its status. The **Autopilot** button turns autopilot on or off. The row shows only the controls the session offers, and a held or closed chat keeps only its usage. Scroll it sideways when it holds more buttons than fit.
 - **Changes, Terminal.** The chat's header opens the files each turn changed, as diffs, and a terminal in the session's directory. A file in a tool card or in **Changes** opens in an editor.
 
+### Review a turn
+
+Open **Turn receipt** from the chat header or a finished session row. The receipt shows how the turn ended and which files it changed. Failed and cancelled turns label the last message **Partial output**. **Checkout at review** names the branch and commit the phone read when you opened the receipt. Expand an uncommitted file to read its current diff, even without a code host. If the branch or commit changed, refresh the receipt first.
+
+A linked pull request shows its review decision and checks. **Not run** means the host reported no checks. **Unknown** means the phone could not verify a result. **Stale** means the checks do not cover the checkout shown, for example because it has uncommitted edits. Tap a failed check or a diff hunk to add a fix request to the session's draft. Edit it in chat before sending.
+
 ### Move a session from the computer
 
 A session that a TUI on the computer holds open takes no prompts on the phone. Above the composer, a note names the holder and its process, such as `Open in a TUI (pid 1234)`. On Linux and macOS, the note offers two moves to the server:

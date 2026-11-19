@@ -1,6 +1,7 @@
 appId: ${APP_ID}
 ---
 - runFlow: pairing.yaml
+- runFlow: receipt.yaml
 - runFlow: chat.yaml
 - runFlow: controls.yaml
 - runFlow: permission.yaml

@@ -1015,6 +1015,8 @@ fn checks_come_from_the_heads_statuses(flavor: Flavor, host: &str, version: &str
 
     let checks = forge(flavor).checks(&connection, &change()).unwrap();
 
+    assert_eq!(checks.tested_sha.as_deref(), Some(HEAD));
+    let checks = checks.items;
     let shapes: Vec<_> = checks
         .iter()
         .map(|check| (check.name.as_str(), check.status, check.conclusion))

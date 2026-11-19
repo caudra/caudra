@@ -16,7 +16,7 @@ use caudra_integrations::connection::Connection;
 use caudra_integrations::hub::{ConnectionView, NewConnection, Overview};
 use caudra_integrations::model::{
     AutoMergeChange, BranchUpdate, ChangeRequest, ChangeRequestDetail, ChangeRequestEdit,
-    ChangeRequestRef, ChangeStats, ChangedFiles, Check, CheckoutSource, Comment, ExpectedHead,
+    ChangeRequestRef, ChangeStats, ChangedFiles, CheckoutSource, Checks, Comment, ExpectedHead,
     FileRevisions, Issue, IssueDetail, Label, LabelChange, ListQuery, Listing, MergeSubmission,
     NewChangeRequest, NewRepository, Owner, Page, Participant, ReactionChange, Reference, RepoRef,
     Repository, RepositorySummary, Review, ReviewSubmission, ReviewVerdict, ReviewerChange,
@@ -498,13 +498,13 @@ async fn checks(
     State(state): State<Arc<AppState>>,
     number: Result<Path<u64>, PathRejection>,
     query: Result<Query<RepoQuery>, QueryRejection>,
-) -> Result<Json<Items<Check>>, Refusal> {
+) -> Result<Json<Checks>, Refusal> {
     let (host, change) = addressed(number, query)?;
     on_change_requests(&state, host, move |service, connection| {
         service.checks(connection, &change)
     })
     .await
-    .map(|items| Json(Items { items }))
+    .map(Json)
 }
 
 /// `GET .../{number}/files?host&repo`.

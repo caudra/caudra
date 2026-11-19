@@ -1,10 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process"
-import { appendFile, chmod, copyFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
+import { appendFile, chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
 import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY } from "../../caudra-serve/web/e2e/model"
 import { liveCard, textBounds, type LiveCard } from "./live-card"
+import { NOTES } from "../../caudra-serve/web/client/src/receipt/review"
 
 const ROOT = await mkdtemp(join(tmpdir(), "mobile-e2e-"))
 const MOBILE = resolve(import.meta.dirname, "..")
@@ -17,6 +18,8 @@ const ADB = join(SDK, "platform-tools/adb")
 const MAESTRO = process.env.MAESTRO_BIN ?? join(homedir(), ".maestro/bin/maestro")
 const BINARY = join(ROOT, "caudra")
 const PROJECT = join(ROOT, "project")
+const RECEIPT_FILE = "receipt.txt"
+const FIXTURE_HEAD = "c0ffee0000000000000000000000000000000007"
 const SHARE_TEXT = "https://example.test/shared-from-another-app"
 const LINK_PROMPT = "Summarize the fixture file"
 /** "1" when the image must promote the live card to a status bar chip, "0" when it must not; unset only reports it. */
@@ -52,6 +55,7 @@ const ran: string[] = []
 const env = {
   ...process.env,
   CAUDRA_NAMESPACE: NAMESPACE,
+  CAUDRA_INTEGRATIONS_FIXTURES: join(ROOT, "integrations"),
   XDG_CONFIG_HOME: join(ROOT, "config"),
   XDG_STATE_HOME: join(ROOT, "state"),
   XDG_DATA_HOME: join(ROOT, "data"),
@@ -105,6 +109,25 @@ async function pairingLink(): Promise<string> {
   return link[0]
 }
 
+async function prepareReceipt() {
+  await run("git", ["init", "-q", "-b", "feature"])
+  await run("git", ["remote", "add", "origin", "https://github.com/octo/hello.git"])
+  await writeFile(join(PROJECT, RECEIPT_FILE), "Before review\n")
+  await run("git", ["add", "fixture.txt", RECEIPT_FILE])
+  await run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "Receipt fixture"])
+  const head = (await run("git", ["rev-parse", "HEAD"])).trim()
+  await writeFile(join(PROJECT, RECEIPT_FILE), "After review\n")
+  const source = resolve(MOBILE, "../caudra-serve/web/e2e/fixtures/integrations")
+  const target = env.CAUDRA_INTEGRATIONS_FIXTURES
+  await mkdir(target)
+  for (const file of await readdir(source)) {
+    if (!file.includes("api.github.com") || !file.endsWith(".json")) continue
+    const body = await readFile(join(source, file), "utf8")
+    await writeFile(join(target, file.replaceAll(FIXTURE_HEAD, head)), body.replaceAll(FIXTURE_HEAD, head))
+  }
+  return head
+}
+
 async function seed(origin: string): Promise<string> {
   const link = new URL(await pairingLink())
   const login = await fetch(`${origin}/auth/login`, {
@@ -113,6 +136,14 @@ async function seed(origin: string): Promise<string> {
   })
   if (!login.ok) throw new Error(`Runner sign-in failed (${login.status})`)
   const { token } = await login.json() as { token: string }
+  const headers = { Origin: origin, Authorization: `Bearer ${token}`, "Content-Type": "application/json" }
+  const project = await fetch(`${origin}/api/n/self/projects`, { method: "POST", headers, body: JSON.stringify({ path: PROJECT }) })
+  if (!project.ok) throw new Error(`Fixture project failed (${project.status}): ${await project.text()}`)
+  const forge = await fetch(`${origin}/api/integrations/connections`, {
+    method: "POST", headers,
+    body: JSON.stringify({ integration: "github", host: "github.com", source: "token", fields: { token: "fixture-token" } }),
+  })
+  if (!forge.ok) throw new Error(`Fixture connection failed (${forge.status}): ${await forge.text()}`)
   const ticket = await fetch(`${origin}/api/acp/ticket`, { method: "POST", headers: { Origin: origin, Authorization: `Bearer ${token}` } })
   if (!ticket.ok) throw new Error(`Runner ticket failed (${ticket.status})`)
   const { ticket: value } = await ticket.json() as { ticket: string }
@@ -344,6 +375,7 @@ try {
   await mkdir(config, { mode: 0o700 })
   await copyFile(process.env.CAUDRA_BIN ?? resolve(MOBILE, "../target/debug/caudra"), BINARY)
   await writeFile(join(PROJECT, "fixture.txt"), "Hello from the local fixture.\n")
+  const receiptHead = await prepareReceipt()
   await writeFile(join(config, "caudra.toml"), `version = 6\n[experimental]\nserve = true\npush = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n`)
   await writeFile(join(config, "permissions.toml"), `version = 2\n[file_write]\nask = true\n`)
   await writeFile(join(config, "providers.toml"), `version = 1\n[scripted]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:${model.port}/v1"\napi_key = "local-test-only"\ndiscover_models = false\n[[scripted.models]]\nid = "scripted"\ncontext_window = 128000\nmax_output_tokens = 4096\nsupports_thinking = true\n`)
@@ -364,6 +396,8 @@ try {
   }
   const values = {
     APP_ID: APP, PAIRING_LINK: await pairingLink(), SESSION_ID: session,
+    RECEIPT_CHECKS: `${NOTES.checks}: ${NOTES.stale} · ${NOTES.edits}`, RECEIPT_HEAD: `PR head: ${receiptHead}`,
+    RECEIPT_FILE_LABEL: `${RECEIPT_FILE} · unstaged`, HUNK_LABEL: `${NOTES.fix} for ${RECEIPT_FILE} at line 1`,
     CHAT_PROMPT: IMAGE_PROMPT, CHAT_REPLY: IMAGE_REPLY,
     PERMISSION_PROMPT: NODE_PROMPT, PERMISSION_REPLY: NODE_REPLY,
     HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, LIVE_FIRST, LIVE_DONE, NEW_SESSION_PROMPT: SMOKE_PROMPT, NEW_SESSION_REPLY: SMOKE_REPLY, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,

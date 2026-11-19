@@ -279,6 +279,14 @@ pub enum CheckConclusion {
     ActionRequired,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Checks {
+    /// Commit used to query the checks, or identified by the returned pipeline itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested_sha: Option<String>,
+    pub items: Vec<Check>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Check {
     pub name: String,
