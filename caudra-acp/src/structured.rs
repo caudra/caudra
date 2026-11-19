@@ -691,12 +691,20 @@ pub(crate) fn stored_decision(row: &StoredEngineDecision) -> Option<Value> {
     event(&AgentEvent::from(DecisionNote::from_stored(row)?))
 }
 
-/// Whether the event `event` sends adds to what a stored run replays, so a
-/// connection gets it exactly once, from the replay or live: a request's
-/// `turnUsage` adds to the turn's replayed `turnTotals`. Every other event
-/// shows progress a later one or the stored transcript supersedes.
+/// Whether the event `event` sends belongs to its run, so a connection gets
+/// it exactly once, from the stored replay or from the run: a request's
+/// `turnUsage` adds to the turn's replayed `turnTotals`, and a decision shows
+/// on the run's rows to a connection that attaches before storage holds the
+/// run. Every other event shows progress a later one or the stored
+/// transcript supersedes.
 fn run_scoped(event: &AgentEvent) -> bool {
-    matches!(event, AgentEvent::TurnComplete(_))
+    matches!(
+        event,
+        AgentEvent::TurnComplete(_)
+            | AgentEvent::Decision(_)
+            | AgentEvent::DecisionPending(_)
+            | AgentEvent::DecisionSettled(_)
+    )
 }
 
 pub(crate) struct Stream {
