@@ -54,7 +54,7 @@ const lines = (from: number, to: number) => Array.from({ length: to - from }, (_
 
 /** Opens a new session in the test project. Requests for the output of a deferred call are answered
  * here, from `deferredText`, a page at a time. */
-async function openSession(page: Page): Promise<{ modelOrigin: string }> {
+async function openSession(page: Page, origin = ""): Promise<{ modelOrigin: string }> {
   await page.addInitScript((prefix) => {
     const NativeSocket = WebSocket
     window.WebSocket = class extends NativeSocket {
@@ -75,7 +75,7 @@ async function openSession(page: Page): Promise<{ modelOrigin: string }> {
   }, DEFERRED_PREFIX)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
-  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await page.goto(`${origin}/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await startSession(page, runtime.project)
   return runtime
 }
@@ -341,12 +341,17 @@ test("tool bodies draw their outputs", async ({ page }, info) => {
   await call(page, "chat-tools-code", "in_progress", { toolName: "code", card: code.card })
   await settle(page, "chat-tools-code", { output: code.output })
   const codeRow = await opened("chat-tools-code")
-  await expect(codeRow.getByTestId("json-tree")).toBeVisible()
+  const returned = codeRow.getByTestId("json-tree")
+  await returned.getByRole("button", { name: "Collapse all" }).click()
+  const root = returned.getByRole("treeitem").first()
+  await expect(root).toContainText("{…} 3 keys")
+  await root.press("ArrowRight")
+  await expect(returned.getByRole("treeitem", { name: /"title":/ })).toContainText("Wheel capture in tool windows")
   await shoot("code")
 
   await call(page, "chat-tools-mcp", "completed", fixture("mcp"))
   const mcp = await opened("chat-tools-mcp")
-  await expect(mcp.getByTestId("json-tree")).toBeVisible()
+  await expect(mcp.getByRole("treeitem", { name: /"state":/ })).toContainText('"open"')
   await shoot("mcp")
 
   const deferredText = JSON.stringify({ Shell: { ...fixture("shell").output.Shell, filter: null, stdout: lines(0, DEFERRED_LINES), model_text: lines(0, DEFERRED_LINES) } })
@@ -360,6 +365,24 @@ test("tool bodies draw their outputs", async ({ page }, info) => {
 
   expect(shots).toHaveLength(10)
   await page.getByTestId("stop").click()
+})
+
+test("a JSON tree copies its value on plain HTTP", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "The clipboard is the same on every viewport.")
+  const { insecureOrigin } = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  test.skip(!insecureOrigin, "This machine has no LAN address.")
+  await openSession(page, insecureOrigin)
+  expect(await page.evaluate(() => [isSecureContext, typeof navigator.clipboard])).toEqual([false, "undefined"])
+  const id = "chat-tools-copy-json"
+  await call(page, id, "completed", fixture("mcp"))
+  const row = toolRow(page, id)
+  const toggle = row.locator(".tool-toggle").first()
+  if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click()
+  await row.getByTestId("json-tree").getByRole("button", { name: "Copy", exact: true }).click()
+  await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Value copied" })).toBeVisible()
+  const prompt = page.getByTestId("prompt")
+  await prompt.press("ControlOrMeta+V")
+  await expect(prompt).toHaveValue(JSON.stringify(fixture("mcp").output.Mcp.structured, null, 2))
 })
 
 /** Rows under other rows draw no box, open from the keyboard, and stay a finger's size under a finger. */

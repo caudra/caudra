@@ -1,10 +1,11 @@
 import { useMemo } from "react"
 
 import type { CodeCall } from "@/acp/structured"
+import { jsonTree, printedPieces } from "@/chat/json-tree"
 import { CodeBlock } from "#web/chat/code-block"
 import { answerSummary, decisionAnswer } from "@/chat/tools/decision-answers"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
-import { Caption, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
+import { Caption, Entries, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { NestedCalls, type NestedCall } from "#web/chat/tools/bodies/nested"
 import type { Execution } from "@/chat/types"
 
@@ -66,21 +67,15 @@ function hostCall(call: CodeCall): NestedCall {
 
 /** A value the snippet returned: a tree where it reads as JSON, its text otherwise. */
 function Returned({ text }: { text: string }) {
-  const value = useMemo(() => {
-    try {
-      const parsed: unknown = JSON.parse(text)
-      return typeof parsed === "object" && parsed !== null ? parsed : undefined
-    } catch {
-      return undefined
-    }
-  }, [text])
-  return value === undefined ? <Text text={text} /> : <JsonTree value={value} />
+  const value = useMemo(() => jsonTree(text), [text])
+  return value === null ? <Text text={text} /> : <JsonTree value={value} source={text} />
 }
 
 /** A snippet: its source, the host calls it made as rows of their own, what
  * it printed, what it returned, and how it ended where it did not end well. */
 export function CodeBody({ value, depth, scope, input }: BodyProps<OutputOf<"Code">>) {
   const calls = useMemo(() => (value.calls ?? []).map(hostCall), [value.calls])
+  const prints = useMemo(() => printedPieces(value.stdout ?? ""), [value.stdout])
   const source = value.code || sourceOf(input)
   const outcome = endOf(value.outcome)
   return (
@@ -90,7 +85,15 @@ export function CodeBody({ value, depth, scope, input }: BodyProps<OutputOf<"Cod
       {value.stdout && (
         <>
           <Caption>{PRINTED}</Caption>
-          <Text text={value.stdout} />
+          <Entries entries={prints}>
+            {(piece, index) =>
+              piece.value === null ? (
+                <Text key={index} text={piece.text} />
+              ) : (
+                <JsonTree key={index} value={piece.value} source={piece.text} />
+              )
+            }
+          </Entries>
         </>
       )}
       {value.result && (
