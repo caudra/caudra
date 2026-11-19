@@ -25,6 +25,7 @@ import {
   type WatchModel,
   type WatchMsg,
 } from "@/watch/machine"
+import { availabilityText } from "@/watch/presentation"
 
 const COMMISSION = "com_01"
 const OTHER_COMMISSION = "com_02"
@@ -44,6 +45,11 @@ const NODE: LinkedNode = {
 }
 const LISTED: NodeListing = { kind: "listed", nodes: [NODE] }
 const ON_THE_HUB: Place = { machine: HUB, target: { node: SELF_NODE } }
+
+test("the live transcript needs no status line, but an unavailable one explains why", () => {
+  expect(availabilityText({ kind: "live" })).toBeNull()
+  expect(availabilityText({ kind: "unavailable", reason: PRIVATE_MESSAGE })).toContain(PRIVATE_MESSAGE)
+})
 
 function commission(change: Partial<CommissionView> = {}): CommissionView {
   return {

@@ -24,6 +24,7 @@ export interface WatchState {
   /** Shows the work of commission `id` under its card, read-only, until the
    * returned function stops it. Cards of the same commission share one view. */
   watchInline: (id: string) => () => void
+  scopeInlineWatch: (id: string, scope: WatchScope) => void
   /** Tells the views the hub's latest word on the commission one of them shows. */
   heardCommission: (view: CommissionView) => void
 }
@@ -60,7 +61,13 @@ function watchRunner(deps: WatchDeps, get: () => AppState, publish: (watch: Watc
 
   async function open(channel: number, target: Extract<WatchEffect, { type: "Open" }>["target"]) {
     try {
-      const socket = await deps.openSocket(await socketTicket(deps), target.node, target.instance)
+      const ticket = await socketTicket(deps)
+      if (model.watch?.channel !== channel) return
+      const socket = await deps.openSocket(ticket, target.node, target.instance)
+      if (model.watch?.channel !== channel) {
+        socket.close()
+        return
+      }
       const heard = (sessionId: string, event: ChatEvent) => dispatch({ type: "Heard", channel, sessionId, event })
       const observer = connectObserver(socket, {
         update: ({ sessionId, update }) => heard(sessionId, { type: "update", update }),
@@ -140,6 +147,7 @@ export function createWatchSlice(deps: WatchDeps): StateCreator<AppState, [], []
       scopeWatch: (scope) => sheet.dispatch({ type: "Scope", scope }),
       closeWatch: () => sheet.dispatch({ type: "Close" }),
       inlineWatches: {},
+      scopeInlineWatch: (id, scope) => inline.get(id)?.runner.dispatch({ type: "Scope", scope }),
       watchInline: (id) => {
         let shown = inline.get(id)
         if (shown === undefined) {

@@ -1,14 +1,19 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
+import { router } from "expo-router"
 
 import { AUTOMATION_FEATURE, WORKFLOW_FEATURE, type AutomationEntry, type ControlResult, type WorkflowEntry, type WorkflowRun } from "@/acp/controls"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
-import type { Subagent } from "@/chat/types"
+import type { Subagent, ToolItem } from "@/chat/types"
+import { editTurns } from "@/chat/turns"
 import { ARM_LABEL, AUTOMATIONS_LABEL, AUTOMATIONS_PAUSED_TEXT, DISARM_LABEL, PAUSE_ALL_LABEL, RUN_ACTION_LABELS, WORKFLOW_STARTED_TEXT, WORKFLOWS_LABEL, workflowEntryLabel } from "@/controls/model"
 import { LIST_FEATURE, READ_ONLY_TASKS, stopTaskText, TRANSCRIPT_FEATURE, type Task, type TaskList } from "@/orchestration/model"
 import { StoreContext, type AppState, type AppStore } from "@/store"
 import { BackgroundSheet, START, START_WORKFLOW, WORKFLOW_INPUT } from "~/chat/background-sheet"
 import { openStore, SESSION, sessionWith } from "~/test/chat-session"
+import { RUNNING } from "~/test/commission"
+import { REMOTE_COMMISSIONS, WATCH } from "@/watch/presentation"
+import { watchHref } from "~/navigation/routes"
 
 const AGENT: Task = {
   kind: "agent", owner: { kind: "root" }, task_id: "task-7", invocation_id: "invocation-7", call_id: "call-7", root_call_id: "call-7",
@@ -30,6 +35,7 @@ const QUESTION = "how does smol schedule blocking work"
 const START_REFUSED = "The workflow is not trusted."
 
 afterEach(() => { jest.clearAllMocks() })
+jest.mock("expo-router", () => ({ router: { push: jest.fn() }, useIsFocused: () => true }))
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 
 function storeWith(features: string[], ready = true, list = LIST): AppStore {
@@ -53,6 +59,28 @@ test("only the parts the session lists show", async () => {
   expect(await screen.findByText(AGENT.label)).toBeOnTheScreen()
   expect(screen.queryByLabelText(WORKFLOWS_LABEL)).toBeNull()
   expect(screen.queryByLabelText(AUTOMATIONS_LABEL)).toBeNull()
+  expect(screen.queryByText(REMOTE_COMMISSIONS)).toBeNull()
+})
+
+test("Tasks lists commissions from the requester and opens Watch only for claimed work", async () => {
+  const store = storeWith([LIST_FEATURE])
+  const item: ToolItem = {
+    type: "tool", key: "tool:commission", id: "commission", early: null,
+    call: { title: "commission", toolName: "commission", kind: null, wire: { status: "completed", stage: null }, execution: "succeeded", provenance: "ordinary", content: [], rawInput: null, rawOutput: null, subagentId: null,
+      structured: { output: { Peers: { kind: "commission", alias: RUNNING.requester_alias, commission: RUNNING, receipt: null } } } },
+  }
+  const session = sessionWith()
+  const turns = editTurns(session.turns)
+  turns.append(item.key)
+  const done = { ...RUNNING, id: "com_02", state: "completed", result: "Build fixed", live: undefined } as const
+  const readCommissionsOf = jest.fn<AppState["readCommissionsOf"]>(async () => [done.id, RUNNING.id])
+  store.setState({ sessions: { [SESSION]: { ...session, turns: turns.done(), entities: { [item.key]: item } } }, commissionViews: { [RUNNING.id]: RUNNING, [done.id]: done }, readCommissionsOf })
+  await renderSheet(store)
+  expect(readCommissionsOf).toHaveBeenCalledWith(RUNNING.requester_alias)
+  expect(screen.getByText(REMOTE_COMMISSIONS)).toBeOnTheScreen()
+  expect(await screen.findByText(done.result)).toBeOnTheScreen()
+  await fireEvent.press(screen.getByRole("button", { name: WATCH }))
+  expect(router.push).toHaveBeenCalledWith(watchHref(RUNNING.id))
 })
 
 test("a child's task opens its conversation, and a shell has no conversation to open", async () => {

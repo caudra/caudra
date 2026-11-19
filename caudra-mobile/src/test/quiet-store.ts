@@ -1,10 +1,10 @@
-import { createAppStore, type AppStore } from "@/store"
+import { createAppStore, type AppStore, type StoreDeps } from "@/store"
 import type { PageLocation } from "@/store/connect"
 
 const PAGE: PageLocation = { protocol: "https:", host: "caudra.test", assign: () => undefined }
 
 /** A store for component tests that never reaches a server. */
-export function quietStore(): AppStore {
+export function quietStore(deps: Partial<Pick<StoreDeps, "fetch" | "openSocket">> = {}): AppStore {
   return createAppStore({
     fetch: () => new Promise(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -14,5 +14,6 @@ export function quietStore(): AppStore {
     newPromptId: () => "prompt",
     setTimeout: () => () => undefined,
     page: PAGE,
+    ...deps,
   })
 }

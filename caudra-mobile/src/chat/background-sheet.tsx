@@ -44,6 +44,7 @@ import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 import { BottomSheet, Buttons, ErrorText, OptionRow, SaidLine, SheetButton } from "~/asks/controls"
 import type { ChatSheet } from "~/chat/sheets"
 import { workflowArgs } from "~/chat/workflow-args"
+import { RemoteCommissions } from "~/inbox/remote-commissions"
 import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
@@ -341,6 +342,7 @@ export function BackgroundSheet({ sessionId, open, onClose }: { sessionId: strin
         <Text accessibilityRole="header" className="text-base font-semibold text-foreground">{TASKS_LABEL}</Text>
       </View>
       {features.includes(LIST_FEATURE) && <Tasks sessionId={sessionId} ready={ready} open={open} />}
+      <RemoteCommissions sessionId={sessionId} onClose={onClose} />
       {features.includes(WORKFLOW_FEATURE) && <Workflows sessionId={sessionId} ready={ready} />}
       {features.includes(AUTOMATION_FEATURE) && <Automations sessionId={sessionId} ready={ready} />}
     </BottomSheet>
