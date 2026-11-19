@@ -378,6 +378,7 @@ fn carry_decisions(
             StoredDecisionAnchor::History(len) => item_ends
                 .as_ref()
                 .zip(len.checked_sub(kept.archived))
+                .filter(|(item_ends, items)| item_ends.last().is_some_and(|all| items <= all))
                 .map(|(item_ends, items)| {
                     let messages = item_ends.partition_point(|end| *end <= items);
                     messages.checked_sub(1).map_or(0, |last| ends[last])
@@ -1090,6 +1091,7 @@ mod tests {
     const ON_THE_TURN: &str = "recalled 2 notes";
     const ON_A_GONE_CALL: &str = "pointed at omitted lines";
     const FOR_A_SUBAGENT: &str = "routed the task";
+    const ON_AN_UNSAVED_TURN: &str = "recalled for a turn not saved yet";
     const USER_CHUNK: &str = "user_message_chunk";
     const AGENT_CHUNK: &str = "agent_message_chunk";
     const CALL_STARTED: &str = "tool_call";
@@ -1146,8 +1148,9 @@ mod tests {
     /// Each stored decision follows the update that hosts it, as the event
     /// its note sent live: a call's and its batch children's the call's
     /// start, a turn's the last update before the item it was made at, and
-    /// one made before anything the first update. One whose call is gone and
-    /// a subagent's are left out, and a plain client is replayed as before.
+    /// one made before anything the first update. One whose call is gone, one
+    /// made in a turn storage does not hold yet, which the running turn tells,
+    /// and a subagent's are left out, and a plain client is replayed as before.
     #[test]
     fn a_replay_tells_each_stored_decision_after_the_update_that_hosts_it() {
         let tmp = TempDir::new().unwrap();
@@ -1182,6 +1185,7 @@ mod tests {
             .iter()
             .position(|item| item.group_id == reply)
             .unwrap();
+        let unsaved_turn = items.len() + 1;
         session.replace_messages(items);
         session.save(&storage).unwrap();
         let plain = replay_lines(&storage, session.id, false);
@@ -1213,6 +1217,11 @@ mod tests {
             ON_A_GONE_CALL,
             NoteAnchor::Tool(GONE_CALL.into()),
         );
+        let unsaved = decided(
+            DecisionFeature::MemoryRecall,
+            ON_AN_UNSAVED_TURN,
+            NoteAnchor::History(unsaved_turn),
+        );
         let subagents = decided(
             DecisionFeature::SubagentRouting,
             FOR_A_SUBAGENT,
@@ -1220,7 +1229,7 @@ mod tests {
         );
         let rows: Vec<_> = shown
             .iter()
-            .chain([&gone])
+            .chain([&gone, &unsaved])
             .map(|note| note.stored(DECIDED_AT_MS, None))
             .chain([subagents.stored(DECIDED_AT_MS, Some(SUBAGENT.into()))])
             .collect();

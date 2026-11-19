@@ -13,6 +13,7 @@ import { useDelegated, useParent, useSubagent } from "../source"
 import { childAsking, childStanding } from "@/chat/children/standing"
 import { DELEGATED, DELEGATING } from "@/chat/children/words"
 import { cardKind } from "@/chat/children/vendor/links"
+import { COPY_SKIP } from "#web/chat/selection-markdown"
 
 /** How the server titles a child's call on its parent's transcript: the child's label, then the call's own title. */
 const TITLE_SEPARATOR = ": "
@@ -84,7 +85,7 @@ export function VendorCard({ subagent, underCall = false }: { subagent: Subagent
       <Ending subagent={subagent} />
       <ChildUsage subagent={subagent} />
       <ChildControls id={subagent.id} kind="subagent" active={working} />
-      <div className="delegation-actions">
+      <div className="delegation-actions" {...{ [COPY_SKIP]: true }}>
         <TaskLink taskId={subagent.id} className={COMPACT_LINK} />
         {working && <TaskLink taskId={subagent.id} className={COMPACT_LINK}>Guide</TaskLink>}
       </div>

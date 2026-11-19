@@ -1,5 +1,5 @@
 import type { EnumOption } from "@agentclientprotocol/sdk"
-import { useMemo, useState, type FormEvent, type ReactNode } from "react"
+import { useState, type FormEvent, type ReactNode } from "react"
 
 import { AskFooter, type AskSeat } from "#web/chat/ask-actions"
 import { DISMISS, DISMISS_HINT, SKIP, SUBMIT, TIP_DISMISS, TIP_SKIP } from "@/chat/ask-words"
@@ -9,6 +9,7 @@ import { byField, draftsOf, fieldsOf, submission, withDraft, type Draft, type Dr
 import { QuestionCard } from "#web/chat/question-card"
 import { BoundedText } from "#web/chat/show-more"
 import { Diff, ToolContent } from "#web/chat/tool-content"
+import { JsonTree } from "#web/chat/tools/bodies/json-tree"
 import { commandOf } from "@/chat/tools/model"
 import type { Ask } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
@@ -34,19 +35,26 @@ export function inputDiff(rawInput: unknown): { path: string; oldText: string | 
   return typeof input?.content === "string" ? { path, oldText: null, newText: input.content } : null
 }
 
-/** Everything the call would be run with, open when nothing above shows it. */
+/** Everything the call would be run with, as a tree drawn only while open,
+ * and open when nothing above shows it. */
 function RawInput({ input, open }: { input: unknown; open: boolean }) {
-  const text = useMemo(() => JSON.stringify(input, null, 2), [input])
+  const [expanded, setExpanded] = useState(open)
   if (input === undefined || input === null) {
     return null
   }
   return (
-    <details open={open} className="text-xs" data-testid="raw-input">
+    <details
+      open={expanded}
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
+      className="text-xs"
+      data-testid="raw-input"
+    >
       <summary className="text-muted-foreground select-none">{INPUT_LABEL}</summary>
-      <BoundedText
-        text={text}
-        className="mt-1 max-h-64 overflow-auto rounded-md bg-muted p-2 font-mono whitespace-pre-wrap"
-      />
+      {expanded && (
+        <div className="mt-1 max-h-64 overflow-auto rounded-md bg-muted p-2">
+          <JsonTree value={input} />
+        </div>
+      )}
     </details>
   )
 }

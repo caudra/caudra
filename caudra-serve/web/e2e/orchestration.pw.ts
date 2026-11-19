@@ -17,6 +17,12 @@ import {
   ORCHESTRATION_LATEST,
   ORCHESTRATION_PAGE_MESSAGES,
   ORCHESTRATION_WAIT,
+  BATCH_CHILDREN_PROMPT,
+  BATCH_CHILDREN_REPLY,
+  BATCH_CHILD_A_LABEL,
+  BATCH_CHILD_A_WAIT,
+  BATCH_CHILD_B_DONE,
+  BATCH_CHILD_B_LABEL,
   CHILDREN_PROMPT,
   CHILDREN_REPLY,
   CHILD_A_LABEL,
@@ -453,6 +459,7 @@ const ACP_SOCKET = /\/api\/acp\?/
  * that attach to it, has each child's calls projected on the parent (`ChildTier::Vendor` in `caudra-acp/src/child_work.rs`). */
 const CHILD_SESSIONS = "caudra/childSessions"
 const VENDOR_SHOTS = "g1c-vendor-shots"
+const BATCH_SHOTS = "batch-children-shots"
 
 test("in a session whose children have no sessions of their own, each child's calls show under the call that started it and never as rows of a later turn", async ({ page, request }, info) => {
   test.setTimeout(240_000)
@@ -526,3 +533,60 @@ test("in a session whose children have no sessions of their own, each child's ca
     await request.post(`${runtime.modelOrigin}/release`)
   }
 })
+
+for (const sessions of [true, false]) {
+  const tier = sessions ? "with sessions of their own" : "without sessions of their own"
+  test(`children a batch started, ${tier}, show inside the batch after its prompt, and its shell leaves no row`, async ({ page, request }, info) => {
+    test.setTimeout(180_000)
+    const errors: string[] = []
+    page.on("pageerror", (error) => errors.push(error.message))
+    if (!sessions) {
+      await page.routeWebSocket(ACP_SOCKET, (socket) => {
+        const server = socket.connectToServer()
+        socket.onMessage((message) => {
+          const frame = JSON.parse(String(message))
+          if (frame.method === "initialize") delete frame.params.clientCapabilities._meta[CHILD_SESSIONS]
+          server.send(JSON.stringify(frame))
+        })
+      })
+    }
+    const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+    const modelLog = join(process.env.E2E_ARTIFACTS!, "model.jsonl")
+    const modelStart = (await readFile(modelLog, "utf8").catch(() => "")).length
+    const modelReached = (text: string) =>
+      expect.poll(async () => (await readFile(modelLog, "utf8").catch(() => "")).slice(modelStart).includes(JSON.stringify(text)), { timeout: 30_000 }).toBe(true)
+    const batch = page.locator('[data-testid="tool-card"][data-tool="batch"]')
+    const cardOf = (label: string) => batch.getByTestId(sessions ? "delegation-card" : "subagent").filter({ hasText: label })
+    const rowKeys = () => page.locator("[data-row-key]").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-row-key")!))
+    const inBatch = async () => {
+      for (const label of [BATCH_CHILD_A_LABEL, BATCH_CHILD_B_LABEL]) await expect(cardOf(label)).toHaveCount(1)
+      await expect(page.locator('[data-row-key^="tool:"]')).toHaveCount(1)
+      await expect(page.locator('[data-row-key^="subagent:"]')).toHaveCount(0)
+      const keys = await rowKeys()
+      const prompt = keys.findIndex((key) => key.startsWith("user:") || key.startsWith("prompt:"))
+      expect(prompt).not.toBe(-1)
+      expect(prompt).toBeLessThan(keys.findIndex((key) => key.startsWith("tool:")))
+    }
+    try {
+      const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+      await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+      await startSession(page, runtime.project)
+      await page.getByTestId("prompt").fill(BATCH_CHILDREN_PROMPT)
+      await page.getByTestId("send").click()
+      await modelReached(BATCH_CHILD_A_WAIT)
+      await modelReached(BATCH_CHILD_B_DONE)
+      await inBatch()
+      await shoot(page, info, BATCH_SHOTS, `01-running-${sessions ? "sessions" : "vendor"}`, batch)
+
+      await page.reload()
+      await inBatch()
+      await request.post(`${runtime.modelOrigin}/release`)
+      await expect(page.getByText(BATCH_CHILDREN_REPLY, { exact: true })).toBeVisible()
+      await inBatch()
+      await shoot(page, info, BATCH_SHOTS, `02-settled-${sessions ? "sessions" : "vendor"}`, batch)
+      expect(errors).toEqual([])
+    } finally {
+      await request.post(`${runtime.modelOrigin}/release`)
+    }
+  })
+}

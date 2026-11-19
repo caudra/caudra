@@ -83,6 +83,14 @@ export function toolEntry(family: string | null | undefined, toolName: string | 
   )
 }
 
+/** Whether a call's `command` argument is a command it runs: a shell's, or one
+ * of a tool without a row of its own. A known tool's `command` names an
+ * action, as memory's `write` does. */
+export function runsCommand(family: string | null | undefined, toolName: string | null): boolean {
+  const entry = toolEntry(family, toolName)
+  return entry.drafts === "command" || entry === GENERIC || entry === MCP
+}
+
 /** The verb a tool with no row of its own reads as: its name, said as words. */
 export function fallbackVerb(toolName: string | null): string {
   const last = toolName?.split(/__|\./).findLast((part) => part !== "") ?? ""

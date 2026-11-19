@@ -1,10 +1,12 @@
 import type { AbandonReason, StructuredTool, ToolOutput } from "@/acp/structured"
 import { brief } from "@/chat/budget"
+import { BATCH_TOOL, isTool } from "@/chat/child-calls"
+import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { TODO_TOOL, todoTarget } from "@/chat/todos/model"
 import { isOpen } from "@/chat/calls"
 import { formatElapsed } from "@/chat/clock"
 import type { CountFact, RowFacts } from "@/chat/count-facts"
-import { fallbackVerb, toolEntry, type Verbs } from "@/chat/tools/registry"
+import { fallbackVerb, runsCommand, toolEntry, type Verbs } from "@/chat/tools/registry"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 
 /** The kinds of call whose `filePath` argument names the one file they read or change. */
@@ -216,9 +218,10 @@ function previewTarget(call: ToolCallState): string | null {
 
 /** The command a call runs, else what the model has written of it so far. */
 export function shownCommand(call: Pick<ToolCallState, "rawInput" | "structured" | "toolName">): string | null {
+  const { structured } = call
+  if (!runsCommand(structured?.card?.family, call.toolName)) return null
   const command = commandOf(call.rawInput)
   if (command !== null) return command
-  const { structured } = call
   const preview = structured?.preview
   if (!preview || "deferred" in preview || toolEntry(structured.card?.family, call.toolName).drafts !== "command") return null
   return preview.body
@@ -374,17 +377,29 @@ export function foldsWithWork(call: Pick<ToolCallState, "toolName" | "structured
   return isTodo(call) || holdsAnswers(call)
 }
 
+/** A call that runs other calls side by side. */
+function isBatch(call: Pick<ToolCallState, "toolName" | "structured">): boolean {
+  return isTool(call, BATCH_TOOL)
+}
+
+/** A batch that started a subagent, whose card shows under it. */
+function delegatesFromBatch(call: ToolCallState): boolean {
+  const output = call.structured?.output
+  return isBatch(call) && output !== undefined && "Batch" in output && output.Batch.entries.some((entry) => entry?.tool === DELEGATING_TOOL)
+}
+
 /** The tier a call takes: a running call the server draws in a window
  * follows there; failures, calls whose arguments changed after they
- * started, todo lists, writes, diffs, images, answers and reports show their body,
- * unless the server keeps the call to a row; everything else is a line that
- * opens on request. The reader's own choice, held by the row, outranks all of it. */
+ * started, and batches that started subagents show their body; todo lists, other batches,
+ * writes, diffs, images, answers and reports do too, unless the server keeps the call to a
+ * row; everything else is a line that opens on request. The reader's own choice, held by
+ * the row, outranks all of it. */
 export function tierOf(call: ToolCallState): Tier {
   const card = call.structured?.card
   if (card?.window && isOpen(call.execution)) return "window"
-  if (isFailure(call) || call.revised) return "card"
+  if (isFailure(call) || call.revised || delegatesFromBatch(call)) return "card"
   if (card?.collapsed) return "row"
-  if (isTodo(call) || card?.write || card?.family === REPORT_FAMILY || call.structured?.documents?.length) return "card"
+  if (isTodo(call) || isBatch(call) || card?.write || card?.family === REPORT_FAMILY || call.structured?.documents?.length) return "card"
   const output = settledOutput(call)
   return output !== null && CARD_OUTPUTS.has(Object.keys(output)[0]) ? "card" : "row"
 }

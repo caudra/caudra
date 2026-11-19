@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import type { CreateElicitationRequest, ElicitationSchema, RequestPermissionRequest } from "@agentclientprotocol/sdk"
 import { renderToStaticMarkup } from "react-dom/server"
+import { act } from "react"
+import { createRoot } from "react-dom/client"
 
 import { FormCard, PermissionCard } from "#web/chat/ask-card"
 import type { Ask } from "@/chat/types"
@@ -66,6 +68,7 @@ describe("an approval card", () => {
     expect(markup).toContain(SCOPES_HEADING)
     expect(markup).toContain(EDIT_SCOPE)
     expect(markup).toContain('data-testid="raw-input"')
+    expect(markup).not.toContain('role="tree"')
   })
 
   test("shows the whole content a file write would create", async () => {
@@ -94,16 +97,24 @@ describe("an approval card", () => {
     }
   })
 
-  test("opens the raw input of a call it has no preview for", () => {
-    const markup = render({
+  test("opens the raw input of a call it has no preview for", async () => {
+    const ask: Extract<Ask, { kind: "permission" }> = {
       kind: "permission",
       requestId: 1,
       toolCall: { toolCallId: "call", title: "Run formy.deploy", rawInput: { target: "prod", force: true } },
       options: [],
-    })
-
-    expect(markup).toContain("<details open")
-    expect(markup).toContain("&quot;force&quot;: true")
+    }
+    const container = document.createElement("div")
+    const root = createRoot(container)
+    try {
+      await act(async () => {
+        root.render(<PermissionCard ask={ask} answer={() => undefined} />)
+        await import("#web/chat/tools/bodies/json-viewer")
+      })
+      expect(container.querySelector('details[open] [role="tree"] [data-path="/force"]')?.textContent).toContain("true")
+    } finally {
+      act(() => root.unmount())
+    }
   })
 })
 

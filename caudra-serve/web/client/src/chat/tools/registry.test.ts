@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { FileTextIcon, PlugIcon, SquareTerminalIcon, WrenchIcon } from "lucide-react"
 
 import { toolIcons } from "#web/chat/tools/icons"
-import { fallbackVerb, toolEntry, type WorkKind } from "@/chat/tools/registry"
+import { fallbackVerb, runsCommand, toolEntry, type WorkKind } from "@/chat/tools/registry"
 
 test.each([
   ["the family the server names", "file_read", "anything", FileTextIcon],
@@ -35,4 +35,14 @@ test.each([
   ["__", "Tool call"],
 ])("a tool named %p reads as %p", (toolName, verb) => {
   expect(fallbackVerb(toolName)).toBe(verb)
+})
+
+test.each<[string, string | null, string, boolean]>([
+  ["a shell", "shell", "shell", true],
+  ["a tool this page does not know", null, "run_script", true],
+  ["an MCP tool", null, "mcp__box__exec", true],
+  ["memory, whose command names an action", null, "memory", false],
+  ["a known tool by its family", "memory", "renamed_memory", false],
+])("whether %s runs its command argument", (_name, family, toolName, runs) => {
+  expect(runsCommand(family, toolName)).toBe(runs)
 })

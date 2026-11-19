@@ -3,6 +3,7 @@ import { useContext, useMemo, useRef, useState } from "react"
 import { clipText } from "@/chat/budget"
 import { ChangeDiff, useEditView } from "#web/chat/change-diff"
 import { FileLink } from "#web/chat/file-link"
+import { useStickToEnd } from "#web/chat/following-window"
 import { More } from "#web/chat/show-more"
 import { Entries, LiveOutput, NotApplied, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { PROBLEM_LABELS } from "@/chat/tools/model"
@@ -62,9 +63,10 @@ function sameFile(path: string, named: string): boolean {
 function PatchText({ patch }: { patch: string }) {
   const [pages, setPages] = useState(1)
   const { shown, hidden, uncounted } = clipText(patch, pages)
+  const scroller = useStickToEnd<HTMLPreElement>(shown, useContext(LiveOutput))
   return (
     <div className="flex flex-col">
-      <pre className="tool-text tool-patch">
+      <pre {...scroller} className="tool-text tool-patch">
         {shown.split("\n").map((line, index) => (
           <div key={index} data-kind={LINE_KINDS[line[0]]}>
             {line}

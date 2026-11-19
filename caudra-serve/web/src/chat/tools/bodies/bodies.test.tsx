@@ -2,18 +2,21 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
+import { toast } from "sonner"
 
 import type { ChangeView } from "@/acp/changes"
 import { toolOutputSchema, type BatchEntry, type StructuredTool, type ToolOutput } from "@/acp/structured"
 import { NO_ANSWER } from "@/chat/ask-words"
 import { SUMMARY_CHARS } from "@/chat/budget"
+import { ROW_BUDGET } from "@/chat/json-tree-rows"
 import { OPEN_FULL } from "#web/chat/file-link"
 import { LINK_STYLE } from "#web/chat/markdown"
 import { emptySession, reduce } from "@/chat/reducer"
 import { PRINTED, RETURNED } from "#web/chat/tools/bodies/code"
 import { NOT_APPLIED, NOTHING_WRITTEN } from "#web/chat/tools/bodies/edit"
-import { JsonTree, showWhole } from "#web/chat/tools/bodies/json-tree"
+import JsonTree, { COPY_PATH, COPY_VALUE, FORMATTED, MORE_ROWS, showWhole } from "#web/chat/tools/bodies/json-viewer"
 import { ExitInHeader, LiveOutput, MAX_NESTING, PAGE_ENTRIES } from "#web/chat/tools/bodies/kit"
+import { ARGUMENTS } from "#web/chat/tools/bodies/mcp"
 import { FallbackBody, OutputBody, TOO_DEEP } from "#web/chat/tools/bodies/output"
 import { bodyOf } from "#web/chat/tools/bodies/registry"
 import { MAX_MARKED_LINE, MAX_MARKED_LINES, MAX_MARKS_PER_LINE } from "#web/chat/tools/bodies/search"
@@ -25,6 +28,7 @@ import { ServicesContext, TranscriptContext } from "@/chat/transcript"
 import { EDIT } from "#web/diff/fixtures"
 import type { ChatEvent } from "@/chat/types"
 import { liveTranscript } from "@/test/transcript"
+import { couldNotCopy } from "#web/lib/clipboard"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const fixtures = new URL("../../fixtures/structured/", import.meta.url)
@@ -214,8 +218,9 @@ describe("bodies", () => {
     expect(captions.filter((caption) => caption?.startsWith(`${STDERR} cut`))).toEqual([])
   })
 
-  test("a snippet shows its source, each host call as a row, what it printed and the value it returned as a tree", () => {
+  test("a snippet shows its source, each host call as a row, what it printed and the value it returned as a tree", async () => {
     const container = body("code")
+    await act(async () => {})
     const rows = [...container.querySelectorAll<HTMLElement>('[data-testid="nested-call"]')]
 
     expect(container.querySelector("pre code")?.textContent).toContain("await glob(")
@@ -233,6 +238,14 @@ describe("bodies", () => {
     act(() => issues.querySelector("button")!.click())
 
     expect(issues.querySelector('[data-card-kind="Mcp"]')?.textContent).toContain("2 open issues")
+  })
+
+  test("each JSON print gets a tree between verbatim text runs, and an empty return stays text", async () => {
+    const { Code } = fixture("code").output as Extract<ToolOutput, { Code: unknown }>
+    const stdout = 'hello\n[1]\n42\n{"done":true}\nbye'
+    const container = mount(<OutputBody output={{ Code: { ...Code, calls: [], stdout, result: "{}" } }} scope="prints" />)
+    await act(async () => {})
+    expect([...container.querySelectorAll('.tool-text, [role="tree"]')].map((node) => node.textContent)).toEqual(["hello\n", "[[0]: 1]", "42\n", '{"done": true}', "bye", "{}"])
   })
 
   test("a batch draws each entry as a row, opens the ones that changed something or whose arguments the response changed, and leaves keys it does not know alone", () => {
@@ -339,8 +352,9 @@ describe("bodies", () => {
     expect(container.querySelector(".tool-change-roster")?.textContent).toBe(roster)
   })
 
-  test("an MCP result reads its text as markdown, links its resources and shows structured content as a tree", () => {
+  test("an MCP result reads its text as markdown, links its resources and shows structured content as a tree", async () => {
     const container = body("mcp")
+    await act(async () => {})
 
     expect(container.querySelector("strong")?.textContent).toBe("Wheel capture in tool windows")
     expect(container.querySelector('a[href="https://github.com/caudra/caudra/issues/12"]')?.className).toBe(LINK_STYLE)
@@ -354,24 +368,49 @@ describe("bodies", () => {
     expect(container.textContent).toContain("No blocking issues.")
   })
 
+  test("an MCP result shows its arguments first and reads whole JSON text and excerpt blocks as trees", async () => {
+    const blocks = [{ kind: "text", text: '["answer"]' }, { kind: "excerpt", text: '{"total":2}' }] as const
+    const container = mount(<OutputBody output={{ Mcp: { blocks: [...blocks] } }} input={{ limit: 2 }} scope="mcp" />)
+    await act(async () => {})
+    expect(container.textContent).toContain(ARGUMENTS)
+    expect([...container.querySelectorAll('[role="tree"]')].map((tree) => tree.textContent)).toEqual(['{"limit": 2}', '[[0]: "answer"]', '{"total": 2}'])
+  })
+
   test("a JSON tree cuts a long string to a summary and shows it whole on request", () => {
     const long = "x".repeat(SUMMARY_CHARS * 4)
     const container = mount(<JsonTree value={{ long }} />)
 
     expect(container.textContent).not.toContain(long)
-    act(() => button(container, showWhole(JSON.stringify(long).length)).click())
+    act(() => button(container, showWhole(long.length)).click())
     expect(container.textContent).toContain(long)
   })
 
-  test("a JSON tree shows a page of each level's keys and the rest on request, outside the list", () => {
+  test("a JSON tree shows a page of each level's keys and the rest on request", () => {
     const extra = 3
     const container = mount(<JsonTree value={Object.fromEntries(Array.from({ length: PAGE_ENTRIES + extra }, (_, index) => [`k${index}`, index]))} />)
     const more = button(container, `Show more · ${extra} remaining`)
 
-    expect(container.querySelectorAll(".json-level > li")).toHaveLength(PAGE_ENTRIES)
-    expect(more.parentElement?.tagName).not.toBe("UL")
+    expect(container.querySelectorAll(".json-key")).toHaveLength(PAGE_ENTRIES)
     act(() => more.click())
-    expect(container.querySelectorAll(".json-level > li")).toHaveLength(PAGE_ENTRIES + extra)
+    expect(container.querySelectorAll(".json-key")).toHaveLength(PAGE_ENTRIES + extra)
+  })
+
+  test("a tree quotes its keys and strings, closes each open container and leaves empty ones inline", () => {
+    const container = mount(<JsonTree value={{ 'a"': ["one\ntwo", {}], b: [] }} />)
+    expect([...container.querySelectorAll(".json-row, .json-close")].map((row) => row.textContent)).toEqual(["{", '"a\\"": [', '[0]: "one\\ntwo",', "[1]: {}", "],", '"b": []', "}"])
+    expect(mount(<JsonTree value={null} />).querySelector(".json-leaf")?.textContent).toBe("null")
+  })
+
+  test("a large tree starts with one row and opening its root opens descendants only up to the row budget", () => {
+    const value = Object.fromEntries(Array.from({ length: PAGE_ENTRIES }, (_, index) => [index, { nested: Array(PAGE_ENTRIES).fill(index) }]))
+    const container = mount(<JsonTree value={value} />)
+    const root = container.querySelector<HTMLElement>('[aria-expanded="false"]')!
+    expect(root.textContent).toBe(`{…} ${PAGE_ENTRIES} keys`)
+    act(() => root.click())
+    expect(container.querySelectorAll(".json-row, .json-close")).toHaveLength(ROW_BUDGET)
+    expect(container.querySelector('[data-path="/0/nested/0"]')).not.toBeNull()
+    act(() => button(container, MORE_ROWS).click())
+    expect(container.querySelectorAll(".json-row, .json-close")).toHaveLength(2 * ROW_BUDGET)
   })
 
   test.each<[string, unknown, string]>([
@@ -384,11 +423,110 @@ describe("bodies", () => {
     expect(container.querySelector('[data-testid="json-tree"]')).toBeNull()
   })
 
-  test("an unknown kind takes the generic body, and a nested value no schema knows reads as a JSON tree", () => {
+  test("an unknown kind takes the generic body, and a nested value no schema knows reads as a JSON tree", async () => {
     const container = mount(<FallbackBody value={{ NewVariant: { rows: [1, 2] } }} />)
+    await act(async () => {})
 
     expect(bodyOf("NewVariant")).toMatchObject({ label: "Tool output" })
     expect(container.querySelector('[data-testid="json-tree"]')?.textContent).toContain("NewVariant")
+  })
+
+  test("expanding all pages by row budget and collapsing all leaves only the root", () => {
+    const container = mount(<JsonTree value={Array(ROW_BUDGET * 2).fill(null)} />)
+    act(() => button(container, "Expand all").click())
+    expect(container.querySelectorAll('[role="treeitem"]')).toHaveLength(ROW_BUDGET)
+    act(() => button(container, "Collapse all").click())
+    expect(container.querySelectorAll('[role="treeitem"]')).toHaveLength(1)
+  })
+
+  test("arrow keys move the tree's one tab stop between visible nodes", () => {
+    const container = mount(<JsonTree value={{ a: { b: 1 }, c: 2 }} />)
+    const root = container.querySelector<HTMLElement>('[role="treeitem"]')!
+    const steps = [
+      ["ArrowRight", "/a"],
+      ["ArrowRight", "/a/b"],
+      ["ArrowLeft", "/a"],
+      [" ", "/a"],
+      ["ArrowDown", "/c"],
+      ["Home", ""],
+      ["ArrowUp", ""],
+      ["End", "/c"],
+      ["ArrowUp", "/a"],
+      ["Enter", "/a"],
+      ["ArrowRight", "/a/b"],
+    ]
+    act(() => root.focus())
+    for (const [key, path] of steps) {
+      act(() => {
+        document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }))
+      })
+      expect((document.activeElement as HTMLElement).dataset.path).toBe(path)
+      expect(container.querySelectorAll('[role="treeitem"][tabindex="0"]')).toHaveLength(1)
+    }
+  })
+
+  test("search reveals hits past a page, cycles in both directions and restores the reader's folds", () => {
+    const value = [...Array(PAGE_ENTRIES).fill(0), { needle: "NEEDLE" }, ["needle"]]
+    const container = mount(<JsonTree value={value} />)
+    act(() => button(container, "Collapse all").click())
+    const input = container.querySelector("input")!
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "needLE")
+      input.dispatchEvent(new Event("input", { bubbles: true }))
+    })
+    const current = () => container.querySelector<HTMLElement>('[aria-current="true"]')?.dataset.path
+    const press = (key: string, shiftKey = false) =>
+      act(() => {
+        input.dispatchEvent(new KeyboardEvent("keydown", { key, shiftKey, bubbles: true }))
+      })
+    expect(current()).toBe(`/${PAGE_ENTRIES}/needle`)
+    press("Enter")
+    expect(current()).toBe(`/${PAGE_ENTRIES + 1}/0`)
+    press("Enter", true)
+    expect(current()).toBe(`/${PAGE_ENTRIES}/needle`)
+    press("Escape")
+    expect(container.querySelectorAll('[role="treeitem"]')).toHaveLength(1)
+  })
+
+  test("the raw view uses the original spelling or names the formatted version", () => {
+    const source = '{ "a":1 }'
+    const container = mount(<JsonTree value={{ a: 1 }} source={source} />)
+    act(() => button(container, "Raw").click())
+    expect(container.querySelector("pre code")?.textContent).toBe(source)
+    act(() => button(container, "Tree").click())
+    expect(container.querySelector('[role="tree"]')).not.toBeNull()
+    const formatted = mount(<JsonTree value={{ a: 1 }} />)
+    act(() => button(formatted, "Raw").click())
+    expect(formatted.textContent).toContain(FORMATTED)
+  })
+
+  test("without the clipboard API a tree copies the whole value, a child or its path and reports refusal", async () => {
+    const value = { a: [{ b: 1 }] }
+    const container = mount(<JsonTree value={value} />)
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+    const command = document.execCommand
+    const copied: string[] = []
+    try {
+      Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true })
+      document.execCommand = () => {
+        if (!(document.activeElement instanceof HTMLTextAreaElement)) return false
+        copied.push(document.activeElement.value)
+        return true
+      }
+      const row = container.querySelector<HTMLElement>('[data-path="/a/0"]')!
+      await act(async () => button(container, "Copy").click())
+      await act(async () => row.querySelector<HTMLButtonElement>(`[aria-label="${COPY_VALUE}"]`)!.click())
+      await act(async () => row.querySelector<HTMLButtonElement>(`[aria-label="${COPY_PATH}"]`)!.click())
+      expect(copied).toEqual([JSON.stringify(value, null, 2), JSON.stringify(value.a[0], null, 2), "a[0]"])
+      const before = toast.getHistory().length
+      document.execCommand = () => false
+      await act(async () => button(container, "Copy").click())
+      expect(toast.getHistory().slice(before).some((entry) => "title" in entry && entry.title === couldNotCopy("Value"))).toBe(true)
+    } finally {
+      document.execCommand = command
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard)
+      else Reflect.deleteProperty(navigator, "clipboard")
+    }
   })
 })
 

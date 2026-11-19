@@ -40,6 +40,14 @@ const STICKY_READS = 40
 /** How far apart two edges may land and still meet. */
 const EDGE_PX = 1
 
+const WRITE_ID = "chat-tools-write"
+const WRITE_PATH = "drafted.ts"
+/** More lines than the patch box shows at once. */
+const WRITE_LINES = 40
+const WRITE_CARD = JSON.parse(readFileSync(new URL("card-file_write.json", FIXTURES), "utf8")).card
+const COPY_FIRST = "Read **carefully** first."
+const COPY_SECOND = "Then run:\n\n```sh\nls -la\n```\n\nand then."
+
 /** The command block of the call the scripted model streams. */
 const DRAFTED_CODE = '[data-row-key*="tool:fixture-"] [data-testid="code-block"] code'
 
@@ -54,7 +62,7 @@ const lines = (from: number, to: number) => Array.from({ length: to - from }, (_
 
 /** Opens a new session in the test project. Requests for the output of a deferred call are answered
  * here, from `deferredText`, a page at a time. */
-async function openSession(page: Page): Promise<{ modelOrigin: string }> {
+async function openSession(page: Page, origin = ""): Promise<{ modelOrigin: string }> {
   await page.addInitScript((prefix) => {
     const NativeSocket = WebSocket
     window.WebSocket = class extends NativeSocket {
@@ -75,7 +83,7 @@ async function openSession(page: Page): Promise<{ modelOrigin: string }> {
   }, DEFERRED_PREFIX)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
-  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await page.goto(`${origin}/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await startSession(page, runtime.project)
   return runtime
 }
@@ -341,12 +349,17 @@ test("tool bodies draw their outputs", async ({ page }, info) => {
   await call(page, "chat-tools-code", "in_progress", { toolName: "code", card: code.card })
   await settle(page, "chat-tools-code", { output: code.output })
   const codeRow = await opened("chat-tools-code")
-  await expect(codeRow.getByTestId("json-tree")).toBeVisible()
+  const returned = codeRow.getByTestId("json-tree")
+  await returned.getByRole("button", { name: "Collapse all" }).click()
+  const root = returned.getByRole("treeitem").first()
+  await expect(root).toContainText("{…} 3 keys")
+  await root.press("ArrowRight")
+  await expect(returned.getByRole("treeitem", { name: /"title":/ })).toContainText("Wheel capture in tool windows")
   await shoot("code")
 
   await call(page, "chat-tools-mcp", "completed", fixture("mcp"))
   const mcp = await opened("chat-tools-mcp")
-  await expect(mcp.getByTestId("json-tree")).toBeVisible()
+  await expect(mcp.getByRole("treeitem", { name: /"state":/ })).toContainText('"open"')
   await shoot("mcp")
 
   const deferredText = JSON.stringify({ Shell: { ...fixture("shell").output.Shell, filter: null, stdout: lines(0, DEFERRED_LINES), model_text: lines(0, DEFERRED_LINES) } })
@@ -360,6 +373,24 @@ test("tool bodies draw their outputs", async ({ page }, info) => {
 
   expect(shots).toHaveLength(10)
   await page.getByTestId("stop").click()
+})
+
+test("a JSON tree copies its value on plain HTTP", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "The clipboard is the same on every viewport.")
+  const { insecureOrigin } = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  test.skip(!insecureOrigin, "This machine has no LAN address.")
+  await openSession(page, insecureOrigin)
+  expect(await page.evaluate(() => [isSecureContext, typeof navigator.clipboard])).toEqual([false, "undefined"])
+  const id = "chat-tools-copy-json"
+  await call(page, id, "completed", fixture("mcp"))
+  const row = toolRow(page, id)
+  const toggle = row.locator(".tool-toggle").first()
+  if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click()
+  await row.getByTestId("json-tree").getByRole("button", { name: "Copy", exact: true }).click()
+  await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Value copied" })).toBeVisible()
+  const prompt = page.getByTestId("prompt")
+  await prompt.press("ControlOrMeta+V")
+  await expect(prompt).toHaveValue(JSON.stringify(fixture("mcp").output.Mcp.structured, null, 2))
 })
 
 /** Rows under other rows draw no box, open from the keyboard, and stay a finger's size under a finger. */
@@ -392,8 +423,7 @@ test("calls inside calls are rows on a rail, never boxes", async ({ page }, info
   await call(page, "chat-tools-batch", "completed", fixture("batch"))
   const batch = toolRow(page, "chat-tools-batch")
   const toggle = batch.locator(".tool-toggle").first()
-  await expect(toggle).toHaveAttribute("aria-expanded", "false")
-  await toggle.click()
+  await expect(toggle).toHaveAttribute("aria-expanded", "true")
   const nested = batch.getByTestId("nested-call")
   await expect(nested).toHaveCount(5)
   for (const row of await nested.all()) expect(await borders(row)).toEqual(NO_BORDER)
@@ -502,3 +532,85 @@ test("a card's header stays at the top while its body scrolls under it, a header
 function shotPath(info: TestInfo, scheme: string, name: string) {
   return join(process.env.E2E_ARTIFACTS!, "tools", `${info.project.name}-${scheme}-${name}.png`)
 }
+
+/** A file the model is still writing, `count` lines so far, as the server previews it. */
+function drafted(count: number): Record<string, unknown> {
+  const added = Array.from({ length: count }, (_, index) => `+export const line${index} = ${index}`).join("\n")
+  const patch = `--- /dev/null\n+++ b/${WRITE_PATH}\n@@ -0,0 +1,${count} @@\n${added}\n`
+  return {
+    toolName: "file_write",
+    card: WRITE_CARD,
+    stage: "drafting",
+    preview: { preview: null, size: null, body: null, roster: null, todos: null, delegations: [], complete: false, patch: [{ path: WRITE_PATH, patch, additions: count, deletions: 0 }] },
+  }
+}
+
+const drafting = (page: Page, count: number) => update(page, { sessionUpdate: "tool_call_update", toolCallId: WRITE_ID, _meta: { caudra: drafted(count) } })
+const atEnd = (scroller: Locator) => scroller.evaluate((node, slop) => node.scrollHeight - node.scrollTop - node.clientHeight <= slop, AT_END_PX)
+
+async function scrollBox(page: Page, scroller: Locator, to: "start" | "end") {
+  await scroller.evaluate((node, to) => { node.scrollTop = to === "start" ? 0 : node.scrollHeight }, to)
+  await paint(page)
+}
+
+test("a file being written keeps its end in view until the reader scrolls back, and again once they scroll to it", async ({ page }) => {
+  await start(page)
+  await call(page, WRITE_ID, "pending", drafted(WRITE_LINES))
+  const patch = toolRow(page, WRITE_ID).locator(".tool-patch")
+  await expect(patch).toContainText(`line${WRITE_LINES - 1} =`)
+  await paint(page)
+  expect(await atEnd(patch)).toBe(true)
+
+  await scrollBox(page, patch, "start")
+  await drafting(page, WRITE_LINES * 2)
+  await expect(patch).toContainText(`line${WRITE_LINES * 2 - 1} =`)
+  await paint(page)
+  expect(await patch.evaluate((node) => node.scrollTop)).toBe(0)
+
+  await scrollBox(page, patch, "end")
+  await drafting(page, WRITE_LINES * 3)
+  await expect(patch).toContainText(`line${WRITE_LINES * 3 - 1} =`)
+  await paint(page)
+  expect(await atEnd(patch)).toBe(true)
+  await page.getByTestId("stop").click()
+})
+
+/** Selects the conversation from the first text node holding `from` to the end of the one holding
+ * `to`, presses the copy keys, and returns what the copy event carried once the page filled it. */
+async function copied(page: Page, from: { text: string; at?: number }, to: { text: string; at?: number }) {
+  await page.evaluate(({ from, to }) => {
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    const point = (text: string, at: number | undefined, end: boolean): [Node, number] => {
+      const walker = document.createTreeWalker(document.querySelector('[data-testid="message-list"]')!, NodeFilter.SHOW_TEXT)
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const index = node.textContent!.indexOf(text)
+        if (index >= 0) return [node, index + (at ?? (end ? text.length : 0))]
+      }
+      throw new Error(`No text node holds ${text}`)
+    }
+    const range = document.createRange()
+    range.setStart(...point(from.text, from.at, false))
+    range.setEnd(...point(to.text, to.at, true))
+    document.getSelection()!.removeAllRanges()
+    document.getSelection()!.addRange(range)
+    const seen = window as unknown as { copiedEvent?: { text: string; prevented: boolean } }
+    document.addEventListener("copy", (event) => {
+      seen.copiedEvent = { text: event.clipboardData!.getData("text/plain"), prevented: event.defaultPrevented }
+    }, { once: true })
+  }, { from, to })
+  await page.keyboard.press("ControlOrMeta+c")
+  return await page.waitForFunction(() => (window as unknown as { copiedEvent?: { text: string; prevented: boolean } }).copiedEvent).then((handle) => handle.jsonValue())
+}
+
+test("copying the conversation gives its Markdown, a section a row across rows", async ({ page }) => {
+  await start(page)
+  await reply(page, "copy-first", COPY_FIRST)
+  await reply(page, "copy-second", COPY_SECOND)
+  await expect(page.locator('[data-row-key="agent:copy-second"]')).toContainText("ls -la")
+
+  expect(await copied(page, { text: "Read " }, { text: " first." })).toEqual({ text: COPY_FIRST, prevented: true })
+  expect(await copied(page, { text: "carefully" }, { text: " first.", at: 4 })).toEqual({ text: "**carefully** fir", prevented: true })
+  expect(await copied(page, { text: "Read " }, { text: "then." })).toEqual({ text: `## Assistant\n\n${COPY_FIRST}\n\n---\n\n## Assistant\n\n${COPY_SECOND}`, prevented: true })
+  expect(await copied(page, { text: "-la" }, { text: "-la" })).toMatchObject({ prevented: false })
+  await page.getByTestId("stop").click()
+})
