@@ -56,6 +56,7 @@ impl Drop for HistoryWriter {
 impl MessageHistory {
     /// A history whose writer is gone, so every query fails: a host without
     /// messaging records nothing.
+    #[cfg(debug_assertions)]
     pub(super) fn stopped() -> (Self, HistoryWriter) {
         let (jobs, _) = flume::unbounded();
         (Self { jobs }, HistoryWriter(None))
