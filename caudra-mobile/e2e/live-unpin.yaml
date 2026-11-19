@@ -4,7 +4,7 @@ appId: ${APP_ID}
 - runFlow:
     file: notification-shade.yaml
     env:
-      SHADE_TEXT: "Now: Run the tests"
+      SHADE_TEXT: "Step 3 of 3: Run the tests"
 # The shade shows the top card expanded already, and a drag down on an expanded card opens Quick Settings instead.
 - runFlow:
     when:
@@ -12,10 +12,10 @@ appId: ${APP_ID}
     commands:
       - swipe:
           from:
-            text: "Now: Run the tests"
+            text: "Step 3 of 3: Run the tests"
           direction: DOWN
 - tapOn: "(?i)unpin"
 - extendedWaitUntil:
-    notVisible: "Now: Run the tests"
+    notVisible: "Step 3 of 3: Run the tests"
     timeout: 10000
 - pressKey: Back

@@ -5,4 +5,4 @@ appId: ${APP_ID}
 - runFlow:
     file: notification-shade.yaml
     env:
-      SHADE_TEXT: "Now: Fix the bug"
+      SHADE_TEXT: "Step 2 of 3: Fix the bug"

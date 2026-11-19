@@ -443,6 +443,11 @@ function text(message: Message) {
   return typeof message.content === "string" ? message.content : message.content?.map((part) => part.text ?? "").join("") ?? ""
 }
 
+/** Whether `message` asks `prompt`, in any letter case, since a phone keyboard may recase a word it autocorrects. */
+function asks(message: Message, prompt: string) {
+  return text(message).toLowerCase().includes(prompt.toLowerCase())
+}
+
 export function scriptedModel(record: (entry: unknown) => void) {
   const held = new Set<() => void>()
   const retried = new Set<string>()
@@ -478,8 +483,8 @@ export function scriptedModel(record: (entry: unknown) => void) {
       }
       if (!url.pathname.endsWith("/chat/completions") || request.method !== "POST") return new Response("Not found", { status: 404 })
       const body = await request.json() as CompletionRequest
-      const promptIndex = body.messages.findLastIndex((message) => message.role === "user" && SCENARIOS.some((scenario) => text(message).includes(scenario.prompt)))
-      const scenario = SCENARIOS.find((scenario) => promptIndex >= 0 && text(body.messages[promptIndex]).includes(scenario.prompt))
+      const promptIndex = body.messages.findLastIndex((message) => message.role === "user" && SCENARIOS.some((scenario) => asks(message, scenario.prompt)))
+      const scenario = SCENARIOS.find((scenario) => promptIndex >= 0 && asks(body.messages[promptIndex], scenario.prompt))
       const completedTools = body.messages.slice(promptIndex + 1).filter((message) => message.role === "tool").length
       let turn = body.tools?.length && scenario ? scenario.turns[Math.min(completedTools, scenario.turns.length - 1)] : { text: UNSCRIPTED_REPLY }
       if (!body.tools?.length && body.messages.some(message => message.role === "system" && text(message).startsWith("You write the title and description of a change request"))) {

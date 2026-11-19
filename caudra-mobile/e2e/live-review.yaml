@@ -4,7 +4,7 @@ appId: ${APP_ID}
 - runFlow:
     file: notification-shade.yaml
     env:
-      SHADE_TEXT: "Now: Fix the bug"
+      SHADE_TEXT: "Step 2 of 3: Fix the bug"
 # The shade shows the top card expanded already, and a drag down on an expanded card opens Quick Settings instead.
 - runFlow:
     when:
@@ -12,7 +12,7 @@ appId: ${APP_ID}
     commands:
       - swipe:
           from:
-            text: "Now: Fix the bug"
+            text: "Step 2 of 3: Fix the bug"
           direction: DOWN
 - tapOn: "(?i)review"
 - extendedWaitUntil:

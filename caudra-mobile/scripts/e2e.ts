@@ -25,13 +25,17 @@ const LIVE_WAIT_MS = 60_000
 const POLL_MS = 500
 const AM_KILL_WAIT_MS = 5_000
 const RESUME_WAIT_MS = 10_000
+const PROGRESS_STYLE = "ProgressStyle"
+/** The live turn's todo count, and the length LiveCard.kt gives each todo's segment. */
+const LIVE_STEPS = 3
+const STEP_LENGTH = 2
 const METRO = 8081
 const METRO_PORT = `tcp:${METRO}`
 const METRO_MANIFEST = `http://127.0.0.1:${METRO}/`
 const MANIFEST_HEADERS = { "expo-platform": "android", accept: "application/expo+json,application/json" }
 const DISMISSED = "refused a live push: DISMISSED"
-/** The card's text while its first todo runs, which live-swipe.yaml opens the shade on. */
-const SWIPED_TEXT = "Now: Fix the bug"
+/** The card's text while the turn waits after its first todo, which live-swipe.yaml opens the shade on. */
+const SWIPED_TEXT = "Step 2 of 3: Fix the bug"
 /** Where the swipe ends, as a share of the screen's width, and how long it takes: a slow, full swipe the shade reads as a dismissal. */
 const SWIPE_END = 0.95
 const SWIPE_MS = 300
@@ -173,8 +177,18 @@ async function card(): Promise<LiveCard | null> {
   return liveCard(await run(ADB, ["-s", SERIAL, "shell", "dumpsys", "notification", "--noredact"]), APP)
 }
 
+/**
+ * Where the card's bar stands once `done` of the live turn's todos are done. Android 16's segmented bar gives each step
+ * `STEP_LENGTH` and holds the tracker halfway along the step in hand, as LiveCard.kt's progressSpec does. Older Android
+ * shows a plain bar of done todos.
+ */
+function barAt(card: LiveCard, done: number): number {
+  if (card.style !== PROGRESS_STYLE) return done
+  return done < LIVE_STEPS ? done * STEP_LENGTH + STEP_LENGTH / 2 : LIVE_STEPS * STEP_LENGTH
+}
+
 async function cardAt(progress: number): Promise<LiveCard> {
-  const shown = await until(`the live card at ${progress}`, async () => { const found = await card(); return found?.progress === progress && found })
+  const shown = await until(`the live card at ${progress}`, async () => { const found = await card(); return found !== null && found.progress === barAt(found, progress) && found })
   if (!shown.ongoing) throw new Error(`The live card is not ongoing: ${JSON.stringify(shown)}`)
   passed(ONGOING_CHECK)
   if (PROMOTED !== undefined) {
