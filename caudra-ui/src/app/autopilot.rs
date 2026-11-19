@@ -1,16 +1,20 @@
 //! The App's half of autopilot: the session's handle, `/autopilot`, the spend
 //! it counts, the implement handoff, the resume check-in and the stops.
 
-use std::iter;
 use std::mem;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use caudra_agent::automation::clock::SystemClock;
 use caudra_agent::autopilot::{
-    ActionName, AutopilotDecision, AutopilotHandle, DecisionKind, EngagementSpend, StoodDown,
+    ActionName, AutopilotDecision, AutopilotHandle, DecisionKind, EngagementSpend,
     running_engagement,
 };
+use caudra_agent::notice::SessionNotice;
+use caudra_agent::notice::autopilot::autopilot_notice;
+pub(super) use caudra_agent::notice::autopilot::decision_body;
+#[cfg(test)]
+pub(crate) use caudra_agent::notice::autopilot::{ENDED_ROW, ENGAGED_ROW, ended_row};
 use caudra_agent::permissions::AutopilotNote;
 use caudra_agent::session::control::{
     AutopilotReceipt, AutopilotRequest, ClientImplement, GoalAdmission, SessionCommand,
@@ -36,7 +40,6 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use tracing::warn;
 
-use super::goal::LogPlace;
 use super::queue::refusal_text;
 use super::tasks::MAIN_TASK_ID;
 use super::{
@@ -45,14 +48,12 @@ use super::{
 };
 use crate::components::audit_log::{COPIED_ENTRY, PanelTab, ROW_NOT_LOADED};
 use crate::components::autopilot_panel::{
-    AutopilotLog, NO_ENTRIES, PanelAction, PanelCommand, PanelContent, REASON_SEPARATOR,
-    budget_left, decision_details, decision_title, end_notice, end_reason, goal_line,
-    spend_summary, state_label,
+    AutopilotLog, NO_ENTRIES, PanelAction, PanelCommand, PanelContent, budget_left, end_notice,
+    goal_line, state_label,
 };
 use crate::components::command::words::{LOG_ARG, MODEL_ARG, OFF_ARG, STOP_ARG};
-use crate::components::messages::markdown_code_span;
 use crate::components::status_bar::AutopilotChip;
-use crate::components::{Action, DisplayMessage, Overlay, format_elapsed};
+use crate::components::{Action, DisplayMessage, Overlay};
 
 const GOAL_COMMAND: &str = "/goal";
 const AUTOPILOT_COMMAND: &str = "/autopilot";
@@ -63,9 +64,6 @@ const MS_PER_MINUTE: u64 = 60_000;
 const ELAPSED_SAVE_STEP_MS: u64 = MS_PER_MINUTE;
 pub(crate) const NOT_ENGAGED_MSG: &str = "Autopilot is not engaged";
 pub(crate) const PLAN_LEFT_TO_YOU: &str = "Autopilot left the plan to you: queued input goes first";
-pub(crate) const ENGAGED_ROW: &str = "engaged";
-pub(crate) const ENDED_ROW: &str = "ended";
-const RETRYING_ROW: &str = "retrying";
 const LINE_BREAK: &str = "\n";
 const AUTOPILOT_LOG: &str = "autopilot";
 /// Autopilot retries the main agent's runs alone.
@@ -78,15 +76,6 @@ pub(super) enum AutopilotCommand<'a> {
     Stop,
     Model,
     Log,
-}
-
-/// Where a restored log row goes among others at the same history length:
-/// an engagement's start ahead of its decisions, and its end after them.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum LogRow {
-    Engaged,
-    Decision,
-    Ended,
 }
 
 pub(super) fn parse_autopilot_command(args: &str) -> AutopilotCommand<'_> {
@@ -122,39 +111,6 @@ pub(crate) fn launch_prompt(prompt: String) -> String {
         Some(condition) if !condition.is_empty() => format!("{AUTOPILOT_COMMAND} {condition}"),
         _ => prompt,
     }
-}
-
-/// A decision's transcript row, found again by its seq.
-fn decision_message(decision: &StoredAutopilotDecision) -> DisplayMessage {
-    DisplayMessage::autopilot_decision(decision.seq, decision_body(decision))
-}
-
-/// A decision row's title, its subject quoted so the markdown title draws it
-/// as written, then the details it folds open to, one per line.
-pub(super) fn decision_body(decision: &StoredAutopilotDecision) -> String {
-    let subject = if decision.subject.is_empty() {
-        String::new()
-    } else {
-        markdown_code_span(&decision.subject)
-    };
-    iter::once(decision_title(decision, &subject))
-        .chain(decision_details(decision))
-        .collect::<Vec<_>>()
-        .join(LINE_BREAK)
-}
-
-/// The row an engagement's end draws: why it ended and what it spent.
-pub(super) fn ended_row(end: &AutopilotEnd, engagement: &StoredAutopilotEngagement) -> String {
-    format!(
-        "{ENDED_ROW}: {}{REASON_SEPARATOR}{}",
-        end_reason(end),
-        spend_summary(engagement)
-    )
-}
-
-fn retrying_row(attempt: u32, limit: u32, delay_ms: u64, error: &str) -> String {
-    let delay = format_elapsed(Duration::from_millis(delay_ms).as_secs());
-    format!("{RETRYING_ROW} {attempt}/{limit} in {delay}: {error}")
 }
 
 /// The session's whole log, for the panel's Log tab.
@@ -201,50 +157,6 @@ impl App {
         self.autopilot_checkin_due =
             self.state.autopilot.is_engaged() && self.state.goal.snapshot().is_some();
         self.autopilot_check_due = self.state.autopilot.is_engaged();
-    }
-
-    /// The stored log's transcript rows, every decision and each engagement's
-    /// start and end, with the history length and time each was made at, so a
-    /// restore places it among the turns.
-    pub(super) fn autopilot_log_rows(&self) -> Vec<(LogPlace, DisplayMessage)> {
-        let decisions = self
-            .stored_autopilot_decisions()
-            .into_iter()
-            .map(|decision| {
-                let order = (
-                    decision.history_len,
-                    decision.engagement.unwrap_or_default(),
-                    LogRow::Decision,
-                );
-                (order, decision.at_ms, decision_message(&decision))
-            });
-        let engagements = self
-            .read_session_log(AUTOPILOT_LOG, SessionDatabase::load_autopilot_engagements)
-            .into_iter()
-            .flat_map(|engagement| {
-                let number = engagement.engagement;
-                let engaged = (
-                    (engagement.engaged_history_len, number, LogRow::Engaged),
-                    engagement.engaged_at_ms,
-                    DisplayMessage::autopilot(ENGAGED_ROW.to_owned()),
-                );
-                let ended = engagement
-                    .ended_history_len
-                    .zip(engagement.end.as_ref())
-                    .map(|(history_len, end)| {
-                        (
-                            (history_len, number, LogRow::Ended),
-                            engagement.ended_at_ms.unwrap_or(engagement.engaged_at_ms),
-                            DisplayMessage::autopilot(ended_row(end, &engagement)),
-                        )
-                    });
-                iter::once(engaged).chain(ended)
-            });
-        let mut rows: Vec<_> = decisions.chain(engagements).collect();
-        rows.sort_by(|(left, ..), (right, ..)| left.cmp(right));
-        rows.into_iter()
-            .map(|((history_len, ..), at_ms, row)| ((history_len, at_ms), row))
-            .collect()
     }
 
     fn stored_autopilot_decisions(&self) -> Vec<StoredAutopilotDecision> {
@@ -681,13 +593,21 @@ impl App {
     /// Where every engagement change and decision lands, from the agent or
     /// from the App itself.
     fn take_autopilot_event(&mut self, event: AutopilotEvent) {
+        let notice = autopilot_notice(&event);
         match event {
             AutopilotEvent::Engaged { engagement, goal } => {
+                self.push_autopilot_notice(notice);
                 self.autopilot_engaged(engagement, goal);
             }
-            AutopilotEvent::Decided(decision) => self.log_autopilot_decision(*decision),
+            AutopilotEvent::Decided(decision) => {
+                self.settle_autopilot_card(&decision);
+                self.push_autopilot_notice(notice);
+                self.record_autopilot_decision((*decision).into());
+            }
             AutopilotEvent::StoodDown(stood_down) => {
-                self.autopilot_stood_down(*stood_down);
+                self.release_deciding_card(stood_down.seq);
+                self.push_autopilot_notice(notice);
+                self.record_autopilot_decision((*stood_down).into());
             }
             AutopilotEvent::Settled { seq, outcome } => {
                 self.autopilot_settled(seq, outcome);
@@ -696,20 +616,23 @@ impl App {
                 reason,
                 engagement,
                 spend,
-            } => self.autopilot_ended(reason, engagement, &spend),
+            } => {
+                self.push_autopilot_notice(notice);
+                self.autopilot_ended(reason, engagement, &spend);
+            }
             AutopilotEvent::Retrying {
                 attempt,
-                limit,
                 delay_ms,
                 error,
+                ..
             } => {
-                self.wait_out_retry(MAIN_CHAT, attempt, error.clone(), delay_ms);
-                self.push_autopilot_row(retrying_row(attempt, limit, delay_ms, &error));
+                self.wait_out_retry(MAIN_CHAT, attempt, error, delay_ms);
+                self.push_autopilot_notice(notice);
             }
             AutopilotEvent::Deciding { seq, kind, .. } => self.autopilot_decides(seq, kind),
-            AutopilotEvent::Caveat { engagement, caveat } => {
+            AutopilotEvent::Caveat { engagement, .. } => {
                 if running_engagement(&self.state.autopilot) == Some(engagement) {
-                    self.push_autopilot_row(caveat.to_string());
+                    self.push_autopilot_notice(notice);
                 }
             }
             AutopilotEvent::ImplementPlan { .. } => {}
@@ -791,15 +714,6 @@ impl App {
         }
     }
 
-    /// A decision autopilot gave up before it answered: its card stays with
-    /// whoever holds it, and the log says who.
-    fn autopilot_stood_down(&mut self, stood_down: StoodDown) {
-        self.release_deciding_card(stood_down.seq);
-        let decision = StoredAutopilotDecision::from(stood_down);
-        self.main_chat().push(decision_message(&decision));
-        self.record_autopilot(|_| AutopilotWrite::Decision(Box::new(decision)));
-    }
-
     /// The card stops saying autopilot is deciding it.
     fn release_deciding_card(&mut self, seq: u32) {
         let Some(index) = self
@@ -824,14 +738,15 @@ impl App {
         }
     }
 
-    fn push_autopilot_row(&mut self, text: String) {
-        self.main_chat().push(DisplayMessage::autopilot(text));
+    fn push_autopilot_notice(&mut self, notice: Option<SessionNotice>) {
+        if let Some(notice) = notice {
+            self.main_chat().push(DisplayMessage::notice(notice));
+        }
     }
 
-    fn log_autopilot_decision(&mut self, decision: AutopilotDecision) {
-        self.settle_autopilot_card(&decision);
-        let decision = StoredAutopilotDecision::from(decision);
-        self.main_chat().push(decision_message(&decision));
+    /// A decision made, or one autopilot stood down from, after its card settled: the log
+    /// says who holds it.
+    fn record_autopilot_decision(&mut self, decision: StoredAutopilotDecision) {
         self.record_autopilot(|_| AutopilotWrite::Decision(Box::new(decision)));
     }
 
@@ -859,7 +774,6 @@ impl App {
     }
 
     fn autopilot_engaged(&mut self, engagement: u32, goal: Option<String>) {
-        self.push_autopilot_row(ENGAGED_ROW.to_owned());
         let stored = self.state.autopilot.stored();
         let engaged_at_ms = stored
             .as_ref()
@@ -885,8 +799,7 @@ impl App {
         });
     }
 
-    /// The row says why the engagement ended and what it spent. The notice
-    /// says only why, as a notification carries fixed text alone.
+    /// The notification says only why the engagement ended, as it carries fixed text alone.
     fn autopilot_ended(&mut self, end: AutopilotEnd, engagement: u32, spend: &EngagementSpend) {
         let ended_at_ms = self.state.autopilot.now_ms();
         let ended = StoredAutopilotEngagement {
@@ -904,7 +817,6 @@ impl App {
             elapsed_ms: spend.elapsed_ms,
             retries: spend.retries,
         };
-        self.push_autopilot_row(ended_row(&end, &ended));
         self.autopilot_notice = Some(Notification::AutopilotEnded {
             reason: end_notice(&end),
         });
@@ -1007,12 +919,6 @@ mod tests {
     use super::*;
 
     const CONDITION: &str = "the tests pass";
-    const SUBJECT: &str = "shell: cargo test";
-    const REASON: &str = "the tests need running";
-    const ERROR: &str = "overloaded";
-    const ATTEMPT: u32 = 2;
-    const RETRY_LIMIT: u32 = 5;
-    const DELAY_MS: u64 = 3_000;
 
     #[test_case("", AutopilotCommand::Engage; "bare")]
     #[test_case("  ", AutopilotCommand::Engage; "blank")]
@@ -1035,44 +941,5 @@ mod tests {
     #[test_case("fix the tests", "fix the tests"; "a_plain_prompt")]
     fn a_launch_goal_prompt_is_given_to_autopilot(prompt: &str, expected: &str) {
         assert_eq!(launch_prompt(prompt.to_owned()), expected);
-    }
-
-    #[test_case(SUBJECT, markdown_code_span(SUBJECT) ; "a_subject_is_quoted")]
-    #[test_case("", String::new() ; "no_subject_stays_empty")]
-    fn a_decision_row_quotes_its_subject(subject: &str, quoted: String) {
-        let decision = StoredAutopilotDecision {
-            seq: 0,
-            at_ms: 0,
-            kind: DecisionKind::Permission.name().to_owned(),
-            action: Some(ActionName::Allow.name().to_owned()),
-            subject: subject.to_owned(),
-            reason: REASON.to_owned(),
-            agent: None,
-            tool_use_id: None,
-            history_len: 0,
-            model: None,
-            usage: None,
-            cost: None,
-            engagement: None,
-            item: None,
-            payload: None,
-            outcome: None,
-        };
-
-        assert_eq!(
-            decision_body(&decision).lines().next(),
-            Some(decision_title(&decision, &quoted).as_str())
-        );
-    }
-
-    #[test]
-    fn a_retry_row_counts_attempts_and_the_wait() {
-        assert_eq!(
-            retrying_row(ATTEMPT, RETRY_LIMIT, DELAY_MS, ERROR),
-            format!(
-                "{RETRYING_ROW} {ATTEMPT}/{RETRY_LIMIT} in {}: {ERROR}",
-                format_elapsed(Duration::from_millis(DELAY_MS).as_secs())
-            )
-        );
     }
 }

@@ -27,8 +27,8 @@ use crate::markdown::truncate_output;
 use crate::selection::Selection;
 use caudra_agent::background::TaskSnapshot;
 use caudra_agent::decisions::{DecisionFeature, DecisionNote, PendingDecision, ScreeningVerdict};
+use caudra_agent::notice::{InjectedRows, is_injected_item, log_row_position};
 use caudra_agent::permissions::PermissionRequest;
-use caudra_agent::restart::is_resume_nudge;
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::tools::native::question::asked_questions;
 use caudra_agent::tools::{
@@ -37,16 +37,15 @@ use caudra_agent::tools::{
 };
 use caudra_agent::types::{Answer, AnswerSheet, QuestionEvent, TodoItem, WorkflowRunCard};
 use caudra_agent::{
-    AgentEvent, BatchToolEntry, BufferSnapshot, COMPACTION_ANCHOR, CallStage, CommitRef,
-    EMPTY_RESPONSE_RULE, ImageSource, Mention, QueueConsumedItem, SubagentProgress, TaskCard,
-    ToolDoneEvent, ToolOutput, ToolStartEvent,
+    AgentEvent, BatchToolEntry, BufferSnapshot, CallStage, CommitRef, ImageSource, Mention,
+    QueueConsumedItem, SubagentProgress, TaskCard, ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
 use caudra_config::{ToolOutputLines, UiConfig};
 use caudra_lua::WinView;
 use caudra_providers::calibration;
 use caudra_providers::{
-    AutomationEventOrigin, AutopilotMessageKind, HistoryItem, HistoryItemKind, ItemId, MessageId,
-    ReasoningSource, SteeringKind, SteeringOrigin, TokenScale, UserOrigin,
+    AutomationEventOrigin, HistoryItem, HistoryItemKind, ItemId, MessageId, ReasoningSource,
+    TokenScale, UserOrigin,
 };
 use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredEngineDecision};
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -70,12 +69,6 @@ pub(crate) const COMPACTION_BORDER_TEXT: &str =
 /// What a batch appends to its own id to run a child under, from
 /// `batch::child_tool_use_id`.
 const BATCH_CHILD_ID_SEPARATOR: char = ':';
-/// How much older than a log row the item its count points at may be before
-/// the count is distrusted. A row is counted a few items late at most, which
-/// is seconds; a count from a shortened transcript is off by days.
-const STALE_LOG_ANCHOR_MS: u64 = 60 * 60 * 1000;
-/// What parts an implement message's header from the plan it carries.
-const IMPLEMENT_HEADER_END: &str = "\n\n";
 
 pub enum ChatEventResult {
     Continue,
@@ -141,11 +134,10 @@ pub struct Chat {
     /// Whether what the decision engine did gets a row. The rows are stored
     /// either way, so turning this back on shows them again on restore.
     show_decisions: bool,
-    /// The row the current stall is reporting on, and whether the injection
-    /// about to arrive belongs to it. A stall answers itself several times
+    injected: InjectedRows,
+    /// The current stall's slot and the row it drew. A stall answers itself several times
     /// over; the transcript should still read as one event.
-    stall_row: Option<usize>,
-    stall_pending: bool,
+    stall_row: Option<(String, usize)>,
 }
 
 impl Chat {
@@ -169,8 +161,8 @@ impl Chat {
             pending_turn_usage: None,
             show_reminders: ui_config.show_reminders,
             show_decisions: ui_config.show_decisions,
+            injected: InjectedRows::default(),
             stall_row: None,
-            stall_pending: false,
             messages_panel: MessagesPanel::new(ui_config, lua_event_handle),
             todos: Vec::new(),
             live_todos: None,
@@ -510,78 +502,8 @@ impl Chat {
                 self.messages_panel
                     .tool_header_snapshot(&id, snapshot, theme_gen);
             }
-            // The continuation itself arrives as `Injected` and carries the
-            // prompt the model was actually sent, which is strictly more than a
-            // fixed line could say. A repeat only updates the row it already
-            // wrote: one stall is one row, however many attempts it takes.
-            AgentEvent::Nudge { attempt, .. } => {
-                if attempt == 1 {
-                    self.stall_row = None;
-                }
-                self.stall_pending = true;
-            }
-            AgentEvent::Injected {
-                text,
-                peer_event: Some(origin),
-                ..
-            } => {
-                self.messages_panel.flush();
-                self.messages_panel
-                    .push(DisplayMessage::peer(&text, origin));
-            }
-            AgentEvent::Injected {
-                text,
-                automation_event: Some(origin),
-                peer_event: None,
-                ..
-            } => {
-                self.messages_panel.flush();
-                self.messages_panel
-                    .push(DisplayMessage::automation(text, origin));
-            }
-            AgentEvent::Injected {
-                text,
-                autopilot_event: Some(origin),
-                peer_event: None,
-                ..
-            } => {
-                self.messages_panel.flush();
-                self.messages_panel
-                    .push(DisplayMessage::autopilot(live_autopilot_text(
-                        text,
-                        origin.kind,
-                    )));
-            }
-            AgentEvent::Injected {
-                text,
-                task_event: Some(origin),
-                peer_event: None,
-                ..
-            } => {
-                self.messages_panel.flush();
-                self.messages_panel
-                    .push(DisplayMessage::injected(text, Some(origin)));
-            }
-            AgentEvent::Injected {
-                text,
-                task_event: None,
-                peer_event: None,
-                ..
-            } => {
-                self.messages_panel.flush();
-                if self.show_reminders || is_resume_nudge(&text) {
-                    let row = DisplayMessage::injected(text, None);
-                    match self.stall_pending.then_some(self.stall_row).flatten() {
-                        Some(index) => self.messages_panel.replace(index, row),
-                        None => {
-                            let index = self.messages_panel.push(row);
-                            if self.stall_pending {
-                                self.stall_row = Some(index);
-                            }
-                        }
-                    }
-                }
-                self.stall_pending = false;
+            event @ (AgentEvent::Nudge { .. } | AgentEvent::Injected { .. }) => {
+                self.injected_event(&event);
             }
             AgentEvent::SubagentHistory { .. }
             | AgentEvent::Workflow(_)
@@ -607,6 +529,32 @@ impl Chat {
             }
         }
         ChatEventResult::Continue
+    }
+
+    /// A nudge draws no row: the continuation itself arrives as `Injected` and carries the
+    /// prompt the model was actually sent. A repeat only updates the row its stall already
+    /// drew.
+    fn injected_event(&mut self, event: &AgentEvent) {
+        if matches!(event, AgentEvent::Injected { .. }) {
+            self.messages_panel.flush();
+        }
+        let Some(row) = self.injected.observe(event, self.show_reminders) else {
+            return;
+        };
+        let slot = row.slot.clone();
+        let message = DisplayMessage::injected_row(row);
+        match (&self.stall_row, slot) {
+            (Some((stall, index)), Some(slot)) if *stall == slot => {
+                self.messages_panel.replace(*index, message);
+            }
+            (_, Some(slot)) => {
+                let index = self.messages_panel.push(message);
+                self.stall_row = Some((slot, index));
+            }
+            (_, None) => {
+                self.messages_panel.push(message);
+            }
+        }
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -1361,22 +1309,6 @@ fn plan_message(plan: &PlanWriteResult) -> DisplayMessage {
     DisplayMessage::plan(plan.content().to_owned(), plan_source(plan.target()))
 }
 
-/// A live implement message draws its header alone, under the plan card the
-/// handoff already drew, as a human's handoff does. Restored, it is one row
-/// with the plan in it, again as a human's is.
-fn live_autopilot_text(text: String, kind: AutopilotMessageKind) -> String {
-    match (kind, text.split_once(IMPLEMENT_HEADER_END)) {
-        (AutopilotMessageKind::Implement, Some((header, _))) => header.to_owned(),
-        _ => text,
-    }
-}
-
-fn is_stall_prompt(steering: &Option<SteeringOrigin>) -> bool {
-    steering.as_ref().is_some_and(|origin| {
-        origin.kind == SteeringKind::Recovery && origin.rule == EMPTY_RESPONSE_RULE
-    })
-}
-
 /// The directory a test session works in.
 #[cfg(test)]
 pub(crate) const TEST_ROOT: &str = "/project";
@@ -1406,25 +1338,6 @@ pub(crate) struct RestoredDecisions {
     pub(crate) rows: Vec<(usize, DisplayMessage)>,
     pub(crate) turns: Vec<(usize, CardDecision)>,
     pub(crate) cards: Vec<CardDecision>,
-}
-
-/// Where a row the session logged at `at_ms`, when it held `history_len`
-/// transcript items, goes among `items`. The count is kept unless the item it
-/// points at is more than [`STALE_LOG_ANCHOR_MS`] older than the row: older
-/// builds lost turns at a compaction, so a session reopened after one counted
-/// from a shortened transcript. Such a row goes after the last item made by
-/// its time instead, never before its count.
-pub(crate) fn log_row_position(items: &[HistoryItem], history_len: usize, at_ms: u64) -> usize {
-    let created = |item: &HistoryItem| item.id.created_ms().unwrap_or_default();
-    let stale = items
-        .get(history_len)
-        .is_some_and(|item| created(item).saturating_add(STALE_LOG_ANCHOR_MS) < at_ms);
-    if !stale {
-        return history_len;
-    }
-    items
-        .partition_point(|item| created(item) <= at_ms)
-        .max(history_len)
 }
 
 /// A turn's decision goes on the row drawn last before the item it was made
@@ -1577,7 +1490,8 @@ pub fn interleaved_history_to_display(
     }
     let mut display = Vec::new();
     let mut restore_items: Vec<caudra_lua::RestoreItem> = Vec::new();
-    let mut stall_row: Option<usize> = None;
+    let mut injected = InjectedRows::default();
+    let mut stall_row: Option<(String, usize)> = None;
     let mut last_producer: Option<Producer> = None;
     for (index, item) in items.iter().enumerate() {
         while let Some((_, row)) = inserts.next_if(|(position, _)| *position <= index) {
@@ -1589,60 +1503,25 @@ pub fn interleaved_history_to_display(
         }
         let first_row = display.len();
         match &item.kind {
-            HistoryItemKind::User {
-                text,
-                display_text,
-                peer_event: Some(origin),
-                ..
-            } => display.push(DisplayMessage::peer(
-                display_text.as_deref().unwrap_or(text),
-                (**origin).clone(),
-            )),
-            HistoryItemKind::User {
-                text,
-                display_text,
-                automation_event: Some(origin),
-                ..
-            } => display.push(DisplayMessage::automation(
-                display_text.clone().unwrap_or_else(|| text.clone()),
-                origin.clone(),
-            )),
-            HistoryItemKind::User {
-                text,
-                display_text,
-                autopilot_event: Some(_),
-                ..
-            } => display.push(DisplayMessage::autopilot(
-                display_text.clone().unwrap_or_else(|| text.clone()),
-            )),
             // An injected item is its own row rather than a candidate for the
             // turn's bubble, so it must not consume the group: a reminder and
             // the message it trails can share one.
-            HistoryItemKind::User {
-                origin: UserOrigin::Observation | UserOrigin::Synthetic,
-                text,
-                steering,
-                task_event,
-                ..
-            } => {
-                if task_event.is_some()
-                    || is_resume_nudge(text)
-                    || (show_reminders && text != COMPACTION_ANCHOR)
-                {
-                    let row = DisplayMessage::injected(text.clone(), task_event.clone());
+            HistoryItemKind::User { .. } if is_injected_item(item) => {
+                if let Some(row) = injected.restore(item, show_reminders) {
+                    let slot = row.slot.clone();
+                    let message = DisplayMessage::injected_row(row);
                     // A stall left one pair per attempt behind. Restoring it as
                     // one row keeps the record without replaying the repetition
                     // that a live run already collapsed.
-                    let replaceable = is_stall_prompt(steering)
-                        .then_some(stall_row)
-                        .flatten()
-                        .filter(|index| index + 1 == display.len());
-                    match replaceable {
-                        Some(index) => display[index] = row,
-                        None => {
-                            display.push(row);
-                            stall_row =
-                                is_stall_prompt(steering).then(|| display.len().saturating_sub(1));
+                    match (&stall_row, slot) {
+                        (Some((stall, index)), Some(slot))
+                            if *stall == slot && index + 1 == display.len() =>
+                        {
+                            display[*index] = message;
+                        }
+                        (_, slot) => {
+                            display.push(message);
+                            stall_row = slot.map(|slot| (slot, display.len() - 1));
                         }
                     }
                 }
@@ -2128,16 +2007,16 @@ mod tests {
     use caudra_agent::tools::{BATCH_TOOL_NAME, SHELL_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME};
     use caudra_agent::types::{Answerer, TodoPriority, TodoStatus};
     use caudra_agent::{
-        AgentEvent, BatchProgressEvent, BatchToolEntry, BatchToolStatus, IndexLine,
-        IndexLineSemantic, IndexOutput, IndexSourceRange, PeerOutput, SharedBuf, TextOutput,
-        ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
+        AgentEvent, BatchProgressEvent, BatchToolEntry, BatchToolStatus, COMPACTION_ANCHOR,
+        IndexLine, IndexLineSemantic, IndexOutput, IndexSourceRange, PeerOutput, SharedBuf,
+        TextOutput, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     };
     use caudra_config::decisions::FeatureMode;
     use caudra_config::{InboundPolicy, UiConfig};
     use caudra_providers::{
-        AutopilotOrigin, Billing, ContentBlock, ImageMediaType, Message, Model, PeerAudience,
-        PeerMessageOrigin, ReasoningTransport, Role, StandingReminderKind, TaskEventOrigin,
-        estimate_tokens_cached, project_messages, token_label,
+        AutopilotMessageKind, AutopilotOrigin, Billing, ContentBlock, ImageMediaType, Message,
+        Model, PeerAudience, PeerMessageOrigin, ReasoningTransport, Role, StandingReminderKind,
+        TaskEventOrigin, estimate_tokens_cached, project_messages, token_label,
     };
     use caudra_storage::engine_decisions::StoredDecisionOutcome;
     use caudra_workspace::PlanRef;

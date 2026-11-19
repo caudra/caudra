@@ -125,9 +125,7 @@ use crate::components::docs_modal::{DocsAction, DocsModal};
 use crate::components::document_view::COPIED_SELECTION;
 use crate::components::env_modal::EnvModal;
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
-use crate::components::goal_panel::{
-    GoalPanel, NO_GOAL, cleared_after_error_row, evaluation_failed_row, finished_row, not_met_row,
-};
+use crate::components::goal_panel::{GoalPanel, NO_GOAL};
 use crate::components::help_modal::HelpModal;
 use crate::components::image_viewer::{ImageViewer, ImageViewerAction};
 use crate::components::input::{
@@ -189,8 +187,8 @@ use crate::components::workflow_catalog_picker::WorkflowCatalogPicker;
 use crate::components::workflow_inspector::WorkflowInspector;
 use crate::components::worktree_picker::{WorktreePicker, WorktreeView};
 use crate::components::{
-    Action, DisplayMessage, DisplayRole, DisplaySource, ExitRequest, GoalTone, Overlay,
-    PlanHandoff, RetryInfo, Status, format_elapsed, is_ctrl,
+    Action, DisplayMessage, DisplayRole, DisplaySource, ExitRequest, Overlay, PlanHandoff,
+    RetryInfo, Status, is_ctrl,
 };
 use crate::config_problems::ConfigProblems;
 use crate::image;
@@ -214,6 +212,7 @@ use caudra_agent::headless::InteractiveRun;
 use caudra_agent::learning::LearnerHandle;
 use caudra_agent::mentions;
 use caudra_agent::native::{RemoteTasks, WireDirectory};
+use caudra_agent::notice::session_notice;
 use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::restart::{ReopenedView, RestoredInterruption};
@@ -6196,157 +6195,91 @@ impl App {
             AgentEvent::GoalEvaluation {
                 seq,
                 verdict,
-                reason,
-                evaluation,
                 applied,
                 usage,
                 cost,
                 billing,
-                model,
+                ref model,
                 ..
             } => {
                 self.state.token_usage += usage;
                 self.add_session_spend(cost, billing);
                 add_chat_spend(&mut self.chats[chat_idx], cost, billing);
-                self.record_goal_usage(&model, usage, cost, billing);
-                match verdict {
-                    _ if !applied => {}
-                    GoalVerdict::NotMet => self.main_chat().push(DisplayMessage::goal_evaluation(
-                        seq,
-                        GoalTone::Notice,
-                        not_met_row(evaluation, &reason),
-                    )),
-                    GoalVerdict::Met | GoalVerdict::Impossible => {
-                        self.goal_verdict_seq = Some(seq);
-                    }
+                self.record_goal_usage(model, usage, cost, billing);
+                if applied && matches!(verdict, GoalVerdict::Met | GoalVerdict::Impossible) {
+                    self.goal_verdict_seq = Some(seq);
                 }
+                self.push_goal_notice(&envelope.event, None);
                 self.flush_goal_log();
                 return vec![];
             }
             AgentEvent::GoalFinished {
-                result,
+                ref result,
                 autopilot_owned,
             } => {
-                self.automation_goal_finished(&result, autopilot_owned);
-                let (tone, text) = finished_row(result.verdict, &result.reason);
-                let seq = self.goal_verdict_seq.take().unwrap_or_default();
-                self.main_chat()
-                    .push(DisplayMessage::goal_evaluation(seq, tone, text));
+                self.automation_goal_finished(result, autopilot_owned);
+                let seq = self.goal_verdict_seq.take();
+                self.push_goal_notice(&envelope.event, seq);
                 self.flush_goal_log();
                 return vec![];
             }
-            AgentEvent::GoalDeferred {
-                active_background_tasks: _,
-            } => {
+            AgentEvent::GoalDeferred { .. } => {
                 self.goal_deferred = true;
-                self.main_chat().push(DisplayMessage::new(
-                    DisplayRole::Notice,
-                    "Goal evaluation deferred until outstanding work, result delivery, and queued input settle.".into(),
-                ));
+                self.push_goal_notice(&envelope.event, None);
                 return vec![];
             }
             AgentEvent::GoalLoopCap {
-                evaluations,
-                continuations,
-                limit,
-                autopilot_owned,
+                autopilot_owned, ..
+            }
+            | AgentEvent::GoalStalled {
+                autopilot_owned, ..
             } => {
                 self.automation_goal_stalled(autopilot_owned);
-                self.main_chat().push(DisplayMessage::new(
-                    DisplayRole::Notice,
-                    format!(
-                        "Goal remains active after {continuations} automatic continuations in this run ({evaluations} total evaluations); the session limit is {limit}. Send another message to resume."
-                    ),
-                ));
+                self.push_goal_notice(&envelope.event, None);
                 return vec![];
             }
-            AgentEvent::GoalStalled {
-                evaluations,
-                turns,
-                autopilot_owned,
-            } => {
-                self.automation_goal_stalled(autopilot_owned);
-                self.main_chat().push(DisplayMessage::new(
-                    DisplayRole::Notice,
-                    format!(
-                        "Goal remains active, but its last {turns} turns made no progress ({evaluations} total evaluations), so the run stopped. Send another message to resume."
-                    ),
-                ));
-                return vec![];
-            }
-            AgentEvent::GoalWaiting {
-                evaluations,
-                attempt,
-                limit,
-                delay_ms,
-            } => {
-                let delay = Duration::from_millis(delay_ms);
-                self.main_chat().push(DisplayMessage::new(
-                    DisplayRole::Notice,
-                    format!(
-                        "Goal waits on a change outside the session ({evaluations} total evaluations); checking again in {} (wait {attempt}/{limit}). Send a message to go on sooner.",
-                        format_elapsed(delay.as_secs())
-                    ),
-                ));
-                return vec![];
-            }
-            AgentEvent::GoalTurnLimit { evaluations } => {
-                self.main_chat().push(DisplayMessage::new(
-                    DisplayRole::Error,
-                    format!(
-                        "Goal remains active after {evaluations} evaluations; the agent turn limit was reached. Send another message to resume."
-                    ),
-                ));
+            AgentEvent::GoalWaiting { .. } | AgentEvent::GoalTurnLimit { .. } => {
+                self.push_goal_notice(&envelope.event, None);
                 return vec![];
             }
             AgentEvent::GoalEvaluationFailed {
-                seq,
-                evaluation,
-                message,
-                applied,
                 usage,
                 cost,
                 billing,
-                model,
+                ref model,
                 ..
             } => {
                 self.state.token_usage += usage;
                 self.add_session_spend(cost, billing);
                 add_chat_spend(&mut self.chats[chat_idx], cost, billing);
-                self.record_goal_usage(&model, usage, cost, billing);
-                if applied {
-                    self.main_chat().push(DisplayMessage::goal_evaluation(
-                        seq,
-                        GoalTone::Error,
-                        evaluation_failed_row(evaluation, &message),
-                    ));
-                }
+                self.record_goal_usage(model, usage, cost, billing);
+                self.push_goal_notice(&envelope.event, None);
                 self.flush_goal_log();
                 return vec![];
             }
             AgentEvent::GoalClearedAfterError {
-                condition,
-                message,
+                ref condition,
+                ref message,
                 autopilot_owned,
             } => {
-                self.automation_goal_cleared(&condition, &message, autopilot_owned);
-                self.main_chat().push(DisplayMessage::new(
-                    DisplayRole::Error,
-                    cleared_after_error_row(&condition, &message),
-                ));
+                self.automation_goal_cleared(condition, message, autopilot_owned);
+                self.push_goal_notice(&envelope.event, None);
                 self.flush_goal_log();
                 return vec![];
             }
-            AgentEvent::AccountRouted { account, switch } => {
-                self.account_routed(chat_idx, main_agent, &account, switch);
+            AgentEvent::AccountRouted { .. } => {
+                let notice = session_notice(&envelope.event, accounts::now_ms());
+                self.account_routed(chat_idx, main_agent, &envelope.event, notice);
                 return vec![];
             }
-            AgentEvent::AccountExhausted(exhaustion) => {
-                self.account_exhausted(chat_idx, main_agent, *exhaustion);
+            AgentEvent::AccountExhausted(ref exhaustion) => {
+                let notice = session_notice(&envelope.event, accounts::now_ms());
+                self.account_exhausted(chat_idx, main_agent, exhaustion, notice);
                 return vec![];
             }
-            AgentEvent::ModelRerouted(reroute) => {
-                return self.model_rerouted(chat_idx, main_agent, *reroute);
+            AgentEvent::ModelRerouted(_) => {
+                let notice = session_notice(&envelope.event, accounts::now_ms());
+                return self.model_rerouted(chat_idx, main_agent, &envelope.event, notice);
             }
             AgentEvent::SettingsChanged { model, thinking } => {
                 return self.settings_changed(chat_idx, main_agent, model, thinking);

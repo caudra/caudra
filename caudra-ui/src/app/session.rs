@@ -10,7 +10,7 @@ use crate::agent::shared_queue::PendingPrompt;
 use crate::app::tasks::TaskOutcome;
 use crate::chat::{
     CANCELLED_TEXT, Chat, DONE_TEXT, ERROR_TEXT, attach_card_decisions, decision_inserts,
-    history_to_display, interleaved_history_to_display, log_row_position,
+    history_to_display, interleaved_history_to_display,
 };
 use crate::components::rewind_picker::RewindEntry;
 use crate::components::session_picker::{OtherCheckout, SessionPickerAction, SessionRow};
@@ -30,6 +30,7 @@ use caudra_agent::HistorySnapshot;
 use caudra_agent::agent::estimate_message_tokens;
 use caudra_agent::context::ContextKey;
 use caudra_agent::headless::RewindError;
+use caudra_agent::notice::stored_notices;
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
@@ -1286,17 +1287,11 @@ impl App {
         active_history: &[HistoryItem],
         decisions: &[StoredEngineDecision],
     ) -> (Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>) {
-        let mut log_rows = self.autopilot_log_rows();
-        log_rows.extend(self.goal_log_rows());
-        log_rows.extend(self.account_switch_rows());
-        for ((history_len, at_ms), _) in &mut log_rows {
-            *history_len = log_row_position(active_history, *history_len, *at_ms);
-        }
-        log_rows.sort_by_key(|(place, _)| *place);
-        let mut inserts: Vec<_> = log_rows
-            .into_iter()
-            .map(|((history_len, _), row)| (history_len, row))
-            .collect();
+        let mut inserts: Vec<_> =
+            stored_notices(&self.storage, self.state.session.id, active_history)
+                .into_iter()
+                .map(|stored| (stored.position, DisplayMessage::notice(stored.notice)))
+                .collect();
         let restored = decision_inserts(
             active_history,
             decisions.iter().filter(|row| row.agent.is_none()),

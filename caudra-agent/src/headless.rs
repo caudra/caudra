@@ -83,6 +83,7 @@ use crate::decisions::{DecisionNote, Decisions, resolve_active_decisions};
 use crate::learning::LearnerHandle;
 use crate::mcp::elicitor::ElicitorFactory;
 use crate::mcp::transport::BoxFuture;
+use crate::notice::accounts::account_switch_record;
 use crate::peers::{PeerDescriptor, PeerHost, PeerSession, bound_label};
 use crate::permissions::editor::{PermissionEditError, PermissionPublication};
 use crate::permissions::{PermissionManager, PluginRuleStore};
@@ -863,6 +864,14 @@ impl SessionStore {
             .record_engine_decision(self.session.id, note.stored(at_ms, agent));
     }
 
+    /// Kept so a restore draws the row again, which the writer reports if it cannot write.
+    fn record_account_switch(&self, event: &AgentEvent) {
+        let at_ms = u64::try_from(SystemClock::new().now_ms()).unwrap_or_default();
+        if let Some(switch) = account_switch_record(event, at_ms, self.autopilot_history_len()) {
+            self.writer.record_account_switch(self.session.id, switch);
+        }
+    }
+
     /// What `event` adds to the spend, tool and cache ledgers, as the TUI
     /// records it for the sessions it runs.
     fn record_ledgers(&self, event: &AgentEvent) {
@@ -1491,6 +1500,17 @@ impl SessionStore {
                 return Ok(());
             }
             AgentEvent::DecisionPending(_) | AgentEvent::DecisionSettled(_) => return Ok(()),
+            AgentEvent::AccountRouted {
+                switch: Some(_), ..
+            }
+            | AgentEvent::ModelRerouted(_)
+                if envelope.subagent.is_none() && envelope.task.is_none() =>
+            {
+                // The switch's row references the session's, which goes ahead of it.
+                self.submit()?;
+                self.record_account_switch(&envelope.event);
+                return Ok(());
+            }
             AgentEvent::Autopilot(AutopilotEvent::Engaged { engagement, goal })
                 if self.autopilot.is_some() =>
             {

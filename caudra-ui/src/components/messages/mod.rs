@@ -78,6 +78,8 @@ use caudra_agent::commits::{self, CommitRef};
 use caudra_agent::decisions::{DecisionFeature, NoteOutcome};
 use caudra_agent::mentions::{self, Mention};
 use caudra_agent::native::RemoteClick;
+use caudra_agent::notice::injected_title;
+pub(crate) use caudra_agent::notice::markdown_code_span;
 use caudra_agent::tools::{BATCH_TOOL_NAME, SHELL_TOOL_NAME, ToolEffect};
 use caudra_agent::{
     BatchToolEntry, BatchToolStatus, BufferSnapshot, CallStage, EventSender, InstructionBlock,
@@ -106,7 +108,6 @@ pub(crate) const ERROR_HEADING: &str = "Error";
 /// The actions glyph is a bare `⋮`, so its tooltip names what is behind it.
 const MESSAGE_ACTION_TIP: &str = "Message details and actions";
 const THOUGHT_PREFIX: &str = "Thought";
-const INJECTED_FALLBACK_TITLE: &str = "injected message";
 const INJECTED_SEARCH_PREFIX: &str = "injected> ";
 const THINKING_SEARCH_PREFIX: &str = "thinking> ";
 /// Separates a batch child's roster index from its parent's tool id. Not a
@@ -290,43 +291,6 @@ fn markdown_inline(text: &str) -> String {
         escaped.push(character);
     }
     escaped
-}
-
-pub(crate) fn markdown_code_span(text: &str) -> String {
-    if text.contains(['\n', '\r']) {
-        let mut single_line = String::with_capacity(text.len());
-        for character in text.chars() {
-            if matches!(character, '\n' | '\r') {
-                if !single_line.ends_with(' ') {
-                    single_line.push(' ');
-                }
-            } else {
-                single_line.push(character);
-            }
-        }
-        return markdown_code_span(&single_line);
-    }
-    if text.is_empty()
-        || text.starts_with('`')
-        || text.starts_with(' ')
-        || text.ends_with('`')
-        || text.ends_with(' ')
-    {
-        return format!("<code>{}</code>", html_text(text));
-    }
-    let longest_run = text
-        .split(|character| character != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
-    let delimiter = "`".repeat(longest_run.saturating_add(1).max(1));
-    format!("{delimiter}{text}{delimiter}")
-}
-
-fn html_text(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 fn raw_html_closing(line: &str) -> Option<&'static str> {
@@ -6835,19 +6799,6 @@ fn same_display_item(left: &DisplayMessage, right: &DisplayMessage) -> bool {
         | (DisplayRole::Autopilot, DisplayRole::Autopilot) => left.text == right.text,
         _ => false,
     }
-}
-
-/// The heading an injected block folds to. Each one opens with a `# Heading`
-/// inside a tag, and that heading is the same string the agent keys its
-/// announcements on, so the first line that is neither blank nor a tag titles
-/// the row without needing a table of kinds.
-fn injected_title(text: &str) -> &str {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('<'))
-        .map(|line| line.trim_start_matches('#').trim())
-        .filter(|line| !line.is_empty())
-        .unwrap_or(INJECTED_FALLBACK_TITLE)
 }
 
 fn injected_line(text: &str) -> Vec<Line<'static>> {
