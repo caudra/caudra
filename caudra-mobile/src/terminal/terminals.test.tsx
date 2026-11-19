@@ -1,0 +1,96 @@
+import { afterEach, expect, jest, test } from "@jest/globals"
+import { act, fireEvent, render, screen } from "@testing-library/react-native"
+import { Alert, RefreshControl } from "react-native"
+import { router } from "expo-router"
+
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
+import { StoreContext, type AppState } from "@/store"
+import { NO_TERMINALS_REFUSAL } from "@/store/terminals"
+import type { TerminalInfo } from "@/terminal/api"
+import TerminalsScreen from "~/app/terminals"
+import { terminalHref } from "~/navigation/routes"
+import { quietStore } from "~/test/quiet-store"
+
+const ROOT = "/work"
+const NODE = nodeIdSchema.parse("a".repeat(43))
+const REMOTE: LinkedNode = { id: NODE, kind: "remote", label: "Laptop", online: true, created_at: null, last_seen: null, revoked_at: null,
+  sessions: { total: 0, offline: 0 }, scopes: [], instances: [{ instance: "first", process_kind: "headless", app_version: "1", pid: 1, linked_at: 0,
+    policy: { revision: 1, paused: false, allow_new_sessions: false, roots: [ROOT], max_permission_mode: "ask", services: ["terminal"] },
+  }],
+}
+const RUNNING: TerminalInfo = { id: 1, command: null, cwd: `${ROOT}/app`, exited: false }
+const EXITED: TerminalInfo = { id: 2, command: "build", cwd: `${ROOT}/tools`, exited: true }
+const mockActive = {}
+
+jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, router: { push: jest.fn() },
+  useFocusEffect: (effect: () => void) => require("react").useEffect(effect, [effect]),
+}))
+jest.mock("~/servers/provider", () => ({ useServers: () => ({ active: mockActive }) }))
+afterEach(() => { jest.restoreAllMocks(); jest.clearAllMocks() })
+
+async function setup(state: Partial<AppState> = {}) {
+  const store = quietStore()
+  const refresh = jest.fn<AppState["refreshTerminals"]>(async () => {})
+  const close = jest.fn<AppState["closeTerminal"]>(async () => {})
+  const open = jest.fn<AppState["openTerminal"]>(async (cwd, _, node) => {
+    store.setState(previous => ({ terminals: [...previous.terminals, { ...RUNNING, id: 7, node, cwd }] }))
+  })
+  store.setState({ connection: "online", nodeListing: { kind: "listed", nodes: [REMOTE] },
+    refreshNodes: async () => {}, refreshProjects: async () => {}, refreshTerminals: refresh, closeTerminal: close, openTerminal: open, ...state,
+  })
+  await render(<StoreContext value={store}><TerminalsScreen /></StoreContext>)
+  return { refresh, close, open }
+}
+
+test("shows status and command on the selected machine and opens an existing terminal without starting one", async () => {
+  const { open } = await setup({ terminals: [RUNNING, EXITED, { ...RUNNING, node: NODE, cwd: ROOT }] })
+  for (const text of ["app", RUNNING.cwd, "Login shell · Running", "build", EXITED.cwd, "Exited"]) expect(screen.getByText(text)).toBeTruthy()
+  await fireEvent.press(screen.getByRole("radio", { name: REMOTE.label }))
+  expect(screen.queryByText(EXITED.cwd)).toBeNull()
+  await fireEvent.press(screen.getByRole("button", { name: "Open work" }))
+  expect(router.push).toHaveBeenCalledWith(terminalHref(NODE, RUNNING.id))
+  expect(open).not.toHaveBeenCalled()
+})
+
+test("End asks before closing a running terminal but closes an exited one directly", async () => {
+  const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {})
+  const { close } = await setup({ terminals: [RUNNING, EXITED] })
+  await fireEvent.press(screen.getByRole("button", { name: "End app" }))
+  expect(close).not.toHaveBeenCalled()
+  const buttons = alert.mock.calls[0]![2]!
+  expect(buttons).toContainEqual({ text: "Cancel", style: "cancel" })
+  await act(() => buttons.find(button => button.style === "destructive")!.onPress!())
+  expect(close).toHaveBeenCalledWith(RUNNING.id, SELF_NODE)
+  await fireEvent.press(screen.getByRole("button", { name: "End build" }))
+  expect(close).toHaveBeenCalledWith(EXITED.id, SELF_NODE)
+  expect(alert).toHaveBeenCalledTimes(1)
+})
+
+test("New shell starts in the chosen worktree on its machine and opens the new ID", async () => {
+  const cwd = `${ROOT}/feature`
+  const { open } = await setup({ nodeProjects: { [NODE]: [{ id: "app", name: "App", root: ROOT, sessions: [], worktrees: [
+    { id: "branch", root: cwd, branch: "feature", main: false, sessions: [] },
+  ] }] }, terminals: [{ ...RUNNING, node: NODE, cwd }] })
+  await fireEvent.press(screen.getByRole("radio", { name: REMOTE.label }))
+  await fireEvent.press(screen.getByRole("button", { name: "New shell" }))
+  await fireEvent.press(screen.getByRole("button", { name: cwd }))
+  expect(open).toHaveBeenCalledWith(cwd, undefined, NODE)
+  expect(router.push).toHaveBeenCalledWith(terminalHref(NODE, 7))
+})
+
+test("a machine with no terminal service shows its refusal instead of starting a shell", async () => {
+  await setup({ nodeListing: { kind: "listed", nodes: [{ ...REMOTE, instances: [] }] } })
+  await fireEvent.press(screen.getByRole("radio", { name: REMOTE.label }))
+  expect(screen.getByText(NO_TERMINALS_REFUSAL)).toBeTruthy()
+  expect(screen.getByRole("button", { name: "New shell" })).toBeDisabled()
+})
+
+test("an empty machine refreshes on focus and pull", async () => {
+  const { refresh } = await setup()
+  expect(refresh.mock.calls).toEqual([[SELF_NODE]])
+  expect(screen.getByText("No terminals on this machine.")).toBeTruthy()
+  const { latestRef } = RefreshControl as typeof RefreshControl & { latestRef: RefreshControl }
+  await act(async () => { await latestRef.props.onRefresh!() })
+  expect(refresh.mock.calls).toEqual([[SELF_NODE], [SELF_NODE]])
+})

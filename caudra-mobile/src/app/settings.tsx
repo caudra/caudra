@@ -229,6 +229,10 @@ export default function SettingsScreen() {
         <Icon icon={icons.usage} size="sm" className="text-foreground" />
         <Text className="text-foreground">Usage</Text>
       </Pressable>}
+      {activeId && <Pressable accessibilityRole="button" className="min-h-11 flex-row items-center gap-2 rounded-md border border-border px-4" onPress={() => router.push("/terminals")}>
+        <Icon icon={icons.terminal} size="sm" className="text-foreground" />
+        <Text className="text-foreground">Terminals</Text>
+      </Pressable>}
       <View className="gap-3">
         <View className="flex-row items-center gap-2">
           <Icon icon={icons.notifications} size="lg" className="text-foreground" />

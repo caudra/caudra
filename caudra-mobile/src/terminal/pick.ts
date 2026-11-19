@@ -1,5 +1,15 @@
 import { nodeOf, type NodeId } from "@/lib/node"
+import type { NodeInstance } from "@/nodes/api"
+import { withinRoot } from "@/nodes/routing"
+import type { Project } from "@/projects/api"
 import type { TerminalInfo } from "@/terminal/api"
+
+/** Known checkouts and shared roots, limited to directories a linked terminal can reach. */
+export function shellDirectories(projects: Project[] | null, instances?: NodeInstance[]): string[] {
+  const roots = instances?.flatMap(({ policy }) => !policy.paused && policy.services.includes("terminal") ? policy.roots : [])
+  const paths = (projects ?? []).flatMap(project => [project.root, ...(project.worktrees ?? []).map(tree => tree.root)])
+  return [...new Set([...paths.filter(path => !roots || roots.some(root => withinRoot(path, root))), ...(roots ?? [])])]
+}
 
 function sameTerminal(left: TerminalInfo, right: TerminalInfo): boolean {
   return left.id === right.id && nodeOf(left) === nodeOf(right)
