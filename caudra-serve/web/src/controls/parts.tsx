@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react"
 
 import { EFFORT_OPTION, MODEL_OPTION } from "@/acp/wire"
-import { optionChoices, SWITCHED_TEXT } from "@/controls/model"
+import { optionChoices, SWITCH_NOW, SWITCHED_TEXT } from "@/controls/model"
 import { useControl, type Said } from "@/headless/use-control"
 import { Button } from "#web/components/ui/button"
 import { controlsOf, useApp } from "@/store"
@@ -83,7 +83,7 @@ export function LiveSwitch({ sessionId, taskId, ready }: { sessionId: string; ta
           })
         }
       >
-        Switch now
+        {SWITCH_NOW}
       </Button>
       <SaidLine said={said} />
     </div>

@@ -1,14 +1,35 @@
 import type { SessionConfigOption } from "@agentclientprotocol/sdk"
 
 import type { ActiveGoal, GoalState, GoalVerdict } from "@/acp/controls"
-import { MODE_OPTION } from "@/acp/wire"
+import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
+import type { ModelCatalog } from "@/composer/catalog"
+
+export type SelectOption = Extract<SessionConfigOption, { type: "select" }>
 
 export const CONTROL_FAILED = "The session could not do that."
 export const SETTINGS_NOTE = "Changes apply to the next prompt."
 export const SWITCHED_TEXT = "Switched. The next request uses it."
+export const SWITCH_NOW = "Switch now"
 export const CHOOSE_MODEL = "Choose a model"
 export const SEARCH_MODELS = "Search models"
 export const NO_MATCHING_MODELS = "No matching models."
+const PICKER_ORDER = [MODEL_OPTION, EFFORT_OPTION, MODE_OPTION, PERMISSIONS_OPTION]
+
+/** The session's select options a person picks from, in the pickers' order. */
+export function pickerOptions(options: SessionConfigOption[]): SelectOption[] {
+  return PICKER_ORDER.flatMap((id) => options.filter((option): option is SelectOption => option.id === id && option.type === "select"))
+}
+
+/** The name of the option's current choice, looked up through its groups, or the raw value where none lists it. */
+export function choiceName(option: SelectOption): string {
+  for (const entry of option.options) {
+    const found = "group" in entry ? entry.options.find((choice) => choice.value === option.currentValue) : entry.value === option.currentValue ? entry : undefined
+    if (found) return found.name
+  }
+  return option.currentValue
+}
+
+export const modelDetail = (model: ModelCatalog["models"][number]) => `${model.provider} · ${model.contextWindow.toLocaleString()} context`
 
 /** The values of the session's select option `id`, flattened out of their groups. */
 export function optionChoices(options: SessionConfigOption[], id: string): { value: string; name: string }[] {

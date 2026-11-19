@@ -2,7 +2,7 @@ import { RequestError } from "@agentclientprotocol/sdk"
 import type { StoreApi } from "zustand/vanilla"
 
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
-import { STALE_GOAL_REVISION } from "@/acp/controls"
+import { OPTION_UNAVAILABLE, STALE_GOAL_REVISION, type OptionOutcome } from "@/acp/controls"
 import type { OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { chatTab } from "@/center/model"
@@ -111,6 +111,8 @@ export interface ChatRuntime {
   /** Dispatches the message `build` makes for a fresh request id, done once
    * the update says so. */
   request: (build: (request: string) => Msg) => Promise<void>
+  /** Like `request`, for a `ChangedOption`: what the session answered. */
+  changeOption: (build: (request: string) => Msg) => Promise<OptionOutcome>
   /** The open channel to `key`, or null while there is none. */
   channel: (key: string) => AcpChannel | null
   /** The open channel to the instance `sessionId` shows on. */
@@ -153,7 +155,7 @@ export function createChatRuntime(
   const resolvers = new Map<RequestId, ((answer: AskAnswer) => void)[]>()
   const timers = new Map<string, () => void>()
   const asks = new Map<string, Set<AbortController>>()
-  const waiters = new Map<string, { resolve: () => void; reject: (error: Error) => void }>()
+  const waiters = new Map<string, { resolve: (option: OptionOutcome | undefined) => void; reject: (error: Error) => void }>()
   const leases = new Map<string, { resolve: (through: AcpChannel) => void; reject: (error: Error) => void }>()
   const apis = new Map<string, SessionsApi>()
   /** Each session's latest send waiting on `beforePrompt`, which the next waits for. */
@@ -521,7 +523,7 @@ export function createChatRuntime(
         return
       case "Done": {
         const waiter = settleWaiter(waiters, effect.request)
-        if (effect.error === undefined) waiter?.resolve()
+        if (effect.error === undefined) waiter?.resolve(effect.option)
         else waiter?.reject(new Error(effect.error))
         return
       }
@@ -610,14 +612,18 @@ export function createChatRuntime(
     return known !== undefined && channel(known.key) === through
   }
 
+  /** Dispatches the message `build` makes for a fresh request id, settled by `settle` once the update says it is done. */
+  function awaited<T>(build: (request: string) => Msg, settle: (option: OptionOutcome | undefined) => T): Promise<T> {
+    const request = `request:${++requests}`
+    const done = new Promise<T>((resolve, reject) => waiters.set(request, { resolve: (option) => resolve(settle(option)), reject }))
+    dispatch(build(request))
+    return done
+  }
+
   return {
     dispatch,
-    request: (build) => {
-      const request = `request:${++requests}`
-      const done = new Promise<void>((resolve, reject) => waiters.set(request, { resolve, reject }))
-      dispatch(build(request))
-      return done
-    },
+    request: (build) => awaited(build, () => undefined),
+    changeOption: (build) => awaited(build, (option) => option ?? OPTION_UNAVAILABLE),
     channel,
     channelFor: (sessionId) => channel(sessionKey(get(), sessionId)),
     live,

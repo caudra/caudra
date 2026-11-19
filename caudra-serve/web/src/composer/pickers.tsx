@@ -5,8 +5,8 @@ import { toast } from "sonner"
 import { modelGroups } from "@/composer/catalog"
 
 import { omittedCount } from "@/acp/meta"
-import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
-import { CHOOSE_MODEL, NO_MATCHING_MODELS, SEARCH_MODELS, SETTINGS_NOTE } from "@/controls/model"
+import { MODEL_OPTION } from "@/acp/wire"
+import { CHOOSE_MODEL, modelDetail, NO_MATCHING_MODELS, pickerOptions, SEARCH_MODELS, SETTINGS_NOTE, type SelectOption } from "@/controls/model"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
@@ -21,8 +21,6 @@ import {
 } from "#web/components/ui/select"
 import { modelsOf, sessionNode, useApp } from "@/store"
 
-const PICKERS = [MODEL_OPTION, EFFORT_OPTION, MODE_OPTION, PERMISSIONS_OPTION]
-type SelectOption = Extract<SessionConfigOption, { type: "select" }>
 export const omittedNote = (count: number, groups: boolean) =>
   `… ${count} more ${groups ? "groups " : ""}not shown in the browser`
 export const omittedSettingsNote = (count: number) => `${count} more settings not shown in the browser`
@@ -151,9 +149,7 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
                       >
                         <span className="min-w-0">
                           <span className="block truncate">{model.name}</span>
-                          <span className="block truncate text-xs text-muted-foreground">
-                            {model.provider} · {model.contextWindow.toLocaleString()} context
-                          </span>
+                          <span className="block truncate text-xs text-muted-foreground">{modelDetail(model)}</span>
                         </span>
                       </Button>
                       <Button
@@ -184,9 +180,7 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
 }
 
 function Options({ sessionId, options, ready }: { sessionId: string; options: SessionConfigOption[]; ready: boolean }) {
-  return PICKERS.flatMap((id) =>
-    options.filter((option): option is SelectOption => option.id === id && option.type === "select")
-  ).map((option) =>
+  return pickerOptions(options).map((option) =>
     option.id === MODEL_OPTION ? (
       <ModelPicker key={option.id} sessionId={sessionId} option={option} ready={ready} />
     ) : (

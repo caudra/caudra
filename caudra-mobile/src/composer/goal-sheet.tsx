@@ -34,7 +34,6 @@ import { icons } from "~/ui/icons"
 
 type Act = (request: () => Promise<string | null>) => void
 
-/** A condition field with `submit`, and `extra` beside it. */
 function GoalForm({ condition, setCondition, submit, disabled, extra, onSubmit }: {
   condition: string
   setCondition: (condition: string) => void

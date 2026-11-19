@@ -317,6 +317,12 @@ const cancelSchema = z.discriminatedUnion("status", [
 ])
 export type CancelOutcome = z.infer<typeof cancelSchema>
 
+/** What changing a session option came to: applied, refused in the session's
+ * words, or never sent because the session was not ready for it. */
+export type OptionOutcome = { status: "ok" } | { status: "refused"; reason: string } | { status: "unavailable" }
+export const OPTION_APPLIED: OptionOutcome = { status: "ok" }
+export const OPTION_UNAVAILABLE: OptionOutcome = { status: "unavailable" }
+
 /** What a fenced cancel answered in `_meta.caudra.cancel`. */
 export function cancelOutcome(result: unknown): CancelOutcome | null {
   const parsed = cancelSchema.safeParse(caudraOf(typeof result === "object" && result !== null ? (result as Json)._meta : null)?.cancel)

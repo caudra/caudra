@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
+import { OPTION_UNAVAILABLE } from "@/acp/controls"
 import { DIRECTORY_ASKS_AT_ONCE, TRY_AGAIN, TRY_AGAIN_FIRST_MS } from "@/chat/machine/loads"
 import type { Msg } from "@/chat/machine/messages"
 import {
@@ -227,7 +228,7 @@ test("a session takes no stop or option change until its load shows, and a promp
     message({ type: "ClickedStop", sessionId: SESSION }),
     effects.none(),
     message({ type: "ChangedOption", request: "option-1", sessionId: SESSION, configId: MODE_OPTION.id, value: MODE_OPTION.currentValue }),
-    effects.expectExact([{ type: "Done", request: "option-1" }]),
+    effects.expectExact([{ type: "Done", request: "option-1", option: OPTION_UNAVAILABLE }]),
     ...replays(),
     answered(load),
     effects.ignore(...LOAD_SIDE_EFFECTS),

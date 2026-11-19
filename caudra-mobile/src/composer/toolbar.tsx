@@ -7,15 +7,14 @@ import { useResolveClassNames } from "uniwind"
 import { AUTOPILOT_FEATURE, GOAL_FEATURE, GOAL_STATE_FEATURE, NO_GOAL_STATE, type QUEUED_MODES } from "@/acp/controls"
 import type { ChatSession } from "@/chat/types"
 import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
-import { AUTOPILOT_LABEL, AUTOPILOT_STATES, GOAL_LABEL, goalStatus, goalSummary, pendingMode, pendingModeText, pursuedGoal } from "@/controls/model"
+import { AUTOPILOT_LABEL, AUTOPILOT_STATES, choiceName, GOAL_LABEL, goalStatus, pendingMode, pendingModeText, pickerOptions, pursuedGoal, type SelectOption } from "@/controls/model"
 import { controlsOf, modelsOf, sessionFeatures, useApp } from "@/store"
 import { GoalSheet } from "~/composer/goal-sheet"
-import { OptionSheet, type SelectOption } from "~/composer/option-sheet"
+import { OptionSheet } from "~/composer/option-sheet"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
 import { UsageChip } from "~/usage/gauge"
 
-const PICKERS = [MODEL_OPTION, EFFORT_OPTION, MODE_OPTION, PERMISSIONS_OPTION]
 const PICKER_ICONS: Record<string, LucideIcon> = {
   [MODEL_OPTION]: icons.model,
   [EFFORT_OPTION]: icons.effort,
@@ -28,18 +27,6 @@ const COMPACT_WIDTH_DP = 340
 const FADE_WIDTH_DP = 24
 const SCROLL_EVENTS_MS = 32
 const EDGE_SLACK_DP = 1
-
-function optionsOf(session: ChatSession): SelectOption[] {
-  return PICKERS.flatMap((id) => session.configOptions.filter((option): option is SelectOption => option.id === id && option.type === "select"))
-}
-
-function choiceName(option: SelectOption): string {
-  for (const entry of option.options) {
-    const found = "group" in entry ? entry.options.find((choice) => choice.value === option.currentValue) : entry.value === option.currentValue ? entry : undefined
-    if (found) return found.name
-  }
-  return option.currentValue
-}
 
 function iconOf(option: SelectOption): LucideIcon {
   if (option.id === MODE_OPTION) return option.currentValue === PLAN ? icons.plan : icons.build
@@ -68,8 +55,9 @@ function EdgeFade({ side }: { side: "start" | "end" }) {
 
 /** The session's settings, goal, autopilot and usage as a row of chips above
  * the message box, each shown only where the session offers it and opening a
- * sheet of its own. */
-export function ComposerToolbar({ session, ready }: { session: ChatSession; ready: boolean }) {
+ * sheet of its own. Without `settings`, as in a held or closed chat, only
+ * usage shows. */
+export function ComposerToolbar({ session, ready, settings }: { session: ChatSession; ready: boolean; settings: boolean }) {
   const features = useApp((state) => sessionFeatures(state, session.id))
   const goalState = useApp((state) => controlsOf(state, session.id).goalState)
   const autopilotEvent = useApp((state) => controlsOf(state, session.id).runtime.autopilot)
@@ -78,18 +66,18 @@ export function ComposerToolbar({ session, ready }: { session: ChatSession; read
   const [width, setWidth] = useState(0)
   const [scrolled, setScrolled] = useState(0)
   const [contentWidth, setContentWidth] = useState(0)
-  const has = (feature: string) => features.includes(feature)
+  const has = (feature: string) => settings && features.includes(feature)
   const goal = has(GOAL_FEATURE)
   const autopilot = has(AUTOPILOT_FEATURE)
   const synced = has(GOAL_STATE_FEATURE)
   const shownGoal = synced ? (goalState ?? NO_GOAL_STATE) : null
   const pursued = shownGoal && pursuedGoal(shownGoal)
   const engaged = shownGoal?.autopilot.engaged ?? autopilotEvent
-  const options = optionsOf(session)
-  const waiting = pendingMode(session.configOptions, session.inForce)
+  const options = settings ? pickerOptions(session.configOptions) : []
+  const waiting = settings && pendingMode(session.configOptions, session.inForce)
   const compact = width > 0 && width < COMPACT_WIDTH_DP
   const label = (text: string) => (compact ? undefined : text)
-  const running = session.turn !== null
+  const goalText = pursued ? `${pursued.condition} · ${goalStatus(pursued)}` : GOAL_LABEL
   const close = () => setOpen(null)
   const openOption = options.find((option) => option.id === open)
   const autopilotText = engaged === null ? AUTOPILOT_LABEL : `${AUTOPILOT_LABEL} ${engaged ? AUTOPILOT_STATES.on : AUTOPILOT_STATES.off}`
@@ -126,8 +114,8 @@ export function ComposerToolbar({ session, ready }: { session: ChatSession; read
             <IconButton
               testID="chip-goal"
               icon={icons.goal}
-              label={(shownGoal && goalSummary(shownGoal)) ?? GOAL_LABEL}
-              chipLabel={label(pursued ? `${pursued.condition} · ${goalStatus(pursued)}` : GOAL_LABEL)}
+              label={pursued ? `${GOAL_LABEL}: ${goalText}` : GOAL_LABEL}
+              chipLabel={label(goalText)}
               disabled={!ready}
               onPress={() => setOpen(GOAL_SHEET)}
             />
@@ -148,8 +136,8 @@ export function ComposerToolbar({ session, ready }: { session: ChatSession; read
         {width > 0 && scrolled + width < contentWidth - EDGE_SLACK_DP && <EdgeFade side="end" />}
       </View>
       {waiting && <Text testID="mode-pending" className="px-1 text-xs text-muted-foreground">{pendingModeText(waiting)}</Text>}
-      {openOption && <OptionSheet sessionId={session.id} option={openOption} running={running} onClose={close} />}
-      {open === GOAL_SHEET && <GoalSheet sessionId={session.id} ready={ready} goal={goal} autopilot={autopilot} synced={synced} onClose={close} />}
+      {openOption && <OptionSheet sessionId={session.id} option={openOption} ready={ready} onClose={close} />}
+      {settings && open === GOAL_SHEET && <GoalSheet sessionId={session.id} ready={ready} goal={goal} autopilot={autopilot} synced={synced} onClose={close} />}
     </View>
   )
 }

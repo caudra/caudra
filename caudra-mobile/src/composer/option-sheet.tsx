@@ -1,21 +1,22 @@
-import type { SessionConfigOption } from "@agentclientprotocol/sdk"
 import { useContext, useEffect, useState } from "react"
 import { Text, TextInput, View } from "react-native"
 
 import { LIVE_SWITCH_FEATURE } from "@/acp/controls"
 import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION } from "@/acp/wire"
 import { modelGroups } from "@/composer/catalog"
-import { CHOOSE_MODEL, NO_MATCHING_MODELS, pendingMode, pendingModeText, SEARCH_MODELS, SETTINGS_NOTE, SWITCHED_TEXT } from "@/controls/model"
+import { CHOOSE_MODEL, modelDetail, NO_MATCHING_MODELS, pendingMode, pendingModeText, SEARCH_MODELS, SETTINGS_NOTE, SWITCH_NOW, SWITCHED_TEXT, type SelectOption } from "@/controls/model"
 import { useControl } from "@/headless/use-control"
-import { modelsOf, sessionFeatures, sessionNode, StoreContext, useApp } from "@/store"
-import { BottomSheet, OptionRow, SaidLine } from "~/asks/controls"
+import { modelsOf, sessionFeatures, sessionNode, sessionWritable, StoreContext, useApp, type AppState } from "@/store"
+import { BottomSheet, OptionRow, SaidLine, SheetButton } from "~/asks/controls"
 
-export type SelectOption = Extract<SessionConfigOption, { type: "select" }>
 type Choice = { value: string; name: string; detail?: string }
 type ChoiceGroup = { heading: string | null; choices: Choice[] }
 
-export const LIVE_NOTE = "A run is going on, so this also switches it before its next request."
+export const LIVE_NOTE = "A run is going on. Switch now to use the selected one from its next request."
+export const OPTION_UNAVAILABLE_TEXT = "The session is not ready, so the setting did not change."
+export const SWITCH_UNAVAILABLE_TEXT = "The run ended or the session is not ready, so nothing switched."
 const LIVE_OPTIONS = [MODEL_OPTION, EFFORT_OPTION]
+const READY = "ready"
 
 function groupsOf(option: SelectOption): ChoiceGroup[] {
   return option.options.map((entry) =>
@@ -23,20 +24,34 @@ function groupsOf(option: SelectOption): ChoiceGroup[] {
   )
 }
 
+/** Whether the session's running turn can switch to option `id` now. */
+function switchable(state: AppState, sessionId: string, id: string): boolean {
+  const session = state.sessions[sessionId]
+  return (
+    LIVE_OPTIONS.includes(id) &&
+    session?.readiness === READY &&
+    session.turn !== null &&
+    sessionWritable(state, sessionId) &&
+    sessionFeatures(state, sessionId).includes(LIVE_SWITCH_FEATURE)
+  )
+}
+
 /** The choices of one of the session's settings, the current one picked. A
- * pick applies to the next prompt and closes the sheet; while a run goes on, a
- * model or effort pick also switches the run where the session can. */
-export function OptionSheet({ sessionId, option, running, onClose }: { sessionId: string; option: SelectOption; running: boolean; onClose: () => void }) {
+ * pick applies to the next prompt and closes the sheet once the session takes
+ * it. While a run goes on, Switch now moves the run to the selected model or
+ * effort as well. */
+export function OptionSheet({ sessionId, option, ready, onClose }: { sessionId: string; option: SelectOption; ready: boolean; onClose: () => void }) {
   const store = useContext(StoreContext)!
   const model = option.id === MODEL_OPTION
   const node = useApp((state) => sessionNode(state, sessionId))
   const instance = useApp((state) => state.sessions[sessionId]?.instance)
   const catalog = useApp((state) => (model ? modelsOf(state, node, instance) : null))
-  const live = useApp((state) => running && LIVE_OPTIONS.includes(option.id) && sessionFeatures(state, sessionId).includes(LIVE_SWITCH_FEATURE))
+  const live = useApp((state) => switchable(state, sessionId, option.id))
   const inForce = useApp((state) => state.sessions[sessionId]?.inForce ?? null)
   const waiting = option.id === MODE_OPTION ? pendingMode([option], inForce) : null
   const { said, pending, run } = useControl()
   const [search, setSearch] = useState("")
+  const disabled = !ready || pending
 
   useEffect(() => {
     if (model) void store.getState().refreshModels(node, instance)
@@ -45,22 +60,30 @@ export function OptionSheet({ sessionId, option, running, onClose }: { sessionId
   const groups: ChoiceGroup[] = catalog
     ? modelGroups(catalog, search).map((group) => ({
         heading: group.name,
-        choices: group.models.map((entry) => ({ value: entry.id, name: entry.name, detail: `${entry.provider} · ${entry.contextWindow.toLocaleString()} context` })),
+        choices: group.models.map((entry) => ({ value: entry.id, name: entry.name, detail: modelDetail(entry) })),
       }))
     : groupsOf(option)
 
   function pick(value: string) {
     void run(async () => {
-      const { setOption, liveSwitch } = store.getState()
-      const before = store.getState().chatError
-      await setOption(sessionId, option.id, value)
-      const refused = store.getState().chatError
-      if (refused !== null && refused !== before) throw new Error(refused)
-      if (!live) {
-        onClose()
-        return null
+      const outcome = await store.getState().setOption(sessionId, option.id, value)
+      switch (outcome.status) {
+        case "ok":
+          onClose()
+          return null
+        case "refused":
+          throw new Error(outcome.reason)
+        case "unavailable":
+          throw new Error(OPTION_UNAVAILABLE_TEXT)
       }
-      await liveSwitch(sessionId, model ? { model: value } : { thinking: value })
+    })
+  }
+
+  function switchNow() {
+    void run(async () => {
+      const state = store.getState()
+      if (!switchable(state, sessionId, option.id)) throw new Error(SWITCH_UNAVAILABLE_TEXT)
+      await state.liveSwitch(sessionId, model ? { model: option.currentValue } : { thinking: option.currentValue })
       return SWITCHED_TEXT
     })
   }
@@ -80,23 +103,26 @@ export function OptionSheet({ sessionId, option, running, onClose }: { sessionId
           className="min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground"
         />
       )}
-      {groups.map((group, index) => (
-        <View key={group.heading ?? index} accessibilityRole="radiogroup" className="gap-1">
-          {group.heading && <Text className="text-xs font-medium text-muted-foreground">{group.heading}</Text>}
-          {group.choices.map((choice) => (
-            <OptionRow
-              key={choice.value}
-              label={choice.name}
-              description={choice.detail}
-              picked={choice.value === option.currentValue}
-              many={false}
-              disabled={pending}
-              onPress={() => pick(choice.value)}
-            />
-          ))}
-        </View>
-      ))}
+      <View testID="option-choices" accessibilityRole="radiogroup" accessibilityLabel={model ? CHOOSE_MODEL : option.name} className="gap-1">
+        {groups.map((group, index) => (
+          <View key={group.heading ?? index} className="gap-1">
+            {group.heading && <Text accessibilityRole="header" className="text-xs font-medium text-muted-foreground">{group.heading}</Text>}
+            {group.choices.map((choice) => (
+              <OptionRow
+                key={choice.value}
+                label={choice.name}
+                description={choice.detail}
+                picked={choice.value === option.currentValue}
+                many={false}
+                disabled={disabled}
+                onPress={() => pick(choice.value)}
+              />
+            ))}
+          </View>
+        ))}
+      </View>
       {catalog && groups.length === 0 && <Text className="text-sm text-muted-foreground">{NO_MATCHING_MODELS}</Text>}
+      {live && <SheetButton testID="switch-now" label={SWITCH_NOW} disabled={disabled} onPress={switchNow} />}
       <SaidLine said={said} />
     </BottomSheet>
   )

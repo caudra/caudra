@@ -8,9 +8,11 @@ import { messageId, RETRY_FEATURE, NEWER_SERVER } from "@/acp/composer"
 import {
   IMPLEMENT_PLAN_FEATURE,
   implementedSchema,
+  OPTION_UNAVAILABLE,
   QUEUE_LANES_FEATURE,
   SESSION_IMPLEMENT_PLAN,
   TASK_QUEUE_FEATURE,
+  type OptionOutcome,
   type PlanChoice,
   type QueuedDelivery,
   type RevertAnchor,
@@ -153,7 +155,8 @@ export interface ChatState {
   /** Stops the session's run: the run the page last saw, where the session
    * fences a cancel, which says so in the chat when that run ended. */
   stop: (sessionId: string) => void
-  setOption: (sessionId: string, configId: string, value: string) => Promise<void>
+  /** Changes a session option for its next prompt, and says what the session answered. */
+  setOption: (sessionId: string, configId: string, value: string) => Promise<OptionOutcome>
   answer: (requestId: RequestId, answer: AskAnswer) => void
   /** What the person holds on each session's open asks, by `askDraftKey`. */
   askDrafts: Record<string, Record<string, AskDraft>>
@@ -409,9 +412,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       stop: (sessionId) => {
         if (ready(sessionId) !== null) dispatch({ type: "ClickedStop", sessionId })
       },
-      setOption: async (sessionId, configId, value) => {
-        if (ready(sessionId) !== null) await runtime.request((request) => ({ type: "ChangedOption", request, sessionId, configId, value }))
-      },
+      setOption: async (sessionId, configId, value) =>
+        ready(sessionId) === null ? OPTION_UNAVAILABLE : runtime.changeOption((request) => ({ type: "ChangedOption", request, sessionId, configId, value })),
       answer: (requestId, answer) => dispatch({ type: "AnsweredAsk", requestId, answer }),
       editAsk: (sessionId, key, change) => dispatch({ type: "EditedAsk", sessionId, key, change }),
       stopFromAsk: (sessionId, requestId, asker) => {

@@ -5,6 +5,8 @@ import { Icon, type IconProps } from "~/ui/icon"
 
 const BUTTON = "min-h-[44px] min-w-[44px] flex-row items-center justify-center rounded-md"
 const CHIP = "max-w-60 gap-1.5 border border-border px-3 py-1"
+/** A chip's label wraps rather than cut off the end that tells two long names apart. */
+const CHIP_LINES = 3
 
 type IconButtonProps = Pick<IconProps, "icon" | "size" | "testID"> & {
   label: string
@@ -28,7 +30,7 @@ export function IconButton({ icon, size, label, hint, onPress, disabled = false,
       className={`${BUTTON} ${chipLabel ? CHIP : ""} ${disabled ? "opacity-50" : "active:bg-accent"}`}
     >
       <Icon icon={icon} size={size} />
-      {chipLabel && <Text numberOfLines={1} className="shrink text-sm font-medium text-foreground">{chipLabel}</Text>}
+      {chipLabel && <Text numberOfLines={CHIP_LINES} className="shrink text-sm font-medium text-foreground">{chipLabel}</Text>}
       {chevron && <Icon icon={ChevronDownIcon} size="sm" className="text-muted-foreground" />}
     </Pressable>
   )

@@ -142,7 +142,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       {trigger && (
         <SuggestionList items={suggestions()} choose={choose} empty={filesError ?? (trigger.kind === "command" ? "No matching commands." : "No matching files or sessions.")} />
       )}
-      {locked === null && <ComposerToolbar session={session} ready={ready} />}
+      <ComposerToolbar session={session} ready={ready} settings={locked === null} />
       <TextInput
         selection={selection}
         placeholderTextColorClassName="accent-muted-foreground"

@@ -1,7 +1,7 @@
 import type { AvailableCommand, ContentBlock } from "@agentclientprotocol/sdk"
 
 import type { AskAnswer } from "@/acp/connection"
-import type { GoalState, PlanChoice, QueuedDelivery } from "@/acp/controls"
+import type { GoalState, OptionOutcome, PlanChoice, QueuedDelivery } from "@/acp/controls"
 import type { ChatPlacement } from "@/center/model"
 import type { PageRead } from "@/chat/children/reconcile"
 import type { RequestId } from "@/chat/types"
@@ -49,7 +49,8 @@ export type Effect =
   | (Over & { type: "SetOption"; request: string; sessionId: string; configId: string; value: string })
   | { type: "LeaseReady"; lease: string; channel: number }
   | { type: "LeaseFailed"; lease: string; error: Failure }
-  | { type: "Done"; request: string; error?: string }
+  /** `option` answers a `ChangedOption` request. */
+  | { type: "Done"; request: string; error?: string; option?: OptionOutcome }
   | { type: "Held"; sessionId: string; count: number }
   | { type: "ReceiveSessionMeta"; sessionId: string; meta: unknown }
   | { type: "SeeRun"; sessionId: string; runId: number | null }

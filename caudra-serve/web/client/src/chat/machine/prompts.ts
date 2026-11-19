@@ -1,6 +1,6 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
-import { CANCEL_FEATURE, cancelText, PLAN_CHOICE_CODE, PLAN_CHOICE_FEATURE, PLAN_CHOICE_KIND, STOP_FAILED_KIND, stopFailedText } from "@/acp/controls"
+import { CANCEL_FEATURE, cancelText, OPTION_APPLIED, OPTION_UNAVAILABLE, PLAN_CHOICE_CODE, PLAN_CHOICE_FEATURE, PLAN_CHOICE_KIND, STOP_FAILED_KIND, stopFailedText } from "@/acp/controls"
 import { omittedCount } from "@/acp/meta"
 import { defined } from "@/chat/draft"
 import { emptySession, withoutPrompt } from "@/chat/reducer"
@@ -347,17 +347,17 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
       return true
     case "ChangedOption": {
       const over = readyOver(ctx, msg.sessionId)
-      if (over === null) emit(ctx, { type: "Done", request: msg.request })
+      if (over === null) emit(ctx, { type: "Done", request: msg.request, option: OPTION_UNAVAILABLE })
       else emit(ctx, { type: "SetOption", ...over, request: msg.request, sessionId: msg.sessionId, configId: msg.configId, value: msg.value })
       return true
     }
     case "OptionAnswered":
       enqueue(ctx, msg.sessionId, { type: "config", configOptions: msg.configOptions, omitted: omittedCount(msg.meta) })
-      emit(ctx, { type: "Done", request: msg.request })
+      emit(ctx, { type: "Done", request: msg.request, option: OPTION_APPLIED })
       return true
     case "OptionFailed":
       ctx.m.chatError = shown(ctx, msg.error)
-      emit(ctx, { type: "Done", request: msg.request })
+      emit(ctx, { type: "Done", request: msg.request, option: { status: "refused", reason: ctx.m.chatError ?? msg.error.message } })
       return true
     case "StartedNewSession":
       startedNewSession(ctx, msg)

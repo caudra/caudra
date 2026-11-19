@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
-import { CANCEL_FEATURE, CANCEL_STALE_TEXT } from "@/acp/controls"
+import { CANCEL_FEATURE, CANCEL_STALE_TEXT, OPTION_APPLIED, OPTION_UNAVAILABLE } from "@/acp/controls"
 import { TRY_AGAIN, TRY_AGAIN_ATTEMPTS, tryAgainDelay } from "@/chat/machine/loads"
 import { NO_CONTROLS } from "@/store/controls"
 import {
@@ -39,6 +39,11 @@ const QUEUED_ID = "m-queued"
 const END_TURN = "end_turn"
 const REPLY = "The build passes."
 const CANCELLING = { sessionControls: { [SESSION]: { ...NO_CONTROLS, features: [CANCEL_FEATURE], runId: OLD_RUN } } }
+const OPTION_REQUEST = "option-1"
+const OPTION_ID = "model"
+const OPTION_VALUE = "fast"
+const REFUSED = "That model is not available here."
+const changedOption = message({ type: "ChangedOption", request: OPTION_REQUEST, sessionId: SESSION, configId: OPTION_ID, value: OPTION_VALUE })
 
 function content(text: string): ContentBlock[] {
   return [{ type: "text", text }]
@@ -193,11 +198,36 @@ test("a new session waiting to be asked for again is asked on the next socket wh
   )
 })
 
-test("an option changed on a session that is not ready is done at once", () => {
+test("an option changed on a session that is not ready is done at once as unavailable", () => {
   chatStory(
     given(),
-    message({ type: "ChangedOption", request: "option-1", sessionId: SESSION, configId: "model", value: "fast" }),
-    effects.expectExact([{ type: "Done", request: "option-1" }])
+    changedOption,
+    effects.expectExact([{ type: "Done", request: OPTION_REQUEST, option: OPTION_UNAVAILABLE }])
+  )
+})
+
+test("an option the session applies is done as applied", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    changedOption,
+    effects.resolve("SetOption", () => ({ type: "OptionAnswered", request: OPTION_REQUEST, sessionId: SESSION, configOptions: [], meta: undefined }), {
+      configId: OPTION_ID,
+      value: OPTION_VALUE,
+    }),
+    effects.expect("Done", { request: OPTION_REQUEST, option: OPTION_APPLIED }),
+    effects.ignore()
+  )
+})
+
+test("an option the session refuses is done as refused in its words, and still shows as the chat error", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    changedOption,
+    effects.resolve("SetOption", () => ({ type: "OptionFailed", request: OPTION_REQUEST, error: { message: REFUSED } })),
+    effects.expectExact([{ type: "Done", request: OPTION_REQUEST, option: { status: "refused", reason: REFUSED } }]),
+    model((current) => expect(current.chatError).toBe(REFUSED))
   )
 })
 
