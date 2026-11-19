@@ -65,7 +65,7 @@ pub(crate) use screening::ScreenerSource;
 #[cfg(test)]
 pub(crate) use screening::testing as screening_testing;
 use screening::{Judgement, MailVerdict, ScreenKey, Screener, Submitted, judge, screening_mode};
-use settlement::{AdmittedMail, JOURNAL_UNAVAILABLE, Settlements, settle_through};
+use settlement::{AdmittedMail, JOURNAL_UNAVAILABLE, Journal, Settlements, settle_through};
 
 use spend::{Spends, report_through};
 use topics::{parse_pattern, parse_topic, pattern_matches, validate_patterns};
@@ -1955,6 +1955,7 @@ impl PeerHost {
     fn new(bytes: Arc<AtomicUsize>, state: Option<StateDir>) -> Result<Self, String> {
         let messaging = state.is_some();
         let screener = Arc::new(Screener::default());
+        let journal = Journal::new(state);
         Ok(Self(Arc::new(HostInner {
             incarnation: token()?,
             messaging,
@@ -1968,8 +1969,8 @@ impl PeerHost {
             #[cfg(debug_assertions)]
             hub_history: Mutex::default(),
             node: Arc::default(),
-            settlements: Settlements::new(state),
-            spends: Spends::new(),
+            settlements: Settlements::new(Arc::clone(&journal)),
+            spends: Spends::new(journal),
             _screeners: if messaging {
                 Screener::start(&screener)
             } else {
@@ -3538,13 +3539,17 @@ impl PeerSession {
         let Ok(key) = token() else {
             return warn!("turn spend not reported: no randomness for its key");
         };
-        self.0.host.spends.owe(TurnSpend {
-            agent: self.0.agent,
-            turn_key: format!("{}/{key}", self.0.route.session),
-            chain,
-            micros,
-            turns: 1,
-        });
+        let node = self.0.host.node.load().as_deref().cloned();
+        self.0.host.spends.owe(
+            TurnSpend {
+                agent: self.0.agent,
+                turn_key: format!("{}/{key}", self.0.route.session),
+                chain,
+                micros,
+                turns: 1,
+            },
+            node,
+        );
     }
 
     /// Claims queued messages for a turn that happens anyway, so caught-up
@@ -4554,7 +4559,18 @@ impl SessionInner {
             if previous.fingerprint != fingerprint {
                 return Err(IDENTITY_REUSED.into());
             }
-            return Ok(previous.receipt.clone());
+            let receipt = previous.receipt.clone();
+            // The hub offers mail again under a fresh token once it lost the
+            // answer to the last offer, and takes only that one's settlement.
+            if let Some(settlement) = settlement
+                && let Some(item) = state
+                    .inbox
+                    .iter_mut()
+                    .find(|item| item.delivery.same_message(&delivery))
+            {
+                item.settlement = Some(settlement);
+            }
+            return Ok(receipt);
         }
         if !has_retry_room(&mut state.dedup, now_ms, |entry| entry.expires_ms) {
             return Ok(SendReceipt::new(

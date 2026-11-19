@@ -1038,10 +1038,13 @@ impl MailLink for MailClient {
                 lock(&self.calls.sends).remove(&id);
                 return SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(HUB_LOST));
             }
-            let receipt = within(SEND_TIMEOUT, async { answer.recv_async().await.ok() }).await;
+            let receipt = within(SEND_TIMEOUT, async { Some(answer.recv_async().await) }).await;
             lock(&self.calls.sends).remove(&id);
-            receipt
-                .unwrap_or_else(|| SendReceipt::new(STATUS_UNKNOWN, &message_id, Some(HUB_SILENT)))
+            match receipt {
+                Some(Ok(receipt)) => receipt,
+                Some(Err(_)) => SendReceipt::new(STATUS_UNKNOWN, &message_id, Some(HUB_LOST)),
+                None => SendReceipt::new(STATUS_UNKNOWN, &message_id, Some(HUB_SILENT)),
+            }
         })
     }
 

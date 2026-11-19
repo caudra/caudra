@@ -51,10 +51,42 @@ struct Pending {
     outcome: SettlementOutcome,
 }
 
-pub(super) struct Settlements {
-    /// Where the journal lives; none for a host that takes no hub mail.
+/// This host's delivery journal, opened on first use.
+pub(super) struct Journal {
+    /// Where it lives; none for a host that takes no hub mail.
     state: Option<StateDir>,
-    journal: Mutex<Option<MailJournal>>,
+    open: Mutex<Option<MailJournal>>,
+}
+
+impl Journal {
+    pub(super) fn new(state: Option<StateDir>) -> Arc<Self> {
+        Arc::new(Self {
+            state,
+            open: Mutex::default(),
+        })
+    }
+
+    pub(super) fn keeps(&self) -> bool {
+        self.state.is_some()
+    }
+
+    /// Runs `operation` on the journal, opening it first if needed. Blocks on
+    /// the database.
+    pub(super) fn run<T>(
+        &self,
+        operation: impl FnOnce(&mut MailJournal) -> Result<T, SessionError>,
+    ) -> Result<T, String> {
+        let state = self.state.as_ref().ok_or(NO_JOURNAL)?;
+        let mut journal = lock(&self.open);
+        if journal.is_none() {
+            *journal = Some(MailJournal::open(state).map_err(|error| error.to_string())?);
+        }
+        operation(journal.as_mut().expect("journal opened")).map_err(|error| error.to_string())
+    }
+}
+
+pub(super) struct Settlements {
+    journal: Arc<Journal>,
     pending: Mutex<VecDeque<Pending>>,
     /// The agents registered here, whose journaled settlements a new link
     /// sends again.
@@ -81,14 +113,13 @@ impl KeptKey {
 }
 
 impl Settlements {
-    pub(super) fn new(state: Option<StateDir>) -> Arc<Self> {
-        Self::retrying(state, FIRST_SETTLE_RETRY)
+    pub(super) fn new(journal: Arc<Journal>) -> Arc<Self> {
+        Self::retrying(journal, FIRST_SETTLE_RETRY)
     }
 
-    fn retrying(state: Option<StateDir>, first_retry: Duration) -> Arc<Self> {
+    fn retrying(journal: Arc<Journal>, first_retry: Duration) -> Arc<Self> {
         Arc::new(Self {
-            state,
-            journal: Mutex::default(),
+            journal,
             pending: Mutex::default(),
             agents: Mutex::default(),
             verdicts: Mutex::default(),
@@ -97,25 +128,11 @@ impl Settlements {
         })
     }
 
-    /// Runs `operation` on the journal, opening it first if needed. Blocks on
-    /// the database.
-    fn journal<T>(
-        &self,
-        operation: impl FnOnce(&mut MailJournal) -> Result<T, SessionError>,
-    ) -> Result<T, String> {
-        let state = self.state.as_ref().ok_or(NO_JOURNAL)?;
-        let mut journal = lock(&self.journal);
-        if journal.is_none() {
-            *journal = Some(MailJournal::open(state).map_err(|error| error.to_string())?);
-        }
-        operation(journal.as_mut().expect("journal opened")).map_err(|error| error.to_string())
-    }
-
     pub(super) fn lookup(
         &self,
         settlement: &MailSettlement,
     ) -> Result<Option<JournalRecord>, String> {
-        self.journal(|journal| {
+        self.journal.run(|journal| {
             journal.lookup(
                 &settlement.token.agent,
                 &settlement.sender_route,
@@ -162,8 +179,12 @@ impl Settlements {
         let settlements = Arc::clone(self);
         smol::spawn(async move {
             let journaling = Arc::clone(&settlements);
-            let recorded =
-                smol::unblock(move || journaling.journal(|journal| journal.record(&entry))).await;
+            let recorded = smol::unblock(move || {
+                journaling
+                    .journal
+                    .run(|journal| journal.record(&entry))
+            })
+            .await;
             match recorded {
                 Ok(_) => settlements.owe(token, outcome),
                 Err(error) => {
@@ -193,7 +214,8 @@ impl Settlements {
         for agent in agents {
             let settlements = Arc::clone(self);
             let owed =
-                smol::unblock(move || settlements.journal(|journal| journal.owed(&agent))).await;
+                smol::unblock(move || settlements.journal.run(|journal| journal.owed(&agent)))
+                    .await;
             let owed = match owed {
                 Ok(owed) => owed,
                 Err(error) => {
@@ -238,7 +260,7 @@ impl Settlements {
         smol::spawn(async move {
             let keeping = Arc::clone(&settlements);
             let kept = smol::unblock(move || {
-                keeping.journal(|journal| {
+                keeping.journal.run(|journal| {
                     let verdict = lock(&keeping.verdicts).remove(&key);
                     journal.hold(&held)?;
                     if let Some(verdict) = verdict {
@@ -269,7 +291,7 @@ impl Settlements {
         smol::spawn(async move {
             let keeping = Arc::clone(&settlements);
             let recorded = smol::unblock(move || {
-                keeping.journal(|journal| {
+                keeping.journal.run(|journal| {
                     if journal.screened(&key.0, &key.1, &key.2, &verdict)? {
                         lock(&keeping.verdicts).remove(&key);
                     }
@@ -293,7 +315,8 @@ impl Settlements {
     ) -> Result<Vec<(AdmittedMail, Option<MailVerdict>)>, String> {
         let settlements = Arc::clone(self);
         let held =
-            smol::unblock(move || settlements.journal(|journal| journal.held(&identity))).await?;
+            smol::unblock(move || settlements.journal.run(|journal| journal.held(&identity)))
+                .await?;
         Ok(held
             .into_iter()
             .filter_map(|held| {
@@ -317,9 +340,12 @@ impl Settlements {
     async fn acknowledged(self: &Arc<Self>, token: SettlementToken) {
         let settlements = Arc::clone(self);
         let (agent, row) = (token.agent, token.row);
-        let forgotten =
-            smol::unblock(move || settlements.journal(|journal| journal.acknowledged(&agent, row)))
-                .await;
+        let forgotten = smol::unblock(move || {
+            settlements
+                .journal
+                .run(|journal| journal.acknowledged(&agent, row))
+        })
+        .await;
         if let Err(error) = forgotten {
             warn!(%error, row, %agent, "acknowledged settlement stays journaled");
         }
@@ -433,7 +459,7 @@ mod tests {
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
-    use super::{Settlements, delivered, settle_through};
+    use super::{Journal, Settlements, delivered, settle_through};
     use crate::peers::mail::{
         Directory, MailFuture, MailLink, MailSettlement, SettlementOutcome, SettlementToken,
     };
@@ -540,10 +566,11 @@ mod tests {
     /// Settlements over `state` that retry at once, owing what `agent`'s
     /// committed save journaled when `owing`.
     fn journaled(state: &StateDir, agent: AgentId, owing: bool) -> Arc<Settlements> {
-        let settlements = Settlements::retrying(Some(state.clone()), Duration::ZERO);
+        let settlements = Settlements::retrying(Journal::new(Some(state.clone())), Duration::ZERO);
         let entry = delivered(&settlement(agent), wall_ms());
         settlements
-            .journal(|journal| journal.record(&entry))
+            .journal
+            .run(|journal| journal.record(&entry))
             .unwrap();
         if owing {
             settlements.owe(settlement(agent).token, SettlementOutcome::Settled);
@@ -564,7 +591,8 @@ mod tests {
 
     fn journal_owes(settlements: &Settlements, agent: AgentId) -> usize {
         settlements
-            .journal(|journal| journal.owed(&agent))
+            .journal
+            .run(|journal| journal.owed(&agent))
             .unwrap()
             .len()
     }
@@ -594,7 +622,8 @@ mod tests {
             let (_directory, state) = state();
             let agent = AgentId::generate();
             drop(journaled(&state, agent, false));
-            let restarted = Settlements::retrying(Some(state.clone()), Duration::ZERO);
+            let restarted =
+                Settlements::retrying(Journal::new(Some(state.clone())), Duration::ZERO);
             restarted.adopt(agent);
             let hub = FlakyHub::new(1);
             let _settling = smol::spawn(settle_through(

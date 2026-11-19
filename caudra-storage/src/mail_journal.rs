@@ -5,6 +5,9 @@
 //! redelivery after a crash is recognised exactly when the observation it
 //! produced was committed. Nothing ties it to a session, so rewinding the
 //! conversation keeps it.
+//!
+//! It also keeps the turn spend this node owes its hub until the hub
+//! answers the report, so a restart reports it again.
 
 use std::fmt;
 use std::str::FromStr;
@@ -14,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::StateDir;
 use crate::agents::{ConversationBinding, conversation_row};
+use crate::chains::REPORT_RETENTION_MS;
 use crate::id::{AgentId, IdParseError, SessionId};
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
 use crate::workflow::{UnknownVariant, text_enum};
@@ -54,6 +58,13 @@ CREATE TABLE mail_owed (
     PRIMARY KEY (identity, queue_row)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX mail_owed_time ON mail_owed(owed_ms);
+CREATE TABLE spend_owed (
+    turn_key TEXT PRIMARY KEY,
+    node     TEXT,
+    spend    TEXT NOT NULL,
+    owed_ms  INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX spend_owed_time ON spend_owed(owed_ms);
 CREATE TABLE agent_sessions (
     agent_id   TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -70,6 +81,8 @@ pub const JOURNAL_RETENTION_MS: u64 = 8 * 24 * 60 * 60 * 1000;
 pub const MAX_JOURNAL_PER_IDENTITY: usize = 10_000;
 /// The hub's per-agent queue cap.
 pub const MAX_HELD_PER_IDENTITY: usize = 1_000;
+/// Spend reports kept for the hub. Past it the oldest goes uncharged.
+pub const MAX_OWED_SPENDS: usize = 10_000;
 
 const TIME_FIELD: &str = "mail_journal time";
 const COUNT_FIELD: &str = "mail_journal count";
@@ -112,6 +125,19 @@ pub struct OwedSettlement {
     pub nonce: String,
     /// The answer, opaque here.
     pub outcome: String,
+}
+
+/// A turn's spend the hub has not answered, kept so a restarted node reports
+/// it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwedSpend {
+    /// Names the turn; the hub charges each once.
+    pub turn_key: String,
+    /// The node the spend was reported as, or none while it was unlinked.
+    pub node: Option<String>,
+    /// The report, opaque here.
+    pub spend: String,
+    pub owed_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,6 +435,66 @@ impl MailJournal {
         Ok(())
     }
 
+    /// Keeps `owed` until the hub answers it; a turn key kept already stays
+    /// as it was. Drops the oldest past [`MAX_OWED_SPENDS`] and every one the
+    /// hub no longer recognises as charged, answering how many it dropped.
+    pub fn owe_spend(&mut self, owed: &OwedSpend) -> Result<usize, SessionError> {
+        let transaction = self.immediate()?;
+        transaction.execute(
+            "INSERT INTO spend_owed (turn_key, node, spend, owed_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (turn_key) DO NOTHING",
+            params![
+                owed.turn_key,
+                owed.node,
+                owed.spend,
+                to_i64(owed.owed_ms, TIME_FIELD)?
+            ],
+        )?;
+        let dropped = transaction.execute(
+            "DELETE FROM spend_owed WHERE owed_ms <= ?1 OR turn_key IN (
+                 SELECT turn_key FROM spend_owed
+                 ORDER BY owed_ms DESC, turn_key DESC LIMIT -1 OFFSET ?2)",
+            params![
+                to_i64(owed.owed_ms.saturating_sub(REPORT_RETENTION_MS), TIME_FIELD)?,
+                to_i64(MAX_OWED_SPENDS, COUNT_FIELD)?
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(dropped)
+    }
+
+    /// The spend owed as `node`, or while unlinked, that the hub still
+    /// recognises at `now_ms`, oldest first.
+    pub fn owed_spends(&self, node: &str, now_ms: u64) -> Result<Vec<OwedSpend>, SessionError> {
+        let mut statement = self.database.connection().prepare(
+            "SELECT turn_key, node, spend, owed_ms FROM spend_owed
+             WHERE (node = ?1 OR node IS NULL) AND owed_ms > ?2
+             ORDER BY owed_ms, turn_key",
+        )?;
+        let since = to_i64(now_ms.saturating_sub(REPORT_RETENTION_MS), TIME_FIELD)?;
+        let rows = statement.query_map(params![node, since], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, i64>(3)?))
+        })?;
+        rows.map(|row| {
+            let (turn_key, node, spend, owed_ms) = row?;
+            Ok(OwedSpend {
+                turn_key,
+                node,
+                spend,
+                owed_ms: from_i64(owed_ms, TIME_FIELD)?,
+            })
+        })
+        .collect()
+    }
+
+    /// Forgets the spend of `turn_key` once the hub answered its report.
+    pub fn spend_answered(&mut self, turn_key: &str) -> Result<(), SessionError> {
+        self.database
+            .connection()
+            .execute("DELETE FROM spend_owed WHERE turn_key = ?1", [turn_key])?;
+        Ok(())
+    }
+
     /// What `identity` holds for review, oldest first.
     pub fn held(&self, identity: &AgentId) -> Result<Vec<HeldEnvelope>, SessionError> {
         let mut statement = self.database.connection().prepare(
@@ -498,8 +584,8 @@ mod tests {
 
     use super::{
         DIGEST_BYTES, HeldEnvelope, JOURNAL_RETENTION_MS, JournalEntry, JournalStatus,
-        JournalWrite, MAX_JOURNAL_PER_IDENTITY, MailJournal, OwedSettlement, SessionBind, lookup,
-        record,
+        JournalWrite, MAX_JOURNAL_PER_IDENTITY, MAX_OWED_SPENDS, MailJournal, OwedSettlement,
+        OwedSpend, REPORT_RETENTION_MS, SessionBind, lookup, record,
     };
     use crate::StateDir;
     use crate::id::{AgentId, SessionId};
@@ -515,6 +601,12 @@ mod tests {
     const QUEUE_ROW: i64 = 7;
     const NONCE: &str = "nonce";
     const OUTCOME: &str = "settled";
+    const SPEND: &str = "{\"micros\":1}";
+    const NODE: &str = "node";
+    const OTHER_NODE: &str = "other-node";
+    const TURN_KEY: &str = "session/turn";
+    const UNLINKED_TURN_KEY: &str = "session/unlinked-turn";
+    const OTHER_TURN_KEY: &str = "session/other-turn";
 
     fn fixture() -> (TempDir, StateDir) {
         let temp = tempdir().unwrap();
@@ -705,6 +797,96 @@ mod tests {
         journal.acknowledged(&identity, QUEUE_ROW).unwrap();
         assert!(journal.owed(&identity).unwrap().is_empty());
         owed_now
+    }
+
+    fn owed_spend(turn_key: &str, node: Option<&str>, owed_ms: u64) -> OwedSpend {
+        OwedSpend {
+            turn_key: turn_key.into(),
+            node: node.map(str::to_owned),
+            spend: SPEND.into(),
+            owed_ms,
+        }
+    }
+
+    fn owed_keys(journal: &MailJournal, node: &str, now_ms: u64) -> Vec<String> {
+        journal
+            .owed_spends(node, now_ms)
+            .unwrap()
+            .into_iter()
+            .map(|owed| owed.turn_key)
+            .collect()
+    }
+
+    #[test]
+    fn an_owed_spend_is_kept_once_per_turn_until_answered() {
+        let (_temp, state) = fixture();
+        let mut journal = MailJournal::open(&state).unwrap();
+        journal
+            .owe_spend(&owed_spend(TURN_KEY, Some(NODE), NOW))
+            .unwrap();
+        journal
+            .owe_spend(&owed_spend(TURN_KEY, Some(NODE), NOW + 1))
+            .unwrap();
+        journal
+            .owe_spend(&owed_spend(UNLINKED_TURN_KEY, None, NOW + 2))
+            .unwrap();
+        journal
+            .owe_spend(&owed_spend(OTHER_TURN_KEY, Some(OTHER_NODE), NOW + 3))
+            .unwrap();
+        assert_eq!(
+            journal.owed_spends(NODE, NOW).unwrap(),
+            [
+                owed_spend(TURN_KEY, Some(NODE), NOW),
+                owed_spend(UNLINKED_TURN_KEY, None, NOW + 2)
+            ]
+        );
+        assert_eq!(
+            owed_keys(&journal, OTHER_NODE, NOW),
+            [UNLINKED_TURN_KEY, OTHER_TURN_KEY]
+        );
+        journal.spend_answered(TURN_KEY).unwrap();
+        assert_eq!(owed_keys(&journal, NODE, NOW), [UNLINKED_TURN_KEY]);
+    }
+
+    #[test]
+    fn owed_spend_keeps_the_newest_up_to_the_cap() {
+        let (_temp, state) = fixture();
+        let mut journal = MailJournal::open(&state).unwrap();
+        journal
+            .database
+            .connection()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?1)
+                 INSERT INTO spend_owed (turn_key, node, spend, owed_ms)
+                 SELECT printf('%06d', i), ?2, ?3, ?4 + i FROM n",
+                rusqlite::params![MAX_OWED_SPENDS as i64, NODE, SPEND, NOW as i64],
+            )
+            .unwrap();
+        let newest = NOW + MAX_OWED_SPENDS as u64;
+        let dropped = journal
+            .owe_spend(&owed_spend(TURN_KEY, Some(NODE), newest))
+            .unwrap();
+        let kept = owed_keys(&journal, NODE, newest);
+        assert_eq!(dropped, 1);
+        assert_eq!(kept.len(), MAX_OWED_SPENDS);
+        assert_eq!(kept.first().map(String::as_str), Some("000001"));
+        assert_eq!(kept.last().map(String::as_str), Some(TURN_KEY));
+    }
+
+    #[test]
+    fn owed_spend_the_hub_forgot_charging_is_dropped() {
+        let (_temp, state) = fixture();
+        let mut journal = MailJournal::open(&state).unwrap();
+        journal
+            .owe_spend(&owed_spend(TURN_KEY, Some(NODE), NOW))
+            .unwrap();
+        let later = NOW + REPORT_RETENTION_MS;
+        assert!(owed_keys(&journal, NODE, later).is_empty());
+        let dropped = journal
+            .owe_spend(&owed_spend(OTHER_TURN_KEY, Some(NODE), later))
+            .unwrap();
+        assert_eq!(dropped, 1);
+        assert_eq!(owed_keys(&journal, NODE, later), [OTHER_TURN_KEY]);
     }
 
     #[test]

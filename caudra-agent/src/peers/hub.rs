@@ -2705,9 +2705,13 @@ mod tests {
     use futures_lite::future;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
+    #[cfg(unix)]
+    use tempfile::TempDir;
     use tempfile::tempdir;
     use test_case::test_case;
 
+    #[cfg(unix)]
+    use super::attach_remote;
     use super::budget::{
         CHAIN_SPENT, CHAIN_TURNS_SPENT, DAILY_SPENT, TOKEN_SPENT, WAKES_CONCURRENT, WAKES_PER_HOUR,
     };
@@ -2724,14 +2728,16 @@ mod tests {
         AdmissionRefusal, AdmissionRequest, Budgets, MAIL_PAUSED, NODE_RATE_LIMITED,
         RECIPIENT_RATE_LIMITED, Stage, WakeAdmission, usd_micros,
     };
-    #[cfg(unix)]
-    use crate::peers::PeerHost;
     use crate::peers::commission::{CommissionTag, GuidanceFrom, GuidanceTag};
     use crate::peers::mail::{
         CHARGE_UNRECORDED, CommandAnswer, LogChannel, MAIL_BACKLOG, MAIL_VERSION, MailCommand,
         MailError, MailFrame, MailSettlement, RegisteredAgent, SenderNode, SettlementOutcome,
         SettlementToken, TurnSpend, decode, encode,
     };
+    #[cfg(unix)]
+    use crate::peers::mail::{HUB_LOST, MailClient};
+    #[cfg(unix)]
+    use crate::peers::settlement::JOURNAL_UNAVAILABLE;
     #[cfg(unix)]
     use crate::peers::tests::{descriptor, directory};
     use crate::peers::{
@@ -2741,6 +2747,8 @@ mod tests {
         STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt, Sender, UNKNOWN_HANDLE, WireMode,
         handle_address, lock, token, wall_ms,
     };
+    #[cfg(unix)]
+    use crate::peers::{PeerHost, PeerSession};
 
     const HUB: &str = "hub";
     const NODE: &str = "laptop";
@@ -2770,6 +2778,13 @@ mod tests {
     const AGENT_MAX_HOPS: u32 = 2;
     const HISTORY_DAYS: u64 = 30;
     const HISTORY_MESSAGES: u64 = 100;
+    #[cfg(unix)]
+    const REQUEST_ID: &str = "request-1";
+    /// What stands where the host's journal belongs, so it cannot open.
+    #[cfg(unix)]
+    const JOURNAL_BLOCKER: &str = "not a directory";
+    #[cfg(unix)]
+    const TAKEN_ONCE: &str = "the conversation must take the mail exactly once";
 
     enum Timeout {
         Never,
@@ -2876,58 +2891,73 @@ mod tests {
         }
     }
 
-    /// A store whose disk is full: it reads, and refuses every new row.
+    /// A store whose disk is full until `freed`: it reads, and refuses every
+    /// new row and every admission.
     #[derive(Default)]
-    struct FullDisk(MemoryMailStore);
+    struct FullDisk {
+        store: MemoryMailStore,
+        freed: bool,
+    }
+
+    impl FullDisk {
+        fn writable(&self) -> Result<(), String> {
+            if self.freed {
+                Ok(())
+            } else {
+                Err(DISK_FULL.into())
+            }
+        }
+    }
 
     impl MailStore for FullDisk {
         fn resolve(&mut self, alias: &str, agent: Option<&AgentId>) -> Result<Resolution, String> {
-            self.0.resolve(alias, agent)
+            self.store.resolve(alias, agent)
         }
         fn agent(&mut self, agent: &AgentId) -> Result<Option<Agent>, String> {
-            self.0.agent(agent)
+            self.store.agent(agent)
         }
         fn alias(&mut self, agent: &AgentId) -> Result<Option<String>, String> {
-            self.0.alias(agent)
+            self.store.alias(agent)
         }
         fn conversation(&mut self, agent: &AgentId) -> Result<Option<ConversationBinding>, String> {
-            self.0.conversation(agent)
+            self.store.conversation(agent)
         }
         fn revision(&mut self, agent: &AgentId) -> Result<Option<Revision>, String> {
-            self.0.revision(agent)
+            self.store.revision(agent)
         }
         fn mark_admitted(&mut self, id: i64, admission: &StoredAdmission) -> Result<bool, String> {
-            self.0.mark_admitted(id, admission)
+            self.writable()?;
+            self.store.mark_admitted(id, admission)
         }
         fn settle(&mut self, token: &SettlementToken, now_ms: u64) -> Result<Settlement, String> {
-            self.0.settle(token, now_ms)
+            self.store.settle(token, now_ms)
         }
         fn reject(&mut self, id: i64, reason: &str, now_ms: u64) -> Result<bool, String> {
-            self.0.reject(id, reason, now_ms)
+            self.store.reject(id, reason, now_ms)
         }
         fn dead_letter(&mut self, id: i64, reason: &str, now_ms: u64) -> Result<bool, String> {
-            self.0.dead_letter(id, reason, now_ms)
+            self.store.dead_letter(id, reason, now_ms)
         }
         fn note_problem(&mut self, id: i64, reason: &str) -> Result<bool, String> {
-            self.0.note_problem(id, reason)
+            self.store.note_problem(id, reason)
         }
         fn outcome(&mut self, id: i64) -> Result<Option<MailOutcome>, String> {
-            self.0.outcome(id)
+            self.store.outcome(id)
         }
         fn inbox(&mut self, query: &InboxQuery) -> Result<InboxPage, String> {
-            self.0.inbox(query)
+            self.store.inbox(query)
         }
         fn pin(&mut self, alias: &str) -> Result<Option<AgentPin>, String> {
-            self.0.pin(alias)
+            self.store.pin(alias)
         }
         fn insert_pin(&mut self, pin: &AgentPin) -> Result<(), String> {
-            self.0.insert_pin(pin)
+            self.store.insert_pin(pin)
         }
         fn touch(&mut self, agent: &AgentId, seen_ms: u64) -> Result<(), String> {
-            self.0.touch(agent, seen_ms)
+            self.store.touch(agent, seen_ms)
         }
         fn prune(&mut self, seen_before_ms: u64) -> Result<usize, String> {
-            self.0.prune(seen_before_ms)
+            self.store.prune(seen_before_ms)
         }
         fn queued_id(
             &mut self,
@@ -2935,34 +2965,36 @@ mod tests {
             sender_route: &str,
             message_id: &str,
         ) -> Result<Option<i64>, String> {
-            self.0.queued_id(agent, sender_route, message_id)
+            self.store.queued_id(agent, sender_route, message_id)
         }
-        fn enqueue(&mut self, _: &NewMail) -> Result<i64, String> {
-            Err(DISK_FULL.into())
+        fn enqueue(&mut self, mail: &NewMail) -> Result<i64, String> {
+            self.writable()?;
+            self.store.enqueue(mail)
         }
-        fn replace(&mut self, _: i64, _: &str, _: &str) -> Result<bool, String> {
-            Err(DISK_FULL.into())
+        fn replace(&mut self, id: i64, message_id: &str, delivery: &str) -> Result<bool, String> {
+            self.writable()?;
+            self.store.replace(id, message_id, delivery)
         }
         fn queued(&mut self, agent: &AgentId) -> Result<Vec<QueuedMail>, String> {
-            self.0.queued(agent)
+            self.store.queued(agent)
         }
         fn queued_row(&mut self, id: i64) -> Result<Option<QueuedMail>, String> {
-            self.0.queued_row(id)
+            self.store.queued_row(id)
         }
         fn attempted(&mut self, id: i64) -> Result<(), String> {
-            self.0.attempted(id)
+            self.store.attempted(id)
         }
         fn delete(&mut self, id: i64) -> Result<(), String> {
-            self.0.delete(id)
+            self.store.delete(id)
         }
         fn expire(&mut self, now_ms: u64) -> Result<usize, String> {
-            self.0.expire(now_ms)
+            self.store.expire(now_ms)
         }
         fn counts(&mut self, agent: &AgentId) -> Result<MailCounts, String> {
-            self.0.counts(agent)
+            self.store.counts(agent)
         }
         fn link(&mut self, link: &MailLink) -> Result<(), String> {
-            self.0.link(link)
+            self.store.link(link)
         }
         fn linked(
             &mut self,
@@ -2970,31 +3002,32 @@ mod tests {
             sender_route: &str,
             message_id: &str,
         ) -> Result<Option<MailLink>, String> {
-            self.0.linked(recipient, sender_route, message_id)
+            self.store.linked(recipient, sender_route, message_id)
         }
         fn delivered(&mut self, sender_route: &str, message_id: &str) -> Result<bool, String> {
-            self.0.delivered(sender_route, message_id)
+            self.store.delivered(sender_route, message_id)
         }
         fn chain(&mut self, chain_id: &str) -> Result<Option<Chain>, String> {
-            self.0.chain(chain_id)
+            self.store.chain(chain_id)
         }
         fn stop_chain(&mut self, chain_id: &str, reason: &str) -> Result<bool, String> {
-            self.0.stop_chain(chain_id, reason)
+            self.store.stop_chain(chain_id, reason)
         }
         fn root_token(&mut self, chain_id: &str, token: &str, now_ms: u64) -> Result<(), String> {
-            self.0.root_token(chain_id, token, now_ms)
+            self.store.root_token(chain_id, token, now_ms)
         }
-        fn report(&mut self, _: &SpendReport, _: u64) -> Result<Charge, String> {
-            Err(DISK_FULL.into())
+        fn report(&mut self, report: &SpendReport, now_ms: u64) -> Result<Charge, String> {
+            self.writable()?;
+            self.store.report(report, now_ms)
         }
         fn agent_spend(&mut self, agent: &AgentId, day: u64) -> Result<Spend, String> {
-            self.0.agent_spend(agent, day)
+            self.store.agent_spend(agent, day)
         }
         fn token_spend(&mut self, token: &str, day: u64) -> Result<Spend, String> {
-            self.0.token_spend(token, day)
+            self.store.token_spend(token, day)
         }
         fn token_limit(&mut self, token: &str) -> Result<Option<u64>, String> {
-            self.0.token_limit(token)
+            self.store.token_limit(token)
         }
         fn dead_letter_chain(
             &mut self,
@@ -3002,19 +3035,19 @@ mod tests {
             reason: &str,
             now_ms: u64,
         ) -> Result<Vec<i64>, String> {
-            self.0.dead_letter_chain(chain_id, reason, now_ms)
+            self.store.dead_letter_chain(chain_id, reason, now_ms)
         }
         fn waiting(&mut self) -> Result<Vec<AgentPin>, String> {
-            self.0.waiting()
+            self.store.waiting()
         }
         fn paused(&mut self) -> Result<bool, String> {
-            self.0.paused()
+            self.store.paused()
         }
         fn set_paused(&mut self, paused: bool) -> Result<(), String> {
-            self.0.set_paused(paused)
+            self.store.set_paused(paused)
         }
         fn subscribers(&mut self) -> Result<Vec<super::Subscriber>, String> {
-            self.0.subscribers()
+            self.store.subscribers()
         }
     }
 
@@ -4191,10 +4224,11 @@ mod tests {
         back.answer(id, &received);
     }
 
-    /// A store that cannot write says so to the sender, which can try
-    /// again, rather than answering `queued` for mail it never kept.
+    /// A store that cannot write says so to the sender, rather than
+    /// answering `queued` for mail it never kept, and the same mail sent
+    /// again once the disk has room reaches its recipient once.
     #[test]
-    fn a_store_that_cannot_write_refuses_mail_rather_than_losing_it() {
+    fn a_store_that_cannot_write_refuses_mail_the_sender_sends_again_later() {
         let hub = Hub::with_store(
             FullDisk::default(),
             Timeout::Never,
@@ -4203,13 +4237,28 @@ mod tests {
         );
         drop(Node::link(&hub, NODE, Some(ALIAS)));
         let mut sender = Node::link(&hub, OTHER_NODE, None);
+        let sent = delivery(&sender.route);
 
-        sender.send(&handle_address(ALIAS), delivery(&sender.route));
-
+        sender.send(&handle_address(ALIAS), sent.clone());
         assert_eq!(
             reason(&sender.sent()),
             (STATUS_UNAVAILABLE, Some(HUB_STORE))
         );
+        assert_eq!(lock(&hub.router.0.state).store.store.queue.len(), 0);
+
+        lock(&hub.router.0.state).store.freed = true;
+        sender.send(&handle_address(ALIAS), sent.clone());
+        assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, Some(QUEUED_AT_HUB)));
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let (id, received, settlement) = holder.durable_delivery();
+        holder.answer(id, &received);
+        assert_eq!(received.message_id, sent.message_id);
+        assert_eq!(
+            holder.settle_mail(settlement.token, SettlementOutcome::Settled),
+            None
+        );
+        assert_eq!(lock(&hub.router.0.state).store.store.queue.len(), 0);
+        assert!(holder.frames.is_empty());
     }
 
     /// A machine that stops reading its mail fills only its own bounded
@@ -4397,6 +4446,149 @@ mod tests {
 
         assert_ne!(first.status, STATUS_REFUSED, "{first:?}");
         assert_eq!(again, first);
+    }
+
+    /// A host holding `ALIAS` as its one session, linked to `hub` through a
+    /// node the test drives, with a sender on another machine.
+    #[cfg(unix)]
+    fn alias_holder(hub: &Hub) -> (TempDir, PeerHost, PeerSession, Node, Node) {
+        let directory = directory();
+        let host = PeerHost::unlinked_in(directory.path().to_owned(), Arc::default()).unwrap();
+        let session = host
+            .register(descriptor(directory.path(), InboundPolicy::Auto))
+            .unwrap();
+        let holder = Node::link_as(hub, NODE, session.0.route.clone(), Some(ALIAS));
+        let sender = Node::link(hub, OTHER_NODE, None);
+        (directory, host, session, holder, sender)
+    }
+
+    /// Takes the one message `session` holds into a turn, then settles it
+    /// through `holder` under the token the host settles it with, which the
+    /// hub must take, so it drops the mail.
+    #[cfg(unix)]
+    fn take_once(session: &PeerSession, holder: &Node, hub: &Hub) {
+        let owed = lock(&session.0.state)
+            .inbox
+            .iter()
+            .find_map(|item| item.settlement.clone())
+            .expect(TAKEN_ONCE);
+        let claim = session.claim().expect(TAKEN_ONCE);
+        assert_eq!(claim.messages().len(), 1, "{TAKEN_ONCE}");
+        claim.commit();
+        assert!(session.claim().is_none(), "{TAKEN_ONCE}");
+        assert_eq!(
+            holder.settle_mail(owed.token, SettlementOutcome::Settled),
+            None
+        );
+        assert_eq!(hub.queued(), 0);
+    }
+
+    /// Queued mail whose admission never reached the hub, because the
+    /// holder's link dropped after the hub forwarded it, is forwarded again
+    /// under the same sender and message id; the host recognises it, so the
+    /// conversation takes it once, and the hub keeps it until it is settled.
+    #[cfg(unix)]
+    #[test]
+    fn queued_mail_forwarded_again_after_its_admission_was_lost_is_taken_once() {
+        let hub = Hub::default();
+        let (_directory, host, session, holder, mut sender) = alias_holder(&hub);
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
+        let (_, forwarded, settlement) = holder.durable_delivery();
+        let first = host.receive_mail(forwarded.clone(), None, Some(settlement.clone()));
+        drop(holder);
+        assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, Some(QUEUED_AT_HUB)));
+        assert_eq!(hub.queued(), 1);
+
+        let holder = Node::link_as(&hub, NODE, session.0.route.clone(), Some(ALIAS));
+        let (id, redelivered, again) = holder.durable_delivery();
+        assert_eq!(key(&redelivered), key(&forwarded));
+        assert_ne!(again.token, settlement.token);
+        assert_eq!(
+            host.receive_mail(redelivered.clone(), None, Some(again)),
+            first
+        );
+        holder.answer(id, &redelivered);
+
+        take_once(&session, &holder, &hub);
+    }
+
+    /// A host that cannot open its delivery journal takes no queued mail and
+    /// says so with an answer the hub retries, so the hub keeps the mail and
+    /// forwards it again once the journal opens.
+    #[cfg(unix)]
+    #[test]
+    fn queued_mail_waits_at_the_hub_while_its_holder_cannot_journal_it() {
+        let hub = Hub::default();
+        let (directory, host, session, holder, mut sender) = alias_holder(&hub);
+        let journal = PeerHost::test_state(directory.path());
+        std::fs::write(journal.path(), JOURNAL_BLOCKER).unwrap();
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
+        let (id, forwarded, settlement) = holder.durable_delivery();
+
+        let refused = host.receive_mail(forwarded.clone(), None, Some(settlement));
+        assert_eq!(
+            reason(&refused),
+            (STATUS_RATE_LIMITED, Some(JOURNAL_UNAVAILABLE))
+        );
+        assert!(session.claim().is_none());
+        holder.answer_with(id, &forwarded, &refused.status, refused.reason.as_deref());
+        assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, Some(QUEUED_AT_HUB)));
+        assert_eq!(hub.queued(), 1);
+
+        std::fs::remove_file(journal.path()).unwrap();
+        hub.retry();
+        let (id, redelivered, again) = holder.durable_delivery();
+        assert_eq!(key(&redelivered), key(&forwarded));
+        let admitted = host.receive_mail(redelivered.clone(), None, Some(again));
+        assert_eq!(admitted.status, STATUS_QUEUED);
+        holder.answer(id, &redelivered);
+
+        take_once(&session, &holder, &hub);
+    }
+
+    /// A send whose hub link closes before the hub answers is `unknown`,
+    /// naming the closed link, never lost in silence; the same send retried
+    /// once the host links again reaches its recipient once.
+    #[cfg(unix)]
+    #[test]
+    fn a_send_cut_off_by_its_hub_is_unknown_and_its_retry_arrives_once() {
+        let directory = directory();
+        let host = PeerHost::unlinked_in(directory.path().to_owned(), Arc::default()).unwrap();
+        let session = host
+            .register(descriptor(directory.path(), InboundPolicy::Auto))
+            .unwrap();
+        let hub = Hub::default();
+        let recipient = Node::link(&hub, NODE, None);
+        let target = recipient.route.target();
+        let send = || {
+            let (session, target) = (session.clone(), target.clone());
+            smol::spawn(async move { session.send(&target, TEXT, None, REQUEST_ID).await })
+        };
+        let (to_hub, at_hub) = flume::unbounded();
+        let (to_node, at_node) = flume::unbounded();
+        let _cut = MailClient::attach(&host, node(OTHER_NODE), to_hub, at_node, None);
+
+        let sending = send();
+        let first = smol::block_on(async {
+            loop {
+                if let MailFrame::Send { delivery, .. } = at_hub.recv_async().await.unwrap() {
+                    return delivery.message_id;
+                }
+            }
+        });
+        drop(to_node);
+        let unanswered = smol::block_on(sending).unwrap();
+        assert_eq!(reason(&unanswered), (STATUS_UNKNOWN, Some(HUB_LOST)));
+
+        attach_remote(&hub.router, &host, node(OTHER_NODE)).unwrap();
+        let retrying = send();
+        let (id, delivered) = recipient.delivered();
+        recipient.answer(id, &delivered);
+        let retried = smol::block_on(retrying).unwrap();
+
+        assert_eq!(reason(&retried), (STATUS_QUEUED, None));
+        assert_eq!(delivered.message_id, first);
+        assert!(recipient.frames.is_empty());
     }
 
     /// Who names which cause for the message it sends.
