@@ -1,11 +1,5 @@
 import "@xterm/xterm/css/xterm.css"
 
-import { FitAddon } from "@xterm/addon-fit"
-import { ImageAddon } from "@xterm/addon-image"
-import { Unicode11Addon } from "@xterm/addon-unicode11"
-import { WebglAddon } from "@xterm/addon-webgl"
-import { Terminal as XTerm, type ILink } from "@xterm/xterm"
-import { getNonce } from "get-nonce"
 import { KeyboardIcon, KeyboardOffIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
@@ -27,27 +21,12 @@ import { pressedWithoutPointer } from "#web/lib/drag"
 import { COARSE_POINTER, moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { terminalTab, useApp } from "@/store"
 import { COPY, PASTE, SELECT_ALL, onMac, opensMenu, pasteHint, pasteKeys, pasteRefused, pastesOnKey } from "#web/terminal/clipboard"
-import { HIDE_KEYBOARD, KEY_ROW, SHOW_KEYBOARD, extraKeyBytes, withControl, type ExtraKey } from "#web/terminal/extra-keys"
+import { HIDE_KEYBOARD, KEY_ROW, SHOW_KEYBOARD } from "#web/terminal/extra-keys"
 import { silenceNotice, type TerminalLink } from "@/terminal/link"
-import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
-import { linkHandler } from "#web/terminal/links"
-import { measuredSize, renderService } from "#web/terminal/measure"
 import { refusedText } from "@/terminal/open"
-import { attachOsc, PromptMarks, type TerminalNotification } from "#web/terminal/osc"
-import { PredictionOverlay } from "#web/terminal/overlay"
-import { type Grid, type PredictEvent, shown as predicted, startPredictor, step } from "@/terminal/predict"
-import { pageRenderer } from "#web/terminal/renderer"
-import { attachTouch, REDUCED_MOTION, scrollsBack, turnWheel } from "#web/terminal/touch"
+import type { TerminalNotification } from "#web/terminal/osc"
+import { openTerminalSession, type TerminalSession } from "#web/terminal/session"
 
-const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
-const SCROLLBACK_LINES = 5000
-const STYLE_TAG = "style"
-const NONCE_ATTRIBUTE = "nonce"
-/** Emoji take two cells, as they do in the shell's own idea of widths. */
-const UNICODE_VERSION = "11"
-/** The megabytes of decoded pictures each terminal keeps, oldest dropped
- * first, well under the addon's 128 since every tab keeps its own. */
-const IMAGE_STORAGE_MB = 16
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"], dialog[open]'
 const VISIBLE = "visible"
 /** The fewest milliseconds between two notifications of one terminal. */
@@ -57,9 +36,6 @@ const DEFAULT_TITLE = "Terminal"
 const PROMPT_JUMPS: Record<string, -1 | 1> = { ArrowUp: -1, ArrowDown: 1 }
 /** How often a terminal that shows checks how long the server was silent. */
 const SILENCE_CHECK_MS = 1000
-/** How often a terminal ages its predictions and reads the round trip. */
-const PREDICT_TICK_MS = 250
-const ALTERNATE_BUFFER = "alternate"
 const SCROLL_KEPT = { preventScroll: true }
 const NO_MOUSE_TRACKING = "none"
 const MOUSE = "mouse"
@@ -92,52 +68,6 @@ function mayRefocus(screen: HTMLElement): boolean {
   return !typing || screen.contains(active)
 }
 
-/** xterm adds `<style>` elements of its own as it opens, and as it falls
- * back to its DOM renderer. Each gets the page's style nonce while `build`
- * runs, so the page's policy admits them and still no inline style without
- * it. */
-function withStyleNonce(build: () => void) {
-  const nonce = getNonce()
-  const create = document.createElement
-  document.createElement = function (this: Document, tag: string, options?: ElementCreationOptions) {
-    const created = create.call(this, tag, options)
-    if (nonce !== undefined && tag.toLowerCase() === STYLE_TAG) {
-      created.setAttribute(NONCE_ATTRIBUTE, nonce)
-    }
-    return created
-  } as typeof document.createElement
-  try {
-    build()
-  } finally {
-    document.createElement = create
-  }
-}
-
-/** Draws the screen on the GPU where the page chose to, and with xterm's DOM
- * renderer otherwise. */
-function drawWithWebgl(xterm: XTerm) {
-  if (pageRenderer.current() !== "webgl") {
-    return
-  }
-  try {
-    const webgl = new WebglAddon()
-    webgl.onContextLoss(() => {
-      pageRenderer.failed()
-      withStyleNonce(() => webgl.dispose())
-    })
-    xterm.loadAddon(webgl)
-  } catch (error) {
-    pageRenderer.failed()
-    console.debug("Caudra draws the terminal without WebGL", error)
-  }
-}
-
-/** A file named in the output opens on a click with Ctrl, or Cmd on a Mac,
- * held, so a plain click still selects text. */
-function opensFiles(event: MouseEvent): boolean {
-  return event.ctrlKey || event.metaKey
-}
-
 /** Whether the person can see `shown`'s terminal now. */
 function seen(shown: boolean): boolean {
   return shown && document.visibilityState === VISIBLE
@@ -149,14 +79,10 @@ function seen(shown: boolean): boolean {
  * never raises an on-screen keyboard nobody tapped for. */
 export function TerminalView({ id, node, shown }: { id: number; node: NodeId; shown: boolean }) {
   const host = useRef<HTMLDivElement>(null)
-  const terminal = useRef<XTerm | null>(null)
+  const terminal = useRef<TerminalSession | null>(null)
   const field = useRef<HTMLTextAreaElement | null>(null)
-  const press = useRef<(key: ExtraKey) => void>(() => undefined)
-  const control = useRef(false)
   const visible = useRef(shown)
   const linked = useRef<TerminalLink | null>(null)
-  const predict = useRef<(event: PredictEvent) => void>(() => undefined)
-  const showFontSize = useRef<(size: number) => void>(() => undefined)
   const [controlHeld, setControlHeld] = useState(false)
   // Whether the terminal has the focus. Android's back key lowers the keyboard and keeps the focus,
   // so after it the toggle offers to hide the keyboard once more.
@@ -182,69 +108,6 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     if (element === null) {
       return
     }
-    const openFile = (file: FileRef) =>
-      void openClickedFile(id, node, file).then((refusal) => {
-        if (refusal !== null) toast.error(refusal)
-      })
-    const xterm = new XTerm({
-      cursorBlink: !matchMedia(REDUCED_MOTION).matches,
-      fontFamily: FONT_FAMILY,
-      fontSize: latestFontSize.current,
-      scrollback: SCROLLBACK_LINES,
-      allowProposedApi: true,
-      macOptionClickForcesSelection: true,
-      rightClickSelectsWord: false,
-      linkHandler: linkHandler((url, target, features) => window.open(url, target, features), openFile),
-    })
-    const files = xterm.registerLinkProvider({
-      provideLinks: (y, provide) => {
-        const line = xterm.buffer.active.getLine(y - 1)
-        if (line === undefined) return provide(undefined)
-        const { text, cells } = lineText(line, xterm.cols)
-        const links = fileLinks(text).map((found): ILink => {
-          const decorations = { pointerCursor: false, underline: false }
-          return {
-            range: { start: { x: cells[found.start]! + 1, y }, end: { x: cells[found.end - 1]! + 1, y } },
-            text: text.slice(found.start, found.end),
-            decorations,
-            hover: (event) => {
-              decorations.pointerCursor = decorations.underline = opensFiles(event)
-            },
-            activate: (event) => {
-              if (opensFiles(event)) openFile(found)
-            },
-          }
-        })
-        provide(links.length > 0 ? links : undefined)
-      },
-    })
-    xterm.loadAddon(new Unicode11Addon())
-    xterm.unicode.activeVersion = UNICODE_VERSION
-    xterm.loadAddon(new ImageAddon({ storageLimit: IMAGE_STORAGE_MB }))
-    const fit = new FitAddon()
-    xterm.loadAddon(fit)
-    withStyleNonce(() => xterm.open(element))
-    drawWithWebgl(xterm)
-    element.style.setProperty("--terminal-font", FONT_FAMILY)
-    element.style.setProperty("--terminal-font-size", `${latestFontSize.current}px`)
-    let predictor = startPredictor(latestSetting.current)
-    const overlay = new PredictionOverlay(xterm)
-    predict.current = (event) => {
-      predictor = step(predictor, event)
-      overlay.draw(predicted(predictor, performance.now()))
-    }
-    const grid: Grid = {
-      get cols() {
-        return xterm.cols
-      },
-      char: ({ x, y }) => xterm.buffer.active.getLine(y)?.getCell(x)?.getChars() ?? "",
-    }
-    const typedIn = (data: string, seq: number | null) => {
-      if (seq === null) return
-      const buffer = xterm.buffer.active
-      const cursor = { x: buffer.cursorX, y: buffer.baseY + buffer.cursorY }
-      predict.current({ kind: "typed", data, seq, cursor, grid, now: performance.now() })
-    }
     let title = DEFAULT_TITLE
     let lastNotified = -Infinity
     const alert = (notification: TerminalNotification | null) => {
@@ -261,43 +124,46 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
         focusTab(tabId(terminalTab(id, node)))
       }
     }
-    const marks = new PromptMarks()
-    const osc = attachOsc(
-      xterm,
-      {
-        title: (next) => {
-          title = next || DEFAULT_TITLE
-          updateStatus(id, node, { title: next || null })
-        },
-        bell: () => alert(null),
-        notify: alert,
-        progress: (progress) => updateStatus(id, node, { progress }),
-        clipboard: (text) => {
-          if (document.hasFocus()) {
-            copyFromTerminal(text, `The terminal copied ${sizeOf(text)}`, "Caudra did not copy for the terminal")
-          }
-        },
-        cwd: (cwd) => updateStatus(id, node, { cwd }),
-        prompt: (state) => predict.current({ kind: "prompt", state }),
+    const session = openTerminalSession(element, { fontSize: latestFontSize.current, predict: latestSetting.current }, {
+      input: (data, binary) => linked.current?.input(binary ? Uint8Array.from(data, (char) => char.charCodeAt(0)) : data),
+      rtt: () => linked.current?.rtt?.srtt ?? null,
+      resize: (size) => resizeTerminal(id, size, node),
+      fontSizeSettled: setFontSize,
+      controlHeld: setControlHeld,
+      openUrl: (url, target, features) => window.open(url, target, features),
+      openFile: (file) => void openClickedFile(id, node, file).then((refusal) => {
+        if (refusal !== null) toast.error(refusal)
+      }),
+      title: (next) => {
+        title = next || DEFAULT_TITLE
+        updateStatus(id, node, { title: next || null })
       },
-      marks
-    )
-    xterm.attachCustomKeyEventHandler((event) => {
+      bell: () => alert(null),
+      notify: alert,
+      progress: (progress) => updateStatus(id, node, { progress }),
+      clipboard: (text, source) => {
+        if (source === "selection") copyFromTerminal(text, copiedLabel(text, SELECTION, true), "Caudra did not copy the terminal's selection")
+        else if (document.hasFocus()) copyFromTerminal(text, `The terminal copied ${sizeOf(text)}`, "Caudra did not copy for the terminal")
+      },
+      cwd: (cwd) => updateStatus(id, node, { cwd }),
+    })
+    terminal.current = session
+    field.current = session.xterm.textarea ?? null
+    session.xterm.attachCustomKeyEventHandler((event) => {
       // Left to the browser, which pastes into xterm's field.
       if (pastesOnKey(event, mac)) return false
       const direction = PROMPT_JUMPS[event.key]
       if (direction === undefined || event.type !== "keydown" || !event.shiftKey || !(event.ctrlKey || event.metaKey)) {
         return true
       }
-      const line = marks.next(xterm.buffer.active.viewportY, direction)
-      if (line !== null) xterm.scrollToLine(line)
+      session.jumpPrompt(direction)
       return false
     })
     const link = linkTerminal(
       id,
       {
-        write: (output, drawn) => xterm.write(output, drawn),
-        echoed: (seq) => predict.current({ kind: "echoed", seq, grid }),
+        write: session.write,
+        echoed: session.echoed,
         open: (target) => openFromTerminal(tabId(terminalTab(id, node)), node, target),
         refused: (refused) => toast.error(refusedText(refused)),
       },
@@ -305,101 +171,24 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     )
     link.show(seen(visible.current))
     linked.current = link
-    const typed = xterm.onData((data) => {
-      const input = control.current ? withControl(data) : data
-      typedIn(input, link.input(input))
-      control.current = false
-      setControlHeld(false)
-    })
-    const copied = xterm.onSelectionChange(() => {
-      const selection = xterm.getSelection()
-      if (selection !== "") copyFromTerminal(selection, copiedLabel(selection, SELECTION, true), "Caudra did not copy the terminal's selection")
-    })
-    const binary = xterm.onBinary((data) => typedIn(data, link.input(Uint8Array.from(data, (char) => char.charCodeAt(0)))))
-    const switched = xterm.buffer.onBufferChange((buffer) => predict.current({ kind: "screen", alternate: buffer.type === ALTERNATE_BUFFER }))
-    const resized = xterm.onResize(() => predict.current({ kind: "resize" }))
-    const ticking = window.setInterval(() => {
-      const rtt = link.rtt
-      if (rtt !== null) predict.current({ kind: "rtt", srtt: rtt.srtt })
-      predict.current({ kind: "tick", now: performance.now() })
-    }, PREDICT_TICK_MS)
-    let size = ""
-    const refit = () => {
-      if (element.clientWidth === 0 || element.clientHeight === 0) {
-        return
-      }
-      fit.fit()
-      const next = measuredSize(xterm)
-      const key = JSON.stringify(next)
-      if (key !== size) {
-        size = key
-        resizeTerminal(id, next, node)
-      }
-    }
-    const remeasured = renderService(xterm).onDimensionsChange(refit)
-    const observer = new ResizeObserver(refit)
-    observer.observe(element)
-    refit()
-    showFontSize.current = (size) => {
-      if (xterm.options.fontSize === size) return
-      xterm.options.fontSize = size
-      element.style.setProperty("--terminal-font-size", `${size}px`)
-      refit()
-    }
-    const touches = attachTouch(element, {
-      cellHeight: () => renderService(xterm).dimensions?.css.cell.height ?? 0,
-      fontSize: () => xterm.options.fontSize ?? latestFontSize.current,
-      scroll: (lines, at) => {
-        if (scrollsBack(xterm.buffer.active.type, xterm.modes.mouseTrackingMode)) xterm.scrollLines(lines)
-        else turnWheel(xterm.element, lines, at)
-      },
-      resize: (size) => showFontSize.current(size),
-      resized: setFontSize,
-    })
-    terminal.current = xterm
-    field.current = xterm.textarea ?? null
-    field.current?.setAttribute("autocomplete", "off")
-    press.current = (key) =>
-      xterm.input(
-        extraKeyBytes(key, {
-          applicationCursor: xterm.modes.applicationCursorKeysMode,
-          control: control.current
-        }),
-        true
-      )
     return () => {
       linked.current = null
       terminal.current = null
       field.current = null
-      press.current = () => undefined
-      predict.current = () => undefined
-      showFontSize.current = () => undefined
-      touches.dispose()
-      observer.disconnect()
-      window.clearInterval(ticking)
-      files.dispose()
-      typed.dispose()
-      copied.dispose()
-      binary.dispose()
-      switched.dispose()
-      resized.dispose()
-      remeasured.dispose()
-      overlay.dispose()
-      osc.dispose()
       link.dispose()
-      xterm.dispose()
+      session.dispose()
     }
   }, [id, node, mac, linkTerminal, resizeTerminal, updateStatus, focusTab, openFromTerminal, openClickedFile, setFontSize])
   useEffect(() => {
     latestSetting.current = predictSetting
-    predict.current({ kind: "setting", setting: predictSetting })
+    terminal.current?.setPrediction(predictSetting)
   }, [predictSetting])
   useEffect(() => {
     linked.current?.setMode(modeSetting)
   }, [modeSetting])
   useEffect(() => {
     latestFontSize.current = fontSize
-    showFontSize.current(fontSize)
+    terminal.current?.setFontSize(fontSize)
   }, [fontSize])
   useEffect(() => {
     visible.current = shown
@@ -442,12 +231,12 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const readsClipboard = typeof navigator.clipboard?.readText === "function"
   const paste = () =>
     void navigator.clipboard?.readText().then(
-      (text) => terminal.current?.paste(text),
+      (text) => terminal.current?.xterm.paste(text),
       () => toast.error(pasteRefused(mac))
     )
   return (
     <>
-      <ContextMenu onOpenChange={(open) => open && setSelected(terminal.current?.hasSelection() ?? false)}>
+      <ContextMenu onOpenChange={(open) => open && setSelected(terminal.current?.xterm.hasSelection() ?? false)}>
         <ContextMenuTrigger asChild>
           <div
             className="relative min-h-0 min-w-0 flex-1 touch-none overflow-hidden bg-black"
@@ -455,7 +244,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
             data-keyboard-surface
             onContextMenu={(event) => {
               const click = event.nativeEvent
-              const mouseTracking = (terminal.current?.modes.mouseTrackingMode ?? NO_MOUSE_TRACKING) !== NO_MOUSE_TRACKING
+              const mouseTracking = (terminal.current?.xterm.modes.mouseTrackingMode ?? NO_MOUSE_TRACKING) !== NO_MOUSE_TRACKING
               const pointerType = click instanceof PointerEvent ? click.pointerType : MOUSE
               if (!opensMenu({ mouseTracking, shiftKey: click.shiftKey, altKey: click.altKey, pointerType }, mac)) event.preventDefault()
             }}
@@ -474,7 +263,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
             moveKeyboardTo(field.current, SCROLL_KEPT)
           }}
         >
-          <ContextMenuItem disabled={!selected} onSelect={() => copy(terminal.current?.getSelection() ?? "", SELECTION, true, COPIED_SOURCE)}>
+          <ContextMenuItem disabled={!selected} onSelect={() => copy(terminal.current?.xterm.getSelection() ?? "", SELECTION, true, COPIED_SOURCE)}>
             {COPY}
           </ContextMenuItem>
           <ContextMenuItem disabled={!readsClipboard} onSelect={paste}>
@@ -482,7 +271,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
             <ContextMenuShortcut>{pasteKeys(mac)}</ContextMenuShortcut>
           </ContextMenuItem>
           {!readsClipboard && <ContextMenuLabel className="font-normal text-muted-foreground">{pasteHint(mac)}</ContextMenuLabel>}
-          <ContextMenuItem onSelect={() => terminal.current?.selectAll()}>{SELECT_ALL}</ContextMenuItem>
+          <ContextMenuItem onSelect={() => terminal.current?.xterm.selectAll()}>{SELECT_ALL}</ContextMenuItem>
           <ContextMenuSeparator />
           <TerminalItems id={id} node={node} kind="context" />
         </ContextMenuContent>
@@ -502,10 +291,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
               aria-pressed={key === "Control" ? controlHeld : undefined}
               className="min-h-11 min-w-11 shrink-0 px-3 font-mono text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-accent aria-pressed:text-accent-foreground"
               onClick={(event) => {
-                if (key === "Control") {
-                  control.current = !control.current
-                  setControlHeld(control.current)
-                } else press.current(key)
+                terminal.current?.press(key)
                 if (pressedWithoutPointer(event)) field.current?.focus(SCROLL_KEPT)
                 else moveKeyboardTo(field.current, SCROLL_KEPT)
               }}

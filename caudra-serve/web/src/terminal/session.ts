@@ -1,0 +1,274 @@
+import { FitAddon } from "@xterm/addon-fit"
+import { ImageAddon } from "@xterm/addon-image"
+import { Unicode11Addon } from "@xterm/addon-unicode11"
+import { WebglAddon } from "@xterm/addon-webgl"
+import { Terminal as XTerm, type ILink } from "@xterm/xterm"
+import { getNonce } from "get-nonce"
+
+import type { TerminalSize } from "@/terminal/api"
+import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
+import { DEFAULT_PREDICT, type Grid, type PredictEvent, type PredictSetting, shown as predicted, startPredictor, step } from "@/terminal/predict"
+import { extraKeyBytes, withControl, type ExtraKey } from "#web/terminal/extra-keys"
+import { linkHandler, type OpenWindow } from "#web/terminal/links"
+import { measuredSize, renderService } from "#web/terminal/measure"
+import { attachOsc, PromptMarks, type TerminalSignals } from "#web/terminal/osc"
+import { PredictionOverlay } from "#web/terminal/overlay"
+import { pageRenderer } from "#web/terminal/renderer"
+import { attachTouch, REDUCED_MOTION, scrollsBack, turnWheel } from "#web/terminal/touch"
+
+const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
+const SCROLLBACK_LINES = 5000
+const STYLE_TAG = "style"
+const NONCE_ATTRIBUTE = "nonce"
+/** Emoji take two cells, as they do in the shell's own idea of widths. */
+const UNICODE_VERSION = "11"
+/** The megabytes of decoded pictures each terminal keeps, oldest dropped
+ * first, well under the addon's 128 since every tab keeps its own. */
+const IMAGE_STORAGE_MB = 16
+/** How often a terminal ages its predictions and reads the round trip. */
+const PREDICT_TICK_MS = 250
+const ALTERNATE_BUFFER = "alternate"
+
+interface SessionOptions {
+  fontSize: number
+  fontFamily?: string
+  predict?: PredictSetting
+}
+
+type InputSequence = number | null | void
+
+export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "clipboard"> {
+  /** The link's sequence for this input, if accepted. A WebView gets it back asynchronously. */
+  input: (data: string, binary: boolean) => InputSequence | Promise<InputSequence>
+  resize: (size: TerminalSize) => void
+  fontSizeSettled: (size: number) => void
+  controlHeld: (held: boolean) => void
+  clipboard: (text: string, source: "osc" | "selection") => void
+  openUrl: OpenWindow
+  openFile: (file: FileRef) => void
+  rtt: () => number | null
+}
+
+export type TerminalSession = ReturnType<typeof openTerminalSession>
+
+/** xterm adds `<style>` elements of its own as it opens, and as it falls
+ * back to its DOM renderer. Each gets the page's style nonce while `build`
+ * runs, so the page's policy admits them and still no inline style without
+ * it. */
+function withStyleNonce(build: () => void) {
+  const nonce = getNonce()
+  const create = document.createElement
+  document.createElement = function (this: Document, tag: string, options?: ElementCreationOptions) {
+    const created = create.call(this, tag, options)
+    if (nonce !== undefined && tag.toLowerCase() === STYLE_TAG) {
+      created.setAttribute(NONCE_ATTRIBUTE, nonce)
+    }
+    return created
+  } as typeof document.createElement
+  try {
+    build()
+  } finally {
+    document.createElement = create
+  }
+}
+
+/** Draws the screen on the GPU where the page chose to, and with xterm's DOM
+ * renderer otherwise. */
+function drawWithWebgl(xterm: XTerm) {
+  if (pageRenderer.current() !== "webgl") {
+    return
+  }
+  try {
+    const webgl = new WebglAddon()
+    webgl.onContextLoss(() => {
+      pageRenderer.failed()
+      withStyleNonce(() => webgl.dispose())
+    })
+    xterm.loadAddon(webgl)
+  } catch (error) {
+    pageRenderer.failed()
+    console.debug("Caudra draws the terminal without WebGL", error)
+  }
+}
+
+/** A file named in the output opens on a click with Ctrl, or Cmd on a Mac,
+ * held, so a plain click still selects text. */
+function opensFiles(event: MouseEvent): boolean {
+  return event.ctrlKey || event.metaKey
+}
+
+function registerFiles(xterm: XTerm, openFile: (file: FileRef) => void) {
+  return xterm.registerLinkProvider({
+    provideLinks: (y, provide) => {
+      const line = xterm.buffer.active.getLine(y - 1)
+      if (line === undefined) return provide(undefined)
+      const { text, cells } = lineText(line, xterm.cols)
+      const links = fileLinks(text).map((found): ILink => {
+        const decorations = { pointerCursor: false, underline: false }
+        return {
+          range: { start: { x: cells[found.start]! + 1, y }, end: { x: cells[found.end - 1]! + 1, y } },
+          text: text.slice(found.start, found.end),
+          decorations,
+          hover: (event) => {
+            decorations.pointerCursor = decorations.underline = opensFiles(event)
+          },
+          activate: (event) => {
+            if (opensFiles(event)) openFile(found)
+          },
+        }
+      })
+      provide(links.length > 0 ? links : undefined)
+    },
+  })
+}
+
+export function openTerminalSession(element: HTMLElement, options: SessionOptions, host: TerminalSessionHost) {
+  const fontFamily = options.fontFamily ?? FONT_FAMILY
+  const xterm = new XTerm({
+    cursorBlink: !matchMedia(REDUCED_MOTION).matches,
+    fontFamily,
+    fontSize: options.fontSize,
+    scrollback: SCROLLBACK_LINES,
+    allowProposedApi: true,
+    macOptionClickForcesSelection: true,
+    rightClickSelectsWord: false,
+    linkHandler: linkHandler(host.openUrl, host.openFile),
+  })
+  const files = registerFiles(xterm, host.openFile)
+  xterm.loadAddon(new Unicode11Addon())
+  xterm.unicode.activeVersion = UNICODE_VERSION
+  xterm.loadAddon(new ImageAddon({ storageLimit: IMAGE_STORAGE_MB }))
+  const fit = new FitAddon()
+  xterm.loadAddon(fit)
+  withStyleNonce(() => xterm.open(element))
+  drawWithWebgl(xterm)
+  element.style.setProperty("--terminal-font", fontFamily)
+  element.style.setProperty("--terminal-font-size", `${options.fontSize}px`)
+  let predictor = startPredictor(options.predict ?? DEFAULT_PREDICT)
+  const overlay = new PredictionOverlay(xterm)
+  const predict = (event: PredictEvent) => {
+    predictor = step(predictor, event)
+    overlay.draw(predicted(predictor, performance.now()))
+  }
+  const grid: Grid = {
+    get cols() {
+      return xterm.cols
+    },
+    char: ({ x, y }) => xterm.buffer.active.getLine(y)?.getCell(x)?.getChars() ?? "",
+  }
+  let generation = 0
+  const send = (data: string, binary: boolean) => {
+    const generationSent = generation
+    const result = host.input(data, binary)
+    const typed = (seq: InputSequence) => {
+      if (typeof seq !== "number" || !Number.isSafeInteger(seq)) return
+      // A bridge reply can arrive after a reset, its echo, or the reply to a newer key.
+      if (generationSent !== generation || seq <= Math.max(predictor.echoed, predictor.typed)) return
+      const buffer = xterm.buffer.active
+      const cursor = { x: buffer.cursorX, y: buffer.baseY + buffer.cursorY }
+      predict({ kind: "typed", data, seq, cursor, grid, now: performance.now() })
+    }
+    if (result instanceof Promise) void result.then(typed)
+    else typed(result)
+  }
+  let control = false
+  const setControl = (held: boolean) => {
+    control = held
+    host.controlHeld(held)
+  }
+  const typed = xterm.onData((data) => {
+    send(control ? withControl(data) : data, false)
+    setControl(false)
+  })
+  const binary = xterm.onBinary((data) => send(data, true))
+  const copied = xterm.onSelectionChange(() => {
+    const selection = xterm.getSelection()
+    if (selection !== "") host.clipboard(selection, "selection")
+  })
+  const marks = new PromptMarks()
+  const osc = attachOsc(xterm, {
+    ...host,
+    clipboard: (text) => host.clipboard(text, "osc"),
+    prompt: (state) => predict({ kind: "prompt", state }),
+  }, marks)
+  const switched = xterm.buffer.onBufferChange((buffer) => predict({ kind: "screen", alternate: buffer.type === ALTERNATE_BUFFER }))
+  const resized = xterm.onResize(() => predict({ kind: "resize" }))
+  const ticking = window.setInterval(() => {
+    const rtt = host.rtt()
+    if (rtt !== null) predict({ kind: "rtt", srtt: rtt })
+    predict({ kind: "tick", now: performance.now() })
+  }, PREDICT_TICK_MS)
+  let size = ""
+  const refit = () => {
+    if (element.clientWidth === 0 || element.clientHeight === 0) {
+      return
+    }
+    fit.fit()
+    const next = measuredSize(xterm)
+    const key = JSON.stringify(next)
+    if (key !== size) {
+      size = key
+      host.resize(next)
+    }
+  }
+  const remeasured = renderService(xterm).onDimensionsChange(refit)
+  const observer = new ResizeObserver(refit)
+  observer.observe(element)
+  refit()
+  const setFontSize = (size: number) => {
+    if (xterm.options.fontSize === size) return
+    xterm.options.fontSize = size
+    element.style.setProperty("--terminal-font-size", `${size}px`)
+    refit()
+  }
+  const touches = attachTouch(element, {
+    cellHeight: () => renderService(xterm).dimensions?.css.cell.height ?? 0,
+    fontSize: () => xterm.options.fontSize ?? options.fontSize,
+    scroll: (lines, at) => {
+      if (scrollsBack(xterm.buffer.active.type, xterm.modes.mouseTrackingMode)) xterm.scrollLines(lines)
+      else turnWheel(xterm.element, lines, at)
+    },
+    resize: setFontSize,
+    resized: host.fontSizeSettled,
+  })
+  xterm.textarea?.setAttribute("autocomplete", "off")
+  return {
+    xterm,
+    write: (bytes: Uint8Array, done: () => void) => xterm.write(bytes, done),
+    reset: () => {
+      generation++
+      predictor = startPredictor(predictor.setting)
+      overlay.draw([])
+      marks.dispose()
+      setControl(false)
+      xterm.reset()
+    },
+    setFontSize,
+    setPrediction: (setting: PredictSetting) => predict({ kind: "setting", setting }),
+    echoed: (seq: number) => predict({ kind: "echoed", seq, grid }),
+    jumpPrompt: (direction: -1 | 1) => {
+      const line = marks.next(xterm.buffer.active.viewportY, direction)
+      if (line !== null) xterm.scrollToLine(line)
+    },
+    press: (key: ExtraKey | "Control") => {
+      if (key === "Control") setControl(!control)
+      else xterm.input(extraKeyBytes(key, { applicationCursor: xterm.modes.applicationCursorKeysMode, control }), true)
+    },
+    dispose: () => {
+      generation++
+      touches.dispose()
+      observer.disconnect()
+      window.clearInterval(ticking)
+      files.dispose()
+      typed.dispose()
+      copied.dispose()
+      binary.dispose()
+      switched.dispose()
+      resized.dispose()
+      remeasured.dispose()
+      overlay.dispose()
+      osc.dispose()
+      xterm.dispose()
+    },
+  }
+}
