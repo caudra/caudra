@@ -7,6 +7,7 @@ import { NODES_PATH, type LinkedNode, type NodePolicy } from "@/nodes/api"
 import type { Project } from "@/projects/api"
 import {
   BROWSER_EVENT,
+  DEVICES_EVENT,
   INFO_EVENT,
   NODE_EVENT,
   NODES_EVENT,
@@ -318,6 +319,26 @@ test("sessions are listed again only when a node's clock moved, and not for a re
   await settled()
 
   expect(heard).toEqual([SELF_NODE, SELF_NODE, SELF_NODE])
+})
+
+test("an open Devices panel lists again only when the devices clock moved", async () => {
+  const opened = stream()
+  const { store } = statusStore([async () => opened.response])
+  let listed = 0
+  store.setState({ refreshDevices: async () => void listed++ })
+  store.getState().followEvents()
+  opened.send(frame(SNAPSHOT_EVENT, []))
+  opened.send(frame(DEVICES_EVENT, { clock: 1 }))
+  await settled()
+  expect(listed).toBe(0)
+
+  store.setState({ devices: [] })
+  opened.send(frame(DEVICES_EVENT, { clock: 1 }))
+  opened.send(frame(DEVICES_EVENT, { clock: 2 }))
+  await until(() => listed === 1)
+  await settled()
+
+  expect(listed).toBe(1)
 })
 
 test("the stream sets the connection: online with its snapshot, unreachable once it drops, and the server's reason when refused", async () => {

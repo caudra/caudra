@@ -8,9 +8,11 @@ import {
   devicePath,
   INSUFFICIENT_STORAGE,
   INTERNAL_SERVER_ERROR,
+  invitationPath,
   type Device,
   type DevicePairing,
   type NotSaved,
+  type PairingOutcome,
 } from "@/devices/api"
 import {
   DeviceList,
@@ -22,7 +24,13 @@ import {
   lastUsed,
   pushText,
 } from "#web/devices/devices-panel"
-import { LINK_EXPIRED, LINK_SECRET, PairDeviceDialog } from "#web/devices/pair-device-dialog"
+import {
+  LINK_CANCELLED,
+  LINK_EXPIRED,
+  LINK_SECRET,
+  PairDeviceDialog,
+  signedInText,
+} from "#web/devices/pair-device-dialog"
 import { EVENTS_PATH } from "@/events/stream"
 import { CONNECT_INTERFACE, PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
 import { createAppStore, DEVICE_TOKEN, INFO_PATH, StoreContext, UNAUTHORIZED, type AppStore } from "@/store"
@@ -77,6 +85,9 @@ const PAIR_DEVICE = '[data-testid="pair-device"]'
 const PAIR_LINK = '[data-testid="pair-link"]'
 const PAIR_EXPIRY = '[data-testid="pair-link-expiry"]'
 const PAIR_INTERFACE = '[data-testid="pair-interface"]'
+const PAIR_SIGNED_IN = '[data-testid="pair-signed-in"]'
+const PAIRING = "p".repeat(43)
+const PHONE_ADDRESS = "192.168.1.30:51000"
 const DAY_MS = 24 * 60 * MINUTE_MS
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -148,8 +159,18 @@ function fakeServer(devices: Device[], refusal: Refusal | null = null, links = P
       return Response.json([...unsaved.values(), ...[...signedIn.values()].map(current)])
     }
     if (path === DEVICE_INVITATIONS_PATH && method === "POST") {
-      const pairing: DevicePairing = { links, expires_at: Date.now() + CODE_LIFETIME_MS, advice, connect_waiting }
+      const pairing: DevicePairing = {
+        links,
+        expires_at: Date.now() + CODE_LIFETIME_MS,
+        advice,
+        connect_waiting,
+        pairing: server.pairing,
+      }
       return Response.json(pairing)
+    }
+    if (server.pairing !== undefined && path === invitationPath(server.pairing) && method === "GET") {
+      server.watches.push(init?.signal ?? null)
+      return new Promise<Response>((resolve) => server.outcomes.push((outcome) => resolve(Response.json(outcome))))
     }
     if (path === DEVICES_PATH && method === "DELETE") {
       return signOff([...signedIn.values()])
@@ -160,7 +181,16 @@ function fakeServer(devices: Device[], refusal: Refusal | null = null, links = P
     }
     return new Response(null, { status: 404 })
   }
-  const server = { fetch, asked, refusal }
+  const server = {
+    fetch,
+    asked,
+    refusal,
+    /** The pairing id each minted code reports, or none, as an older server. */
+    pairing: undefined as string | undefined,
+    /** Answers the oldest unanswered ask of what became of the code. */
+    outcomes: [] as ((outcome: PairingOutcome) => void)[],
+    watches: [] as (AbortSignal | null)[],
+  }
   return server
 }
 
@@ -396,6 +426,57 @@ test("pairing a device shows the likeliest interface's code and a copyable link,
   await act(async () => undefined)
   expect(server.asked.filter((asked) => asked === `POST ${DEVICE_INVITATIONS_PATH}`)).toHaveLength(2)
   expect(document.querySelectorAll(PAIR_LINK)).toHaveLength(1)
+})
+
+test("a device signing in with the code shows who, lists the devices again, and offers another pairing", async () => {
+  const server = fakeServer([THIS])
+  server.pairing = PAIRING
+  const { store } = signedInStore(server.fetch)
+  mount(store, <PairDeviceDialog />)
+  await openPairing()
+
+  await act(async () => server.outcomes.shift()!({ state: "pending" }))
+  await act(async () => server.outcomes.shift()!({ state: "signed_in", label: PHONE.label, address: PHONE_ADDRESS }))
+
+  expect(server.asked.filter((asked) => asked === `GET ${invitationPath(PAIRING)}`)).toHaveLength(2)
+  expect(document.querySelector(PAIR_SIGNED_IN)?.textContent).toBe(signedInText(PHONE.label, PHONE_ADDRESS))
+  expect(document.querySelector(PAIR_LINK)).toBeNull()
+  expect(server.asked).toContain(`GET ${DEVICES_PATH}`)
+
+  await click(document.querySelector('[data-testid="pair-another"]'))
+  await act(async () => undefined)
+  expect(server.asked.filter((asked) => asked === `POST ${DEVICE_INVITATIONS_PATH}`)).toHaveLength(2)
+  expect(document.querySelectorAll(PAIR_LINK)).toHaveLength(1)
+})
+
+test.each([
+  ["expired", '[data-testid="pair-link-expired"]', LINK_EXPIRED],
+  ["cancelled", '[data-testid="pair-link-cancelled"]', LINK_CANCELLED],
+] as const)("a code %s on the server offers a new one", async (state, selector, text) => {
+  const server = fakeServer([THIS])
+  server.pairing = PAIRING
+  const { store } = signedInStore(server.fetch)
+  mount(store, <PairDeviceDialog />)
+  await openPairing()
+
+  await act(async () => server.outcomes.shift()!({ state }))
+
+  expect(document.querySelector(selector)?.textContent).toBe(text)
+  expect(document.querySelector(PAIR_LINK)).toBeNull()
+  expect(document.querySelector('[data-testid="mint-again"]')).not.toBeNull()
+})
+
+test("closing the dialog stops asking what became of its code", async () => {
+  const server = fakeServer([THIS])
+  server.pairing = PAIRING
+  const { store } = signedInStore(server.fetch)
+  mount(store, <PairDeviceDialog />)
+  await openPairing()
+  expect(server.watches.map((signal) => signal?.aborted)).toEqual([false])
+
+  await closePairing()
+
+  expect(server.watches.map((signal) => signal?.aborted)).toEqual([true])
 })
 
 test("picking another interface swaps the code and link, and the next pairing starts at it", async () => {
