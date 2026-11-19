@@ -542,7 +542,7 @@ pub struct Access {
     pub(crate) accounts: Option<Arc<dyn AccountSource>>,
 }
 
-/// Cross-session messaging, while that experiment is on: the server routes
+/// Agent messaging, while that experiment is on: the server routes
 /// mail between the messaging sessions of the processes linked to it, its
 /// own `host`'s among them once that started.
 pub struct Messaging {

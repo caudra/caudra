@@ -173,7 +173,7 @@ fn entries(
             automation::DESCRIPTION,
         ));
     }
-    if features.enabled(Feature::CrossSessionMessaging) {
+    if features.enabled(Feature::AgentMessaging) {
         entries.extend([
             entry(
                 peers::ListSessions,
@@ -470,7 +470,7 @@ pub(crate) mod tests {
 
     #[test_case(FeatureFlags::NONE, false; "disabled")]
     #[test_case(FeatureFlags::NONE.with(Feature::Workflows), false; "independent_of_workflows")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), true; "enabled")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), true; "enabled")]
     fn messaging_registers_only_when_its_experiment_is_on(features: FeatureFlags, enabled: bool) {
         let entries = entries(skill::SkillTool::remote(&[]), features);
         for name in peers::TOOL_NAMES {

@@ -43,9 +43,9 @@ Project and global rules bind to the native tool contract or MCP server authorit
 
 A user-created fork starts with no conversation grants and no inherited explicit permission mode. Subtasks share the root conversation's grants and mode. `/new` also starts clean.
 
-## Cross-session messages
+## Agent messages {#cross-session-messages}
 
-[Cross-session messaging](/docs/messaging/) needs the global experimental opt-in in every participating process. Tool permission rules cannot enable it. `send_message` and `publish_message` are side effects subject to outgoing authorization. Rules can treat them differently, because one publication can reach many sessions and wake each of them. ReadOnly sessions cannot send or publish. Plan sessions ask before either unless [YOLO mode](#yolo-mode) is on.
+[Agent messaging](/docs/messaging/) needs the global experimental opt-in in every participating process. Tool permission rules cannot enable it. `send_message` and `publish_message` are side effects subject to outgoing authorization. Rules can treat them differently, because one publication can reach many sessions and wake each of them. ReadOnly sessions cannot send or publish. Plan sessions ask before either unless [YOLO mode](#yolo-mode) is on.
 
 Receiving has a separate policy under `[agent.messaging]`:
 

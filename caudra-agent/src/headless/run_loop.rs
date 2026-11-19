@@ -8523,7 +8523,7 @@ mod tests {
             };
             match unmessaged {
                 Unmessaged::Off => {
-                    session.features = session.features.without(Feature::CrossSessionMessaging);
+                    session.features = session.features.without(Feature::AgentMessaging);
                 }
                 Unmessaged::Sandboxed => session.host_cwd = Some(session.project.clone()),
             }
@@ -14953,7 +14953,7 @@ mod tests {
             let registry = ToolRegistry::default();
             crate::tools::native::register(
                 &registry,
-                FeatureFlags::NONE.with(Feature::CrossSessionMessaging),
+                FeatureFlags::NONE.with(Feature::AgentMessaging),
             )
             .unwrap();
             let session = WorkflowSession {

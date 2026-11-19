@@ -62,7 +62,7 @@ caudra --print --output-format json --prompt "fix the bug"
 
 The JSON fields, `--output-format` options, and `--verbose` behavior are the same. Scripts that parse Claude Code output work unchanged. The prompt itself moves to `--prompt`, because Caudra reads a bare word as a subcommand.
 
-## Cross-session messaging
+## Agent messaging {#cross-session-messaging}
 
 Messages travel through a [hub](/docs/messaging/#the-hub), and only a process linked to one takes part. Once messaging is [enabled](/docs/messaging/) in the global `caudra.toml`, these sessions take part: those that `caudra serve` and [`caudra node`](/docs/serve/#linked-processes-experimental) run, a one-shot `--print` run, an [SDK stream session](#sdk-stream-mode), and a session that a standalone [`caudra acp`](/docs/acp/) starts.
 

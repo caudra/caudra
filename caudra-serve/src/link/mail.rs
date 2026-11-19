@@ -34,7 +34,7 @@ use super::{LOCAL_LABEL, LinkHub, NodeKind, blocking};
 /// Frames of one channel whose work runs at once, past which the hub reads
 /// no more of its frames until some of that work ends.
 const MAX_MAIL_TASKS: usize = 256;
-const MAIL_OFF: &str = "cross-session messaging is off on this server";
+const MAIL_OFF: &str = "agent messaging is off on this server";
 const MAIL_STORE_CLOSED: &str = "the server's mail store did not open";
 const MAIL_NOT_SERVED: &str = "the process does not list the mail service";
 const MAIL_OPEN_ALREADY: &str = "the link has a mail channel already";
@@ -54,7 +54,7 @@ fn open_store(state: &StateDir) -> Result<HubMailStore, String> {
 
 impl LinkHub {
     /// Routes mail between the messaging sessions of linked processes, as
-    /// the server does while cross-session messaging is on. A store that
+    /// the server does while agent messaging is on. A store that
     /// does not open leaves every mail channel refused, and the rest of the
     /// server unaffected.
     pub(crate) fn route_mail(&self, config: &MessagingConfig) {

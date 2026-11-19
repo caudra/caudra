@@ -22,7 +22,7 @@
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
-version = 6
+version = 7
 
 # Start every session with YOLO mode, which skips permission prompts while deny
 # rules still apply. Global config only.
@@ -66,9 +66,9 @@ version = 6
 # Type: bool.
 # lua_plugins = false
 
-# Turn on cross-session messages.
+# Turn on agent messages.
 # Type: bool.
-# cross_session_messaging = false
+# agent_messaging = false
 
 # Turn on automations.
 # Type: bool.
@@ -491,12 +491,11 @@ version = 6
 
 [agent.messaging]
 
-# Inbound cross-session messages: `auto` accepts every agent session linked to
-# your hub and holds scripts and webhooks, `accept` also delivers scripts,
-# `hold` requires approval, `refuse` rejects messages. Project settings may
-# only tighten policy: accept < auto < hold < refuse. Needs
-# `experimental.cross_session_messaging`. Accepting messages can start billable
-# turns.
+# Inbound agent messages: `auto` accepts every agent session linked to your hub
+# and holds scripts and webhooks, `accept` also delivers scripts, `hold`
+# requires approval, `refuse` rejects messages. Project settings may only
+# tighten policy: accept < auto < hold < refuse. Needs
+# `experimental.agent_messaging`. Accepting messages can start billable turns.
 # Type: string.
 # inbound = "auto"
 

@@ -1,4 +1,4 @@
-//! `caudra node` with cross-session messaging on: its link opens the mail channel its
+//! `caudra node` with agent messaging on: its link opens the mail channel its
 //! sessions message the hub's own through, and the hub attests each sender's machine.
 
 use std::fs;
@@ -31,7 +31,7 @@ use crate::setup;
 use crate::startup::Startup;
 
 const MESSAGING_CONFIG: &str =
-    "[experimental]\nserve = true\ncross_session_messaging = true\n[link]\nauto_local = false\n";
+    "[experimental]\nserve = true\nagent_messaging = true\n[link]\nauto_local = false\n";
 const LABEL_FIELD: &str = "label";
 const SESSION_NAME: &str = "reviewer";
 const TEXT: &str = "the nightly build failed";

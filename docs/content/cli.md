@@ -46,7 +46,7 @@ Labels are partial evidence, not a complete evaluation dataset. Tool-search actu
 
 ## caudra message
 
-Send and read [cross-session messages](/docs/messaging/#messages-from-scripts) from scripts without starting an agent. This experimental command needs `experimental.cross_session_messaging`, except for [`check`](#check-the-setup):
+Send and read [agent messages](/docs/messaging/#messages-from-scripts) from scripts without starting an agent. This experimental command needs `experimental.agent_messaging`, except for [`check`](#check-the-setup):
 
 ```bash
 caudra message publish --topic ci.failures "Build 1042 failed"
@@ -147,7 +147,7 @@ caudra message tokens revoke mtk_01m74j70wseejvse8rx38arjz7
 
 ### Check the setup
 
-`caudra message check` checks what messaging needs on this machine and prints one line for each check, starting with `ok`, `note`, `warning`, or `error`. A line that fails says how to fix it. It exits 1 when any line is an error, else 0. Unlike the other subcommands, it runs with `experimental.cross_session_messaging` off. [Check your setup](/docs/messaging/#check-your-setup) lists what it checks:
+`caudra message check` checks what messaging needs on this machine and prints one line for each check, starting with `ok`, `note`, `warning`, or `error`. A line that fails says how to fix it. It exits 1 when any line is an error, else 0. Unlike the other subcommands, it runs with `experimental.agent_messaging` off. [Check your setup](/docs/messaging/#check-your-setup) lists what it checks:
 
 ```bash
 caudra message check
@@ -267,10 +267,10 @@ caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first
 | `--exit-on-done` | Exit when the agent finishes (TUI automation wrappers) |
 | `--link <HUB>` | Link this TUI only to the paired hubs named by ID or label (repeatable). Overrides `[link] hubs`, leaving `auto_local` unchanged. Needs `experimental.serve`. See [Link a TUI](/docs/serve/#link-a-tui) |
 | `--attach <NODE/SESSION>` | Open the session another node runs in a remote tab (repeatable). Needs `experimental.serve` and a link to a hub that reaches the node. An update restart reopens your local tabs only, so attach remote sessions again with `/attach`. See [Attach a TUI to a session](/docs/serve/#attach-a-tui-to-a-session) |
-| `--name <NAME>` | Give the initial TUI session this [messaging name](/docs/messaging/#messaging-names) instead of a generated one. Needs `experimental.cross_session_messaging` |
-| `--topic <PATTERN>` | Subscribe the initial TUI session to a [topic pattern](/docs/messaging/#topics-and-broadcasts), in addition to its saved ones (repeatable). Needs `experimental.cross_session_messaging` |
-| `--receive-broadcasts` | Opt the initial TUI session in to [broadcasts](/docs/messaging/#topics-and-broadcasts). Needs `experimental.cross_session_messaging` |
-| `--group <GROUP>` | Let the initial TUI session take work from an existing [consumer group](/docs/messaging/#consumer-groups), in addition to its saved memberships (repeatable). Startup fails when the group does not exist. Needs `experimental.cross_session_messaging` |
+| `--name <NAME>` | Give the initial TUI session this [messaging name](/docs/messaging/#messaging-names) instead of a generated one. Needs `experimental.agent_messaging` |
+| `--topic <PATTERN>` | Subscribe the initial TUI session to a [topic pattern](/docs/messaging/#topics-and-broadcasts), in addition to its saved ones (repeatable). Needs `experimental.agent_messaging` |
+| `--receive-broadcasts` | Opt the initial TUI session in to [broadcasts](/docs/messaging/#topics-and-broadcasts). Needs `experimental.agent_messaging` |
+| `--group <GROUP>` | Let the initial TUI session take work from an existing [consumer group](/docs/messaging/#consumer-groups), in addition to its saved memberships (repeatable). Startup fails when the group does not exist. Needs `experimental.agent_messaging` |
 | `--automation <NAME[=JSON\|@FILE]>` | Arm an [automation](/docs/automations/#arm-one) in the initial TUI session (repeatable, once per name). `NAME=JSON` gives its args as a JSON object, and `NAME=@FILE` reads the object from a file. Without args, the stored args or the defaults apply. SDK hosts arm with the [`automation_arm` control](/docs/headless/#arming) instead. Needs `experimental.automations` |
 | `--autopilot` | Engage [autopilot](/docs/autopilot/) in the session Caudra starts with. With `-p`, a `/goal <condition>` prompt becomes the goal autopilot owns. `/reload` and `/cd` keep the engagement and its budget. Refused by `caudra acp` |
 | `--allowed-tools <LIST>` | Comma-separated allow list (PascalCase or snake_case) |

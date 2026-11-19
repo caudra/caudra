@@ -281,7 +281,7 @@ impl PeerRegistrar {
         );
         let peer = registered
             .inspect_err(|error| {
-                warn!(%error, session = %session_id, "cross-session messaging registration unavailable");
+                warn!(%error, session = %session_id, "agent messaging registration unavailable");
                 notices.push(PeerNotice::Unregistered(error.clone()));
             })
             .ok()?;
@@ -296,7 +296,7 @@ impl PeerRegistrar {
         }
         peer.set_span_sink(Arc::clone(&self.spans));
         if let Err(error) = peer.claim_handle() {
-            warn!(%error, session = %session_id, "cross-session messaging name unavailable");
+            warn!(%error, session = %session_id, "agent messaging name unavailable");
             notices.push(PeerNotice::Unnamed(error));
         }
         if let Some(automations) = self.automations.current() {

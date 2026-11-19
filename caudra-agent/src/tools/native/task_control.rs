@@ -24,7 +24,7 @@ use crate::{
     },
 };
 
-pub const DESCRIPTION: &str = "Inspect or control jobs visible to this owner. Actions: list, status, cancel. List returns resident jobs and a bounded history page; pass next as before to read older history. Use status when details are needed, not as a polling loop. With cross-session messaging, list also returns the commissions you requested from other agents in a separate commissions section; pass its next as commissions_before to read older ones. status and cancel also take a commission's com_ id, which the messaging hub answers.";
+pub const DESCRIPTION: &str = "Inspect or control jobs visible to this owner. Actions: list, status, cancel. List returns resident jobs and a bounded history page; pass next as before to read older history. Use status when details are needed, not as a polling loop. With agent messaging, list also returns the commissions you requested from other agents in a separate commissions section; pass its next as commissions_before to read older ones. status and cancel also take a commission's com_ id, which the messaging hub answers.";
 const PROMOTION_GUIDANCE: &str =
     "The background action promotes a running foreground task without restarting it.";
 const GUIDE_GUIDANCE: &str = "The guide action sends a running agent task a message, such as updated requirements or a reply to its report, which it reads at its next step; interrupt stops its current turn and its jobs first. Guidance it never reads comes back with its result. A commission's com_ id takes guidance of at most 4 KiB, which its assignee reads at its next step.";
@@ -347,7 +347,7 @@ impl ToolInvocation for ControlCall {
                     let mut listed = Map::new();
                     let first = self.before.is_none();
                     let lists_commissions = (first || self.commissions_before.is_some())
-                        && ctx.config.features.enabled(Feature::CrossSessionMessaging);
+                        && ctx.config.features.enabled(Feature::AgentMessaging);
                     if self.commissions_before.is_none() || !first {
                         let (resident, page) = if let Some(jobs) = &ctx.jobs {
                             (
@@ -467,7 +467,7 @@ async fn requested_commissions(
 /// Whether a call's result may carry what another agent wrote: a commission
 /// it reads or changes, or the commissions section of a list.
 pub(crate) fn carries_peer_text(input: &Value, ctx: &ToolContext) -> bool {
-    ctx.config.features.enabled(Feature::CrossSessionMessaging)
+    ctx.config.features.enabled(Feature::AgentMessaging)
         && match input.get("action").and_then(Value::as_str) {
             Some("list") => {
                 input.get("before").is_none() || input.get(COMMISSIONS_BEFORE).is_some()
@@ -688,14 +688,14 @@ mod commission_tests {
             }
         }
 
-        /// The requester's context in `mode`, with cross-session messaging on.
+        /// The requester's context in `mode`, with agent messaging on.
         fn ctx(&self, mode: &AgentMode) -> ToolContext {
             self.ctx_of(&self.requester, mode)
         }
 
         fn ctx_of(&self, session: &PeerSession, mode: &AgentMode) -> ToolContext {
             let mut ctx = stub_ctx(mode);
-            ctx.config.features = FeatureFlags::NONE.with(Feature::CrossSessionMessaging);
+            ctx.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
             ctx.session_id = Some(session.session_id().into());
             ctx
         }
@@ -775,7 +775,7 @@ mod commission_tests {
             let result = control(&ctx, json!({"action":"status","task_id":task_id})).await;
             assert_eq!(result.failure, Some(failure));
             if failure == ToolFailure::Denied {
-                let disabled = FeatureDisabled(Feature::CrossSessionMessaging).to_string();
+                let disabled = FeatureDisabled(Feature::AgentMessaging).to_string();
                 assert_eq!(result.output.err(), Some(disabled));
             }
             tasks.shutdown().await.unwrap();

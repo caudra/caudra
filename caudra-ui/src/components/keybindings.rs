@@ -536,7 +536,7 @@ impl KeybindContext {
     /// that experiment is off.
     pub const fn feature(self) -> Option<Feature> {
         match self {
-            Self::PeerManager => Some(Feature::CrossSessionMessaging),
+            Self::PeerManager => Some(Feature::AgentMessaging),
             Self::WorkflowInspector | Self::WorkflowCatalogPicker => Some(Feature::Workflows),
             Self::AutomationInspector => Some(Feature::Automations),
             Self::SandboxManager | Self::WorkbenchTransfer => Some(Feature::Sandboxes),

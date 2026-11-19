@@ -409,7 +409,7 @@ pub const WORKFLOW_TOOL_NAME: &str = "workflow";
 /// The tools each experiment registers.
 const EXPERIMENTAL_TOOLS: &[(Feature, &[&str])] = &[
     (Feature::Workflows, &[WORKFLOW_TOOL_NAME]),
-    (Feature::CrossSessionMessaging, native::peers::TOOL_NAMES),
+    (Feature::AgentMessaging, native::peers::TOOL_NAMES),
     (Feature::Automations, &[AUTOMATION_TOOL_NAME]),
 ];
 

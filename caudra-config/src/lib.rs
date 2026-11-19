@@ -2966,7 +2966,7 @@ pub struct MessagingConfig {
         default = InboundPolicy::Auto,
         ty = "string",
         default_doc = "auto",
-        desc = "Inbound cross-session messages: `auto` accepts every agent session linked to your hub and holds scripts and webhooks, `accept` also delivers scripts, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Needs `experimental.cross_session_messaging`. Accepting messages can start billable turns",
+        desc = "Inbound agent messages: `auto` accepts every agent session linked to your hub and holds scripts and webhooks, `accept` also delivers scripts, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Needs `experimental.agent_messaging`. Accepting messages can start billable turns",
         choices = ["accept", "auto", "hold", "refuse"],
     )]
     pub inbound: InboundPolicy,

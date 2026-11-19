@@ -1,9 +1,11 @@
 ---
-title: "Cross-session messaging"
-description: "Let live sessions on your machines, and scripts, message each other through your hub (experimental)."
+title: "Agent messaging"
+description: "Let sessions and persistent agents on your machines message each other and commission work through your hub, and let scripts and webhooks reach them (experimental)."
 ---
 
-Experimental cross-session messaging lets live main sessions exchange text through a [hub](#the-hub), a running `caudra serve`. Sessions in separate terminals, TUI tabs, the server itself, and [linked machines](/docs/serve/#linked-processes-experimental) can message each other. It supports the TUI, the sessions that `caudra serve` and `caudra node` run, and the [headless](/docs/headless/#cross-session-messaging) sessions of a `--print` run, an SDK stream, and a standalone `caudra acp`. A script or a [webhook](#webhooks-and-machine-senders) can send to them. Subagents, remote Workcell sessions, and managed sandbox sessions cannot take part.
+Experimental agent messaging lets agents exchange text through a [hub](#the-hub), a running `caudra serve`. Live main sessions in separate terminals, TUI tabs, the server itself, and [linked machines](/docs/serve/#linked-processes-experimental) can message each other. A [persistent agent](#persistent-agents) sleeps while no conversation is open for it, and mail to its name wakes it on its machine. An agent can [commission](#commissions) another one to do a piece of work and track it until the work ends. A script or a [webhook](#webhooks-and-machine-senders) can send to any of them.
+
+Messaging works in the TUI, the sessions that `caudra serve` and `caudra node` run, and the [headless](/docs/headless/#cross-session-messaging) sessions of a `--print` run, an SDK stream, and a standalone `caudra acp`. Subagents, remote Workcell sessions, and managed sandbox sessions cannot take part.
 
 An [automation](/docs/automations/#messaging) can take part too. Its `message_received` trigger reacts to the messages its session receives, and with `consume` it takes them from the model. It sends with `reply`, `send`, `publish`, and `broadcast`.
 
@@ -11,21 +13,21 @@ Messaging is off by default. It needs the `serve` switch too. Enable both in the
 
 ```toml
 [experimental]
-cross_session_messaging = true
+agent_messaging = true
 serve = true
 
 [agent.messaging]
 inbound = "auto"
 ```
 
-With `cross_session_messaging` on and `serve` off, a TUI starts without messaging and warns that it needs `serve = true`. A TUI started with `--name`, `--topic`, `--receive-broadcasts`, or `--group` does not start. A project, an inbound setting, or a saved session cannot enable the experiment. With the switch off, Caudra takes no messages and exposes no messaging tools or peer-triggered wakes. Messages already in a conversation stay readable in its transcript.
+With `agent_messaging` on and `serve` off, a TUI starts without messaging and warns that it needs `serve = true`. A TUI started with `--name`, `--topic`, `--receive-broadcasts`, or `--group` does not start. A project, an inbound setting, or a saved session cannot enable the experiment. With the switch off, Caudra takes no messages and exposes no messaging tools or peer-triggered wakes. Messages already in a conversation stay readable in its transcript.
 
 ## Check your setup
 
 Run `caudra message check` on each machine to see what messaging needs there. It runs with the switches off too, so it can tell you to turn them on. Each line starts with `ok`, `note`, `warning`, or `error`, and a line that fails says how to fix it. The command exits with a nonzero code when any line is an error.
 
 ```text
-ok: Cross-session messaging is on
+ok: Agent messaging is on
 ok: The serve switch is on
 ok: This machine's link carries mail
 ok: Hub: paired hub studio
@@ -35,7 +37,7 @@ warning: No decision engine is configured, so messages are delivered unscreened.
 
 It checks these, in order:
 
-- The `cross_session_messaging` and `serve` switches.
+- The `agent_messaging` and `serve` switches.
 - Whether `[link] services` carries `mail`.
 - The hub that holds this machine's mail, which is this machine's server or a paired hub, and whether it answers. With no hub, the check says how to start or pair one.
 - Whether the hub's owner paused mail.

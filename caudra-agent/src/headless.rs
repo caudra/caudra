@@ -2033,12 +2033,12 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 ) {
                     Ok(session) => {
                         if let Err(error) = session.claim_handle() {
-                            warn!(%error, "cross-session messaging name unavailable");
+                            warn!(%error, "agent messaging name unavailable");
                         }
                         Some(session)
                     }
                     Err(error) => {
-                        warn!(%error, "cross-session messaging registration unavailable");
+                        warn!(%error, "agent messaging registration unavailable");
                         None
                     }
                 }
@@ -2368,8 +2368,8 @@ pub struct InteractiveParams {
     pub automations: Option<AutomationParams>,
     /// `Some` gives the session an autopilot.
     pub autopilot: Option<AutopilotParams>,
-    /// The process's cross-session messaging, which a local session registers with for the
-    /// peer tools and peer wakes while `experimental.cross_session_messaging` is on.
+    /// The process's agent messaging, which a local session registers with for the
+    /// peer tools and peer wakes while `experimental.agent_messaging` is on.
     pub peer_host: Option<Arc<PeerHost>>,
     /// The persistent agent the session runs as, whose hub mail it takes.
     pub peer_agent: Option<PeerAgent>,
@@ -5177,23 +5177,20 @@ impl PreparedInteractive {
     }
 }
 
-/// The process's cross-session messaging for the sessions it runs here: `None` while the
+/// The process's agent messaging for the sessions it runs here: `None` while the
 /// experiment is off, or where messaging cannot start, which the log says.
 pub fn messaging_host(features: FeatureFlags) -> Option<Arc<PeerHost>> {
     PeerHost::start(features)
-        .inspect_err(|error| warn!(%error, "cross-session messaging unavailable"))
+        .inspect_err(|error| warn!(%error, "agent messaging unavailable"))
         .ok()
         .flatten()
         .map(Arc::new)
 }
 
-/// Whether the session takes part in cross-session messaging: the experiment is on, the
+/// Whether the session takes part in agent messaging: the experiment is on, the
 /// process messages, and the session works here, as only a local main run reaches its peers.
 fn messaging_eligible(params: &InteractiveParams) -> bool {
-    params
-        .config
-        .features
-        .enabled(Feature::CrossSessionMessaging)
+    params.config.features.enabled(Feature::AgentMessaging)
         && params
             .peer_host
             .as_ref()

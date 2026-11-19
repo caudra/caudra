@@ -468,7 +468,7 @@ await start_workflow("review-changes", { scope: "main" });
         let expected = format!(
             "### {NUDGE}\n\nAsk for the tests when a turn ends.\n\n```ts\n{NUDGE_SOURCE}\n```\n\n\
              ### {DESK}\n\nHand review requests to a workflow.\n\n\
-             Needs `experimental.cross_session_messaging` and `experimental.workflows`.\n\n\
+             Needs `experimental.agent_messaging` and `experimental.workflows`.\n\n\
              ```ts\n{}\n```\n\n",
             DESK_SOURCE.trim_end()
         );

@@ -10,7 +10,7 @@ const FEATURE_KEYS: [&str; 9] = [
     "sandboxes",
     "remote_workcell",
     "lua_plugins",
-    "cross_session_messaging",
+    "agent_messaging",
     "automations",
     "serve",
     "connect",
@@ -25,7 +25,7 @@ pub enum Feature {
     Sandboxes,
     RemoteWorkcell,
     LuaPlugins,
-    CrossSessionMessaging,
+    AgentMessaging,
     Automations,
     Serve,
     Connect,
@@ -38,7 +38,7 @@ impl Feature {
         Self::Sandboxes,
         Self::RemoteWorkcell,
         Self::LuaPlugins,
-        Self::CrossSessionMessaging,
+        Self::AgentMessaging,
         Self::Automations,
         Self::Serve,
         Self::Connect,
@@ -60,7 +60,7 @@ impl Feature {
             Self::Sandboxes => "managed sandboxes",
             Self::RemoteWorkcell => "direct remote Workcell connections",
             Self::LuaPlugins => "Lua plugins and init.lua",
-            Self::CrossSessionMessaging => "cross-session messages",
+            Self::AgentMessaging => "agent messages",
             Self::Automations => "automations",
             Self::Serve => "`caudra serve` and its web UI",
             Self::Connect => "`caudra connect` and its relay tunnel",
@@ -201,7 +201,7 @@ mod tests {
     }
 
     #[test_case(Feature::Workflows, "experimental.workflows"; "workflows")]
-    #[test_case(Feature::CrossSessionMessaging, "experimental.cross_session_messaging"; "cross_session_messaging")]
+    #[test_case(Feature::AgentMessaging, "experimental.agent_messaging"; "agent_messaging")]
     #[test_case(Feature::Automations, "experimental.automations"; "automations")]
     #[test_case(Feature::Serve, "experimental.serve"; "serve")]
     #[test_case(Feature::Connect, "experimental.connect"; "connect")]

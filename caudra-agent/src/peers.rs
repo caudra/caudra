@@ -211,7 +211,7 @@ const REJECTED: &str = "Rejected by the local receiver";
 const HISTORY_HELD: &str =
     "Reading stored peer messages needs the inbound policy accept or auto in this session";
 const NOT_RECORDED: &str = "Not sent, because the message history could not record it";
-pub const MESSAGING_OFF: &str = "Cross-session messaging is off in this Caudra";
+pub const MESSAGING_OFF: &str = "Agent messaging is off in this Caudra";
 /// Why a controller's request of a session's peer finds nothing to act on.
 pub const NO_PEER: &str = "The session has no peer registration";
 pub const STATUS_QUEUED: &str = "queued";
@@ -1918,7 +1918,7 @@ impl PeerHost {
     /// directory cannot resolve, or when the web server experiment, which
     /// runs the hub, is off.
     pub fn start(features: FeatureFlags) -> Result<Option<Self>, String> {
-        if !features.enabled(Feature::CrossSessionMessaging) {
+        if !features.enabled(Feature::AgentMessaging) {
             return Ok(None);
         }
         Self::start_messaging(features).map(Some)
@@ -1930,7 +1930,7 @@ impl PeerHost {
     /// `None` with both off, or where that host cannot start; that failure
     /// is only logged, since nothing the user asked for depends on it.
     pub fn start_listed(features: FeatureFlags) -> Result<Option<Self>, String> {
-        if features.enabled(Feature::CrossSessionMessaging) {
+        if features.enabled(Feature::AgentMessaging) {
             return Self::start_messaging(features).map(Some);
         }
         if !features.enabled(Feature::Serve) {
@@ -5611,7 +5611,7 @@ mod tests {
     fn messaging_needs_the_serve_experiment(
         start: fn(FeatureFlags) -> Result<Option<PeerHost>, String>,
     ) {
-        let features = FeatureFlags::NONE.with(Feature::CrossSessionMessaging);
+        let features = FeatureFlags::NONE.with(Feature::AgentMessaging);
         assert_eq!(start(features).err().as_deref(), Some(NEEDS_SERVE));
     }
 

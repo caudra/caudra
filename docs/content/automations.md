@@ -18,7 +18,7 @@ Set `automations = true` under `[experimental]` in the global `caudra.toml`, the
 automations = true
 ```
 
-Triggers and actions that reach other sessions also need `cross_session_messaging = true`, and those that start or watch workflows need `workflows = true`. Each switch is independent. A script that uses a feature that is off stays in the catalog as invalid, with a reason such as `needs experimental.workflows`. See [Experimental features](/docs/configuration/#experimental-features).
+Triggers and actions that reach other sessions also need `agent_messaging = true`, and those that start or watch workflows need `workflows = true`. Each switch is independent. A script that uses a feature that is off stays in the catalog as invalid, with a reason such as `needs experimental.workflows`. See [Experimental features](/docs/configuration/#experimental-features).
 
 While the switch is off, Caudra offers no `/automations` command, `--automation` flag, or status chip. The `code` tool's `automation` module is unavailable, and Caudra arms nothing. Turning the switch off keeps the automations, args, and state that sessions saved.
 
@@ -249,7 +249,7 @@ The result appears at the top of Firings with a `dry run` badge until you select
 
 ### Other sessions
 
-Below this session's catalog, the list shows the other sessions that have an armed automation or a firing in the last 7 days, newest activity first, at most 50. Each shows its title and its `@name`, which stays known while the session is offline. With cross-session messaging on, sessions in the live peer directory are marked online.
+Below this session's catalog, the list shows the other sessions that have an armed automation or a firing in the last 7 days, newest activity first, at most 50. Each shows its title and its `@name`, which stays known while the session is offline. With agent messaging on, sessions in the live peer directory are marked online.
 
 Selecting one of their automations shows its Overview, Firings, and State, read again every 5 seconds while it stays selected. The view is read-only, with no controls, editors, or dry runs. Enter and copy work as they do for this session. `/` filters by name, description, and session title or `@name`.
 
@@ -257,7 +257,7 @@ An `--ephemeral` session keeps its own database. Other sessions never list it, a
 
 ## Messaging
 
-With cross-session messaging on, an automation can take part in a group of sessions on this machine. [Cross-session messaging](/docs/messaging/) covers names, topics, broadcasts, and consumer groups.
+With agent messaging on, an automation can take part in a group of sessions on this machine. [Agent messaging](/docs/messaging/) covers names, topics, broadcasts, and consumer groups.
 
 `message_received` fires when a message from another session or a script reaches this session. Its options filter by audience, topic pattern, sender `@name`, script label, and whether the message was queued or held for your review. By default it ignores what other sessions' automations send, so two automations cannot keep each other going. `from_automations: true` lifts that.
 
@@ -308,7 +308,7 @@ Scripts can see [autopilot](/docs/autopilot/), but they cannot engage it.
 
 ## Other frontends
 
-SDK and ACP sessions run automations too. The client arms and inspects them with controls. Firings arrive as `system` messages in an SDK session and as [`_caudra/event` notifications](/docs/acp/#additional-events) in an ACP session. Neither shows a prompt to wait on or takes part in cross-session messaging, so a script with a `needs_input`, `message_received`, or `work_finished` trigger, or with `meta.messaging`, is invalid there. See [Headless Mode](/docs/headless/#automations) and [ACP](/docs/acp/#native-session-controls-experimental).
+SDK and ACP sessions run automations too. The client arms and inspects them with controls. Firings arrive as `system` messages in an SDK session and as [`_caudra/event` notifications](/docs/acp/#additional-events) in an ACP session. Neither shows a prompt to wait on or takes part in agent messaging, so a script with a `needs_input`, `message_received`, or `work_finished` trigger, or with `meta.messaging`, is invalid there. See [Headless Mode](/docs/headless/#automations) and [ACP](/docs/acp/#native-session-controls-experimental).
 
 One-shot `--print` sessions run no automations. `--print` and `caudra acp` both refuse `--automation`.
 
@@ -548,7 +548,7 @@ if (event.trigger === "schedule") {
 
 Poll GitHub Actions on main and publish new failures to ci.failures.
 
-Needs `experimental.cross_session_messaging`.
+Needs `experimental.agent_messaging`.
 
 ```ts
 export const meta = {
@@ -583,7 +583,7 @@ if (run.get("conclusion").equals("failure")) {
 
 Announce this worker on swarm.status when it starts or resumes.
 
-Needs `experimental.cross_session_messaging`.
+Needs `experimental.agent_messaging`.
 
 ```ts
 export const meta = {
@@ -600,7 +600,7 @@ await publish("swarm.status", `${event.session.name} is online`);
 
 Publish this worker's status when it changes, checked every 5 minutes.
 
-Needs `experimental.cross_session_messaging`.
+Needs `experimental.agent_messaging`.
 
 ```ts
 export const meta = {
@@ -621,7 +621,7 @@ await publish("swarm.status", `${s.name} is ${status}`);
 
 Answer status questions from other sessions without a model turn, and pass every other direct message to the model.
 
-Needs `experimental.cross_session_messaging`.
+Needs `experimental.agent_messaging`.
 
 ```ts
 export const meta = {
@@ -663,7 +663,7 @@ await message(`Work item ${item.work} in group ${item.group} paused because your
 
 React to the outcomes of tasks this coordinator published.
 
-Needs `experimental.cross_session_messaging`.
+Needs `experimental.agent_messaging`.
 
 ```ts
 export const meta = {
@@ -683,7 +683,7 @@ if (event.state === "completed") {
 
 Hand a completed commission back to the model and tell the user about the rest.
 
-Needs `experimental.cross_session_messaging`.
+Needs `experimental.agent_messaging`.
 
 ```ts
 export const meta = {
@@ -703,7 +703,7 @@ if (event.state === "completed") {
 
 Start a root-cause run for each CI failure, instead of waking the model.
 
-Needs `experimental.cross_session_messaging` and `experimental.workflows`.
+Needs `experimental.agent_messaging` and `experimental.workflows`.
 
 ```ts
 export const meta = {
@@ -720,7 +720,7 @@ await start_workflow("root-cause", { failure: event.text }, { agent_budget: 24 }
 
 Answer research requests from other sessions with deep-research.
 
-Needs `experimental.cross_session_messaging` and `experimental.workflows`.
+Needs `experimental.agent_messaging` and `experimental.workflows`.
 
 ```ts
 export const meta = {

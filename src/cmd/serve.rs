@@ -440,7 +440,7 @@ pub fn run(
         messaging: cli
             .startup
             .features
-            .enabled(Feature::CrossSessionMessaging)
+            .enabled(Feature::AgentMessaging)
             .then(|| Messaging {
                 host: peer_host.as_deref().cloned(),
                 config: messaging,

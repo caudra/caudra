@@ -295,7 +295,7 @@ pub(crate) struct LinkHub {
     fetches: AtomicU64,
     /// The server's own host, which joins native channels to its sessions.
     own: OnceLock<NativeHost>,
-    /// What routes mail while cross-session messaging is on, or why it cannot.
+    /// What routes mail while agent messaging is on, or why it cannot.
     mail: OnceLock<Result<HubRouter, String>>,
     /// Moves each time the hub's mail store writes what its inbox may list.
     inbox: watch::Sender<u64>,

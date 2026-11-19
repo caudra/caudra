@@ -2966,7 +2966,7 @@ impl<'t> EventLoop<'t> {
             status_host: peer_host.clone(),
             peer_host: peer_host.filter(|host| {
                 host.messaging()
-                    && config.features.enabled(Feature::CrossSessionMessaging)
+                    && config.features.enabled(Feature::AgentMessaging)
                     && workspace_session.is_none()
                     && sandbox_name.is_none()
             }),

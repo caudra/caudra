@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use super::mail::{HubStatus, RegisteredAgent};
 use super::{NEEDS_SERVE, NO_HUB, handle_address};
 
-pub const MESSAGING_ON: &str = "Cross-session messaging is on";
-pub const MESSAGING_OFF: &str = "Cross-session messaging is off. Set `cross_session_messaging = true` under [experimental] in caudra.toml";
+pub const MESSAGING_ON: &str = "Agent messaging is on";
+pub const MESSAGING_OFF: &str =
+    "Agent messaging is off. Set `agent_messaging = true` under [experimental] in caudra.toml";
 pub const SERVE_ON: &str = "The serve switch is on";
 pub const MAIL_SERVICE_ON: &str = "This machine's link carries mail";
 pub const MAIL_SERVICE_OFF: &str = "`[link] services` leaves out mail, so this machine sends and takes none through a paired hub. Add \"mail\" to `services` under [link], or remove the key";

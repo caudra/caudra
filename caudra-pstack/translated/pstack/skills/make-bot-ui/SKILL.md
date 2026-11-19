@@ -11,7 +11,7 @@ Build a page the user clicks. A server on this computer sends JSON to this sessi
 
 ## Create the wake automation
 
-The session needs `experimental.automations` and `experimental.cross_session_messaging` in the global `caudra.toml`, and the `accept` inbound policy: `inbound = "accept"` under `[agent.messaging]` in the global `caudra.toml` (a project config can only tighten it), or `/messages inbound accept`. The `auto` policy holds every script message for review, so nothing wakes.
+The session needs `experimental.automations` and `experimental.agent_messaging` in the global `caudra.toml`, and the `accept` inbound policy: `inbound = "accept"` under `[agent.messaging]` in the global `caudra.toml` (a project config can only tighten it), or `/messages inbound accept`. The `auto` policy holds every script message for review, so nothing wakes.
 
 Load `caudra-automation-dev` with the `skill` tool. Write an automation to the project's automation directory (from `await automation.list()`) with:
 

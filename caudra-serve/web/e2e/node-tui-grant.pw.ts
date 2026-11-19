@@ -8,7 +8,7 @@ import { openSettings } from "./settings"
 
 const exec = promisify(execFile)
 const LINK_COMMAND = /^caudra link '([^']+)'$/
-const NODE_CONFIG = `version = 6\n[experimental]\nserve = true\n[telemetry]\nenabled = false\n[link]\nauto_local = false\n`
+const NODE_CONFIG = `version = 7\n[experimental]\nserve = true\n[telemetry]\nenabled = false\n[link]\nauto_local = false\n`
 const TUI_ACCESS = "Its TUI can open sessions through this server"
 const TUI_ALLOWED = ", TUI allowed"
 

@@ -173,7 +173,7 @@ pub struct AcpRuntime {
     pub autopilot: AutopilotConfig,
     /// Sends an automation's `http()`; without one every `http()` fails as unavailable.
     pub automation_http: Option<Arc<dyn HttpClient>>,
-    /// The process's cross-session messaging, which a local session registers with for the
+    /// The process's agent messaging, which a local session registers with for the
     /// peer tools and peer wakes.
     pub peer_host: Option<Arc<PeerHost>>,
     /// Answers in place of the provider the session's model names.

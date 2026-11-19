@@ -483,7 +483,7 @@ impl AgentParams {
     /// Only a local main run reaches the session's peers, and only while the
     /// session is open to messaging.
     fn peer_session(&self) -> Option<PeerSession> {
-        let local_main = self.config.features.enabled(Feature::CrossSessionMessaging)
+        let local_main = self.config.features.enabled(Feature::AgentMessaging)
             && self.audience == ToolAudience::MAIN
             && self.root_tool_use_id.is_none()
             && self.workspace_session.is_none()

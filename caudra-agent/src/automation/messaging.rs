@@ -1,4 +1,4 @@
-//! Automations in cross-session messaging. The runtime sends, settles, gives back, releases and
+//! Automations in agent messaging. The runtime sends, settles, gives back, releases and
 //! reads the work the session published through a [`Messaging`], which [`PeerSession`]
 //! implements, while the session's [`Observer`] turns each message the session receives into
 //! `message_received` events, and the hub's outcome mail into `commission_finished` ones. The
@@ -39,7 +39,7 @@ use crate::peers::{
 const EVENT_KEY_SEPARATOR: char = ':';
 const COMMISSION_KEY_PREFIX: &str = "commission";
 const REQUEST_ID_PREFIX: &str = "automation";
-pub const NO_MESSAGING: &str = "cross-session messaging is off in this session";
+pub const NO_MESSAGING: &str = "agent messaging is off in this session";
 pub const NO_REPLY_SENDER: &str = "the consumed message names no sender to reply to";
 
 pub type MessagingFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;

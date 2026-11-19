@@ -101,8 +101,8 @@ const RELOCATION_DESTINATION_CHANGED: &str =
 const RELOCATION_ROLLBACK_FAILED: &str =
     "Could not restore the original working directory; the UI was not restarted";
 const PROJECT_ENV_PATH: &str = ".caudra/.env";
-const MESSAGING_UNAVAILABLE: &str = "Cross-session messaging unavailable";
-const LAUNCH_NEEDS_LOCAL_MESSAGING: &str = "--name, --topic, and --receive-broadcasts need cross-session messaging, which only local sessions support";
+const MESSAGING_UNAVAILABLE: &str = "Agent messaging unavailable";
+const LAUNCH_NEEDS_LOCAL_MESSAGING: &str = "--name, --topic, and --receive-broadcasts need agent messaging, which only local sessions support";
 const RELOCATION_ENV_RESTART: &str =
     "Run caudra --continue from the destination to load its environment safely";
 const RELOCATION_USAGE_UNCHANGED: &str = "Historical project usage attribution was left unchanged";
@@ -1822,7 +1822,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     } else {
         // A sandboxed TUI runs here, so it lists its sessions, but takes no messages.
         let features = if workcell_runtime.is_remote() {
-            cli.startup.features.without(Feature::CrossSessionMessaging)
+            cli.startup.features.without(Feature::AgentMessaging)
         } else {
             cli.startup.features
         };

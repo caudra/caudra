@@ -119,7 +119,7 @@ export async function startTui(runtime: Runtime, root: string, config: string, a
   await mkdir(root, { recursive: true, mode: 0o700 })
   await mkdir(join(config, namespace), { recursive: true, mode: 0o700 })
   await copyFile(join(runtime.env.XDG_CONFIG_HOME, namespace, "providers.toml"), join(config, namespace, "providers.toml"))
-  await writeFile(join(config, namespace, "caudra.toml"), `version = 6
+  await writeFile(join(config, namespace, "caudra.toml"), `version = 7
 [experimental]
 serve = true
 [provider]

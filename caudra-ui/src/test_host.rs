@@ -720,7 +720,7 @@ pub(crate) struct Tab {
     pub(crate) loop_asks: LoopAsks,
     /// The MCP servers the tab's sessions open with, none unless a test gives some.
     pub(crate) servers: Option<McpHandle>,
-    /// The cross-session messaging the tab's sessions register with, none unless a test gives
+    /// The agent messaging the tab's sessions register with, none unless a test gives
     /// some.
     pub(crate) peers: Option<Arc<PeerHost>>,
 }

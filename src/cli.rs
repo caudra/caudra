@@ -220,11 +220,11 @@ pub struct Cli {
     )]
     pub attach: Vec<SessionAddress>,
 
-    /// Give the initial session this cross-session messaging name instead of a generated one; a new session also takes it as its title
+    /// Give the initial session this messaging name instead of a generated one; a new session also takes it as its title
     #[arg(long, value_name = "NAME", value_parser = parse_handle, conflicts_with = "print")]
     pub name: Option<String>,
 
-    /// Subscribe the initial session to a cross-session topic pattern, kept across resumes; repeat for more
+    /// Subscribe the initial session to a messaging topic pattern, kept across resumes; repeat for more
     #[arg(long = "topic", value_name = "PATTERN", value_parser = parse_pattern, conflicts_with = "print")]
     pub topics: Vec<String>,
 
@@ -232,7 +232,7 @@ pub struct Cli {
     #[arg(long = "group", value_name = "NAME", value_parser = parse_group, conflicts_with = "print")]
     pub groups: Vec<String>,
 
-    /// Let cross-session broadcasts reach the initial session, kept across resumes
+    /// Let broadcast messages reach the initial session, kept across resumes
     #[arg(long, conflicts_with = "print")]
     pub receive_broadcasts: bool,
 
@@ -363,15 +363,11 @@ impl Cli {
             .mut_arg("endpoint", |arg| arg.hide(direct_off))
             .mut_arg("cwd", |arg| arg.hide(direct_off))
             .mut_arg("credential_ref", |arg| arg.hide(direct_off))
-            .mut_arg("name", |arg| arg.hide(off(Feature::CrossSessionMessaging)))
-            .mut_arg("topics", |arg| {
-                arg.hide(off(Feature::CrossSessionMessaging))
-            })
-            .mut_arg("groups", |arg| {
-                arg.hide(off(Feature::CrossSessionMessaging))
-            })
+            .mut_arg("name", |arg| arg.hide(off(Feature::AgentMessaging)))
+            .mut_arg("topics", |arg| arg.hide(off(Feature::AgentMessaging)))
+            .mut_arg("groups", |arg| arg.hide(off(Feature::AgentMessaging)))
             .mut_arg("receive_broadcasts", |arg| {
-                arg.hide(off(Feature::CrossSessionMessaging))
+                arg.hide(off(Feature::AgentMessaging))
             })
             .mut_arg("automations", |arg| arg.hide(off(Feature::Automations)))
             .mut_arg("link", |arg| arg.hide(off(Feature::Serve)))
@@ -381,7 +377,7 @@ impl Cli {
                 command.hide(sandboxes_off && direct_off)
             })
             .mut_subcommand("message", |command| {
-                command.hide(off(Feature::CrossSessionMessaging))
+                command.hide(off(Feature::AgentMessaging))
             })
             .mut_subcommand("serve", |command| command.hide(off(Feature::Serve)))
             .mut_subcommand("node", |command| command.hide(off(Feature::Serve)))
@@ -470,7 +466,7 @@ impl Cli {
         self.print && matches!(self.input_format, InputFormat::StreamJson)
     }
 
-    /// Whether a launch flag sets up cross-session messaging for the initial session.
+    /// Whether a launch flag sets up agent messaging for the initial session.
     pub fn requests_messaging(&self) -> bool {
         self.name.is_some()
             || !self.topics.is_empty()
@@ -832,7 +828,7 @@ pub enum Command {
         #[command(subcommand)]
         action: PermissionAction,
     },
-    /// Publish, broadcast, send, and read cross-session messages, and manage consumer groups and ingress tokens, from scripts
+    /// Publish, broadcast, send, and read agent messages, and manage consumer groups and ingress tokens, from scripts
     Message {
         #[command(subcommand)]
         action: MessageAction,
@@ -2889,7 +2885,7 @@ mod tests {
     }
 
     #[test_case(FeatureFlags::NONE, true; "experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), false; "experiment_on")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), false; "experiment_on")]
     fn message_command_is_hidden_until_enabled(features: FeatureFlags, hidden: bool) {
         let command = Cli::command_for(features);
         assert_eq!(
@@ -2913,7 +2909,7 @@ mod tests {
     }
 
     #[test_case(FeatureFlags::NONE, true; "experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), false; "experiment_on")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), false; "experiment_on")]
     fn messaging_launch_flags_are_hidden_until_enabled(features: FeatureFlags, hidden: bool) {
         let command = Cli::command_for(features);
         let hidden_flags: Vec<Option<bool>> = MESSAGING_LAUNCH_FLAGS

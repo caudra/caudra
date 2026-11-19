@@ -641,7 +641,7 @@ impl App {
         let state = &self.state;
         let peer = self
             .features
-            .enabled(Feature::CrossSessionMessaging)
+            .enabled(Feature::AgentMessaging)
             .then(|| PeerSession::lookup(state.session.id))
             .flatten();
         let ClientState {

@@ -578,28 +578,28 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand::new("/shells", "Browse shell commands and stop running ones", LEAF),
     BuiltinCommand::new("/peers", "Browse live local messaging peers (experimental)", LEAF)
         .main_only()
-        .requires(&[Feature::CrossSessionMessaging]),
+        .requires(&[Feature::AgentMessaging]),
     BuiltinCommand::new(
         "/messages",
         "Review held peer messages and manage this session's inbound policy",
         Node::with(MESSAGES_SUBS, &[]),
     )
     .main_only()
-    .requires(&[Feature::CrossSessionMessaging]),
+    .requires(&[Feature::AgentMessaging]),
     BuiltinCommand::new(
         "/topics",
         "Browse peer topic messages, or change this session's topic subscriptions",
         Node::with(TOPICS_SUBS, &[]),
     )
     .main_only()
-    .requires(&[Feature::CrossSessionMessaging]),
+    .requires(&[Feature::AgentMessaging]),
     BuiltinCommand::new(
         "/groups",
         "List consumer groups and this session's work, join or leave a group, or retry, pause, or cancel a work item",
         Node::with(GROUPS_SUBS, &[]),
     )
     .main_only()
-    .requires(&[Feature::CrossSessionMessaging]),
+    .requires(&[Feature::AgentMessaging]),
     BuiltinCommand::new("/workflows", "Browse, trust, and launch workflows", LEAF)
         .main_only()
         .requires(&[Feature::Workflows]),

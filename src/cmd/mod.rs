@@ -492,7 +492,7 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
     let features = cli.startup.features;
     cli.workcell.require_features(features)?;
     if cli.requests_messaging() {
-        features.require(Feature::CrossSessionMessaging)?;
+        features.require(Feature::AgentMessaging)?;
     }
     if !cli.automations.is_empty() {
         features.require(Feature::Automations)?;
@@ -514,7 +514,7 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
             action: MessageAction::Check,
         }) => Ok(()),
         Some(Command::Message { .. } | Command::Agents { .. } | Command::Commissions { .. }) => {
-            features.require(Feature::CrossSessionMessaging)
+            features.require(Feature::AgentMessaging)
         }
         Some(Command::Serve { .. } | Command::Node { .. } | Command::Link { .. }) => {
             features.require(Feature::Serve)
@@ -963,15 +963,15 @@ mod tests {
     }
 
     #[test_case(FeatureFlags::NONE, &["--name", MESSAGING_NAME], false; "name_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), &["--name", MESSAGING_NAME], true; "name_experiment_on")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["--name", MESSAGING_NAME], true; "name_experiment_on")]
     #[test_case(FeatureFlags::NONE, &["--topic", MESSAGING_TOPIC], false; "topic_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), &["--topic", MESSAGING_TOPIC], true; "topic_experiment_on")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["--topic", MESSAGING_TOPIC], true; "topic_experiment_on")]
     #[test_case(FeatureFlags::NONE, &["--receive-broadcasts"], false; "broadcasts_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), &["--receive-broadcasts"], true; "broadcasts_experiment_on")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["--receive-broadcasts"], true; "broadcasts_experiment_on")]
     #[test_case(FeatureFlags::NONE, &["--group", MESSAGING_GROUP], false; "group_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), &["--group", MESSAGING_GROUP], true; "group_experiment_on")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["--group", MESSAGING_GROUP], true; "group_experiment_on")]
     #[test_case(FeatureFlags::NONE, &["message", "log"], false; "message_command_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), &["message", "log"], true; "message_command_experiment_on")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["message", "log"], true; "message_command_experiment_on")]
     #[test_case(FeatureFlags::NONE, &["message", "check"], true; "setup_check_experiment_off")]
     fn messaging_flags_require_the_experiment(
         features: FeatureFlags,
@@ -984,7 +984,7 @@ mod tests {
             require_requested_features(&cli)
                 .err()
                 .map(|FeatureDisabled(feature)| feature),
-            (!allowed).then_some(Feature::CrossSessionMessaging)
+            (!allowed).then_some(Feature::AgentMessaging)
         );
     }
 

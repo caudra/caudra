@@ -27,7 +27,7 @@ use crate::components::tool_display::clamp_to_row;
 use crate::markdown::LinkMap;
 use crate::theme;
 
-const EMPTY: &str = "No reachable peers. Both sessions must enable cross-session messaging.";
+const EMPTY: &str = "No reachable peers. Both sessions must enable agent messaging.";
 const TARGET_LABEL: &str = "Target: ";
 const NAME_LABEL: &str = "Name: ";
 const WORKSPACE_LABEL: &str = "Workspace: ";

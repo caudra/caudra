@@ -1,4 +1,4 @@
-//! `caudra message`: cross-session messages from scripts and CI jobs, sent as
+//! `caudra message`: agent messages from scripts and CI jobs, sent as
 //! commands to the hub that holds this machine's mail.
 
 pub(in crate::cmd) mod tokens;
@@ -32,7 +32,7 @@ use serde::Serialize;
 use super::load_config;
 use crate::cli::{Cli, GroupAction, MessageAction, MessageArgs, WorkAction, WorkTarget};
 
-const LOCAL_ONLY: &str = "cross-session messaging uses this machine's persistent storage; drop --ephemeral and any remote Workcell selector";
+const LOCAL_ONLY: &str = "agent messaging uses this machine's persistent storage; drop --ephemeral and any remote Workcell selector";
 const NEEDS_TEXT: &str = "pass the message text as an argument or pipe it on stdin";
 const TEXT_TOO_LONG: &str = "message text exceeds 32 KiB";
 const NOT_UTF8: &str = "message text on stdin is not UTF-8";
@@ -98,7 +98,7 @@ fn setup_facts(state: &StateDir, config: &Config, features: FeatureFlags) -> Res
     let hub = hub_reach(state, &config.link);
     let local = matches!(hub, HubReach::Local { .. });
     Ok(SetupFacts {
-        messaging: features.enabled(Feature::CrossSessionMessaging),
+        messaging: features.enabled(Feature::AgentMessaging),
         serve: features.enabled(Feature::Serve),
         mail_service: Some(config.link.services.contains(&LinkService::Mail)),
         hub,

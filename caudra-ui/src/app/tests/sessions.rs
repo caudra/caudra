@@ -1120,7 +1120,7 @@ fn invocation_profile_override_does_not_replace_stored_selection() {
 fn peer_controls_survive_checkpoint_and_reload(enabled: bool) {
     let (_tmp, dir, writer, mut app) = tempdir_app();
     app.features = if enabled {
-        FeatureFlags::NONE.with(Feature::CrossSessionMessaging)
+        FeatureFlags::NONE.with(Feature::AgentMessaging)
     } else {
         FeatureFlags::NONE
     };
@@ -1214,7 +1214,7 @@ fn automatic_wake_suppression_survives_reload(reason: &str, startup: bool, messa
 
     let mut restored = test_app();
     restored.features = if messaging {
-        FeatureFlags::NONE.with(Feature::CrossSessionMessaging)
+        FeatureFlags::NONE.with(Feature::AgentMessaging)
     } else {
         FeatureFlags::NONE
     };

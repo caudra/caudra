@@ -53,7 +53,7 @@ use crate::components::peer_manager::{
 use crate::components::{Action, DisplayMessage, DisplayRole, ExitRequest, Status};
 use crate::repaint::Dirty;
 
-const UNAVAILABLE: &str = "Cross-session messaging is unavailable for this runtime";
+const UNAVAILABLE: &str = "Agent messaging is unavailable for this runtime";
 const REVIEW_REQUIRED: &str =
     "Message review expired or was not opened; run /messages and open that message's review";
 const MESSAGES_HELP: &str = "Usage: /messages [help | approve ID | reject ID | inbound auto|accept|hold|refuse]\nRun /messages to open the Held messages view. Enter opens one message's review before approval or rejection. Approval accepts that message, not its requested tool actions, and can start a billable model turn. Inbound policy applies to this session and cannot relax project restrictions. Pending messages are live-only and expire when the runtime closes.";
@@ -904,7 +904,7 @@ impl EventLoop<'_> {
     fn peer_command_ready(&mut self, index: usize) -> bool {
         if self.sessions[index]
             .app
-            .refuse_disabled(Feature::CrossSessionMessaging)
+            .refuse_disabled(Feature::AgentMessaging)
         {
             return false;
         }
@@ -1016,7 +1016,7 @@ impl EventLoop<'_> {
     pub(super) fn peer_messages(&mut self, index: usize, args: &str) {
         if args.trim() == HELP_ARG {
             let runtime = &mut self.sessions[index];
-            if !runtime.app.refuse_disabled(Feature::CrossSessionMessaging) {
+            if !runtime.app.refuse_disabled(Feature::AgentMessaging) {
                 runtime.peer_notice(MESSAGES_HELP.into());
             }
             return;
@@ -1063,7 +1063,7 @@ impl EventLoop<'_> {
     pub(super) fn peer_topics(&mut self, index: usize, args: &str) {
         if args.trim() == HELP_ARG {
             let runtime = &mut self.sessions[index];
-            if !runtime.app.refuse_disabled(Feature::CrossSessionMessaging) {
+            if !runtime.app.refuse_disabled(Feature::AgentMessaging) {
                 runtime.peer_notice(TOPICS_HELP.into());
             }
             return;
@@ -1118,7 +1118,7 @@ impl EventLoop<'_> {
     pub(super) fn peer_groups(&mut self, index: usize, args: &str) {
         if args.trim() == HELP_ARG {
             let runtime = &mut self.sessions[index];
-            if !runtime.app.refuse_disabled(Feature::CrossSessionMessaging) {
+            if !runtime.app.refuse_disabled(Feature::AgentMessaging) {
                 runtime.peer_notice(GROUPS_HELP.into());
             }
             return;

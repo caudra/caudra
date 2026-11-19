@@ -2,7 +2,7 @@
 //! trust in them, persisting one session's bindings, firings and actions, the authoring skill,
 //! and the session runtime. [`manager::AutomationRuntime`] arms scripts, routes session signals
 //! to them, runs each firing on its own thread through the [`host`] bridge, performs `http()`
-//! off the actor through the [`http::HttpClient`] it is given, takes part in cross-session
+//! off the actor through the [`http::HttpClient`] it is given, takes part in agent
 //! messaging through the session's [`messaging::Messaging`], starts workflow runs and fires
 //! `workflow_finished` through the session's [`workflows::Workflows`], and journals everything it
 //! does;

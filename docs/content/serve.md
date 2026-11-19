@@ -147,7 +147,7 @@ The server keeps each browser's record in `serve/devices.json` in the [state dir
 
 ### Webhooks (experimental)
 
-With experimental [cross-session messaging](/docs/messaging/) on, **Webhooks** in the sidebar's **Settings** menu manages the tokens that let programs post messages to the server, as [Webhooks and machine senders](/docs/messaging/#webhooks-and-machine-senders) describes. A new token's secret shows once, in the dialog that creates it. **Inbox** in the same menu lists the messages that wait at the server and reviews held ones, as [The inbox in the web UI](/docs/messaging/#the-inbox-in-the-web-ui) describes.
+With experimental [agent messaging](/docs/messaging/) on, **Webhooks** in the sidebar's **Settings** menu manages the tokens that let programs post messages to the server, as [Webhooks and machine senders](/docs/messaging/#webhooks-and-machine-senders) describes. A new token's secret shows once, in the dialog that creates it. **Inbox** in the same menu lists the messages that wait at the server and reviews held ones, as [The inbox in the web UI](/docs/messaging/#the-inbox-in-the-web-ui) describes.
 
 ### Browser notifications (experimental)
 
@@ -482,7 +482,7 @@ Subagent rows in the sidebar and **Open in Tasks** on chat cards open the same p
 
 ### Commissions (experimental)
 
-With [cross-session messaging](/docs/messaging/#commissions) on, a `commission` tool call in the chat shows a card for the commission. The card names the assignee and the machine it runs on, such as `@builder on studio`, and shows its state and the latest report or result. The **Tasks** panel adds **Remote commissions** under the session's tasks, listing every commission the session's agent requested.
+With [agent messaging](/docs/messaging/#commissions) on, a `commission` tool call in the chat shows a card for the commission. The card names the assignee and the machine it runs on, such as `@builder on studio`, and shows its state and the latest report or result. The **Tasks** panel adds **Remote commissions** under the session's tasks, listing every commission the session's agent requested.
 
 **Watch** on a card, or on a commission in the [inbox](/docs/messaging/#the-inbox-in-the-web-ui), opens a read-only view of the assignee's work. Its title reads `Remote · @assignee on <machine> · <commission id> · untrusted agent output`. The view shows the assignee's messages and tool calls as they arrive, with a line where each attempt starts and ends. It shows only the commission's part of the assignee's session. **Show whole conversation** shows the rest of that session too. The view has no composer. Closing it leaves the work running.
 

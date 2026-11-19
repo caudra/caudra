@@ -3454,8 +3454,7 @@ mod tests {
             let (mut fixture, decisions) =
                 screening_fixture(TASK_CONTROL_TOOL_NAME, FeatureMode::Enforce, Some(1.0)).await;
             if messaging {
-                fixture.ctx.config.features =
-                    FeatureFlags::NONE.with(Feature::CrossSessionMessaging);
+                fixture.ctx.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
             }
             fixture
                 .results

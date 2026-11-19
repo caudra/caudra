@@ -47,7 +47,7 @@ import { changeOf, formOf, limitsText, parseForm, type TokenForm } from "#web/we
 export const WEBHOOKS_DETAIL =
   "A webhook token lets a program, such as a CI service, post messages to this hub over HTTP. Each token reaches only the messaging names and topic patterns it lists."
 export const NO_WEBHOOKS = "This hub has no webhook tokens. Create one to let a program post messages here."
-export const MESSAGING_OFF = "This hub routes no messages, so it takes no webhooks. Turn on cross-session messaging to use them."
+export const MESSAGING_OFF = "This hub routes no messages, so it takes no webhooks. Turn on agent messaging to use them."
 export const SHOWN_ONCE = "Copy them now. The hub does not show them again, and this page discards them when you close the dialog."
 export const BEARER_USAGE = "Send the secret in an Authorization: Bearer header."
 export const SIGNED_USAGE = "Send the HMAC-SHA256 of each request body under the signing key in an X-Caudra-Signature: sha256=<hex> header."

@@ -46,7 +46,7 @@ pub(super) const FIRST_TRY_WAIT: Duration = Duration::from_secs(1);
 const MAIL_THREAD: &str = "caudra-mail";
 const MAIL_WORKERS: usize = 1;
 pub const NOT_THE_HUB: &str = "Ingress tokens live on the hub that takes the webhooks, and no Caudra server runs on this machine. Start caudra serve here, or run the command on the hub's machine";
-pub const MAIL_OFF: &str = "The Caudra server of this machine routes no mail. Set `cross_session_messaging = true` under [experimental], then restart it with caudra serve --replace";
+pub const MAIL_OFF: &str = "The Caudra server of this machine routes no mail. Set `agent_messaging = true` under [experimental], then restart it with caudra serve --replace";
 pub const NO_SUCH_TOKEN: &str =
     "The hub has no ingress token with that id. caudra message tokens list shows its tokens";
 const NO_STATUS: &str = "The hub did not send its status. Update Caudra on the hub's machine";

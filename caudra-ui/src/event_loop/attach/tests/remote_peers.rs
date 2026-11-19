@@ -135,7 +135,7 @@ impl Messaging {
         let peers = Arc::new(PeerHost::start_in(cwd.clone(), Arc::default()).unwrap());
         let (asking, asked) = flume::unbounded();
         let config = AgentConfig {
-            features: FeatureFlags::NONE.with(Feature::CrossSessionMessaging),
+            features: FeatureFlags::NONE.with(Feature::AgentMessaging),
             messaging: MessagingConfig {
                 inbound,
                 ..MessagingConfig::default()

@@ -51,10 +51,10 @@ A command with an Experiment entry exists only while that switch is on under `[e
 | `/learn` |  | Review what continual learning changed, revert it, or pause it |  |  |
 | `/tasks` | `[list\|status\|background\|cancel]` | Browse tasks and steer running subagents |  |  |
 | `/shells` |  | Browse shell commands and stop running ones |  |  |
-| `/peers` |  | Browse live local messaging peers (experimental) | Main only | `cross_session_messaging` |
-| `/messages` | `[help\|approve\|reject\|inbound]` | Review held peer messages and manage this session's inbound policy | Main only | `cross_session_messaging` |
-| `/topics` | `[help\|subscribe\|unsubscribe\|broadcast]` | Browse peer topic messages, or change this session's topic subscriptions | Main only | `cross_session_messaging` |
-| `/groups` | `[help\|join\|leave\|retry\|pause\|cancel]` | List consumer groups and this session's work, join or leave a group, or retry, pause, or cancel a work item | Main only | `cross_session_messaging` |
+| `/peers` |  | Browse live local messaging peers (experimental) | Main only | `agent_messaging` |
+| `/messages` | `[help\|approve\|reject\|inbound]` | Review held peer messages and manage this session's inbound policy | Main only | `agent_messaging` |
+| `/topics` | `[help\|subscribe\|unsubscribe\|broadcast]` | Browse peer topic messages, or change this session's topic subscriptions | Main only | `agent_messaging` |
+| `/groups` | `[help\|join\|leave\|retry\|pause\|cancel]` | List consumer groups and this session's work, join or leave a group, or retry, pause, or cancel a work item | Main only | `agent_messaging` |
 | `/workflows` |  | Browse, trust, and launch workflows | Main only | `workflows` |
 | `/workflow` | `[runs\|pause\|resume\|stop\|<name>] [args]` | Start a workflow, or list, pause, resume, and stop runs | Main only | `workflows` |
 | `/deep-research` | `<query>` | Research a question with the deep-research workflow | Main only | `workflows` |

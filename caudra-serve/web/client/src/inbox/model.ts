@@ -14,7 +14,7 @@ export const SECTIONS: { kind: ItemKind; title: string }[] = [
 export const NO_COMMISSIONS = "No agent has commissioned another yet."
 export const EMPTY_INBOX = "Nothing waits on you."
 export const NO_PAUSED_WORK = "No group work waits for you."
-export const MESSAGING_OFF = "This hub routes no messages, so it has no inbox. Turn on cross-session messaging to use it."
+export const MESSAGING_OFF = "This hub routes no messages, so it has no inbox. Turn on agent messaging to use it."
 export const HELD_DECIDED: Record<Decision, string> = { approve: "Approved.", reject: "Rejected." }
 export const COMMISSION_DECIDED: Record<CommissionAction, string> = {
   approve: "Approved. The assignee still decides whether to accept it.",

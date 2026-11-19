@@ -237,7 +237,7 @@ mod peer_tests {
             agent.peers = Some(self.sender.clone());
             agent.session_id = Some(self.sender.session_id().into());
             agent.host_cwd = None;
-            agent.config.features = FeatureFlags::NONE.with(Feature::CrossSessionMessaging);
+            agent.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
             agent.tool_filter = ToolFilter::Only(vec![SEND_NAME.into()]);
             agent.permissions = Arc::new(PermissionManager::new_nonpersistent(
                 PermissionsConfig {
@@ -441,7 +441,7 @@ mod peer_tests {
             agent.peers = Some(fixture.sender.clone());
             agent.session_id = Some(fixture.sender.session_id().into());
             agent.host_cwd = None;
-            agent.config.features = FeatureFlags::NONE.with(Feature::CrossSessionMessaging);
+            agent.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
             agent.tool_filter = ToolFilter::Only(vec![LIST_NAME.into()]);
             native::register(&agent.registry, agent.config.features).unwrap();
             agent.tools = json!([{"name": LIST_NAME, "input_schema": ListSessions.schema()}]);
