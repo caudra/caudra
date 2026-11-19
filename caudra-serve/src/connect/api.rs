@@ -135,12 +135,12 @@ async fn answer_rotation(
 
 fn sign_in_link(auth: &Auth, link: &ConnectLink, principal: &Principal) -> Option<String> {
     match auth.mint_login_code_by(principal, Instant::now()) {
-        Ok(Some(code)) => {
+        Ok(Some(minted)) => {
             tracing::info!(
                 ?principal,
                 "minted a sign-in code at the rotated connect address"
             );
-            Some(code.connect_url(link))
+            Some(minted.code.connect_url(link))
         }
         Ok(None) => {
             tracing::info!(

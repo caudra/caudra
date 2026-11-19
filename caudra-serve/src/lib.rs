@@ -11,6 +11,7 @@ mod browser;
 mod client;
 mod compression;
 mod connect;
+mod console;
 mod detect_language;
 mod devices;
 mod docs;
@@ -49,7 +50,7 @@ mod workbench;
 use std::fmt::{self, Display};
 #[cfg(unix)]
 use std::future;
-use std::io::{self, Write};
+use std::io;
 #[cfg(unix)]
 use std::mem::MaybeUninit;
 use std::net::{self, IpAddr, SocketAddr};
@@ -86,7 +87,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::{Builder, Handle, Runtime};
 #[cfg(unix)]
 use tokio::signal::unix::{Signal, SignalKind, signal};
 #[cfg(windows)]
@@ -104,8 +105,9 @@ use accounts::Accounts;
 use acp_socket::{SocketLimits, Sockets};
 #[cfg(feature = "web-ui")]
 use assets::web_ui_build;
-use auth::{Auth, Hosts, Secret};
+use auth::{Auth, Hosts, Principal, Secret};
 use connect::Connect;
+use console::print_warning;
 use devices::Devices;
 use events::EventHub;
 use holder::{PortHolder, by_holder, port_holder};
@@ -122,7 +124,7 @@ use routes::{AppState, ServerInfo};
 use take_over::TakeOvers;
 
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError, NativeJoin, NativeServing};
-pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT};
+pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT, PairingId, PairingState};
 pub use browser::over_socket_reach;
 #[cfg(debug_assertions)]
 pub use connect::{CA_FILE_VAR, RELAY_ADDRESS_VAR};
@@ -131,6 +133,7 @@ pub use connect::{
     connect_enable, connect_forget, connect_location_change, connect_rotate,
     connect_rotation_preview, connect_status,
 };
+pub use console::{ReadyScreen, erase, print_line};
 pub use events::{Activity, ListedSession, MAX_LISTED_SUBAGENTS, StatusFeed, TerminalSessions};
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]
@@ -143,6 +146,7 @@ pub use link::{
     ProcessLinkStatus, SHELL_HISTORY_LINE, grant_tui, hub_lines, hub_status, invite_node,
     node_lines, pair_hub, remove_hub, revoke_node,
 };
+pub use pairing::settled_pairing;
 pub use projects::Projects;
 pub use removals::{Holders, HostClaim, IdleClose};
 pub use roots::Roots;
@@ -406,15 +410,6 @@ pub fn pid_line(pid: u32) -> String {
     format!("{PID_LINE_PREFIX}{pid}")
 }
 
-/// Prints `line` on the terminal the server runs in, while there is one. A
-/// terminal that hung up fails every write, and the server carries on, or
-/// finishes its stop, all the same.
-pub fn print_line(line: impl Display) {
-    if let Err(error) = writeln!(io::stdout(), "{line}") {
-        tracing::debug!(%error, "terminal output lost");
-    }
-}
-
 /// What `caudra serve pair` prints when its output is no terminal, and a
 /// started server after its own link: [`PAIR_LINE`], then each link as
 /// `<interface>: <url>`.
@@ -485,14 +480,6 @@ pub fn no_pair_line(listens_beyond_loopback: bool) -> String {
     format!("{why} {REBIND_ADVICE}")
 }
 
-/// Prints a warning the user must see on the server's terminal, not only in
-/// its log.
-pub(crate) fn print_warning(line: impl Display) {
-    if let Err(error) = writeln!(io::stderr(), "{line}") {
-        tracing::debug!(%error, "terminal output lost");
-    }
-}
-
 /// A server listening on its own runtime until SIGINT, SIGTERM, SIGHUP,
 /// `POST /api/shutdown`, or drop, which all run the same stop.
 pub struct Server {
@@ -500,6 +487,7 @@ pub struct Server {
     pair_interfaces: Vec<PairInterface>,
     auth: Arc<Auth>,
     stop: CancellationToken,
+    runtime: Handle,
     thread: Option<JoinHandle<Result<(), ServeError>>>,
 }
 
@@ -643,6 +631,7 @@ impl Server {
                 links.as_ref().ok().cloned(),
                 &info,
                 Arc::clone(&projects),
+                auth.devices().changes(),
                 stop.clone(),
             );
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
@@ -727,6 +716,7 @@ impl Server {
         if let Some(instance) = &serving.claim {
             instance.publish(&url, auth.secret())?;
         }
+        let handle = runtime.handle().clone();
         let thread = thread::Builder::new()
             .name(THREAD_NAME.to_owned())
             .spawn(move || {
@@ -763,6 +753,7 @@ impl Server {
             pair_interfaces,
             auth,
             stop,
+            runtime: handle,
             thread: Some(thread),
         })
     }
@@ -782,18 +773,16 @@ impl Server {
         Ok(self
             .auth
             .mint_login_code(Instant::now())?
+            .code
             .login_url(&self.url))
     }
 
-    /// What a started server prints: [`READY_LINE`] and a link for a browser
-    /// on this machine. On an address beyond loopback, [`pair_lines`] follow
-    /// for every other interface, with a code of their own, so signing in
-    /// here spends none of them. `qr_codes` adds the QR code of the
-    /// likeliest of those links and [`PAIR_HINT`], or on loopback alone, the
-    /// code of this machine's link.
-    pub fn ready_lines(&self, qr_codes: bool) -> Result<String, ServeError> {
-        let login_url = self.login_url()?;
-        let mut lines = format!("{READY_LINE}\n{login_url}");
+    /// What a started server prints, as [`ReadyScreen`] says, with fresh
+    /// codes. On an address beyond loopback, the links for every other
+    /// interface follow this machine's.
+    pub fn ready_screen(&self, qr_codes: bool) -> Result<ReadyScreen, ServeError> {
+        let local = self.auth.mint_login_code(Instant::now())?;
+        let screen = ReadyScreen::new(local.code.login_url(&self.url), local.pairing, qr_codes);
         let others: Vec<PairInterface> = self
             .pair_interfaces
             .iter()
@@ -801,24 +790,46 @@ impl Server {
             .cloned()
             .collect();
         let Some(likeliest) = others.first() else {
-            if qr_codes && let Some(code) = qr::terminal(&login_url) {
-                lines.push_str(&format!("\n{code}"));
-            }
-            return Ok(lines);
+            return Ok(screen);
         };
-        let links = self
-            .auth
-            .mint_login_code(Instant::now())?
-            .pair_choices(&others, None);
-        lines.push_str(&format!("\n{}", pair_lines(&links)));
-        if qr_codes && let Some(code) = qr::terminal(&links[0].url) {
-            lines.push_str(&format!(
-                "\n{} ({}):\n{code}\n{PAIR_HINT}",
-                likeliest.interface,
-                likeliest.address.ip()
-            ));
+        let likeliest = format!("{} ({})", likeliest.interface, likeliest.address.ip());
+        let pair = self.auth.mint_login_code(Instant::now())?;
+        Ok(screen.with_pair_links(
+            pair.code.pair_choices(&others, None),
+            likeliest,
+            pair.pairing,
+        ))
+    }
+
+    /// Prints `screen`, and on a terminal redraws it as each of its links
+    /// signs a device in, runs out, or is spent by signing out every device.
+    pub fn show_ready(&self, screen: ReadyScreen) {
+        let pairings = screen.pairings();
+        console::show_ready(screen);
+        for pairing in pairings {
+            let auth = Arc::clone(&self.auth);
+            let stop = self.stop.clone();
+            self.runtime.spawn(async move {
+                let settled = async {
+                    loop {
+                        match auth
+                            .pairing_state(&pairing, &Principal::Cli, LOGIN_CODE_LIFETIME)
+                            .await
+                        {
+                            Some(PairingState::Pending) => {}
+                            settled => return settled,
+                        }
+                    }
+                };
+                let state = tokio::select! {
+                    () = stop.cancelled() => return,
+                    state = settled => state,
+                };
+                if let Some(state @ (PairingState::Expired | PairingState::Cancelled)) = state {
+                    console::settled(&pairing, &state);
+                }
+            });
         }
-        Ok(lines)
     }
 
     /// Blocks until a stop is requested and the server has wound down: its
@@ -2004,11 +2015,11 @@ mod tests {
     /// own link covers, with a code of their own that works too.
     #[test_case(Ipv4Addr::LOCALHOST.into() ; "loopback_bind")]
     #[test_case(Ipv4Addr::UNSPECIFIED.into() ; "wildcard_bind")]
-    fn ready_lines_add_a_pair_link_for_each_interface_but_loopback(ip: IpAddr) {
+    fn ready_screen_adds_a_pair_link_for_each_interface_but_loopback(ip: IpAddr) {
         let server = TestServer::start_bound(ip);
         let url = server.server.url();
 
-        let ready = server.server.ready_lines(false).unwrap();
+        let ready = server.server.ready_screen(false).unwrap().render();
 
         let mut lines = ready.lines();
         assert_eq!(lines.next(), Some(READY_LINE));
