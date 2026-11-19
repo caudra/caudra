@@ -444,8 +444,9 @@ fn safe_preview_value(value: &Value, safe_string: fn(&str) -> bool) -> bool {
 }
 
 impl PermissionRequest {
-    /// The targets the phone's in-app approval sheet may approve. The sheet shows the input in
-    /// full, so its string values may hold line breaks and tabs; everything else stays one line.
+    /// The targets the phone's in-app approval sheet may approve. The sheet shows the input, the
+    /// scopes and each command in a block of its own, so those may hold line breaks and tabs;
+    /// everything else stays one line.
     pub fn sheet_targets(&self) -> Option<Vec<Value>> {
         self.preview_targets(safe_multiline_text)
     }
@@ -458,13 +459,15 @@ impl PermissionRequest {
 
     /// The exact targets and access modes a small text surface can represent. Unknown resource
     /// kinds need their own rendering, notably the authority and host of remote resources.
-    fn preview_targets(&self, safe_input_string: fn(&str) -> bool) -> Option<Vec<Value>> {
+    /// `safe_block` checks the text the surface shows as a block: input string values, scopes
+    /// and command targets.
+    fn preview_targets(&self, safe_block: fn(&str) -> bool) -> Option<Vec<Value>> {
         if self.resources.is_empty()
             || !self.input.is_object()
-            || !safe_preview_value(&self.input, safe_input_string)
+            || !safe_preview_value(&self.input, safe_block)
             || !safe_preview_text(&self.tool.to_string())
             || !safe_preview_text(&self.presentation.action)
-            || self.scopes.iter().any(|s| !safe_preview_text(s))
+            || self.scopes.iter().any(|s| !safe_block(s))
             || self.mcp.is_some()
             || !self.presentation.advisories.is_empty()
         {
@@ -472,7 +475,8 @@ impl PermissionRequest {
         }
         self.resources.iter().map(|resource| {
             let access = resource.access.as_ref()?;
-            if resource.value.trim().is_empty() || !safe_preview_text(&resource.value) || !matches!(resource.kind, PermissionResourceKind::File | PermissionResourceKind::Directory | PermissionResourceKind::Url | PermissionResourceKind::Query | PermissionResourceKind::Command) { return None; }
+            let safe_target = if matches!(resource.kind, PermissionResourceKind::Command) { safe_block } else { safe_preview_text };
+            if resource.value.trim().is_empty() || !safe_target(&resource.value) || !matches!(resource.kind, PermissionResourceKind::File | PermissionResourceKind::Directory | PermissionResourceKind::Url | PermissionResourceKind::Query | PermissionResourceKind::Command) { return None; }
             let public = json!(resource);
             let attributes = public.get("attributes");
             if attributes.is_some_and(|a| !safe_preview_value(a, safe_preview_text)) { return None; }
@@ -698,41 +702,84 @@ mod preview_tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::PermissionRequest;
+    use super::{PermissionRequest, PermissionResourceKind};
 
     const CALL: &str = "call";
     const SHELL: &str = "bash";
     const PROJECT: &str = "/repo";
     const COMMAND: &str = "pwd";
+    const MULTI_LINE_COMMAND: &str = "cd src\npwd";
+    const WORKDIR: &str = "workdir";
 
-    fn shell_request(input: Value, target: &str) -> PermissionRequest {
+    fn shell_request(
+        input: Value,
+        scope: &str,
+        kind: PermissionResourceKind,
+        target: &str,
+    ) -> PermissionRequest {
         let mut request = PermissionRequest::from_legacy(
             CALL.into(),
             ToolKey::native(SHELL),
-            vec![COMMAND.into()],
+            vec![scope.into()],
             input,
             Path::new(PROJECT),
             false,
         );
+        request.resources[0].kind = kind;
         request.resources[0].value = target.into();
         request
     }
 
-    #[test_case(json!({"command": COMMAND}), COMMAND, true, true; "single_line_command")]
-    #[test_case(json!({"command": "cd src\npwd"}), COMMAND, true, false; "multi_line_command")]
-    #[test_case(json!({"command": "printf 'a\tb'"}), COMMAND, true, false; "tab_in_command")]
-    #[test_case(json!({"command": "pw\rd"}), COMMAND, false, false; "carriage_return_in_command")]
-    #[test_case(json!({"command": "pw\u{200b}d"}), COMMAND, false, false; "format_character_in_command")]
-    #[test_case(json!({"comm\nand": COMMAND}), COMMAND, false, false; "line_break_in_key")]
-    #[test_case(json!({"command": COMMAND}), "pw\nd", false, false; "line_break_in_resource_target")]
+    fn assert_previews(request: &PermissionRequest, sheet: bool, notification: bool) {
+        assert_eq!(request.sheet_targets().is_some(), sheet);
+        assert_eq!(request.notification_targets().is_some(), notification);
+    }
+
+    #[test_case(json!({"command": COMMAND}), true, true; "single_line_command")]
+    #[test_case(json!({"command": MULTI_LINE_COMMAND}), true, false; "multi_line_command")]
+    #[test_case(json!({"command": "printf 'a\tb'"}), true, false; "tab_in_command")]
+    #[test_case(json!({"command": "pw\rd"}), false, false; "carriage_return_in_command")]
+    #[test_case(json!({"command": "pw\u{200b}d"}), false, false; "format_character_in_command")]
+    #[test_case(json!({"comm\nand": COMMAND}), false, false; "line_break_in_key")]
     fn only_the_sheet_shows_line_breaks_and_tabs_in_input_values(
         input: Value,
+        sheet: bool,
+        notification: bool,
+    ) {
+        let request = shell_request(input, COMMAND, PermissionResourceKind::Command, COMMAND);
+        assert_previews(&request, sheet, notification);
+    }
+
+    #[test_case(COMMAND, PermissionResourceKind::Command, MULTI_LINE_COMMAND, true, false; "multi_line_command_target")]
+    #[test_case(COMMAND, PermissionResourceKind::Command, "printf 'a\tb'", true, false; "tab_in_command_target")]
+    #[test_case(COMMAND, PermissionResourceKind::Command, "pw\rd", false, false; "carriage_return_in_command_target")]
+    #[test_case(COMMAND, PermissionResourceKind::Command, "pw\u{200b}d", false, false; "format_character_in_command_target")]
+    #[test_case(COMMAND, PermissionResourceKind::File, "src/main.rs", true, true; "single_line_file_target")]
+    #[test_case(COMMAND, PermissionResourceKind::File, "src\nmain.rs", false, false; "multi_line_file_target")]
+    #[test_case(MULTI_LINE_COMMAND, PermissionResourceKind::Command, COMMAND, true, false; "multi_line_scope")]
+    #[test_case("pw\rd", PermissionResourceKind::Command, COMMAND, false, false; "carriage_return_in_scope")]
+    fn only_the_sheet_shows_line_breaks_and_tabs_in_commands_and_scopes(
+        scope: &str,
+        kind: PermissionResourceKind,
         target: &str,
         sheet: bool,
         notification: bool,
     ) {
-        let request = shell_request(input, target);
-        assert_eq!(request.sheet_targets().is_some(), sheet);
-        assert_eq!(request.notification_targets().is_some(), notification);
+        let request = shell_request(json!({"command": COMMAND}), scope, kind, target);
+        assert_previews(&request, sheet, notification);
+    }
+
+    #[test]
+    fn command_attributes_stay_one_line() {
+        let mut request = shell_request(
+            json!({"command": COMMAND}),
+            COMMAND,
+            PermissionResourceKind::Command,
+            COMMAND,
+        );
+        request.resources[0]
+            .attributes
+            .insert(WORKDIR.into(), "/repo\nsrc".into());
+        assert_previews(&request, false, false);
     }
 }

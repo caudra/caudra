@@ -82,7 +82,7 @@ function Action({ action }: { action: PermissionAction }) {
  * a call shown whole may be allowed, and a lasting grant waits for a second press. */
 export function PermissionCard({ ask, answer, asker }: { ask: PermissionAsk; answer: Answer; asker: string }) {
   const [confirm, setConfirm] = useState<{ ask: PermissionAsk; option: PermissionOption } | null>(null)
-  const { faithful, title, target, action, input, notes } = useMemo(() => permissionReview(ask), [ask])
+  const { faithful, title, targets, action, input, notes } = useMemo(() => permissionReview(ask), [ask])
   const once = ask.options.find((option) => option.kind === "allow_once")
   const deny = ask.options.find((option) => option.kind === "reject_once")
   const select = (option: PermissionOption) => answer(ask.requestId, { outcome: { outcome: "selected", optionId: option.optionId } })
@@ -97,7 +97,12 @@ export function PermissionCard({ ask, answer, asker }: { ask: PermissionAsk; ans
         <Block clipped={input} testID="permission-input" />
       </>}
       {notes && <Block clipped={notes} testID="permission-notes" />}
-      <Text selectable className="text-foreground">{target.shown}</Text>
+      {targets.map(({ heading, target }, index) => (
+        <View key={index} className="gap-1">
+          <Text selectable className="text-sm text-muted-foreground">{heading}</Text>
+          <Block clipped={target} testID="permission-target" />
+        </View>
+      ))}
       <Text testID="permission-lifetime" className="text-sm text-muted-foreground">{faithful ? THIS_CALL_ONLY : REVIEW_ON_COMPUTER}</Text>
       <ErrorText text={ask.policyDenied} />
       <Buttons>

@@ -10,6 +10,7 @@ const THIS_CALL_ONLY = "This decision applies to this call only."
 const REVIEW_ON_COMPUTER = "Review on the computer to allow this call."
 const LONG_COMMAND = `printf '%s\\n' ${"word ".repeat(400)}&& echo done`
 const EXTRA_LINES = 30
+const HEREDOC = "cat <<'EOF' > notes.txt\n\tfirst\nEOF"
 
 const ask: PermissionAsk = {
   kind: "permission", requestId: 12,
@@ -92,8 +93,37 @@ test("a long diff is capped with a note and can only be denied", async () => {
   expect(answer).toHaveBeenCalledWith(12, { outcome: { outcome: "cancelled" } })
 })
 
+function withTargets(permissionTargets: unknown[]): PermissionAsk {
+  return { ...ask, toolCall: { ...ask.toolCall, _meta: { caudra: { permissionTool: "shell", permissionTargets } } } }
+}
+
+function targetBlocks(): string[] {
+  return screen.getAllByTestId("permission-target").map((block) => block.props.children)
+}
+
+test("each target shows in a block of its own, a command over several lines whole", async () => {
+  await show(withTargets([
+    { access: "execute", kind: "command", target: HEREDOC, attributes: { workdir: "/repo" } },
+    { access: "write", kind: "file", target: "/repo/notes.txt" },
+  ]))
+  expect(targetBlocks()).toEqual([HEREDOC, "/repo/notes.txt"])
+  expect(screen.getByText('execute command {"workdir":"/repo"}')).toBeTruthy()
+  expect(screen.getByText("write file")).toBeTruthy()
+  expect(screen.getByText("Allow once")).toBeTruthy()
+})
+
+test("a command target past a page is capped with a note and can only be denied", async () => {
+  const target = Array.from({ length: SHOWN_LINES + EXTRA_LINES }, (_, index) => `echo ${index}`).join("\n")
+  await show(withTargets([{ access: "execute", kind: "command", target }]))
+  expect(screen.getByTestId("permission-cut").props.children).toBe(cutNote(EXTRA_LINES, false))
+  expect(screen.getByText(REVIEW_ON_COMPUTER)).toBeTruthy()
+  expect(screen.queryByText("Allow once")).toBeNull()
+})
+
 test.each([
   { ...ask, replaced: true },
+  withTargets([{ access: "write", kind: "file", target: "/repo/a\nb.txt" }]),
+  withTargets([{ access: "execute", kind: "command", target: "pw\rd" }]),
   { ...ask, toolCall: { ...ask.toolCall, _meta: {} } },
   withInput({ command: "pwd\u200b" }),
   withInput(["opaque"], "mystery"),

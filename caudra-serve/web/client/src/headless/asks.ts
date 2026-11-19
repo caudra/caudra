@@ -39,12 +39,20 @@ export function safePreview(value: unknown): boolean {
   return !value || typeof value !== "object" || Object.entries(value).every(([key, item]) => safePreview(key) && safePreview(item))
 }
 
-function targetRow(value: unknown): string | null {
-  if (!value || typeof value !== "object" || !safePreview(value)) return null
-  const row = value as Record<string, unknown>
-  if (typeof row.access !== "string" || !ACCESS.has(row.access) || typeof row.kind !== "string" || !TARGET_KIND.has(row.kind) || typeof row.target !== "string" || !row.target.trim()) return null
+/** One target the call reaches: how and what kind, with its attributes, then
+ * the target itself, which a command may spread over lines. */
+export interface PermissionTarget {
+  heading: string
+  target: Clipped<string>
+}
+
+function targetOf(value: unknown): PermissionTarget | null {
+  if (!value || typeof value !== "object") return null
+  const { target, ...row } = value as Record<string, unknown>
+  if (!safePreview(row) || typeof row.access !== "string" || !ACCESS.has(row.access) || typeof row.kind !== "string" || !TARGET_KIND.has(row.kind)) return null
+  if (typeof target !== "string" || !target.trim() || !(row.kind === "command" ? safeBlock(target) : safePreview(target))) return null
   if (row.attributes != null && (typeof row.attributes !== "object" || Array.isArray(row.attributes) || !Object.values(row.attributes).every((a) => typeof a === "string"))) return null
-  return `${row.access} ${row.kind}: ${row.target}${row.attributes ? ` ${JSON.stringify(row.attributes)}` : ""}`
+  return { heading: `${row.access} ${row.kind}${row.attributes ? ` ${JSON.stringify(row.attributes)}` : ""}`, target: clipText(target, 1) }
 }
 
 /** Whether `text` reads as it is in a block that keeps its line breaks and tabs. */
@@ -97,8 +105,8 @@ export function cutNote(hidden: number, uncounted: boolean): string {
 export function permissionReview({ toolCall, replaced, options }: PermissionAsk) {
   const meta = toolCall._meta?.caudra
   const rows = meta && typeof meta === "object" && "permissionTargets" in meta ? meta.permissionTargets : null
-  const targets = Array.isArray(rows) ? rows.map(targetRow) : []
-  const target = targets.length && targets.every(Boolean) ? targets.join("\n") : ""
+  const read = Array.isArray(rows) ? rows.map(targetOf) : []
+  const targets = read.every((target): target is PermissionTarget => target !== null) ? read : []
   const tool = meta && typeof meta === "object" && "permissionTool" in meta ? meta.permissionTool : null
   const title = typeof tool === "string" && tool.trim() && safePreview(tool) && toolCall.title && safePreview(toolCall.title) ? `${tool}: ${toolCall.title}` : ""
   const raw = toolCall.rawInput
@@ -110,17 +118,16 @@ export function permissionReview({ toolCall, replaced, options }: PermissionAsk)
   const action = found?.action ?? null
   const notes = notesOf(toolCall.content)
   const clippedNotes = notes ? clipText(notes, 1) : null
-  const clippedTarget = clipText(target, 1)
   const complete =
     restShown &&
     (action !== null || input !== null) &&
     notes !== null &&
-    uncut(clippedTarget) &&
+    targets.every(({ target }) => uncut(target)) &&
     uncut(input) &&
     uncut(clippedNotes) &&
     uncut(action?.kind === "command" ? action.command : (action?.lines ?? null))
-  const faithful = !replaced && !!title && !!target && complete && options.every((o) => safePreview(o.name))
-  return { faithful, title, target: clippedTarget, action, input, notes: clippedNotes }
+  const faithful = !replaced && !!title && targets.length > 0 && complete && options.every((o) => safePreview(o.name))
+  return { faithful, title, targets, action, input, notes: clippedNotes }
 }
 
 export function rejects(kind: PermissionOptionKind): boolean {
