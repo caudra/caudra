@@ -1,8 +1,9 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
+import { z } from "zod"
 import { NEWER_SERVER } from "@/acp/composer"
 import type { QueuedDelivery } from "@/acp/controls"
 import { describeMarks, type Mark, type ShotElement } from "@/annotate/marks"
-import { expandedText, renumbered, withoutExpanded, type Paste } from "@/composer/pastes"
+import { expandedText, foldRanges, renumbered, withoutExpanded, type Paste, type TextRange } from "@/composer/pastes"
 import { within } from "@/lib/paths"
 import { randomId } from "@/lib/random-id"
 
@@ -27,6 +28,8 @@ export const MAX_CONTEXT_TOTAL_BYTES = 64 * 1024
 export const CONTEXT_TOO_LARGE = "Each quote must be 16 KiB or smaller. Select less text."
 export const CONTEXTS_TOO_LARGE = "Keep quotes under 64 KiB in total. Remove one first."
 const CONTEXT_SCHEME = "context:"
+const wireRangeSchema = z.object({ start: z.number().int().nonnegative(), end: z.number().int().nonnegative() })
+const pasteMetaSchema = z.object({ caudra: z.object({ pasteRanges: z.array(z.unknown()) }) })
 export const WITH_MARKS = ", with marks"
 const ATTACHMENT_LABELS: Record<Attachment["kind"], string> = {
   image: "Image",
@@ -152,9 +155,9 @@ export function marksText(image: ImageAttachment): string | null {
 }
 
 export function promptBlocks(draft: Draft): ContentBlock[] {
-  const { text } = expandedText(draft)
+  const { text, ranges } = expandedText(draft)
   return [
-    ...(text.trim() ? [{ type: "text" as const, text }] : []),
+    ...(text.trim() ? [{ type: "text" as const, text, ...(ranges.length && { _meta: { caudra: { pasteRanges: ranges } } }) }] : []),
     ...draft.attachments.flatMap((attachment): ContentBlock[] => {
       switch (attachment.kind) {
         case "resource":
@@ -286,13 +289,33 @@ export function worktreeFileMention(cwd: string, root: string, path: string): At
   return path.startsWith(prefix) ? fileMention(cwd, path.slice(prefix.length)) : null
 }
 
+/** The folds a text block's `_meta.caudra.pasteRanges` names, moved by
+ * `base`. A range that is not two whole offsets, or that splits a surrogate
+ * pair, is dropped. */
+function blockPasteRanges(block: Extract<ContentBlock, { type: "text" }>, base: number): TextRange[] {
+  const entries = pasteMetaSchema.safeParse(block._meta).data?.caudra.pasteRanges ?? []
+  return entries.flatMap((entry) => {
+    const range = wireRangeSchema.safeParse(entry).data
+    return range && !splitsPair(block.text, range.start) && !splitsPair(block.text, range.end)
+      ? [{ start: base + range.start, end: base + range.end }]
+      : []
+  })
+}
+
+function splitsPair(text: string, offset: number): boolean {
+  return /[\uD800-\uDBFF]/.test(text.charAt(offset - 1)) && /[\uDC00-\uDFFF]/.test(text.charAt(offset))
+}
+
 export function draftFromBlocks(blocks: ContentBlock[]): Draft {
-  const text: string[] = []
+  let text: string | null = null
+  const ranges: TextRange[] = []
   const attachments: Attachment[] = []
   for (const block of blocks) {
     const id = randomId()
-    if (block.type === "text") text.push(block.text)
-    else if (block.type === "image")
+    if (block.type === "text") {
+      ranges.push(...blockPasteRanges(block, text === null ? 0 : text.length + DRAFT_JOINER.length))
+      text = text === null ? block.text : `${text}${DRAFT_JOINER}${block.text}`
+    } else if (block.type === "image")
       attachments.push({
         id,
         kind: "image",
@@ -317,7 +340,7 @@ export function draftFromBlocks(blocks: ContentBlock[]): Draft {
       attachments.push({ id, kind: "resource", name, size, block })
     }
   }
-  return { text: text.join("\n"), attachments }
+  return { ...foldRanges(text ?? "", ranges), attachments }
 }
 
 function resourceName(uri: string): string {

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef } from "react"
 import { toast } from "sonner"
 
 import { BTW_NEW_THREAD_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
@@ -11,12 +11,15 @@ import {
   type BtwExchange,
   type BtwStep
 } from "@/btw/reducer"
+import { EMPTY_DRAFT } from "@/composer/draft"
+import { expandedText } from "@/composer/pastes"
 import { Markdown } from "#web/chat/markdown"
 import { Thinking } from "#web/chat/thinking"
 import { SidePanel, SidePanelBody, SidePanelFooter } from "#web/components/side-panel"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { Textarea } from "#web/components/ui/textarea"
+import { Highlights, useChipField, useLocalDraft, withChips } from "#web/composer/chip-field"
 import { useClickOutside } from "#web/hooks/use-click-outside"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { chatOpenFor, sessionFeatures, useApp } from "@/store"
@@ -112,10 +115,12 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const ready = useApp(
     (state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready"
   )
-  const [question, setQuestion] = useState("")
+  const [draft, current, setDraft] = useLocalDraft()
   const panel = useRef<HTMLElement>(null)
   const log = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
+  const backdrop = useRef<HTMLDivElement>(null)
+  const chips = useChipField({ scope: sessionId, field: input, backdrop, draft, current, setDraft })
   const opener = useRef<HTMLElement | null>(null)
   const following = useRef(true)
   const running = btwRunning(thread)
@@ -131,7 +136,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
     if (following.current && log.current) log.current.scrollTop = log.current.scrollHeight
   }, [thread, open])
 
-  useClickOutside(panel, () => setBtwOpen(null))
+  useClickOutside(panel, () => setBtwOpen(null), () => chips.editing)
 
   if (!open) return null
 
@@ -141,9 +146,9 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   }
 
   function ask() {
-    const text = question.trim()
+    const text = expandedText(current()).text.trim()
     if (!ready || running || !text) return
-    setQuestion("")
+    setDraft(EMPTY_DRAFT)
     following.current = true
     if (about !== undefined) void askBtw(sessionId, text, about.taskId, about.context)
     else void askBtw(sessionId, text, native ? followed?.taskId : undefined)
@@ -189,22 +194,42 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
             ask()
           }}
         >
-          <Textarea
-            ref={input}
-            value={question}
-            onChange={(event) => setQuestion(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                event.preventDefault()
-                ask()
-              }
-            }}
-            placeholder={about === undefined ? "Ask about this conversation" : ASK_ABOUT_FORM}
-            aria-label="Side question"
-            className="max-h-40 text-base md:text-sm"
-            data-testid="btw-input"
-          />
-          {running && question.trim() && (
+          <div className="composer-field rounded-lg border border-input">
+            <Highlights ref={backdrop} text={draft.text} tokens={withChips(draft, [])} caret={chips.caret} />
+            <Textarea
+              ref={input}
+              dir="auto"
+              value={draft.text}
+              onChange={(event) => setDraft({ ...current(), text: event.target.value })}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || chips.onKeyDown(event)) return
+                if (event.key === "Enter" && !event.shiftKey) {
+                  event.preventDefault()
+                  ask()
+                }
+              }}
+              onSelect={chips.onSelect}
+              onPointerDown={chips.onPointerDown}
+              onBlur={chips.onBlur}
+              onPaste={chips.onPaste}
+              onCopy={chips.onCopy}
+              onCut={chips.onCut}
+              onScroll={chips.onScroll}
+              onCompositionStart={(event) => {
+                event.currentTarget.dataset.composing = ""
+              }}
+              onCompositionEnd={(event) => {
+                delete event.currentTarget.dataset.composing
+              }}
+              placeholder={about === undefined ? "Ask about this conversation" : ASK_ABOUT_FORM}
+              aria-label="Side question"
+              className="composer-input border-0 bg-transparent p-1 shadow-none"
+              data-testid="btw-input"
+            />
+            {chips.nodes}
+          </div>
+          {chips.editor}
+          {running && draft.text.trim() && (
             <p className="text-xs text-muted-foreground" role="status" data-testid="btw-busy">
               {BTW_STILL_ANSWERING}
             </p>
@@ -242,7 +267,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
               type="submit"
               className="min-h-11"
               data-keeps-keyboard
-              disabled={!ready || running || !question.trim()}
+              disabled={!ready || running || !draft.text.trim()}
             >
               Ask
             </Button>

@@ -1,12 +1,15 @@
-import { test, expect, type Locator } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { ACTION_LABELS, ROW_MENU_LABEL } from "../client/src/composer/lanes"
 import { pasteLabel } from "../client/src/composer/pastes"
+import { NEXT_LABEL } from "../client/src/composer/send-keys"
 import { startSession } from "./actions"
-import { UNSCRIPTED_REPLY } from "./model"
+import { HOLD_PROMPT, HOLD_STATUS, UNSCRIPTED_REPLY } from "./model"
+import { trayRows } from "./queue"
 
 const BEFORE = "Summarize "
 const AFTER = " for the release notes."
@@ -15,6 +18,9 @@ const EDITED = "first edited line\nsecond edited line"
 const FIRST = pasteLabel({ id: 1, text: PASTED })
 const SECOND = pasteLabel({ id: 2, text: EDITED })
 const EXPANDED = `${BEFORE}${PASTED}${AFTER}`
+const SENT_BLOCK = { type: "text", text: EXPANDED, _meta: { caudra: { pasteRanges: [{ start: BEFORE.length, end: BEFORE.length + PASTED.length }] } } }
+
+type SentPrompt = { prompt: { type: string; text?: string }[] }
 
 /** Pastes `text` into `input` through a clipboard event, as a paste from the system clipboard arrives. */
 async function pasteText(input: Locator, text: string) {
@@ -29,13 +35,14 @@ async function caretAt(input: Locator, offset: number) {
   await input.evaluate((element: HTMLTextAreaElement, offset) => element.setSelectionRange(offset, offset), offset)
 }
 
-test("a multi-line paste folds into a chip that edits, undoes, survives a reload and sends expanded", async ({ page }, info) => {
-  test.setTimeout(120_000)
+/** Signs in, starts a session in a fresh project named after `name`, and
+ * returns the runtime and the `session/prompt` params the page sends. */
+async function opened(page: Page, name: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
-  const project = join(runtime.project, `composer-pastes-${info.project.name}`)
+  const project = join(runtime.project, name)
   await mkdir(project, { recursive: true })
   await promisify(execFile)("git", ["init", "-b", "composer-pastes"], { cwd: project, env: runtime.env })
-  const prompts: { prompt: { type: string; text?: string }[] }[] = []
+  const prompts: SentPrompt[] = []
   page.on("websocket", (socket) =>
     socket.on("framesent", ({ payload }) => {
       const frame = JSON.parse(payload.toString())
@@ -45,6 +52,12 @@ test("a multi-line paste folds into a chip that edits, undoes, survives a reload
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await startSession(page, project)
+  return { runtime, prompts }
+}
+
+test("a multi-line paste folds into a chip that edits, undoes, survives a reload and sends expanded", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const { prompts } = await opened(page, `composer-pastes-${info.project.name}`)
   const input = page.getByTestId("prompt")
 
   await input.fill(`${BEFORE}${AFTER}`)
@@ -82,7 +95,39 @@ test("a multi-line paste folds into a chip that edits, undoes, survives a reload
   await caretAt(input, `${BEFORE}${FIRST}${AFTER}`.length)
   await input.press("Enter")
   await expect(page.getByText(UNSCRIPTED_REPLY).last()).toBeVisible()
-  expect(prompts.at(-1)?.prompt).toEqual([{ type: "text", text: EXPANDED }])
+  expect(prompts.at(-1)?.prompt).toEqual([SENT_BLOCK])
   await expect(page.getByTestId("chat").getByText(PASTED.split("\n")[0]).first()).toBeVisible()
+  await expect(page.getByTestId("chat").getByText(FIRST)).toHaveCount(0)
+})
+
+test("a prompt queued with a chip opens for editing with the chip back", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const { runtime, prompts } = await opened(page, `composer-pastes-queue-${info.project.name}`)
+  const input = page.getByTestId("prompt")
+  await input.fill(HOLD_PROMPT)
+  await input.press("Enter")
+  await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
+  await expect(page.getByTestId("send")).toHaveText(NEXT_LABEL)
+
+  await input.fill(`${BEFORE}${AFTER}`)
+  await caretAt(input, BEFORE.length)
+  await pasteText(input, PASTED)
+  await expect(input).toHaveValue(`${BEFORE}${FIRST}${AFTER}`)
+  await input.press("Enter")
+  await expect(input).toHaveValue("")
+  await expect.poll(() => prompts.at(-1)?.prompt).toEqual([SENT_BLOCK])
+
+  const rows = await trayRows(page, info.project.name === "phone")
+  await expect(rows).toHaveCount(1)
+  await rows.first().getByRole("button", { name: ROW_MENU_LABEL, exact: true }).click()
+  await page.getByRole("menuitem", { name: ACTION_LABELS.edit, exact: true }).click()
+  await expect(page.getByTestId("queue-editing")).toBeVisible()
+  await expect(input).toHaveValue(`${BEFORE}${FIRST}${AFTER}`)
+  await expect(page.getByRole("button", { name: "Edit pasted text, 3 lines", exact: true })).toBeAttached()
+
+  await page.getByTestId("queue-edit-save").click()
+  await expect(page.getByTestId("queue-editing")).toHaveCount(0)
+  await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
+  await expect(page.getByTestId("user-message").filter({ hasText: PASTED.split("\n")[0] })).toBeVisible()
   await expect(page.getByTestId("chat").getByText(FIRST)).toHaveCount(0)
 })

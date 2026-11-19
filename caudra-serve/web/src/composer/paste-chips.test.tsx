@@ -1,17 +1,17 @@
 import { afterEach, expect, test } from "bun:test"
-import { EditorView } from "@codemirror/view"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { LARGE_PASTE_BYTES, type Draft } from "@/composer/draft"
 import { expandedText, pasteLabel, type Paste } from "@/composer/pastes"
 import { TooltipProvider } from "#web/components/ui/tooltip"
-import { Composer, foldedText } from "#web/composer/composer"
-import { PASTE_EDITOR_LABEL } from "#web/composer/paste-editor-body"
+import { foldedText } from "#web/composer/chip-field"
+import { Composer } from "#web/composer/composer"
 import { DISCARD, DISCARD_QUESTION, INSERT_AS_TEXT, REMOVE, SAVE } from "#web/composer/paste-editor-dialog"
 import { snapSelection } from "#web/composer/paste-field"
 import { StoreContext, type AppStore } from "@/store"
 import { listing, opened, SESSION, type OwnerAgent } from "#web/test/owner-agent"
+import { clickButton, key, openChip, paste, pasteEditor, settled, typeInEditor } from "#web/test/paste-chips"
 
 const PROMPT = "session/prompt"
 const BEFORE = "Read "
@@ -19,7 +19,6 @@ const LOG: Paste = { id: 1, text: "one\ntwo\nthree" }
 const LABEL = pasteLabel(LOG)
 const CHIPPED: Draft = { text: `${BEFORE}${LABEL}`, attachments: [], pastes: [LOG] }
 const EDITED = "one\ntwo"
-const SETTLE_TIMEOUT_MS = 5_000
 const roots: Root[] = []
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -51,47 +50,11 @@ async function composer(draft: Draft = { text: "", attachments: [] }): Promise<[
 
 const draftOf = (store: AppStore) => store.getState().drafts[SESSION]
 
-function paste(input: HTMLTextAreaElement, text: string) {
-  const data = new DataTransfer()
-  data.setData("text/plain", text)
-  act(() => void input.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true })))
-}
-
-function key(input: HTMLTextAreaElement, name: string, init: KeyboardEventInit = {}) {
-  act(() => void input.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true, ...init })))
-}
-
 function caretAt(input: HTMLTextAreaElement, offset: number) {
   input.setSelectionRange(offset, offset)
 }
 
-/** Waits for `check`, letting React apply what each tick brings, since
- * updates that land inside one `act` wait for it to end. */
-async function settled(check: () => boolean) {
-  const deadline = Date.now() + SETTLE_TIMEOUT_MS
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error("timed out")
-    await act(() => new Promise((resolve) => setTimeout(resolve, 0)))
-  }
-}
-
-const editor = () => document.querySelector('[data-testid="paste-editor"]')
-
-async function openEditor(input: HTMLTextAreaElement) {
-  caretAt(input, BEFORE.length)
-  key(input, "Enter")
-  await settled(() => document.querySelector(`[aria-label="${PASTE_EDITOR_LABEL}"]`) !== null)
-}
-
-function typeInEditor(text: string) {
-  const view = EditorView.findFromDOM(document.querySelector<HTMLElement>(`[aria-label="${PASTE_EDITOR_LABEL}"]`)!)!
-  act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } }))
-}
-
-function click(label: string) {
-  const button = [...document.querySelectorAll("button")].find((found) => found.textContent === label)!
-  act(() => button.click())
-}
+const openEditor = (input: HTMLTextAreaElement) => openChip(input, BEFORE.length)
 
 test.each([
   ["three lines fold into a chip", "a\nb\nc", true],
@@ -122,7 +85,7 @@ test("Enter on the chip the caret starts opens the editor and sends nothing", as
 
   await openEditor(input)
 
-  expect(editor()).not.toBeNull()
+  expect(pasteEditor()).not.toBeNull()
   expect(agent.requests(PROMPT)).toEqual([])
 })
 
@@ -147,7 +110,7 @@ test("keys mid-composition leave chips alone", async () => {
   key(input, "Enter", { isComposing: true })
 
   expect(draftOf(store).text).toBe(CHIPPED.text)
-  expect(editor()).toBeNull()
+  expect(pasteEditor()).toBeNull()
 })
 
 test("a caret mid-composition inside a label stays where the IME put it", () => {
@@ -185,8 +148,8 @@ test("Escape on edited text asks first, and Discard leaves the chip as it was", 
 
   act(() => void document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })))
   const asked = document.querySelector('[data-testid="paste-discard"]')?.textContent
-  click(DISCARD)
-  await settled(() => editor() === null)
+  clickButton(DISCARD)
+  await settled(() => pasteEditor() === null)
 
   expect(asked).toContain(DISCARD_QUESTION)
   expect(draftOf(store)).toEqual(CHIPPED)
@@ -201,8 +164,8 @@ test.each([
   await openEditor(input)
   typeInEditor(EDITED)
 
-  click(action)
-  await settled(() => editor() === null && draftOf(store).text !== CHIPPED.text)
+  clickButton(action)
+  await settled(() => pasteEditor() === null && draftOf(store).text !== CHIPPED.text)
 
   expect(draftOf(store).text).toBe(text)
   expect(expandedText(draftOf(store)).text).toBe(sent)

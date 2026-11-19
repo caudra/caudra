@@ -17,7 +17,7 @@ import {
 } from "@/acp/controls"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
-import { draftFromBlocks, type Draft } from "@/composer/draft"
+import { draftFromBlocks, promptBlocks, type Draft } from "@/composer/draft"
 import type { AskDraft } from "@/chat/question"
 import { childOf, type ChatTarget } from "@/chat/reveal"
 import type { ChatSession, RequestId, TakeOverWhen } from "@/chat/types"
@@ -384,7 +384,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         runtime.request((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(instance === undefined ? {} : { instance }) })),
       send: (sessionId, text, draft) => {
         if (!takes(sessionId)) return false
-        return dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, content: [{ type: "text", text }], ...(draft === undefined ? {} : { draft }) })
+        return dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, ...(draft === undefined ? { content: [{ type: "text", text }] } : { content: promptBlocks(draft), draft }) })
       },
       sendContent: (sessionId, text, content, draft) => {
         if (!takes(sessionId) || (ready(sessionId) !== null && !chatOpenFor(get(), sessionId))) return false

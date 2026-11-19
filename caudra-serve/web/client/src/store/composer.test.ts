@@ -388,11 +388,12 @@ test("pastes count toward a saved draft's text budget", () => {
   expect(fixture(saved).store.getState().drafts[SESSION]).toBeUndefined()
 })
 
-test("a draft with chips sends and remembers its expanded text", async () => {
+test("a draft with chips sends its expanded text with where each chip lies, and remembers the text", async () => {
   const { store, prompts } = fixture()
   await store.getState().newSession("/project")
   expect(store.getState().submitDraft(SESSION, CHIPPED, "queue")).toBe(true)
   await settled()
-  expect(prompts()[0].params.prompt).toEqual([{ type: "text", text: EXPANDED }])
+  const pasteRanges = [{ start: FIRST.length + 1, end: EXPANDED.length }]
+  expect(prompts()[0].params.prompt).toEqual([{ type: "text", text: EXPANDED, _meta: { caudra: { pasteRanges } } }])
   expect(store.getState().promptHistory[SESSION]).toEqual([EXPANDED])
 })

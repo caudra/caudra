@@ -25,6 +25,7 @@ import {
   type OwnerQueueItem,
 } from "@/acp/controls"
 import { MOVE_CHAIN_LIMIT, type QueueMove } from "@/composer/lanes"
+import { pasteLabel } from "@/composer/pastes"
 import { controlsOf, NO_CONTROLS, noticeOf, sessionFeatures, shownQueue, type QueueNotice } from "@/store"
 import { ADDED_TO_STASH } from "@/store/composer"
 import { adoptedListing, FEATURES, listing, notices, opened, OwnerAgent, PHONE, REVISION, SESSION, placing, until } from "#web/test/owner-agent"
@@ -39,6 +40,7 @@ const CONNECTION_LOST = -32000
 const CONNECTION_LOST_TEXT = "The connection to the owner closed."
 const QUEUED_TEXT = "then rename baz"
 const EDITED_TEXT = "then rename qux"
+const PASTED_LOG = "error: first\nerror: second\nerror: third"
 const TAKEN_OVER_ID = 9
 const EDITING_FEATURES = [...FEATURES, QUEUE_PLACE_FEATURE, QUEUE_CONTENT_FEATURE]
 const PLACE_FIRST: QueueMove = { kind: "place", id: 2, before: 1 }
@@ -276,6 +278,21 @@ test.each([
   ])
   expect(controlsOf(store.getState(), SESSION).queueEdit).toBeNull()
   expect(store.getState().drafts[SESSION]).toEqual(draft(HALF_WRITTEN))
+})
+
+test("a queued prompt with a folded paste opens for editing with its chip, and saving sends the fold back", async () => {
+  const pasted = `${QUEUED_TEXT}\n${PASTED_LOG}`
+  const folds = { caudra: { pasteRanges: [{ start: QUEUED_TEXT.length + 1, end: pasted.length }] } }
+  const [store, agent] = await queued(EDITING_FEATURES, twoWaiting(REVISION, [entry(1, QUEUED_TEXT)]))
+  agent.answers[QUEUE_GET] = { prompt: [{ type: "text", text: pasted, _meta: folds }] }
+
+  await store.getState().editQueued(SESSION, 1)
+  const editing = store.getState().drafts[SESSION]!
+  agent.answers[QUEUE_EDIT] = { outcome: { status: "applied" }, queue: twoWaiting(REVISION + 1) }
+  await store.getState().saveQueueEdit(SESSION)
+
+  expect(editing).toMatchObject({ text: `${QUEUED_TEXT}\n${pasteLabel({ id: 1, text: PASTED_LOG })}`, pastes: [{ id: 1, text: PASTED_LOG }] })
+  expect(agent.requests(QUEUE_EDIT)).toMatchObject([{ prompt: [{ type: "text", text: pasted, _meta: folds }] }])
 })
 
 test("context added from outside while a queued prompt is open goes to the draft its edit set aside, and says so", async () => {

@@ -9,7 +9,12 @@ import BtwPanel, { ASK_ABOUT_FORM } from "#web/btw/panel"
 import { BTW_STILL_ANSWERING, EMPTY_THREAD, reduceBtw } from "@/btw/reducer"
 import { emptySession } from "@/chat/reducer"
 import type { Ask } from "@/chat/types"
+import type { Draft } from "@/composer/draft"
+import { pasteLabel } from "@/composer/pastes"
+import { TooltipProvider } from "#web/components/ui/tooltip"
+import { SAVE } from "#web/composer/paste-editor-dialog"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
+import { clickButton, openChip, paste, pasteEditor, settled, typeInEditor } from "#web/test/paste-chips"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -87,7 +92,9 @@ function render(store: AppStore): HTMLElement {
   act(() =>
     root.render(
       <StoreContext.Provider value={store}>
-        <BtwPanel sessionId={SESSION} />
+        <TooltipProvider>
+          <BtwPanel sessionId={SESSION} />
+        </TooltipProvider>
       </StoreContext.Provider>
     )
   )
@@ -150,4 +157,46 @@ test.each([
 
   const buttons = [...container.querySelectorAll("button")].map((button) => button.textContent)
   expect(buttons.includes(NEW_THREAD)).toBe(offered)
+})
+
+const PASTED = "first line\nsecond line\nthird line"
+const EDITED_PASTE = "first line\nsecond line"
+const MAIN: Draft = { text: pasteLabel({ id: 1, text: PASTED }), attachments: [], pastes: [{ id: 1, text: PASTED }] }
+
+/** The side panel of an idle session, ready to ask, with `MAIN` waiting in the main composer. */
+function idle(askBtw: AppState["askBtw"]): [AppStore, HTMLTextAreaElement] {
+  const store = answering(askBtw)
+  act(() => {
+    store.getState().receiveBtw(SESSION, { type: "ended", ended: ANSWERED })
+    store.getState().setDraft(SESSION, MAIN)
+  })
+  return [store, render(store).querySelector<HTMLTextAreaElement>(INPUT)!]
+}
+
+test("a long paste folds into a chip in the side question, which asks with the text expanded", () => {
+  const askBtw = mock(async (_sessionId: string, _question: string, _taskId?: string, _about?: string) => undefined)
+  const [, input] = idle(askBtw)
+
+  paste(input, PASTED)
+  const folded = input.value
+  act(() => void input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })))
+
+  expect(folded).toBe(pasteLabel({ id: 1, text: PASTED }))
+  expect(askBtw.mock.calls).toEqual([[SESSION, PASTED, undefined]])
+})
+
+test("saving a chip edited in the side question leaves the main composer's draft alone", async () => {
+  const [store, input] = idle(mock(async () => undefined))
+  paste(input, PASTED)
+
+  await openChip(input, 0)
+  typeInEditor(EDITED_PASTE)
+  const save = [...document.querySelectorAll("button")].find((button) => button.textContent === SAVE)!
+  act(() => void save.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })))
+  clickButton(SAVE)
+  await settled(() => pasteEditor() === null && input.value !== MAIN.text)
+
+  expect(input.value).toBe(pasteLabel({ id: 2, text: EDITED_PASTE }))
+  expect(store.getState().drafts[SESSION]).toEqual(MAIN)
+  expect(store.getState().btwOpen).toBe(SESSION)
 })
