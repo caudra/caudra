@@ -56,6 +56,7 @@ pub const TOOL_POLICY_GROUPS: &[(ToolPolicyGroup, &[&str])] = &[
             "publish_message",
             "read_topic",
             "work_assignment",
+            "commission",
         ],
     ),
 ];

@@ -46,6 +46,7 @@ import {
 } from "@/orchestration/model"
 import { Transcript } from "./transcript"
 import { useRemote } from "./use-remote"
+import { RemoteCommissions } from "#web/watch/remote-commissions"
 
 const PAGE_ENTRIES = 50
 const TEXT_STYLE = "max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs"
@@ -463,6 +464,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
                 Show more tasks · {rows.length - shown} remaining
               </Button>
             )}
+            <RemoteCommissions sessionId={sessionId} />
           </>
         )}
       </div>

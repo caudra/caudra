@@ -14,6 +14,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { sessionFeatures, useApp } from "@/store"
 import type { RestoreMode } from "@/store/controls"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
+import { COPY_SKIP } from "#web/chat/selection-markdown"
 
 export function fromText(label: string): string {
   return `From ${label}`
@@ -24,7 +25,7 @@ export function PromptAttribution({ sessionId, messageKey }: { sessionId: string
   const label = useApp((state) => state.attributions[sessionId]?.[messageKey.slice(PROMPT_KEY.length)])
   if (label === undefined || !messageKey.startsWith(PROMPT_KEY)) return null
   return (
-    <p className="text-xs text-muted-foreground" data-testid="prompt-from">
+    <p className="text-xs text-muted-foreground" data-testid="prompt-from" {...{ [COPY_SKIP]: true }}>
       {fromText(label)}
     </p>
   )

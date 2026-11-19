@@ -14,7 +14,7 @@ const exec = promisify(execFile)
 const LINK_COMMAND = /^caudra link '([^']+)'$/
 const LINKED = /^Linked to hub /m
 const TOLD_REVOKED = /revoked this machine, so caudra node no longer dials it$/m
-const NODE_CONFIG = `version = 6\n[experimental]\nserve = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[link]\nauto_local = false\n`
+const NODE_CONFIG = `version = 7\n[experimental]\nserve = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[link]\nauto_local = false\n`
 const FIXTURE = "node-fixture.txt"
 const PWD_FILE = "pwd.txt"
 const NODE_LOG = "node.log"

@@ -12,21 +12,19 @@ use caudra_acp::{
     AcpHost, AcpParams, Activity, ActivityChange, ActivitySink, ConnectionPolicy,
     IdleClose as HostClose, NativeAttachment, Open, PolicySource, RemotePolicy, TabParams,
 };
-use caudra_agent::peers::{self, PeerInfo, ReleaseFailure, ReleaseWhen};
 use caudra_agent::worktree::{Backend, CLOSING_WITHIN};
+use caudra_config::Feature;
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
-    Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, ListedSession,
-    LiveNodePolicy, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice, Projects,
+    Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, LiveNodePolicy,
+    Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice, Projects,
     READY_LINE, RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, SessionVisibility,
-    StatusFeed, TerminalSessions, VERSION, find_interface, grant_tui, invite_node,
-    no_interface_line, no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line,
-    revoke_node, sessions_may_run,
+    StatusFeed, VERSION, find_interface, grant_tui, invite_node, no_interface_line, no_pair_line,
+    node_lines, pair_lines, pair_screen, pid_line, print_line, revoke_node, sessions_may_run,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
 use caudra_storage::{EphemeralRoot, StateDir, hold_instance, paths};
-use caudra_terminal_host::todos::TodoSummary;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 use crossterm::QueueableCommand;
@@ -326,9 +324,36 @@ impl AcpConnector for SharedHost {
         caudra_acp::reported_edit_counts(storage, session, head)
     }
 
+    fn connect_agent(
+        &self,
+        input: AcpInput,
+        output: AcpOutput,
+        max_line: usize,
+        controller: String,
+    ) -> Option<u64> {
+        if self.stopping() {
+            return None;
+        }
+        let host = self.host();
+        let connection = host.as_ref()?.connect_agent_host(
+            input,
+            output,
+            max_line,
+            controller,
+            self.policy.clone(),
+        );
+        Some(connection.into())
+    }
+
     /// Joins the running `session` for a hub's native client, refused once the stop began,
-    /// while the host does not serve the session, or while it runs above the link's cap.
-    fn join_native(&self, session: SessionId, controller: String) -> Option<NativeJoin> {
+    /// while the host does not serve the session, or while it runs above the link's cap. A
+    /// `read_only` client only observes the session.
+    fn join_native(
+        &self,
+        session: SessionId,
+        controller: String,
+        read_only: bool,
+    ) -> Option<NativeJoin> {
         if self.stopping() {
             return None;
         }
@@ -340,7 +365,7 @@ impl AcpConnector for SharedHost {
         let controllers = Arc::clone(&self.controllers);
         Some(Box::pin(async move {
             let attachment = joining.await.map_err(|error| error.to_string())?;
-            let link = NativeLink::admit(attachment, policy)?;
+            let link = NativeLink::admit(attachment, policy, read_only)?;
             let serving: NativeServing = Box::new(move |input, output| {
                 Box::pin(async move { link.serve(&controllers, controller, input, output).await })
             });
@@ -355,50 +380,6 @@ impl AcpConnector for SharedHost {
             return Ok(());
         };
         Ok(smol::block_on(host.shutdown())?)
-    }
-}
-
-/// The sessions the TUIs of this user list through their peer hosts, with
-/// what each does.
-pub(super) struct PeerTerminals;
-
-impl TerminalSessions for PeerTerminals {
-    fn listed(&self) -> Vec<ListedSession> {
-        listed_sessions(smol::block_on(peers::list_sessions()))
-    }
-
-    fn release(
-        &self,
-        session: SessionId,
-        holder: u32,
-        when: ReleaseWhen,
-        within: Duration,
-    ) -> Result<Option<i64>, ReleaseFailure> {
-        smol::block_on(peers::release_session(session, holder, when, within))
-    }
-}
-
-/// The sessions a peer listing found, as the status stream shows them.
-pub(super) fn listed_sessions(listing: Result<Vec<PeerInfo>, String>) -> Vec<ListedSession> {
-    match listing {
-        Ok(listed) => listed
-            .into_iter()
-            .map(|peer| ListedSession {
-                id: peer.session_id,
-                activity: peer.status.map(|status| {
-                    let mut activity =
-                        StatusActivity::new(status.state, status.subagents, status.running_shells);
-                    activity.more = activity.more.saturating_add(status.more);
-                    activity.shells = status.shells;
-                    activity.todos = status.todos.map(TodoSummary::bounded);
-                    activity
-                }),
-            })
-            .collect(),
-        Err(error) => {
-            tracing::debug!(%error, "no terminal lists its sessions");
-            Vec::new()
-        }
     }
 }
 
@@ -475,8 +456,10 @@ pub fn run(
         connect,
         push,
         forks,
+        peer_host,
+        messaging,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
-    let status = StatusFeed::new(Arc::new(PeerTerminals));
+    let status = StatusFeed::default();
     let host = host_running_forks(params, storage.clone(), Some(told_to(&status)), &forks);
     let host = Arc::new(SharedHost::new(host));
     let projects = Projects::new(
@@ -496,6 +479,14 @@ pub fn run(
         allowed_origins: serve.allowed_origins,
         connect,
         connect_network: None,
+        messaging: cli
+            .startup
+            .features
+            .enabled(Feature::AgentMessaging)
+            .then(|| Messaging {
+                host: peer_host.as_deref().cloned(),
+                config: messaging,
+            }),
         push,
     };
     let server = instance.serve(
@@ -754,13 +745,9 @@ mod tests {
     use std::thread;
 
     use caudra_acp::{AcpAccounts, AcpRuntime, AcpRuntimeResolver};
-    use caudra_agent::peers::PeerStatus;
-    use caudra_config::InboundPolicy;
     use caudra_providers::Timeouts;
     use caudra_providers::model::Model;
     use caudra_storage::try_instance_lock;
-    use caudra_terminal_host::status::PaneState;
-    use caudra_terminal_host::todos::{MAX_LIVE_TODOS, TodoState};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -792,51 +779,6 @@ mod tests {
     const WAITED_PAST: &str = "a removal must stop waiting on closes once its wait runs out";
     const CLOSE_IN_TIME_REFUSED: &str =
         "a close that ends before the wait runs out must count as closed";
-    const TODO_TEXT: &str = "Write the parser";
-
-    fn todo_list(len: usize) -> TodoSummary {
-        TodoSummary::of(&vec![TodoState::Pending; len], |state| (TODO_TEXT, *state))
-    }
-
-    /// The todo list the status stream lists for a terminal session that sent `todos`.
-    fn listed_todos(todos: Option<TodoSummary>) -> Option<TodoSummary> {
-        let peer = PeerInfo {
-            target: String::new(),
-            session_id: SessionId::generate(),
-            name: String::new(),
-            handle: None,
-            cwd: PathBuf::new(),
-            busy: true,
-            blocked: false,
-            inbound: InboundPolicy::Auto,
-            topics: Vec::new(),
-            broadcasts: false,
-            groups: Vec::new(),
-            status: Some(PeerStatus {
-                todos,
-                ..PeerStatus::new(PaneState::Working, Vec::new(), Vec::new())
-            }),
-            status_only: true,
-        };
-        listed_sessions(Ok(vec![peer])).pop()?.activity?.todos
-    }
-
-    #[test_case(None ; "no_list")]
-    #[test_case(Some(todo_list(2)) ; "a_list")]
-    fn a_terminal_session_lists_its_todos(todos: Option<TodoSummary>) {
-        assert_eq!(listed_todos(todos.clone()), todos);
-    }
-
-    #[test]
-    fn a_terminals_oversized_todo_list_is_bounded() {
-        let mut sent = todo_list(MAX_LIVE_TODOS);
-        sent.items.extend(sent.items.clone());
-
-        let listed = listed_todos(Some(sent)).map(|todos| todos.items.len());
-
-        assert_eq!(listed, Some(MAX_LIVE_TODOS));
-    }
-
     #[test_case("abc", 80, 1 ; "short_line")]
     #[test_case("abcdef", 3, 2 ; "line_that_wraps")]
     #[test_case("abc\n\nde", 80, 3 ; "empty_line_takes_a_row")]
@@ -1246,7 +1188,7 @@ mod tests {
                 Access::default(),
                 host,
                 projects,
-                StatusFeed::new(Arc::new(PeerTerminals)),
+                StatusFeed::default(),
                 docs::library,
             )
             .unwrap();

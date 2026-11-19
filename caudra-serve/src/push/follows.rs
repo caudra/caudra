@@ -216,10 +216,6 @@ fn next_number(last: u64, wall: Timestamp) -> u64 {
 }
 
 impl Tracker {
-    pub(super) fn active(&self) -> impl Iterator<Item = &FollowKey> {
-        self.follows.keys()
-    }
-
     pub(super) fn receives_end(&self, key: &FollowKey, now: Instant) -> bool {
         self.follows.contains_key(key) || self.ended.get(key).is_some_and(|(_, until)| now < *until)
     }

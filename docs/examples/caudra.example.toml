@@ -22,7 +22,7 @@
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
-version = 6
+version = 7
 
 # Start every session with YOLO mode, which skips permission prompts while deny
 # rules still apply. Global config only.
@@ -66,9 +66,9 @@ version = 6
 # Type: bool.
 # lua_plugins = false
 
-# Turn on cross-session messages.
+# Turn on agent messages.
 # Type: bool.
-# cross_session_messaging = false
+# agent_messaging = false
 
 # Turn on automations.
 # Type: bool.
@@ -298,10 +298,10 @@ version = 6
 # Type: usize, at least 1.
 # web = 3
 
-# Rows for `automation`, `batch`, `browser`, `execution_environment`,
-# `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`,
-# `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`,
-# `view_image`, `work_assignment`, `workflow`.
+# Rows for `automation`, `batch`, `browser`, `commission`,
+# `execution_environment`, `html_render`, `list_sessions`, `publish_message`,
+# `question`, `read_topic`, `request_secret`, `send_message`, `skill`,
+# `todo_write`, `tool_output`, `view_image`, `work_assignment`, `workflow`.
 # Type: usize, at least 1.
 # other = 3
 
@@ -491,11 +491,11 @@ version = 6
 
 [agent.messaging]
 
-# Inbound cross-session messages: `auto` accepts only compatible trusted peers,
-# `accept` allows wider delivery, `hold` requires approval, `refuse` rejects
-# messages. Project settings may only tighten policy: accept < auto < hold <
-# refuse. Needs `experimental.cross_session_messaging`. Accepting messages can
-# start billable turns.
+# Inbound agent messages: `auto` accepts every agent session linked to your hub
+# and holds scripts and webhooks, `accept` also delivers scripts, `hold`
+# requires approval, `refuse` rejects messages. Project settings may only
+# tighten policy: accept < auto < hold < refuse. Needs
+# `experimental.agent_messaging`. Accepting messages can start billable turns.
 # Type: string.
 # inbound = "auto"
 
@@ -519,14 +519,14 @@ version = 6
 # Type: usize, at least 1.
 # max_fanout = 32
 
-# Days the shared message history keeps a message. The newest message on each
-# topic outlives this until `history_max_messages` evicts it. Global config
-# only.
+# Days the hub's message history keeps a message. The newest message on each
+# topic outlives this until `history_max_messages` evicts it. Read from the
+# global config of the hub's machine only.
 # Type: u64, at least 1.
 # history_days = 30
 
-# Most messages the shared message history keeps, dropping the oldest first.
-# Global config only.
+# Most messages the hub's message history keeps, dropping the oldest first.
+# Read from the global config of the hub's machine only.
 # Type: u64, at least 1.
 # history_max_messages = 50000
 
@@ -1388,14 +1388,22 @@ version = 6
 # max_permission_mode = "auto"
 
 # What a hub reaches besides sessions: `workbench` for files, changes, and
-# search, `terminal`, and `browser`. A hub asking for one left out gets 403.
+# search, `terminal`, `browser`, and `mail` for experimental agent messaging.
+# Services left out are refused.
 # Type: string[].
-# services = ["workbench", "terminal", "browser"]
+# services = ["workbench", "terminal", "browser", "mail"]
 
 # Links `caudra node` and the TUI to a `caudra serve` of the same state on this
 # machine, through that server's socket.
 # Type: bool.
 # auto_local = true
+
+# The paired hub that holds this machine's experimental agent messaging mail,
+# by id or label. With `auto_local` off and several hubs selected, set this to
+# choose one.
+# Type: string. Default: the local server when `auto_local` is on, otherwise
+# the only selected paired hub.
+# mail_hub = <string>
 
 [connect]
 # Whether `caudra serve` keeps a tunnel to a relay open, so browsers and linked

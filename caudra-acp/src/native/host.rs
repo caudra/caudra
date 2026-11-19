@@ -55,6 +55,7 @@ use super::rpc::{
     WireQueryAnswer, WireQueueRemoval, WireRead, WireReply, WireRequest, WireRestored, WireResult,
     WireTaskGuideState, WireTransition,
 };
+use crate::errors::OBSERVING;
 use crate::locked;
 
 /// How many settled operations the host remembers per controller for a status check.
@@ -314,6 +315,9 @@ pub struct HostRpc {
     /// The review tokens of the session's peer the link's client names by id.
     reviews: Arc<PeerReviews>,
     backlog: Arc<Backlog>,
+    /// Whether the attachment only observes the session: it is refused every operation but a
+    /// read, and holds nothing of the session.
+    read_only: bool,
 }
 
 /// What a link holds still of the session for a workspace transition its tab runs. A hold
@@ -347,7 +351,13 @@ impl HostRpc {
             task_guidance,
             reviews: Arc::default(),
             backlog: Arc::new(Backlog::new(LinkLimits::default())),
+            read_only: false,
         }
+    }
+
+    /// This attachment, refused every operation but a read when `read_only`.
+    pub fn read_only(self, read_only: bool) -> Self {
+        Self { read_only, ..self }
     }
 
     #[cfg(test)]
@@ -370,6 +380,9 @@ impl HostRpc {
         admitted: impl Fn() -> Result<(), String>,
     ) {
         self.serve_requests(requests, replies, admitted).await;
+        if self.read_only {
+            return;
+        }
         self.release_transition();
         let released =
             self.request(|reply| SessionCommand::Queue(self.hold(HoldChange::Release, reply)));
@@ -426,6 +439,15 @@ impl HostRpc {
                 let _ = replies.send(running.answer(WireReply {
                     op,
                     result: Err(WireControlError::Refused { message }),
+                }));
+                continue;
+            }
+            if self.read_only && !operation.reads() {
+                let _ = replies.send(running.answer(WireReply {
+                    op,
+                    result: Err(WireControlError::Refused {
+                        message: OBSERVING.to_owned(),
+                    }),
                 }));
                 continue;
             }
@@ -1814,6 +1836,8 @@ mod tests {
         "a link's pick must have the session put it in force once nothing runs";
     const QUEUE_REQUESTS: usize = 18;
     const GENERATION: u64 = 3;
+    const OBSERVER_REACHED: &str =
+        "an observing link must reach the session with nothing, not even a release as it drops";
     const CONTROLLER_LABEL: &str = "remote laptop";
     const PROMPT: &str = "rename foo to bar";
     const INTERRUPTED_TASK: &str = "brave-otter";
@@ -3705,6 +3729,60 @@ mod tests {
                     SessionCommand::HoldForRemoval { worktree: None, .. }
                 ),
                 "{REMOVAL_HOLD_KEPT}"
+            );
+        });
+    }
+
+    /// An observing link is refused every operation that would change the session, which
+    /// never hears of it, still reads, and has nothing to let go of when it drops.
+    #[test]
+    fn an_observing_link_only_reads_and_holds_nothing() {
+        smol::block_on(async {
+            let host = Host::new();
+            let rpc = Arc::into_inner(host.rpc).unwrap().read_only(true);
+            let (requests, incoming) = flume::unbounded();
+            let (outgoing, replies) = flume::unbounded();
+            let mut ledger = OperationLedger::default();
+            let titled = ledger.begin(WireOperation::SetTitle {
+                title: PROMPT.into(),
+            });
+            let read = ledger.begin(WireOperation::Read {
+                read: WireRead::Value {
+                    reference: WireValueRef { id: 1, length: 1 },
+                    start: 0,
+                },
+            });
+            let serving =
+                smol::spawn(async move { rpc.serve(incoming, outgoing, || Ok(())).await });
+            let mut answered = HashMap::new();
+            for request in [&titled, &read] {
+                requests.send(request.clone()).expect("the host listens");
+                let reply = replies.recv_async().await.expect("the host replies");
+                answered.insert(reply.op, reply.result);
+            }
+
+            drop(requests);
+            let reached = future::or(
+                async {
+                    serving.await;
+                    None
+                },
+                async { host.session.recv_async().await.ok() },
+            )
+            .await;
+
+            assert!(reached.is_none(), "{OBSERVER_REACHED}");
+            assert_eq!(
+                answered[&titled.op],
+                Err(WireControlError::Refused {
+                    message: OBSERVING.into(),
+                })
+            );
+            assert_eq!(
+                answered[&read.op],
+                Ok(WireOutcome::Chunk {
+                    chunk: Some(held_chunk()),
+                })
             );
         });
     }

@@ -21,6 +21,7 @@ use caudra_agent::tools::native::plan::PlanWriteResult;
 use caudra_agent::types::{TodoItem, ToolDoneEvent, ToolOutput, todo_summary};
 use caudra_agent::{HistorySnapshot, stored_todos};
 use caudra_link::todos::TodoSummary;
+use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::id::ControllerId;
 use caudra_terminal_host::status::{BlockKind, PaneShell};
 #[cfg(test)]
@@ -38,10 +39,11 @@ use self::queue::{Pushed, Queue, Reserved, Shaped, ShapedReplay};
 use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer};
 use crate::activity::{Activity, ActivitySink, session_state};
 use crate::claims::SESSION_CLOSED_METHOD;
-use crate::errors::{not_served, replay_changed, still_replaying};
+use crate::errors::{OBSERVING, OBSERVING_KIND, not_served, replay_changed, still_replaying};
 use crate::locked;
 use crate::structured::{self, OutputCache, OutputRequest};
 use crate::task_queue::{self, TASK_QUEUE_CHANGED};
+use crate::translate::{META_COMMISSION, META_NAMESPACE};
 use crate::turn::{CancelSignal, Turns};
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
@@ -65,6 +67,8 @@ pub(crate) const INTERRUPTION_ENDED_METHOD: &str = "_caudra/interruption/ended";
 /// whose routing takes more than its line limit: `sessionId`. Once a turn.
 pub(crate) const UNSHOWN_METHOD: &str = "_caudra/session/unshown";
 pub(crate) const BOUNDARY_METHOD: &str = "_caudra/session/boundary";
+/// A session started or stopped working on a commission.
+pub(crate) const COMMISSION_SPAN_METHOD: &str = "_caudra/commission/span";
 /// What a load counts against its connection's budget from when it is
 /// admitted until what its conversation holds as stored, or once read, the
 /// conversation itself, is counted instead.
@@ -259,6 +263,35 @@ struct Member {
     /// Counts the connection's controller present to the session's tasks while it is attached,
     /// where it keeps task guidance queues.
     presence: Option<GuidancePresence>,
+    /// What the connection watches when it only observes the session: it is asked nothing,
+    /// counts as no controller, and is sent only what its scope covers.
+    observer: Option<Observer>,
+}
+
+/// What an observing connection watches of a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Observer {
+    Whole,
+    /// Only the updates tagged with this commission, and its span markers.
+    Commission(String),
+}
+
+impl Observer {
+    /// Whether an update tagged with commission `tag`, or untagged, is shown.
+    fn sees(&self, tag: Option<&str>) -> bool {
+        match self {
+            Self::Whole => true,
+            Self::Commission(commission) => tag == Some(commission),
+        }
+    }
+
+    /// The commission this observer is scoped to.
+    pub(crate) fn commission(&self) -> Option<&str> {
+        match self {
+            Self::Whole => None,
+            Self::Commission(commission) => Some(commission),
+        }
+    }
 }
 
 struct ReplayLine {
@@ -307,12 +340,21 @@ impl Member {
             queue_revision: None,
             task_revisions: HashMap::new(),
             presence: None,
+            observer: None,
         }
+    }
+
+    /// Whether this connection is sent a line tagged with commission `tag`.
+    fn sees(&self, tag: Option<&str>) -> bool {
+        self.observer
+            .as_ref()
+            .is_none_or(|observer| observer.sees(tag))
     }
 
     /// Counts this connection present to `registry`, where it keeps task guidance queues.
     fn attend(&mut self, registry: Option<&TaskGuidance>) {
         if self.asks.task_queue
+            && self.observer.is_none()
             && self.presence.is_none()
             && let Some(registry) = registry
         {
@@ -448,6 +490,8 @@ struct Audience {
     /// The session's task guidance, which each connection keeping task guidance queues is
     /// present to while it is attached.
     task_guidance: Option<TaskGuidance>,
+    /// The commission the session works on, which every update sent names.
+    commission: Option<String>,
 }
 
 /// Which connections a queue announcement is for.
@@ -610,10 +654,24 @@ impl Audience {
         flush: bool,
         wanted: impl Fn(ConnectionId, &Member) -> bool,
     ) -> Vec<ConnectionId> {
+        self.deliver_tagged(line, flush, None, wanted)
+    }
+
+    /// [`Self::deliver`] for a line of commission `tag`, which a connection observing another
+    /// commission, or one observing a commission when the line has none, is never sent.
+    fn deliver_tagged(
+        &self,
+        line: &Line,
+        flush: bool,
+        tag: Option<&str>,
+        wanted: impl Fn(ConnectionId, &Member) -> bool,
+    ) -> Vec<ConnectionId> {
         if self.closed {
             return Vec::new();
         }
-        self.reach(line, flush, wanted)
+        self.reach(line, flush, |id, member| {
+            member.sees(tag) && wanted(id, member)
+        })
     }
 
     /// Sends `line` to every member `wanted` names, shaped once for each
@@ -642,12 +700,14 @@ impl Audience {
         line: &Line,
         replayed: bool,
         subagent: Option<&str>,
+        tag: Option<&str>,
         wanted: impl Fn(ConnectionId, &Member) -> bool,
     ) -> Vec<ConnectionId> {
         if self.closed {
             return Vec::new();
         }
-        let wanted = |id, member: &Member| wanted(id, member) && !member.boundary;
+        let wanted =
+            |id, member: &Member| member.sees(tag) && wanted(id, member) && !member.boundary;
         let shaped = Shaped::live(
             line,
             self.members
@@ -820,7 +880,30 @@ impl ReplayRead {
             sid,
             updates,
             loaded_through,
+            None,
         )
+    }
+
+    /// Attaches `connection` as [`Self::attach`] does, as an observer of what `observer`
+    /// covers: it is asked nothing and sent only what its scope shows.
+    pub(crate) fn observe(
+        &self,
+        connection: &Outbound,
+        sid: &SessionId,
+        updates: Vec<SessionUpdate>,
+        loaded_through: Option<u64>,
+        observer: Observer,
+    ) -> Result<(), AcpError> {
+        self.outbound
+            .attach_since(
+                Some(self.releases),
+                connection,
+                sid,
+                updates,
+                loaded_through,
+                Some(observer),
+            )
+            .map(drop)
     }
 
     pub(crate) fn read(
@@ -1146,6 +1229,47 @@ impl Outbound {
             .is_some_and(|member| !member.boundary)
     }
 
+    /// Whether `connection` only observes the session.
+    pub(crate) fn observes(&self, connection: ConnectionId) -> bool {
+        locked(&self.0)
+            .members
+            .get(&connection)
+            .is_some_and(|member| member.observer.is_some())
+    }
+
+    /// Refuses the answer an observing `from` sent to the open request `id` of session `sid`,
+    /// telling it why. False when `from` observes no such request.
+    pub(crate) fn refuse_observer_answer(
+        &self,
+        sid: &SessionId,
+        id: i64,
+        from: ConnectionId,
+    ) -> bool {
+        let audience = locked(&self.0);
+        let Some(member) = audience
+            .members
+            .get(&from)
+            .filter(|member| member.observer.is_some())
+        else {
+            return false;
+        };
+        if !matches!(audience.asks.get(&id), Some(Ask::Open { .. })) {
+            return false;
+        }
+        if let Some(line) = frame(Notification {
+            method: Arc::from(REQUEST_REFUSED),
+            params: Some(json!({
+                "sessionId": sid,
+                "requestId": id,
+                "kind": OBSERVING_KIND,
+                "message": OBSERVING,
+            })),
+        }) {
+            member.queue.push_line(&line, false);
+        }
+        true
+    }
+
     pub(crate) fn boundary(&self, sid: &SessionId, snapshot: &SessionSnapshot) {
         let mut params = json!({
             "sessionId": sid,
@@ -1284,7 +1408,7 @@ impl Outbound {
         updates: Vec<SessionUpdate>,
         loaded_through: Option<u64>,
     ) -> Result<Vec<i64>, AcpError> {
-        self.attach_since(None, connection, sid, updates, loaded_through)
+        self.attach_since(None, connection, sid, updates, loaded_through, None)
     }
 
     /// Attaches `connection`: the stored conversation and the
@@ -1297,7 +1421,8 @@ impl Outbound {
     /// questions only once, and introduced again to each subagent whose
     /// question it holds. Names the open requests it could send none, as
     /// [`admit`] does. Attaches nobody once the session was withdrawn, or
-    /// released other than `releases` times.
+    /// released other than `releases` times. An `observer` is attached as one,
+    /// and one scoped to a commission is shown only the kept updates tagged with it.
     fn attach_since(
         &self,
         releases: Option<u64>,
@@ -1305,6 +1430,7 @@ impl Outbound {
         sid: &SessionId,
         updates: Vec<SessionUpdate>,
         loaded_through: Option<u64>,
+        observer: Option<Observer>,
     ) -> Result<Vec<i64>, AcpError> {
         let joining = connection.members();
         let mut audience = locked(&self.0);
@@ -1326,27 +1452,38 @@ impl Outbound {
             return Err(replay_changed());
         }
         let stored = replay_lines(sid, updates);
-        let kept = audience
+        let scope = observer.as_ref().and_then(Observer::commission);
+        let mut kept = audience
             .buffer
             .as_ref()
             .map(|buffer| buffer.missed(loaded_through))
             .unwrap_or_default();
+        if let Some(commission) = scope {
+            kept.retain(|line| line_commission(line).as_deref() == Some(commission));
+        }
         let limits = || joining.values().map(|member| member.queue.max_line());
         let stored = ShapedReplay::new(&stored, limits());
         let kept = ShapedReplay::new(&kept, limits());
         let mut unsent = Vec::new();
         for (id, mut member) in joining {
             member.queue.replay(&stored);
-            audience.show_info(&member.queue);
             let attached = audience.members.contains_key(&id);
-            if !attached {
-                audience.show_turn(id, &member.queue);
+            if scope.is_none() {
+                audience.show_info(&member.queue);
+                if !attached {
+                    audience.show_turn(id, &member.queue);
+                }
             }
             member.queue.replay(&kept);
             member.loaded_through = loaded_through;
+            member.observer.clone_from(&observer);
             if attached {
                 audience.reload(id, loaded_through);
                 if let Some(existing) = audience.members.get_mut(&id) {
+                    existing.observer.clone_from(&observer);
+                    if observer.is_some() {
+                        existing.presence = None;
+                    }
                     existing.finish_replay(true);
                 }
             } else {
@@ -1556,13 +1693,17 @@ impl Outbound {
         &self,
         sid: &SessionId,
         run: Option<u64>,
-        update: SessionUpdate,
+        mut update: SessionUpdate,
         meta: Option<Meta>,
         subagent: Option<&str>,
         wanted: impl Fn(ConnectionId, &Member) -> bool,
     ) {
+        let commission = locked(&self.0).commission.clone();
+        if let Some(commission) = &commission {
+            structured::extend(&mut update, json!({ META_COMMISSION: commission }));
+        }
         if let Some(line) = frame(session_notification(sid, update, meta)) {
-            self.send_line_of_run(sid, run, &line, subagent, wanted);
+            self.send_line_of_run(sid, run, &line, subagent, commission.as_deref(), wanted);
         }
     }
 
@@ -1576,7 +1717,9 @@ impl Outbound {
             params: Some(params),
         };
         if let Some(line) = frame(notice) {
-            self.send_line_of_run(sid, Some(run), &line, None, |_, member| member.missed(run));
+            self.send_line_of_run(sid, Some(run), &line, None, None, |_, member| {
+                member.missed(run)
+            });
         }
     }
 
@@ -1586,6 +1729,7 @@ impl Outbound {
         run: Option<u64>,
         line: &Line,
         subagent: Option<&str>,
+        tag: Option<&str>,
         wanted: impl Fn(ConnectionId, &Member) -> bool,
     ) {
         let mut audience = locked(&self.0);
@@ -1593,7 +1737,7 @@ impl Outbound {
             audience.keep(run, line);
         }
         let replayed = run.is_some() && audience.buffer.is_some();
-        let unshown = audience.deliver_transcript(line, replayed, subagent, wanted);
+        let unshown = audience.deliver_transcript(line, replayed, subagent, tag, wanted);
         audience.tell_unshown(sid, &unshown);
     }
 
@@ -1659,6 +1803,28 @@ impl Outbound {
             }
         }
         true
+    }
+
+    /// Names the commission `span` opens on every update sent from now on, or
+    /// none once `span` ends it, and tells every connection that watches it of the marker.
+    pub(crate) fn commission_span(&self, sid: &SessionId, span: &CommissionSpan) {
+        self.working_on(Some(span));
+        let Some(line) = frame(Notification {
+            method: Arc::from(COMMISSION_SPAN_METHOD),
+            params: Some(span_notice(sid, span)),
+        }) else {
+            return;
+        };
+        let tag = span.commission.to_string();
+        locked(&self.0).deliver_tagged(&line, false, Some(&tag), |_, _| true);
+    }
+
+    /// Names on every update sent from now on the commission `opened` opens,
+    /// as a snapshot of the session tells it.
+    pub(crate) fn working_on(&self, opened: Option<&CommissionSpan>) {
+        locked(&self.0).commission = opened
+            .filter(|span| span.kind.opens())
+            .map(|span| span.commission.to_string());
     }
 
     /// An extension notification, whose method starts with `_`.
@@ -1839,7 +2005,7 @@ impl Outbound {
         let mut audience = locked(&self.0);
         let announced = matches!(frame, ChildFrame::Announced);
         let replayed = audience.buffer.is_some();
-        audience.deliver_transcript(&line, replayed, Some(subagent), |_, member| {
+        audience.deliver_transcript(&line, replayed, Some(subagent), None, |_, member| {
             announced || member.knows(subagent)
         });
         if !matches!(frame, ChildFrame::Progressed) {
@@ -1890,16 +2056,17 @@ impl Outbound {
         let Some(line) = frame(session_notification(sid, update, meta)) else {
             return;
         };
-        let unshown = audience.deliver_transcript(&line, false, Some(subagent), |_, member| {
-            member.knows(subagent)
-                && !member.waiting_children.contains(subagent)
-                && call.as_ref().is_none_or(|call| {
-                    member
-                        .child_calls
-                        .get(subagent)
-                        .is_none_or(|calls| calls.contains(call))
-                })
-        });
+        let unshown =
+            audience.deliver_transcript(&line, false, Some(subagent), None, |_, member| {
+                member.knows(subagent)
+                    && !member.waiting_children.contains(subagent)
+                    && call.as_ref().is_none_or(|call| {
+                        member
+                            .child_calls
+                            .get(subagent)
+                            .is_none_or(|calls| calls.contains(call))
+                    })
+            });
         audience.tell_unshown(sid, &unshown);
     }
 
@@ -1920,7 +2087,7 @@ impl Outbound {
         }) else {
             return;
         };
-        locked(&self.0).deliver_transcript(&line, false, Some(subagent), |_, member| {
+        locked(&self.0).deliver_transcript(&line, false, Some(subagent), None, |_, member| {
             member.knows(subagent)
                 && !member.waiting_children.contains(subagent)
                 && call.as_ref().is_none_or(|call| {
@@ -2149,8 +2316,12 @@ impl Outbound {
             ..
         } = &mut *audience;
         let children = buffer.as_ref().map(|buffer| &buffer.children);
-        let asked =
-            |member: &Member| !*closed && !member.boundary && member.asks.renders(rendering);
+        let asked = |member: &Member| {
+            !*closed
+                && !member.boundary
+                && member.observer.is_none()
+                && member.asks.renders(rendering)
+        };
         let eligible = members
             .values()
             .filter(|member| asked(member))
@@ -2227,10 +2398,9 @@ impl Outbound {
     pub(crate) fn answer(&self, pending: &PendingState, id: i64, by: ConnectionId) -> Answer {
         let mut owed = locked(pending);
         let mut audience = locked(&self.0);
-        let reads = audience
-            .members
-            .get(&by)
-            .is_some_and(|member| !member.boundary && !member.queue.cut_off());
+        let reads = audience.members.get(&by).is_some_and(|member| {
+            !member.boundary && member.observer.is_none() && !member.queue.cut_off()
+        });
         let replaced = match audience.asks.get(&id) {
             Some(Ask::Answered) => return Answer::Late,
             Some(Ask::Open {
@@ -2338,6 +2508,7 @@ fn admit(audience: &mut Audience, id: ConnectionId, mut member: Member) -> Vec<i
             subagent,
             stand_in_only,
         } = ask
+            && member.observer.is_none()
             && member.asks.renders(*rendering)
         {
             member.introduce(subagent.as_deref(), children);
@@ -2347,9 +2518,11 @@ fn admit(audience: &mut Audience, id: ConnectionId, mut member: Member) -> Vec<i
                     replaced.insert(id);
                 }
                 Pushed::Undeliverable => {
-                    let rendered_elsewhere = members
-                        .values()
-                        .any(|other| other.asks.renders(*rendering) && !other.queue.cut_off());
+                    let rendered_elsewhere = members.values().any(|other| {
+                        other.observer.is_none()
+                            && other.asks.renders(*rendering)
+                            && !other.queue.cut_off()
+                    });
                     if *rendering != Rendering::NativeQuestion
                         && sent_to.is_empty()
                         && !rendered_elsewhere
@@ -2410,6 +2583,25 @@ fn session_notification(
     }
 }
 
+/// The params of the [`COMMISSION_SPAN_METHOD`] notice of `span` in session `sid`.
+pub(crate) fn span_notice(sid: &SessionId, span: &CommissionSpan) -> Value {
+    json!({
+        "sessionId": sid,
+        "commission": span.commission,
+        "attempt": span.attempt,
+        "kind": span.kind,
+        "atMs": span.at_ms,
+    })
+}
+
+/// The commission the session update `line` carries is tagged with.
+fn line_commission(line: &str) -> Option<String> {
+    let message: Value = serde_json::from_str(line).ok()?;
+    message["params"]["update"]["_meta"][META_NAMESPACE][META_COMMISSION]
+        .as_str()
+        .map(str::to_owned)
+}
+
 /// The lines of a replay: each update, then the events it carried, the
 /// decisions it hosts and, after the last of a turn, the turn's totals, as
 /// the events a structured client reads them from.
@@ -2450,6 +2642,8 @@ mod tests {
     use caudra_agent::task_guidance::{GuidanceEnd, TaskGuidanceListing, WithdrawnGuidance};
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::{QueueDelivery, QueueItemId};
+    use caudra_storage::commission_spans::SpanKind;
+    use caudra_storage::id::{CommissionId, ItemId};
     use serde_json::json;
     use smol::future;
     use test_case::test_case;
@@ -5249,5 +5443,147 @@ mod tests {
         assert!(first.len() > 1, "{}", first.len());
         assert_eq!(first.len(), second.len());
         assert!(first.iter().zip(&second).all(|(a, b)| Arc::ptr_eq(a, b)));
+    }
+
+    const BEFORE_THE_CLAIM: &str = "before the claim";
+    const ON_THE_COMMISSION: &str = "on the commission";
+    const AFTER_THE_FINISH: &str = "after the finish";
+    const TAGGED_WITHIN_ITS_SPAN: &str = "only what the session sends between a claim and the marker that ends it names the commission";
+    const SCOPED_TO_ITS_COMMISSION: &str =
+        "an observer of one commission is sent its markers and tagged updates, nothing untagged";
+
+    fn span(commission: CommissionId, kind: SpanKind) -> CommissionSpan {
+        CommissionSpan {
+            anchor: ItemId::generate(),
+            commission,
+            attempt: 1,
+            kind,
+            at_ms: 0,
+        }
+    }
+
+    /// Attaches a connection to `session` as `observer` watches it, and what reaches it.
+    fn observing(session: &Outbound, observer: Observer) -> (ConnectionId, Receiver<Frame>) {
+        let (id, connection, frames) = connection(&AskCaps::default());
+        session
+            .begin_replay()
+            .observe(&connection, &sid(), Vec::new(), None, observer)
+            .unwrap();
+        (id, frames)
+    }
+
+    /// Each frame as an update's text or a marker's kind, with the commission it names.
+    fn shown_with_commission(frames: &Receiver<Frame>) -> Vec<(String, Option<String>)> {
+        frames
+            .drain()
+            .map(|frame| frame.message())
+            .map(|message| {
+                let params = &message["params"];
+                let (shown, named) = if message["method"] == COMMISSION_SPAN_METHOD {
+                    (&params["kind"], &params["commission"])
+                } else {
+                    let update = &params["update"];
+                    (
+                        &update["content"]["text"],
+                        &update["_meta"][META_NAMESPACE][META_COMMISSION],
+                    )
+                };
+                (
+                    shown.as_str().unwrap().to_owned(),
+                    named.as_str().map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    /// A claim mid-turn tags what follows it with the commission and its finish leaves late
+    /// output untagged; an observer of the commission is sent only its share.
+    #[test]
+    fn updates_name_the_commission_only_within_its_span() {
+        let (_, opener, opener_frames) = connection(&AskCaps::default());
+        let session = opener.session();
+        let commission = CommissionId::generate();
+        let (_, whole) = observing(&session, Observer::Whole);
+        let (_, scoped) = observing(&session, Observer::Commission(commission.to_string()));
+        let (_, elsewhere) = observing(
+            &session,
+            Observer::Commission(CommissionId::generate().to_string()),
+        );
+
+        session.session_update(&sid(), chunk(BEFORE_THE_CLAIM));
+        session.commission_span(&sid(), &span(commission, SpanKind::Claim));
+        session.session_update(&sid(), chunk(ON_THE_COMMISSION));
+        session.commission_span(&sid(), &span(commission, SpanKind::Finish));
+        session.session_update(&sid(), chunk(AFTER_THE_FINISH));
+
+        let ours = Some(commission.to_string());
+        let marker = |kind: SpanKind| (kind.as_str().to_owned(), ours.clone());
+        let everything = vec![
+            (BEFORE_THE_CLAIM.to_owned(), None),
+            marker(SpanKind::Claim),
+            (ON_THE_COMMISSION.to_owned(), ours.clone()),
+            marker(SpanKind::Finish),
+            (AFTER_THE_FINISH.to_owned(), None),
+        ];
+        assert_eq!(
+            shown_with_commission(&opener_frames),
+            everything,
+            "{TAGGED_WITHIN_ITS_SPAN}"
+        );
+        assert_eq!(shown_with_commission(&whole), everything);
+        assert_eq!(
+            shown_with_commission(&scoped),
+            [
+                marker(SpanKind::Claim),
+                (ON_THE_COMMISSION.to_owned(), ours.clone()),
+                marker(SpanKind::Finish),
+            ],
+            "{SCOPED_TO_ITS_COMMISSION}"
+        );
+        assert!(
+            shown_with_commission(&elsewhere).is_empty(),
+            "{SCOPED_TO_ITS_COMMISSION}"
+        );
+    }
+
+    /// An observer is asked nothing, its answer to what others were asked is refused rather
+    /// than applied, and it counts as no controller.
+    #[test]
+    fn an_observer_is_asked_nothing_and_its_answer_is_refused() {
+        let (opener_id, opener, opener_frames) = connection(&AskCaps::default());
+        let session = opener.session();
+        let (observer_id, observer_frames) = observing(&session, Observer::Whole);
+        let pending = PendingState::default();
+
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                request(),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(asked(&opener_frames).len(), 1);
+        assert!(asked(&observer_frames).is_empty());
+        assert!(session.observes(observer_id) && !session.observes(opener_id));
+        assert!(session.refuse_observer_answer(&sid(), id, observer_id));
+        assert!(!session.refuse_observer_answer(&sid(), id, opener_id));
+        let refused: Vec<Value> = observer_frames
+            .drain()
+            .map(|frame| frame.message())
+            .collect();
+        assert_eq!(refused.len(), 1, "{refused:#?}");
+        assert_eq!(refused[0]["method"], REQUEST_REFUSED);
+        assert_eq!(refused[0]["params"]["message"], OBSERVING);
+        assert!(matches!(
+            session.answer(&pending, id, observer_id),
+            Answer::NotAsked
+        ));
+        assert!(matches!(
+            session.answer(&pending, id, opener_id),
+            Answer::First { .. }
+        ));
     }
 }

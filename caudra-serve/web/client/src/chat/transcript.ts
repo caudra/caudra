@@ -30,7 +30,7 @@ export interface ChatServices {
 
 const NEVER_CHANGES = () => () => undefined
 const NO_KEYS: readonly string[] = []
-const LIVE_FIELD: keyof ToolCallState = "tail"
+const LIVE_FIELDS: ReadonlySet<keyof ToolCallState> = new Set(["tail", "childTails"])
 
 const NO_TRANSCRIPT: TranscriptSource = { subscribe: NEVER_CHANGES, get: () => EMPTY_TRANSCRIPT }
 export const TranscriptContext = createContext<TranscriptSource>(NO_TRANSCRIPT)
@@ -48,6 +48,12 @@ export function useSessionTranscript(sessionId: string): TranscriptSource {
     () => ({ subscribe: store.subscribe, get: () => store.getState().sessions[sessionId] ?? EMPTY_TRANSCRIPT }),
     [store, sessionId]
   )
+}
+
+/** The transcript of the commission the owner watches, empty while none is shown. */
+export function useWatchedTranscript(): TranscriptSource {
+  const store = useContext(StoreContext)!
+  return useMemo(() => ({ subscribe: store.subscribe, get: () => store.getState().watching?.transcript ?? EMPTY_TRANSCRIPT }), [store])
 }
 
 /** What `pick` reads of `source`, the same value until `same` says it changed. */
@@ -71,13 +77,12 @@ export function useItem(key: string): ChatItem | undefined {
   return useTranscript((transcript) => transcript.entities[key])
 }
 
-/** Whether two states of a call differ in more than the tail it prints while it runs. */
+/** Whether two states of a call differ in more than the tails it and its children print while they run. */
 function sameBesideTail(a: ChatItem | undefined, b: ChatItem | undefined): boolean {
   if (a === b) return true
   if (a?.type !== "tool" || b?.type !== "tool" || a.early !== b.early || a.decisions !== b.decisions) return false
-  const fields = new Set([...Object.keys(a.call), ...Object.keys(b.call)])
-  fields.delete(LIVE_FIELD)
-  return [...fields].every((field) => a.call[field as keyof ToolCallState] === b.call[field as keyof ToolCallState])
+  const fields = [...new Set([...Object.keys(a.call), ...Object.keys(b.call)])] as (keyof ToolCallState)[]
+  return fields.every((field) => LIVE_FIELDS.has(field) || a.call[field] === b.call[field])
 }
 
 /** The item `key` names, kept as it was while a call's live tail is all that
@@ -86,11 +91,13 @@ export function useShownItem(key: string): ChatItem | undefined {
   return useTranscript((transcript) => transcript.entities[key], sameBesideTail)
 }
 
-/** What the call `key` printed so far, while it is still open. */
-export function useLiveTail(key: string): string {
+/** What the call `key` printed so far, while it is still open, or what its
+ * call `child`, run under that id, did. */
+export function useLiveTail(key: string, child?: string): string {
   return useTranscript((transcript) => {
     const item = transcript.entities[key]
-    return item?.type === "tool" && isOpen(item.call.execution) ? (item.call.tail ?? "") : ""
+    if (item?.type !== "tool" || !isOpen(item.call.execution)) return ""
+    return (child === undefined ? item.call.tail : item.call.childTails?.[child]) ?? ""
   })
 }
 

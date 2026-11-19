@@ -6,8 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(unix))]
 use std::env;
 use std::io;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
 use caudra_config::LinkService;
 use caudra_link::control::{Hello, Holder, NodeLabel, ProcessKind};
@@ -26,6 +29,8 @@ use super::channels::{HostedSessions, Served};
 use super::command::timestamp;
 use super::controls::{DialTasks, LinkActivity, LinkedControl};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
+use super::mail::NodeMail;
+use super::moves::{Moves, Releases};
 use super::policy::LiveNodePolicy;
 use super::registry::node_id;
 use super::{hello, now_ms};
@@ -233,6 +238,11 @@ pub struct NodeParts {
     /// What the node calls itself to a hub that has no name for it yet,
     /// else this machine's host name.
     pub label: Option<NodeLabel>,
+    /// The process's messaging sessions, which send and take mail through
+    /// the hub that holds it while messaging is on.
+    pub peer_host: Option<PeerHost>,
+    /// The hub that holds this machine's mail, by id or label.
+    pub mail_hub: Option<String>,
 }
 
 /// A process serving its host to hubs on a runtime of its own. Disconnecting
@@ -266,6 +276,8 @@ impl LinkedProcess {
             hubs,
             auto_local,
             label,
+            peer_host,
+            mail_hub,
         } = parts;
         let selected = hubs;
         let hubs = chosen(&store, &selected, auto_local, &state_dir)?;
@@ -309,7 +321,7 @@ impl LinkedProcess {
             host: Arc::clone(&acp),
             terminals: Arc::clone(&terminals),
             state_dir: state_dir.clone(),
-            take_overs: TakeOvers::new(status.terminals()),
+            take_overs: TakeOvers::new(None),
             projects: Arc::clone(&projects),
             prefix: format!("{NODES_PREFIX}{}", node_id(&identity)),
             policy: Some(policy.clone()),
@@ -322,6 +334,13 @@ impl LinkedProcess {
         let holder = Holder {
             instance: random_id()?,
             kind: kind.clone(),
+        };
+        let moves = Moves {
+            instance: holder.instance.clone(),
+            tenures: Arc::default(),
+            releases: peer_host
+                .clone()
+                .map(|host| Arc::new(host) as Arc<dyn Releases>),
         };
         let dialer = Arc::new(Dialer {
             hello: Hello {
@@ -338,9 +357,15 @@ impl LinkedProcess {
                 holder: holder.clone(),
                 projects: Arc::clone(&projects),
                 node_key: node_id(&identity),
+                moves: moves.clone(),
             }),
+            mail: peer_host
+                .filter(PeerHost::messaging)
+                .map(|host| NodeMail::new(host, mail_hub)),
             stop: stop.clone(),
         });
+        #[cfg(unix)]
+        runtime.spawn(Arc::clone(&dialer).control(local_socket(&state_dir), auto_local));
         let control = LinkedControl {
             dialer,
             runtime: runtime.handle().clone(),
@@ -506,16 +531,20 @@ pub(super) fn chosen(
         .collect();
     #[cfg(unix)]
     if auto_local {
-        hubs.push(Hub::Local(
-            state_dir
-                .persistent_path()
-                .join(SOCKET_DIRECTORY)
-                .join(SOCKET_FILE),
-        ));
+        hubs.push(Hub::Local(local_socket(state_dir)));
     }
     #[cfg(not(unix))]
     let _ = (auto_local, state_dir);
     Ok(hubs)
+}
+
+/// The socket of the server of `state_dir` on this machine.
+#[cfg(unix)]
+fn local_socket(state_dir: &StateDir) -> PathBuf {
+    state_dir
+        .persistent_path()
+        .join(SOCKET_DIRECTORY)
+        .join(SOCKET_FILE)
 }
 
 /// This machine's host name as a node's name, unless it makes no valid one.

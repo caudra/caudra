@@ -80,7 +80,7 @@ use crate::session::control::{
     CancelTarget, ControlError, QueueItem, QueueRemoval, RemoteDirectoryChange, Transition,
     TransitionReceipt, UnsupportedControl, WorkspaceRebindTarget,
 };
-use crate::session::peer_steward::{PeerRegistrar, PeerSlot};
+use crate::session::peer_steward::{PeerRegistrar, PeerSlot, RunStop};
 use crate::session::queue::{QueueReceiver, QueueSender, queue};
 use crate::session::scheduler::{
     AutomaticInput, DeliveryRetry, SESSION_STOP, SessionFacts, Verdict, WAKES_SUPPRESSED_RUN_ERROR,
@@ -549,6 +549,7 @@ pub(super) async fn spawn_prepared_session(
             running_buffers: RunningBuffers::default(),
             asides: Vec::new(),
             wakes: held_wakes.clone(),
+            commission: None,
         }),
         ..SessionSnapshot::default()
     });
@@ -798,7 +799,16 @@ pub(super) async fn spawn_prepared_session(
                     mode: assembler.shared_mode(),
                     permissions: Arc::clone(&permissions),
                     automations: live_automations.clone(),
-                    stop: Arc::new(move |peer: &PeerSession| {
+                    agent: params.peer_agent,
+                    spans: {
+                        let events = events.clone();
+                        Arc::new(move |span| events.mark_commission(span))
+                    },
+                    stop: Arc::new(move |peer: &PeerSession, why: RunStop| {
+                        if why == RunStop::Guided {
+                            cancel_session_run(&cancels, None, CancelTarget::Current);
+                            return;
+                        }
                         if cancels
                             .current()
                             .is_some_and(|running| !cancels.automatic(running))
@@ -1781,6 +1791,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         }
 
         let ended_badly = match &result {
+            _ if cancelled && self.session_queue.stopping() => None,
             _ if cancelled => Some(WAKES_SUPPRESSED_STOP_REQUESTED),
             Ok(reason) => suppression_after_done(*reason),
             Err(_) => Some(WAKES_SUPPRESSED_RUN_ERROR),
@@ -2678,7 +2689,8 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         raced
     }
 
-    /// Stops the session's work between runs, and holds its wakes.
+    /// Stops the session's work between runs, and holds its wakes unless the stop closes the
+    /// session: a session closed with its process wakes on the next load as it would have.
     async fn stop(&mut self) {
         let Self {
             background,
@@ -2688,6 +2700,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
             host_events,
             peer,
             raw_tx,
+            session_queue,
             store,
             work_stop,
             workflow,
@@ -2696,9 +2709,11 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         } = self;
         cancels.bump_epoch();
         goal.end_wait();
-        change_wakes(held_wakes, host_events, |wakes| {
-            wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
-        });
+        if !session_queue.stopping() {
+            change_wakes(held_wakes, host_events, |wakes| {
+                wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
+            });
+        }
         let barrier = store.lock().await.as_mut().map(|store| {
             held_wakes.save(&mut store.session.meta);
             store.barrier()
@@ -2712,7 +2727,7 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         }
         work_stop.stop(background.as_ref(), workflow.as_ref()).await;
         if let Some(steward) = peer.steward() {
-            steward.rest(&session_title(store).await, true);
+            steward.rest(&session_title(store).await, held_wakes.suppressed());
         }
     }
 
@@ -4087,8 +4102,9 @@ impl<StartAt: Fn(&TurnAssembler, PathBuf) -> Option<WorkflowStart>> RunLoop<Star
         event_forwarder.await;
         if let Some(store) = &mut *self.store.lock().await {
             store.sync_permissions(&self.permissions);
-            // A stop sent as the session closed still holds wakes on the next load.
-            if self.cancel_rx.drain().count() > 0 {
+            // A stop sent as the session closed still holds wakes on the next load, unless
+            // the close sent it.
+            if self.cancel_rx.drain().count() > 0 && !self.session_queue.stopping() {
                 change_wakes(&mut self.held_wakes, &self.host_events, |wakes| {
                     wakes.suppress(WAKES_SUPPRESSED_STOP_REQUESTED);
                 });
@@ -6276,6 +6292,9 @@ mod tests {
 
     const STOP_HOLDS_WAKES: &str = "a stop must hold wakes and save why, at rest or mid-run";
 
+    const CLOSE_KEEPS_WAKES: &str =
+        "the stop that closes a session must not hold its wakes on the next load";
+
     fn stored_mentions(items: &[HistoryItem], text: &str) -> usize {
         items
             .iter()
@@ -6467,6 +6486,30 @@ mod tests {
                 Some(WAKES_SUPPRESSED_STOP_REQUESTED),
                 "{STOP_HOLDS_WAKES}"
             );
+        });
+    }
+
+    #[test_case(false ; "at_rest")]
+    #[test_case(true ; "mid_run")]
+    fn the_stop_that_closes_a_session_leaves_its_wakes_free(mid_run: bool) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let _responses = mid_run.then(|| hold_requests(&session));
+            let handle = session.spawn_session(false, None, true).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            if mid_run {
+                session.started.recv_async().await.unwrap();
+            } else {
+                wait_for_turn(&handle.event_rx).await;
+            }
+            handle.queue.fence_for_stop();
+            handle.stop_work().unwrap();
+            shutdown_interactive(handle).await;
+
+            let meta = StoredSession::load(session_id(), &session.state_dir)
+                .unwrap()
+                .meta;
+            assert!(!meta.automatic_wakes_suppressed, "{CLOSE_KEEPS_WAKES}");
         });
     }
 
@@ -8513,7 +8556,7 @@ mod tests {
             };
             match unmessaged {
                 Unmessaged::Off => {
-                    session.features = session.features.without(Feature::CrossSessionMessaging);
+                    session.features = session.features.without(Feature::AgentMessaging);
                 }
                 Unmessaged::Sandboxed => session.host_cwd = Some(session.project.clone()),
             }
@@ -14943,7 +14986,7 @@ mod tests {
             let registry = ToolRegistry::default();
             crate::tools::native::register(
                 &registry,
-                FeatureFlags::NONE.with(Feature::CrossSessionMessaging),
+                FeatureFlags::NONE.with(Feature::AgentMessaging),
             )
             .unwrap();
             let session = WorkflowSession {

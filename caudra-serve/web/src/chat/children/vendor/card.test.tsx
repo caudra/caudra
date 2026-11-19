@@ -96,6 +96,25 @@ test.each([
   expect(shown.querySelectorAll('[data-testid="inline-ask"]')).toHaveLength(asks)
 })
 
+const BATCH_CALL = "batch-call"
+const SIBLING = "map-the-callees"
+const SIBLING_LABEL = "Map the callees"
+
+test("children a batch started draw their cards inside the batch, each as its tier draws it", () => {
+  const delegation = (summary: string) => ({ tool: "task", effect: "orchestrator", summary, status: "Running" })
+  const batch = { sessionUpdate: "tool_call", toolCallId: BATCH_CALL, title: "Batching 2 tools", status: "in_progress", _meta: { caudra: { toolName: "batch", output: { Batch: { entries: [delegation(LABEL), delegation(SIBLING_LABEL)], text: "" } } } } }
+  const reduced = reduce(emptySession(PARENT, null), [{ type: "update", update: batch as SessionUpdate }, projectedRead(1)])
+  const withSession: Subagent = { ...subagent(SIBLING, SIBLING_LABEL), childSessionId: `${PARENT}/${SIBLING}` }
+  const parent = { ...reduced, subagents: [subagent(CHILD, LABEL), withSession], delegations: { [`${BATCH_CALL}:0`]: CHILD, [`${BATCH_CALL}:1`]: SIBLING } }
+  const rows = deriveRows(null, parent).rows
+  const shown = rendered(parent, rows.map((row) => <TimelineItem key={row.key} row={row} />))
+  const inBatch = shown.querySelector('[data-testid="tool-card"][data-tool="batch"]')!
+
+  expect(rows).toHaveLength(1)
+  expect(inBatch.querySelector('[data-testid="subagent"]')!.getAttribute("data-child")).toBe(CHILD)
+  expect(inBatch.querySelectorAll('[data-testid="delegation-card"]')).toHaveLength(1)
+})
+
 const QUESTION_CALL = "ask-region"
 const REGION_ANSWERS = { Answers: [{ header: "Region", labels: ["eu"] }] }
 const PUT_OFF = { Plain: { text: "The question waits as a task." } }

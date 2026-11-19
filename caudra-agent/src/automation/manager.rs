@@ -74,6 +74,7 @@ use super::host::{FiringHost, FiringJob, Stop, not_in_this_build, shut_down, spa
 use super::http::{HttpClient, Prepared, perform, prepare};
 use super::messaging::{
     Matched, Messaging, NO_MESSAGING, Observed, Outgoing, ReleaseError, Watching,
+    commission_event_key,
 };
 use super::outbox::{Outbox, Pending, Pushed};
 use super::registry;
@@ -671,6 +672,14 @@ impl Manager {
             Command::WorkflowSettled(settled) => {
                 if self.stopping.is_none() {
                     self.workflow_settled(*settled).await;
+                    self.pump().await;
+                }
+            }
+            Command::CommissionFinished(detail) => {
+                if self.stopping.is_none() {
+                    let key = commission_event_key(&detail);
+                    self.route_once(key, EventDetail::CommissionFinished(*detail))
+                        .await;
                     self.pump().await;
                 }
             }
@@ -1836,7 +1845,12 @@ impl Manager {
     /// epoch, whether the model, `/workflow` or an automation started it.
     async fn workflow_settled(&mut self, settled: Settled) {
         let Settled { key, detail } = settled;
-        let detail = EventDetail::WorkflowFinished(detail);
+        self.route_once(key, EventDetail::WorkflowFinished(detail))
+            .await;
+    }
+
+    /// Queues `detail` for every automation it matches that has not recorded `key` yet.
+    async fn route_once(&mut self, key: String, detail: EventDetail) {
         for (name, index) in self.matching(&detail) {
             match self
                 .shared
@@ -1847,7 +1861,7 @@ impl Manager {
                 Ok(AutomationEventSeen::Unseen) => {}
                 Ok(AutomationEventSeen::Holding | AutomationEventSeen::Handed) => continue,
                 Err(error) => {
-                    warn!(session = %self.shared.session_id, automation = name, event_key = key, %error, "automation workflow event not checked");
+                    warn!(session = %self.shared.session_id, automation = name, event_key = key, %error, "automation event not checked");
                     continue;
                 }
             }
@@ -2933,12 +2947,12 @@ impl Manager {
             .iter()
             .filter(|(_, armed)| {
                 self.stopping.is_none()
-                    && armed
-                        .entry
-                        .meta
-                        .triggers
-                        .iter()
-                        .any(|trigger| matches!(trigger, Trigger::MessageReceived(_)))
+                    && armed.entry.meta.triggers.iter().any(|trigger| {
+                        matches!(
+                            trigger,
+                            Trigger::MessageReceived(_) | Trigger::CommissionFinished { .. }
+                        )
+                    })
             })
             .map(|(name, armed)| (name.clone(), Arc::clone(&armed.entry)))
             .collect();
@@ -3605,8 +3619,8 @@ mod tests {
     use caudra_automation::catalog::Scope;
     use caudra_automation::engine::{DEFAULT_MAX_DELIVERIES, FiringError};
     use caudra_automation::event::{
-        AutopilotView, GoalFinishedDetail, GoalVerdict, GoalView, SessionStatus, StartedBy,
-        TurnOutcome, WorkView,
+        AutopilotView, CommissionOutcome, GoalFinishedDetail, GoalVerdict, GoalView, SessionStatus,
+        StartedBy, TurnOutcome, WorkView,
     };
     use caudra_automation::host::{
         ActionKind, HttpMethod, MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_BYTES, MessageRequest,
@@ -3645,12 +3659,13 @@ mod tests {
     use crate::automation::store::stored_controls;
     use crate::automation::testing::{Answers, FakeMessaging, FakePeer, MessagingCall, delivery};
     use crate::peers::{
-        ObservedMessage, ObservedSender, RecipientReceipt, STATUS_CONSUMED, STATUS_HELD,
-        STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN,
-        SendFailureKind, SendOrigin,
+        FinishedCommission, ObservedMessage, ObservedSender, RecipientReceipt, STATUS_CONSUMED,
+        STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE,
+        STATUS_UNKNOWN, SendFailureKind, SendOrigin,
     };
     use crate::prompt::RELOCATED_MARKER;
     use crate::{EventSender, History, StoredSession};
+    use caudra_storage::id::CommissionId;
     use caudra_storage::sessions::{SessionDatabase, SessionRelocation};
 
     const START_MS: i64 = 1_790_000_000_000;
@@ -3943,6 +3958,14 @@ state.seen = seen;"#;
     const PAUSED_REPLY: &str = r#"await pause_automations("enough"); await reply("hi");"#;
     const CONSUMED_BODY: &str = "state.consumed = event.consumed;";
     const COUNT_BODY: &str = "state.count = (state.count ?? 0) + 1;";
+    const COMMISSION_WATCH: &str = r#"{ kind: "commission_finished" }"#;
+    const OUTCOME_BODY: &str =
+        "state[event.state] = (state[event.state] ?? 0) + 1; state.assignee = event.assignee;";
+    const ASSIGNEE_KEY: &str = "assignee";
+    const OUTCOME_LABEL: &str = "commissions";
+    const BUILDER: &str = "@builder";
+    const ONCE_PER_COMMISSION: &str =
+        "a commission's ending must fire once, however often its outcome mail is offered";
     const CONSUMED_KEY: &str = "consumed";
     const COUNT_KEY: &str = "count";
     const NO_SENDER_KEY: &str = "no_sender";
@@ -7686,6 +7709,71 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
                 live.state_of(ONLOOKER).await.value,
                 json!({ COUNT_KEY: 2 }),
                 "{ONCE_PER_ADMISSION}"
+            );
+            live.stop().await;
+        });
+    }
+
+    /// [`FakePeer`]'s message `number`, the hub's outcome mail for `finished`.
+    fn outcome_mail(
+        peer: &FakePeer,
+        number: usize,
+        finished: &FinishedCommission,
+        held: bool,
+    ) -> ObservedMessage {
+        let sender = ObservedSender::Script {
+            label: OUTCOME_LABEL.into(),
+        };
+        ObservedMessage {
+            commission: Some(Box::new(finished.clone())),
+            ..peer.message(number, sender, QUESTION, held)
+        }
+    }
+
+    fn finished_commission(state: CommissionOutcome) -> FinishedCommission {
+        FinishedCommission {
+            id: CommissionId::generate(),
+            state,
+            assignee: Some(BUILDER.into()),
+            result: None,
+            evidence: Vec::new(),
+            reason: None,
+            chain: None,
+        }
+    }
+
+    #[test]
+    fn a_finished_commission_fires_once_per_ending_however_its_mail_is_offered() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(ONLOOKER, &[COMMISSION_WATCH], &[], OUTCOME_BODY);
+            let live = fixture.spawn(&[ONLOOKER]).await;
+            let peer = FakePeer::default();
+            let completed = finished_commission(CommissionOutcome::Completed);
+            let expired = finished_commission(CommissionOutcome::DeadlineExceeded);
+            let request = from_lead(&peer, 1);
+
+            for message in [
+                request,
+                outcome_mail(&peer, 2, &completed, true),
+                outcome_mail(&peer, 2, &completed, false),
+                outcome_mail(&peer, 3, &completed, false),
+                outcome_mail(&peer, 4, &expired, false),
+                outcome_mail(&peer, 4, &expired, false),
+            ] {
+                live.offer(&message);
+            }
+            for _ in 0..2 {
+                live.firing(ONLOOKER, FiringStatus::Completed).await;
+            }
+            live.barrier().await;
+
+            let (completed, expired) = (spelled(completed.state), spelled(expired.state));
+            assert_eq!(live.firings(ONLOOKER).len(), 2, "{ONCE_PER_COMMISSION}");
+            assert_eq!(
+                live.state_of(ONLOOKER).await.value,
+                json!({ completed: 1, expired: 1, ASSIGNEE_KEY: BUILDER }),
+                "{ONCE_PER_COMMISSION}"
             );
             live.stop().await;
         });

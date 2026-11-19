@@ -11,6 +11,10 @@ use crate::untrusted::Untrusted;
 pub const MAX_LAST_RESPONSE_BYTES: usize = 32 * 1024;
 /// The most of a workflow report a `workflow_finished` event carries.
 pub const MAX_REPORT_BYTES: usize = 256 * 1024;
+/// The most of a commission's result or reason a `commission_finished` event carries.
+pub const MAX_COMMISSION_TEXT_BYTES: usize = 4 * 1024;
+/// The most evidence references a `commission_finished` event carries.
+pub const MAX_COMMISSION_EVIDENCE: usize = 16;
 /// The largest compact tagged JSON a stored event may take.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 /// Ends text that was cut to fit a limit.
@@ -44,6 +48,7 @@ pub enum EventDetail {
     MessageReceived(MessageDetail),
     WorkFinished(WorkFinishedDetail),
     WorkflowFinished(WorkflowFinishedDetail),
+    CommissionFinished(CommissionFinishedDetail),
     Schedule {
         /// Unix seconds.
         scheduled_for: i64,
@@ -233,6 +238,19 @@ pub struct WorkflowFinishedDetail {
     pub tokens: u64,
 }
 
+/// How a commission the session's agent requested finished, as the hub attests it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommissionFinishedDetail {
+    pub commission: String,
+    /// The assignee's `@name`.
+    pub assignee: Option<String>,
+    pub state: CommissionOutcome,
+    pub result: Option<Untrusted>,
+    pub reason: Option<Untrusted>,
+    pub evidence: Vec<Untrusted>,
+    pub chain: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArmedReason {
@@ -354,6 +372,17 @@ pub enum PauseReason {
     Manual,
 }
 
+/// `deadline_exceeded` is a failure the hub declared when the deadline passed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommissionOutcome {
+    Completed,
+    Failed,
+    DeadlineExceeded,
+    Declined,
+    Cancelled,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowStatus {
@@ -425,6 +454,14 @@ impl Event {
                     .into_iter()
                     .flatten(),
             ),
+            EventDetail::CommissionFinished(commission) => {
+                texts.extend(
+                    [commission.result.as_mut(), commission.reason.as_mut()]
+                        .into_iter()
+                        .flatten(),
+                );
+                texts.extend(commission.evidence.iter_mut());
+            }
             EventDetail::Armed { .. }
             | EventDetail::NeedsInput { .. }
             | EventDetail::Schedule { .. } => {}
@@ -480,6 +517,10 @@ mod tests {
     const SECONDS: u64 = 30;
     const TOKENS: u64 = 1_200;
     const COST: f64 = 0.25;
+    const COMMISSION: &str = "com_01m7qdst9te079p239c89w1thb";
+    const ASSIGNEE: &str = "@builder";
+    const EVIDENCE: &str = "commit 4f2c9e1";
+    const CHAIN: &str = "chn_long";
     const FILLER: &str = "x";
     const COMMON_FIELDS: [&str; 3] = ["fire_id", "at", "session"];
     const MUST_PARSE: &str = "a stored event parses";
@@ -646,6 +687,18 @@ mod tests {
         })
     }
 
+    fn commission_finished_detail() -> EventDetail {
+        EventDetail::CommissionFinished(CommissionFinishedDetail {
+            commission: COMMISSION.to_owned(),
+            assignee: Some(ASSIGNEE.to_owned()),
+            state: CommissionOutcome::DeadlineExceeded,
+            result: None,
+            reason: Some(Untrusted::text(REASON)),
+            evidence: vec![Untrusted::text(EVIDENCE)],
+            chain: Some(CHAIN.to_owned()),
+        })
+    }
+
     fn schedule_detail() -> EventDetail {
         EventDetail::Schedule {
             scheduled_for: AT,
@@ -765,6 +818,16 @@ mod tests {
         "agents": COUNT,
         "tokens": TOKENS,
     }); "workflow_finished")]
+    #[test_case(commission_finished_detail() => json!({
+        "trigger": "commission_finished",
+        "commission": COMMISSION,
+        "assignee": ASSIGNEE,
+        "state": "deadline_exceeded",
+        "result": null,
+        "reason": { UNTRUSTED_TAG: REASON },
+        "evidence": [{ UNTRUSTED_TAG: EVIDENCE }],
+        "chain": CHAIN,
+    }); "commission_finished")]
     #[test_case(schedule_detail() => json!({
         "trigger": "schedule",
         "scheduled_for": AT,
@@ -857,6 +920,7 @@ mod tests {
     #[test_case(message_received_detail(); "message_received")]
     #[test_case(work_finished_detail(); "work_finished")]
     #[test_case(workflow_finished_detail(); "workflow_finished")]
+    #[test_case(commission_finished_detail(); "commission_finished")]
     #[test_case(schedule_detail(); "schedule")]
     fn stored_events_round_trip(detail: EventDetail) {
         let event = event(detail);

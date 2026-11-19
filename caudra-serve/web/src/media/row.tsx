@@ -11,6 +11,7 @@ import {
 import { FileTextIcon, ImageIcon } from "lucide-react"
 
 import { useNear } from "#web/chat/near"
+import { COPY_MARKDOWN } from "#web/chat/selection-markdown"
 import { parseImageCaption } from "./caption"
 import { LOADING_IMAGE, mediaError } from "./client"
 import { useMedia, useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
@@ -63,7 +64,7 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
     return () => controller.abort()
   }, [key, cached, near, read])
   return (
-    <span ref={ref} className="my-2 block">
+    <span ref={ref} className="my-2 block" {...{ [COPY_MARKDOWN]: item.source.type === "file" ? `![${item.title}](${item.source.path})` : undefined }}>
       <button
         className="media-thumbnail focus-visible:outline-2 focus-visible:outline-ring"
         style={{ aspectRatio: aspectRatio(item) }}

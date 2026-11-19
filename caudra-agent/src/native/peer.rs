@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use arc_swap::ArcSwapOption;
 use caudra_automation::event::WorkOutcome;
 use caudra_config::InboundPolicy;
-use caudra_providers::PeerAudience;
-use caudra_storage::id::SessionId;
+use caudra_providers::{PeerAudience, PeerScreening};
+use caudra_storage::id::{AgentId, SessionId};
 use caudra_storage::messages::{GroupPolicy, WorkCounts};
 use caudra_storage::sessions::StoredPeerControls;
 use futures_lite::future::{self, Boxed};
@@ -40,14 +40,24 @@ wire_struct!(
     WireHeldMessage from HeldMessageSummary {
     message_id: String,
     sender_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_machine: Option<String>,
     reply_target: String,
     external: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ingress_token: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    external_hold: bool,
     workspace: Option<PathBuf>,
     mode: String,
     audience: PeerAudience,
     reason: String,
     epoch: u64,
     approval_blocker: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hub_queued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    screening: Option<PeerScreening>,
 });
 
 wire_struct!(
@@ -57,7 +67,15 @@ wire_struct!(
     inbound: InboundPolicy,
     inbound_override: Option<InboundPolicy>,
     project_floor: InboundPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    unsettled: usize,
 });
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
 
 /// What a tab shows of the session's registration, as the host last read it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,7 +251,7 @@ wire_struct!(
 
 wire_unit_enum!(
     #[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
-    WirePolicyHold from PolicyHold { Policy, Script, Cohort }
+    WirePolicyHold from PolicyHold { Policy, Script }
 );
 
 wire_struct!(

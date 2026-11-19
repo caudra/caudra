@@ -976,15 +976,21 @@ mod tests {
     /// A direct message from a session.
     fn peer_message() -> PeerMessageOrigin {
         PeerMessageOrigin {
+            screening: None,
             message_id: MESSAGE_ID.into(),
+            delivery: None,
             audience: PeerAudience::Direct,
             sender_name: SENDER_NAME.into(),
             sender_handle: None,
             reply_target: SENDER.into(),
             reply_to: None,
             external: false,
+            ingress: false,
             automation: None,
             assignment: None,
+            commission: None,
+            sender_machine: None,
+            thread: None,
         }
     }
 
@@ -994,12 +1000,12 @@ mod tests {
             audience: PeerAudience::Topic {
                 topic: TOPIC.into(),
             },
-            assignment: Some(PeerAssignment {
+            assignment: Some(Box::new(PeerAssignment {
                 group: GROUP.into(),
                 work: WORK.into(),
                 attempt: ATTEMPT,
                 max_attempts: MAX_ATTEMPTS,
-            }),
+            })),
             ..peer_message()
         }
     }

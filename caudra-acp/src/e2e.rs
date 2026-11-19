@@ -54,11 +54,13 @@ use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, StopsInto, TestAccounts}
 use crate::transport::UNLIMITED_LINE_BYTES;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
+mod agent_open;
 mod automations;
 mod child_sessions;
 mod joins;
 mod lifetime;
 mod native;
+mod observe;
 mod plans;
 mod questions;
 pub(crate) mod remote;
@@ -999,9 +1001,29 @@ impl Host {
             controller,
             policy,
         );
+        self.client(pipes.input, pipes.frames)
+    }
+
+    /// A client past `initialize` that the hub vouches for as its agent
+    /// host, holding `controller`.
+    fn connect_agent_host(&self, controller: &str) -> Client {
+        let pipes = Pipes::new();
+        self.host.connect_agent_host(
+            smol::io::BufReader::new(Unblock::new(pipes.server_in)),
+            Unblock::new(pipes.server_out),
+            UNLIMITED_LINE_BYTES,
+            controller.into(),
+            None,
+        );
+        let mut client = self.client(pipes.input, pipes.frames);
+        client.initialize_as(&json!({}));
+        client
+    }
+
+    fn client(&self, input: PipeWriter, frames: Receiver<String>) -> Client {
         Client {
-            input: Some(pipes.input),
-            frames: pipes.frames,
+            input: Some(input),
+            frames,
             next_id: 0,
             models: Arc::clone(&self.models),
             served: None,

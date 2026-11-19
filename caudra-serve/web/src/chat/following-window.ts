@@ -1,4 +1,4 @@
-import { useContext, useLayoutEffect, useRef, useState, type KeyboardEvent, type TouchEvent, type UIEvent, type WheelEvent } from "react"
+import { useCallback, useContext, useLayoutEffect, useRef, useState, type KeyboardEvent, type TouchEvent, type UIEvent, type WheelEvent } from "react"
 
 import { AT_END_PX, SCROLL_INPUT_MS } from "#web/chat/follow"
 import { FollowOutput } from "#web/chat/follow-output"
@@ -23,11 +23,30 @@ function atEnd(node: HTMLElement): boolean {
   return node.scrollHeight - node.scrollTop - node.clientHeight <= AT_END_PX
 }
 
+/** For a box in a call's body that scrolls on its own: while `live`, each
+ * change of `content` keeps its end in view, unless the reader scrolled it
+ * back, until they scroll it to its end again. */
+export function useStickToEnd<T extends HTMLElement>(content: unknown, live: boolean) {
+  const ref = useRef<T>(null)
+  const following = useRef(true)
+  useLayoutEffect(() => {
+    const node = ref.current
+    if (live && following.current && node) node.scrollTop = node.scrollHeight
+  }, [content, live])
+  const onScroll = useCallback((event: UIEvent<T>) => {
+    following.current = atEnd(event.currentTarget)
+  }, [])
+  return { ref, onScroll }
+}
+
 interface FollowingWindow<T> {
   /** What the window shows: the live content, or what it held when the reader paused it. */
   shown: T
   paused: boolean
   resume: () => void
+  /** For `FollowOutput` around what the window shows: keeps its end in view
+   * while it follows, then tells the timeline. Its identity never changes. */
+  follow: () => void
   props: {
     ref: (element: HTMLElement | null) => void
     tabIndex: number
@@ -48,7 +67,8 @@ interface FollowingWindow<T> {
  * until then they scroll the timeline. Scrolling it back pauses it on what it
  * showed then, until the reader resumes or scrolls it to its end again. Only
  * the reader's own input resumes it, never a scroll the window made itself.
- * Each change tells the timeline, which follows its own end through `FollowOutput`. */
+ * Each change tells the timeline, which follows its own end through `FollowOutput`,
+ * and so does what commits later inside it through `follow`. */
 export function useFollowingWindow<T>(content: T, live: boolean): FollowingWindow<T> {
   const [element, setElement] = useState<HTMLElement | null>(null)
   const [captured, setCaptured] = useState(false)
@@ -56,15 +76,25 @@ export function useFollowingWindow<T>(content: T, live: boolean): FollowingWindo
   /** Until when a scroll is the reader's way back to the end. */
   const towardEnd = useRef(0)
   const touchY = useRef<number | null>(null)
-  const follow = useContext(FollowOutput)
+  const followTimeline = useContext(FollowOutput)
   const paused = live && held !== null
   const shown = paused ? held.value : content
+  /** What `follow` reads: the node it keeps at its end, null while it does not follow. */
+  const following = useRef<{ node: HTMLElement | null; followTimeline: () => void }>({ node: null, followTimeline })
+  const follow = useCallback(() => {
+    const latest = following.current
+    if (latest.node) latest.node.scrollTop = latest.node.scrollHeight
+    latest.followTimeline()
+  }, [])
   useLayoutEffect(() => {
-    if (element && live && !paused) element.scrollTop = element.scrollHeight
+    following.current = { node: live && !paused ? element : null, followTimeline }
     follow()
   })
   const capturing = live && captured
-  const pause = () => setHeld((previous) => previous ?? { value: content })
+  const pause = () => {
+    following.current = { ...following.current, node: null }
+    setHeld((previous) => previous ?? { value: content })
+  }
   const resume = () => setHeld(null)
   const earlier = () => {
     towardEnd.current = 0
@@ -78,6 +108,7 @@ export function useFollowingWindow<T>(content: T, live: boolean): FollowingWindo
     shown,
     paused,
     resume,
+    follow,
     props: {
       ref: setElement,
       tabIndex: 0,

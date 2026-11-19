@@ -1,9 +1,14 @@
+import { useMemo } from "react"
+
+import { jsonTree } from "@/chat/json-tree"
 import { LINK_STYLE, Markdown } from "#web/chat/markdown"
 import { linkable } from "@/chat/markdown-blocks"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
-import { Entries, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
+import { Caption, Entries, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 
 type Block = OutputOf<"Mcp">["blocks"][number]
+
+export const ARGUMENTS = "Arguments"
 
 function ResourceLink({ uri }: { uri: string }) {
   const href = linkable(uri)
@@ -20,11 +25,17 @@ function ResourceLink({ uri }: { uri: string }) {
   )
 }
 
+/** A text block: a tree where it is one JSON object or array, else markdown. */
+function AnswerText({ text }: { text: string }) {
+  const value = useMemo(() => jsonTree(text), [text])
+  return value === null ? <Markdown text={text} /> : <JsonTree value={value} source={text} />
+}
+
 function BlockBody({ block }: { block: Block }) {
   switch (block.kind) {
     case "text":
     case "excerpt":
-      return <Markdown text={block.text} />
+      return <AnswerText text={block.text} />
     case "structured":
       return <JsonTree value={block.value} />
     case "resource":
@@ -45,10 +56,17 @@ function BlockBody({ block }: { block: Block }) {
   }
 }
 
-/** What an MCP tool answered: its text as markdown, its structured content as a tree. */
-export function McpBody({ value }: BodyProps<OutputOf<"Mcp">>) {
+/** What an MCP tool was asked and answered: its arguments, its structured
+ * content and any text that is JSON as trees, other text as markdown. */
+export function McpBody({ value, input }: BodyProps<OutputOf<"Mcp">>) {
   return (
     <>
+      {input != null && (typeof input !== "object" || Object.keys(input).length > 0) && (
+        <>
+          <Caption>{ARGUMENTS}</Caption>
+          <JsonTree value={input} />
+        </>
+      )}
       {value.title && <h4>{value.title}</h4>}
       <Entries entries={value.blocks}>
         {(block, index) => (

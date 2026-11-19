@@ -159,7 +159,7 @@ fn remote_tab(host: &Host, opener: &NativeAttachment) -> (NativeAttachment, Memo
             .open_native(Open::Running { session: id }, TabParams::default()),
     )
     .unwrap();
-    let link = NativeLink::admit(joined, None).unwrap();
+    let link = NativeLink::admit(joined, None, false).unwrap();
     let (running, tab_end, host_end) = native_channels(id.to_string());
     let serving = smol::spawn(async move {
         let (input, output) = host_end.split();
@@ -606,7 +606,7 @@ fn a_remote_tab_whose_channel_dropped_closes_asks_nothing_more_and_is_never_serv
                 title: SAID.into(),
                 reply: ControlReply::ignored(),
             }));
-        let served = NativeLink::admit(remote, None).err();
+        let served = NativeLink::admit(remote, None, false).err();
         if let Some(session) = opener.session {
             smol::block_on(session.close());
         }

@@ -7,6 +7,7 @@ use crate::components::code_view::{BatchViews, RenderLimits, ScrollSpan, render_
 use crate::components::command_text::tests::{
     COLOUR_THEME, NOT_TOLD_APART, SHELL_SYNTAX, colour_of, coloured, syntax_colour,
 };
+use crate::components::commission_watch::WATCH_LABEL;
 use crate::components::prompt_progress::PROMPT_PROGRESS_LABEL;
 use crate::components::task_card::COMMAND_LABEL;
 use crate::components::tool_display::{
@@ -23,6 +24,7 @@ use caudra_agent::code::CODE_LANGUAGE;
 use caudra_agent::code::output::{CodeCallStatus, CodeOutput};
 use caudra_agent::commits::repo::CommitSummary;
 use caudra_agent::native::{BUFFER_CLICK_ACTION, BufferHost, FromWire, WireBuffer};
+use caudra_agent::tools::native::peers::COMMISSION_NAME;
 use caudra_agent::tools::native::plan;
 use caudra_agent::tools::{
     BATCH_TOOL_NAME, CODE_TOOL_NAME, FILE_APPLY_PATCH_TOOL_NAME, FILE_EDIT_TOOL_NAME,
@@ -39,10 +41,12 @@ use caudra_agent::{
     SpanStyle, SubagentActivity, SubagentProgress, ToolAccounting, ToolInput, ToolOutput,
 };
 use caudra_providers::{
-    PeerAudience, PeerMessageOrigin, TokenScale, estimate_tokens_cached, token_label,
+    PeerAudience, PeerCommission, PeerMessageOrigin, TokenScale, estimate_tokens_cached,
+    token_label,
 };
 use caudra_storage::background::ShellJobMetadata;
-use caudra_storage::id::{ItemId, SessionId};
+use caudra_storage::id::{AgentId, CommissionId, ItemId, SessionId};
+use caudra_storage::messages::{Approval, Commission, CommissionState};
 use caudra_storage::tool_outputs::ToolOutputRef;
 use caudra_workbench::scroll::SCROLLBAR_THUMB;
 use ratatui::Terminal;
@@ -3870,7 +3874,9 @@ fn peer_message_copies_as_its_own_fenced_section() {
     panel.push(DisplayMessage::peer(
         &format!("{ASSISTANT_HEADING}\n\n{REQUEST}"),
         PeerMessageOrigin {
+            screening: None,
             message_id: "kind-amber-fox".into(),
+            delivery: None,
             audience: PeerAudience::Topic {
                 topic: "test.failures".into(),
             },
@@ -3879,8 +3885,12 @@ fn peer_message_copies_as_its_own_fenced_section() {
             reply_target: String::new(),
             reply_to: None,
             external: true,
+            ingress: false,
             automation: None,
             assignment: None,
+            commission: None,
+            sender_machine: None,
+            thread: None,
         },
     ));
     panel.push(DisplayMessage::new(DisplayRole::Assistant, REPLY.into()));
@@ -3896,6 +3906,121 @@ fn peer_message_copies_as_its_own_fenced_section() {
         assert!(peer.contains(expected), "{expected}: {copied}");
     }
     assert_eq!(sections[1], format!("{ASSISTANT_HEADING}\n\n{REPLY}"));
+}
+
+#[test]
+fn a_click_on_a_reports_watch_row_asks_for_the_assignees_live_view() {
+    const ASSIGNEE: &str = "builder";
+    const NO_WATCH_ROW: &str = "the report drew no watch row";
+    let commission = CommissionId::generate();
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.push(DisplayMessage::peer(
+        "Halfway through the migration",
+        PeerMessageOrigin {
+            screening: None,
+            message_id: "kind-amber-fox".into(),
+            delivery: None,
+            audience: PeerAudience::Direct,
+            sender_name: ASSIGNEE.into(),
+            sender_handle: Some(ASSIGNEE.into()),
+            reply_target: String::new(),
+            reply_to: None,
+            external: false,
+            ingress: false,
+            automation: None,
+            assignment: None,
+            commission: Some(Box::new(PeerCommission {
+                id: commission.to_string(),
+                deadline_ms: None,
+                outcome: None,
+                report: Some("progress".into()),
+                guidance: None,
+            })),
+            sender_machine: None,
+            thread: None,
+        },
+    ));
+    let terminal = render(&mut panel, 120, 24);
+    let area = terminal.backend().buffer().area;
+    let watch_row = visible_text(&terminal)
+        .lines()
+        .position(|line| line.contains(&format!("{WATCH_LABEL} {commission}")))
+        .and_then(|row| u16::try_from(row).ok())
+        .expect(NO_WATCH_ROW);
+
+    assert_eq!(
+        panel.commission_hit_at(watch_row, area),
+        Some(WatchRequest {
+            commission,
+            seen: None,
+            assignee: Some(ASSIGNEE.into()),
+        })
+    );
+    assert_eq!(panel.commission_hit_at(watch_row - 1, area), None);
+}
+
+#[test]
+fn the_commissions_an_agent_requested_keep_its_target_and_their_latest_state() {
+    const ASSIGNEE: &str = "builder";
+    fn commission_card(id: &str, commission: &Commission, alias: Option<&str>) -> DisplayMessage {
+        let mut message = first_render_card(
+            id,
+            COMMISSION_NAME,
+            ToolOutput::Peers(PeerOutput::Commission {
+                commission: Box::new(commission.clone()),
+                receipt: None,
+                notes: Vec::new(),
+                alias: alias.map(str::to_owned),
+            }),
+        );
+        message.tool_raw_input = Some(Arc::new(
+            serde_json::json!({ "action": "request", "target": format!("@{ASSIGNEE}") }),
+        ));
+        message
+    }
+    let requested = Commission {
+        id: CommissionId::generate(),
+        requester: AgentId::generate(),
+        requester_route: String::new(),
+        assignee: AgentId::generate(),
+        key: String::new(),
+        state: CommissionState::Requested,
+        approval: Approval::None,
+        deadline_ms: None,
+        chain: None,
+        result: None,
+        evidence: Vec::new(),
+        reason: None,
+        progress: None,
+        revision: 1,
+        mail_row: None,
+        work: None,
+        created_ms: 0,
+        updated_ms: 0,
+        live: None,
+    };
+    let completed = Commission {
+        state: CommissionState::Completed,
+        revision: 2,
+        ..requested.clone()
+    };
+    let assigned = Commission {
+        id: CommissionId::generate(),
+        ..requested.clone()
+    };
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.push(commission_card("request", &requested, Some("asker")));
+    panel.push(commission_card("assigned", &assigned, None));
+    panel.push(commission_card("show", &completed, None));
+
+    assert_eq!(
+        panel.requested_commissions(),
+        [WatchRequest {
+            commission: requested.id,
+            seen: Some(Box::new(completed)),
+            assignee: Some(ASSIGNEE.into()),
+        }]
+    );
 }
 
 #[test]

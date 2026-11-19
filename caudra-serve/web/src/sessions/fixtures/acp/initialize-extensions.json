@@ -28,6 +28,7 @@
     "diff",
     "changeRequestCompose",
     "prompt/planChoice",
-    "task/background"
+    "task/background",
+    "session/observe"
   ]
 }

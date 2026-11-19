@@ -1062,6 +1062,7 @@ impl EventPump {
         // The first run of the session's current loop: a turn of one before
         // it that still reports ended at a boundary since.
         let mut first_run_id = events.snapshot.first_run_id;
+        outbound.working_on(events.snapshot.state.commission.as_ref());
 
         loop {
             let wake: Result<Envelope, Wake> = future::or(
@@ -1168,6 +1169,7 @@ impl EventPump {
                         }
                     }
                     outbound.boundary(&sid, &snapshot);
+                    outbound.working_on(snapshot.state.commission.as_ref());
                     outbound.todos_reread(&source.resources.load().history.load());
                     outbound.runs_ended_before(snapshot.first_run_id);
                     outbound.plan_settled();
@@ -1239,6 +1241,10 @@ impl EventPump {
                     return;
                 }
             };
+            if let AgentEvent::CommissionSpan(span) = &event {
+                outbound.commission_span(&sid, span);
+                continue;
+            }
             let run = session_run(run_id);
             // Subagent stream events stay out of the transcript, but their
             // turns and side calls still spend session money.
@@ -1547,8 +1553,10 @@ impl EventPump {
                     None => continue,
                 },
                 AgentEvent::ToolOutput { id, content } => {
-                    let name = calls.announced.get(&id).map(|name| &**name);
-                    translate::tool_output(&id, name, &content)
+                    let Some(update) = calls.output(&id, &content) else {
+                        continue;
+                    };
+                    update
                 }
                 AgentEvent::ToolDone(event) => {
                     calls.finished(&event);
@@ -1830,6 +1838,17 @@ impl Calls {
         }
         updates.push(update);
         updates
+    }
+
+    /// What the call `id` printed so far. A `batch` or `code` child prints
+    /// under `<parent>:<n>`, an id no client was told of, so only a
+    /// structured client hears it, on the row of the call that ran it.
+    pub(crate) fn output(&self, id: &str, content: &str) -> Option<SessionUpdate> {
+        if shown_call(&self.announced, id) != id {
+            return None;
+        }
+        let name = self.announced.get(id).map(|name| &**name);
+        Some(translate::tool_output(id, name, content))
     }
 
     pub(crate) fn finished(&mut self, event: &ToolDoneEvent) {
@@ -2272,6 +2291,7 @@ mod tests {
 
     use agent_client_protocol_schema::v1::ErrorCode;
     use arc_swap::ArcSwap;
+    use caudra_agent::decisions::{DecisionFeature, NoteAnchor, PendingDecision};
     use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
 
@@ -2398,6 +2418,10 @@ mod tests {
     const FIRE_ID: &str = "fire-1";
     const GOAL_CONDITION: &str = "the tests pass";
     const CALLS_SESSION: &str = "calls-session";
+    const BATCH_CALL: &str = "batch-call";
+    const BATCH_CHILD: &str = "batch-call:0";
+    const PRINTED: &str = "compiling caudra\n";
+    const SHELL_OUTPUT: &str = "shellOutput";
     const ASK_IDS: [&str; 2] = ["/id", "/params/requestId"];
     const DRAFT_TITLE: &str = "cargo test";
     const DRAFT_SIZE: &str = "12+ lines";
@@ -3856,6 +3880,31 @@ mod tests {
             .collect()
     }
 
+    /// A batch child prints under an id no client was told of: a plain
+    /// update would draw a card of its own, so only the structured tail,
+    /// which a structured client puts on the batch, carries it.
+    #[test_case(BATCH_CALL, true ; "the_announced_call")]
+    #[test_case(BATCH_CHILD, false ; "a_child_the_call_ran")]
+    fn output_reaches_every_client_only_under_an_announced_id(id: &str, plain: bool) {
+        let events = || {
+            vec![
+                shell_start(BATCH_CALL),
+                AgentEvent::ToolOutput {
+                    id: id.into(),
+                    content: PRINTED.into(),
+                },
+            ]
+        };
+        let updated = sent_updates(false, events())
+            .iter()
+            .any(|update| update["toolCallId"] == id);
+        let tailed = sent(true, events()).iter().any(|frame| {
+            frame.pointer("/params/event/type") == Some(&json!(SHELL_OUTPUT))
+                && frame.pointer("/params/event/toolCallId") == Some(&json!(id))
+        });
+        assert_eq!((updated, tailed), (plain, true));
+    }
+
     /// Each update of a call as its kind, its status, and what it says the
     /// call waits on: a stage, [`STAGE_OVER`], or [`UNSAID`] when it says
     /// nothing.
@@ -4985,6 +5034,74 @@ mod tests {
                 .collect();
             assert_eq!(kept, [TITLE, END_MARKER]);
         });
+    }
+
+    /// A connection attaching before storage holds a running turn is told
+    /// the turn's decisions where they fell among its updates, as a
+    /// connection attached all along was.
+    #[test]
+    fn a_running_turns_decisions_are_kept_for_a_connection_attaching_later() {
+        smol::block_on(async {
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
+            let (opener, opener_frames) = Outbound::channel();
+            opener.structured(true);
+            let outbound = opener.session();
+            outbound.keep_runs(SavedRun::default());
+            test_pump(events, outbound.clone()).spawn();
+            let wait = PendingDecision {
+                feature: DecisionFeature::SkillSuggestions,
+                anchor: NoteAnchor::History(0),
+                cause: None,
+                details: Vec::new(),
+                phase: None,
+            };
+            for event in [
+                AgentEvent::TextDelta { text: TITLE.into() },
+                AgentEvent::DecisionPending(Box::new(wait.clone())),
+                AgentEvent::DecisionSettled(Box::new(wait)),
+                AgentEvent::TextDelta {
+                    text: END_MARKER.into(),
+                },
+            ] {
+                event_tx.send(run_envelope(event, PROMPTED_RUN)).unwrap();
+            }
+            while opener_frames.recv_async().await.unwrap().message()["params"]["update"]["content"]
+                ["text"]
+                != END_MARKER
+            {}
+
+            let (late, late_frames) =
+                Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+            late.structured(true);
+            outbound
+                .attach(&late, &SessionId::from(String::new()), || Ok(Vec::new()))
+                .unwrap();
+
+            let kept: Vec<_> = late_frames
+                .queue
+                .drain()
+                .map(|frame| told_kind(&frame.message()))
+                .collect();
+            assert_eq!(
+                kept,
+                [
+                    "agent_message_chunk",
+                    "decision_pending",
+                    "decision_settled",
+                    "agent_message_chunk"
+                ]
+            );
+        });
+    }
+
+    /// The update kind a frame sends, or the type of the event it tells.
+    fn told_kind(frame: &Value) -> String {
+        let params = &frame["params"];
+        params["update"]["sessionUpdate"]
+            .as_str()
+            .or_else(|| params["event"]["type"].as_str())
+            .unwrap_or_default()
+            .to_owned()
     }
 
     /// The subagent the task call [`TASK_CALL`] runs.

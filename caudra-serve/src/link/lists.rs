@@ -270,8 +270,7 @@ impl LinkHub {
         Some((
             mem::take(&mut watched.wanted),
             watched.browser_projects.clone(),
-            node.instances
-                .iter()
+            node.serving()
                 .map(|attached| attached.instance.clone())
                 .collect(),
         ))

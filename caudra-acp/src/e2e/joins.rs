@@ -639,7 +639,7 @@ pub(super) fn joined_across_a_link(
     policy: Option<PolicySource>,
 ) -> (MemoryLink, Channel, Task<()>) {
     let id = session_of(opener);
-    let link = NativeLink::admit(join(host, id).unwrap(), policy).unwrap();
+    let link = NativeLink::admit(join(host, id).unwrap(), policy, false).unwrap();
     let (running, hub, node) = native_channels(id.to_string());
     let serving = smol::spawn(async move {
         let (input, output) = node.split();
@@ -1653,6 +1653,7 @@ fn yolo_never_raises_the_cap_of_a_link() {
         let refused = NativeLink::admit(
             join(&host, session_of(&opener)).unwrap(),
             Some(policy_capped_at(PermissionMode::Auto)),
+            false,
         )
         .err();
         drop((hub, running));

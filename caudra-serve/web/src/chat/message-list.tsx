@@ -11,6 +11,7 @@ import { itemsOf } from "@/chat/reducer"
 import { lastRowOf } from "@/chat/reveal"
 import { ConversationRunning } from "@/chat/streaming"
 import { rowText, type TimelineRow } from "@/chat/timeline"
+import { copyAsMarkdown, MESSAGE_LIST } from "#web/chat/selection-markdown"
 import { TimelineItem } from "#web/chat/timeline-row"
 import { openRow } from "#web/chat/tools/pins"
 import { TranscriptContext, usePicked, useRows, useTranscript, type TranscriptSource } from "@/chat/transcript"
@@ -330,6 +331,8 @@ export const MessageList = memo(function MessageList({
         className="@container/timeline relative flex min-h-0 flex-1 flex-col"
         data-testid="timeline"
         data-cite={CITE_CONVERSATION}
+        {...{ [MESSAGE_LIST]: true }}
+        onCopy={(event) => copyAsMarkdown(event.nativeEvent, event.currentTarget)}
         data-follow={state.mode}
         data-density={density}
         onKeyDownCapture={(event) => {

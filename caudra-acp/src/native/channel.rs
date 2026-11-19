@@ -197,15 +197,19 @@ pub struct NativeLink {
     reads: NativeReads,
     intents: NodeIntents,
     policy: Option<PolicySource>,
+    /// Whether the client only observes the session, and is refused whatever would change it.
+    read_only: bool,
 }
 
 impl NativeLink {
     /// Admits `attachment` while `policy` lets a hub reach the session as it runs now, as it
     /// does again for each request the client makes. The session hands the client's runs no id
-    /// below the first a tab numbers, as a tab taking it up in place retires them.
+    /// below the first a tab numbers, as a tab taking it up in place retires them. A
+    /// `read_only` client only observes the session.
     pub fn admit(
         attachment: NativeAttachment,
         policy: Option<PolicySource>,
+        read_only: bool,
     ) -> Result<Self, String> {
         let NativeAttachment {
             control, mut reads, ..
@@ -218,6 +222,7 @@ impl NativeLink {
             reads,
             intents,
             policy,
+            read_only,
         })
     }
 
@@ -236,6 +241,7 @@ impl NativeLink {
             reads,
             intents,
             policy,
+            read_only,
         } = self;
         let NativeReads {
             events,
@@ -298,7 +304,8 @@ impl NativeLink {
                 buffers: buffers.sent(),
             }),
             task_guidance,
-        );
+        )
+        .read_only(read_only);
         let (requests, incoming) = flume::bounded(0);
         let (replies, answered) = flume::unbounded();
         let reading = async move {

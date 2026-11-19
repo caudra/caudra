@@ -349,6 +349,7 @@ impl FakePeer {
             held,
             catch_up: false,
             delivery: serde_json::from_value::<StoredDelivery>(delivery).expect(DELIVERY_SHAPE),
+            commission: None,
         }
     }
 

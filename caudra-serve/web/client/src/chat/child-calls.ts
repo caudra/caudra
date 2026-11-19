@@ -1,0 +1,31 @@
+import type { ToolCallState } from "@/chat/types"
+
+export const BATCH_TOOL = "batch"
+const CODE_TOOL = "code"
+/** How `caudra-agent` names the call a batch or snippet runs: `<root>:<index>`. */
+const CHILD_SEPARATOR = ":"
+const CHILD_ID = /^(.+):(\d+)$/
+
+type Named = Pick<ToolCallState, "toolName" | "structured">
+
+/** Whether `call` is a call of the tool `name`, by its name or by its card's family. */
+export function isTool(call: Named, name: string): boolean {
+  return call.toolName === name || call.structured?.card?.family === name
+}
+
+/** A call that runs calls of its own, each under an id of its own: a batch or a snippet. */
+export function runsCalls(call: Named): boolean {
+  return isTool(call, BATCH_TOOL) || isTool(call, CODE_TOOL)
+}
+
+/** The id the call `root` runs its `index`th call under. */
+export function childCallId(root: string, index: number): string {
+  return `${root}${CHILD_SEPARATOR}${index}`
+}
+
+/** The call and index `id` names where it reads as one a batch or snippet ran,
+ * which only the call it names can confirm. */
+export function splitChildId(id: string): { root: string; index: number } | null {
+  const match = CHILD_ID.exec(id)
+  return match === null ? null : { root: match[1], index: Number(match[2]) }
+}

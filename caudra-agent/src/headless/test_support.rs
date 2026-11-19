@@ -749,6 +749,7 @@ impl WorkflowSession {
             automations,
             autopilot,
             peer_host: self.peer_host.clone(),
+            peer_agent: None,
             tab: self.tab.clone(),
         };
         let mut items = if self.resume_stored {

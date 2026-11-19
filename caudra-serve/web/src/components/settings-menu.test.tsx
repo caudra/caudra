@@ -11,12 +11,15 @@ import { setTheme, THEME_KEY, useAppliedTheme } from "#web/components/theme"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
-import { createAppStore, StoreContext, type AppStore, type ServerInfo } from "@/store"
+import { createAppStore, StoreContext, type AppStore, type ServerInfo, type WebhookListing } from "@/store"
 
 const DEVICES = "Devices"
 const ACCOUNTS = "Accounts"
 const NODES = "Nodes"
 const INTEGRATIONS = "Integrations"
+const WEBHOOKS = "Webhooks"
+const INBOX = "Inbox"
+const NO_TOKENS: WebhookListing = { kind: "listed", tokens: [] }
 const DARK = "Dark"
 const CLOSE = "Close"
 const DARK_CLASS = "dark"
@@ -56,7 +59,7 @@ function Page() {
   )
 }
 
-async function mount(connection: "online" | "unreachable", info: ServerInfo | null = null) {
+async function mount(connection: "online" | "unreachable", info: ServerInfo | null = null, webhookListing: WebhookListing | null = null) {
   const store: AppStore = createAppStore({
     fetch: () => new Promise<Response>(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -66,7 +69,7 @@ async function mount(connection: "online" | "unreachable", info: ServerInfo | nu
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  store.setState({ connection, info })
+  store.setState({ connection, info, webhookListing })
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
   const container = document.createElement("div")
@@ -170,8 +173,8 @@ test("picking effects saves them, and Full keeps blurs and animations on a brows
   expect(document.documentElement.hasAttribute(REDUCED_EFFECTS)).toBe(false)
 })
 
-test.each([DEVICES, NODES, INTEGRATIONS, ACCOUNTS])("%s opens its dialog, which returns the keyboard to the settings button", async (title) => {
-  await mount("online")
+test.each([DEVICES, NODES, INTEGRATIONS, ACCOUNTS, INBOX, WEBHOOKS])("%s opens its dialog, which returns the keyboard to the settings button", async (title) => {
+  await mount("online", null, NO_TOKENS)
   await openMenu()
 
   await select(menuItem(title))
@@ -188,23 +191,35 @@ test.each([DEVICES, NODES, INTEGRATIONS, ACCOUNTS])("%s opens its dialog, which 
   expect(document.activeElement).toBe(trigger())
 })
 
+test.each([
+  ["routes mail", true, NO_TOKENS],
+  ["routes no mail", false, { kind: "off" } as const],
+  ["has not answered", false, null],
+])("a hub that %s offers Webhooks: %p", async (_, offered, listing) => {
+  await mount("online", null, listing)
+  await openMenu()
+
+  expect(document.querySelector('[data-testid="open-webhooks"]') !== null).toBe(offered)
+})
+
 test("a server out of reach greys out Devices and Nodes, in the menu and the palette", async () => {
   await mount("unreachable")
   await openMenu()
 
-  expect([DEVICES, NODES, INTEGRATIONS].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true, true])
+  expect([DEVICES, NODES, INTEGRATIONS, INBOX].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true, true, true])
   expect(menuItem("Keyboard shortcuts").hasAttribute("data-disabled")).toBe(false)
 })
 
 test("the palette opens Devices and Nodes only while the server answers, and sets the theme and effects", () => {
-  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openAccounts: mock(), openNodes: mock(), openIntegrations: mock(), openIssues: mock() }
-  const labels = (online: boolean) => settingsActions(shell, online).map((action) => action.label)
+  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openAccounts: mock(), openNodes: mock(), openIntegrations: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock() }
+  const labels = (online: boolean, webhooks = false) => settingsActions(shell, online, webhooks).map((action) => action.label)
   const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
-  const run = (label: string) => settingsActions(shell, false).find((action) => action.label === label)!.run()
+  const run = (label: string) => settingsActions(shell, false, false).find((action) => action.label === label)!.run()
 
-  expect(labels(true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", "Open Integrations", ...page])
-  expect(labels(false)).toEqual(page)
-  settingsActions(shell, true).find((action) => action.label === "Open Nodes")!.run()
+  expect(labels(true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", "Open Integrations", "Open Inbox", ...page])
+  expect(labels(true, true)).toEqual(["Open Devices", "Open Accounts", "Open Nodes", "Open Integrations", "Open Inbox", "Open Webhooks", ...page])
+  expect(labels(false, true)).toEqual(page)
+  settingsActions(shell, true, false).find((action) => action.label === "Open Nodes")!.run()
   expect(shell.openNodes).toHaveBeenCalledTimes(1)
   run("Theme: Dark")
   expect(localStorage.getItem(THEME_KEY)).toBe("dark")

@@ -1,5 +1,7 @@
 mod accounts;
 mod acp;
+mod agents;
+mod commissions;
 mod config;
 mod connect;
 mod decisions;
@@ -48,8 +50,8 @@ use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_ui::SettingsReloader;
 
 use crate::cli::{
-    AuthAction, Cli, Command, McpAction, MobileAction, ServeAction, WorkcellAuthAction,
-    normalize_tool_name,
+    AuthAction, Cli, Command, McpAction, MessageAction, MobileAction, ServeAction,
+    WorkcellAuthAction, normalize_tool_name,
 };
 use crate::docs;
 use crate::startup::Startup;
@@ -492,7 +494,7 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
     let features = cli.startup.features;
     cli.workcell.require_features(features)?;
     if cli.requests_messaging() {
-        features.require(Feature::CrossSessionMessaging)?;
+        features.require(Feature::AgentMessaging)?;
     }
     if !cli.automations.is_empty() {
         features.require(Feature::Automations)?;
@@ -510,7 +512,12 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
         Some(Command::Remote { .. }) if !features.enabled(Feature::Sandboxes) => {
             features.require(Feature::RemoteWorkcell)
         }
-        Some(Command::Message { .. }) => features.require(Feature::CrossSessionMessaging),
+        Some(Command::Message {
+            action: MessageAction::Check,
+        }) => Ok(()),
+        Some(Command::Message { .. } | Command::Agents { .. } | Command::Commissions { .. }) => {
+            features.require(Feature::AgentMessaging)
+        }
         Some(Command::Serve {
             action: Some(ServeAction::Uninstall),
             ..
@@ -601,6 +608,8 @@ pub fn dispatch(
             decisions::run(action, &cli)?;
         }
         Some(Command::Message { action }) => return message::run(action, &cli).map(Finish::Exit),
+        Some(Command::Agents { action }) => agents::run(action, &cli)?,
+        Some(Command::Commissions { action }) => commissions::run(action, &cli)?,
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {
@@ -974,15 +983,16 @@ mod tests {
     }
 
     #[test_case(FeatureFlags::NONE, &["--name", MESSAGING_NAME], false; "name_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), &["--name", MESSAGING_NAME], true; "name_experiment_on")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["--name", MESSAGING_NAME], true; "name_experiment_on")]
     #[test_case(FeatureFlags::NONE, &["--topic", MESSAGING_TOPIC], false; "topic_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), &["--topic", MESSAGING_TOPIC], true; "topic_experiment_on")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["--topic", MESSAGING_TOPIC], true; "topic_experiment_on")]
     #[test_case(FeatureFlags::NONE, &["--receive-broadcasts"], false; "broadcasts_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), &["--receive-broadcasts"], true; "broadcasts_experiment_on")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["--receive-broadcasts"], true; "broadcasts_experiment_on")]
     #[test_case(FeatureFlags::NONE, &["--group", MESSAGING_GROUP], false; "group_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), &["--group", MESSAGING_GROUP], true; "group_experiment_on")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["--group", MESSAGING_GROUP], true; "group_experiment_on")]
     #[test_case(FeatureFlags::NONE, &["message", "log"], false; "message_command_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), &["message", "log"], true; "message_command_experiment_on")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["message", "log"], true; "message_command_experiment_on")]
+    #[test_case(FeatureFlags::NONE, &["message", "check"], true; "setup_check_experiment_off")]
     fn messaging_flags_require_the_experiment(
         features: FeatureFlags,
         flags: &[&str],
@@ -994,7 +1004,7 @@ mod tests {
             require_requested_features(&cli)
                 .err()
                 .map(|FeatureDisabled(feature)| feature),
-            (!allowed).then_some(Feature::CrossSessionMessaging)
+            (!allowed).then_some(Feature::AgentMessaging)
         );
     }
 

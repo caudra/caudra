@@ -10,7 +10,8 @@ use workcell_js_runtime::{HeaderError, ScalarKind, parse_header};
 
 use crate::args::{ArgDecl, parse_decls};
 use crate::event::{
-    Admission, Audience, EventDetail, GoalVerdict, InputKind, WorkState, WorkflowStatus,
+    Admission, Audience, CommissionOutcome, EventDetail, GoalVerdict, InputKind, WorkState,
+    WorkflowStatus,
 };
 
 pub const META_VARIABLE: &str = "meta";
@@ -77,6 +78,13 @@ const DEFAULT_STATUSES: [WorkflowStatus; 4] = [
     WorkflowStatus::Cancelled,
     WorkflowStatus::Interrupted,
 ];
+const DEFAULT_OUTCOMES: [CommissionOutcome; 5] = [
+    CommissionOutcome::Completed,
+    CommissionOutcome::Failed,
+    CommissionOutcome::DeadlineExceeded,
+    CommissionOutcome::Declined,
+    CommissionOutcome::Cancelled,
+];
 const DEFAULT_CATCH_UP: CatchUp = CatchUp::Once;
 const FIELD_NAME: &str = "name";
 const FIELD_DESCRIPTION: &str = "description";
@@ -104,6 +112,7 @@ const FIELD_CONSUME: &str = "consume";
 const FIELD_GROUPS: &str = "groups";
 const FIELD_STATES: &str = "states";
 const FIELD_STATUSES: &str = "statuses";
+const FIELD_ASSIGNEES: &str = "assignees";
 const FIELD_EVERY: &str = "every";
 const FIELD_AT: &str = "at";
 const FIELD_WEEKDAYS: &str = "weekdays";
@@ -179,6 +188,11 @@ pub enum Trigger {
         /// Every workflow when empty.
         workflows: Vec<String>,
         statuses: Vec<WorkflowStatus>,
+    },
+    CommissionFinished {
+        /// `@name`, `@prefix-*` or `*`; every assignee when empty.
+        assignees: Vec<String>,
+        states: Vec<CommissionOutcome>,
     },
     Schedule(Schedule),
 }
@@ -269,6 +283,7 @@ pub enum TriggerKind {
     MessageReceived,
     WorkFinished,
     WorkflowFinished,
+    CommissionFinished,
     Schedule,
 }
 
@@ -299,6 +314,7 @@ impl Trigger {
             Self::MessageReceived(_) => TriggerKind::MessageReceived,
             Self::WorkFinished { .. } => TriggerKind::WorkFinished,
             Self::WorkflowFinished { .. } => TriggerKind::WorkflowFinished,
+            Self::CommissionFinished { .. } => TriggerKind::CommissionFinished,
             Self::Schedule(_) => TriggerKind::Schedule,
         }
     }
@@ -314,6 +330,7 @@ impl EventDetail {
             Self::MessageReceived(_) => TriggerKind::MessageReceived,
             Self::WorkFinished(_) => TriggerKind::WorkFinished,
             Self::WorkflowFinished(_) => TriggerKind::WorkflowFinished,
+            Self::CommissionFinished(_) => TriggerKind::CommissionFinished,
             Self::Schedule { .. } => TriggerKind::Schedule,
         }
     }
@@ -396,6 +413,11 @@ enum RawTrigger {
         #[serde(default)]
         workflows: Vec<String>,
         statuses: Option<Vec<WorkflowStatus>>,
+    },
+    CommissionFinished {
+        #[serde(default)]
+        assignees: Vec<String>,
+        states: Option<Vec<CommissionOutcome>>,
     },
     Schedule(RawSchedule),
 }
@@ -565,6 +587,14 @@ fn parse_trigger(path: &str, value: Value) -> Result<Trigger, MetaError> {
                 checked(is_valid_name, INVALID_WORKFLOW),
             )?,
             statuses: options(&option(FIELD_STATUSES), statuses, &DEFAULT_STATUSES)?,
+        },
+        RawTrigger::CommissionFinished { assignees, states } => Trigger::CommissionFinished {
+            assignees: entries(
+                &option(FIELD_ASSIGNEES),
+                assignees,
+                checked(is_sender_pattern, INVALID_SENDER),
+            )?,
+            states: options(&option(FIELD_STATES), states, &DEFAULT_OUTCOMES)?,
         },
         RawTrigger::Schedule(schedule) => Trigger::Schedule(parse_schedule(path, schedule)?),
     })
@@ -1487,6 +1517,20 @@ state.requests = requests;
         );
     }
 
+    #[test_case(r#"{ kind: "commission_finished" }"#, Vec::new(), DEFAULT_OUTCOMES.to_vec(); "every_assignee_and_state_by_default")]
+    #[test_case(r#"{ kind: "commission_finished", assignees: ["@builder-*"], states: ["deadline_exceeded"] }"#, strings(&["@builder-*"]), vec![CommissionOutcome::DeadlineExceeded]; "given_assignees_and_states")]
+    fn commission_finished_reads_its_options(
+        trigger: &str,
+        assignees: Vec<String>,
+        states: Vec<CommissionOutcome>,
+    ) {
+        let meta = parse_meta(&triggered(trigger)).expect(VALID_HEADER);
+        assert_eq!(
+            meta.triggers[1],
+            Trigger::CommissionFinished { assignees, states }
+        );
+    }
+
     #[test_case(&named(&"a".repeat(MAX_NAME_BYTES), PROBE_DESCRIPTION); "the_longest_name")]
     #[test_case(&named(PROBE, &"d".repeat(MAX_DESCRIPTION_BYTES)); "the_longest_description")]
     #[test_case(&with(r#"limits: { cooldown: "24h", max_per_hour: 1 }"#); "the_longest_cooldown_and_lowest_rate")]
@@ -1516,6 +1560,8 @@ state.requests = requests;
     #[test_case(r#"{ kind: "work_finished", states: [] }"#, "meta.triggers[1].states", EMPTY_LIST; "no_states")]
     #[test_case(r#"{ kind: "workflow_finished", workflows: ["deep_research"] }"#, "meta.triggers[1].workflows[0]", INVALID_WORKFLOW; "an_invalid_workflow")]
     #[test_case(r#"{ kind: "workflow_finished", statuses: [] }"#, "meta.triggers[1].statuses", EMPTY_LIST; "no_statuses")]
+    #[test_case(r#"{ kind: "commission_finished", assignees: ["builder"] }"#, "meta.triggers[1].assignees[0]", INVALID_SENDER; "an_assignee_without_at")]
+    #[test_case(r#"{ kind: "commission_finished", states: [] }"#, "meta.triggers[1].states", EMPTY_LIST; "no_commission_states")]
     #[test_case(r#"{ kind: "schedule" }"#, "meta.triggers[1]", CADENCE_REQUIRED; "no_cadence")]
     #[test_case(r#"{ kind: "schedule", every: "1h", at: "09:00" }"#, "meta.triggers[1]", CADENCE_REQUIRED; "both_cadences")]
     #[test_case(r#"{ kind: "schedule", every: "often" }"#, "meta.triggers[1].every", EXPECTED_DURATION; "an_unreadable_period")]

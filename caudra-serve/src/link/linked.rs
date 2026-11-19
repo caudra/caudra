@@ -95,8 +95,9 @@ impl LinkedNode {
     }
 }
 
-impl Node for LinkedNode {
-    fn connect_acp(&self, client: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+impl LinkedNode {
+    /// Relays `client` over a channel of `kind`, answering why it ended.
+    fn relay(&self, kind: ChannelKind, client: AcpClient) -> oneshot::Receiver<CloseCode> {
         let (ended, end) = oneshot::channel();
         let link = self.link.clone();
         tokio::spawn(async move {
@@ -106,14 +107,27 @@ impl Node for LinkedNode {
                 controller,
                 ..
             } = client;
-            let code = match relay_acp(&link.link, controller, input, &mut output).await {
+            let code = match relay_acp(&link.link, kind, controller, input, &mut output).await {
                 CloseCode::Normal => CloseCode::Normal,
                 seen => link.ended(seen),
             };
             let _ = ended.send(code);
             drop(output);
         });
-        Some(end)
+        end
+    }
+}
+
+impl Node for LinkedNode {
+    fn connect_acp(&self, client: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+        Some(self.relay(ChannelKind::Acp, client))
+    }
+
+    /// The node's own host decides whether it opens agents: one that does
+    /// not ends the channel unanswered.
+    fn connect_agent(&self, client: AcpClient) -> bool {
+        self.relay(ChannelKind::Agent, client);
+        true
     }
 
     fn http(&self, mut request: Request) -> BoxFuture<'static, Response> {
@@ -284,15 +298,17 @@ where
     .await;
 }
 
-/// Relays one ACP client over a channel of its own until the node's side
-/// ends, and answers why: [`CloseCode::Normal`] when the node ended it.
+/// Relays one ACP client over a channel of its own, of `kind`, until the
+/// node's side ends, and answers why: [`CloseCode::Normal`] when the node
+/// ended it.
 async fn relay_acp(
     link: &Link,
+    kind: ChannelKind,
     controller: String,
     input: impl futures_lite::AsyncRead + Unpin,
     output: &mut (impl futures_lite::AsyncWrite + Unpin),
 ) -> CloseCode {
-    let channel = match open(link, ChannelKind::Acp, controller).await {
+    let channel = match open(link, kind, controller).await {
         Ok(channel) => channel,
         Err(error) => return error.close_code(),
     };

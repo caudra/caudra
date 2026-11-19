@@ -16,6 +16,18 @@ const TRANSFORMED = [
   "@agentclientprotocol/sdk",
   "uniwind",
   "lucide-react-native",
+  "mdast-util-",
+  "micromark",
+  "unist-util-",
+  "decode-named-character-reference",
+  "character-entities",
+  "devlop",
+  "ccount",
+  "escape-string-regexp",
+  "markdown-table",
+  "longest-streak",
+  "zwitch",
+  "comark",
 ]
 const SCRIPTS = "\\.[jt]sx?$"
 const [babelJest, babelOptions] = require("jest-expo/jest-preset").transform[SCRIPTS]

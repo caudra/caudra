@@ -127,9 +127,9 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
   return (
     <View testID="thought">
       <Fold line={line} open={open} toggle={body === "" ? null : () => setOpen(!open)}>
-        <Text selectable className="pl-5 text-sm text-muted-foreground">
-          {body}
-        </Text>
+        <View className="pl-5 opacity-75">
+          <Markdown text={body} streaming={live} />
+        </View>
       </Fold>
     </View>
   )

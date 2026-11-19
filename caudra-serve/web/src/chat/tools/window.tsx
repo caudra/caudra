@@ -13,9 +13,10 @@ const NO_OUTPUT = "No output yet."
 /** The body of a call, and below it what the call prints while it runs. While
  * `live` it is a window of a few lines that follows the end, and says whether
  * it does; otherwise the same node, unbounded, so nothing remounts when the
- * call settles. The printed tail is read here, so it redraws this leaf alone. */
-export function LiveWindow({ id, live, empty, children }: { id: string; live: boolean; empty: boolean; children: ReactNode }) {
-  const tail = useLiveTail(id)
+ * call settles. The printed tail is read here, so it redraws this leaf alone:
+ * the call `id`'s own, or, for a call that call ran, that of the id `child`. */
+export function LiveWindow({ id, child, live, empty, children }: { id: string; child?: string; live: boolean; empty: boolean; children?: ReactNode }) {
+  const tail = useLiveTail(id, child)
   const window = useFollowingWindow(tail, live)
   const { ref, ...capture } = window.props
   return (

@@ -477,8 +477,7 @@ impl SessionCalls {
                 self.calls.started(ctx.registry, start, ctx.cwd, ctx.home)
             }
             AgentEvent::ToolOutput { id, content } => {
-                let name = self.calls.announced.get(id).map(|name| &**name);
-                vec![translate::tool_output(id, name, content)]
+                self.calls.output(id, content).into_iter().collect()
             }
             AgentEvent::ToolDone(done) => {
                 self.calls.finished(done);

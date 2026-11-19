@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::thread;
 use std::time::Duration;
@@ -45,12 +45,13 @@ use crate::instance::ServerUrl;
 use crate::node::{SELF_NODE, SELF_PREFIX};
 use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 use crate::sessions::SessionVisibility;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::take_over::Releaser;
 use crate::terminal::CONTROL_TAG;
 use crate::workbench::CaudraDirs;
 use crate::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Holders, HostClaim, HostSessions,
-    IdleClose, Limits, ListedSession, Projects, SERVE_LIMITS, ServeRecord, Server, StatusFeed,
-    TerminalSessions, VERSION,
+    IdleClose, Limits, Projects, SERVE_LIMITS, ServeRecord, Server, StatusFeed, VERSION,
 };
 #[cfg(unix)]
 use crate::{Claim, Instance};
@@ -105,6 +106,7 @@ const DOCS_OVERVIEW: &str =
     "---\ntitle: Overview\ndescription: The manual.\n---\n\nIntroduction.\n";
 const OFFLINE: &str = "a test server reaches no service";
 const PING_PAYLOAD: [u8; MAX_CONTROL_PAYLOAD] = [0; MAX_CONTROL_PAYLOAD];
+const HUNG_ALREADY: &str = "an echo host hangs its polls once";
 
 /// Integrations that reach no service: a test server never touches the network.
 struct Offline;
@@ -259,6 +261,23 @@ impl TestServer {
         )
     }
 
+    /// [`Self::start_with_access`] hosting its sessions in `acp`.
+    pub(crate) fn start_hosting_with_access(acp: Arc<dyn AcpConnector>, access: Access) -> Self {
+        let (state, state_dir) = fresh_state();
+        Self::start_over(
+            LOOPBACK,
+            state,
+            state_dir,
+            SERVE_LIMITS,
+            SOCKET_LIMITS,
+            access,
+            acp,
+            projects_of,
+            no_status(),
+            offline(),
+        )
+    }
+
     /// A server bound to `ip` rather than loopback.
     pub(crate) fn start_bound(ip: IpAddr) -> Self {
         let (state, state_dir) = fresh_state();
@@ -309,14 +328,30 @@ impl TestServer {
         Self::start_full(limits, SOCKET_LIMITS, acp, projects_of, status)
     }
 
-    /// [`Self::start_with_status`] with the projects `projects` makes.
+    /// A server hosting its sessions in `acp`, whose projects `projects`
+    /// makes, that asks `releaser` to let go of each session it takes over.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn start_with_projects_and_status(
+    pub(crate) fn start_releasing(
         acp: Arc<dyn AcpConnector>,
         projects: impl FnOnce(&StateDir) -> Projects,
-        status: StatusFeed,
+        releaser: Arc<dyn Releaser>,
     ) -> Self {
-        Self::start_full(SERVE_LIMITS, SOCKET_LIMITS, acp, projects, status)
+        let (state, state_dir) = fresh_state();
+        Self::start_over(
+            LOOPBACK,
+            state,
+            state_dir,
+            SERVE_LIMITS,
+            SOCKET_LIMITS,
+            Access {
+                releaser: Some(releaser),
+                ..Access::default()
+            },
+            acp,
+            projects,
+            no_status(),
+            offline(),
+        )
     }
 
     /// A server whose sessions go to a volatile root, as `--ephemeral` makes.
@@ -396,8 +431,22 @@ impl TestServer {
     /// it also listens on the state's socket.
     #[cfg(unix)]
     pub(crate) fn start_claimed() -> Self {
+        Self::start_claimed_with_access(Access::default())
+    }
+
+    /// [`Self::start_claimed`] answering as `access` says.
+    #[cfg(unix)]
+    pub(crate) fn start_claimed_with_access(access: Access) -> Self {
         let (state, state_dir) = fresh_state();
-        Self::claimed(state, state_dir)
+        Self::claimed(state, state_dir, access)
+    }
+
+    /// [`Self::start_claimed_with_access`] over the state directory `state`,
+    /// which processes of that state may already use.
+    #[cfg(unix)]
+    pub(crate) fn start_claimed_in(state: TempDir, access: Access) -> Self {
+        let state_dir = StateDir::from_path(state.path().canonicalize().unwrap());
+        Self::claimed(state, state_dir, access)
     }
 
     /// [`Self::start_claimed`] in a private state directory whose parent
@@ -410,18 +459,18 @@ impl TestServer {
         let root = parent.path().canonicalize().unwrap().join(STATE_NAMESPACE);
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, Permissions::from_mode(PRIVATE_MODE)).unwrap();
-        Self::claimed(parent, StateDir::from_path(root))
+        Self::claimed(parent, StateDir::from_path(root), Access::default())
     }
 
     #[cfg(unix)]
-    fn claimed(state: TempDir, state_dir: StateDir) -> Self {
+    fn claimed(state: TempDir, state_dir: StateDir, access: Access) -> Self {
         let Claim::Won(instance) = Instance::claim(&state_dir, CLAIM_BUDGET).unwrap() else {
             panic!("{CLAIMED_ALREADY}");
         };
         let server = instance
             .serve(
                 SocketAddr::new(LOOPBACK, 0),
-                Access::default(),
+                access,
                 echo(),
                 projects_of(&state_dir),
                 no_status(),
@@ -606,6 +655,16 @@ pub(crate) struct Echo {
     stopping: Vec<SessionId>,
     visible: Mutex<Option<HashSet<SessionId>>>,
     controllers: Mutex<Vec<Option<String>>>,
+    asked_stopping: AtomicUsize,
+    hang: OnceLock<Hang>,
+}
+
+/// Polls of what an [`Echo`] still stops, past the first, that each say
+/// when they started and wait until `released` ends, as when a host never
+/// answers.
+pub(crate) struct Hang {
+    pub entered: Sender<()>,
+    pub released: Mutex<Receiver<()>>,
 }
 
 impl Echo {
@@ -628,8 +687,14 @@ impl Echo {
             stopping,
             visible: Mutex::new(None),
             controllers: Mutex::default(),
+            asked_stopping: AtomicUsize::new(0),
+            hang: OnceLock::new(),
         };
         (Arc::new(echo), detaches)
+    }
+
+    pub(crate) fn hang(&self, hang: Hang) {
+        assert!(self.hang.set(hang).is_ok(), "{HUNG_ALREADY}");
     }
 
     /// Whom the hub named as holding each client, in the order they came.
@@ -660,6 +725,12 @@ impl HostSessions for Echo {
     }
 
     fn stopping(&self, sessions: &[SessionId]) -> Vec<SessionId> {
+        if let Some(hang) = self.hang.get()
+            && self.asked_stopping.fetch_add(1, Ordering::SeqCst) > 0
+        {
+            let _ = hang.entered.send(());
+            let _ = hang.released.lock().unwrap().recv();
+        }
         sessions
             .iter()
             .copied()
@@ -939,14 +1010,6 @@ fn test_caudra_dirs(state_dir: &StateDir) -> CaudraDirs {
 }
 
 /// Lists no session in a terminal.
-struct NoTerminals;
-
-impl TerminalSessions for NoTerminals {
-    fn listed(&self) -> Vec<ListedSession> {
-        Vec::new()
-    }
-}
-
 /// A state directory of its own, canonical so paths under it compare equal
 /// to the ones the server resolves.
 fn fresh_state() -> (TempDir, StateDir) {
@@ -965,7 +1028,7 @@ pub(crate) fn private_dir() -> TempDir {
 }
 
 pub(crate) fn no_status() -> StatusFeed {
-    StatusFeed::new(Arc::new(NoTerminals))
+    StatusFeed::default()
 }
 
 /// A manual of an overview and a guide whose one section holds [`DOCS_TERM`]

@@ -511,4 +511,76 @@ describe("a Vendor child's calls", () => {
       })
     )
   })
+
+  /** Children a batch started, each under the id the batch ran its call
+   * under, which no `tool_call` ever announces. */
+  describe("started by a batch", () => {
+    const BATCH = "batch-call"
+    const batched = (index: number) => `${BATCH}:${index}`
+    const batchStarts: ChatStep = says(SESSION, { sessionUpdate: "tool_call", toolCallId: BATCH, title: "Batching 2 tools", status: "in_progress", _meta: { caudra: { toolName: "batch" } } } as SessionUpdate)
+    const batchRuns = (index: number, subagentId: string): ChatStep => (run) =>
+      message({
+        type: "ReceivedStructured",
+        key: SELF,
+        channel: run.model.links[SELF]!.channel!,
+        notification: { sessionId: SESSION, runId: 1, event: { type: "batch_progress", id: BATCH, index, entry: { tool: "task", effect: "orchestrator", summary: LABELS[subagentId]!, status: "Running" } } },
+      })(run)
+    const spawns = (subagentId: string, parentToolCallId?: string): ChatStep => (run) =>
+      message({
+        type: "ReceivedSubagent",
+        key: SELF,
+        channel: run.model.links[SELF]!.channel!,
+        report: { sessionId: SESSION, subagentId, label: LABELS[subagentId], state: "working", ...(parentToolCallId === undefined ? {} : { childSessionId: `${SESSION}/${subagentId}`, parentToolCallId }) },
+      })(run)
+    const listsBoth = listsTasks([listed(CHILD, batched(0)), listed(SIBLING, batched(1))])
+    const atTheBatch: ChatStep = model((current) => {
+      expect(rowKeys(current).flat().filter((key) => key !== toolKey(BATCH) && !key.startsWith("user:"))).toEqual([])
+      expect(session(current).delegations).toEqual({ [batched(0)]: CHILD, [batched(1)]: SIBLING })
+    })
+
+    test("live, their cards leave their own rows for the batch once the task list names its calls", () => {
+      chatStory(
+        given({}, LISTING),
+        ...selfReady(),
+        listsTasks([]),
+        prompts,
+        batchStarts,
+        batchRuns(0, CHILD),
+        batchRuns(1, SIBLING),
+        spawns(CHILD),
+        spawns(SIBLING),
+        ...flushed,
+        listsBoth,
+        ...flushed,
+        atTheBatch
+      )
+    })
+
+    test("attached mid-turn, cards sent ahead of the first prompt draw at the batch, after that prompt", () => {
+      chatStory(
+        given({}, LISTING),
+        ...reloads(spawns(CHILD), spawns(SIBLING), prompts, batchStarts, batchRuns(0, CHILD), batchRuns(1, SIBLING)),
+        listsBoth,
+        ...flushed,
+        atTheBatch,
+        model((current) => expect(rowKeys(current)).toEqual([[`user:${NEXT_PROMPT}`, toolKey(BATCH)]]))
+      )
+    })
+
+    test("children with sessions of their own draw at the batch from their spawned", () => {
+      chatStory(
+        given({}, LISTING),
+        ...selfReady(),
+        listsTasks([]),
+        prompts,
+        batchStarts,
+        batchRuns(0, CHILD),
+        batchRuns(1, SIBLING),
+        spawns(CHILD, batched(0)),
+        spawns(SIBLING, batched(1)),
+        ...flushed,
+        atTheBatch
+      )
+    })
+  })
 })

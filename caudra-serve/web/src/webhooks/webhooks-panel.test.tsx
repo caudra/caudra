@@ -1,0 +1,273 @@
+import { afterEach, expect, test } from "bun:test"
+import { act, type ReactNode } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { createAppStore, DEVICE_TOKEN, StoreContext, webhooksOn, type AppStore } from "@/store"
+import { INVALID_TOKEN, REFUSED_SETTINGS, tokenPath, TOKENS_PATH, type MailToken, type NewMailToken } from "@/webhooks/api"
+import { DEFAULT_SETTINGS, LABEL_REQUIRED, SCOPE_REQUIRED } from "#web/webhooks/model"
+import { CreateWebhook, MESSAGING_OFF, NO_WEBHOOKS, POLICIES, SHOWN_ONCE, WebhookList } from "#web/webhooks/webhooks-panel"
+
+const SECRET = "secret-0123456789abcdef"
+const SIGNING_KEY = "signing-key-fedcba9876543210"
+const LABEL = "nightly-ci"
+const ALIAS = "@ci-watcher"
+const TOPIC = "ci.**"
+const CREATED = 201
+const NO_CONTENT = 204
+const BAD_REQUEST = 400
+const NOT_FOUND = 404
+const UNAVAILABLE = 503
+const USED = Date.UTC(2026, 10, 1, 12)
+const CARD = '[data-testid="webhook-card"]'
+
+const TOKEN: MailToken = {
+  ...DEFAULT_SETTINGS,
+  id: "mtk_01m74j70wseejvse8rx38arjz7",
+  label: "home-assistant",
+  scopes: { aliases: ["@house-agent"], topics: ["home.*"] },
+  signed: true,
+  created_ms: USED,
+  revoked_ms: null,
+  last_used_ms: null,
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  localStorage.clear()
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
+
+type Asked = { method: string; path: string; body?: unknown }
+
+/** A hub holding `tokens` that records each request. With `refusal` it
+ * refuses every change, and a listing too unless the refusal is a 400. */
+function fakeHub(tokens: MailToken[], refusal: { status: number; reason: string } | null = null) {
+  const held = new Map(tokens.map((token) => [token.id, token]))
+  const asked: Asked[] = []
+  const fetch = async (path: string, init?: RequestInit) => {
+    if (!path.startsWith(TOKENS_PATH)) return new Promise<Response>(() => undefined)
+    const method = init?.method ?? "GET"
+    asked.push({ method, path, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) })
+    if (refusal !== null && (method !== "GET" || refusal.status !== BAD_REQUEST)) return Response.json({ reason: refusal.reason }, { status: refusal.status })
+    if (path === TOKENS_PATH && method === "GET") return Response.json([...held.values()])
+    if (path === TOKENS_PATH) {
+      const { signed, ...settings } = JSON.parse(String(init!.body)) as NewMailToken
+      const token: MailToken = { ...settings, id: "mtk_new", signed, created_ms: USED, revoked_ms: null, last_used_ms: null }
+      held.set(token.id, token)
+      return Response.json({ token, secret: SECRET, ...(signed ? { signing_key: SIGNING_KEY } : {}) }, { status: CREATED })
+    }
+    const token = [...held.values()].find((token) => path === tokenPath(token.id))!
+    if (method === "PATCH") {
+      const changed = { ...token, ...(JSON.parse(String(init!.body)) as Partial<MailToken>) }
+      held.set(token.id, changed)
+      return Response.json(changed)
+    }
+    held.set(token.id, { ...token, revoked_ms: USED })
+    return new Response(null, { status: NO_CONTENT })
+  }
+  return { fetch, asked }
+}
+
+function hubStore(fetch: (path: string, init?: RequestInit) => Promise<Response>): AppStore {
+  const stored = new Map([[DEVICE_TOKEN, "token"]])
+  return createAppStore({
+    fetch,
+    storage: {
+      getItem: (key) => stored.get(key) ?? null,
+      setItem: (key, value) => void stored.set(key, value),
+      removeItem: (key) => void stored.delete(key),
+    },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+}
+
+function mount(store: AppStore, element: ReactNode) {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  act(() => root.render(<StoreContext.Provider value={store}>{element}</StoreContext.Provider>))
+}
+
+async function click(element: Element | null | undefined) {
+  await act(async () => (element as HTMLElement).click())
+  await act(async () => undefined)
+}
+
+function byTestId(id: string): HTMLElement | null {
+  return document.querySelector(`[data-testid="${id}"]`)
+}
+
+/** The input or select a form field labelled `name` holds. */
+function field(name: string): HTMLInputElement | HTMLSelectElement {
+  const label = [...document.querySelectorAll("label")].find((label) => label.firstChild?.textContent === name)!
+  return label.querySelector("input, select")!
+}
+
+async function type(name: string, value: string) {
+  const element = field(name)
+  const prototype = element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(element, value)
+    element.dispatchEvent(new Event(element instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }))
+  })
+}
+
+async function submit() {
+  await act(async () => (byTestId("webhook-form") as HTMLFormElement).requestSubmit())
+  await act(async () => undefined)
+}
+
+async function closeDialog() {
+  await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })))
+  await act(async () => undefined)
+}
+
+test.each([
+  ["routes no mail", UNAVAILABLE],
+  ["predates webhooks", NOT_FOUND],
+])("a hub that %s lists webhooks off, and the page offers none", async (_, status) => {
+  const store = hubStore(fakeHub([], { status, reason: "mail_unavailable" }).fetch)
+  mount(store, <WebhookList />)
+
+  await act(() => store.getState().refreshWebhooks())
+
+  expect(store.getState().webhookListing).toEqual({ kind: "off" })
+  expect(webhooksOn(store.getState())).toBe(false)
+  expect(document.body.textContent).toContain(MESSAGING_OFF)
+  expect(byTestId("webhooks-error")).toBeNull()
+})
+
+test("going online asks the hub for its tokens, so the menu knows whether to offer webhooks", async () => {
+  const hub = fakeHub([])
+  const store = hubStore(hub.fetch)
+
+  await act(async () => store.setState({ connection: "online" }))
+
+  expect(hub.asked).toContainEqual({ method: "GET", path: TOKENS_PATH })
+  expect(webhooksOn(store.getState())).toBe(true)
+})
+
+test("each token's card shows its policy, scopes, limits, and use, never a secret", async () => {
+  const store = hubStore(fakeHub([TOKEN, { ...TOKEN, id: "mtk_used", last_used_ms: USED }]).fetch)
+  mount(store, <WebhookList />)
+
+  await act(() => store.getState().refreshWebhooks())
+
+  const [card, used] = [...document.querySelectorAll(CARD)]
+  expect(card.querySelector('[data-testid="webhook-label"]')?.textContent).toBe(TOKEN.label)
+  expect(card.querySelector('[data-testid="webhook-policy"]')?.textContent).toBe(POLICIES.hold.badge)
+  expect(card.textContent).toContain("Signed")
+  expect(card.querySelector('[data-testid="webhook-details"]')?.textContent).toContain("Names@house-agentTopicshome.*Limits60 requests a minute")
+  expect(card.textContent).toContain("Last usedNever")
+  expect(used.textContent).not.toContain("Never")
+})
+
+test("a hub with no tokens says how to start", async () => {
+  const store = hubStore(fakeHub([]).fetch)
+  mount(store, <WebhookList />)
+
+  await act(() => store.getState().refreshWebhooks())
+
+  expect(document.body.textContent).toContain(NO_WEBHOOKS)
+})
+
+test("the create form names what to fix and sends nothing until it parses", async () => {
+  const hub = fakeHub([])
+  const store = hubStore(hub.fetch)
+  mount(store, <CreateWebhook />)
+
+  await click(byTestId("new-webhook"))
+  await submit()
+
+  expect(document.body.textContent).toContain(LABEL_REQUIRED)
+  expect(document.body.textContent).toContain(SCOPE_REQUIRED)
+  expect(hub.asked.filter((request) => request.method === "POST")).toEqual([])
+})
+
+test("a created token's secret and signing key show once, in the dialog alone", async () => {
+  const hub = fakeHub([])
+  const store = hubStore(hub.fetch)
+  mount(store, <CreateWebhook />)
+
+  await click(byTestId("new-webhook"))
+  await type("Label", ` ${LABEL} `)
+  await type("Messaging names", ALIAS)
+  await type("Topic patterns", TOPIC)
+  await type("Policy", "accept")
+  await click(document.querySelector('input[type="checkbox"]'))
+  await submit()
+
+  expect(hub.asked).toContainEqual({
+    method: "POST",
+    path: TOKENS_PATH,
+    body: { label: LABEL, scopes: { aliases: [ALIAS], topics: [TOPIC] }, policy: "accept", rate_per_minute: 60, daily_messages: 1000, daily_bytes: DEFAULT_SETTINGS.daily_bytes, signed: true },
+  })
+  expect(byTestId("webhook-secret")?.textContent).toBe(SECRET)
+  expect(byTestId("webhook-signing-key")?.textContent).toBe(SIGNING_KEY)
+  expect(document.body.textContent).toContain(SHOWN_ONCE)
+  const state = JSON.stringify(store.getState())
+  expect(state).toContain(LABEL)
+  expect(state).not.toContain(SECRET)
+  expect(state).not.toContain(SIGNING_KEY)
+  expect(JSON.stringify({ ...localStorage })).not.toContain(SECRET)
+
+  await closeDialog()
+  expect(document.body.textContent).not.toContain(SECRET)
+  await click(byTestId("new-webhook"))
+  expect(document.body.textContent).not.toContain(SECRET)
+  expect(byTestId("webhook-form")).not.toBeNull()
+})
+
+test("a refused create keeps the form and says why in words", async () => {
+  const store = hubStore(fakeHub([], { status: BAD_REQUEST, reason: INVALID_TOKEN }).fetch)
+  mount(store, <CreateWebhook />)
+
+  await click(byTestId("new-webhook"))
+  await type("Label", LABEL)
+  await type("Messaging names", "not a name")
+  await submit()
+
+  expect(byTestId("webhook-form-error")?.textContent).toBe(REFUSED_SETTINGS)
+  expect(byTestId("webhook-secret")).toBeNull()
+})
+
+test("editing a token sends only what changed, and the card shows it", async () => {
+  const hub = fakeHub([TOKEN])
+  const store = hubStore(hub.fetch)
+  mount(store, <WebhookList />)
+  await act(() => store.getState().refreshWebhooks())
+
+  await click(byTestId("edit-webhook"))
+  expect(document.querySelector('input[type="checkbox"]')).toBeNull()
+  await type("Policy", "accept")
+  await submit()
+
+  expect(hub.asked.filter((request) => request.method === "PATCH")).toEqual([{ method: "PATCH", path: tokenPath(TOKEN.id), body: { policy: "accept" } }])
+  expect(byTestId("webhook-form")).toBeNull()
+  expect(byTestId("webhook-policy")?.textContent).toBe(POLICIES.accept.badge)
+})
+
+test("revoking a token asks first, then lists it revoked without actions", async () => {
+  const hub = fakeHub([TOKEN])
+  const store = hubStore(hub.fetch)
+  mount(store, <WebhookList />)
+  await act(() => store.getState().refreshWebhooks())
+
+  await click(byTestId("revoke-webhook"))
+  expect(hub.asked.some((request) => request.method === "DELETE")).toBe(false)
+  await click(byTestId("confirm-revoke-webhook"))
+
+  expect(hub.asked).toContainEqual({ method: "DELETE", path: tokenPath(TOKEN.id) })
+  const card = document.querySelector(CARD)!
+  expect(card.textContent).toContain("Revoked")
+  expect(card.querySelector('[data-testid="revoke-webhook"]')).toBeNull()
+  expect(card.querySelector('[data-testid="edit-webhook"]')).toBeNull()
+})

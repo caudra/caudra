@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
+use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::PermissionMode;
 use caudra_workspace::PlanRef;
@@ -87,6 +88,8 @@ pub struct SessionState {
     pub asides: Vec<OpenAside>,
     /// The automatic wakes the runtime holds, and why.
     pub wakes: WakeSuppression,
+    /// The marker that opened the commission the session works on, while it does.
+    pub commission: Option<CommissionSpan>,
 }
 
 /// A side question whose run has not ended, as its `Started` event told it.
@@ -330,6 +333,9 @@ impl SessionState {
                     .retain(|ask| ask.request_id != *request_id);
             }
             AgentEvent::Aside(aside) => self.follow_aside(aside),
+            AgentEvent::CommissionSpan(span) => {
+                self.commission = span.kind.opens().then_some(**span);
+            }
             _ => {}
         }
     }

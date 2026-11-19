@@ -31,7 +31,16 @@ kind = "record"
 name = "link-wire"
 path = "caudra-link/src/lib.rs"
 const = "WIRE_VERSION"
-# v3 requires Hello.pid; process IDs are display information, not identity.
+# v6 adds fenced take-over requests, restricted local control links, and the
+# hub's `agent` channel for opening persistent agents.
+kind = "protocol"
+
+[[tracked]]
+name = "mail-frames"
+path = "caudra-agent/src/peers/mail.rs"
+const = "MAIL_VERSION"
+# v3 separates admission from durable settlement, and lets the hub ask a node to
+# review and decide held mail for its owner; unknown versions close the channel.
 kind = "protocol"
 
 [[tracked]]
@@ -272,12 +281,6 @@ const = "WORKFLOW_ABI_VERSION"
 kind = "record"
 
 [[tracked]]
-name = "peer-protocol"
-path = "caudra-agent/src/peers.rs"
-const = "PROTOCOL_VERSION"
-kind = "protocol"
-
-[[tracked]]
 name = "session-lease-owner"
 path = "caudra-storage/src/sessions/lease.rs"
 const = "LEASE_OWNER_VERSION"
@@ -310,6 +313,11 @@ reason = "Version of the theme message posted to a page being screenshotted, the
 path = "caudra-serve/src/take_over.rs"
 const = "PROTOCOL_VERSION"
 reason = "ACP protocol version the server's own client announces, set by the ACP spec"
+
+[[exempt]]
+path = "caudra-serve/src/link/wake.rs"
+const = "ACP_PROTOCOL_VERSION"
+reason = "ACP protocol version the hub's agent-wake client announces, set by the ACP spec"
 
 [[exempt]]
 path = "src/cmd/serve.rs"
@@ -349,6 +357,16 @@ reason = "Old protocol fixture for the version rejection test, compiled only und
 [[exempt]]
 path = "caudra-link/src/conformance.rs"
 const = "PRE_CHANGED_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_MAIL_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_LOCAL_CONTROL_WIRE_VERSION"
 reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
 
 [[exempt]]

@@ -3,14 +3,13 @@ import { useMemo } from "react"
 import type { DeferredOutput, StructuredTool, ToolOutput } from "@/acp/structured"
 import { isOpen } from "@/chat/calls"
 import { CodeBlock } from "#web/chat/code-block"
-import { headerDecisions } from "@/chat/decisions"
 import { DeferredBody } from "#web/chat/deferred-output"
 import { Markdown } from "#web/chat/markdown"
 import { Streaming } from "@/chat/streaming"
 import { ToolContent } from "#web/chat/tool-content"
 import { LiveOutput, NotApplied } from "#web/chat/tools/bodies/kit"
 import { OutputBody } from "#web/chat/tools/bodies/output"
-import { CallDecisionContext, DecisionDetails } from "#web/chat/tools/decisions"
+import { CallDecisionContext } from "#web/chat/tools/decisions"
 import { shownCommand, type Tier } from "@/chat/tools/model"
 import { toolEntry, type ToolEntry } from "@/chat/tools/registry"
 import { LiveWindow } from "#web/chat/tools/window"
@@ -60,7 +59,6 @@ export function CallBody({ item, tier }: { item: ToolItem; tier: Tier }) {
   const proposed = shown?.kind === "output" && shown.proposed
   return (
     <CallDecisionContext value={item}>
-      <DecisionDetails decisions={headerDecisions(item)} />
       {command && (
         <Streaming value={drafting}>
           <CodeBlock text={command} language={COMMAND_LANGUAGE} />

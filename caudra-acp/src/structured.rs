@@ -29,7 +29,7 @@ use tracing::warn;
 
 use crate::errors::{internal, invalid_params};
 use crate::outbound::Outbound;
-use crate::translate::{self, META_NAMESPACE};
+use crate::translate::{self, META_COMMISSION, META_NAMESPACE};
 use crate::turn::META_DURATION_MS;
 
 #[cfg(test)]
@@ -328,6 +328,19 @@ pub(crate) fn extend(update: &mut SessionUpdate, fields: Value) {
     if let (Some(namespace), Value::Object(fields)) = (namespace.as_object_mut(), fields) {
         namespace.extend(fields);
     }
+}
+
+/// The commission `update` is tagged with, as [`extend`] tags it.
+pub(crate) fn commission_of(update: &SessionUpdate) -> Option<&str> {
+    let meta = match update {
+        SessionUpdate::ToolCall(call) => call.meta.as_ref(),
+        SessionUpdate::ToolCallUpdate(call) => call.meta.as_ref(),
+        SessionUpdate::AgentMessageChunk(chunk)
+        | SessionUpdate::AgentThoughtChunk(chunk)
+        | SessionUpdate::UserMessageChunk(chunk) => chunk.meta.as_ref(),
+        _ => None,
+    }?;
+    meta.get(META_NAMESPACE)?.get(META_COMMISSION)?.as_str()
 }
 
 pub(crate) fn replay(
@@ -664,6 +677,7 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::Aside(_)
         | AgentEvent::AsideStep(_)
         | AgentEvent::SessionState(_)
+        | AgentEvent::CommissionSpan(_)
         | AgentEvent::Automation(_) => None,
     }
 }
@@ -691,12 +705,20 @@ pub(crate) fn stored_decision(row: &StoredEngineDecision) -> Option<Value> {
     event(&AgentEvent::from(DecisionNote::from_stored(row)?))
 }
 
-/// Whether the event `event` sends adds to what a stored run replays, so a
-/// connection gets it exactly once, from the replay or live: a request's
-/// `turnUsage` adds to the turn's replayed `turnTotals`. Every other event
-/// shows progress a later one or the stored transcript supersedes.
+/// Whether the event `event` sends belongs to its run, so a connection gets
+/// it exactly once, from the stored replay or from the run: a request's
+/// `turnUsage` adds to the turn's replayed `turnTotals`, and a decision shows
+/// on the run's rows to a connection that attaches before storage holds the
+/// run. Every other event shows progress a later one or the stored
+/// transcript supersedes.
 fn run_scoped(event: &AgentEvent) -> bool {
-    matches!(event, AgentEvent::TurnComplete(_))
+    matches!(
+        event,
+        AgentEvent::TurnComplete(_)
+            | AgentEvent::Decision(_)
+            | AgentEvent::DecisionPending(_)
+            | AgentEvent::DecisionSettled(_)
+    )
 }
 
 pub(crate) struct Stream {

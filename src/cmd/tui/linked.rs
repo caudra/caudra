@@ -4,26 +4,28 @@ use std::time::Duration;
 
 use caudra_acp::native::{self, OperationIds};
 use caudra_acp::{AcpHost, AcpParams, TabParams};
+use caudra_agent::peers::PeerHost;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::worktree::Backend;
 use caudra_config::{Config, Feature, FeatureDisabled};
 use caudra_providers::{Model, Timeouts};
 use caudra_serve::{
-    AcpConnector, HostSessions, Instance, LinkPhase, LinkStore, LinkedControl, LinkedProcess,
-    LiveNodePolicy, NodeError, NodeParts, NodePolicy, Projects, Roots, StatusFeed, move_to_server,
-    pairing_qr,
+    AcpConnector, CloseCode, HostSessions, Instance, LinkError, LinkPhase, LinkStore,
+    LinkedControl, LinkedProcess, LiveNodePolicy, NodeError, NodeParts, NodePolicy, Projects,
+    Roots, StatusFeed, move_to_server, pairing_qr,
 };
 use caudra_storage::id::ControllerId;
 use caudra_storage::{StateDir, paths};
 use caudra_ui::{
-    AttachLister, ClientsSeen, HubPhase, LinkCondition, LinkControl, LinkStatus, LinkedHub,
-    LinkedTabs, ModelsListed, ServerMover, SessionAddress, TabAttacher, TabHandoff,
+    Access, AttachLister, ClientsSeen, HubPhase, LIVE_VIEW_OFFLINE, LIVE_VIEW_PRIVATE,
+    LIVE_VIEW_READ_ONLY_UNSUPPORTED, LinkCondition, LinkControl, LinkStatus, LinkedHub, LinkedTabs,
+    ModelsListed, ServerMover, SessionAddress, TabAttacher, TabHandoff,
 };
 use color_eyre::Result;
 use futures_lite::io::split;
 
 use crate::cmd::acp;
-use crate::cmd::serve::{PeerTerminals, SharedHost, told_to};
+use crate::cmd::serve::{SharedHost, told_to};
 
 const NATIVE_ONLY: &str = "This TUI serves only its open tabs";
 const LINKING_UNAVAILABLE: &str = "TUI linking is unavailable";
@@ -68,21 +70,44 @@ impl Default for RemoteController {
     }
 }
 
-/// Opens remote tabs through `control`'s hubs as `controller`.
+/// Why a read-only channel did not open, in the words a commission's live view shows.
+fn observe_refusal(error: LinkError) -> String {
+    match error {
+        LinkError::Closed(CloseCode::VersionMismatch) => LIVE_VIEW_READ_ONLY_UNSUPPORTED.to_owned(),
+        LinkError::Closed(CloseCode::PolicyDenied) => LIVE_VIEW_PRIVATE.to_owned(),
+        LinkError::Closed(CloseCode::LinkLost | CloseCode::LinkDisabled) => {
+            LIVE_VIEW_OFFLINE.to_owned()
+        }
+        error => error.to_string(),
+    }
+}
+
+/// Opens remote tabs through `control`'s hubs as `controller`, a watching tab on a read-only
+/// channel.
 fn attacher(control: LinkedControl, controller: RemoteController) -> TabAttacher {
-    Arc::new(move |address: SessionAddress, tab: TabParams| {
-        let opening = control.open_native_through_any(
-            address.node,
-            address.session,
-            controller.label.clone(),
-        );
-        let ids = Arc::clone(&controller.ids);
-        Box::pin(async move {
-            let channel = opening.await.map_err(|error| error.to_string())?;
-            let (input, output) = split(channel);
-            native::attach(input, output, &tab, ids).await
-        })
-    })
+    Arc::new(
+        move |address: SessionAddress, tab: TabParams, access: Access| {
+            let observe = access == Access::Observe;
+            let opening = control.open_native_through_any(
+                address.node,
+                address.session,
+                controller.label.clone(),
+                observe,
+            );
+            let ids = Arc::clone(&controller.ids);
+            Box::pin(async move {
+                let channel = opening.await.map_err(|error| {
+                    if observe {
+                        observe_refusal(error)
+                    } else {
+                        error.to_string()
+                    }
+                })?;
+                let (input, output) = split(channel);
+                native::attach(input, output, &tab, ids).await
+            })
+        },
+    )
 }
 
 /// Lists what `control`'s hubs let this process attach to, asking as `controller`.
@@ -127,17 +152,19 @@ pub(super) struct Embedded {
 }
 
 /// Builds the host, then links it when `[experimental] serve` is on and the
-/// link storage opens. Linking that fails leaves the host running unlinked.
+/// link storage opens, with `peer_host`'s sessions sending mail through the
+/// hub that holds it. Linking that fails leaves the host running unlinked.
 pub(super) fn start(
     config: &Config,
     model: &Model,
     storage: &StateDir,
     hubs: &[String],
     state: &LinkState,
+    peer_host: Option<&PeerHost>,
     warnings: &mut Vec<String>,
 ) -> Embedded {
     let handoff = TabHandoff::default();
-    let status = StatusFeed::new(Arc::new(PeerTerminals));
+    let status = StatusFeed::default();
     let host = AcpHost::for_tabs(
         host_params(config, model, storage),
         storage.clone(),
@@ -170,7 +197,8 @@ pub(super) fn start(
     let changed = handoff.link_updates();
     let tabs = handoff.attach(host.publisher());
     let host = Arc::new(SharedHost::for_hubs(host, policy.clone()).open_only());
-    let process = match connect(config, storage, hubs, &host, store, policy, status) {
+    let linking = (store, policy);
+    let process = match connect(config, storage, hubs, &host, linking, status, peer_host) {
         Ok(process) => process,
         Err(error) => {
             warnings.push(format!("{LINKING_UNAVAILABLE}: {error}"));
@@ -256,9 +284,9 @@ fn connect(
     storage: &StateDir,
     hubs: &[String],
     host: &Arc<SharedHost>,
-    store: LinkStore,
-    policy: LiveNodePolicy,
+    (store, policy): (LinkStore, LiveNodePolicy),
     status: StatusFeed,
+    peer_host: Option<&PeerHost>,
 ) -> Result<LinkedProcess> {
     let projects = Projects::new(
         storage.clone(),
@@ -286,6 +314,8 @@ fn connect(
             },
             auto_local: config.link.auto_local,
             label: None,
+            peer_host: peer_host.cloned(),
+            mail_hub: config.link.mail_hub.clone(),
         },
     )?)
 }
@@ -445,6 +475,7 @@ mod tests {
             &storage,
             &[],
             &super::LinkState::default(),
+            None,
             &mut warnings,
         );
 
@@ -492,6 +523,7 @@ mod tests {
             &storage,
             &[HUB.to_owned()],
             &LinkState::default(),
+            None,
             &mut warnings,
         );
 

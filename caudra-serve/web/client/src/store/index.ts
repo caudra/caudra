@@ -19,6 +19,7 @@ import { createControlsSlice, type ControlsState } from "@/store/controls"
 import { createConnectSlice, type ConnectState, type PageLocation } from "@/store/connect"
 import { createDevicesSlice, type DevicesState } from "@/store/devices"
 import { createDocsSlice, type DocsState } from "@/store/docs"
+import { createInboxSlice, type InboxState } from "@/store/inbox"
 import { createIntegrationsSlice, type IntegrationsState } from "@/store/integrations"
 import { createIntelSlice, type IntelState } from "@/store/intel"
 import { createNodesSlice, type NodesState } from "@/store/nodes"
@@ -30,6 +31,8 @@ import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/st
 import { createShellSlice, type ShellState } from "@/store/shell"
 import { createStatusSlice, type StatusDeps, type StatusState } from "@/store/status"
 import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/store/terminals"
+import { createWatchSlice, type WatchState } from "@/store/watch"
+import { createWebhooksSlice, type WebhooksState } from "@/store/webhooks"
 
 const DEVTOOLS_NAME = "caudra"
 const NO_PAGE = "The store needs the page's location, as no browser gives one"
@@ -44,6 +47,7 @@ export * from "@/store/composer"
 export * from "@/store/controls"
 export * from "@/store/devices"
 export * from "@/store/docs"
+export * from "@/store/inbox"
 export * from "@/store/nodes"
 export * from "@/store/offline"
 export * from "@/store/projects"
@@ -52,11 +56,14 @@ export * from "@/store/sessions"
 export * from "@/store/shell"
 export * from "@/store/status"
 export * from "@/store/terminals"
+export * from "@/store/watch"
+export * from "@/store/webhooks"
 
 /** The page's one store: the server connection, the chat over it, the
  * sessions the sidebar lists, the projects and worktrees it groups them
  * under, what each session does, the terminals beside the chat, the
- * browsers signed in, and the nodes linked. */
+ * browsers signed in, the nodes linked, the hub's webhook tokens, and the
+ * mail waiting on its owner. */
 export type AppState = ShellState &
   BoardState &
   BrowserState &
@@ -78,7 +85,10 @@ export type AppState = ShellState &
   IntelState &
   DocsState &
   NodesState &
-  OfflineState & {
+  OfflineState &
+  WebhooksState &
+  WatchState &
+  InboxState & {
     accountsClient: { list: () => Promise<Accounts>; refresh: () => Promise<void> }
   }
 export type AppStore = StoreApi<AppState>
@@ -134,8 +144,13 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createIntelSlice(deps.storage)(...slice),
     ...createNodesSlice(deps.fetch, deps.storage)(...slice),
     ...createOfflineSlice(deps.snapshotCache)(...slice),
+    ...createWebhooksSlice(deps.fetch, deps.storage)(...slice),
+    ...createInboxSlice(deps.fetch, deps.storage)(...slice),
+    ...createWatchSlice(deps)(...slice),
   }), { enabled: deps.dev ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {
+    const watched = state.watching === null ? undefined : state.commissionViews[state.watching.commission]
+    if (watched !== undefined && watched !== previous.commissionViews[watched.id] && watched !== state.watching?.view) state.heardCommission(watched)
     for (const id of Object.keys(state.reviewNotes)) {
       if (state.sessions[id]?.readiness === "closed" || (previous.sessions[id] && !state.sessions[id]) || state.connection === "signed-out") state.discardReview(id)
     }
@@ -143,6 +158,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
       state.resume()
       state.followEvents()
       void state.refreshLooked()
+      void state.refreshWebhooks()
     }
     if (state.statuses !== previous.statuses || state.known !== previous.known || state.cardLinks !== previous.cardLinks) state.linkSavedLaunches()
     if (state.statuses !== previous.statuses || state.sessions !== previous.sessions) {
@@ -162,7 +178,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     }
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopEvents()
-      store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, search: null })
+      store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, webhooksError: null, inboxError: null, search: null })
     }
   })
   return store

@@ -4,8 +4,6 @@
 
 #[cfg(debug_assertions)]
 use std::convert::Infallible;
-#[cfg(debug_assertions)]
-use std::path::Path;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -13,12 +11,10 @@ use caudra_config::MessagingConfig;
 use caudra_providers::PeerAudience;
 use caudra_storage::StateDir;
 use caudra_storage::messages::{
-    ChannelSummary, DeliveryRecord, HistoryChannel, HistoryVersion, MessageLog, MessageLogError,
-    MessageRecipient, NewMessage, QueuedWork, Retention, StoredMessage, TopicSummary, WorkRefusal,
+    MessageLog, MessageLogError, MessageRecipient, NewMessage, Retention, WorkRefusal,
 };
 use flume::{Receiver, Sender};
 
-use super::topics::pattern_matches;
 use super::wall_ms;
 
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -58,30 +54,15 @@ impl Drop for HistoryWriter {
 }
 
 impl MessageHistory {
-    /// The history every session of this user shares.
-    pub(super) fn open_shared(
-        messaging: &MessagingConfig,
-    ) -> Result<(Self, HistoryWriter), String> {
-        let state_dir = StateDir::resolve().map_err(|error| format!("{UNAVAILABLE}: {error}"))?;
-        Self::open(&state_dir, messaging)
-    }
-
-    #[cfg(debug_assertions)]
-    pub(super) fn open_in(
-        directory: &Path,
-        messaging: &MessagingConfig,
-    ) -> Result<(Self, HistoryWriter), String> {
-        Self::open(&StateDir::from_path(directory.to_owned()), messaging)
-    }
-
     /// A history whose writer is gone, so every query fails: a host without
     /// messaging records nothing.
+    #[cfg(debug_assertions)]
     pub(super) fn stopped() -> (Self, HistoryWriter) {
         let (jobs, _) = flume::unbounded();
         (Self { jobs }, HistoryWriter(None))
     }
 
-    fn open(
+    pub(super) fn open(
         state_dir: &StateDir,
         messaging: &MessagingConfig,
     ) -> Result<(Self, HistoryWriter), String> {
@@ -188,22 +169,6 @@ impl MessageHistory {
             .await
     }
 
-    /// Records a publication with the work it queues for consumer groups,
-    /// refusing it whole when more than `max_work` groups would take it.
-    pub(super) async fn record_publication(
-        &self,
-        message: NewMessage,
-        recipients: Vec<MessageRecipient>,
-        max_work: usize,
-    ) -> Result<Result<Vec<QueuedWork>, WorkRefusal>, String> {
-        self.decide(move |log| {
-            Ok(log
-                .record_publication(&message, &recipients, max_work)?
-                .work)
-        })
-        .await
-    }
-
     /// How many consumer groups a publication on `audience` would queue
     /// work for.
     pub(super) async fn group_destinations(
@@ -236,113 +201,28 @@ impl MessageHistory {
             )
         });
     }
-
-    pub(super) fn transition(
-        &self,
-        sender_route: String,
-        message_id: String,
-        recipient: MessageRecipient,
-        status: &'static str,
-        reason: Option<String>,
-    ) {
-        self.report(move |log| {
-            log.transition(
-                &sender_route,
-                &message_id,
-                &recipient,
-                status,
-                reason.as_deref(),
-                wall_ms(),
-            )
-        });
-    }
-
-    pub(super) fn seen(&self, session: String, sender_route: String, message_id: String) {
-        self.report(move |log| log.mark_seen(&session, &sender_route, &message_id));
-    }
-
-    pub(super) async fn unseen(
-        &self,
-        session: String,
-        patterns: Vec<String>,
-        limit: usize,
-    ) -> Result<Vec<StoredMessage>, String> {
-        self.query(move |log| {
-            log.unseen(
-                &session,
-                |topic| {
-                    patterns
-                        .iter()
-                        .any(|pattern| pattern_matches(pattern, topic))
-                },
-                limit,
-            )
-        })
-        .await
-    }
-
-    pub(super) async fn directory(&self) -> Result<Vec<TopicSummary>, String> {
-        self.query(|log| log.directory()).await
-    }
-
-    /// Messages on every stored topic `pattern` matches, or on broadcasts
-    /// without one, newest first.
-    pub(super) async fn history(
-        &self,
-        pattern: Option<String>,
-        before: Option<i64>,
-        limit: usize,
-    ) -> Result<Vec<StoredMessage>, String> {
-        self.query(move |log| {
-            let channel = match pattern {
-                Some(pattern) => HistoryChannel::Topics(
-                    log.directory()?
-                        .into_iter()
-                        .map(|summary| summary.topic)
-                        .filter(|topic| pattern_matches(&pattern, topic))
-                        .collect(),
-                ),
-                None => HistoryChannel::Broadcast,
-            };
-            log.history(&channel, before, limit)
-        })
-        .await
-    }
-
-    pub(super) async fn channels(&self, session: String) -> Result<Vec<ChannelSummary>, String> {
-        self.query(move |log| log.channels(&session)).await
-    }
-
-    /// Messages on `channel`, newest first, with every recipient's outcome.
-    pub(super) async fn channel_page(
-        &self,
-        channel: HistoryChannel,
-        before: Option<i64>,
-        limit: usize,
-    ) -> Result<(Vec<StoredMessage>, Vec<DeliveryRecord>), String> {
-        self.query(move |log| {
-            let messages = log.history(&channel, before, limit)?;
-            let seqs: Vec<i64> = messages.iter().map(|message| message.seq).collect();
-            let deliveries = log.deliveries(&seqs)?;
-            Ok((messages, deliveries))
-        })
-        .await
-    }
-
-    pub(super) async fn version(&self) -> Result<HistoryVersion, String> {
-        self.query(|log| log.version()).await
-    }
 }
 
 fn write(mut log: MessageLog, queue: &Receiver<Job>, retention: &Retention) {
-    let mut pruned = Instant::now();
+    let mut pruned: Option<Instant> = None;
     for job in queue.iter() {
         job(&mut log);
-        if pruned.elapsed() >= PRUNE_INTERVAL {
-            pruned = Instant::now();
-            if let Err(error) = log.prune(retention, wall_ms()) {
-                tracing::warn!(%error, "message history pruning failed");
-            }
+        if pruned.is_none_or(|pruned| pruned.elapsed() >= PRUNE_INTERVAL) {
+            pruned = Some(Instant::now());
+            prune(&mut log, retention, wall_ms());
         }
+    }
+}
+
+/// Drops the messages past `retention` and the finished commissions past
+/// theirs, as of `now_ms`.
+fn prune(log: &mut MessageLog, retention: &Retention, now_ms: u64) {
+    if let Err(error) = log.prune(retention, now_ms) {
+        tracing::warn!(%error, "message history pruning failed");
+    }
+    match log.commissions().prune(now_ms) {
+        Ok(0) => {}
+        Ok(pruned) => tracing::debug!(pruned, "pruned finished commissions"),
+        Err(error) => tracing::warn!(%error, "commission pruning failed"),
     }
 }

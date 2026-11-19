@@ -28,6 +28,21 @@ test("a completed sender-only prompt is accepted, and its first later echo repla
   expect(refused.entities[key]).toMatchObject({ local: "pending", text })
 })
 
+test("a peer's report or outcome names the commission it is about, and a plain prompt names none", () => {
+  const commission = "com_01m74j70wseejvse8rx38arjz7"
+  const reported = "msg_01m7n544gbeywrkpdz4j4s6c3c"
+  const plain = "msg_01m7n544gbeywrkpdz4j4s6c3d"
+  const chunk = (messageId: string, meta?: Record<string, unknown>): ChatEvent => ({
+    type: "update",
+    update: { sessionUpdate: "user_message_chunk", messageId, content: { type: "text", text: "Halfway there" }, ...(meta ? { _meta: meta } : {}) },
+  })
+
+  const session = reduce(emptySession(SESSION, DIR), [chunk(reported, { caudra: { peerCommission: commission } }), chunk(plain)])
+
+  expect(session.entities[`user:${reported}`]).toMatchObject({ role: "user", commission })
+  expect(session.entities[`user:${plain}`]).not.toHaveProperty("commission")
+})
+
 test("a refused answer reopens the pending card and shows why until its native answer arrives", () => {
   const ask: Ask = { kind: "permission", requestId: REQUEST, toolCall: { toolCallId: "tool" }, options: [], replaced: false }
   const answered = reduce(emptySession(SESSION, DIR), [{ type: "ask", ask }, { type: "ask-settled", requestId: REQUEST }])
@@ -162,6 +177,32 @@ test("orphan notes never create tool cards; a batch keeps sibling subjects and c
   const batch = reduce(absent, [toolCall("root"), wait, decision({ ...note, anchor: { tool: "root:1" } }), decision({ type: "decision_pending", ...recall }), toolDone("root")], 0)
   expect(itemsOf(batch).map(i => i.type)).toEqual(["decision", "decision", "tool"])
   expect(batch.entities["tool:root"].decisions).toMatchObject([{ subject: "root:1", state: "settled" }, { subject: "turn", state: "pending", since: 0 }])
+})
+
+const BATCH = "batch-call"
+const BATCH_CHILD = `${BATCH}:0`
+const PRINTED = "compiling caudra\n"
+const COLON_CALL = "server:7"
+
+const batchStarted: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call", toolCallId: BATCH, title: "Batching 1 tool", status: "in_progress", _meta: { caudra: { toolName: "batch" } } } }
+const printed = (toolCallId: string): ChatEvent => ({ type: "structured", notification: { sessionId: SESSION, runId: 1, event: { type: "shellOutput", toolCallId, tail: PRINTED, bytes: PRINTED.length } } })
+const plainOutput = (toolCallId: string): ChatEvent => ({ type: "update", update: { sessionUpdate: "tool_call_update", toolCallId, content: [{ type: "content", content: { type: "text", text: PRINTED } }] } })
+const childSettled: ChatEvent = {
+  type: "structured",
+  notification: { sessionId: SESSION, runId: 1, event: { type: "batch_progress", id: BATCH, index: 0, entry: { tool: "shell", effect: "mutating", summary: "cargo build", status: "Success" } } },
+}
+
+test("what a batch's child prints shows on the batch until the child settles, and never as a row of its own", () => {
+  const running = reduce(emptySession(SESSION, DIR), [batchStarted, printed(BATCH_CHILD), plainOutput(BATCH_CHILD)])
+  expect(Object.keys(running.entities)).toEqual([`tool:${BATCH}`])
+  expect((running.entities[`tool:${BATCH}`] as ToolItem).call.childTails).toEqual({ [BATCH_CHILD]: PRINTED })
+  const settled = reduce(running, [childSettled])
+  expect((settled.entities[`tool:${BATCH}`] as ToolItem).call.childTails).toEqual({})
+})
+
+test("an update for a call whose id only holds a colon still draws that call", () => {
+  const session = reduce(emptySession(SESSION, DIR), [batchStarted, printed(COLON_CALL)])
+  expect((session.entities[`tool:${COLON_CALL}`] as ToolItem).call.tail).toBe(PRINTED)
 })
 
 test("a turn's end leaves every call it left running with no known end, but a working subagent's", () => {

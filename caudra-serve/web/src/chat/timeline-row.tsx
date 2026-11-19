@@ -18,6 +18,7 @@ import { ReviewCard } from "#web/chat/review-card"
 import { messageDetails } from "#web/chat/message-details"
 import { useRowDetailsKey } from "#web/chat/row-details"
 import { ChatRowMenu } from "#web/chat/row-menu"
+import { COPY_SKIP } from "#web/chat/selection-markdown"
 import { Thinking } from "#web/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
 import { BoundedText } from "#web/chat/show-more"
@@ -37,6 +38,7 @@ import { MediaRow } from "#web/media/row"
 import { mediaKey } from "@/media/model"
 import { PromptAttribution } from "#web/composer/prompt-actions"
 import { TaskLink } from "#web/orchestration/task-link"
+import { CommissionCard } from "#web/watch/commission-card"
 import "#web/chat/turn/turn.css"
 
 export const ANSWER_ASK = "Answer"
@@ -76,6 +78,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
   const decisions = useTranscript((shown) => messageOf(shown, id)?.decisions)
   const model = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.model))
   const thinking = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.thinking))
+  const commission = useTranscript((shown) => (prompt ? messageOf(shown, id)?.commission : undefined))
   const details = messageDetails({ model, thinking })
   const detailsKey = useRowDetailsKey(details, true)
   return (
@@ -89,6 +92,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
       {prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
       <MessageText id={id} />
       {media?.map((item) => <MediaRow key={mediaKey(item)} item={item} />)}
+      {commission && <CommissionCard id={commission} />}
       <DecisionChips decisions={decisions} />
     </article>
   )
@@ -193,7 +197,7 @@ function BackgroundTaskRow({ task }: { task: TaskReport }) {
       </>
     }>
       {task.command && <CodeBlock text={task.command} language={COMMAND_LANGUAGE} />}
-      {task.output && <BoundedText text={task.output} className="tool-tail" />}
+      {task.output && <BoundedText text={task.output} className="tool-tail" live={isOpen(execution)} />}
       <Facts
         facts={[
           task.command ? task.taskId : undefined,
@@ -203,7 +207,7 @@ function BackgroundTaskRow({ task }: { task: TaskReport }) {
         ]}
       />
       <ChildControls id={task.taskId} kind="task" active={isOpen(execution)} />
-      <div className="delegation-actions">
+      <div className="delegation-actions" {...{ [COPY_SKIP]: true }}>
         <TaskLink taskId={task.taskId} className={COMPACT_LINK} />
       </div>
     </ChildFrame>

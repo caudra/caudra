@@ -9,6 +9,7 @@ mod encryption;
 mod endpoint;
 mod follows;
 mod live;
+mod reviews;
 #[cfg(test)]
 mod service_tests;
 mod triggers;
@@ -651,6 +652,9 @@ mod tests {
     #[test_case(false, true, true, Alert::Finished, true ; "follower_finish_with_socket")]
     #[test_case(false, true, true, Alert::Failed, true ; "follower_failure_with_socket")]
     #[test_case(false, true, true, Alert::Permission, false ; "follower_permission_with_socket")]
+    #[test_case(false, true, false, Alert::Review, false ; "review_with_open_app")]
+    #[test_case(false, false, false, Alert::Review, true ; "review_with_closed_app")]
+    #[test_case(true, true, false, Alert::Review, true ; "review_to_background_browser")]
     fn registration_selects_alerts(
         browser: bool,
         socket: bool,

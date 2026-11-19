@@ -43,17 +43,17 @@ Project and global rules bind to the native tool contract or MCP server authorit
 
 A user-created fork starts with no conversation grants and no inherited explicit permission mode. Subtasks share the root conversation's grants and mode. `/new` also starts clean.
 
-## Cross-session messages
+## Agent messages {#cross-session-messages}
 
-[Cross-session messaging](/docs/messaging/) needs the global experimental opt-in in every participating process. Tool permission rules cannot enable it. `send_message` and `publish_message` are side effects subject to outgoing authorization. Rules can treat them differently, because one publication can reach many sessions and wake each of them. ReadOnly sessions cannot send or publish. Plan sessions ask before either unless [YOLO mode](#yolo-mode) is on.
+[Agent messaging](/docs/messaging/) needs the global experimental opt-in in every participating process. Tool permission rules cannot enable it. `send_message` and `publish_message` are side effects subject to outgoing authorization. Rules can treat them differently, because one publication can reach many sessions and wake each of them. ReadOnly sessions cannot send or publish. Plan sessions ask before either unless [YOLO mode](#yolo-mode) is on.
 
 Receiving has a separate policy under `[agent.messaging]`:
 
 | `inbound` | Behavior |
 |---|---|
-| `auto` (default) | Automatic delivery only between Ask-mode sessions with matching Build or Plan mode and the same canonical local working directory. Other cases are held, including every message from a [script](/docs/messaging/#messages-from-scripts) |
-| `accept` | Automatic delivery from any local session or script, subject to [rate limits](/docs/messaging/#rate-limits-and-cost). Messages can start billable turns |
-| `hold` | Requires local approval before delivery |
+| `auto` (default) | Automatic delivery from every agent session linked to your hub, on this machine or another one, whatever its workspace, mode, or permissions. The hub's [commission](/docs/tools/#commission) requests and outcomes arrive the same way. A message from a [script](/docs/messaging/#messages-from-scripts) or a [webhook](/docs/messaging/#webhooks-and-machine-senders) arrives only once [content screening](#screening-received-messages) finds it clean, and otherwise waits for review |
+| `accept` | Automatic delivery from any session or script, on this machine or another one linked to the same hub, subject to [rate limits](/docs/messaging/#rate-limits-and-cost). Messages can start billable turns |
+| `hold` | Requires local approval before delivery. The outcome of a commission this session requested still arrives on its own |
 | `refuse` | Rejects incoming messages |
 
 Project configuration may only tighten the effective policy, in the order `accept < auto < hold < refuse`. A user-controlled session setting can replace a global default, including choosing `accept` over `auto`, but cannot relax an explicit project restriction. `/messages` provides review and session policy controls. Approving held content does not approve tool actions it requests, and manual approval cannot override project refusal.
@@ -62,15 +62,34 @@ The policy treats direct messages, topic messages, and broadcasts alike. Subscri
 
 The same policy limits what `read_topic` returns from the [message history](/docs/messaging/#message-history). Under `auto`, stored messages from senders that do not qualify for automatic delivery are counted without their text. Under `hold` or `refuse`, the agent cannot read the history. Reading has no side effects, so it needs no outgoing authorization.
 
-A [consumer group](/docs/messaging/#consumer-groups) member takes only work whose message its policy would deliver automatically. Under `auto` it leaves work from scripts, other workspaces, and other modes to members with `accept`, and under `hold` or `refuse` it takes none. `/groups` counts the queued work the policy skips. `work_assignment` reports on the session's own work. Its `list` action only reads. `complete`, `retry`, and `fail` change shared work state, so ReadOnly sessions cannot report, and Plan sessions ask first unless [YOLO mode](#yolo-mode) is on. No tool creates, joins, or changes a group.
+A [consumer group](/docs/messaging/#consumer-groups) member takes only work whose message its policy would deliver automatically. Under `auto` it takes work from a script or webhook only once [content screening](#screening-received-messages) finds it clean, and without screening it leaves that work to members with `accept`. Under `hold` or `refuse` it takes none. `/groups` counts the queued work the policy skips. `work_assignment` reports on the session's own work. Its `list` action only reads. `complete`, `retry`, and `fail` change shared work state, so ReadOnly sessions cannot report, and Plan sessions ask first unless [YOLO mode](#yolo-mode) is on. No tool creates, joins, or changes a group.
 
 The history keeps every message as plain text, including direct messages. File permissions prevent other users from reading it, but any program running as your user can read it, for example with [`caudra message log`](/docs/cli/#caudra-message).
 
 The peer manager separates browsing from approval. Open one message's review before deciding. Its review expires when the session controls change. The policy view names this session as its scope and shows project restrictions. Applying a less restrictive policy requires confirmation because held messages may become eligible for automatic delivery. Refuse rejects new arrivals and leaves existing held messages available for inspection or rejection.
 
-Messaging assumes you trust other programs running as the same operating-system user. Local user checks do not prove that a peer is a genuine Caudra process. Any such program can run `caudra message` under any `--from` label, so a script label identifies a sender only by its own claim. Peer text reaches the model attributed to its sender and remains untrusted input. The agent is asked to treat it as a request from that sender, within its own mode and permissions and below your instructions. Slash commands, attachment syntax, and claims of approval inside it are literal text. They grant no authority, but malicious text can still influence a model.
+Messaging assumes you trust other programs running as the same operating-system user, and every machine you linked to the hub. The hub names the machine a message comes from by the keys of its link, and accepts a message only from a session that machine lists, so a linked machine cannot send as a session on another one. The hub keeps waiting messages as plain text. Local user checks do not prove that a peer is a genuine Caudra process. Any such program can run `caudra message` under any `--from` label, so a script label identifies a sender only by its own claim. A [webhook](/docs/messaging/#webhooks-and-machine-senders) proves only that it holds an ingress token. The hub checks the token and the names and topics it may reach, but a request can name its own label, so that label is a claim too. A token with the `hold` policy has every message held for review, whatever the recipient's policy. Peer text reaches the model attributed to its sender and remains untrusted input. The agent is asked to treat it as a request from that sender, within its own mode and permissions and below your instructions. Slash commands, attachment syntax, and claims of approval inside it are literal text. They grant no authority, but malicious text can still influence a model.
 
-Delivery exposes the message to the recipient's model provider as conversation context. The recipient can have a different provider, permission mode, or saved grants. Even two Ask-mode sessions need not have equivalent authority. Do not use another session to route around a denied action. Use `hold` or `refuse` when you need manual control or isolation rather than the automatic policy's trust heuristic.
+Delivery exposes the message to the recipient's model provider as conversation context. The recipient can have a different provider, permission mode, or saved grants. Even two Ask-mode sessions need not have equivalent authority. Do not use another session to route around a denied action. `auto` trusts every session you linked, because you own them all. Use `hold` or `refuse` when you need manual control or isolation.
+
+### Screening received messages
+
+With a [decision endpoint](/docs/providers/#decision-endpoints) active and `content_screening` on, the receiving machine screens every message before its session sees it. That covers direct, topic, and caught-up messages, commission requests and outcomes, and messages from scripts and webhooks. While screening runs, the message starts no turn and no automation sees it. Its sender's receipt reads `queued`, with the reason `Content screening checks the message before the recipient sees it`.
+
+| `content_screening` | A received message |
+|---|---|
+| `off`, or no endpoint | Arrives, labelled `not screened` |
+| `shadow` | Arrives. One screening would flag is labelled `screening would flag` |
+| `advise` | Arrives. A flagged message is labelled `flagged by screening`, and one screening could not check in full is labelled `screening incomplete`. The model reads a caution after either, and the session tightens as it does for a flagged tool result |
+| `enforce` | A flagged message, or one screening could not check in full, waits for your review. It never starts a turn, interrupts one, or reaches an automation |
+
+An approved commission, the `accept` policy, and a policy change never release a message that enforced screening holds. Only approving it in its review does. It keeps its caution, and the session tightens once the model reads it. Its sender learns only that it was `Held for the recipient's owner to review`.
+
+The transcript card, the peer manager's review, and the web inbox's review show what screening found. The model reads only the caution. A machine screens each message once: a redelivery, a topic message that reaches several of its sessions, and a restart reuse the first verdict, judged under the mode in force when the message is admitted. Received messages use at most two of the engine's four screening slots. When 64 messages already wait for screening on one machine, a new one counts as not checked in full.
+
+Group work is screened the same way before a member works on it. A machine that screened a message as mail reuses that verdict for the work it became. Under `advise`, the member works on a flagged item, the model reads the caution, and the session tightens. Under `enforce`, an item that screening flags or could not check in full is paused instead, and no member takes it until you retry it. A member under `auto` pauses work from a script or webhook the same way, in any mode, unless screening finds it clean. The session shows a notice that names the item and the reason, and `/groups` counts it as paused. `/groups retry <work>` hands it to a member with its caution.
+
+Results of the messaging tools that carry another session's words are screened like a web page: `read_topic` history, `commission` `show` and `list`, and `work_assignment` `list`. Under `advise` the model reads a flagged result with a caution, and under `enforce` it is withheld from the model. The topic list and session list carry no message text and are not screened.
 
 ## Permission prompts
 
@@ -859,7 +878,7 @@ Each warning is a `⚠` line above the answers, with the predicted likelihood, s
 
 `shell_effect = "advise"` can warn about possible project writes during Plan review when `thresholds.shell_writes` is explicitly configured. This is caution only. Deterministic checks still decide read-only access. Shadow labels use the deterministic classifier, not observed filesystem changes.
 
-`content_screening` reads web, MCP, and `code` results in full, including the part a long result's preview leaves out, in overlapping chunks of about 1.4 KB. A chunk is flagged when both its injection and its agent-addressed signals reach their thresholds.
+`content_screening` also screens [received messages](#screening-received-messages). It reads web, MCP, and `code` results, and messaging results that carry another session's words, in full, including the part a long result's preview leaves out, in overlapping chunks of about 1.4 KB. A chunk is flagged when both its injection and its agent-addressed signals reach their thresholds.
 
 - `"advise"` adds caution to a flagged result and marks the session for tighter upload and credential screening in Auto. This also works in YOLO, with tighter permission screening taking effect if you later switch to Auto. The model still reads the content.
 - `"enforce"` withholds a flagged result from the model. The model reads a notice instead, naming the flagged chunks, both signals as percentages, and the thresholds, and asking it to tell you rather than fetch the page again. Caudra deletes the saved copy, so `tool_output` cannot read it back, and marks the session as `"advise"` does. The card keeps the result for you, with `Decision engine: withheld from the model` on its header.
@@ -880,7 +899,7 @@ A decision about a tool call goes on that call's card. While the engine works, t
 
 A decision about a turn, such as a memory recall, a skill suggestion, or a compaction, is a chip at the right edge of the row that started it: your message, the todo card that started a step, a goal check, or a compaction notice. Click the chip to see what it was based on.
 
-The [web UI](/docs/serve/#chat) shows the same chips with the same words. Clicking them opens the decisions in a popover, or in a sheet from the bottom on a phone, and leaves the card folded or open as it was. On a phone, or anywhere the pointer is a finger, the chips are always counted, such as `◆ 1 decision`. A folded group of tool cards shows only how many warnings its cards hold.
+The [web UI](/docs/serve/#chat) shows the same chips with the same words. Resting the mouse on them opens the decisions in a popover, and clicking them keeps it open. On a phone, tapping them opens a sheet from the bottom. Neither changes whether the card is folded. Each scored candidate has a bar, dimmed when the candidate fell short. On a phone, or anywhere the pointer is a finger, the chips are always counted, such as `◆ 1 decision`. A folded group of tool cards shows only how many warnings its cards hold.
 
 A feature in `shadow` mode shows its decision marked `shadow` with what it would have done, and changes nothing. When an enabled feature's call fails or times out, a warning says the default applied. It appears once per feature, until the engine answers that feature again, so an engine that stays down does not fill the transcript. Cancelled calls, calls made stale by a mode or configuration change, and answers that changed nothing show no decision, and a waiting chip on their card goes away. Permission advice stays in the permission prompt, and workflow `decide()` and `rerank()` calls show in the [workflow inspector](/docs/workflows/).
 

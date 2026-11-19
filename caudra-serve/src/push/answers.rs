@@ -127,7 +127,7 @@ impl MobileSession {
                 }
                 Some(json!({"finished": finished}))
             }
-            Alert::Failed => None,
+            Alert::Failed | Alert::Review => None,
         }
     }
 

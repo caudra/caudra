@@ -17,7 +17,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_config::PushConfig;
 use caudra_link::todos::{TodoState, TodoSummary};
 use caudra_storage::id::SessionId;
-use caudra_storage::sessions::{Session as StoredSession, SessionDatabase};
 use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState};
 use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
@@ -59,15 +58,12 @@ use super::{
 use crate::Access;
 use crate::connect::provider;
 use crate::devices::{DEVICES_PATH, DeviceId};
-use crate::events::{Activity, ListedSession, StatusFeed, TerminalSessions};
+use crate::events::{Activity, StatusFeed};
 use crate::instance::SERVE_DIRECTORY;
 use crate::node::SELF_NODE;
-use crate::sessions::tests::Message as StoredMessage;
 use crate::test_server::{TestServer, no_status};
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-const TEST_MODEL: &str = "test/model";
-const TEST_CWD: &str = "/work";
 const CAPABILITY: &str = "capability";
 /// Never dialled: the routes check a subscription where the policy admits
 /// it, which a test service on loopback skips.
@@ -692,70 +688,6 @@ fn resubscribe(server: &TestServer, device: &DeviceId, endpoint: &str) -> Subscr
             .unwrap()
     );
     subscriber
-}
-
-struct Terminal(Mutex<ListedSession>);
-
-impl TerminalSessions for Terminal {
-    fn listed(&self) -> Vec<ListedSession> {
-        vec![
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
-        ]
-    }
-}
-
-/// `session`, which a terminal holds, in `state` with one shell running and
-/// `done` of its todos done.
-fn held_by_terminal(session: SessionId, state: PaneState, done: usize) -> ListedSession {
-    ListedSession {
-        id: session,
-        activity: Some(Activity {
-            todos: Some(todos(done)),
-            ..Activity::new(state, Vec::new(), running_shells(1))
-        }),
-    }
-}
-
-#[test_case(PaneState::Working, WORKING ; "working")]
-#[test_case(PERMISSION, BLOCKED ; "blocked")]
-fn terminal_follow_wakes_without_an_event_stream(state: PaneState, expected: &str) {
-    let service = PushService::start(Vec::new());
-    let stored = StoredSession::<StoredMessage, Value, Value>::new(TEST_MODEL, TEST_CWD);
-    let session = stored.id;
-    let terminal = Arc::new(Terminal(Mutex::new(held_by_terminal(session, state, 0))));
-    let feed = StatusFeed::new(terminal.clone());
-    let server = TestServer::start_with_access_and_status(service.access(), feed);
-    SessionDatabase::open_state(&server.state_dir)
-        .unwrap()
-        .save(&stored, None)
-        .unwrap();
-    let token = server.device_token();
-    let device = DeviceId::try_from(server.device_id(&token)).unwrap();
-    let subscriber = Subscriber::new();
-    subscribe(
-        &server,
-        &token,
-        &subscriber.live_registration(&service.endpoint),
-    );
-    assert_eq!(
-        follow(&server, &token, SELF_NODE, session).0,
-        StatusCode::OK
-    );
-    let payload = subscriber.read(&service.received.recv_timeout(WAIT).expect(NO_PUSH));
-    assert_eq!(payload[STATE_FIELD], expected);
-    assert_eq!(
-        payload[TODOS_FIELD],
-        serde_json::to_value(todos(0)).unwrap()
-    );
-    assert_eq!(payload[SHELLS_FIELD], 1);
-
-    let subscriber = resubscribe(&server, &device, &service.endpoint);
-    *terminal.0.lock().unwrap() = held_by_terminal(session, state, 1);
-    let next = subscriber.read(&service.received.recv_timeout(WAIT).expect(NO_PUSH));
-    assert_eq!(next[TODOS_FIELD][DONE_FIELD], 1);
 }
 
 #[test]

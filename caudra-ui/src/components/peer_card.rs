@@ -1,12 +1,16 @@
 use caudra_agent::{
     PeerOutput,
     peers::{
-        AssignedWork, PeerHistoryPage, PeerSummary, PublishReceipt, TopicActivity, handle_address,
-        literal,
+        AssignedWork, PeerHistoryPage, PeerSummary, PublishReceipt, TopicActivity,
+        commission::INTERRUPT_DOWNGRADED, handle_address, literal,
     },
 };
 use caudra_config::InboundPolicy;
-use caudra_providers::{PEER_SCRIPT_SENDER, PeerMessageOrigin};
+use caudra_providers::{
+    PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerMessageOrigin, PeerScreening, PeerScreeningKind,
+};
+use caudra_storage::id::CommissionId;
+use caudra_storage::messages::{Approval, Commission, CommissionNote, CommissionState, NoteKind};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ratatui::{
@@ -17,12 +21,13 @@ use ratatui::{
 use crate::components::code_view::{
     UNCONSTRAINED_WIDTH, WrappedRows, body_window, truncation_line,
 };
+use crate::components::commission_watch::watch_row;
 use crate::components::task_card::literal_body;
 use crate::components::tool_display::clamp_to_row;
 use crate::markdown::LinkMap;
 use crate::theme;
 
-const EMPTY: &str = "No reachable peers. Both sessions must enable cross-session messaging.";
+const EMPTY: &str = "No reachable peers. Both sessions must enable agent messaging.";
 const TARGET_LABEL: &str = "Target: ";
 const NAME_LABEL: &str = "Name: ";
 const WORKSPACE_LABEL: &str = "Workspace: ";
@@ -33,6 +38,10 @@ const TOPICS_LABEL: &str = "Topics: ";
 const AUDIENCE_LABEL: &str = "Audience: ";
 const SKIPPED_LABEL: &str = "Not sent, over the fan-out limit: ";
 const BROADCASTS: &str = "Receives broadcasts";
+const ASLEEP: &str = "asleep";
+const WAKES_ON_MAIL: &str = "mail queues at the hub and wakes it";
+const MACHINE_LABEL: &str = "Machine: ";
+const ANSWERS_TO_LABEL: &str = "This session now answers to ";
 const NO_RECIPIENTS: &str = "No live recipients";
 const PUBLISHED_MEANING: &str = "acceptance is not proof of delivery or completion";
 const ACCEPTED: &[&str] = &["queued", "held"];
@@ -56,13 +65,26 @@ const RESULT_LABEL: &str = "Result: ";
 const FROM_LABEL: &str = "From ";
 const REPLY_TARGET_LABEL: &str = "Reply target: ";
 const WORK_LABEL: &str = "Work: ";
+const NO_COMMISSIONS: &str = "This agent has no commissions";
+const DUE_LABEL: &str = "Due ";
+const PROGRESS_LABEL: &str = "Progress: ";
+const REPORT_LABEL: &str = "Report ";
+const EVIDENCE_LABEL: &str = "Evidence: ";
+const REQUEST_LABEL: &str = "Request: ";
+const GUIDANCE_LABEL: &str = "Guidance ";
+const GUIDANCE_RECEIPT_LABEL: &str = "Guidance: ";
+const FROM_OWNER: &str = "from the owner";
+const FROM_REQUESTER: &str = "from the requester";
+const INTERRUPTING: &str = ", interrupt";
+const SCREENING_LABEL: &str = "Screening: ";
+pub(crate) const ON_MACHINE: &str = " on ";
 
 pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Line<'static>>, bool) {
     let theme = theme::current();
     let mut lines = Vec::new();
     match output {
-        PeerOutput::Sessions { sessions } => {
-            if sessions.is_empty() {
+        PeerOutput::Sessions { sessions, asleep } => {
+            if sessions.is_empty() && asleep.is_empty() {
                 lines.push(Line::from(Span::styled(EMPTY, theme.tool_dim)));
             }
             for peer in sessions {
@@ -98,6 +120,28 @@ pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Lin
                 if !peer.groups.is_empty() {
                     lines.push(labelled(GROUPS_LABEL, &peer.groups.join(", "), theme.tool));
                 }
+            }
+            for agent in asleep {
+                if !lines.is_empty() {
+                    lines.push(Line::default());
+                }
+                lines.push(labelled(
+                    NAME_LABEL,
+                    &handle_address(&agent.alias),
+                    theme.tool_path,
+                ));
+                lines.push(Line::from(vec![
+                    Span::styled(ASLEEP, theme.tool),
+                    match &agent.reason {
+                        None => Span::styled(format!("{SEPARATOR}{WAKES_ON_MAIL}"), theme.tool_dim),
+                        Some(reason) => Span::styled(
+                            format!("{SEPARATOR}{}", reason.escape_debug()),
+                            theme.tool_warning,
+                        ),
+                    },
+                ]));
+                lines.push(labelled(MACHINE_LABEL, &agent.node, theme.tool));
+                lines.push(labelled(WORKSPACE_LABEL, &agent.cwd, theme.tool_path));
             }
         }
         PeerOutput::Sent { target, receipt } => {
@@ -199,6 +243,62 @@ pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Lin
             }
         }
         PeerOutput::Reported { work } => work_lines(work, &mut lines),
+        PeerOutput::Commission {
+            commission,
+            receipt,
+            notes,
+            alias,
+        } => {
+            commission_lines(commission, &mut lines);
+            if let Some(alias) = alias {
+                lines.push(labelled(
+                    ANSWERS_TO_LABEL,
+                    &handle_address(alias),
+                    theme.tool_path,
+                ));
+            }
+            for note in notes {
+                lines.push(Line::from(vec![
+                    Span::styled(note_heading(note), theme.tool_dim),
+                    Span::styled(literal(&note.body, false), theme.tool),
+                ]));
+            }
+            if let Some(receipt) = receipt {
+                let (state, meaning) = receipt_state(&receipt.status);
+                let guidance = notes.iter().any(|note| {
+                    note.kind == NoteKind::Guidance && note.message_id == receipt.message_id
+                });
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if guidance {
+                            GUIDANCE_RECEIPT_LABEL
+                        } else {
+                            REQUEST_LABEL
+                        },
+                        theme.tool_dim,
+                    ),
+                    Span::styled(state, receipt_style(&receipt.status)),
+                    Span::styled(format!("{SEPARATOR}{meaning}"), theme.tool_dim),
+                ]));
+                if receipt.reason.as_deref() == Some(INTERRUPT_DOWNGRADED) {
+                    lines.push(Line::from(Span::styled(
+                        INTERRUPT_DOWNGRADED,
+                        theme.tool_dim,
+                    )));
+                }
+            }
+        }
+        PeerOutput::Commissions { commissions } if commissions.is_empty() => {
+            lines.push(Line::from(Span::styled(NO_COMMISSIONS, theme.tool_dim)));
+        }
+        PeerOutput::Commissions { commissions } => {
+            for commission in commissions {
+                if !lines.is_empty() {
+                    lines.push(Line::default());
+                }
+                commission_lines(commission, &mut lines);
+            }
+        }
         PeerOutput::Topics { topics } => {
             if topics.is_empty() {
                 lines.push(Line::from(Span::styled(NO_TOPICS, theme.tool_dim)));
@@ -223,6 +323,37 @@ pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Lin
     (lines, hidden > 0)
 }
 
+/// What sent a message from outside every session: a webhook posting
+/// through a hub ingress token, or a script.
+pub(crate) fn external_sender(ingress: bool) -> &'static str {
+    if ingress {
+        PEER_WEBHOOK_SENDER
+    } else {
+        PEER_SCRIPT_SENDER
+    }
+}
+
+/// What content screening made of a received message, with the flags it
+/// raised or why it could not finish, which only the owner sees.
+pub(crate) fn screening_line(screening: &PeerScreening) -> Line<'static> {
+    let theme = theme::current();
+    let style = match screening.kind {
+        PeerScreeningKind::Flagged | PeerScreeningKind::Incomplete => theme.tool_warning,
+        PeerScreeningKind::NotScreened | PeerScreeningKind::WouldFlag => theme.tool_dim,
+    };
+    let mut spans = vec![
+        Span::styled(SCREENING_LABEL, theme.tool_dim),
+        Span::styled(screening.kind.label(), style),
+    ];
+    spans.extend(screening.details.iter().map(|detail| {
+        Span::styled(
+            format!("{SEPARATOR}{}", literal(detail, false)),
+            theme.tool_dim,
+        )
+    }));
+    Line::from(spans)
+}
+
 /// A delivered peer message as its transcript card: who sent it to which
 /// audience, the work it assigns, then the sender's text drawn literally.
 /// Also returns the text a transcript search matches.
@@ -239,7 +370,7 @@ pub(crate) fn delivery(
     ];
     if origin.external {
         heading.push(Span::styled(
-            format!(" ({PEER_SCRIPT_SENDER})"),
+            format!(" ({})", external_sender(origin.ingress)),
             theme.tool_dim,
         ));
     } else {
@@ -247,6 +378,12 @@ pub(crate) fn delivery(
         heading.push(Span::styled(
             format!(" {}", literal(address, false)),
             theme.tool_path,
+        ));
+    }
+    if let Some(machine) = &origin.sender_machine {
+        heading.push(Span::styled(
+            format!("{ON_MACHINE}{}", literal(machine, false)),
+            theme.tool_dim,
         ));
     }
     heading.push(Span::styled(
@@ -285,6 +422,17 @@ pub(crate) fn delivery(
                 theme.tool_dim,
             ),
         ]));
+    }
+    if let Some(commission) = origin
+        .commission
+        .as_deref()
+        .filter(|commission| commission.report.is_some() || commission.outcome.is_some())
+        .and_then(|commission| commission.id.parse::<CommissionId>().ok())
+    {
+        lines.push(watch_row(&commission.to_string()));
+    }
+    if let Some(screening) = &origin.screening {
+        lines.push(screening_line(screening));
     }
     let body = literal(body, true);
     let mut search_text: String = lines.iter().map(|line| format!("{line}\n")).collect();
@@ -419,6 +567,83 @@ fn work_lines(work: &AssignedWork, lines: &mut Vec<Line<'static>>) {
     }
 }
 
+/// What a note on a commission is and who sent it, before its body.
+fn note_heading(note: &CommissionNote) -> String {
+    match note.kind {
+        NoteKind::Guidance => format!(
+            "{GUIDANCE_LABEL}{} ({}{}): ",
+            note.seq,
+            if note.author.is_some() {
+                FROM_REQUESTER
+            } else {
+                FROM_OWNER
+            },
+            if note.interrupt { INTERRUPTING } else { "" }
+        ),
+        kind => format!("{REPORT_LABEL}{} ({}): ", note.seq, kind.as_str()),
+    }
+}
+
+fn commission_lines(commission: &Commission, lines: &mut Vec<Line<'static>>) {
+    let theme = theme::current();
+    let (state, style) = commission_state(commission);
+    lines.push(Line::from(vec![
+        Span::styled(commission.id.to_string(), theme.tool_path),
+        Span::styled(SEPARATOR, theme.tool_dim),
+        Span::styled(state, style),
+    ]));
+    if commission.live.is_some() {
+        lines.push(watch_row(&commission.id.to_string()));
+    }
+    if let Some(deadline) = commission
+        .deadline_ms
+        .and_then(|ms| i64::try_from(ms).ok())
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+    {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{DUE_LABEL}{}",
+                deadline.to_zoned(TimeZone::system()).strftime(SENT_FORMAT)
+            ),
+            theme.tool_dim,
+        )));
+    }
+    for (label, text) in [
+        (PROGRESS_LABEL, &commission.progress),
+        (REASON_LABEL, &commission.reason),
+        (RESULT_LABEL, &commission.result),
+    ] {
+        if let Some(text) = text {
+            lines.push(Line::from(vec![
+                Span::styled(label, theme.tool_dim),
+                Span::styled(literal(text, false), theme.tool),
+            ]));
+        }
+    }
+    for evidence in &commission.evidence {
+        lines.push(Line::from(vec![
+            Span::styled(EVIDENCE_LABEL, theme.tool_dim),
+            Span::styled(literal(evidence, false), theme.tool_path),
+        ]));
+    }
+}
+
+pub(crate) fn commission_state(commission: &Commission) -> (&'static str, Style) {
+    let theme = theme::current();
+    match (commission.state, commission.approval) {
+        (CommissionState::Requested, Approval::Pending) => {
+            ("Awaiting its owner's approval", theme.tool_warning)
+        }
+        (CommissionState::Requested, _) => ("Requested", theme.tool_dim),
+        (CommissionState::Accepted, _) => ("Accepted", theme.tool),
+        (CommissionState::InProgress, _) => ("In progress", theme.tool),
+        (CommissionState::Completed, _) => ("Completed", theme.tool_success),
+        (CommissionState::Failed, _) => ("Failed", theme.tool_error),
+        (CommissionState::Declined, _) => ("Declined", theme.tool_error),
+        (CommissionState::Cancelled, _) => ("Cancelled", theme.tool_error),
+    }
+}
+
 fn work_state(state: &str) -> (&'static str, Style) {
     let theme = theme::current();
     match state {
@@ -513,21 +738,33 @@ mod tests {
         peers::{
             AssignedWork, PeerHistoryPage, PeerSummary, PublishReceipt, QueuedWork,
             RecipientReceipt, SendReceipt, StoredPeerMessage, TopicActivity, handle_address,
+            hub::NODE_UNLINKED, mail::RegisteredAgent,
         },
         tools::{ToolEffect, native::peers::SEND_NAME},
     };
     use caudra_config::{InboundPolicy, ToolOutputLines};
-    use caudra_providers::{PEER_SCRIPT_SENDER, PeerAssignment, PeerAudience, PeerMessageOrigin};
+    use caudra_providers::{
+        PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerAssignment, PeerAudience, PeerCommission,
+        PeerMessageOrigin, PeerScreening, PeerScreeningKind,
+    };
+    use caudra_storage::id::{AgentId, CommissionId};
+    use caudra_storage::messages::{
+        Approval, Commission, CommissionLive, CommissionNote, CommissionState, NoteKind,
+    };
     use ratatui::text::Line;
     use test_case::test_case;
 
     use super::{
-        AUDIENCE_LABEL, BROADCAST, BROADCASTS, EMPTY, GROUPS_LABEL, NAME_LABEL, NO_MESSAGES,
-        NO_RECIPIENTS, NO_TOPICS, NO_WORK, OLDER, QUEUED_LABEL, QUEUED_MEANING, REPLY_TARGET_LABEL,
-        RESULT_LABEL, SKIPPED_LABEL, TARGET_LABEL, TO_LABEL, TOPICS_LABEL, WITHHELD_LABEL,
-        delivery, render,
+        ASLEEP, AUDIENCE_LABEL, BROADCAST, BROADCASTS, EMPTY, EVIDENCE_LABEL, FROM_LABEL,
+        FROM_OWNER, FROM_REQUESTER, GROUPS_LABEL, GUIDANCE_LABEL, GUIDANCE_RECEIPT_LABEL,
+        INTERRUPT_DOWNGRADED, INTERRUPTING, NAME_LABEL, NO_COMMISSIONS, NO_MESSAGES, NO_RECIPIENTS,
+        NO_TOPICS, NO_WORK, OLDER, ON_MACHINE, PROGRESS_LABEL, QUEUED_LABEL, QUEUED_MEANING,
+        REASON_LABEL, REPLY_TARGET_LABEL, REPORT_LABEL, REQUEST_LABEL, RESULT_LABEL,
+        SCREENING_LABEL, SEPARATOR, SKIPPED_LABEL, TARGET_LABEL, TO_LABEL, TOPICS_LABEL,
+        WAKES_ON_MAIL, WITHHELD_LABEL, delivery, render,
     };
     use crate::components::code_view::{BatchViews, RenderLimits, RowTarget, render_tool_content};
+    use crate::components::commission_watch::{WATCH_HINT, watched_in};
     use crate::theme;
 
     const WIDTH: u16 = 120;
@@ -552,8 +789,12 @@ mod tests {
     const WORK: &str = "steady-warm-heron";
     const PAUSED: &str = "paused";
     const RESULT: &str = "Fixed the flaky linker step.";
+    const EVIDENCE: &str = "commit 4f2c9e1";
+    const NOTE: &str = "Bisecting the toolchain";
     const ATTEMPT: u32 = 2;
     const MAX_ATTEMPTS: u32 = 3;
+    const MACHINE: &str = "build-box";
+    const SCREENING_FLAG: &str = "chunk 1 of 1: 97% injection, 99% addressed to agent";
 
     fn stored(topic: Option<&str>, text: &str) -> StoredPeerMessage {
         StoredPeerMessage {
@@ -694,6 +935,7 @@ mod tests {
         policy: &str,
     ) {
         let output = PeerOutput::Sessions {
+            asleep: Vec::new(),
             sessions: vec![PeerSummary {
                 busy,
                 blocked,
@@ -717,6 +959,7 @@ mod tests {
     #[test_case(None; "unnamed")]
     fn peers_show_their_name_in_place_of_their_target(handle: Option<&str>) {
         let output = PeerOutput::Sessions {
+            asleep: Vec::new(),
             sessions: vec![PeerSummary {
                 handle: handle.map(str::to_owned),
                 ..session()
@@ -762,6 +1005,7 @@ mod tests {
         groups: &[&str],
     ) {
         let output = PeerOutput::Sessions {
+            asleep: Vec::new(),
             sessions: vec![PeerSummary {
                 topics: topics.iter().copied().map(str::to_owned).collect(),
                 broadcasts,
@@ -843,6 +1087,121 @@ mod tests {
             _ => theme.tool_warning,
         };
         assert_eq!(lines[0].spans[2].style, expected_style);
+    }
+
+    fn commission(state: CommissionState, approval: Approval) -> Commission {
+        Commission {
+            id: CommissionId::generate(),
+            requester: AgentId::generate(),
+            requester_route: TARGET.into(),
+            assignee: AgentId::generate(),
+            key: MESSAGE.into(),
+            state,
+            approval,
+            deadline_ms: None,
+            chain: None,
+            result: Some(RESULT.into()),
+            evidence: vec![EVIDENCE.into()],
+            reason: Some(REASON.into()),
+            progress: Some(NOTE.into()),
+            revision: 1,
+            mail_row: None,
+            work: None,
+            live: None,
+            created_ms: 0,
+            updated_ms: 0,
+        }
+    }
+
+    #[test_case(CommissionState::Requested, Approval::Pending, "Awaiting its owner's approval"; "awaiting_approval")]
+    #[test_case(CommissionState::InProgress, Approval::None, "In progress"; "in_progress")]
+    #[test_case(CommissionState::Completed, Approval::None, "Completed"; "completed")]
+    #[test_case(CommissionState::Cancelled, Approval::None, "Cancelled"; "cancelled")]
+    fn commission_cards_show_state_outcome_and_evidence(
+        state: CommissionState,
+        approval: Approval,
+        label: &str,
+    ) {
+        let commission = commission(state, approval);
+        let id = commission.id.to_string();
+        let output = PeerOutput::Commission {
+            alias: None,
+            commission: Box::new(commission),
+            receipt: Some(SendReceipt {
+                status: "queued".into(),
+                message_id: MESSAGE.into(),
+                reason: None,
+            }),
+            notes: vec![CommissionNote {
+                seq: 1,
+                kind: NoteKind::Blocked,
+                author: Some(AgentId::generate()),
+                body: NOTE.into(),
+                message_id: MESSAGE.into(),
+                interrupt: false,
+                created_ms: 0,
+            }],
+        };
+        let (lines, truncated) = render(&output, usize::MAX, WIDTH);
+        let drawn = text(&lines);
+        assert!(!truncated);
+        for expected in [
+            id.as_str(),
+            label,
+            &format!("{PROGRESS_LABEL}{NOTE}"),
+            &format!("{REPORT_LABEL}1 (blocked): {NOTE}"),
+            &format!("{REASON_LABEL}{REASON}"),
+            &format!("{RESULT_LABEL}{RESULT}"),
+            &format!("{EVIDENCE_LABEL}{EVIDENCE}"),
+            REQUEST_LABEL,
+        ] {
+            assert!(drawn.contains(expected), "{drawn}");
+        }
+    }
+
+    #[test_case(Some(AgentId::generate()), false, &format!("{GUIDANCE_LABEL}1 ({FROM_REQUESTER}): {NOTE}"), None; "from_the_requester")]
+    #[test_case(None, true, &format!("{GUIDANCE_LABEL}1 ({FROM_OWNER}{INTERRUPTING}): {NOTE}"), None; "an_owners_interrupt")]
+    #[test_case(Some(AgentId::generate()), false, GUIDANCE_RECEIPT_LABEL, Some(INTERRUPT_DOWNGRADED); "a_downgraded_interrupt")]
+    fn guidance_says_who_sent_it_and_whether_it_interrupts(
+        author: Option<AgentId>,
+        interrupt: bool,
+        expected: &str,
+        reason: Option<&str>,
+    ) {
+        let output = PeerOutput::Commission {
+            alias: None,
+            commission: Box::new(commission(CommissionState::InProgress, Approval::None)),
+            receipt: Some(SendReceipt {
+                status: "queued".into(),
+                message_id: MESSAGE.into(),
+                reason: reason.map(str::to_owned),
+            }),
+            notes: vec![CommissionNote {
+                seq: 1,
+                kind: NoteKind::Guidance,
+                author,
+                body: NOTE.into(),
+                message_id: MESSAGE.into(),
+                interrupt,
+                created_ms: 0,
+            }],
+        };
+        let (lines, _) = render(&output, usize::MAX, WIDTH);
+        let drawn = text(&lines);
+        assert!(drawn.contains(expected), "{drawn}");
+        assert_eq!(
+            drawn.contains(INTERRUPT_DOWNGRADED),
+            reason.is_some(),
+            "{drawn}"
+        );
+    }
+
+    #[test]
+    fn an_empty_commission_list_says_the_agent_has_none() {
+        let output = PeerOutput::Commissions {
+            commissions: Vec::new(),
+        };
+        assert_eq!(text(&render(&output, usize::MAX, WIDTH).0), NO_COMMISSIONS);
     }
 
     #[test]
@@ -979,6 +1338,7 @@ mod tests {
     fn empty_discovery_explains_how_to_make_a_peer_reachable() {
         let (lines, truncated) = render(
             &PeerOutput::Sessions {
+                asleep: Vec::new(),
                 sessions: Vec::new(),
             },
             usize::MAX,
@@ -988,11 +1348,43 @@ mod tests {
         assert!(!truncated);
     }
 
+    #[test_case(None, WAKES_ON_MAIL; "wakeable")]
+    #[test_case(Some(NODE_UNLINKED), NODE_UNLINKED; "cannot_wake")]
+    fn agents_asleep_follow_live_sessions_saying_whether_mail_wakes_them(
+        reason: Option<&str>,
+        expected: &str,
+    ) {
+        const ALIAS: &str = "night-owl";
+        let output = PeerOutput::Sessions {
+            sessions: vec![session()],
+            asleep: vec![RegisteredAgent {
+                alias: ALIAS.into(),
+                agent: AgentId::generate(),
+                node: MACHINE.into(),
+                cwd: WORKSPACE.into(),
+                live: false,
+                wakeable: reason.is_none(),
+                reason: reason.map(str::to_owned),
+            }],
+        };
+        let shown = text(&render(&output, usize::MAX, WIDTH).0);
+        let (live, asleep) = (
+            shown.find(TARGET).unwrap(),
+            shown.find(&handle_address(ALIAS)).unwrap(),
+        );
+        assert!(live < asleep, "{shown}");
+        assert!(
+            shown.contains(&format!("{ASLEEP}{SEPARATOR}{expected}")),
+            "{shown}"
+        );
+    }
+
     #[test]
     fn multiple_peers_can_be_expanded_beyond_the_collapsed_budget() {
         const OTHER: &str = "brave-gold-owl";
         const BUDGET: usize = 4;
         let output = PeerOutput::Sessions {
+            asleep: Vec::new(),
             sessions: vec![
                 session(),
                 PeerSummary {
@@ -1068,6 +1460,7 @@ mod tests {
             ..named.clone()
         };
         PeerOutput::Sessions {
+            asleep: Vec::new(),
             sessions: vec![named, unnamed],
         }
     }
@@ -1213,15 +1606,21 @@ mod tests {
 
     fn delivered() -> PeerMessageOrigin {
         PeerMessageOrigin {
+            screening: None,
             message_id: MESSAGE.into(),
+            delivery: None,
             audience: PeerAudience::Direct,
             sender_name: NAME.into(),
             sender_handle: None,
             reply_target: TARGET.into(),
             reply_to: None,
             external: false,
+            ingress: false,
             automation: None,
             assignment: None,
+            commission: None,
+            sender_machine: None,
+            thread: None,
         }
     }
 
@@ -1266,6 +1665,80 @@ mod tests {
         }
     }
 
+    #[test_case(false, PEER_SCRIPT_SENDER; "script")]
+    #[test_case(true, PEER_WEBHOOK_SENDER; "webhook")]
+    fn delivered_messages_from_outside_every_session_name_what_sent_them(
+        ingress: bool,
+        sender: &str,
+    ) {
+        let origin = PeerMessageOrigin {
+            reply_target: String::new(),
+            external: true,
+            ingress,
+            sender_machine: Some(MACHINE.into()),
+            ..delivered()
+        };
+        let drawn = delivered_text(&origin, BODY_LINES[0]);
+        assert_eq!(
+            drawn.lines().next().unwrap(),
+            format!(
+                "{FROM_LABEL}{NAME} ({sender}){ON_MACHINE}{MACHINE}{SEPARATOR}{}",
+                PeerAudience::Direct
+            )
+        );
+    }
+
+    #[test_case(None, None; "clean")]
+    #[test_case(Some(PeerScreeningKind::NotScreened), None; "not_screened")]
+    #[test_case(Some(PeerScreeningKind::Flagged), Some(SCREENING_FLAG); "flagged_with_its_flag")]
+    #[test_case(Some(PeerScreeningKind::Incomplete), Some(SCREENING_FLAG); "incomplete_with_its_reason")]
+    fn delivered_messages_show_what_screening_found(
+        kind: Option<PeerScreeningKind>,
+        detail: Option<&str>,
+    ) {
+        let origin = PeerMessageOrigin {
+            screening: kind.map(|kind| {
+                Box::new(PeerScreening {
+                    kind,
+                    details: detail.into_iter().map(str::to_owned).collect(),
+                })
+            }),
+            ..delivered()
+        };
+        let drawn = delivered_text(&origin, BODY_LINES[0]);
+        let chip = kind.map(|kind| {
+            let details: String = detail
+                .map(|detail| format!("{SEPARATOR}{detail}"))
+                .unwrap_or_default();
+            format!("{SCREENING_LABEL}{}{details}", kind.label())
+        });
+        assert_eq!(
+            drawn.lines().find(|line| line.starts_with(SCREENING_LABEL)),
+            chip.as_deref(),
+            "{drawn}"
+        );
+    }
+
+    #[test_case(None; "sender_on_this_machine")]
+    #[test_case(Some(MACHINE); "sender_on_another_machine")]
+    fn delivered_messages_name_only_another_machine(machine: Option<&str>) {
+        let origin = PeerMessageOrigin {
+            sender_machine: machine.map(str::to_owned),
+            ..delivered()
+        };
+        let drawn = delivered_text(&origin, BODY_LINES[0]);
+        let shown = machine
+            .map(|machine| format!("{ON_MACHINE}{machine}"))
+            .unwrap_or_default();
+        assert_eq!(
+            drawn.lines().next().unwrap(),
+            format!(
+                "{FROM_LABEL}{NAME} {TARGET}{shown}{SEPARATOR}{}",
+                PeerAudience::Direct
+            )
+        );
+    }
+
     #[test_case(PeerAudience::Direct, "direct"; "direct")]
     #[test_case(PeerAudience::Topic { topic: TOPIC.into() }, "topic ci.failures"; "topic")]
     #[test_case(PeerAudience::Broadcast, BROADCAST; "broadcast")]
@@ -1283,12 +1756,12 @@ mod tests {
     fn delivered_work_assignments_name_their_work_group_and_attempt(external: bool) {
         let origin = PeerMessageOrigin {
             external,
-            assignment: Some(PeerAssignment {
+            assignment: Some(Box::new(PeerAssignment {
                 group: GROUP.into(),
                 work: WORK.into(),
                 attempt: ATTEMPT,
                 max_attempts: MAX_ATTEMPTS,
-            }),
+            })),
             ..delivered()
         };
         let drawn = delivered_text(&origin, BODY_LINES[0]);
@@ -1322,12 +1795,13 @@ mod tests {
             sender_name: HOSTILE.into(),
             sender_handle: Some(HOSTILE.into()),
             reply_target: HOSTILE.into(),
-            assignment: Some(PeerAssignment {
+            sender_machine: Some(HOSTILE.into()),
+            assignment: Some(Box::new(PeerAssignment {
                 group: HOSTILE.into(),
                 work: HOSTILE.into(),
                 attempt: ATTEMPT,
                 max_attempts: MAX_ATTEMPTS,
-            }),
+            })),
             ..delivered()
         };
         let (lines, _, search) = delivery(&origin, HOSTILE, WIDTH);
@@ -1342,5 +1816,67 @@ mod tests {
         assert!(!drawn.contains('\u{202e}'));
         assert!(!search.contains('\u{202e}'));
         assert!(drawn.contains("\\u{1b}]8;;evil\\u{7}\\r\\n\\t\\u{85}"));
+    }
+
+    fn watched(lines: &[Line<'static>]) -> Vec<CommissionId> {
+        lines.iter().filter_map(watched_in).collect()
+    }
+
+    #[test_case(true; "claimed")]
+    #[test_case(false; "unclaimed")]
+    fn a_commission_card_offers_its_live_view_once_an_attempt_claimed_it(claimed: bool) {
+        let mut commission = commission(CommissionState::InProgress, Approval::None);
+        commission.live = claimed.then(|| {
+            Box::new(CommissionLive {
+                route: TARGET.into(),
+                session: MESSAGE.into(),
+                node: MACHINE.into(),
+                generation: MESSAGE.into(),
+                attempt: ATTEMPT,
+                claimed_ms: SENT_MS,
+                finished_ms: None,
+            })
+        });
+        let id = commission.id;
+        let output = PeerOutput::Commission {
+            alias: None,
+            commission: Box::new(commission),
+            receipt: None,
+            notes: Vec::new(),
+        };
+
+        let (lines, _) = render(&output, usize::MAX, WIDTH);
+
+        assert_eq!(watched(&lines), if claimed { vec![id] } else { Vec::new() });
+        if claimed {
+            assert!(text(&lines).contains(WATCH_HINT), "{}", text(&lines));
+        }
+    }
+
+    #[test_case(Some("progress"), None, None, true; "report")]
+    #[test_case(None, Some("completed"), None, true; "outcome")]
+    #[test_case(None, None, None, false; "request")]
+    #[test_case(None, None, Some("owner"), false; "guidance")]
+    fn reports_and_outcomes_from_an_assignee_offer_its_live_view(
+        report: Option<&str>,
+        outcome: Option<&str>,
+        guidance: Option<&str>,
+        offered: bool,
+    ) {
+        let id = CommissionId::generate();
+        let origin = PeerMessageOrigin {
+            commission: Some(Box::new(PeerCommission {
+                id: id.to_string(),
+                deadline_ms: None,
+                outcome: outcome.map(str::to_owned),
+                report: report.map(str::to_owned),
+                guidance: guidance.map(str::to_owned),
+            })),
+            ..delivered()
+        };
+
+        let (lines, _, _) = delivery(&origin, BODY_LINES[0], WIDTH);
+
+        assert_eq!(watched(&lines), if offered { vec![id] } else { Vec::new() });
     }
 }
