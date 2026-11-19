@@ -1999,6 +1999,34 @@ impl PeerHost {
         StateDir::from_path(directory.join(TEST_HISTORY_DIRECTORY))
     }
 
+    /// A build-mode session in `cwd` the hub granted `handle`.
+    #[cfg(test)]
+    pub(crate) async fn named(&self, cwd: &Path, handle: &str) -> PeerSession {
+        let session_id = SessionId::generate();
+        self.reserve_handle(session_id, handle).await.unwrap();
+        let session = self
+            .register_with_controls(
+                PeerDescriptor {
+                    session_id,
+                    name: handle.into(),
+                    cwd: cwd.to_owned(),
+                    mode: AgentMode::Build,
+                    permission_mode: PermissionMode::Ask,
+                    inbound: InboundPolicy::Auto,
+                    blocked: false,
+                    busy: false,
+                },
+                &MessagingConfig::default(),
+                Some(StoredPeerControls {
+                    handle: Some(handle.into()),
+                    ..StoredPeerControls::default()
+                }),
+            )
+            .unwrap();
+        session.claim_handle().unwrap();
+        session
+    }
+
     /// A host that knows its sessions and takes no message, as one started
     /// while messaging is off does.
     #[cfg(debug_assertions)]

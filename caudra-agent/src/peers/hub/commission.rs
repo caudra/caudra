@@ -611,6 +611,7 @@ impl<S: MailStore> Router<S> {
             CommissionOp::Request { .. }
                 | CommissionOp::Show { .. }
                 | CommissionOp::List { .. }
+                | CommissionOp::Page { .. }
                 | CommissionOp::Renew { .. }
                 | CommissionOp::Progress { .. }
                 | CommissionOp::Guide { .. }
@@ -659,6 +660,23 @@ impl<S: MailStore> Router<S> {
                 .await?,
                 cut: false,
             },
+            CommissionOp::Page { before, limit } => {
+                let query = CommissionQuery {
+                    requester: Some(agent),
+                    before,
+                    limit: rows(limit),
+                    ..CommissionQuery::default()
+                };
+                let page = commissions(ledger, move |log| log.commissions().list(&query)).await?;
+                CommissionAnswer::Paged {
+                    commissions: page
+                        .commissions
+                        .into_iter()
+                        .map(|listed| listed.commission)
+                        .collect(),
+                    next: page.next,
+                }
+            }
             CommissionOp::Accept { commission: id } => commission(
                 commissions(ledger, move |log| {
                     let current = assigned_to(log, id, agent)?;

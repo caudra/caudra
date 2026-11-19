@@ -1416,6 +1416,7 @@ mod tests {
     #[test_case(commission_op(CommissionOp::Request { target: format!("@{SENDER_NAME}"), key: TURN_KEY.into(), deadline_ms: Some(ISSUED_MS), delivery: Box::new(chained()) }); "commission_request")]
     #[test_case(commission_op(CommissionOp::Show { commission: CommissionId::generate() }); "commission_show")]
     #[test_case(commission_op(CommissionOp::List { limit: 20 }); "commission_list")]
+    #[test_case(commission_op(CommissionOp::Page { before: Some(CommissionId::generate()), limit: 20 }); "commission_page")]
     #[test_case(commission_op(CommissionOp::Accept { commission: CommissionId::generate() }); "commission_accept")]
     #[test_case(commission_op(CommissionOp::Decline { commission: CommissionId::generate(), reason: TEXT.into() }); "commission_decline")]
     #[test_case(commission_op(CommissionOp::Claim { commission: CommissionId::generate() }); "commission_claim")]

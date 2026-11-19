@@ -155,6 +155,7 @@ async fn list(
         state: filter.state.as_deref().map(parsed).transpose()?,
         approval: filter.approval.as_deref().map(parsed).transpose()?,
         agent: None,
+        requester: None,
         before: filter
             .before
             .map(|before| before.parse())

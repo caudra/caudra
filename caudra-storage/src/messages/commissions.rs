@@ -342,6 +342,8 @@ pub struct CommissionQuery {
     pub approval: Option<Approval>,
     /// The agent that requested the commission or is assigned it.
     pub agent: Option<AgentId>,
+    /// The agent that requested the commission.
+    pub requester: Option<AgentId>,
     /// The `next` of the page before.
     pub before: Option<CommissionId>,
     /// Clamped to `1..=MAX_COMMISSION_PAGE`.
@@ -547,6 +549,7 @@ impl Commissions<'_> {
              WHERE (?1 IS NULL OR c.state = ?1) AND (?2 IS NULL OR c.approval = ?2)
                  AND (?3 IS NULL OR c.requester_id = ?3 OR c.assignee_id = ?3)
                  AND (?4 IS NULL OR c.commission_id < ?4)
+                 AND (?6 IS NULL OR c.requester_id = ?6)
              ORDER BY c.commission_id DESC LIMIT ?5"
         ))?;
         let rows = statement.query_map(
@@ -556,6 +559,7 @@ impl Commissions<'_> {
                 query.agent.map(|agent| agent.to_string()),
                 query.before.map(|id| id.to_string()),
                 i64::try_from(limit + 1).unwrap_or(i64::MAX),
+                query.requester.map(|agent| agent.to_string()),
             ],
             |row| Ok(listed_row(row)),
         )?;
@@ -2273,6 +2277,16 @@ mod tests {
                 ..CommissionQuery::default()
             })
             .unwrap();
+        let [requested, assigned] = [fixture.requester, fixture.assignee].map(|agent| {
+            fixture
+                .commissions()
+                .list(&CommissionQuery {
+                    requester: Some(agent),
+                    limit: keys.len(),
+                    ..CommissionQuery::default()
+                })
+                .unwrap()
+        });
 
         assert_eq!(ids_of(&first), [ids[2], ids[1]]);
         assert_eq!(first.next, Some(ids[1]));
@@ -2280,6 +2294,8 @@ mod tests {
         assert_eq!(ids_of(&awaiting), [ids[1]]);
         assert_eq!(awaiting.commissions[0].text.as_deref(), Some(TEXT));
         assert!(strangers.commissions.is_empty());
+        assert_eq!(ids_of(&requested), [ids[2], ids[1], ids[0]]);
+        assert!(assigned.commissions.is_empty());
     }
 
     #[test_case(ReportKind::Progress, Some(QUESTION); "progress_becomes_the_progress")]

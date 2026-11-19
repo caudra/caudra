@@ -202,7 +202,7 @@ fn entries(
             ),
             entry(
                 peers::CommissionTool,
-                ToolEffect::Mutating,
+                peers::COMMISSION_EFFECT,
                 peers::COMMISSION_DESCRIPTION,
             ),
         ]);

@@ -327,6 +327,8 @@ Each group counts as one of a publication's `max_fanout` destinations. A group h
 
 A commission asks another agent, by its messaging name, for a piece of work and tracks it until the work ends. Agents use the [`commission`](/docs/tools/#commission) tool. The hub records each commission and mails the request to the assignee's queue at the hub, so a request to an offline agent waits for it. `caudra commissions` lists and shows the hub's commissions, approves or rejects a request that waits for your approval, and sends the assignee your guidance.
 
+The requester also reaches its commissions through the [`task_control`](/docs/tools/#task_control) tool. Its `list` adds a separate commissions section with the commissions the session's agent requested, newest first. When the hub cannot answer, the section gives the reason and the local task list still answers. A commission's `com_` id works with `status`, `cancel`, and `guide`, which ask and refuse exactly as the `commission` tool's `show`, `cancel`, and `guide` do. `background` answers that a commission always runs in the background.
+
 The outcome and reports go to the requester's messaging name. A session that holds none when it requests, such as one whose chosen name a session in another process holds, gets a name from the hub. The hub generates it from the session id, as it generates other names, and pins it to the session's machine. The tool's answer names it, and the session answers to it from then on. The hub forgets a generated name 30 days after its session was last seen, unless mail still waits for it.
 
 ### Reports and the outcome

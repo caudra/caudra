@@ -204,6 +204,11 @@ pub enum CommissionOp {
     List {
         limit: u32,
     },
+    /// The commissions the agent requested, newest first, after `before`.
+    Page {
+        before: Option<CommissionId>,
+        limit: u32,
+    },
     Accept {
         commission: CommissionId,
     },
@@ -276,6 +281,11 @@ pub enum CommissionAnswer {
         commissions: Vec<Commission>,
         cut: bool,
     },
+    /// `next` continues after the last commission when more follow.
+    Paged {
+        commissions: Vec<Commission>,
+        next: Option<CommissionId>,
+    },
     Claimed {
         commission: Box<Commission>,
         token: String,
@@ -295,16 +305,35 @@ pub enum CommissionAnswer {
 impl CommissionAnswer {
     /// Leaves the oldest commissions out until the answer to call `id` fits one frame.
     pub(super) fn fit(&mut self, id: u64) {
-        if let Self::Commissions { commissions, cut } = self {
-            let total = commissions.len();
-            fit_list(commissions, |commissions| MailFrame::Commissioned {
-                id,
-                result: Ok(Box::new(Self::Commissions {
-                    commissions,
-                    cut: true,
-                })),
-            });
-            *cut |= commissions.len() < total;
+        let frame = |answer| MailFrame::Commissioned {
+            id,
+            result: Ok(Box::new(answer)),
+        };
+        match self {
+            Self::Commissions { commissions, cut } => {
+                let total = commissions.len();
+                fit_list(commissions, |commissions| {
+                    frame(Self::Commissions {
+                        commissions,
+                        cut: true,
+                    })
+                });
+                *cut |= commissions.len() < total;
+            }
+            Self::Paged { commissions, next } => {
+                let total = commissions.len();
+                let last = commissions.last().map(|commission| commission.id);
+                fit_list(commissions, |commissions| {
+                    frame(Self::Paged {
+                        commissions,
+                        next: last,
+                    })
+                });
+                if commissions.len() < total {
+                    *next = commissions.last().map(|commission| commission.id);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -444,6 +473,23 @@ impl PeerSession {
         });
         picked(listing.await, |answer| match answer {
             CommissionAnswer::Commissions { commissions, .. } => Some(commissions),
+            _ => None,
+        })
+    }
+
+    /// Up to `limit` commissions this session's agent requested, newest first,
+    /// after `before`, and the `before` of the page that follows.
+    pub async fn requested_commissions(
+        &self,
+        before: Option<CommissionId>,
+        limit: u32,
+    ) -> Result<(Vec<Commission>, Option<CommissionId>), String> {
+        let paging = self.ledger().commission(CommissionOp::Page {
+            before,
+            limit: limit.min(MAX_LISTED_COMMISSIONS),
+        });
+        picked(paging.await, |answer| match answer {
+            CommissionAnswer::Paged { commissions, next } => Some((commissions, next)),
             _ => None,
         })
     }

@@ -249,15 +249,12 @@ impl HostModule for MessagingModule {
 mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
-    use caudra_config::{
-        Feature, FeatureFlags, InboundPolicy, MessagingConfig, PermissionsConfig, ToolKey,
-    };
+    use caudra_config::{Feature, FeatureFlags, PermissionsConfig, ToolKey};
     use caudra_storage::id::{CommissionId, SessionId};
-    use caudra_storage::sessions::StoredPeerControls;
     use futures_lite::future;
     use serde_json::{Value, json};
     use tempfile::{Builder, TempDir};
@@ -266,7 +263,7 @@ mod tests {
     use super::*;
     use crate::code::gateway::Gateway;
     use crate::code::runner::{ScriptErrorKind, ScriptHost, ScriptInvocation, ScriptReply};
-    use crate::peers::{PeerDescriptor, PeerHost, PeerSession};
+    use crate::peers::{PeerHost, PeerSession};
     use crate::permissions::{PermissionAnswer, PermissionManager, PermissionMode};
     use crate::tools::test_support::stub_ctx_asking;
     use crate::tools::{READ_ONLY_TOOL_RESTRICTED, ToolRegistry, native};
@@ -299,8 +296,8 @@ mod tests {
             let cwd = directory.path().canonicalize().unwrap();
             let host = PeerHost::start_in(cwd.clone(), Arc::new(AtomicUsize::new(0))).unwrap();
             Self {
-                requester: named(&host, &cwd, REQUESTER).await,
-                assignee: named(&host, &cwd, ASSIGNEE).await,
+                requester: host.named(&cwd, REQUESTER).await,
+                assignee: host.named(&cwd, ASSIGNEE).await,
                 directory,
             }
         }
@@ -348,33 +345,6 @@ mod tests {
                 .unwrap()
                 .requester_route
         }
-    }
-
-    /// A session the hub granted `handle`.
-    async fn named(host: &PeerHost, cwd: &Path, handle: &str) -> PeerSession {
-        let session_id = SessionId::generate();
-        host.reserve_handle(session_id, handle).await.unwrap();
-        let session = host
-            .register_with_controls(
-                PeerDescriptor {
-                    session_id,
-                    name: handle.into(),
-                    cwd: cwd.to_owned(),
-                    mode: AgentMode::Build,
-                    permission_mode: PermissionMode::Ask,
-                    inbound: InboundPolicy::Auto,
-                    blocked: false,
-                    busy: false,
-                },
-                &MessagingConfig::default(),
-                Some(StoredPeerControls {
-                    handle: Some(handle.into()),
-                    ..StoredPeerControls::default()
-                }),
-            )
-            .unwrap();
-        session.claim_handle().unwrap();
-        session
     }
 
     fn messaging() -> FeatureFlags {

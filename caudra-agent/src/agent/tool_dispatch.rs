@@ -30,7 +30,7 @@ use crate::shell_slots::{self, ShellSlot};
 use crate::task_set::TaskSet;
 use crate::tools::json_repair::RepairError;
 use crate::tools::native::plan::{self, PlanAccess, PlanTarget};
-use crate::tools::native::report_to_parent;
+use crate::tools::native::{report_to_parent, task_control};
 use crate::tools::registry::{
     PartialOutputFilter, PlanModeAccess, RegisteredTool, ToolInvocation, ToolRegistry,
     TrustedToolSource,
@@ -38,8 +38,8 @@ use crate::tools::registry::{
 use crate::tools::{
     CHILD_GATED_TOOL_NAMES, CODE_TOOL_NAME, DOOM_LOOP_GUIDANCE, Deadline, LocalToolEntry, LockKey,
     PLAN_WRITE_RESTRICTED, PathGuards, READ_ONLY_CALL_GUIDANCE, READ_ONLY_TOOL_RESTRICTED,
-    ToolContext, ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolSource, humanize_duration,
-    output_so_far,
+    TASK_CONTROL_TOOL_NAME, ToolContext, ToolEffect, ToolError, ToolExecResult, ToolFailure,
+    ToolSource, humanize_duration, output_so_far,
 };
 use crate::{
     AgentError, AgentEvent, AgentMode, CancelToken, LuaToolProvenance, ToolAccounting,
@@ -658,7 +658,8 @@ pub async fn run(
                 entry.as_ref().map(|entry| &entry.source),
                 Some(ToolSource::Mcp { .. })
             )
-            || matches!(&done.output, ToolOutput::Peers(output) if output.carries_peer_text()))
+            || matches!(&done.output, ToolOutput::Peers(output) if output.carries_peer_text())
+            || (canonical == TASK_CONTROL_TOOL_NAME && task_control::carries_peer_text(input, ctx)))
         && let Some(decisions) = ctx.permissions.decisions()
         && decisions.enabled(&DecisionFeature::ContentScreening)
     {
@@ -2439,7 +2440,7 @@ mod tests {
 
     use caudra_config::decisions::{DecisionsConfig, FeatureMode};
     use caudra_config::{
-        DefaultEffect, Effect, FeatureFlags, PermissionRule, PermissionsConfig,
+        DefaultEffect, Effect, Feature, FeatureFlags, PermissionRule, PermissionsConfig,
         SHELL_SYNC_REQUIRED, ToolKey,
     };
     use caudra_decision::{
@@ -2540,6 +2541,8 @@ mod tests {
     const PEER_ROUTE: &str = "peer-route";
     const PEER_KEY: &str = "nightly-failure";
     const PEER_PAUSED: &str = "paused";
+    const PEER_COMMISSION: &str = "com_01m7qdst9te079p239c89w1thb";
+    const PEER_TASK: &str = "task-1";
     const SAVED_WEB_OUTPUT: &str = "output-webfetch";
     const PAGE_FILLER: &str = "The garden club met on Tuesday to discuss soil. ";
     const PAGE_REPEATS: usize = 40;
@@ -3421,22 +3424,7 @@ mod tests {
         screened: Screened,
     ) {
         smol::block_on(async {
-            let fixture = ShellDispatchFixture::named(None, Effect::Allow, read.tool()).await;
-            let mut config = DecisionsConfig {
-                endpoint: Some(DecisionEndpoint::new(
-                    DecisionProtocol::TypeSafe.as_str(),
-                    DecisionProtocol::TypeSafe,
-                    CONTENT_BASE_URL.parse().unwrap(),
-                )),
-                ..Default::default()
-            };
-            config.features.content_screening = mode;
-            let decisions =
-                Decisions::with_engine(config, &fixture.dir, ContentVerdict(noul)).unwrap();
-            fixture
-                .ctx
-                .permissions
-                .set_decisions(Some(decisions.clone()));
+            let (fixture, decisions) = screening_fixture(read.tool(), mode, noul).await;
             fixture
                 .results
                 .send(ToolExecResult::from(Ok(read.output())))
@@ -3444,23 +3432,85 @@ mod tests {
             let done = fixture
                 .dispatch_input(read.tool(), &json!({"command": SHELL_COMMAND}))
                 .await;
-            let model = done.composed_model_output();
-            let found = match (done.annotation.as_deref(), done.model_suffix.as_deref()) {
-                (Some(WITHHELD_ANNOTATION), None) if !model.contains(CONTENT_INJECTION) => {
-                    Screened::Withheld
-                }
-                (Some(CONTENT_ANNOTATION), Some(CONTENT_CAUTION))
-                    if model.contains(CONTENT_INJECTION) =>
-                {
-                    Screened::Cautioned
-                }
-                (None, None) if model.contains(CONTENT_INJECTION) => Screened::Quiet,
-                unexpected => panic!("{unexpected:?}: {model}"),
-            };
-            assert_eq!(found, screened);
+            assert_eq!(screened_as(&done), screened);
             assert_eq!(decisions.is_tainted(), screened != Screened::Quiet);
             fixture.tasks.shutdown().await.unwrap();
         });
+    }
+
+    /// `task_control` returns task cards, so its commission text is screened
+    /// by what the call names: a commission's `com_` id, or a list's
+    /// commissions section, and only with messaging on.
+    #[test_case(json!({"action":"status","task_id":PEER_COMMISSION}), true, Screened::Withheld; "a_commission_status")]
+    #[test_case(json!({"action":"guide","task_id":PEER_COMMISSION,"message":PEER_KEY}), true, Screened::Withheld; "commission_guidance")]
+    #[test_case(json!({"action":"list"}), true, Screened::Withheld; "a_list_with_commissions")]
+    #[test_case(json!({"action":"list","before":{"sequence":1,"invocation_id":PEER_KEY}}), true, Screened::Quiet; "a_page_of_local_history")]
+    #[test_case(json!({"action":"status","task_id":PEER_TASK}), true, Screened::Quiet; "a_local_task")]
+    #[test_case(json!({"action":"background","task_id":PEER_COMMISSION}), true, Screened::Quiet; "the_background_answer")]
+    #[test_case(json!({"action":"list"}), false, Screened::Quiet; "a_list_without_messaging")]
+    fn task_control_commission_text_is_screened(input: Value, messaging: bool, screened: Screened) {
+        smol::block_on(async {
+            let (mut fixture, decisions) =
+                screening_fixture(TASK_CONTROL_TOOL_NAME, FeatureMode::Enforce, Some(1.0)).await;
+            if messaging {
+                fixture.ctx.config.features =
+                    FeatureFlags::NONE.with(Feature::CrossSessionMessaging);
+            }
+            fixture
+                .results
+                .send(
+                    ToolExecResult::from(Ok(ToolOutput::Tasks(Vec::new())))
+                        .with_model_output(Some(json!({"result": CONTENT_INJECTION}).to_string())),
+                )
+                .unwrap();
+            let mut input = input;
+            input["command"] = json!(SHELL_COMMAND);
+            let done = fixture.dispatch_input(TASK_CONTROL_TOOL_NAME, &input).await;
+            assert_eq!(screened_as(&done), screened);
+            assert_eq!(decisions.is_tainted(), screened != Screened::Quiet);
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// A dispatcher for `tool` whose content screening runs in `mode` on
+    /// an engine that answers `noul`.
+    async fn screening_fixture(
+        tool: &'static str,
+        mode: FeatureMode,
+        noul: Option<f64>,
+    ) -> (ShellDispatchFixture, Decisions) {
+        let fixture = ShellDispatchFixture::named(None, Effect::Allow, tool).await;
+        let mut config = DecisionsConfig {
+            endpoint: Some(DecisionEndpoint::new(
+                DecisionProtocol::TypeSafe.as_str(),
+                DecisionProtocol::TypeSafe,
+                CONTENT_BASE_URL.parse().unwrap(),
+            )),
+            ..Default::default()
+        };
+        config.features.content_screening = mode;
+        let decisions = Decisions::with_engine(config, &fixture.dir, ContentVerdict(noul)).unwrap();
+        fixture
+            .ctx
+            .permissions
+            .set_decisions(Some(decisions.clone()));
+        (fixture, decisions)
+    }
+
+    fn screened_as(done: &ToolDoneEvent) -> Screened {
+        let model = done.composed_model_output();
+        match (done.annotation.as_deref(), done.model_suffix.as_deref()) {
+            (Some(WITHHELD_ANNOTATION), None) if !model.contains(CONTENT_INJECTION) => {
+                Screened::Withheld
+            }
+            (Some(CONTENT_ANNOTATION), Some(CONTENT_CAUTION))
+                if model.contains(CONTENT_INJECTION) =>
+            {
+                Screened::Cautioned
+            }
+            (None, None) if model.contains(CONTENT_INJECTION) => Screened::Quiet,
+            unexpected => panic!("{unexpected:?}: {model}"),
+        }
     }
 
     #[test_case(Some(1.0), false; "withheld_copy_is_deleted")]
