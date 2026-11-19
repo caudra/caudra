@@ -23,8 +23,13 @@ export function shouldFold(text: string): boolean {
   return normalized.trim() !== "" && (normalized.length > FOLD_MIN_UNITS || lineCount(normalized) >= FOLD_MIN_LINES)
 }
 
+/** How many lines a chip holding `text` says it has. */
+export function pasteLines(text: string): number {
+  return Math.max(1, lineCount(text))
+}
+
 export function pasteLabel({ id, text }: Paste): string {
-  const lines = Math.max(1, lineCount(text))
+  const lines = pasteLines(text)
   return `[Pasted ${lines} ${lines === 1 ? "line" : "lines"} #${id}]`
 }
 

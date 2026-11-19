@@ -47,7 +47,11 @@ import {
   editedEntry,
   promptDefers
 } from "@/composer/lanes"
-import { expandedText } from "@/composer/pastes"
+import { chipRanges, expandedText, shouldFold, type ChipRange } from "@/composer/pastes"
+import { PasteChips } from "#web/composer/paste-chips"
+import { PasteEditor } from "#web/composer/paste-editor"
+import { chipKey, copyChips, foldInto, snapSelection } from "#web/composer/paste-field"
+import { useAnnouncer } from "#web/composer/use-announcer"
 import { PlanChoiceDialog } from "#web/composer/plan-choice"
 import { QueueTray, type TrayHandle } from "#web/composer/queue-tray"
 import { SendButton, SendHints } from "#web/composer/send-button"
@@ -75,6 +79,7 @@ import { Button } from "#web/components/ui/button"
 import { Textarea } from "#web/components/ui/textarea"
 import { lockedText, unsentText } from "@/headless/composer"
 import { useSuggestions } from "@/headless/use-suggestions"
+import { counted } from "#web/lib/clipboard"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { controlsOf, recall, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { ListedSession } from "@/sessions/api"
@@ -96,12 +101,26 @@ const BTW_COMMAND: AvailableCommand = {
   input: { hint: "question" }
 }
 
-function Highlights({ text, tokens, ref }: { text: string; tokens: TokenRange[]; ref: Ref<HTMLDivElement> }) {
+type Highlight = TokenRange | (ChipRange & { kind: "paste" })
+
+/** What a screen reader hears when a paste folds into a chip. */
+export function foldedText(lines: number): string {
+  return `Pasted ${counted(lines, "line", "lines")}, folded. Enter on the chip edits it.`
+}
+
+/** The draft's text drawn under the transparent field, with its tokens marked.
+ * The chip a collapsed `caret` starts is the focused one. */
+function Highlights({ text, tokens, caret, ref }: { text: string; tokens: Highlight[]; caret: number | null; ref: Ref<HTMLDivElement> }) {
   return (
     <div ref={ref} className="composer-backdrop" aria-hidden dir="auto">
       {tokens.map((token, index) => [
         text.slice(tokens[index - 1]?.end ?? 0, token.start),
-        <mark key={token.start} data-kind={token.kind}>
+        <mark
+          key={token.start}
+          data-kind={token.kind}
+          data-paste-id={token.kind === "paste" ? token.id : undefined}
+          data-focused={token.kind === "paste" && token.start === caret ? "" : undefined}
+        >
           {text.slice(token.start, token.end)}
         </mark>
       ])}
@@ -160,6 +179,12 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const [historyIndex, setHistoryIndex] = useState(-1)
   const [reading, setReading] = useState(0)
   const [knownFiles, setKnownFiles] = useState<ReadonlySet<string>>(() => new Set())
+  const [caret, setCaret] = useState<number | null>(null)
+  const [editing, setEditing] = useState<{ sessionId: string; id: number } | null>(null)
+  const [spoken, announce] = useAnnouncer()
+  const keyed = useRef(false)
+  const lastCaret = useRef<number | null>(null)
+  const takePaste = useRef<(field: HTMLTextAreaElement, text: string, cancel: () => void) => void>(() => undefined)
   const running = session.turn !== null
   const pending = pendingMode(session.configOptions, session.inForce)
   const locked = lockedText(session.readiness)
@@ -174,7 +199,39 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     }),
     [commands, listed, knownFiles]
   )
-  const tokens = useMemo(() => tokenRanges(draft.text, known), [draft.text, known])
+  const tokens = useMemo((): Highlight[] => {
+    const chips = chipRanges(draft)
+    const marked = tokenRanges(draft.text, known)
+    if (chips.length === 0) return marked
+    return [
+      ...chips.map((chip) => ({ ...chip, kind: "paste" as const })),
+      ...marked.filter((token) => !chips.some((chip) => chip.start < token.end && token.start < chip.end))
+    ].sort((a, b) => a.start - b.start)
+  }, [draft, known])
+  const current = () => store.getState().drafts[session.id] ?? EMPTY_DRAFT
+
+  useEffect(() => setEditing(null), [session.id])
+
+  takePaste.current = (field, text, cancel) => {
+    if (largePaste(text)) {
+      cancel()
+      attach([textAttachment(text)])
+    } else if (shouldFold(text)) {
+      cancel()
+      announce(foldedText(foldInto(field, current(), (next) => setDraft(session.id, next), text)))
+    }
+  }
+
+  useEffect(() => {
+    const field = input.current
+    if (!field) return
+    const pasted = (event: InputEvent) => {
+      if (event.inputType !== "insertFromPaste" || !event.cancelable) return
+      takePaste.current(field, event.dataTransfer?.getData("text/plain") || event.data || "", () => event.preventDefault())
+    }
+    field.addEventListener("beforeinput", pasted)
+    return () => field.removeEventListener("beforeinput", pasted)
+  }, [])
 
   useLayoutEffect(() => {
     const textarea = input.current
@@ -276,7 +333,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   }, [listId, activeIndex])
 
   function updateText(text: string, position: number) {
-    setDraft(session.id, { ...draft, text })
+    setDraft(session.id, { ...current(), text })
     setCursor(position)
     setSelected(0)
     setHistoryIndex(-1)
@@ -352,6 +409,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.nativeEvent.isComposing) return
+    keyed.current = true
+    if (chipKey(event, event.currentTarget, current(), (id) => setEditing({ sessionId: session.id, id }))) return
     if (trigger && event.key === "Escape") {
       event.preventDefault()
       event.stopPropagation()
@@ -457,6 +516,16 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         annotate={setAnnotating}
       />
       <PendingReview key={session.id} sessionId={session.id} />
+      {editing?.sessionId === session.id && (
+        <PasteEditor
+          key={`${editing.sessionId}:${editing.id}`}
+          id={editing.id}
+          draft={draft}
+          field={input}
+          setDraft={(next) => setDraft(session.id, next)}
+          close={() => setEditing(null)}
+        />
+      )}
       {annotating && (
         <Annotator
           image={annotating}
@@ -474,15 +543,28 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         }}
       >
         <div className="composer-field">
-          <Highlights ref={backdrop} text={draft.text} tokens={tokens} />
+          <Highlights ref={backdrop} text={draft.text} tokens={tokens} caret={caret} />
           <Textarea
             ref={input}
             dir="auto"
             maxLength={MAX_TEXT_BYTES}
             value={draft.text}
             onChange={(event) => updateText(event.target.value, event.target.selectionStart)}
-            onSelect={(event) => setCursor(event.currentTarget.selectionStart)}
+            onSelect={(event) => {
+              const field = event.currentTarget
+              const previous = lastCaret.current
+              snapSelection(field, current(), keyed.current && previous !== null ? (field.selectionStart > previous ? "forward" : "backward") : "nearest")
+              const { selectionStart: start, selectionEnd: end } = field
+              lastCaret.current = start === end ? start : null
+              setCaret(lastCaret.current)
+              setCursor(start)
+            }}
+            onPointerDown={() => {
+              keyed.current = false
+            }}
             onKeyDown={onKeyDown}
+            onCopy={(event) => copyChips(event, event.currentTarget, current(), false)}
+            onCut={(event) => copyChips(event, event.currentTarget, current(), true)}
             onScroll={(event) => {
               if (backdrop.current) backdrop.current.scrollTop = event.currentTarget.scrollTop
             }}
@@ -492,7 +574,10 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             onCompositionEnd={(event) => {
               delete event.currentTarget.dataset.composing
             }}
-            onBlur={() => setDismissed(true)}
+            onBlur={() => {
+              setDismissed(true)
+              setCaret(null)
+            }}
             onFocus={() => setDismissed(false)}
             disabled={locked !== null}
             onPaste={(event) => {
@@ -502,11 +587,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
                 void readFiles(files)
                 return
               }
-              const text = event.clipboardData.getData("text/plain")
-              if (largePaste(text)) {
-                event.preventDefault()
-                attach([textAttachment(text)])
-              }
+              takePaste.current(event.currentTarget, event.clipboardData.getData("text/plain"), () => event.preventDefault())
             }}
             placeholder={
               locked ?? (queueEdit ? EDIT_PLACEHOLDER : defers ? DEFER_PLACEHOLDER : PROMPT_PLACEHOLDER)
@@ -520,7 +601,13 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             aria-expanded={trigger !== null}
             aria-activedescendant={trigger && suggestions.length ? `${listId}-${activeIndex}` : undefined}
           />
+          {locked === null && (
+            <PasteChips backdrop={backdrop} field={input} draft={draft} open={(id) => setEditing({ sessionId: session.id, id })} />
+          )}
         </div>
+        <p className="sr-only" role="status" aria-atomic data-testid="paste-announcement">
+          {spoken}
+        </p>
         <div className="mt-1 flex min-w-0 items-center gap-1">
           <input
             ref={upload}
