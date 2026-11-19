@@ -28,7 +28,8 @@ use caudra_providers::accounts::parse_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
 use caudra_storage::accounts::{AccountName, AccountSelection};
 use caudra_storage::auth::WorkcellCredentialName;
-use caudra_storage::id::{AgentId, CommissionId, MailTokenId};
+use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SubscriptionId};
+use caudra_storage::mail_events::EventKind;
 use caudra_storage::mail_ingress::TokenPolicy;
 use caudra_storage::messages::{
     MAX_ATTEMPTS, MAX_BACKLOG, MAX_COMMISSION_PAGE, MAX_CONCURRENCY, WorkState,
@@ -58,7 +59,15 @@ const AUTOMATION_ARGS_INVALID: &str = "args are not valid JSON";
 const NAME_NOT_ADDRESS: &str = "--bind takes an IP address, not a name; pass 127.0.0.1 or ::1 for localhost, or 0.0.0.0 for every address";
 const IPV4_MAPPED: &str = "is an IPv4 address written as IPv6; pass it as";
 const INVALID_TOKEN_ID: &str = "an ingress token id looks like mtk_01m74j70wseejvse8rx38arjz7";
+const INVALID_SUBSCRIPTION_ID: &str = "a subscription id looks like sub_01m74j70wseejvse8rx38arjz7";
 const INVALID_AGENT_ID: &str = "an agent id looks like agt_01m74j70wseejvse8rx38arjz7";
+const EVENT_KINDS: [EventKind; 5] = [
+    EventKind::Commission,
+    EventKind::CommissionNote,
+    EventKind::Topic,
+    EventKind::Held,
+    EventKind::Undelivered,
+];
 const INVALID_COMMISSION_ID: &str = "a commission id looks like com_01m74j70wseejvse8rx38arjz7";
 const DEFAULT_COMMISSION_LIMIT: u32 = 20;
 const MAX_COMMISSION_LIMIT: i64 = MAX_COMMISSION_PAGE as i64;
@@ -956,6 +965,11 @@ pub enum MessageAction {
         #[command(subcommand)]
         action: TokenAction,
     },
+    /// Manage the subscriptions a subscribe token streams the hub's mail events through
+    Subscriptions {
+        #[command(subcommand)]
+        action: SubscriptionAction,
+    },
     /// Check this machine's messaging setup and say how to fix what fails
     Check,
 }
@@ -1214,6 +1228,9 @@ pub enum TokenAction {
         /// Also require an HMAC signature on each request, made with a signing key printed once
         #[arg(long)]
         signed: bool,
+        /// Make a token that only streams the hub's mail events and can never send
+        #[arg(long, conflicts_with_all = ["to", "topics", "signed"])]
+        subscribe: bool,
         /// Print the token, its secret, and any signing key as JSON
         #[arg(long)]
         json: bool,
@@ -1296,6 +1313,52 @@ impl From<TokenPolicyArg> for TokenPolicy {
 
 fn parse_token_id(id: &str) -> Result<MailTokenId, String> {
     id.parse().map_err(|_| INVALID_TOKEN_ID.to_owned())
+}
+
+fn parse_subscription_id(id: &str) -> Result<SubscriptionId, String> {
+    id.parse().map_err(|_| INVALID_SUBSCRIPTION_ID.to_owned())
+}
+
+fn event_kind_parser() -> impl TypedValueParser<Value = EventKind> {
+    PossibleValuesParser::new(EVENT_KINDS.map(EventKind::as_str))
+        .try_map(|kind| kind.parse::<EventKind>())
+}
+
+#[derive(Subcommand)]
+pub enum SubscriptionAction {
+    /// List a subscribe token's subscriptions and how far each was acknowledged
+    List {
+        #[command(flatten)]
+        token: TokenId,
+        /// One JSON object per subscription
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open a subscription for a subscribe token, which streams the events after the newest one; a token holds at most 4
+    Create {
+        #[command(flatten)]
+        token: TokenId,
+        /// Only events of this kind; repeat for more
+        #[arg(long = "kind", value_name = "KIND", value_parser = event_kind_parser())]
+        kinds: Vec<EventKind>,
+        /// Only events on topics this pattern matches, such as ci.*; repeat for more
+        #[arg(long = "topic", value_name = "PATTERN", value_parser = parse_pattern)]
+        topics: Vec<String>,
+        /// Only events about this agent, by id or messaging name, or on a --topic; repeat for more
+        #[arg(long = "agent", value_name = "AGENT", value_parser = parse_agent_name)]
+        agents: Vec<String>,
+        /// Print the subscription as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a subscription, which ends its stream and forgets its acknowledgement
+    Remove {
+        #[command(flatten)]
+        token: TokenId,
+        /// The subscription's id, as `subscriptions list` prints it
+        #[arg(value_name = "SUBSCRIPTION", value_parser = parse_subscription_id)]
+        subscription: SubscriptionId,
+    },
 }
 
 #[derive(Subcommand)]

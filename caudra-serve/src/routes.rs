@@ -46,6 +46,7 @@ use crate::interfaces::PairInterface;
 use crate::lifetime::Lifetime;
 use crate::link::{self, HUB_HEADER_PREFIX, Selection};
 use crate::mail_ingress::{self, MailIngress};
+use crate::mail_stream;
 use crate::mail_tokens;
 use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
 use crate::pairing::{self, DEVICE_INVITATIONS_PATH};
@@ -166,6 +167,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(link::routes())
         .merge(connect::routes())
         .merge(mail_tokens::routes())
+        .merge(mail_stream::owner_routes())
         .merge(agents::routes())
         .merge(inbox::routes())
         .merge(commissions::routes())

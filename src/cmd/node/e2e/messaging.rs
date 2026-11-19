@@ -11,7 +11,10 @@ use caudra_agent::AgentMode;
 use caudra_agent::peers::{PeerDescriptor, PeerHost, PeerSession, STATUS_QUEUED, SendReceipt};
 use caudra_config::config_file::CONFIG_VERSION;
 use caudra_config::{InboundPolicy, LinkConfig, global_config_path};
-use caudra_serve::{Access, HeadlessNode, LinkStore, Messaging, NOT_THE_HUB, NodeLabel, pair_hub};
+use caudra_serve::{
+    Access, HeadlessNode, LinkStore, Messaging, NOT_A_SUBSCRIBE_TOKEN, NOT_THE_HUB, NodeLabel,
+    pair_hub,
+};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::PermissionMode;
@@ -47,6 +50,9 @@ const SENDER_FIELD: &str = "sender";
 const NAME_FIELD: &str = "name";
 const SECRET_FIELD: &str = "secret";
 const TOKEN_FIELD: &str = "token";
+const FILTER_FIELD: &str = "filter";
+const KINDS_FIELD: &str = "kinds";
+const KIND: &str = "commission_note";
 
 fn register(host: &PeerHost, cwd: &Path) -> PeerSession {
     host.register(PeerDescriptor {
@@ -195,6 +201,61 @@ fn caudra_message_tokens_show_a_secret_once_on_the_hub_of_this_machine() {
         for listing in [&listed, &shown] {
             assert!(!listing.contains(secret), "{listing}");
         }
+    });
+}
+
+#[test]
+fn caudra_message_subscriptions_belong_to_a_subscribe_token() {
+    isolated(|| {
+        let state_root = private_dir();
+        let state = StateDir::from_path(state_root.path().canonicalize().unwrap());
+        let _hub = Hub::serving(&state, ANY_PORT, messaging_on());
+        let link = LinkConfig::default();
+        let token = |extra: &[&str]| {
+            let args = [
+                &["tokens", "create", "--label", SENDER_LABEL, "--json"],
+                extra,
+            ]
+            .concat();
+            let (_, created, _) = message(&state, &link, &args);
+            json_lines(&created)[0][TOKEN_FIELD][ID_FIELD]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let subscriber = token(&["--subscribe"]);
+        let sender = token(&["--topic", TOPIC]);
+
+        let (_, created, _) = message(
+            &state,
+            &link,
+            &[
+                "subscriptions",
+                "create",
+                &subscriber,
+                "--kind",
+                KIND,
+                "--topic",
+                TOPIC,
+                "--json",
+            ],
+        );
+        let (_, listed, _) = message(&state, &link, &["subscriptions", "list", &subscriber]);
+        let cli =
+            Cli::try_parse_from(["caudra", "message", "subscriptions", "create", &sender]).unwrap();
+        let Some(Command::Message { action }) = cli.command else {
+            panic!("{NOT_A_MESSAGE_COMMAND}");
+        };
+        let refused = on_machine(&state, &link, action, &mut Vec::new(), &mut Vec::new());
+
+        let created = &json_lines(&created)[0];
+        assert_eq!(created[FILTER_FIELD][KINDS_FIELD][0], KIND);
+        let id = created[ID_FIELD].as_str().unwrap();
+        assert!(listed.starts_with(id), "{listed}");
+        assert!(listed.contains(TOPIC), "{listed}");
+        assert_eq!(refused.unwrap_err().to_string(), NOT_A_SUBSCRIBE_TOKEN);
+        let (_, removed, _) = message(&state, &link, &["subscriptions", "remove", &subscriber, id]);
+        assert!(removed.contains(id), "{removed}");
     });
 }
 

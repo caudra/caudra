@@ -141,9 +141,35 @@ caudra message tokens revoke mtk_01m74j70wseejvse8rx38arjz7
 | `--daily-messages <N>` | Messages a day, 1,000 by default |
 | `--daily-bytes <BYTES>` | Message bytes a day, 32 MiB by default |
 | `--signed` | With `create`, also require an HMAC signature on each request, made with a signing key printed once |
+| `--subscribe` | With `create`, make a token that only [streams the hub's events](/docs/messaging/#stream-events-to-a-program) and can never send. It takes no `--to`, `--topic`, or `--signed` |
 | `--json` | Print each token as one JSON object. With `create`, the object holds the secret and any signing key |
 
 `create` prints the secret, and with `--signed` the signing key, only this once, and warns on stderr to store them. The hub keeps only a hash of the secret, so a lost secret means a new token. A token's message reaches the recipient from `<LABEL> (webhook)`, with no reply target.
+
+### Event subscriptions from the shell
+
+`caudra message subscriptions` manages the subscriptions through which a subscribe token [streams the hub's events](/docs/messaging/#stream-events-to-a-program). Like tokens, they live on the hub and need `caudra serve` running on this machine with messaging on:
+
+```bash
+caudra message subscriptions create mtk_01m74j70wseejvse8rx38arjz7 --kind held --kind undelivered
+caudra message subscriptions list mtk_01m74j70wseejvse8rx38arjz7
+caudra message subscriptions remove mtk_01m74j70wseejvse8rx38arjz7 sub_01m74j70wseejvse8rx38arjz7
+```
+
+| Command | Action |
+|---|---|
+| `subscriptions list <TOKEN>` | Show the token's subscriptions with their filters, the newest acknowledged event, and the generation of the latest stream |
+| `subscriptions create <TOKEN>` | Open a subscription that starts after the newest event. A token holds at most 4 |
+| `subscriptions remove <TOKEN> <ID>` | Remove the subscription, which ends its stream and drops its acknowledgement |
+
+| Flag | Description |
+|------|-------------|
+| `--kind <KIND>` | With `create`, only events of this kind: `commission`, `commission_note`, `topic`, `held`, or `undelivered`. Repeat for more |
+| `--topic <PATTERN>` | With `create`, only events on topics this pattern matches. Repeat for more |
+| `--agent <AGENT>` | With `create`, only events about this agent, by id or messaging name. Repeat for more. With `--topic`, an event that matches either passes |
+| `--json` | Print each subscription as one JSON object |
+
+A refused command, such as a subscription for a token that can send, exits 1 with the reason.
 
 ### Check the setup
 

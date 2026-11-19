@@ -22,7 +22,7 @@ use super::{
 use crate::agents::agent_id;
 use crate::chains::{ChainStamp, chain_stamp};
 use crate::id::{AgentId, CommissionId};
-use crate::mail_events::{self, NewMailEvent};
+use crate::mail_events::{self, EventKind, NewMailEvent};
 use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64};
 use crate::workflow::{UnknownVariant, parse_column, text_enum};
 
@@ -133,8 +133,6 @@ pub const COMMISSION_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 pub const MAX_EXPIRED_PER_SWEEP: usize = 256;
 /// The most commissions one [`Commissions::list`] page holds.
 pub const MAX_COMMISSION_PAGE: usize = 200;
-/// The mail event every commission change appends.
-pub const COMMISSION_EVENT: &str = "commission";
 /// Why a commission past its deadline failed.
 pub const DEADLINE_EXCEEDED: &str = "deadline_exceeded";
 
@@ -1524,7 +1522,13 @@ fn insert_note(
             now,
         ],
     )?;
-    Ok(())
+    Ok(append_event(
+        connection,
+        commission,
+        EventKind::CommissionNote,
+        serde_json::to_string(note),
+        note.created_ms,
+    )?)
 }
 
 /// Cancels the commission's unfinished item, voiding its token at once.
@@ -1615,10 +1619,28 @@ fn store(
 }
 
 fn record_event(connection: &Connection, commission: &Commission) -> Result<(), MessageLogError> {
+    append_event(
+        connection,
+        commission,
+        EventKind::Commission,
+        serde_json::to_string(commission),
+        commission.updated_ms,
+    )
+}
+
+/// Appends the event of `kind` about `commission`, filed under its
+/// assignee and chain, with `body`.
+fn append_event(
+    connection: &Connection,
+    commission: &Commission,
+    kind: EventKind,
+    body: serde_json::Result<String>,
+    created_ms: u64,
+) -> Result<(), MessageLogError> {
     mail_events::append(
         connection,
         &NewMailEvent {
-            kind: COMMISSION_EVENT.to_owned(),
+            kind,
             topic: None,
             agent: Some(commission.assignee),
             commission: Some(commission.id),
@@ -1626,9 +1648,8 @@ fn record_event(connection: &Connection, commission: &Commission) -> Result<(), 
                 .chain
                 .as_ref()
                 .map(|chain| chain.chain_id.clone()),
-            body: serde_json::to_string(commission)
-                .map_err(|_| MessageLogError::Invalid(COMMISSION_EVENT))?,
-            created_ms: commission.updated_ms,
+            body: body.map_err(|_| MessageLogError::Invalid(kind.as_str()))?,
+            created_ms,
         },
     )?;
     Ok(())
@@ -1734,7 +1755,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Approval, COMMISSION_EVENT, CommissionError, CommissionLive, CommissionQuery,
+        Approval, CommissionError, CommissionLive, CommissionNote, CommissionQuery,
         CommissionState, Commissions, GUIDANCE_EXHAUSTED, GUIDANCE_TOO_FAST, GUIDANCE_UNREAD,
         INTERRUPT_UNREAD, LONG_GUIDANCE, MAX_GUIDANCE, MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE,
         MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_SHOWN_NOTES,
@@ -1743,7 +1764,7 @@ mod tests {
     };
     use crate::StateDir;
     use crate::id::{AgentId, CommissionId};
-    use crate::mail_events::MailEvents;
+    use crate::mail_events::{EventKind, MailEvents};
     use crate::messages::{
         Commission, LEASE_MS, MessageAudience, MessageLog, MessageLogError, MessageRecipient,
         MessageSender, NewMessage, Retention, WorkRefusal, Worker,
@@ -2198,7 +2219,7 @@ mod tests {
         let revisions: Vec<u32> = events
             .iter()
             .map(|event| {
-                assert_eq!(event.event.kind, COMMISSION_EVENT);
+                assert_eq!(event.event.kind, EventKind::Commission);
                 assert_eq!(event.event.commission, Some(commission.id));
                 serde_json::from_str::<Commission>(&event.event.body)
                     .unwrap()
@@ -2497,6 +2518,16 @@ mod tests {
             .listed(&commission.id)
             .unwrap()
             .unwrap();
+        let events = MailEvents::open(&fixture.state)
+            .unwrap()
+            .after(0, usize::MAX)
+            .unwrap();
+        let noted: Vec<CommissionNote> = events
+            .iter()
+            .filter(|logged| logged.event.kind == EventKind::CommissionNote)
+            .map(|logged| serde_json::from_str(&logged.event.body).unwrap())
+            .collect();
+        assert_eq!(noted, shown.notes);
         assert_eq!(shown.notes, [note]);
     }
 

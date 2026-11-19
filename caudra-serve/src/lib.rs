@@ -26,6 +26,7 @@ mod interfaces;
 mod lifetime;
 mod link;
 mod mail_ingress;
+pub mod mail_stream;
 pub mod mail_tokens;
 mod media;
 mod node;
@@ -148,10 +149,11 @@ pub use interfaces::{PairChoice, find_interface};
 pub use link::{
     HeadlessNode, LinkPhase, LinkStore, LinkWatch, LinkedControl, LinkedHubStatus, LinkedProcess,
     LiveNodePolicy, MAIL_OFF, MailHubError, MailLink, NO_HUB_LINE, NO_NODES_LINE,
-    NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE, NODE_READY_LINE, NOT_THE_HUB, NodeError,
-    NodeLabel, NodeParts, NodePolicy, PolicySnapshot, ProcessLinkStatus, SHELL_HISTORY_LINE,
-    change_mail_token, create_mail_token, grant_tui, hub_lines, hub_reach, hub_status, invite_node,
-    mail_command, mail_tokens, node_lines, pair_hub, pause_mail, remove_hub, revoke_mail_token,
+    NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE, NODE_READY_LINE, NOT_A_SUBSCRIBE_TOKEN,
+    NOT_THE_HUB, NodeError, NodeLabel, NodeParts, NodePolicy, PolicySnapshot, ProcessLinkStatus,
+    SHELL_HISTORY_LINE, change_mail_token, create_mail_subscription, create_mail_token, grant_tui,
+    hub_lines, hub_reach, hub_status, invite_node, mail_command, mail_subscriptions, mail_tokens,
+    node_lines, pair_hub, pause_mail, remove_hub, remove_mail_subscription, revoke_mail_token,
     revoke_node,
 };
 pub use projects::Projects;
@@ -751,6 +753,9 @@ impl Server {
                 links.own_mail_node(),
             )))
         });
+        if let Some(mail) = &mail {
+            runtime.spawn(Arc::clone(mail).sweep_until(stop.clone()));
+        }
         let router = routes::router(AppState {
             mail,
             auth: Arc::clone(&auth),

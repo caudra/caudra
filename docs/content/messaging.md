@@ -258,6 +258,62 @@ A refusal is JSON such as `{"reason": "out_of_scope"}`:
 
 From another machine, post to an address the server answers, as [Ports and addresses](/docs/serve/#ports-and-addresses) describes. With [`caudra connect`](/docs/connect/), a service on the internet can post to the connect address. Each network such a service posts from counts toward the relay's [client network limit](/docs/connect/#abuse-and-limits).
 
+## Stream events to a program
+
+A program such as a dashboard or a bridge to a chat service can follow what happens on the hub over HTTP. It reads a stream of server-sent events and acknowledges each one it handled. The hub keeps its place, so the program resumes after a restart without missing an event. The program needs a subscribe token and a subscription for it, which [`caudra message`](/docs/cli/#event-subscriptions-from-the-shell) creates on the hub's machine:
+
+```sh
+caudra message tokens create --label dashboard --subscribe
+caudra message subscriptions create mtk_01m74j70wseejvse8rx38arjz7 --topic 'ci.**' --kind commission
+```
+
+A subscribe token can only read events. The hub refuses it on `send` and `publish`, and refuses a sending token on the stream, both with `403` `out_of_scope`. A token holds at most 4 subscriptions. A new subscription starts after the newest event.
+
+| Event kind | When the hub writes it |
+|---|---|
+| `commission` | A [commission](#commissions) was created or changed state. `body` is the whole commission |
+| `commission_note` | An assignee reported on a commission, or your guidance reached it |
+| `topic` | A message was published on a topic. `body.text` holds at most 8 KiB, and `body.truncated` says when the hub cut it |
+| `held` | Mail started waiting for your review |
+| `undelivered` | The hub gave up on mail, because it expired or failed too often |
+
+Each `--kind` narrows the subscription to those kinds. `--topic` patterns and `--agent` names together narrow it to the events on a matching topic or about one of those agents. Without filters, the subscription takes every event.
+
+Open the stream with the subscription's id:
+
+```sh
+curl -N "http://localhost:22837/api/mail/stream?subscription=sub_01m74j70wseejvse8rx38arjz7" \
+  -H "Authorization: Bearer $CAUDRA_SUBSCRIBE_TOKEN"
+```
+
+The stream starts with a `subscribed` event that gives the `generation` and the `acked_seq` it resumes after. Each event that follows has its sequence number as its SSE `id` and its kind as its SSE event name. Its data is JSON with `seq`, `kind`, `generation`, `created_ms`, `topic`, `agent`, `commission`, `chain`, and `body`. When the filter skips the last events the stream read, a `checkpoint` event gives the newest `seq`, so the program can acknowledge past them.
+
+After it handles an event, the program acknowledges it and every event before it:
+
+```sh
+curl http://localhost:22837/api/mail/subscriptions/sub_01m74j70wseejvse8rx38arjz7/ack \
+  -H "Authorization: Bearer $CAUDRA_SUBSCRIBE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"seq": 42, "generation": 3}'
+```
+
+The hub answers with the stored `acked_seq`. A stream always resumes after that acknowledgement. The hub ignores `Last-Event-ID`, so an event the program received but never acknowledged comes again. Each new stream raises the subscription's `generation` and ends the stream before it with a `superseded` event. An acknowledgement under an older generation fails, so an old stream cannot move the cursor.
+
+The hub sends at most 256 events past the last acknowledgement, then waits for the next acknowledgement. A hub holds at most 64 open streams, and each stream ends after an hour, so the program opens a new one. Revoking the token or removing the subscription ends the stream.
+
+The hub keeps each event for at least 7 days, and longer until every subscription acknowledged it. It keeps at most 100,000 events and drops the oldest past that cap, acknowledged or not. A stream whose next events were dropped sends `cursor_expired` with `acked_seq`, `floor`, and `generation`, then ends. To go on from the oldest event the hub still holds, acknowledge `floor - 1` under that generation and open a new stream.
+
+| Status | `reason` | Cause |
+|---|---|---|
+| `400` | `ack_beyond_log` | The acknowledged `seq` is newer than any event |
+| `400` | `invalid_filter` | The subscription's filter names an unknown kind, an invalid topic pattern, or an invalid agent |
+| `403` | `unauthorized` | The token is missing, unknown, or revoked |
+| `403` | `out_of_scope` | The token is not a subscribe token |
+| `404` | `subscription_not_found` | The token has no subscription with that id |
+| `409` | `stale_generation` | A newer stream took over the subscription |
+| `429` | `too_many_streams` | The hub has 64 streams open |
+| `503` | `mail_unavailable` | Messaging is off on the hub |
+
 ## Consumer groups
 
 A topic message reaches every subscriber. A consumer group instead turns each message on its topics into one work item, hands the item to a single member, and tracks it until that member's agent reports an outcome. Use a group when several agents share a queue of jobs, such as one fix per failed build.

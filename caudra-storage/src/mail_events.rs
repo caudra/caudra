@@ -5,7 +5,7 @@
 //! names its current generation; taking a subscription over raises the
 //! generation, which fences the stream that held it before.
 
-use std::fmt::Display;
+use std::fmt::{self, Display};
 use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -16,6 +16,7 @@ use crate::agents::agent_id;
 use crate::id::{AgentId, CommissionId, MailTokenId, SubscriptionId};
 use crate::mail_ingress::{ScopeKind, TokenScopes};
 use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64, to_i64};
+use crate::workflow::{UnknownVariant, parse_column, text_enum};
 
 /// Schema 58.
 pub(crate) const TABLES: &str = r#"
@@ -43,11 +44,14 @@ CREATE INDEX mail_subscriptions_token ON mail_subscriptions(token_id);
 "#;
 
 pub const MAX_EVENT_BODY_BYTES: usize = 40 * 1024;
-pub const MAX_EVENT_KIND_BYTES: usize = 64;
+/// The start of a topic message's text an event carries.
+pub const MAX_EVENT_TEXT_BYTES: usize = 8 * 1024;
 pub const MAX_FILTER_BYTES: usize = 4 * 1024;
 pub const MAX_SUBSCRIPTIONS_PER_TOKEN: usize = 4;
 pub const MAX_EVENT_PAGE: usize = 256;
+/// Events kept at most, acknowledged or not.
 pub const MAX_EVENTS: usize = 100_000;
+/// How long an event every subscription acknowledged is kept.
 pub const EVENT_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 const EVENT_COLUMNS: &str = "seq, kind, topic, agent_id, commission_id, chain_id, body, created_ms";
@@ -55,14 +59,27 @@ const SUBSCRIPTION_COLUMNS: &str =
     "subscription_id, token_id, filter, acked_seq, generation, created_ms, last_seen_ms";
 const TIME_FIELD: &str = "mail event time";
 const SEQ_FIELD: &str = "mail_events.seq";
+const KIND_FIELD: &str = "mail_events.kind";
 const COUNT_FIELD: &str = "mail event count";
 const GENERATION_FIELD: &str = "mail_subscriptions.generation";
 const SCOPES_FIELD: &str = "mail_tokens.scopes";
 const ID_FIELD: &str = "mail event id";
-const EMPTY_KIND: &str = "event kind is empty";
-const LONG_KIND: &str = "event kind is too long";
-const LONG_BODY: &str = "event body is too large";
+const BODY_KIND: &str = "mail event body bytes";
 const LONG_FILTER: &str = "subscription filter is too large";
+
+// `commission`: a commission changed, its whole record in the body.
+// `commission_note`: an assignee reported on a commission, or guidance
+// reached it. `topic`: a message was published on a topic. `held`: mail
+// waits for the owner's review. `undelivered`: the hub gave up on mail.
+text_enum! {
+    EventKind as "mail event kind" {
+        Commission = "commission",
+        CommissionNote = "commission_note",
+        Topic = "topic",
+        Held = "held",
+        Undelivered = "undelivered",
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum MailEventError {
@@ -90,7 +107,7 @@ impl From<rusqlite::Error> for MailEventError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewMailEvent {
-    pub kind: String,
+    pub kind: EventKind,
     pub topic: Option<String>,
     pub agent: Option<AgentId>,
     pub commission: Option<CommissionId>,
@@ -119,12 +136,21 @@ pub struct Subscription {
     pub last_seen_ms: u64,
 }
 
-/// Where a subscription resumes. `expired` when retention dropped events
-/// it never acknowledged, which the stream reports as `cursor_expired`.
+/// Where a live subscription stands: the stream holding `generation` reads
+/// from after `acked_seq`, and the log holds nothing below `floor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Cursor {
-    pub after: u64,
-    pub expired: bool,
+pub struct Position {
+    pub generation: u64,
+    pub acked_seq: u64,
+    pub floor: u64,
+}
+
+impl Position {
+    /// Whether retention dropped events after `seq`, which a stream that
+    /// read up to it reports as `cursor_expired`.
+    pub fn expired_after(&self, seq: u64) -> bool {
+        self.floor > seq + 1
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,7 +172,7 @@ impl MailEvents {
         })
     }
 
-    pub fn append(&self, event: &NewMailEvent) -> Result<u64, MailEventError> {
+    pub fn append(&self, event: &NewMailEvent) -> Result<u64, SessionError> {
         append(self.database.connection(), event)
     }
 
@@ -166,11 +192,20 @@ impl MailEvents {
         Ok(events)
     }
 
-    /// Drops events past retention or the cap, answering the retained floor.
+    /// Drops the events past retention that every subscription acknowledged,
+    /// and the oldest past [`MAX_EVENTS`] whether acknowledged or not,
+    /// answering the retained floor. A subscription the cap passed resumes
+    /// to `cursor_expired`.
     pub fn prune(&mut self, now_ms: u64) -> Result<Pruned, MailEventError> {
+        self.prune_to(now_ms, MAX_EVENTS)
+    }
+
+    /// [`Self::prune`] under a cap of `max_events`.
+    pub fn prune_to(&mut self, now_ms: u64, max_events: usize) -> Result<Pruned, MailEventError> {
         let transaction = self.immediate()?;
         let mut removed = transaction.execute(
-            "DELETE FROM mail_events WHERE created_ms < ?1",
+            "DELETE FROM mail_events WHERE created_ms < ?1
+                 AND seq <= coalesce((SELECT min(acked_seq) FROM mail_subscriptions), seq)",
             [to_i64(
                 now_ms.saturating_sub(EVENT_RETENTION_MS),
                 TIME_FIELD,
@@ -179,7 +214,7 @@ impl MailEvents {
         removed += transaction.execute(
             "DELETE FROM mail_events WHERE seq <= (
                  SELECT seq FROM mail_events ORDER BY seq DESC LIMIT 1 OFFSET ?1)",
-            [to_i64(MAX_EVENTS, COUNT_FIELD)?],
+            [to_i64(max_events, COUNT_FIELD)?],
         )?;
         let floor = floor(&transaction)?;
         transaction.commit()?;
@@ -304,18 +339,35 @@ impl MailEvents {
         Ok(acked)
     }
 
-    /// Where `id` resumes, and whether retention dropped events it missed.
-    pub fn cursor(
-        &self,
+    /// Where `id` stands, or `None` once it or its token is gone.
+    pub fn position(
+        &mut self,
         id: &SubscriptionId,
         token: &MailTokenId,
-    ) -> Result<Cursor, MailEventError> {
-        let connection = self.database.connection();
-        let after = subscription_on(connection, id, token)?.acked_seq;
-        Ok(Cursor {
-            after,
-            expired: floor(connection)? > after + 1,
-        })
+    ) -> Result<Option<Position>, MailEventError> {
+        let transaction = self
+            .database
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let held = transaction
+            .query_row(
+                "SELECT s.generation, s.acked_seq FROM mail_subscriptions s
+                 JOIN mail_tokens t ON t.token_id = s.token_id
+                 WHERE s.subscription_id = ?1 AND s.token_id = ?2 AND t.revoked_ms IS NULL",
+                params![id.to_string(), token.to_string()],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let Some((generation, acked_seq)) = held else {
+            return Ok(None);
+        };
+        let position = Position {
+            generation: from_i64(generation, GENERATION_FIELD)?,
+            acked_seq: from_i64(acked_seq, SEQ_FIELD)?,
+            floor: floor(&transaction)?,
+        };
+        transaction.commit()?;
+        Ok(Some(position))
     }
 
     pub fn subscriptions(&self, token: &MailTokenId) -> Result<Vec<Subscription>, MailEventError> {
@@ -352,15 +404,13 @@ impl MailEvents {
 
 /// Appends `event` on `connection`, inside whatever transaction the caller
 /// holds, answering its sequence number.
-pub(crate) fn append(connection: &Connection, event: &NewMailEvent) -> Result<u64, MailEventError> {
-    if event.kind.is_empty() {
-        return Err(MailEventError::Invalid(EMPTY_KIND));
-    }
-    if event.kind.len() > MAX_EVENT_KIND_BYTES {
-        return Err(MailEventError::Invalid(LONG_KIND));
-    }
+pub(crate) fn append(connection: &Connection, event: &NewMailEvent) -> Result<u64, SessionError> {
     if event.body.len() > MAX_EVENT_BODY_BYTES {
-        return Err(MailEventError::Invalid(LONG_BODY));
+        return Err(SessionError::LimitExceeded {
+            kind: BODY_KIND,
+            actual: event.body.len(),
+            maximum: MAX_EVENT_BODY_BYTES,
+        });
     }
     let seq: i64 = connection.query_row(
         &format!(
@@ -368,7 +418,7 @@ pub(crate) fn append(connection: &Connection, event: &NewMailEvent) -> Result<u6
              VALUES (NULL, ?1, ?2, ?3, ?4, ?5, ?6, ?7) RETURNING seq"
         ),
         params![
-            event.kind,
+            event.kind.as_str(),
             event.topic,
             event.agent.map(|agent| agent.to_string()),
             event.commission.map(|commission| commission.to_string()),
@@ -378,7 +428,7 @@ pub(crate) fn append(connection: &Connection, event: &NewMailEvent) -> Result<u6
         ],
         |row| row.get(0),
     )?;
-    Ok(from_i64(seq, SEQ_FIELD)?)
+    from_i64(seq, SEQ_FIELD)
 }
 
 /// The newest sequence number ever handed out, kept by AUTOINCREMENT even
@@ -444,7 +494,7 @@ fn event_row(row: &Row<'_>) -> Result<MailEvent, SessionError> {
     Ok(MailEvent {
         seq: from_i64(row.get(0)?, SEQ_FIELD)?,
         event: NewMailEvent {
-            kind: row.get(1)?,
+            kind: parse_column(row, 1, KIND_FIELD)?,
             topic: row.get(2)?,
             agent,
             commission,
@@ -476,7 +526,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Cursor, EVENT_RETENTION_MS, MAX_SUBSCRIPTIONS_PER_TOKEN, MailEventError, MailEvents,
+        EVENT_RETENTION_MS, EventKind, MAX_SUBSCRIPTIONS_PER_TOKEN, MailEventError, MailEvents,
         NewMailEvent,
     };
     use crate::StateDir;
@@ -487,7 +537,6 @@ mod tests {
     };
 
     const NOW_MS: u64 = 1_800_000_000_000;
-    const KIND: &str = "commission";
     const BODY: &str = r#"{"state":"accepted"}"#;
     const FILTER: &str = r#"{"kinds":["commission"]}"#;
     const LABEL: &str = "dashboard";
@@ -527,7 +576,7 @@ mod tests {
 
     fn event(created_ms: u64) -> NewMailEvent {
         NewMailEvent {
-            kind: KIND.into(),
+            kind: EventKind::Commission,
             topic: None,
             agent: None,
             commission: None,
@@ -624,13 +673,22 @@ mod tests {
             events.ack(&id, &token, generation, third + 1, NOW_MS),
             Err(MailEventError::AckBeyondLog { .. })
         ));
-        assert_eq!(
-            events.cursor(&id, &token).unwrap(),
-            Cursor {
-                after: third,
-                expired: false
-            }
-        );
+        let position = events.position(&id, &token).unwrap().unwrap();
+        assert_eq!(position.acked_seq, third);
+        assert!(!position.expired_after(position.acked_seq));
+    }
+
+    #[test]
+    fn a_revoked_token_holds_no_position() {
+        let (_temp, state, mut events, token) = fixture(ScopeKind::Subscribe);
+        let subscription = events.subscribe(&token, FILTER, NOW_MS).unwrap();
+
+        IngressTokens::open(&state)
+            .unwrap()
+            .revoke(&token, NOW_MS)
+            .unwrap();
+
+        assert_eq!(events.position(&subscription.id, &token).unwrap(), None);
     }
 
     #[test]
@@ -654,12 +712,12 @@ mod tests {
         );
     }
 
-    #[test_case(false, true; "unacked_events_pruned")]
-    #[test_case(true, false; "acked_before_pruning")]
-    fn pruning_past_a_cursor_reports_the_gap(acked: bool, expired: bool) {
+    #[test_case(false, 0; "unacked_events_kept")]
+    #[test_case(true, 2; "acked_events_pruned")]
+    fn retention_prunes_only_what_every_subscription_acknowledged(acked: bool, removed: usize) {
         let (_temp, _state, mut events, token) = fixture(ScopeKind::Subscribe);
         let subscription = events.subscribe(&token, FILTER, NOW_MS).unwrap();
-        events.append(&event(NOW_MS)).unwrap();
+        let first = events.append(&event(NOW_MS)).unwrap();
         let second = events.append(&event(NOW_MS)).unwrap();
         if acked {
             events
@@ -676,13 +734,25 @@ mod tests {
 
         let pruned = events.prune(later).unwrap();
 
-        assert_eq!(pruned.removed, 2);
-        assert_eq!(pruned.floor, second + 1);
-        assert_eq!(
-            events.cursor(&subscription.id, &token).unwrap().expired,
-            expired
-        );
+        assert_eq!(pruned.removed, removed);
+        assert_eq!(pruned.floor, if acked { second + 1 } else { first });
+        let position = events.position(&subscription.id, &token).unwrap().unwrap();
+        assert!(!position.expired_after(position.acked_seq));
         let next = events.append(&event(later)).unwrap();
         assert_eq!(next, second + 1, "pruning never hands a seq out again");
+    }
+
+    #[test]
+    fn the_cap_prunes_past_an_unacknowledged_cursor() {
+        let (_temp, _state, mut events, token) = fixture(ScopeKind::Subscribe);
+        let subscription = events.subscribe(&token, FILTER, NOW_MS).unwrap();
+        events.append(&event(NOW_MS)).unwrap();
+        let second = events.append(&event(NOW_MS)).unwrap();
+
+        let pruned = events.prune_to(NOW_MS, 1).unwrap();
+
+        assert_eq!((pruned.removed, pruned.floor), (1, second));
+        let position = events.position(&subscription.id, &token).unwrap().unwrap();
+        assert!(position.expired_after(position.acked_seq));
     }
 }

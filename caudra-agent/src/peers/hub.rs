@@ -1052,6 +1052,12 @@ impl<S: MailStore> MailRouter<S> {
         &self.0.hub
     }
 
+    /// Expires the mail past its expiry by `now_ms`, which sends, drains and
+    /// inbox reads otherwise do only as they pass.
+    pub fn expire(&self, now_ms: u64) {
+        lock(&self.0.state).expire(now_ms);
+    }
+
     pub fn inbox(&self, query: &InboxQuery) -> Result<InboxPage, String> {
         let mut state = lock(&self.0.state);
         state.expire((self.0.options.clock)());

@@ -7,15 +7,15 @@ mod groups;
 
 pub(crate) use commissions::TABLE as COMMISSIONS_TABLE;
 pub use commissions::{
-    Approval, Approved, COMMISSION_EVENT, Claimed, Commission, CommissionError, CommissionLive,
-    CommissionNote, CommissionPage, CommissionQuery, CommissionState, Commissions,
-    DEADLINE_EXCEEDED, GUIDANCE_EXHAUSTED, GUIDANCE_TOO_FAST, GUIDANCE_UNREAD, INTERRUPT_UNREAD,
-    LONG_GUIDANCE, LONG_REPORT, ListedCommission, MAX_COMMISSION_PAGE, MAX_EVIDENCE_REF_BYTES,
-    MAX_EVIDENCE_REFS, MAX_GUIDANCE, MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE, MAX_KEY_BYTES,
-    MAX_OPEN_COMMISSIONS, MAX_OPEN_PER_ASSIGNEE, MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_REASON_BYTES,
-    MAX_REPORT_BYTES, MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_RESULT_BYTES, MAX_SHOWN_NOTES,
-    MAX_UNREAD_GUIDANCE, NewCommission, NewGuidance, NewReport, NoteKind, Placement,
-    REPORTS_EXHAUSTED, REPORTS_TOO_FAST, ReportKind, Requested,
+    Approval, Approved, Claimed, Commission, CommissionError, CommissionLive, CommissionNote,
+    CommissionPage, CommissionQuery, CommissionState, Commissions, DEADLINE_EXCEEDED,
+    GUIDANCE_EXHAUSTED, GUIDANCE_TOO_FAST, GUIDANCE_UNREAD, INTERRUPT_UNREAD, LONG_GUIDANCE,
+    LONG_REPORT, ListedCommission, MAX_COMMISSION_PAGE, MAX_EVIDENCE_REF_BYTES, MAX_EVIDENCE_REFS,
+    MAX_GUIDANCE, MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE, MAX_KEY_BYTES, MAX_OPEN_COMMISSIONS,
+    MAX_OPEN_PER_ASSIGNEE, MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_REASON_BYTES, MAX_REPORT_BYTES,
+    MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_RESULT_BYTES, MAX_SHOWN_NOTES, MAX_UNREAD_GUIDANCE,
+    NewCommission, NewGuidance, NewReport, NoteKind, Placement, REPORTS_EXHAUSTED,
+    REPORTS_TOO_FAST, ReportKind, Requested,
 };
 pub use groups::{
     Assignment, DEFAULT_CONCURRENCY, DEFAULT_MAX_ATTEMPTS, GroupChange, GroupPolicy, LEASE_MS,
@@ -26,7 +26,7 @@ pub use groups::{
 pub(crate) use groups::{COMMISSION_GROUP_SCHEMA, SCHEMA as GROUP_SCHEMA};
 
 use crate::StateDir;
-use crate::mail_events::MailEventError;
+use crate::mail_events::{self, EventKind, MAX_EVENT_TEXT_BYTES, NewMailEvent};
 use crate::sessions::{SESSIONS_DB_FILE, SessionDatabase, SessionError};
 use rusqlite::types::{ToSql, Type};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -150,8 +150,6 @@ pub enum MessageLogError {
     Refused(#[from] WorkRefusal),
     #[error("could not draw a random lease token: {0}")]
     Random(getrandom::Error),
-    #[error(transparent)]
-    Event(#[from] MailEventError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,6 +375,7 @@ impl MessageLog {
         }
         let work = match message.audience.topic() {
             Some(topic) if inserted => {
+                append_topic_event(&transaction, seq, topic, message)?;
                 groups::enqueue(&transaction, seq, topic, created, max_work)?
             }
             Some(_) => groups::queued(&transaction, seq)?,
@@ -750,6 +749,46 @@ fn insert_message(
         |row| row.get(0),
     )?;
     Ok((seq, inserted > 0))
+}
+
+/// Appends the `topic` event of the message recorded as `seq`, with the
+/// start of its text.
+fn append_topic_event(
+    connection: &Connection,
+    seq: i64,
+    topic: &str,
+    message: &NewMessage,
+) -> Result<(), MessageLogError> {
+    let sender = &message.sender;
+    let shown = message.text.floor_char_boundary(MAX_EVENT_TEXT_BYTES);
+    let body = serde_json::json!({
+        "message": seq,
+        "message_id": message.message_id,
+        "reply_to": message.reply_to,
+        "sender": {
+            "name": sender.name,
+            "handle": sender.handle,
+            "node": sender.node,
+            "node_label": sender.node_label,
+            "external": sender.external,
+            "token": sender.token,
+        },
+        "text": &message.text[..shown],
+        "truncated": shown < message.text.len(),
+    });
+    mail_events::append(
+        connection,
+        &NewMailEvent {
+            kind: EventKind::Topic,
+            topic: Some(topic.to_owned()),
+            agent: None,
+            commission: None,
+            chain_id: None,
+            body: body.to_string(),
+            created_ms: message.created_ms,
+        },
+    )?;
+    Ok(())
 }
 
 fn stored_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {

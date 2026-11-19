@@ -1,6 +1,7 @@
 //! `caudra message`: agent messages from scripts and CI jobs, sent as
 //! commands to the hub that holds this machine's mail.
 
+mod subscriptions;
 pub(in crate::cmd) mod tokens;
 
 use std::env;
@@ -137,6 +138,10 @@ pub(in crate::cmd) fn on_machine(
             tokens::run(state, action, out, warnings)?;
             return Ok(ExitCode::SUCCESS);
         }
+        MessageAction::Subscriptions { action } => {
+            subscriptions::run(state, action, out)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         MessageAction::Pause | MessageAction::Resume => {
             let paused = pause_mail(state, matches!(action, MessageAction::Pause))?.paused;
             writeln!(out, "{}", if paused { MAIL_PAUSED } else { MAIL_RESUMED })?;
@@ -182,10 +187,13 @@ fn execute(
             return Ok(ExitCode::SUCCESS);
         }
         MessageAction::Tokens { .. }
+        | MessageAction::Subscriptions { .. }
         | MessageAction::Pause
         | MessageAction::Resume
         | MessageAction::Check => {
-            unreachable!("tokens, the pause switch and the setup check never reach a mail hub")
+            unreachable!(
+                "tokens, subscriptions, the pause switch and the setup check never reach a mail hub"
+            )
         }
         MessageAction::Publish { topic, message } => {
             let text = message_text(&message)?;

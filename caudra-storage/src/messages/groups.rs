@@ -1473,6 +1473,7 @@ mod tests {
         PAUSED_BY_USER, WorkFence, WorkFilter, WorkOutcome, WorkRefusal, WorkState, Worker,
     };
     use crate::StateDir;
+    use crate::mail_events::{EventKind, MailEvents};
     use crate::messages::{
         HistoryChannel, MessageAudience, MessageLog, MessageLogError, MessageSender, NewMessage,
         Retention,
@@ -1667,7 +1668,7 @@ mod tests {
 
     #[test]
     fn a_full_backlog_refuses_the_whole_publication() {
-        let (_root, _state, mut log) = fixture();
+        let (_root, state, mut log) = fixture();
         let small = GroupPolicy {
             max_backlog: 1,
             ..GroupPolicy::default()
@@ -1693,6 +1694,19 @@ mod tests {
             1
         );
         assert_eq!(log.group(OTHER_GROUP).unwrap().counts.pending, 1);
+        let events = MailEvents::open(&state)
+            .unwrap()
+            .after(0, usize::MAX)
+            .unwrap();
+        let topics: Vec<_> = events
+            .iter()
+            .map(|logged| (logged.event.kind, logged.event.topic.as_deref()))
+            .collect();
+        assert_eq!(
+            topics,
+            [(EventKind::Topic, Some(TOPIC))],
+            "the refused publication's event rolled back with it"
+        );
     }
 
     #[test]

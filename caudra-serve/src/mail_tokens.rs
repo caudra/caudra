@@ -13,7 +13,7 @@ use caudra_agent::peers::topics::validate_patterns;
 use caudra_storage::chains::MICROS_PER_USD;
 use caudra_storage::id::MailTokenId;
 use caudra_storage::mail_ingress::{IngressToken, NewIngressToken, SecretHash, TokenLimits};
-pub use caudra_storage::mail_ingress::{TokenPolicy, TokenScopes};
+pub use caudra_storage::mail_ingress::{ScopeKind, TokenPolicy, TokenScopes};
 use caudra_storage::private_file::FileRevision;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -185,6 +185,10 @@ impl CreateToken {
             || self
                 .daily_usd
                 .is_some_and(|usd| !(0.0..=MAX_DAILY_USD).contains(&usd))
+            || self.scopes.kind == ScopeKind::Subscribe
+                && (self.signed
+                    || !self.scopes.aliases.is_empty()
+                    || !self.scopes.topics.is_empty())
         {
             return Err(MailError::bad(INVALID_TOKEN));
         }
@@ -281,6 +285,13 @@ async fn change(
         .await?
         .filter(|token| token.revoked_ms.is_none())
         .ok_or_else(MailError::not_found)?;
+    if change
+        .scopes
+        .as_ref()
+        .is_some_and(|scopes| scopes.kind != old.scopes.kind)
+    {
+        return Err(MailError::bad(INVALID_TOKEN));
+    }
     let request = CreateToken {
         label: change.label.unwrap_or(old.label),
         scopes: change.scopes.unwrap_or(old.scopes),

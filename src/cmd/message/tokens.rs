@@ -4,7 +4,9 @@
 use std::io::Write;
 
 use caudra_agent::peers::{handle_address, literal, parse_handle_address};
-use caudra_serve::mail_tokens::{ChangeToken, CreateToken, CreatedToken, TokenScopes, TokenView};
+use caudra_serve::mail_tokens::{
+    ChangeToken, CreateToken, CreatedToken, ScopeKind, TokenScopes, TokenView,
+};
 use caudra_serve::{change_mail_token, create_mail_token, mail_tokens, revoke_mail_token};
 use caudra_storage::StateDir;
 use color_eyre::Result;
@@ -21,6 +23,7 @@ pub(in crate::cmd) const SHOWN_ONCE: &str = "warning: this is the only time the 
 const SENDS_TO: &str = "to";
 const PUBLISHES_TO: &str = "topics";
 const NO_SCOPES: &str = "no scopes";
+const SUBSCRIBES: &str = "streams mail events";
 const SIGNED: &str = "signed";
 const REVOKED: &str = "revoked";
 const LAST_USED: &str = "last used";
@@ -46,9 +49,11 @@ pub(super) fn run(
             scopes,
             limits,
             signed,
+            subscribe,
             json,
         } => {
-            let created = create_mail_token(state, &creation(label, scopes, limits, signed))?;
+            let created =
+                create_mail_token(state, &creation(label, scopes, limits, signed, subscribe))?;
             if json {
                 writeln!(out, "{}", serde_json::to_string(&created)?)?;
             } else {
@@ -90,15 +95,25 @@ fn token_scopes(scopes: TokenScopeArgs) -> TokenScopes {
     }
 }
 
-/// A token labelled `label` reaching `scopes`, with the limits given and the
-/// hub's defaults for the rest.
+/// A token labelled `label` reaching `scopes`, or streaming mail events when
+/// `subscribe`, with the limits given and the hub's defaults for the rest.
 fn creation(
     label: String,
     scopes: TokenScopeArgs,
     limits: TokenLimitArgs,
     signed: bool,
+    subscribe: bool,
 ) -> CreateToken {
-    let defaults = CreateToken::new(label, token_scopes(scopes));
+    let kind = if subscribe {
+        ScopeKind::Subscribe
+    } else {
+        ScopeKind::Send
+    };
+    let scopes = TokenScopes {
+        kind,
+        ..token_scopes(scopes)
+    };
+    let defaults = CreateToken::new(label, scopes);
     CreateToken {
         policy: limits.policy.map_or(defaults.policy, Into::into),
         rate_per_minute: limits.rate.unwrap_or(defaults.rate_per_minute),
@@ -158,7 +173,9 @@ fn render_token(token: &TokenView) -> String {
             .collect();
         parts.push(format!("{PUBLISHES_TO} {}", topics.join(PATTERN_SEPARATOR)));
     }
-    if scopes.aliases.is_empty() && scopes.topics.is_empty() {
+    if scopes.kind == ScopeKind::Subscribe {
+        parts.push(SUBSCRIBES.to_owned());
+    } else if scopes.aliases.is_empty() && scopes.topics.is_empty() {
         parts.push(NO_SCOPES.to_owned());
     }
     parts.push(format!(

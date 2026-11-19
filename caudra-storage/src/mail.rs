@@ -18,6 +18,7 @@ use crate::StateDir;
 use crate::agents::{self, AgentError, NewAgent, agent_id};
 use crate::chains::{self, ChainError, ChainStamp, LinkRecipient, MailLink, chain_stamp};
 use crate::id::AgentId;
+use crate::mail_events::EventKind;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, from_i64_usize, to_i64};
 use crate::workflow::{UnknownVariant, parse_column, text_enum};
 
@@ -86,6 +87,13 @@ const COUNT_FIELD: &str = "mail count";
 const ADMISSION_FIELD: &str = "mail_queue.admission";
 const OUTCOME_FIELD: &str = "mail_outcomes.outcome";
 const INBOX_KIND_FIELD: &str = "mail inbox kind";
+/// Appends a mail event for each queue row its `WHERE` clause, appended
+/// after it, selects: ?1 kind, ?2 status, ?3 reason, ?4 time.
+const ROW_EVENTS: &str = "INSERT INTO mail_events (kind, agent_id, chain_id, body, created_ms)
+     SELECT ?1, agent_id, chain_id, json_object('row', id, 'message_id', message_id,
+         'sender_route', sender_route, 'status', ?2,
+         'reason', substr(coalesce(?3, problem), 1, 1024)), ?4
+     FROM mail_queue WHERE";
 const PRUNABLE_AGENTS: &str = "SELECT agent_id FROM agents
      WHERE generated = 1 AND persistent = 0 AND seen_ms < ?1
      AND NOT EXISTS (SELECT 1 FROM mail_queue q WHERE q.agent_id = agents.agent_id)
@@ -447,19 +455,33 @@ impl MailQueue {
     }
 
     /// Records that the receiver took row `id`, keeping its payload until it
-    /// settles. Answers whether the row is still queued.
+    /// settles, and a `held` event when the receiver now holds it for
+    /// review. Answers whether the row is still queued.
     pub fn mark_admitted(&self, id: i64, admission: &Admission) -> Result<bool, SessionError> {
-        Ok(self.database.connection().execute(
+        let admitted_ms = to_i64(admission.admitted_ms, TIME_FIELD)?;
+        // Write first, so the deferred transaction takes the write lock under
+        // the busy timeout instead of upgrading a read snapshot.
+        let transaction = self.database.connection().unchecked_transaction()?;
+        if admission.status == AdmissionStatus::Held {
+            transaction.execute(
+                &format!("{ROW_EVENTS} id = ?5 AND admission IS NOT ?2"),
+                params![
+                    EventKind::Held.as_str(),
+                    AdmissionStatus::Held.as_str(),
+                    None::<&str>,
+                    admitted_ms,
+                    id
+                ],
+            )?;
+        }
+        let updated = transaction.execute(
             "UPDATE mail_queue SET admission = ?2, settlement_token = ?3, admitted_ms = ?4,
                  problem = NULL
              WHERE id = ?1",
-            params![
-                id,
-                admission.status.as_str(),
-                admission.token,
-                to_i64(admission.admitted_ms, TIME_FIELD)?,
-            ],
-        )? > 0)
+            params![id, admission.status.as_str(), admission.token, admitted_ms],
+        )?;
+        transaction.commit()?;
+        Ok(updated > 0)
     }
 
     /// Drops row `id`'s payload and records it settled, in one transaction,
@@ -539,6 +561,15 @@ impl MailQueue {
     pub fn expire(&mut self, now_ms: u64) -> Result<usize, SessionError> {
         let now = to_i64(now_ms, TIME_FIELD)?;
         let transaction = self.immediate()?;
+        transaction.execute(
+            &format!("{ROW_EVENTS} expires_ms <= ?4 ORDER BY id"),
+            params![
+                EventKind::Undelivered.as_str(),
+                OutcomeKind::Expired.as_str(),
+                None::<&str>,
+                now
+            ],
+        )?;
         let expired = transaction.execute(
             &format!(
                 "INSERT INTO mail_outcomes ({OUTCOME_COLUMNS})
@@ -775,6 +806,18 @@ fn finish(
     now_ms: u64,
 ) -> Result<bool, SessionError> {
     let keeps_payload = matches!(kind, OutcomeKind::Expired | OutcomeKind::DeadLettered);
+    if keeps_payload {
+        connection.execute(
+            &format!("{ROW_EVENTS} id = ?5"),
+            params![
+                EventKind::Undelivered.as_str(),
+                kind.as_str(),
+                reason,
+                to_i64(now_ms, TIME_FIELD)?,
+                id
+            ],
+        )?;
+    }
     let moved = connection.execute(
         &format!(
             "INSERT INTO mail_outcomes ({OUTCOME_COLUMNS})
@@ -895,6 +938,7 @@ mod tests {
     use std::collections::HashSet;
 
     use rusqlite::params;
+    use serde_json::Value;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
@@ -906,6 +950,7 @@ mod tests {
     use crate::agents::{AgentError, AgentRegistry};
     use crate::chains::{ChainStamp, Chains, LinkRecipient};
     use crate::id::AgentId;
+    use crate::mail_events::{EventKind, MailEvents};
 
     const ALIAS: &str = "ci-watcher";
     const OTHER_ALIAS: &str = "release-watcher";
@@ -1051,6 +1096,73 @@ mod tests {
             (row, DELIVERY)
         );
         assert!(queue.outcome(row).unwrap().is_none());
+    }
+
+    fn events(state: &StateDir) -> Vec<(EventKind, Value)> {
+        MailEvents::open(state)
+            .unwrap()
+            .after(0, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|logged| {
+                (
+                    logged.event.kind,
+                    serde_json::from_str(&logged.event.body).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test_case(AdmissionStatus::Held, 1; "held")]
+    #[test_case(AdmissionStatus::Queued, 0; "queued")]
+    fn holding_a_row_appends_one_held_event(status: AdmissionStatus, held: usize) {
+        let (_temp, state, mut queue) = fixture();
+        let agent = pin(&mut queue, ALIAS, false);
+        let row = enqueue(&mut queue, agent, MESSAGE);
+        let admitted = Admission {
+            status,
+            ..admission(TOKEN)
+        };
+
+        assert!(queue.mark_admitted(row, &admitted).unwrap());
+        assert!(queue.mark_admitted(row, &admitted).unwrap());
+
+        let events = events(&state);
+        assert_eq!(events.len(), held);
+        if let Some((kind, body)) = events.first() {
+            assert_eq!(*kind, EventKind::Held);
+            assert_eq!(body["row"], row);
+            assert_eq!(body["message_id"], MESSAGE);
+        }
+    }
+
+    #[test_case(OutcomeKind::Expired; "expired")]
+    #[test_case(OutcomeKind::DeadLettered; "dead_lettered")]
+    #[test_case(OutcomeKind::Rejected; "rejected")]
+    fn giving_up_on_a_row_appends_an_undelivered_event(kind: OutcomeKind) {
+        let (_temp, state, mut queue) = fixture();
+        let agent = pin(&mut queue, ALIAS, false);
+        let row = enqueue(&mut queue, agent, MESSAGE);
+
+        match kind {
+            OutcomeKind::Expired => assert_eq!(queue.expire(EXPIRES).unwrap(), 1),
+            OutcomeKind::DeadLettered => assert!(queue.dead_letter(row, REASON, NOW).unwrap()),
+            _ => assert!(queue.reject(row, REASON, NOW).unwrap()),
+        }
+
+        let events = events(&state);
+        if kind == OutcomeKind::Rejected {
+            assert!(events.is_empty());
+            return;
+        }
+        let [(event, body)] = events.as_slice() else {
+            panic!("expected one event, got {events:?}");
+        };
+        assert_eq!(*event, EventKind::Undelivered);
+        assert_eq!(
+            (&body["row"], &body["status"]),
+            (&row.into(), &kind.as_str().into())
+        );
     }
 
     #[test_case(OutcomeKind::Expired; "expired")]

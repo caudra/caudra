@@ -19,9 +19,10 @@ use caudra_link::identity::{Locator, random_id};
 use caudra_link::{
     Channel, ChannelKind, CloseCode, Link, LinkError, LinkOptions, OpenHeader, Session,
 };
-use caudra_storage::id::MailTokenId;
+use caudra_storage::id::{MailTokenId, SubscriptionId};
 use caudra_storage::{StateDir, try_serve_lock};
 use http::{Method, StatusCode};
+use serde_json::Value;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time;
 
@@ -32,6 +33,10 @@ use super::mail::{NO_WELCOME, attach_mail, mail_hub, mail_only_policy};
 use crate::ServeError;
 use crate::client::Client;
 use crate::instance::{ServeRecord, read_record, record_path};
+use crate::mail_stream::{
+    INVALID_FILTER, NOT_SUBSCRIBE_TOKEN, SUBSCRIPTION_NOT_FOUND, SUBSCRIPTION_PATH,
+    SUBSCRIPTIONS_PATH, SubscriptionFilter, SubscriptionView, TOO_MANY_SUBSCRIPTIONS,
+};
 use crate::mail_tokens::{
     ChangeToken, CreateToken, CreatedToken, MailPause, PAUSE_PATH, RESUME_PATH, TokenView,
 };
@@ -49,6 +54,19 @@ pub const NOT_THE_HUB: &str = "Ingress tokens live on the hub that takes the web
 pub const MAIL_OFF: &str = "The Caudra server of this machine routes no mail. Set `agent_messaging = true` under [experimental], then restart it with caudra serve --replace";
 pub const NO_SUCH_TOKEN: &str =
     "The hub has no ingress token with that id. caudra message tokens list shows its tokens";
+pub const NOT_A_SUBSCRIBE_TOKEN: &str = "Only a subscribe token holds subscriptions. Create one with caudra message tokens create --subscribe";
+pub const SUBSCRIPTIONS_FULL: &str =
+    "The token holds 4 subscriptions already. Remove one with caudra message subscriptions remove";
+pub const NO_SUCH_SUBSCRIPTION: &str =
+    "The token has no subscription with that id. caudra message subscriptions list shows them";
+pub const BAD_FILTER: &str = "The hub refused the filter: name event kinds, topic patterns, and messaging names or agent ids";
+/// What the CLI says for each reason the hub refuses a subscription change.
+const SUBSCRIPTION_REFUSALS: [(&str, &str); 4] = [
+    (NOT_SUBSCRIBE_TOKEN, NOT_A_SUBSCRIBE_TOKEN),
+    (TOO_MANY_SUBSCRIPTIONS, SUBSCRIPTIONS_FULL),
+    (SUBSCRIPTION_NOT_FOUND, NO_SUCH_SUBSCRIPTION),
+    (INVALID_FILTER, BAD_FILTER),
+];
 const NO_STATUS: &str = "The hub did not send its status. Update Caudra on the hub's machine";
 
 /// Why a command reached no hub, or what failed on the way.
@@ -71,6 +89,9 @@ pub enum MailHubError {
     MailOff,
     #[error("{NO_SUCH_TOKEN}")]
     NoSuchToken,
+    /// The hub refused a subscription change, for the reason it says.
+    #[error("{0}")]
+    Subscription(&'static str),
     #[error(transparent)]
     Node(#[from] NodeError),
     #[error(transparent)]
@@ -132,6 +153,73 @@ pub fn change_mail_token(
 pub fn revoke_mail_token(state_dir: &StateDir, id: &MailTokenId) -> Result<(), MailHubError> {
     let record = token_hub(state_dir)?;
     Ok(Client::new()?.revoke_mail_token(&record, id, MAIL_COMMAND_TIMEOUT)?)
+}
+
+/// The subscriptions of the subscribe token `token` on this machine's hub.
+pub fn mail_subscriptions(
+    state_dir: &StateDir,
+    token: &MailTokenId,
+) -> Result<Vec<SubscriptionView>, MailHubError> {
+    let record = token_hub(state_dir)?;
+    let path = SUBSCRIPTIONS_PATH.replace("{id}", &token.to_string());
+    Client::new()?
+        .json(
+            &record,
+            Method::GET,
+            &path,
+            None::<&()>,
+            MAIL_COMMAND_TIMEOUT,
+        )
+        .map_err(subscription_refusal)
+}
+
+/// Opens a subscription for `token` that streams the events `filter`
+/// selects from the newest on.
+pub fn create_mail_subscription(
+    state_dir: &StateDir,
+    token: &MailTokenId,
+    filter: &SubscriptionFilter,
+) -> Result<SubscriptionView, MailHubError> {
+    let record = token_hub(state_dir)?;
+    let path = SUBSCRIPTIONS_PATH.replace("{id}", &token.to_string());
+    Client::new()?
+        .json(
+            &record,
+            Method::POST,
+            &path,
+            Some(filter),
+            MAIL_COMMAND_TIMEOUT,
+        )
+        .map_err(subscription_refusal)
+}
+
+pub fn remove_mail_subscription(
+    state_dir: &StateDir,
+    token: &MailTokenId,
+    id: &SubscriptionId,
+) -> Result<(), MailHubError> {
+    let record = token_hub(state_dir)?;
+    let path = SUBSCRIPTION_PATH
+        .replace("{id}", &token.to_string())
+        .replace("{subscription}", &id.to_string());
+    Client::new()?
+        .send_empty(&record, Method::DELETE, &path, MAIL_COMMAND_TIMEOUT)
+        .map_err(subscription_refusal)
+}
+
+fn subscription_refusal(error: ServeError) -> MailHubError {
+    let refusal = match &error {
+        ServeError::Refused { said, .. } => {
+            serde_json::from_str::<Value>(said).ok().and_then(|said| {
+                SUBSCRIPTION_REFUSALS
+                    .iter()
+                    .find(|(reason, _)| said["reason"] == *reason)
+                    .map(|(_, message)| *message)
+            })
+        }
+        _ => None,
+    };
+    refusal.map_or_else(|| error.into(), MailHubError::Subscription)
 }
 
 /// Pauses or resumes mail on the hub this machine's server runs.

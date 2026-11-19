@@ -91,8 +91,9 @@ use lists::{Heard, Watched, listed};
 use mail::{HubRouter, mail_only};
 pub(crate) use mail_client::local_hub;
 pub use mail_client::{
-    MAIL_OFF, MailHubError, MailLink, NO_SUCH_TOKEN, NOT_THE_HUB, change_mail_token,
-    create_mail_token, hub_reach, mail_command, mail_tokens, pause_mail, revoke_mail_token,
+    MAIL_OFF, MailHubError, MailLink, NO_SUCH_TOKEN, NOT_A_SUBSCRIBE_TOKEN, NOT_THE_HUB,
+    change_mail_token, create_mail_subscription, create_mail_token, hub_reach, mail_command,
+    mail_subscriptions, mail_tokens, pause_mail, remove_mail_subscription, revoke_mail_token,
 };
 pub(crate) use policy::PAUSED;
 #[cfg(test)]

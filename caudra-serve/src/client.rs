@@ -315,10 +315,21 @@ impl Client {
         timeout: Duration,
     ) -> Result<(), ServeError> {
         let path = TOKEN_PATH.replace("{id}", &id.to_string());
+        self.send_empty(record, Method::DELETE, &path, timeout)
+    }
+
+    /// Sends `method` to `path` with no body, ignoring the reply's.
+    pub(crate) fn send_empty(
+        &self,
+        record: &ServeRecord,
+        method: Method,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<(), ServeError> {
         self.send(
             record,
-            Method::DELETE,
-            &path,
+            method,
+            path,
             Body::empty(),
             MAX_REPLY_BYTES,
             timeout,

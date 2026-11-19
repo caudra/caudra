@@ -14,7 +14,7 @@ use caudra_agent::peers::topics::{parse_topic, pattern_matches};
 use caudra_storage::StateDir;
 use caudra_storage::id::MailTokenId;
 use caudra_storage::mail_ingress::{
-    IngressRequest, IngressToken, IngressTokens, Reservation, SecretHash, TokenPolicy,
+    IngressRequest, IngressToken, IngressTokens, Reservation, ScopeKind, SecretHash, TokenPolicy,
 };
 use caudra_storage::private_file::PrivateFile;
 use caudra_storage::sessions::SessionError;
@@ -29,12 +29,13 @@ use tokio::sync::Semaphore;
 
 use crate::auth::{is_token, require_ingress_origin};
 use crate::inbox::MAX_INBOX_STREAMS;
+use crate::mail_stream::{self, MAX_EVENT_STREAMS};
 use crate::routes::AppState;
 
 const TEXT_LIMIT: usize = 32 * 1024;
 pub(crate) const BODY_LIMIT: usize = TEXT_LIMIT + 8 * 1024;
 const SEND_PATH: &str = "/api/mail/send";
-const PUBLISH_PATH: &str = "/api/mail/publish";
+pub(crate) const PUBLISH_PATH: &str = "/api/mail/publish";
 const BEARER_PREFIX: &str = "Bearer ";
 const JSON_CONTENT_TYPE: &str = "application/json";
 const DIGEST_BYTES: usize = 32;
@@ -46,7 +47,7 @@ const KEY_DIRECTORY: &str = "serve/mail-keys";
 const KEY_LIMIT: usize = 128;
 const DAY_SECONDS: u64 = 24 * 60 * 60;
 const UNAUTHORIZED: &str = "unauthorized";
-const OUT_OF_SCOPE: &str = "out_of_scope";
+pub(crate) const OUT_OF_SCOPE: &str = "out_of_scope";
 const INVALID_REQUEST: &str = "invalid_request";
 const STALE: &str = "stale_timestamp";
 const MISMATCH: &str = "request_id_conflict";
@@ -63,6 +64,8 @@ pub(crate) struct MailIngress {
     pub(crate) node: SenderNode,
     /// A slot for each inbox event stream open.
     pub(crate) inbox_streams: Arc<Semaphore>,
+    /// A slot for each mail event stream open.
+    pub(crate) event_streams: Arc<Semaphore>,
 }
 
 pub(crate) fn service(state: &AppState) -> Result<Arc<MailIngress>, MailError> {
@@ -80,6 +83,7 @@ impl MailIngress {
             router,
             node,
             inbox_streams: Arc::new(Semaphore::new(MAX_INBOX_STREAMS)),
+            event_streams: Arc::new(Semaphore::new(MAX_EVENT_STREAMS)),
         }
     }
 
@@ -147,6 +151,9 @@ impl MailIngress {
         body: Bytes,
         publish: bool,
     ) -> Result<Response, MailError> {
+        if token.scopes.kind == ScopeKind::Subscribe {
+            return Err(MailError::new(StatusCode::FORBIDDEN, OUT_OF_SCOPE));
+        }
         let request: MailRequest =
             serde_json::from_slice(&body).map_err(|_| MailError::bad(INVALID_REQUEST))?;
         // Bind a request id to both its raw body and its operation.
@@ -375,6 +382,7 @@ pub(crate) fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route(SEND_PATH, post(send))
         .route(PUBLISH_PATH, post(publish))
+        .merge(mail_stream::token_routes())
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             authenticate,
