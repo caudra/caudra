@@ -9,7 +9,9 @@ use caudra_config::MessagingConfig;
 use caudra_providers::PeerAudience;
 use caudra_storage::StateDir;
 use caudra_storage::id::{AgentId, MailTokenId};
-use caudra_storage::messages::{HistoryChannel, MessageLog, MessageLogError, MessageRecipient};
+use caudra_storage::messages::{
+    HistoryChannel, MessageLog, MessageLogError, MessageRecipient, WorkItem,
+};
 use caudra_storage::sessions::PermissionMode;
 
 use super::super::history::{HistoryWriter, MessageHistory};
@@ -258,16 +260,26 @@ impl<S: MailStore> MailRouter<S> {
             MailCommand::WorkDetail { work } => CommandAnswer::WorkDetail {
                 detail: self.query(move |log| log.work_detail(&work)).await?,
             },
-            MailCommand::RetryWork { work } => CommandAnswer::WorkItem {
-                item: self.query(move |log| log.retry_work(&work, now)).await?,
-            },
-            MailCommand::HoldWork { work } => CommandAnswer::WorkItem {
-                item: self.query(move |log| log.hold_work(&work, now)).await?,
-            },
-            MailCommand::CancelWork { work } => CommandAnswer::WorkItem {
-                item: self.query(move |log| log.cancel_work(&work, now)).await?,
-            },
+            MailCommand::RetryWork { work } => {
+                self.managed(move |log| log.retry_work(&work, now)).await?
+            }
+            MailCommand::HoldWork { work } => {
+                self.managed(move |log| log.hold_work(&work, now)).await?
+            }
+            MailCommand::CancelWork { work } => {
+                self.managed(move |log| log.cancel_work(&work, now)).await?
+            }
         })
+    }
+
+    /// Runs a person's change of one work item, which the inbox may list.
+    async fn managed(
+        &self,
+        job: impl FnOnce(&mut MessageLog) -> Result<WorkItem, MessageLogError> + Send + 'static,
+    ) -> Result<CommandAnswer, String> {
+        let item = self.query(job).await?;
+        self.0.inbox_changed();
+        Ok(CommandAnswer::WorkItem { item })
     }
 
     fn history(&self) -> Result<&HubHistory, String> {

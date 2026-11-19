@@ -72,6 +72,8 @@ The server sends a notification when a session it runs, or a session of a [linke
 - Finishes its turn
 - Stops with an error
 
+With [cross-session messaging](/docs/messaging/) on, the server also sends one when something new waits in the hub's [inbox](/docs/messaging/#the-inbox-in-the-web-ui) for your review, such as a held message, a commission to approve, or group work that content screening paused. It names the agent or group, or how many items wait, and never the text. The app has no inbox, so tapping it opens the server's home.
+
 When a turn ends while subagents or shell commands still run in the background, the finished notification waits until the last of them ends. If a new turn starts first, that turn's own end sends it. If a linked session goes offline while the notification waits, the server keeps it for up to 15 minutes.
 
 Each alert shows the session title. Tap it to open the chat. The server skips alerts while the app is connected, except when a session you follow finishes or fails. You can receive that alert as soon as you put the app in the background.

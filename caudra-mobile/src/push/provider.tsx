@@ -7,9 +7,9 @@ import { createStore } from "zustand/vanilla"
 
 import type { Send } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
-import { parsePushRoute } from "@/push/route"
+import { pushTarget } from "@/push/route"
 import type { AppStore } from "@/store"
-import { chatHref, SETTINGS_ROUTE } from "~/navigation/routes"
+import { chatHref, HOME_ROUTE, SETTINGS_ROUTE } from "~/navigation/routes"
 import { apnsEnvironment, apnsSubscriber } from "~/push/apns"
 import { createLive, within, type Live } from "~/push/live"
 import { createRegistration, VAPID_PATH, type Registration, type RegistrationDeps } from "~/push/registration"
@@ -274,11 +274,13 @@ export function PushProvider({ manager, registry, show, shown, children }: { man
   useEffect(() => {
     if (!opened || !navigation?.key) return
     if (!servers.some(({ id }) => id === opened.instance)) { setOpened(null); return }
-    const route = parsePushRoute(opened.path)
-    if (!route && opened.path !== SETTINGS_ROUTE) { setOpened(null); return }
+    const target = pushTarget(opened.path)
+    if (!target && opened.path !== SETTINGS_ROUTE) { setOpened(null); return }
     if (activeId !== opened.instance) { show(opened.instance); return }
     setOpened(null)
-    router.navigate(route ? chatHref(route.node, route.session) : SETTINGS_ROUTE)
+    // The app has no inbox, so a review alert opens the server's home.
+    if (target?.kind === "session") router.navigate(chatHref(target.route.node, target.route.session))
+    else router.navigate(target ? HOME_ROUTE : SETTINGS_ROUTE)
   }, [opened, navigation?.key, activeId, servers, show])
 
   async function answer(enabled: boolean) {

@@ -68,7 +68,9 @@ Opening or closing the manager does not resume cancelled work. While the manager
 
 ### The inbox in the web UI
 
-**Inbox** in the [web UI](/docs/serve/#web-ui)'s **Settings** menu lists what waits at the hub across every linked machine. It groups the items under **Waiting for you**, for a persistent agent's conversation that waits on a permission, a question, or a sign-in, then **Held for review**, **Not delivered yet**, **Expired**, and **Undeliverable**. Each item names its sender, its recipient, the reason, and its age. A message from a webhook or another machine carries a badge. **Review** on a held message shows its text and approves or rejects it. The machine that holds the message decides with its own inbound policy. When the message changed there after you opened it, that machine refuses the decision, and the review shows the message as it is now. While the hub has messaging off, **Inbox** says so.
+**Inbox** in the [web UI](/docs/serve/#web-ui)'s **Settings** menu lists what waits at the hub across every linked machine. It groups the items under **Waiting for you**, for a persistent agent's conversation that waits on a permission, a question, or a sign-in, then **Commissions to approve**, **Paused group work**, **Held for review**, **Not delivered yet**, **Expired**, and **Undeliverable**. Each item names its sender, its recipient, the reason, and its age. A message from a webhook or another machine carries a badge. **Review** on a held message shows its text and approves or rejects it. The machine that holds the message decides with its own inbound policy. When the message changed there after you opened it, that machine refuses the decision, and the review shows the message as it is now. A paused [group work item](#consumer-groups) shows its group, its publisher, the start of its message, and why it paused. **Retry** hands it to the group's members again with a full set of attempts, and **Cancel** gives up on it, as `/groups retry` and `/groups cancel` do. When the item changed after the list showed it, the hub refuses, and the list shows it as it is now. **Paused work** at the top of the list shows only those items. While the hub has messaging off, **Inbox** says so.
+
+With [push notifications](/docs/mobile/#push-notifications-experimental) on, the server also tells your phones and browsers when something new waits for your review: a message held by content screening or by its recipient's inbound policy, a commission awaiting your approval, or group work that content screening paused. The alert names the agent or group when one item waits, or how many items wait. It never carries a message's text or what screening found. The server waits 2 seconds after the inbox changes, so a burst of holds sends one alert, and a newer alert replaces the one the device shows. The server sends none for items you handled before the alert went out, or for items that waited when it started.
 
 ## Messaging names
 
@@ -123,9 +125,10 @@ The hub serves its agents and its inbox under `/api`, with the same credential a
 | `PATCH /api/agents/<agent>` | Replaces the definition from `{"revision", "definition"}`. A `revision` that is no longer current gets `409` with `revision_conflict` |
 | `POST /api/agents/<agent>/pause`, `…/resume`, `…/retire` | Changes the agent's lifecycle |
 | `POST /api/agents/<agent>/reclaim` | Gives the agent the retired name in `{"alias", "old"}`, where `old` is the id of the retired agent |
-| `GET /api/inbox?before=…&limit=…&kinds=…` | Lists inbox items, newest first, 50 a page. Pass the answer's `next` as `before` for the next page. `kinds` is a comma-separated list of `held`, `queue_problem`, `expired`, `dead_lettered`, and `approval` |
+| `GET /api/inbox?before=…&limit=…&kinds=…` | Lists inbox items, newest first, 50 a page. Pass the answer's `next` as `before` for the next page. `kinds` is a comma-separated list of `held`, `queue_problem`, `expired`, `dead_lettered`, `approval`, `commission`, and `work_review` |
 | `GET /api/inbox/events` | Streams an `inbox` event, as server-sent events, each time the inbox changes |
 | `GET /api/inbox/<row>/review` | Returns a held message's `text`, `summary`, `revision`, and `token` |
+| `POST /api/inbox/work/<work>` | Retries or cancels paused group work from `{"action": "retry"}` or `"cancel"`, with the `revision` its `work` field listed. It gets `404` with `inbox_item_not_found` when no such item exists, and `409` with `stale_review` when the item changed or is no longer paused |
 | `POST /api/inbox/<row>/decision` | Sends `{"decision": "approve"}` or `"reject"`, with the review's `token` and `revision`. It gets `404` with `inbox_item_not_found` when the message is no longer held, and `409` with `stale_review` when it changed, `holder_unreachable` when its machine is not linked, or `decision_refused` when that machine's inbound policy refused |
 
 ## Topics and broadcasts
@@ -288,7 +291,7 @@ When a member stops renewing its lease, for example because its process crashed,
 | `/groups pause <work>` | Hold a queued item until you retry it |
 | `/groups cancel <work>` | Give up on a queued, paused, or failed item |
 
-Retrying an item can repeat effects of its earlier attempts, so `/groups retry` warns when the item already ran. Membership is separate from subscriptions. A session that subscribes to a topic and also belongs to a group on it receives each message twice, once as a notification and once as work.
+Retrying an item can repeat effects of its earlier attempts, so `/groups retry` warns when the item already ran. The web UI's [Inbox](#the-inbox-in-the-web-ui) also lists paused items, and retries or cancels them. Membership is separate from subscriptions. A session that subscribes to a topic and also belongs to a group on it receives each message twice, once as a notification and once as work.
 
 Each group counts as one of a publication's `max_fanout` destinations. A group holds at most 1,000 unfinished items, and all groups together hold at most 10,000. A publication that would exceed either limit fails before any session receives it. Pruning never removes the message of an unfinished item.
 

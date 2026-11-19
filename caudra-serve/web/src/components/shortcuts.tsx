@@ -67,6 +67,7 @@ import { CHANGE_LANGUAGE } from "#web/workbench/language-names"
 import { useWordWrap } from "#web/workbench/word-wrap-setting"
 import { useLeaveGuard } from "#web/components/leave-guard"
 import { DELETE_WORD_KEY, deleteWordOnCtrlW } from "#web/lib/word-delete"
+import { followInboxRequests, openedForInbox } from "#web/push/open-inbox"
 
 const WorkbenchPicker = lazy(() => import("#web/workbench/picker"))
 const Palette = lazy(() => import("#web/palette/palette"))
@@ -157,6 +158,13 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   useEffect(() => {
     window.addEventListener("keydown", deleteWordOnCtrlW)
     return () => window.removeEventListener("keydown", deleteWordOnCtrlW)
+  }, [])
+  useEffect(() => {
+    if (openedForInbox(window.location.search)) {
+      setSheet("inbox")
+      window.history.replaceState(window.history.state, "", window.location.pathname)
+    }
+    return followInboxRequests(navigator.serviceWorker, () => setSheet("inbox"))
   }, [])
   const step = (rows: ListedSession[], direction: -1 | 1) => {
     const row = stepped(rows, active, direction)

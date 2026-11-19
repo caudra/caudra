@@ -747,13 +747,13 @@ impl<S: MailStore> Router<S> {
             }
         };
         if changes {
-            self.commissions_changed();
+            self.inbox_changed();
         }
         Ok(answer)
     }
 
-    fn commissions_changed(&self) {
-        lock(&self.state).store.commissions_changed();
+    pub(super) fn inbox_changed(&self) {
+        lock(&self.state).store.inbox_changed();
     }
 
     /// Mails the request the owner approved to its assignee, through the
@@ -784,7 +784,7 @@ impl<S: MailStore> Router<S> {
                 .cancel(&id, current.revision, &reason, now)
         })
         .await?;
-        self.commissions_changed();
+        self.inbox_changed();
         self.owe_outcomes().await;
         Ok(cancelled)
     }
@@ -869,7 +869,7 @@ impl<S: MailStore> Router<S> {
         if commission.deadline_ms.is_some() {
             self.deadlines.notify(usize::MAX);
         }
-        self.commissions_changed();
+        self.inbox_changed();
         if commission.approval == Approval::Pending {
             let receipt =
                 SendReceipt::new(STATUS_HELD, &delivery.message_id, Some(AWAITING_APPROVAL));
@@ -1096,7 +1096,7 @@ impl<S: MailStore> Router<S> {
             log.commissions().guide(&id, expected, &new, now)
         })
         .await?;
-        self.commissions_changed();
+        self.inbox_changed();
         if note.interrupt {
             lock(&self.state).interrupts.insert(id, now);
         }
@@ -1282,7 +1282,7 @@ impl<S: MailStore> Router<S> {
             self.revoke(id, &holder, DEADLINE_EXCEEDED);
         }
         if !expired.is_empty() {
-            self.commissions_changed();
+            self.inbox_changed();
         }
         if self.mail_outcomes().await {
             let retry = now.saturating_add(SWEEP_RETRY_MS);
@@ -1324,7 +1324,7 @@ impl<S: MailStore> MailRouter<S> {
             log.commissions().approve(&id, expected, now)
         })
         .await?;
-        self.0.commissions_changed();
+        self.0.inbox_changed();
         match approved.mail {
             Some(held_mail) => self.0.release(approved.commission, &held_mail).await,
             None => Ok(approved.commission),
@@ -1344,7 +1344,7 @@ impl<S: MailStore> MailRouter<S> {
             log.commissions().reject(&id, expected, &reason, now)
         })
         .await?;
-        self.0.commissions_changed();
+        self.0.inbox_changed();
         self.0.owe_outcomes().await;
         Ok(rejected)
     }
@@ -1391,7 +1391,7 @@ impl<S: MailStore> MailRouter<S> {
         if let Some(holder) = holder {
             self.0.revoke(id, &holder, CANCELLED_BY_OWNER);
         }
-        self.0.commissions_changed();
+        self.0.inbox_changed();
         self.0.owe_outcomes().await;
         Ok(cancelled)
     }

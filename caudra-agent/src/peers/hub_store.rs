@@ -56,7 +56,7 @@ impl SqliteMailStore {
 }
 
 impl MailStore for SqliteMailStore {
-    fn commissions_changed(&self) {
+    fn inbox_changed(&self) {
         self.tell();
     }
 

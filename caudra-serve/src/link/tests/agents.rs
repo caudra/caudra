@@ -12,18 +12,23 @@ use std::thread;
 use caudra_agent::AgentMode;
 use caudra_agent::native::WirePeerDecision;
 use caudra_agent::peers::commission::GuidanceFrom;
-use caudra_agent::peers::hub::{MailStore, SqliteMailStore};
+use caudra_agent::peers::hub::{MailStore, SqliteMailStore, WorkReview};
 use caudra_agent::peers::{
-    PeerAgent, PeerDescriptor, PeerHost, PeerSession, STATUS_HELD, handle_address,
+    HELD_SCREENED_WORK, PeerAgent, PeerDescriptor, PeerHost, PeerSession, STATUS_HELD,
+    handle_address, history_retention,
 };
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, WakeLimits};
 use caudra_storage::id::{AgentId, CommissionId, SessionRef};
-use caudra_storage::messages::{Approval, CommissionState, MAX_GUIDANCE_BYTES};
+use caudra_storage::messages::{
+    Approval, CommissionState, GroupPolicy, MAX_GUIDANCE_BYTES, MessageAudience, MessageLog,
+    MessageSender, NewMessage, WorkState, Worker,
+};
 use caudra_storage::sessions::{OpenSession, PermissionMode};
 use futures_lite::future::{self, block_on};
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
 use http::{Method, StatusCode};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -44,7 +49,8 @@ use crate::commissions::{
 };
 use crate::inbox::{
     DECISION_PATH, DecisionRequest, INBOX_EVENT, INBOX_EVENTS_PATH, INBOX_PATH, ITEM_NOT_FOUND,
-    InboxItem, InboxList, ItemKind, REVIEW_PATH, ReviewReply, STALE_REVIEW,
+    InboxItem, InboxList, ItemKind, REVIEW_PATH, ReviewReply, STALE_REVIEW, WORK_REVIEW_PATH,
+    WorkReviewReply, WorkReviewRequest,
 };
 use crate::link::registry::node_id;
 use crate::link::routing::CONTROL_PAUSED;
@@ -91,6 +97,13 @@ const REJECTION: &str = "Not this week";
 const UNKNOWN_COMMISSION: &str = "com_01m74j70wseejvse8rx38arjz7";
 const NEVER_CLAIMED: &str = "the requester never received the outcome";
 const GUIDANCE_TEXT: &str = "Deploy to staging first";
+const WORK_GROUP: &str = "ci-triage";
+const WORK_TOPIC: &str = "ci.failures";
+const WORK_PUBLISHER: &str = "ci-bot";
+const WORK_MEMBER: &str = "member-session";
+const WORK_PLACEHOLDER: &str = "{work}";
+const UNKNOWN_WORK: &str = "work-unknown";
+const NEVER_LISTED_WORK: &str = "the inbox never listed the paused work";
 
 /// Stands in for a node's ACP host as the hub's agent host reaches it: each
 /// open registers the agent's conversation as a messaging session of the
@@ -564,7 +577,11 @@ fn mail_for_an_agent_whose_node_paused_remote_control_stays_queued() {
     let problem = listed_inbox(&rig).items.pop().unwrap();
     assert_eq!(
         (problem.kind, problem.agent, problem.reason.as_deref()),
-        (ItemKind::QueueProblem, agent.agent.id, Some(CONTROL_PAUSED))
+        (
+            ItemKind::QueueProblem,
+            Some(agent.agent.id),
+            Some(CONTROL_PAUSED)
+        )
     );
 }
 
@@ -594,7 +611,7 @@ fn the_inbox_lists_held_mail_whose_decision_goes_to_its_holder() {
     inbox_version(&mut versions, &rig, opened + 1);
     assert_eq!(
         (held.agent, held.alias.as_deref()),
-        (agent.agent.id, Some(ALIAS))
+        (Some(agent.agent.id), Some(ALIAS))
     );
     assert_eq!(held.sender.unwrap().text, TEXT);
     assert_eq!(review.review.text, TEXT);
@@ -608,6 +625,127 @@ fn the_inbox_lists_held_mail_whose_decision_goes_to_its_holder() {
             .iter()
             .all(|item| item.kind != ItemKind::Held)
     });
+}
+
+/// Queues work on the hub's history that a member claimed and screening
+/// paused, as a node's member reports it.
+fn paused_work(rig: &Rig) {
+    let now = u64::try_from(Timestamp::now().as_millisecond()).unwrap();
+    let retention = history_retention(&MessagingConfig::default());
+    let mut log = MessageLog::open(&rig.hub.state_dir, &retention, now).unwrap();
+    log.create_group(
+        WORK_GROUP,
+        &[WORK_TOPIC.to_owned()],
+        &GroupPolicy::default(),
+        now,
+    )
+    .unwrap();
+    let message = NewMessage {
+        message_id: WORK_PUBLISHER.to_owned(),
+        audience: MessageAudience::Topic(WORK_TOPIC.to_owned()),
+        sender: MessageSender {
+            route: WORK_PUBLISHER.to_owned(),
+            session: WORK_PUBLISHER.to_owned(),
+            name: WORK_PUBLISHER.to_owned(),
+            handle: None,
+            cwd: None,
+            mode: BUILD_MODE.to_owned(),
+            permission: ASK_CEILING.to_owned(),
+            external: true,
+            automation: None,
+            node: None,
+            token: None,
+            node_label: None,
+            hold: false,
+        },
+        text: TEXT.to_owned(),
+        reply_to: None,
+        created_ms: now,
+    };
+    log.record_publication(&message, &[], usize::MAX).unwrap();
+    let worker = Worker {
+        session: WORK_MEMBER.to_owned(),
+        route: WORK_MEMBER.to_owned(),
+        name: None,
+        handle: None,
+    };
+    let claimed = log
+        .claim_work(&worker, &[WORK_GROUP.to_owned()], now, |_| true)
+        .unwrap()
+        .unwrap();
+    log.pause_work(
+        &claimed.work.name,
+        &claimed.token,
+        true,
+        HELD_SCREENED_WORK,
+        now,
+    )
+    .unwrap();
+}
+
+fn paused_item(rig: &Rig) -> Option<InboxItem> {
+    listed_inbox(rig)
+        .items
+        .into_iter()
+        .find(|item| item.kind == ItemKind::WorkReview)
+}
+
+fn review_work(rig: &Rig, work: &str, revision: u64, action: WorkReview) -> Reply {
+    let request = WorkReviewRequest { action, revision };
+    rig.send(
+        Method::POST,
+        &WORK_REVIEW_PATH.replace(WORK_PLACEHOLDER, work),
+        Some(serde_json::to_value(request).unwrap()),
+    )
+}
+
+#[test_case(WorkReview::Retry, WorkState::Pending; "retry")]
+#[test_case(WorkReview::Cancel, WorkState::Cancelled; "cancel")]
+fn the_inbox_lists_paused_group_work_its_owner_retries_or_cancels(
+    action: WorkReview,
+    expected: WorkState,
+) {
+    let rig = routing_mail(None);
+    let mut versions = StatusStream::at(&rig, INBOX_EVENTS_PATH);
+    let opened = inbox_version(&mut versions, &rig, 0);
+    paused_work(&rig);
+    let mut item = None;
+    eventually(NEVER_LISTED_WORK, || {
+        item = paused_item(&rig);
+        item.is_some()
+    });
+    let item = item.unwrap();
+    let work = item.work.as_deref().unwrap();
+    let sender = item.sender.as_ref().unwrap();
+
+    let stale = review_work(&rig, &work.name, work.revision + 1, action);
+    let missing = review_work(&rig, UNKNOWN_WORK, work.revision, action);
+    let reviewed = review_work(&rig, &work.name, work.revision, action);
+    let again = review_work(&rig, &work.name, work.revision, action);
+
+    assert_eq!(
+        (work.group.as_str(), item.reason.as_deref(), item.agent),
+        (WORK_GROUP, Some(HELD_SCREENED_WORK), None)
+    );
+    assert_eq!(
+        (
+            sender.sender_name.as_str(),
+            sender.text.as_str(),
+            sender.external
+        ),
+        (WORK_PUBLISHER, TEXT, true)
+    );
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
+    assert_eq!(reason(&stale), STALE_REVIEW);
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
+    assert_eq!(reason(&missing), ITEM_NOT_FOUND);
+    assert_eq!(reviewed.status, StatusCode::OK, "{}", reviewed.body);
+    let reviewed: WorkReviewReply = serde_json::from_str(&reviewed.body).unwrap();
+    assert_eq!(reviewed.state, expected);
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
+    assert_eq!(reason(&again), STALE_REVIEW);
+    inbox_version(&mut versions, &rig, opened + 1);
+    assert_eq!(paused_item(&rig), None);
 }
 
 #[test]

@@ -71,9 +71,10 @@ pub(crate) use work::unix_tests::{
     GROUP as TEST_GROUP, TEXT as TEST_WORK_TEXT, WorkSource, held_work,
 };
 pub use work::{
-    AssignedWork, COMPLETION_REQUIRED, INVALID_GROUP, MAX_MEMBERSHIPS, MAX_OUTCOME_BYTES,
-    ManagedWork, NOT_MEMBER, PAUSED_BY_CANCEL, SkippedWork, TOO_MANY_MEMBERSHIPS, WORK_POLL,
-    WorkAction, WorkNotice, WorkTap, parse_group,
+    AssignedWork, COMPLETION_REQUIRED, HELD_SCREENED_WORK, INVALID_GROUP, MAX_MEMBERSHIPS,
+    MAX_OUTCOME_BYTES, ManagedWork, NOT_MEMBER, PAUSED_BY_CANCEL, SkippedWork,
+    TOO_MANY_MEMBERSHIPS, WORK_POLL, WorkAction, WorkNotice, WorkTap, parked_by_screening,
+    parse_group,
 };
 use work::{Assignments, check_memberships};
 

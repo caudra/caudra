@@ -4,6 +4,7 @@ import type { CommissionState, CommissionView, InboxItem, InboxSender, ItemKind 
 export const SECTIONS: { kind: ItemKind; title: string }[] = [
   { kind: "approval", title: "Waiting for you" },
   { kind: "commission", title: "Commissions to approve" },
+  { kind: "work_review", title: "Paused group work" },
   { kind: "held", title: "Held for review" },
   { kind: "queue_problem", title: "Not delivered yet" },
   { kind: "expired", title: "Expired" },
@@ -30,6 +31,7 @@ export const STATE_LABELS: Record<CommissionState, string> = {
 }
 const FINISHED: CommissionState[] = ["completed", "failed", "declined", "cancelled"]
 const UNNAMED = "an agent without a name"
+const NO_AGENT = "no agent"
 
 /** Who sent the mail, as in "deploy-bot (@deployer)". */
 export function senderName(sender: InboxSender): string {
@@ -42,9 +44,11 @@ export function senderKind(sender: InboxSender): string | null {
   return sender.external ? SCRIPT_LABEL : null
 }
 
-/** The agent the mail waits for, by the name it answers to when it has one. */
-export function recipient(item: Pick<InboxItem, "alias" | "agent">): string {
-  return item.alias ? `@${item.alias}` : item.agent
+/** The agent the mail waits for, by the name it answers to when it has one,
+ * or the consumer group whose work paused. */
+export function recipient(item: Pick<InboxItem, "alias" | "agent" | "work">): string {
+  if (item.work) return `Group ${item.work.group}`
+  return item.alias ? `@${item.alias}` : (item.agent ?? NO_AGENT)
 }
 
 /** Why the item waits: the hub's reason, or what an approval waits for. */
@@ -75,7 +79,8 @@ export function sections(items: InboxItem[]): { kind: ItemKind; title: string; i
 }
 
 /** The identity of an item across lists. */
-export function itemKey(item: Pick<InboxItem, "kind" | "row" | "agent" | "session" | "commission">): string {
+export function itemKey(item: Pick<InboxItem, "kind" | "row" | "agent" | "session" | "commission" | "work">): string {
   if (item.commission) return `${item.kind}:${item.commission.id}`
+  if (item.work) return `${item.kind}:${item.work.name}`
   return item.row === null ? `${item.kind}:${item.agent}:${item.session ?? ""}` : `${item.kind}:${item.row}`
 }

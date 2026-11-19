@@ -12,13 +12,15 @@ import {
   REVISION_CONFLICT,
   STALE_REVIEW,
   STALE_TEXT,
+  WORK_CHANGED_TEXT,
+  workPath,
   type CommissionPage,
   type CommissionView,
   type HeldReview,
   type InboxItem,
   type InboxPage,
 } from "@/inbox/api"
-import { COMMISSION_DECIDED, EMPTY_INBOX, InboxList, MESSAGING_OFF } from "#web/inbox/inbox-panel"
+import { COMMISSION_DECIDED, EMPTY_INBOX, InboxList, MESSAGING_OFF, NO_PAUSED_WORK, WORK_REVIEWED } from "#web/inbox/inbox-panel"
 import { SECTIONS, WEBHOOK_LABEL } from "#web/inbox/model"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
 
@@ -38,6 +40,9 @@ const COMMISSION_ID = "com_01m74j70wseejvse8rx38arjz7"
 const COMMISSION_REVISION = 3
 const REQUEST = "Fix the flaky linker step"
 const REJECTION = "Not this week"
+const WORK_NAME = "work-01"
+const WORK_REVISION = 42
+const SCREENING_PAUSE = "Content screening found possible instructions to an agent; retry it to hand it to a member with a caution"
 
 const HELD: InboxItem = {
   kind: "held",
@@ -54,6 +59,7 @@ const HELD: InboxItem = {
   node: null,
   block: null,
   commission: null,
+  work: null,
 }
 const COMMISSION: CommissionView = {
   id: COMMISSION_ID,
@@ -76,6 +82,17 @@ const AWAITING: InboxItem = { ...HELD, kind: "commission", row: null, agent: COM
 const RUNNING: CommissionView = { ...COMMISSION, id: "com_01m74j70wseejvse8rx38arjz8", state: "in_progress", approval: "none" }
 const PROBLEM: InboxItem = { ...HELD, kind: "queue_problem", row: ROW + 1, reason: "No process of the agent's node is linked; its mail waits until one is" }
 const APPROVAL: InboxItem = { ...HELD, kind: "approval", row: null, sender: null, session: "ses_1", node: "node-hub", block: "permission" }
+const PAUSED: InboxItem = {
+  ...HELD,
+  kind: "work_review",
+  row: null,
+  agent: null,
+  alias: null,
+  sender: { ...HELD.sender!, sender_machine: null, webhook: false },
+  reason: SCREENING_PAUSE,
+  expires_ms: null,
+  work: { group: "ci-triage", name: WORK_NAME, revision: WORK_REVISION },
+}
 const FLAG = "chunk 1 of 1: 97% injection, 99% addressed to agent"
 const REVIEW: HeldReview = { revision: REVISION, token: TOKEN, text: TEXT, summary: { sender_name: "nightly-ci", external: true, reason: "Held by the webhook's policy" } }
 
@@ -100,6 +117,7 @@ function fakeHub(pages: Record<string, InboxPage | CommissionPage>, decided: Res
     if (path.startsWith(COMMISSIONS_PATH) && method === "POST") return decided.shift() ?? Response.json(COMMISSION)
     if (path === itemPath(ROW, "review")) return Response.json(review)
     if (path === itemPath(ROW, "decision")) return decided.shift() ?? Response.json({ result: "queued" })
+    if (path === workPath(WORK_NAME)) return decided.shift() ?? Response.json({ state: "pending" })
     return new Promise<Response>(() => undefined)
   }
   return { fetch, asked }
@@ -323,4 +341,49 @@ test("the commissions filter lists every commission and cancels a running one, r
   expect(hub.asked).toContainEqual({ method: "POST", path: commissionPath(RUNNING.id, "cancel"), body: { revision: COMMISSION_REVISION, reason: REJECTION } })
   expect(hub.asked.filter((asked) => asked.path === COMMISSIONS_PATH)).toHaveLength(2)
   expect(byTestId("commission-said")?.textContent).toBe(COMMISSION_DECIDED.cancel)
+})
+
+test.each(["retry", "cancel"] as const)("paused group work shows its group and why, and %s sends the revision read", async (action) => {
+  const pages: Record<string, InboxPage> = { [INBOX_PATH]: page([PAUSED, HELD]) }
+  const hub = fakeHub(pages)
+  const store = hubStore(hub.fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+  const card = document.querySelector(`${ITEM}[data-kind="work_review"]`)!
+  expect(card.querySelector('[data-testid="inbox-recipient"]')?.textContent).toBe("Group ci-triage")
+  expect(card.querySelector('[data-testid="inbox-reason"]')?.textContent).toBe(SCREENING_PAUSE)
+  expect(card.textContent).toContain(TEXT)
+  pages[INBOX_PATH] = page([HELD])
+
+  await click(card.querySelector(`[data-testid="${action}-work"]`))
+
+  expect(hub.asked).toContainEqual({ method: "POST", path: workPath(WORK_NAME), body: { action, revision: WORK_REVISION } })
+  expect(hub.asked.filter((asked) => asked.path === INBOX_PATH)).toHaveLength(2)
+  expect(document.querySelector(`${ITEM}[data-kind="work_review"]`)).toBeNull()
+  expect(byTestId("commission-said")?.textContent).toBe(WORK_REVIEWED[action])
+})
+
+test("a review of paused work that changed meanwhile says so", async () => {
+  const hub = fakeHub({ [INBOX_PATH]: page([PAUSED]) }, [Response.json({ reason: STALE_REVIEW }, { status: CONFLICT })])
+  const store = hubStore(hub.fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+
+  await click(byTestId("retry-work"))
+
+  expect(byTestId("commission-said")?.textContent).toBe(WORK_CHANGED_TEXT)
+})
+
+test.each([
+  ["lists only paused work", [PAUSED, HELD], ["work_review"]],
+  ["says when none waits", [HELD], []],
+])("the paused work filter %s", async (_, items, kinds) => {
+  const store = hubStore(fakeHub({ [INBOX_PATH]: page(items) }).fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+
+  await click(byTestId("inbox-filter-work"))
+
+  expect([...document.querySelectorAll<HTMLElement>(ITEM)].map((item) => item.dataset.kind)).toEqual(kinds)
+  expect(document.body.textContent?.includes(NO_PAUSED_WORK)).toBe(kinds.length === 0)
 })

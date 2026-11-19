@@ -1,11 +1,11 @@
 //! `/api/inbox`: what waits on the hub's owner. Held messages, mail the hub
-//! could not deliver yet with why, mail it gave up on, and the persistent
-//! agents whose conversation waits for an approval, and the commissions
-//! whose request waits for the owner's approval. The hub never decides a
-//! held message: its review and the owner's decision go to the node holding
-//! it, whose inbound policy stays the authority. `/api/inbox/events` tells
-//! each time the list may have changed. Refusals answer `{"reason"}` as the
-//! mail endpoints do.
+//! could not deliver yet with why, mail it gave up on, the persistent agents
+//! whose conversation waits for an approval, the commissions whose request
+//! waits for the owner's approval, and the consumer groups' work paused for
+//! the owner to retry or cancel. The hub never decides a held message: its
+//! review and the owner's decision go to the node holding it, whose inbound
+//! policy stays the authority. `/api/inbox/events` tells each time the list
+//! may have changed. Refusals answer `{"reason"}` as the mail endpoints do.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -20,12 +20,14 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use caudra_agent::native::{WireHeldReview, WirePeerDecision, WirePeerDecisionResult};
 use caudra_agent::peers::QueuedSummary;
-use caudra_agent::peers::hub::InboxRefusal;
+use caudra_agent::peers::hub::{InboxRefusal, WorkReview};
+use caudra_agent::peers::mail::SenderNode;
 use caudra_storage::agents::{AgentError, AgentRegistry};
 use caudra_storage::id::{AgentId, SessionId};
 use caudra_storage::mail::{InboxCursor, InboxEntry, InboxKind, InboxQuery};
 use caudra_storage::messages::{
     Approval, CommissionQuery, CommissionState, ListedCommission, MAX_COMMISSION_PAGE,
+    MessageSender, WorkItem, WorkState,
 };
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_util::stream::{self, StreamExt};
@@ -45,9 +47,12 @@ pub(crate) const INBOX_PATH: &str = "/api/inbox";
 pub(crate) const INBOX_EVENTS_PATH: &str = "/api/inbox/events";
 pub(crate) const REVIEW_PATH: &str = "/api/inbox/{row}/review";
 pub(crate) const DECISION_PATH: &str = "/api/inbox/{row}/decision";
+pub(crate) const WORK_REVIEW_PATH: &str = "/api/inbox/work/{work}";
 /// Every browser tab follows the inbox once.
 pub(crate) const MAX_INBOX_STREAMS: usize = 32;
 const DEFAULT_PAGE: usize = 50;
+/// The paused work items the first page lists.
+const MAX_PAUSED_WORK: usize = 100;
 /// The characters of a message's text the list shows.
 const PREVIEW_CHARS: usize = 280;
 const KINDS_SEPARATOR: char = ',';
@@ -77,6 +82,8 @@ pub enum ItemKind {
     Approval,
     /// A commission whose request waits for the owner's approval.
     Commission,
+    /// A consumer group's work paused for the owner to retry or cancel.
+    WorkReview,
 }
 
 impl From<InboxKind> for ItemKind {
@@ -97,7 +104,7 @@ impl ItemKind {
             Self::QueueProblem => Some(InboxKind::QueueProblem),
             Self::Expired => Some(InboxKind::Expired),
             Self::DeadLettered => Some(InboxKind::DeadLettered),
-            Self::Approval | Self::Commission => None,
+            Self::Approval | Self::Commission | Self::WorkReview => None,
         }
     }
 }
@@ -118,10 +125,11 @@ pub struct InboxItem {
     pub kind: ItemKind,
     /// The mail's row, which a review and a decision name; none for an approval.
     pub row: Option<i64>,
-    pub agent: AgentId,
+    /// The agent it waits for; none for group work, which any member takes.
+    pub agent: Option<AgentId>,
     /// The messaging name the agent answers to now.
     pub alias: Option<String>,
-    /// Who sent the mail, and the start of its text.
+    /// Who sent the mail or published the work, and the start of its text.
     pub sender: Option<QueuedSummary>,
     pub reason: Option<String>,
     /// When the mail was sent, or the conversation bound.
@@ -135,10 +143,34 @@ pub struct InboxItem {
     pub block: Option<BlockKind>,
     /// The commission that waits, which its own endpoints decide.
     pub commission: Option<Box<CommissionView>>,
+    /// The paused work item that waits.
+    pub work: Option<Box<PausedWork>>,
 }
 
-/// Approvals first, then commissions newest first, then the mail newest
-/// first. `next` continues the mail.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub struct PausedWork {
+    pub group: String,
+    pub name: String,
+    /// Names the item's state the owner read, which a review sends back.
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkReviewRequest {
+    pub action: WorkReview,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub struct WorkReviewReply {
+    pub state: WorkState,
+}
+
+/// Approvals first, then commissions and paused work newest first, then the
+/// mail newest first. `next` continues the mail.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 pub struct InboxList {
@@ -178,6 +210,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(INBOX_EVENTS_PATH, get(events))
         .route(REVIEW_PATH, get(review))
         .route(DECISION_PATH, post(decide))
+        .route(WORK_REVIEW_PATH, post(review_work))
 }
 
 async fn list(
@@ -201,16 +234,23 @@ async fn list(
     } else {
         Vec::new()
     };
+    let paused = if query.before.is_none() && kinds.contains(&ItemKind::WorkReview) {
+        let paused = mail.router.paused_work(MAX_PAUSED_WORK).await;
+        paused.map_err(MailError::internal)?
+    } else {
+        Vec::new()
+    };
     let query = (!stored.is_empty()).then(|| InboxQuery {
         kinds: stored,
         agent: None,
         before: query.before.map(InboxCursor),
         limit: query.limit.unwrap_or(DEFAULT_PAGE),
     });
-    let listed =
-        tokio::task::spawn_blocking(move || listed(&mail, &links, query, approvals, awaiting))
-            .await
-            .map_err(MailError::internal)??;
+    let listed = tokio::task::spawn_blocking(move || {
+        listed(&mail, &links, query, approvals, awaiting, paused)
+    })
+    .await
+    .map_err(MailError::internal)??;
     Ok(Json(listed))
 }
 
@@ -220,6 +260,7 @@ fn listed(
     query: Option<InboxQuery>,
     approvals: bool,
     awaiting: Vec<ListedCommission>,
+    paused: Vec<WorkItem>,
 ) -> Result<InboxList, MailError> {
     let registry = AgentRegistry::open(&mail.state).map_err(MailError::internal)?;
     let mut aliases = Aliases::new(&registry);
@@ -233,7 +274,7 @@ fn listed(
         items.push(InboxItem {
             kind: ItemKind::Commission,
             row: None,
-            agent: commission.commission.assignee,
+            agent: Some(commission.commission.assignee),
             alias: commission.assignee_alias.clone(),
             sender: None,
             reason: None,
@@ -245,8 +286,14 @@ fn listed(
             node: None,
             block: None,
             commission: Some(Box::new(commission)),
+            work: None,
         });
     }
+    items.extend(
+        paused
+            .into_iter()
+            .map(|item| paused_item(item, &mail.node.id)),
+    );
     let mut next = None;
     if let Some(query) = query {
         let page = mail.router.inbox(&query).map_err(MailError::internal)?;
@@ -303,7 +350,7 @@ fn waiting(aliases: &mut Aliases, links: &LinkHub) -> Result<Vec<InboxItem>, Age
             kind: ItemKind::Approval,
             row: None,
             alias: aliases.of(agent.id)?,
-            agent: agent.id,
+            agent: Some(agent.id),
             sender: None,
             reason: None,
             created_ms: conversation.bound_ms,
@@ -314,24 +361,28 @@ fn waiting(aliases: &mut Aliases, links: &LinkHub) -> Result<Vec<InboxItem>, Age
             node: Some(agent.node),
             block,
             commission: None,
+            work: None,
         });
     }
     Ok(items)
 }
 
-/// `entry` as the list shows it. The sender's machine shows only when it is
-/// not the hub's own, `hub`.
+/// `sender` as the list shows it: the start of the text, and the sender's
+/// machine only when it is not the hub's own, `hub`.
+fn previewed(mut sender: QueuedSummary, hub: &str) -> QueuedSummary {
+    sender.text = sender.text.chars().take(PREVIEW_CHARS).collect();
+    sender.sender_machine = sender.sender_machine.filter(|machine| machine.id != hub);
+    sender
+}
+
+/// `entry` as the list shows it.
 fn mailed(entry: InboxEntry, hub: &str, aliases: &mut Aliases) -> Result<InboxItem, AgentError> {
-    let sender = QueuedSummary::of(&entry.delivery).map(|mut sender| {
-        sender.text = sender.text.chars().take(PREVIEW_CHARS).collect();
-        sender.sender_machine = sender.sender_machine.filter(|machine| machine.id != hub);
-        sender
-    });
+    let sender = QueuedSummary::of(&entry.delivery).map(|sender| previewed(sender, hub));
     Ok(InboxItem {
         kind: entry.kind.into(),
         row: Some(entry.id),
         alias: aliases.of(entry.agent)?,
-        agent: entry.agent,
+        agent: Some(entry.agent),
         sender,
         reason: entry.reason,
         created_ms: entry.created_ms,
@@ -342,7 +393,54 @@ fn mailed(entry: InboxEntry, hub: &str, aliases: &mut Aliases) -> Result<InboxIt
         node: None,
         block: None,
         commission: None,
+        work: None,
     })
+}
+
+/// The paused work `item` as the list shows it, with who published it.
+fn paused_item(item: WorkItem, hub: &str) -> InboxItem {
+    let message = item.message.message;
+    let MessageSender {
+        name,
+        handle,
+        external,
+        node,
+        node_label,
+        token,
+        ..
+    } = message.sender;
+    let sender = QueuedSummary {
+        sender_name: name,
+        sender_handle: handle,
+        sender_machine: node.map(|id| SenderNode {
+            label: node_label.unwrap_or_else(|| id.clone()),
+            id,
+        }),
+        external,
+        webhook: token.is_some(),
+        text: message.text,
+    };
+    InboxItem {
+        kind: ItemKind::WorkReview,
+        row: None,
+        agent: None,
+        alias: None,
+        sender: Some(previewed(sender, hub)),
+        reason: item.reason,
+        created_ms: item.created_ms,
+        expires_ms: None,
+        finished_ms: None,
+        attempts: item.attempts,
+        session: None,
+        node: None,
+        block: None,
+        commission: None,
+        work: Some(Box::new(PausedWork {
+            group: item.group,
+            name: item.name,
+            revision: item.changed,
+        })),
+    }
 }
 
 fn kinds(names: Option<&str>) -> Result<Vec<ItemKind>, MailError> {
@@ -350,6 +448,7 @@ fn kinds(names: Option<&str>) -> Result<Vec<ItemKind>, MailError> {
         return Ok(vec![
             ItemKind::Approval,
             ItemKind::Commission,
+            ItemKind::WorkReview,
             ItemKind::Held,
             ItemKind::QueueProblem,
             ItemKind::Expired,
@@ -392,6 +491,22 @@ async fn decide(
         .await
         .map_err(refused)?;
     Ok(Json(DecisionReply { result }))
+}
+
+/// `POST /api/inbox/work/{work}`: the owner retries or cancels paused work,
+/// as it stood when the owner read it.
+async fn review_work(
+    State(state): State<Arc<AppState>>,
+    Path(work): Path<String>,
+    Json(request): Json<WorkReviewRequest>,
+) -> Result<Json<WorkReviewReply>, MailError> {
+    let mail = service(&state)?;
+    let item = mail
+        .router
+        .review_work(work, request.revision, request.action)
+        .await
+        .map_err(refused)?;
+    Ok(Json(WorkReviewReply { state: item.state }))
 }
 
 fn refused(refusal: InboxRefusal) -> MailError {

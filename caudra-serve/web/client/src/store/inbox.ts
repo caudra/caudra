@@ -10,6 +10,8 @@ import {
   type Decision,
   type HeldReview,
   type InboxItem,
+  type PausedWork,
+  type WorkAction,
 } from "@/inbox/api"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
@@ -41,6 +43,9 @@ export interface InboxState {
   /** The owner's `action` on `commission` at the revision the page read,
    * then both lists again. Throws what the hub said. */
   decideCommission: (commission: CommissionView, action: CommissionAction, reason?: string) => Promise<CommissionView>
+  /** The owner retries or cancels paused group work as the page read it,
+   * then the inbox again. Throws what the hub said. */
+  reviewWork: (work: PausedWork, action: WorkAction) => Promise<void>
   /** Reads the inbox again each time the hub says it may have changed, until
    * the returned function stops it. */
   followInbox: () => () => void
@@ -127,6 +132,13 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
       decideCommission: async (commission, action, reason) => {
         try {
           return await api.decideCommission(commission, action, reason)
+        } finally {
+          changed()
+        }
+      },
+      reviewWork: async (work, action) => {
+        try {
+          await api.reviewWork(work, action)
         } finally {
           changed()
         }

@@ -22,6 +22,8 @@ export const CHANGED_TEXT = "The commission changed since you read it. Look at i
 export const STALE_TEXT = "The message changed since you opened it. Review it again."
 export const GONE_TEXT = "The message is no longer held. Someone may have decided it already."
 export const UNREACHABLE_TEXT = "The machine holding the message is not linked to the hub. Try again once it is."
+export const WORK_CHANGED_TEXT = "The work changed since you read it. Look at it again."
+export const WORK_GONE_TEXT = "The hub no longer has this work."
 const REASONS: Record<string, string> = {
   [ITEM_NOT_FOUND]: GONE_TEXT,
   [STALE_REVIEW]: STALE_TEXT,
@@ -33,13 +35,19 @@ const REASONS: Record<string, string> = {
   [WRONG_STATE]: "The commission moved on, so this no longer applies to it.",
   [REASON_REQUIRED]: "Give a reason.",
 }
+/** What a refusal of a review of paused work means, where it differs from mail. */
+const WORK_REASONS: Record<string, string> = {
+  ...REASONS,
+  [ITEM_NOT_FOUND]: WORK_GONE_TEXT,
+  [STALE_REVIEW]: WORK_CHANGED_TEXT,
+}
 const EVENT_FIELD = "event:"
 const DATA_FIELD = "data:"
 const EVENT_END = /\r?\n\r?\n/
 
 const millis = z.number().int().nonnegative()
 
-export const itemKindSchema = z.enum(["held", "queue_problem", "expired", "dead_lettered", "approval", "commission"])
+export const itemKindSchema = z.enum(["held", "queue_problem", "expired", "dead_lettered", "approval", "commission", "work_review"])
 
 const senderSchema = z.object({
   sender_name: z.string(),
@@ -75,10 +83,17 @@ const commissionListSchema = z.object({
   next: z.string().nullable(),
 })
 
+/** A consumer group's work paused for the owner to retry or cancel. */
+const pausedWorkSchema = z.object({
+  group: z.string(),
+  name: z.string(),
+  revision: z.number().int().nonnegative(),
+})
+
 const itemSchema = z.object({
   kind: itemKindSchema,
   row: z.number().int().nullable(),
-  agent: z.string(),
+  agent: z.string().nullable(),
   alias: z.string().nullable(),
   sender: senderSchema.nullable(),
   reason: z.string().nullable(),
@@ -90,6 +105,7 @@ const itemSchema = z.object({
   node: z.string().nullable(),
   block: z.enum(["permission", "question", "auth"]).nullable(),
   commission: commissionSchema.nullable(),
+  work: pausedWorkSchema.nullable(),
 })
 
 const listSchema = z.object({
@@ -128,6 +144,7 @@ const reviewSchema = z.object({
 })
 
 const decidedSchema = z.object({ result: z.enum(["queued", "rejected"]) })
+const workReviewedSchema = z.object({ state: z.string() })
 
 export type ItemKind = z.infer<typeof itemKindSchema>
 export type InboxSender = z.infer<typeof senderSchema>
@@ -142,6 +159,9 @@ export type CommissionView = z.infer<typeof commissionSchema>
 export type CommissionPage = z.infer<typeof commissionListSchema>
 /** What the owner does with a commission; a rejection and a cancel say why. */
 export type CommissionAction = "approve" | "reject" | "cancel"
+export type PausedWork = z.infer<typeof pausedWorkSchema>
+/** What the owner does with paused work: hand it to the group again, or give up on it. */
+export type WorkAction = "retry" | "cancel"
 
 /** The hub routes no mail, so it has no inbox. */
 export class MessagingOff extends Error {}
@@ -162,6 +182,7 @@ export interface InboxApi {
   decide: (row: number, review: Pick<HeldReview, "token" | "revision">, decision: Decision) => Promise<Decided>
   commissions: (before?: string) => Promise<CommissionPage>
   decideCommission: (commission: Pick<CommissionView, "id" | "revision">, action: CommissionAction, reason?: string) => Promise<CommissionView>
+  reviewWork: (work: PausedWork, action: WorkAction) => Promise<void>
 }
 
 export function itemPath(row: number, action: "review" | "decision"): string {
@@ -172,29 +193,33 @@ export function commissionPath(id: string, action: CommissionAction): string {
   return `${COMMISSIONS_PATH}/${id}/${action}`
 }
 
+export function workPath(name: string): string {
+  return `${INBOX_PATH}/work/${encodeURIComponent(name)}`
+}
+
 const reasonSchema = z.object({ reason: z.string() })
 
-function explained(refused: Refused): Error {
+function explained(refused: Refused, reasons: Record<string, string>): Error {
   let reason: string | undefined
   try {
     reason = reasonSchema.safeParse(JSON.parse(refused.message)).data?.reason
   } catch {
     return refused
   }
-  return reason !== undefined && Object.hasOwn(REASONS, reason) ? new InboxRefused(reason, REASONS[reason]) : refused
+  return reason !== undefined && Object.hasOwn(reasons, reason) ? new InboxRefused(reason, reasons[reason]) : refused
 }
 
 /** The hub's inbox, as the signed-in browser. Listing throws `MessagingOff`
  * when the hub has none. */
 export function inboxApi(fetch: Fetch, storage: TokenStorage): InboxApi {
   const signed = signedIn(fetch, storage)
-  async function send(path: string, init?: RequestInit, listing = false): Promise<Response> {
+  async function send(path: string, init?: RequestInit, listing = false, reasons = REASONS): Promise<Response> {
     try {
       return await signed(path, init)
     } catch (error) {
       if (!(error instanceof Refused)) throw error
       if (listing && MESSAGING_OFF_STATUSES.includes(error.status)) throw new MessagingOff(error.message)
-      throw explained(error)
+      throw explained(error, reasons)
     }
   }
   return {
@@ -216,6 +241,10 @@ export function inboxApi(fetch: Fetch, storage: TokenStorage): InboxApi {
       const body = JSON.stringify({ revision: commission.revision, ...(reason === undefined ? {} : { reason }) })
       const response = await send(commissionPath(commission.id, action), { method: "POST", headers: { "Content-Type": "application/json" }, body })
       return commissionSchema.parse(await response.json())
+    },
+    reviewWork: async (work, action) => {
+      const body = JSON.stringify({ action, revision: work.revision })
+      workReviewedSchema.parse(await (await send(workPath(work.name), { method: "POST", headers: { "Content-Type": "application/json" }, body }, false, WORK_REASONS)).json())
     },
   }
 }

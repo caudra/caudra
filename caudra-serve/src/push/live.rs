@@ -26,8 +26,8 @@ use super::follows::{
     Unfollowed,
 };
 use super::triggers::{
-    APP_URL_PREFIX, Channel, Pending, PendingDelivery, PendingKey, SESSION_SEGMENT, deliver,
-    session_title, shortened,
+    APP_URL_PREFIX, Channel, Pending, PendingDelivery, PendingKey, SESSION_SEGMENT, Subject,
+    deliver, session_title, shortened,
 };
 use super::{LIVE_VERSION, Message, Registration, Topic, WebPush};
 use crate::devices::{DeviceId, Devices};
@@ -91,6 +91,10 @@ impl Live {
         let result = self.tracker().unfollow(key, generation);
         self.changed.notify_one();
         result
+    }
+
+    pub(super) fn state_dir(&self) -> &StateDir {
+        &self.state_dir
     }
 
     pub(super) fn followed(&self, device: &DeviceId) -> Vec<Followed> {
@@ -256,8 +260,10 @@ impl LiveNotifier {
                 };
                 let key = PendingKey {
                     device: due.key.device.clone(),
-                    node: due.key.node.clone(),
-                    session: due.key.session,
+                    subject: Subject::Session {
+                        node: due.key.node.clone(),
+                        session: due.key.session,
+                    },
                     channel: Channel::Live,
                 };
                 let delivery = PendingDelivery::start(&pending, key, &stop);

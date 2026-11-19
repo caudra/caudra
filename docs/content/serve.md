@@ -153,7 +153,7 @@ With experimental [cross-session messaging](/docs/messaging/) on, **Webhooks** i
 
 Set `push = true` under `[experimental]` in the global `caudra.toml` and restart `caudra serve`. Open the web UI over HTTPS, such as its [Connect](/docs/connect/) address, or on localhost. In **Settings**, select **Turn on browser notifications** and allow notifications when the browser asks. If you previously blocked them, change the permission in the browser settings for this site.
 
-The browser's service worker shows alerts when a session needs input, finishes, or fails, even after you close the tab. It skips the alert when a Caudra tab on that origin has focus. Browsers do not receive [live progress cards](/docs/mobile/#live-progress-on-android). Select an alert to open its session. To stop alerts for this browser, select **Turn off browser notifications** in **Settings** or sign this device out.
+The browser's service worker shows alerts when a session needs input, finishes, or fails, and when something new waits in the [inbox](/docs/messaging/#the-inbox-in-the-web-ui) for your review, even after you close the tab. It skips the alert when a Caudra tab on that origin has focus. Browsers do not receive [live progress cards](/docs/mobile/#live-progress-on-android). Select an alert to open its session, or **Inbox** for a review alert. To stop alerts for this browser, select **Turn off browser notifications** in **Settings** or sign this device out.
 
 ## Web UI
 

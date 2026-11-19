@@ -6,6 +6,8 @@
 use std::fmt::Write;
 
 use caudra_storage::mail::{Admission as StoredAdmission, AdmissionStatus, QueuedMail};
+use caudra_storage::messages::{WorkFilter, WorkItem, WorkRefusal, WorkState};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -29,6 +31,15 @@ pub enum InboxRefusal {
     Refused(String),
     #[error("{0}")]
     Store(String),
+}
+
+/// What the owner does with group work paused for review: hand it to the
+/// group's members again, or give up on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkReview {
+    Retry,
+    Cancel,
 }
 
 /// A held message's review by the node holding it. `revision` names the
@@ -110,6 +121,57 @@ impl<S: MailStore> MailRouter<S> {
             }
         }
         Ok(result)
+    }
+
+    /// Up to `limit` items of the consumer groups paused for a person to
+    /// retry or cancel, newest first. Empty while the hub keeps no history.
+    pub async fn paused_work(&self, limit: usize) -> Result<Vec<WorkItem>, String> {
+        let Some(history) = &self.0.history else {
+            return Ok(Vec::new());
+        };
+        let paused = WorkFilter {
+            states: vec![WorkState::Paused],
+            ..WorkFilter::default()
+        };
+        history
+            .history
+            .query(move |log| log.work(&paused, None, limit))
+            .await
+    }
+
+    /// The owner's `action` on the paused item `work`, refused as stale
+    /// once the item changed since the owner read it at `revision`.
+    pub async fn review_work(
+        &self,
+        work: String,
+        revision: u64,
+        action: WorkReview,
+    ) -> Result<WorkItem, InboxRefusal> {
+        let history = self.0.history.as_ref().ok_or(InboxRefusal::NotHeld)?;
+        let now = (self.0.options.clock)();
+        let decided = history
+            .history
+            .decide(move |log| {
+                let item = log.work_item(&work)?;
+                if item.state != WorkState::Paused || item.changed != revision {
+                    return Ok(None);
+                }
+                match action {
+                    WorkReview::Retry => log.retry_work(&work, now),
+                    WorkReview::Cancel => log.cancel_work(&work, now),
+                }
+                .map(Some)
+            })
+            .await
+            .map_err(InboxRefusal::Store)?;
+        let item = match decided {
+            Ok(Some(item)) => item,
+            Ok(None) => return Err(InboxRefusal::Stale),
+            Err(WorkRefusal::UnknownWork(_)) => return Err(InboxRefusal::NotHeld),
+            Err(refusal) => return Err(InboxRefusal::Refused(refusal.to_string())),
+        };
+        self.0.inbox_changed();
+        Ok(item)
     }
 
     async fn answer(

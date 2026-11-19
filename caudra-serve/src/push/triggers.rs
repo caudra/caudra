@@ -1,7 +1,9 @@
 //! When the server pushes: a session asks for permission or an answer, which
-//! a plan choice also is, finishes its turn, or fails. It watches what the
-//! event streams show of the server's own sessions and of each linked node's,
-//! and pushes to subscribed browsers and apps without an open ACP socket.
+//! a plan choice also is, finishes its turn, or fails, and something waits in
+//! the hub's inbox for the owner's review. It watches what the event streams
+//! show of the server's own sessions and of each linked node's, and what the
+//! inbox lists, and pushes to subscribed browsers and apps without an open
+//! ACP socket.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,11 +15,13 @@ use caudra_storage::sessions::SessionDatabase;
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use jiff::Timestamp;
 use serde::Serialize;
+use tokio::sync::watch;
 use tokio::task;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::live::wake_at;
+use super::reviews::{self, REVIEW_ID, Reviews};
 use super::{Delivery, Live, Message, Registration, Timing, Topic, Urgency, WebPush};
 use crate::acp_socket::Sockets;
 use crate::devices::{DeviceId, Devices};
@@ -46,6 +50,7 @@ pub(super) const PERMISSION_BODY: &str = "Asks for permission";
 const QUESTION_BODY: &str = "Waits for your answer";
 pub(super) const FINISHED_BODY: &str = "Finished its turn";
 const FAILED_BODY: &str = "Stopped with an error";
+pub(super) const REVIEW_BODY: &str = "Waits for your review";
 
 /// What a push tells of a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +60,8 @@ pub(crate) enum Alert {
     Question,
     Finished,
     Failed,
+    /// Something waits in the hub's inbox for the owner's review.
+    Review,
 }
 
 impl Alert {
@@ -81,23 +88,25 @@ impl Alert {
         }
     }
 
-    fn body(self) -> &'static str {
+    pub(super) fn body(self) -> &'static str {
         match self {
             Self::Permission => PERMISSION_BODY,
             Self::Question => QUESTION_BODY,
             Self::Finished => FINISHED_BODY,
             Self::Failed => FAILED_BODY,
+            Self::Review => REVIEW_BODY,
         }
     }
 }
 
-/// What the app shows, and opens on a tap.
+/// What the app shows, and opens on a tap. A newer push of the same `id`
+/// replaces the one the device shows.
 #[derive(Serialize)]
-struct Payload<'a> {
-    id: String,
-    title: &'a str,
-    body: &'static str,
-    url: String,
+pub(super) struct Payload<'a> {
+    pub(super) id: String,
+    pub(super) title: &'a str,
+    pub(super) body: &'static str,
+    pub(super) url: String,
 }
 
 /// Lets each device have [`RATE_BURST`] pushes in any [`RATE_WINDOW`].
@@ -238,12 +247,22 @@ pub(super) enum Channel {
     Live,
 }
 
+/// What a push tells of.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Subject {
+    Session {
+        node: String,
+        session: SessionId,
+    },
+    /// What waits in the hub's inbox.
+    Review,
+}
+
 /// The pushes a newer one of the same key supersedes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PendingKey {
     pub device: DeviceId,
-    pub node: String,
-    pub session: SessionId,
+    pub subject: Subject,
     pub channel: Channel,
 }
 
@@ -295,18 +314,30 @@ impl Notifier {
     /// however fast a turn ran. A linked node's only tell their state as
     /// it is now, so they alert on what changed between two wake-ups. A
     /// turn that ends with subagents or shells still running tells it
-    /// finished once they end.
+    /// finished once they end. The inbox is read once it settles after a
+    /// change.
     async fn run(self: Arc<Self>, stop: CancellationToken) {
         let mut linked = self.linked();
         let mut limit = RateLimit::default();
         let mut deferred = Deferred::default();
+        let mut reviews = Reviews::new(Instant::now());
+        let mut inbox = self.links.as_deref().map(LinkHub::inbox_changes);
         let pending = Pending::default();
         loop {
+            let wake = [deferred.expires(), reviews.due()]
+                .into_iter()
+                .flatten()
+                .min();
             tokio::select! {
                 () = self.feed.alerted() => {}
                 () = linked_alerts(self.links.as_deref()) => {}
-                () = wake_at(deferred.expires()) => {}
+                () = inbox_changed(&mut inbox) => reviews.changed(Instant::now()),
+                () = wake_at(wake) => {}
                 () = stop.cancelled() => break,
+            }
+            if reviews.due().is_some_and(|due| Instant::now() >= due) {
+                self.read_inbox(&mut reviews, &mut limit, &pending, &stop)
+                    .await;
             }
             let now = self.linked();
             let mut alerts = Vec::new();
@@ -387,6 +418,32 @@ impl Notifier {
             .collect()
     }
 
+    /// Pushes what waits in the inbox now, when anything new does.
+    async fn read_inbox(
+        self: &Arc<Self>,
+        reviews: &mut Reviews,
+        limit: &mut RateLimit,
+        pending: &Pending,
+        stop: &CancellationToken,
+    ) {
+        let read = match self.links.as_deref() {
+            Some(links) => reviews::waiting(links, self.live.state_dir()).await,
+            None => None,
+        };
+        let Some(waiting) = read else {
+            reviews.skip();
+            return;
+        };
+        let Some(title) = reviews.read(waiting) else {
+            return;
+        };
+        let recipients = self.recipients(&Subject::Review, Alert::Review, limit, pending, stop);
+        match reviews::payload(&title) {
+            Ok(payload) => self.deliver_all(recipients, &payload, Topic::of(REVIEW_ID)),
+            Err(error) => tracing::error!(%error, "could not encode a review push"),
+        }
+    }
+
     /// Browsers check for a focused tab when they receive the alert.
     fn alert(
         self: &Arc<Self>,
@@ -397,6 +454,37 @@ impl Notifier {
         pending: &Pending,
         stop: &CancellationToken,
     ) {
+        let subject = Subject::Session {
+            node: node.to_owned(),
+            session,
+        };
+        let recipients = self.recipients(&subject, alert, limit, pending, stop);
+        if recipients.is_empty() {
+            return;
+        }
+        let notifier = Arc::clone(self);
+        let node = node.to_owned();
+        tokio::spawn(async move {
+            let title = notifier.live.title(&node, session).await;
+            match payload(session, &node, &title, alert) {
+                Ok(payload) => {
+                    notifier.deliver_all(recipients, &payload, Topic::of(&session.to_string()));
+                }
+                Err(error) => tracing::error!(%error, %session, "could not encode a push"),
+            }
+        });
+    }
+
+    /// The subscribed devices that get `alert` of `subject` within their
+    /// rate, each with the delivery that supersedes its older one.
+    fn recipients(
+        &self,
+        subject: &Subject,
+        alert: Alert,
+        limit: &mut RateLimit,
+        pending: &Pending,
+        stop: &CancellationToken,
+    ) -> Vec<(DeviceId, Registration, PendingDelivery)> {
         let subscribed = self.devices.push_registrations(Timestamp::now());
         limit.forget_all_but(
             &subscribed
@@ -405,64 +493,62 @@ impl Notifier {
                 .collect::<Vec<_>>(),
         );
         let now = Instant::now();
-        let recipients: Vec<_> = subscribed
+        let follows = |device: &DeviceId| match subject {
+            Subject::Session { node, session } => {
+                self.live.receives_end(device, node, *session, now)
+            }
+            Subject::Review => false,
+        };
+        subscribed
             .into_iter()
-            .filter(|(device, registration)| registration.receives_alert(self.sockets.device_open(device), alert, || self.live.receives_end(device, node, session, now)))
+            .filter(|(device, registration)| registration.receives_alert(self.sockets.device_open(device), alert, || follows(device)))
             .filter(|(device, _)| {
                 let admitted = limit.admit(device, now);
                 if !admitted {
-                    tracing::debug!(%device, %session, ?alert, "dropped a push past the device's rate");
+                    tracing::debug!(%device, ?subject, ?alert, "dropped a push past the device's rate");
                 }
                 admitted
             })
             .map(|(device, registration)| {
                 let key = PendingKey {
                     device: device.clone(),
-                    node: node.to_owned(),
-                    session,
+                    subject: subject.clone(),
                     channel: Channel::Alert,
                 };
                 (device, registration, PendingDelivery::start(pending, key, stop))
             })
-            .collect();
-        if recipients.is_empty() {
-            return;
+            .collect()
+    }
+
+    /// Sends `payload` under `topic` to each of `recipients`.
+    fn deliver_all(
+        self: &Arc<Self>,
+        recipients: Vec<(DeviceId, Registration, PendingDelivery)>,
+        payload: &[u8],
+        topic: Topic,
+    ) {
+        for (device, registration, delivery) in recipients {
+            let notifier = Arc::clone(self);
+            let (payload, topic) = (payload.to_vec(), topic.clone());
+            tokio::spawn(async move {
+                let message = Message {
+                    payload: &payload,
+                    ttl: KEEP_FOR,
+                    topic: Some(topic),
+                    urgency: Urgency::High,
+                };
+                deliver(
+                    &notifier.push,
+                    &notifier.devices,
+                    &device,
+                    &registration,
+                    &message,
+                    None,
+                    &delivery.stop,
+                )
+                .await;
+            });
         }
-        let notifier = Arc::clone(self);
-        let node = node.to_owned();
-        tokio::spawn(async move {
-            let title = notifier.live.title(&node, session).await;
-            let payload = match payload(session, &node, &title, alert) {
-                Ok(payload) => payload,
-                Err(error) => {
-                    tracing::error!(%error, %session, "could not encode a push");
-                    return;
-                }
-            };
-            let topic = Topic::of(&session.to_string());
-            for (device, registration, delivery) in recipients {
-                let notifier = Arc::clone(&notifier);
-                let (payload, topic) = (payload.clone(), topic.clone());
-                tokio::spawn(async move {
-                    let message = Message {
-                        payload: &payload,
-                        ttl: KEEP_FOR,
-                        topic: Some(topic),
-                        urgency: Urgency::High,
-                    };
-                    deliver(
-                        &notifier.push,
-                        &notifier.devices,
-                        &device,
-                        &registration,
-                        &message,
-                        None,
-                        &delivery.stop,
-                    )
-                    .await;
-                });
-            }
-        });
     }
 }
 
@@ -567,6 +653,16 @@ pub(super) async fn deliver(
     tracing::warn!(%device, service, attempts = MAX_ATTEMPTS, "gave up a push the push service kept refusing");
 }
 
+/// Wakes as the hub's inbox may have changed; never without links.
+async fn inbox_changed(inbox: &mut Option<watch::Receiver<u64>>) {
+    if let Some(changes) = inbox
+        && changes.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
 /// Wakes as a linked node's sessions change; never without links.
 async fn linked_alerts(links: Option<&LinkHub>) {
     match links {
@@ -625,8 +721,8 @@ mod tests {
     use super::{
         APP_URL_PREFIX, Alert, Channel, Deferred, FAILED_BODY, FIRST_BACKOFF, KEEP_FOR,
         MAX_ATTEMPTS, MAX_TITLE_CHARS, PERMISSION_BODY, Pending, PendingDelivery, PendingKey,
-        Progress, RATE_BURST, RATE_WINDOW, RateLimit, SESSION_SEGMENT, Timing, backoff, deliver,
-        payload,
+        Progress, RATE_BURST, RATE_WINDOW, RateLimit, SESSION_SEGMENT, Subject, Timing, backoff,
+        deliver, payload,
     };
     use crate::devices::{DEVICE_LIFETIME, DeviceId};
     use crate::node::SELF_NODE;
@@ -790,11 +886,41 @@ mod tests {
         assert!(pending.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn a_review_push_supersedes_the_one_before_on_its_device_only() {
+        let pending = Pending::default();
+        let stop = CancellationToken::new();
+        let start = |fill| {
+            let key = PendingKey {
+                device: device(fill),
+                subject: Subject::Review,
+                channel: Channel::Alert,
+            };
+            PendingDelivery::start(&pending, key, &stop)
+        };
+        let older = start(ONE_DEVICE);
+        let other_device = start(OTHER_DEVICE);
+        let session = PendingDelivery::start(
+            &pending,
+            pending_key(device(ONE_DEVICE), SessionId::generate(), Channel::Alert),
+            &stop,
+        );
+
+        let newer = start(ONE_DEVICE);
+
+        assert!(older.stop.is_cancelled());
+        assert!(!newer.stop.is_cancelled());
+        assert!(!other_device.stop.is_cancelled());
+        assert!(!session.stop.is_cancelled());
+    }
+
     fn pending_key(device: DeviceId, session: SessionId, channel: Channel) -> PendingKey {
         PendingKey {
             device,
-            node: NODE.to_owned(),
-            session,
+            subject: Subject::Session {
+                node: NODE.to_owned(),
+                session,
+            },
             channel,
         }
     }

@@ -48,7 +48,7 @@ pub(super) const TURN_LIMIT: &str = "The turn working on it reached its turn lim
 pub(super) const TURN_FAILED: &str = "The turn working on it failed";
 pub(super) const SESSION_CLOSED: &str = "Its session closed while working on it";
 const PAUSE_UNCONFIRMED: &str = "Could not record the pause of work";
-pub(super) const HELD_SCREENED_WORK: &str = "Content screening found possible instructions to an agent; retry it to hand it to a member with a caution";
+pub const HELD_SCREENED_WORK: &str = "Content screening found possible instructions to an agent; retry it to hand it to a member with a caution";
 pub(super) const HELD_UNSCREENED_WORK: &str =
     "Content screening could not check all of it; retry it to hand it to a member with a caution";
 pub(super) const HELD_SCRIPT_WORK: &str = "Automatic delivery takes a script's or webhook's work only once content screening finds it clean; retry it to hand it to a member";
@@ -569,7 +569,7 @@ fn pause_reason(stage: &Stage, ending: Option<DoneReason>) -> &'static str {
 
 /// Whether screening paused work for `reason`, so a person's retry of it
 /// released it.
-pub(super) fn parked_by_screening(reason: &str) -> bool {
+pub fn parked_by_screening(reason: &str) -> bool {
     SCREENING_PAUSES.contains(&reason)
 }
 

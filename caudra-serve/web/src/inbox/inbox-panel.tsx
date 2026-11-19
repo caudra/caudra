@@ -8,25 +8,31 @@ import { Textarea } from "#web/components/ui/textarea"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { formatTime, type PanelSheet } from "#web/devices/devices-panel"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
-import { InboxRefused, SCREENING_LABELS, STALE_REVIEW, type CommissionAction, type CommissionView, type Decision, type HeldReview, type InboxItem } from "@/inbox/api"
+import { InboxRefused, SCREENING_LABELS, STALE_REVIEW, type CommissionAction, type CommissionView, type Decision, type HeldReview, type InboxItem, type PausedWork, type WorkAction } from "@/inbox/api"
 import { awaitsApproval, cancellable, itemKey, NO_COMMISSIONS, parties, recipient, sections, senderKind, senderName, STATE_LABELS, why } from "#web/inbox/model"
 import { failureText, useApp, type AppState } from "@/store"
 import { relativeTime } from "#web/workbench/source-control/graph/format"
 
-export const INBOX_DETAIL = "Messages to your persistent agents that wait for your review or did not arrive, agents that wait for your approval, and the commissions agents request of each other."
+export const INBOX_DETAIL = "Messages to your persistent agents that wait for your review or did not arrive, agents that wait for your approval, the commissions agents request of each other, and group work paused for you to retry or cancel."
 export const EMPTY_INBOX = "Nothing waits on you."
 export const COMMISSION_DECIDED: Record<CommissionAction, string> = {
   approve: "Approved. The assignee still decides whether to accept it.",
   reject: "Rejected. Its requester is told why.",
   cancel: "Cancelled. Its requester is told why.",
 }
+export const WORK_REVIEWED: Record<WorkAction, string> = {
+  retry: "Retried. A member of the group takes it next.",
+  cancel: "Cancelled.",
+}
 const AWAITING_APPROVAL = "Awaiting your approval"
 const ASKING: Record<Exclude<CommissionAction, "approve">, { title: string; detail: string; confirm: string }> = {
   reject: { title: "Reject commission", detail: "The request is declined, and its requester reads your reason.", confirm: "Reject" },
   cancel: { title: "Cancel commission", detail: "Work on it stops at once, and its requester reads your reason.", confirm: "Cancel commission" },
 }
-type InboxFilter = "everything" | "commissions"
-const FILTERS: Record<InboxFilter, string> = { everything: "Everything", commissions: "Commissions" }
+type InboxFilter = "everything" | "commissions" | "work"
+const FILTERS: Record<InboxFilter, string> = { everything: "Everything", commissions: "Commissions", work: "Paused work" }
+const isFilter = (value: string): value is InboxFilter => Object.hasOwn(FILTERS, value)
+export const NO_PAUSED_WORK = "No group work waits for you."
 export const MESSAGING_OFF = "This hub routes no messages, so it has no inbox. Turn on cross-session messaging to use it."
 const DECIDED: Record<Decision, string> = { approve: "Approved.", reject: "Rejected." }
 
@@ -207,7 +213,10 @@ function CommissionCard({ commission, now, busy, onAct }: { commission: Commissi
   )
 }
 
-function ItemCard({ item, now, onReview }: { item: InboxItem; now: number; onReview: (item: InboxItem) => void }) {
+type ItemActions = { busy: boolean; onReview: (item: InboxItem) => void; onWork: (work: PausedWork, action: WorkAction) => void }
+
+function ItemCard({ item, now, busy, onReview, onWork }: { item: InboxItem; now: number } & ItemActions) {
+  const work = item.work
   const kind = item.sender ? senderKind(item.sender) : null
   const reason = why(item)
   return (
@@ -240,6 +249,16 @@ function ItemCard({ item, now, onReview }: { item: InboxItem; now: number; onRev
           </Button>
         </div>
       )}
+      {work && (
+        <div className="flex gap-2">
+          <Button size="sm" disabled={busy} onClick={() => onWork(work, "retry")} data-testid="retry-work">
+            Retry
+          </Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => onWork(work, "cancel")} data-testid="cancel-work">
+            Cancel
+          </Button>
+        </div>
+      )}
     </li>
   )
 }
@@ -252,6 +271,7 @@ export function InboxList() {
   const moreCommissions = useApp((state) => state.moreCommissions)
   const refreshCommissions = useApp((state) => state.refreshCommissions)
   const decideCommission = useApp((state) => state.decideCommission)
+  const reviewWork = useApp((state) => state.reviewWork)
   const refresh = useApp((state) => state.refresh)
   const [reviewing, setReviewing] = useState<InboxItem | null>(null)
   const [filter, setFilter] = useState<InboxFilter>("everything")
@@ -260,7 +280,7 @@ export function InboxList() {
   const [said, setSaid] = useState<string | null>(null)
   const now = Date.now()
   const choose = (value: string) => {
-    if (value !== "everything" && value !== "commissions") return
+    if (!isFilter(value)) return
     setFilter(value)
     setSaid(null)
     if (value === "commissions") void refreshCommissions()
@@ -278,11 +298,24 @@ export function InboxList() {
       setBusy(false)
     }
   }
+  const work = async (paused: PausedWork, action: WorkAction) => {
+    setBusy(true)
+    setSaid(null)
+    try {
+      await reviewWork(paused, action)
+      setSaid(WORK_REVIEWED[action])
+    } catch (error) {
+      setSaid(failureText(error, refresh))
+    } finally {
+      setBusy(false)
+    }
+  }
   const act = (commission: CommissionView, action: CommissionAction) => {
     if (action === "approve") void decide(commission, action)
     else setAsked({ commission, action })
   }
   const commissionCard = (commission: CommissionView) => <CommissionCard key={commission.id} commission={commission} now={now} busy={busy} onAct={act} />
+  const shown = listing?.kind === "listed" ? sections(listing.items).filter((section) => filter === "everything" || section.kind === "work_review") : []
   return (
     <SheetBody className="flex flex-col gap-4">
       {listing?.kind === "listed" && (
@@ -306,14 +339,14 @@ export function InboxList() {
       )}
       {listing?.kind === "off" && <p className="text-muted-foreground">{MESSAGING_OFF}</p>}
       {filter === "everything" && listing?.kind === "listed" && listing.items.length === 0 && <p className="text-muted-foreground">{EMPTY_INBOX}</p>}
-      {filter === "everything" &&
-        listing?.kind === "listed" &&
-        sections(listing.items).map((section) => (
+      {filter === "work" && listing?.kind === "listed" && shown.length === 0 && <p className="text-muted-foreground">{NO_PAUSED_WORK}</p>}
+      {filter !== "commissions" &&
+        shown.map((section) => (
           <section key={section.kind} className="flex flex-col gap-2" data-testid="inbox-section" data-kind={section.kind}>
             <h3 className="text-sm font-medium">{section.title}</h3>
             <ul className="flex flex-col gap-2">
               {section.items.map((item) =>
-                item.commission ? commissionCard(item.commission) : <ItemCard key={itemKey(item)} item={item} now={now} onReview={setReviewing} />,
+                item.commission ? commissionCard(item.commission) : <ItemCard key={itemKey(item)} item={item} now={now} busy={busy} onReview={setReviewing} onWork={(paused, action) => void work(paused, action)} />,
               )}
             </ul>
           </section>

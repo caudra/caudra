@@ -456,12 +456,20 @@ impl<S: MailStore> MailConnection<S> {
             (route, state.endpoints[&self.endpoint].outbound.clone())
         };
         let now = (router.options.clock)();
+        let reviewed = matches!(
+            op,
+            WorkOp::Pause { .. } | WorkOp::Manage { .. } | WorkOp::Finish { .. }
+        )
+        .then(|| Arc::clone(router));
         let working = route.and_then(|route| Ok(router.ledger()?.work(now, route, op)));
         Ok(Some(Box::pin(async move {
             let result = match working {
                 Ok(working) => working.await,
                 Err(failure) => Err(failure),
             };
+            if let (Ok(_), Some(router)) = (&result, reviewed) {
+                router.inbox_changed();
+            }
             let result = result.map(|mut answer| {
                 answer.fit(id);
                 Box::new(answer)
