@@ -5,6 +5,7 @@ import { useShallow } from "zustand/react/shallow"
 
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { placeOf } from "@/projects/api"
+import { deviceTimeZone } from "@/push/policy"
 import type { ListedSession, SessionMatch } from "@/sessions/api"
 import { organize, shownOrder } from "@/sessions/organization"
 import { GROUPING_LABELS, GROUPINGS, groupRows, TRIAGE_FILTERS, TRIAGE_LABELS, type Grouping, type TriageFilter } from "@/sessions/triage"
@@ -125,6 +126,7 @@ export function SessionList({ connection, serverName }: { connection: Pick<Serve
   const nextCursor = useApp((state) => state.nextCursor)
   const refreshSessions = useApp((state) => state.refreshSessions)
   const refreshLooked = useApp((state) => state.refreshLooked)
+  const refreshNotifications = useApp((state) => state.refreshNotifications)
   const showMore = useApp((state) => state.showMore)
   const search = useApp((state) => state.search)
   const searchSessions = useApp((state) => state.searchSessions)
@@ -156,13 +158,17 @@ export function SessionList({ connection, serverName }: { connection: Pick<Serve
   }, [online, listed, refreshLooked])
 
   useEffect(() => {
+    if (online) void refreshNotifications(deviceTimeZone())
+  }, [online, refreshNotifications])
+
+  useEffect(() => {
     if (picked === null && !unlisted) setPicked(needsSome ? "needs" : "all")
   }, [picked, unlisted, needsSome])
 
   async function refresh() {
     setRefreshing(true)
     try {
-      await (online ? Promise.all([refreshSessions(), refreshLooked()]) : connection.wake())
+      await (online ? Promise.all([refreshSessions(), refreshLooked(), refreshNotifications(deviceTimeZone())]) : connection.wake())
     } finally {
       setRefreshing(false)
     }

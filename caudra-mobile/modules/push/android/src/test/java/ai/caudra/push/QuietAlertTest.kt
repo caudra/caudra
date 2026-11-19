@@ -1,0 +1,36 @@
+package ai.caudra.push
+
+import android.app.NotificationManager
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class QuietAlertTest {
+  private val finished = """{"id":"s","title":"Fix the flaky test","body":"Finished its turn","url":"caudra://n/self/s/s","finished":{"reply":"Patched the parser"}"""
+
+  @Test fun quietFinishGoesToTheLowImportanceChannel() {
+    val quiet = alertChannel(JSONObject("$finished,\"quiet\":true}"))
+    val loud = alertChannel(JSONObject("$finished}"))
+    assertEquals(NotificationManager.IMPORTANCE_LOW, quiet.importance)
+    assertEquals(NotificationManager.IMPORTANCE_HIGH, loud.importance)
+    assertNotEquals(loud.id, quiet.id)
+  }
+
+  @Test fun lockScreenShowsTheSameRedactedTextQuietOrNot() {
+    val quiet = alertTexts(JSONObject("$finished,\"quiet\":true}")).locked
+    val loud = alertTexts(JSONObject("$finished}")).locked
+    assertEquals(loud, quiet)
+    assertEquals(AlertText("Fix the flaky test", "Finished its turn"), quiet)
+    assertFalse(quiet.toString().contains("Patched the parser"))
+  }
+
+  @Test fun lockScreenShowsOnlyTheCountOfADigest() {
+    val texts = alertTexts(JSONObject("""{"id":"digest","title":"2 sessions finished","body":"Rename the zebra parser, Fix the flaky test","url":"/"}"""))
+    assertTrue(texts.shown.body.contains("zebra parser"))
+    assertFalse(texts.locked.toString().contains("zebra parser"))
+    assertEquals(AlertText("2 sessions finished", ""), texts.locked)
+  }
+}

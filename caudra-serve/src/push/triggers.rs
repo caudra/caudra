@@ -6,6 +6,7 @@
 //! ACP socket.
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::Not;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -22,21 +23,26 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::live::{LIVE_BUDGET_BYTES, wake_at};
+use super::quiet::{Collected, Digests, Verdict, verdict};
 use super::reviews::{self, REVIEW_ID, Reviews};
 use super::{Delivery, Live, Message, Registration, Timing, Topic, Urgency, WebPush};
 use crate::acp_socket::Sockets;
+use crate::device_sessions::DeviceSessions;
 use crate::devices::{DeviceId, Devices};
 use crate::events::StatusFeed;
 use crate::link::LinkHub;
 use crate::node::SELF_NODE;
+use crate::notification_policy::Completions;
 use caudra_agent::permissions::safe_preview_text;
 
 /// How long the push service keeps a message for a device that is offline.
 pub(super) const KEEP_FOR: Duration = Duration::from_secs(24 * 60 * 60);
-/// Each device gets at most this many pushes in [`RATE_WINDOW`]; the rest
+/// Each device gets at most this many asks in [`RATE_WINDOW`]; the rest
 /// are dropped, as the app shows every session once opened.
-pub(super) const RATE_BURST: usize = 6;
-const RESERVED: usize = 2;
+pub(super) const ASK_BURST: usize = 6;
+/// Each device gets at most this many finished turns, errors and digests
+/// in [`RATE_WINDOW`], counted apart from asks, so they never hold one back.
+pub(super) const ROUTINE_BURST: usize = 4;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// Tries of one push a throttled or failing push service gets.
 const MAX_ATTEMPTS: u32 = 4;
@@ -52,16 +58,26 @@ pub(super) const APP_URL_PREFIX: &str = "caudra://n/";
 pub(super) const SESSION_SEGMENT: &str = "/s/";
 pub(super) const PERMISSION_BODY: &str = "Asks for permission";
 const QUESTION_BODY: &str = "Waits for your answer";
+/// The phone home's label for a session whose plan waits, in `triage.ts`.
+const PLAN_BODY: &str = "Plan ready for review";
 pub(super) const FINISHED_BODY: &str = "Finished its turn";
 const FAILED_BODY: &str = "Stopped with an error";
 pub(super) const REVIEW_BODY: &str = "Waits for your review";
+/// One per device, so a newer digest replaces the one in the shade.
+pub(super) const DIGEST_ID: &str = "digest";
+pub(super) const DIGEST_URL: &str = "/";
+/// How many session titles a digest names before it counts the rest.
+const DIGEST_TITLES: usize = 3;
+const TITLE_SEPARATOR: &str = ", ";
 
 /// What a push tells of a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Alert {
     Permission,
-    /// A question, a form, or a plan to choose.
+    /// A question or a form.
     Question,
+    /// A finished plan waits for the user to build it or change it.
+    Plan,
     Finished,
     Failed,
     /// Something waits in the hub's inbox for the owner's review.
@@ -79,9 +95,8 @@ impl Alert {
         let turn_ended = matches!(before, PaneState::Working | PaneState::Blocked(_));
         match now {
             PaneState::Blocked(Some(BlockKind::Permission)) => Some(Self::Permission),
-            PaneState::Blocked(Some(BlockKind::Question | BlockKind::Plan) | None) => {
-                Some(Self::Question)
-            }
+            PaneState::Blocked(Some(BlockKind::Question) | None) => Some(Self::Question),
+            PaneState::Blocked(Some(BlockKind::Plan)) => Some(Self::Plan),
             PaneState::Done | PaneState::Idle if turn_ended => Some(Self::Finished),
             PaneState::Error if turn_ended => Some(Self::Failed),
             PaneState::Blocked(Some(BlockKind::Auth))
@@ -96,6 +111,7 @@ impl Alert {
         match self {
             Self::Permission => PERMISSION_BODY,
             Self::Question => QUESTION_BODY,
+            Self::Plan => PLAN_BODY,
             Self::Finished => FINISHED_BODY,
             Self::Failed => FAILED_BODY,
             Self::Review => REVIEW_BODY,
@@ -113,36 +129,93 @@ pub(super) struct Payload {
     pub(super) title: String,
     pub(super) body: &'static str,
     pub(super) url: String,
+    /// Shown without sound or a heads-up banner.
+    #[serde(skip_serializing_if = "Not::not")]
+    pub(super) quiet: bool,
 }
 
-/// Lets each device have [`RATE_BURST`] pushes in any [`RATE_WINDOW`].
+/// One alert that sums up the turns a device's digest collected, opening
+/// the app's home.
+#[derive(Serialize)]
+struct DigestPayload {
+    id: &'static str,
+    title: String,
+    body: String,
+    url: &'static str,
+    #[serde(skip_serializing_if = "Not::not")]
+    quiet: bool,
+}
+
+/// Which of a device's two rates a push counts against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Budget {
+    Ask,
+    Routine,
+}
+
+impl Budget {
+    fn of(alert: Alert) -> Self {
+        match alert {
+            Alert::Permission | Alert::Question | Alert::Plan | Alert::Review => Self::Ask,
+            Alert::Finished | Alert::Failed => Self::Routine,
+        }
+    }
+
+    fn burst(self) -> usize {
+        match self {
+            Self::Ask => ASK_BURST,
+            Self::Routine => ROUTINE_BURST,
+        }
+    }
+}
+
+/// Lets each device have [`ASK_BURST`] asks and [`ROUTINE_BURST`] other
+/// pushes in any [`RATE_WINDOW`].
 #[derive(Default)]
 struct RateLimit {
-    sent: HashMap<DeviceId, VecDeque<(Instant, bool)>>,
+    sent: HashMap<(DeviceId, Budget), VecDeque<Instant>>,
 }
 
 impl RateLimit {
-    fn admit(&mut self, device: &DeviceId, now: Instant, routine_phone: bool) -> bool {
-        let sent = self.sent.entry(device.clone()).or_default();
+    fn admit(&mut self, device: &DeviceId, now: Instant, budget: Budget) -> bool {
+        let sent = self.sent.entry((device.clone(), budget)).or_default();
         while sent
             .front()
-            .is_some_and(|&(at, _)| now.duration_since(at) >= RATE_WINDOW)
+            .is_some_and(|&at| now.duration_since(at) >= RATE_WINDOW)
         {
             sent.pop_front();
         }
-        if sent.len() >= RATE_BURST
-            || (routine_phone
-                && sent.iter().filter(|(_, routine)| *routine).count() >= RATE_BURST - RESERVED)
-        {
+        if sent.len() >= budget.burst() {
             return false;
         }
-        sent.push_back((now, routine_phone));
+        sent.push_back(now);
         true
     }
 
     fn forget_all_but(&mut self, devices: &[DeviceId]) {
-        self.sent.retain(|device, _| devices.contains(device));
+        self.sent.retain(|(device, _), _| devices.contains(device));
     }
+}
+
+/// What the notifier keeps between wake-ups of the alerts it sent or holds.
+#[derive(Default)]
+struct Outbox {
+    limit: RateLimit,
+    digests: Digests,
+    pending: Pending,
+}
+
+impl Outbox {
+    fn forget_all_but(&mut self, devices: &[DeviceId]) {
+        self.limit.forget_all_but(devices);
+        self.digests.forget_all_but(devices);
+    }
+}
+
+/// The moment the wall clock reads `at`, or now once it passed.
+fn instant_at(at: Timestamp) -> Instant {
+    Instant::now()
+        + Duration::try_from(at.duration_since(Timestamp::now())).unwrap_or(Duration::ZERO)
 }
 
 /// The wait before try `attempt + 1` when the push service named none.
@@ -156,6 +229,7 @@ pub(crate) struct Notifier {
     pub live: Arc<Live>,
     pub push: Arc<WebPush>,
     pub devices: Arc<Devices>,
+    pub device_sessions: Arc<DeviceSessions>,
     pub sockets: Arc<Sockets>,
     pub feed: StatusFeed,
     pub links: Option<Arc<LinkHub>>,
@@ -328,26 +402,29 @@ impl Notifier {
     /// change.
     async fn run(self: Arc<Self>, stop: CancellationToken) {
         let mut linked = self.linked();
-        let mut limit = RateLimit::default();
         let mut deferred = Deferred::default();
         let mut reviews = Reviews::new(Instant::now());
         let mut inbox = self.links.as_deref().map(LinkHub::inbox_changes);
-        let pending = Pending::default();
+        let mut outbox = Outbox::default();
         loop {
-            let wake = [deferred.expires(), reviews.due()]
-                .into_iter()
-                .flatten()
-                .min();
+            let wake = [
+                deferred.expires(),
+                reviews.due(),
+                outbox.digests.next_due().map(instant_at),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             tokio::select! {
                 () = self.feed.alerted() => {}
                 () = linked_alerts(self.links.as_deref()) => {}
                 () = inbox_changed(&mut inbox) => reviews.changed(Instant::now()),
                 () = wake_at(wake) => {}
+                () = self.device_sessions.notifications_changed() => {}
                 () = stop.cancelled() => break,
             }
             if reviews.due().is_some_and(|due| Instant::now() >= due) {
-                self.read_inbox(&mut reviews, &mut limit, &pending, &stop)
-                    .await;
+                self.read_inbox(&mut reviews, &mut outbox, &stop).await;
             }
             let now = self.linked();
             let mut alerts = Vec::new();
@@ -395,8 +472,9 @@ impl Notifier {
                     .map(|(session, node)| (session, node, Alert::Finished)),
             );
             for (session, node, alert) in alerts {
-                self.alert(session, &node, alert, &mut limit, &pending, &stop);
+                self.alert(session, &node, alert, &mut outbox, &stop);
             }
+            self.send_digests(&mut outbox, &stop);
             linked = now;
         }
     }
@@ -432,8 +510,7 @@ impl Notifier {
     async fn read_inbox(
         self: &Arc<Self>,
         reviews: &mut Reviews,
-        limit: &mut RateLimit,
-        pending: &Pending,
+        outbox: &mut Outbox,
         stop: &CancellationToken,
     ) {
         let read = match self.links.as_deref() {
@@ -447,9 +524,9 @@ impl Notifier {
         let Some(title) = reviews.read(waiting) else {
             return;
         };
-        let recipients = self.recipients(&Subject::Review, Alert::Review, limit, pending, stop);
+        let recipients = self.recipients(&Subject::Review, Alert::Review, outbox, stop);
         match reviews::payload(&title) {
-            Ok(payload) => self.deliver_all(recipients, &payload, Topic::of(REVIEW_ID)),
+            Ok(payload) => self.deliver_all(recipients, &payload, &payload, Topic::of(REVIEW_ID)),
             Err(error) => tracing::error!(%error, "could not encode a review push"),
         }
     }
@@ -460,15 +537,14 @@ impl Notifier {
         session: SessionId,
         node: &str,
         alert: Alert,
-        limit: &mut RateLimit,
-        pending: &Pending,
+        outbox: &mut Outbox,
         stop: &CancellationToken,
     ) {
         let subject = Subject::Session {
             node: node.to_owned(),
             session,
         };
-        let recipients = self.recipients(&subject, alert, limit, pending, stop);
+        let recipients = self.recipients(&subject, alert, outbox, stop);
         if recipients.is_empty() {
             return;
         }
@@ -492,33 +568,45 @@ impl Notifier {
             } else {
                 None
             };
-            match payload(session, &node, &title, alert, detail.as_ref()) {
-                Ok(payload) => {
-                    notifier.deliver_all(recipients, &payload, Topic::of(&session.to_string()));
+            let encode = |quiet| payload(session, &node, &title, alert, detail.as_ref(), quiet);
+            let (loud, quiet) = match (encode(false), encode(true)) {
+                (Ok(loud), Ok(quiet)) => (loud, quiet),
+                (Err(error), _) | (_, Err(error)) => {
+                    tracing::error!(%error, %session, "could not encode a push");
+                    return;
                 }
-                Err(error) => tracing::error!(%error, %session, "could not encode a push"),
-            }
+            };
+            notifier.deliver_all(recipients, &loud, &quiet, Topic::of(&session.to_string()));
         });
     }
 
     /// The subscribed devices that get `alert` of `subject` within their
-    /// rate, each with the delivery that supersedes its older one.
+    /// rate, each with whether it goes without sound and the delivery that
+    /// supersedes its older one. Each device's notification policy sends a
+    /// session's alert, quiet or not, keeps it for a digest, or holds it
+    /// back, before it counts against the device's rate. An inbox review
+    /// comes through as an ask does.
     fn recipients(
         &self,
         subject: &Subject,
         alert: Alert,
-        limit: &mut RateLimit,
-        pending: &Pending,
+        outbox: &mut Outbox,
         stop: &CancellationToken,
-    ) -> Vec<(DeviceId, Registration, PendingDelivery)> {
-        let subscribed = self.devices.push_registrations(Timestamp::now());
-        limit.forget_all_but(
+    ) -> Vec<(DeviceId, Registration, bool, PendingDelivery)> {
+        let wall = Timestamp::now();
+        let subscribed = self.devices.push_registrations(wall);
+        outbox.forget_all_but(
             &subscribed
                 .iter()
                 .map(|(device, _)| device.clone())
                 .collect::<Vec<_>>(),
         );
         let now = Instant::now();
+        let Outbox {
+            limit,
+            digests,
+            pending,
+        } = outbox;
         let follows = |device: &DeviceId| match subject {
             Subject::Session { node, session } => {
                 self.live.receives_end(device, node, *session, now)
@@ -528,40 +616,65 @@ impl Notifier {
         subscribed
             .into_iter()
             .filter(|(device, registration)| registration.receives_alert(self.sockets.device_open(device), alert, || follows(device)))
-            .filter(|(device, registration)| {
-                let admitted = limit.admit(device, now, !registration.browser && matches!(alert, Alert::Finished | Alert::Failed));
+            .filter_map(|(device, registration)| {
+                let Subject::Session { node, session } = subject else {
+                    return Some((device, registration, false));
+                };
+                let (policy, setting) = self.device_sessions.policy(&device, node, *session);
+                match verdict(&policy, setting, alert, wall) {
+                    Verdict::Send { quiet } => Some((device, registration, quiet)),
+                    Verdict::Collect { until } => {
+                        tracing::debug!(%device, %session, ?alert, %until, "kept an alert for the device's digest");
+                        digests.collect(device, Collected { node: node.clone(), session: *session, alert }, wall, until);
+                        None
+                    }
+                    Verdict::Withhold => {
+                        tracing::debug!(%device, %session, ?alert, "held back an alert of a session the device muted or snoozed");
+                        None
+                    }
+                }
+            })
+            .filter(|(device, _, _)| {
+                let admitted = limit.admit(device, now, Budget::of(alert));
                 if !admitted {
                     tracing::debug!(%device, ?subject, ?alert, "dropped a push past the device's rate");
                 }
                 admitted
             })
-            .map(|(device, registration)| {
+            .map(|(device, registration, quiet)| {
                 let key = PendingKey {
                     device: device.clone(),
                     subject: subject.clone(),
                     channel: Channel::Alert,
                 };
-                (device, registration, PendingDelivery::start(pending, key, stop))
+                (device, registration, quiet, PendingDelivery::start(pending, key, stop))
             })
             .collect()
     }
 
-    /// Sends `payload` under `topic` to each of `recipients`.
+    /// Sends `loud` under `topic` to each of `recipients`, or `quiet` at
+    /// normal urgency to one its policy sends without sound.
     fn deliver_all(
         self: &Arc<Self>,
-        recipients: Vec<(DeviceId, Registration, PendingDelivery)>,
-        payload: &[u8],
+        recipients: Vec<(DeviceId, Registration, bool, PendingDelivery)>,
+        loud: &[u8],
+        quiet: &[u8],
         topic: Topic,
     ) {
-        for (device, registration, delivery) in recipients {
+        for (device, registration, silent, delivery) in recipients {
             let notifier = Arc::clone(self);
-            let (payload, topic) = (payload.to_vec(), topic.clone());
+            let payload = if silent { quiet } else { loud }.to_vec();
+            let topic = topic.clone();
             tokio::spawn(async move {
                 let message = Message {
                     payload: &payload,
                     ttl: KEEP_FOR,
                     topic: Some(topic),
-                    urgency: Urgency::High,
+                    urgency: if silent {
+                        Urgency::Normal
+                    } else {
+                        Urgency::High
+                    },
                 };
                 deliver(
                     &notifier.push,
@@ -576,6 +689,151 @@ impl Notifier {
             });
         }
     }
+
+    /// Sends each digest now due to its device, unless the app is open
+    /// there or every session in it was muted or snoozed since. A digest
+    /// counts against the device's rate as a finished turn does. Runs at
+    /// each wake-up, a change of a device's settings among them.
+    fn send_digests(self: &Arc<Self>, outbox: &mut Outbox, stop: &CancellationToken) {
+        let wall = Timestamp::now();
+        let due = outbox.digests.take_due(wall, |device| {
+            self.device_sessions.device_policy(device).quiet_until(wall)
+        });
+        if due.is_empty() {
+            return;
+        }
+        let subscribed = self.devices.push_registrations(wall);
+        let now = Instant::now();
+        for (device, collected) in due {
+            let Some((_, registration)) = subscribed.iter().find(|(id, _)| *id == device) else {
+                continue;
+            };
+            if !registration.receives_alert(
+                self.sockets.device_open(&device),
+                Alert::Finished,
+                || false,
+            ) {
+                continue;
+            }
+            let collected: Vec<Collected> = collected
+                .into_iter()
+                .filter(|collected| {
+                    !self
+                        .device_sessions
+                        .policy(&device, &collected.node, collected.session)
+                        .1
+                        .holds(wall)
+                })
+                .collect();
+            if collected.is_empty() {
+                continue;
+            }
+            if !outbox.limit.admit(&device, now, Budget::Routine) {
+                tracing::debug!(%device, turns = collected.len(), "dropped a digest past the device's rate");
+                continue;
+            }
+            let quiet =
+                self.device_sessions.device_policy(&device).completions == Completions::Silent;
+            let notifier = Arc::clone(self);
+            let registration = registration.clone();
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                let mut titles = Vec::with_capacity(DIGEST_TITLES);
+                for collected in collected.iter().take(DIGEST_TITLES) {
+                    titles.push(
+                        notifier
+                            .live
+                            .title(&collected.node, collected.session)
+                            .await,
+                    );
+                }
+                let payload = match digest_payload(&collected, &titles, quiet) {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        tracing::error!(%error, %device, "could not encode a digest");
+                        return;
+                    }
+                };
+                let message = Message {
+                    payload: &payload,
+                    ttl: KEEP_FOR,
+                    topic: Some(Topic::of(DIGEST_ID)),
+                    urgency: if quiet {
+                        Urgency::Normal
+                    } else {
+                        Urgency::High
+                    },
+                };
+                deliver(
+                    &notifier.push,
+                    &notifier.devices,
+                    &device,
+                    &registration,
+                    &message,
+                    None,
+                    &stop,
+                )
+                .await;
+            });
+        }
+    }
+}
+
+/// How many sessions `count` is, in words.
+fn sessions(count: usize) -> String {
+    match count {
+        1 => "1 session".to_owned(),
+        count => format!("{count} sessions"),
+    }
+}
+
+/// The digest of `collected`, naming the sessions of the first `titles`
+/// and counting the rest.
+fn digest_payload(
+    collected: &[Collected],
+    titles: &[String],
+    quiet: bool,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let failed = collected
+        .iter()
+        .filter(|collected| collected.alert == Alert::Failed)
+        .count();
+    let finished = collected.len() - failed;
+    let title = match (finished, failed) {
+        (finished, 0) => format!("{} finished", sessions(finished)),
+        (0, failed) => format!("{} stopped with an error", sessions(failed)),
+        (finished, failed) => {
+            format!(
+                "{} finished, {failed} stopped with an error",
+                sessions(finished)
+            )
+        }
+    };
+    let mut body = titles
+        .iter()
+        .map(|title| {
+            if safe_preview_text(title) {
+                title.as_str()
+            } else {
+                UNTITLED
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(TITLE_SEPARATOR);
+    if let Some(more) = collected
+        .len()
+        .checked_sub(titles.len())
+        .filter(|more| *more > 0)
+    {
+        body.push_str(&format!(" and {more} more"));
+    }
+    serde_json::to_vec(&DigestPayload {
+        id: DIGEST_ID,
+        title,
+        body: shortened(&body, MAX_TITLE_CHARS),
+        url: DIGEST_URL,
+        quiet,
+    })
 }
 
 /// What the node that holds the session calls it: its title, else its first
@@ -711,13 +969,15 @@ pub(super) fn shortened(title: &str, max_chars: usize) -> String {
         .collect()
 }
 
-/// The JSON a push carries, `title` cut short enough that it fits.
+/// The JSON a push carries, `title` cut short enough that it fits, shown
+/// without sound when `quiet`.
 pub(super) fn payload(
     session: SessionId,
     node: &str,
     title: &str,
     alert: Alert,
     detail: Option<&Value>,
+    quiet: bool,
 ) -> Result<Vec<u8>, serde_json::Error> {
     let mut message = Payload {
         detail: detail.cloned(),
@@ -732,6 +992,7 @@ pub(super) fn payload(
         ),
         body: alert.body(),
         url: format!("{APP_URL_PREFIX}{node}{SESSION_SEGMENT}{session}"),
+        quiet,
     };
     for step in [
         Shrink::Descriptions,
@@ -808,10 +1069,11 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        APP_URL_PREFIX, Alert, Channel, Deferred, FAILED_BODY, FIRST_BACKOFF, KEEP_FOR,
-        MAX_ATTEMPTS, MAX_TITLE_CHARS, PERMISSION_BODY, Pending, PendingDelivery, PendingKey,
-        Progress, RATE_BURST, RATE_WINDOW, RateLimit, SESSION_SEGMENT, Subject, Timing, backoff,
-        deliver, payload,
+        APP_URL_PREFIX, ASK_BURST, Alert, Budget, Channel, Collected, DIGEST_ID, DIGEST_URL,
+        Deferred, FAILED_BODY, FINISHED_BODY, FIRST_BACKOFF, KEEP_FOR, MAX_ATTEMPTS,
+        MAX_TITLE_CHARS, PERMISSION_BODY, PLAN_BODY, Pending, PendingDelivery, PendingKey,
+        Progress, RATE_WINDOW, ROUTINE_BURST, RateLimit, SESSION_SEGMENT, Subject, Timing, backoff,
+        deliver, digest_payload, payload,
     };
     use crate::devices::{DEVICE_LIFETIME, DeviceId};
     use crate::node::SELF_NODE;
@@ -838,6 +1100,7 @@ mod tests {
     const TITLE_FIELD: &str = "title";
     const BODY_FIELD: &str = "body";
     const URL_FIELD: &str = "url";
+    const QUIET_FIELD: &str = "quiet";
     const REPLACEMENT_ENDPOINT: &str = "https://push.example.test/replaced";
     const NO_ATTEMPT: &str = "the first push attempt never arrived";
 
@@ -1021,7 +1284,7 @@ mod tests {
     #[test_case(Some(PaneState::Working), PERMISSION, Some(Alert::Permission) ; "permission_asked")]
     #[test_case(Some(PaneState::Working), QUESTION, Some(Alert::Question) ; "question_asked")]
     #[test_case(Some(PaneState::Working), WAITING, Some(Alert::Question) ; "input_awaited")]
-    #[test_case(Some(PaneState::Working), PLAN, Some(Alert::Question) ; "plan_ready")]
+    #[test_case(Some(PaneState::Working), PLAN, Some(Alert::Plan) ; "plan_ready")]
     #[test_case(Some(PERMISSION), QUESTION, Some(Alert::Question) ; "question_after_permission")]
     #[test_case(Some(PaneState::Working), PaneState::Done, Some(Alert::Finished) ; "turn_finished")]
     #[test_case(Some(QUESTION), PaneState::Done, Some(Alert::Finished) ; "turn_finished_from_a_wait")]
@@ -1167,6 +1430,7 @@ mod tests {
     #[test_case(PaneState::Error, Alert::Failed ; "failed")]
     #[test_case(PERMISSION, Alert::Permission ; "permission")]
     #[test_case(QUESTION, Alert::Question ; "question")]
+    #[test_case(PLAN, Alert::Plan ; "plan")]
     fn alerts_other_than_finished_never_wait(now: PaneState, expected: Alert) {
         let mut deferred = Deferred::default();
 
@@ -1181,42 +1445,39 @@ mod tests {
         assert_eq!(alert, Some(expected));
     }
 
-    #[test_case(RATE_BURST, Duration::ZERO, false ; "burst_spent")]
-    #[test_case(RATE_BURST - 1, Duration::ZERO, true ; "within_burst")]
-    #[test_case(RATE_BURST, RATE_WINDOW, true ; "window_passed")]
-    fn rate_limit_admits(sent: usize, later: Duration, admitted: bool) {
+    #[test_case(Budget::Ask, ASK_BURST, Duration::ZERO, false ; "asks_spent")]
+    #[test_case(Budget::Ask, ASK_BURST - 1, Duration::ZERO, true ; "within_the_asks")]
+    #[test_case(Budget::Routine, ROUTINE_BURST, Duration::ZERO, false ; "routine_spent")]
+    #[test_case(Budget::Ask, ASK_BURST, RATE_WINDOW, true ; "window_passed")]
+    fn rate_limit_admits(budget: Budget, sent: usize, later: Duration, admitted: bool) {
         let mut limit = RateLimit::default();
         let start = Instant::now();
         for _ in 0..sent {
-            assert!(limit.admit(&device(ONE_DEVICE), start, false));
+            assert!(limit.admit(&device(ONE_DEVICE), start, budget));
         }
 
         assert_eq!(
-            limit.admit(&device(ONE_DEVICE), start + later, false),
+            limit.admit(&device(ONE_DEVICE), start + later, budget),
             admitted
         );
-        assert!(limit.admit(&device(OTHER_DEVICE), start + later, false));
+        assert!(limit.admit(&device(OTHER_DEVICE), start + later, budget));
     }
 
-    #[test_case([true,true,true,true,false,false]; "completions_before_asks")]
-    #[test_case([false,false,true,true,true,true]; "asks_before_completions")]
-    #[test_case([false; RATE_BURST]; "six_browser_completions")]
-    fn routine_and_total_have_separate_limits(order: [bool; RATE_BURST]) {
+    #[test]
+    fn completions_never_hold_back_an_ask() {
         let mut limit = RateLimit::default();
         let now = Instant::now();
         let device = device(ONE_DEVICE);
-        for routine in order {
-            assert!(limit.admit(&device, now, routine));
-            if limit.sent[&device]
-                .iter()
-                .filter(|(_, routine)| *routine)
-                .count()
-                == RATE_BURST - super::RESERVED
-            {
-                assert!(!limit.admit(&device, now, true));
+        let mut asks = 0;
+        for _ in 0..ASK_BURST {
+            for _ in 0..ROUTINE_BURST {
+                limit.admit(&device, now, Budget::Routine);
             }
+            asks += usize::from(limit.admit(&device, now, Budget::of(Alert::Permission)));
         }
-        assert!(!limit.admit(&device, now, false));
+
+        assert_eq!(asks, ASK_BURST);
+        assert!(!limit.admit(&device, now, Budget::Routine));
     }
 
     #[test_case(32; "four_byte_text_fits")]
@@ -1230,6 +1491,7 @@ mod tests {
             &text,
             Alert::Question,
             Some(&detail),
+            false,
         )
         .unwrap();
         assert!(sent.len() <= crate::push::live::LIVE_BUDGET_BYTES);
@@ -1245,13 +1507,16 @@ mod tests {
         assert_eq!(backoff(attempt), expected);
     }
 
-    #[test_case(Alert::Permission, PERMISSION_BODY ; "permission")]
-    #[test_case(Alert::Failed, FAILED_BODY ; "failure")]
-    fn payload_names_the_session(alert: Alert, body: &str) {
+    #[test_case(Alert::Permission, PERMISSION_BODY, false ; "permission")]
+    #[test_case(Alert::Plan, PLAN_BODY, false ; "plan")]
+    #[test_case(Alert::Failed, FAILED_BODY, false ; "failure")]
+    #[test_case(Alert::Finished, FINISHED_BODY, true ; "quiet_finish")]
+    fn payload_names_the_session(alert: Alert, body: &str, quiet: bool) {
         let session = SessionId::generate();
 
         let sent: Value =
-            serde_json::from_slice(&payload(session, NODE, TITLE, alert, None).unwrap()).unwrap();
+            serde_json::from_slice(&payload(session, NODE, TITLE, alert, None, quiet).unwrap())
+                .unwrap();
 
         assert_eq!(sent[ID_FIELD], session.to_string());
         assert_eq!(sent[TITLE_FIELD], TITLE);
@@ -1260,13 +1525,46 @@ mod tests {
             sent[URL_FIELD],
             format!("{APP_URL_PREFIX}{NODE}{SESSION_SEGMENT}{session}")
         );
+        assert_eq!(sent.get(QUIET_FIELD).is_some(), quiet);
+    }
+
+    #[test_case(&[Alert::Finished], 1, "1 session finished", "t0" ; "one_finished")]
+    #[test_case(&[Alert::Finished, Alert::Failed, Alert::Finished, Alert::Finished], 3, "3 sessions finished, 1 stopped with an error", "t0, t1, t2 and 1 more" ; "four_with_a_failure")]
+    #[test_case(&[Alert::Failed, Alert::Failed], 2, "2 sessions stopped with an error", "t0, t1" ; "only_failures")]
+    fn digest_sums_up_the_collected_turns(alerts: &[Alert], named: usize, title: &str, body: &str) {
+        let collected: Vec<Collected> = alerts
+            .iter()
+            .map(|&alert| Collected {
+                node: NODE.to_owned(),
+                session: SessionId::generate(),
+                alert,
+            })
+            .collect();
+        let titles: Vec<String> = (0..named).map(|index| format!("t{index}")).collect();
+
+        let sent: Value =
+            serde_json::from_slice(&digest_payload(&collected, &titles, true).unwrap()).unwrap();
+
+        assert_eq!(sent[ID_FIELD], DIGEST_ID);
+        assert_eq!(sent[TITLE_FIELD], title);
+        assert_eq!(sent[BODY_FIELD], body);
+        assert_eq!(sent[URL_FIELD], DIGEST_URL);
+        assert_eq!(sent[QUIET_FIELD], true);
     }
 
     #[test]
     fn payload_cuts_a_long_title_to_fit_the_app() {
         let title: String = iter::repeat_n(LONG_TITLE_CHAR, LONG_TITLE_CHARS).collect();
 
-        let sent = payload(SessionId::generate(), NODE, &title, Alert::Finished, None).unwrap();
+        let sent = payload(
+            SessionId::generate(),
+            NODE,
+            &title,
+            Alert::Finished,
+            None,
+            false,
+        )
+        .unwrap();
 
         let read: Value = serde_json::from_slice(&sent).unwrap();
         assert!(sent.len() <= MAX_APP_PAYLOAD_BYTES, "{}", sent.len());

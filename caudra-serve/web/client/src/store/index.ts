@@ -23,6 +23,7 @@ import { createInboxSlice, type InboxState } from "@/store/inbox"
 import { createIntegrationsSlice, type IntegrationsState } from "@/store/integrations"
 import { createIntelSlice, type IntelState } from "@/store/intel"
 import { createNodesSlice, type NodesState } from "@/store/nodes"
+import { createNotificationsSlice, type NotificationsState } from "@/store/notifications"
 import { createOfflineSlice, type OfflineState } from "@/store/offline"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
 import { createReviewSlice, type ReviewState } from "@/store/review"
@@ -49,6 +50,7 @@ export * from "@/store/devices"
 export * from "@/store/docs"
 export * from "@/store/inbox"
 export * from "@/store/nodes"
+export * from "@/store/notifications"
 export * from "@/store/offline"
 export * from "@/store/projects"
 export * from "@/store/seen"
@@ -85,6 +87,7 @@ export type AppState = ShellState &
   IntelState &
   DocsState &
   NodesState &
+  NotificationsState &
   OfflineState &
   WebhooksState &
   WatchState &
@@ -143,6 +146,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createIntegrationsSlice(deps.fetch, deps.storage)(...slice),
     ...createIntelSlice(deps.storage)(...slice),
     ...createNodesSlice(deps.fetch, deps.storage)(...slice),
+    ...createNotificationsSlice(deps.fetch, deps.storage, notify)(...slice),
     ...createOfflineSlice(deps.snapshotCache)(...slice),
     ...createWebhooksSlice(deps.fetch, deps.storage)(...slice),
     ...createInboxSlice(deps.fetch, deps.storage)(...slice),

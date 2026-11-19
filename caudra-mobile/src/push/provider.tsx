@@ -9,7 +9,7 @@ import type { Send } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import { pushTarget } from "@/push/route"
 import type { AppStore } from "@/store"
-import { pushHref, SETTINGS_ROUTE } from "~/navigation/routes"
+import { HOME_ROUTE, pushHref, SETTINGS_ROUTE } from "~/navigation/routes"
 import { apnsEnvironment, apnsSubscriber } from "~/push/apns"
 import { createLive, within, type Live } from "~/push/live"
 import { createRegistration, VAPID_PATH, type Registration, type RegistrationDeps } from "~/push/registration"
@@ -29,6 +29,8 @@ const EXPLAIN_BODY = Platform.select({
   default: "Caudra can notify you when a session needs an answer or finishes while you are away. Android will ask for permission, then may ask you to choose a push service. Notification content is encrypted before it leaves your server.",
 })
 const ONLINE = "online"
+/** Pages a notification may open besides a chat: the home for a digest, the settings for a test. */
+const PAGES = [HOME_ROUTE, SETTINGS_ROUTE] as const
 const CONTINUE = "Continue"
 const NOT_NOW = "Not now"
 
@@ -275,10 +277,11 @@ export function PushProvider({ manager, registry, show, shown, children }: { man
     if (!opened || !navigation?.key) return
     if (!servers.some(({ id }) => id === opened.instance)) { setOpened(null); return }
     const target = pushTarget(opened.path)
-    if (!target && opened.path !== SETTINGS_ROUTE) { setOpened(null); return }
+    const page = target ? pushHref(target) : PAGES.find((path) => path === opened.path)
+    if (page === undefined) { setOpened(null); return }
     if (activeId !== opened.instance) { show(opened.instance); return }
     setOpened(null)
-    router.navigate(pushHref(target))
+    router.navigate(page)
   }, [opened, navigation?.key, activeId, servers, show])
 
   async function answer(enabled: boolean) {

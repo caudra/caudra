@@ -3,6 +3,7 @@ import { chatOpenFor, useApp } from "@/store"
 import { BackgroundSheet } from "~/chat/background-sheet"
 import { ChildSheet } from "~/chat/child-sheet"
 import { PromptSheet } from "~/chat/prompt-sheet"
+import { SessionNotificationsSheet } from "~/push/session-notifications"
 import { SessionControlsSheet } from "~/chat/session-controls"
 import type { ChatSheet } from "~/chat/sheets"
 import { TodoSheet } from "~/chat/todo-sheet"
@@ -14,6 +15,8 @@ export function ChatSheets({ sessionId, sheet, open, close }: { sessionId: strin
   switch (sheet?.kind) {
     case "controls":
       return <SessionControlsSheet sessionId={sessionId} open={open} onClose={close} />
+    case "notifications":
+      return <SessionNotificationsSheet sessionId={sessionId} onClose={close} />
     case "background":
       return <BackgroundSheet sessionId={sessionId} open={open} onClose={close} />
     case "todos":

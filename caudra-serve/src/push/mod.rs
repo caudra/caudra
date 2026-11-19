@@ -9,6 +9,7 @@ mod encryption;
 mod endpoint;
 mod follows;
 mod live;
+mod quiet;
 mod reviews;
 #[cfg(test)]
 mod service_tests;

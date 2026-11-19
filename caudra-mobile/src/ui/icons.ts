@@ -1,8 +1,10 @@
 // Use the same glyph as the web for the same action.
 import ActivityIcon from "lucide-react-native/icons/activity"
+import AlarmClockIcon from "lucide-react-native/icons/alarm-clock"
 import ArchiveIcon from "lucide-react-native/icons/archive"
 import ArrowUpIcon from "lucide-react-native/icons/arrow-up"
 import BellIcon from "lucide-react-native/icons/bell"
+import BellOffIcon from "lucide-react-native/icons/bell-off"
 import BookMarkedIcon from "lucide-react-native/icons/book-bookmark"
 import BookOpenIcon from "lucide-react-native/icons/book-open"
 import BotIcon from "lucide-react-native/icons/bot"
@@ -45,6 +47,7 @@ import MessageCircleQuestionIcon from "lucide-react-native/icons/message-circle-
 import MessageSquareIcon from "lucide-react-native/icons/message-square"
 import MessageSquarePlusIcon from "lucide-react-native/icons/message-square-plus"
 import MonitorIcon from "lucide-react-native/icons/monitor"
+import MoonIcon from "lucide-react-native/icons/moon"
 import NotebookPenIcon from "lucide-react-native/icons/notebook-pen"
 import PaperclipIcon from "lucide-react-native/icons/paperclip"
 import PencilIcon from "lucide-react-native/icons/pencil"
@@ -112,6 +115,9 @@ export const icons = {
   sendTest: SendIcon,
   external: ExternalLinkIcon,
   notifications: BellIcon,
+  mute: BellOffIcon,
+  snooze: AlarmClockIcon,
+  quietHours: MoonIcon,
   previous: ChevronLeftIcon,
   forward: ChevronRightIcon,
   note: NotebookPenIcon,

@@ -37,6 +37,7 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Fingerprint, Principal, SHA256_BYTES};
+use crate::device_sessions::forget_signed_out;
 #[cfg(unix)]
 use crate::instance::{MODE_BITS, OTHERS_ACCESS, open_private_directory};
 use crate::lifetime::Lifetime;
@@ -985,7 +986,13 @@ pub(crate) async fn sign_out(
     let Ok(id) = DeviceId::try_from(id) else {
         return Ok(StatusCode::NOT_FOUND);
     };
-    if !signing_out(&lifetime, move || state.auth.devices().sign_out(&id)).await? {
+    if !signing_out(&lifetime, move || {
+        let signed_out = state.auth.devices().sign_out(&id);
+        forget_signed_out(&state);
+        signed_out
+    })
+    .await?
+    {
         return Ok(StatusCode::NOT_FOUND);
     }
     tracing::info!("signed out a device");
@@ -996,7 +1003,12 @@ pub(crate) async fn sign_out_all(
     State(state): State<Arc<AppState>>,
     Extension(lifetime): Extension<Lifetime>,
 ) -> Result<StatusCode, (StatusCode, &'static str)> {
-    signing_out(&lifetime, move || state.auth.sign_out_all()).await?;
+    signing_out(&lifetime, move || {
+        let signed_out = state.auth.sign_out_all();
+        forget_signed_out(&state);
+        signed_out
+    })
+    .await?;
     tracing::info!("signed out every device");
     Ok(StatusCode::NO_CONTENT)
 }

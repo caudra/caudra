@@ -39,6 +39,11 @@ class AnswerTest {
     assertEquals("This request changed or ended. Open the session to answer it.", answerResult(409))
   }
 
+  @Test fun planAlertOnlyOpensTheSession() {
+    val detail = alertDetail(JSONObject("""{"title":"Refactor","body":"Plan ready for review","url":"caudra://n/self/s/s"}"""))
+    assertEquals(AlertDetail("Plan ready for review"), detail)
+  }
+
   @Test fun fourOptionsOfferNoPartialSetOfButtons() {
     val detail = alertDetail(JSONObject("""{"question":{"text":"Where?","request":"r","select":true,"options":[{"label":"A"},{"label":"B"},{"label":"C"},{"label":"D"}]}}"""))
     assertTrue(detail.actions.isEmpty())

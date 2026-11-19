@@ -53,6 +53,7 @@ use crate::mail_ingress::{self, MailIngress};
 use crate::mail_stream;
 use crate::mail_tokens;
 use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
+use crate::notification_policy;
 use crate::pairing::{self, DEVICE_INVITATIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
@@ -156,7 +157,7 @@ pub(crate) struct AppState {
     pub accounts: Arc<Accounts>,
     /// What proves this server to a paired phone, or why it has no key.
     pub pairing: Result<PairingKey, PairingUnavailable>,
-    pub device_sessions: DeviceSessions,
+    pub device_sessions: Arc<DeviceSessions>,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -189,6 +190,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(commissions::routes())
         .merge(push::routes())
         .merge(device_sessions::routes())
+        .merge(notification_policy::routes())
         .merge(addresses::routes())
         .merge(accounts::routes())
         .merge(command_line)

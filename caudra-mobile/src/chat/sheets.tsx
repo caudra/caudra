@@ -2,12 +2,14 @@ import { createContext } from "react"
 
 import type { Task } from "@/orchestration/model"
 
-/** A sheet over the chat: its controls, its background work, its todo list,
- * one child's conversation, or the actions of one prompt. A child opened from
- * the task list carries its listed `task`, which stands in for a row the
- * session never drew, as for a child in the background. */
+/** A sheet over the chat: its controls, its notifications, its background
+ * work, its todo list, one child's conversation, or the actions of one
+ * prompt. A child opened from the task list carries its listed `task`, which
+ * stands in for a row the session never drew, as for a child in the
+ * background. */
 export type ChatSheet =
   | { kind: "controls" }
+  | { kind: "notifications" }
   | { kind: "background" }
   | { kind: "todos" }
   | { kind: "child"; subagentId: string; task?: Task }

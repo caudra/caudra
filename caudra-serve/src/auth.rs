@@ -965,6 +965,7 @@ pub(crate) mod tests {
         REVIEWS_PATH, STATE_PATH, THREADS_PATH, UPDATE_BRANCH_PATH, VIEWED_PATH,
     };
     use crate::interfaces::pair_interfaces;
+    use crate::notification_policy::{NOTIFICATIONS_PATH, SESSION_NOTIFICATIONS_PATH};
     use crate::projects::{
         self, PROJECT_PATH, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH,
     };
@@ -1013,7 +1014,7 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 74] = [
+    const HUB_ROUTES: [(Method, &str); 77] = [
         (Method::GET, ACCOUNTS_PATH),
         (Method::POST, ACCOUNTS_REFRESH_PATH),
         (Method::GET, ADDRESSES_PATH),
@@ -1028,6 +1029,9 @@ pub(crate) mod tests {
         (Method::DELETE, FOLLOW_PATH),
         (Method::GET, SEEN_PATH),
         (Method::PUT, LOOK_PATH),
+        (Method::GET, NOTIFICATIONS_PATH),
+        (Method::PUT, NOTIFICATIONS_PATH),
+        (Method::PUT, SESSION_NOTIFICATIONS_PATH),
         (Method::GET, CONNECT_PATH),
         (Method::POST, CONNECT_PATH),
         (Method::DELETE, CONNECT_PATH),

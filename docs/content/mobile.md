@@ -50,7 +50,7 @@ If the secure connection fails after you turn on Connect, allow a few minutes fo
 - **Chat.** Replies, reasoning, and tool cards stream as they run. Code blocks show syntax colors for supported languages. Permission requests and questions open as sheets. While a turn runs, **Stop** ends it. **Next** sends a follow-up after the turn ends, and **Guide** adds it to the running turn before the next model request.
 - **Prompt queue.** Waiting prompts show above the message box under **Guide** and **Up next**. A prompt's menu moves it up or down, moves it to the other list, or deletes it.
 - **Prompt actions.** Touch and hold one of your prompts to edit it, retry it, fork the session before it, or revert the session to before it. **Edit** removes the prompt and everything after it, then puts the prompt in the message box in place of your draft. **Revert** asks whether to restore the conversation, the files, or both. **Undo the last revert** reverses it until another prompt starts. The sheet lists only the actions the session supports.
-- **Controls.** The **Controls** button in the chat's header renames the session and opens its todo list, its background work, and its latest prompts. It also offers **Undo the last revert**.
+- **Controls.** The **Controls** button in the chat's header renames the session, [silences its notifications](#snooze-mute-and-quiet-hours), and opens its todo list, its background work, and its latest prompts. It also offers **Undo the last revert**.
 - **Background work.** **Tasks** lists the session's subagents and shells, each with its latest report and a button that stops it while it runs. Workflow runs offer **Cancel**, **Resume**, and, once they finish, **Acknowledge**. Arm or disarm each automation, or pause and resume them all.
 - **Subagents.** Tap a subagent's row in the chat, or **Open conversation** in **Tasks**, to read its conversation. While it runs, **Send guidance** queues a message for that subagent alone, and **Replace…** stops its turn and starts a new one with your message. The conversation lists guidance that waits and says when the subagent takes it. **Stop subagent** ends it, and **Main** returns to the session.
 - **Composer.** Type `/` for commands or `@` to mention a file or session. Attach a file, choose a photo, or take one with the camera.
@@ -112,6 +112,7 @@ The server sends a notification when a session it runs, or a session of a [linke
 
 - Asks for permission
 - Waits for your answer
+- Has a plan ready for review
 - Finishes its turn
 - Stops with an error
 
@@ -125,9 +126,23 @@ On Android 11 and later, the public lock screen alert shows the session title an
 
 The approval sheet shows the asking agent, permission scopes and tool input. To remember a decision, choose its lifetime and confirm. When the phone cannot show the scope, deny the call or review it on the computer. Answers do not wait in the offline queue.
 
-A device gets at most 6 alerts a minute. On phones, at most 4 can be completion or error alerts. When the push service answers that it is busy or failing, the server tries up to 4 times, waiting 5, 10, and then 20 seconds between tries, or as long as the push service asks, up to 1 hour. The push service keeps an undelivered alert for 1 day. A newer alert for the same session replaces one the phone has not received yet.
+A device gets at most 6 permission requests, questions, and plans a minute, and at most 4 finished turns, errors, and summaries. The two counts are separate, so finished turns never hold back a request. When the push service answers that it is busy or failing, the server tries up to 4 times, waiting 5, 10, and then 20 seconds between tries, or as long as the push service asks, up to 1 hour. The push service keeps an undelivered alert for 1 day. A newer alert for the same session replaces one the phone has not received yet.
 
 **Devices** shows which push service a phone uses, such as `Notifications through ntfy.sh`. Signing a phone out deletes its subscription. When the push service answers that the subscription is gone, the server deletes it too.
+
+### Snooze, mute, and quiet hours
+
+To silence one session, tap **Controls** in its chat's header, then **Notifications**. Snooze its alerts for 1 hour or until 8:00 the next morning, or mute them until you turn them back on. Each change offers **Undo**. A snoozed or muted session sends no alerts, including permission requests and questions. It stays on the home screen with a muted bell icon. Alerts held back during a snooze or mute are not sent when it ends, but a session that waits for you still shows under **Needs you**.
+
+Under each server in **Settings**, set **Quiet hours**, such as 22:00 to 07:00. During quiet hours, only permission requests, questions, and plans ready for review come through. Finished turns and errors wait, and arrive as one summary alert when quiet hours end. Quiet hours follow the phone's time zone. When you travel, the app moves them to the new zone the next time it connects.
+
+**Finished turns** picks how the phone shows a session that finishes its turn:
+
+- **With sound** alerts like any other notification.
+- **Silently** puts the alert in the notification shade without sound or a banner. On Android, it uses the **Quiet session updates** channel. The iOS app does not offer it yet.
+- **In one summary** collects every turn that finishes in the 15 minutes after the first, then sends one alert such as **3 sessions finished**. Tap it to open the home screen.
+
+Outside quiet hours, an error alerts with sound whichever you pick. The server skips a summary while the app is open, and forgets the turns it collected for one when it restarts. Each device keeps its own settings on the server, and signing the phone out deletes them at once.
 
 ### Live progress on Android
 

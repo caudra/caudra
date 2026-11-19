@@ -5,6 +5,7 @@ import { router, Stack } from "expo-router"
 import { useStore } from "zustand"
 
 import { errorMessage } from "@/lib/error-message"
+import { NotificationPolicySettings } from "~/push/policy-settings"
 import { usePush } from "~/push/provider"
 import type { PushStatus } from "~/push/registration"
 import type { PromotionStatus } from "../../modules/push"
@@ -63,7 +64,8 @@ function serviceText(name: string, embedded: boolean): string {
 
 function ServerSettings({ server }: { server: ServerRecord }) {
   const { signOut, connectionFor } = useServers()
-  const reached = useReached(connectionFor(server.id))
+  const connection = connectionFor(server.id)
+  const reached = useReached(connection)
   const manager = usePush()
   const allowed = useStore(manager.device, (device) => device.allowed)
   const registration = manager.registration(server.id)
@@ -127,6 +129,7 @@ function ServerSettings({ server }: { server: ServerRecord }) {
         <Text className="text-muted-foreground">{DELIVERY_DETAIL}</Text>
         {error && <Text className="text-destructive">{error}</Text>}
       </>}
+      {SUPPORTED && connection && <NotificationPolicySettings store={connection.store} />}
       <Pressable testID={`settings-sign-out-${server.id}`} onPress={() => confirmSignOut(server.name, () => signOut(server.id))}>
         <Text className="text-destructive">{SIGN_OUT}</Text>
       </Pressable>

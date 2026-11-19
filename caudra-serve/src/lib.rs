@@ -32,6 +32,7 @@ pub mod mail_stream;
 pub mod mail_tokens;
 mod media;
 mod node;
+mod notification_policy;
 mod pairing;
 #[cfg(not(feature = "web-ui"))]
 mod placeholder;
@@ -693,6 +694,9 @@ impl Server {
             Timing::STANDARD,
             Timestamp::now,
         ));
+        let device_sessions = Arc::new(DeviceSessions::load(
+            &state_dir.persistent_path().join(SERVE_DIRECTORY),
+        ));
         let (serving, signals, events) = {
             let _context = runtime.enter();
             let events = EventHub::start(
@@ -711,6 +715,7 @@ impl Server {
                     live: Arc::clone(&live),
                     push: Arc::clone(push),
                     devices: Arc::clone(auth.devices()),
+                    device_sessions: Arc::clone(&device_sessions),
                     sockets: Arc::clone(&sockets),
                     feed: status.clone(),
                     links: links.as_ref().ok().cloned(),
@@ -797,9 +802,7 @@ impl Server {
             live,
             accounts,
             pairing,
-            device_sessions: DeviceSessions::load(
-                &state_dir.persistent_path().join(SERVE_DIRECTORY),
-            ),
+            device_sessions,
         });
         connect.serve(router.clone(), stop.clone(), runtime.handle().clone());
         if let Some(instance) = &serving.claim {

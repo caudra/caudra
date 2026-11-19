@@ -11,8 +11,10 @@ import { nodeLabel, projectsOf, useApp, type AppState } from "@/store"
 import { chatHref } from "~/navigation/routes"
 import { receiptHref } from "~/receipt/link"
 import { RECEIPT_LABEL } from "@/receipt/review"
+import { useSilence } from "~/push/session-notifications"
 import { SessionGlyph } from "~/sessions/session-glyph"
 import { SwipeRow } from "~/sessions/swipe-row"
+import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
 
 export const ARCHIVE = "Archive"
@@ -31,9 +33,9 @@ export function placeLine(state: AppState, session: ListedSession): string {
   return node === SELF_NODE ? place : `${place}${PLACE_SEPARATOR}${nodeLabel(state, node)}`
 }
 
-/** One session in the home list: its title, what it waits on and for how
- * long, what it last came to, and where it works. A swipe archives or pins it,
- * each with an Undo. */
+/** One session in the home list: its title, whether its notifications are
+ * muted or snoozed, what it waits on and for how long, what it last came to,
+ * and where it works. A swipe archives or pins it, each with an Undo. */
 export function SessionRow({ session }: { session: ListedSession }) {
   const title = sessionLabel(session, useApp((state) => state.sessions[session.id]?.title))
   const pill = useApp((state) => sessionAttention(state, session.id))
@@ -41,6 +43,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
   const heard = useApp((state) => state.heardWaiting[session.id])
   const place = useApp((state) => placeLine(state, session))
   const changeSession = useApp((state) => state.changeSession)
+  const silence = useSilence(session.id)
   const waiting = needsUser(pill)
   const finished = useApp(state => finishedSinceLooked(session, pill, state.looked)) || (pill === null && !!session.lastReply)
   const since = waiting ? waitingSince(session, heard) : null
@@ -72,6 +75,11 @@ export function SessionRow({ session }: { session: ListedSession }) {
           <Text numberOfLines={1} className="flex-1 text-base text-foreground">
             {title}
           </Text>
+          {silence !== null && (
+            <View testID={`silenced-${session.id}`} accessible accessibilityLabel={silence}>
+              <Icon icon={icons.mute} size="sm" className="text-muted-foreground" />
+            </View>
+          )}
           {pill !== null && (
             <Text className={`rounded-md px-2 py-0.5 text-xs ${waiting ? "bg-destructive text-white" : "bg-muted text-muted-foreground"}`}>
               {ATTENTION_LABELS[pill]}

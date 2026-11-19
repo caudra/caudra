@@ -15,6 +15,7 @@ import { RENAME_SESSION, SAVE_LABEL, SESSION_RENAMED, SESSION_TITLE_LABEL } from
 import { chatOpenFor, controlsOf, sessionFeatures, StoreContext, useApp } from "@/store"
 import { BottomSheet, Buttons, SaidLine, SheetButton } from "~/asks/controls"
 import type { ChatSheet } from "~/chat/sheets"
+import { SESSION_NOTIFICATIONS, useSilence } from "~/push/session-notifications"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
 
@@ -78,9 +79,10 @@ function Rename({ listed }: { listed: ListedSession }) {
   )
 }
 
-/** The session's own controls on a phone: its name, its todo list, its
- * background work, its latest prompts to edit, retry, fork or revert to, and
- * the undo of a revert. Each shows only where the session offers it. */
+/** The session's own controls on a phone: its name, its notifications, its
+ * todo list, its background work, its latest prompts to edit, retry, fork or
+ * revert to, and the undo of a revert. Each but the notifications shows only
+ * where the session offers it. */
 export function SessionControlsSheet({ sessionId, open, onClose }: { sessionId: string; open: (sheet: ChatSheet) => void; onClose: () => void }) {
   const store = useContext(StoreContext)!
   const session = useApp((state) => state.sessions[sessionId])
@@ -88,6 +90,7 @@ export function SessionControlsSheet({ sessionId, open, onClose }: { sessionId: 
   const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
   const pendingRevert = useApp((state) => controlsOf(state, sessionId).pendingRevert)
   const listing = useApp((state) => state.known[sessionId])
+  const silence = useSilence(sessionId)
   const { said, pending, run } = useControl()
   if (session === undefined) return null
   const has = (feature: string) => features.includes(feature)
@@ -101,6 +104,7 @@ export function SessionControlsSheet({ sessionId, open, onClose }: { sessionId: 
         <Text accessibilityRole="header" className="text-base font-semibold text-foreground">{SESSION_CONTROLS}</Text>
       </View>
       {listing !== undefined && <Rename key={listing.id} listed={listing} />}
+      <SheetRow testID="open-notifications" icon={silence === null ? icons.notifications : icons.mute} label={silence === null ? SESSION_NOTIFICATIONS : `${SESSION_NOTIFICATIONS}: ${silence}`} onPress={() => open({ kind: "notifications" })} />
       {todos.length > 0 && <SheetRow testID="open-todos" icon={icons.todos} label={panelTitle(todos, null)} onPress={() => open({ kind: "todos" })} />}
       {BACKGROUND_FEATURES.some(has) && <SheetRow testID="open-background" icon={icons.background} label={TASKS_LABEL} onPress={() => open({ kind: "background" })} />}
       {listed.length > 0 && (

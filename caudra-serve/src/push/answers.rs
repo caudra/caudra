@@ -127,7 +127,7 @@ impl MobileSession {
                 }
                 Some(json!({"finished": finished}))
             }
-            Alert::Failed | Alert::Review => None,
+            Alert::Plan | Alert::Failed | Alert::Review => None,
         }
     }
 
@@ -221,6 +221,7 @@ mod tests {
             &text,
             Alert::Question,
             Some(&detail),
+            false,
         )
         .unwrap();
         assert!(bytes.len() <= LIVE_BUDGET_BYTES);
@@ -292,6 +293,23 @@ mod tests {
         let phone = question_session(q);
         assert!(phone.detail(Alert::Question, |_| None).is_none());
         assert!(!offers_options(phone.question.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn a_plan_alert_never_answers_a_waiting_question() {
+        let phone = question_session(AskedQuestion {
+            question: "Where?".into(),
+            options: vec![
+                QuestionOption {
+                    label: "Here".into(),
+                    description: String::new()
+                };
+                ACTIONS
+            ],
+            ..Default::default()
+        });
+        assert!(offers_options(phone.question.as_ref().unwrap()));
+        assert!(phone.detail(Alert::Plan, |_| None).is_none());
     }
 
     #[test_case('\u{061c}')]

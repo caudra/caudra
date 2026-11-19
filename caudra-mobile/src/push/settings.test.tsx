@@ -25,7 +25,7 @@ jest.mock("../../modules/push", () => ({
     takeOpenedNotification: () => null,
   },
 }))
-const mockStore = createStore(() => ({ connection: "online" }))
+const mockStore = createStore(() => ({ connection: "online", notifications: null, refreshNotifications: async () => undefined }))
 jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: mockRegistry, connectionFor: () => ({store: mockStore}), signOut: jest.fn() }) }))
 
 function memoryStorage(): TokenStorage {

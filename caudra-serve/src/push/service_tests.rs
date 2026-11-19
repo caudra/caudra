@@ -49,11 +49,13 @@ use super::encryption::{AUTH_BYTES, PUBLIC_KEY_BYTES};
 use super::follows::{FollowKey, MAX_FOLLOWS, Timing};
 use super::live::{LIVE_KIND, LIVE_TTL, topic};
 use super::triggers::{
-    APP_URL_PREFIX, FINISHED_BODY, KEEP_FOR, PERMISSION_BODY, RATE_BURST, SESSION_SEGMENT, UNTITLED,
+    APP_URL_PREFIX, ASK_BURST, FINISHED_BODY, KEEP_FOR, PERMISSION_BODY, ROUTINE_BURST,
+    SESSION_SEGMENT, UNTITLED,
 };
 use super::vapid::KEY_DIRECTORY;
 use super::{
-    AES128GCM, Live, LiveNotifier, Registration, TOPIC, TTL, Topic, URGENCY, URGENCY_HIGH, WebPush,
+    AES128GCM, Live, LiveNotifier, Registration, TOPIC, TTL, Topic, URGENCY, URGENCY_HIGH,
+    URGENCY_NORMAL, WebPush,
 };
 use crate::Access;
 use crate::connect::provider;
@@ -61,6 +63,7 @@ use crate::devices::{DEVICES_PATH, DeviceId};
 use crate::events::{Activity, StatusFeed};
 use crate::instance::SERVE_DIRECTORY;
 use crate::node::SELF_NODE;
+use crate::notification_policy::{NOTIFICATIONS_PATH, SESSION_NOTIFICATIONS_PATH};
 use crate::test_server::{TestServer, no_status};
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -125,6 +128,22 @@ const NOW_SECONDS: i64 = 1_795_000_000;
 const NOW_MILLIS: u64 = 1_795_000_000_000;
 const TODO_TEXT: &str = "step";
 const TODOS: usize = 3;
+const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
+const SECONDS_PER_MINUTE: i64 = 60;
+const MINUTES_PER_DAY: i64 = 24 * 60;
+const QUIET_MARGIN_MINUTES: i64 = 60;
+const SNOOZE_MILLIS: i64 = 60 * 60 * 1000;
+const START_FIELD: &str = "start";
+const END_FIELD: &str = "end";
+const TIME_ZONE_FIELD: &str = "time_zone";
+const UTC: &str = "UTC";
+const QUIET_HOURS_FIELD: &str = "quiet_hours";
+const COMPLETIONS_FIELD: &str = "completions";
+const DIGEST: &str = "digest";
+const SILENT: &str = "silent";
+const MUTED_FIELD: &str = "muted";
+const SNOOZED_UNTIL_FIELD: &str = "snoozed_until";
+const QUIET_FIELD: &str = "quiet";
 /// Every change is sent at once, and a turn ends soon after it rests.
 const FAST: Timing = Timing {
     spacing: Duration::ZERO,
@@ -783,7 +802,7 @@ fn live_pushes_leave_the_alert_budget_alone() {
         .unwrap();
     }
 
-    for shells in 1..=RATE_BURST + 1 {
+    for shells in 1..=ASK_BURST + 1 {
         for session in sessions {
             doing(&status, session, PaneState::Working, shells, 0);
             let pushed = service.received.recv_timeout(WAIT).expect(NO_PUSH);
@@ -889,4 +908,154 @@ fn follow_api_needs_a_device(method: Method) {
 
     assert_eq!(reply.status, StatusCode::FORBIDDEN);
     assert_eq!(reply.body, NOT_A_DEVICE);
+}
+
+/// Quiet hours in UTC from an hour before now to an hour after.
+fn quiet_hours_around_now() -> Value {
+    let minute = Timestamp::now().as_second().rem_euclid(SECONDS_PER_DAY) / SECONDS_PER_MINUTE;
+    json!({
+        START_FIELD: (minute + MINUTES_PER_DAY - QUIET_MARGIN_MINUTES) % MINUTES_PER_DAY,
+        END_FIELD: (minute + QUIET_MARGIN_MINUTES) % MINUTES_PER_DAY,
+        TIME_ZONE_FIELD: UTC,
+    })
+}
+
+fn set_notifications(server: &TestServer, token: &str, path: &str, body: &Value) {
+    let reply = server.send(Method::PUT, path, |request| {
+        request.bearer_auth(token).json(body)
+    });
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+}
+
+#[test_case(json!({QUIET_HOURS_FIELD: quiet_hours_around_now()}) ; "quiet_hours")]
+#[test_case(json!({COMPLETIONS_FIELD: DIGEST}) ; "digest")]
+fn an_ask_after_a_burst_of_finished_turns_comes_through_first(policy: Value) {
+    let service = PushService::start(Vec::new());
+    let status = no_status();
+    let finishing: Vec<SessionId> = iter::repeat_with(SessionId::generate)
+        .take(ASK_BURST)
+        .collect();
+    let asking = SessionId::generate();
+    for session in finishing.iter().chain([&asking]) {
+        working(&status, *session, PaneState::Idle);
+    }
+    let server = TestServer::start_with_access_and_status(service.access(), status.clone());
+    let token = server.device_token();
+    let subscriber = Subscriber::new();
+    subscribe(&server, &token, &subscriber.registration(&service.endpoint));
+    set_notifications(&server, &token, NOTIFICATIONS_PATH, &policy);
+
+    for session in &finishing {
+        working(&status, *session, PaneState::Working);
+        working(&status, *session, PaneState::Idle);
+    }
+    working(&status, asking, PaneState::Working);
+    working(&status, asking, PERMISSION);
+
+    let pushed = service.received.recv_timeout(WAIT).expect(NO_PUSH);
+    assert_eq!(pushed.headers[URGENCY], URGENCY_HIGH);
+    let payload = subscriber.read(&pushed);
+    assert_eq!(payload[ID_FIELD], asking.to_string());
+    assert_eq!(payload[BODY_FIELD], PERMISSION_BODY);
+}
+
+#[test]
+fn asks_between_finished_turns_all_come_through() {
+    const ROUNDS: usize = 3;
+    const FINISHED_PER_ROUND: usize = 2;
+    let service = PushService::start(Vec::new());
+    let status = no_status();
+    let rounds: Vec<(Vec<SessionId>, SessionId)> = iter::repeat_with(|| {
+        (
+            iter::repeat_with(SessionId::generate)
+                .take(FINISHED_PER_ROUND)
+                .collect(),
+            SessionId::generate(),
+        )
+    })
+    .take(ROUNDS)
+    .collect();
+    for (finishing, asking) in &rounds {
+        for session in finishing.iter().chain([asking]) {
+            working(&status, *session, PaneState::Working);
+        }
+    }
+    let server = TestServer::start_with_access_and_status(service.access(), status.clone());
+    let token = server.device_token();
+    let subscriber = Subscriber::new();
+    subscribe(&server, &token, &subscriber.registration(&service.endpoint));
+
+    for (finishing, asking) in &rounds {
+        for session in finishing {
+            working(&status, *session, PaneState::Idle);
+        }
+        working(&status, *asking, PERMISSION);
+    }
+
+    let asked: Vec<Topic> = rounds
+        .iter()
+        .map(|(_, asking)| Topic::of(&asking.to_string()))
+        .collect();
+    let asks = iter::from_fn(|| service.received.recv_timeout(WAIT).ok())
+        .take(ROUTINE_BURST + ROUNDS)
+        .filter(|pushed| {
+            asked
+                .iter()
+                .any(|topic| pushed.headers[TOPIC] == topic.0.as_str())
+        })
+        .count();
+    assert_eq!(asks, ROUNDS);
+}
+
+#[test_case(json!({MUTED_FIELD: true}) ; "muted")]
+#[test_case(json!({SNOOZED_UNTIL_FIELD: Timestamp::now().as_millisecond() + SNOOZE_MILLIS}) ; "snoozed")]
+fn a_silenced_session_never_pushes(setting: Value) {
+    let service = PushService::start(Vec::new());
+    let status = no_status();
+    let silenced = SessionId::generate();
+    let other = SessionId::generate();
+    for session in [silenced, other] {
+        working(&status, session, PaneState::Working);
+    }
+    let server = TestServer::start_with_access_and_status(service.access(), status.clone());
+    let token = server.device_token();
+    let subscriber = Subscriber::new();
+    subscribe(&server, &token, &subscriber.registration(&service.endpoint));
+    let path = SESSION_NOTIFICATIONS_PATH
+        .replace(NODE_PLACEHOLDER, SELF_NODE)
+        .replace(SESSION_PLACEHOLDER, &silenced.to_string());
+    set_notifications(&server, &token, &path, &setting);
+
+    working(&status, silenced, PERMISSION);
+    working(&status, other, PERMISSION);
+
+    let pushed = service.received.recv_timeout(WAIT).expect(NO_PUSH);
+    assert_eq!(subscriber.read(&pushed)[ID_FIELD], other.to_string());
+}
+
+#[test]
+fn a_quiet_finish_is_marked_and_not_urgent() {
+    let service = PushService::start(Vec::new());
+    let status = no_status();
+    let session = SessionId::generate();
+    working(&status, session, PaneState::Idle);
+    let server = TestServer::start_with_access_and_status(service.access(), status.clone());
+    let token = server.device_token();
+    let subscriber = Subscriber::new();
+    subscribe(&server, &token, &subscriber.registration(&service.endpoint));
+    set_notifications(
+        &server,
+        &token,
+        NOTIFICATIONS_PATH,
+        &json!({COMPLETIONS_FIELD: SILENT}),
+    );
+
+    working(&status, session, PaneState::Working);
+    working(&status, session, PaneState::Idle);
+
+    let pushed = service.received.recv_timeout(WAIT).expect(NO_PUSH);
+    assert_eq!(pushed.headers[URGENCY], URGENCY_NORMAL);
+    let payload = subscriber.read(&pushed);
+    assert_eq!(payload[BODY_FIELD], FINISHED_BODY);
+    assert_eq!(payload[QUIET_FIELD], true);
 }

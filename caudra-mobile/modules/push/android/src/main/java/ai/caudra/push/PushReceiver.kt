@@ -35,9 +35,12 @@ private const val UNREGISTERED = "unregistered"
 private const val ALLOWED = "allowed."
 private const val CHANNEL = "caudra.sessions"
 private const val CHANNEL_NAME = "Sessions"
+private const val QUIET_CHANNEL = "caudra.quiet"
+private const val QUIET_CHANNEL_NAME = "Quiet session updates"
 private const val NOTIFICATION_ID = 0
 private const val NOTIFICATION_PERMISSION_API = Build.VERSION_CODES.TIRAMISU
 private const val TEST_ID = "local-test"
+private const val DIGEST_ID = "digest"
 private const val TEST_TITLE = "Caudra notifications"
 private const val TEST_BODY = "This is a local test from this phone, not a push from your server."
 
@@ -145,6 +148,27 @@ class PushReceiver : PushService() {
 
 internal enum class Delivery { LIVE_CARD, ALERT, SHOWN_IN_APP }
 
+internal data class AlertChannel(val id: String, val name: String, val importance: Int)
+
+/** A quiet alert, such as a routine finished turn, goes to a low-importance channel: no sound and no heads-up banner. */
+internal fun alertChannel(payload: JSONObject): AlertChannel =
+  if (payload.optBoolean("quiet")) AlertChannel(QUIET_CHANNEL, QUIET_CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW)
+  else AlertChannel(CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH)
+
+internal data class AlertText(val title: String, val body: String)
+
+internal data class AlertTexts(val shown: AlertText, val locked: AlertText)
+
+/**
+ * What an alert shows unlocked, and what the locked screen shows of it: the session's title and the fixed line of
+ * what happened, never its detail or actions. A digest names sessions in its text, so the locked screen shows only
+ * its count.
+ */
+internal fun alertTexts(payload: JSONObject): AlertTexts {
+  val shown = AlertText(payload.optString("title"), payload.optString("body"))
+  return AlertTexts(shown, if (payload.optString("id") == DIGEST_ID) shown.copy(body = "") else shown)
+}
+
 /** Where a push goes: a live card always updates, and an alert stays out of the shade while the app shows it already. */
 internal fun delivery(payload: JSONObject, foreground: Boolean): Delivery = when {
   payload.optString("kind") == LIVE_KIND -> Delivery.LIVE_CARD
@@ -185,27 +209,27 @@ internal object PushNotifications {
   @Synchronized fun notify(context: Context, payload: JSONObject, instance: String) {
     if (!permitted(context)) return
     val manager = NotificationManagerCompat.from(context)
-    manager.createNotificationChannel(NotificationChannel(CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH))
-    val title = payload.optString("title")
-    val body = payload.optString("body")
+    val channel = alertChannel(payload)
+    manager.createNotificationChannel(NotificationChannel(channel.id, channel.name, channel.importance))
+    val (shown, locked) = alertTexts(payload)
     val tag = "$instance:${payload.optString("id")}"
     val path = payload.optString("url")
-    val detail = runCatching { alertDetail(payload) }.getOrElse { AlertDetail(body) }
+    val detail = runCatching { alertDetail(payload) }.getOrElse { AlertDetail(shown.body) }
     val open = openIntent(context, path, instance)
-    val notification = NotificationCompat.Builder(context, CHANNEL)
+    val notification = NotificationCompat.Builder(context, channel.id)
       .caudraIcon(context)
-      .setContentTitle(title)
-      .setContentText(body)
+      .setContentTitle(shown.title)
+      .setContentText(shown.body)
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
       .setStyle(NotificationCompat.BigTextStyle().bigText(detail.text))
       .setContentIntent(open)
       .setAutoCancel(true)
-    notification.setPublicVersion(NotificationCompat.Builder(context, CHANNEL)
-      .caudraIcon(context).setContentTitle(title).setContentText(body).build())
+    notification.setPublicVersion(NotificationCompat.Builder(context, channel.id)
+      .caudraIcon(context).setContentTitle(locked.title).setContentText(locked.body).build())
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && detail.actions.isNotEmpty()
       && BiometricManager.from(context).canAuthenticate(DEVICE_CREDENTIAL) == BiometricManager.BIOMETRIC_SUCCESS && AnswerKeys.read(context, instance) != null) {
       notification.addExtras(bundleOf(EXTRA_REQUEST to detail.actions.first().request))
-      for (action in detail.actions) notification.addAction(0, action.label, action.intent(context, instance, payload.getString("id"), title, detail.text))
+      for (action in detail.actions) notification.addAction(0, action.label, action.intent(context, instance, payload.getString("id"), shown.title, detail.text))
     }
     manager.notify(tag, NOTIFICATION_ID, notification.build())
   }
