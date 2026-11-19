@@ -192,9 +192,9 @@ impl MailEvents {
         Ok(events)
     }
 
-    /// Drops the events past retention that every subscription acknowledged,
-    /// and the oldest past [`MAX_EVENTS`] whether acknowledged or not,
-    /// answering the retained floor. A subscription the cap passed resumes
+    /// Drops the subscriptions of revoked tokens, then the events past
+    /// retention that every subscription acknowledged, and the oldest past
+    /// [`MAX_EVENTS`] whether acknowledged or not, answering the retained floor. A subscription the cap passed resumes
     /// to `cursor_expired`.
     pub fn prune(&mut self, now_ms: u64) -> Result<Pruned, MailEventError> {
         self.prune_to(now_ms, MAX_EVENTS)
@@ -203,6 +203,11 @@ impl MailEvents {
     /// [`Self::prune`] under a cap of `max_events`.
     pub fn prune_to(&mut self, now_ms: u64, max_events: usize) -> Result<Pruned, MailEventError> {
         let transaction = self.immediate()?;
+        transaction.execute(
+            "DELETE FROM mail_subscriptions WHERE token_id IN (
+                 SELECT token_id FROM mail_tokens WHERE revoked_ms IS NOT NULL)",
+            [],
+        )?;
         let mut removed = transaction.execute(
             "DELETE FROM mail_events WHERE created_ms < ?1
                  AND seq <= coalesce((SELECT min(acked_seq) FROM mail_subscriptions), seq)",
@@ -689,6 +694,22 @@ mod tests {
             .unwrap();
 
         assert_eq!(events.position(&subscription.id, &token).unwrap(), None);
+    }
+
+    #[test]
+    fn a_revoked_tokens_subscription_holds_no_event_past_retention() {
+        let (_temp, state, mut events, token) = fixture(ScopeKind::Subscribe);
+        events.subscribe(&token, FILTER, NOW_MS).unwrap();
+        events.append(&event(NOW_MS)).unwrap();
+        IngressTokens::open(&state)
+            .unwrap()
+            .revoke(&token, NOW_MS)
+            .unwrap();
+
+        let pruned = events.prune(NOW_MS + EVENT_RETENTION_MS + 1).unwrap();
+
+        assert_eq!(pruned.removed, 1);
+        assert!(events.subscriptions(&token).unwrap().is_empty());
     }
 
     #[test]

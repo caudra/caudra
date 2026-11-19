@@ -475,6 +475,24 @@ impl IngressTokens {
         transaction.commit()?;
         Ok(())
     }
+
+    /// Drops every token's idempotency records past retention and usage of
+    /// days before today, which a charge does only for its own token.
+    pub fn prune(&self, now_ms: u64) -> Result<usize, SessionError> {
+        let connection = self.database.connection();
+        let replays = connection.execute(
+            "DELETE FROM mail_idempotency WHERE created_ms <= ?1",
+            [to_i64(
+                now_ms.saturating_sub(IDEMPOTENCY_RETENTION_MS),
+                TIME_FIELD,
+            )?],
+        )?;
+        let days = connection.execute(
+            "DELETE FROM mail_token_usage WHERE day < ?1",
+            [to_i64(now_ms / DAY_MS, USAGE_FIELD)?],
+        )?;
+        Ok(replays + days)
+    }
 }
 
 fn replay(
@@ -780,6 +798,20 @@ mod tests {
         tokens.settle(&id, REQUEST, RESULT).unwrap();
         let later = NOW + IDEMPOTENCY_RETENTION_MS;
         assert_eq!(tokens.reserve(&first, later).unwrap(), Reservation::Charged);
+    }
+
+    #[test_case(0, 0; "fresh_records_stay")]
+    #[test_case(IDEMPOTENCY_RETENTION_MS, 2; "a_day_later_the_record_and_its_usage_go")]
+    fn pruning_drops_idempotency_and_usage_of_tokens_that_stopped_sending(
+        age_ms: u64,
+        removed: usize,
+    ) {
+        let (_temp, _state, mut tokens, id) = fixture(limits());
+        let first = request(id, REQUEST, 1);
+        assert_eq!(tokens.reserve(&first, NOW).unwrap(), Reservation::Charged);
+        tokens.settle(&id, REQUEST, RESULT).unwrap();
+
+        assert_eq!(tokens.prune(NOW + age_ms).unwrap(), removed);
     }
 
     #[test]

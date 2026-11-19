@@ -20,7 +20,8 @@ use caudra_storage::agents::{
     Resolution, Revision,
 };
 use caudra_storage::chains::{
-    Chain, ChainStamp, Charge, LinkRecipient, MailLink, Spend, SpendReport,
+    CHAIN_RETENTION_MS, Chain, ChainStamp, Charge, LINK_RETENTION_MS, LinkRecipient, MailLink,
+    Spend, SpendReport,
 };
 use caudra_storage::id::{AgentId, CommissionId, SessionId};
 use caudra_storage::mail::{
@@ -194,6 +195,9 @@ pub trait MailStore: Send + 'static {
     fn delete(&mut self, id: i64) -> Result<(), String>;
     /// Drops mail that expired by `now_ms`, answering how much.
     fn expire(&mut self, now_ms: u64) -> Result<usize, String>;
+    /// Drops the links, chains and spend records past their retention or
+    /// caps as of `now_ms`.
+    fn prune_chains(&mut self, now_ms: u64) -> Result<(), String>;
     fn counts(&mut self, agent: &AgentId) -> Result<MailCounts, String>;
     /// Records `link` unless its recipient has the message already, whose
     /// first link holds.
@@ -537,6 +541,14 @@ impl MailStore for MemoryMailStore {
 
     fn expire(&mut self, now_ms: u64) -> Result<usize, String> {
         Ok(self.expire_rows(now_ms))
+    }
+
+    fn prune_chains(&mut self, now_ms: u64) -> Result<(), String> {
+        let links_from = now_ms.saturating_sub(LINK_RETENTION_MS);
+        self.links.retain(|_, link| link.created_ms >= links_from);
+        let chains_from = now_ms.saturating_sub(CHAIN_RETENTION_MS);
+        self.chains.retain(|_, chain| chain.root_ms >= chains_from);
+        Ok(())
     }
 
     fn counts(&mut self, agent: &AgentId) -> Result<MailCounts, String> {
@@ -1053,9 +1065,15 @@ impl<S: MailStore> MailRouter<S> {
     }
 
     /// Expires the mail past its expiry by `now_ms`, which sends, drains and
-    /// inbox reads otherwise do only as they pass.
-    pub fn expire(&self, now_ms: u64) {
-        lock(&self.0.state).expire(now_ms);
+    /// inbox reads otherwise do only as they pass, and drops the names,
+    /// links, chains and spend records past their retention.
+    pub fn sweep(&self, now_ms: u64) {
+        let mut state = lock(&self.0.state);
+        state.expire(now_ms);
+        state.prune_pins(now_ms);
+        if let Err(error) = state.store.prune_chains(now_ms) {
+            warn!(%error, "mail chains not pruned");
+        }
     }
 
     pub fn inbox(&self, query: &InboxQuery) -> Result<InboxPage, String> {
@@ -1414,13 +1432,7 @@ impl<S: MailStore> Router<S> {
         {
             return Err(MailError::Protocol(HOST_LINKED));
         }
-        let now = (self.options.clock)();
-        let cutoff = now.saturating_sub(PIN_RETENTION.as_millis() as u64);
-        match state.store.prune(cutoff) {
-            Ok(0) => {}
-            Ok(pruned) => tracing::debug!(pruned, "pruned messaging names unseen for 30 days"),
-            Err(error) => warn!(%error, "messaging names not pruned"),
-        }
+        state.prune_pins((self.options.clock)());
         let linked = state
             .endpoints
             .get_mut(&endpoint)
@@ -2101,6 +2113,15 @@ impl<S: MailStore> RouterState<S> {
         }
     }
 
+    fn prune_pins(&mut self, now: u64) {
+        let cutoff = now.saturating_sub(PIN_RETENTION.as_millis() as u64);
+        match self.store.prune(cutoff) {
+            Ok(0) => {}
+            Ok(pruned) => tracing::debug!(pruned, "pruned messaging names unseen for 30 days"),
+            Err(error) => warn!(%error, "messaging names not pruned"),
+        }
+    }
+
     /// Hands its holder the first row of `pin`'s queue that no sender in
     /// `deferred` sent.
     fn next_forward(&mut self, pin: &AgentPin, now: u64, deferred: &HashSet<String>) -> Next {
@@ -2691,7 +2712,8 @@ mod tests {
         Resolution, Revision, WakeLimits,
     };
     use caudra_storage::chains::{
-        Chain, ChainStamp, Charge, DAY_MS, LinkRecipient, MailLink, Spend, SpendReport, day_of,
+        CHAIN_RETENTION_MS, Chain, ChainStamp, Charge, DAY_MS, LinkRecipient, MailLink, Spend,
+        SpendReport, day_of,
     };
     use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SessionId};
     use caudra_storage::mail::{
@@ -2989,6 +3011,9 @@ mod tests {
         }
         fn expire(&mut self, now_ms: u64) -> Result<usize, String> {
             self.store.expire(now_ms)
+        }
+        fn prune_chains(&mut self, now_ms: u64) -> Result<(), String> {
+            self.store.prune_chains(now_ms)
         }
         fn counts(&mut self, agent: &AgentId) -> Result<MailCounts, String> {
             self.store.counts(agent)
@@ -4093,6 +4118,31 @@ mod tests {
         let (id, received) = back.delivered();
         assert_eq!(received.message_id, fresh.message_id);
         back.answer(id, &received);
+    }
+
+    #[test_case(CHAIN_RETENTION_MS, true; "within_retention")]
+    #[test_case(CHAIN_RETENTION_MS + 1, false; "past_retention")]
+    fn a_sweep_drops_links_and_chains_past_retention(age_ms: u64, kept: bool) {
+        let hub = Hub::default();
+        let now = hub.clock.load(Ordering::Relaxed);
+        let node = Node::link(&hub, NODE, None);
+        let cause = delivery(&node.route);
+        let link = MailLink {
+            recipient: LinkRecipient::Session(node.route.session.to_string()),
+            sender_route: cause.sender.route.target(),
+            message_id: cause.message_id.clone(),
+            stamp: root(&cause),
+            created_ms: now,
+        };
+        lock(&hub.router.0.state).store.link(&link).unwrap();
+
+        hub.router.sweep(now + age_ms);
+
+        let store = &mut lock(&hub.router.0.state).store;
+        let linked = store.linked(&link.recipient, &link.sender_route, &link.message_id);
+        assert_eq!(linked.unwrap().is_some(), kept);
+        let chain = store.chain(&link.stamp.chain_id).unwrap();
+        assert_eq!(chain.is_some(), kept);
     }
 
     #[test]

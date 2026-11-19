@@ -181,6 +181,10 @@ impl MailStore for SqliteMailStore {
         Ok(expired)
     }
 
+    fn prune_chains(&mut self, now_ms: u64) -> Result<(), String> {
+        self.chains.prune(now_ms).map_err(|error| error.to_string())
+    }
+
     fn counts(&mut self, agent: &AgentId) -> Result<MailCounts, String> {
         self.queue.counts(agent).map_err(|error| error.to_string())
     }

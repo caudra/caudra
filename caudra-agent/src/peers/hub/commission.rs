@@ -1389,6 +1389,55 @@ impl<S: MailStore> MailRouter<S> {
         .await
     }
 
+    /// Up to `limit` requests that wait for the owner's approval, newest
+    /// first, and how many wait in all.
+    pub async fn awaiting_approval(
+        &self,
+        limit: usize,
+    ) -> Result<(Vec<ListedCommission>, usize), OwnerRefusal> {
+        owned(self.0.ledger()?, move |log| {
+            let commissions = log.commissions();
+            let awaiting = CommissionQuery {
+                state: Some(CommissionState::Requested),
+                approval: Some(Approval::Pending),
+                limit,
+                ..CommissionQuery::default()
+            };
+            let listed = commissions.list(&awaiting)?.commissions;
+            let total = commissions.count(CommissionState::Requested, Approval::Pending)?;
+            Ok((listed, total))
+        })
+        .await
+    }
+
+    /// Up to `limit` commissions that failed or that their assignee
+    /// declined, which the owner has not dismissed, newest first, and how
+    /// many there are in all.
+    pub async fn failed_commissions(
+        &self,
+        limit: usize,
+    ) -> Result<(Vec<ListedCommission>, usize), OwnerRefusal> {
+        owned(self.0.ledger()?, move |log| {
+            log.commissions().undismissed_failures(limit)
+        })
+        .await
+    }
+
+    /// Takes the failed or declined commission `id` out of the owner's inbox.
+    pub async fn dismiss_commission(&self, id: CommissionId) -> Result<(), OwnerRefusal> {
+        let now = (self.0.options.clock)();
+        owned(self.0.ledger()?, move |log| {
+            if log.commissions().dismiss(&id, now)? {
+                Ok(())
+            } else {
+                Err(CommissionError::Unknown(id))
+            }
+        })
+        .await?;
+        self.0.inbox_changed();
+        Ok(())
+    }
+
     /// Approves the request `id` at revision `expected`, which mails it to
     /// its assignee. Approval is not acceptance: the assignee still accepts it.
     pub async fn approve_commission(

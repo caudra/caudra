@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use caudra_agent::peers::setup::{Screening, SetupFacts, SetupLine, check};
 use caudra_agent::peers::{
     AssignedWork, ChannelPage, ChannelSummary, HeldReview, HistoryVersion, MAX_HISTORY_PAGE,
     ManagedWork, PeerDecision, PeerDecisionResult, PeerDescriptor, PeerHost, PeerReviewToken,
@@ -119,6 +120,7 @@ pub(super) struct PeerRegistration {
     asking: Vec<Asking>,
     held_count: usize,
     discovery: Option<Load<u64, Vec<PeerSummary>>>,
+    setup: Option<Load<u64, Vec<SetupLine>>>,
     history: HistoryLoads,
     work_facts: WorkFacts,
     online: OnlineSessions,
@@ -232,6 +234,7 @@ impl PeerRegistration {
             asking: Vec::new(),
             held_count: 0,
             discovery: None,
+            setup: None,
             history: HistoryLoads::default(),
             work_facts: WorkFacts::default(),
             online: OnlineSessions::default(),
@@ -265,12 +268,50 @@ impl PeerRegistration {
         true
     }
 
+    /// Runs the messaging setup check on where this session's mail goes,
+    /// with the rest of the facts `app` knows.
+    fn check_setup(&mut self, generation: u64, app: &App) {
+        let Some(reaching) = self.session.hub_reach() else {
+            self.setup = None;
+            return;
+        };
+        let screening = app.permissions.decisions().map(|decisions| {
+            let config = decisions.config();
+            Screening {
+                engine: config
+                    .endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.name.clone()),
+                mode: config.features.content_screening.clone(),
+            }
+        });
+        let (messaging, serve) = (
+            app.features.enabled(Feature::AgentMessaging),
+            app.features.enabled(Feature::Serve),
+        );
+        self.setup = Some(Load::start(generation, async move {
+            let facts = SetupFacts {
+                messaging,
+                serve,
+                mail_service: None,
+                hub: reaching.await,
+                screening,
+                push: None,
+            };
+            Ok(check(&facts))
+        }));
+    }
+
     fn sync_manager(&mut self, app: &mut App) -> Dirty {
         let manager = &mut app.peer_manager;
         let generation = manager.is_open().then(|| manager.generation());
         let mut dirty = Dirty::NO;
         if let Some((_, result)) = poll_load(&mut self.discovery, generation.as_ref()) {
             manager.set_sessions(result);
+            dirty = Dirty::YES;
+        }
+        if let Some((_, result)) = poll_load(&mut self.setup, generation.as_ref()) {
+            manager.set_setup(result);
             dirty = Dirty::YES;
         }
         if generation.is_some() {
@@ -950,9 +991,11 @@ impl EventLoop<'_> {
         if !runtime.app.peer_manager.is_open() {
             return;
         }
+        let generation = runtime.app.peer_manager.generation();
         if let Some(peer) = &mut runtime.peer
-            && peer.discover(runtime.app.peer_manager.generation())
+            && peer.discover(generation)
         {
+            peer.check_setup(generation, &runtime.app);
             runtime.app.peer_manager.start_discovery();
         }
     }

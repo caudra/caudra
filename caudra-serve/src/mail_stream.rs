@@ -25,7 +25,7 @@ use caudra_storage::mail_events::{
     EventKind, MAX_FILTER_BYTES, MailEvent, MailEventError, MailEvents, Position, Pruned,
     Subscription,
 };
-use caudra_storage::mail_ingress::{IngressToken, ScopeKind};
+use caudra_storage::mail_ingress::{IngressToken, IngressTokens, ScopeKind};
 use futures_util::stream::{self, StreamExt};
 use http::StatusCode;
 use http::header::CONNECTION;
@@ -186,13 +186,18 @@ impl MailIngress {
         .map_err(refused)
     }
 
-    /// Expires the queued mail past its expiry and prunes the mail events,
-    /// as of `now_ms`.
+    /// Expires the queued mail past its expiry, prunes what the router keeps
+    /// past retention, the ingress tokens' replay records and the mail
+    /// events, as of `now_ms`.
     pub(crate) async fn sweep(&self, now_ms: u64) -> Result<Pruned, MailError> {
         let router = self.router.clone();
         let state = self.state.clone();
         tokio::task::spawn_blocking(move || {
-            router.expire(now_ms);
+            router.sweep(now_ms);
+            if let Err(error) = IngressTokens::open(&state).and_then(|tokens| tokens.prune(now_ms))
+            {
+                warn!(%error, "ingress replay records not pruned");
+            }
             MailEvents::open(&state)?.prune(now_ms)
         })
         .await

@@ -4,6 +4,7 @@ import type { CommissionAction, CommissionState, CommissionView, Decision, Inbox
 export const SECTIONS: { kind: ItemKind; title: string }[] = [
   { kind: "approval", title: "Waiting for you" },
   { kind: "commission", title: "Commissions to approve" },
+  { kind: "commission_failed", title: "Failed commissions" },
   { kind: "work_review", title: "Paused group work" },
   { kind: "held", title: "Held for review" },
   { kind: "queue_problem", title: "Not delivered yet" },
@@ -15,6 +16,7 @@ export const NO_COMMISSIONS = "No agent has commissioned another yet."
 export const EMPTY_INBOX = "Nothing waits on you."
 export const NO_PAUSED_WORK = "No group work waits for you."
 export const MESSAGING_OFF = "This hub routes no messages, so it has no inbox. Turn on agent messaging to use it."
+export const COMMISSION_DISMISSED = "Dismissed."
 export const HELD_DECIDED: Record<Decision, string> = { approve: "Approved.", reject: "Rejected." }
 export const COMMISSION_DECIDED: Record<CommissionAction, string> = {
   approve: "Approved. The assignee still decides whether to accept it.",
@@ -115,9 +117,13 @@ export function remoteTitle(commission: Pick<CommissionView, "id" | "assignee_al
   return [REMOTE, assigneeOn(commission, machine), commission.id, UNTRUSTED].join(" · ")
 }
 
-/** `items` by section, leaving out the empty ones. */
-export function sections(items: InboxItem[]): { kind: ItemKind; title: string; items: InboxItem[] }[] {
-  return SECTIONS.map((section) => ({ ...section, items: items.filter((item) => item.kind === section.kind) })).filter((section) => section.items.length > 0)
+/** `items` by section, leaving out the empty ones, each with how many of
+ * its kind wait beyond the list by `more`, as in "3 more". */
+export function sections(items: InboxItem[], more: Partial<Record<ItemKind, number>> = {}): { kind: ItemKind; title: string; items: InboxItem[]; unlisted: string | null }[] {
+  return SECTIONS.map((section) => {
+    const count = more[section.kind] ?? 0
+    return { ...section, items: items.filter((item) => item.kind === section.kind), unlisted: count > 0 ? `${count} more` : null }
+  }).filter((section) => section.items.length > 0)
 }
 
 /** The identity of an item across lists. */

@@ -4,6 +4,7 @@
 //! every session, such as `caudra message`, sends [`MailCommand`]s on it.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
@@ -481,7 +482,14 @@ pub enum MailError {
     Length(usize),
     #[error("Unsupported mail frame version")]
     Version,
-    #[error("Malformed mail frame: {0}")]
+    /// Names where the frame broke, never what it holds, since serde quotes
+    /// the values it rejects.
+    #[error(
+        "Malformed mail frame: {:?} error at line {}, column {}",
+        .0.classify(),
+        .0.line(),
+        .0.column()
+    )]
     Malformed(#[from] serde_json::Error),
     #[error("Mail channel failed: {0}")]
     Io(#[from] io::Error),
@@ -491,11 +499,22 @@ pub enum MailError {
 
 pub type MailFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettlementToken {
     pub row: i64,
     pub agent: AgentId,
     pub nonce: String,
+}
+
+/// Leaves the nonce out, since it settles the row for whoever holds it.
+impl fmt::Debug for SettlementToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SettlementToken")
+            .field("row", &self.row)
+            .field("agent", &self.agent)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Immutable queue identity, independent of the current receiving route.
@@ -1557,6 +1576,31 @@ mod tests {
             decode(body.as_bytes()),
             Err(MailError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn a_malformed_frame_error_never_quotes_the_frame() {
+        const QUOTED: &str = "the deploy key is hunter2";
+        let body = format!(r#"{{"v":3,"type":"list","id":"{QUOTED}"}}"#);
+
+        let Err(error) = decode(body.as_bytes()) else {
+            panic!("a string id decoded");
+        };
+
+        assert!(!error.to_string().contains(QUOTED), "{error}");
+    }
+
+    #[test]
+    fn a_settlement_token_prints_without_its_nonce() {
+        const NONCE: &str = "settles-the-row";
+        const ROW: i64 = 7;
+        let token = SettlementToken {
+            row: ROW,
+            agent: AgentId::generate(),
+            nonce: NONCE.into(),
+        };
+
+        assert!(!format!("{token:?}").contains(NONCE));
     }
 
     #[test]

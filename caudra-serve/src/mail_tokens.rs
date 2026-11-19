@@ -351,3 +351,17 @@ async fn set_paused(state: &Arc<AppState>, paused: bool) -> Result<Json<MailPaus
     }
     Ok(Json(MailPause { paused }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::TokenSecret;
+
+    const SECRET: &str = "mtk-0123456789abcdef";
+
+    #[test]
+    fn a_token_secret_prints_redacted() {
+        let secret = TokenSecret(SECRET.into());
+
+        assert!(!format!("{:?}", Some(secret)).contains(SECRET));
+    }
+}

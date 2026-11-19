@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::mem;
 use std::time::Duration;
 
+use caudra_agent::peers::setup::{Level, SetupLine};
 use caudra_agent::peers::topics::{MAX_PATTERNS, add_patterns, pattern_matches, remove_patterns};
 use caudra_agent::peers::{
     ChannelMessage, ChannelPage, ChannelSummary, HeldMessageSummary, HeldReview, HistoryVersion,
@@ -117,6 +118,9 @@ const LOADING_HISTORY: &str = "Loading message history…";
 const LOADING_MESSAGES: &str = "Loading messages…";
 const NOT_LOADED: &str = "Messages are not loaded. Press Ctrl+R to retry.";
 const TOPICS_SCOPE: &str = "Topics only (3 shows every channel) · ";
+const SETUP_READY: &str = "Messaging setup: ready";
+/// The most rows the setup check takes from the Sessions view.
+const MAX_SETUP_ROWS: u16 = 6;
 const NO_NAME: &str =
     "No messaging name. Other sessions reach this one by a word target from their own discovery.";
 const NO_SUBSCRIPTIONS: &str = "No topic subscriptions.";
@@ -616,6 +620,8 @@ pub struct PeerManager {
     generation: u64,
     active: PeerView,
     sessions: Option<Vec<PeerSummary>>,
+    /// What the messaging setup check found that is not ok, once it ran.
+    setup: Option<Vec<SetupLine>>,
     discovering: bool,
     discovery_error: Option<String>,
     refreshed_at: Option<String>,
@@ -658,6 +664,7 @@ impl PeerManager {
             generation: 0,
             active: PeerView::Sessions,
             sessions: None,
+            setup: None,
             discovering: false,
             discovery_error: None,
             refreshed_at: None,
@@ -910,6 +917,41 @@ impl PeerManager {
             Err(error) => self.discovery_error = Some(literal(&error, false)),
         }
         self.invalidate_layout();
+    }
+
+    /// Keeps the setup check's lines that are not ok, or the reason it did
+    /// not run as an error line.
+    pub fn set_setup(&mut self, result: Result<Vec<SetupLine>, String>) {
+        if !self.open {
+            return;
+        }
+        let lines = result.unwrap_or_else(|text| {
+            vec![SetupLine {
+                level: Level::Error,
+                text,
+            }]
+        });
+        self.setup = Some(
+            lines
+                .into_iter()
+                .filter(|line| line.level != Level::Ok)
+                .collect(),
+        );
+        self.invalidate_layout();
+    }
+
+    /// The setup check as the Sessions view shows it: each line that is not
+    /// ok, or one line saying messaging is ready.
+    fn setup_text(&self) -> Option<String> {
+        let lines = self.setup.as_ref()?;
+        if lines.is_empty() {
+            return Some(SETUP_READY.to_owned());
+        }
+        let shown: Vec<String> = lines
+            .iter()
+            .map(|line| format!("{}: {}", line.level.label(), literal(&line.text, false)))
+            .collect();
+        Some(shown.join("\n"))
     }
 
     pub fn update_inbox(&mut self, snapshot: PeerInboxSnapshot) -> bool {
@@ -2345,6 +2387,29 @@ impl PeerManager {
                 status,
             );
         }
+        if self.active == PeerView::Sessions
+            && self.panel.is_none()
+            && self.confirmation.is_none()
+            && let Some(setup) = self.setup_text()
+        {
+            let rows = wrapped_height(&setup, content.width)
+                .min(MAX_SETUP_ROWS)
+                .min(content.height.saturating_sub(MIN_BODY_ROWS));
+            let area = take_top(&mut content, rows);
+            let theme = theme::current();
+            let failing = self
+                .setup
+                .iter()
+                .flatten()
+                .any(|line| line.level == Level::Error);
+            let style = if failing { theme.error } else { theme.tool_dim };
+            frame.render_widget(
+                Paragraph::new(setup)
+                    .style(style)
+                    .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
         self.list_area = Rect::default();
         self.detail_area = Rect::default();
         if self.confirmation.is_some() {
@@ -3295,6 +3360,7 @@ fn panes(area: Rect, pane: &Pane) -> (Rect, Rect) {
 mod tests {
     use std::path::PathBuf;
 
+    use caudra_agent::peers::setup::{Level, MESSAGING_ON, SetupLine};
     use caudra_agent::peers::topics::{INVALID_PATTERN, MISSING_PATTERN};
     use caudra_agent::peers::{
         ChannelMessage, ChannelPage, ChannelSummary, HELD_INGRESS, HeldMessageSummary,
@@ -3324,16 +3390,18 @@ mod tests {
         NAME_LABEL, NO_LONGER_HELD, NO_MATCHES, NO_NAME, NO_PEERS, NO_REPLY_TARGET,
         NO_TOPIC_HISTORY, NO_TOPICS, NOT_LOADED, NOT_RECEIVING, OLDER_HINT, ON, POLICY_SAVED, Pane,
         PanelFocus, PeerManager, PeerManagerAction, PeerView, QUEUED, RECEIVING, REJECTED,
-        RETRY_HINT, Reader, ReviewPanel, SENDER_LABEL, SEPARATOR, STALE_REVIEW, START_HINT,
-        SUBSCRIBE_LABEL, SUBSCRIBED, SessionPanel, SubscriptionChange, TOPICS_LABEL, TOPICS_SCOPE,
-        UNSUBSCRIBE_LABEL, VIA, WHEEL_STEP, change_label, channel_key, handle_address,
-        held_identity, literal, message_block, paint_literal, painted_rows, policy_rank,
+        RETRY_HINT, Reader, ReviewPanel, SENDER_LABEL, SEPARATOR, SETUP_READY, STALE_REVIEW,
+        START_HINT, SUBSCRIBE_LABEL, SUBSCRIBED, SessionPanel, SubscriptionChange, TOPICS_LABEL,
+        TOPICS_SCOPE, UNSUBSCRIBE_LABEL, VIA, WHEEL_STEP, change_label, channel_key,
+        handle_address, held_identity, literal, message_block, paint_literal, painted_rows,
+        policy_rank,
     };
     use crate::components::peer_card::ON_MACHINE;
     use crate::components::{Overlay, buffer_text};
     use crate::repaint::Cadence;
 
     const FIRST_TARGET: &str = "calm-fox-brings-dawn";
+    const SETUP_WARNING: &str = "Content screening is off";
     const SECOND_TARGET: &str = "calm-fox-brings-rain";
     const GROUP: &str = "build-fixes";
     const OTHER_GROUP: &str = "release-triage";
@@ -3807,6 +3875,36 @@ mod tests {
     #[test_case(channels_listing_a_long_name(); "direct_channel_rows")]
     fn list_rows_keep_the_longest_messaging_name_whole(mut manager: PeerManager) {
         assert!(draw(&mut manager, WIDE, HEIGHT).contains(&handle_address(LONGEST_HANDLE)));
+    }
+
+    fn setup_line(level: Level, text: &str) -> SetupLine {
+        SetupLine {
+            level,
+            text: text.to_owned(),
+        }
+    }
+
+    #[test_case(vec![setup_line(Level::Ok, MESSAGING_ON)], SETUP_READY; "ready")]
+    #[test_case(
+        vec![setup_line(Level::Ok, MESSAGING_ON), setup_line(Level::Warning, SETUP_WARNING)],
+        &format!("warning: {SETUP_WARNING}");
+        "a_warning"
+    )]
+    fn the_sessions_view_shows_only_what_the_setup_check_did_not_pass(
+        lines: Vec<SetupLine>,
+        shown: &str,
+    ) {
+        let mut manager = manager(PeerView::Sessions);
+        manager.set_sessions(Ok(vec![peer(FIRST_TARGET)]));
+        manager.set_setup(Ok(lines));
+
+        let sessions = draw(&mut manager, WIDE, HEIGHT);
+        manager.handle_key(press(KeyCode::Char('2')));
+        let held = draw(&mut manager, WIDE, HEIGHT);
+
+        assert!(sessions.contains(shown), "{sessions}");
+        assert!(!sessions.contains(MESSAGING_ON), "{sessions}");
+        assert!(!held.contains(shown), "{held}");
     }
 
     #[test]

@@ -602,6 +602,27 @@ impl MessageLog {
         )
     }
 
+    /// How many items `filter` selects.
+    pub fn count_work(&self, filter: &WorkFilter) -> Result<usize, MessageLogError> {
+        let states: Vec<&str> = filter.states.iter().map(WorkState::as_str).collect();
+        // `?1` stands where a listing binds its cursor.
+        let count: i64 = self.database.connection().query_row(
+            &format!(
+                "SELECT count(*) {WORK_FROM} WHERE ?1 AND {WORK_FILTER}
+                     AND (?5 IS NULL OR (m.kind = 'topic' AND m.sender_session = ?5))"
+            ),
+            params![
+                true,
+                filter.group,
+                filter.owner,
+                json_list(&states, "states")?,
+                filter.publisher
+            ],
+            |row| row.get(0),
+        )?;
+        usize::try_from(count).map_err(|_| MessageLogError::Invalid("count"))
+    }
+
     /// Up to `limit` items `filter` selects whose latest change took a stamp
     /// after `after`, oldest change first.
     pub fn work_changed_after(

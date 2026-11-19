@@ -3002,14 +3002,14 @@ pub struct MessagingConfig {
     #[config(
         default = DEFAULT_HISTORY_DAYS,
         min = MIN_HISTORY_LIMIT,
-        desc = "Days the shared message history keeps a message. The newest message on each topic outlives this until `history_max_messages` evicts it. Global config only"
+        desc = "Days the hub's message history keeps a message. The newest message on each topic outlives this until `history_max_messages` evicts it. Read from the global config of the hub's machine only"
     )]
     pub history_days: u64,
 
     #[config(
         default = DEFAULT_HISTORY_MAX_MESSAGES,
         min = MIN_HISTORY_LIMIT,
-        desc = "Most messages the shared message history keeps, dropping the oldest first. Global config only"
+        desc = "Most messages the hub's message history keeps, dropping the oldest first. Read from the global config of the hub's machine only"
     )]
     pub history_max_messages: u64,
 

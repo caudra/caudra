@@ -519,14 +519,14 @@ version = 7
 # Type: usize, at least 1.
 # max_fanout = 32
 
-# Days the shared message history keeps a message. The newest message on each
-# topic outlives this until `history_max_messages` evicts it. Global config
-# only.
+# Days the hub's message history keeps a message. The newest message on each
+# topic outlives this until `history_max_messages` evicts it. Read from the
+# global config of the hub's machine only.
 # Type: u64, at least 1.
 # history_days = 30
 
-# Most messages the shared message history keeps, dropping the oldest first.
-# Global config only.
+# Most messages the hub's message history keeps, dropping the oldest first.
+# Read from the global config of the hub's machine only.
 # Type: u64, at least 1.
 # history_max_messages = 50000
 

@@ -2,7 +2,7 @@ import { expect, test } from "@jest/globals"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
 
 import { commissionPath, COMMISSIONS_PATH, INBOX_EVENTS_PATH, INBOX_PATH, itemPath, REVISION_CONFLICT, workPath, type CommissionView, type HeldReview, type InboxItem } from "@/inbox/api"
-import { COMMISSION_DECIDED, HELD_DECIDED, WORK_REVIEWED } from "@/inbox/model"
+import { COMMISSION_DECIDED, COMMISSION_DISMISSED, HELD_DECIDED, WORK_REVIEWED } from "@/inbox/model"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import type { PageLocation } from "@/store/connect"
 import { GUIDANCE_SENT, Inbox, WATCH_ON_WEB } from "~/inbox/inbox-screen"
@@ -18,6 +18,7 @@ const WORK_NAME = "work-01"
 const REASON = "Not this week"
 const GUIDANCE = "Leave the lockfile alone"
 const CONFLICT = 409
+const UNLISTED_FAILURES = 2
 const CONFLICT_DETAIL = "The commission changed since it was read; show it again and retry"
 
 const HELD: InboxItem = {
@@ -32,20 +33,21 @@ const ASKED: CommissionView = {
 }
 const RUNNING: CommissionView = { ...ASKED, id: "com_02", state: "in_progress", approval: "none", live: { session: "ses_w", node: "hub", attempt: 1, claimed_ms: SENT } }
 const AWAITING: InboxItem = { ...HELD, kind: "commission", row: null, sender: null, commission: ASKED }
+const DECLINED: InboxItem = { ...AWAITING, kind: "commission_failed", reason: REASON, commission: { ...ASKED, state: "declined", approval: "approved", reason: REASON } }
 const PAUSED: InboxItem = { ...HELD, kind: "work_review", row: null, sender: null, reason: "Paused for review", work: { group: "ci", name: WORK_NAME, revision: REVISION } }
 const REVIEW: HeldReview = { revision: REVIEW_REVISION, token: TOKEN, text: HELD_TEXT, summary: { sender_name: "nightly-ci", external: true, reason: "Held by policy" } }
 
 type Asked = { method: string; path: string; body?: unknown }
 
 /** A hub holding `items`, answering a commission POST with `posted` when given, recording each request. */
-function hub(items: InboxItem[], posted?: () => Response) {
+function hub(items: InboxItem[], posted?: () => Response, more = { commission: 0, commission_failed: 0, work_review: 0 }) {
   const asked: Asked[] = []
   const store: AppStore = createAppStore({
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input)
       const method = init?.method ?? "GET"
       asked.push({ method, path, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) })
-      if (path === INBOX_PATH) return Response.json({ items, next: null })
+      if (path === INBOX_PATH) return Response.json({ items, next: null, more })
       if (path === INBOX_EVENTS_PATH) return new Promise<Response>(() => undefined)
       if (path === itemPath(ROW, "review")) return Response.json(REVIEW)
       if (path === itemPath(ROW, "decision")) return Response.json({ result: "queued" })
@@ -103,6 +105,17 @@ test("rejecting a commission asks why and sends the reason", async () => {
 
   expect(asked).toContainEqual({ method: "POST", path: commissionPath(ASKED.id, "reject"), body: { revision: REVISION, reason: REASON } })
   expect(screen.getByTestId("inbox-said")).toHaveTextContent(COMMISSION_DECIDED.reject)
+})
+
+test("a failed commission says how many more failed and is dismissed", async () => {
+  const { store, asked } = hub([DECLINED], undefined, { commission: 0, commission_failed: UNLISTED_FAILURES, work_review: 0 })
+  await shown(store)
+
+  expect(screen.getByTestId("inbox-unlisted-commission_failed")).toHaveTextContent(`${UNLISTED_FAILURES} more`)
+  await press("dismiss-commission")
+
+  expect(asked).toContainEqual({ method: "POST", path: commissionPath(ASKED.id, "dismiss") })
+  expect(screen.getByTestId("inbox-said")).toHaveTextContent(COMMISSION_DISMISSED)
 })
 
 test("a held message is read, then released with the review's token and revision", async () => {

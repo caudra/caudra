@@ -41,6 +41,7 @@ pub(crate) const APPROVE_PATH: &str = "/api/commissions/{id}/approve";
 pub(crate) const REJECT_PATH: &str = "/api/commissions/{id}/reject";
 pub(crate) const CANCEL_PATH: &str = "/api/commissions/{id}/cancel";
 pub(crate) const GUIDE_PATH: &str = "/api/commissions/{id}/guide";
+pub(crate) const DISMISS_PATH: &str = "/api/commissions/{id}/dismiss";
 const ID_PLACEHOLDER: &str = "{id}";
 const QUERY_SEPARATOR: char = '?';
 const DEFAULT_PAGE: usize = 50;
@@ -180,6 +181,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(REJECT_PATH, post(reject))
         .route(CANCEL_PATH, post(cancel))
         .route(GUIDE_PATH, post(guide))
+        .route(DISMISS_PATH, post(dismiss))
 }
 
 async fn list(
@@ -294,6 +296,17 @@ async fn guide(
         downgraded: guidance.interrupt && !note.interrupt,
         note,
     }))
+}
+
+/// Takes a failed or declined commission out of the owner's inbox.
+async fn dismiss(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, MailError> {
+    let mail = service(&state)?;
+    let id = commission_id(&id)?;
+    mail.router.dismiss_commission(id).await.map_err(refused)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn given(reason: Option<String>) -> Result<String, MailError> {

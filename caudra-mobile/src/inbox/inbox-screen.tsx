@@ -6,6 +6,7 @@ import {
   awaitsApproval,
   cancellable,
   COMMISSION_DECIDED,
+  COMMISSION_DISMISSED,
   EMPTY_INBOX,
   guidable,
   HELD_DECIDED,
@@ -44,8 +45,9 @@ function Action({ label, testID, onPress, disabled = false, primary = false }: {
 }
 
 /** One commission: who asked whom and what, where it stands, and what the owner may do with it here. */
-function CommissionRow({ commission, busy, run }: { commission: CommissionView; busy: boolean; run: (work: () => Promise<string>) => void }) {
+function CommissionRow({ commission, busy, run, dismissible = false }: { commission: CommissionView; busy: boolean; run: (work: () => Promise<string>) => void; dismissible?: boolean }) {
   const decideCommission = useApp((state) => state.decideCommission)
+  const dismissCommission = useApp((state) => state.dismissCommission)
   const guideCommission = useApp((state) => state.guideCommission)
   const [asking, setAsking] = useState<Asking>(null)
   const [guidance, setGuidance] = useState("")
@@ -56,6 +58,11 @@ function CommissionRow({ commission, busy, run }: { commission: CommissionView; 
       await decideCommission(commission, action, reason)
       setAsking(null)
       return COMMISSION_DECIDED[action]
+    })
+  const dismiss = () =>
+    run(async () => {
+      await dismissCommission(commission)
+      return COMMISSION_DISMISSED
     })
   const guide = () =>
     run(async () => {
@@ -75,6 +82,7 @@ function CommissionRow({ commission, busy, run }: { commission: CommissionView; 
         {awaitsApproval(commission) && <Action testID="approve-commission" label="Approve" primary disabled={busy} onPress={() => decide("approve")} />}
         {awaitsApproval(commission) && <Action testID="reject-commission" label="Reject" disabled={busy} onPress={() => setAsking({ action: "reject", reason: "" })} />}
         {cancellable(commission) && <Action testID="cancel-commission" label="Cancel" disabled={busy} onPress={() => setAsking({ action: "cancel", reason: "" })} />}
+        {dismissible && <Action testID="dismiss-commission" label="Dismiss" disabled={busy} onPress={dismiss} />}
       </View>
       {asking && (
         <View className="gap-2">
@@ -189,12 +197,13 @@ export function Inbox() {
       {listing?.kind === "off" && <Text className="text-muted-foreground">{MESSAGING_OFF}</Text>}
       {listing?.kind === "listed" && listing.items.length === 0 && <Text className="text-muted-foreground">{EMPTY_INBOX}</Text>}
       {listing?.kind === "listed" &&
-        sections(listing.items).map((section) => (
+        sections(listing.items, listing.more).map((section) => (
           <View key={section.kind} className="gap-2">
             <Text accessibilityRole="header" className="text-lg font-semibold text-foreground">{section.title}</Text>
             {section.items.map((item) =>
-              item.commission ? <CommissionRow key={itemKey(item)} commission={item.commission} busy={busy} run={run} /> : <ItemRow key={itemKey(item)} item={item} busy={busy} run={run} />
+              item.commission ? <CommissionRow key={itemKey(item)} commission={item.commission} busy={busy} run={run} dismissible={item.kind === "commission_failed"} /> : <ItemRow key={itemKey(item)} item={item} busy={busy} run={run} />
             )}
+            {section.unlisted && <Text testID={`inbox-unlisted-${section.kind}`} className="text-sm text-muted-foreground">{section.unlisted}</Text>}
           </View>
         ))}
       {listing?.kind === "listed" && listing.next !== null && <Action testID="inbox-more" label="Show more" onPress={() => void moreInbox()} />}

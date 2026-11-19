@@ -1,8 +1,10 @@
 //! `/api/inbox`: what waits on the hub's owner. Held messages, mail the hub
 //! could not deliver yet with why, mail it gave up on, the persistent agents
 //! whose conversation waits for an approval, the commissions whose request
-//! waits for the owner's approval, and the consumer groups' work paused for
-//! the owner to retry or cancel. The hub never decides a held message: its
+//! waits for the owner's approval, those that failed or were declined until
+//! the owner dismisses them, and the consumer groups' work paused for the
+//! owner to retry or cancel. A kind the list caps says how many more wait
+//! in `more`. The hub never decides a held message: its
 //! review and the owner's decision go to the node holding it, whose inbound
 //! policy stays the authority. `/api/inbox/events` tells each time the list
 //! may have changed. Refusals answer `{"reason"}` as the mail endpoints do.
@@ -26,8 +28,7 @@ use caudra_storage::agents::{AgentError, AgentRegistry};
 use caudra_storage::id::{AgentId, SessionId};
 use caudra_storage::mail::{InboxCursor, InboxEntry, InboxKind, InboxQuery};
 use caudra_storage::messages::{
-    Approval, CommissionQuery, CommissionState, ListedCommission, MAX_COMMISSION_PAGE,
-    MessageSender, WorkItem, WorkState,
+    ListedCommission, MAX_COMMISSION_PAGE, MessageSender, WorkItem, WorkState,
 };
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_util::stream::{self, StreamExt};
@@ -82,6 +83,9 @@ pub enum ItemKind {
     Approval,
     /// A commission whose request waits for the owner's approval.
     Commission,
+    /// A commission that failed or that its assignee declined, until the
+    /// owner dismisses it.
+    CommissionFailed,
     /// A consumer group's work paused for the owner to retry or cancel.
     WorkReview,
 }
@@ -104,7 +108,7 @@ impl ItemKind {
             Self::QueueProblem => Some(InboxKind::QueueProblem),
             Self::Expired => Some(InboxKind::Expired),
             Self::DeadLettered => Some(InboxKind::DeadLettered),
-            Self::Approval | Self::Commission | Self::WorkReview => None,
+            Self::Approval | Self::Commission | Self::CommissionFailed | Self::WorkReview => None,
         }
     }
 }
@@ -178,7 +182,21 @@ pub struct InboxList {
     pub next: Option<i64>,
     /// The owner paused mail, so the hub wakes and delivers none of it.
     pub paused: bool,
+    /// What waits beyond the items of each kind the list stops at a cap.
+    pub more: Unlisted,
 }
+
+/// How many items of each capped kind wait beyond those the list holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub struct Unlisted {
+    pub commission: usize,
+    pub commission_failed: usize,
+    pub work_review: usize,
+}
+
+/// Up to a cap of one kind, and how many there are in all.
+type Capped<T> = (Vec<T>, usize);
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
@@ -221,24 +239,25 @@ async fn list(
     let links = linked(&state)?;
     let kinds = kinds(query.kinds.as_deref())?;
     let stored: Vec<InboxKind> = kinds.iter().filter_map(|kind| kind.stored()).collect();
-    let approvals = query.before.is_none() && kinds.contains(&ItemKind::Approval);
-    let awaiting = if query.before.is_none() && kinds.contains(&ItemKind::Commission) {
-        let awaiting = CommissionQuery {
-            state: Some(CommissionState::Requested),
-            approval: Some(Approval::Pending),
-            limit: MAX_COMMISSION_PAGE,
-            ..CommissionQuery::default()
-        };
-        let page = mail.router.commissions(awaiting).await;
-        page.map_err(MailError::internal)?.commissions
+    let first = query.before.is_none();
+    let approvals = first && kinds.contains(&ItemKind::Approval);
+    let awaiting = if first && kinds.contains(&ItemKind::Commission) {
+        let awaiting = mail.router.awaiting_approval(MAX_COMMISSION_PAGE).await;
+        awaiting.map_err(MailError::internal)?
     } else {
-        Vec::new()
+        Capped::default()
     };
-    let paused = if query.before.is_none() && kinds.contains(&ItemKind::WorkReview) {
+    let failed = if first && kinds.contains(&ItemKind::CommissionFailed) {
+        let failed = mail.router.failed_commissions(MAX_COMMISSION_PAGE).await;
+        failed.map_err(MailError::internal)?
+    } else {
+        Capped::default()
+    };
+    let paused = if first && kinds.contains(&ItemKind::WorkReview) {
         let paused = mail.router.paused_work(MAX_PAUSED_WORK).await;
         paused.map_err(MailError::internal)?
     } else {
-        Vec::new()
+        Capped::default()
     };
     let query = (!stored.is_empty()).then(|| InboxQuery {
         kinds: stored,
@@ -247,7 +266,7 @@ async fn list(
         limit: query.limit.unwrap_or(DEFAULT_PAGE),
     });
     let listed = tokio::task::spawn_blocking(move || {
-        listed(&mail, &links, query, approvals, awaiting, paused)
+        listed(&mail, &links, query, approvals, (awaiting, failed), paused)
     })
     .await
     .map_err(MailError::internal)??;
@@ -259,8 +278,11 @@ fn listed(
     links: &LinkHub,
     query: Option<InboxQuery>,
     approvals: bool,
-    awaiting: Vec<ListedCommission>,
-    paused: Vec<WorkItem>,
+    ((awaiting, awaiting_total), (failed, failed_total)): (
+        Capped<ListedCommission>,
+        Capped<ListedCommission>,
+    ),
+    (paused, paused_total): Capped<WorkItem>,
 ) -> Result<InboxList, MailError> {
     let registry = AgentRegistry::open(&mail.state).map_err(MailError::internal)?;
     let mut aliases = Aliases::new(&registry);
@@ -269,25 +291,19 @@ fn listed(
     } else {
         Vec::new()
     };
-    for listed in awaiting {
-        let commission = view(listed, &mut aliases).map_err(MailError::internal)?;
-        items.push(InboxItem {
-            kind: ItemKind::Commission,
-            row: None,
-            agent: Some(commission.commission.assignee),
-            alias: commission.assignee_alias.clone(),
-            sender: None,
-            reason: None,
-            created_ms: commission.commission.created_ms,
-            expires_ms: commission.commission.deadline_ms,
-            finished_ms: None,
-            attempts: 0,
-            session: None,
-            node: None,
-            block: None,
-            commission: Some(Box::new(commission)),
-            work: None,
-        });
+    let more = Unlisted {
+        commission: awaiting_total.saturating_sub(awaiting.len()),
+        commission_failed: failed_total.saturating_sub(failed.len()),
+        work_review: paused_total.saturating_sub(paused.len()),
+    };
+    for (kind, listed) in [
+        (ItemKind::Commission, awaiting),
+        (ItemKind::CommissionFailed, failed),
+    ] {
+        for listed in listed {
+            let commission = view(listed, &mut aliases).map_err(MailError::internal)?;
+            items.push(commission_item(kind, commission));
+        }
     }
     items.extend(
         paused
@@ -307,7 +323,32 @@ fn listed(
         items,
         next,
         paused: mail.router.paused(),
+        more,
     })
+}
+
+/// The commission that waits for the owner as `kind`: one awaiting
+/// approval until its deadline, or one that ended without its result.
+fn commission_item(kind: ItemKind, commission: CommissionView) -> InboxItem {
+    let shown = &commission.commission;
+    let ended = kind == ItemKind::CommissionFailed;
+    InboxItem {
+        kind,
+        row: None,
+        agent: Some(shown.assignee),
+        alias: commission.assignee_alias.clone(),
+        sender: None,
+        reason: ended.then(|| shown.reason.clone()).flatten(),
+        created_ms: shown.created_ms,
+        expires_ms: (!ended).then_some(shown.deadline_ms).flatten(),
+        finished_ms: ended.then_some(shown.updated_ms),
+        attempts: 0,
+        session: None,
+        node: None,
+        block: None,
+        commission: Some(Box::new(commission)),
+        work: None,
+    }
 }
 
 /// The live alias of each agent, read once per list.
@@ -448,6 +489,7 @@ fn kinds(names: Option<&str>) -> Result<Vec<ItemKind>, MailError> {
         return Ok(vec![
             ItemKind::Approval,
             ItemKind::Commission,
+            ItemKind::CommissionFailed,
             ItemKind::WorkReview,
             ItemKind::Held,
             ItemKind::QueueProblem,

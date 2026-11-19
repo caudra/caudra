@@ -49,7 +49,8 @@ pub use history::history_retention;
 use ledger::{ChannelRead, HistoryAnswer, HistoryNote, HistoryRead, Ledger, picked};
 pub use mail::SenderNode;
 use mail::{
-    Directory, MailFrame, MailLink, MailSettlement, RegisteredAgent, SettlementOutcome, TurnSpend,
+    CommandAnswer, Directory, MailCommand, MailFrame, MailLink, MailSettlement, RegisteredAgent,
+    SettlementOutcome, TurnSpend,
 };
 pub use observe::{
     FinishedCommission, MessageKey, MessageObserver, ObservedMessage, ObservedSender, SendFailure,
@@ -67,6 +68,7 @@ pub(crate) use screening::testing as screening_testing;
 use screening::{Judgement, MailVerdict, ScreenKey, Screener, Submitted, judge, screening_mode};
 use settlement::{AdmittedMail, JOURNAL_UNAVAILABLE, Journal, Settlements, settle_through};
 
+use setup::HubReach;
 use spend::{Spends, report_through};
 use topics::{parse_pattern, parse_topic, pattern_matches, validate_patterns};
 #[cfg(all(test, unix))]
@@ -157,6 +159,8 @@ const HELD_FOR_REVIEW: &str = "Held for the recipient's owner to review";
 pub const HELD_INGRESS: &str =
     "The hub holds a machine's message for approval unless its ingress token accepts it";
 pub const NO_HUB: &str = "Messaging needs a running hub. Start `caudra serve` on this machine, or pair this machine with one using `caudra link`.";
+pub const NO_HUB_STATUS: &str =
+    "The hub did not send its status. Update Caudra on the hub's machine";
 pub const NEEDS_SERVE: &str =
     "Messaging needs the experimental serve switch too: set `serve = true` under [experimental]";
 const RATE_EXCEEDED: &str = "Recipient peer message rate limit reached";
@@ -2640,6 +2644,11 @@ impl PeerSession {
         self.directory().await.map(|directory| directory.peers)
     }
 
+    /// Where this session's mail goes, as the setup check reads it.
+    pub async fn hub_reach(&self) -> HubReach {
+        self.0.host.hub_reach().await
+    }
+
     /// The hub's directory without this session.
     async fn directory(&self) -> Result<Directory, String> {
         lock(&self.0.state).ensure_open()?;
@@ -4814,6 +4823,25 @@ impl HostInner {
         link.directory().await
     }
 
+    /// Where this host's mail goes: the hub of this machine's own server
+    /// when the hub names the machine it welcomed this host on, else a
+    /// paired hub.
+    async fn hub_reach(&self) -> HubReach {
+        let Some((link, _)) = self.mail() else {
+            return HubReach::Missing;
+        };
+        match link.command(MailCommand::Status).await {
+            CommandAnswer::Status { status } if status.hub.id == link.node().id => {
+                HubReach::Local { status: *status }
+            }
+            CommandAnswer::Status { status } => HubReach::Paired { status: *status },
+            CommandAnswer::Refused { reason } => HubReach::Failed { reason },
+            _ => HubReach::Failed {
+                reason: NO_HUB_STATUS.to_owned(),
+            },
+        }
+    }
+
     /// What this host asks of its hub's history outside every session, under
     /// a route of its own that no session holds.
     fn ledger(&self) -> Result<Ledger, String> {
@@ -5034,8 +5062,11 @@ mod tests {
         ALIAS_HELD, HOP_LIMIT, HubHistory, LOOPBACK_LABEL, LOOPBACK_NODE, MAIL_RETENTION,
         MailRouter, MemoryMailStore, RouterOptions,
     };
-    use super::mail::{Directory, MailFuture, MailLink};
+    use super::mail::{
+        CommandAnswer, Directory, HUB_LOST, HubStatus, MailCommand, MailFuture, MailLink,
+    };
     use super::script::tests::{hosted, script, script_hub, script_publish, script_send};
+    use super::setup::HubReach;
     use super::{
         AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOCK_SKEW, CLOSED, DIRECT_PUBLICATION,
         DUPLICATE, DedupEntry, Delivery, EXPIRED_DELIVERY, FULL, HANDLE_PREFIX, HELD_BLOCKED,
@@ -9567,6 +9598,80 @@ mod tests {
         assert!(minted_message_name(&sent[0].message_id));
     }
 
+    /// A hub that answers every command with `answer`.
+    struct StatusHub {
+        node: SenderNode,
+        answer: CommandAnswer,
+    }
+
+    impl MailLink for StatusHub {
+        fn node(&self) -> &SenderNode {
+            &self.node
+        }
+
+        fn directory(&self) -> MailFuture<'_, Result<Directory, String>> {
+            Box::pin(async { Ok(Directory::default()) })
+        }
+
+        fn send(&self, _target: String, delivery: Delivery) -> MailFuture<'_, SendReceipt> {
+            Box::pin(async move { SendReceipt::new(STATUS_UNKNOWN, &delivery.message_id, None) })
+        }
+
+        fn roster(&self, _peers: Vec<PeerInfo>) -> MailFuture<'_, ()> {
+            Box::pin(async {})
+        }
+
+        fn claim(
+            &self,
+            _session: SessionId,
+            _handle: String,
+        ) -> MailFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn command(&self, _command: MailCommand) -> MailFuture<'_, CommandAnswer> {
+            let answer = self.answer.clone();
+            Box::pin(async move { answer })
+        }
+    }
+
+    fn hub_status(hub: &str) -> HubStatus {
+        HubStatus {
+            hub: SenderNode {
+                id: hub.into(),
+                label: hub.into(),
+            },
+            paused: false,
+            agents: Vec::new(),
+        }
+    }
+
+    #[test_case(
+        CommandAnswer::Status { status: Box::new(hub_status(LOOPBACK_NODE)) },
+        HubReach::Local { status: hub_status(LOOPBACK_NODE) };
+        "this_machines_own"
+    )]
+    #[test_case(
+        CommandAnswer::Status { status: Box::new(hub_status(OWN_HUB_NODE)) },
+        HubReach::Paired { status: hub_status(OWN_HUB_NODE) };
+        "a_paired_one"
+    )]
+    #[test_case(
+        CommandAnswer::refused(HUB_LOST),
+        HubReach::Failed { reason: HUB_LOST.into() };
+        "one_that_refused"
+    )]
+    fn a_session_reads_which_hub_holds_its_mail(answer: CommandAnswer, reach: HubReach) {
+        let (_directory, host, session) = fixture(InboundPolicy::Auto);
+        let node = SenderNode {
+            id: LOOPBACK_NODE.into(),
+            label: LOOPBACK_NODE.into(),
+        };
+        host.attach_mail(Arc::new(StatusHub { node, answer }));
+
+        assert_eq!(smol::block_on(session.hub_reach()), reach);
+    }
+
     #[test]
     fn without_a_hub_messaging_is_unavailable() {
         smol::block_on(async {
@@ -9578,6 +9683,7 @@ mod tests {
                 .register(descriptor(directory.path(), InboundPolicy::Auto))
                 .unwrap();
             assert_eq!(session.list().await.unwrap_err(), NO_HUB);
+            assert_eq!(session.hub_reach().await, HubReach::Missing);
             let target = Route {
                 host: token().unwrap(),
                 session: SessionId::generate(),

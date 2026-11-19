@@ -43,7 +43,7 @@ Open **Usage** in **Settings** to see each account's quota windows, reset times,
 
 ### Inbox
 
-With [agent messaging](/docs/messaging/) on, **Inbox** at the top of the home screen lists what waits at the hub, grouped as in the [web UI's inbox](/docs/messaging/#the-inbox-in-the-web-ui). It reads the hub again whenever the hub says the inbox changed. Approve or reject a commission, giving a reason for a rejection. **Review** on a held message shows its text, then **Release** or **Reject** it. **Retry** or **Cancel** paused group work.
+With [agent messaging](/docs/messaging/) on, **Inbox** at the top of the home screen lists what waits at the hub, grouped as in the [web UI's inbox](/docs/messaging/#the-inbox-in-the-web-ui). It reads the hub again whenever the hub says the inbox changed. Approve or reject a commission, giving a reason for a rejection, and **Dismiss** one that failed. **Review** on a held message shows its text, then **Release** or **Reject** it. **Retry** or **Cancel** paused group work.
 
 **Show every commission** lists the hub's commissions. A commission that is accepted or in progress takes guidance, with **Interrupt its current step** to stop the assignee's current step, and **Cancel** asks for a reason. The live view of an assignee's work is only in the [web UI](/docs/serve/#commissions-experimental).
 

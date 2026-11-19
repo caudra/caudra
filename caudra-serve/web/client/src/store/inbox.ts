@@ -16,6 +16,7 @@ import {
   type HeldReview,
   type InboxItem,
   type PausedWork,
+  type Unlisted,
   type WorkAction,
 } from "@/inbox/api"
 import type { AppState } from "@/store"
@@ -25,7 +26,7 @@ import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 const STALE_COMMISSION = [REVISION_CONFLICT, WRONG_STATE]
 
 /** The hub's inbox as far as the page read it, or `off` while the hub routes no mail. */
-export type InboxListing = { kind: "listed"; items: InboxItem[]; next: number | null } | { kind: "off" }
+export type InboxListing = { kind: "listed"; items: InboxItem[]; next: number | null; more: Unlisted } | { kind: "off" }
 /** The hub's commissions as far as the page read them, newest request first. */
 export type CommissionListing = { items: CommissionView[]; next: string | null }
 
@@ -51,6 +52,9 @@ export interface InboxState {
   /** The owner's `action` on `commission` at the revision the page read,
    * then both lists again. Throws what the hub said. */
   decideCommission: (commission: CommissionView, action: CommissionAction, reason?: string) => Promise<CommissionView>
+  /** Takes the failed or declined `commission` out of the inbox, then
+   * reads it again. Throws what the hub said. */
+  dismissCommission: (commission: CommissionView) => Promise<void>
   /** Each commission the page read on its own, by id, as the hub last told it. */
   commissionViews: Record<string, CommissionView>
   /** Reads commission `id` from the hub into `commissionViews`. Throws what the hub said. */
@@ -82,7 +86,7 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
       const attempt = ++listing
       try {
         const page = await api.list()
-        if (attempt === listing) set({ inboxListing: { kind: "listed", items: page.items, next: page.next }, inboxError: null })
+        if (attempt === listing) set({ inboxListing: { kind: "listed", items: page.items, next: page.next, more: page.more }, inboxError: null })
       } catch (error) {
         if (attempt !== listing) return
         if (error instanceof MessagingOff) set({ inboxListing: { kind: "off" }, inboxError: null })
@@ -142,7 +146,7 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
         const attempt = listing
         try {
           const page = await api.list(current.next)
-          if (attempt === listing) set({ inboxListing: { kind: "listed", items: [...current.items, ...page.items], next: page.next }, inboxError: null })
+          if (attempt === listing) set({ inboxListing: { ...current, items: [...current.items, ...page.items], next: page.next }, inboxError: null })
         } catch (error) {
           if (attempt === listing) set({ inboxError: failureText(error, get().refresh) })
         }
@@ -166,6 +170,13 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
         } catch (error) {
           rereadAfter(commission.id, error)
           throw error
+        } finally {
+          changed()
+        }
+      },
+      dismissCommission: async (commission) => {
+        try {
+          await api.dismissCommission(commission.id)
         } finally {
           changed()
         }

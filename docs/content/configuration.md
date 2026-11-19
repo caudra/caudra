@@ -486,8 +486,8 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `sender_per_minute` | usize | `16` | 1 | Most peer messages a session admits per minute from one sending session. Project settings may only lower it |
 | `publish_per_minute` | usize | `16` | 1 | Most topic and broadcast publications a session sends per minute. Project settings may only lower it |
 | `max_fanout` | usize | `32` | 1 | Most live sessions one topic or broadcast publication reaches. Extra recipients are skipped and counted. Project settings may only lower it |
-| `history_days` | u64 | `30` | 1 | Days the shared message history keeps a message. The newest message on each topic outlives this until `history_max_messages` evicts it. Global config only |
-| `history_max_messages` | u64 | `50000` | 1 | Most messages the shared message history keeps, dropping the oldest first. Global config only |
+| `history_days` | u64 | `30` | 1 | Days the hub's message history keeps a message. The newest message on each topic outlives this until `history_max_messages` evicts it. Read from the global config of the hub's machine only |
+| `history_max_messages` | u64 | `50000` | 1 | Most messages the hub's message history keeps, dropping the oldest first. Read from the global config of the hub's machine only |
 
 ### `agent.shell_env`
 

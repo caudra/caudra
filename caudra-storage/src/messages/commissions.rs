@@ -23,7 +23,7 @@ use crate::agents::agent_id;
 use crate::chains::{ChainStamp, chain_stamp};
 use crate::id::{AgentId, CommissionId};
 use crate::mail_events::{self, EventKind, NewMailEvent};
-use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64};
+use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64, from_i64_usize};
 use crate::workflow::{UnknownVariant, parse_column, text_enum};
 
 /// Schema 58.
@@ -57,6 +57,7 @@ CREATE TABLE commissions (
     live_attempt    INTEGER CHECK (live_attempt >= 1),
     claimed_ms      INTEGER,
     finished_ms     INTEGER,
+    dismissed_ms    INTEGER,
     created_ms      INTEGER NOT NULL,
     updated_ms      INTEGER NOT NULL,
     UNIQUE (requester_id, idempotency_key),
@@ -75,6 +76,8 @@ CREATE INDEX commissions_deadline ON commissions(deadline_ms) WHERE deadline_ms 
     AND state IN ('requested', 'accepted', 'in_progress');
 CREATE INDEX commissions_updated ON commissions(updated_ms);
 CREATE INDEX commissions_outcome_due ON commissions(updated_ms) WHERE outcome_due = 1;
+CREATE INDEX commissions_undismissed ON commissions(commission_id)
+    WHERE state IN ('failed', 'declined') AND approval <> 'rejected' AND dismissed_ms IS NULL;
 CREATE TABLE commission_notes (
     commission_id TEXT NOT NULL REFERENCES commissions(commission_id) ON DELETE CASCADE,
     seq           INTEGER NOT NULL CHECK (seq >= 1),
@@ -139,6 +142,10 @@ pub const DEADLINE_EXCEEDED: &str = "deadline_exceeded";
 const AWAITING_ACCEPTANCE: &str = "Awaiting acceptance";
 const ATTEMPT_CANCELLED: &str = "cancelled";
 const OPEN_STATES: &str = "('requested', 'accepted', 'in_progress')";
+/// A commission that failed, or that its assignee declined, waits in the
+/// owner's inbox until dismissed. The owner's own rejection does not.
+const UNDISMISSED_FAILURE: &str = "c.state IN ('failed', 'declined') AND c.approval <> 'rejected' \
+     AND c.dismissed_ms IS NULL";
 const COMMISSION_COLUMNS: &str = "c.commission_id, c.requester_id, c.requester_route, \
      c.assignee_id, c.idempotency_key, c.state, c.approval, c.deadline_ms, c.chain_id, c.hop, \
      c.result, c.evidence, c.reason, c.progress, c.revision, c.mail_row, w.name, c.created_ms, \
@@ -153,6 +160,7 @@ const STATE_FIELD: &str = "commissions.state";
 const APPROVAL_FIELD: &str = "commissions.approval";
 const EVIDENCE_FIELD: &str = "commissions.evidence";
 const TIME_FIELD: &str = "commission time";
+const COUNT_FIELD: &str = "commission count";
 const ID_FIELD: &str = "commissions.commission_id";
 const NOT_DIRECT: &str = "a commission request is a direct message";
 const EMPTY_KEY: &str = "idempotency key is empty";
@@ -612,6 +620,60 @@ impl Commissions<'_> {
             commissions[limit - 1].commission.id
         });
         Ok(CommissionPage { commissions, next })
+    }
+
+    /// How many commissions are in `state` under `approval`.
+    pub fn count(
+        &self,
+        state: CommissionState,
+        approval: Approval,
+    ) -> Result<usize, CommissionError> {
+        let count: i64 = self.database.connection().query_row(
+            "SELECT count(*) FROM commissions WHERE state = ?1 AND approval = ?2",
+            params![state.as_str(), approval.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(from_i64_usize(count, COUNT_FIELD)?)
+    }
+
+    /// Up to `limit` commissions that failed or that their assignee
+    /// declined, which the owner has not dismissed, newest first, and how
+    /// many there are in all.
+    pub fn undismissed_failures(
+        &self,
+        limit: usize,
+    ) -> Result<(Vec<ListedCommission>, usize), CommissionError> {
+        let connection = self.database.connection();
+        let mut statement = connection.prepare(&format!(
+            "SELECT {COMMISSION_COLUMNS}, m.text {LISTED_FROM} WHERE {UNDISMISSED_FAILURE}
+             ORDER BY c.commission_id DESC LIMIT ?1"
+        ))?;
+        let rows = statement.query_map(
+            [i64::try_from(limit.clamp(1, MAX_COMMISSION_PAGE)).unwrap_or(i64::MAX)],
+            |row| Ok(listed_row(row)),
+        )?;
+        let mut failures = Vec::new();
+        for row in rows {
+            failures.push(row??);
+        }
+        let total: i64 = connection.query_row(
+            &format!("SELECT count(*) FROM commissions c WHERE {UNDISMISSED_FAILURE}"),
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((failures, from_i64_usize(total, COUNT_FIELD)?))
+    }
+
+    /// Takes the failed or declined commission `id` out of the owner's
+    /// inbox, answering whether it waited there.
+    pub fn dismiss(&self, id: &CommissionId, now_ms: u64) -> Result<bool, CommissionError> {
+        Ok(self.database.connection().execute(
+            &format!(
+                "UPDATE commissions AS c SET dismissed_ms = ?2
+                 WHERE c.commission_id = ?1 AND {UNDISMISSED_FAILURE}"
+            ),
+            params![id.to_string(), sql_ms(now_ms)?],
+        )? > 0)
     }
 
     /// The earliest deadline of an unfinished commission.
@@ -1755,12 +1817,12 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Approval, CommissionError, CommissionLive, CommissionNote, CommissionQuery,
-        CommissionState, Commissions, GUIDANCE_EXHAUSTED, GUIDANCE_TOO_FAST, GUIDANCE_UNREAD,
-        INTERRUPT_UNREAD, LONG_GUIDANCE, MAX_GUIDANCE, MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE,
-        MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_SHOWN_NOTES,
-        MAX_UNREAD_GUIDANCE, NewCommission, NewGuidance, NewReport, NoteKind, Placement,
-        REPORT_WINDOW_MS, ReportKind, Requested,
+        Approval, COMMISSION_RETENTION_MS, CommissionError, CommissionLive, CommissionNote,
+        CommissionQuery, CommissionState, Commissions, GUIDANCE_EXHAUSTED, GUIDANCE_TOO_FAST,
+        GUIDANCE_UNREAD, INTERRUPT_UNREAD, LONG_GUIDANCE, MAX_GUIDANCE, MAX_GUIDANCE_BYTES,
+        MAX_GUIDANCE_PER_MINUTE, MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_REPORTS,
+        MAX_REPORTS_PER_MINUTE, MAX_SHOWN_NOTES, MAX_UNREAD_GUIDANCE, NewCommission, NewGuidance,
+        NewReport, NoteKind, Placement, REPORT_WINDOW_MS, ReportKind, Requested,
     };
     use crate::StateDir;
     use crate::id::{AgentId, CommissionId};
@@ -2889,6 +2951,82 @@ mod tests {
         assert_eq!(
             owed.iter().map(|owed| owed.id).collect::<Vec<_>>(),
             [expiring.id]
+        );
+    }
+
+    #[test_case(true, COMMISSION_RETENTION_MS, 0; "finished_within_retention_stays")]
+    #[test_case(true, COMMISSION_RETENTION_MS + 1, 1; "finished_past_retention_goes")]
+    #[test_case(false, COMMISSION_RETENTION_MS + 1, 0; "open_past_retention_stays")]
+    fn pruning_drops_finished_commissions_past_retention_with_their_notes(
+        finish: bool,
+        age_ms: u64,
+        pruned: usize,
+    ) {
+        let mut fixture = Fixture::new();
+        let (commission, token) = fixture.reach(Stage::InProgress);
+        let new = report(ReportKind::Progress, fixture.assignee);
+        fixture
+            .commissions()
+            .report(&commission.id, &token, &new, NOW_MS)
+            .unwrap();
+        if finish {
+            fixture
+                .commissions()
+                .complete(&commission.id, &token, RESULT, &[], NOW_MS)
+                .unwrap();
+        }
+
+        assert_eq!(
+            fixture.commissions().prune(NOW_MS + age_ms).unwrap(),
+            pruned
+        );
+
+        let notes: i64 = fixture
+            .commissions()
+            .database
+            .connection()
+            .query_row("SELECT count(*) FROM commission_notes", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(notes, if pruned == 0 { 1 } else { 0 });
+        assert_eq!(
+            fixture
+                .commissions()
+                .commission(&commission.id)
+                .unwrap()
+                .is_some(),
+            pruned == 0
+        );
+    }
+
+    #[test_case(Stage::Requested, Action::Decline, true; "declined_by_the_assignee")]
+    #[test_case(Stage::InProgress, Action::Fail, true; "failed")]
+    #[test_case(Stage::AwaitingApproval, Action::Reject, false; "rejected_by_the_owner")]
+    #[test_case(Stage::InProgress, Action::Complete, false; "completed")]
+    fn a_failure_waits_for_the_owner_until_dismissed(stage: Stage, action: Action, waits: bool) {
+        let mut fixture = Fixture::new();
+        let (commission, token) = fixture.reach(stage);
+        let assignee = fixture.assignee;
+        fixture
+            .act(action, &commission, &token, commission.revision, assignee)
+            .unwrap();
+
+        let (failures, total) = fixture.commissions().undismissed_failures(PAGE).unwrap();
+        let listed: Vec<_> = failures.iter().map(|listed| listed.commission.id).collect();
+        assert_eq!(listed, if waits { vec![commission.id] } else { vec![] });
+        assert_eq!(total, listed.len());
+
+        assert_eq!(
+            fixture
+                .commissions()
+                .dismiss(&commission.id, NOW_MS)
+                .unwrap(),
+            waits
+        );
+        assert_eq!(
+            fixture.commissions().undismissed_failures(PAGE).unwrap().1,
+            0
         );
     }
 }

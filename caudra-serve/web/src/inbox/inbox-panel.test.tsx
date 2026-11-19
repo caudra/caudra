@@ -19,9 +19,10 @@ import {
   type HeldReview,
   type InboxItem,
   type InboxPage,
+  type Unlisted,
 } from "@/inbox/api"
 import { InboxList } from "#web/inbox/inbox-panel"
-import { COMMISSION_DECIDED, EMPTY_INBOX, MESSAGING_OFF, NO_PAUSED_WORK, SECTIONS, WEBHOOK_LABEL, WORK_REVIEWED } from "@/inbox/model"
+import { COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, MESSAGING_OFF, NO_PAUSED_WORK, SECTIONS, WEBHOOK_LABEL, WORK_REVIEWED } from "@/inbox/model"
 import { GUIDANCE_QUEUED } from "#web/watch/commission-guide"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
 
@@ -95,6 +96,15 @@ const PAUSED: InboxItem = {
   expires_ms: null,
   work: { group: "ci-triage", name: WORK_NAME, revision: WORK_REVISION },
 }
+const DECLINED: InboxItem = {
+  ...AWAITING,
+  kind: "commission_failed",
+  reason: REJECTION,
+  expires_ms: null,
+  finished_ms: SENT,
+  commission: { ...COMMISSION, state: "declined", approval: "approved", deadline_ms: null, reason: REJECTION },
+}
+const UNLISTED_FAILURES = 4
 const FLAG = "chunk 1 of 1: 97% injection, 99% addressed to agent"
 const REVIEW: HeldReview = { revision: REVISION, token: TOKEN, text: TEXT, summary: { sender_name: "nightly-ci", external: true, reason: "Held by the webhook's policy" } }
 
@@ -159,7 +169,8 @@ function byTestId(id: string): HTMLElement | null {
   return document.querySelector(`[data-testid="${id}"]`)
 }
 
-const page = (items: InboxItem[], next: number | null = null): InboxPage => ({ items, next })
+const NOTHING_MORE: Unlisted = { commission: 0, commission_failed: 0, work_review: 0 }
+const page = (items: InboxItem[], next: number | null = null, more: Unlisted = NOTHING_MORE): InboxPage => ({ items, next, more })
 
 test.each([
   ["routes no mail", UNAVAILABLE],
@@ -287,6 +298,26 @@ test("a commission awaiting approval shows who asked whom and what, and approvin
   expect(hub.asked.filter((asked) => asked.path === INBOX_PATH)).toHaveLength(2)
   expect(document.querySelector(COMMISSION_ITEM)).toBeNull()
   expect(byTestId("commission-said")?.textContent).toBe(COMMISSION_DECIDED.approve)
+})
+
+test("a failed commission waits under its heading with how many more do, until the owner dismisses it", async () => {
+  const pages: Record<string, InboxPage> = { [INBOX_PATH]: page([AWAITING, DECLINED], null, { ...NOTHING_MORE, commission_failed: UNLISTED_FAILURES }) }
+  const hub = fakeHub(pages)
+  const store = hubStore(hub.fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+  const failed = document.querySelector('[data-testid="inbox-section"][data-kind="commission_failed"]')!
+  expect(failed.querySelector('[data-testid="commission-note"]')?.textContent).toBe(REJECTION)
+  expect(failed.querySelector('[data-testid="inbox-unlisted"]')?.textContent).toBe(`${UNLISTED_FAILURES} more`)
+  expect(document.querySelector('[data-testid="inbox-section"][data-kind="commission"] [data-testid="dismiss-commission"]')).toBeNull()
+  pages[INBOX_PATH] = page([AWAITING])
+
+  await click(failed.querySelector('[data-testid="dismiss-commission"]'))
+
+  expect(hub.asked).toContainEqual({ method: "POST", path: commissionPath(COMMISSION_ID, "dismiss") })
+  expect(document.querySelector('[data-kind="commission_failed"]')).toBeNull()
+  expect(byTestId("inbox-unlisted")).toBeNull()
+  expect(byTestId("commission-said")?.textContent).toBe(COMMISSION_DISMISSED)
 })
 
 test("rejecting a commission asks why and sends the reason", async () => {

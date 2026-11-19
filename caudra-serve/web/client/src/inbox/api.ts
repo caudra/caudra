@@ -51,7 +51,7 @@ const EVENT_END = /\r?\n\r?\n/
 
 const millis = z.number().int().nonnegative()
 
-export const itemKindSchema = z.enum(["held", "queue_problem", "expired", "dead_lettered", "approval", "commission", "work_review"])
+export const itemKindSchema = z.enum(["held", "queue_problem", "expired", "dead_lettered", "approval", "commission", "commission_failed", "work_review"])
 
 const senderSchema = z.object({
   sender_name: z.string(),
@@ -139,9 +139,17 @@ const itemSchema = z.object({
   work: pausedWorkSchema.nullable(),
 })
 
+/** How many items of each kind the list stops at a cap wait beyond it. */
+const unlistedSchema = z.object({
+  commission: z.number().int().nonnegative(),
+  commission_failed: z.number().int().nonnegative(),
+  work_review: z.number().int().nonnegative(),
+})
+
 const listSchema = z.object({
   items: z.array(itemSchema),
   next: z.number().int().nullable(),
+  more: unlistedSchema.default({ commission: 0, commission_failed: 0, work_review: 0 }),
 })
 
 const screeningKindSchema = z.enum(["not_screened", "would_flag", "flagged", "incomplete"])
@@ -181,6 +189,7 @@ export type ItemKind = z.infer<typeof itemKindSchema>
 export type InboxSender = z.infer<typeof senderSchema>
 export type InboxItem = z.infer<typeof itemSchema>
 export type InboxPage = z.infer<typeof listSchema>
+export type Unlisted = z.infer<typeof unlistedSchema>
 export type HeldReview = z.infer<typeof reviewSchema>
 export type ScreeningKind = z.infer<typeof screeningKindSchema>
 export type Decision = "approve" | "reject"
@@ -227,6 +236,8 @@ export interface InboxApi {
   commissionsOf: (requester: string) => Promise<CommissionPage>
   guideCommission: (commission: Pick<CommissionView, "id" | "revision">, guidance: CommissionGuidance) => Promise<Guided>
   decideCommission: (commission: Pick<CommissionView, "id" | "revision">, action: CommissionAction, reason?: string) => Promise<CommissionView>
+  /** Takes a failed or declined commission out of the inbox. */
+  dismissCommission: (id: string) => Promise<void>
   reviewWork: (work: PausedWork, action: WorkAction) => Promise<void>
 }
 
@@ -234,7 +245,7 @@ export function itemPath(row: number, action: "review" | "decision"): string {
   return `${INBOX_PATH}/${row}/${action}`
 }
 
-export function commissionPath(id: string, action?: CommissionAction | "guide"): string {
+export function commissionPath(id: string, action?: CommissionAction | "guide" | "dismiss"): string {
   const path = `${COMMISSIONS_PATH}/${encodeURIComponent(id)}`
   return action === undefined ? path : `${path}/${action}`
 }
@@ -297,6 +308,9 @@ export function inboxApi(fetch: Fetch, storage: TokenStorage): InboxApi {
       const body = JSON.stringify({ revision: commission.revision, ...(reason === undefined ? {} : { reason }) })
       const response = await send(commissionPath(commission.id, action), { method: "POST", headers: { "Content-Type": "application/json" }, body })
       return commissionSchema.parse(await response.json())
+    },
+    dismissCommission: async (id) => {
+      await send(commissionPath(id, "dismiss"), { method: "POST" })
     },
     reviewWork: async (work, action) => {
       const body = JSON.stringify({ action, revision: work.revision })

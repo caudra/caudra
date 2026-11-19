@@ -45,13 +45,13 @@ use crate::agents::{
 };
 use crate::commissions::{
     APPROVE_PATH, COMMISSION_NOT_FOUND, COMMISSION_PATH, COMMISSIONS_PATH, CommissionList,
-    CommissionView, Decision, GUIDE_PATH, Guidance, Guided, REASON_REQUIRED, REJECT_PATH,
-    TEXT_REQUIRED, TOO_LARGE, WRONG_STATE, WatchPlace,
+    CommissionView, DISMISS_PATH, Decision, GUIDE_PATH, Guidance, Guided, REASON_REQUIRED,
+    REJECT_PATH, TEXT_REQUIRED, TOO_LARGE, WRONG_STATE, WatchPlace,
 };
 use crate::inbox::{
     DECISION_PATH, DecisionRequest, INBOX_EVENT, INBOX_EVENTS_PATH, INBOX_PATH, ITEM_NOT_FOUND,
-    InboxItem, InboxList, ItemKind, REVIEW_PATH, ReviewReply, STALE_REVIEW, WORK_REVIEW_PATH,
-    WorkReviewReply, WorkReviewRequest,
+    InboxItem, InboxList, ItemKind, REVIEW_PATH, ReviewReply, STALE_REVIEW, Unlisted,
+    WORK_REVIEW_PATH, WorkReviewReply, WorkReviewRequest,
 };
 use crate::link::registry::node_id;
 use crate::link::routing::CONTROL_PAUSED;
@@ -95,6 +95,7 @@ const REQUESTER_ALIAS: &str = "planner";
 const COMMISSION_KEY: &str = "nightly-fix";
 const HOLD_INBOUND: &str = "hold";
 const REJECTION: &str = "Not this week";
+const DECLINE_REASON: &str = "Out of scope for this agent";
 const UNKNOWN_COMMISSION: &str = "com_01m74j70wseejvse8rx38arjz7";
 const NEVER_CLAIMED: &str = "the requester never received the outcome";
 const GUIDANCE_TEXT: &str = "Deploy to staging first";
@@ -1104,6 +1105,18 @@ impl Commissioning {
             .map(|commission| *commission)
     }
 
+    /// The failed or declined commission the inbox lists for the owner.
+    fn failed(&self) -> Option<InboxItem> {
+        listed_inbox(&self.rig)
+            .items
+            .into_iter()
+            .find(|item| item.kind == ItemKind::CommissionFailed)
+    }
+
+    fn dismiss(&self, id: &str) -> Reply {
+        self.rig.send(Method::POST, &at(DISMISS_PATH, id), None)
+    }
+
     fn decide(&self, path: &str, id: CommissionId, revision: u32, reason: Option<&str>) -> Reply {
         let decision = Decision {
             revision,
@@ -1294,7 +1307,56 @@ fn a_rejected_commission_needs_a_reason_and_mails_its_requester() {
         "{outcome}"
     );
     assert_eq!(commissioning.awaiting(), None);
+    assert_eq!(commissioning.failed(), None);
     assert!(commissioning.host.opens().is_empty());
+}
+
+#[test]
+fn a_declined_commission_waits_in_the_inbox_until_the_owner_dismisses_it() {
+    let commissioning = Commissioning::new();
+    let waiting = commissioning.request();
+    let (id, revision) = (waiting.commission.id, waiting.commission.revision);
+    commissioning.decide(APPROVE_PATH, id, revision, None);
+    let woken = commissioning.host.session();
+    eventually(NEVER_DELIVERED, || {
+        woken.claim().is_some_and(|claim| {
+            claim.commit();
+            true
+        })
+    });
+    block_on(woken.decline_commission(id, DECLINE_REASON)).unwrap();
+
+    let failed = commissioning.failed().unwrap();
+    let unknown = commissioning.dismiss(UNKNOWN_COMMISSION);
+    let dismissed = commissioning.dismiss(&id.to_string());
+    let again = commissioning.dismiss(&id.to_string());
+
+    assert_eq!(
+        (
+            failed.reason.as_deref(),
+            failed.commission.map(|view| view.commission.id)
+        ),
+        (Some(DECLINE_REASON), Some(id))
+    );
+    assert_eq!(
+        dismissed.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        dismissed.body
+    );
+    for refused in [unknown, again] {
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+        assert_eq!(reason(&refused), COMMISSION_NOT_FOUND);
+    }
+    let listed = listed_inbox(&commissioning.rig);
+    assert!(
+        listed
+            .items
+            .iter()
+            .all(|item| item.kind != ItemKind::CommissionFailed),
+        "{listed:?}"
+    );
+    assert_eq!(listed.more, Unlisted::default());
 }
 
 #[test]

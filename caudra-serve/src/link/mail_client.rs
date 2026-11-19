@@ -12,7 +12,7 @@ use caudra_agent::peers::mail::{
     CommandAnswer, HUB_LOST, MailCommand, MailError, MailFrame, read_frame, write_frame,
 };
 use caudra_agent::peers::setup::HubReach;
-use caudra_agent::peers::{NO_HUB, PeerHost};
+use caudra_agent::peers::{NO_HUB, NO_HUB_STATUS, PeerHost};
 use caudra_config::{LinkConfig, LinkService};
 use caudra_link::control::{Counter, Hello, ProcessKind};
 use caudra_link::identity::{Locator, random_id};
@@ -67,7 +67,6 @@ const SUBSCRIPTION_REFUSALS: [(&str, &str); 4] = [
     (SUBSCRIPTION_NOT_FOUND, NO_SUCH_SUBSCRIPTION),
     (INVALID_FILTER, BAD_FILTER),
 ];
-const NO_STATUS: &str = "The hub did not send its status. Update Caudra on the hub's machine";
 
 /// Why a command reached no hub, or what failed on the way.
 #[derive(Debug, thiserror::Error)]
@@ -271,7 +270,7 @@ pub fn hub_reach(state_dir: &StateDir, link: &LinkConfig) -> HubReach {
         Ok(CommandAnswer::Status { status }) if local => HubReach::Local { status: *status },
         Ok(CommandAnswer::Status { status }) => HubReach::Paired { status: *status },
         Ok(_) => HubReach::Failed {
-            reason: NO_STATUS.to_owned(),
+            reason: NO_HUB_STATUS.to_owned(),
         },
         Err(MailHubError::NoHub) => HubReach::Missing,
         Err(error) => HubReach::Failed {

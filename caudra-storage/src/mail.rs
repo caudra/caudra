@@ -605,6 +605,16 @@ impl MailQueue {
         })
     }
 
+    /// How many queued messages their receivers hold for review.
+    pub fn held(&self) -> Result<usize, SessionError> {
+        let held: i64 = self.database.connection().query_row(
+            "SELECT count(*) FROM mail_queue WHERE admission = 'held'",
+            [],
+            |row| row.get(0),
+        )?;
+        from_i64_usize(held, COUNT_FIELD)
+    }
+
     pub fn outcome(&self, id: i64) -> Result<Option<MailOutcome>, SessionError> {
         self.database
             .connection()

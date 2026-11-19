@@ -4,17 +4,15 @@
 //! screening paused. A push names what waits by kind and by the agent or
 //! group it concerns, or how many wait, never what anyone wrote.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use caudra_agent::peers::parked_by_screening;
 use caudra_storage::StateDir;
 use caudra_storage::agents::AgentRegistry;
 use caudra_storage::id::{AgentId, CommissionId};
-use caudra_storage::mail::{InboxEntry, InboxKind, InboxQuery};
-use caudra_storage::messages::{
-    Approval, CommissionQuery, CommissionState, ListedCommission, MAX_COMMISSION_PAGE, WorkItem,
-};
+use caudra_storage::mail::{InboxEntry, InboxKind, InboxQuery, MailQueue};
+use caudra_storage::messages::{ListedCommission, WorkItem};
 use tokio::task;
 
 use super::triggers::{Alert, Payload};
@@ -23,7 +21,8 @@ use crate::link::LinkHub;
 /// How long the inbox may keep changing before its push goes, so a burst of
 /// holds makes one.
 pub(super) const SETTLE: Duration = Duration::from_secs(2);
-/// The held messages and paused items read for one push.
+/// The newest held messages, commissions and paused items read of each
+/// kind for one push.
 const MAX_READ: usize = 100;
 /// Each review push replaces the one before on the device.
 pub(super) const REVIEW_ID: &str = "review";
@@ -38,6 +37,13 @@ enum Waiting {
     Work(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Kind {
+    Held,
+    Commission,
+    Work,
+}
+
 /// What waits, and how a push names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Review {
@@ -45,12 +51,75 @@ pub(super) struct Review {
     title: String,
 }
 
+/// What of one kind waits: the reviews among its newest items read, and
+/// how many items of it wait in all, read or not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Waits {
+    kind: Kind,
+    reviews: Vec<Review>,
+    total: usize,
+    /// More wait than were read, so items move into the read ones from
+    /// beyond them.
+    capped: bool,
+}
+
+impl Waits {
+    fn of(kind: Kind, reviews: Vec<Review>, read: usize, total: usize) -> Self {
+        Self {
+            kind,
+            reviews,
+            total,
+            capped: total > read,
+        }
+    }
+
+    fn waiting(&self) -> HashSet<Waiting> {
+        self.reviews
+            .iter()
+            .map(|review| review.waiting.clone())
+            .collect()
+    }
+
+    /// Whether anything of this kind began to wait since `before`. Read
+    /// whole both times, that is anything new among the reviews. Capped
+    /// either time, an item the owner handled lets an older one move into
+    /// the read ones, so arrivals are counted instead: those read that left,
+    /// plus the growth of the total. An arrival beyond the read ones counts
+    /// too. Work counts every paused item in its total, so past its cap an
+    /// item paused for another reason than screening counts as well.
+    fn arrived(&self, before: &Seen) -> bool {
+        let now = self.waiting();
+        if !self.capped && !before.capped {
+            return !now.is_subset(&before.waiting);
+        }
+        let left = before.waiting.difference(&now).count();
+        self.total + left > before.total
+    }
+
+    /// How many items of this kind the inbox shows the owner.
+    fn shown(&self) -> usize {
+        if self.capped {
+            self.total
+        } else {
+            self.reviews.len()
+        }
+    }
+}
+
+/// What of one kind waited at a read.
+#[derive(Default)]
+struct Seen {
+    waiting: HashSet<Waiting>,
+    total: usize,
+    capped: bool,
+}
+
 /// What waited in the inbox when the server last read it, and when it reads
 /// it next.
 pub(super) struct Reviews {
     /// None until the first read, which only learns what already waits, so
     /// a restart repeats no push.
-    seen: Option<HashSet<Waiting>>,
+    seen: Option<HashMap<Kind, Seen>>,
     due: Option<Instant>,
 }
 
@@ -77,23 +146,37 @@ impl Reviews {
         self.due = None;
     }
 
-    /// What waits now: a push's title when anything waits that did not at
-    /// the last read. Whatever the owner handled before this read never
-    /// shows.
-    pub(super) fn read(&mut self, waiting: Vec<Review>) -> Option<String> {
+    /// What waits now: a push's title when anything began to wait since the
+    /// last read. Whatever the owner handled before this read never shows.
+    pub(super) fn read(&mut self, waits: Vec<Waits>) -> Option<String> {
         self.due = None;
-        let now: HashSet<Waiting> = waiting
-            .iter()
-            .map(|review| review.waiting.clone())
-            .collect();
-        let fresh = self.seen.as_ref().is_some_and(|seen| !now.is_subset(seen));
-        self.seen = Some(now);
+        let fresh = self.seen.as_ref().is_some_and(|seen| {
+            waits.iter().any(|waits| match seen.get(&waits.kind) {
+                Some(before) => waits.arrived(before),
+                None => waits.arrived(&Seen::default()),
+            })
+        });
+        self.seen = Some(
+            waits
+                .iter()
+                .map(|waits| {
+                    let seen = Seen {
+                        waiting: waits.waiting(),
+                        total: waits.total,
+                        capped: waits.capped,
+                    };
+                    (waits.kind, seen)
+                })
+                .collect(),
+        );
         if !fresh {
             return None;
         }
-        Some(match <[Review; 1]>::try_from(waiting) {
-            Ok([only]) => only.title,
-            Err(waiting) => format!("{} items in your inbox", waiting.len()),
+        let shown: usize = waits.iter().map(Waits::shown).sum();
+        let mut reviews = waits.into_iter().flat_map(|waits| waits.reviews);
+        Some(match (shown, reviews.next()) {
+            (1, Some(only)) => only.title,
+            _ => format!("{shown} items in your inbox"),
         })
     }
 }
@@ -110,21 +193,15 @@ pub(super) fn payload(title: &str) -> Result<Vec<u8>, serde_json::Error> {
 
 /// What waits for the owner's review on the hub, unless it routes no mail or
 /// could not read it. Reads the state in `state_dir` off the runtime.
-pub(super) async fn waiting(links: &LinkHub, state_dir: &StateDir) -> Option<Vec<Review>> {
+pub(super) async fn waiting(links: &LinkHub, state_dir: &StateDir) -> Option<Vec<Waits>> {
     let router = links.mail_router()?;
-    let awaiting = CommissionQuery {
-        state: Some(CommissionState::Requested),
-        approval: Some(Approval::Pending),
-        limit: MAX_COMMISSION_PAGE,
-        ..CommissionQuery::default()
-    };
-    let commissions = match router.commissions(awaiting).await {
-        Ok(page) => page.commissions,
-        Err(error) => {
+    let commissions = router
+        .awaiting_approval(MAX_READ)
+        .await
+        .inspect_err(|error| {
             tracing::debug!(%error, "could not read the commissions awaiting approval for a push");
-            return None;
-        }
-    };
+        })
+        .ok()?;
     let paused = router
         .paused_work(MAX_READ)
         .await
@@ -132,21 +209,25 @@ pub(super) async fn waiting(links: &LinkHub, state_dir: &StateDir) -> Option<Vec
         .ok()?;
     let state_dir = state_dir.clone();
     let read = task::spawn_blocking(move || {
-        let held = InboxQuery {
+        let newest = InboxQuery {
             kinds: vec![InboxKind::Held],
             agent: None,
             before: None,
             limit: MAX_READ,
         };
         let held = router
-            .inbox(&held)
+            .inbox(&newest)
             .inspect_err(|error| tracing::debug!(%error, "could not read held mail for a push"))
             .ok()?
             .entries;
+        let held_total = MailQueue::open(&state_dir)
+            .and_then(|queue| queue.held())
+            .inspect_err(|error| tracing::debug!(%error, "could not count held mail for a push"))
+            .ok()?;
         let registry = AgentRegistry::open(&state_dir)
             .inspect_err(|error| tracing::debug!(%error, "could not read aliases for a push"))
             .ok()?;
-        Some(reviews(held, commissions, paused, |agent| {
+        Some(reviews((held, held_total), commissions, paused, |agent| {
             registry
                 .alias_of(&agent)
                 .ok()
@@ -157,38 +238,50 @@ pub(super) async fn waiting(links: &LinkHub, state_dir: &StateDir) -> Option<Vec
     read.await.ok().flatten()
 }
 
-/// What of `held`, `commissions`, and `paused` waits for the owner's review,
-/// each named by the agent or group it concerns as `alias` names agents.
+/// What of `held`, `commissions`, and `paused`, each read up to a cap with
+/// how many wait in all, waits for the owner's review, each named by the
+/// agent or group it concerns as `alias` names agents.
 fn reviews(
-    held: Vec<InboxEntry>,
-    commissions: Vec<ListedCommission>,
-    paused: Vec<WorkItem>,
+    (held, held_total): (Vec<InboxEntry>, usize),
+    (commissions, commissions_total): (Vec<ListedCommission>, usize),
+    (paused, paused_total): (Vec<WorkItem>, usize),
     mut alias: impl FnMut(AgentId) -> Option<String>,
-) -> Vec<Review> {
+) -> Vec<Waits> {
     let mut named =
         |agent| alias(agent).map_or_else(|| UNNAMED_AGENT.to_owned(), |alias| format!("@{alias}"));
-    let mut waiting = Vec::new();
-    for entry in held {
-        waiting.push(Review {
+    let (held_read, commissions_read, paused_read) = (held.len(), commissions.len(), paused.len());
+    let held = held
+        .into_iter()
+        .map(|entry| Review {
             waiting: Waiting::Held(entry.id),
             title: format!("Message to {}", named(entry.agent)),
-        });
-    }
-    for listed in commissions {
-        waiting.push(Review {
+        })
+        .collect();
+    let commissions = commissions
+        .into_iter()
+        .map(|listed| Review {
             waiting: Waiting::Commission(listed.commission.id),
             title: format!("Commission for {}", named(listed.commission.assignee)),
-        });
-    }
+        })
+        .collect();
     let paused = paused
         .into_iter()
         .filter(|item| item.reason.as_deref().is_some_and(parked_by_screening))
         .map(|item| Review {
             title: format!("Work in group {}", item.group),
             waiting: Waiting::Work(item.name),
-        });
-    waiting.extend(paused);
-    waiting
+        })
+        .collect();
+    vec![
+        Waits::of(Kind::Held, held, held_read, held_total),
+        Waits::of(
+            Kind::Commission,
+            commissions,
+            commissions_read,
+            commissions_total,
+        ),
+        Waits::of(Kind::Work, paused, paused_read, paused_total),
+    ]
 }
 
 #[cfg(test)]
@@ -202,7 +295,7 @@ mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{INBOX_URL, REVIEW_ID, Review, Reviews, SETTLE, payload, reviews};
+    use super::{INBOX_URL, REVIEW_ID, Reviews, SETTLE, Waits, payload, reviews};
     use crate::push::triggers::REVIEW_BODY;
 
     const ALIAS: &str = "deployer";
@@ -212,6 +305,8 @@ mod tests {
     const POLICY_HOLD: &str = "Receiver policy requires local approval";
     const ROW: i64 = 7;
     const OTHER_ROW: i64 = 8;
+    const THIRD_ROW: i64 = 6;
+    const NEWEST_ROW: i64 = 9;
     const CREATED_MS: u64 = 1_700_000_000_000;
     const BURST_GAP: Duration = Duration::from_millis(500);
     const ID_FIELD: &str = "id";
@@ -220,7 +315,7 @@ mod tests {
     const URL_FIELD: &str = "url";
 
     #[derive(Clone, Copy, Debug)]
-    enum Waits {
+    enum Case {
         HeldByScreening,
         HeldByPolicy,
         Commission,
@@ -266,15 +361,23 @@ mod tests {
         .unwrap()
     }
 
-    fn waiting(waits: Waits, agent: AgentId) -> Vec<Review> {
+    fn waiting(case: Case, agent: AgentId) -> Vec<Waits> {
         let (mut mail, mut commissions, mut work) = (Vec::new(), Vec::new(), Vec::new());
-        match waits {
-            Waits::HeldByScreening => mail.push(held(ROW, agent, HELD_SCREENED)),
-            Waits::HeldByPolicy => mail.push(held(ROW, agent, POLICY_HOLD)),
-            Waits::Commission => commissions.push(commission(agent)),
-            Waits::PausedWork => work.push(paused(HELD_SCREENED_WORK)),
+        match case {
+            Case::HeldByScreening => mail.push(held(ROW, agent, HELD_SCREENED)),
+            Case::HeldByPolicy => mail.push(held(ROW, agent, POLICY_HOLD)),
+            Case::Commission => commissions.push(commission(agent)),
+            Case::PausedWork => work.push(paused(HELD_SCREENED_WORK)),
         }
-        reviews(mail, commissions, work, |_| Some(ALIAS.to_owned()))
+        reviews(whole(mail), whole(commissions), whole(work), |_| {
+            Some(ALIAS.to_owned())
+        })
+    }
+
+    /// `items` read whole.
+    fn whole<T>(items: Vec<T>) -> (Vec<T>, usize) {
+        let total = items.len();
+        (items, total)
     }
 
     /// Reviews that read the inbox once, with nothing waiting.
@@ -284,13 +387,13 @@ mod tests {
         reviews
     }
 
-    #[test_case(Waits::HeldByScreening, "Message to @deployer" ; "held_by_screening")]
-    #[test_case(Waits::HeldByPolicy, "Message to @deployer" ; "held_by_policy")]
-    #[test_case(Waits::Commission, "Commission for @deployer" ; "commission_awaiting_approval")]
-    #[test_case(Waits::PausedWork, "Work in group ci-triage" ; "work_paused_by_screening")]
-    fn what_waits_makes_one_alert_without_its_text(waits: Waits, title: &str) {
+    #[test_case(Case::HeldByScreening, "Message to @deployer" ; "held_by_screening")]
+    #[test_case(Case::HeldByPolicy, "Message to @deployer" ; "held_by_policy")]
+    #[test_case(Case::Commission, "Commission for @deployer" ; "commission_awaiting_approval")]
+    #[test_case(Case::PausedWork, "Work in group ci-triage" ; "work_paused_by_screening")]
+    fn what_waits_makes_one_alert_without_its_text(case: Case, title: &str) {
         let mut reviews = seeded();
-        let waits = waiting(waits, AgentId::generate());
+        let waits = waiting(case, AgentId::generate());
 
         let told = reviews.read(waits.clone()).unwrap();
 
@@ -352,18 +455,51 @@ mod tests {
 
     #[test]
     fn work_paused_for_another_reason_waits_without_an_alert() {
-        let reviews = reviews(
-            Vec::new(),
-            Vec::new(),
-            vec![paused(COMPLETION_REQUIRED)],
+        let mut reviews = seeded();
+
+        let read = super::reviews(
+            whole(Vec::new()),
+            whole(Vec::new()),
+            whole(vec![paused(COMPLETION_REQUIRED)]),
             |_| None,
         );
 
-        assert!(reviews.is_empty());
+        assert_eq!(reviews.read(read), None);
     }
 
-    fn reviews_of<const N: usize>(rows: [i64; N], agent: AgentId) -> Vec<Review> {
-        let mail = rows.map(|row| held(row, agent, HELD_SCREENED)).to_vec();
-        reviews(mail, Vec::new(), Vec::new(), |_| Some(ALIAS.to_owned()))
+    #[test_case(&[ROW, OTHER_ROW], 3, &[OTHER_ROW, THIRD_ROW], 2, None; "one_moving_in_after_the_owner_handled_one")]
+    #[test_case(&[ROW, OTHER_ROW], 3, &[ROW, OTHER_ROW], 4, Some("4 items in your inbox"); "an_arrival_beyond_the_read_ones")]
+    #[test_case(&[ROW, OTHER_ROW], 3, &[NEWEST_ROW, ROW], 4, Some("4 items in your inbox"); "an_arrival_among_the_read_ones")]
+    #[test_case(&[ROW, OTHER_ROW], 3, &[ROW, OTHER_ROW], 2, None; "the_owner_handled_one_beyond_the_read_ones")]
+    fn past_the_cap_alerts_count_what_arrived(
+        before: &[i64],
+        before_total: usize,
+        after: &[i64],
+        after_total: usize,
+        told: Option<&str>,
+    ) {
+        let agent = AgentId::generate();
+        let mut reviews = Reviews::new(Instant::now());
+        reviews.read(capped(before, before_total, agent));
+
+        assert_eq!(
+            reviews.read(capped(after, after_total, agent)).as_deref(),
+            told
+        );
+    }
+
+    /// The held messages `rows` read of `total`.
+    fn capped(rows: &[i64], total: usize, agent: AgentId) -> Vec<Waits> {
+        let mail = rows
+            .iter()
+            .map(|row| held(*row, agent, HELD_SCREENED))
+            .collect();
+        reviews((mail, total), whole(Vec::new()), whole(Vec::new()), |_| {
+            Some(ALIAS.to_owned())
+        })
+    }
+
+    fn reviews_of<const N: usize>(rows: [i64; N], agent: AgentId) -> Vec<Waits> {
+        capped(&rows, N, agent)
     }
 }

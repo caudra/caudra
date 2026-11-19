@@ -124,10 +124,11 @@ impl<S: MailStore> MailRouter<S> {
     }
 
     /// Up to `limit` items of the consumer groups paused for a person to
-    /// retry or cancel, newest first. Empty while the hub keeps no history.
-    pub async fn paused_work(&self, limit: usize) -> Result<Vec<WorkItem>, String> {
+    /// retry or cancel, newest first, and how many are paused in all. Empty
+    /// while the hub keeps no history.
+    pub async fn paused_work(&self, limit: usize) -> Result<(Vec<WorkItem>, usize), String> {
         let Some(history) = &self.0.history else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         };
         let paused = WorkFilter {
             states: vec![WorkState::Paused],
@@ -135,7 +136,7 @@ impl<S: MailStore> MailRouter<S> {
         };
         history
             .history
-            .query(move |log| log.work(&paused, None, limit))
+            .query(move |log| Ok((log.work(&paused, None, limit)?, log.count_work(&paused)?)))
             .await
     }
 

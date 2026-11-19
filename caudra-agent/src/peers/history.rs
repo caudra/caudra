@@ -203,14 +203,25 @@ impl MessageHistory {
 }
 
 fn write(mut log: MessageLog, queue: &Receiver<Job>, retention: &Retention) {
-    let mut pruned = Instant::now();
+    let mut pruned: Option<Instant> = None;
     for job in queue.iter() {
         job(&mut log);
-        if pruned.elapsed() >= PRUNE_INTERVAL {
-            pruned = Instant::now();
-            if let Err(error) = log.prune(retention, wall_ms()) {
-                tracing::warn!(%error, "message history pruning failed");
-            }
+        if pruned.is_none_or(|pruned| pruned.elapsed() >= PRUNE_INTERVAL) {
+            pruned = Some(Instant::now());
+            prune(&mut log, retention, wall_ms());
         }
+    }
+}
+
+/// Drops the messages past `retention` and the finished commissions past
+/// theirs, as of `now_ms`.
+fn prune(log: &mut MessageLog, retention: &Retention, now_ms: u64) {
+    if let Err(error) = log.prune(retention, now_ms) {
+        tracing::warn!(%error, "message history pruning failed");
+    }
+    match log.commissions().prune(now_ms) {
+        Ok(0) => {}
+        Ok(pruned) => tracing::debug!(pruned, "pruned finished commissions"),
+        Err(error) => tracing::warn!(%error, "commission pruning failed"),
     }
 }

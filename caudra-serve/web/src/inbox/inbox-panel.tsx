@@ -9,12 +9,12 @@ import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { formatTime, type PanelSheet } from "#web/devices/devices-panel"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { InboxRefused, SCREENING_LABELS, STALE_REVIEW, type CommissionAction, type CommissionView, type Decision, type HeldReview, type InboxItem, type PausedWork, type WorkAction } from "@/inbox/api"
-import { awaitsApproval, cancellable, COMMISSION_DECIDED, EMPTY_INBOX, guidable, HELD_DECIDED, itemKey, latestNote, MESSAGING_OFF, NO_COMMISSIONS, NO_PAUSED_WORK, WORK_REVIEWED, parties, recipient, sections, senderKind, senderName, STATE_LABELS, watchable, why } from "@/inbox/model"
+import { awaitsApproval, cancellable, COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, guidable, HELD_DECIDED, itemKey, latestNote, MESSAGING_OFF, NO_COMMISSIONS, NO_PAUSED_WORK, WORK_REVIEWED, parties, recipient, sections, senderKind, senderName, STATE_LABELS, watchable, why } from "@/inbox/model"
 import { failureText, useApp, type AppState } from "@/store"
 import { CommissionGuide } from "#web/watch/commission-guide"
 import { relativeTime } from "#web/workbench/source-control/graph/format"
 
-export const INBOX_DETAIL = "Messages to your persistent agents that wait for your review or did not arrive, agents that wait for your approval, the commissions agents request of each other, and group work paused for you to retry or cancel."
+export const INBOX_DETAIL = "Messages to your persistent agents that wait for your review or did not arrive, agents that wait for your approval, the commissions agents request of each other and those that failed, and group work paused for you to retry or cancel."
 const AWAITING_APPROVAL = "Awaiting your approval"
 const ASKING: Record<Exclude<CommissionAction, "approve">, { title: string; detail: string; confirm: string }> = {
   reject: { title: "Reject commission", detail: "The request is declined, and its requester reads your reason.", confirm: "Reject" },
@@ -155,7 +155,9 @@ export function AskReason({ asked, busy, onDecide, onClose }: { asked: Asked | n
   )
 }
 
-function CommissionCard({ commission, now, busy, onAct }: { commission: CommissionView; now: number; busy: boolean; onAct: (commission: CommissionView, action: CommissionAction) => void }) {
+type CommissionActions = { busy: boolean; onAct: (commission: CommissionView, action: CommissionAction) => void; onDismiss?: (commission: CommissionView) => void }
+
+function CommissionCard({ commission, now, busy, onAct, onDismiss }: { commission: CommissionView; now: number } & CommissionActions) {
   const watchCommission = useApp((state) => state.watchCommission)
   const [guiding, setGuiding] = useState(false)
   const awaiting = awaitsApproval(commission)
@@ -180,7 +182,7 @@ function CommissionCard({ commission, now, busy, onAct }: { commission: Commissi
         </p>
       )}
       {note && <p className="text-xs text-muted-foreground break-words" data-testid="commission-note">{note}</p>}
-      {(awaiting || cancellable(commission) || watchable(commission)) && (
+      {(awaiting || cancellable(commission) || watchable(commission) || onDismiss) && (
         <div className="flex flex-wrap gap-2">
           {watchable(commission) && (
             <Button size="sm" variant="outline" onClick={() => watchCommission(commission.id)} data-testid="watch-commission">
@@ -205,6 +207,11 @@ function CommissionCard({ commission, now, busy, onAct }: { commission: Commissi
           {cancellable(commission) && (
             <Button size="sm" variant="outline" disabled={busy} onClick={() => onAct(commission, "cancel")} data-testid="cancel-commission">
               Cancel
+            </Button>
+          )}
+          {onDismiss && (
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => onDismiss(commission)} data-testid="dismiss-commission">
+              Dismiss
             </Button>
           )}
         </div>
@@ -273,6 +280,7 @@ export function InboxList() {
   const refreshCommissions = useApp((state) => state.refreshCommissions)
   const decideCommission = useApp((state) => state.decideCommission)
   const reviewWork = useApp((state) => state.reviewWork)
+  const dismissCommission = useApp((state) => state.dismissCommission)
   const refresh = useApp((state) => state.refresh)
   const [reviewing, setReviewing] = useState<InboxItem | null>(null)
   const [filter, setFilter] = useState<InboxFilter>("everything")
@@ -311,12 +319,26 @@ export function InboxList() {
       setBusy(false)
     }
   }
+  const dismiss = async (commission: CommissionView) => {
+    setBusy(true)
+    setSaid(null)
+    try {
+      await dismissCommission(commission)
+      setSaid(COMMISSION_DISMISSED)
+    } catch (error) {
+      setSaid(failureText(error, refresh))
+    } finally {
+      setBusy(false)
+    }
+  }
   const act = (commission: CommissionView, action: CommissionAction) => {
     if (action === "approve") void decide(commission, action)
     else setAsked({ commission, action })
   }
-  const commissionCard = (commission: CommissionView) => <CommissionCard key={commission.id} commission={commission} now={now} busy={busy} onAct={act} />
-  const shown = listing?.kind === "listed" ? sections(listing.items).filter((section) => filter === "everything" || section.kind === "work_review") : []
+  const commissionCard = (commission: CommissionView, dismissible = false) => (
+    <CommissionCard key={commission.id} commission={commission} now={now} busy={busy} onAct={act} onDismiss={dismissible ? (failed) => void dismiss(failed) : undefined} />
+  )
+  const shown = listing?.kind === "listed" ? sections(listing.items, listing.more).filter((section) => filter === "everything" || section.kind === "work_review") : []
   return (
     <SheetBody className="flex flex-col gap-4">
       {listing?.kind === "listed" && (
@@ -347,9 +369,14 @@ export function InboxList() {
             <h3 className="text-sm font-medium">{section.title}</h3>
             <ul className="flex flex-col gap-2">
               {section.items.map((item) =>
-                item.commission ? commissionCard(item.commission) : <ItemCard key={itemKey(item)} item={item} now={now} busy={busy} onReview={setReviewing} onWork={(paused, action) => void work(paused, action)} />,
+                item.commission ? commissionCard(item.commission, item.kind === "commission_failed") : <ItemCard key={itemKey(item)} item={item} now={now} busy={busy} onReview={setReviewing} onWork={(paused, action) => void work(paused, action)} />,
               )}
             </ul>
+            {section.unlisted && (
+              <p className="text-xs text-muted-foreground" data-testid="inbox-unlisted">
+                {section.unlisted}
+              </p>
+            )}
           </section>
         ))}
       {filter === "everything" && listing?.kind === "listed" && listing.next !== null && (
@@ -360,7 +387,7 @@ export function InboxList() {
       {filter === "commissions" && commissions?.items.length === 0 && <p className="text-muted-foreground">{NO_COMMISSIONS}</p>}
       {filter === "commissions" && commissions && commissions.items.length > 0 && (
         <ul className="flex flex-col gap-2" data-testid="commission-list">
-          {commissions.items.map(commissionCard)}
+          {commissions.items.map((commission) => commissionCard(commission))}
         </ul>
       )}
       {filter === "commissions" && commissions?.next != null && (
