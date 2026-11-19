@@ -156,6 +156,7 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
     } catch (error) {
       console.debug("Caudra forgets a server it could not sign out of", error)
     }
+    if (connection.id === active?.id && router.canDismiss()) router.dismissAll()
     forget(connection.id)
   }
 

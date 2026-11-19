@@ -10,3 +10,6 @@ appId: ${APP_ID}
     id: android:id/button1
 - assertNotVisible:
     id: session-${SESSION_ID}
+# The chat left open under the sessions list must not take the app down with its server.
+- waitForAnimationToEnd
+- assertNotVisible: "Something went wrong"

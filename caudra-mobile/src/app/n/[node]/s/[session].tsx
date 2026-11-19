@@ -11,7 +11,7 @@ import type { ChatSession } from "@/chat/types"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { linkedPrompt, linkedServer } from "@/navigation/prompt-link"
 import { sessionLabel } from "@/sessions/api"
-import { sessionWritable, useApp, type AppState } from "@/store"
+import { sessionWritable, StoreContext, useApp, type AppState } from "@/store"
 import { AttentionSeat } from "~/asks/attention"
 import { ActivityLine } from "~/chat/activity"
 import { LoadFailure } from "~/chat/load-failure"
@@ -77,11 +77,14 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
 
   return (
     <KeyboardAvoidingView testID="chat" behavior="padding" keyboardVerticalOffset={headerHeight - insets.bottom} style={FILL}>
+      {/* The header renders outside this screen's providers, and outlives them while a sign-out leaves the chat. */}
       <Stack.Screen options={{ title, headerRight: ({ tintColor }) => (
-        <View className="flex-row">
-          <FollowAction server={connection.id} node={node} session={sessionId} tint={tintColor} />
-          <ChatActions sessionId={sessionId} tint={tintColor} />
-        </View>
+        <StoreContext.Provider value={connection.store}>
+          <View className="flex-row">
+            <FollowAction server={connection.id} node={node} session={sessionId} tint={tintColor} />
+            <ChatActions sessionId={sessionId} tint={tintColor} />
+          </View>
+        </StoreContext.Provider>
       ) }} />
       <ConnectionNote connection={connection} />
       {savedAt !== null && <SavedCopyNote savedAt={savedAt} />}
