@@ -867,7 +867,6 @@ impl SessionRuntime {
         let id = self.handles.queue.push(QueueItem::Message {
             text: input.message.clone(),
             image_count: input.images.len(),
-            paste_ranges: Vec::new(),
             input,
             run_id: UNTAGGED_RUN,
             admission: PromptAdmission::Queue,
@@ -8606,7 +8605,6 @@ mod tests {
             run_id: runtime.app.run_id,
             text: REMOTE_PROMPT.into(),
             image_count: 0,
-            paste_ranges: Vec::new(),
             admission: match lane {
                 QueueLane::Steer => PromptAdmission::Steer,
                 QueueLane::Interrupt => PromptAdmission::Interrupt,

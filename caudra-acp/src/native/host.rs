@@ -1536,14 +1536,13 @@ impl HostRpc {
 
     /// `prompt` as guidance or a queued draft, resolved as a prompt is.
     async fn queued(&self, prompt: WirePrompt) -> Result<QueuedMessage, WireControlError> {
-        let paste_ranges = prompt.paste_ranges.clone();
         let input = self.input(prompt).await?;
         Ok(QueuedMessage {
             text: input.message,
             images: input.images,
             mentions: input.mentions,
             commits: input.commits,
-            paste_ranges,
+            paste_ranges: input.paste_ranges,
         })
     }
 
@@ -2136,6 +2135,7 @@ mod tests {
 
     fn input(prompt: WirePrompt) -> AgentInput {
         AgentInput {
+            paste_ranges: prompt.paste_ranges,
             message: prompt.text,
             message_id: prompt.message_id,
             mode: AgentMode::Build,

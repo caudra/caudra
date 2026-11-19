@@ -1147,7 +1147,7 @@ fn input_prompt(input: &AgentInput) -> WirePrompt {
         documents: input.documents.iter().map(WireDocument::from).collect(),
         mentions: input.mentions.clone(),
         commits: input.commits.clone(),
-        paste_ranges: Vec::new(),
+        paste_ranges: input.paste_ranges.clone(),
         plan: input.plan.clone(),
         preamble: input.preamble.iter().map(Project::project).collect(),
         prompt: input.prompt.as_deref().cloned(),
@@ -1467,6 +1467,7 @@ mod tests {
     /// A PDF a prompt carries, with its bytes.
     fn with_document() -> AgentInput {
         AgentInput {
+            paste_ranges: Vec::new(),
             message: SAID.into(),
             message_id: None,
             mode: AgentMode::Build,

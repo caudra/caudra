@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::mem;
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -207,7 +206,6 @@ pub(crate) struct PromptSubmission {
     input: Box<AgentInput>,
     prepared: bool,
     text: String,
-    paste_ranges: Vec<Range<usize>>,
     goal: Option<String>,
     controller: Option<Controller>,
 }
@@ -234,7 +232,6 @@ impl PromptSubmission {
         QueueItem::Message {
             image_count: self.input.images.len(),
             text: self.text,
-            paste_ranges: self.paste_ranges,
             input: self.input,
             run_id: UNTAGGED_RUN,
             admission,
@@ -1271,7 +1268,6 @@ impl App {
         }
         let Some(QueueItem::Message {
             text,
-            paste_ranges,
             input,
             admission,
             prepared,
@@ -1284,7 +1280,6 @@ impl App {
         };
         let submission = PromptSubmission {
             text,
-            paste_ranges,
             input,
             prepared,
             goal: None,
@@ -1339,7 +1334,6 @@ impl App {
         let ahead = shared.sender().ahead_of(id);
         let Some(QueueItem::Message {
             text,
-            paste_ranges,
             input,
             admission,
             prepared,
@@ -1351,7 +1345,6 @@ impl App {
         };
         let submission = PromptSubmission {
             text,
-            paste_ranges,
             input,
             prepared,
             goal: None,
@@ -1666,7 +1659,6 @@ impl App {
             text: input.message.clone(),
             input,
             prepared: true,
-            paste_ranges: Vec::new(),
             goal: None,
             controller,
         };
@@ -1678,7 +1670,6 @@ impl App {
             input: Box::new(self.build_agent_input(&msg)),
             prepared: false,
             text: msg.text,
-            paste_ranges: msg.paste_ranges,
             goal: None,
             controller: None,
         }
@@ -2025,7 +2016,7 @@ impl App {
                 self.input_box.set_state(InputState::new(
                     InputDraft {
                         text,
-                        paste_ranges: submission.paste_ranges.clone(),
+                        paste_ranges: submission.input.paste_ranges.clone(),
                     },
                     submission.input.images.clone(),
                 ));
@@ -2054,7 +2045,6 @@ impl App {
                 input: Box::new(input),
                 prepared: false,
                 text,
-                paste_ranges: Vec::new(),
                 goal: None,
                 controller: None,
             },
@@ -2459,7 +2449,6 @@ impl App {
                 input: Box::new(input),
                 prepared: true,
                 text: prompt.text,
-                paste_ranges: prompt.paste_ranges,
                 goal: None,
                 controller: prompt.controller,
             },

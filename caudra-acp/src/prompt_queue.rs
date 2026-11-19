@@ -404,6 +404,7 @@ impl SessionState {
                             let root = root.and_then(|root| root.canonicalize().ok());
                             prompt_blocks(
                                 &input.message,
+                                &input.paste_ranges,
                                 &input.images,
                                 &input.documents,
                                 &media,
@@ -584,6 +585,7 @@ mod tests {
         STOP_FAILED_KIND,
     };
     use crate::outbound::ConnectionId;
+    use crate::paste::PASTE_RANGES;
     use crate::server::{Hosting, Incoming};
     use crate::test_support::{
         AgentQueue, CANCELLED, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, FRAME_TIMEOUT, PDF_DATA,
@@ -602,6 +604,8 @@ mod tests {
     const FIRST: &str = "then rename baz";
     const SECOND: &str = "then run the tests";
     const EDITED: &str = "then rename qux";
+    const FIRST_PASTE: &str = " é漢";
+    const SECOND_PASTE: &str = "😀! ";
     const THIRD_PROMPT_ID: i64 = 9;
     const FOURTH_PROMPT_ID: i64 = 10;
     const STEERED: &str = "and keep the old name as an alias";
@@ -1701,6 +1705,53 @@ mod tests {
         assert_eq!(answer["queue"], before);
     }
 
+    #[test_case(false; "waiting")]
+    #[test_case(true; "held")]
+    fn paste_ranges_round_trip_through_queue_get_and_edit(held: bool) {
+        let (mut test, _inputs, _events) = running();
+        let sid = test.sid.clone();
+        let block = |text: &str, ranges: Value| {
+            json!({
+                "type": "text", "text": text, "_meta": {META_NAMESPACE: {PASTE_RANGES: ranges}},
+            })
+        };
+        let mut request = queued(SECOND_PROMPT_ID, &sid, FIRST_PASTE, DELIVERY_QUEUE);
+        request["params"]["prompt"] = json!([
+            block(FIRST_PASTE, json!([1..3])),
+            block(SECOND_PASTE, json!([0..2]))
+        ]);
+        test.server.handle_message(request);
+        let listing = test.awaited_message()["params"].clone();
+        let id = serde_json::from_value(listing["items"][0]["id"].clone()).unwrap();
+        let queue = test.session().owner.handle().queue.clone();
+        if held {
+            assert!(queue.hold(id));
+        }
+        assert_eq!(queue.input(id).unwrap().paste_ranges, [1..6, 7..11]);
+        let target = json!({"sessionId": sid, "id": id});
+        let read = change(&mut test, QUEUE_GET, target.clone());
+        assert_eq!(
+            read["prompt"],
+            json!([block(
+                &format!("{FIRST_PASTE}\n{SECOND_PASTE}"),
+                json!([1..3, 4..6])
+            )])
+        );
+
+        let mut edit = target.clone();
+        edit["expectedRevision"] = json!(queue.listing().revision);
+        edit["prompt"] = json!([block(SECOND_PASTE, json!([2..4]))]);
+        assert_eq!(
+            change(&mut test, QUEUE_EDIT, edit.clone())["outcome"]["status"],
+            STATUS_APPLIED
+        );
+        assert!(matches!(queue.input(id).unwrap().paste_ranges.as_slice(), [r] if *r == (4..6)));
+        assert_eq!(
+            change(&mut test, QUEUE_GET, target)["prompt"],
+            edit["prompt"]
+        );
+    }
+
     /// A text-only edit keeps the images and documents a prompt waits with, unless it says the
     /// prompt it sends is the whole content.
     #[test_case(false, 1; "keeps_them")]
@@ -1759,6 +1810,7 @@ mod tests {
         let message = format!("{COMMIT_PROMPT} in {}", mention.raw);
         let text = if kept { message.as_str() } else { EDITED };
         let input = AgentInput {
+            paste_ranges: Vec::new(),
             message: message.clone(),
             message_id: None,
             mode: AgentMode::Build,

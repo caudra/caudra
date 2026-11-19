@@ -2136,6 +2136,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
             store.set_mode(&mode);
             store.set_reasoning(&params.thinking, fast);
             let mut input = AgentInput {
+                paste_ranges: Vec::new(),
                 message: params.prompt,
                 mode,
                 plan: None,
@@ -3941,6 +3942,7 @@ fn automatic_input(
     preamble: Vec<Message>,
 ) -> AgentInput {
     AgentInput {
+        paste_ranges: Vec::new(),
         message: String::new(),
         mode: mode.clone(),
         plan: None,

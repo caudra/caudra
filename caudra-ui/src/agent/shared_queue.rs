@@ -168,6 +168,7 @@ mod tests {
 
     fn input(mode: AgentMode) -> AgentInput {
         AgentInput {
+            paste_ranges: Vec::new(),
             message: String::new(),
             mode,
             plan: None,
@@ -188,7 +189,6 @@ mod tests {
         QueueItem::Message {
             text: "t".into(),
             image_count: 0,
-            paste_ranges: Vec::new(),
             input: Box::new(input(mode)),
             run_id: 0,
             admission: PromptAdmission::Queue,

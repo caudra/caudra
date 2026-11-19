@@ -4746,6 +4746,7 @@ impl App {
 
     fn task_input(&self, sub: &Submission) -> AgentInput {
         AgentInput {
+            paste_ranges: Vec::new(),
             message: sub.text.clone(),
             mode: AgentMode::Build,
             plan: self.named_plan(),

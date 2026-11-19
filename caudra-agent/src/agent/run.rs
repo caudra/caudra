@@ -8802,6 +8802,7 @@ mod tests {
 
     fn default_input() -> AgentInput {
         AgentInput {
+            paste_ranges: Vec::new(),
             message: "hello".into(),
             mode: AgentMode::Build,
             plan: None,

@@ -70,7 +70,6 @@ fn pushed(app: &App, input: AgentInput) -> QueueItemId {
     app.queue.sender().unwrap().push(QueueItem::Message {
         text: input.message.clone(),
         image_count: input.images.len(),
-        paste_ranges: Vec::new(),
         input: Box::new(input),
         run_id: 0,
         admission: PromptAdmission::Queue,

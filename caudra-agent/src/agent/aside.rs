@@ -180,6 +180,7 @@ pub async fn run_aside(
     .with_auto_compact(false)
     .with_answers(answers);
     let input = AgentInput {
+        paste_ranges: Vec::new(),
         message: question.text,
         message_id: None,
         mode: AgentMode::ReadOnly,

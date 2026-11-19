@@ -695,6 +695,7 @@ mod tests {
         shown: QueueItemId,
     ) -> (OperationId, WireRequest) {
         let input = AgentInput {
+            paste_ranges: Vec::new(),
             message: QUEUED.into(),
             message_id: None,
             mode: AgentMode::Build,

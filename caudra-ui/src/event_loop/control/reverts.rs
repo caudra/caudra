@@ -172,7 +172,6 @@ impl Recorded {
             text: QUEUED.into(),
             prepared: false,
             image_count: 0,
-            paste_ranges: Vec::new(),
             input: Box::new(runtime.app.build_agent_input(&message)),
             run_id: runtime.app.run_id,
             admission: PromptAdmission::Queue,

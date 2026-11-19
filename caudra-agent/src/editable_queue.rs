@@ -1162,6 +1162,7 @@ impl InterruptSource for SteeringQueueReceiver {
 #[cfg(test)]
 pub(crate) fn input(message: &str) -> AgentInput {
     AgentInput {
+        paste_ranges: Vec::new(),
         message: message.into(),
         mode: crate::AgentMode::Build,
         plan: None,

@@ -336,6 +336,7 @@ fn agent_params(
 
 fn prompt(message: &str) -> AgentInput {
     AgentInput {
+        paste_ranges: Vec::new(),
         message: message.into(),
         message_id: None,
         mode: AgentMode::Build,

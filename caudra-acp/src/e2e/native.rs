@@ -362,6 +362,7 @@ pub(super) fn queue(attachment: &NativeAttachment, message: &str, mode: AgentMod
         .reads
         .queue
         .prompt(AgentInput {
+            paste_ranges: Vec::new(),
             message: message.into(),
             message_id: None,
             mode,

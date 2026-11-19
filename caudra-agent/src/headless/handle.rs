@@ -1585,6 +1585,7 @@ impl InteractiveHandle {
         );
         let Reasoning { thinking, fast } = self.choices.selected().reasoning.clone();
         AgentInput {
+            paste_ranges: Vec::new(),
             message: String::new(),
             plan: mode.plan_target(),
             mode,
@@ -2387,6 +2388,7 @@ impl InteractiveHandle {
     fn live_guidance(&self, message: String, attachments: GuidanceAttachments) -> AgentInput {
         let selected = lock_selected(&self.choices.selected);
         AgentInput {
+            paste_ranges: Vec::new(),
             message,
             mode: AgentMode::Build,
             plan: self.prompted_plan.load_full().map(|plan| (*plan).clone()),

@@ -1305,6 +1305,7 @@ pub(super) async fn loop_rested(handle: &InteractiveHandle) {
 
 pub(super) fn prompt(message: &str) -> AgentInput {
     AgentInput {
+        paste_ranges: Vec::new(),
         message: message.into(),
         mode: AgentMode::Build,
         plan: None,
@@ -1918,7 +1919,6 @@ pub(super) fn displayed(input: AgentInput, run_id: u64) -> QueueItem {
         text: input.message.clone(),
         prepared: true,
         image_count: 0,
-        paste_ranges: Vec::new(),
         input: Box::new(input),
         run_id,
         admission: PromptAdmission::Queue,

@@ -659,6 +659,7 @@ pub(crate) struct TurnSettings {
 impl TurnSettings {
     pub(crate) fn input(&self, message: String) -> AgentInput {
         AgentInput {
+            paste_ranges: Vec::new(),
             resume: false,
             message,
             mode: self.mode.clone(),

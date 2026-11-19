@@ -32,6 +32,7 @@ mod observe;
 mod outbound;
 mod owner;
 mod ownership;
+mod paste;
 pub mod permissions;
 mod plan_drafts;
 mod policy;

@@ -160,6 +160,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A prompt a host drafted, in the settings a run takes when it claims it.
 pub(crate) fn drafted_input(message: QueuedMessage) -> AgentInput {
     AgentInput {
+        paste_ranges: message.paste_ranges,
         message: message.text,
         mode: AgentMode::Build,
         plan: None,
@@ -204,7 +205,6 @@ fn mirrored_item(entry: &QueueEntrySnapshot) -> QueueItem {
     QueueItem::Message {
         text: entry.summary.clone(),
         image_count: 0,
-        paste_ranges: Vec::new(),
         input: Box::new(input),
         run_id: 0,
         admission,
@@ -674,6 +674,7 @@ impl SessionQueue {
         self.edit_held(id, |held| {
             if let Some(input) = &mut held.input {
                 input.message.clone_from(&message.text);
+                input.paste_ranges.clone_from(&message.paste_ranges);
                 input.images.clone_from(&message.images);
                 input.mentions = message.mentions;
                 input.commits = message.commits;
@@ -716,7 +717,9 @@ impl SessionQueue {
             }
             held.prompt.text.clone_from(&replacement.message);
             held.prompt.images.clone_from(&replacement.images);
-            held.prompt.paste_ranges.clear();
+            held.prompt
+                .paste_ranges
+                .clone_from(&replacement.paste_ranges);
             match &mut held.input {
                 Some(input) => input.replace_content(replacement),
                 None => held.input = Some(replacement),
@@ -1536,6 +1539,7 @@ mod tests {
 
     fn input() -> AgentInput {
         AgentInput {
+            paste_ranges: Vec::new(),
             message: String::new(),
             message_id: Some(MessageId::generate()),
             mode: AgentMode::Build,

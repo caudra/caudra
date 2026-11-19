@@ -615,6 +615,7 @@ impl App {
 
     pub(crate) fn build_agent_input(&self, msg: &QueuedMessage) -> AgentInput {
         AgentInput {
+            paste_ranges: msg.paste_ranges.clone(),
             message: msg.text.clone(),
             mode: self.agent_mode(),
             plan: self.named_plan(),
@@ -633,6 +634,7 @@ impl App {
 
     pub(super) fn continuation_input(&self) -> AgentInput {
         AgentInput {
+            paste_ranges: Vec::new(),
             message: String::new(),
             mode: self.execution_agent_mode(),
             plan: self.state.plan.target(),

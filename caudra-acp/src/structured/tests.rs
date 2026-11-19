@@ -844,6 +844,7 @@ fn prompt_media_stays_inline_only_for_plain_clients(replay: bool) {
         let temp = TempDir::new().unwrap();
         let store = MediaStore::new(&StateDir::from_path(temp.path().into()));
         let input = AgentInput {
+            paste_ranges: Vec::new(),
             message: String::new(),
             message_id: None,
             mode: AgentMode::Build,

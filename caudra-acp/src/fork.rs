@@ -138,7 +138,14 @@ impl Server {
             }
             smol::spawn(async move {
                 let draft = receipt.draft.as_ref().map(|draft| {
-                    prompt_blocks(&draft.text, &draft.images, &[], &media, root.as_deref())
+                    prompt_blocks(
+                        &draft.text,
+                        &[],
+                        &draft.images,
+                        &[],
+                        &media,
+                        root.as_deref(),
+                    )
                 });
                 let offer =
                     json!({"draft": draft, "warning": receipt.warning, "loadRequired": true});

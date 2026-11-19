@@ -170,6 +170,7 @@ pub(crate) fn hold_task(
 /// A user's guidance saying `text`, as a tab sends it to a running task.
 pub(crate) fn guidance_input(text: &str) -> AgentInput {
     AgentInput {
+        paste_ranges: Vec::new(),
         message: text.into(),
         message_id: None,
         mode: AgentMode::Build,

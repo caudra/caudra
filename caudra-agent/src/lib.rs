@@ -111,6 +111,7 @@ pub use subagent_history::{
 };
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use caudra_storage::id::MessageId;
@@ -236,6 +237,8 @@ pub struct McpPromptRef {
 #[derive(Clone)]
 pub struct AgentInput {
     pub message: String,
+    /// UTF-8 byte ranges of folded pastes in `message`, for queued prompt editors.
+    pub paste_ranges: Vec<Range<usize>>,
     /// The id `message` is stored under, for a caller that shows it before
     /// the agent takes it. Without one the agent picks it.
     pub message_id: Option<MessageId>,
@@ -268,6 +271,7 @@ impl AgentInput {
     /// Replaces user-authored content without changing admission identity or run settings.
     pub fn replace_content(&mut self, input: Self) {
         self.message = input.message;
+        self.paste_ranges = input.paste_ranges;
         self.images = input.images;
         self.documents = input.documents;
         self.mentions = input.mentions;

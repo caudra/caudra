@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -8,7 +9,7 @@ use agent_client_protocol_schema::v1::{
     AvailableCommand, AvailableCommandsUpdate, CompactionId, CompactionStatus, ConfigOptionUpdate,
     ContentBlock, EmbeddedResourceResource, Error as AcpError, ImageContent, Meta, PromptRequest,
     SessionConfigOption, SessionId, SessionInfoUpdate, SessionModeState, SessionUpdate, StopReason,
-    TextContent, ToolCallStatus,
+    ToolCallStatus,
 };
 use caudra_agent::agent::task_runner::ModeResolver;
 use caudra_agent::background::BackgroundTasks;
@@ -88,6 +89,7 @@ use crate::outbound::{
     Caller, ConnectionId, INTERRUPTION_ENDED_METHOD, Outbound, PendingState, QueueReach,
 };
 use crate::owner::{Owner, SessionView};
+use crate::paste;
 use crate::plan_drafts::PlanDrafts;
 use crate::prompt_queue::{announce_queue, queue_listing};
 use crate::server::Incoming;
@@ -446,6 +448,7 @@ impl SessionState {
             }
         };
         let mut input = AgentInput {
+            paste_ranges: content.paste_ranges,
             preamble,
             prompt,
             documents: content.documents,
@@ -466,6 +469,7 @@ impl SessionState {
         message_id: Option<MessageId>,
     ) -> AgentInput {
         AgentInput {
+            paste_ranges: Vec::new(),
             mentions: mentions_in(&message, &self.cwd, self.remote),
             message,
             message_id: Some(message_id.unwrap_or_else(MessageId::generate)),
@@ -2164,6 +2168,7 @@ pub(crate) fn mentions_in(message: &str, cwd: &Path, remote: bool) -> Vec<Mentio
 #[derive(Debug, Default)]
 struct PromptContent {
     text: String,
+    paste_ranges: Vec<Range<usize>>,
     images: Vec<ImageSource>,
     documents: Vec<DocumentSource>,
     /// The files its resource links name in the session's directory.
@@ -2182,7 +2187,11 @@ fn extract_prompt_content(
 
     for block in blocks {
         match block {
-            ContentBlock::Text(TextContent { text, .. }) => append(&mut content.text, text),
+            ContentBlock::Text(block) => {
+                append(&mut content.text, &block.text);
+                let base = content.text.len() - block.text.len();
+                paste::append_ranges(block, base, &mut content.paste_ranges);
+            }
             ContentBlock::Image(ImageContent {
                 data, mime_type, ..
             }) => content.images.push(ImageSource::new(
@@ -2291,7 +2300,7 @@ mod tests {
     use std::pin::pin;
     use std::sync::Mutex;
 
-    use agent_client_protocol_schema::v1::ErrorCode;
+    use agent_client_protocol_schema::v1::{ErrorCode, TextContent};
     use arc_swap::ArcSwap;
     use caudra_agent::decisions::{DecisionFeature, NoteAnchor, PendingDecision};
     use caudra_agent::headless::SavedRun;
