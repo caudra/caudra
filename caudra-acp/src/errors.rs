@@ -47,7 +47,7 @@ pub(crate) const SEND_AGAIN_TO_RETRY: &str = "send the prompt again to retry";
 pub(crate) const STOP_FAILED_KIND: &str = "stopFailed";
 pub(crate) const NO_PLAN: &str = "the session has no finished plan waiting to be implemented";
 pub(crate) const NO_PLAN_KIND: &str = "noPlan";
-pub(crate) const OBSERVING: &str = "this connection only observes the session, so it cannot prompt, queue, cancel, change settings or answer requests";
+pub const OBSERVING: &str = "this connection only observes the session, so it cannot prompt, queue, cancel, change settings or answer requests";
 pub(crate) const OBSERVING_KIND: &str = "observing";
 pub(crate) const PRIVATE_SESSION: &str =
     "the session is private on its host, so it cannot be observed";

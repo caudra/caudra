@@ -88,7 +88,7 @@ use server::JoinHook;
 pub use activity::{ActivityChange, ActivitySink, SessionActivity};
 pub use auth::{AcpAccounts, check_credentials};
 pub use claims::{Activity, IdleClose, WorktreeClaim};
-pub use errors::still_stopping_notice;
+pub use errors::{OBSERVING, still_stopping_notice};
 pub use lifecycle::STOP_WITHIN;
 pub use native::HostLua;
 pub use outbound::ConnectionId;

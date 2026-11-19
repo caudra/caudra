@@ -97,7 +97,11 @@ fn messaging_on() -> Access {
 
 /// Runs `caudra message ARGS` on the machine whose state is `state`, answering
 /// its exit code, stdout, and stderr.
-fn message(state: &StateDir, link: &LinkConfig, args: &[&str]) -> (ExitCode, String, String) {
+pub(super) fn message(
+    state: &StateDir,
+    link: &LinkConfig,
+    args: &[&str],
+) -> (ExitCode, String, String) {
     let cli = Cli::try_parse_from(["caudra", "message"].iter().chain(args)).unwrap();
     let Some(Command::Message { action }) = cli.command else {
         panic!("{NOT_A_MESSAGE_COMMAND}");

@@ -4,6 +4,7 @@
 //! does. Each test runs in a child copy of this binary whose directories are
 //! fresh, because a session's store resolves from the process's own.
 
+mod commissions;
 mod messaging;
 mod tui;
 mod tui_stack;
