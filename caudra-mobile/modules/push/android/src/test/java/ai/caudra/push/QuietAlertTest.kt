@@ -33,4 +33,18 @@ class QuietAlertTest {
     assertFalse(texts.locked.toString().contains("zebra parser"))
     assertEquals(AlertText("2 sessions finished", ""), texts.locked)
   }
+
+  @Test fun promptNamesArePrivate() {
+    val payload = JSONObject("$finished}").put("title", "Caudra session").put("name", "Private prompt")
+    val texts = alertTexts(payload)
+    assertEquals("Private prompt", texts.shown.title)
+    assertEquals("Caudra session", texts.locked.title)
+    val digest = alertTexts(JSONObject().put("id", "digest").put("title", "1 session finished").put("names", "Private prompt"))
+    assertEquals("Private prompt", digest.shown.body)
+    assertEquals(AlertText("1 session finished", ""), digest.locked)
+  }
+
+  @Test fun testPushAppearsEvenInSettings() {
+    assertEquals(Delivery.ALERT, delivery(JSONObject().put("id", "push-test"), foreground = true))
+  }
 }

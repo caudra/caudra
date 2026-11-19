@@ -17,6 +17,12 @@ const USER: &str = "--user";
 const LINUX: &str = "linux";
 const MACOS: &str = "macos";
 const PATH: &str = "PATH";
+const XDG_HOMES: &[&str] = &[
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+];
 const PRINT: &str = "print";
 const BOOTOUT: &str = "bootout";
 const BOOTSTRAP: &str = "bootstrap";
@@ -96,7 +102,7 @@ impl Service {
         exe: &Path,
         lan: Option<IpAddr>,
         port: Option<u16>,
-        path: &str,
+        environment: &[(&str, String)],
     ) -> Result<String> {
         let exe = exe
             .to_str()
@@ -106,10 +112,16 @@ impl Service {
             "control character in executable path"
         );
         let name = &self.name;
-        ensure!(
-            !path.chars().any(char::is_control),
-            "control character in PATH"
-        );
+        let environment = environment
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .chain(self.namespace.as_deref().map(|ns| (NAMESPACE_ENV, ns)));
+        for (key, value) in environment.clone() {
+            ensure!(
+                !value.chars().any(char::is_control),
+                "control character in {key}"
+            );
+        }
         Ok(match self.manager {
             Manager::Systemd => {
                 let escape = |value: &str| {
@@ -119,18 +131,15 @@ impl Service {
                         .replace('%', "%%")
                 };
                 let exe = escape(exe);
-                let path = escape(path);
                 let port = port
                     .map(|port| format!(" --port {port}"))
                     .unwrap_or_default();
                 let bind = lan.map(|ip| format!(" --bind {ip}")).unwrap_or_default();
-                let env = self
-                    .namespace
-                    .as_ref()
-                    .map(|ns| format!("Environment={NAMESPACE_ENV}={ns}\n"))
-                    .unwrap_or_default();
+                let env: String = environment
+                    .map(|(key, value)| format!("Environment=\"{key}={}\"\n", escape(value)))
+                    .collect();
                 format!(
-                    "[Unit]\nDescription=Caudra server\n\n[Service]\n{env}Environment=\"{PATH}={path}\"\nExecStart=\":{exe}\" serve{bind}{port} {NO_STARTUP_LINK}\nStandardOutput=null\nStandardError=journal\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
+                    "[Unit]\nDescription=Caudra server\n\n[Service]\n{env}ExecStart=\":{exe}\" serve{bind}{port} {NO_STARTUP_LINK}\nStandardOutput=null\nStandardError=journal\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
                 )
             }
             Manager::Launchd => {
@@ -141,20 +150,19 @@ impl Service {
                         .replace('>', "&gt;")
                 };
                 let exe = escape(exe);
-                let path = escape(path);
                 let port = port
                     .map(|port| format!("<string>--port</string><string>{port}</string>"))
                     .unwrap_or_default();
                 let bind = lan
                     .map(|ip| format!("<string>--bind</string><string>{ip}</string>"))
                     .unwrap_or_default();
-                let env = self
-                    .namespace
-                    .as_ref()
-                    .map(|ns| format!("<key>{NAMESPACE_ENV}</key><string>{ns}</string>"))
-                    .unwrap_or_default();
+                let env: String = environment
+                    .map(|(key, value)| {
+                        format!("<key>{key}</key><string>{}</string>", escape(value))
+                    })
+                    .collect();
                 format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{name}</string>\n<key>ProgramArguments</key><array><string>{exe}</string><string>serve</string>{bind}{port}<string>{NO_STARTUP_LINK}</string></array>\n<key>EnvironmentVariables</key><dict><key>{PATH}</key><string>{path}</string>{env}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n</dict></plist>\n"
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{name}</string>\n<key>ProgramArguments</key><array><string>{exe}</string><string>serve</string>{bind}{port}<string>{NO_STARTUP_LINK}</string></array>\n<key>EnvironmentVariables</key><dict>{env}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n</dict></plist>\n"
                 )
             }
         })
@@ -223,12 +231,20 @@ pub(super) fn install(
     stop: impl FnOnce() -> Result<()>,
 ) -> Result<Service> {
     let service = Service::local()?;
-    let contents = service.render(
-        &env::current_exe()?,
-        lan,
-        port,
-        &env::var(PATH).wrap_err("read PATH for the login service")?,
-    )?;
+    let mut environment = vec![(
+        PATH,
+        env::var(PATH).wrap_err("read PATH for the login service")?,
+    )];
+    for &key in XDG_HOMES {
+        match env::var(key) {
+            Ok(value) => environment.push((key, value)),
+            Err(env::VarError::NotPresent) => (),
+            Err(error) => {
+                return Err(error).wrap_err_with(|| format!("read {key} for the login service"));
+            }
+        }
+    }
+    let contents = service.render(&env::current_exe()?, lan, port, &environment)?;
     let dir = service
         .path
         .parent()
@@ -282,7 +298,7 @@ pub(super) fn uninstall() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Manager, Service};
+    use super::{Manager, PATH, Service, XDG_HOMES};
     use std::net::{IpAddr, Ipv4Addr};
     use std::path::Path;
     use tempfile::tempdir;
@@ -316,10 +332,26 @@ mod tests {
                 Path::new(TEST_EXE),
                 Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
                 Some(TEST_PORT),
-                TEST_PATH,
+                &[(PATH, TEST_PATH.into())],
             )
             .unwrap();
         assert!(rendered.contains(expected));
         assert!(rendered.contains(path));
+    }
+
+    #[test_case(Manager::Systemd, "Environment=\"KEY=/user bin/%%&:/bin\""; "systemd_homes")]
+    #[test_case(Manager::Launchd, "<key>KEY</key><string>/user bin/%&amp;:/bin</string>"; "launchd_homes")]
+    fn service_keeps_xdg_homes(manager: Manager, expected: &str) {
+        let service = Service::at(manager, Path::new("/"), None);
+        let homes: Vec<_> = XDG_HOMES
+            .iter()
+            .map(|&key| (key, TEST_PATH.into()))
+            .collect();
+        let rendered = service
+            .render(Path::new(TEST_EXE), None, None, &homes)
+            .unwrap();
+        for key in XDG_HOMES {
+            assert!(rendered.contains(&expected.replace("KEY", key)));
+        }
     }
 }

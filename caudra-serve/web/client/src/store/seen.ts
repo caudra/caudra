@@ -47,7 +47,8 @@ export function createSeenSlice(fetch: Fetch, storage: TokenStorage): StateCreat
     let keepsLooks = true
     const marking = new Set<string>()
 
-    function failed(error: unknown) {
+    /** Only the list's 404 says the server keeps no looks: a look's 404 names one session it does not know. */
+    function listFailed(error: unknown) {
       if (keepsNoLooks(error)) {
         keepsLooks = false
         set({ looked: null })
@@ -62,7 +63,7 @@ export function createSeenSlice(fetch: Fetch, storage: TokenStorage): StateCreat
         try {
           set({ looked: await api.list() })
         } catch (error) {
-          failed(error)
+          listFailed(error)
         }
       },
       markLooked: (id) => {
@@ -76,7 +77,7 @@ export function createSeenSlice(fetch: Fetch, storage: TokenStorage): StateCreat
           .then((at) => {
             const looked = get().looked
             if (looked !== null) set({ looked: { ...looked, at: { ...looked.at, [id]: Math.max(at, looked.at[id] ?? at) } } })
-          }, failed)
+          }, (error: unknown) => console.debug("could not mark a session looked at", error))
           .finally(() => marking.delete(id))
       },
     }

@@ -28,7 +28,6 @@ jest.mock("../../modules/push", () => ({
     takeUnregistered: () => [],
     pendingUnfollows: () => [],
     acknowledgeUnfollow: jest.fn(),
-    testNotification: jest.fn(),
     follows: () => [],
     armFollow: jest.fn(),
     disarmFollow: jest.fn(),

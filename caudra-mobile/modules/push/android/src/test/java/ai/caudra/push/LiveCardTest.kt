@@ -32,6 +32,12 @@ private fun payload(
 private fun snapshot(json: JSONObject = payload()): LiveSnapshot = parseLive(json)!!
 
 class LiveCardTest {
+  @Test fun promptNameAppearsOnlyOnPrivateCard() {
+    val text = cardText(snapshot(payload().put("name", "Private prompt")), countsOnly = false)
+    assertEquals("Private prompt", text.title)
+    assertEquals("Working", text.publicTitle)
+  }
+
   @Test
   fun parses_a_v1_payload() {
     val parsed = snapshot()

@@ -187,6 +187,7 @@ pub(super) fn payload(title: &str) -> Result<Vec<u8>, serde_json::Error> {
         id: REVIEW_ID.to_owned(),
         detail: None,
         title: title.to_owned(),
+        name: None,
         body: Alert::Review.body(),
         url: INBOX_URL.to_owned(),
         quiet: false,

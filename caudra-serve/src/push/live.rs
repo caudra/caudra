@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use caudra_link::todos::TodoSummary;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::sessions::{SessionDatabase, SessionName};
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use jiff::Timestamp;
 use serde::Serialize;
@@ -27,7 +27,7 @@ use super::follows::{
 };
 use super::triggers::{
     APP_URL_PREFIX, Channel, Pending, PendingDelivery, PendingKey, SESSION_SEGMENT, Subject,
-    deliver, session_title, shortened,
+    deliver, push_names, session_title, shortened,
 };
 use super::{LIVE_VERSION, Message, Registration, Topic, WebPush};
 use crate::devices::{DeviceId, Devices};
@@ -218,7 +218,7 @@ pub(crate) struct LiveNotifier {
     devices: Arc<Devices>,
 }
 
-type TitleCache = HashMap<(String, SessionId), (String, Instant)>;
+type TitleCache = HashMap<(String, SessionId), (SessionName, Instant)>;
 
 impl LiveNotifier {
     pub(crate) fn new(live: Arc<Live>, push: Arc<WebPush>, devices: Arc<Devices>) -> Self {
@@ -282,18 +282,20 @@ impl LiveNotifier {
                 return;
             }
         };
-        let message = Message {
-            payload: &payload,
-            ttl: LIVE_TTL,
-            topic: Some(topic(&due.key.node, due.key.session)),
-            urgency: due.urgency,
+        let message = |_| {
+            Some(Message {
+                payload: &payload,
+                ttl: LIVE_TTL,
+                topic: Some(topic(&due.key.node, due.key.session)),
+                urgency: due.urgency,
+            })
         };
         deliver(
             &self.push,
             &self.devices,
             &due.key.device,
             &registration,
-            &message,
+            message,
             Some(due.until),
             &delivery.stop,
         )
@@ -303,7 +305,7 @@ impl LiveNotifier {
 
 impl Live {
     /// The title for a card or alert, read again once it is [`TITLE_FRESH`] old.
-    pub(crate) async fn title(&self, node: &str, session: SessionId) -> String {
+    pub(crate) async fn title(&self, node: &str, session: SessionId) -> SessionName {
         let key = (node.to_owned(), session);
         if let Some((title, _)) = self
             .titles()
@@ -353,6 +355,8 @@ struct LivePayload<'a> {
     state: LiveState,
     reason: Option<BlockKind>,
     title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
     subagents: usize,
     shells: usize,
     todos: Option<&'a TodoSummary>,
@@ -363,8 +367,10 @@ struct LivePayload<'a> {
 /// The JSON of `due`, held to [`LIVE_BUDGET_BYTES`] by leaving out the
 /// todo items farthest from the focus. The counts still cover the whole
 /// list.
-pub(super) fn encode(due: &Due, title: &str) -> Result<Vec<u8>, serde_json::Error> {
+pub(super) fn encode(due: &Due, title: &SessionName) -> Result<Vec<u8>, serde_json::Error> {
+    let (title, name) = push_names(title);
     let title = shortened(title, MAX_LIVE_TITLE_CHARS);
+    let name = name.map(|name| shortened(name, MAX_LIVE_TITLE_CHARS));
     let (state, reason) = match (due.phase, due.snapshot.state) {
         (Phase::Ended, _) => (LiveState::Ended, None),
         (Phase::Running, PaneState::Blocked(kind)) => (LiveState::Blocked, kind),
@@ -383,6 +389,7 @@ pub(super) fn encode(due: &Due, title: &str) -> Result<Vec<u8>, serde_json::Erro
             state,
             reason,
             title: &title,
+            name: name.as_deref(),
             subagents: due.snapshot.subagents,
             shells: due.snapshot.shells,
             todos: todos.as_ref(),
@@ -423,6 +430,7 @@ mod tests {
     use caudra_link::todos::{MAX_LIVE_TODOS, MAX_TODO_CHARS, TodoState, TodoSummary};
     use caudra_storage::StateDir;
     use caudra_storage::id::SessionId;
+    use caudra_storage::sessions::SessionName;
     use caudra_terminal_host::status::{BlockKind, PaneState};
     use jiff::Timestamp;
     use serde_json::{Value, json};
@@ -435,6 +443,7 @@ mod tests {
     use crate::node::SELF_NODE;
     use crate::push::encryption::MAX_PAYLOAD_BYTES;
     use crate::push::follows::{Due, FollowKey, Observed, Phase, Snapshot, Timing};
+    use crate::push::triggers::UNTITLED;
     use crate::push::{TOPIC_BYTES, Topic, Urgency};
 
     const NODE: &str = "self";
@@ -526,7 +535,9 @@ mod tests {
         let due = due(Phase::Running, PaneState::Working, Some(todos.clone()));
         let session = due.key.session;
 
-        let sent: Value = serde_json::from_slice(&encode(&due, TITLE).unwrap()).unwrap();
+        let sent: Value =
+            serde_json::from_slice(&encode(&due, &SessionName::Title(TITLE.into())).unwrap())
+                .unwrap();
 
         assert_eq!(
             sent,
@@ -566,10 +577,14 @@ mod tests {
     #[test_case(Phase::Ended, PaneState::Idle, "ended", Value::Null ; "ended")]
     #[test_case(Phase::Ended, PaneState::Blocked(Some(BlockKind::Question)), "ended", Value::Null ; "ended_while_asking")]
     fn payload_names_the_state(phase: Phase, state: PaneState, named: &str, reason: Value) {
-        let sent: Value =
-            serde_json::from_slice(&encode(&due(phase, state, None), TITLE).unwrap()).unwrap();
+        let sent: Value = serde_json::from_slice(
+            &encode(&due(phase, state, None), &SessionName::Prompt(TITLE.into())).unwrap(),
+        )
+        .unwrap();
 
         assert_eq!(sent["state"], named);
+        assert_eq!(sent["title"], UNTITLED);
+        assert_eq!(sent["name"], TITLE);
         assert_eq!(sent["reason"], reason);
         assert_eq!(sent["todos"], Value::Null);
     }
@@ -597,7 +612,7 @@ mod tests {
 
         let encoded = encode(
             &due(Phase::Running, PaneState::Working, Some(todos.clone())),
-            &title,
+            &SessionName::Title(title),
         )
         .unwrap();
 

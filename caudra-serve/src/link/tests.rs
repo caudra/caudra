@@ -28,7 +28,7 @@ use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::sessions::{
-    OpenSession, PermissionMode, Session as StoredSession, SessionDatabase,
+    OpenSession, PermissionMode, Session as StoredSession, SessionDatabase, SessionName,
 };
 use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
 use futures_lite::future;
@@ -1887,7 +1887,10 @@ async fn push_titles_for_the_same_session_id_stay_with_their_node(order: [&str; 
         Timestamp::now,
     );
     for node in order {
-        assert_eq!(live.title(node, session).await, node);
+        assert_eq!(
+            live.title(node, session).await,
+            SessionName::Title(node.into())
+        );
     }
 }
 

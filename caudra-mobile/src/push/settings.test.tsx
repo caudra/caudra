@@ -20,7 +20,6 @@ jest.mock("../../modules/push", () => ({
   applePush: {
     topic: "ai.caudra.app.debug",
     notificationsAllowed: jest.fn(),
-    testNotification: jest.fn(),
     addListener: () => ({ remove: () => undefined }),
     takeOpenedNotification: () => null,
   },
@@ -45,7 +44,6 @@ const mockRegistry: Registry = {
 }
 
 const notificationsAllowed = jest.mocked(applePush!.notificationsAllowed)
-const testNotification = jest.mocked(applePush!.testNotification)
 const send = jest.fn<Send>()
 
 async function renderSettings() {
@@ -63,7 +61,6 @@ async function renderSettings() {
 beforeEach(() => {
   mockStore.setState({ connection: "online" })
   notificationsAllowed.mockReset().mockResolvedValue(false)
-  testNotification.mockClear()
   send.mockReset().mockResolvedValue(Response.json({ last_accepted: null }))
 })
 
@@ -81,7 +78,7 @@ test("the checklist follows the connection after the server goes offline", async
   expect(screen.getByText("Server reached: Not yet")).toBeTruthy()
 })
 
-test("a server test records push service acceptance and does not post a local notification", async () => {
+test("a server test records push service acceptance", async () => {
   storage.setItem("caudra.push.enabled", "true")
   let last: string | null = null
   send.mockImplementation(async (path) => {
@@ -95,5 +92,4 @@ test("a server test records push service acceptance and does not post a local no
   await fireEvent.press(screen.getByTestId(`push-test-${SERVER}`))
   expect(send).toHaveBeenCalledWith(TEST_PUSH_PATH, expect.objectContaining({ method: "POST" }))
   expect(await screen.findByText("Push service accepted the test: Yes")).toBeTruthy()
-  expect(testNotification).not.toHaveBeenCalled()
 })

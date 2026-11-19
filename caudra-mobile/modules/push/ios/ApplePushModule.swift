@@ -3,10 +3,6 @@ import UserNotifications
 
 private let event = "onPushEvent"
 private let openedType = "opened"
-private let testIdentifier = "local-test"
-private let testTitle = "Caudra notifications"
-private let testBody = "This is a local test from this phone, not a push from your server."
-private let testPath = "/settings"
 private let allowedStatuses: Set<UNAuthorizationStatus> = [.authorized, .provisional, .ephemeral]
 
 public final class ApplePushModule: Module {
@@ -55,11 +51,6 @@ public final class ApplePushModule: Module {
     }
 
     Function("takeOpenedNotification") { PushCenter.shared.takeOpened() }
-
-    Function("testNotification") { (instance: String) in
-      let content = PushCenter.notificationContent(title: testTitle, body: testBody, path: testPath, instance: instance)
-      UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: testIdentifier, content: content, trigger: nil))
-    }
   }
 
   @objc private func handleOpened(_ notification: Notification) {

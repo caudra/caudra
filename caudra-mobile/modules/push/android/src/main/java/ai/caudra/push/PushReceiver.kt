@@ -39,10 +39,8 @@ private const val QUIET_CHANNEL = "caudra.quiet"
 private const val QUIET_CHANNEL_NAME = "Quiet session updates"
 private const val NOTIFICATION_ID = 0
 private const val NOTIFICATION_PERMISSION_API = Build.VERSION_CODES.TIRAMISU
-private const val TEST_ID = "local-test"
+private const val TEST_ID = "push-test"
 private const val DIGEST_ID = "digest"
-private const val TEST_TITLE = "Caudra notifications"
-private const val TEST_BODY = "This is a local test from this phone, not a push from your server."
 
 /** Hands push events to the module while JavaScript runs; drops them otherwise. */
 internal object PushEvents {
@@ -165,14 +163,18 @@ internal data class AlertTexts(val shown: AlertText, val locked: AlertText)
  * its count.
  */
 internal fun alertTexts(payload: JSONObject): AlertTexts {
-  val shown = AlertText(payload.optString("title"), payload.optString("body"))
-  return AlertTexts(shown, if (payload.optString("id") == DIGEST_ID) shown.copy(body = "") else shown)
+  val title = payload.optString("title")
+  val body = payload.optString("body")
+  if (payload.optString("id") == DIGEST_ID) {
+    return AlertTexts(AlertText(title, payload.optString("names", body)), AlertText(title, ""))
+  }
+  return AlertTexts(AlertText(payload.optString("name", title), body), AlertText(title, body))
 }
 
 /** Where a push goes: a live card always updates, and an alert stays out of the shade while the app shows it already. */
 internal fun delivery(payload: JSONObject, foreground: Boolean): Delivery = when {
   payload.optString("kind") == LIVE_KIND -> Delivery.LIVE_CARD
-  foreground -> Delivery.SHOWN_IN_APP
+  foreground && payload.optString("id") != TEST_ID -> Delivery.SHOWN_IN_APP
   else -> Delivery.ALERT
 }
 
@@ -185,10 +187,6 @@ internal fun NotificationCompat.Builder.caudraIcon(context: Context): Notificati
   setSmallIcon(R.drawable.ic_stat_caudra).setColor(ContextCompat.getColor(context, R.color.caudra_accent))
 
 internal object PushNotifications {
-  fun test(context: Context, instance: String) {
-    notify(context, JSONObject().put("id", TEST_ID).put("title", TEST_TITLE).put("body", TEST_BODY).put("url", "/settings"), instance)
-  }
-
   fun cancel(context: Context, instance: String) {
     val manager = context.getSystemService(NotificationManager::class.java)
     manager.activeNotifications.filter { it.tag?.startsWith("$instance:") == true }.forEach { manager.cancel(it.tag, it.id) }

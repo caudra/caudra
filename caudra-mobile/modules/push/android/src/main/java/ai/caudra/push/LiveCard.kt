@@ -151,7 +151,7 @@ internal fun parseLive(payload: JSONObject): LiveSnapshot? = runCatching {
     rev = payload.getLong("rev"),
     state = LiveState.entries.first { it.wire == payload.getString("state") },
     reason = if (payload.isNull("reason")) null else payload.getString("reason"),
-    title = payload.optString("title"),
+    title = payload.optString("name", payload.optString("title")),
     subagents = payload.optInt("subagents"),
     shells = payload.optInt("shells"),
     todos = if (payload.isNull("todos")) null else parseTodos(payload.getJSONObject("todos")),

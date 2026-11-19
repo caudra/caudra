@@ -57,10 +57,9 @@ export interface PushKeys {
   auth: string
 }
 
-/** What both platforms' modules do with a tapped or test notification. */
+/** What both platforms' modules do with a tapped notification. */
 interface NotificationEvents {
   takeOpenedNotification(): OpenedNotification | null
-  testNotification(instance: string): void
   addListener(event: "onPushEvent", listener: (event: PushEvent) => void): EventSubscription
 }
 

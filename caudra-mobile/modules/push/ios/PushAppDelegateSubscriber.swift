@@ -63,14 +63,6 @@ final class PushCenter: NSObject, UNUserNotificationCenterDelegate {
     completionHandler()
   }
 
-  static func notificationContent(title: String, body: String, path: String, instance: String) -> UNMutableNotificationContent {
-    let content = UNMutableNotificationContent()
-    content.title = title
-    content.body = body
-    content.userInfo = [urlUserInfoKey: path, instanceUserInfoKey: instance]
-    return content
-  }
-
   static func instance(of notification: UNNotification) -> String? {
     notification.request.content.userInfo[instanceUserInfoKey] as? String
   }

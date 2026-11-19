@@ -49,6 +49,22 @@ pub struct SessionPreview {
     pub last_reply: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SessionName {
+    Title(String),
+    Prompt(String),
+    #[default]
+    Untitled,
+}
+
+impl SessionName {
+    pub fn title(title: Option<String>) -> Self {
+        title
+            .filter(|title| !title.trim().is_empty() && title != DEFAULT_TITLE)
+            .map_or(Self::Untitled, Self::Title)
+    }
+}
+
 impl SessionDatabase {
     /// A session's model, its first and last typed prompt, and the first
     /// line of its latest reply, trimmed, cut to [`PROMPT_PREVIEW_CHARS`],
@@ -78,14 +94,11 @@ impl SessionDatabase {
 
     /// What to call a session where a person must tell it apart: its title,
     /// else the first line of its first typed prompt, as the session lists
-    /// name it. `None` for a session with neither, the placeholder title
+    /// name it. `Untitled` for a session with neither, the placeholder title
     /// counting as none.
-    pub fn session_name(&self, id: SessionId) -> Result<Option<String>, SessionError> {
-        if let Some(title) = self
-            .session_title(id)?
-            .filter(|title| !title.trim().is_empty() && title != DEFAULT_TITLE)
-        {
-            return Ok(Some(title));
+    pub fn session_name(&self, id: SessionId) -> Result<SessionName, SessionError> {
+        if let title @ SessionName::Title(_) = SessionName::title(self.session_title(id)?) {
+            return Ok(title);
         }
         let first = self.newest(
             id.as_bytes().as_slice(),
@@ -93,13 +106,15 @@ impl SessionDatabase {
             USER_KIND,
             prompt_text,
         )?;
-        Ok(first.and_then(|prompt| {
-            prompt
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .map(str::to_owned)
-        }))
+        Ok(first
+            .and_then(|prompt| {
+                prompt
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(str::to_owned)
+            })
+            .map_or(SessionName::Untitled, SessionName::Prompt))
     }
 
     /// What `read` makes of the first item of `kind` in the order `items`
@@ -317,14 +332,14 @@ mod tests {
         assert_eq!(previewed.first_prompt.as_deref(), Some(TYPED));
     }
 
-    #[test_case(Some(TITLE), vec![user(FIRST)], Some(TITLE); "titled")]
-    #[test_case(Some("  "), vec![user(&format!("{REMINDER}\n{FIRST}\n{LAST}"))], Some(FIRST); "blank_title_named_by_the_first_line_typed")]
-    #[test_case(None, vec![user(FIRST), user(LAST)], Some(FIRST); "untitled_named_by_the_first_prompt")]
-    #[test_case(None, Vec::new(), None; "nothing_to_name_it_by")]
+    #[test_case(Some(TITLE), vec![user(FIRST)], SessionName::Title(TITLE.into()); "titled")]
+    #[test_case(Some("  "), vec![user(&format!("{REMINDER}\n{FIRST}\n{LAST}"))], SessionName::Prompt(FIRST.into()); "blank_title_named_by_the_first_line_typed")]
+    #[test_case(None, vec![user(FIRST), user(LAST)], SessionName::Prompt(FIRST.into()); "untitled_named_by_the_first_prompt")]
+    #[test_case(None, Vec::new(), SessionName::Untitled; "nothing_to_name_it_by")]
     fn a_session_is_named_by_its_title_else_its_first_prompt(
         title: Option<&str>,
         items: Vec<Value>,
-        expected: Option<&str>,
+        expected: SessionName,
     ) {
         let temp = TempDir::new().unwrap();
         let state = StateDir::from_path(temp.path().to_path_buf());
@@ -337,10 +352,7 @@ mod tests {
             database.rename(&lease, title).unwrap();
         }
 
-        assert_eq!(
-            database.session_name(session.id).unwrap().as_deref(),
-            expected
-        );
+        assert_eq!(database.session_name(session.id).unwrap(), expected);
     }
 
     #[test_case(json!({"id": "a", "type": "tool_result", "content": ANSWER}), true; "other_kind")]

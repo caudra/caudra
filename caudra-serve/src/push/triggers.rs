@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::sessions::{SessionDatabase, SessionName};
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use jiff::Timestamp;
 use serde::Serialize;
@@ -27,6 +27,7 @@ use super::quiet::{Collected, Digests, Verdict, verdict};
 use super::reviews::{self, REVIEW_ID, Reviews};
 use super::{Delivery, Live, Message, Registration, Timing, Topic, Urgency, WebPush};
 use crate::acp_socket::Sockets;
+use crate::auth::Principal;
 use crate::device_sessions::DeviceSessions;
 use crate::devices::{DeviceId, Devices};
 use crate::events::StatusFeed;
@@ -127,6 +128,8 @@ pub(super) struct Payload {
     #[serde(flatten)]
     pub(super) detail: Option<Value>,
     pub(super) title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) name: Option<String>,
     pub(super) body: &'static str,
     pub(super) url: String,
     /// Shown without sound or a heads-up banner.
@@ -141,9 +144,36 @@ struct DigestPayload {
     id: &'static str,
     title: String,
     body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    names: Option<String>,
     url: &'static str,
     #[serde(skip_serializing_if = "Not::not")]
     quiet: bool,
+}
+
+#[derive(Clone)]
+struct AlertPayloads {
+    topic: Topic,
+    loud: Arc<[u8]>,
+    quiet: Arc<[u8]>,
+}
+
+impl AlertPayloads {
+    fn message(&self, verdict: Verdict) -> Option<Message<'_>> {
+        let Verdict::Send { quiet } = verdict else {
+            return None;
+        };
+        Some(Message {
+            payload: if quiet { &self.quiet } else { &self.loud },
+            ttl: KEEP_FOR,
+            topic: Some(self.topic.clone()),
+            urgency: if quiet {
+                Urgency::Normal
+            } else {
+                Urgency::High
+            },
+        })
+    }
 }
 
 /// Which of a device's two rates a push counts against.
@@ -342,6 +372,24 @@ pub(super) enum Subject {
     Review,
 }
 
+impl Subject {
+    fn verdict(
+        &self,
+        settings: &DeviceSessions,
+        device: &DeviceId,
+        alert: Alert,
+        now: Timestamp,
+    ) -> Verdict {
+        match self {
+            Self::Session { node, session } => {
+                let (policy, setting) = settings.policy(device, node, *session);
+                verdict(&policy, setting, alert, now)
+            }
+            Self::Review => Verdict::Send { quiet: false },
+        }
+    }
+}
+
 /// The pushes a newer one of the same key supersedes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PendingKey {
@@ -526,7 +574,13 @@ impl Notifier {
         };
         let recipients = self.recipients(&Subject::Review, Alert::Review, outbox, stop);
         match reviews::payload(&title) {
-            Ok(payload) => self.deliver_all(recipients, &payload, &payload, Topic::of(REVIEW_ID)),
+            Ok(payload) => self.deliver_all(
+                recipients,
+                Alert::Review,
+                &payload,
+                &payload,
+                Topic::of(REVIEW_ID),
+            ),
             Err(error) => tracing::error!(%error, "could not encode a review push"),
         }
     }
@@ -576,12 +630,18 @@ impl Notifier {
                     return;
                 }
             };
-            notifier.deliver_all(recipients, &loud, &quiet, Topic::of(&session.to_string()));
+            notifier.deliver_all(
+                recipients,
+                alert,
+                &loud,
+                &quiet,
+                Topic::of(&session.to_string()),
+            );
         });
     }
 
     /// The subscribed devices that get `alert` of `subject` within their
-    /// rate, each with whether it goes without sound and the delivery that
+    /// rate, each with the delivery that
     /// supersedes its older one. Each device's notification policy sends a
     /// session's alert, quiet or not, keeps it for a digest, or holds it
     /// back, before it counts against the device's rate. An inbox review
@@ -592,7 +652,7 @@ impl Notifier {
         alert: Alert,
         outbox: &mut Outbox,
         stop: &CancellationToken,
-    ) -> Vec<(DeviceId, Registration, bool, PendingDelivery)> {
+    ) -> Vec<(Registration, PendingDelivery)> {
         let wall = Timestamp::now();
         let subscribed = self.devices.push_registrations(wall);
         outbox.forget_all_but(
@@ -618,11 +678,10 @@ impl Notifier {
             .filter(|(device, registration)| registration.receives_alert(self.sockets.device_open(device), alert, || follows(device)))
             .filter_map(|(device, registration)| {
                 let Subject::Session { node, session } = subject else {
-                    return Some((device, registration, false));
+                    return Some((device, registration));
                 };
-                let (policy, setting) = self.device_sessions.policy(&device, node, *session);
-                match verdict(&policy, setting, alert, wall) {
-                    Verdict::Send { quiet } => Some((device, registration, quiet)),
+                match subject.verdict(&self.device_sessions, &device, alert, wall) {
+                    Verdict::Send { .. } => Some((device, registration)),
                     Verdict::Collect { until } => {
                         tracing::debug!(%device, %session, ?alert, %until, "kept an alert for the device's digest");
                         digests.collect(device, Collected { node: node.clone(), session: *session, alert }, wall, until);
@@ -634,20 +693,20 @@ impl Notifier {
                     }
                 }
             })
-            .filter(|(device, _, _)| {
+            .filter(|(device, _)| {
                 let admitted = limit.admit(device, now, Budget::of(alert));
                 if !admitted {
                     tracing::debug!(%device, ?subject, ?alert, "dropped a push past the device's rate");
                 }
                 admitted
             })
-            .map(|(device, registration, quiet)| {
+            .map(|(device, registration)| {
                 let key = PendingKey {
-                    device: device.clone(),
+                    device,
                     subject: subject.clone(),
                     channel: Channel::Alert,
                 };
-                (device, registration, quiet, PendingDelivery::start(pending, key, stop))
+                (registration, PendingDelivery::start(pending, key, stop))
             })
             .collect()
     }
@@ -656,32 +715,36 @@ impl Notifier {
     /// normal urgency to one its policy sends without sound.
     fn deliver_all(
         self: &Arc<Self>,
-        recipients: Vec<(DeviceId, Registration, bool, PendingDelivery)>,
+        recipients: Vec<(Registration, PendingDelivery)>,
+        alert: Alert,
         loud: &[u8],
         quiet: &[u8],
         topic: Topic,
     ) {
-        for (device, registration, silent, delivery) in recipients {
+        let payloads = AlertPayloads {
+            topic,
+            loud: loud.into(),
+            quiet: quiet.into(),
+        };
+        for (registration, delivery) in recipients {
             let notifier = Arc::clone(self);
-            let payload = if silent { quiet } else { loud }.to_vec();
-            let topic = topic.clone();
+            let payloads = payloads.clone();
             tokio::spawn(async move {
-                let message = Message {
-                    payload: &payload,
-                    ttl: KEEP_FOR,
-                    topic: Some(topic),
-                    urgency: if silent {
-                        Urgency::Normal
-                    } else {
-                        Urgency::High
-                    },
+                let device = &delivery.key.device;
+                let message = |now| {
+                    payloads.message(delivery.key.subject.verdict(
+                        &notifier.device_sessions,
+                        device,
+                        alert,
+                        now,
+                    ))
                 };
                 deliver(
                     &notifier.push,
                     &notifier.devices,
-                    &device,
+                    device,
                     &registration,
-                    &message,
+                    message,
                     None,
                     &delivery.stop,
                 )
@@ -754,22 +817,37 @@ impl Notifier {
                         return;
                     }
                 };
-                let message = Message {
-                    payload: &payload,
-                    ttl: KEEP_FOR,
-                    topic: Some(Topic::of(DIGEST_ID)),
-                    urgency: if quiet {
-                        Urgency::Normal
-                    } else {
-                        Urgency::High
-                    },
+                let message = |now| {
+                    let policy = notifier.device_sessions.device_policy(&device);
+                    if policy.quiet_until(now).is_some()
+                        || (policy.completions == Completions::Silent) != quiet
+                        || collected.iter().any(|c| {
+                            notifier
+                                .device_sessions
+                                .policy(&device, &c.node, c.session)
+                                .1
+                                .holds(now)
+                        })
+                    {
+                        return None;
+                    }
+                    Some(Message {
+                        payload: &payload,
+                        ttl: KEEP_FOR,
+                        topic: Some(Topic::of(DIGEST_ID)),
+                        urgency: if quiet {
+                            Urgency::Normal
+                        } else {
+                            Urgency::High
+                        },
+                    })
                 };
                 deliver(
                     &notifier.push,
                     &notifier.devices,
                     &device,
                     &registration,
-                    &message,
+                    message,
                     None,
                     &stop,
                 )
@@ -791,7 +869,7 @@ fn sessions(count: usize) -> String {
 /// and counting the rest.
 fn digest_payload(
     collected: &[Collected],
-    titles: &[String],
+    titles: &[SessionName],
     quiet: bool,
 ) -> Result<Vec<u8>, serde_json::Error> {
     let failed = collected
@@ -809,28 +887,35 @@ fn digest_payload(
             )
         }
     };
-    let mut body = titles
-        .iter()
-        .map(|title| {
-            if safe_preview_text(title) {
-                title.as_str()
-            } else {
-                UNTITLED
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(TITLE_SEPARATOR);
-    if let Some(more) = collected
-        .len()
-        .checked_sub(titles.len())
-        .filter(|more| *more > 0)
-    {
-        body.push_str(&format!(" and {more} more"));
-    }
+    let list = |private| {
+        let mut body = titles
+            .iter()
+            .map(|name| {
+                let (title, name) = push_names(name);
+                if private {
+                    name.unwrap_or(title)
+                } else {
+                    title
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(TITLE_SEPARATOR);
+        if let Some(more) = collected
+            .len()
+            .checked_sub(titles.len())
+            .filter(|more| *more > 0)
+        {
+            body.push_str(&format!(" and {more} more"));
+        }
+        shortened(&body, MAX_TITLE_CHARS)
+    };
+    let body = list(false);
+    let names = list(true);
     serde_json::to_vec(&DigestPayload {
         id: DIGEST_ID,
         title,
-        body: shortened(&body, MAX_TITLE_CHARS),
+        names: (names != body).then_some(names),
+        body,
         url: DIGEST_URL,
         quiet,
     })
@@ -843,11 +928,9 @@ pub(super) async fn session_title(
     links: Option<&LinkHub>,
     node: &str,
     session: SessionId,
-) -> String {
+) -> SessionName {
     if node != SELF_NODE {
-        return links
-            .and_then(|links| links.session_title(node, session))
-            .unwrap_or_else(|| UNTITLED.to_owned());
+        return SessionName::title(links.and_then(|links| links.session_title(node, session)));
     }
     let state_dir = state_dir.clone();
     let read = task::spawn_blocking(move || {
@@ -856,15 +939,14 @@ pub(super) async fn session_title(
     })
     .await;
     match read {
-        Ok(Ok(Some(name))) => name,
-        Ok(Ok(_)) => UNTITLED.to_owned(),
+        Ok(Ok(name)) => name,
         Ok(Err(error)) => {
             tracing::debug!(%error, %session, "could not read a session's title for a push");
-            UNTITLED.to_owned()
+            SessionName::Untitled
         }
         Err(error) => {
             tracing::debug!(%error, %session, "reading a session's title did not finish");
-            UNTITLED.to_owned()
+            SessionName::Untitled
         }
     }
 }
@@ -872,15 +954,19 @@ pub(super) async fn session_title(
 /// Sends one push, trying again while the push service throttles or fails,
 /// at most [`MAX_ATTEMPTS`] times and never past `until`. A subscription the
 /// service says is gone is forgotten.
-pub(super) async fn deliver(
+pub(super) async fn deliver<'a>(
     push: &WebPush,
     devices: &Arc<Devices>,
     device: &DeviceId,
     registration: &Registration,
-    message: &Message<'_>,
+    message: impl Fn(Timestamp) -> Option<Message<'a>>,
     until: Option<Instant>,
     stop: &CancellationToken,
 ) {
+    let Some(signed_out) = devices.closer(&Principal::Device(device.clone()), Timestamp::now())
+    else {
+        return;
+    };
     let service = registration.service();
     let subscription = match registration.subscription() {
         Ok(subscription) => subscription,
@@ -889,16 +975,21 @@ pub(super) async fn deliver(
             return;
         }
     };
-    let urgency = message.urgency;
     for attempt in 0..MAX_ATTEMPTS {
-        if stop.is_cancelled() {
+        let now = Timestamp::now();
+        if !devices.has_push(device, registration, now) {
+            tracing::debug!(%device, service, attempt, "dropped a push whose subscription was removed or replaced");
             return;
         }
-        if attempt > 0 && !devices.has_push(device, &registration.endpoint, Timestamp::now()) {
-            tracing::debug!(%device, service, attempt, "stopped retrying a push whose subscription was removed or replaced");
-            return;
-        }
-        let wait = match push.send(&subscription, message).await {
+        let Some(message) = message(now) else { return };
+        let urgency = message.urgency;
+        let result = tokio::select! {
+            biased;
+            () = signed_out.cancelled() => return,
+            () = stop.cancelled() => return,
+            result = push.send(&subscription, &message) => result,
+        };
+        let wait = match result {
             Ok(Delivery::Delivered) => {
                 tracing::debug!(%device, service, ?urgency, attempt, "pushed to a device");
                 return;
@@ -932,6 +1023,7 @@ pub(super) async fn deliver(
         tracing::debug!(%device, service, attempt, ?wait, "a push service asked for a later try");
         tokio::select! {
             () = time::sleep(wait) => {}
+            () = signed_out.cancelled() => return,
             () = stop.cancelled() => return,
         }
     }
@@ -969,27 +1061,30 @@ pub(super) fn shortened(title: &str, max_chars: usize) -> String {
         .collect()
 }
 
+pub(super) fn push_names(name: &SessionName) -> (&str, Option<&str>) {
+    match name {
+        SessionName::Title(title) if safe_preview_text(title) => (title, None),
+        SessionName::Prompt(prompt) if safe_preview_text(prompt) => (UNTITLED, Some(prompt)),
+        _ => (UNTITLED, None),
+    }
+}
+
 /// The JSON a push carries, `title` cut short enough that it fits, shown
 /// without sound when `quiet`.
 pub(super) fn payload(
     session: SessionId,
     node: &str,
-    title: &str,
+    title: &SessionName,
     alert: Alert,
     detail: Option<&Value>,
     quiet: bool,
 ) -> Result<Vec<u8>, serde_json::Error> {
+    let (title, name) = push_names(title);
     let mut message = Payload {
         detail: detail.cloned(),
         id: session.to_string(),
-        title: shortened(
-            if safe_preview_text(title) {
-                title
-            } else {
-                UNTITLED
-            },
-            MAX_TITLE_CHARS,
-        ),
+        title: shortened(title, MAX_TITLE_CHARS),
+        name: name.map(|name| shortened(name, MAX_TITLE_CHARS)),
         body: alert.body(),
         url: format!("{APP_URL_PREFIX}{node}{SESSION_SEGMENT}{session}"),
         quiet,
@@ -1039,6 +1134,10 @@ impl Payload {
             }
             Shrink::Preview => {
                 self.title = shortened(&self.title, COMPACT_CHARS);
+                self.name = self
+                    .name
+                    .as_ref()
+                    .map(|name| shortened(name, COMPACT_CHARS));
                 if let Some(p) = self.detail.as_mut().and_then(|d| d.get_mut("permission"))
                     && let Some(command) = p["command"].as_str()
                 {
@@ -1059,6 +1158,7 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use caudra_storage::id::SessionId;
+    use caudra_storage::sessions::SessionName;
     use caudra_terminal_host::status::{BlockKind, PaneState};
     use http::StatusCode;
     use jiff::Timestamp;
@@ -1069,16 +1169,19 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        APP_URL_PREFIX, ASK_BURST, Alert, Budget, Channel, Collected, DIGEST_ID, DIGEST_URL,
-        Deferred, FAILED_BODY, FINISHED_BODY, FIRST_BACKOFF, KEEP_FOR, MAX_ATTEMPTS,
+        APP_URL_PREFIX, ASK_BURST, Alert, AlertPayloads, Budget, Channel, Collected, DIGEST_ID,
+        DIGEST_URL, Deferred, FAILED_BODY, FINISHED_BODY, FIRST_BACKOFF, MAX_ATTEMPTS,
         MAX_TITLE_CHARS, PERMISSION_BODY, PLAN_BODY, Pending, PendingDelivery, PendingKey,
-        Progress, RATE_WINDOW, ROUTINE_BURST, RateLimit, SESSION_SEGMENT, Subject, Timing, backoff,
-        deliver, digest_payload, payload,
+        Progress, RATE_WINDOW, ROUTINE_BURST, RateLimit, SESSION_SEGMENT, Subject, Timing,
+        UNTITLED, backoff, deliver, digest_payload, payload,
     };
+    use crate::device_sessions::DeviceSessions;
     use crate::devices::{DEVICE_LIFETIME, DeviceId};
     use crate::node::SELF_NODE;
+    use crate::notification_policy::SessionPolicy;
+    use crate::push::quiet::Verdict;
     use crate::push::service_tests::{PushService, Subscriber, WAIT};
-    use crate::push::{Message, Registration, Topic, Urgency, WebPush};
+    use crate::push::{Registration, Topic, WebPush};
     use crate::test_server::TestServer;
 
     const PERMISSION: PaneState = PaneState::Blocked(Some(BlockKind::Permission));
@@ -1107,6 +1210,8 @@ mod tests {
     #[derive(Clone, Copy)]
     enum DuringAttempt {
         Unchanged,
+        SignedOutBeforeSend,
+        Mute,
         SignOut,
         Unsubscribe,
         Replace,
@@ -1115,6 +1220,8 @@ mod tests {
     }
 
     #[test_case(DuringAttempt::SignOut ; "signed_out")]
+    #[test_case(DuringAttempt::SignedOutBeforeSend ; "signed_out_between_pick_and_send")]
+    #[test_case(DuringAttempt::Mute ; "muted_between_pick_and_retry")]
     #[test_case(DuringAttempt::Unsubscribe ; "unsubscribed")]
     #[test_case(DuringAttempt::Replace ; "replaced")]
     #[test_case(DuringAttempt::Supersede ; "superseded")]
@@ -1134,8 +1241,8 @@ mod tests {
                 .set_push(&device, Some(registration.clone()), now)
                 .unwrap()
         );
-        assert!(devices.has_push(&device, &registration.endpoint, now));
-        assert!(!devices.has_push(&device, &registration.endpoint, now + DEVICE_LIFETIME));
+        assert!(devices.has_push(&device, &registration, now));
+        assert!(!devices.has_push(&device, &registration, now + DEVICE_LIFETIME));
         let push =
             WebPush::local(server.state_dir.persistent_path(), service.roots.clone()).unwrap();
         let pending = Pending::default();
@@ -1152,27 +1259,64 @@ mod tests {
             .build()
             .unwrap();
         let until = matches!(change, DuringAttempt::Lapse).then(Instant::now);
+        let settings = Arc::new(DeviceSessions::load(server.state_dir.persistent_path()));
+        let task_settings = Arc::clone(&settings);
+        let wall = Timestamp::UNIX_EPOCH;
+        assert!(matches!(
+            key.subject
+                .verdict(&settings, &device, Alert::Finished, wall),
+            Verdict::Send { .. }
+        ));
+        if matches!(change, DuringAttempt::SignedOutBeforeSend) {
+            assert!(devices.sign_out(&device).unwrap());
+        }
         let task = runtime.spawn(async move {
-            let message = Message {
-                payload: &[],
-                ttl: KEEP_FOR,
-                topic: Some(Topic::of(&session.to_string())),
-                urgency: Urgency::High,
+            let payloads = AlertPayloads {
+                topic: Topic::of(&session.to_string()),
+                loud: Arc::default(),
+                quiet: Arc::default(),
+            };
+            let message = |_| {
+                payloads.message(delivery.key.subject.verdict(
+                    &task_settings,
+                    &task_device,
+                    Alert::Finished,
+                    wall,
+                ))
             };
             deliver(
                 &push,
                 &task_devices,
                 &task_device,
                 &registration,
-                &message,
+                message,
                 until,
                 &delivery.stop,
             )
             .await;
         });
-        let attempted = service.received.recv_timeout(WAIT).expect(NO_ATTEMPT);
+        let attempted = (!matches!(change, DuringAttempt::SignedOutBeforeSend))
+            .then(|| service.received.recv_timeout(WAIT).expect(NO_ATTEMPT));
         let newer = match change {
-            DuringAttempt::Unchanged | DuringAttempt::Lapse => None,
+            DuringAttempt::Unchanged
+            | DuringAttempt::Lapse
+            | DuringAttempt::SignedOutBeforeSend => None,
+            DuringAttempt::Mute => {
+                settings
+                    .set_session(
+                        device.clone(),
+                        NODE.to_owned(),
+                        session,
+                        SessionPolicy {
+                            muted: true,
+                            snoozed_until: None,
+                        },
+                        wall,
+                        |_| true,
+                    )
+                    .unwrap();
+                None
+            }
             DuringAttempt::SignOut => {
                 assert!(devices.sign_out(&device).unwrap());
                 None
@@ -1488,7 +1632,7 @@ mod tests {
         let sent = payload(
             SessionId::generate(),
             NODE,
-            &text,
+            &SessionName::Prompt(text),
             Alert::Question,
             Some(&detail),
             false,
@@ -1496,6 +1640,13 @@ mod tests {
         .unwrap();
         assert!(sent.len() <= crate::push::live::LIVE_BUDGET_BYTES);
         let parsed: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(parsed["title"], UNTITLED);
+        assert!(
+            parsed["name"]
+                .as_str()
+                .unwrap()
+                .starts_with(LONG_TITLE_CHAR)
+        );
         assert!(parsed.get("kind").is_none());
         assert_eq!(parsed.get("question").is_some(), chars == 32);
     }
@@ -1514,9 +1665,18 @@ mod tests {
     fn payload_names_the_session(alert: Alert, body: &str, quiet: bool) {
         let session = SessionId::generate();
 
-        let sent: Value =
-            serde_json::from_slice(&payload(session, NODE, TITLE, alert, None, quiet).unwrap())
-                .unwrap();
+        let sent: Value = serde_json::from_slice(
+            &payload(
+                session,
+                NODE,
+                &SessionName::Title(TITLE.into()),
+                alert,
+                None,
+                quiet,
+            )
+            .unwrap(),
+        )
+        .unwrap();
 
         assert_eq!(sent[ID_FIELD], session.to_string());
         assert_eq!(sent[TITLE_FIELD], TITLE);
@@ -1540,7 +1700,9 @@ mod tests {
                 alert,
             })
             .collect();
-        let titles: Vec<String> = (0..named).map(|index| format!("t{index}")).collect();
+        let titles: Vec<SessionName> = (0..named)
+            .map(|index| SessionName::Title(format!("t{index}")))
+            .collect();
 
         let sent: Value =
             serde_json::from_slice(&digest_payload(&collected, &titles, true).unwrap()).unwrap();
@@ -1552,6 +1714,22 @@ mod tests {
         assert_eq!(sent[QUIET_FIELD], true);
     }
 
+    #[test_case(Alert::Finished; "finished")]
+    #[test_case(Alert::Failed; "failed")]
+    fn digest_keeps_prompt_names_out_of_legacy_text(alert: Alert) {
+        let collected = [Collected {
+            node: NODE.into(),
+            session: SessionId::generate(),
+            alert,
+        }];
+        let names = [SessionName::Prompt(TITLE.into())];
+        let sent: Value =
+            serde_json::from_slice(&digest_payload(&collected, &names, false).unwrap()).unwrap();
+        assert_eq!(sent[BODY_FIELD], UNTITLED);
+        assert_eq!(sent["names"], TITLE);
+        assert!(!sent[TITLE_FIELD].as_str().unwrap().contains(TITLE));
+    }
+
     #[test]
     fn payload_cuts_a_long_title_to_fit_the_app() {
         let title: String = iter::repeat_n(LONG_TITLE_CHAR, LONG_TITLE_CHARS).collect();
@@ -1559,7 +1737,7 @@ mod tests {
         let sent = payload(
             SessionId::generate(),
             NODE,
-            &title,
+            &SessionName::Title(title),
             Alert::Finished,
             None,
             false,

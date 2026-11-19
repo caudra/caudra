@@ -1,6 +1,6 @@
 use std::env;
 use std::io::{self, IsTerminal, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -122,6 +122,12 @@ fn phone_link(links: &[PairChoice], lan: Option<IpAddr>) -> Result<&PairChoice> 
         })
 }
 
+pub(super) fn preferred_phone_link(links: &[PairChoice]) -> Option<&PairChoice> {
+    phone_link(links, None)
+        .or_else(|_| phone_link(links, Some(Ipv4Addr::UNSPECIFIED.into())))
+        .ok()
+}
+
 pub(super) fn setup(yes: bool, lan: Option<IpAddr>) -> Result<ExitCode> {
     let path = global_config_path().ok_or_eyre("no global config directory")?;
     configure(&path, |feature| {
@@ -223,7 +229,7 @@ pub(super) fn setup(yes: bool, lan: Option<IpAddr>) -> Result<ExitCode> {
 mod tests {
     use super::{
         CONNECT_INTERFACE, EXPERIMENTAL, FEATURES, LAN_SETUP, NO_CONNECT_LINK, PairChoice,
-        configure, phone_link,
+        configure, phone_link, preferred_phone_link,
     };
     use caudra_config::Feature;
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
@@ -285,6 +291,24 @@ mod tests {
             result.as_ref().map(|_| ()).map_err(String::as_str),
             expected
         );
+    }
+
+    #[test_case(true, CONNECT_INTERFACE; "prefer_connect_after_lan")]
+    #[test_case(false, ETHERNET; "fall_back_to_lan")]
+    fn preferred_pairing_interface(connect: bool, expected: &str) {
+        let mut links = vec![PairChoice {
+            interface: ETHERNET.into(),
+            address: LAN_SOCKET.into(),
+            url: String::new(),
+        }];
+        if connect {
+            links.push(PairChoice {
+                interface: CONNECT_INTERFACE.into(),
+                address: "phone.example:443".into(),
+                url: String::new(),
+            });
+        }
+        assert_eq!(preferred_phone_link(&links).unwrap().interface, expected);
     }
 
     #[test_case(OLD_CONFIG, false; "pending_migration_is_untouched")]

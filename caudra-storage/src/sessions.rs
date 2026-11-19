@@ -72,7 +72,7 @@ pub use lease::{
     SessionLease, hold_instance, leased_here, open_instances, own_sessions, private_sessions,
     private_sessions_within, session_holder, session_holders, try_instance_lock, try_serve_lock,
 };
-pub use prompts::SessionPreview;
+pub use prompts::{SessionName, SessionPreview};
 pub use types::PermissionMode;
 
 const SESSION_VERSION: u32 = 1;

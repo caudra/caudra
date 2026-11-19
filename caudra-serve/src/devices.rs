@@ -627,15 +627,16 @@ impl Devices {
             .collect()
     }
 
-    pub(crate) fn has_push(&self, id: &DeviceId, endpoint: &str, now: Timestamp) -> bool {
+    pub(crate) fn has_push(
+        &self,
+        id: &DeviceId,
+        registration: &Registration,
+        now: Timestamp,
+    ) -> bool {
         self.held().devices.values().any(|device| {
             device.record.id == *id
                 && now < device.record.expires_at
-                && device
-                    .record
-                    .push
-                    .as_ref()
-                    .is_some_and(|push| push.endpoint == endpoint)
+                && device.record.push.as_ref() == Some(registration)
         })
     }
 

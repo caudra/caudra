@@ -81,7 +81,6 @@ class PushModule : Module() {
     Function("takeUnregistered") { PushStore(context).takeUnregistered() }
     Function("takeOpenedNotification") { PushStore(context).takeOpenedNotification() }
     Function("notificationsAllowed") { NotificationManagerCompat.from(context).areNotificationsEnabled() }
-    Function("testNotification") { instance: String -> PushNotifications.test(context, instance) }
 
     Function("armFollow") { instance: String, node: String, session: String, generation: Double ->
       LiveCards.arm(context, instance, node, session, generation.toLong())

@@ -60,7 +60,7 @@ internal data class AnswerAction(val label: String, val request: String, val act
 internal data class AlertDetail(val text: String, val actions: List<AnswerAction> = emptyList())
 
 internal fun alertDetail(payload: JSONObject): AlertDetail {
-  val body = payload.optString("body")
+  val body = alertTexts(payload).shown.body
   payload.optJSONObject("permission")?.let { p ->
     val request = p.getString("request")
     val actions = buildList {

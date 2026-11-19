@@ -25,6 +25,7 @@ use color_eyre::Result;
 use futures_lite::io::split;
 
 use crate::cmd::acp;
+use crate::cmd::mobile::preferred_phone_link;
 use crate::cmd::serve::{SharedHost, told_to};
 
 const NATIVE_ONLY: &str = "This TUI serves only its open tabs";
@@ -329,7 +330,7 @@ impl LinkControl for Controls {
     fn phone_qr(&self) -> Option<String> {
         let storage = StateDir::resolve().ok()?;
         let server = Instance::pairing(&storage, PAIR_WAIT).ok()??;
-        let link = server.pair_links.iter().find(|link| !link.is_loopback())?;
+        let link = preferred_phone_link(&server.pair_links)?;
         pairing_qr(&link.url)
     }
     fn status(&self) -> LinkStatus {

@@ -183,6 +183,7 @@ mod tests {
     use super::{ACTIONS, Choice, MobileSession, OPTIONS, PREVIEW, offers_options, permission};
     use crate::push::live::LIVE_BUDGET_BYTES;
     use crate::push::triggers::{Alert, payload};
+    use caudra_storage::sessions::SessionName;
 
     fn question_session(question: AskedQuestion) -> MobileSession {
         MobileSession {
@@ -218,7 +219,7 @@ mod tests {
         let bytes = payload(
             SessionId::generate(),
             "self",
-            &text,
+            &SessionName::Title(text),
             Alert::Question,
             Some(&detail),
             false,

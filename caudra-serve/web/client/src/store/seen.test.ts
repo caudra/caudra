@@ -9,6 +9,7 @@ import { TEST_PAGE } from "@/test/page"
 const SINCE = Date.UTC(2026, 10, 19, 9)
 const LOOKED_AT = SINCE + 60_000
 const SESSION = "ses_seen"
+const GONE = "ses_gone"
 const NOT_FOUND = 404
 /** Enough turns of the event loop for a request to reach the store. */
 const TURNS = 20
@@ -73,6 +74,25 @@ test("a server that keeps no looks is asked once and then left alone", async () 
 
   expect(sent).toHaveLength(1)
   expect(app.getState().looked).toBeNull()
+})
+
+test("a look the server refuses for one unknown session leaves looks on for the others", async () => {
+  const { app, sent } = store((request) => (request.path === lookPath(SELF_NODE, GONE) ? new Response(null, { status: NOT_FOUND }) : keeper(request)))
+  await app.getState().refreshLooked()
+
+  app.getState().markLooked(GONE)
+  await settle()
+  app.getState().markLooked(SESSION)
+  await settle()
+  await app.getState().refreshLooked()
+
+  expect(sent).toEqual([
+    { method: "GET", path: SEEN_PATH },
+    { method: "PUT", path: lookPath(SELF_NODE, GONE) },
+    { method: "PUT", path: lookPath(SELF_NODE, SESSION) },
+    { method: "GET", path: SEEN_PATH },
+  ])
+  expect(app.getState().looked).not.toBeNull()
 })
 
 test("a chat left after its turn ended counts as looked at, on the server", async () => {
