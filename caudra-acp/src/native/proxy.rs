@@ -1102,15 +1102,15 @@ pub(super) fn task_operation(task_id: String, ask: TaskAsk) -> WireOperation {
             expected_revision: None,
             task_id,
         },
-        TaskAsk::FinishEdit { id, text } => Op::QueueFinishEdit {
+        TaskAsk::FinishEdit { id, draft } => Op::QueueFinishEdit {
             id,
             expected_revision: None,
             prompt: queued_prompt(QueuedMessage {
-                text,
+                text: draft.text,
                 images: Vec::new(),
                 mentions: Vec::new(),
                 commits: Vec::new(),
-                paste_ranges: Vec::new(),
+                paste_ranges: draft.paste_ranges,
             }),
             task_id,
         },
@@ -1696,6 +1696,7 @@ mod tests {
         SteeringQueueEntry {
             id,
             text: text.into(),
+            paste_ranges: Vec::new(),
             editing: false,
             admission: PromptAdmission::Steer,
             from_agent: false,

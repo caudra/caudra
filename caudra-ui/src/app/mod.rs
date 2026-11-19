@@ -4746,7 +4746,7 @@ impl App {
 
     fn task_input(&self, sub: &Submission) -> AgentInput {
         AgentInput {
-            paste_ranges: Vec::new(),
+            paste_ranges: sub.trimmed_paste_ranges(),
             message: sub.text.clone(),
             mode: AgentMode::Build,
             plan: self.named_plan(),
@@ -4783,7 +4783,7 @@ impl App {
                         id: guidance.id,
                         draft: InputDraft {
                             text: guidance.text.clone(),
-                            paste_ranges: Vec::new(),
+                            paste_ranges: guidance.paste_ranges,
                         },
                         text: guidance.text,
                     });

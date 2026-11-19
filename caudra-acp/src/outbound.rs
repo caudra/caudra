@@ -2807,6 +2807,7 @@ mod tests {
         WithdrawnGuidance {
             id: QueueItemId::new(),
             text: text.into(),
+            paste_ranges: Vec::new(),
             attachments: GuidanceAttachments::default(),
             to,
         }

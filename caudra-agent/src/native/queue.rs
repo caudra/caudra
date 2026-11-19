@@ -11,7 +11,8 @@ use crate::session::queue::{QueueReceiver, queue};
 use crate::session::session_queue::SessionQueue;
 use crate::task_guidance::{TaskGuidanceListing, lane_neighbour};
 use crate::{
-    AgentInput, PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId, SteeringQueueEntry,
+    AgentInput, InputDraft, PromptAdmission, QueueChangeRefusal, QueueDelivery, QueueItemId,
+    SteeringQueueEntry,
 };
 
 /// What a copy's tab asks of its host's queue, as it asked its own.
@@ -61,7 +62,7 @@ pub enum TaskAsk {
     BeginEdit(QueueItemId),
     FinishEdit {
         id: QueueItemId,
-        text: String,
+        draft: InputDraft,
     },
     CancelEdit(QueueItemId),
     Move {
@@ -94,7 +95,7 @@ impl QueueAsk {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefusedTaskAsk {
     /// An edit the host would not save, whose text the tab keeps.
-    Edit { task_id: String, text: String },
+    Edit { task_id: String, draft: InputDraft },
     /// An edit the host would not open, as another tab opened it first, of the guidance the
     /// tab shows under this id.
     Begin(QueueItemId),
@@ -247,7 +248,7 @@ enum TaskEdit {
     Remove(QueueItemId),
     Text {
         id: QueueItemId,
-        text: String,
+        draft: InputDraft,
     },
     /// `id` waits before `neighbour` when `up`, else after it.
     Swap {
@@ -272,9 +273,10 @@ impl TaskEdit {
         };
         match self {
             Self::Remove(id) => items.retain(|entry| entry.id != *id),
-            Self::Text { id, text } => {
+            Self::Text { id, draft } => {
                 if let Some(index) = position(items, *id) {
-                    items[index].text.clone_from(text);
+                    items[index].text.clone_from(&draft.text);
+                    items[index].paste_ranges.clone_from(&draft.paste_ranges);
                 }
             }
             Self::Swap { id, neighbour, .. } => {
@@ -310,7 +312,9 @@ impl TaskEdit {
         let position = |id: &QueueItemId| items.iter().position(|entry| entry.id == *id);
         match self {
             Self::Remove(id) => position(id).is_none(),
-            Self::Text { id, text } => position(id).is_none_or(|index| items[index].text == *text),
+            Self::Text { id, draft } => position(id).is_none_or(|index| {
+                items[index].text == draft.text && items[index].paste_ranges == draft.paste_ranges
+            }),
             Self::Swap { id, neighbour, up } => match (position(id), position(neighbour)) {
                 (Some(moved), Some(passed)) => (moved < passed) == *up,
                 _ => true,
@@ -598,12 +602,19 @@ impl CopiedQueue {
         &self,
         task_id: &str,
         id: QueueItemId,
-    ) -> Result<String, QueueChangeRefusal> {
+    ) -> Result<InputDraft, QueueChangeRefusal> {
         self.change_task(task_id, id, |_, entry| {
             if entry.editing {
                 return Err(QueueChangeRefusal::BeingEdited);
             }
-            Ok((TaskAsk::BeginEdit(entry.id), None, entry.text.clone()))
+            Ok((
+                TaskAsk::BeginEdit(entry.id),
+                None,
+                InputDraft {
+                    text: entry.text.clone(),
+                    paste_ranges: entry.paste_ranges.clone(),
+                },
+            ))
         })
     }
 
@@ -611,15 +622,18 @@ impl CopiedQueue {
         &self,
         task_id: &str,
         id: QueueItemId,
-        text: String,
+        draft: InputDraft,
     ) -> Result<(), QueueChangeRefusal> {
         self.change_task(task_id, id, |_, entry| {
             Ok((
                 TaskAsk::FinishEdit {
                     id: entry.id,
-                    text: text.clone(),
+                    draft: draft.clone(),
                 },
-                Some(TaskEdit::Text { id: entry.id, text }),
+                Some(TaskEdit::Text {
+                    id: entry.id,
+                    draft,
+                }),
                 (),
             ))
         })
@@ -731,9 +745,9 @@ impl CopiedQueue {
         }
         let (ask, edit, answer) = change(&shown.items, entry)?;
         let refused = match &ask {
-            TaskAsk::FinishEdit { text, .. } => Some(RefusedTaskAsk::Edit {
+            TaskAsk::FinishEdit { draft, .. } => Some(RefusedTaskAsk::Edit {
                 task_id: task_id.to_owned(),
-                text: text.clone(),
+                draft: draft.clone(),
             }),
             TaskAsk::BeginEdit(_) => Some(RefusedTaskAsk::Begin(id)),
             _ => None,
@@ -1331,7 +1345,7 @@ mod tests {
         fn apply(self, queue: &CopiedQueue, id: QueueItemId) -> Result<(), QueueChangeRefusal> {
             match self {
                 Self::Remove => queue.remove_task_item(TASK, id),
-                Self::Text => queue.finish_task_edit(TASK, id, EDITED.to_owned()),
+                Self::Text => queue.finish_task_edit(TASK, id, EDITED.into()),
                 Self::MoveDown => queue.move_task_item(TASK, id, false),
                 Self::Promote => queue.promote_task_item(TASK, id),
                 Self::Delivery => queue.toggle_task_delivery(TASK).map(drop),
@@ -1344,7 +1358,7 @@ mod tests {
                 Self::Remove => TaskAsk::Remove(first),
                 Self::Text => TaskAsk::FinishEdit {
                     id: first,
-                    text: EDITED.to_owned(),
+                    draft: EDITED.into(),
                 },
                 Self::MoveDown => TaskAsk::Move {
                     id: first,
@@ -1373,6 +1387,7 @@ mod tests {
         SteeringQueueEntry {
             id,
             text: text.to_owned(),
+            paste_ranges: Vec::new(),
             editing: false,
             admission: PromptAdmission::Steer,
             from_agent,
@@ -1488,9 +1503,7 @@ mod tests {
         let queue = guiding([QueueItemId::new(), QueueItemId::new()]);
         let before = task_view(&queue, TASK);
         let first = shown_task_ids(&queue)[0];
-        queue
-            .finish_task_edit(TASK, first, EDITED.to_owned())
-            .unwrap();
+        queue.finish_task_edit(TASK, first, EDITED.into()).unwrap();
         let (token, ..) = task_asked(&queue);
 
         queue.answered(token, false);
@@ -1505,7 +1518,7 @@ mod tests {
             queue.take_refused(),
             [RefusedTaskAsk::Edit {
                 task_id: TASK.to_owned(),
-                text: EDITED.to_owned(),
+                draft: EDITED.into(),
             }]
         );
         assert!(queue.take_refused().is_empty());
@@ -1607,7 +1620,7 @@ mod tests {
         let refused = match change {
             AgentChange::Remove => queue.remove_task_item(TASK, agent),
             AgentChange::BeginEdit => queue.begin_task_edit(TASK, agent).map(drop),
-            AgentChange::FinishEdit => queue.finish_task_edit(TASK, agent, EDITED.to_owned()),
+            AgentChange::FinishEdit => queue.finish_task_edit(TASK, agent, EDITED.into()),
             AgentChange::CancelEdit => queue.cancel_task_edit(TASK, agent),
             AgentChange::Promote => queue.promote_task_item(TASK, agent),
             AgentChange::MovePast => queue.move_task_item(TASK, user, false),

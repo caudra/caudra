@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+pub(crate) use caudra_agent::InputDraft;
 use caudra_workbench::buffer::{Buffer, Cursor, Edit};
 use caudra_workbench::history::History;
 use caudra_workbench::text_field::{self, EditCommand, FieldKind, Motion, TextCommand, TextKey};
@@ -14,18 +15,6 @@ const PALETTE_TOKEN: &str = "paste";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PasteId(u64);
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct InputDraft {
-    pub text: String,
-    pub paste_ranges: Vec<Range<usize>>,
-}
-
-impl InputDraft {
-    pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PasteSpan {
@@ -108,15 +97,17 @@ impl InputDocument {
         let mut text = String::with_capacity(display.len());
         let mut paste_ranges = Vec::with_capacity(self.pastes.len());
         let mut display_char = 0;
+        let mut rest = display.as_str();
 
         for paste in &self.pastes {
-            text.push_str(char_slice(&display, display_char..paste.range.start));
+            text.push_str(take_chars(&mut rest, paste.range.start - display_char));
             let start = text.len();
             text.push_str(&paste.text);
             paste_ranges.push(start..text.len());
+            take_chars(&mut rest, paste.range.len());
             display_char = paste.range.end;
         }
-        text.push_str(char_slice(&display, display_char..display.chars().count()));
+        text.push_str(rest);
 
         InputDraft { text, paste_ranges }
     }
@@ -593,15 +584,20 @@ impl InputDocument {
         let display = self.display_text();
         let mut projected = String::with_capacity(range.len());
         let mut cursor = range.start;
+        let mut rest = &display[char_to_byte(&display, cursor)..];
         for paste in &self.pastes {
             if !ranges_intersect(&range, &paste.range) {
                 continue;
             }
-            projected.push_str(char_slice(&display, cursor..paste.range.start.max(cursor)));
+            projected.push_str(take_chars(
+                &mut rest,
+                paste.range.start.saturating_sub(cursor),
+            ));
             projected.push_str(replacement(paste));
+            take_chars(&mut rest, paste.range.end - cursor.max(paste.range.start));
             cursor = paste.range.end;
         }
-        projected.push_str(char_slice(&display, cursor.min(range.end)..range.end));
+        projected.push_str(take_chars(&mut rest, range.end.saturating_sub(cursor)));
         projected
     }
 
@@ -836,6 +832,12 @@ fn char_slice(text: &str, range: Range<usize>) -> &str {
     &text[start..end]
 }
 
+fn take_chars<'a>(rest: &mut &'a str, count: usize) -> &'a str {
+    let (taken, tail) = rest.split_at(char_to_byte(rest, count));
+    *rest = tail;
+    taken
+}
+
 fn ranges_intersect(left: &Range<usize>, right: &Range<usize>) -> bool {
     left.start < right.end && right.start < left.end
 }
@@ -858,6 +860,29 @@ mod tests {
 
     const PASTE_BODY: &str = "a\nb\nc";
     const PASTE_LABEL: &str = "[Pasted 3 lines]";
+    const ADJACENT: &str = "漢😀";
+
+    #[test_case(1; "single")]
+    #[test_case(4096; "many_adjacent")]
+    fn adjacent_paste_ranges_rebuild_the_draft(count: usize) {
+        let body = ADJACENT.repeat(count);
+        let mut byte = PASTE_BODY.len();
+        let paste_ranges = body
+            .chars()
+            .map(|ch| {
+                let start = byte;
+                byte += ch.len_utf8();
+                start..byte
+            })
+            .collect();
+        let draft = InputDraft {
+            text: format!("{PASTE_BODY}{body}{PASTE_BODY}"),
+            paste_ranges,
+        };
+        let document = InputDocument::from_draft(draft.clone());
+        assert_eq!(document.expanded_text(), draft.text);
+        assert_eq!(document.draft(), draft);
+    }
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)

@@ -110,8 +110,9 @@ use crate::workflow::WorkflowHandle;
 use crate::{AgentConfig, SharedHistory, SubagentHistoryStore};
 use crate::{
     AgentError, AgentEvent, AgentInput, AgentMode, AnswerBroker, ConversationControl, Envelope,
-    EventSender, GoalHandle, GuidanceOrigin, McpHandle, PromptAdmission, QueueChangeRefusal,
-    QueueItemId, QueuePosition, Replacement, SettingsChange, TaskCard, ThinkingConfig,
+    EventSender, GoalHandle, GuidanceOrigin, InputDraft, McpHandle, PromptAdmission,
+    QueueChangeRefusal, QueueItemId, QueuePosition, Replacement, SettingsChange, TaskCard,
+    ThinkingConfig,
 };
 
 /// A controller's answer to the permission request `request_id`: true once answered, false when
@@ -2291,8 +2292,9 @@ impl InteractiveHandle {
             images,
             mentions,
             commits,
-            ..
+            paste_ranges,
         } = message;
+        let draft = InputDraft { text, paste_ranges };
         let attachments = GuidanceAttachments {
             images,
             mentions,
@@ -2300,12 +2302,12 @@ impl InteractiveHandle {
         };
         if let Some(tasks) = &self.background
             && let Some(steered) =
-                tasks.steer(&task_id, &text, attachments.clone(), interrupt, author)
+                tasks.steer(&task_id, &draft, attachments.clone(), interrupt, author)
         {
             return Guided::Answered(
                 steered
                     .map(|(card, queued)| {
-                        self.announce_guidance(&card.task_id, queued, &text, interrupt);
+                        self.announce_guidance(&card.task_id, queued, &draft.text, interrupt);
                         TaskGuideReceipt::from(card)
                     })
                     .map_err(GuideError::Refused),
@@ -2323,15 +2325,20 @@ impl InteractiveHandle {
                 && let Some(host) = &self.shares.task_host
                 && tasks.can_resume_failed(card)
             {
-                return Guided::Answered(Ok(self.continue_task(tasks, host, card.clone(), text)));
+                return Guided::Answered(Ok(self.continue_task(
+                    tasks,
+                    host,
+                    card.clone(),
+                    draft.text,
+                )));
             }
         } else if let Some(queued) = self.task_guidance.guide(
             &task_id,
-            self.live_guidance(text.clone(), attachments.clone()),
+            self.live_guidance(draft.clone(), attachments.clone()),
             interrupt,
             author,
         ) {
-            self.announce_guidance(&task_id, queued, &text, interrupt);
+            self.announce_guidance(&task_id, queued, &draft.text, interrupt);
             return Guided::Answered(Ok(TaskGuideReceipt {
                 task_id,
                 state: TaskGuideState::LiveSubagent,
@@ -2348,7 +2355,7 @@ impl InteractiveHandle {
             let (card, queued) = tasks
                 .guide(
                     &task_id,
-                    &text,
+                    draft.clone(),
                     attachments,
                     interrupt,
                     GuidanceOrigin::User,
@@ -2361,7 +2368,7 @@ impl InteractiveHandle {
                 guidance_queued(
                     card.task_id.clone(),
                     queued,
-                    &text,
+                    &draft.text,
                     interrupt,
                     GuidanceOrigin::User,
                 ),
@@ -2385,11 +2392,11 @@ impl InteractiveHandle {
 
     /// What a live subagent the session holds no task record of reads for a
     /// user's guidance: the turn the session's own selection would run.
-    fn live_guidance(&self, message: String, attachments: GuidanceAttachments) -> AgentInput {
+    fn live_guidance(&self, draft: InputDraft, attachments: GuidanceAttachments) -> AgentInput {
         let selected = lock_selected(&self.choices.selected);
         AgentInput {
-            paste_ranges: Vec::new(),
-            message,
+            paste_ranges: draft.paste_ranges,
+            message: draft.text,
             mode: AgentMode::Build,
             plan: self.prompted_plan.load_full().map(|plan| (*plan).clone()),
             images: attachments.images,

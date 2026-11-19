@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::mem;
 use std::num::ParseIntError;
+use std::ops::Range;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -9,7 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use event_listener::Event;
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentInput, CancelTrigger, ExtractedCommand, GuidanceOrigin, InterruptSource};
+use crate::{
+    AgentInput, CancelTrigger, ExtractedCommand, GuidanceOrigin, InputDraft, InterruptSource,
+};
 
 static NEXT_QUEUE_ITEM_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_QUEUE_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -837,6 +840,7 @@ pub struct SteeringQueueReceiver {
 pub struct SteeringQueueEntry {
     pub id: QueueItemId,
     pub text: String,
+    pub paste_ranges: Vec<Range<usize>>,
     pub editing: bool,
     pub admission: PromptAdmission,
     pub from_agent: bool,
@@ -1027,6 +1031,7 @@ impl SteeringQueue {
         self.queue.entries(|id, steer, editing| SteeringQueueEntry {
             id,
             text: steer.input.message.clone(),
+            paste_ranges: steer.input.paste_ranges.clone(),
             editing,
             admission: steer.admission,
             from_agent: steer.origin == GuidanceOrigin::Agent,
@@ -1037,14 +1042,20 @@ impl SteeringQueue {
         self.queue.remove(id).map(|steer| steer.input)
     }
 
-    pub fn begin_edit(&self, id: QueueItemId) -> Option<String> {
-        self.queue
-            .begin_edit(id, |steer| Some(steer.input.message.clone()))
+    pub fn begin_edit(&self, id: QueueItemId) -> Option<InputDraft> {
+        self.queue.begin_edit(id, |steer| {
+            Some(InputDraft {
+                text: steer.input.message.clone(),
+                paste_ranges: steer.input.paste_ranges.clone(),
+            })
+        })
     }
 
-    pub fn finish_edit(&self, id: QueueItemId, text: String) -> bool {
-        self.queue
-            .finish_edit(id, |steer| steer.input.message = text)
+    pub fn finish_edit(&self, id: QueueItemId, draft: InputDraft) -> bool {
+        self.queue.finish_edit(id, |steer| {
+            steer.input.message = draft.text;
+            steer.input.paste_ranges = draft.paste_ranges;
+        })
     }
 
     pub fn cancel_edit(&self, id: QueueItemId) -> bool {
@@ -1681,6 +1692,7 @@ mod tests {
             [SteeringQueueEntry {
                 id: sent.id,
                 text: GUIDANCE.into(),
+                paste_ranges: Vec::new(),
                 editing: false,
                 admission,
                 from_agent: origin == GuidanceOrigin::Agent,

@@ -7,6 +7,7 @@
 //! works and which session it is change without an event: a front end reads the queue again by
 //! its revision, and takes the rest from the next boundary.
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -185,6 +186,8 @@ wire_unit_enum!(WireGuidanceAdmission from PromptAdmission {
 wire_struct!(WireGuidanceEntry from SteeringQueueEntry {
     id: QueueItemId,
     text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paste_ranges: Vec<Range<usize>>,
     editing: bool,
     admission: WireGuidanceAdmission,
     from_agent: bool,

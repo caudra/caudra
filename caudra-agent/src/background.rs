@@ -53,8 +53,9 @@ use crate::AgentMode;
 use crate::tools::native::plan::PlanTarget;
 use crate::{
     AgentEvent, AgentInput, CancelToken, CancelTrigger, CommitRef, Envelope, EventSender,
-    GuidanceOrigin, History, ImageSource, Mention, QueueItemId, Replacement, SharedHistory,
-    SteeringQueue, SubagentHistorySnapshot, SubagentTaskSpec, TaskCard, TaskProvenance, Tracked,
+    GuidanceOrigin, History, ImageSource, InputDraft, Mention, QueueItemId, Replacement,
+    SharedHistory, SteeringQueue, SubagentHistorySnapshot, SubagentTaskSpec, TaskCard,
+    TaskProvenance, Tracked,
     agent::{
         steering::SharedSteering,
         subagent::{TaskIdentity, TurnSettings},
@@ -2695,7 +2696,7 @@ impl BackgroundTasks {
     pub(crate) async fn guide(
         &self,
         task_id: &str,
-        message: &str,
+        message: impl Into<InputDraft>,
         attachments: GuidanceAttachments,
         interrupt: bool,
         origin: GuidanceOrigin,
@@ -2716,9 +2717,13 @@ impl BackgroundTasks {
         if !record.active() {
             return Err(GUIDANCE_SETTLED.into());
         }
+        let draft = message.into();
         let queued = self.queue_guidance(
             &record,
-            origin.text(message),
+            match origin {
+                GuidanceOrigin::User => draft,
+                GuidanceOrigin::Agent => origin.text(&draft.text).into(),
+            },
             attachments,
             interrupt,
             origin,
@@ -2733,7 +2738,7 @@ impl BackgroundTasks {
     pub(crate) fn steer(
         &self,
         task_id: &str,
-        message: &str,
+        draft: &InputDraft,
         attachments: GuidanceAttachments,
         interrupt: bool,
         author: Option<ControllerId>,
@@ -2754,7 +2759,7 @@ impl BackgroundTasks {
         Some(
             self.queue_guidance(
                 &record,
-                message.to_owned(),
+                draft.clone(),
                 attachments,
                 interrupt,
                 GuidanceOrigin::User,
@@ -2769,7 +2774,7 @@ impl BackgroundTasks {
     fn queue_guidance(
         &self,
         record: &TaskRecord,
-        message: String,
+        draft: InputDraft,
         attachments: GuidanceAttachments,
         interrupt: bool,
         origin: GuidanceOrigin,
@@ -2787,10 +2792,11 @@ impl BackgroundTasks {
             .get_mut(&record.invocation_id)
             .ok_or(GUIDANCE_UNAVAILABLE)?;
         let input = AgentInput {
+            paste_ranges: draft.paste_ranges,
             images: attachments.images,
             mentions: attachments.mentions,
             commits: attachments.commits,
-            ..guidance.settings.input(message)
+            ..guidance.settings.input(draft.text)
         };
         let queued = match self.0.task_guidance.get() {
             Some(registry) => registry.send(

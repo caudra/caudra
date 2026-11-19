@@ -105,7 +105,7 @@ impl TaskQueues<'_> {
         }
     }
 
-    fn begin_edit(&self, task_id: &str, id: QueueItemId) -> Result<String, QueueChangeRefusal> {
+    fn begin_edit(&self, task_id: &str, id: QueueItemId) -> Result<InputDraft, QueueChangeRefusal> {
         match self {
             Self::Local(registry) => registry.begin_edit(task_id, id),
             Self::Copied(copy) => copy.begin_task_edit(task_id, id),
@@ -116,11 +116,11 @@ impl TaskQueues<'_> {
         &self,
         task_id: &str,
         id: QueueItemId,
-        text: String,
+        draft: InputDraft,
     ) -> Result<(), QueueChangeRefusal> {
         match self {
-            Self::Local(registry) => registry.finish_edit(task_id, id, text),
-            Self::Copied(copy) => copy.finish_task_edit(task_id, id, text),
+            Self::Local(registry) => registry.finish_edit(task_id, id, draft),
+            Self::Copied(copy) => copy.finish_task_edit(task_id, id, draft),
         }
     }
 
@@ -1436,10 +1436,7 @@ impl App {
                     .task_queues()
                     .map(|queues| queues.begin_edit(&task_id, id));
                 match began {
-                    Some(Ok(text)) => InputDraft {
-                        text,
-                        paste_ranges: Vec::new(),
-                    },
+                    Some(Ok(draft)) => draft,
                     Some(Err(refusal)) => return self.task_guidance_refused(refusal),
                     None => return,
                 }
@@ -1504,7 +1501,14 @@ impl App {
             QueueTarget::Task(task_id) => {
                 let landed = self.task_queues().is_some_and(|queues| {
                     queues
-                        .finish_edit(task_id, editor.id, sub.text.clone())
+                        .finish_edit(
+                            task_id,
+                            editor.id,
+                            InputDraft {
+                                text: sub.text.clone(),
+                                paste_ranges: sub.trimmed_paste_ranges(),
+                            },
+                        )
                         .is_ok()
                 });
                 if !landed {
@@ -1826,12 +1830,8 @@ impl App {
                     .unwrap_or_default();
                 for ask in refused {
                     match ask {
-                        RefusedTaskAsk::Edit { task_id, text } => {
-                            let draft = InputDraft {
-                                text: text.clone(),
-                                paste_ranges: Vec::new(),
-                            };
-                            self.keep_unsent_guidance(&task_id, text, draft);
+                        RefusedTaskAsk::Edit { task_id, draft } => {
+                            self.keep_unsent_guidance(&task_id, draft.text.clone(), draft);
                         }
                         RefusedTaskAsk::Begin(id) => self.close_refused_task_edit(id),
                     }

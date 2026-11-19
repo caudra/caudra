@@ -267,6 +267,34 @@ pub struct AgentInput {
     pub resume: bool,
 }
 
+/// Editable text with UTF-8 byte ranges for the pastes a composer folds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputDraft {
+    pub text: String,
+    pub paste_ranges: Vec<Range<usize>>,
+}
+
+impl InputDraft {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+}
+
+impl From<String> for InputDraft {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            paste_ranges: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for InputDraft {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
 impl AgentInput {
     /// Replaces user-authored content without changing admission identity or run settings.
     pub fn replace_content(&mut self, input: Self) {
