@@ -236,6 +236,8 @@ describe("a call's tier", () => {
     ["a failed todo list the reader keeps collapsed", shell({ toolName: TODO_TOOL, execution: "failed" }, { card: COLLAPSED_TODO_CARD }), "card"],
     ["a batch", shell({ toolName: "batch", execution: "succeeded" }, { card: { ...READ_CARD, collapsed: false, family: "batch" } }), "card"],
     ["a batch still running", shell({ toolName: "batch", execution: "running" }, { card: { ...READ_CARD, collapsed: false, family: "batch" } }), "card"],
+    ["a collapsed batch", shell({ toolName: "batch", execution: "running" }, { card: { ...READ_CARD, family: "batch" }, output: { Batch: { entries: [{ tool: "file_read", effect: "read_only", summary: "a", status: "Running" }], text: "" } } }), "row"],
+    ["a collapsed batch that started a subagent", shell({ toolName: "batch", execution: "running" }, { card: { ...READ_CARD, family: "batch" }, output: { Batch: { entries: [{ tool: "task", effect: "orchestrator", summary: "a", status: "Running" }], text: "" } } }), "card"],
     ["answered questions", shell({ toolName: "question", execution: "succeeded" }, { output: { Answers: [] } }), "card"],
     ["answered questions the reader keeps collapsed", shell({ toolName: "question", execution: "succeeded" }, { card: READ_CARD, output: { Answers: [] } }), "row"],
   ])("%s takes the %s tier", (_name, call, tier) => {

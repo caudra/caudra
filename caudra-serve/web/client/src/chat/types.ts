@@ -81,6 +81,8 @@ export interface CallWire {
 export interface ToolCallState {
   structured?: StructuredTool
   tail?: string
+  /** What each call a batch or snippet runs printed so far, by the id it runs under. */
+  childTails?: Readonly<Record<string, string>>
   title: string
   toolName: string | null
   kind: ToolKind | null

@@ -1,5 +1,7 @@
 import type { AbandonReason, StructuredTool, ToolOutput } from "@/acp/structured"
 import { brief } from "@/chat/budget"
+import { BATCH_TOOL, isTool } from "@/chat/child-calls"
+import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { TODO_TOOL, todoTarget } from "@/chat/todos/model"
 import { isOpen } from "@/chat/calls"
 import { formatElapsed } from "@/chat/clock"
@@ -154,7 +156,6 @@ export function resultHolds(annotation: string | null, resultTokens: number | nu
 const STATE_QUALIFIED: ReadonlySet<Execution> = new Set(["drafting", "queued", "awaitingApproval", "cancelling", "cancelled", "unknown"])
 const CARD_OUTPUTS: ReadonlySet<string> = new Set(["Diff", "Patch", "WriteCode", "Image", "SavedImage", "HtmlRender", "Answers"])
 const REPORT_FAMILY = "report_to_parent"
-const BATCH_TOOL = "batch"
 /** What a search that found nothing answers with, as `caudra-agent` spells it. */
 const NO_FILES_FOUND = "No files found"
 /** The arguments that name what a call works on, which a replayed call, titled only by its tool, still carries. */
@@ -378,18 +379,25 @@ export function foldsWithWork(call: Pick<ToolCallState, "toolName" | "structured
 
 /** A call that runs other calls side by side. */
 function isBatch(call: Pick<ToolCallState, "toolName" | "structured">): boolean {
-  return call.toolName === BATCH_TOOL || call.structured?.card?.family === BATCH_TOOL
+  return isTool(call, BATCH_TOOL)
+}
+
+/** A batch that started a subagent, whose card shows under it. */
+function delegatesFromBatch(call: ToolCallState): boolean {
+  const output = call.structured?.output
+  return isBatch(call) && output !== undefined && "Batch" in output && output.Batch.entries.some((entry) => entry?.tool === DELEGATING_TOOL)
 }
 
 /** The tier a call takes: a running call the server draws in a window
  * follows there; failures, calls whose arguments changed after they
- * started, todo lists, batches, writes, diffs, images, answers and reports show their body,
- * unless the server keeps the call to a row; everything else is a line that
- * opens on request. The reader's own choice, held by the row, outranks all of it. */
+ * started, and batches that started subagents show their body; todo lists, other batches,
+ * writes, diffs, images, answers and reports do too, unless the server keeps the call to a
+ * row; everything else is a line that opens on request. The reader's own choice, held by
+ * the row, outranks all of it. */
 export function tierOf(call: ToolCallState): Tier {
   const card = call.structured?.card
   if (card?.window && isOpen(call.execution)) return "window"
-  if (isFailure(call) || call.revised) return "card"
+  if (isFailure(call) || call.revised || delegatesFromBatch(call)) return "card"
   if (card?.collapsed) return "row"
   if (isTodo(call) || isBatch(call) || card?.write || card?.family === REPORT_FAMILY || call.structured?.documents?.length) return "card"
   const output = settledOutput(call)

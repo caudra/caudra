@@ -3,6 +3,7 @@ import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
 import { caudraMeta } from "@/acp/meta"
 import { structuredTool, type StructuredTool } from "@/acp/structured"
 import { advance, clears, isOpen, runOf, UNANNOUNCED_RUN, type CallRun, type Said } from "@/chat/calls"
+import { runsCalls, splitChildId } from "@/chat/child-calls"
 import { projected } from "@/chat/children/vendor/ids"
 import { settleCallDecisions } from "@/chat/decisions"
 import { editTurns, type TurnsEdit } from "@/chat/turns"
@@ -172,6 +173,22 @@ export function tool(draft: Draft, id: string): ToolItem | undefined {
   return item?.type === "tool" ? item : undefined
 }
 
+/** The batch or snippet the transcript shows that ran its `index`th call
+ * under `id`, or null: an id that merely holds a colon names a call of its own. */
+export function nestedChild(entities: Readonly<Record<string, ChatItem>>, id: string): { root: string; index: number } | null {
+  const split = splitChildId(id)
+  if (split === null) return null
+  const root = entities[toolKey(split.root)]
+  return root?.type === "tool" && runsCalls(root.call) ? split : null
+}
+
+/** Keeps what the call `id`, run by the call `root`, printed so far on
+ * `root`'s row, where the child shows. */
+function childTail(draft: Draft, root: ToolItem, id: string, tail: string) {
+  if (!isOpen(root.call.execution) || root.call.childTails?.[id] === tail) return
+  putTool(draft, { ...root, call: { ...root.call, childTails: { ...root.call.childTails, [id]: tail } } }, root)
+}
+
 /** Stores a call, and keeps the lists of open calls and of each Vendor
  * child's calls with it. A Vendor child's call belongs to its child's card,
  * not to the parent's turns. */
@@ -203,12 +220,19 @@ function putTool(draft: Draft, item: ToolItem, previous: ToolItem | undefined) {
  * being written is announced again under the same id once the model writes
  * it anew: the card stays where it is and its run starts over. So does a
  * call the model left behind whose id a retry writes again, which leaves
- * nothing of what the old run printed or answered.
+ * nothing of what the old run printed or answered. A call a batch or snippet
+ * runs is never announced and shows on its runner's row, which keeps only
+ * what it prints.
  */
 export function applyTool(draft: Draft, id: string, detail: Partial<CallDetail>, announces: boolean, said: Said = {}) {
   const key = toolKey(id)
   const found = tool(draft, id)
   if (found === undefined) {
+    const nested = nestedChild(draft.entities, id)
+    if (nested !== null) {
+      if (detail.tail !== undefined) childTail(draft, tool(draft, nested.root)!, id, detail.tail)
+      return
+    }
     putTool(draft, { type: "tool", key, id, early: announces ? null : detail, call: { ...UNANNOUNCED, ...detail, ...advance(UNANNOUNCED_RUN, said, draft.now) } }, undefined)
     return
   }

@@ -42,7 +42,11 @@ export function useParent<T>(pick: (session: ChatSession | undefined) => T, same
  * within a session, and an older server's `spawned` does not say which
  * session's call started a child, so only a delegating call is looked up. */
 export function useDelegated(item: ChatItem | undefined, callSessionId: string | undefined): string | undefined {
-  const callId = item?.type === "tool" && item.call.toolName === DELEGATING_TOOL ? item.id : null
+  return useDelegatedAt(item?.type === "tool" && item.call.toolName === DELEGATING_TOOL ? item.id : null, callSessionId)
+}
+
+/** The child the delegating call `callId`, shown in the session `callSessionId`, started, where it started one. */
+export function useDelegatedAt(callId: string | null, callSessionId: string | undefined): string | undefined {
   return useParent((session) => (callId === null || session === undefined ? undefined : delegatedAt(session, callSessionId ?? session.id, callId)))
 }
 

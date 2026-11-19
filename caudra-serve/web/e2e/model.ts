@@ -74,6 +74,15 @@ export const CHILD_B_WAIT = "The second child waits to be stopped."
 export const CHILD_GUIDE = "Ask the reader which callers matter."
 export const CHILD_GUIDED_REPLY = "The first child kept the direct callers."
 const childTask = (description: string, prompt: string) => ({ name: "task", arguments: { description, prompt, background: false, model: "scripted/scripted" } })
+export const BATCH_CHILDREN_PROMPT = "Start two children from one batch for the browser check."
+export const BATCH_CHILDREN_REPLY = "Both batched children reported back."
+export const BATCH_CHILD_A_PROMPT = "Find the batched callers for the browser check."
+export const BATCH_CHILD_A_LABEL = "Find the batched callers"
+export const BATCH_CHILD_A_WAIT = "The first batched child waits for release."
+export const BATCH_CHILD_B_PROMPT = "Map the batched callees for the browser check."
+export const BATCH_CHILD_B_LABEL = "Map the batched callees"
+export const BATCH_CHILD_B_DONE = "The second batched child is done."
+const batchedTask = ({ name, arguments: parameters }: ReturnType<typeof childTask>) => ({ tool: name, parameters })
 export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$, and \\(a^2+b^2=c^2\\).\n\n\\[\n\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}\n\\]\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n  classDef done fill:#2e7d32\n  class Verify done\n```"
 export const MOBILE_PROMPT = "Exercise the phone layout fixtures."
 export const MOBILE_REPLY_START = "The phone layout fixtures are ready."
@@ -312,6 +321,22 @@ export const SCENARIOS: Scenario[] = [{
     { text: CHILD_B_STARTED, tool: { name: "file_glob", arguments: { pattern: "*.txt" } } },
     { text: CHILD_B_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
     { text: "The second child finished without a stop." },
+  ] },
+  { prompt: BATCH_CHILDREN_PROMPT, turns: [
+    { tool: { name: "batch", arguments: { tool_calls: [
+      batchedTask(childTask(BATCH_CHILD_A_LABEL, BATCH_CHILD_A_PROMPT)),
+      batchedTask(childTask(BATCH_CHILD_B_LABEL, BATCH_CHILD_B_PROMPT)),
+      { tool: "shell", parameters: { command: "echo batched shell" } },
+    ] } } },
+    { text: BATCH_CHILDREN_REPLY },
+  ] },
+  { prompt: BATCH_CHILD_A_PROMPT, turns: [
+    { text: BATCH_CHILD_A_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: "The first batched child is done." },
+  ] },
+  { prompt: BATCH_CHILD_B_PROMPT, turns: [
+    { tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: BATCH_CHILD_B_DONE },
   ] },
   { prompt: CHILD_GUIDE, turns: [
     { tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },

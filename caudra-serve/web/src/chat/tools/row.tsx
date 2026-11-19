@@ -2,9 +2,8 @@ import { memo, useContext, useMemo, type ReactNode } from "react"
 
 import { askAbout, attend, attendCall } from "#web/chat/attention"
 import { isOpen } from "@/chat/calls"
-import { DelegationCard } from "#web/chat/children/delegation-card"
-import { useDelegated } from "#web/chat/children/source"
-import { useVendorChild, VendorCard } from "#web/chat/children/vendor/card"
+import { DelegatedCall } from "#web/chat/children/delegated-call"
+import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { toolCiteLabel } from "#web/chat/cite-source"
 import { foldsAway, standsOut, useDensity } from "#web/chat/density"
 import { headerDecisions } from "@/chat/decisions"
@@ -116,16 +115,10 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
  * the call, inside its frame. */
 export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   const item = useShownItem(id)
-  const delegated = useDelegated(item, useContext(ServicesContext).sessionId)
-  const vendorChild = useVendorChild(delegated)
   if (item?.type !== "tool") return null
   return (
     <>
-      {delegated === undefined || vendorChild !== undefined ? (
-        <ToolView item={item}>{vendorChild && <VendorCard subagent={vendorChild} underCall />}</ToolView>
-      ) : (
-        <DelegationCard subagentId={delegated} item={item} />
-      )}
+      <DelegatedCall callId={item.call.toolName === DELEGATING_TOOL ? item.id : null} item={item} call={(card) => <ToolView item={item}>{card}</ToolView>} />
       {documentMedia(item.call.structured?.documents).map((document) => (
         <MediaRow key={mediaKey(document)} item={document} />
       ))}

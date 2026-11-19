@@ -1,4 +1,4 @@
-import { draftOf, put, settled, toolKey, type Draft } from "@/chat/draft"
+import { draftOf, nestedChild, put, settled, toolKey, type Draft } from "@/chat/draft"
 import type { ChatSession, Subagent } from "@/chat/types"
 
 import { DELEGATING_TOOL } from "../standing"
@@ -12,12 +12,13 @@ export function cardKind(subagent: Subagent | undefined): "delegation" | "vendor
 }
 
 /** The children a delegating call the session shows started: the parent's
- * own calls, and its Vendor children's, under their projected ids. */
+ * own calls, and its Vendor children's, under their projected ids, each on
+ * its own row or on the row of the batch that ran it. */
 function drawnAtCalls(session: ChatSession): Set<string> {
   const drawn = new Set<string>()
   for (const [callId, subagentId] of Object.entries(session.delegations)) {
     const call = session.entities[toolKey(callId)]
-    if (call?.type === "tool" && call.call.toolName === DELEGATING_TOOL) drawn.add(subagentId)
+    if ((call?.type === "tool" && call.call.toolName === DELEGATING_TOOL) || nestedChild(session.entities, callId) !== null) drawn.add(subagentId)
   }
   return drawn
 }

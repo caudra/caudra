@@ -1,6 +1,6 @@
 import { ACTIVE_TASKS } from "@/acp/tasks"
 import { vendorCardKey } from "@/chat/children/vendor/ids"
-import { toolKey } from "@/chat/draft"
+import { nestedChild, toolKey } from "@/chat/draft"
 import type { TimelineRow } from "@/chat/timeline"
 import type { ChatItem, ChatSession } from "@/chat/types"
 import type { RunningShell, SessionStatus } from "@/events/stream"
@@ -32,8 +32,13 @@ export function childOf(target: ChatTarget): string | null {
   return target.shell?.subagent ?? null
 }
 
+/** The key of the row that shows the call `id`: its own, or that of the batch or snippet that ran it. */
+function callKey(entities: Revealed["entities"], id: string): string {
+  return toolKey(nestedChild(entities, id)?.root ?? id)
+}
+
 function subagentKeys({ entities, delegations }: Revealed, id: string): string[] {
-  const calls = Object.keys(delegations).filter((call) => delegations[call] === id).map(toolKey)
+  const calls = Object.keys(delegations).filter((call) => delegations[call] === id).map((call) => callKey(entities, call))
   return [...calls, vendorCardKey(id)].filter((key) => takesRow(entities[key]))
 }
 
@@ -48,7 +53,7 @@ export function revealKeys(session: Revealed, target: ChatTarget): string[] {
   const { shell } = target
   if (shell === null) return anyShellKeys(session)
   if (shell.subagent !== undefined) return subagentKeys(session, shell.subagent)
-  const named = [...(shell.task === undefined ? [] : [`task:${shell.task}`]), toolKey(shell.call_id)]
+  const named = [...(shell.task === undefined ? [] : [`task:${shell.task}`]), callKey(session.entities, shell.call_id)]
   const shown = named.filter((key) => session.entities[key] !== undefined)
   return shown.length > 0 ? shown : anyShellKeys(session)
 }
