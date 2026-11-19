@@ -8058,6 +8058,10 @@ mod tests {
                             "_caudra/btw/ask",
                             json!({"question": REMOTE_PROMPT, "clarify": {"context": FEATURE_TITLE}}),
                         ),
+                        "btw/catchUp" => (
+                            "_caudra/btw/ask",
+                            json!({"catchUp": {"focus": FEATURE_TITLE}}),
+                        ),
                         "session/changes" => ("_caudra/session/changes", json!({})),
                         "diff" => (
                             "_caudra/diff",

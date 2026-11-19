@@ -1398,7 +1398,9 @@ mod tests {
         viewing_images, writing_files,
     };
     use crate::asks::CLIENT_PLAN_CHOICE;
-    use crate::btw::{BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, STILL_ANSWERING};
+    use crate::btw::{
+        BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, SESSION_STEP, STILL_ANSWERING,
+    };
     use crate::changes::{
         DIFF, MAX_DIFF_BYTES, SESSION_CHANGES, SESSION_CHANGES_DIFF, TOO_LARGE, UNKNOWN_TURN,
     };
@@ -3145,7 +3147,9 @@ mod tests {
             assert!(asked["result"]["asideId"].is_string(), "{asked}");
             let texts: Vec<&Value> = streamed
                 .iter()
-                .filter(|frame| frame["method"] == BTW_UPDATE)
+                .filter(|frame| {
+                    frame["method"] == BTW_UPDATE && frame["params"]["type"] != SESSION_STEP
+                })
                 .map(|frame| &frame["params"]["text"])
                 .collect();
             assert_eq!(texts, [BTW_ANSWER]);
@@ -3349,7 +3353,9 @@ mod tests {
             assert!(aside_id.is_string(), "{asked}");
             let texts: Vec<&Value> = streamed
                 .iter()
-                .filter(|frame| frame["method"] == BTW_UPDATE)
+                .filter(|frame| {
+                    frame["method"] == BTW_UPDATE && frame["params"]["type"] != SESSION_STEP
+                })
                 .map(|frame| &frame["params"]["text"])
                 .collect();
             assert_eq!(texts, [BTW_ANSWER]);

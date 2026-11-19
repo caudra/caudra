@@ -198,6 +198,15 @@ export const BTW_FOLLOWUP = "And which one is TypeScript?"
 export const BTW_FOLLOWUP_ANSWER = "The second module is the TypeScript one."
 export const BTW_HOLD = "Hold this side answer until it is stopped."
 export const BTW_HOLD_TEXT = "The side answer is waiting."
+export const BTW_TOOL_QUESTION = "Which line does the side fixture hold?"
+export const BTW_TOOL_ANSWER = "The side fixture holds one line."
+export const BTW_CATCHUP_FOCUS = "the printed shell line"
+export const BTW_CATCHUP_ANSWER = "The turn printed the w8d shell line."
+export const BTW_COMMAND = "summarize"
+export const BTW_COMMAND_ARGUMENTS = "the side fixture"
+export const BTW_COMMAND_TEMPLATE = "Summarize what the side thread found about $ARGUMENTS."
+export const BTW_COMMAND_PROMPT = BTW_COMMAND_TEMPLATE.replace("$ARGUMENTS", BTW_COMMAND_ARGUMENTS)
+export const BTW_COMMAND_ANSWER = "The side thread read the fixture once."
 export const NODE_PROMPT = "Write the note on the linked node."
 export const NODE_NOTE = "node-note.md"
 export const NODE_NOTE_TEXT = "# Written on the linked node\n"
@@ -397,6 +406,9 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: BTW_QUESTION, turns: [{ thinking: BTW_THINKING, text: BTW_ANSWER }] },
   { prompt: BTW_FOLLOWUP, turns: [{ text: BTW_FOLLOWUP_ANSWER }] },
   { prompt: BTW_HOLD, turns: [{ text: BTW_HOLD_TEXT, hold: true }] },
+  { prompt: BTW_TOOL_QUESTION, turns: [{ tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: BTW_TOOL_ANSWER }] },
+  { prompt: BTW_CATCHUP_FOCUS, turns: [{ text: BTW_CATCHUP_ANSWER }] },
+  { prompt: BTW_COMMAND_PROMPT, turns: [{ text: BTW_COMMAND_ANSWER }] },
   { prompt: NODE_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: `printf '%s\\n' '${NODE_NOTE_TEXT.trim()}' > ${NODE_NOTE}` } } }, { text: NODE_REPLY }] },
   { prompt: CANCEL_PROMPT, turns: [{ tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: CANCEL_STATUS, hold: true }] },
   { prompt: AFTER_COMPACT_PROMPT, turns: [{ text: AFTER_COMPACT_REPLY }] },

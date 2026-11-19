@@ -853,6 +853,17 @@ impl Stream {
         self.fields(event, registry, outbound)
     }
 
+    /// What [`Self::observe`] reads of `event` for its call's update, sending no notice: a
+    /// side question's events never reach the session's chat.
+    pub(crate) fn call_fields(
+        &mut self,
+        event: &AgentEvent,
+        registry: &ToolRegistry,
+        outbound: &Outbound,
+    ) -> Value {
+        self.fields(event, registry, outbound)
+    }
+
     fn notices(
         &mut self,
         event: &AgentEvent,

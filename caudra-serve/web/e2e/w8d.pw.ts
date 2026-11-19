@@ -1,12 +1,17 @@
 import { test, expect, type Page, type TestInfo } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { mkdir, readFile } from "node:fs/promises"
-import { join } from "node:path"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { dirname, join } from "node:path"
 import { promisify } from "node:util"
 
-import { BTW_ANSWER, BTW_FOLLOWUP, BTW_FOLLOWUP_ANSWER, BTW_HOLD, BTW_HOLD_TEXT, BTW_QUESTION, BTW_THOUGHT_BODY, BTW_THOUGHT_TITLE, W8D_PROMPT, W8D_REPLY, W8D_SHELL_PROMPT, W8D_SHELL_REPLY } from "./model"
+import {
+  BTW_ANSWER, BTW_CATCHUP_ANSWER, BTW_CATCHUP_FOCUS, BTW_COMMAND, BTW_COMMAND_ANSWER, BTW_COMMAND_ARGUMENTS, BTW_COMMAND_TEMPLATE, BTW_FOLLOWUP,
+  BTW_FOLLOWUP_ANSWER, BTW_HOLD, BTW_HOLD_TEXT, BTW_QUESTION, BTW_THOUGHT_BODY, BTW_THOUGHT_TITLE, BTW_TOOL_ANSWER, BTW_TOOL_QUESTION,
+  W8D_PROMPT, W8D_REPLY, W8D_SHELL_PROMPT, W8D_SHELL_REPLY,
+} from "./model"
 import { chatAction, clickOutside } from "./menus"
-import { BTW_STOPPED } from "../client/src/btw/reducer"
+import { sideCommandRefusal } from "../client/src/btw/commands"
+import { BTW_STOPPED, CATCHUP_QUESTION } from "../client/src/btw/reducer"
 import { thoughtHeader } from "../client/src/chat/reasoning-summary"
 import { ABOUT_CHANGES, unreportedEditsExplanation } from "../src/changes/tree"
 import { startSession } from "./actions"
@@ -22,11 +27,15 @@ async function dark(page: Page, on: boolean) {
 }
 
 /** Opens a session in a fresh repository, failing the test on a CSP violation or a request off the page's origin. */
-async function start(page: Page, info: TestInfo, name: string) {
+async function start(page: Page, info: TestInfo, name: string, files: Record<string, string> = {}) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const project = join(runtime.project, `${name}-${info.project.name}`)
   await mkdir(project, { recursive: true })
   await exec("git", ["init", "-b", `${name}-test`], { cwd: project, env: runtime.env })
+  for (const [path, text] of Object.entries(files)) {
+    await mkdir(dirname(join(project, path)), { recursive: true })
+    await writeFile(join(project, path), text)
+  }
   const origin = new URL(process.env.E2E_ORIGIN!).origin
   const errors: string[] = []
   const watch = (target: Page) => {
@@ -35,7 +44,7 @@ async function start(page: Page, info: TestInfo, name: string) {
     target.on("request", (request) => { if (!/^(data|blob):/.test(request.url()) && new URL(request.url()).origin !== origin) errors.push(`external request ${request.url()}`) })
   }
   watch(page)
-  const sent: { method?: string; params?: { question?: string; newThread?: boolean } }[] = []
+  const sent: { method?: string; params?: { question?: string; newThread?: boolean; catchUp?: { focus: string } } }[] = []
   page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => { sent.push(JSON.parse(payload.toString())) }))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -51,6 +60,17 @@ async function prompt(page: Page, text: string, reply: string) {
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
 }
 
+async function openSidePanel(page: Page, phone: boolean) {
+  const side = page.getByTestId("btw-panel").getByTestId("btw-input")
+  await chatAction(page, "open-btw", phone)
+  if (phone) {
+    await expect(side).toBeVisible()
+    await expect(side).not.toBeFocused()
+    await side.tap()
+  }
+  await expect(side).toBeFocused()
+}
+
 test("side questions answer beside the conversation in every tab and never join it", async ({ page, context }, info) => {
   test.setTimeout(120_000)
   const { errors, watch, sent, session } = await start(page, info, "w8d-btw")
@@ -59,15 +79,7 @@ test("side questions answer beside the conversation in every tab and never join 
   const panel = page.getByTestId("btw-panel")
   const side = panel.getByTestId("btw-input")
   const exchanges = panel.getByTestId("btw-exchange")
-  const openSide = async () => {
-    await chatAction(page, "open-btw", phone)
-    if (phone) {
-      await expect(side).toBeVisible()
-      await expect(side).not.toBeFocused()
-      await side.tap()
-    }
-    await expect(side).toBeFocused()
-  }
+  const openSide = () => openSidePanel(page, phone)
 
   await openSide()
   await side.fill(BTW_QUESTION)
@@ -127,6 +139,59 @@ test("side questions answer beside the conversation in every tab and never join 
   await dark(page, false)
   await panel.getByRole("button", { name: "Close side question" }).click()
   await expect(panel).toHaveCount(0)
+  await expect(page.getByTestId("user-message")).toHaveCount(1)
+  expect(errors).toEqual([])
+})
+
+test("side questions show their tool calls and take the panel's commands", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const { errors, sent } = await start(page, info, "w8d-btw-commands", {
+    "fixture.txt": "one line\n",
+    [`.caudra/commands/${BTW_COMMAND}.md`]: `---\ndescription: Summarize the side thread\nargument-hint: <topic>\n---\n${BTW_COMMAND_TEMPLATE}\n`,
+  })
+  const phone = info.project.name !== "desktop"
+  const panel = page.getByTestId("btw-panel")
+  const side = panel.getByTestId("btw-input")
+  const exchanges = panel.getByTestId("btw-exchange")
+  const ask = async (text: string, answer: string) => {
+    await side.fill(text)
+    await side.press("Enter")
+    await expect(panel.getByText(answer, { exact: true })).toBeVisible()
+    await expect(exchanges.last()).toHaveAttribute("data-outcome", "answered")
+  }
+
+  await prompt(page, W8D_SHELL_PROMPT, W8D_SHELL_REPLY)
+  await openSidePanel(page, phone)
+  await ask(BTW_TOOL_QUESTION, BTW_TOOL_ANSWER)
+  await expect(panel.locator('[data-testid="tool-card"][data-tool="file_read"]')).toBeVisible()
+  await shot(page, `${info.project.name}-w8d-btw-tool`)
+
+  await ask(`/catchup ${BTW_CATCHUP_FOCUS}`, BTW_CATCHUP_ANSWER)
+  await expect(exchanges.last()).toContainText(`${CATCHUP_QUESTION}: ${BTW_CATCHUP_FOCUS}`)
+
+  await side.fill("/")
+  const palette = panel.getByRole("listbox", { name: "Commands" })
+  await expect(palette.getByRole("option", { name: /\/new/ })).toBeVisible()
+  await expect(palette.getByRole("option", { name: /\/catchup/ })).toBeVisible()
+  await expect(palette.getByRole("option", { name: new RegExp(`/project:${BTW_COMMAND}`) })).toBeVisible()
+  await expect(palette.getByRole("option", { name: /\/compact/ })).toHaveCount(0)
+  await ask(`/project:${BTW_COMMAND} ${BTW_COMMAND_ARGUMENTS}`, BTW_COMMAND_ANSWER)
+  await expect(exchanges.last()).toContainText(`/project:${BTW_COMMAND} ${BTW_COMMAND_ARGUMENTS}`)
+
+  await side.fill("/compact")
+  await side.press("Enter")
+  await expect(page.getByText(sideCommandRefusal("compact"), { exact: true })).toBeVisible()
+  await expect(side).toHaveValue("/compact")
+  await expect(exchanges).toHaveCount(3)
+
+  await side.fill("/ne")
+  await side.press("Enter")
+  await expect(side).toHaveValue("/new ")
+  await side.press("Enter")
+  await expect(exchanges).toHaveCount(0)
+  expect(sent.filter((frame) => frame.method === "_caudra/btw/ask").map(({ params }) => [params?.question ?? "", params?.catchUp ?? null])).toEqual([
+    [BTW_TOOL_QUESTION, null], ["", { focus: BTW_CATCHUP_FOCUS }], [`/project:${BTW_COMMAND} ${BTW_COMMAND_ARGUMENTS}`, null],
+  ])
   await expect(page.getByTestId("user-message")).toHaveCount(1)
   expect(errors).toEqual([])
 })

@@ -1,3 +1,4 @@
+import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import { z } from "zod"
 
 export const BTW_FEATURE = "btw"
@@ -22,6 +23,7 @@ const aside = {
 export const btwAskSchema = z.object({
   sessionId: z.string(),
   question: z.string(),
+  catchUp: z.object({ focus: z.string().optional() }).optional(),
   newThread: z.boolean().optional(),
   clarify: z.object({ context: z.string() }).optional()
 })
@@ -30,6 +32,13 @@ export const btwAskedSchema = z.object({ asideId: z.string(), runId: count.optio
 export const btwCancelledSchema = z.object({ cancelled: z.boolean() })
 const toolStatusSchema = z.enum(["running", "completed", "failed"])
 export const btwUpdateSchema = z.discriminatedUnion("type", [
+  z.object({
+    ...aside,
+    type: z.literal("session"),
+    update: z.looseObject({
+      sessionUpdate: z.enum(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"])
+    }).transform((update) => update as SessionUpdate)
+  }),
   z.object({ ...aside, type: z.literal("text"), text: z.string() }),
   z.object({ ...aside, type: z.literal("thinking"), text: z.string() }),
   z.object({
@@ -55,7 +64,6 @@ export const btwNotificationSchema = z.discriminatedUnion("method", [
   z.object({ method: z.literal(BTW_ENDED), params: btwEndedSchema })
 ])
 
-export type BtwToolStatus = z.infer<typeof toolStatusSchema>
 export type BtwUpdate = z.infer<typeof btwUpdateSchema>
 export type BtwEnded = z.infer<typeof btwEndedSchema>
 export type BtwStarted = z.infer<typeof btwStartedSchema>

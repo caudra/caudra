@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
+import type { SessionUpdate } from "@agentclientprotocol/sdk"
+import { itemsOf } from "@/chat/reducer"
 
 import {
   btwEndedSchema,
@@ -10,6 +12,7 @@ import {
 } from "@/acp/btw"
 import {
   btwRunning,
+  CATCHUP_QUESTION,
   EMPTY_THREAD,
   reduceBtw,
   TERMINAL_ASKER,
@@ -38,56 +41,45 @@ const asked: BtwAction[] = [
   { type: "asked", key: KEY, question: QUESTION },
   { type: "accepted", key: KEY, asideId: ASIDE_ID }
 ]
-const updates: BtwAction[] = UPDATES.map((update) => ({ type: "update", update }))
+const STEPS = btwUpdateSchema.array().parse(fixture("btw-session.json"))
+const [THOUGHT, , DONE, REPLY] = STEPS.flatMap((step) => step.type === "session" ? [step.update] : [])
+const textOf = (update: SessionUpdate) => {
+  const content = "content" in update && !Array.isArray(update.content) ? update.content : null
+  return content?.type === "text" ? content.text : null
+}
+const caudraOf = (update: SessionUpdate) => (update._meta as { caudra: Record<string, unknown> }).caudra
+const updates: BtwAction[] = STEPS.map((update) => ({ type: "update", update }))
 
 describe("side question thread", () => {
-  test("streams thinking, a tool step that only moves forward, and text", () => {
-    const thread = run([...asked, ...updates, ...updates.slice(1, 2)])
-    expect(thread.exchanges).toEqual([
-      {
-        key: KEY,
-        question: QUESTION,
-        asideId: ASIDE_ID,
-        runId: STARTED.runId,
-        threadId: STARTED.threadId,
-        outcome: "pending",
-        steps: [
-          { type: "thinking", text: "Looking for the loop" },
-          {
-            type: "tool",
-            toolCallId: "toolu_01",
-            tool: "file_read",
-            status: "completed",
-            summary: "src/retry.rs"
-          },
-          { type: "text", text: "Thirty seconds, doubling from one." }
-        ]
-      }
+  test("streams thinking, a structured tool and text, ignoring duplicate legacy deltas", () => {
+    const thread = run([...asked, ...updates])
+    for (const update of UPDATES) expect(reduceBtw(thread, { type: "update", update })).toBe(thread)
+    expect(itemsOf(thread.exchanges[0].answer)).toMatchObject([
+      { type: "message", role: "thought", text: textOf(THOUGHT) },
+      { type: "tool", call: { execution: "succeeded", toolName: "file_read", structured: { output: caudraOf(DONE).output, card: caudraOf(DONE).card } } },
+      { type: "message", role: "agent", text: textOf(REPLY) }
     ])
     expect(btwRunning(thread)).toBe(true)
   })
 
-  test("joins text deltas into one step", () => {
-    const text = UPDATES.find((update) => update.type === "text")!
-    const thread = run([
-      ...asked,
-      { type: "update", update: text },
-      { type: "update", update: { ...text, text: " Then it stops." } }
-    ])
-    expect(thread.exchanges[0].steps).toEqual([
-      { type: "text", text: `${text.text} Then it stops.` }
+  test("ending settles an open call and fills in a missing reply", () => {
+    const [exchange] = run([...asked, updates[1], { type: "ended", ended: ANSWERED }]).exchanges
+    expect(exchange.answer.turn).toBeNull()
+    expect(itemsOf(exchange.answer)).toMatchObject([
+      { type: "tool", call: { execution: "unknown" } },
+      { type: "message", role: "agent", text: ANSWERED.answer }
     ])
   })
 
   test("an answer with nothing streamed shows the answer", () => {
     const [exchange] = run([...asked, { type: "ended", ended: ANSWERED }]).exchanges
     expect(exchange.outcome).toBe("answered")
-    expect(exchange.steps).toEqual([{ type: "text", text: ANSWERED.answer! }])
+    expect(itemsOf(exchange.answer)).toMatchObject([{ type: "message", role: "agent", text: ANSWERED.answer }])
   })
 
   test("an answer after streamed text keeps the text", () => {
     const thread = run([...asked, ...updates, { type: "ended", ended: ANSWERED }])
-    expect(thread.exchanges[0].steps.filter((step) => step.type === "text")).toHaveLength(1)
+    expect(itemsOf(thread.exchanges[0].answer).filter((item) => item.type === "message" && item.role === "agent")).toMatchObject([{ text: textOf(REPLY) }])
     expect(btwRunning(thread)).toBe(false)
   })
 
@@ -98,7 +90,7 @@ describe("side question thread", () => {
     const [exchange] = run([...asked, ...updates.slice(0, 1), { type: "ended", ended }]).exchanges
     expect(exchange.outcome).toBe(outcome as BtwEnded["outcome"])
     expect(exchange.error).toBe(error)
-    expect(exchange.steps).toHaveLength(1)
+    expect(itemsOf(exchange.answer)[0]).toMatchObject({ role: "thought" })
   })
 
   test("a refusal fails the question with the server's words", () => {
@@ -120,8 +112,16 @@ describe("side question thread", () => {
     expect(thread.exchanges[0]).toMatchObject({
       question: QUESTION,
       asideId: ASIDE_ID,
-      steps: [{ type: "thinking" }]
     })
+    expect(itemsOf(thread.exchanges[0].answer)).toMatchObject([{ type: "message", role: "thought" }])
+  })
+
+  test.each([true, false])("catch-up takes the started header (early notice: %p)", (early) => {
+    const pending = run([{ type: "asked", key: KEY, question: "", catchUp: true }])
+    expect(pending.exchanges[0].question).toBe(CATCHUP_QUESTION)
+    const started: BtwAction = { type: "started", started: { ...STARTED, question: `${CATCHUP_QUESTION}: retry` } }
+    const [exchange] = run(early ? [started, asked[1]] : [asked[1], started], pending).exchanges
+    expect(exchange.question).toBe(`${CATCHUP_QUESTION}: retry`)
   })
 
   test("a question asked elsewhere shows with its asker, run and thread", () => {

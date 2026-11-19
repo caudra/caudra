@@ -1,0 +1,21 @@
+{
+  "sessionUpdate": "available_commands_update",
+  "availableCommands": [
+    {
+      "name": "compact",
+      "description": "Summarize and compact conversation history"
+    },
+    {
+      "name": "project:review",
+      "description": "Review a file for bugs",
+      "input": {
+        "hint": "arguments for the command"
+      },
+      "_meta": {
+        "caudra": {
+          "custom": true
+        }
+      }
+    }
+  ]
+}

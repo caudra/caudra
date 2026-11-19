@@ -5,6 +5,7 @@ use std::time::Instant;
 use agent_client_protocol_schema::v1::Error as AcpError;
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
+use caudra_agent::command::CustomCommand;
 use caudra_agent::context::ContextStore;
 use caudra_agent::headless::{InteractiveHandle, Live, SessionRun, SessionShares, SharedSession};
 use caudra_agent::mcp::McpHandle;
@@ -56,6 +57,7 @@ pub struct SessionView {
     pub prompt_profiles: Arc<PromptProfileCatalog>,
     /// Runs what only the host's own Lua runs for a controller across a link.
     pub host_lua: Option<Arc<dyn HostLua>>,
+    pub custom_commands: Arc<[CustomCommand]>,
 }
 
 impl From<&AcpRuntime> for SessionView {
@@ -67,6 +69,7 @@ impl From<&AcpRuntime> for SessionView {
             local_documents: runtime.local_documents.clone(),
             prompt_profiles: Arc::clone(&runtime.prompt_profiles),
             host_lua: runtime.host_lua.clone(),
+            custom_commands: Arc::clone(&runtime.custom_commands),
         }
     }
 }

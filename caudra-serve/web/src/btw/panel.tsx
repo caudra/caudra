@@ -1,53 +1,43 @@
-import { useEffect, useLayoutEffect, useRef } from "react"
+import type { AvailableCommand } from "@agentclientprotocol/sdk"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 
-import { BTW_NEW_THREAD_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
+import { BTW_TASKS_FEATURE } from "@/acp/controls"
+import { btwCommands, btwLine, sideCommandRefusal } from "@/btw/commands"
 import {
   BTW_STILL_ANSWERING,
-  BTW_STOPPED,
   btwRunning,
   EMPTY_THREAD,
   UNSEEN_QUESTION,
-  type BtwExchange,
-  type BtwStep
+  type BtwExchange
 } from "@/btw/reducer"
 import { EMPTY_DRAFT } from "@/composer/draft"
 import { expandedText } from "@/composer/pastes"
-import { Markdown } from "#web/chat/markdown"
-import { Thinking } from "#web/chat/thinking"
+import { commandSuggestions, complete, triggerAt, type Suggestion } from "@/composer/suggestions"
+import { deriveRows } from "@/chat/timeline"
+import { fixedTranscript, ServicesContext, TranscriptContext, type ChatServices } from "@/chat/transcript"
+import { TimelineItem } from "#web/chat/timeline-row"
 import { SidePanel, SidePanelBody, SidePanelFooter } from "#web/components/side-panel"
-import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { Textarea } from "#web/components/ui/textarea"
 import { Highlights, useChipField, useLocalDraft, withChips } from "#web/composer/chip-field"
+import { SuggestionPopup, useSuggestionKeys } from "#web/composer/suggestion-popup"
 import { useClickOutside } from "#web/hooks/use-click-outside"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { chatOpenFor, sessionFeatures, useApp } from "@/store"
 import { btwAboutOpen } from "@/store/btw"
 
 const NEAR_END_PX = 80
+const NO_COMMANDS: AvailableCommand[] = []
 export const ASK_ABOUT_FORM = "Ask about the question waiting for you"
 
-function Step({ step, stepKey }: { step: BtwStep; stepKey: string }) {
-  if (step.type === "thinking")
-    return <Thinking item={{ type: "message", key: stepKey, role: "thought", text: step.text }} />
-  if (step.type === "text") return <Markdown text={step.text} />
-  return (
-    <p
-      className="flex min-w-0 items-center gap-2 font-mono text-xs text-muted-foreground"
-      data-testid="btw-tool"
-    >
-      <span className="shrink-0">{step.tool}</span>
-      <span className="min-w-0 flex-1 truncate">{step.summary}</span>
-      <Badge variant={step.status === "failed" ? "destructive" : "secondary"}>{step.status}</Badge>
-    </p>
-  )
-}
-
 function Exchange({ exchange, newThread }: { exchange: BtwExchange; newThread: boolean }) {
+  const { answer } = exchange
+  const source = useMemo(() => fixedTranscript(answer), [answer])
+  const rows = useMemo(() => deriveRows(null, answer).rows, [answer])
   return (
     <article
-      className="flex flex-col gap-2 text-sm leading-6"
+      className="flex min-w-0 flex-col gap-2 text-sm leading-6"
       data-testid="btw-exchange"
       data-outcome={exchange.outcome}
     >
@@ -77,20 +67,16 @@ function Exchange({ exchange, newThread }: { exchange: BtwExchange; newThread: b
           About task {exchange.taskId}
         </p>
       )}
-      {exchange.steps.map((step, index) => (
-        <Step key={index} step={step} stepKey={`${exchange.key}:${index}`} />
-      ))}
-      {exchange.outcome === "pending" && exchange.steps.length === 0 && (
+      <TranscriptContext value={source}>
+        {rows.map((row) => (
+          <div key={row.key} className="min-w-0 max-w-full overflow-x-auto" role={row.kind === "notice" && exchange.outcome === "failed" ? "alert" : undefined}>
+            <TimelineItem row={row} />
+          </div>
+        ))}
+      </TranscriptContext>
+      {exchange.outcome === "pending" && rows.length === 0 && (
         <p className="text-xs text-muted-foreground" role="status">
           Answering…
-        </p>
-      )}
-      {exchange.outcome === "cancelled" && (
-        <p className="text-xs text-muted-foreground">{BTW_STOPPED}</p>
-      )}
-      {exchange.outcome === "failed" && (
-        <p className="text-xs text-destructive" role="alert">
-          {exchange.error ?? "The side question failed."}
         </p>
       )}
     </article>
@@ -107,15 +93,26 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const thread = useApp((state) => state.btwThreads[sessionId] ?? EMPTY_THREAD)
   const askBtw = useApp((state) => state.askBtw)
   const stopBtw = useApp((state) => state.stopBtw)
-  const native = useApp((state) => sessionFeatures(state, sessionId).includes(BTW_TASKS_FEATURE))
-  const newThreads = useApp(
-    (state) => !native || sessionFeatures(state, sessionId).includes(BTW_NEW_THREAD_FEATURE)
-  )
+  const features = useApp((state) => sessionFeatures(state, sessionId))
+  const native = features.includes(BTW_TASKS_FEATURE)
+  const listed = useApp((state) => state.commands[sessionId] ?? NO_COMMANDS)
+  const commands = useMemo(() => btwCommands(features, listed), [features, listed])
+  const newThreads = commands.some((command) => command.name === "new")
+  const outputPage = useApp((state) => state.outputPage)
+  const services = useMemo<ChatServices>(() => ({
+    outputPage: (id, handle, offset) => outputPage(sessionId, id, handle, offset)
+  }), [outputPage, sessionId])
   const receiveBtw = useApp((state) => state.receiveBtw)
   const ready = useApp(
     (state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready"
   )
   const [draft, current, setDraft] = useLocalDraft()
+  const [cursor, setCursor] = useState(0)
+  const [dismissed, setDismissed] = useState(false)
+  const token = !about && !dismissed ? triggerAt(draft.text, cursor) : null
+  const trigger = token?.kind === "command" ? token : null
+  const suggestions = trigger ? commandSuggestions(commands, trigger.query) : []
+  const palette = useSuggestionKeys(trigger, suggestions, choose, () => setDismissed(true))
   const panel = useRef<HTMLElement>(null)
   const log = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
@@ -145,13 +142,35 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
     if (opener.current?.isConnected) moveKeyboardTo(opener.current)
   }
 
+  function choose(item: Suggestion) {
+    if (!trigger) return
+    const next = complete(draft.text, trigger, item.insert)
+    setDraft({ ...current(), text: next.text })
+    setCursor(next.cursor)
+    setDismissed(true)
+    requestAnimationFrame(() => {
+      input.current?.focus()
+      input.current?.setSelectionRange(next.cursor, next.cursor)
+    })
+  }
+
   function ask() {
     const text = expandedText(current()).text.trim()
     if (!ready || running || !text) return
+    const line = about ? { type: "ask", question: text } as const : btwLine(text, commands, listed)
+    if (line.type === "refused") {
+      toast.error(sideCommandRefusal(line.name))
+      return
+    }
     setDraft(EMPTY_DRAFT)
     following.current = true
-    if (about !== undefined) void askBtw(sessionId, text, about.taskId, about.context)
-    else void askBtw(sessionId, text, native ? followed?.taskId : undefined)
+    const taskId = native ? followed?.taskId : undefined
+    if (line.type === "new-thread") {
+      receiveBtw(sessionId, { type: "new-thread" })
+      if (line.question) void askBtw(sessionId, line.question)
+    } else if (line.type === "catch-up") void askBtw(sessionId, "", taskId, undefined, { catchUp: line.focus })
+    else if (about) void askBtw(sessionId, line.question, about.taskId, about.context)
+    else void askBtw(sessionId, line.question, taskId)
   }
 
   return (
@@ -173,7 +192,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
           following.current = scrollHeight - scrollTop - clientHeight < NEAR_END_PX
         }}
       >
-        {thread.exchanges.map((exchange, index) => {
+        <ServicesContext value={services}>{thread.exchanges.map((exchange, index) => {
           const before = thread.exchanges[index - 1]?.threadId
           return (
             <Exchange
@@ -184,9 +203,10 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
               }
             />
           )
-        })}
+        })}</ServicesContext>
       </SidePanelBody>
-      <SidePanelFooter>
+      <SidePanelFooter className="relative @container">
+        {trigger && <SuggestionPopup kind="command" {...palette.popup} />}
         <form
           className="flex flex-col gap-2 border-t p-4"
           onSubmit={(event) => {
@@ -200,17 +220,29 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
               ref={chips.fieldRef}
               dir="auto"
               value={draft.text}
-              onChange={(event) => setDraft({ ...current(), text: event.target.value })}
+              onChange={(event) => {
+                setDraft({ ...current(), text: event.target.value })
+                setCursor(event.target.selectionStart)
+                setDismissed(false)
+                palette.reset()
+              }}
               onKeyDown={(event) => {
-                if (event.nativeEvent.isComposing || chips.onKeyDown(event)) return
+                if (event.nativeEvent.isComposing || chips.onKeyDown(event) || palette.onKeyDown(event)) return
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault()
                   ask()
                 }
               }}
-              onSelect={chips.onSelect}
+              onSelect={(event) => {
+                chips.onSelect(event)
+                setCursor(event.currentTarget.selectionStart)
+              }}
               onPointerDown={chips.onPointerDown}
-              onBlur={chips.onBlur}
+              onBlur={() => {
+                chips.onBlur()
+                setDismissed(true)
+              }}
+              onFocus={() => setDismissed(false)}
               onPaste={chips.onPaste}
               onCopy={chips.onCopy}
               onCut={chips.onCut}
@@ -223,6 +255,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
               }}
               placeholder={about === undefined ? "Ask about this conversation" : ASK_ABOUT_FORM}
               aria-label="Side question"
+              {...palette.field}
               className="composer-input border-0 bg-transparent p-1 shadow-none"
               data-testid="btw-input"
             />

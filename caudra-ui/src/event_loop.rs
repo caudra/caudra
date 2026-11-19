@@ -1876,7 +1876,10 @@ impl SpawnCtx {
                 user_config_dir: None,
             },
             workspace: self.tab_workspace(app),
-            resolver: Some(self.resolver(app.state.system_prompt_profile.as_ref())),
+            resolver: Some(self.resolver(
+                app.state.system_prompt_profile.as_ref(),
+                Arc::clone(app.command_palette.custom_commands()),
+            )),
             ..TabParams::default()
         }
     }
@@ -1909,8 +1912,12 @@ impl SpawnCtx {
     }
 
     /// Resolves what a tab's session runs with from this process's config, keeping `profile`
-    /// in its catalog.
-    fn resolver(&self, profile: Option<&Arc<SystemPromptProfile>>) -> AcpRuntimeResolver {
+    /// in its catalog and offering the tab's `custom_commands`.
+    fn resolver(
+        &self,
+        profile: Option<&Arc<SystemPromptProfile>>,
+        custom_commands: Arc<[CustomCommand]>,
+    ) -> AcpRuntimeResolver {
         let config = self.config.clone();
         let snapshots = self.snapshots;
         let change_stores = self.change_stores.clone();
@@ -1929,6 +1936,7 @@ impl SpawnCtx {
                 automations: automations.clone(),
                 autopilot: autopilot.clone(),
                 automation_http: automation_http_client(),
+                custom_commands: Arc::clone(&custom_commands),
                 ..AcpRuntime::default()
             })
         })

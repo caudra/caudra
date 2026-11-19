@@ -18,7 +18,7 @@ use caudra_agent::background::{self, BackgroundTasks, TaskSnapshot};
 use caudra_agent::card::Tense;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::tools::{QUESTION_TOOL_NAME, ToolRegistry};
-use caudra_agent::types::{Abandonment, AgentEvent};
+use caudra_agent::types::AgentEvent;
 use caudra_agent::{SubagentActivity, SubagentEnd, SubagentInfo, TaskCard, ToolOutput};
 use caudra_storage::background::JobKind;
 use caudra_storage::id::{MessageId, Task, canonical_slug};
@@ -455,61 +455,6 @@ impl SessionCalls {
             (META_NAMESPACE.into(), json!({ structured::CARD: card, structured::STAGE: structured::Stage::AwaitingApproval, META_SUBAGENT_ID: info.task_id }))
         ]))
     }
-
-    fn updates(
-        &mut self,
-        ctx: &ChildContext,
-        event: &AgentEvent,
-        fields: &Value,
-    ) -> Option<Vec<SessionUpdate>> {
-        Some(match event {
-            AgentEvent::ToolPending { id, name } => self
-                .calls
-                .pending(ctx.registry, id, name)
-                .into_iter()
-                .collect(),
-            AgentEvent::ToolInputDelta {
-                id, name, preview, ..
-            } => self
-                .calls
-                .preview(ctx.registry, id, name, preview.clone(), fields),
-            AgentEvent::ToolStart(start) => {
-                self.calls.started(ctx.registry, start, ctx.cwd, ctx.home)
-            }
-            AgentEvent::ToolOutput { id, content } => {
-                self.calls.output(id, content).into_iter().collect()
-            }
-            AgentEvent::ToolDone(done) => {
-                self.calls.finished(done);
-                vec![translate::tool_done(done, ctx.cwd, ctx.home)]
-            }
-            AgentEvent::ToolAdopted { id, revised } => {
-                self.calls.adopted(id, *revised).into_iter().collect()
-            }
-            AgentEvent::ToolAbandoned {
-                id,
-                reason,
-                finished,
-            } => self
-                .calls
-                .abandoned(
-                    id,
-                    Abandonment {
-                        reason: *reason,
-                        finished: *finished,
-                    },
-                )
-                .into_iter()
-                .collect(),
-            AgentEvent::StreamReset | AgentEvent::Retry { .. } => {
-                translate::cancel_open_calls(&mut self.calls.drafts)
-                    .into_iter()
-                    .map(unstaged)
-                    .collect()
-            }
-            _ => return None,
-        })
-    }
 }
 
 struct Tracked {
@@ -708,7 +653,11 @@ impl ChildWork {
             if let Some(update) = waiting {
                 route.send_call(ctx, info, &child.label, update);
             }
-            if let Some(updates) = session.updates(ctx, &event, &fields) {
+            if let Some(updates) =
+                session
+                    .calls
+                    .project(ctx.registry, ctx.cwd, ctx.home, &event, &fields)
+            {
                 if matches!(
                     event,
                     AgentEvent::ToolStart(_)

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{RequestId, SessionId};
 use caudra_agent::answers::PendingAnswer;
+use caudra_agent::command::{CommandScope, CommandSource, CustomCommand};
 use caudra_agent::headless::{HeldRewinds, InteractiveHandle, Live};
 use caudra_agent::mcp::call::{ElicitMode, ElicitRequest};
 use caudra_agent::permissions::{
@@ -113,6 +114,13 @@ pub(crate) const PDF_URI: &str = "attachment:0c1d/Q3%20report.pdf";
 pub(crate) const PDF_QUESTION: &str = "What does the report conclude?";
 pub(crate) const ZIP_MIME: &str = "application/zip";
 pub(crate) const THOUGHT_CHUNK: &str = "agent_thought_chunk";
+/// The project command `.caudra/commands/review.md` that [`custom_command`] stands for.
+pub(crate) const CUSTOM_COMMAND: &str = "review";
+pub(crate) const CUSTOM_COMMAND_NAME: &str = "project:review";
+pub(crate) const CUSTOM_DESCRIPTION: &str = "Review a file for bugs";
+const CUSTOM_TEMPLATE: &str = "Review $ARGUMENTS for bugs.";
+pub(crate) const CUSTOM_ARGS: &str = "src/retry.rs";
+pub(crate) const CUSTOM_RENDERED: &str = "Review src/retry.rs for bugs.";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Wire {
@@ -425,6 +433,18 @@ fn fixture(dir: &str, name: &str, value: &Value) {
         "{} differs; {BLESS}=1 rewrites it",
         path.display()
     );
+}
+
+pub(crate) fn custom_command() -> CustomCommand {
+    CustomCommand {
+        name: CUSTOM_COMMAND.into(),
+        description: CUSTOM_DESCRIPTION.into(),
+        content: CUSTOM_TEMPLATE.into(),
+        scope: CommandScope::Project,
+        accepts_args: true,
+        argument_hint: None,
+        source: CommandSource::Builtin,
+    }
 }
 
 /// The run a prompt [`owe`] makes owed was taken in by.

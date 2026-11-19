@@ -370,7 +370,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (signal.aborted) throw signal.reason
         return explained(through.composeChangeRequest({ ...request, sessionId: session.id }, signal))
       }),
-      btwAsk: async (sessionId, question, newThread, taskId, clarify) => explained(opened(sessionId).btwAsk(sessionId, question, newThread, taskId, clarify)),
+      btwAsk: async (sessionId, ...params) => explained(opened(sessionId).btwAsk(sessionId, ...params)),
       btwCancel: async (sessionId, runId) => explained(opened(sessionId).btwCancel(sessionId, runId)),
       sessionChanges: async (sessionId, request) => explained(opened(sessionId).sessionChanges(sessionId, request)),
       changeDiff: async (sessionId, messageId, path) => explained(opened(sessionId).changeDiff(sessionId, messageId, path)),

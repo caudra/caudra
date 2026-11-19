@@ -1,24 +1,34 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{
-    AvailableCommand, AvailableCommandInput, UnstructuredCommandInput,
+    AvailableCommand, AvailableCommandInput, Meta, UnstructuredCommandInput,
 };
 use caudra_agent::McpPromptInfo;
 use caudra_agent::agent::COMPACT_DESCRIPTION;
+use caudra_agent::command::CustomCommand;
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::skill::{self, SkillInventoryEntry};
+use serde_json::json;
+
+use crate::translate::META_NAMESPACE;
 
 pub(crate) const COMPACT_COMMAND: &str = "compact";
 const COMMAND_PREFIX: char = '/';
 const SKILL_HINT: &str = "optional instructions for the skill";
+const CUSTOM_HINT: &str = "arguments for the command";
+/// Marks a custom command in its `_meta.caudra`, which a client may also run as a side question.
+const META_CUSTOM: &str = "custom";
 
 /// The slash commands one session offers, read from what its skill tool and
-/// MCP servers hold now.
+/// MCP servers hold now, and the custom commands it opened with.
 #[derive(Default)]
 pub(crate) struct CommandCatalog {
     pub(crate) skills: Vec<SkillInventoryEntry>,
     pub(crate) prompts: Vec<McpPromptInfo>,
+    pub(crate) custom: Arc<[CustomCommand]>,
 }
 
 /// A prompt that names an offered command, and what it asked of it.
@@ -29,12 +39,17 @@ pub(crate) enum Invocation<'a> {
         prompt: &'a McpPromptInfo,
         args: &'a str,
     },
+    Custom {
+        command: &'a CustomCommand,
+        args: &'a str,
+    },
 }
 
 enum Command<'a> {
     Compact,
     Skill(&'a SkillInventoryEntry),
     McpPrompt(&'a McpPromptInfo),
+    Custom(&'a CustomCommand),
 }
 
 impl Command<'_> {
@@ -43,13 +58,23 @@ impl Command<'_> {
             Self::Compact => COMPACT_DESCRIPTION,
             Self::Skill(skill) => &skill.description,
             Self::McpPrompt(prompt) => &prompt.description,
+            Self::Custom(command) => &command.description,
         }
+    }
+
+    fn meta(&self) -> Option<Meta> {
+        matches!(self, Self::Custom(_))
+            .then(|| Meta::from_iter([(META_NAMESPACE.to_owned(), json!({ META_CUSTOM: true }))]))
     }
 
     fn hint(&self) -> Option<String> {
         match self {
             Self::Compact => None,
             Self::Skill(_) => Some(SKILL_HINT.to_owned()),
+            Self::Custom(command) => command
+                .argument_hint
+                .clone()
+                .or_else(|| command.accepts_args.then(|| CUSTOM_HINT.to_owned())),
             Self::McpPrompt(prompt) => (!prompt.arguments.is_empty()).then(|| {
                 prompt
                     .arguments
@@ -69,32 +94,44 @@ impl Command<'_> {
 }
 
 impl CommandCatalog {
-    pub(crate) fn of(registry: &ToolRegistry, mcp: Option<&McpHandle>) -> Self {
+    pub(crate) fn of(
+        registry: &ToolRegistry,
+        mcp: Option<&McpHandle>,
+        custom: Arc<[CustomCommand]>,
+    ) -> Self {
         Self {
             skills: skill::inventory(registry),
             prompts: mcp
                 .map(|mcp| mcp.reader().load().prompts.clone())
                 .unwrap_or_default(),
+            custom,
         }
     }
 
     /// Every command once, a built-in before a skill before an MCP prompt
-    /// when two share a name.
-    fn entries(&self) -> Vec<(&str, Command<'_>)> {
+    /// before a custom command when two share a name.
+    fn entries(&self) -> Vec<(Cow<'_, str>, Command<'_>)> {
         let skills = self
             .skills
             .iter()
-            .map(|skill| (skill.name.as_str(), Command::Skill(skill)));
-        let prompts = self
-            .prompts
+            .map(|skill| (Cow::Borrowed(skill.name.as_str()), Command::Skill(skill)));
+        let prompts = self.prompts.iter().map(|prompt| {
+            (
+                Cow::Borrowed(prompt.display_name.as_str()),
+                Command::McpPrompt(prompt),
+            )
+        });
+        let custom = self
+            .custom
             .iter()
-            .map(|prompt| (prompt.display_name.as_str(), Command::McpPrompt(prompt)));
+            .map(|command| (Cow::Owned(custom_name(command)), Command::Custom(command)));
         let mut seen = HashSet::new();
-        [(COMPACT_COMMAND, Command::Compact)]
+        [(Cow::Borrowed(COMPACT_COMMAND), Command::Compact)]
             .into_iter()
             .chain(skills)
             .chain(prompts)
-            .filter(|(name, _)| seen.insert(*name))
+            .chain(custom)
+            .filter(|(name, _)| seen.insert(name.clone()))
             .collect()
     }
 
@@ -105,7 +142,9 @@ impl CommandCatalog {
                 let input = command.hint().map(|hint| {
                     AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(hint))
                 });
-                AvailableCommand::new(name, command.description()).input(input)
+                AvailableCommand::new(name, command.description())
+                    .input(input)
+                    .meta(command.meta())
             })
             .collect()
     }
@@ -122,8 +161,24 @@ impl CommandCatalog {
             Command::Compact => Invocation::Compact,
             Command::Skill(skill) => Invocation::Skill(&skill.name),
             Command::McpPrompt(prompt) => Invocation::McpPrompt { prompt, args },
+            Command::Custom(command) => Invocation::Custom { command, args },
         })
     }
+}
+
+/// The text a side question runs for `text` that names one of `custom`, as the TUI's `/btw`
+/// asks it; `None` for any other text, which is asked as typed.
+pub(crate) fn custom_question(custom: &[CustomCommand], text: &str) -> Option<String> {
+    let (name, args) = parse_command(text)?;
+    custom
+        .iter()
+        .find(|command| custom_name(command) == name)
+        .map(|command| command.render(args))
+}
+
+/// A custom command's name as a client lists it, without the slash.
+fn custom_name(command: &CustomCommand) -> String {
+    command.display_name().split_off(COMMAND_PREFIX.len_utf8())
 }
 
 /// Splits `/name args` into the name and the trimmed rest.
@@ -135,12 +190,18 @@ fn parse_command(text: &str) -> Option<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    use agent_client_protocol_schema::v1::{AvailableCommandsUpdate, SessionUpdate};
     use caudra_agent::McpPromptArg;
+    use caudra_agent::command::CommandScope;
     use caudra_agent::tools::native::skill::SkillScope;
     use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::*;
+    use crate::test_support::{
+        CUSTOM_ARGS, CUSTOM_COMMAND_NAME, CUSTOM_DESCRIPTION, CUSTOM_RENDERED, chat_fixture,
+        custom_command,
+    };
 
     const SKILL: &str = "review";
     const SKILL_DESCRIPTION: &str = "Review a change";
@@ -152,6 +213,19 @@ mod tests {
     const UNKNOWN: &str = "unknown";
     const SKILL_KIND: &str = "skill";
     const PROMPT_KIND: &str = "prompt";
+    const CUSTOM_KIND: &str = "custom";
+    /// The prefix [`PROMPT`] runs under, which a custom command of a pack by that name shares.
+    const PROMPT_SERVER: &str = "server";
+    const PROMPT_COMMAND: &str = "summarize";
+
+    /// A pack's custom command that [`PROMPT`] shadows.
+    fn shadowed() -> CustomCommand {
+        CustomCommand {
+            name: PROMPT_COMMAND.into(),
+            scope: CommandScope::Builtin(PROMPT_SERVER),
+            ..custom_command()
+        }
+    }
 
     fn skill(name: &str) -> SkillInventoryEntry {
         SkillInventoryEntry {
@@ -183,6 +257,7 @@ mod tests {
         CommandCatalog {
             skills: vec![skill(SKILL), skill(COMPACT_COMMAND)],
             prompts: vec![prompt(PROMPT), prompt(SKILL)],
+            custom: Arc::from([custom_command(), shadowed()]),
         }
     }
 
@@ -198,6 +273,12 @@ mod tests {
                     "name": PROMPT,
                     "description": PROMPT_DESCRIPTION,
                     "input": {"hint": format!("<{REQUIRED_ARG}> [{OPTIONAL_ARG}]")},
+                },
+                {
+                    "name": CUSTOM_COMMAND_NAME,
+                    "description": CUSTOM_DESCRIPTION,
+                    "input": {"hint": CUSTOM_HINT},
+                    "_meta": {META_NAMESPACE: {META_CUSTOM: true}},
                 },
             ])
         );
@@ -219,6 +300,7 @@ mod tests {
     #[test_case(format!("/{COMPACT_COMMAND} {ARGS}"), Some(COMPACT_COMMAND.to_owned()) ; "compact_ignores_arguments")]
     #[test_case(format!("/{SKILL} {ARGS}"), Some(format!("{SKILL_KIND} {SKILL}")) ; "skill_wins_over_prompt")]
     #[test_case(format!("/{PROMPT}  {ARGS} "), Some(format!("{PROMPT_KIND} {PROMPT} {ARGS}")) ; "mcp_prompt_with_args")]
+    #[test_case(format!("/{CUSTOM_COMMAND_NAME} {CUSTOM_ARGS}"), Some(format!("{CUSTOM_KIND} {CUSTOM_RENDERED}")) ; "custom_command_runs_its_text")]
     #[test_case(format!("/{UNKNOWN} {ARGS}"), None ; "unknown_command_is_plain_text")]
     #[test_case(COMPACT_COMMAND.to_owned(), None ; "no_slash")]
     #[test_case(format!("/ {COMPACT_COMMAND}"), None ; "empty_name")]
@@ -231,7 +313,32 @@ mod tests {
             Invocation::McpPrompt { prompt, args } => {
                 format!("{PROMPT_KIND} {} {args}", prompt.display_name)
             }
+            Invocation::Custom { command, args } => {
+                format!("{CUSTOM_KIND} {}", command.render(args))
+            }
         });
         assert_eq!(routed, expected);
+    }
+
+    #[test_case(format!("/{CUSTOM_COMMAND_NAME} {CUSTOM_ARGS}"), Some(CUSTOM_RENDERED) ; "custom_command")]
+    #[test_case(format!("/{COMPACT_COMMAND}"), None ; "session_command")]
+    #[test_case(CUSTOM_COMMAND_NAME.to_owned(), None ; "no_slash")]
+    fn a_side_question_runs_only_a_custom_commands_text(text: String, expected: Option<&str>) {
+        assert_eq!(
+            custom_question(&[custom_command()], &text).as_deref(),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_custom_command_is_listed_as_the_web_client_reads_it() {
+        let catalog = CommandCatalog {
+            custom: Arc::from([custom_command()]),
+            ..CommandCatalog::default()
+        };
+        let update = SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(
+            catalog.commands(),
+        ));
+        chat_fixture("available-commands-custom", &json!(update));
     }
 }

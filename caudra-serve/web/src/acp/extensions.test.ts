@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
-import type { ZodType } from "zod"
+import { z, type ZodType } from "zod"
 
 import {
   btwAskedSchema,
@@ -17,10 +17,16 @@ import { mcpReadSchema, mcpResourcesSchema } from "@/acp/mcp"
 const fixtures = new URL("../chat/fixtures/acp/", import.meta.url)
 const REFUSED_PERMISSION = "Saving a permission rule needs a higher link cap"
 const SCHEMAS: Record<string, ZodType> = {
+  "available-commands-custom.json": z.looseObject({
+    sessionUpdate: z.literal("available_commands_update"),
+    availableCommands: z.array(z.looseObject({ name: z.string(), description: z.string() }))
+  }),
   "btw-ask.json": btwAskSchema,
+  "btw-catchup.json": btwAskSchema,
   "btw-asked.json": btwAskedSchema,
   "btw-clarify.json": btwAskSchema,
   "btw-update.json": btwUpdateSchema.array(),
+  "btw-session.json": btwUpdateSchema.array(),
   "btw-ended.json": btwEndedSchema.array(),
   "btw-started.json": btwStartedSchema,
   "btw-shared.json": btwNotificationSchema.array(),

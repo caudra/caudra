@@ -11,6 +11,7 @@ use caudra_acp::{
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
+use caudra_agent::command;
 use caudra_agent::headless;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
@@ -53,6 +54,13 @@ pub(super) type HostForks = Arc<OnceLock<ForkRunner>>;
 struct HostReach {
     peer_host: Option<Arc<PeerHost>>,
     forks: HostForks,
+}
+
+/// What the command line turned off for every session.
+struct Skipped {
+    jit: bool,
+    snapshots: bool,
+    commands: bool,
 }
 
 struct SessionResources {
@@ -180,8 +188,7 @@ fn runtime_resolver(
     selection: WorkcellSelectorArgs,
     startup: Startup,
     runs_lua: bool,
-    no_jit: bool,
-    no_snapshots: bool,
+    skipped: Skipped,
     HostReach { peer_host, forks }: HostReach,
 ) -> AcpRuntimeResolver {
     let change_stores = ChangeStores::default();
@@ -211,12 +218,16 @@ fn runtime_resolver(
                         runtime.stored_binding(),
                     )?;
                 }
-                let plugin_host =
-                    super::plugin_host(runs_lua, no_jit, Arc::clone(&registry), Some(cwd.clone()))?;
+                let plugin_host = super::plugin_host(
+                    runs_lua,
+                    skipped.jit,
+                    Arc::clone(&registry),
+                    Some(cwd.clone()),
+                )?;
                 let mut config =
                     super::load_settings(&plugin_host, &startup, &cwd, runtime.is_remote())?
                         .into_config(false)?;
-                config.storage.snapshots.enabled &= !no_snapshots;
+                config.storage.snapshots.enabled &= !skipped.snapshots;
                 config.permissions = if runtime.is_remote() {
                     caudra_config::load_global_permissions()
                 } else {
@@ -232,7 +243,14 @@ fn runtime_resolver(
                 super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd);
                 plugin_host.warm_jit();
                 let seed_permission_mode = Some(super::permission_mode_seed(&config));
+                let packs = config.agent.builtin_skills.packs();
+                let custom_commands = match runtime.remote_project_context() {
+                    _ if skipped.commands => Vec::new(),
+                    Some(context) => command::discover_remote_commands(context, &packs),
+                    None => command::discover_commands(&cwd, &packs),
+                };
                 Ok(AcpRuntime {
+                    custom_commands: Arc::from(custom_commands),
                     prompt_slots: Arc::new(
                         plugin_host
                             .event_handle()
@@ -422,8 +440,11 @@ pub(super) fn prepare(
                 cli.workcell.clone(),
                 cli.startup.clone(),
                 cli.runs_lua(),
-                cli.no_jit,
-                cli.no_snapshots,
+                Skipped {
+                    jit: cli.no_jit,
+                    snapshots: cli.no_snapshots,
+                    commands: cli.no_commands,
+                },
                 HostReach {
                     peer_host: peer_host.clone(),
                     forks: Arc::clone(&forks),

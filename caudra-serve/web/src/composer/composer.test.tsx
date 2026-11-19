@@ -3,6 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import {
+  BTW_CATCHUP_FEATURE,
   CANCEL_FEATURE,
   QUEUE_CHANGED,
   QUEUE_GET,
@@ -12,6 +13,7 @@ import {
   type OwnerQueueItem,
 } from "@/acp/controls"
 import { Composer } from "#web/composer/composer"
+import { BTW_ASK } from "@/acp/btw"
 import { EDIT_GONE, EDIT_SEND } from "@/composer/lanes"
 import { StoreContext, type AppStore } from "@/store"
 import { listing, opened, REVISION, SESSION, until, type OwnerAgent } from "#web/test/owner-agent"
@@ -68,6 +70,18 @@ function enter(input: HTMLElement, modifiers: Partial<KeyboardEventInit> = {}) {
 function changed(agent: OwnerAgent, queue: OwnerQueue) {
   return act(async () => agent.push({ method: QUEUE_CHANGED, params: { sessionId: SESSION, ...queue } }))
 }
+
+test("/catchup opens a side question with the focus instead of sending a chat prompt", async () => {
+  const [container, agent, store] = await composer([BTW_CATCHUP_FEATURE])
+  agent.answers[BTW_ASK] = { asideId: "aside", runId: 1 }
+  type(store, "/catchup tool output")
+  enter(container.querySelector("textarea")!)
+  await until(() => agent.requests(BTW_ASK).length > 0)
+  expect(agent.requests(BTW_ASK)).toEqual([{ sessionId: SESSION, question: "", catchUp: { focus: "tool output" } }])
+  expect(agent.requests(PROMPT)).toEqual([])
+  expect(store.getState().btwOpen).toBe(SESSION)
+  expect(container.querySelector("textarea")!.value).toBe("")
+})
 
 test("Ctrl+Shift+Enter with no run going sends the prompt in a session without lanes", async () => {
   const [container, agent, store] = await composer([CANCEL_FEATURE])

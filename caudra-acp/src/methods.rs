@@ -60,6 +60,9 @@ const BTW_NEW_THREAD_FEATURE: &str = "btw/newThread";
 /// A side question may be about the question form waiting on an answer, with `clarify`. Only a
 /// session that asks its clients as `_caudra/question`, whose form they show, offers it.
 pub(crate) const BTW_CLARIFY_FEATURE: &str = "btw/clarify";
+/// A side question may be the canned catch-up, with `catchUp`, and a session lists custom
+/// commands a side question runs as their text.
+const BTW_CATCH_UP_FEATURE: &str = "btw/catchUp";
 /// A client that announced `caudra/planChoice` has a prompt needing a Plan choice refused until
 /// it carries `_meta.caudra.planChoice`.
 pub(crate) const PLAN_CHOICE_FEATURE: &str = "prompt/planChoice";
@@ -160,7 +163,11 @@ fn session_features(
         .into_iter()
         .chain(SESSION_CONTROLS)
         .chain([PROMPT_RETRY_FEATURE])
-        .chain([BTW_NEW_THREAD_FEATURE, BTW_CLARIFY_FEATURE])
+        .chain([
+            BTW_NEW_THREAD_FEATURE,
+            BTW_CLARIFY_FEATURE,
+            BTW_CATCH_UP_FEATURE,
+        ])
         .chain(client.task_queue.then_some(TASK_QUEUE_FEATURE))
         .chain(client.structured.then_some(REVERT_AT_FEATURE))
         .chain(client.structured.then_some(GOAL_STATE_FEATURE))
@@ -197,7 +204,8 @@ fn session_features(
                 | "btw/shared"
                 | "btw/tasks"
                 | BTW_NEW_THREAD_FEATURE
-                | BTW_CLARIFY_FEATURE => &[UnsupportedControl::AsideThreads],
+                | BTW_CLARIFY_FEATURE
+                | BTW_CATCH_UP_FEATURE => &[UnsupportedControl::AsideThreads],
                 PLAN_CHOICE_FEATURE => &[UnsupportedControl::PlanChoice],
                 IMPLEMENT_PLAN_FEATURE => &[UnsupportedControl::Queue],
                 "task/transcript" | "task/transcript/tail" | TASK_BACKGROUND_FEATURE
@@ -717,6 +725,7 @@ mod tests {
             "btw/tasks",
             BTW_NEW_THREAD_FEATURE,
             BTW_CLARIFY_FEATURE,
+            BTW_CATCH_UP_FEATURE,
             "workflow",
             "automation",
         ] {

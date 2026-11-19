@@ -2,10 +2,12 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
+import { toast } from "sonner"
 
 import { btwEndedSchema, type BtwEnded } from "@/acp/btw"
-import { BTW_NEW_THREAD_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
+import { BTW_CATCHUP_FEATURE, BTW_NEW_THREAD_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
 import BtwPanel, { ASK_ABOUT_FORM } from "#web/btw/panel"
+import { sideCommandRefusal } from "@/btw/commands"
 import { BTW_STILL_ANSWERING, EMPTY_THREAD, reduceBtw } from "@/btw/reducer"
 import { emptySession } from "@/chat/reducer"
 import type { Ask } from "@/chat/types"
@@ -78,9 +80,9 @@ function type(container: HTMLElement, text: string) {
   })
 }
 
-function enter(container: HTMLElement) {
+function press(container: HTMLElement, key = "Enter") {
   act(() => {
-    container.querySelector(INPUT)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+    container.querySelector(INPUT)!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }))
   })
 }
 
@@ -107,14 +109,14 @@ test("a question typed while the last one is answered says why it waits, then as
   const container = render(store)
 
   type(container, NEXT)
-  enter(container)
+  press(container)
 
   expect(askBtw).not.toHaveBeenCalled()
   expect(container.querySelector<HTMLTextAreaElement>(INPUT)!.value).toBe(NEXT)
   expect(container.querySelector(BUSY)?.textContent).toBe(BTW_STILL_ANSWERING)
   act(() => store.getState().receiveBtw(SESSION, { type: "ended", ended: ANSWERED }))
   expect(container.querySelector(BUSY)).toBeNull()
-  enter(container)
+  press(container)
   expect(askBtw.mock.calls).toEqual([[SESSION, NEXT, undefined]])
 })
 
@@ -134,14 +136,14 @@ test.each<[string, boolean, Parameters<AppState["askBtw"]>, boolean]>([
   ["while the question waits, about its form over the asker's task", false, [SESSION, NEXT, TASK, FORM], true],
   ["once the question is settled, about the conversation", true, [SESSION, NEXT, undefined], false],
 ])("a panel opened about a question asks %s", (_name, settled, call, aboutForm) => {
-  const askBtw = mock(async (_sessionId: string, _question: string, _taskId?: string, _about?: string) => undefined)
+  const askBtw = mock<AppState["askBtw"]>(async () => undefined)
   const store = answering(askBtw)
   openedAbout(store, settled)
   const container = render(store)
 
   expect(container.querySelector<HTMLTextAreaElement>(INPUT)!.placeholder === ASK_ABOUT_FORM).toBe(aboutForm)
   type(container, NEXT)
-  enter(container)
+  press(container)
 
   expect(askBtw.mock.calls).toEqual([call])
 })
@@ -172,6 +174,85 @@ function idle(askBtw: AppState["askBtw"]): [AppStore, HTMLTextAreaElement] {
   })
   return [store, render(store).querySelector<HTMLTextAreaElement>(INPUT)!]
 }
+
+test("session updates render thinking and a file card that pages with the parent session and aside call id", async () => {
+  const store = answering(mock(async () => undefined))
+  const page = JSON.stringify({ Plain: { text: "paged answer" } })
+  const outputPage = mock<AppState["outputPage"]>(async (_session, _id, handle, offset) => ({ handle, offset, text: page, bytes: page.length, nextOffset: null }))
+  store.setState({ outputPage })
+  const origin = { sessionId: SESSION, asideId: ANSWERED.asideId, type: "session" as const }
+  const toolCallId = "aside-read"
+  const card = { collapsed: true, compact: false, write: false, row: true, live: null, label: "Read", family: "file_read" }
+  for (const update of [
+    { sessionUpdate: "agent_thought_chunk", messageId: "a1", content: { type: "text", text: "Check the file" } },
+    { sessionUpdate: "tool_call", toolCallId, title: "src/retry.rs", status: "in_progress", _meta: { caudra: { toolName: "file_read", card } } },
+    { sessionUpdate: "tool_call_update", toolCallId, status: "completed", _meta: { caudra: { output: { deferred: true, bytes: page.length, handle: "large" } } } }
+  ] as const) store.getState().receiveBtw(SESSION, { type: "update", update: { ...origin, update } })
+  const container = render(store)
+  expect(container.querySelector('[data-testid="thought"]')).not.toBeNull()
+  const tool = container.querySelector('[data-testid="tool-card"][data-tool="file_read"]')!
+  expect(tool.getAttribute("data-status")).toBe("succeeded")
+  await act(async () => tool.querySelector<HTMLButtonElement>(".tool-toggle")!.click())
+  expect(outputPage.mock.calls).toEqual([[SESSION, toolCallId, "large", 0]])
+  expect(tool.textContent).toContain("paged answer")
+})
+
+test("the palette completes new, catch-up and custom commands, and Escape dismisses it before the panel", () => {
+  const [store, input] = idle(mock(async () => undefined))
+  act(() => {
+    store.getState().patchControls(SESSION, { features: [BTW_CATCHUP_FEATURE] })
+    store.setState({ commands: { [SESSION]: [
+      { name: "project:review", description: "Review", _meta: { caudra: { custom: true } } },
+      { name: "compact", description: "Compact" }
+    ] } })
+  })
+  const panel = input.closest<HTMLElement>("aside")!
+  type(panel, "/")
+  expect([...panel.querySelectorAll('[role="option"]')].map((option) => option.firstChild?.textContent)).toEqual(["/new", "/catchup", "/project:review"])
+  press(panel, "ArrowUp")
+  press(panel, "Tab")
+  expect(input.value).toBe("/project:review ")
+  type(panel, "/new")
+  press(panel)
+  expect(input.value).toBe("/new ")
+  press(panel)
+  expect(store.getState().btwThreads[SESSION]).toEqual({ fresh: true, exchanges: [] })
+  type(panel, "/")
+  press(panel, "Escape")
+  expect(panel.querySelector('[role="listbox"]')).toBeNull()
+  expect(store.getState().btwOpen).toBe(SESSION)
+  press(panel, "Escape")
+  expect(store.getState().btwOpen).toBeNull()
+})
+
+test("a refused command keeps the draft; catch-up sends the focus", () => {
+  const ask = mock<AppState["askBtw"]>(async () => undefined)
+  const [store, input] = idle(ask)
+  act(() => {
+    store.getState().patchControls(SESSION, { features: [BTW_CATCHUP_FEATURE] })
+    store.setState({ commands: { [SESSION]: [{ name: "compact", description: "Compact" }] } })
+  })
+  const panel = input.closest<HTMLElement>("aside")!
+  const before = toast.getHistory().length
+  type(panel, "/compact")
+  press(panel)
+  expect(toast.getHistory().slice(before)).toMatchObject([{ type: "error", title: sideCommandRefusal("compact") }])
+  expect(input.value).toBe("/compact")
+  type(panel, "/catchup x")
+  press(panel)
+  expect(ask.mock.calls).toEqual([[SESSION, "", undefined, undefined, { catchUp: "x" }]])
+})
+
+test("a clarification asks slash commands literally without showing the palette", () => {
+  const ask = mock<AppState["askBtw"]>(async () => undefined)
+  const store = answering(ask)
+  openedAbout(store, false)
+  const container = render(store)
+  type(container, "/new")
+  expect(container.querySelector('[role="listbox"]')).toBeNull()
+  press(container)
+  expect(ask.mock.calls).toEqual([[SESSION, "/new", TASK, FORM]])
+})
 
 test("a long paste folds into a chip in the side question, which asks with the text expanded", () => {
   const askBtw = mock(async (_sessionId: string, _question: string, _taskId?: string, _about?: string) => undefined)

@@ -71,7 +71,7 @@ use crate::asks::{
     present_native_question, present_permission_update, request_permission,
     resolve_presented_permission, resolve_presented_question, shown_call, withdraw_asks,
 };
-use crate::btw::{self, Btw};
+use crate::btw::{self, AsideProjection, AsideStream, Btw};
 use crate::child_work::{
     ChildContext, ChildTier, ChildWork, Children, StopOutcome, TaskEnds, UNKNOWN_SUBAGENT,
     watch_shells, watch_tasks,
@@ -365,7 +365,11 @@ impl SessionState {
     }
 
     fn catalog(&self) -> CommandCatalog {
-        CommandCatalog::of(&self.runtime.registry, self.mcp.current().as_ref())
+        CommandCatalog::of(
+            &self.runtime.registry,
+            self.mcp.current().as_ref(),
+            Arc::clone(&self.runtime.custom_commands),
+        )
     }
 
     pub(crate) fn offers_fast(&self) -> bool {
@@ -418,9 +422,14 @@ impl SessionState {
             check_page_budget(&content.documents, &self.reading_model())?;
         }
         let catalog = self.catalog();
+        let mut rendered = None;
         let (preamble, prompt) = match catalog.route(&content.text) {
             None => (Vec::new(), None),
             Some(Invocation::Compact) => return Ok(Submission::Compact),
+            Some(Invocation::Custom { command, args }) => {
+                rendered = Some(command.render(args));
+                (Vec::new(), None)
+            }
             Some(Invocation::Skill(name)) => {
                 let serve = SkillServe {
                     model_policy: Arc::clone(&self.model_policy),
@@ -447,12 +456,16 @@ impl SessionState {
                 (Vec::new(), Some(Box::new(prompt)))
             }
         };
+        let (message, paste_ranges) = match rendered {
+            Some(text) => (text, Vec::new()),
+            None => (content.text, content.paste_ranges),
+        };
         let mut input = AgentInput {
-            paste_ranges: content.paste_ranges,
+            paste_ranges,
             preamble,
             prompt,
             documents: content.documents,
-            ..self.input(content.text, content.images, message_id)
+            ..self.input(message, content.images, message_id)
         };
         for mention in content.linked {
             if !input.mentions.contains(&mention) {
@@ -1044,6 +1057,7 @@ impl EventPump {
         // completion, end of run or error settles.
         let mut compaction: Option<CompactionId> = None;
         let mut calls = Calls::default();
+        let mut asides = AsideStream::default();
         // The plan a streaming `todo_write` is writing, and the last one stored.
         let mut plans = PlanDrafts::default();
         // The assistant message being streamed, which names its chunks until
@@ -1261,8 +1275,23 @@ impl EventPump {
             if let AgentEvent::Aside(aside) = &event {
                 let (method, params) = btw::published(&sid, aside);
                 outbound.notify_ext(method, params);
+                asides.heard(aside, &cwd);
                 continue;
             }
+            let event = match event {
+                AgentEvent::AsideStep(step) => {
+                    let projection = AsideProjection {
+                        sid: &sid,
+                        registry: &registry,
+                        cwd: &cwd,
+                        home: home.as_deref(),
+                        outbound: &outbound,
+                    };
+                    asides.observe(&projection, step);
+                    continue;
+                }
+                event => event,
+            };
             if let AgentEvent::Automation(automation) = &event {
                 if let Some(event) = automation_notice(automation) {
                     outbound.notify_ext(
@@ -1304,9 +1333,6 @@ impl EventPump {
                         });
                     }
                 }
-                continue;
-            }
-            if let AgentEvent::AsideStep(_) = &event {
                 continue;
             }
             if let AgentEvent::Autopilot(AutopilotEvent::ImplementPlan { .. }) = &event
@@ -1942,6 +1968,58 @@ impl Calls {
         }
         Some(staged(&call, self.tool(&call)?, None))
     }
+
+    /// What a call event of a stream other than the session's own turn tells a client, with
+    /// `fields` its structured fields; `None` for an event that is no call's.
+    pub(crate) fn project(
+        &mut self,
+        registry: &ToolRegistry,
+        cwd: &Path,
+        home: Option<&Path>,
+        event: &AgentEvent,
+        fields: &Value,
+    ) -> Option<Vec<SessionUpdate>> {
+        Some(match event {
+            AgentEvent::ToolPending { id, name } => {
+                self.pending(registry, id, name).into_iter().collect()
+            }
+            AgentEvent::ToolInputDelta {
+                id, name, preview, ..
+            } => self.preview(registry, id, name, preview.clone(), fields),
+            AgentEvent::ToolStart(start) => self.started(registry, start, cwd, home),
+            AgentEvent::ToolOutput { id, content } => {
+                self.output(id, content).into_iter().collect()
+            }
+            AgentEvent::ToolDone(done) => {
+                self.finished(done);
+                vec![translate::tool_done(done, cwd, home)]
+            }
+            AgentEvent::ToolAdopted { id, revised } => {
+                self.adopted(id, *revised).into_iter().collect()
+            }
+            AgentEvent::ToolAbandoned {
+                id,
+                reason,
+                finished,
+            } => self
+                .abandoned(
+                    id,
+                    Abandonment {
+                        reason: *reason,
+                        finished: *finished,
+                    },
+                )
+                .into_iter()
+                .collect(),
+            AgentEvent::StreamReset | AgentEvent::Retry { .. } => {
+                translate::cancel_open_calls(&mut self.drafts)
+                    .into_iter()
+                    .map(unstaged)
+                    .collect()
+            }
+            _ => return None,
+        })
+    }
 }
 
 /// A change of what the call `id` waits on, which only a structured client
@@ -2144,11 +2222,11 @@ fn is_run_activity(event: &AgentEvent) -> bool {
 
 /// The message deltas belong to. One that arrives with no message announced
 /// gets an id of its own.
-fn streamed(message: &mut Option<MessageCursor>) -> &mut MessageCursor {
+pub(crate) fn streamed(message: &mut Option<MessageCursor>) -> &mut MessageCursor {
     message.get_or_insert_with(|| MessageCursor::new(MessageId::generate().to_string()))
 }
 
-fn interrupt(message: &mut Option<MessageCursor>) {
+pub(crate) fn interrupt(message: &mut Option<MessageCursor>) {
     if let Some(message) = message {
         message.interrupt();
     }
@@ -2358,9 +2436,10 @@ mod tests {
     use crate::restore::{replay_stored, restored_mode, restored_plan};
     use crate::server::SessionSlot;
     use crate::test_support::{
-        ADVISORY_PROBABILITY, AgentQueue, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, FAST_SPEC,
-        PDF_DATA, PDF_NAME, PDF_URI, PLAN_FILE, PROMPT_ID, THOUGHT_CHUNK, TestServer, ZIP_MIME,
-        blob_block, caller, history_items, no_server, owe, owe_named, permission_manager,
+        ADVISORY_PROBABILITY, AgentQueue, CANCELLED, CAUDRA_REQUEST_ID, CUSTOM_ARGS,
+        CUSTOM_COMMAND_NAME, CUSTOM_RENDERED, DELETE_CAUTION, FAST_SPEC, PDF_DATA, PDF_NAME,
+        PDF_URI, PLAN_FILE, PROMPT_ID, THOUGHT_CHUNK, TestServer, ZIP_MIME, blob_block, caller,
+        custom_command, history_items, no_server, owe, owe_named, permission_manager,
         permission_request, settled, state_dir, stored_local_plan, thought_timeline,
     };
     use crate::translate::tests::{FIRST_PART, SECOND_PART};
@@ -5869,5 +5948,24 @@ mod tests {
                 "{detail}"
             );
         }
+    }
+
+    /// A prompt naming a custom command runs the command's text as the turn's message, as the
+    /// TUI does.
+    #[test]
+    fn a_custom_command_runs_its_text_as_the_turn() {
+        let mut test = TestServer::with_session();
+        test.session_mut().runtime.custom_commands = Arc::from([custom_command()]);
+        let typed = format!("/{CUSTOM_COMMAND_NAME} {CUSTOM_ARGS}");
+
+        let submitted = test
+            .session()
+            .submission(&[ContentBlock::from(typed.as_str())], None);
+
+        let Ok(Submission::Turn(input)) = submitted else {
+            panic!("a custom command is a turn");
+        };
+        assert_eq!(input.message, CUSTOM_RENDERED);
+        assert!(input.paste_ranges.is_empty());
     }
 }
