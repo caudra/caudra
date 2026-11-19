@@ -8,9 +8,10 @@ appId: ${APP_ID}
       SHADE_TEXT: "Finished its turn.*"
 - assertNotVisible: "3 of 3 done"
 - tapOn: "Finished its turn.*"
+# The tap cold-starts the app, which gets as long as process-death-finish gives it.
 - extendedWaitUntil:
     visible: ${LIVE_DONE}
-    timeout: 30000
+    timeout: 60000
 - assertVisible:
     id: chat
 - assertVisible: "Follow"
