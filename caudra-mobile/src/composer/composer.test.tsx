@@ -14,7 +14,7 @@ import { featureNotice } from "@/connection/compatibility"
 import { MAY_HAVE_BEEN_SENT } from "@/headless/held-prompts"
 import { StoreContext, type AppState, type AppStore } from "@/store"
 import { Composer, LOCKED_TEXT } from "~/composer/composer"
-import { DISCARD_QUESTION } from "~/composer/paste-editor"
+import { DISCARD_QUESTION, PASTE_TITLE } from "~/composer/paste-editor"
 import { nativeNotifier } from "~/servers/notifier"
 import { quietStore } from "~/test/quiet-store"
 
@@ -26,7 +26,8 @@ const URI = "file:///cache/diagram.png"
 const PASTED = "first line\nsecond line\nthird line"
 const PASTED_LABEL = pasteLabel({ id: 1, text: PASTED })
 const EDITED = "only line"
-const CHIP_NAME = "Edit pasted text, 3 lines"
+const CHIP_NAME = `${PASTE_TITLE}, 3 lines`
+const OTHER_SESSION = "s2"
 
 jest.mock("expo-image-picker", () => ({ launchImageLibraryAsync: jest.fn(), requestCameraPermissionsAsync: jest.fn(), launchCameraAsync: jest.fn() }))
 jest.mock("expo-document-picker", () => ({ getDocumentAsync: jest.fn() }))
@@ -38,12 +39,16 @@ function session(readiness: Readiness, turn: ChatSession["turn"] = null): ChatSe
   return { ...emptySession(SESSION, null), readiness, turn }
 }
 
-async function renderComposer(shown: ChatSession, store = quietStore()) {
-  await render(
+function composer(shown: ChatSession, store: AppStore) {
+  return (
     <StoreContext value={store}>
       <Composer session={shown} ready={shown.readiness === "ready"} />
     </StoreContext>
   )
+}
+
+async function renderComposer(shown: ChatSession, store = quietStore()) {
+  return render(composer(shown, store))
 }
 
 test.each(LOCKED)("a %s session says why it takes no text and offers only a disabled Send", async (readiness) => {
@@ -216,7 +221,7 @@ test("a multi-line paste folds into a chip under the box, a short insertion stay
   await fireEvent(prompt, "selectionChange", { nativeEvent: { selection: { start: 0, end: 0 } } })
   await fireEvent.changeText(prompt, PASTED)
   expect(store.getState().drafts[SESSION]).toEqual({ text: PASTED_LABEL, attachments: [], pastes: [{ id: 1, text: PASTED }] })
-  expect(screen.getByRole("button", { name: CHIP_NAME })).toBeTruthy()
+  expect(screen.getByRole("button", { name: CHIP_NAME })).toHaveTextContent("first line3 lines")
 
   await fireEvent.changeText(prompt, `${PASTED_LABEL} ok`)
   expect(store.getState().drafts[SESSION].text).toBe(`${PASTED_LABEL} ok`)
@@ -234,12 +239,32 @@ test("a multi-line paste folds into a chip under the box, a short insertion stay
   expect(screen.queryByRole("button", { name: CHIP_NAME })).toBeNull()
 })
 
-async function openChip(store: AppStore) {
-  store.getState().setDraft(SESSION, { text: `${PROMPT} ${PASTED_LABEL}`, attachments: [], pastes: [{ id: 1, text: PASTED }] })
-  await renderComposer(session("ready"), store)
-  await fireEvent.press(screen.getByRole("button", { name: CHIP_NAME }))
+async function openChip(store: AppStore, text = `${PROMPT} ${PASTED_LABEL}`, occurrence = 0) {
+  store.getState().setDraft(SESSION, { text, attachments: [], pastes: [{ id: 1, text: PASTED }] })
+  const rendered = await renderComposer(session("ready"), store)
+  await fireEvent.press(screen.getAllByRole("button", { name: CHIP_NAME })[occurrence]!)
   expect(screen.getByTestId("paste-text")).toHaveProp("value", PASTED)
+  return rendered
 }
+
+test("of two identical labels, the editor changes the one whose chip was tapped", async () => {
+  const store = quietStore()
+  await openChip(store, `${PASTED_LABEL} and ${PASTED_LABEL}`, 1)
+  await fireEvent.press(screen.getByTestId("paste-remove"))
+  expect(store.getState().drafts[SESSION].text).toBe(`${PASTED_LABEL} and `)
+})
+
+test("switching sessions while the editor is open closes it and leaves both drafts alone", async () => {
+  const store = quietStore()
+  const draft = { text: `${PROMPT} ${PASTED_LABEL}`, attachments: [], pastes: [{ id: 1, text: PASTED }] }
+  store.getState().setDraft(OTHER_SESSION, draft)
+  const { rerender } = await openChip(store)
+  await rerender(composer({ ...session("ready"), id: OTHER_SESSION }, store))
+
+  expect(screen.queryByTestId("paste-editor")).toBeNull()
+  expect(store.getState().drafts[SESSION]).toEqual(draft)
+  expect(store.getState().drafts[OTHER_SESSION]).toEqual(draft)
+})
 
 test("Save puts the edited text under a new label, and a blank edit cannot be saved", async () => {
   const store = quietStore()

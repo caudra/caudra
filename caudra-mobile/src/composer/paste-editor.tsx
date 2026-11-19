@@ -2,19 +2,32 @@ import { useContext, useState } from "react"
 import { Text, TextInput } from "react-native"
 
 import { draftRefusal, EMPTY_DRAFT, type Draft } from "@/composer/draft"
-import type { Paste } from "@/composer/pastes"
+import type { ChipRange, Paste } from "@/composer/pastes"
 import { StoreContext } from "@/store"
 import { BottomSheet, Buttons, SheetButton } from "~/asks/controls"
 import { linesLabel, replaceChip, savePaste } from "~/composer/paste-edits"
 import { nativeNotifier } from "~/servers/notifier"
 
-export const PASTE_TITLE = "Pasted text"
+export const PASTE_TITLE = "Edit pasted text"
 export const DISCARD_QUESTION = "Discard your edits?"
+const SAVE_LABEL = "Save"
+const CANCEL_LABEL = "Cancel"
+const INSERT_LABEL = "Insert as text"
+const REMOVE_LABEL = "Remove"
+const KEEP_LABEL = "Keep editing"
+const DISCARD_LABEL = "Discard"
 const MAX_EDITOR_HEIGHT_CLASS = "max-h-96"
 
-/** Edits the paste behind one chip of `sessionId`'s draft. Each action reads
- * the draft as it stands, and closing with edits asks before dropping them. */
-export function PasteEditor({ sessionId, paste, onClose }: { sessionId: string; paste: Paste; onClose: () => void }) {
+/** The chip a paste editor edits: the label at `chip`'s range in `sessionId`'s draft. */
+export interface PasteTarget {
+  sessionId: string
+  chip: ChipRange
+}
+
+/** Edits the paste behind `target`. Each action reads the draft as it stands
+ * and changes it only while that label still sits at that range; closing
+ * with edits asks before dropping them. */
+export function PasteEditor({ target: { sessionId, chip }, paste, onClose }: { target: PasteTarget; paste: Paste; onClose: () => void }) {
   const store = useContext(StoreContext)!
   const [text, setText] = useState(paste.text)
   const [discarding, setDiscarding] = useState(false)
@@ -51,16 +64,16 @@ export function PasteEditor({ sessionId, paste, onClose }: { sessionId: string; 
         <>
           <Text accessibilityRole="alert" className="text-sm text-foreground">{DISCARD_QUESTION}</Text>
           <Buttons>
-            <SheetButton testID="paste-keep" label="Keep editing" tone="primary" onPress={() => setDiscarding(false)} />
-            <SheetButton testID="paste-discard" label="Discard" tone="destructive" onPress={onClose} />
+            <SheetButton testID="paste-keep" label={KEEP_LABEL} tone="primary" onPress={() => setDiscarding(false)} />
+            <SheetButton testID="paste-discard" label={DISCARD_LABEL} tone="destructive" onPress={onClose} />
           </Buttons>
         </>
       ) : (
         <Buttons>
-          <SheetButton testID="paste-save" label="Save" tone="primary" disabled={text.trim() === ""} onPress={() => (dirty ? apply((draft) => savePaste(draft, paste.id, text)) : onClose())} />
-          <SheetButton testID="paste-cancel" label="Cancel" onPress={close} />
-          <SheetButton testID="paste-insert" label="Insert as text" onPress={() => apply((draft) => replaceChip(draft, paste.id, text))} />
-          <SheetButton testID="paste-remove" label="Remove" tone="destructive" onPress={() => apply((draft) => replaceChip(draft, paste.id, ""))} />
+          <SheetButton testID="paste-save" label={SAVE_LABEL} tone="primary" disabled={text.trim() === ""} onPress={() => (dirty ? apply((draft) => savePaste(draft, chip, text)) : onClose())} />
+          <SheetButton testID="paste-cancel" label={CANCEL_LABEL} onPress={close} />
+          <SheetButton testID="paste-insert" label={INSERT_LABEL} onPress={() => apply((draft) => replaceChip(draft, chip, text))} />
+          <SheetButton testID="paste-remove" label={REMOVE_LABEL} tone="destructive" onPress={() => apply((draft) => replaceChip(draft, chip, ""))} />
         </Buttons>
       )}
     </BottomSheet>
