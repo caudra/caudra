@@ -319,6 +319,9 @@ function structured(draft: Draft, notification: StructuredNotification) {
       put(draft, { type: "notice", key: `guidance:${event.task_id}:${event.id}`, text: guidanceQueuedText(label) })
       return
     }
+    case "notice":
+      put(draft, { type: "notice", key: `notice:${event.slot ?? notification.eventId}`, text: event.text, tone: event.tone, observation: event.observation })
+      return
   }
 }
 

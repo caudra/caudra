@@ -92,6 +92,34 @@ function chunk(messageId: string, text: string): ChatEvent {
   return { type: "update", update }
 }
 
+test("live observations deduplicate by event ID, not by text; the raw injection adds no row", () => {
+  const text = "Peer report\nThe task is ready."
+  const envelope = { sessionId: SESSION, runId: 7, eventId: "first" }
+  const event = { type: "notice", kind: "injected", tone: "info", text, observation: true } as const
+  const first = { type: "structured", notification: { ...envelope, event } } as const
+  const chat = reduce(emptySession(SESSION, DIR), [
+    { type: "turn-started", promptId: PROMPT },
+    { type: "structured", notification: { ...envelope, event: { type: "injected", text } } },
+    first, first,
+    { type: "structured", notification: { ...envelope, eventId: "second", event } },
+  ])
+  const row = { type: "notice", text, tone: "info", observation: true } as const
+  expect(itemsOf(chat)).toEqual([{ ...row, key: "notice:first" }, { ...row, key: "notice:second" }])
+})
+
+test("history interleaves notices with messages and updates a slot without moving it", () => {
+  const event = { type: "notice", kind: "goal_stalled", tone: "warning", text: "Waiting", slot: "stall" } as const
+  const first = { sessionId: SESSION, runId: null, eventId: "first", event }
+  const next = { ...first, eventId: "next", event: { ...event, text: "Still waiting" } }
+  const chat = reduce(emptySession(SESSION, DIR), [
+    chunk("before", "Before"), { type: "structured", notification: first },
+    chunk("after", "After"), { type: "structured", notification: next },
+  ])
+  expect(itemsOf(chat).map((row) => row.key)).toEqual(["agent:before", "notice:stall", "agent:after"])
+  expect(chat.entities["notice:stall"]).toMatchObject({ type: "notice", tone: "warning", text: next.event.text })
+  expect(chat.entities["notice:stall"]).not.toHaveProperty("ended")
+})
+
 test("chunks of one message join, and another message starts its own", () => {
   const session = reduce(emptySession(SESSION, DIR), [chunk("m1", "Hel"), chunk("m1", "lo"), chunk("m2", "Bye")])
 

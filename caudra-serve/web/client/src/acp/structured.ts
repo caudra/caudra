@@ -214,6 +214,10 @@ export const structuredEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("compacting") }), z.strictObject({ type: z.literal("compaction_done") }), z.strictObject({ type: z.literal("queue_drained") }),
   queueItem.extend({ type: z.literal("queue_item_consumed") }), z.strictObject({ type: z.literal("queue_batch_consumed"), items: z.array(queueItem) }),
   z.strictObject({ type: z.literal("task_guidance_queued"), task_id: z.string(), id: count, text: z.string(), interrupt: z.boolean(), superseded: count.nullable() }),
+  z.strictObject({
+    type: z.literal("notice"), kind: z.string(), tone: z.enum(["info", "success", "warning", "error", "autopilot"]),
+    text: z.string(), observation: z.boolean().optional(), slot: z.string().optional(),
+  }),
   z.strictObject({ type: z.literal("task_transcript_saved"), taskId: z.string(), invocationId: z.string(), messages: count, snapshotId: z.string().nullable().optional(), rewritten: z.boolean().optional() }),
   z.strictObject({ type: z.literal("stream_reset"), messageId: z.string() }),
   z.strictObject({

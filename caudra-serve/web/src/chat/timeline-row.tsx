@@ -1,4 +1,4 @@
-import { CircleAlertIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon } from "lucide-react"
+import { BotIcon, CircleAlertIcon, CircleCheckIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon, TriangleAlertIcon } from "lucide-react"
 import { memo, useContext, useState } from "react"
 
 import type { TaskReport } from "@/acp/tasks"
@@ -6,7 +6,7 @@ import { attend } from "#web/chat/attention"
 import { brief } from "@/chat/budget"
 import { isOpen } from "@/chat/calls"
 import { ChildFrame, COMPACT_LINK, Facts } from "#web/chat/children/delegation-card"
-import { observationParts } from "#web/chat/children/observation"
+import { observationParts } from "@/chat/observation"
 import { VendorCard } from "#web/chat/children/vendor/card"
 import { projected } from "@/chat/children/vendor/ids"
 import { toolKey } from "@/chat/draft"
@@ -44,6 +44,7 @@ export const ANSWER_ASK = "Answer"
 export const ASK_CLOSED = "Closed"
 export const BACKGROUND_TASK = "Background task"
 const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
+const NOTICE_ICONS = { info: InfoIcon, success: CircleCheckIcon, warning: TriangleAlertIcon, error: CircleAlertIcon, autopilot: BotIcon }
 /** The state a background task reports before it says one. */
 const RUNNING_TASK = "running"
 const TASK_EXECUTIONS: Readonly<Record<string, Execution>> = {
@@ -100,14 +101,12 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
   return item?.type === "message" ? <Thinking item={item} /> : null
 })
 
-/** A turn's error in full contrast, a stop said plainly, anything else
- * quietly. Never a live region: the turn announcer says a failure once, and
- * a row drawn again or replayed must not say it again. */
+/** Not a live region: the turn announcer says a failure once, not again on replay. */
 export function NoticeRow({ item }: { item: NoticeItem }) {
-  if (item.observation) return <ObservationRow text={item.text} />
-  const Icon = item.ended === "error" ? CircleAlertIcon : item.ended === "stopped" ? SquareIcon : InfoIcon
+  if (item.observation) return <ObservationRow item={item} />
+  const Icon = item.ended === "stopped" ? SquareIcon : NOTICE_ICONS[item.ended ?? item.tone ?? "info"]
   return (
-    <p className="chat-notice" data-testid="notice" data-ended={item.ended}>
+    <p className="chat-notice" data-testid="notice" data-ended={item.ended} data-tone={item.tone}>
       <Icon aria-hidden />
       <span className="min-w-0 flex-1 whitespace-pre-wrap">{item.text}</span>
       <DecisionChips decisions={item.decisions} />
@@ -115,13 +114,13 @@ export function NoticeRow({ item }: { item: NoticeItem }) {
   )
 }
 
-/** What a child's model was shown: a line that opens to the whole of it. */
-function ObservationRow({ text }: { text: string }) {
-  const { title, body } = observationParts(text)
+function ObservationRow({ item }: { item: NoticeItem }) {
+  const { title, body } = observationParts(item.text)
+  const Icon = item.tone && item.tone !== "info" ? NOTICE_ICONS[item.tone] : EyeIcon
   return (
-    <details className="chat-notice chat-observation" data-testid="notice" data-observation>
+    <details className="chat-notice chat-observation" data-testid="notice" data-observation data-tone={item.tone}>
       <summary>
-        <EyeIcon aria-hidden />
+        <Icon aria-hidden />
         <span className="min-w-0 flex-1 truncate">{title}</span>
       </summary>
       {body && <p className="whitespace-pre-wrap break-words">{body}</p>}
