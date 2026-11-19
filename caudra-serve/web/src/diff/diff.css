@@ -35,6 +35,8 @@
   --dv-text: #e1e4e8;
 }
 .dv-side { min-width: 0; overflow: hidden; }
+/* The diff keeps its own scroll anchor, see anchor.ts. */
+.dv .dv-body { overflow-anchor: none; }
 .dv .dv-minimap { position: relative; flex: none; }
 .dv .cm-editor { height: auto; }
 .dv .cm-editor .cm-scroller { overflow-x: auto; overflow-y: hidden; }

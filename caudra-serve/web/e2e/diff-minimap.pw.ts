@@ -58,7 +58,7 @@ test("diffs show a minimap that scrolls them, in both layouts, behind the editor
   })
   await page.goto(`${session}?diff=${FILE}`)
   const diff = page.getByRole("region", { name: `Diff for ${FILE}`, exact: true }).filter({ visible: true })
-  await expect(diff).toContainText("added line 1 of")
+  await expect(diff).toContainText(LINES[REMOVED.from])
   const minimap = diff.locator(".cm-minimap")
   if (info.project.name !== "desktop") {
     await expect(minimap).not.toBeVisible()

@@ -21,9 +21,10 @@ const WIDTH_SAMPLE = "0123456789abcdefghijklmnopqrstuvwxyz"
 export type LineWidgetSpec = { key: string; side: Side; line: number }
 
 /** The heights a diff's widgets estimate, read from the editor's style rather than from
- * CodeMirror, which has not measured anything when a new editor is first painted. `columns`,
- * where lines wrap, is how many characters fit on a row. */
-export type Metrics = { lineHeight: number; separator: number; columns: number | null }
+ * CodeMirror, which has not measured anything when a new editor is first painted. A fold is a
+ * button, which touch layouts draw at least as tall as a touch target. `columns`, where lines
+ * wrap, is how many characters fit on a row. */
+export type Metrics = { lineHeight: number; separator: number; fold: number; columns: number | null }
 
 export function metrics(view: EditorView, wrap: boolean): Metrics {
   const style = getComputedStyle(view.contentDOM)
@@ -36,9 +37,14 @@ export function metrics(view: EditorView, wrap: boolean): Metrics {
       charWidth = context.measureText(WIDTH_SAMPLE).width / WIDTH_SAMPLE.length || charWidth
     }
   }
+  const probe = view.dom.appendChild(element("button", "dv-fold", ""))
+  const touchTarget = parseFloat(getComputedStyle(probe).minHeight) || 0
+  probe.remove()
+  const separator = rem * SEPARATOR_REM
   return {
     lineHeight: parseFloat(style.lineHeight) || view.defaultLineHeight,
-    separator: rem * SEPARATOR_REM,
+    separator,
+    fold: Math.max(separator, touchTarget),
     columns: wrap ? Math.max(1, Math.floor(view.contentDOM.clientWidth / charWidth)) : null,
   }
 }
@@ -385,7 +391,7 @@ function sideRanges({ side, doc, model, layout, actions, metrics, widgets = [] }
   }
   for (const link of model.links[side]) if (link.line <= doc.lines) ranges.push(Decoration.widget({ widget: new LinkWidget(link, handlers), side: 1 }).range(doc.line(link.line).to))
   for (const fold of layout.folds) {
-    const widget = new FoldWidget(fold.key, fold.label, handlers, metrics.separator)
+    const widget = new FoldWidget(fold.key, fold.label, handlers, metrics.fold)
     ranges.push(fold.start < fold.end && fold.start <= doc.lines
       ? Decoration.replace({ widget, block: true }).range(doc.line(fold.start).from, doc.line(Math.min(fold.end - 1, doc.lines)).to)
       : blockBefore(doc, fold.start, widget, DELETED_SIDE))
