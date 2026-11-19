@@ -146,14 +146,14 @@ Each trigger is an object with a `kind`. Durations are strings such as `"30s"`, 
 
 ### Messaging
 
-Sessions on this machine reach each other by messaging name, such as `@worker-1`, by topic, such as `swarm.status`, and by broadcast. A consumer group turns each message on its topics into one work item for one of its members. Messaging triggers and capabilities need cross-session messaging, which only the user can turn on, in the global `caudra.toml`, followed by a restart:
+Sessions on this machine reach each other by messaging name, such as `@worker-1`, by topic, such as `swarm.status`, and by broadcast. A consumer group turns each message on its topics into one work item for one of its members. Messaging triggers and capabilities need agent messaging, which only the user can turn on, in the global `caudra.toml`, followed by a restart:
 
 ```toml
 [experimental]
-cross_session_messaging = true
+agent_messaging = true
 ```
 
-Without it, `list` shows a script with a `message_received` or `work_finished` trigger, or with `meta.messaging`, as invalid: `needs experimental.cross_session_messaging`.
+Without it, `list` shows a script with a `message_received` or `work_finished` trigger, or with `meta.messaging`, as invalid: `needs experimental.agent_messaging`.
 
 `meta.messaging` declares what the body may send. A call outside it stops the firing.
 
@@ -276,7 +276,7 @@ Every event has these fields:
 In `session`:
 
 - `title` is untrusted.
-- `name` is the session's messaging name, such as `"@builder"`, which other sessions use to reach it, or `null` when cross-session messaging is off.
+- `name` is the session's messaging name, such as `"@builder"`, which other sessions use to reach it, or `null` when agent messaging is off.
 - `mode` is the session's mode, such as `"build"`.
 - `status` is `"working"`, `"needs_input"`, or `"idle"`, as other sessions see it: a message held for review counts as `"needs_input"`, and a ready plan does not. `status_since` is when it began, in unix seconds.
 - `goal` is `{ condition, evaluations }` while a goal is active, and `null` otherwise.
@@ -739,7 +739,7 @@ The body is ordinary TypeScript on a sandboxed JavaScript runtime. These are the
 
    `--automation NAME=@goals.json` reads the args from a file, and a bare `--automation NAME` arms with the defaults. Repeat the flag to arm more automations, naming each once.
 
-   A messaging script also needs cross-session messaging, which only the user can turn on, and a session with the name, topics, and groups its triggers expect. Give that launch line too, such as `caudra --name worker-1 --group swarm-tasks --automation status-beacon`.
+   A messaging script also needs agent messaging, which only the user can turn on, and a session with the name, topics, and groups its triggers expect. Give that launch line too, such as `caudra --name worker-1 --group swarm-tasks --automation status-beacon`.
 
    A workflow script also needs `experimental.workflows`, which only the user can turn on. Every workflow in `meta.workflows` must exist, and the user must approve a project workflow in `/workflows`. Name those workflows in the answer.
 5. Debug with `await automation.history()`. It lists this session's newest firings with their status, only one automation's when you pass `name`. Pass `fire_id` to see one firing's event and its actions, log lines included. A skipped firing shows its reason, and a failed one shows its error. When you fix a script that has already fired, add to the hand-over that the user can press `r` on one of its finished firings in `/automations` to replay that event against the edited file, a dry run that performs nothing.
@@ -748,7 +748,7 @@ The body is ordinary TypeScript on a sandboxed JavaScript runtime. These are the
 
 ## 12. Complete examples
 
-Each example below validates, and the test suite replays it against scripted events. The last six, from `ci-watch` on, are for sessions with cross-session messaging turned on. `nightly-review` needs workflows turned on, and `research-desk`, the last, needs both messaging and workflows.
+Each example below validates, and the test suite replays it against scripted events. The last six, from `ci-watch` on, are for sessions with agent messaging turned on. `nightly-review` needs workflows turned on, and `research-desk`, the last, needs both messaging and workflows.
 
 ### follow-up
 
@@ -1104,7 +1104,7 @@ if (event.trigger === "message_received") {
 state.requests = requests;
 ```
 
-The trigger consumes every direct message. A message from a script, which has no reply target, and any message that does not start with `research:` go back to the model through `release()`. A request starts a `deep-research` run with the rest of the text as its `query`, and `state.requests` maps the run's `run_id` to the sender and the request's `message_id`. The acknowledgement may fail, for example when the sender has left, so the script catches it and logs it: an uncaught failure would discard the record of a run that is already going. When the run finishes, the script sends the report to the sender as an answer to the request and removes the entry, so runs it did not start, and later finishes of the same run, send nothing. To report a resumed run's later finish too, remove the entry only on the status you treat as final, as section 8 explains. The untrusted report reaches `send()`, which accepts it. The query is peer text, and it loses its untrusted mark as a workflow arg, so `deep-research` must treat `query` as data and frame it for its agents, as section 7 explains. The script needs cross-session messaging and workflows turned on.
+The trigger consumes every direct message. A message from a script, which has no reply target, and any message that does not start with `research:` go back to the model through `release()`. A request starts a `deep-research` run with the rest of the text as its `query`, and `state.requests` maps the run's `run_id` to the sender and the request's `message_id`. The acknowledgement may fail, for example when the sender has left, so the script catches it and logs it: an uncaught failure would discard the record of a run that is already going. When the run finishes, the script sends the report to the sender as an answer to the request and removes the entry, so runs it did not start, and later finishes of the same run, send nothing. To report a resumed run's later finish too, remove the entry only on the status you treat as final, as section 8 explains. The untrusted report reaches `send()`, which accepts it. The query is peer text, and it loses its untrusted mark as a workflow arg, so `deep-research` must treat `query` as data and frame it for its agents, as section 7 explains. The script needs agent messaging and workflows turned on.
 
 ## 13. Common mistakes
 
@@ -1142,7 +1142,7 @@ The trigger consumes every direct message. A message from a script, which has no
 | `http() may read only the variables in meta.secrets, not GITHUB_TOKEN` | a variable in `url_env`, `bearer_env`, or `secret_headers` that the header does not declare | Add it to `meta.secrets`. |
 | `http` fails with `refused`: `GITHUB_TOKEN is unset or empty` | the user has not set the variable | Tell the user to set it in their environment or the global `.env` file. |
 | `http` answers 301, 302, 307, or 308 instead of the page | a redirect to another origin, which Caudra does not follow | Request the final URL directly and declare its origin in `meta.network`. |
-| `needs experimental.cross_session_messaging`, in `list` | a messaging trigger or `meta.messaging` while cross-session messaging is off | Ask the user to set `[experimental] cross_session_messaging = true` in the global `caudra.toml` and restart. |
+| `needs experimental.agent_messaging`, in `list` | a messaging trigger or `meta.messaging` while agent messaging is off | Ask the user to set `[experimental] agent_messaging = true` in the global `caudra.toml` and restart. |
 | `meta.triggers[0].consume: needs admissions: ["queued"]` | a consuming trigger that takes held messages | Keep the default `admissions: ["queued"]`. A held message waits for the user's review and cannot be consumed. |
 | `reply() needs messaging.reply: true in the header` | `reply()` without the capability | Add `messaging: { reply: true }`. |
 | `reply() and release() need a consumed message` | `reply()` or `release()` on another trigger's event, or on a message the trigger did not consume | Set `consume: true`, and call them only when `event.consumed` is `true`. |
@@ -1182,5 +1182,5 @@ The trigger consumes every direct message. A message from a script, which has no
 - Every `skip` has a reason that will make sense in `history`.
 - `validate` passed, and the directory came from `list`.
 - The answer says what was armed and with which args. If it was left disarmed, give the exact `/automations arm` or `--automation` line, args included, and note any project trust still needed.
-- For a messaging script, the answer also says that cross-session messaging must be on, and gives the launch line with the session's name, topics, and groups.
+- For a messaging script, the answer also says that agent messaging must be on, and gives the launch line with the session's name, topics, and groups.
 - For a workflow script, the answer also says that workflows must be on, and names the workflows it starts or watches.

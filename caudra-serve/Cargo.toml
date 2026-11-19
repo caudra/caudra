@@ -30,6 +30,7 @@ base64 = { workspace = true }
 betlang = { workspace = true }
 crossterm = { workspace = true }
 flate2 = { workspace = true }
+flume = { workspace = true }
 futures-lite = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 getrandom = { workspace = true }

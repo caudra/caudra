@@ -1,4 +1,4 @@
-import { CircleAlertIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon } from "lucide-react"
+import { BotIcon, CircleAlertIcon, CircleCheckIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon, TriangleAlertIcon } from "lucide-react"
 import { memo, useContext, useState } from "react"
 
 import type { TaskReport } from "@/acp/tasks"
@@ -6,7 +6,7 @@ import { attend } from "#web/chat/attention"
 import { brief } from "@/chat/budget"
 import { isOpen } from "@/chat/calls"
 import { ChildFrame, COMPACT_LINK, Facts } from "#web/chat/children/delegation-card"
-import { observationParts } from "#web/chat/children/observation"
+import { observationParts } from "@/chat/observation"
 import { VendorCard } from "#web/chat/children/vendor/card"
 import { projected } from "@/chat/children/vendor/ids"
 import { toolKey } from "@/chat/draft"
@@ -18,6 +18,7 @@ import { ReviewCard } from "#web/chat/review-card"
 import { messageDetails } from "#web/chat/message-details"
 import { useRowDetailsKey } from "#web/chat/row-details"
 import { ChatRowMenu } from "#web/chat/row-menu"
+import { COPY_SKIP } from "#web/chat/selection-markdown"
 import { Thinking } from "#web/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
 import { BoundedText } from "#web/chat/show-more"
@@ -37,12 +38,14 @@ import { MediaRow } from "#web/media/row"
 import { mediaKey } from "@/media/model"
 import { PromptAttribution } from "#web/composer/prompt-actions"
 import { TaskLink } from "#web/orchestration/task-link"
+import { CommissionCard } from "#web/watch/commission-card"
 import "#web/chat/turn/turn.css"
 
 export const ANSWER_ASK = "Answer"
 export const ASK_CLOSED = "Closed"
 export const BACKGROUND_TASK = "Background task"
 const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
+const NOTICE_ICONS = { info: InfoIcon, success: CircleCheckIcon, warning: TriangleAlertIcon, error: CircleAlertIcon, autopilot: BotIcon }
 /** The state a background task reports before it says one. */
 const RUNNING_TASK = "running"
 const TASK_EXECUTIONS: Readonly<Record<string, Execution>> = {
@@ -76,6 +79,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
   const decisions = useTranscript((shown) => messageOf(shown, id)?.decisions)
   const model = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.model))
   const thinking = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.thinking))
+  const commission = useTranscript((shown) => (prompt ? messageOf(shown, id)?.commission : undefined))
   const details = messageDetails({ model, thinking })
   const detailsKey = useRowDetailsKey(details, true)
   return (
@@ -89,6 +93,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
       {prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
       <MessageText id={id} />
       {media?.map((item) => <MediaRow key={mediaKey(item)} item={item} />)}
+      {commission && <CommissionCard id={commission} />}
       <DecisionChips decisions={decisions} />
     </article>
   )
@@ -99,14 +104,12 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
   return item?.type === "message" ? <Thinking item={item} /> : null
 })
 
-/** A turn's error in full contrast, a stop said plainly, anything else
- * quietly. Never a live region: the turn announcer says a failure once, and
- * a row drawn again or replayed must not say it again. */
+/** Not a live region: the turn announcer says a failure once, not again on replay. */
 export function NoticeRow({ item }: { item: NoticeItem }) {
-  if (item.observation) return <ObservationRow text={item.text} />
-  const Icon = item.ended === "error" ? CircleAlertIcon : item.ended === "stopped" ? SquareIcon : InfoIcon
+  if (item.observation) return <ObservationRow item={item} />
+  const Icon = item.ended === "stopped" ? SquareIcon : NOTICE_ICONS[item.ended ?? item.tone ?? "info"]
   return (
-    <p className="chat-notice" data-testid="notice" data-ended={item.ended}>
+    <p className="chat-notice" data-testid="notice" data-ended={item.ended} data-tone={item.tone}>
       <Icon aria-hidden />
       <span className="min-w-0 flex-1 whitespace-pre-wrap">{item.text}</span>
       <DecisionChips decisions={item.decisions} />
@@ -114,13 +117,13 @@ export function NoticeRow({ item }: { item: NoticeItem }) {
   )
 }
 
-/** What a child's model was shown: a line that opens to the whole of it. */
-function ObservationRow({ text }: { text: string }) {
-  const { title, body } = observationParts(text)
+function ObservationRow({ item }: { item: NoticeItem }) {
+  const { title, body } = observationParts(item.text)
+  const Icon = item.tone && item.tone !== "info" ? NOTICE_ICONS[item.tone] : EyeIcon
   return (
-    <details className="chat-notice chat-observation" data-testid="notice" data-observation>
+    <details className="chat-notice chat-observation" data-testid="notice" data-observation data-tone={item.tone}>
       <summary>
-        <EyeIcon aria-hidden />
+        <Icon aria-hidden />
         <span className="min-w-0 flex-1 truncate">{title}</span>
       </summary>
       {body && <p className="whitespace-pre-wrap break-words">{body}</p>}
@@ -193,7 +196,7 @@ function BackgroundTaskRow({ task }: { task: TaskReport }) {
       </>
     }>
       {task.command && <CodeBlock text={task.command} language={COMMAND_LANGUAGE} />}
-      {task.output && <BoundedText text={task.output} className="tool-tail" />}
+      {task.output && <BoundedText text={task.output} className="tool-tail" live={isOpen(execution)} />}
       <Facts
         facts={[
           task.command ? task.taskId : undefined,
@@ -203,7 +206,7 @@ function BackgroundTaskRow({ task }: { task: TaskReport }) {
         ]}
       />
       <ChildControls id={task.taskId} kind="task" active={isOpen(execution)} />
-      <div className="delegation-actions">
+      <div className="delegation-actions" {...{ [COPY_SKIP]: true }}>
         <TaskLink taskId={task.taskId} className={COMPACT_LINK} />
       </div>
     </ChildFrame>

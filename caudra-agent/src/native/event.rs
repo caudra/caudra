@@ -8,6 +8,7 @@ use caudra_providers::{
     AutomationEventOrigin, AutopilotOrigin, Billing, DocumentSource, ImageSource,
     PeerMessageOrigin, TaskEventOrigin, TokenUsage,
 };
+use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::MessageId;
 use caudra_storage::sessions::{StoredSubagentTaskSpec, UnrecordedCall};
@@ -353,6 +354,7 @@ pub enum WireEvent {
         cache: u32,
     },
     Workflow(Box<WorkflowEvent>),
+    CommissionSpan(Box<CommissionSpan>),
 }
 
 impl WireEvent {
@@ -361,7 +363,8 @@ impl WireEvent {
     /// decides are optional, and the two that say where an early call ended
     /// up: a reader without them draws the call as it did before they existed.
     /// Older frontends also omit the child-session user-message stream, and the news that a
-    /// host changed the queue, which its next listing shows anyway.
+    /// host changed the queue, which its next listing shows anyway, and the markers that scope
+    /// a commission's live view.
     pub fn is_optional(&self) -> bool {
         matches!(
             self,
@@ -373,6 +376,7 @@ impl WireEvent {
                 | Self::ToolAbandoned { .. }
                 | Self::ChildUserMessage { .. }
                 | Self::QueueChanged { .. }
+                | Self::CommissionSpan(_)
         )
     }
 }
@@ -1024,6 +1028,7 @@ impl Project for AgentEvent {
                 cache: *cache,
             },
             Self::Workflow(event) => WireEvent::Workflow(event.clone()),
+            Self::CommissionSpan(span) => WireEvent::CommissionSpan(span.clone()),
         }
     }
 }
@@ -1462,6 +1467,7 @@ impl FromWire for AgentEvent {
                 cache,
             },
             WireEvent::Workflow(event) => Self::Workflow(FromWire::from_wire(event)?),
+            WireEvent::CommissionSpan(span) => Self::CommissionSpan(span),
         })
     }
 }
@@ -1506,7 +1512,8 @@ pub(crate) mod tests {
         ToolAccounting, ToolDoneEvent, ToolOutput, ToolOutputLimits, ToolStartEvent,
         TurnCompleteEvent,
     };
-    use caudra_storage::id::{ControllerId, ItemId, SessionId};
+    use caudra_storage::commission_spans::SpanKind;
+    use caudra_storage::id::{CommissionId, ControllerId, ItemId, SessionId};
 
     pub(crate) const FRAME_SEQUENCE: u64 = 42;
     pub(crate) const FRAME_EPOCH: u64 = 3;
@@ -2206,6 +2213,13 @@ pub(crate) mod tests {
                 at: 2,
                 message: TEXT.to_owned(),
             })),
+            AgentEvent::CommissionSpan(Box::new(CommissionSpan {
+                anchor: ItemId::generate(),
+                commission: CommissionId::generate(),
+                attempt: 1,
+                kind: SpanKind::Claim,
+                at_ms: 2,
+            })),
         ]
     }
 
@@ -2524,6 +2538,7 @@ pub(crate) mod tests {
                 "cache_hit_samples",
                 "cache_warm_episode",
                 "child_user_message",
+                "commission_span",
                 "prompt_progress",
                 "queue_changed",
                 "token_calibration",

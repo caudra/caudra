@@ -162,7 +162,7 @@ mirrored! {
     ArmOrigin = AutomationOrigin { Cli, Profile, Manual, Always, Sdk }
     TriggerKind = AutomationTrigger {
         Armed, Idle, NeedsInput, GoalFinished, MessageReceived, WorkFinished, WorkflowFinished,
-        Schedule,
+        Schedule, CommissionFinished,
     }
     FiringStatus = AutomationFiringStatus {
         Queued, Deferred, Running, Completed, Skipped, Released, Failed, RateLimited, Cancelled,

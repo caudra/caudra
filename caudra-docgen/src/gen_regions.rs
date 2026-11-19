@@ -25,7 +25,7 @@ const EXAMPLES_DIR: &str = "../caudra-automation/tests/examples";
 const EXAMPLE_EXTENSION: &str = "ts";
 /// Every example in [`EXAMPLES_DIR`], in teaching order: one session first,
 /// then unattended sessions and other services, then a swarm.
-const AUTOMATION_EXAMPLES: [&str; 18] = [
+const AUTOMATION_EXAMPLES: [&str; 19] = [
     "follow-up",
     "retry-overload",
     "keep-going",
@@ -42,6 +42,7 @@ const AUTOMATION_EXAMPLES: [&str; 18] = [
     "status-desk",
     "work-nudge",
     "task-tracker",
+    "commission-watch",
     "ci-triage",
     "research-desk",
 ];
@@ -467,7 +468,7 @@ await start_workflow("review-changes", { scope: "main" });
         let expected = format!(
             "### {NUDGE}\n\nAsk for the tests when a turn ends.\n\n```ts\n{NUDGE_SOURCE}\n```\n\n\
              ### {DESK}\n\nHand review requests to a workflow.\n\n\
-             Needs `experimental.cross_session_messaging` and `experimental.workflows`.\n\n\
+             Needs `experimental.agent_messaging` and `experimental.workflows`.\n\n\
              ```ts\n{}\n```\n\n",
             DESK_SOURCE.trim_end()
         );

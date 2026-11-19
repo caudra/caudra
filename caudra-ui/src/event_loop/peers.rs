@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use caudra_agent::peers::setup::{Screening, SetupFacts, SetupLine, check};
 use caudra_agent::peers::{
     AssignedWork, ChannelPage, ChannelSummary, HeldReview, HistoryVersion, MAX_HISTORY_PAGE,
     ManagedWork, PeerDecision, PeerDecisionResult, PeerDescriptor, PeerHost, PeerReviewToken,
@@ -53,7 +54,7 @@ use crate::components::peer_manager::{
 use crate::components::{Action, DisplayMessage, DisplayRole, ExitRequest, Status};
 use crate::repaint::Dirty;
 
-const UNAVAILABLE: &str = "Cross-session messaging is unavailable for this runtime";
+const UNAVAILABLE: &str = "Agent messaging is unavailable for this runtime";
 const REVIEW_REQUIRED: &str =
     "Message review expired or was not opened; run /messages and open that message's review";
 const MESSAGES_HELP: &str = "Usage: /messages [help | approve ID | reject ID | inbound auto|accept|hold|refuse]\nRun /messages to open the Held messages view. Enter opens one message's review before approval or rejection. Approval accepts that message, not its requested tool actions, and can start a billable model turn. Inbound policy applies to this session and cannot relax project restrictions. Pending messages are live-only and expire when the runtime closes.";
@@ -85,8 +86,7 @@ pub(super) const INBOUND_SET: &str = "Inbound peer policy for this session:";
 const SKIPS: &str = "skips ";
 const SKIPPED_HELD: &str = "under the inbound policy";
 const SKIPPED_SCRIPTS: &str = "from scripts";
-const SKIPPED_COHORT: &str = "from sessions in another workspace or mode";
-const AUTO_SKIPS_WORK: &str = "Inbound auto takes consumer-group work only from sessions in this workspace with the same Plan or Build mode and Ask permissions, so work from scripts and other sessions waits for a member under accept. Run /messages inbound accept to take it here";
+const AUTO_SKIPS_WORK: &str = "Inbound auto takes consumer-group work only from agent sessions, so work from scripts waits for a member under accept. Run /messages inbound accept to take it here";
 const HELD_SKIPS_WORK: &str = "Inbound hold and refuse take no consumer-group work, so it waits for other members. Run /messages inbound accept or auto to take it here";
 const RELEASE_WAITS: &str =
     "The web server asked to move this session to it. It closes here when the current turn ends.";
@@ -120,6 +120,7 @@ pub(super) struct PeerRegistration {
     asking: Vec<Asking>,
     held_count: usize,
     discovery: Option<Load<u64, Vec<PeerSummary>>>,
+    setup: Option<Load<u64, Vec<SetupLine>>>,
     history: HistoryLoads,
     work_facts: WorkFacts,
     online: OnlineSessions,
@@ -233,6 +234,7 @@ impl PeerRegistration {
             asking: Vec::new(),
             held_count: 0,
             discovery: None,
+            setup: None,
             history: HistoryLoads::default(),
             work_facts: WorkFacts::default(),
             online: OnlineSessions::default(),
@@ -266,12 +268,50 @@ impl PeerRegistration {
         true
     }
 
+    /// Runs the messaging setup check on where this session's mail goes,
+    /// with the rest of the facts `app` knows.
+    fn check_setup(&mut self, generation: u64, app: &App) {
+        let Some(reaching) = self.session.hub_reach() else {
+            self.setup = None;
+            return;
+        };
+        let screening = app.permissions.decisions().map(|decisions| {
+            let config = decisions.config();
+            Screening {
+                engine: config
+                    .endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.name.clone()),
+                mode: config.features.content_screening.clone(),
+            }
+        });
+        let (messaging, serve) = (
+            app.features.enabled(Feature::AgentMessaging),
+            app.features.enabled(Feature::Serve),
+        );
+        self.setup = Some(Load::start(generation, async move {
+            let facts = SetupFacts {
+                messaging,
+                serve,
+                mail_service: None,
+                hub: reaching.await,
+                screening,
+                push: None,
+            };
+            Ok(check(&facts))
+        }));
+    }
+
     fn sync_manager(&mut self, app: &mut App) -> Dirty {
         let manager = &mut app.peer_manager;
         let generation = manager.is_open().then(|| manager.generation());
         let mut dirty = Dirty::NO;
         if let Some((_, result)) = poll_load(&mut self.discovery, generation.as_ref()) {
             manager.set_sessions(result);
+            dirty = Dirty::YES;
+        }
+        if let Some((_, result)) = poll_load(&mut self.setup, generation.as_ref()) {
+            manager.set_setup(result);
             dirty = Dirty::YES;
         }
         if generation.is_some() {
@@ -682,9 +722,8 @@ impl SessionRuntime {
             .push(DisplayMessage::new(DisplayRole::Notice, text));
     }
 
-    /// Tells the other processes of this user what the session does, under
-    /// its current id: a new id lists anew, so a session left behind is no
-    /// longer listed.
+    /// Tells the peer host what the session does, under its current id: a
+    /// new id lists anew, so a session left behind is no longer listed.
     fn report_presence(&mut self, host: &PeerHost) {
         if self.lease.is_private() || !lists_status(&self.app) {
             self.presence = None;
@@ -714,8 +753,7 @@ impl SessionRuntime {
             shells,
         );
         if let Some(presence) = &mut self.presence {
-            let session = &self.app.state.session;
-            presence.report(&session.title, Path::new(&session.cwd), status);
+            presence.report(status);
         }
     }
 
@@ -907,7 +945,7 @@ impl EventLoop<'_> {
     fn peer_command_ready(&mut self, index: usize) -> bool {
         if self.sessions[index]
             .app
-            .refuse_disabled(Feature::CrossSessionMessaging)
+            .refuse_disabled(Feature::AgentMessaging)
         {
             return false;
         }
@@ -953,9 +991,11 @@ impl EventLoop<'_> {
         if !runtime.app.peer_manager.is_open() {
             return;
         }
+        let generation = runtime.app.peer_manager.generation();
         if let Some(peer) = &mut runtime.peer
-            && peer.discover(runtime.app.peer_manager.generation())
+            && peer.discover(generation)
         {
+            peer.check_setup(generation, &runtime.app);
             runtime.app.peer_manager.start_discovery();
         }
     }
@@ -1019,7 +1059,7 @@ impl EventLoop<'_> {
     pub(super) fn peer_messages(&mut self, index: usize, args: &str) {
         if args.trim() == HELP_ARG {
             let runtime = &mut self.sessions[index];
-            if !runtime.app.refuse_disabled(Feature::CrossSessionMessaging) {
+            if !runtime.app.refuse_disabled(Feature::AgentMessaging) {
                 runtime.peer_notice(MESSAGES_HELP.into());
             }
             return;
@@ -1066,7 +1106,7 @@ impl EventLoop<'_> {
     pub(super) fn peer_topics(&mut self, index: usize, args: &str) {
         if args.trim() == HELP_ARG {
             let runtime = &mut self.sessions[index];
-            if !runtime.app.refuse_disabled(Feature::CrossSessionMessaging) {
+            if !runtime.app.refuse_disabled(Feature::AgentMessaging) {
                 runtime.peer_notice(TOPICS_HELP.into());
             }
             return;
@@ -1121,7 +1161,7 @@ impl EventLoop<'_> {
     pub(super) fn peer_groups(&mut self, index: usize, args: &str) {
         if args.trim() == HELP_ARG {
             let runtime = &mut self.sessions[index];
-            if !runtime.app.refuse_disabled(Feature::CrossSessionMessaging) {
+            if !runtime.app.refuse_disabled(Feature::AgentMessaging) {
                 runtime.peer_notice(GROUPS_HELP.into());
             }
             return;
@@ -1202,7 +1242,6 @@ fn skip_label(hold: &PolicyHold) -> &'static str {
     match hold {
         PolicyHold::Policy => SKIPPED_HELD,
         PolicyHold::Script => SKIPPED_SCRIPTS,
-        PolicyHold::Cohort => SKIPPED_COHORT,
     }
 }
 
@@ -2470,7 +2509,7 @@ mod tests {
     use super::{
         AUTO_SKIPS_WORK, BROADCASTS_OFF, BROADCASTS_ON, Departure, GROUP_PAUSED, HELD_SKIPS_WORK,
         JOINED, LOAD_STOPPED, Load, MEMBER_MARK, MEMBERS_LEGEND, MISSING_GROUPS, NO_GROUPS,
-        NO_OWNED_WORK, NO_TOPICS, NON_MEMBER_MARK, OWNED_WORK, RETRY_REPEATS, SKIPPED_COHORT,
+        NO_OWNED_WORK, NO_TOPICS, NON_MEMBER_MARK, OWNED_WORK, RETRY_REPEATS, SKIPPED_HELD,
         SKIPPED_SCRIPTS, SKIPS, SubscriptionRequest, TOPICS_LABEL, WORK_INDENT, departure,
         ensure_load, groups_overview, joined_notice, lists_status, managed_line, peer_blocked,
         poll_due, poll_load, subscription_request, subscriptions_summary,
@@ -2544,8 +2583,8 @@ mod tests {
             &words(&[GROUP, GONE_GROUP]),
             &[held_work()],
             &[
+                skipped(PolicyHold::Policy, 1),
                 skipped(PolicyHold::Script, 2),
-                skipped(PolicyHold::Cohort, 1),
             ],
             &InboundPolicy::Auto,
         );
@@ -2555,7 +2594,7 @@ mod tests {
         assert!(!lines[1].ends_with(GROUP_PAUSED));
         assert_eq!(
             lines[2],
-            format!("{WORK_INDENT}{SKIPS}2 {SKIPPED_SCRIPTS}, 1 {SKIPPED_COHORT}")
+            format!("{WORK_INDENT}{SKIPS}1 {SKIPPED_HELD}, 2 {SKIPPED_SCRIPTS}")
         );
         assert!(lines[3].starts_with(&format!("{NON_MEMBER_MARK}{OTHER_GROUP}")));
         assert!(lines[3].ends_with(GROUP_PAUSED));
@@ -2746,18 +2785,14 @@ mod tests {
 
     #[cfg(unix)]
     mod release {
-        use std::fs::{self, Permissions};
-        use std::os::unix::fs::PermissionsExt;
-        use std::path::Path;
-        use std::process;
+        use std::fs;
         use std::sync::Arc;
         use std::thread;
         use std::time::{Duration, Instant, SystemTime};
 
         use caudra_agent::peers::{
             PeerHost, PeerPresence, PeerStatus, RELEASE_LIMIT, RELEASE_TIMED_OUT,
-            RELEASE_UNSAVED_EDITS, ReleaseFailure, ReleaseRequest, ReleaseStep, ReleaseWhen,
-            UNKNOWN_SESSION, release_session_in,
+            RELEASE_UNSAVED_EDITS, ReleaseRequest, ReleaseStep, ReleaseWhen, UNKNOWN_SESSION,
         };
         use caudra_agent::session::control::ControlError;
         use caudra_providers::Message;
@@ -2767,8 +2802,7 @@ mod tests {
         use caudra_terminal_host::status::PaneState;
         use caudra_workbench::{Workbench, WorkbenchStyles};
         use flume::{Receiver, Sender, TryRecvError};
-        use smol::Task;
-        use tempfile::{Builder, TempDir};
+        use tempfile::TempDir;
         use test_case::test_case;
 
         use super::super::super::tests::{
@@ -2794,7 +2828,6 @@ mod tests {
         /// About as long as a commit took under disk load when a browser
         /// take-over failed, past the two seconds terminals once allowed.
         const SLOW_SAVE: Duration = Duration::from_secs(4);
-        const PRIVATE: u32 = 0o700;
         const NOT_HEARD: &str = "the terminal never heard the take-over";
         const CLOSE_UNFENCED: &str =
             "a tab closing for a take-over must refuse work as closed before its runtime stops";
@@ -2846,40 +2879,25 @@ mod tests {
         /// as the terminal hears it.
         struct TakeOver {
             request: ReleaseRequest,
-            _asker: Task<Result<Option<i64>, ReleaseFailure>>,
+            _answer: Answer,
             _presence: PeerPresence,
             _host: PeerHost,
-            _directory: TempDir,
         }
 
         fn take_over(runtime: &SessionRuntime, when: ReleaseWhen) -> TakeOver {
-            let directory = Builder::new()
-                .prefix("cr-")
-                .permissions(Permissions::from_mode(PRIVATE))
-                .tempdir_in(Path::new("/tmp").canonicalize().unwrap())
-                .unwrap();
-            let host = PeerHost::listed_in(directory.path().to_owned()).unwrap();
+            let host = PeerHost::listed().unwrap();
             let mut presence = host.show(runtime.id()).unwrap();
-            presence.report(
-                SAID,
-                directory.path(),
-                PeerStatus::new(PaneState::Idle, Vec::new(), Vec::new()),
-            );
+            presence.report(PeerStatus::new(PaneState::Idle, Vec::new(), Vec::new()));
             let releases = host.take_releases();
-            let asker = smol::spawn(release_session_in(
-                directory.path().to_owned(),
-                runtime.id(),
-                process::id(),
-                when,
-                WAIT,
-            ));
+            let (request, answer) =
+                ReleaseRequest::new(runtime.id(), when, SystemTime::now() + WAIT);
+            host.hand_release(request).unwrap();
             let request = releases.recv_timeout(WAIT).expect(NOT_HEARD);
             TakeOver {
                 request,
-                _asker: asker,
+                _answer: answer,
                 _presence: presence,
                 _host: host,
-                _directory: directory,
             }
         }
 
@@ -2887,7 +2905,7 @@ mod tests {
         /// waits on while the answer is held.
         fn asked(runtime: &SessionRuntime, when: ReleaseWhen) -> (Release, Answer) {
             let (request, answer) =
-                ReleaseRequest::asked(runtime.id(), when, SystemTime::now() + WAIT);
+                ReleaseRequest::new(runtime.id(), when, SystemTime::now() + WAIT);
             (Release::new(request), answer)
         }
 
@@ -3093,7 +3111,7 @@ mod tests {
             asked_at: SystemTime,
         ) -> (Release, Answer, Sender<()>) {
             let (request, answer) =
-                ReleaseRequest::asked(runtime.id(), ReleaseWhen::Now, asked_at + RELEASE_LIMIT);
+                ReleaseRequest::new(runtime.id(), ReleaseWhen::Now, asked_at + RELEASE_LIMIT);
             let resume = pause(&ctx.storage_writer);
             let (release, _) =
                 pending(runtime.advance_release_at(Release::new(request), None, false, asked_at));
@@ -4377,7 +4395,7 @@ mod tests {
 
         fn released(runtime: &mut SessionRuntime, _ctx: &SpawnCtx) -> Stored {
             let (request, _answer) =
-                ReleaseRequest::asked(runtime.id(), ReleaseWhen::Idle, SystemTime::now() + WAIT);
+                ReleaseRequest::new(runtime.id(), ReleaseWhen::Idle, SystemTime::now() + WAIT);
             let ReleaseProgress::Pending(release, _) =
                 runtime.advance_release(Release::new(request), None, false)
             else {

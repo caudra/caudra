@@ -2,20 +2,34 @@
 //! became of it for each recipient, and how far each session has caught up
 //! on every topic. One database serves every project, so retention is global.
 
+mod commissions;
 mod groups;
 
-pub(crate) use groups::SCHEMA as GROUP_SCHEMA;
+pub(crate) use commissions::TABLE as COMMISSIONS_TABLE;
+pub use commissions::{
+    Approval, Approved, Claimed, Commission, CommissionError, CommissionLive, CommissionNote,
+    CommissionPage, CommissionQuery, CommissionState, Commissions, DEADLINE_EXCEEDED,
+    GUIDANCE_EXHAUSTED, GUIDANCE_TOO_FAST, GUIDANCE_UNREAD, INTERRUPT_UNREAD, LONG_GUIDANCE,
+    LONG_REPORT, ListedCommission, MAX_COMMISSION_PAGE, MAX_EVIDENCE_REF_BYTES, MAX_EVIDENCE_REFS,
+    MAX_GUIDANCE, MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE, MAX_KEY_BYTES, MAX_OPEN_COMMISSIONS,
+    MAX_OPEN_PER_ASSIGNEE, MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_REASON_BYTES, MAX_REPORT_BYTES,
+    MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_RESULT_BYTES, MAX_SHOWN_NOTES, MAX_UNREAD_GUIDANCE,
+    NewCommission, NewGuidance, NewReport, NoteKind, Placement, REPORTS_EXHAUSTED,
+    REPORTS_TOO_FAST, ReportKind, Requested,
+};
 pub use groups::{
     Assignment, DEFAULT_CONCURRENCY, DEFAULT_MAX_ATTEMPTS, GroupChange, GroupPolicy, LEASE_MS,
     MAX_ATTEMPTS, MAX_BACKLOG, MAX_CONCURRENCY, MAX_GROUPS, MAX_OUTSTANDING, PAUSED_BY_USER,
     QueuedWork, Recorded, WorkAttempt, WorkCounts, WorkDetail, WorkFence, WorkFilter, WorkGroup,
     WorkItem, WorkOutcome, WorkOwner, WorkRefusal, WorkState, Worker,
 };
+pub(crate) use groups::{COMMISSION_GROUP_SCHEMA, SCHEMA as GROUP_SCHEMA};
 
 use crate::StateDir;
+use crate::mail_events::{self, EventKind, MAX_EVENT_TEXT_BYTES, NewMailEvent};
 use crate::sessions::{SESSIONS_DB_FILE, SessionDatabase, SessionError};
 use rusqlite::types::{ToSql, Type};
-use rusqlite::{Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -25,11 +39,13 @@ const MS_PER_DAY: u64 = 86_400_000;
 const DIRECT: &str = "direct";
 const TOPIC: &str = "topic";
 const BROADCAST: &str = "broadcast";
-const PENDING: &str = "pending";
+/// The status of a recipient nothing reported on yet.
+pub const PENDING: &str = "pending";
 /// Every message column of `messages m`, in the order [`stored_message`] reads them.
 const MESSAGE_COLUMNS: &str = "m.seq, m.sender_route, m.message_id, m.kind, m.topic, \
     m.sender_session, m.sender_name, m.sender_handle, m.sender_cwd, m.sender_mode, \
-    m.sender_permission, m.external, m.text, m.reply_to, m.created_ms, m.sender_automation";
+    m.sender_permission, m.external, m.text, m.reply_to, m.created_ms, m.sender_automation, \
+    m.sender_node, m.sender_token, m.sender_node_label, m.sender_hold";
 /// Topics arrive as one JSON array rather than a parameter each, so a pattern
 /// may match more topics than SQLite allows parameters.
 const TOPICS_FILTER: &str = "m.kind = 'topic' AND m.topic IN (SELECT value FROM json_each(?3))";
@@ -41,6 +57,14 @@ const DIRECT_FILTER: &str = "m.kind = 'direct' AND EXISTS (
 const NAMED_FILTER: &str = "m.kind = 'direct' AND (m.sender_handle = ?3 OR EXISTS (
     SELECT 1 FROM deliveries d WHERE d.seq = m.seq AND d.recipient_handle = ?3))";
 const ALL_FILTER: &str = "1";
+/// Schema 58: the provenance the hub attests on a recorded message, kept so
+/// a message read back from history still carries it.
+pub(crate) const PROVENANCE_COLUMNS: &str = "
+ALTER TABLE messages ADD COLUMN sender_node TEXT;
+ALTER TABLE messages ADD COLUMN sender_token TEXT;
+ALTER TABLE messages ADD COLUMN sender_node_label TEXT;
+ALTER TABLE messages ADD COLUMN sender_hold INTEGER NOT NULL DEFAULT 0;
+";
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -128,7 +152,8 @@ pub enum MessageLogError {
     Random(getrandom::Error),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MessageAudience {
     Direct,
     Topic(String),
@@ -153,7 +178,7 @@ impl MessageAudience {
 }
 
 /// The sender as its recipients judged it when the message arrived.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageSender {
     /// Unique to one live registration, so it keys a message with its id.
     pub route: String,
@@ -169,9 +194,22 @@ pub struct MessageSender {
     pub external: bool,
     /// The automation that sent the message on its session's behalf.
     pub automation: Option<String>,
+    /// The machine the hub attests the sender is on, by node id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// The ingress token a machine outside every session posted it with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// The label of the machine `node` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_label: Option<String>,
+    /// The hub holds the message for review even under the inbound policy
+    /// `accept`, as its ingress token asks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewMessage {
     pub message_id: String,
     pub audience: MessageAudience,
@@ -181,7 +219,7 @@ pub struct NewMessage {
     pub created_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredMessage {
     pub seq: i64,
     pub message: NewMessage,
@@ -194,7 +232,7 @@ pub struct MessageRecipient {
     pub handle: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopicSummary {
     pub topic: String,
     pub count: u64,
@@ -209,7 +247,8 @@ pub struct Retention {
 }
 
 /// Which messages a history read returns.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HistoryChannel {
     /// Messages on any of these exact topics.
     Topics(Vec<String>),
@@ -227,7 +266,8 @@ pub enum HistoryChannel {
 }
 
 /// One channel of the history as a session browses it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MessageChannel {
     Topic(String),
     Broadcast,
@@ -235,7 +275,7 @@ pub enum MessageChannel {
     Direct(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelSummary {
     pub channel: MessageChannel,
     /// The other party's newest known title, in a direct conversation.
@@ -248,7 +288,7 @@ pub struct ChannelSummary {
 }
 
 /// What became of a message for one recipient.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryRecord {
     pub seq: i64,
     pub recipient_session: String,
@@ -312,40 +352,11 @@ impl MessageLog {
         max_work: usize,
     ) -> Result<Recorded, MessageLogError> {
         let created = sql_ms(message.created_ms)?;
-        let sender = &message.sender;
         let transaction = self
             .database
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inserted = transaction.execute(
-            "INSERT INTO messages (sender_route, message_id, kind, topic, sender_session,
-                sender_name, sender_handle, sender_cwd, sender_mode, sender_permission, external,
-                text, reply_to, created_ms, sender_automation)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-             ON CONFLICT (sender_route, message_id) DO NOTHING",
-            params![
-                sender.route,
-                message.message_id,
-                message.audience.kind(),
-                message.audience.topic(),
-                sender.session,
-                sender.name,
-                sender.handle,
-                sender.cwd,
-                sender.mode,
-                sender.permission,
-                sender.external,
-                message.text,
-                message.reply_to,
-                created,
-                sender.automation,
-            ],
-        )?;
-        let seq: i64 = transaction.query_row(
-            "SELECT seq FROM messages WHERE sender_route = ?1 AND message_id = ?2",
-            params![sender.route, message.message_id],
-            |row| row.get(0),
-        )?;
+        let (seq, inserted) = insert_message(&transaction, message)?;
         for recipient in recipients {
             transaction.execute(
                 "INSERT INTO deliveries (seq, recipient_session, recipient_name, recipient_handle,
@@ -363,7 +374,8 @@ impl MessageLog {
             )?;
         }
         let work = match message.audience.topic() {
-            Some(topic) if inserted > 0 => {
+            Some(topic) if inserted => {
+                append_topic_event(&transaction, seq, topic, message)?;
                 groups::enqueue(&transaction, seq, topic, created, max_work)?
             }
             Some(_) => groups::queued(&transaction, seq)?,
@@ -371,6 +383,24 @@ impl MessageLog {
         };
         transaction.commit()?;
         Ok(Recorded { seq, work })
+    }
+
+    /// The sequence number of the message `sender_route` sent as
+    /// `message_id`, once recorded.
+    pub fn recorded(
+        &self,
+        sender_route: &str,
+        message_id: &str,
+    ) -> Result<Option<i64>, MessageLogError> {
+        Ok(self
+            .database
+            .connection()
+            .query_row(
+                "SELECT seq FROM messages WHERE sender_route = ?1 AND message_id = ?2",
+                [sender_route, message_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Applies the sender's receipt for one recipient, unless that recipient
@@ -676,6 +706,91 @@ impl MessageLog {
     }
 }
 
+/// Records `message` unless its sender recorded it before, answering its
+/// sequence number and whether this call inserted it.
+fn insert_message(
+    connection: &Connection,
+    message: &NewMessage,
+) -> Result<(i64, bool), MessageLogError> {
+    let sender = &message.sender;
+    let inserted = connection.execute(
+        "INSERT INTO messages (sender_route, message_id, kind, topic, sender_session,
+            sender_name, sender_handle, sender_cwd, sender_mode, sender_permission, external,
+            text, reply_to, created_ms, sender_automation, sender_node, sender_token,
+            sender_node_label, sender_hold)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+            ?18, ?19)
+         ON CONFLICT (sender_route, message_id) DO NOTHING",
+        params![
+            sender.route,
+            message.message_id,
+            message.audience.kind(),
+            message.audience.topic(),
+            sender.session,
+            sender.name,
+            sender.handle,
+            sender.cwd,
+            sender.mode,
+            sender.permission,
+            sender.external,
+            message.text,
+            message.reply_to,
+            sql_ms(message.created_ms)?,
+            sender.automation,
+            sender.node,
+            sender.token,
+            sender.node_label,
+            sender.hold,
+        ],
+    )?;
+    let seq = connection.query_row(
+        "SELECT seq FROM messages WHERE sender_route = ?1 AND message_id = ?2",
+        params![sender.route, message.message_id],
+        |row| row.get(0),
+    )?;
+    Ok((seq, inserted > 0))
+}
+
+/// Appends the `topic` event of the message recorded as `seq`, with the
+/// start of its text.
+fn append_topic_event(
+    connection: &Connection,
+    seq: i64,
+    topic: &str,
+    message: &NewMessage,
+) -> Result<(), MessageLogError> {
+    let sender = &message.sender;
+    let shown = message.text.floor_char_boundary(MAX_EVENT_TEXT_BYTES);
+    let body = serde_json::json!({
+        "message": seq,
+        "message_id": message.message_id,
+        "reply_to": message.reply_to,
+        "sender": {
+            "name": sender.name,
+            "handle": sender.handle,
+            "node": sender.node,
+            "node_label": sender.node_label,
+            "external": sender.external,
+            "token": sender.token,
+        },
+        "text": &message.text[..shown],
+        "truncated": shown < message.text.len(),
+    });
+    mail_events::append(
+        connection,
+        &NewMailEvent {
+            kind: EventKind::Topic,
+            topic: Some(topic.to_owned()),
+            agent: None,
+            commission: None,
+            chain_id: None,
+            body: body.to_string(),
+            created_ms: message.created_ms,
+        },
+    )?;
+    Ok(())
+}
+
 fn stored_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
     let kind: String = row.get(3)?;
     let audience = match (kind.as_str(), row.get::<_, Option<String>>(4)?) {
@@ -699,6 +814,10 @@ fn stored_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
                 permission: row.get(10)?,
                 external: row.get(11)?,
                 automation: row.get(15)?,
+                node: row.get(16)?,
+                token: row.get(17)?,
+                node_label: row.get(18)?,
+                hold: row.get(19)?,
             },
             text: row.get(12)?,
             reply_to: row.get(13)?,
@@ -758,6 +877,9 @@ mod tests {
     const OTHER_TOPIC: &str = "deploy.done";
     const TEXT: &str = "The build failed";
     const AUTOMATION: &str = "ci-triage";
+    const NODE: &str = "node-laptop";
+    const NODE_LABEL: &str = "laptop";
+    const INGRESS_TOKEN: &str = "mtk_brisk-calm-otter";
     const QUEUED: &str = "queued";
     const DELIVERED: &str = "delivered";
     const UNKNOWN: &str = "unknown";
@@ -797,6 +919,10 @@ mod tests {
                 permission: "ask".into(),
                 external: false,
                 automation: None,
+                node: None,
+                token: None,
+                node_label: None,
+                hold: false,
             },
             text: TEXT.into(),
             reply_to: None,
@@ -878,6 +1004,21 @@ mod tests {
         let (_root, _state, mut log) = fixture();
         let mut sent = message("a", topic(TOPIC), ROUTE, SESSION);
         sent.sender.automation = automation.map(str::to_owned);
+        log.record(&sent, &[]).unwrap();
+        let history = log.history(&HistoryChannel::All, None, LIMIT).unwrap();
+        assert_eq!(history[0].message, sent);
+    }
+
+    #[test_case(false; "accepted")]
+    #[test_case(true; "held")]
+    fn history_keeps_the_provenance_the_hub_attested(hold: bool) {
+        let (_root, _state, mut log) = fixture();
+        let mut sent = message("a", topic(TOPIC), ROUTE, SESSION);
+        sent.sender.external = true;
+        sent.sender.node = Some(NODE.into());
+        sent.sender.node_label = Some(NODE_LABEL.into());
+        sent.sender.token = Some(INGRESS_TOKEN.into());
+        sent.sender.hold = hold;
         log.record(&sent, &[]).unwrap();
         let history = log.history(&HistoryChannel::All, None, LIMIT).unwrap();
         assert_eq!(history[0].message, sent);

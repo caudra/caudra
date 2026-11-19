@@ -6,6 +6,7 @@ import { Clock } from "#web/chat/clock-leaf"
 import { Markdown } from "#web/chat/markdown"
 import { useRowDetailsKey } from "#web/chat/row-details"
 import { ChatRowMenu } from "#web/chat/row-menu"
+import { COPY_SKIP } from "#web/chat/selection-markdown"
 import { measureHeader, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
 import { Details } from "#web/chat/tools/bodies/kit"
 import { Qualifier, StateSlot } from "#web/chat/tools/header"
@@ -225,7 +226,7 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
   const details = item ? toolDetails(item.call, item.id) : { facts: [] }
   const menu = useRowDetailsKey(details, !!item)
   return (
-    <ChildFrame {...(item ? menu.row : {})} ref={held} data-testid="delegation-card" data-state={subagent?.state ?? "working"} data-standing={standing.word} data-child={subagentId} aria-current={shown || undefined} tone={standing.tone} head={
+    <ChildFrame {...(item ? menu.row : {})} ref={held} data-testid="delegation-card" data-tool={item?.call.toolName ?? undefined} data-status={item?.call.execution} data-state={subagent?.state ?? "working"} data-standing={standing.word} data-child={subagentId} aria-current={shown || undefined} tone={standing.tone} head={
       <>
         <StandingIcons standing={standing} />
         <span className="tool-verb">{working && !subagent?.background ? DELEGATING : DELEGATED}</span>
@@ -248,7 +249,7 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
       {subagent && <Ending subagent={subagent} />}
       {subagent && <ChildUsage subagent={subagent} />}
       {parent && (
-        <div className="delegation-actions">
+        <div className="delegation-actions" {...{ [COPY_SKIP]: true }}>
           <Button type="button" size="xs" variant="outline" className="pointer-coarse:min-h-11" {...{ [OPENS_CHILD]: subagentId }} onClick={() => openChild(parent.sessionId, subagentId)}>
             {OPEN_CONVERSATION}
           </Button>

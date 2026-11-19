@@ -109,6 +109,14 @@ MCP servers the editor passes on `session/new` and `session/load` join the serve
 
 Plan mode in ACP uses the same state-directory plan files as the TUI and the SDK (`…/projects/<project-id>/plans/<slug>.md`). A session keeps one plan across mode switches, so returning to plan revises the same document.
 
+### Observing a session (experimental)
+
+`_caudra/session/observe` shows a session without controlling it. It takes `sessionId`, and optionally `commission`, a `com_` id. Caudra replays the conversation, then sends the session's updates live while it runs here. The answer is `{sessionId, live, commission, spans}`. `live` is `false` for a session that does not run here. Caudra then reads it from storage and sends nothing more. Observing never starts a session, resumes a cut-off turn, or takes its lease.
+
+An observing connection is never asked a permission or a question. Caudra refuses its prompts, queue changes, cancels, setting changes, and answers with `invalid_request` and `data.kind: "observing"`. A `session/close` stops it observing, and a `session/load` attaches it as any other client. A session another process runs private fails with `data.kind: "private"`.
+
+While a session works on a [commission](/docs/messaging/#commissions), every update it sends carries `_meta.caudra.commission`, and a replay marks the updates it worked on the same way. Each claim, resume, release, revoke, or finish of a commission sends `_caudra/commission/span` with `sessionId`, `commission`, `attempt`, `kind`, and `atMs`. With `commission`, an observer gets only that commission's markers and the updates that carry it, and `spans` lists its markers. Without it, an observer sees the whole conversation.
+
 ### Rewind, retry, and fork (experimental)
 
 A rewind takes the `messageId` from the prompt's `user_message_chunk`. A client can choose that ID in `_meta.caudra.messageId` when sending the prompt, so it can rewind before reloading. Use a Caudra message ID such as `msg_01k8zpx2scfn79y451pb1x9sfp` or the bare base58 form older clients sent. Other values, including `ses_` session IDs, fail with `invalid_params`. A [resent prompt](#prompts-cancellation-and-steering) with the same message ID does not run again. An explicit `_caudra/session/retry` can reuse the ID of the prompt it rewinds.
@@ -272,6 +280,12 @@ The `_caudra/goal/state` notification carries `{sessionId, revision, goal, autop
 Changes made in the web UI, the TUI, or by autopilot use this notification, including evaluation results and automatic stops. Clients do not need to infer state from `_caudra/event` status messages. Plain ACP clients receive neither this metadata nor these notifications.
 
 A session loaded again reads its goal and autopilot from the owner or saved session. A pending kickoff or saved timed wait stays `waiting`; a stalled goal stays `stalled`. Other unfinished goals reopen as `idle`, including an interrupted evaluation. Stop, an evaluator failure, or a run limit also leaves a retained goal `idle` when nothing is scheduled.
+
+#### Session notices
+
+Structured clients whose session lists `session/notices` get the rows the TUI writes into a session as `_caudra/event` events of type `notice`. These cover goal checks and results, autopilot rows, model reroutes, account switches, and reminders and messages Caudra added to the conversation. Each event has `kind`, `tone` (`info`, `success`, `warning`, `error`, or `autopilot`), and `text`. `observation: true` marks text the model was shown, whose first line is its title. A later notice with the same `slot` replaces the earlier row. Without a `slot`, show one row per `eventId`, even if two rows have the same text.
+
+Live notices carry the run's `runId`, and a connection that attaches mid-turn gets each one once. A load replays the saved ones after the message they follow, with a `null` `runId`. Notices that only report a wait, such as a deferred goal check, are not saved.
 
 #### Revert and unrevert
 
@@ -512,6 +526,7 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `session/rewind` | `_caudra/session/rewind` and `_caudra/session/rewound` |
 | `session/retry` | `_caudra/session/retry` |
 | `session/rename` | `_caudra/session/rename` and `_caudra/session/renamed` |
+| `session/observe` | [`_caudra/session/observe`](#observing-a-session-experimental) and `_caudra/commission/span` |
 | `session/list/arrangement` | `pinned`, `pinOrder`, and `archivedAt` on `session/list` entries, and its `archived` filter |
 | `models/favorite` | `_caudra/models/favorite` and `favorite` in the [model catalog](#model-catalog) |
 | `task/guide` | `_caudra/task/guide` |
@@ -532,6 +547,7 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `session/new/model` | An explicit model spec in the new-session request's `_meta.caudra.model` |
 | `workflow`, `automation`, `goal`, `autopilot` | The corresponding [native control](#native-session-controls-experimental) method |
 | `goal/state` | `_meta.caudra.goalState` and `_caudra/goal/state`, as [Goal and autopilot state](#goal-and-autopilot-state) describes. Only clients with structured output see it |
+| `session/notices` | `notice` events, as [Session notices](#session-notices) describes. Only clients with structured output see it |
 | `session/revert`, `session/unrevert` | Conversation and file restore controls |
 | `session/revertAt` | `at` on `_caudra/session/revert` and `_caudra/session/fork`, `_meta.caudra.pendingRevert`, and `_caudra/session/revertPending`, as [Revert at an anchor](#revert-at-an-anchor) describes. Only clients with structured output see it |
 | `session/liveSwitch`, `session/retryNow` | Change the active conversation's model or thinking, or wake its retry delay |

@@ -21,6 +21,14 @@ describe("Rust structured ACP contract", () => {
     const settled = JSON.parse(readFileSync(new URL("settled.json", fixtures), "utf8"))
     expect(structuredTool(settled._meta)?.resultTokens).toBe(settled._meta.caudra.resultTokens)
   })
+  test("notice kinds are open, but the tone and fields are checked", () => {
+    const event = { type: "notice", kind: "future_notice", tone: "success", text: "Ready", observation: false, slot: "goal" } as const
+    const frame = { sessionId: "s", runId: null, eventId: "history:42", event }
+    expect(structuredEventNotificationSchema.parse(frame)).toEqual(frame)
+    for (const invalid of [{ tone: "loud" }, { observation: "true" }, { slot: 1 }, { extra: true }, { type: "goal_evaluation" }]) {
+      expect(structuredEventNotificationSchema.safeParse({ ...frame, event: { ...event, ...invalid } }).success).toBe(false)
+    }
+  })
   test("rejects an unknown variant or malformed nested output", () => {
     expect(toolOutputSchema.safeParse({ NewVariant: {} }).success).toBe(false)
     expect(toolOutputSchema.safeParse({ Batch: { text: "", entries: [{

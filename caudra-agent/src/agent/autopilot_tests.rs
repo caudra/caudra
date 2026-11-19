@@ -1483,7 +1483,7 @@ mod autopilot_tests {
     ) -> (Agent<'h>, flume::Receiver<Envelope>) {
         let (agent, events) = make_agent_configured(provider, history, |params| {
             params.session_id = Some(worker.session_id().into());
-            params.config.features = FeatureFlags::NONE.with(Feature::CrossSessionMessaging);
+            params.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
             params.config.generate_titles = false;
         });
         agent

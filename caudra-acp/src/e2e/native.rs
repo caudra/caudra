@@ -607,12 +607,12 @@ fn a_tab_session_runs_on_shared_mcp_servers_it_never_stops() {
     });
 }
 
-/// `params` whose sessions take part in cross-session messaging.
+/// `params` whose sessions take part in agent messaging.
 fn messaging(mut params: AcpParams) -> AcpParams {
     let resolve = Arc::clone(&params.runtime_resolver);
     params.runtime_resolver = Arc::new(move |cwd, stored| {
         let mut runtime = resolve(cwd, stored)?;
-        runtime.config.features = runtime.config.features.with(Feature::CrossSessionMessaging);
+        runtime.config.features = runtime.config.features.with(Feature::AgentMessaging);
         Ok(runtime)
     });
     params

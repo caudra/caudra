@@ -17,7 +17,13 @@ const PROMPT = "p1"
 const MESSAGE = "m1"
 const TITLE = "Weighing it up"
 const BODY = "Both read the same file."
-const ANTHROPIC_THOUGHT = "I will read the local fixture.\n\nThen I will search it."
+const ANTHROPIC_PARAGRAPHS = ["I will read the local fixture.", "Then I will search it."]
+const ANTHROPIC_THOUGHT = ANTHROPIC_PARAGRAPHS.join("\n\n")
+const STRONG = "the parser"
+const CODE = "parse()"
+const ITEMS = ["Read it.", "Fix it."]
+const MARKDOWN_THOUGHT = `Start with **${STRONG}** and \`${CODE}\`.\n\n${ITEMS.map((item) => `- ${item}`).join("\n")}\n`
+const HUGE_THOUGHT = "Weighing every branch again.\n\n".repeat(100_000)
 const FENCE = "**"
 const TITLED_CHUNKS = ["**Weigh", "ing it", " up*", "*", "\n", "\nBoth read", " the same file."]
 const PARTS = [["First", "One."], ["Second", "Two."]] as const
@@ -65,6 +71,7 @@ function drawn(...events: ChatEvent[]) {
     time: () => host.querySelector('[data-testid="thought"] .thought-time')?.textContent ?? null,
     host,
     body: () => host.querySelector('[data-testid="thought"] .thought-body > :first-child')?.textContent ?? "",
+    paragraphs: () => [...host.querySelectorAll('[data-testid="thought"] .thought-body p')].map((paragraph) => paragraph.textContent),
     expand: () => act(() => host.querySelector<HTMLButtonElement>("button.thought-line")!.click()),
     send: (...more: ChatEvent[]) => {
       session = reduce(session, more)
@@ -87,7 +94,35 @@ test("an Anthropic thought names nothing and is all body", () => {
   card.send(ENDED)
   expect(card.header()).toBe(THOUGHT_LABEL)
   card.expand()
-  expect(card.body()).toBe(ANTHROPIC_THOUGHT)
+  expect(card.paragraphs()).toEqual(ANTHROPIC_PARAGRAPHS)
+})
+
+test.each([
+  ["live", [thought(MARKDOWN_THOUGHT)]],
+  ["settled", [thought(MARKDOWN_THOUGHT), ENDED]],
+])("a %s thought draws its Markdown as a reply does", (_, events) => {
+  const card = drawn(...events)
+  card.expand()
+  const body = card.host.querySelector(".thought-body .markdown")!
+  expect(body.querySelector("strong")?.textContent).toBe(STRONG)
+  expect(body.querySelector("code")?.textContent).toBe(CODE)
+  expect([...body.querySelectorAll("li")].map((item) => item.textContent)).toEqual(ITEMS)
+})
+
+test("a thought that settles while open closes, and opens again to all of it", () => {
+  const card = drawn(thought(ANTHROPIC_THOUGHT))
+  card.expand()
+  expect(card.host.querySelector(`[role="group"][aria-label="${LIVE_REASONING}"] .markdown`)).not.toBeNull()
+  card.send(ENDED)
+  expect(card.host.querySelector(".thought-body")).toBeNull()
+  card.expand()
+  expect(card.host.querySelector(`[role="group"][aria-label="${LIVE_REASONING}"]`)).toBeNull()
+  expect(card.paragraphs()).toEqual(ANTHROPIC_PARAGRAPHS)
+})
+
+test("a huge thought left closed draws no Markdown", () => {
+  const card = drawn(thought(HUGE_THOUGHT), ENDED)
+  expect(card.host.querySelector(".markdown")).toBeNull()
 })
 
 test("a live title whose fence closes over several chunks never shows its markup and never blinks", () => {
@@ -151,4 +186,35 @@ test("an open live thought keeps its end in view as it grows, past a request's u
   expect(card.header()).toBe(THINKING_LABEL)
   expect(window.textContent).toEndWith(MORE.trim())
   expect(window.scrollTop).toBe(REASONING_PX)
+})
+
+test("an open live thought keeps its end in view when its Markdown grows later, until the reader pauses it", () => {
+  const NativeObserver = globalThis.ResizeObserver
+  const observers: ResizeObserverCallback[] = []
+  globalThis.ResizeObserver = class extends NativeObserver {
+    constructor(callback: ResizeObserverCallback) {
+      super(callback)
+      observers.push(callback)
+    }
+  }
+  try {
+    const card = drawn(thought(ANTHROPIC_THOUGHT))
+    card.expand()
+    const window = card.host.querySelector<HTMLElement>(`[role="group"][aria-label="${LIVE_REASONING}"]`)!
+    let height = REASONING_PX
+    Object.defineProperty(window, "scrollHeight", { configurable: true, get: () => height })
+    const grow = () => {
+      height += REASONING_PX
+      act(() => observers.forEach((observer) => observer([], {} as ResizeObserver)))
+    }
+    grow()
+    expect(window.scrollTop).toBe(height)
+    act(() => window.focus())
+    act(() => window.dispatchEvent(new WheelEvent("wheel", { deltaY: -1, bubbles: true })))
+    window.scrollTop = 0
+    grow()
+    expect(window.scrollTop).toBe(0)
+  } finally {
+    globalThis.ResizeObserver = NativeObserver
+  }
 })

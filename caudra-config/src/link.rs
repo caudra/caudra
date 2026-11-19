@@ -11,20 +11,21 @@ pub const LINK_TABLE: &str = "link";
 const ROOTS_FIELD: &str = "roots";
 const NOT_ABSOLUTE: &str = "is not an absolute path";
 const PERMISSION_MODES: &[&str] = &["ask", "auto", "yolo"];
-const SERVICES: &[&str] = &["workbench", "terminal", "browser"];
+const SERVICES: &[&str] = &["workbench", "terminal", "browser", "mail"];
 
 /// What a linked process serves its hubs besides ACP: files, changes, and
-/// search; terminals; the browser.
+/// search; terminals; the browser; agent messaging.
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkService {
     Workbench,
     Terminal,
     Browser,
+    Mail,
 }
 
 impl LinkService {
-    pub const ALL: [Self; 3] = [Self::Workbench, Self::Terminal, Self::Browser];
+    pub const ALL: [Self; 4] = [Self::Workbench, Self::Terminal, Self::Browser, Self::Mail];
 
     /// The name `[link] services` lists it by.
     pub fn name(self) -> &'static str {
@@ -32,6 +33,7 @@ impl LinkService {
             Self::Workbench => SERVICES[0],
             Self::Terminal => SERVICES[1],
             Self::Browser => SERVICES[2],
+            Self::Mail => SERVICES[3],
         }
     }
 }
@@ -47,6 +49,7 @@ pub struct LinkFileConfig {
     pub max_permission_mode: Option<PermissionMode>,
     pub services: Option<BTreeSet<LinkService>>,
     pub auto_local: Option<bool>,
+    pub mail_hub: Option<String>,
 }
 
 impl LinkFileConfig {
@@ -58,6 +61,7 @@ impl LinkFileConfig {
             max_permission_mode,
             services,
             auto_local,
+            mail_hub,
         } = overlay;
         self.hubs = hubs.or(self.hubs.take());
         self.allow_new_sessions = allow_new_sessions.or(self.allow_new_sessions);
@@ -65,6 +69,7 @@ impl LinkFileConfig {
         self.max_permission_mode = max_permission_mode.or(self.max_permission_mode.take());
         self.services = services.or(self.services.take());
         self.auto_local = auto_local.or(self.auto_local);
+        self.mail_hub = mail_hub.or(self.mail_hub.take());
     }
 }
 
@@ -79,6 +84,7 @@ pub struct LinkConfig {
     pub max_permission_mode: PermissionMode,
     pub services: BTreeSet<LinkService>,
     pub auto_local: bool,
+    pub mail_hub: Option<String>,
 }
 
 impl Default for LinkConfig {
@@ -90,6 +96,7 @@ impl Default for LinkConfig {
             max_permission_mode: PermissionMode::Auto,
             services: LinkService::ALL.into(),
             auto_local: true,
+            mail_hub: None,
         }
     }
 }
@@ -143,12 +150,12 @@ impl LinkConfig {
         ConfigField {
             name: "services",
             ty: "string[]",
-            default: ConfigValue::Toml(r#"["workbench", "terminal", "browser"]"#),
+            default: ConfigValue::Toml(r#"["workbench", "terminal", "browser", "mail"]"#),
             min: None,
             max: None,
             env: None,
             choices: SERVICES,
-            description: "What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, and `browser`. A hub asking for one left out gets 403",
+            description: "What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, `browser`, and `mail` for experimental agent messaging. Services left out are refused",
         },
         ConfigField {
             name: "auto_local",
@@ -159,6 +166,18 @@ impl LinkConfig {
             env: None,
             choices: &[],
             description: "Links `caudra node` and the TUI to a `caudra serve` of the same state on this machine, through that server's socket",
+        },
+        ConfigField {
+            name: "mail_hub",
+            ty: "string",
+            default: ConfigValue::Varies(
+                "the local server when `auto_local` is on, otherwise the only selected paired hub",
+            ),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "The paired hub that holds this machine's experimental agent messaging mail, by id or label. With `auto_local` off and several hubs selected, set this to choose one",
         },
     ];
 
@@ -177,6 +196,7 @@ impl LinkConfig {
                 .unwrap_or(defaults.max_permission_mode),
             services: file.services.unwrap_or(defaults.services),
             auto_local: file.auto_local.unwrap_or(defaults.auto_local),
+            mail_hub: file.mail_hub,
         })
     }
 }
@@ -186,11 +206,14 @@ mod tests {
     use std::path::PathBuf;
 
     use caudra_storage::sessions::PermissionMode;
+    use test_case::test_case;
 
     use super::{LinkConfig, LinkConfigError, LinkFileConfig, LinkService};
 
     const RELATIVE_ROOT: &str = "projects";
     const ABSOLUTE_ROOT: &str = "/srv/projects";
+    const MAIL_HUB: &str = "home";
+    const OTHER_HUB: &str = "office";
 
     #[test]
     fn link_defaults_to_auto_with_every_service() {
@@ -200,13 +223,15 @@ mod tests {
         assert_eq!(config.max_permission_mode, PermissionMode::Auto);
         assert_eq!(config.services, LinkService::ALL.into());
         assert!(config.auto_local);
+        assert!(config.mail_hub.is_none());
     }
 
     #[test]
     fn link_reads_every_key() {
         let file: LinkFileConfig = toml::from_str(&format!(
             "hubs = [\"home\"]\nallow_new_sessions = false\nroots = [\"{ABSOLUTE_ROOT}\"]\n\
-             max_permission_mode = \"ask\"\nservices = [\"terminal\"]\nauto_local = false\n"
+             max_permission_mode = \"ask\"\nservices = [\"terminal\", \"mail\"]\nauto_local = false\n\
+             mail_hub = \"{MAIL_HUB}\"\n"
         ))
         .unwrap();
 
@@ -219,8 +244,9 @@ mod tests {
                 allow_new_sessions: Some(false),
                 roots: vec![PathBuf::from(ABSOLUTE_ROOT)],
                 max_permission_mode: PermissionMode::Ask,
-                services: [LinkService::Terminal].into(),
+                services: [LinkService::Terminal, LinkService::Mail].into(),
                 auto_local: false,
+                mail_hub: Some(MAIL_HUB.into()),
             }
         );
     }
@@ -235,6 +261,24 @@ mod tests {
         assert_eq!(
             LinkConfig::from_file(file),
             Err(LinkConfigError(PathBuf::from(RELATIVE_ROOT)))
+        );
+    }
+
+    #[test_case(None, MAIL_HUB; "preserve")]
+    #[test_case(Some(OTHER_HUB), OTHER_HUB; "override")]
+    fn link_merges_mail_hub(overlay: Option<&str>, expected: &str) {
+        let mut file = LinkFileConfig {
+            mail_hub: Some(MAIL_HUB.into()),
+            ..LinkFileConfig::default()
+        };
+        file.merge(LinkFileConfig {
+            mail_hub: overlay.map(str::to_owned),
+            ..LinkFileConfig::default()
+        });
+
+        assert_eq!(
+            LinkConfig::from_file(file).unwrap().mail_hub.as_deref(),
+            Some(expected)
         );
     }
 

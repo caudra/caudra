@@ -1,62 +1,26 @@
-//! The wording every autopilot surface shares: a decision's line and details,
-//! what became of it, why an engagement ended and what it spent, and the notes
-//! a card carries while autopilot decides it or once it left it to the user.
+//! The wording the autopilot panel and cards add to what every autopilot
+//! surface shares: the notes a card carries while autopilot decides it or once
+//! it left it to the user, the goal line, the engagement's state, and its
+//! budget left.
 
-use caudra_agent::autopilot::ActionName;
+pub(crate) use caudra_agent::notice::autopilot::{
+    AGENT_LABEL, BUDGET_SEPARATOR, CONTINUATIONS_WORD, DELEGATE_LABEL, LEFT_TO_YOU_TAG, MINUTES,
+    MS_PER_MINUTE, OUTCOME_LABEL, REASON_SEPARATOR, agent_name, decision_title, delegate_spend,
+    end_notice, end_reason, is_escalation, kind_words, outcome_sentence, outcome_tag,
+    payload_lines,
+};
+#[cfg(test)]
+pub(crate) use caudra_agent::notice::autopilot::{
+    ANSWERED_TAG, CANCELLED_TAG, DENIED_UNATTENDED_TAG, ERROR_END, GOAL_MET, HUMAN_FIRST_TAG,
+    STOPPED, SUPERSEDED_TAG, TAKEN_OVER_TAG,
+};
 use caudra_agent::permissions::AutopilotNote;
 use caudra_config::AutopilotConfig;
-use caudra_providers::TokenUsage;
-use caudra_storage::autopilot::{
-    AutopilotBudget, AutopilotEnd, DecisionOutcome, DecisionPayload, StoredAutopilot,
-    StoredAutopilotDecision, StoredAutopilotEngagement,
-};
-
-use crate::components::audit_log::counted;
+use caudra_storage::autopilot::StoredAutopilot;
 
 const DECIDING_NOTE: &str = "Autopilot is deciding. Press any key to answer yourself.";
 const LEFT_TO_YOU_NOTE: &str = "Autopilot left this to you";
 const SENTENCE_END: char = '.';
-pub(crate) const STOPPED: &str = "stopped";
-pub(crate) const GOAL_MET: &str = "goal met";
-pub(crate) const GOAL_IMPOSSIBLE: &str = "goal impossible";
-pub(crate) const CONTINUATIONS_SPENT: &str = "continuation limit reached";
-pub(crate) const COST_SPENT: &str = "cost limit reached";
-pub(crate) const TIME_SPENT: &str = "time limit reached";
-pub(crate) const ERROR_END: &str = "error";
-const LEFT_TO_YOU_LEAD: &str = "left the";
-const LEFT_TO_YOU_TAIL: &str = "to you";
-pub(crate) const REASON_SEPARATOR: &str = " · ";
-pub(crate) const HUMAN_FIRST_TAG: &str = "you answered first";
-pub(crate) const TAKEN_OVER_TAG: &str = "you took it";
-pub(crate) const ANSWERED_TAG: &str = "you";
-pub(crate) const SUPERSEDED_TAG: &str = "superseded";
-pub(crate) const CANCELLED_TAG: &str = "cancelled";
-pub(crate) const DENIED_UNATTENDED_TAG: &str = "denied, nobody to ask";
-pub(crate) const LEFT_TO_YOU_TAG: &str = "left to you";
-const APPLIED_OUTCOME: &str = "autopilot's answer took effect";
-const HUMAN_FIRST_OUTCOME: &str = "you answered before autopilot";
-const TAKEN_OVER_OUTCOME: &str = "you took it over while autopilot was deciding";
-const SUPERSEDED_OUTCOME: &str = "settled before autopilot answered";
-const CANCELLED_OUTCOME: &str = "the run stopped before anyone answered";
-const ANSWERED_OUTCOME: &str = "left to you, and you answered";
-const DENIED_UNATTENDED_OUTCOME: &str = "left to you with nobody to ask, so it was denied";
-const GUIDANCE_LABEL: &str = "Guidance";
-const REPLY_LABEL: &str = "Reply";
-const FEEDBACK_LABEL: &str = "Feedback";
-const ANSWER_LABEL: &str = "Answer";
-const NOTHING_PICKED: &str = "nothing picked";
-const LABEL_SEPARATOR: &str = ", ";
-pub(crate) const OUTCOME_LABEL: &str = "Outcome";
-pub(crate) const AGENT_LABEL: &str = "Agent";
-pub(crate) const MAIN_AGENT: &str = "main";
-pub(crate) const DELEGATE_LABEL: &str = "Delegate";
-const CONTINUATION_WORD: &str = "continuation";
-const RETRY_WORD: &str = "retry";
-const RETRIES_WORD: &str = "retries";
-const SUBSCRIPTION_WORD: &str = "subscription";
-/// Joins the words of a kind's wire name, such as `second_opinion`.
-const NAME_WORD_JOINER: char = '_';
-const WORD_SEPARATOR: &str = " ";
 pub(crate) const ENGAGED_STATE: &str = "Engaged";
 pub(crate) const DECIDING_STATE: &str = "Deciding";
 pub(crate) const WAITING_STATE: &str = "Waiting on you";
@@ -64,197 +28,7 @@ const ENDED_STATE: &str = "Ended";
 pub(super) const OWNED_GOAL_HEADING: &str = "Goal (autopilot's own)";
 pub(super) const GOAL_HEADING: &str = "Goal";
 pub(super) const NO_GOAL: &str = "No goal";
-pub(super) const MINUTES: &str = "min";
 const LEFT_SUFFIX: &str = "left";
-pub(super) const BUDGET_SEPARATOR: &str = " · ";
-const CONTINUATIONS_WORD: &str = "continuations";
-pub(super) const MS_PER_MINUTE: u64 = 60_000;
-
-pub(crate) fn end_reason(reason: &AutopilotEnd) -> &str {
-    match reason {
-        AutopilotEnd::Error { message } => message,
-        other => end_notice(other),
-    }
-}
-
-/// The end in fixed words, for text that can leave the terminal: an
-/// error's message stays out of it.
-pub(crate) fn end_notice(reason: &AutopilotEnd) -> &'static str {
-    match reason {
-        AutopilotEnd::Stopped { .. } => STOPPED,
-        AutopilotEnd::GoalMet => GOAL_MET,
-        AutopilotEnd::GoalImpossible => GOAL_IMPOSSIBLE,
-        AutopilotEnd::Budget {
-            kind: AutopilotBudget::Continuations,
-        } => CONTINUATIONS_SPENT,
-        AutopilotEnd::Budget {
-            kind: AutopilotBudget::Cost,
-        } => COST_SPENT,
-        AutopilotEnd::Budget {
-            kind: AutopilotBudget::Time,
-        } => TIME_SPENT,
-        AutopilotEnd::Error { .. } => ERROR_END,
-    }
-}
-
-/// What was decided about what, and why. An escalation reads as the thing
-/// handed back to the user. `subject` goes in as given, so a caller drawing
-/// markdown quotes it first.
-pub(crate) fn decision_text(kind: &str, action: &str, subject: &str, reason: &str) -> String {
-    let kind = kind_words(kind);
-    let head = if action == ActionName::Escalate.name() {
-        format!("{LEFT_TO_YOU_LEAD} {kind} {LEFT_TO_YOU_TAIL}")
-    } else {
-        format!("{kind} {action}")
-    };
-    if subject.is_empty() {
-        format!("{head}{REASON_SEPARATOR}{reason}")
-    } else {
-        format!("{head}: {subject}{REASON_SEPARATOR}{reason}")
-    }
-}
-
-/// A kind's wire name as words, such as `second opinion`.
-pub(super) fn kind_words(kind: &str) -> String {
-    kind.replace(NAME_WORD_JOINER, WORD_SEPARATOR)
-}
-
-/// A decision's line as [`decision_text`] reads it, or for one autopilot
-/// stood down from, its kind and subject. What became of it follows unless
-/// autopilot's own action took effect. `subject` goes in as given.
-pub(crate) fn decision_title(decision: &StoredAutopilotDecision, subject: &str) -> String {
-    let head = match &decision.action {
-        Some(action) => decision_text(&decision.kind, action, subject, &decision.reason),
-        None if subject.is_empty() => kind_words(&decision.kind),
-        None => format!("{}: {subject}", kind_words(&decision.kind)),
-    };
-    match decision.outcome.as_ref().and_then(outcome_tag) {
-        Some(tag) => format!("{head}{REASON_SEPARATOR}{tag}"),
-        None => head,
-    }
-}
-
-/// What became of a decision in a few words, `None` when autopilot's own
-/// action took effect.
-pub(crate) fn outcome_tag(outcome: &DecisionOutcome) -> Option<String> {
-    let tag = match outcome {
-        DecisionOutcome::Applied => return None,
-        DecisionOutcome::Answered { answer } => return Some(format!("{ANSWERED_TAG}: {answer}")),
-        DecisionOutcome::HumanFirst { .. } => HUMAN_FIRST_TAG,
-        DecisionOutcome::TakenOver => TAKEN_OVER_TAG,
-        DecisionOutcome::Superseded => SUPERSEDED_TAG,
-        DecisionOutcome::Cancelled => CANCELLED_TAG,
-        DecisionOutcome::DeniedUnattended => DENIED_UNATTENDED_TAG,
-    };
-    Some(tag.to_owned())
-}
-
-/// Whether autopilot handed the decision back to the user.
-pub(super) fn is_escalation(decision: &StoredAutopilotDecision) -> bool {
-    decision.action.as_deref() == Some(ActionName::Escalate.name())
-}
-
-/// What happened once autopilot decided, in words. An escalation nothing is
-/// known to have followed was left to the user. `None` when nothing is known,
-/// as on a row stored before outcomes were.
-pub(crate) fn outcome_sentence(decision: &StoredAutopilotDecision) -> Option<String> {
-    let sentence = match &decision.outcome {
-        Some(DecisionOutcome::HumanFirst { answer }) => {
-            return Some(format!("{HUMAN_FIRST_OUTCOME}: {answer}"));
-        }
-        Some(DecisionOutcome::Answered { answer }) => {
-            return Some(format!("{ANSWERED_OUTCOME}: {answer}"));
-        }
-        Some(DecisionOutcome::Applied) => APPLIED_OUTCOME,
-        Some(DecisionOutcome::TakenOver) => TAKEN_OVER_OUTCOME,
-        Some(DecisionOutcome::Superseded) => SUPERSEDED_OUTCOME,
-        Some(DecisionOutcome::Cancelled) => CANCELLED_OUTCOME,
-        Some(DecisionOutcome::DeniedUnattended) => DENIED_UNATTENDED_OUTCOME,
-        None if is_escalation(decision) => LEFT_TO_YOU_TAG,
-        None => return None,
-    };
-    Some(sentence.to_owned())
-}
-
-/// What autopilot said beside its reason: its guidance, its reply, its
-/// feedback, or the labels it picked for each question, one line each.
-pub(crate) fn payload_lines(payload: &DecisionPayload) -> Vec<String> {
-    match payload {
-        DecisionPayload::Guidance(text) => vec![format!("{GUIDANCE_LABEL}: {text}")],
-        DecisionPayload::Text(text) => vec![format!("{REPLY_LABEL}: {text}")],
-        DecisionPayload::Feedback(text) => vec![format!("{FEEDBACK_LABEL}: {text}")],
-        DecisionPayload::Answers(answers) => answers
-            .iter()
-            .enumerate()
-            .map(|(index, labels)| {
-                let picked = if labels.is_empty() {
-                    NOTHING_PICKED.to_owned()
-                } else {
-                    labels.join(LABEL_SEPARATOR)
-                };
-                format!("{ANSWER_LABEL} {}: {picked}", index + 1)
-            })
-            .collect(),
-    }
-}
-
-/// The agent a decision was made for, [`MAIN_AGENT`] for the main one.
-pub(crate) fn agent_name(decision: &StoredAutopilotDecision) -> &str {
-    decision.agent.as_deref().unwrap_or(MAIN_AGENT)
-}
-
-/// The delegate's model, tokens and cost, as much of it as is known.
-pub(crate) fn delegate_spend(decision: &StoredAutopilotDecision) -> Option<String> {
-    let spend = match (decision.usage, decision.cost) {
-        (Some(usage), cost) => Some(TokenUsage::from(usage).format(cost)),
-        (None, Some(cost)) => Some(format!("${cost:.3}")),
-        (None, None) => None,
-    };
-    let parts: Vec<String> = decision.model.iter().cloned().chain(spend).collect();
-    (!parts.is_empty()).then(|| parts.join(REASON_SEPARATOR))
-}
-
-/// What a decision's transcript row opens to: what autopilot said, what
-/// happened, the agent, and the delegate's model and spend. What the
-/// delegate was shown stays in the log.
-pub(crate) fn decision_details(decision: &StoredAutopilotDecision) -> Vec<String> {
-    let mut details = decision
-        .payload
-        .as_ref()
-        .map(payload_lines)
-        .unwrap_or_default();
-    details.extend(outcome_sentence(decision).map(|outcome| format!("{OUTCOME_LABEL}: {outcome}")));
-    details.push(format!("{AGENT_LABEL}: {}", agent_name(decision)));
-    details.extend(delegate_spend(decision).map(|spend| format!("{DELEGATE_LABEL}: {spend}")));
-    details
-}
-
-/// What an engagement used, such as `12 continuations · $0.42 · 18 min ·
-/// 2 retries`. Continuations always count, and the rest only once spent.
-pub(crate) fn spend_summary(engagement: &StoredAutopilotEngagement) -> String {
-    let mut parts = vec![counted(
-        engagement.continuations,
-        CONTINUATION_WORD,
-        CONTINUATIONS_WORD,
-    )];
-    if engagement.cost_usd > 0.0 {
-        parts.push(format!("${:.2}", engagement.cost_usd));
-    }
-    if engagement.subscription_cost_usd > 0.0 {
-        parts.push(format!(
-            "${:.2} {SUBSCRIPTION_WORD}",
-            engagement.subscription_cost_usd
-        ));
-    }
-    let minutes = engagement.elapsed_ms / MS_PER_MINUTE;
-    if minutes > 0 {
-        parts.push(format!("{minutes} {MINUTES}"));
-    }
-    if engagement.retries > 0 {
-        parts.push(counted(engagement.retries, RETRY_WORD, RETRIES_WORD));
-    }
-    parts.join(BUDGET_SEPARATOR)
-}
 
 /// The line a card carries while autopilot decides it or once autopilot
 /// handed it back.
@@ -316,10 +90,7 @@ pub(crate) fn budget_left(stored: &StoredAutopilot, limits: &AutopilotConfig) ->
 #[cfg(test)]
 pub(super) mod fixtures {
     use caudra_agent::autopilot::{ActionName, AutopilotDecision, DecisionKind};
-    use caudra_storage::autopilot::{
-        AutopilotEnd, DecisionOutcome, StoredAutopilot, StoredAutopilotDecision,
-        StoredAutopilotEngagement,
-    };
+    use caudra_storage::autopilot::{AutopilotEnd, StoredAutopilot, StoredAutopilotEngagement};
 
     use super::MS_PER_MINUTE;
 
@@ -365,17 +136,6 @@ pub(super) mod fixtures {
         }
     }
 
-    pub(crate) fn stored_decision(
-        action: Option<ActionName>,
-        outcome: Option<DecisionOutcome>,
-    ) -> StoredAutopilotDecision {
-        StoredAutopilotDecision {
-            action: action.map(|action| action.name().to_owned()),
-            outcome,
-            ..decision().into()
-        }
-    }
-
     pub(crate) fn engagement(
         continuations: u32,
         cost_usd: f64,
@@ -403,19 +163,13 @@ pub(super) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use caudra_agent::autopilot::DecisionKind;
-    use caudra_storage::autopilot::AutopilotStopper;
+    use caudra_storage::autopilot::{AutopilotEnd, AutopilotStopper};
     use test_case::test_case;
 
-    use super::fixtures::{
-        CONTINUATIONS, COST, ELAPSED_MS, REASON, SUBJECT, engagement, stored, stored_decision,
-    };
+    use super::fixtures::{CONTINUATIONS, COST, ELAPSED_MS, REASON, stored};
     use super::*;
 
-    const SUBAGENT: &str = "research";
     const REASON_SENTENCE: &str = "the tests need running.";
-    const BOUND_MODEL: &str = "anthropic/claude-haiku-4-5";
-    const GOAL: &str = "the suite is green";
     const MAX_CONTINUATIONS: u32 = 100;
     const MAX_COST: f64 = 2.0;
     const MAX_MINUTES: u32 = 30;
@@ -427,18 +181,6 @@ mod tests {
             max_minutes: Some(MAX_MINUTES),
             ..AutopilotConfig::default()
         }
-    }
-
-    #[test_case("permission", "allow", SUBJECT, format!("permission allow: {SUBJECT}{REASON_SEPARATOR}{REASON}") ; "a_decision")]
-    #[test_case("second_opinion", "agree", "", format!("second opinion agree{REASON_SEPARATOR}{REASON}") ; "words_of_a_kind_and_no_subject")]
-    #[test_case("question", "escalate", SUBJECT, format!("{LEFT_TO_YOU_LEAD} question {LEFT_TO_YOU_TAIL}: {SUBJECT}{REASON_SEPARATOR}{REASON}") ; "an_escalation")]
-    fn a_decision_reads_as_what_was_decided_and_why(
-        kind: &str,
-        action: &str,
-        subject: &str,
-        expected: String,
-    ) {
-        assert_eq!(decision_text(kind, action, subject, REASON), expected);
     }
 
     #[test_case(stored(true, None), false, false, ENGAGED_STATE ; "engaged")]
@@ -494,74 +236,6 @@ mod tests {
         };
 
         assert!(!budget_left(&stored(true, None), &uncapped).contains(CONTINUATIONS_WORD));
-    }
-
-    #[test_case(engagement(0, 0.0, 0.0, 0, 0), format!("0 {CONTINUATIONS_WORD}") ; "nothing_spent")]
-    #[test_case(engagement(1, 0.0, 0.0, MS_PER_MINUTE - 1, 1), format!("1 {CONTINUATION_WORD}{BUDGET_SEPARATOR}1 {RETRY_WORD}") ; "one_of_each_and_under_a_minute")]
-    #[test_case(engagement(CONTINUATIONS, COST, COST, ELAPSED_MS, 2), format!("{CONTINUATIONS} {CONTINUATIONS_WORD}{BUDGET_SEPARATOR}${COST:.2}{BUDGET_SEPARATOR}${COST:.2} {SUBSCRIPTION_WORD}{BUDGET_SEPARATOR}{} {MINUTES}{BUDGET_SEPARATOR}2 {RETRIES_WORD}", ELAPSED_MS / MS_PER_MINUTE) ; "everything")]
-    fn the_spend_summary_names_only_what_was_spent(
-        engagement: StoredAutopilotEngagement,
-        expected: String,
-    ) {
-        assert_eq!(spend_summary(&engagement), expected);
-    }
-
-    #[test_case(Some(ActionName::Allow), Some(DecisionOutcome::Applied), String::new() ; "applied_has_no_tag")]
-    #[test_case(Some(ActionName::Escalate), None, String::new() ; "a_bare_escalation_has_no_tag")]
-    #[test_case(Some(ActionName::Allow), Some(DecisionOutcome::HumanFirst { answer: GOAL.into() }), format!("{REASON_SEPARATOR}{HUMAN_FIRST_TAG}") ; "human_first")]
-    #[test_case(Some(ActionName::Escalate), Some(DecisionOutcome::Answered { answer: GOAL.into() }), format!("{REASON_SEPARATOR}{ANSWERED_TAG}: {GOAL}") ; "answered")]
-    fn a_decision_title_tags_what_became_of_it(
-        action: Option<ActionName>,
-        outcome: Option<DecisionOutcome>,
-        tag: String,
-    ) {
-        let decision = stored_decision(action, outcome);
-        let line = decision_text(
-            &decision.kind,
-            decision.action.as_deref().unwrap_or_default(),
-            SUBJECT,
-            REASON,
-        );
-
-        assert_eq!(decision_title(&decision, SUBJECT), format!("{line}{tag}"));
-    }
-
-    #[test]
-    fn a_stood_down_title_names_the_kind_and_who_took_it() {
-        let decision = stored_decision(None, Some(DecisionOutcome::TakenOver));
-
-        assert_eq!(
-            decision_title(&decision, SUBJECT),
-            format!(
-                "{}: {SUBJECT}{REASON_SEPARATOR}{TAKEN_OVER_TAG}",
-                DecisionKind::Permission.name()
-            )
-        );
-    }
-
-    #[test]
-    fn the_details_say_what_autopilot_said_what_happened_and_who_paid() {
-        let decision = StoredAutopilotDecision {
-            payload: Some(DecisionPayload::Answers(vec![
-                vec![GOAL.into(), SUBJECT.into()],
-                Vec::new(),
-            ])),
-            agent: Some(SUBAGENT.into()),
-            model: Some(BOUND_MODEL.into()),
-            cost: Some(COST),
-            ..stored_decision(Some(ActionName::Answer), Some(DecisionOutcome::Applied))
-        };
-
-        assert_eq!(
-            decision_details(&decision),
-            [
-                format!("{ANSWER_LABEL} 1: {GOAL}{LABEL_SEPARATOR}{SUBJECT}"),
-                format!("{ANSWER_LABEL} 2: {NOTHING_PICKED}"),
-                format!("{OUTCOME_LABEL}: {APPLIED_OUTCOME}"),
-                format!("{AGENT_LABEL}: {SUBAGENT}"),
-                format!("{DELEGATE_LABEL}: {BOUND_MODEL}{REASON_SEPARATOR}${COST:.3}"),
-            ]
-        );
     }
 
     #[test_case(REASON ; "bare")]

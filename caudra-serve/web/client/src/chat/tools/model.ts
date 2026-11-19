@@ -1,5 +1,7 @@
 import type { AbandonReason, StructuredTool, ToolOutput } from "@/acp/structured"
 import { brief } from "@/chat/budget"
+import { BATCH_TOOL, isTool } from "@/chat/child-calls"
+import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { TODO_TOOL, todoTarget } from "@/chat/todos/model"
 import { isOpen } from "@/chat/calls"
 import { formatElapsed } from "@/chat/clock"
@@ -375,17 +377,29 @@ export function foldsWithWork(call: Pick<ToolCallState, "toolName" | "structured
   return isTodo(call) || holdsAnswers(call)
 }
 
+/** A call that runs other calls side by side. */
+function isBatch(call: Pick<ToolCallState, "toolName" | "structured">): boolean {
+  return isTool(call, BATCH_TOOL)
+}
+
+/** A batch that started a subagent, whose card shows under it. */
+function delegatesFromBatch(call: ToolCallState): boolean {
+  const output = call.structured?.output
+  return isBatch(call) && output !== undefined && "Batch" in output && output.Batch.entries.some((entry) => entry?.tool === DELEGATING_TOOL)
+}
+
 /** The tier a call takes: a running call the server draws in a window
  * follows there; failures, calls whose arguments changed after they
- * started, todo lists, writes, diffs, images, answers and reports show their body,
- * unless the server keeps the call to a row; everything else is a line that
- * opens on request. The reader's own choice, held by the row, outranks all of it. */
+ * started, and batches that started subagents show their body; todo lists, other batches,
+ * writes, diffs, images, answers and reports do too, unless the server keeps the call to a
+ * row; everything else is a line that opens on request. The reader's own choice, held by
+ * the row, outranks all of it. */
 export function tierOf(call: ToolCallState): Tier {
   const card = call.structured?.card
   if (card?.window && isOpen(call.execution)) return "window"
-  if (isFailure(call) || call.revised) return "card"
+  if (isFailure(call) || call.revised || delegatesFromBatch(call)) return "card"
   if (card?.collapsed) return "row"
-  if (isTodo(call) || card?.write || card?.family === REPORT_FAMILY || call.structured?.documents?.length) return "card"
+  if (isTodo(call) || isBatch(call) || card?.write || card?.family === REPORT_FAMILY || call.structured?.documents?.length) return "card"
   const output = settledOutput(call)
   return output !== null && CARD_OUTPUTS.has(Object.keys(output)[0]) ? "card" : "row"
 }

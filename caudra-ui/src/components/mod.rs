@@ -10,6 +10,7 @@ pub(crate) mod code_view;
 pub mod command;
 pub(crate) mod command_modal;
 pub(crate) mod command_text;
+pub mod commission_watch;
 pub(crate) mod commit_popup;
 pub(crate) mod completion;
 pub(crate) mod context_modal;
@@ -114,6 +115,8 @@ use std::time::{Duration, Instant};
 
 use caudra_agent::AgentInput;
 use caudra_agent::decisions::{DecisionFeature, NoteOutcome};
+pub(crate) use caudra_agent::notice::format_elapsed;
+use caudra_agent::notice::{InjectedOrigin, InjectedRow, NoticeKind, NoticeTone, SessionNotice};
 use caudra_agent::peers::{PeerDecision, PeerReviewToken, ReleaseWhen};
 use caudra_agent::tools::ToolEffect;
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -823,19 +826,6 @@ pub(crate) fn format_compact(value: u64) -> String {
     compact_count(value, &COUNT_SUFFIXES)
 }
 
-/// `2m14s`, `1h03m`, `41s`: a span of seconds as a run card reads it.
-pub(crate) fn format_elapsed(seconds: u64) -> String {
-    const MINUTE: u64 = 60;
-    const HOUR: u64 = 3_600;
-    if seconds >= HOUR {
-        format!("{}h{:02}m", seconds / HOUR, seconds % HOUR / MINUTE)
-    } else if seconds >= MINUTE {
-        format!("{}m{:02}s", seconds / MINUTE, seconds % MINUTE)
-    } else {
-        format!("{seconds}s")
-    }
-}
-
 /// `512 B`, `2.0 KB`: a size in the largest unit it fills.
 pub(crate) fn format_bytes(bytes: u64) -> String {
     scaled_bytes(bytes, &BYTE_UNITS)
@@ -1160,6 +1150,10 @@ pub enum Action {
     PickAttachable,
     /// Closes the tab when it is remote, its session running on.
     Detach,
+    /// Opens a read-only tab on the session a commission's assignee works on it in.
+    WatchCommission(Box<commission_watch::WatchRequest>),
+    /// Guides or cancels the commission the tab watches.
+    SteerCommission(commission_watch::Steer),
     /// Hands the tab's session to the server of this state directory, then shows it again in a
     /// remote tab.
     MoveToServer(ReleaseWhen),
@@ -1545,6 +1539,33 @@ impl DisplayMessage {
         Self::new(DisplayRole::GoalEvaluation(seq, tone), text)
     }
 
+    /// The row a session notice draws: a goal check's as the goal panel finds it by seq, an
+    /// autopilot decision's as the autopilot panel does, an error's as an error.
+    pub(crate) fn notice(notice: SessionNotice) -> Self {
+        let seq = notice.seq.unwrap_or_default();
+        match notice.kind {
+            NoticeKind::GoalEvaluation
+            | NoticeKind::GoalFinished
+            | NoticeKind::GoalEvaluationFailed => {
+                Self::goal_evaluation(seq, notice.tone.into(), notice.text)
+            }
+            NoticeKind::AutopilotDecision => Self::autopilot_decision(seq, notice.text),
+            NoticeKind::Autopilot => Self::autopilot(notice.text),
+            _ if notice.tone == NoticeTone::Error => Self::new(DisplayRole::Error, notice.text),
+            _ => Self::new(DisplayRole::Notice, notice.text),
+        }
+    }
+
+    pub(crate) fn injected_row(row: InjectedRow) -> Self {
+        match row.origin {
+            InjectedOrigin::Peer(origin) => Self::peer(&row.text, origin),
+            InjectedOrigin::Automation(origin) => Self::automation(row.text, origin),
+            InjectedOrigin::Autopilot => Self::autopilot(row.text),
+            InjectedOrigin::Task(origin) => Self::injected(row.text, Some(origin)),
+            InjectedOrigin::Reminder => Self::injected(row.text, None),
+        }
+    }
+
     /// The title names `feature`, as its config key reads, and what it did;
     /// each detail is a line of the body the title opens.
     pub(crate) fn decision(
@@ -1707,6 +1728,16 @@ pub enum GoalTone {
     Notice,
     Error,
     Done,
+}
+
+impl From<NoticeTone> for GoalTone {
+    fn from(tone: NoticeTone) -> Self {
+        match tone {
+            NoticeTone::Success => Self::Done,
+            NoticeTone::Error => Self::Error,
+            NoticeTone::Info | NoticeTone::Warning | NoticeTone::Autopilot => Self::Notice,
+        }
+    }
 }
 
 impl DisplayRole {

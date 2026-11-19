@@ -6,6 +6,7 @@ import { TodoRow } from "#web/chat/todos/row"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
 import { Details, Entries, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { TaskLink } from "#web/orchestration/task-link"
+import { CommissionCard } from "#web/watch/commission-card"
 
 export function TodoBody({ value }: BodyProps<OutputOf<"TodoList">>) {
   return (
@@ -79,6 +80,11 @@ export function WorkflowBody({ value }: BodyProps<OutputOf<"WorkflowRun">>) {
 }
 
 export function PeersBody({ value }: BodyProps<OutputOf<"Peers">>) {
+  if (value.kind === "commission") return <CommissionCard id={value.commission.id} saw={value.commission} notes={value.notes} />
+  if (value.kind === "commissions") {
+    if (value.commissions.length === 0) return <p>No commissions.</p>
+    return <Entries entries={value.commissions}>{(commission) => <CommissionCard key={commission.id} id={commission.id} saw={commission} />}</Entries>
+  }
   return (
     <>
       <h4>{value.kind}</h4>

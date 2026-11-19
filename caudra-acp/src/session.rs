@@ -1058,10 +1058,12 @@ impl EventPump {
         // When a cancelled turn stops waiting for its own end.
         let mut drain_deadline: Option<Instant> = None;
         let mut runs_announced = true;
-        let mut cards = structured::Stream::new(&cwd);
+        let mut cards = structured::Stream::new(&cwd)
+            .following(&source.resources.load().history.load().messages);
         // The first run of the session's current loop: a turn of one before
         // it that still reports ended at a boundary since.
         let mut first_run_id = events.snapshot.first_run_id;
+        outbound.working_on(events.snapshot.state.commission.as_ref());
 
         loop {
             let wake: Result<Envelope, Wake> = future::or(
@@ -1168,7 +1170,9 @@ impl EventPump {
                         }
                     }
                     outbound.boundary(&sid, &snapshot);
-                    outbound.todos_reread(&source.resources.load().history.load());
+                    outbound.working_on(snapshot.state.commission.as_ref());
+                    let history = source.resources.load().history.load();
+                    outbound.todos_reread(&history);
                     outbound.runs_ended_before(snapshot.first_run_id);
                     outbound.plan_settled();
                     planning_runs.clear();
@@ -1197,7 +1201,7 @@ impl EventPump {
                     reply = None;
                     compaction = None;
                     turn_spend = translate::TurnSpend::default();
-                    cards = structured::Stream::new(&cwd);
+                    cards = structured::Stream::new(&cwd).following(&history.messages);
                     continue;
                 }
                 Err(Wake::Cancelled) => {
@@ -1239,6 +1243,10 @@ impl EventPump {
                     return;
                 }
             };
+            if let AgentEvent::CommissionSpan(span) = &event {
+                outbound.commission_span(&sid, span);
+                continue;
+            }
             let run = session_run(run_id);
             // Subagent stream events stay out of the transcript, but their
             // turns and side calls still spend session money.
@@ -1547,8 +1555,10 @@ impl EventPump {
                     None => continue,
                 },
                 AgentEvent::ToolOutput { id, content } => {
-                    let name = calls.announced.get(&id).map(|name| &**name);
-                    translate::tool_output(&id, name, &content)
+                    let Some(update) = calls.output(&id, &content) else {
+                        continue;
+                    };
+                    update
                 }
                 AgentEvent::ToolDone(event) => {
                     calls.finished(&event);
@@ -1830,6 +1840,17 @@ impl Calls {
         }
         updates.push(update);
         updates
+    }
+
+    /// What the call `id` printed so far. A `batch` or `code` child prints
+    /// under `<parent>:<n>`, an id no client was told of, so only a
+    /// structured client hears it, on the row of the call that ran it.
+    pub(crate) fn output(&self, id: &str, content: &str) -> Option<SessionUpdate> {
+        if shown_call(&self.announced, id) != id {
+            return None;
+        }
+        let name = self.announced.get(id).map(|name| &**name);
+        Some(translate::tool_output(id, name, content))
     }
 
     pub(crate) fn finished(&mut self, event: &ToolDoneEvent) {
@@ -2320,6 +2341,7 @@ mod tests {
     use crate::child_work::SUBAGENT_FINISHED;
     use crate::errors::DATA_DETAILS;
     use crate::lifecycle::{STOP_WITHIN, close_session};
+    use crate::notices::NOTICE_EVENT;
     use crate::outbound::{
         AskCaps, AskKind, BOUNDARY_METHOD, CANCEL_REQUEST_METHOD, ConnectionId, Frame,
         REQUEST_RESOLVED_METHOD, TURN_ENDED_METHOD, TURN_STARTED_METHOD,
@@ -2399,6 +2421,10 @@ mod tests {
     const FIRE_ID: &str = "fire-1";
     const GOAL_CONDITION: &str = "the tests pass";
     const CALLS_SESSION: &str = "calls-session";
+    const BATCH_CALL: &str = "batch-call";
+    const BATCH_CHILD: &str = "batch-call:0";
+    const PRINTED: &str = "compiling caudra\n";
+    const SHELL_OUTPUT: &str = "shellOutput";
     const ASK_IDS: [&str; 2] = ["/id", "/params/requestId"];
     const DRAFT_TITLE: &str = "cargo test";
     const DRAFT_SIZE: &str = "12+ lines";
@@ -3178,6 +3204,7 @@ mod tests {
                 .map(|frame| frame.message())
                 .filter(|message| message["method"] == structured::EVENT_METHOD)
                 .map(|message| message["params"]["event"].clone())
+                .filter(|event| event["type"] != NOTICE_EVENT)
                 .collect();
             assert_eq!(actual, expected);
         });
@@ -3857,6 +3884,31 @@ mod tests {
             .collect()
     }
 
+    /// A batch child prints under an id no client was told of: a plain
+    /// update would draw a card of its own, so only the structured tail,
+    /// which a structured client puts on the batch, carries it.
+    #[test_case(BATCH_CALL, true ; "the_announced_call")]
+    #[test_case(BATCH_CHILD, false ; "a_child_the_call_ran")]
+    fn output_reaches_every_client_only_under_an_announced_id(id: &str, plain: bool) {
+        let events = || {
+            vec![
+                shell_start(BATCH_CALL),
+                AgentEvent::ToolOutput {
+                    id: id.into(),
+                    content: PRINTED.into(),
+                },
+            ]
+        };
+        let updated = sent_updates(false, events())
+            .iter()
+            .any(|update| update["toolCallId"] == id);
+        let tailed = sent(true, events()).iter().any(|frame| {
+            frame.pointer("/params/event/type") == Some(&json!(SHELL_OUTPUT))
+                && frame.pointer("/params/event/toolCallId") == Some(&json!(id))
+        });
+        assert_eq!((updated, tailed), (plain, true));
+    }
+
     /// Each update of a call as its kind, its status, and what it says the
     /// call waits on: a stage, [`STAGE_OVER`], or [`UNSAID`] when it says
     /// nothing.
@@ -4348,6 +4400,7 @@ mod tests {
         let totals: Vec<_> = updates
             .iter_mut()
             .flat_map(structured::take_carried)
+            .map(|carried| carried.event)
             .collect();
 
         let live: Vec<_> = sent(true, events)

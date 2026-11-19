@@ -429,6 +429,30 @@ const REMOTE_SUBS: &[Subcommand] = &[
     ),
 ];
 
+const GUIDANCE_TEXT: &[Arg] = &[Arg::text(
+    "text",
+    "What the assignee reads at its next step",
+    None,
+)];
+const CANCEL_REASON: &[Arg] = &[Arg::text("reason", "Why the work stops", None)];
+const WATCH_SUBS: &[Subcommand] = &[
+    Subcommand::new(
+        words::GUIDE_ARG,
+        "Guide the assignee of the commission this tab watches",
+        Node::args(GUIDANCE_TEXT),
+    ),
+    Subcommand::new(
+        words::INTERRUPT_ARG,
+        "Guide the assignee and stop the step it works on",
+        Node::args(GUIDANCE_TEXT),
+    ),
+    Subcommand::new(
+        words::CANCEL_ARG,
+        "Cancel the commission this tab watches",
+        Node::args(CANCEL_REASON),
+    ),
+];
+
 const LINK_SUBS: &[Subcommand] = &[
     Subcommand::new("status", "Show this TUI's links and policy", LEAF),
     Subcommand::new("on", "Enable linking for this TUI", LEAF),
@@ -474,6 +498,8 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand::new("/attach", "Open a session another node runs in a tab", Node::args(&[Arg::text("address", "<node>/<session>", Some(Source::AttachAddresses))]))
         .requires(&[Feature::Serve]),
     BuiltinCommand::new("/detach", "Close this remote tab, leaving its session running", LEAF)
+        .requires(&[Feature::Serve]),
+    BuiltinCommand::new("/watch", "Watch a commission's assignee read-only, or steer the commission this tab watches", Node::with(WATCH_SUBS, &[Arg::text("commission", "A commission id, com_…", None)]))
         .requires(&[Feature::Serve]),
     BuiltinCommand::new("/move-to-server", "Hand this session to caudra serve and keep it open here as a remote tab", Node::args(&[Arg::words("when", "", MOVE_NOW)]))
         .requires(&[Feature::Serve]),
@@ -552,28 +578,28 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand::new("/shells", "Browse shell commands and stop running ones", LEAF),
     BuiltinCommand::new("/peers", "Browse live local messaging peers (experimental)", LEAF)
         .main_only()
-        .requires(&[Feature::CrossSessionMessaging]),
+        .requires(&[Feature::AgentMessaging]),
     BuiltinCommand::new(
         "/messages",
         "Review held peer messages and manage this session's inbound policy",
         Node::with(MESSAGES_SUBS, &[]),
     )
     .main_only()
-    .requires(&[Feature::CrossSessionMessaging]),
+    .requires(&[Feature::AgentMessaging]),
     BuiltinCommand::new(
         "/topics",
         "Browse peer topic messages, or change this session's topic subscriptions",
         Node::with(TOPICS_SUBS, &[]),
     )
     .main_only()
-    .requires(&[Feature::CrossSessionMessaging]),
+    .requires(&[Feature::AgentMessaging]),
     BuiltinCommand::new(
         "/groups",
         "List consumer groups and this session's work, join or leave a group, or retry, pause, or cancel a work item",
         Node::with(GROUPS_SUBS, &[]),
     )
     .main_only()
-    .requires(&[Feature::CrossSessionMessaging]),
+    .requires(&[Feature::AgentMessaging]),
     BuiltinCommand::new("/workflows", "Browse, trust, and launch workflows", LEAF)
         .main_only()
         .requires(&[Feature::Workflows]),

@@ -14,7 +14,8 @@ use caudra_automation::engine::{
     run_firing,
 };
 use caudra_automation::event::{
-    Admission, ArmedReason, Audience, AutopilotView, Delivery, ErrorKind as ProviderError, Event,
+    Admission, ArmedReason, Audience, AutopilotView, CommissionFinishedDetail, CommissionOutcome,
+    Delivery, ErrorKind as ProviderError, Event,
     EventDetail, GoalFinishedDetail, GoalVerdict, GoalView, HeldWork, IdleDetail, InputKind,
     MessageDetail, PauseReason, SenderKind, SessionStatus, SessionView, StartedBy, TurnOutcome,
     WorkFinishedDetail, WorkOutcome, WorkReport, WorkState, WorkView, WorkflowFinishedDetail,
@@ -44,6 +45,7 @@ const PROJECT_AUTOMATIONS_DIR: &str = "../.caudra/automations";
 const EXAMPLE_EXTENSION: &str = "ts";
 const CI_TRIAGE: &str = "ci-triage";
 const CI_WATCH: &str = "ci-watch";
+const COMMISSION_WATCH: &str = "commission-watch";
 const FOLLOW_UP: &str = "follow-up";
 const FOLLOW_UP_TEXT: &str = "Check whether the test run has finished.";
 const FOLLOW_UP_SENT: &str = "sent";
@@ -62,9 +64,10 @@ const STATUS_DESK: &str = "status-desk";
 const TASK_TRACKER: &str = "task-tracker";
 const TIMEBOX: &str = "timebox";
 const WORK_NUDGE: &str = "work-nudge";
-const EXAMPLES: [&str; 18] = [
+const EXAMPLES: [&str; 19] = [
     CI_TRIAGE,
     CI_WATCH,
+    COMMISSION_WATCH,
     FOLLOW_UP,
     GOAL_CHAIN,
     GOAL_WEBHOOK,
@@ -223,6 +226,15 @@ const FIX_SIGNUP: &str = "fix-signup";
 const FIRST_ATTEMPT: u32 = 1;
 const MAX_ATTEMPTS: u32 = 3;
 const TASK_DETAIL: &str = "The login tests pass again";
+const COMMISSION: &str = "com_01m7qdst9te079p239c89w1thb";
+const COMMISSION_ASSIGNEE: &str = "@reviewer";
+const COMMISSION_RESULT: &str = "Approved PR 42 with two nits";
+const COMMISSION_CHAIN: &str = "chn_long";
+const COMMISSION_DONE_PROMPT: &str = "Commission com_01m7qdst9te079p239c89w1thb from @reviewer completed. Check its result before relying on it.";
+const COMMISSION_LATE: &str =
+    "Commission com_01m7qdst9te079p239c89w1thb for @reviewer ended as deadline_exceeded";
+const COMMISSION_UNNAMED: &str =
+    "Commission com_01m7qdst9te079p239c89w1thb for an agent ended as declined";
 const TASK_DONE_PROMPT: &str = "A swarm task finished. Check its result, then publish follow-up tasks to swarm.tasks if any remain.";
 const TASK_FAILED: &str = "Swarm task fix-login is failed after 3 attempts";
 const TASK_PAUSED: &str = "Swarm task fix-login is paused after 1 attempts";
@@ -764,6 +776,19 @@ fn work_finished(state: WorkState, attempts: u32) -> Event {
         member: Some(WORKER.to_owned()),
         pause_reason: (state == WorkState::Paused).then_some(PauseReason::CompletionRequired),
         detail: Some(Untrusted::text(TASK_DETAIL)),
+    }))
+}
+
+fn commission_finished(state: CommissionOutcome, assignee: Option<&str>) -> Event {
+    let completed = state == CommissionOutcome::Completed;
+    event(EventDetail::CommissionFinished(CommissionFinishedDetail {
+        commission: COMMISSION.to_owned(),
+        assignee: assignee.map(str::to_owned),
+        state,
+        result: completed.then(|| Untrusted::text(COMMISSION_RESULT)),
+        reason: (!completed).then(|| Untrusted::text(COMMISSION_RESULT)),
+        evidence: Vec::new(),
+        chain: Some(COMMISSION_CHAIN.to_owned()),
     }))
 }
 
@@ -1630,6 +1655,42 @@ fn task_tracker_reviews_finished_tasks_and_reports_the_rest() {
     );
     assert!(!tracker.routes(&work_finished(WorkState::Cancelled, FIRST_ATTEMPT)));
     assert_eq!(tracker.state, json!({}));
+}
+
+#[test]
+fn commission_watch_hands_back_completions_and_reports_the_rest() {
+    let mut watch = Automation::load(COMMISSION_WATCH);
+    let completed = commission_finished(CommissionOutcome::Completed, Some(COMMISSION_ASSIGNEE));
+    let host = ScriptedHost::default();
+    let outcome = watch.outcome(&completed, &host);
+    let replayed = watch.replay(&completed, &[]);
+    assert_eq!(replayed.outcome, outcome);
+    assert_eq!(answers(&replayed), host.replay_answers());
+    assert_eq!(
+        watch.fire(&completed, &ScriptedHost::default()),
+        (
+            FiringEnd::Completed,
+            vec![attaching(COMMISSION_DONE_PROMPT, &completed)]
+        )
+    );
+    assert_eq!(
+        watch.fire(
+            &commission_finished(
+                CommissionOutcome::DeadlineExceeded,
+                Some(COMMISSION_ASSIGNEE)
+            ),
+            &ScriptedHost::default()
+        ),
+        (FiringEnd::Completed, vec![notified(COMMISSION_LATE)])
+    );
+    assert_eq!(
+        watch.fire(
+            &commission_finished(CommissionOutcome::Declined, None),
+            &ScriptedHost::default()
+        ),
+        (FiringEnd::Completed, vec![notified(COMMISSION_UNNAMED)])
+    );
+    assert_eq!(watch.state, json!({}));
 }
 
 #[test]

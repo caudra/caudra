@@ -26,22 +26,28 @@ use tokio_util::sync::CancellationToken;
 use crate::accounts::{self, Accounts};
 use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH};
 use crate::addresses;
+use crate::agents;
 #[cfg(feature = "web-ui")]
 use crate::assets::pages;
 use crate::auth::{
     self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, PairingId, Principal, request_host,
     require_cli, require_credential, require_known_host, require_same_origin,
 };
+use crate::commissions;
 use crate::compression::compressed;
 use crate::connect::{self, Connect, ConnectLink};
 use crate::detect_language;
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::docs;
 use crate::events::{self, EVENTS_PATH, EventHub};
+use crate::inbox;
 use crate::integrations;
 use crate::interfaces::PairInterface;
 use crate::lifetime::Lifetime;
 use crate::link::{self, HUB_HEADER_PREFIX, Selection};
+use crate::mail_ingress::{self, MailIngress};
+use crate::mail_stream;
+use crate::mail_tokens;
 use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
 use crate::pairing::{self, DEVICE_INVITATION_PATH, DEVICE_INVITATIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
@@ -122,6 +128,7 @@ pub(crate) struct LoginCodeReply {
 }
 
 pub(crate) struct AppState {
+    pub mail: Option<Arc<MailIngress>>,
     pub auth: Arc<Auth>,
     pub info: ServerInfo,
     pub docs: DocsLibrary,
@@ -164,6 +171,11 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(remote_media::ticket_routes())
         .merge(link::routes())
         .merge(connect::routes())
+        .merge(mail_tokens::routes())
+        .merge(mail_stream::owner_routes())
+        .merge(agents::routes())
+        .merge(inbox::routes())
+        .merge(commissions::routes())
         .merge(push::routes())
         .merge(addresses::routes())
         .merge(accounts::routes())
@@ -190,6 +202,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(link::LINK_PATH, websocket::route(link::upgrade))
         .with_state(Arc::clone(&state))
         .merge(same_origin)
+        .merge(mail_ingress::routes(Arc::clone(&state)).with_state(Arc::clone(&state)))
         .layer(middleware::from_fn_with_state(state, require_known_host))
         .layer(middleware::from_fn(harden_responses))
 }

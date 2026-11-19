@@ -1,4 +1,5 @@
 mod activity;
+mod agent_open;
 mod anchor;
 mod asks;
 mod auth;
@@ -26,6 +27,8 @@ mod mcp_resources;
 mod mcp_servers;
 pub mod methods;
 pub mod native;
+mod notices;
+mod observe;
 mod outbound;
 mod owner;
 mod ownership;
@@ -86,7 +89,7 @@ use server::JoinHook;
 pub use activity::{ActivityChange, ActivitySink, SessionActivity};
 pub use auth::{AcpAccounts, check_credentials};
 pub use claims::{Activity, IdleClose, WorktreeClaim};
-pub use errors::still_stopping_notice;
+pub use errors::{OBSERVING, still_stopping_notice};
 pub use lifecycle::STOP_WITHIN;
 pub use native::HostLua;
 pub use outbound::ConnectionId;
@@ -171,7 +174,7 @@ pub struct AcpRuntime {
     pub autopilot: AutopilotConfig,
     /// Sends an automation's `http()`; without one every `http()` fails as unavailable.
     pub automation_http: Option<Arc<dyn HttpClient>>,
-    /// The process's cross-session messaging, which a local session registers with for the
+    /// The process's agent messaging, which a local session registers with for the
     /// peer tools and peer wakes.
     pub peer_host: Option<Arc<PeerHost>>,
     /// Answers in place of the provider the session's model names.

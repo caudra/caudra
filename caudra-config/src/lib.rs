@@ -455,6 +455,7 @@ pub const CAUDRA_NATIVE_TOOL_NAMES: &[&str] = &[
     "batch",
     "browser",
     "code",
+    "commission",
     "html_render",
     "image_generate",
     "list_sessions",
@@ -2859,6 +2860,7 @@ impl ToolOutputLines {
                 "automation",
                 "batch",
                 "browser",
+                "commission",
                 "execution_environment",
                 "html_render",
                 "list_sessions",
@@ -2964,7 +2966,7 @@ pub struct MessagingConfig {
         default = InboundPolicy::Auto,
         ty = "string",
         default_doc = "auto",
-        desc = "Inbound cross-session messages: `auto` accepts only compatible trusted peers, `accept` allows wider delivery, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Needs `experimental.cross_session_messaging`. Accepting messages can start billable turns",
+        desc = "Inbound agent messages: `auto` accepts every agent session linked to your hub and holds scripts and webhooks, `accept` also delivers scripts, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Needs `experimental.agent_messaging`. Accepting messages can start billable turns",
         choices = ["accept", "auto", "hold", "refuse"],
     )]
     pub inbound: InboundPolicy,
@@ -3000,14 +3002,14 @@ pub struct MessagingConfig {
     #[config(
         default = DEFAULT_HISTORY_DAYS,
         min = MIN_HISTORY_LIMIT,
-        desc = "Days the shared message history keeps a message. The newest message on each topic outlives this until `history_max_messages` evicts it. Global config only"
+        desc = "Days the hub's message history keeps a message. The newest message on each topic outlives this until `history_max_messages` evicts it. Read from the global config of the hub's machine only"
     )]
     pub history_days: u64,
 
     #[config(
         default = DEFAULT_HISTORY_MAX_MESSAGES,
         min = MIN_HISTORY_LIMIT,
-        desc = "Most messages the shared message history keeps, dropping the oldest first. Global config only"
+        desc = "Most messages the hub's message history keeps, dropping the oldest first. Read from the global config of the hub's machine only"
     )]
     pub history_max_messages: u64,
 
@@ -5476,6 +5478,7 @@ mod tests {
 
     #[test_case(""; "empty_table")]
     #[test_case("auto_local = false"; "auto_local")]
+    #[test_case("mail_hub = 'home'"; "mail_hub")]
     fn project_layers_cannot_hold_link(options: &str) {
         let mut raw = RawConfig::default();
         raw.merge(toml::from_str(&format!("[link]\n{options}")).unwrap());
@@ -8679,6 +8682,7 @@ allow = [\"list_issues\"]
     #[test_case("publish_message" ; "peer_publish")]
     #[test_case("read_topic" ; "peer_history")]
     #[test_case("work_assignment" ; "peer_work")]
+    #[test_case("commission" ; "peer_commission")]
     #[test_case("github.create_issue" ; "mcp_tool")]
     #[test_case("github.*" ; "mcp_server")]
     fn agent_disabled_tools_accepts(tool: &str) {

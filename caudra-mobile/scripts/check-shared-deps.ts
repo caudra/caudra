@@ -1,6 +1,6 @@
 import { join } from "node:path"
 
-const SHARED = ["zod", "zustand", "@agentclientprotocol/sdk"]
+const SHARED = ["zod", "zustand", "@agentclientprotocol/sdk", "comark"]
 const LOCKS = { mobile: join(import.meta.dir, "../bun.lock"), web: join(import.meta.dir, "../../caudra-serve/web/bun.lock") }
 
 function resolved(lock: string, name: string): string | undefined {

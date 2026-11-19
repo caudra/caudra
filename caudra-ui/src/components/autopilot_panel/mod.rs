@@ -16,9 +16,6 @@ pub(crate) use status::PanelContent;
 #[cfg(test)]
 pub(crate) use text::{
     ANSWERED_TAG, CANCELLED_TAG, DENIED_UNATTENDED_TAG, ENGAGED_STATE, ERROR_END, HUMAN_FIRST_TAG,
-    STOPPED, SUPERSEDED_TAG, TAKEN_OVER_TAG, WAITING_STATE,
+    REASON_SEPARATOR, STOPPED, SUPERSEDED_TAG, TAKEN_OVER_TAG, WAITING_STATE, end_reason,
 };
-pub(crate) use text::{
-    REASON_SEPARATOR, budget_left, card_note, decision_details, decision_title, end_notice,
-    end_reason, goal_line, spend_summary, state_label,
-};
+pub(crate) use text::{budget_left, card_note, end_notice, goal_line, state_label};

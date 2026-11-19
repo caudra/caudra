@@ -591,6 +591,16 @@ pub enum WireOperation {
     },
 }
 
+impl WireOperation {
+    /// Whether the operation only reads, which an observing link may still ask.
+    pub fn reads(&self) -> bool {
+        matches!(
+            self,
+            Self::Status { .. } | Self::Query { .. } | Self::Read { .. } | Self::PeerRead { .. }
+        )
+    }
+}
+
 /// A chunk of a reference this link was sent, from `start`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

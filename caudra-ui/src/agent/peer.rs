@@ -5,6 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use caudra_agent::native::{CopiedPeer, PeerCopy};
+use caudra_agent::peers::setup::HubReach;
 use caudra_agent::peers::{
     AssignedWork, ChannelPage, ChannelSummary, HeldReview, HistoryVersion, ManagedWork,
     MessageChannel, PeerAnswer, PeerCommand, PeerDecision, PeerDecisionResult, PeerDescriptor,
@@ -205,6 +206,16 @@ impl FollowedPeer {
                 Self::Copied(copy) => copy.peer.list_named().await,
             }
         }
+    }
+
+    /// Where the session's mail goes, which only its own registration
+    /// reads: a copy's host keeps that to itself.
+    pub(crate) fn hub_reach(&self) -> Option<impl Future<Output = HubReach> + Send + 'static> {
+        let Self::Live(live) = self else {
+            return None;
+        };
+        let live = live.clone();
+        Some(async move { live.hub_reach().await })
     }
 
     pub(crate) fn list(

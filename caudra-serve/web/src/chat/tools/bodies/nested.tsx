@@ -1,7 +1,12 @@
-import { useContext, useMemo } from "react"
+import { useContext, useMemo, type ReactNode } from "react"
 
 import { toolOutputSchema } from "@/acp/structured"
 import { brief } from "@/chat/budget"
+import { isOpen } from "@/chat/calls"
+import { childCallId } from "@/chat/child-calls"
+import { toolKey } from "@/chat/draft"
+import { DelegatedCall } from "#web/chat/children/delegated-call"
+import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { CodeBlock } from "#web/chat/code-block"
 import { RowDetails, useRowDetailsKey } from "#web/chat/row-details"
 import { CopyMenuItem } from "#web/chat/row-menu"
@@ -15,6 +20,7 @@ import type { DecisionAnswer } from "@/chat/tools/decision-answers"
 import { clockOf, exitLabel, foundNothing, isFailure, outputProblem, PROBLEM_LABELS, provenanceParts, rowName, STATE_LABELS, toolDetails, verbFor, type HeaderParts, type LeftBehind, type Tone } from "@/chat/tools/model"
 import { Nest } from "#web/chat/tools/nesting"
 import { useOpen } from "#web/chat/tools/pins"
+import { LiveWindow } from "#web/chat/tools/window"
 import { ProvenanceNote } from "#web/chat/tools/provenance"
 import { toolIcons } from "#web/chat/tools/icons"
 import { toolEntry } from "@/chat/tools/registry"
@@ -44,6 +50,14 @@ export interface NestedCall {
   abandoned?: LeftBehind
   /** A snippet's `decide()` or `rerank()` answer, drawn in place of its output. */
   answer?: DecisionAnswer
+  /** The call that ran this one: the key of its row, which keeps what this
+   * one prints while it runs, and the id this one ran under. */
+  ranBy?: { key: string; id: string }
+}
+
+/** Where the call `id` ran its `index`th call, or nothing where no call is known to have. */
+export function ranByCall(id: string | undefined, index: number): NestedCall["ranBy"] {
+  return id === undefined ? undefined : { key: toolKey(id), id: childCallId(id, index) }
 }
 
 function toneOf(execution: Execution, warned: boolean): Tone {
@@ -53,8 +67,10 @@ function toneOf(execution: Execution, warned: boolean): Tone {
 }
 
 /** One call inside another, drawn by the same header and the same bodies as a
- * call of the turn's own, its pin kept under its parent's `scope`. */
-function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; scope: string }) {
+ * call of the turn's own, its pin kept under its parent's `scope`. While it
+ * runs, what it prints so far shows under its body, and `children`, the card
+ * of a Vendor child it started, go under that one level deeper. */
+function NestedRow({ call, depth, scope, children }: { call: NestedCall; depth: number; scope: string; children?: ReactNode }) {
   const { sessionId = "" } = useContext(ServicesContext)
   const output = useMemo(() => {
     const parsed = call.output === undefined ? null : toolOutputSchema.safeParse(call.output)
@@ -90,25 +106,36 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
         onToggle={() => setOpen(!open)}
         details={<RowDetails {...details} label={rowName(shown)} placement="trailing" {...detailsKey.control}><CopyMenuItem kind={call.tool === "shell" && call.source ? "copyCommand" : "copyInput"} noun={call.tool === "shell" && call.source ? "Command" : "Input"} text={call.source?.code ?? copyValue(call.input)} /><CopyMenuItem kind="copyOutput" noun="Output" text={copyValue(call.output ?? call.error)} /></RowDetails>}
       />
-      {open && (
-        <Nest>
+      <Nest>
+        {open && (
           <div className="tool-body">
             {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
             {call.answer ? <DecisionAnswerBody answer={call.answer} /> : output ? <OutputBody output={output} depth={depth + 1} scope={scope} input={call.input} /> : call.output !== undefined && <FallbackBody value={call.output} />}
             {call.error && <Text text={call.error} />}
+            {call.ranBy && isOpen(call.execution) && <LiveWindow id={call.ranBy.key} child={call.ranBy.id} live empty />}
             <ProvenanceNote call={call} />
           </div>
-        </Nest>
-      )}
+        )}
+        {children && <div className="tool-child">{children}</div>}
+      </Nest>
     </section>
   )
 }
 
-/** Calls inside a call, a page at a time, each a row of its own. */
+/** Calls inside a call, a page at a time, each a row of its own, or the card
+ * of the child one that delegates started. */
 export function NestedCalls({ calls, depth, scope }: { calls: readonly NestedCall[]; depth: number; scope: string }) {
   return (
     <div className="tool-nested">
-      <Entries entries={calls}>{(call, index) => <NestedRow key={index} call={call} depth={depth} scope={`${scope}/${index}`} />}</Entries>
+      <Entries entries={calls}>
+        {(call, index) => (
+          <DelegatedCall
+            key={index}
+            callId={call.tool === DELEGATING_TOOL ? (call.ranBy?.id ?? null) : null}
+            call={(card) => <NestedRow call={call} depth={depth} scope={`${scope}/${index}`}>{card}</NestedRow>}
+          />
+        )}
+      </Entries>
     </div>
   )
 }

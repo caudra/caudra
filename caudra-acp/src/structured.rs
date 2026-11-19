@@ -17,7 +17,7 @@ use caudra_config::config_file::{
     ConfigFileError, global_config_path, load_global_config, load_project_config,
     project_config_path, resolve_config_dir,
 };
-use caudra_providers::ContentBlock;
+use caudra_providers::{ContentBlock, HistoryItem};
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::{CallId, SessionRef};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
@@ -28,8 +28,9 @@ use serde_json::{Map, Value, json};
 use tracing::warn;
 
 use crate::errors::{internal, invalid_params};
+use crate::notices::{LiveNotices, ReplayedNotice};
 use crate::outbound::Outbound;
-use crate::translate::{self, META_NAMESPACE};
+use crate::translate::{self, META_COMMISSION, META_NAMESPACE};
 use crate::turn::META_DURATION_MS;
 
 #[cfg(test)]
@@ -87,6 +88,11 @@ pub(crate) const TURN_TOTALS: &str = "turnTotals";
 /// The `decision` events a replayed update hosts, the key they ride it under
 /// until the replay is framed.
 const DECISIONS: &str = "decisions";
+/// The `notice` events a replayed update hosts, the key they ride it under
+/// until the replay is framed, each beside its event id.
+const NOTICES: &str = "notices";
+const CARRIED_EVENT_ID: &str = "eventId";
+const CARRIED_EVENT: &str = "event";
 /// The config key a decision's title names its feature by.
 const DECISION_LABEL: &str = "label";
 /// What a decision's chip says.
@@ -330,6 +336,19 @@ pub(crate) fn extend(update: &mut SessionUpdate, fields: Value) {
     }
 }
 
+/// The commission `update` is tagged with, as [`extend`] tags it.
+pub(crate) fn commission_of(update: &SessionUpdate) -> Option<&str> {
+    let meta = match update {
+        SessionUpdate::ToolCall(call) => call.meta.as_ref(),
+        SessionUpdate::ToolCallUpdate(call) => call.meta.as_ref(),
+        SessionUpdate::AgentMessageChunk(chunk)
+        | SessionUpdate::AgentThoughtChunk(chunk)
+        | SessionUpdate::UserMessageChunk(chunk) => chunk.meta.as_ref(),
+        _ => None,
+    }?;
+    meta.get(META_NAMESPACE)?.get(META_COMMISSION)?.as_str()
+}
+
 pub(crate) fn replay(
     updates: &mut Vec<SessionUpdate>,
     outputs: &HashMap<String, Arc<ToolOutput>>,
@@ -425,6 +444,7 @@ pub(crate) fn replay(
                 call.fields.status = Some(status);
             }
             take_field(update, DECISIONS);
+            take_field(update, NOTICES);
             extend(update, json!({ PLAIN_ONLY: true }));
             updates.insert(at, ended);
             at += 1;
@@ -508,15 +528,61 @@ fn carried(update: &mut SessionUpdate) -> Option<&mut Map<String, Value>> {
         .as_object_mut()
 }
 
-/// Takes the events put on `update` to send after it, its decisions then its
-/// turn's totals, which leaves the update as it was before it carried them.
-pub(crate) fn take_carried(update: &mut SessionUpdate) -> Vec<Value> {
-    let mut events = match take_field(update, DECISIONS) {
-        Some(Value::Array(decisions)) => decisions,
+/// Puts a replayed `notice` on `update`, the update it follows, after any it
+/// already carries, until the replay is framed and [`take_carried`] sends it
+/// after the update under its event id. Answers whether `update` can carry it.
+pub(crate) fn carry_notice(update: &mut SessionUpdate, notice: &ReplayedNotice) -> bool {
+    let Some(namespace) = carried(update) else {
+        return false;
+    };
+    match namespace
+        .entry(NOTICES)
+        .or_insert_with(|| Value::Array(Vec::new()))
+    {
+        Value::Array(notices) => {
+            notices.push(json!({ CARRIED_EVENT_ID: notice.event_id, CARRIED_EVENT: notice.event }));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// An event a replayed update carried, to send after it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Carried {
+    /// What a client tells it apart by, where it is told one.
+    pub(crate) event_id: Option<String>,
+    pub(crate) event: Value,
+}
+
+impl From<Value> for Carried {
+    fn from(event: Value) -> Self {
+        Self {
+            event_id: None,
+            event,
+        }
+    }
+}
+
+/// Takes the events put on `update` to send after it, its decisions, its
+/// notices, then its turn's totals, which leaves the update as it was before
+/// it carried them.
+pub(crate) fn take_carried(update: &mut SessionUpdate) -> Vec<Carried> {
+    let mut listed = |field| match take_field(update, field) {
+        Some(Value::Array(events)) => events,
         _ => Vec::new(),
     };
-    events.extend(take_field(update, TURN_TOTALS));
-    events
+    let decisions = listed(DECISIONS);
+    let notices = listed(NOTICES).into_iter().map(|mut notice| Carried {
+        event_id: notice[CARRIED_EVENT_ID].as_str().map(str::to_owned),
+        event: notice[CARRIED_EVENT].take(),
+    });
+    decisions
+        .into_iter()
+        .map(Carried::from)
+        .chain(notices)
+        .chain(take_field(update, TURN_TOTALS).map(Carried::from))
+        .collect()
 }
 
 fn take_field(update: &mut SessionUpdate, field: &str) -> Option<Value> {
@@ -664,6 +730,7 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::Aside(_)
         | AgentEvent::AsideStep(_)
         | AgentEvent::SessionState(_)
+        | AgentEvent::CommissionSpan(_)
         | AgentEvent::Automation(_) => None,
     }
 }
@@ -713,6 +780,7 @@ pub(crate) struct Stream {
     message: String,
     thinking: Option<Instant>,
     injected_user: Option<String>,
+    notices: LiveNotices,
 }
 
 impl Stream {
@@ -723,6 +791,16 @@ impl Stream {
             message: String::new(),
             thinking: None,
             injected_user: None,
+            notices: LiveNotices::default(),
+        }
+    }
+
+    /// The stream of a main session whose conversation holds `items`, which its notices count on
+    /// from.
+    pub(crate) fn following(self, items: &[HistoryItem]) -> Self {
+        Self {
+            notices: LiveNotices::following(items),
+            ..self
         }
     }
 
@@ -800,6 +878,15 @@ impl Stream {
             send(
                 json!({ "sessionId": session, "runId": run, "eventId": id, "event": notice }),
                 run_scoped(event),
+            );
+        }
+        if subagent.is_none()
+            && let Some(notice) = self.notices.observe(event)
+        {
+            let id = CallId::generate().to_string();
+            send(
+                json!({ "sessionId": session, "runId": run, "eventId": id, "event": notice }),
+                true,
             );
         }
     }

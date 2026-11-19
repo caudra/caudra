@@ -10,6 +10,7 @@ use caudra_agent::decisions::{
     DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome, PendingDecision, PendingPhase,
     ScreeningVerdict,
 };
+use caudra_agent::notice::NoticeLogs;
 use caudra_agent::tools::{ToolEffect, ToolRegistry};
 use caudra_agent::types::AutopilotEvent;
 use caudra_agent::{
@@ -19,7 +20,10 @@ use caudra_agent::{
 use caudra_config::UiConfig;
 use caudra_config::config_file::project_config_path;
 use caudra_config::decisions::FeatureMode;
-use caudra_providers::{Billing, ContentBlock, Message, Role, TokenUsage};
+use caudra_providers::{
+    Billing, ContentBlock, Message, PeerAudience, PeerMessageOrigin, PeerScreening,
+    PeerScreeningKind, Role, TokenUsage,
+};
 use caudra_storage::StateDir;
 use caudra_storage::id::MessageId;
 use caudra_storage::media::{MediaHash, MediaStore};
@@ -35,7 +39,8 @@ use super::{
     stored_output,
 };
 use crate::asks::ClientProfile;
-use crate::outbound::{ConnectionId, Frame, Outbound};
+use crate::notices::NOTICE_EVENT;
+use crate::outbound::{ConnectionId, Frame, Frames, Outbound};
 use crate::test_support::{Wire, transports};
 use crate::{restore, translate};
 
@@ -56,6 +61,9 @@ const CALL_UPDATE: &str = "tool_call_update";
 const MESSAGE_CHUNK: &str = "agent_message_chunk";
 const THINKING_LEVEL: &str = "high";
 const FOREIGN_META: &str = "editor";
+const PEER_MESSAGE: &str = "pmsg_brisk-calm-otter";
+const PEER_SENDER: &str = "reviewer";
+const SCREENING_FLAG: &str = "chunk 1 of 1: 97% injection, 99% addressed to agent";
 const SETTLED_MS: u64 = 12;
 const SETTLED_TOKENS: u32 = 340;
 
@@ -435,6 +443,19 @@ pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
             json!({"type": "injected", "text": BODY}),
         ),
         (
+            AgentEvent::Injected {
+                text: BODY.into(),
+                task_event: None,
+                peer_event: Some(screened_peer()),
+                automation_event: None,
+                autopilot_event: None,
+            },
+            json!({"type": "injected", "text": BODY, "peer_event": {
+                "message_id": PEER_MESSAGE, "sender_name": PEER_SENDER,
+                "reply_target": PEER_SENDER, "reply_to": null,
+                "screening": {"kind": "flagged", "details": [SCREENING_FLAG]}}}),
+        ),
+        (
             AgentEvent::PromptProgress {
                 processed: 1,
                 total: 2,
@@ -444,6 +465,31 @@ pub(crate) fn runtime_events() -> Vec<(AgentEvent, Value)> {
         ),
         (AgentEvent::AuthRestored, json!({"type": "auth_restored"})),
     ]
+}
+
+/// A peer message the model read with the caution screening adds, as a
+/// client's owner sees its flags.
+fn screened_peer() -> PeerMessageOrigin {
+    PeerMessageOrigin {
+        message_id: PEER_MESSAGE.into(),
+        audience: PeerAudience::Direct,
+        sender_name: PEER_SENDER.into(),
+        sender_handle: None,
+        reply_target: PEER_SENDER.into(),
+        reply_to: None,
+        external: false,
+        ingress: false,
+        automation: None,
+        assignment: None,
+        sender_machine: None,
+        delivery: None,
+        thread: None,
+        commission: None,
+        screening: Some(Box::new(PeerScreening {
+            kind: PeerScreeningKind::Flagged,
+            details: vec![SCREENING_FLAG.into()],
+        })),
+    }
 }
 
 #[test_case((); "runtime_events_reach_each_opted_in_connection")]
@@ -462,10 +508,18 @@ fn runtime_events_contract(_: ()) {
         let session = SessionId::new(WORKFLOW_RUN);
         let mut stream = super::Stream::new(Path::new(CWD));
         let registry = ToolRegistry::new();
+        let raw = |frames: &Frames| {
+            frames
+                .queue
+                .try_iter()
+                .map(|frame| wire.value(frame.message()))
+                .filter(|frame| frame["params"]["event"]["type"] != NOTICE_EVENT)
+                .collect::<Vec<_>>()
+        };
         for (event, expected) in runtime_events() {
             stream.observe(&event, &registry, &audience, &session, Some(EVENT_RUN));
-            let first = wire.value(first_frames.queue.try_recv().unwrap().message());
-            let second = wire.value(second_frames.queue.try_recv().unwrap().message());
+            let [first] = raw(&first_frames).try_into().unwrap();
+            let [second] = raw(&second_frames).try_into().unwrap();
             assert_eq!(first, second);
             assert_eq!(first["method"], super::EVENT_METHOD);
             assert_eq!(first["params"]["sessionId"], session.0.as_ref());
@@ -714,6 +768,8 @@ fn saved_output_replays_with_the_same_structured_body(kind: &str) {
                 records: session.tool_records(),
                 turn_totals: session.turn_totals(),
                 decisions: &[],
+                notices: &NoticeLogs::default(),
+                spans: &[],
                 archived: 0,
             },
         );

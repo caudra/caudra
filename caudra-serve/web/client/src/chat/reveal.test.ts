@@ -31,6 +31,14 @@ test("a subagent is found at the call that started it", () => {
   expect(revealKeys(started, { kind: "subagent", id: CHILD })).toEqual(["tool:delegate"])
 })
 
+test("a subagent a batch started is found at the batch", () => {
+  const batch = says({ sessionUpdate: "tool_call", toolCallId: "batch", title: "Batching 2 tools", status: "in_progress", _meta: { caudra: { toolName: "batch" } } })
+  const started = { ...session(prompt("u1"), batch), delegations: { "batch:1": CHILD } }
+
+  expect(revealKeys(started, { kind: "subagent", id: CHILD })).toEqual(["tool:batch"])
+  expect(revealKeys(started, { kind: "shell", shell: { call_id: "batch:0" } })).toEqual(["tool:batch"])
+})
+
 test("a subagent no call started is found at its own card", () => {
   const spawned = session(prompt("u1"), { type: "subagent", report: { sessionId: "s", subagentId: CHILD, state: "working" } })
 

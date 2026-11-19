@@ -24,6 +24,7 @@ use std::time::Instant;
 
 use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::id::SessionId;
+use caudra_storage::messages::{Commission, CommissionState};
 use caudra_terminal_host::status::PaneSubagent;
 use caudra_workflow::{AgentRosterEntry, RosterState, RunSnapshot, RunStatus};
 use flume::{Receiver, TryRecvError};
@@ -34,6 +35,7 @@ use crate::app::App;
 use crate::app::session_tasks::SessionTasks;
 
 use crate::components::command::words::{BACKGROUND_ARG, CANCEL_ARG, LIST_ARG, STATUS_ARG};
+use crate::components::commission_watch::{WatchRequest, assignee_name};
 use crate::components::input::{InputState, Submission};
 use crate::components::shell_modal;
 use crate::components::task_picker::TaskPickerAction;
@@ -49,6 +51,8 @@ const TASKS_NOUN: &str = "tasks";
 const TASK_USAGE: &str = "Usage: /tasks [list | status <id> | cancel <id>]";
 const AUTO_TASK_USAGE: &str = "Usage: /tasks [list | status <id> | background <id> | cancel <id>]";
 const PROMOTION_UNAVAILABLE: &str = "Only agent tasks can be promoted";
+/// What a row for a commission the main chat's agent requested starts with, before its assignee.
+pub(crate) const REMOTE_COMMISSION: &str = "Remote commission · ";
 pub(super) const CONTINUATION_PENDING: &str =
     "A task continuation is being admitted; your draft is kept";
 pub(super) const CONTINUATION_TEXT_ONLY: &str = "Task continuation accepts text only; remove images, file mentions, and commit references to retry";
@@ -223,6 +227,10 @@ pub(crate) struct TaskInfo {
     /// Set only on the picker's rows for workflow agents without a chat.
     #[serde(skip)]
     pub(crate) workflow: Option<WorkflowTask>,
+    /// Set only on the picker's rows for commissions the main chat's agent requested, as its
+    /// latest commission call saw each.
+    #[serde(skip)]
+    pub(crate) commission: Option<Box<WatchRequest>>,
 }
 
 /// A workflow agent the picker lists without a chat: the run that opens in
@@ -1045,6 +1053,7 @@ impl App {
                     focused: idx == self.active_chat,
                     runtime: card.cloned(),
                     workflow: None,
+                    commission: None,
                 }
             })
             .collect()
@@ -1066,14 +1075,16 @@ impl App {
                     focused: false,
                     runtime: Some(task),
                     workflow: None,
+                    commission: None,
                 }),
         );
         tasks
     }
 
     /// The `/tasks` rows: every chat, then every workflow agent no chat here
-    /// stands for. A chat without a runtime card takes its status from the
-    /// roster first, as [`TaskActivity`] counts it.
+    /// stands for, then every commission the main chat's agent requested. A
+    /// chat without a runtime card takes its status from the roster first, as
+    /// [`TaskActivity`] counts it.
     pub(crate) fn picker_tasks(&self) -> Vec<TaskInfo> {
         let runtime = self.runtime_tasks();
         let mut tasks = self.chat_tasks(&runtime);
@@ -1097,6 +1108,7 @@ impl App {
                     focused: false,
                     runtime: Some(card.clone()),
                     workflow: None,
+                    commission: None,
                 });
             }
         }
@@ -1118,9 +1130,30 @@ impl App {
                         run_id: run.run_id.clone(),
                         state: roster_state(run, agent),
                     }),
+                    commission: None,
                 }),
             }
         }
+        tasks.extend(
+            self.chats[0]
+                .requested_commissions()
+                .into_iter()
+                .filter_map(|request| {
+                    let seen = request.seen.as_deref()?;
+                    Some(TaskInfo {
+                        id: Arc::from(request.commission.to_string()),
+                        name: format!(
+                            "{REMOTE_COMMISSION}{}",
+                            assignee_name(seen, request.assignee.as_deref())
+                        ),
+                        status: Some(commission_status(seen)),
+                        focused: false,
+                        runtime: None,
+                        workflow: None,
+                        commission: Some(Box::new(request)),
+                    })
+                }),
+        );
         tasks
     }
 
@@ -1311,6 +1344,20 @@ fn owner_chat(runtime: &TaskSnapshot, chats: &[Option<usize>], task: &TaskCard) 
     }
 }
 
+/// A commission's state as a task's: working until it ends, done once completed, and an error
+/// however else it ended.
+fn commission_status(commission: &Commission) -> TaskStatus {
+    match commission.state {
+        CommissionState::Requested | CommissionState::Accepted | CommissionState::InProgress => {
+            TaskStatus::Working
+        }
+        CommissionState::Completed => TaskStatus::Done,
+        CommissionState::Failed | CommissionState::Declined | CommissionState::Cancelled => {
+            TaskStatus::Error
+        }
+    }
+}
+
 pub(crate) fn runtime_status(task: &TaskCard) -> TaskStatus {
     if task.active() {
         TaskStatus::Working
@@ -1493,6 +1540,12 @@ impl App {
                     self.preview_task(&id);
                 }
                 self.open_workflow_inspector(Some(&run_id));
+            }
+            TaskPickerAction::Watch { request, origin } => {
+                if let Some(id) = origin {
+                    self.preview_task(&id);
+                }
+                return vec![Action::WatchCommission(request)];
             }
         }
         Vec::new()

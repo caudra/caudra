@@ -564,47 +564,6 @@
   color: var(--muted-foreground);
 }
 
-.json-tree,
-.json-level {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  font-family: var(--font-mono, ui-monospace, monospace);
-  font-size: 0.75rem;
-  line-height: 1.125rem;
-}
-.json-level {
-  padding-left: 1rem;
-  border-left: 1px solid var(--border);
-}
-.json-tree li {
-  overflow-wrap: anywhere;
-}
-.json-toggle {
-  text-align: left;
-}
-.json-leaf-whole {
-  margin: 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.json-key,
-.json-count {
-  color: var(--muted-foreground);
-}
-.json-leaf[data-type="string"] {
-  color: oklch(0.5 0.12 150);
-}
-.json-leaf:is([data-type="number"], [data-type="boolean"], [data-type="null"]) {
-  color: oklch(0.55 0.15 250);
-}
-.dark .json-leaf[data-type="string"] {
-  color: oklch(0.78 0.12 150);
-}
-.dark .json-leaf:is([data-type="number"], [data-type="boolean"], [data-type="null"]) {
-  color: oklch(0.78 0.12 250);
-}
-
 .work-group-calls {
   display: flex;
   flex-direction: column;

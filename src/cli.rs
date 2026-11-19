@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
@@ -27,7 +28,12 @@ use caudra_providers::accounts::parse_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
 use caudra_storage::accounts::{AccountName, AccountSelection};
 use caudra_storage::auth::WorkcellCredentialName;
-use caudra_storage::messages::{MAX_ATTEMPTS, MAX_BACKLOG, MAX_CONCURRENCY, WorkState};
+use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SubscriptionId};
+use caudra_storage::mail_events::EventKind;
+use caudra_storage::mail_ingress::TokenPolicy;
+use caudra_storage::messages::{
+    MAX_ATTEMPTS, MAX_BACKLOG, MAX_COMMISSION_PAGE, MAX_CONCURRENCY, WorkState,
+};
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::version::UpdateChannel;
@@ -52,6 +58,19 @@ const AUTOMATION_ARGS_UNREADABLE: &str = "cannot read the args file";
 const AUTOMATION_ARGS_INVALID: &str = "args are not valid JSON";
 const NAME_NOT_ADDRESS: &str = "--bind takes an IP address, not a name; pass 127.0.0.1 or ::1 for localhost, or 0.0.0.0 for every address";
 const IPV4_MAPPED: &str = "is an IPv4 address written as IPv6; pass it as";
+const INVALID_TOKEN_ID: &str = "an ingress token id looks like mtk_01m74j70wseejvse8rx38arjz7";
+const INVALID_SUBSCRIPTION_ID: &str = "a subscription id looks like sub_01m74j70wseejvse8rx38arjz7";
+const INVALID_AGENT_ID: &str = "an agent id looks like agt_01m74j70wseejvse8rx38arjz7";
+const EVENT_KINDS: [EventKind; 5] = [
+    EventKind::Commission,
+    EventKind::CommissionNote,
+    EventKind::Topic,
+    EventKind::Held,
+    EventKind::Undelivered,
+];
+const INVALID_COMMISSION_ID: &str = "a commission id looks like com_01m74j70wseejvse8rx38arjz7";
+const DEFAULT_COMMISSION_LIMIT: u32 = 20;
+const MAX_COMMISSION_LIMIT: i64 = MAX_COMMISSION_PAGE as i64;
 
 #[derive(Clone, ValueEnum, Default)]
 pub enum PromptVariant {
@@ -210,11 +229,11 @@ pub struct Cli {
     )]
     pub attach: Vec<SessionAddress>,
 
-    /// Give the initial session this cross-session messaging name instead of a generated one; a new session also takes it as its title
+    /// Give the initial session this messaging name instead of a generated one; a new session also takes it as its title
     #[arg(long, value_name = "NAME", value_parser = parse_handle, conflicts_with = "print")]
     pub name: Option<String>,
 
-    /// Subscribe the initial session to a cross-session topic pattern, kept across resumes; repeat for more
+    /// Subscribe the initial session to a messaging topic pattern, kept across resumes; repeat for more
     #[arg(long = "topic", value_name = "PATTERN", value_parser = parse_pattern, conflicts_with = "print")]
     pub topics: Vec<String>,
 
@@ -222,7 +241,7 @@ pub struct Cli {
     #[arg(long = "group", value_name = "NAME", value_parser = parse_group, conflicts_with = "print")]
     pub groups: Vec<String>,
 
-    /// Let cross-session broadcasts reach the initial session, kept across resumes
+    /// Let broadcast messages reach the initial session, kept across resumes
     #[arg(long, conflicts_with = "print")]
     pub receive_broadcasts: bool,
 
@@ -353,15 +372,11 @@ impl Cli {
             .mut_arg("endpoint", |arg| arg.hide(direct_off))
             .mut_arg("cwd", |arg| arg.hide(direct_off))
             .mut_arg("credential_ref", |arg| arg.hide(direct_off))
-            .mut_arg("name", |arg| arg.hide(off(Feature::CrossSessionMessaging)))
-            .mut_arg("topics", |arg| {
-                arg.hide(off(Feature::CrossSessionMessaging))
-            })
-            .mut_arg("groups", |arg| {
-                arg.hide(off(Feature::CrossSessionMessaging))
-            })
+            .mut_arg("name", |arg| arg.hide(off(Feature::AgentMessaging)))
+            .mut_arg("topics", |arg| arg.hide(off(Feature::AgentMessaging)))
+            .mut_arg("groups", |arg| arg.hide(off(Feature::AgentMessaging)))
             .mut_arg("receive_broadcasts", |arg| {
-                arg.hide(off(Feature::CrossSessionMessaging))
+                arg.hide(off(Feature::AgentMessaging))
             })
             .mut_arg("automations", |arg| arg.hide(off(Feature::Automations)))
             .mut_arg("link", |arg| arg.hide(off(Feature::Serve)))
@@ -371,7 +386,7 @@ impl Cli {
                 command.hide(sandboxes_off && direct_off)
             })
             .mut_subcommand("message", |command| {
-                command.hide(off(Feature::CrossSessionMessaging))
+                command.hide(off(Feature::AgentMessaging))
             })
             .mut_subcommand("serve", |command| command.hide(off(Feature::Serve)))
             .mut_subcommand("node", |command| command.hide(off(Feature::Serve)))
@@ -460,7 +475,7 @@ impl Cli {
         self.print && matches!(self.input_format, InputFormat::StreamJson)
     }
 
-    /// Whether a launch flag sets up cross-session messaging for the initial session.
+    /// Whether a launch flag sets up agent messaging for the initial session.
     pub fn requests_messaging(&self) -> bool {
         self.name.is_some()
             || !self.topics.is_empty()
@@ -822,10 +837,20 @@ pub enum Command {
         #[command(subcommand)]
         action: PermissionAction,
     },
-    /// Publish, broadcast, send, and read cross-session messages, and manage consumer groups, from scripts
+    /// Publish, broadcast, send, and read agent messages, and manage consumer groups and ingress tokens, from scripts
     Message {
         #[command(subcommand)]
         action: MessageAction,
+    },
+    /// Create, edit, pause, resume, retire, and list the persistent agents of this machine's hub
+    Agents {
+        #[command(subcommand)]
+        action: AgentAction,
+    },
+    /// List, show, approve, reject, guide, and cancel the commissions that agents on this machine's hub request of each other
+    Commissions {
+        #[command(subcommand)]
+        action: CommissionAction,
     },
 }
 
@@ -930,6 +955,409 @@ pub enum MessageAction {
     Work {
         #[command(subcommand)]
         action: WorkAction,
+    },
+    /// Stop the hub of this machine's server from waking agents or delivering queued mail; it keeps queueing
+    Pause,
+    /// Let the hub of this machine's server wake agents and deliver the mail it queued again
+    Resume,
+    /// Manage the ingress tokens that let webhooks post messages to this machine's hub
+    Tokens {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+    /// Manage the subscriptions through which a subscribe token streams the hub's mail events
+    Subscriptions {
+        #[command(subcommand)]
+        action: SubscriptionAction,
+    },
+    /// Check this machine's messaging setup and say how to fix what fails
+    Check,
+}
+
+#[derive(Subcommand)]
+pub enum AgentAction {
+    /// List the hub's persistent agents that are not retired
+    List {
+        /// One JSON object per agent
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one agent, its definition, and its conversation
+    Show(AgentTarget),
+    /// Create a persistent agent, which wakes on mail into a conversation of its own
+    Create {
+        /// The messaging name the agent answers to; without one it may reclaim a retired name later
+        #[arg(long, value_name = "NAME", value_parser = parse_bare_handle)]
+        alias: Option<String>,
+        /// The id of the node the agent runs on, as `caudra serve nodes list` prints it; the hub's own by default
+        #[arg(long, value_name = "NODE")]
+        node: Option<String>,
+        /// The absolute directory the agent works in, on its node
+        #[arg(long, id = "agent_cwd", value_name = "DIR")]
+        cwd: String,
+        #[command(flatten)]
+        definition: AgentDefinitionArgs,
+        /// Create the agent disabled, so it never wakes until enabled
+        #[arg(long)]
+        disabled: bool,
+        /// Print the agent as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change an agent's definition, refused when another change replaced it since it was read
+    #[command(group(
+        ArgGroup::new("agent_changes")
+            .required(true)
+            .multiple(true)
+            .args(["agent_cwd", "model", "default_model", "agent_profile", "default_profile", "inbound", "ceiling", "max_concurrent", "per_hour", "enable", "disable"])
+    ))]
+    Edit {
+        #[command(flatten)]
+        target: AgentTarget,
+        /// The definition revision the change replaces; the current one by default
+        #[arg(long, value_name = "N")]
+        revision: Option<u32>,
+        /// The absolute directory the agent works in, on its node
+        #[arg(long, id = "agent_cwd", value_name = "DIR")]
+        cwd: Option<String>,
+        #[command(flatten)]
+        definition: AgentDefinitionArgs,
+        /// Run new conversations on the node's default model
+        #[arg(long, conflicts_with = "model")]
+        default_model: bool,
+        /// Open new conversations with the default system prompt profile
+        #[arg(long, conflicts_with = "agent_profile")]
+        default_profile: bool,
+        /// Let the agent wake again
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Keep the agent from waking; its mail stays queued
+        #[arg(long)]
+        disable: bool,
+    },
+    /// Stop waking the agent; mail to it queues until it is resumed
+    Pause(AgentTarget),
+    /// Wake the agent again for the mail queued while it was paused
+    Resume(AgentTarget),
+    /// Retire the agent for good, after which its messaging name refuses mail
+    Retire(AgentTarget),
+    /// Give a retired messaging name to another agent; senders must then name that agent's id
+    Reclaim {
+        /// The retired messaging name
+        #[arg(value_name = "NAME", value_parser = parse_bare_handle)]
+        alias: String,
+        /// The id of the retired agent that last answered to the name
+        #[arg(long, value_name = "AGENT_ID", value_parser = parse_agent_id)]
+        old: AgentId,
+        /// The agent that takes the name, by id
+        #[arg(long, value_name = "AGENT_ID", value_parser = parse_agent_id)]
+        new: AgentId,
+        /// Print the agent as JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+pub struct AgentTarget {
+    /// The agent's id, or the messaging name it answers to
+    #[arg(value_name = "AGENT", value_parser = parse_agent_name)]
+    pub agent: String,
+    /// Print the agent as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args)]
+pub struct AgentDefinitionArgs {
+    /// The model spec new conversations run on; the node's default when unset
+    #[arg(long, value_name = "SPEC")]
+    pub model: Option<String>,
+    /// The system prompt profile new conversations open with
+    #[arg(long, id = "agent_profile", value_name = "PROFILE")]
+    pub profile: Option<String>,
+    /// What the agent's conversation does with mail it receives
+    #[arg(long, value_name = "POLICY", value_enum)]
+    pub inbound: Option<InboundArg>,
+    /// The most permissive permission mode the agent's conversation may run in
+    #[arg(long, value_name = "MODE", value_enum)]
+    pub ceiling: Option<CeilingArg>,
+    /// How many wakes of the agent may run at once
+    #[arg(long, value_name = "N")]
+    pub max_concurrent: Option<NonZeroU32>,
+    /// How many wakes of the agent may start in an hour
+    #[arg(long, value_name = "N")]
+    pub per_hour: Option<NonZeroU32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum InboundArg {
+    Accept,
+    Auto,
+    Hold,
+    Refuse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CeilingArg {
+    Ask,
+    Auto,
+    Yolo,
+}
+
+#[derive(Subcommand)]
+pub enum CommissionAction {
+    /// List commissions, newest request first
+    List {
+        /// Only commissions in this state
+        #[arg(long, value_name = "STATE", value_enum)]
+        state: Option<CommissionStateArg>,
+        /// Only requests that wait for your approval
+        #[arg(long)]
+        awaiting_approval: bool,
+        /// Only commissions this agent requested or is assigned, by id or messaging name
+        #[arg(long, value_name = "AGENT", value_parser = parse_agent_name)]
+        agent: Option<String>,
+        /// How many commissions to print
+        #[arg(
+            short = 'n',
+            long,
+            value_name = "COUNT",
+            default_value_t = DEFAULT_COMMISSION_LIMIT,
+            value_parser = value_parser!(u32).range(1..=MAX_COMMISSION_LIMIT)
+        )]
+        limit: u32,
+        /// One JSON object per commission
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one commission and the text of its request
+    Show(CommissionTarget),
+    /// Approve a request that waits for your approval, which mails it to its assignee; the assignee still accepts it
+    Approve(CommissionTarget),
+    /// Reject a request that waits for your approval, which declines it and tells its requester why
+    Reject {
+        #[command(flatten)]
+        target: CommissionTarget,
+        /// Why, which the requester reads
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+    },
+    /// Send the assignee of an accepted or running commission your guidance, which it reads at its next step and which may wake it
+    Guide {
+        #[command(flatten)]
+        target: CommissionTarget,
+        /// The guidance, at most 4 KiB
+        #[arg(value_name = "TEXT")]
+        text: String,
+        /// Also stop the step the assignee works on, while the commission is in progress
+        #[arg(long)]
+        interrupt: bool,
+    },
+    /// Cancel an unfinished commission, which stops the assignee's work on it and tells its requester why
+    Cancel {
+        #[command(flatten)]
+        target: CommissionTarget,
+        /// Why, which the requester reads
+        #[arg(long, value_name = "TEXT")]
+        reason: String,
+    },
+}
+
+#[derive(Args)]
+pub struct CommissionTarget {
+    /// The commission's id
+    #[arg(value_name = "COMMISSION_ID", value_parser = parse_commission_id)]
+    pub commission: CommissionId,
+    /// The revision you decide on; the current one by default
+    #[arg(long, value_name = "N")]
+    pub revision: Option<u32>,
+    /// Print the commission as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CommissionStateArg {
+    Requested,
+    Accepted,
+    InProgress,
+    Completed,
+    Failed,
+    Declined,
+    Cancelled,
+}
+
+fn parse_commission_id(value: &str) -> Result<CommissionId, String> {
+    value.parse().map_err(|_| INVALID_COMMISSION_ID.to_owned())
+}
+
+fn parse_bare_handle(value: &str) -> Result<String, String> {
+    parse_handle(value.strip_prefix('@').unwrap_or(value))
+}
+
+fn parse_agent_id(value: &str) -> Result<AgentId, String> {
+    value.parse().map_err(|_| INVALID_AGENT_ID.to_owned())
+}
+
+/// An agent id, or a messaging name with or without its @.
+fn parse_agent_name(value: &str) -> Result<String, String> {
+    match value.parse::<AgentId>() {
+        Ok(id) => Ok(id.to_string()),
+        Err(_) => parse_bare_handle(value),
+    }
+}
+
+#[derive(Subcommand)]
+pub enum TokenAction {
+    /// List the hub's ingress tokens, without their secrets
+    List {
+        /// One JSON object per token
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create an ingress token and print its secret, which is shown only this once
+    Create {
+        /// The sender name recipients see for the token's messages
+        #[arg(long, value_name = "LABEL", value_parser = parse_label, allow_hyphen_values = true)]
+        label: String,
+        #[command(flatten)]
+        scopes: TokenScopeArgs,
+        #[command(flatten)]
+        limits: TokenLimitArgs,
+        /// Also require an HMAC signature on each request, made with a signing key printed once
+        #[arg(long)]
+        signed: bool,
+        /// Make a token that only streams the hub's mail events and can never send
+        #[arg(long, conflicts_with_all = ["to", "topics", "signed"])]
+        subscribe: bool,
+        /// Print the token, its secret, and any signing key as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change an ingress token's label, scopes, policy, or limits
+    #[command(group(
+        ArgGroup::new("token_changes")
+            .required(true)
+            .multiple(true)
+            .args(["label", "to", "topics", "policy", "rate", "daily_messages", "daily_bytes", "daily_usd"])
+    ))]
+    Change {
+        #[command(flatten)]
+        token: TokenId,
+        /// The sender name recipients see for the token's messages
+        #[arg(long, value_name = "LABEL", value_parser = parse_label, allow_hyphen_values = true)]
+        label: Option<String>,
+        #[command(flatten)]
+        scopes: TokenScopeArgs,
+        #[command(flatten)]
+        limits: TokenLimitArgs,
+        /// Print the token as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke an ingress token, so the hub refuses its requests from then on
+    Revoke(TokenId),
+}
+
+#[derive(Args)]
+pub struct TokenId {
+    /// The token's id, as `tokens list` prints it
+    #[arg(value_name = "ID", value_parser = parse_token_id)]
+    pub id: MailTokenId,
+}
+
+#[derive(Args)]
+pub struct TokenScopeArgs {
+    /// A messaging name the token may send to, with or without its @; repeat for more
+    #[arg(long, value_name = "NAME", value_parser = parse_handle_address)]
+    pub to: Vec<String>,
+    /// A topic pattern the token may publish to, such as ci.*; repeat for more
+    #[arg(long = "topic", value_name = "PATTERN", value_parser = parse_pattern)]
+    pub topics: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct TokenLimitArgs {
+    /// Whether the token's messages wait for review (hold, the default) or follow each recipient's inbound policy (accept)
+    #[arg(long, value_name = "POLICY", value_enum)]
+    pub policy: Option<TokenPolicyArg>,
+    /// Requests the token may make a minute
+    #[arg(long, value_name = "N", value_parser = value_parser!(u32).range(1..))]
+    pub rate: Option<u32>,
+    /// Messages the token may send a day
+    #[arg(long, value_name = "N", value_parser = value_parser!(u32).range(1..))]
+    pub daily_messages: Option<u32>,
+    /// Message bytes the token may send a day
+    #[arg(long, value_name = "BYTES", value_parser = value_parser!(u64).range(1..=i64::MAX as u64))]
+    pub daily_bytes: Option<u64>,
+    /// US dollars, at list price, that the agent turns this token's messages start may spend a day
+    #[arg(long, value_name = "USD")]
+    pub daily_usd: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum TokenPolicyArg {
+    Hold,
+    Accept,
+}
+
+impl From<TokenPolicyArg> for TokenPolicy {
+    fn from(policy: TokenPolicyArg) -> Self {
+        match policy {
+            TokenPolicyArg::Hold => Self::Hold,
+            TokenPolicyArg::Accept => Self::Accept,
+        }
+    }
+}
+
+fn parse_token_id(id: &str) -> Result<MailTokenId, String> {
+    id.parse().map_err(|_| INVALID_TOKEN_ID.to_owned())
+}
+
+fn parse_subscription_id(id: &str) -> Result<SubscriptionId, String> {
+    id.parse().map_err(|_| INVALID_SUBSCRIPTION_ID.to_owned())
+}
+
+fn event_kind_parser() -> impl TypedValueParser<Value = EventKind> {
+    PossibleValuesParser::new(EVENT_KINDS.map(EventKind::as_str))
+        .try_map(|kind| kind.parse::<EventKind>())
+}
+
+#[derive(Subcommand)]
+pub enum SubscriptionAction {
+    /// List a subscribe token's subscriptions and how far each was acknowledged
+    List {
+        #[command(flatten)]
+        token: TokenId,
+        /// One JSON object per subscription
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open a subscription for a subscribe token, which streams the events after the newest one; a token holds at most 4
+    Create {
+        #[command(flatten)]
+        token: TokenId,
+        /// Only events of this kind; repeat for more
+        #[arg(long = "kind", value_name = "KIND", value_parser = event_kind_parser())]
+        kinds: Vec<EventKind>,
+        /// Only events on topics this pattern matches, such as ci.*; repeat for more
+        #[arg(long = "topic", value_name = "PATTERN", value_parser = parse_pattern)]
+        topics: Vec<String>,
+        /// Only events about this agent, by id or messaging name, or on a --topic; repeat for more
+        #[arg(long = "agent", value_name = "AGENT", value_parser = parse_agent_name)]
+        agents: Vec<String>,
+        /// Print the subscription as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a subscription, which ends its stream and forgets its acknowledgement
+    Remove {
+        #[command(flatten)]
+        token: TokenId,
+        /// The subscription's id, as `subscriptions list` prints it
+        #[arg(value_name = "SUBSCRIPTION", value_parser = parse_subscription_id)]
+        subscription: SubscriptionId,
     },
 }
 
@@ -1905,6 +2333,10 @@ mod tests {
     const AUTOMATION_ARGS_FILE_NAME: &str = "goals.json";
     const FIRST_HUB: &str = "work";
     const SECOND_HUB: &str = "home";
+    const AGENT_ALIAS: &str = "builder";
+    const AGENT_CWD: &str = "/tmp/builder";
+    const AGENT_PROFILE: &str = "reviewer";
+    const AGENT_NOT_PARSED: &str = "expected an agents create or edit";
 
     #[test]
     fn tui_hub_selection_is_repeatable_and_keeps_the_link_subcommand() {
@@ -2520,7 +2952,7 @@ mod tests {
     }
 
     #[test_case(FeatureFlags::NONE, true; "experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), false; "experiment_on")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), false; "experiment_on")]
     fn message_command_is_hidden_until_enabled(features: FeatureFlags, hidden: bool) {
         let command = Cli::command_for(features);
         assert_eq!(
@@ -2544,7 +2976,7 @@ mod tests {
     }
 
     #[test_case(FeatureFlags::NONE, true; "experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), false; "experiment_on")]
+    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), false; "experiment_on")]
     fn messaging_launch_flags_are_hidden_until_enabled(features: FeatureFlags, hidden: bool) {
         let command = Cli::command_for(features);
         let hidden_flags: Vec<Option<bool>> = MESSAGING_LAUNCH_FLAGS
@@ -2786,6 +3218,25 @@ mod tests {
             .chain(flags)
             .chain(&[MESSAGE_TEXT]);
         assert_eq!(Cli::try_parse_from(args).is_ok(), valid);
+    }
+
+    #[test_case(&[], true; "bare")]
+    #[test_case(&["--json"], false; "unknown_flag")]
+    fn message_check_takes_no_arguments(flags: &[&str], valid: bool) {
+        let args = ["caudra", "message", "check"].iter().chain(flags);
+        let parsed = Cli::try_parse_from(args).ok().map(|cli| cli.command);
+        assert_eq!(parsed.is_some(), valid, "{}", flags.join(" "));
+        if let Some(command) = parsed {
+            assert!(
+                matches!(
+                    command,
+                    Some(Command::Message {
+                        action: MessageAction::Check
+                    })
+                ),
+                "{MESSAGE_NOT_PARSED}"
+            );
+        }
     }
 
     #[test_case(MESSAGING_NAME; "bare_name")]
@@ -3320,5 +3771,70 @@ mod tests {
             ])
             .is_err()
         );
+    }
+    #[test_case(&["caudra", "agents", "create", "--alias", AGENT_ALIAS, "--cwd", AGENT_CWD], Some(AGENT_CWD), None ; "create_cwd")]
+    #[test_case(&["caudra", "agents", "create", "--alias", AGENT_ALIAS, "--cwd", AGENT_CWD, "--profile", AGENT_PROFILE], Some(AGENT_CWD), Some(AGENT_PROFILE) ; "create_profile")]
+    #[test_case(&["caudra", "agents", "edit", AGENT_ALIAS, "--cwd", AGENT_CWD], Some(AGENT_CWD), None ; "edit_cwd")]
+    #[test_case(&["caudra", "agents", "edit", AGENT_ALIAS, "--profile", AGENT_PROFILE], None, Some(AGENT_PROFILE) ; "edit_profile")]
+    fn agent_directory_and_profile_never_select_a_workcell(
+        args: &[&str],
+        cwd: Option<&str>,
+        profile: Option<&str>,
+    ) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(!cli.workcell.is_set());
+        let (parsed_cwd, definition) = match cli.command {
+            Some(Command::Agents {
+                action:
+                    AgentAction::Create {
+                        cwd, definition, ..
+                    },
+            }) => (Some(cwd), definition),
+            Some(Command::Agents {
+                action:
+                    AgentAction::Edit {
+                        cwd, definition, ..
+                    },
+            }) => (cwd, definition),
+            _ => panic!("{AGENT_NOT_PARSED}"),
+        };
+        assert_eq!(parsed_cwd.as_deref(), cwd);
+        assert_eq!(definition.profile.as_deref(), profile);
+    }
+
+    /// A subcommand arg that takes a global arg's id overrides it, and clap
+    /// copies its value up to the global one. That is only right when both
+    /// are the same flag.
+    #[test]
+    fn subcommand_args_never_take_the_id_of_another_global_flag() {
+        fn clashes(
+            command: &ClapCommand,
+            globals: &[(String, Option<String>)],
+            clashing: &mut Vec<String>,
+        ) {
+            for subcommand in command.get_subcommands() {
+                for arg in subcommand
+                    .get_arguments()
+                    .filter(|arg| !arg.is_global_set())
+                {
+                    if globals.iter().any(|(id, long)| {
+                        id == arg.get_id().as_str() && long.as_deref() != arg.get_long()
+                    }) {
+                        clashing.push(format!("{} {}", subcommand.get_name(), arg.get_id()));
+                    }
+                }
+                clashes(subcommand, globals, clashing);
+            }
+        }
+        let mut root = Cli::command();
+        root.build();
+        let globals: Vec<_> = root
+            .get_arguments()
+            .filter(|arg| arg.is_global_set())
+            .map(|arg| (arg.get_id().to_string(), arg.get_long().map(str::to_owned)))
+            .collect();
+        let mut clashing = Vec::new();
+        clashes(&root, &globals, &mut clashing);
+        assert!(clashing.is_empty(), "{clashing:?}");
     }
 }

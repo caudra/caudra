@@ -33,6 +33,9 @@ use super::{
 };
 use crate::animation::{live_elapsed, spinner_str};
 use crate::chat::batch_child_id;
+use crate::components::commission_watch::{
+    WatchRequest, requested_assignee, watch_request, watched_in,
+};
 use crate::components::commit_popup::CommitIndex;
 use crate::components::input::image_chip_label;
 use crate::components::keybindings::key;
@@ -50,6 +53,7 @@ use crate::render_worker::RenderWorker;
 use crate::selection::Selection;
 use crate::splash::{ColorTransition, Splash};
 use crate::theme;
+use caudra_agent::PeerOutput;
 use caudra_agent::types::{PatchedFile, TodoItem, WorkflowRunCard};
 use caudra_config::{ToolOutputLines, UiConfig};
 use caudra_grab::grab_leaf;
@@ -78,6 +82,8 @@ use caudra_agent::commits::{self, CommitRef};
 use caudra_agent::decisions::{DecisionFeature, NoteOutcome};
 use caudra_agent::mentions::{self, Mention};
 use caudra_agent::native::RemoteClick;
+use caudra_agent::notice::injected_title;
+pub(crate) use caudra_agent::notice::markdown_code_span;
 use caudra_agent::tools::{BATCH_TOOL_NAME, SHELL_TOOL_NAME, ToolEffect};
 use caudra_agent::{
     BatchToolEntry, BatchToolStatus, BufferSnapshot, CallStage, EventSender, InstructionBlock,
@@ -106,7 +112,6 @@ pub(crate) const ERROR_HEADING: &str = "Error";
 /// The actions glyph is a bare `⋮`, so its tooltip names what is behind it.
 const MESSAGE_ACTION_TIP: &str = "Message details and actions";
 const THOUGHT_PREFIX: &str = "Thought";
-const INJECTED_FALLBACK_TITLE: &str = "injected message";
 const INJECTED_SEARCH_PREFIX: &str = "injected> ";
 const THINKING_SEARCH_PREFIX: &str = "thinking> ";
 /// Separates a batch child's roster index from its parent's tool id. Not a
@@ -290,43 +295,6 @@ fn markdown_inline(text: &str) -> String {
         escaped.push(character);
     }
     escaped
-}
-
-pub(crate) fn markdown_code_span(text: &str) -> String {
-    if text.contains(['\n', '\r']) {
-        let mut single_line = String::with_capacity(text.len());
-        for character in text.chars() {
-            if matches!(character, '\n' | '\r') {
-                if !single_line.ends_with(' ') {
-                    single_line.push(' ');
-                }
-            } else {
-                single_line.push(character);
-            }
-        }
-        return markdown_code_span(&single_line);
-    }
-    if text.is_empty()
-        || text.starts_with('`')
-        || text.starts_with(' ')
-        || text.ends_with('`')
-        || text.ends_with(' ')
-    {
-        return format!("<code>{}</code>", html_text(text));
-    }
-    let longest_run = text
-        .split(|character| character != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
-    let delimiter = "`".repeat(longest_run.saturating_add(1).max(1));
-    format!("{delimiter}{text}{delimiter}")
-}
-
-fn html_text(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 fn raw_html_closing(line: &str) -> Option<&'static str> {
@@ -2711,6 +2679,55 @@ impl MessagesPanel {
             DisplayRole::AutomationDelivery(origin) => Some(origin.as_ref().clone()),
             _ => None,
         }
+    }
+
+    /// The commissions this chat's agent requested, in the order it asked, each as its latest
+    /// commission call saw it. A call names the agent's messaging name only on what it requested.
+    pub(crate) fn requested_commissions(&self) -> Vec<WatchRequest> {
+        let mut requested: Vec<WatchRequest> = Vec::new();
+        for message in &self.messages {
+            let Some(ToolOutput::Peers(PeerOutput::Commission {
+                commission, alias, ..
+            })) = message.tool_output.as_deref()
+            else {
+                continue;
+            };
+            match requested
+                .iter_mut()
+                .find(|seen| seen.commission == commission.id)
+            {
+                Some(seen) => seen.seen = Some(commission.clone()),
+                None if alias.is_some() => requested.push(WatchRequest {
+                    commission: commission.id,
+                    seen: Some(commission.clone()),
+                    assignee: requested_assignee(message),
+                }),
+                None => {}
+            }
+        }
+        requested
+    }
+
+    /// The commission whose watch row, on a commission card or on a report or outcome from its
+    /// assignee, is at `row`.
+    pub(crate) fn commission_hit_at(&self, row: u16, area: Rect) -> Option<WatchRequest> {
+        if area.height == 0 {
+            return None;
+        }
+        let width = self.viewport_width;
+        let doc_row = self.doc_row(row, area);
+        let (_, segment, start) = self.cache.segment_at_row(doc_row, width)?;
+        let rel = u16::try_from(doc_row - start).ok()?;
+        let line = segment.lines().get(segment.source_line_at(rel, width)?)?;
+        let commission = watched_in(line)?;
+        let message = match segment.tool_id.as_deref() {
+            Some(tool_id) => self
+                .messages
+                .iter()
+                .rfind(|msg| matches!(&msg.role, DisplayRole::Tool(tool) if tool.id == tool_id))?,
+            None => self.messages.get(segment.msg_index?)?,
+        };
+        Some(watch_request(commission, message))
     }
 
     pub(crate) fn task_prompt(&self, call_id: &str) -> Option<String> {
@@ -6835,19 +6852,6 @@ fn same_display_item(left: &DisplayMessage, right: &DisplayMessage) -> bool {
         | (DisplayRole::Autopilot, DisplayRole::Autopilot) => left.text == right.text,
         _ => false,
     }
-}
-
-/// The heading an injected block folds to. Each one opens with a `# Heading`
-/// inside a tag, and that heading is the same string the agent keys its
-/// announcements on, so the first line that is neither blank nor a tag titles
-/// the row without needing a table of kinds.
-fn injected_title(text: &str) -> &str {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('<'))
-        .map(|line| line.trim_start_matches('#').trim())
-        .filter(|line| !line.is_empty())
-        .unwrap_or(INJECTED_FALLBACK_TITLE)
 }
 
 fn injected_line(text: &str) -> Vec<Line<'static>> {

@@ -61,6 +61,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
             "publish_message",
             "read_topic",
             "work_assignment",
+            "commission",
             "todo_write",
             "plan",
             "memory",

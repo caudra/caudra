@@ -16,11 +16,13 @@ use caudra_config::decisions::FeatureMode;
 use caudra_providers::accounts::{AccountExhaustion, AccountSwitch, Reroute, RoutedAccount};
 use caudra_providers::{
     AutomationEventOrigin, AutopilotOrigin, Billing, DocumentSource, HistoryItem, ImageSource,
-    MessageKind, PeerAudience, PeerMessageOrigin, ReasoningSource, ResponsesReasoning, Role,
-    StandingReminderKind, SteeringOrigin, TaskEventOrigin, TokenUsage, WorkflowEventOrigin,
+    MessageKind, PeerAudience, PeerMessageOrigin, PeerScreening, ReasoningSource,
+    ResponsesReasoning, Role, StandingReminderKind, SteeringOrigin, TaskEventOrigin, TokenUsage,
+    WorkflowEventOrigin,
 };
 use caudra_storage::autopilot::{AutopilotEnd, DecisionOutcome, DecisionPayload};
 use caudra_storage::background::{JobKind, JobOwner};
+use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::{Id, IdKind};
 use caudra_storage::sessions::{
@@ -223,7 +225,9 @@ carried!(
 );
 
 carried!(
+    CommissionSpan,
     PeerAudience,
+    PeerScreening,
     WorkOutcome,
     AssignedWork,
     HistoryVersion,

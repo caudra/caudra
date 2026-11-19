@@ -405,7 +405,7 @@ mod tests {
         let live = document().render(Render::Live { defaults: true });
         let example: Value = toml::from_str(&live).unwrap();
         assert_eq!(
-            example["experimental"]["cross_session_messaging"].as_bool(),
+            example["experimental"]["agent_messaging"].as_bool(),
             Some(false)
         );
         assert_eq!(

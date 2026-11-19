@@ -48,6 +48,8 @@ export interface MessageItem extends DecisionHost {
   /** The model that wrote it, and its thinking level where it has one. */
   model?: string
   thinking?: string | null
+  /** The commission a peer's report or outcome, delivered as this prompt, is about. */
+  commission?: string
 }
 
 /** Where a call is in its run. `cancelling` is this page's own, between the
@@ -81,6 +83,8 @@ export interface CallWire {
 export interface ToolCallState {
   structured?: StructuredTool
   tail?: string
+  /** What each call a batch or snippet runs printed so far, by the id it runs under. */
+  childTails?: Readonly<Record<string, string>>
   title: string
   toolName: string | null
   kind: ToolKind | null
@@ -122,8 +126,9 @@ export interface NoticeItem extends DecisionHost {
   text: string
   /** How the turn it closes ended, where it closes one: with an error, or stopped. */
   ended?: "error" | "stopped"
-  /** What the harness showed a child's model, which only its live stream tells. */
-  observation?: true
+  tone?: Extract<StructuredEvent, { type: "notice" }>["tone"]
+  /** What the harness showed the model, with the first line as its title. */
+  observation?: boolean
 }
 
 export type TimelineEventItem = DecisionHost & (

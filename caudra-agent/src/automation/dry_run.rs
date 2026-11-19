@@ -238,7 +238,8 @@ fn keeps_its_entry(trigger: &Trigger, detail: &EventDetail) -> bool {
         | EventDetail::GoalFinished(_)
         | EventDetail::MessageReceived(_)
         | EventDetail::WorkFinished(_)
-        | EventDetail::WorkflowFinished(_) => false,
+        | EventDetail::WorkflowFinished(_)
+        | EventDetail::CommissionFinished(_) => false,
     }
 }
 

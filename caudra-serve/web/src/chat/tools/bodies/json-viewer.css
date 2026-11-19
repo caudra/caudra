@@ -1,0 +1,112 @@
+.json-tree {
+  min-width: 0;
+  overflow: auto;
+  color: var(--muted-foreground);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.75rem;
+  line-height: 1.125rem;
+}
+
+.json-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.125rem;
+  padding-bottom: 0.25rem;
+  font-family: var(--font-sans, sans-serif);
+}
+.json-toolbar input {
+  min-width: 6ch;
+  width: 12ch;
+  max-width: 100%;
+  padding: 0.125rem 0.375rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--foreground);
+}
+
+.json-row {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.json-row:focus-visible,
+.json-actions button:focus-visible {
+  outline: 1px solid var(--ring);
+  outline-offset: -1px;
+}
+.json-row[aria-current="true"] {
+  background: var(--accent);
+  box-shadow: inset 2px 0 var(--primary);
+}
+
+.json-actions {
+  display: inline-flex;
+  vertical-align: middle;
+  margin-inline-start: 0.5ch;
+  visibility: hidden;
+}
+.json-row:is(:hover, :focus-within) > .json-actions {
+  visibility: visible;
+}
+.json-actions button {
+  display: grid;
+  place-items: center;
+  width: 1.5rem;
+  height: 1.25rem;
+  border-radius: var(--radius-sm);
+}
+.json-actions button:hover {
+  background: var(--accent);
+}
+.json-actions svg {
+  width: 1em;
+  height: 1em;
+}
+
+@media (pointer: coarse) {
+  .json-actions {
+    visibility: visible;
+  }
+  .json-actions button,
+  .json-toolbar button,
+  .json-toolbar input {
+    min-height: 2.75rem;
+  }
+  .json-actions button {
+    min-width: 2.75rem;
+  }
+}
+
+.json-mark,
+.json-close::before {
+  display: inline-block;
+  width: 2ch;
+}
+.json-close::before {
+  content: "";
+}
+.json-mark svg {
+  display: inline;
+  width: 2ch;
+  height: 1em;
+  vertical-align: middle;
+}
+
+.json-key {
+  color: var(--primary);
+}
+.json-leaf-whole {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.json-leaf-whole,
+.json-leaf[data-type="string"] {
+  color: var(--git-added);
+}
+.json-leaf[data-type="number"] {
+  color: var(--graph-current);
+}
+.json-leaf:is([data-type="boolean"], [data-type="null"]) {
+  color: var(--graph-remote);
+}

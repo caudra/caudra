@@ -18,8 +18,8 @@ use caudra_automation::untrusted::Untrusted;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{
-    AutomationsConfig, AutopilotConfig, Feature, FeatureFlags, MessagingConfig, ModelPolicy,
-    ResumeInterrupted, SnapshotsConfig,
+    AutomationsConfig, AutopilotConfig, Feature, FeatureFlags, ModelPolicy, ResumeInterrupted,
+    SnapshotsConfig,
 };
 use caudra_providers::model::{Billing, Model};
 use caudra_providers::pricing::settle_session;
@@ -83,7 +83,8 @@ use crate::decisions::{DecisionNote, Decisions, resolve_active_decisions};
 use crate::learning::LearnerHandle;
 use crate::mcp::elicitor::ElicitorFactory;
 use crate::mcp::transport::BoxFuture;
-use crate::peers::{PeerDescriptor, PeerHost, PeerSession, bound_label};
+use crate::notice::accounts::account_switch_record;
+use crate::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, bound_label};
 use crate::permissions::editor::{PermissionEditError, PermissionPublication};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile};
@@ -863,6 +864,14 @@ impl SessionStore {
             .record_engine_decision(self.session.id, note.stored(at_ms, agent));
     }
 
+    /// Kept so a restore draws the row again, which the writer reports if it cannot write.
+    fn record_account_switch(&self, event: &AgentEvent) {
+        let at_ms = u64::try_from(SystemClock::new().now_ms()).unwrap_or_default();
+        if let Some(switch) = account_switch_record(event, at_ms, self.autopilot_history_len()) {
+            self.writer.record_account_switch(self.session.id, switch);
+        }
+    }
+
     /// What `event` adds to the spend, tool and cache ledgers, as the TUI
     /// records it for the sessions it runs.
     fn record_ledgers(&self, event: &AgentEvent) {
@@ -1491,6 +1500,17 @@ impl SessionStore {
                 return Ok(());
             }
             AgentEvent::DecisionPending(_) | AgentEvent::DecisionSettled(_) => return Ok(()),
+            AgentEvent::AccountRouted {
+                switch: Some(_), ..
+            }
+            | AgentEvent::ModelRerouted(_)
+                if envelope.subagent.is_none() && envelope.task.is_none() =>
+            {
+                // The switch's row references the session's, which goes ahead of it.
+                self.submit()?;
+                self.record_account_switch(&envelope.event);
+                return Ok(());
+            }
             AgentEvent::Autopilot(AutopilotEvent::Engaged { engagement, goal })
                 if self.autopilot.is_some() =>
             {
@@ -1895,17 +1915,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
         .validate_bindings(registry.iter().iter().map(|entry| entry.name()))
         .map_err(InteractiveStartError)?;
     let tool_ceiling = ToolFilter::ceiling_from_config(&params.config, &params.excluded_tools);
-    let peer_host = if params.workspace_session.is_some() || params.host_cwd.is_some() {
-        None
-    } else {
-        match PeerHost::start(params.config.features, &params.config.messaging) {
-            Ok(host) => host,
-            Err(error) => {
-                warn!(%error, "cross-session messaging unavailable");
-                None
-            }
-        }
-    };
+    let peer_host = params.peer_host.take();
     if peer_host.is_none() {
         params
             .excluded_tools
@@ -2043,12 +2053,12 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 ) {
                     Ok(session) => {
                         if let Err(error) = session.claim_handle() {
-                            warn!(%error, "cross-session messaging name unavailable");
+                            warn!(%error, "agent messaging name unavailable");
                         }
                         Some(session)
                     }
                     Err(error) => {
-                        warn!(%error, "cross-session messaging registration unavailable");
+                        warn!(%error, "agent messaging registration unavailable");
                         None
                     }
                 }
@@ -2378,9 +2388,11 @@ pub struct InteractiveParams {
     pub automations: Option<AutomationParams>,
     /// `Some` gives the session an autopilot.
     pub autopilot: Option<AutopilotParams>,
-    /// The process's cross-session messaging, which a local session registers with for the
-    /// peer tools and peer wakes while `experimental.cross_session_messaging` is on.
+    /// The process's agent messaging, which a local session registers with for the
+    /// peer tools and peer wakes while `experimental.agent_messaging` is on.
     pub peer_host: Option<Arc<PeerHost>>,
+    /// The persistent agent the session runs as, whose hub mail it takes.
+    pub peer_agent: Option<PeerAgent>,
     /// What a front end that shows the session in a tab of its own asks of the runtime.
     pub tab: TabRuntime,
 }
@@ -5185,26 +5197,20 @@ impl PreparedInteractive {
     }
 }
 
-/// The process's cross-session messaging for the sessions it runs here: `None` while the
+/// The process's agent messaging for the sessions it runs here: `None` while the
 /// experiment is off, or where messaging cannot start, which the log says.
-pub fn messaging_host(
-    features: FeatureFlags,
-    messaging: &MessagingConfig,
-) -> Option<Arc<PeerHost>> {
-    PeerHost::start(features, messaging)
-        .inspect_err(|error| warn!(%error, "cross-session messaging unavailable"))
+pub fn messaging_host(features: FeatureFlags) -> Option<Arc<PeerHost>> {
+    PeerHost::start(features)
+        .inspect_err(|error| warn!(%error, "agent messaging unavailable"))
         .ok()
         .flatten()
         .map(Arc::new)
 }
 
-/// Whether the session takes part in cross-session messaging: the experiment is on, the
+/// Whether the session takes part in agent messaging: the experiment is on, the
 /// process messages, and the session works here, as only a local main run reaches its peers.
 fn messaging_eligible(params: &InteractiveParams) -> bool {
-    params
-        .config
-        .features
-        .enabled(Feature::CrossSessionMessaging)
+    params.config.features.enabled(Feature::AgentMessaging)
         && params
             .peer_host
             .as_ref()
@@ -5770,7 +5776,7 @@ async fn settle_saved_delivery(
             .publish(&DeliveryReport::Recovered(recovered));
     }
     if let Some(peer) = peer {
-        peer.checkpoint(history.active_items());
+        peer.checkpoint(history.active_items(), &[]);
     }
     if let Some(tasks) = background
         && let Err(message) = finalize_background_history(tasks, history.as_slice()).await
@@ -6059,6 +6065,7 @@ mod tests {
             host_cwd: None,
             local_documents: None,
             autopilot: None,
+            peer_host: None,
         };
 
         let _store = open_print_store(&params, state_dir.clone(), session, CWD).unwrap();

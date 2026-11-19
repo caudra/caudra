@@ -19,6 +19,8 @@ use crate::child_work::{META_CHILD_SESSIONS, META_CHILD_WORK};
 use crate::compose::COMPOSE_FEATURE;
 use crate::goal_state::{GOAL_STATE_FEATURE, GoalState, META_GOAL_STATE};
 use crate::implement::IMPLEMENT_PLAN_FEATURE;
+use crate::notices::NOTICES_FEATURE;
+use crate::observe::OBSERVE_FEATURE;
 use crate::session::SessionState;
 use crate::task_queue::TASK_QUEUE_FEATURE;
 use crate::translate::META_NAMESPACE;
@@ -73,7 +75,7 @@ pub(crate) const META_PENDING_REVERT: &str = "pendingRevert";
 const META_SHOW_DECISIONS: &str = "showDecisions";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
-pub(crate) const FEATURES: [&str; 27] = [
+pub(crate) const FEATURES: [&str; 28] = [
     "queue",
     "queue/messageId",
     "queue/place",
@@ -101,6 +103,7 @@ pub(crate) const FEATURES: [&str; 27] = [
     COMPOSE_FEATURE,
     PLAN_CHOICE_FEATURE,
     TASK_BACKGROUND_FEATURE,
+    OBSERVE_FEATURE,
 ];
 
 const SESSION_CONTROLS: [&str; 12] = [
@@ -161,6 +164,7 @@ fn session_features(
         .chain(client.task_queue.then_some(TASK_QUEUE_FEATURE))
         .chain(client.structured.then_some(REVERT_AT_FEATURE))
         .chain(client.structured.then_some(GOAL_STATE_FEATURE))
+        .chain(client.structured.then_some(NOTICES_FEATURE))
         .chain(client.task_queue.then_some(IMPLEMENT_PLAN_FEATURE))
         .filter(|feature| {
             let requires: &[UnsupportedControl] = match *feature {
@@ -608,6 +612,25 @@ mod tests {
             ..ClientProfile::default()
         };
         session_features(test.session(), &capabilities, &client).contains(&GOAL_STATE_FEATURE)
+    }
+
+    #[test_case(true => true ; "a_structured_client")]
+    #[test_case(false => false ; "a_plain_client")]
+    fn notices_are_offered_only_to_a_structured_client(structured: bool) -> bool {
+        let test = TestServer::with_session();
+        let client = ClientProfile {
+            structured,
+            ..ClientProfile::default()
+        };
+
+        let features = session_features(
+            test.session(),
+            &test.session().owner.control().capabilities(),
+            &client,
+        );
+
+        assert!(!FEATURES.contains(&NOTICES_FEATURE));
+        features.contains(&NOTICES_FEATURE)
     }
 
     #[test_case(false; "plain_meta_unchanged")]

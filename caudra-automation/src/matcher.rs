@@ -65,6 +65,18 @@ fn trigger_matches(trigger: &Trigger, detail: &EventDetail, topics: &dyn TopicMa
             },
             EventDetail::WorkflowFinished(run),
         ) => listed_or_all(workflows, &run.workflow) && statuses.contains(&run.status),
+        (
+            Trigger::CommissionFinished { assignees, states },
+            EventDetail::CommissionFinished(commission),
+        ) => {
+            states.contains(&commission.state)
+                && (assignees.is_empty()
+                    || commission.assignee.as_deref().is_some_and(|assignee| {
+                        assignees
+                            .iter()
+                            .any(|pattern| name_matches(pattern, assignee))
+                    }))
+        }
         _ => false,
     }
 }
@@ -122,8 +134,8 @@ mod tests {
     use super::*;
     use crate::event::{
         Admission, ArmedReason, Audience, Delivery, GoalFinishedDetail, GoalVerdict, IdleDetail,
-        InputKind, StartedBy, TurnOutcome, WorkFinishedDetail, WorkState, WorkflowFinishedDetail,
-        WorkflowStatus,
+        CommissionFinishedDetail, CommissionOutcome, InputKind, StartedBy, TurnOutcome,
+        WorkFinishedDetail, WorkState, WorkflowFinishedDetail, WorkflowStatus,
     };
     use crate::meta::{Cadence, CatchUp, Schedule};
 
@@ -255,6 +267,18 @@ mod tests {
         })
     }
 
+    fn commission_finished(assignee: &str, state: CommissionOutcome) -> EventDetail {
+        EventDetail::CommissionFinished(CommissionFinishedDetail {
+            commission: MESSAGE_ID.to_owned(),
+            assignee: Some(assignee.to_owned()),
+            state,
+            result: None,
+            reason: None,
+            evidence: Vec::new(),
+            chain: None,
+        })
+    }
+
     fn polling() -> Trigger {
         Trigger::Schedule(Schedule {
             cadence: Cadence::Every(POLL_EVERY),
@@ -359,6 +383,30 @@ mod tests {
         first_match(
             &[trigger],
             &workflow_finished(workflow, status),
+            &ExactTopics,
+        )
+        .is_some()
+    }
+
+    #[test_case(&[WORKERS], WORKER, CommissionOutcome::DeadlineExceeded => true; "a_matching_assignee")]
+    #[test_case(&[], STRANGER, CommissionOutcome::Completed => true; "any_assignee")]
+    #[test_case(&[WATCHER], WORKER, CommissionOutcome::Completed => false; "an_unlisted_assignee")]
+    #[test_case(&[], WORKER, CommissionOutcome::Declined => false; "an_unlisted_state")]
+    fn commission_finished_filters_by_assignee_and_state(
+        assignees: &[&str],
+        assignee: &str,
+        state: CommissionOutcome,
+    ) -> bool {
+        let trigger = Trigger::CommissionFinished {
+            assignees: strings(assignees),
+            states: vec![
+                CommissionOutcome::Completed,
+                CommissionOutcome::DeadlineExceeded,
+            ],
+        };
+        first_match(
+            &[trigger],
+            &commission_finished(assignee, state),
             &ExactTopics,
         )
         .is_some()

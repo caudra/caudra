@@ -4,6 +4,7 @@ import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-nati
 import { brief } from "@/chat/budget"
 import { CHILD_STATES } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
+import { observationParts } from "@/chat/observation"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
 import { useStreaming } from "@/chat/streaming"
 import type { TimelineRow } from "@/chat/timeline"
@@ -29,6 +30,10 @@ const STATE_GLYPHS: Record<Exclude<Execution, "running" | "cancelling">, string>
   unknown: "?",
 }
 const PROBLEM_GLYPH = "⚠"
+const NOTICE_COLORS = {
+  info: "text-muted-foreground", warning: "text-amber-700 dark:text-amber-400", error: "text-destructive",
+  success: "text-emerald-700 dark:text-emerald-400", autopilot: "text-primary",
+}
 const ABANDONED_GLYPH = "–"
 const OPEN_MARK = "▾"
 const CLOSED_MARK = "▸"
@@ -104,9 +109,9 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
   return (
     <View testID="thought">
       <Fold line={line} open={open} toggle={body === "" ? null : () => setOpen(!open)}>
-        <Text selectable className="pl-5 text-sm text-muted-foreground">
-          {body}
-        </Text>
+        <View className="pl-5 opacity-75">
+          <Markdown text={body} streaming={live} />
+        </View>
       </Fold>
     </View>
   )
@@ -208,8 +213,19 @@ const WorkGroupRow = memo(function WorkGroupRow({ ids }: { ids: readonly string[
 })
 
 function NoticeRow({ item }: { item: NoticeItem }) {
+  const [open, setOpen] = useState(false)
+  const color = NOTICE_COLORS[item.ended === "error" ? "error" : (item.tone ?? "info")]
+  if (item.observation) {
+    const { title, body } = observationParts(item.text)
+    const line = <Text testID="notice" className={`min-w-0 flex-1 text-sm ${color}`}>{title}</Text>
+    return body ? (
+      <Fold line={line} open={open} toggle={() => setOpen(!open)}>
+        <Text selectable className="pl-5 text-sm text-muted-foreground">{body}</Text>
+      </Fold>
+    ) : line
+  }
   return (
-    <Text testID="notice" className={`text-sm ${item.ended === "error" ? "text-destructive" : "text-muted-foreground"}`}>
+    <Text testID="notice" className={`text-sm ${color}`}>
       {item.text}
     </Text>
   )

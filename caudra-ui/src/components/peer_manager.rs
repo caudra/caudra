@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::mem;
 use std::time::Duration;
 
+use caudra_agent::peers::setup::{Level, SetupLine};
 use caudra_agent::peers::topics::{MAX_PATTERNS, add_patterns, pattern_matches, remove_patterns};
 use caudra_agent::peers::{
     ChannelMessage, ChannelPage, ChannelSummary, HeldMessageSummary, HeldReview, HistoryVersion,
@@ -32,6 +33,7 @@ use crate::components::document_view::{DocumentMouse, DocumentView, MAX_ROWS, Pa
 use crate::components::key_freshness::{self, KeyFreshness};
 use crate::components::keybindings::key;
 use crate::components::modal::{FooterHits, FooterLine, Modal};
+use crate::components::peer_card::{ON_MACHINE, external_sender, screening_line};
 use crate::components::{Overlay, field_styles, hover_style, input_text_style};
 use crate::pointer;
 use crate::repaint::Cadence;
@@ -79,6 +81,7 @@ const SELECT_HELD: &str = "Select a held message, then press Enter to review it.
 const PEER_GONE: &str = "This exact peer target is unavailable in the latest discovery snapshot. Select another peer explicitly.";
 const ALIAS_SCOPE: &str = "This exact alias belongs to this session's current live registration. It is not a globally shareable address.";
 const NAME_LABEL: &str = "Name: ";
+const SENDER_LABEL: &str = "Sender: ";
 const EXACT_TARGET_LABEL: &str = "Exact target: ";
 const NAME_IN_USE: &str = " was in use at launch; resuming while it is free reclaims it";
 const AUDIENCE_LABEL: &str = "Audience: ";
@@ -115,6 +118,9 @@ const LOADING_HISTORY: &str = "Loading message history…";
 const LOADING_MESSAGES: &str = "Loading messages…";
 const NOT_LOADED: &str = "Messages are not loaded. Press Ctrl+R to retry.";
 const TOPICS_SCOPE: &str = "Topics only (3 shows every channel) · ";
+const SETUP_READY: &str = "Messaging setup: ready";
+/// The most rows the setup check takes from the Sessions view.
+const MAX_SETUP_ROWS: u16 = 6;
 const NO_NAME: &str =
     "No messaging name. Other sessions reach this one by a word target from their own discovery.";
 const NO_SUBSCRIPTIONS: &str = "No topic subscriptions.";
@@ -614,6 +620,8 @@ pub struct PeerManager {
     generation: u64,
     active: PeerView,
     sessions: Option<Vec<PeerSummary>>,
+    /// What the messaging setup check found that is not ok, once it ran.
+    setup: Option<Vec<SetupLine>>,
     discovering: bool,
     discovery_error: Option<String>,
     refreshed_at: Option<String>,
@@ -656,6 +664,7 @@ impl PeerManager {
             generation: 0,
             active: PeerView::Sessions,
             sessions: None,
+            setup: None,
             discovering: false,
             discovery_error: None,
             refreshed_at: None,
@@ -908,6 +917,41 @@ impl PeerManager {
             Err(error) => self.discovery_error = Some(literal(&error, false)),
         }
         self.invalidate_layout();
+    }
+
+    /// Keeps the setup check's lines that are not ok, or the reason it did
+    /// not run as an error line.
+    pub fn set_setup(&mut self, result: Result<Vec<SetupLine>, String>) {
+        if !self.open {
+            return;
+        }
+        let lines = result.unwrap_or_else(|text| {
+            vec![SetupLine {
+                level: Level::Error,
+                text,
+            }]
+        });
+        self.setup = Some(
+            lines
+                .into_iter()
+                .filter(|line| line.level != Level::Ok)
+                .collect(),
+        );
+        self.invalidate_layout();
+    }
+
+    /// The setup check as the Sessions view shows it: each line that is not
+    /// ok, or one line saying messaging is ready.
+    fn setup_text(&self) -> Option<String> {
+        let lines = self.setup.as_ref()?;
+        if lines.is_empty() {
+            return Some(SETUP_READY.to_owned());
+        }
+        let shown: Vec<String> = lines
+            .iter()
+            .map(|line| format!("{}: {}", line.level.label(), literal(&line.text, false)))
+            .collect();
+        Some(shown.join("\n"))
     }
 
     pub fn update_inbox(&mut self, snapshot: PeerInboxSnapshot) -> bool {
@@ -2343,6 +2387,29 @@ impl PeerManager {
                 status,
             );
         }
+        if self.active == PeerView::Sessions
+            && self.panel.is_none()
+            && self.confirmation.is_none()
+            && let Some(setup) = self.setup_text()
+        {
+            let rows = wrapped_height(&setup, content.width)
+                .min(MAX_SETUP_ROWS)
+                .min(content.height.saturating_sub(MIN_BODY_ROWS));
+            let area = take_top(&mut content, rows);
+            let theme = theme::current();
+            let failing = self
+                .setup
+                .iter()
+                .flatten()
+                .any(|line| line.level == Level::Error);
+            let style = if failing { theme.error } else { theme.tool_dim };
+            frame.render_widget(
+                Paragraph::new(setup)
+                    .style(style)
+                    .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
         self.list_area = Rect::default();
         self.detail_area = Rect::default();
         if self.confirmation.is_some() {
@@ -2631,7 +2698,13 @@ impl PeerManager {
                 .clone()
                 .unwrap_or_else(|| format!("Held: {}", literal(&review.summary.reason, false)))
         };
-        let header = format!("{identity}\n{status}");
+        let screening = review
+            .summary
+            .screening
+            .as_ref()
+            .map(|screening| format!("\n{}", screening_line(screening)))
+            .unwrap_or_default();
+        let header = format!("{identity}\n{status}{screening}");
         let header_rows = wrapped_height(&header, area.width);
         if review.resolved || review.notice.is_some() || self.decision_pending {
             let height = header_rows.min(area.height.saturating_sub(MIN_BODY_ROWS));
@@ -3128,10 +3201,10 @@ fn policy_rank(policy: &InboundPolicy) -> u8 {
 fn policy_description(policy: &InboundPolicy) -> &'static str {
     match policy {
         InboundPolicy::Auto => {
-            "Automatic eligibility requires the same canonical workspace, matching Build/Plan mode, and Ask permissions; it does not establish equivalent authority."
+            "Delivers from every agent session linked to your hub, on any machine, and holds scripts and webhooks for approval unless content screening finds them clean. Senders may run with other permissions."
         }
         InboundPolicy::Accept => {
-            "Delivers from any local session, subject to rate limits and safety boundaries; every accepted message may start a billable turn."
+            "Delivers from any session or script, subject to rate limits and safety boundaries; every accepted message may start a billable turn."
         }
         InboundPolicy::Hold => "Holds arrivals for explicit local approval.",
         InboundPolicy::Refuse => "Rejects new arrivals; existing held messages are not deleted.",
@@ -3151,17 +3224,26 @@ fn activity(peer: &PeerSummary) -> &'static str {
 fn held_sender(held: &HeldMessageSummary) -> String {
     let name = literal(&held.sender_name, false);
     if held.external {
-        format!("{name} ({PEER_SCRIPT_SENDER})")
+        format!("{name} ({})", held_external_sender(held))
+    } else if let Some(machine) = &held.sender_machine {
+        format!("{name}{ON_MACHINE}{}", literal(machine, false))
     } else {
         name
     }
+}
+
+fn held_external_sender(held: &HeldMessageSummary) -> &'static str {
+    external_sender(held.ingress_token.is_some())
 }
 
 /// A script's mode is a placeholder, so its identity names the script
 /// instead.
 fn held_identity(held: &HeldMessageSummary) -> String {
     let (reply_target, mode) = if held.external {
-        (NO_REPLY_TARGET.to_owned(), PEER_SCRIPT_SENDER.to_owned())
+        (
+            NO_REPLY_TARGET.to_owned(),
+            held_external_sender(held).to_owned(),
+        )
     } else if held.mode.is_empty() {
         (literal(&held.reply_target, false), UNAVAILABLE.to_owned())
     } else {
@@ -3171,7 +3253,7 @@ fn held_identity(held: &HeldMessageSummary) -> String {
         )
     };
     format!(
-        "Sender: {}\nExact reply target: {reply_target}\n{AUDIENCE_LABEL}{}\nWorkspace: {}\nMode: {mode}\nMessage: {}",
+        "{SENDER_LABEL}{}\nExact reply target: {reply_target}\n{AUDIENCE_LABEL}{}\nWorkspace: {}\nMode: {mode}\nMessage: {}",
         held_sender(held),
         literal(&held.audience.to_string(), false),
         held.workspace.as_ref().map_or_else(
@@ -3278,13 +3360,15 @@ fn panes(area: Rect, pane: &Pane) -> (Rect, Rect) {
 mod tests {
     use std::path::PathBuf;
 
+    use caudra_agent::peers::setup::{Level, MESSAGING_ON, SetupLine};
     use caudra_agent::peers::topics::{INVALID_PATTERN, MISSING_PATTERN};
     use caudra_agent::peers::{
-        ChannelMessage, ChannelPage, ChannelSummary, HeldMessageSummary, HistoryVersion,
-        MessageChannel, PeerDecisionResult, PeerInboxSnapshot, PeerSummary, RecipientStatus,
+        ChannelMessage, ChannelPage, ChannelSummary, HELD_INGRESS, HeldMessageSummary,
+        HistoryVersion, MessageChannel, PeerDecisionResult, PeerInboxSnapshot, PeerSummary,
+        RecipientStatus,
     };
     use caudra_config::InboundPolicy;
-    use caudra_providers::{PEER_SCRIPT_SENDER, PeerAudience};
+    use caudra_providers::{PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerAudience};
     use caudra_storage::StateDir;
     use caudra_storage::messages::{MessageLog, Retention};
     use caudra_storage::sessions::StoredPeerControls;
@@ -3306,15 +3390,18 @@ mod tests {
         NAME_LABEL, NO_LONGER_HELD, NO_MATCHES, NO_NAME, NO_PEERS, NO_REPLY_TARGET,
         NO_TOPIC_HISTORY, NO_TOPICS, NOT_LOADED, NOT_RECEIVING, OLDER_HINT, ON, POLICY_SAVED, Pane,
         PanelFocus, PeerManager, PeerManagerAction, PeerView, QUEUED, RECEIVING, REJECTED,
-        RETRY_HINT, Reader, ReviewPanel, SEPARATOR, STALE_REVIEW, START_HINT, SUBSCRIBE_LABEL,
-        SUBSCRIBED, SessionPanel, SubscriptionChange, TOPICS_LABEL, TOPICS_SCOPE,
-        UNSUBSCRIBE_LABEL, VIA, WHEEL_STEP, change_label, channel_key, handle_address, literal,
-        message_block, paint_literal, painted_rows, policy_rank,
+        RETRY_HINT, Reader, ReviewPanel, SENDER_LABEL, SEPARATOR, SETUP_READY, STALE_REVIEW,
+        START_HINT, SUBSCRIBE_LABEL, SUBSCRIBED, SessionPanel, SubscriptionChange, TOPICS_LABEL,
+        TOPICS_SCOPE, UNSUBSCRIBE_LABEL, VIA, WHEEL_STEP, change_label, channel_key,
+        handle_address, held_identity, literal, message_block, paint_literal, painted_rows,
+        policy_rank,
     };
+    use crate::components::peer_card::ON_MACHINE;
     use crate::components::{Overlay, buffer_text};
     use crate::repaint::Cadence;
 
     const FIRST_TARGET: &str = "calm-fox-brings-dawn";
+    const SETUP_WARNING: &str = "Content screening is off";
     const SECOND_TARGET: &str = "calm-fox-brings-rain";
     const GROUP: &str = "build-fixes";
     const OTHER_GROUP: &str = "release-triage";
@@ -3327,6 +3414,8 @@ mod tests {
     const TITLE: &str = "Same readable title";
     const WORKSPACE: &str = "/workspace/one";
     const HOLD_REASON: &str = "Local approval required";
+    const MACHINE: &str = "build-box";
+    const INGRESS_TOKEN: &str = "mtk_01m74j70wseejvse8rx38arjz7";
     const BLOCKED_REASON: &str = "Receiver is blocked; local input must resume it";
     const FAILURE: &str = "Discovery is unavailable";
     const BODY: &str =
@@ -3523,16 +3612,21 @@ mod tests {
 
     fn held(id: &str) -> HeldMessageSummary {
         HeldMessageSummary {
+            screening: None,
             message_id: id.to_owned(),
             sender_name: TITLE.to_owned(),
+            sender_machine: None,
             reply_target: FIRST_TARGET.to_owned(),
             external: false,
+            ingress_token: None,
+            external_hold: false,
             workspace: Some(PathBuf::from(WORKSPACE)),
             mode: "Build".to_owned(),
             audience: PeerAudience::Direct,
             reason: HOLD_REASON.to_owned(),
             epoch: FIRST_EPOCH,
             approval_blocker: None,
+            hub_queued: false,
         }
     }
 
@@ -3542,6 +3636,8 @@ mod tests {
             inbound: InboundPolicy::Hold,
             inbound_override: None,
             project_floor: InboundPolicy::Accept,
+            agent: None,
+            unsettled: 0,
         }
     }
 
@@ -3779,6 +3875,36 @@ mod tests {
     #[test_case(channels_listing_a_long_name(); "direct_channel_rows")]
     fn list_rows_keep_the_longest_messaging_name_whole(mut manager: PeerManager) {
         assert!(draw(&mut manager, WIDE, HEIGHT).contains(&handle_address(LONGEST_HANDLE)));
+    }
+
+    fn setup_line(level: Level, text: &str) -> SetupLine {
+        SetupLine {
+            level,
+            text: text.to_owned(),
+        }
+    }
+
+    #[test_case(vec![setup_line(Level::Ok, MESSAGING_ON)], SETUP_READY; "ready")]
+    #[test_case(
+        vec![setup_line(Level::Ok, MESSAGING_ON), setup_line(Level::Warning, SETUP_WARNING)],
+        &format!("warning: {SETUP_WARNING}");
+        "a_warning"
+    )]
+    fn the_sessions_view_shows_only_what_the_setup_check_did_not_pass(
+        lines: Vec<SetupLine>,
+        shown: &str,
+    ) {
+        let mut manager = manager(PeerView::Sessions);
+        manager.set_sessions(Ok(vec![peer(FIRST_TARGET)]));
+        manager.set_setup(Ok(lines));
+
+        let sessions = draw(&mut manager, WIDE, HEIGHT);
+        manager.handle_key(press(KeyCode::Char('2')));
+        let held = draw(&mut manager, WIDE, HEIGHT);
+
+        assert!(sessions.contains(shown), "{sessions}");
+        assert!(!sessions.contains(MESSAGING_ON), "{sessions}");
+        assert!(!held.contains(shown), "{held}");
     }
 
     #[test]
@@ -4256,18 +4382,49 @@ mod tests {
         assert!(draw(&mut manager, WIDE, HEIGHT).contains(&format!("{AUDIENCE_LABEL}{audience}")));
     }
 
-    #[test]
-    fn held_script_messages_name_the_script_and_offer_no_reply_target() {
+    #[test_case(None; "sender_on_this_machine")]
+    #[test_case(Some(MACHINE); "sender_on_another_machine")]
+    fn held_messages_name_only_another_machine(machine: Option<&str>) {
+        let summary = HeldMessageSummary {
+            sender_machine: machine.map(str::to_owned),
+            ..held(FIRST_MESSAGE)
+        };
+        let mut manager = manager(PeerView::Held);
+        manager.update_inbox(snapshot(vec![summary.clone()]));
+        let sender = format!(
+            "{TITLE}{}",
+            machine
+                .map(|machine| format!("{ON_MACHINE}{machine}"))
+                .unwrap_or_default()
+        );
+        assert_eq!(manager.entries()[0].1, sender);
+        assert_eq!(
+            held_identity(&summary).lines().next(),
+            Some(format!("{SENDER_LABEL}{sender}").as_str())
+        );
+    }
+
+    #[test_case(None, PEER_SCRIPT_SENDER, HOLD_REASON; "script")]
+    #[test_case(Some(INGRESS_TOKEN), PEER_WEBHOOK_SENDER, HELD_INGRESS; "webhook")]
+    fn held_messages_from_outside_every_session_name_what_sent_them(
+        ingress_token: Option<&str>,
+        sender: &str,
+        reason: &str,
+    ) {
         let mut manager = manager(PeerView::Held);
         manager.update_inbox(snapshot(vec![HeldMessageSummary {
             external: true,
+            ingress_token: ingress_token.map(str::to_owned),
+            external_hold: ingress_token.is_some(),
             reply_target: String::new(),
+            reason: reason.to_owned(),
             ..held(FIRST_MESSAGE)
         }]));
-        let script = format!("{TITLE} ({PEER_SCRIPT_SENDER})");
-        assert_eq!(manager.entries()[0].1, script);
+        let named = format!("{TITLE} ({sender})");
+        assert_eq!(manager.entries()[0].1, named);
+        assert!(manager.entries()[0].2.ends_with(reason));
         let screen = draw(&mut manager, WIDE, HEIGHT);
-        assert!(screen.contains(&script), "{screen}");
+        assert!(screen.contains(&named), "{screen}");
         assert!(screen.contains(NO_REPLY_TARGET), "{screen}");
         assert!(matches!(
             manager.handle_key(ctrl('y')),

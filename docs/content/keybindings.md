@@ -429,7 +429,7 @@ Some pickers add extra bindings on top of the defaults:
 
 Some of these contexts belong to an [experimental feature](/docs/configuration/#experimental-features) and exist only while its switch is on:
 
-- Peer Manager: `cross_session_messaging`
+- Peer Manager: `agent_messaging`
 - Workflow Inspector: `workflows`
 - Workflow Catalog: `workflows`
 - Automation Inspector: `automations`

@@ -39,6 +39,7 @@ pub use commits::CommitRef;
 pub mod mentions;
 pub mod native;
 pub use mentions::Mention;
+pub mod notice;
 pub(crate) mod sigil;
 pub mod task_guidance;
 pub(crate) mod task_set;

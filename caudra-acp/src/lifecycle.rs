@@ -46,12 +46,13 @@ use serde_json::{Map, Value, json};
 use smol::{Task, Timer, future};
 use tracing::error;
 
+use crate::agent_open::{self, AgentOpen, AgentRevision};
 use crate::asks::ClientProfile;
 use crate::btw::Btw;
 use crate::child_work::Children;
 use crate::claims::{ClaimedRoot, resolved_holder};
 use crate::compose::Composing;
-use crate::dispatch::MODEL_NOT_ALLOWED;
+use crate::dispatch::{MODEL_NOT_ALLOWED, ext_response};
 use crate::errors::{
     SHUTTING_DOWN, START_FAILED, agent_failure, auth_required, being_removed, internal,
     invalid_params, json_str, request_cancelled, still_replaying, still_stopping, unknown_session,
@@ -63,7 +64,7 @@ use crate::owner::{Owner, SessionView};
 use crate::policy::ConnectionPolicy;
 use crate::restore::{
     Restored, load_history_from, replay, restored, restored_cost, restored_mode, restored_plan,
-    restored_usage, stored_bytes, stored_decisions, stored_model,
+    restored_usage, stored_bytes, stored_logs, stored_model, stored_spans,
 };
 use crate::server::{Incoming, SharedMcp, TabAutomations, TabMcp, TabParams, TabWorkspace};
 use crate::session::{LiveMode, SessionState, selected_mode_id};
@@ -362,6 +363,8 @@ pub(crate) struct StartContext {
     pub(crate) policy: Option<Arc<ConnectionPolicy>>,
     /// What the native tab the start is for asks of the session; `None` for an ACP client.
     pub(crate) tab: Option<TabParams>,
+    /// The agent the session runs as, when an agent host opens it.
+    pub(crate) agent: Option<AgentOpen>,
 }
 
 impl StartContext {
@@ -407,6 +410,9 @@ pub(crate) enum StartRequest {
         at: Option<HistoryAnchor>,
     },
     LiveFork(Box<LiveFork>),
+    /// The conversation an agent host opens for a persistent agent: resumed when stored,
+    /// else created, after the agent is bound to it.
+    Agent(Box<AgentOpen>),
     /// A tab's own session as the tab holds it, under the lease the tab holds, planning in the
     /// tab's plan.
     Attach {
@@ -454,6 +460,7 @@ impl StartRequest {
             Self::Load { cwd, .. } | Self::Resume { cwd, .. } | Self::Attach { cwd, .. } => cwd,
             Self::Fork { request, .. } => &request.cwd,
             Self::LiveFork(fork) => &fork.request.cwd,
+            Self::Agent(open) => &open.revision.cwd,
         }
     }
 }
@@ -599,11 +606,14 @@ impl StartReport {
 }
 
 async fn start(
-    ctx: StartContext,
+    mut ctx: StartContext,
     session: SessionRef,
     request: StartRequest,
     resolved: &mut Resolved,
 ) -> Result<Started, AcpError> {
+    if let StartRequest::Agent(open) = &request {
+        ctx.agent = Some(open.as_ref().clone());
+    }
     if let Some(policy) = &ctx.policy {
         policy.admit(&request)?;
     }
@@ -615,7 +625,7 @@ async fn start(
         resolved,
     };
     match request {
-        StartRequest::New(request) => starter.new_session(&session, request).await,
+        StartRequest::New(request) => starter.new_session(&session, request, None).await,
         StartRequest::Load {
             cwd,
             mcp_servers,
@@ -644,6 +654,7 @@ async fn start(
             at,
         } => starter.fork(&session, &source, request, at).await,
         StartRequest::LiveFork(fork) => Box::pin(starter.live_fork(&session, *fork)).await,
+        StartRequest::Agent(open) => Box::pin(starter.open_agent(&session, *open)).await,
         StartRequest::Attach {
             cwd,
             lease,
@@ -933,10 +944,43 @@ fn reached(ctx: &StartContext, session: &SessionRef, step: StartStep) {
 }
 
 impl Starter<'_> {
+    /// Binds the agent before anything opens, then resumes its stored
+    /// conversation or creates it under the revision, answering the open
+    /// rather than the start.
+    async fn open_agent(
+        &mut self,
+        session: &SessionRef,
+        open: AgentOpen,
+    ) -> Result<Started, AcpError> {
+        open.bind(&self.ctx.storage, session)?;
+        let resumed = agent_open::stored(&self.ctx.storage, session)?;
+        let AgentRevision {
+            cwd,
+            model,
+            profile,
+            ..
+        } = open.revision.clone();
+        let mut started = if resumed {
+            let restoring = Restoring::Resume {
+                leaves_notice: false,
+            };
+            Box::pin(self.reopen(session, restoring, cwd, Vec::new())).await?
+        } else {
+            let mut request = NewSessionRequest::new(cwd);
+            request.meta = model.map(|model| {
+                Meta::from_iter([(META_NAMESPACE.to_owned(), json!({ META_MODEL: model }))])
+            });
+            self.new_session(session, request, profile).await?
+        };
+        started.response = ext_response(&open.opened(session, resumed))?;
+        Ok(started)
+    }
+
     async fn new_session(
         &mut self,
         session: &SessionRef,
         request: NewSessionRequest,
+        profile: Option<String>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
         let model = requested_model(ctx, request.meta.as_ref())?;
@@ -960,7 +1004,7 @@ impl Starter<'_> {
                 cwd: request.cwd,
                 mcp_servers: request.mcp_servers,
                 runtime,
-                stored_profile: None,
+                stored_profile: profile,
                 thinking: opening_thinking(&ctx.params, &ctx.storage, &model),
                 model,
                 fast: false,
@@ -1027,7 +1071,15 @@ impl Starter<'_> {
             other => other,
         };
         let mut restored = match &prepared {
-            Some(prepared) => restored(prepared, stored_decisions(&ctx.storage, session.id()))?,
+            Some(prepared) => {
+                let (decisions, notices) = stored_logs(&ctx.storage, session.id());
+                restored(
+                    prepared,
+                    decisions,
+                    notices,
+                    stored_spans(&ctx.storage, session.id()),
+                )?
+            }
             None => {
                 #[cfg(test)]
                 reached(ctx, session, StartStep::ReadingHistory);
@@ -1680,9 +1732,18 @@ fn interactive_params(
             session,
             storage: ctx.storage.clone(),
         }),
-        seed_permission_mode: runtime.seed_permission_mode.clone(),
+        seed_permission_mode: match &ctx.agent {
+            Some(open) => open.seed_mode(runtime.seed_permission_mode.clone()),
+            None => runtime.seed_permission_mode.clone(),
+        },
         structured_permission_rules,
-        session_permission_mode: params.permission_mode.clone().or(session_permission_mode),
+        session_permission_mode: {
+            let mode = params.permission_mode.clone().or(session_permission_mode);
+            match &ctx.agent {
+                Some(open) => open.session_mode(mode),
+                None => mode,
+            }
+        },
         system_prompt_override: None,
         append_system_prompt: None,
         model_policy: Arc::clone(&params.model_policy),
@@ -1727,6 +1788,7 @@ fn interactive_params(
         peer_host: tab
             .and_then(|tab| tab.peer_host.clone())
             .or_else(|| runtime.peer_host.clone()),
+        peer_agent: ctx.agent.as_ref().map(AgentOpen::peer),
         tab: tab_runtime,
     }
 }
@@ -2315,6 +2377,7 @@ mod tests {
             claimed: Vec::new(),
             policy: None,
             tab: None,
+            agent: None,
         };
         let mut starter = Starter {
             ctx: &ctx,
@@ -2361,6 +2424,7 @@ mod tests {
                 max_permission_mode: PermissionMode::Auto,
             })),
             tab: None,
+            agent: None,
         };
 
         let refused = smol::block_on(start(

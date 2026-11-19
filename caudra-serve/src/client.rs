@@ -9,14 +9,16 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::body::{self, Body, Bytes};
+use caudra_agent::peers::mail::{CommandAnswer, MailCommand};
 use caudra_browser::agent::{AGENT_PATH, AgentCall, AgentReply};
-use caudra_storage::id::{SessionId, SessionRef};
+use caudra_storage::id::{MailTokenId, SessionId, SessionRef};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use http::{Method, Request};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 #[cfg(unix)]
 use rustix::process::geteuid;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 #[cfg(windows)]
 use tokio::net::TcpStream;
@@ -29,6 +31,9 @@ use crate::auth::{LOCALHOST, PairingId, PairingState};
 use crate::connect::ConnectStatus;
 use crate::connect::api::{CONNECT_PATH, ConnectChange};
 use crate::link::{INVITATIONS_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path};
+use crate::mail_tokens::{
+    COMMAND_PATH, ChangeToken, CreateToken, CreatedToken, TOKEN_PATH, TOKENS_PATH, TokenView,
+};
 use crate::node::SELF_PREFIX;
 use crate::pairing::{PAIRING_WAIT, pairing_path};
 use crate::routes::{LOGIN_CODE_PATH, LoginCodeReply, SHUTDOWN_PATH};
@@ -42,15 +47,16 @@ const MAX_NODES_REPLY_BYTES: usize = 4 * 1024 * 1024;
 /// A screenshot comes back whole, in base64.
 const MAX_AGENT_REPLY_BYTES: usize = 64 * 1024 * 1024;
 const APPLICATION_JSON: &str = "application/json";
+const MAX_MAIL_REPLY_BYTES: usize = 16 * 1024 * 1024;
 /// How long past the server's own wait a watch may take to answer.
 const PAIRING_SLACK: Duration = Duration::from_secs(5);
 
-pub(crate) struct Client {
+pub struct Client {
     runtime: Runtime,
 }
 
 impl Client {
-    pub(crate) fn new() -> Result<Self, ServeError> {
+    pub fn new() -> Result<Self, ServeError> {
         Ok(Self {
             runtime: Builder::new_current_thread().enable_all().build()?,
         })
@@ -251,6 +257,122 @@ impl Client {
             timeout,
         )
         .map(drop)
+    }
+
+    pub fn mail_command(
+        &self,
+        record: &ServeRecord,
+        command: &MailCommand,
+        timeout: Duration,
+    ) -> Result<CommandAnswer, ServeError> {
+        let body = serde_json::to_vec(command).map_err(failed(record))?;
+        let reply = self.post(
+            record,
+            COMMAND_PATH,
+            Body::from(body),
+            MAX_MAIL_REPLY_BYTES,
+            timeout,
+        )?;
+        parse(record, &reply)
+    }
+
+    pub fn mail_tokens(
+        &self,
+        record: &ServeRecord,
+        timeout: Duration,
+    ) -> Result<Vec<TokenView>, ServeError> {
+        let reply = self.send(
+            record,
+            Method::GET,
+            TOKENS_PATH,
+            Body::empty(),
+            MAX_MAIL_REPLY_BYTES,
+            timeout,
+        )?;
+        parse(record, &reply)
+    }
+
+    pub fn create_mail_token(
+        &self,
+        record: &ServeRecord,
+        request: &CreateToken,
+        timeout: Duration,
+    ) -> Result<CreatedToken, ServeError> {
+        let body = serde_json::to_vec(request).map_err(failed(record))?;
+        let reply = self.post(
+            record,
+            TOKENS_PATH,
+            Body::from(body),
+            MAX_MAIL_REPLY_BYTES,
+            timeout,
+        )?;
+        parse(record, &reply)
+    }
+
+    pub fn change_mail_token(
+        &self,
+        record: &ServeRecord,
+        id: &MailTokenId,
+        change: &ChangeToken,
+        timeout: Duration,
+    ) -> Result<TokenView, ServeError> {
+        let body = serde_json::to_vec(change).map_err(failed(record))?;
+        let path = TOKEN_PATH.replace("{id}", &id.to_string());
+        let reply = self.send(
+            record,
+            Method::PATCH,
+            &path,
+            Body::from(body),
+            MAX_MAIL_REPLY_BYTES,
+            timeout,
+        )?;
+        parse(record, &reply)
+    }
+
+    pub fn revoke_mail_token(
+        &self,
+        record: &ServeRecord,
+        id: &MailTokenId,
+        timeout: Duration,
+    ) -> Result<(), ServeError> {
+        let path = TOKEN_PATH.replace("{id}", &id.to_string());
+        self.send_empty(record, Method::DELETE, &path, timeout)
+    }
+
+    /// Sends `method` to `path` with no body, ignoring the reply's.
+    pub(crate) fn send_empty(
+        &self,
+        record: &ServeRecord,
+        method: Method,
+        path: &str,
+        timeout: Duration,
+    ) -> Result<(), ServeError> {
+        self.send(
+            record,
+            method,
+            path,
+            Body::empty(),
+            MAX_REPLY_BYTES,
+            timeout,
+        )
+        .map(drop)
+    }
+
+    /// Sends `body` as JSON with `method` to `path`, and reads the JSON reply.
+    pub(crate) fn json<T: DeserializeOwned, B: Serialize>(
+        &self,
+        record: &ServeRecord,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        timeout: Duration,
+    ) -> Result<T, ServeError> {
+        let body = match body {
+            Some(body) => Body::from(serde_json::to_vec(body).map_err(failed(record))?),
+            None => Body::empty(),
+        };
+        let reply = self.send(record, method, path, body, MAX_MAIL_REPLY_BYTES, timeout)?;
+        parse(record, &reply)
     }
 
     fn post(

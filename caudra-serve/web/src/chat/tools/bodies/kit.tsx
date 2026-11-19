@@ -1,5 +1,5 @@
 import { ChevronRightIcon } from "lucide-react"
-import { createContext, useState, type ReactNode } from "react"
+import { createContext, useContext, useState, type ReactNode } from "react"
 
 import type { ToolOutput } from "@/acp/structured"
 import { BoundedText } from "#web/chat/show-more"
@@ -51,7 +51,7 @@ export function kindOf(output: ToolOutput): OutputKind {
 }
 
 export function Text({ text }: { text: string }) {
-  return <BoundedText text={text} className={TEXT_STYLE} />
+  return <BoundedText text={text} className={TEXT_STYLE} live={useContext(LiveOutput)} />
 }
 
 export function Caption({ children }: { children: ReactNode }) {

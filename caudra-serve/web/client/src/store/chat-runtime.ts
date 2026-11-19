@@ -101,6 +101,15 @@ export function failure(error: unknown): Failure {
   return { message: message(error), code: error.code, ...(kind === null ? {} : { kind }), ...(details === null ? {} : { details }) }
 }
 
+/** A one-time ticket that opens one ACP socket. */
+export async function socketTicket({ fetch, storage }: Pick<ChatDeps, "fetch" | "storage">): Promise<string> {
+  const token = storage.getItem(DEVICE_TOKEN)
+  const response = await fetch(TICKET_PATH, { method: "POST", headers: token ? { Authorization: `Bearer ${token}` } : {} })
+  if (response.status === UNAUTHORIZED) throw new SignedOut()
+  if (!response.ok) throw new Error(`${NO_TICKET}: ${response.status}`)
+  return ((await response.json()) as { ticket: string }).ticket
+}
+
 function thrown(error: Failure): Error {
   return error.signedOut ? new SignedOut() : new Error(error.message)
 }
@@ -229,13 +238,7 @@ export function createChatRuntime(
     return found
   }
 
-  async function ticket(): Promise<string> {
-    const token = deps.storage.getItem(DEVICE_TOKEN)
-    const response = await deps.fetch(TICKET_PATH, { method: "POST", headers: token ? { Authorization: `Bearer ${token}` } : {} })
-    if (response.status === UNAUTHORIZED) throw new SignedOut()
-    if (!response.ok) throw new Error(`${NO_TICKET}: ${response.status}`)
-    return ((await response.json()) as { ticket: string }).ticket
-  }
+  const ticket = () => socketTicket(deps)
 
   /** What a channel to `key` hears, as messages tagged with its number. */
   function eventsFor(key: string, channel: number, opening: { features: string[]; models: ModelCatalog | null; open: boolean }): AcpEvents {

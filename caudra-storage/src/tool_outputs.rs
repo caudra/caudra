@@ -1400,7 +1400,24 @@ mod tests {
         database
             .connection()
             .execute_batch(&format!(
-                "DROP INDEX sessions_listing; \
+                "DROP TABLE commission_spans; DROP TABLE mail_subscriptions; DROP TABLE mail_events; \
+                 DROP TABLE commission_notes; DROP TABLE commissions; \
+                 DROP TABLE spend_reports; DROP TABLE token_spend; DROP TABLE agent_spend; \
+                 DROP TABLE chains; DROP TABLE mail_links; \
+                 ALTER TABLE messages DROP COLUMN sender_hold; \
+                 ALTER TABLE messages DROP COLUMN sender_node_label; \
+                 DELETE FROM work_groups WHERE internal = 1; \
+                 ALTER TABLE work_groups DROP COLUMN internal; \
+                 ALTER TABLE group_work DROP COLUMN hop; ALTER TABLE group_work DROP COLUMN chain_id; \
+                 DROP TABLE agent_sessions; DROP TABLE spend_owed; DROP TABLE mail_owed; \
+                 DROP TABLE mail_held; \
+                 DROP TABLE mail_journal; DROP TABLE mail_outcomes; \
+                 DROP TABLE agent_conversations; DROP TABLE agent_revisions; \
+                 DROP TABLE mail_idempotency; DROP TABLE mail_token_usage; \
+                 DROP TABLE mail_tokens; ALTER TABLE messages DROP COLUMN sender_token; \
+                 ALTER TABLE messages DROP COLUMN sender_node; \
+                 DROP TABLE mail_queue; DROP TABLE agent_aliases; DROP TABLE agents; \
+                 DROP INDEX sessions_listing; \
                  DROP TABLE board_card_refs; DROP TABLE board_card_sessions; \
                  DROP TABLE board_cards; DROP TABLE board_lanes; DROP TABLE board_clocks; \
                  DROP TABLE commit_origins; \

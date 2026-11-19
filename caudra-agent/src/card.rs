@@ -9,9 +9,9 @@ use crate::BatchToolStatus;
 use crate::agent::subagent::STRUCTURED_OUTPUT_TOOL;
 use crate::tools::native::html_render;
 use crate::tools::native::peers::{
-    LIST_NAME as LIST_SESSIONS_TOOL_NAME, PUBLISH_NAME as PUBLISH_MESSAGE_TOOL_NAME,
-    READ_NAME as READ_TOPIC_TOOL_NAME, SEND_NAME as SEND_MESSAGE_TOOL_NAME,
-    WORK_NAME as WORK_ASSIGNMENT_TOOL_NAME,
+    COMMISSION_NAME as COMMISSION_TOOL_NAME, LIST_NAME as LIST_SESSIONS_TOOL_NAME,
+    PUBLISH_NAME as PUBLISH_MESSAGE_TOOL_NAME, READ_NAME as READ_TOPIC_TOOL_NAME,
+    SEND_NAME as SEND_MESSAGE_TOOL_NAME, WORK_NAME as WORK_ASSIGNMENT_TOOL_NAME,
 };
 use crate::tools::native::plan;
 use crate::tools::{
@@ -306,6 +306,20 @@ pub const COMPACT_TOOLS: &[(&str, CompactTool)] = &[
         '⇄',
         PEERS,
         &["action", "work", "summary", "reason"],
+    ),
+    tool_row(
+        COMMISSION_TOOL_NAME,
+        '⇄',
+        PEERS,
+        &[
+            "action",
+            "commission",
+            "target",
+            "text",
+            "note",
+            "result",
+            "reason",
+        ],
     ),
     tool_row("view_image", '→', VIEW, &["path"]),
     tool_row("image_generate", '←', DRAW, &["out", "prompt"]),

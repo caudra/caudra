@@ -165,7 +165,7 @@ mod owned_jobs_tests {
                 call_id: OWNER.into(),
                 provenance: None,
             };
-            let mut run = pin!(async {
+            let mut run = Box::pin(async {
                 if workflow {
                     runner
                         .run(request, CancelToken::none(), ctx.event_tx.clone())

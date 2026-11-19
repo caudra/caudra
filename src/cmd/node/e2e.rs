@@ -4,26 +4,27 @@
 //! does. Each test runs in a child copy of this binary whose directories are
 //! fresh, because a session's store resolves from the process's own.
 
+mod commissions;
+mod messaging;
 mod tui;
 mod tui_stack;
 
 use std::env;
 use std::fs::{self, DirBuilder, Permissions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use caudra_acp::AcpParams;
-use caudra_agent::peers::{self, PeerHost, PeerStatus};
 use caudra_agent::prompt::TITLE_SYSTEM;
 use caudra_agent::tools::SHELL_TOOL_NAME;
 use caudra_agent::worktree::Backend;
-use caudra_config::{Feature, FeatureFlags, MessagingConfig, WorktreesConfig};
+use caudra_config::WorktreesConfig;
 use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::{
@@ -32,14 +33,12 @@ use caudra_providers::{
 };
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Claim, HeadlessNode, HostClaim,
-    HostSessions, Instance, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, LinkStore, ListedSession,
-    NodeLabel, Projects, Server, StatusFeed, TerminalSessions, pair_hub,
+    HostSessions, Instance, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, LinkStore, NodeLabel,
+    Projects, Server, StatusFeed, pair_hub,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
 use caudra_storage::log;
 use caudra_storage::sessions::OpenSession;
-use caudra_terminal_host::status::PaneState;
 use clap::Parser;
 use flume::{Receiver, Sender};
 use futures_util::{SinkExt, StreamExt};
@@ -60,7 +59,6 @@ use tracing::Level;
 use super::node_parts;
 use crate::cli::Cli;
 use crate::cmd::acp;
-use crate::cmd::serve::listed_sessions;
 use crate::docs;
 use crate::setup;
 
@@ -152,21 +150,10 @@ const ASKED_AGAIN: &str = "the node's agent ran a prompt again after the link ca
 const SERVER_LOG_LINES: usize = 20;
 const SERVER_LOG_FLUSH: Duration = Duration::from_secs(5);
 const RUNTIME_ENV: &str = "XDG_RUNTIME_DIR";
-/// Where a child keeps its peer sockets: `/tmp` rather than the temporary
-/// directory, whose longer path could push a socket past its length limit
-/// and send peers back to the shared default.
+/// Where a child's runtime directory goes: `/tmp` rather than the temporary
+/// directory, whose longer path could push a socket in it past its length
+/// limit.
 const RUNTIME_PARENT: &str = "/tmp";
-/// Where the hub's own terminals list their sessions, under its state.
-const TERMINALS_DIRECTORY: &str = "peers";
-const EVENTS_PATH: &str = "/api/events";
-const EVENT_LINE: &str = "event: ";
-const DATA_LINE: &str = "data: ";
-const SNAPSHOT_EVENT: &str = "snapshot";
-const SESSION_FIELD: &str = "session";
-const SHOWN_TITLE: &str = "a terminal's session";
-const NEVER_SNAPSHOT: &str = "the event stream ended before its snapshot";
-const OUTSIDE_LISTED: &str = "the hub listed a terminal session from outside its own state";
-const INSIDE_UNLISTED: &str = "the hub missed a terminal session under its own state";
 
 /// What the hub logged in a process that installs no logging of its own.
 static SERVER_LOG: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
@@ -416,32 +403,6 @@ impl AcpConnector for NoSessions {
     }
 }
 
-/// The terminals that list their sessions under the hub's own state, so
-/// none of this user's own sessions reach the hub's status.
-struct HubTerminals(PathBuf);
-
-impl HubTerminals {
-    fn of(state: &StateDir) -> Self {
-        let directory = terminals_directory(state);
-        DirBuilder::new()
-            .recursive(true)
-            .mode(PRIVATE_DIR_MODE)
-            .create(&directory)
-            .unwrap();
-        Self(directory)
-    }
-}
-
-impl TerminalSessions for HubTerminals {
-    fn listed(&self) -> Vec<ListedSession> {
-        listed_sessions(smol::block_on(peers::list_sessions_in(self.0.clone())))
-    }
-}
-
-fn terminals_directory(state: &StateDir) -> PathBuf {
-    state.path().join(TERMINALS_DIRECTORY)
-}
-
 /// `caudra serve`'s server on `state`, with a browser signed in to it. `server` is `None` for
 /// a server another process runs.
 struct Hub {
@@ -453,6 +414,11 @@ struct Hub {
 
 impl Hub {
     fn start(state: &StateDir, port: u16) -> Self {
+        Self::serving(state, port, Access::default())
+    }
+
+    /// [`Self::start`] answering as `access` says.
+    fn serving(state: &StateDir, port: u16, access: Access) -> Self {
         let Claim::Won(instance) = Instance::claim(state, CLAIM_BUDGET).unwrap() else {
             panic!("another server holds the hub's state");
         };
@@ -465,10 +431,10 @@ impl Hub {
         let server = instance
             .serve(
                 SocketAddr::from((LOOPBACK, port)),
-                Access::default(),
+                access,
                 host,
                 projects,
-                StatusFeed::new(Arc::new(HubTerminals::of(state))),
+                StatusFeed::default(),
                 docs::library,
             )
             .unwrap();
@@ -511,33 +477,6 @@ impl Hub {
 
     fn origin(&self) -> String {
         format!("{HTTP_SCHEME}{}", self.address)
-    }
-
-    /// The sessions the first snapshot of the hub's event stream lists.
-    fn snapshot_sessions(&self) -> Vec<String> {
-        let request = Request::get(format!("{}{EVENTS_PATH}", self.origin()))
-            .header(AUTHORIZATION, format!("{BEARER}{}", self.token))
-            .header(ORIGIN, self.origin())
-            .body(())
-            .unwrap();
-        let mut events = BufReader::new(self.http.send(request).unwrap().into_body());
-        let mut event = String::new();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            assert!(events.read_line(&mut line).unwrap() > 0, "{NEVER_SNAPSHOT}");
-            if let Some(name) = line.strip_prefix(EVENT_LINE) {
-                event = name.trim_end().to_owned();
-            } else if let Some(data) = line.strip_prefix(DATA_LINE)
-                && event == SNAPSHOT_EVENT
-            {
-                let statuses: Vec<Value> = serde_json::from_str(data).unwrap();
-                return statuses
-                    .iter()
-                    .map(|status| status[SESSION_FIELD].as_str().unwrap().to_owned())
-                    .collect();
-            }
-        }
     }
 
     fn json(&self, method: Method, path: &str, body: Option<Value>) -> Value {
@@ -890,40 +829,5 @@ fn a_hub_drives_a_real_host_on_its_node_and_a_dropped_link_replays_nothing() {
         );
         assert_eq!(chunks(&loaded, AGENT_CHUNK), [WROTE, ANSWERED_LATE]);
         assert!(stopped.is_ok(), "{stopped:?}");
-    });
-}
-
-#[test]
-fn the_hub_lists_only_the_terminals_under_its_own_state() {
-    isolated(|| {
-        let hub_state_root = private_dir();
-        let hub_state = StateDir::from_path(hub_state_root.path().canonicalize().unwrap());
-        let hub = Hub::start(&hub_state, ANY_PORT);
-        let inside_host = PeerHost::listed_in(terminals_directory(&hub_state)).unwrap();
-        let outside_host = PeerHost::start_listed(
-            FeatureFlags::NONE.with(Feature::Serve),
-            &MessagingConfig::default(),
-        )
-        .unwrap()
-        .unwrap();
-        let inside = SessionId::generate();
-        let outside = SessionId::generate();
-        let _shown: Vec<_> = [(&inside_host, inside), (&outside_host, outside)]
-            .into_iter()
-            .map(|(host, session)| {
-                let mut presence = host.show(session).unwrap();
-                presence.report(
-                    SHOWN_TITLE,
-                    hub_state.path(),
-                    PeerStatus::new(PaneState::Idle, Vec::new(), Vec::new()),
-                );
-                presence
-            })
-            .collect();
-
-        let listed = hub.snapshot_sessions();
-
-        assert!(!listed.contains(&outside.to_string()), "{OUTSIDE_LISTED}");
-        assert!(listed.contains(&inside.to_string()), "{INSIDE_UNLISTED}");
     });
 }

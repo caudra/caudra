@@ -1,8 +1,9 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
-import { modeInForce, omittedCount } from "@/acp/meta"
+import { modeInForce, omittedCount, peerCommission } from "@/acp/meta"
 import { attribution, type Attribution, type StructuredEvent, type StructuredNotification } from "@/acp/structured"
 import { executionOf, isOpen } from "@/chat/calls"
+import { childCallId, splitChildId } from "@/chat/child-calls"
 import { vendorCardKey } from "@/chat/children/vendor/ids"
 import { recordDecision, type DecisionEvent } from "@/chat/decisions"
 import { applyTool, callFields, defined, draftOf, markOpen, mint, notice, put, settled, tool, type Draft } from "@/chat/draft"
@@ -11,7 +12,7 @@ import { isDeferred } from "@/chat/question"
 import { addUsage, lastKey, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, turnsWithout, turnUsage, type UsageTotals } from "@/chat/turns"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { mediaKey, promptMedia, type MediaItem } from "@/media/model"
-import type { ChatEvent, ChatItem, ChatSession, MessageItem, Role, Subagent, Transcript } from "@/chat/types"
+import type { ChatEvent, ChatItem, ChatSession, MessageItem, Role, Subagent, ToolCallState, Transcript } from "@/chat/types"
 
 export const STOPPED_TEXT = "Stopped."
 export const UNSHOWN_TEXT = "Part of this turn was too long to show in the browser."
@@ -160,10 +161,11 @@ function writerOf(draft: Draft, messageId: string): Attribution {
   return {}
 }
 
-function appendText(draft: Draft, role: Role, messageId: string | null, text: string, media: MediaItem[], by: Attribution) {
+function appendText(draft: Draft, role: Role, messageId: string | null, text: string, media: MediaItem[], by: Attribution, commission: string | null = null) {
   if (text === "" && media.length === 0) {
     return
   }
+  const reported = commission === null ? {} : { commission }
   const last = messageId === null ? draft.entities[lastKey(draft.turns.done()) ?? ""] : undefined
   const key =
     messageId === null
@@ -174,13 +176,13 @@ function appendText(draft: Draft, role: Role, messageId: string | null, text: st
   const message = draft.entities[key] as MessageItem | undefined
   if (message === undefined) {
     const writer = role === "agent" && messageId !== null && by.model === undefined ? writerOf(draft, messageId) : by
-    put(draft, { type: "message", key, role, text, ...(media.length ? { media } : {}), ...(role === "user" ? {} : writer) })
+    put(draft, { type: "message", key, role, text, ...(media.length ? { media } : {}), ...(role === "user" ? reported : writer) })
     return
   }
   const merged = media.length ? { media: [...new Map([...(message.media ?? []), ...media].map(item => [mediaKey(item), item])).values()] } : {}
   put(draft, message.local === "pending" || message.local === "accepted"
     ? { ...message, local: "echoed", text, ...merged }
-    : { ...message, text: message.text + text, ...merged, ...(role === "user" ? {} : by) })
+    : { ...message, text: message.text + text, ...merged, ...(role === "user" ? reported : by) })
 }
 
 /** Shows every open call whose maker `ended` names as one the server never
@@ -231,7 +233,7 @@ function placeDecision(draft: Draft, event: DecisionEvent) {
   const waits = draft.session.decisionWaits
   let host: ChatItem | undefined
   if ("tool" in anchor) {
-    const root = /^(.*):\d+$/.exec(anchor.tool)?.[1]
+    const root = splitChildId(anchor.tool)?.root
     host = (root && tool(draft, root)) || tool(draft, anchor.tool)
     if (!host && event.type !== "decision") return
   } else {
@@ -296,17 +298,20 @@ function structured(draft: Draft, notification: StructuredNotification) {
         return
       }
       const output = item?.call.structured?.output
+      const status = event.type === "batch_progress" ? event.entry.status : event.call.status
+      const tails = SETTLED_CHILDREN.has(status) ? withoutTail(item?.call.childTails, childCallId(event.id, event.index)) : undefined
+      const printed = tails === undefined ? {} : { childTails: tails }
       if (event.type === "batch_progress") {
         const entries = output && "Batch" in output ? output.Batch.entries.slice() : []
-        if (entries[event.index] && SETTLED_CHILDREN.has(entries[event.index].status) && !SETTLED_CHILDREN.has(event.entry.status)) return
+        if (entries[event.index] && SETTLED_CHILDREN.has(entries[event.index].status) && !SETTLED_CHILDREN.has(status)) return
         entries[event.index] = event.entry
-        applyTool(draft, event.id, { structured: { output: { Batch: { entries, text: "" } } } }, false)
+        applyTool(draft, event.id, { structured: { output: { Batch: { entries, text: "" } } }, ...printed }, false)
       } else {
         const code = output && "Code" in output ? output.Code : { code: "", outcome: { status: "running" as const } }
         const calls = code.calls?.slice() ?? []
-        if (calls[event.index] && SETTLED_CHILDREN.has(calls[event.index].status) && !SETTLED_CHILDREN.has(event.call.status)) return
+        if (calls[event.index] && SETTLED_CHILDREN.has(calls[event.index].status) && !SETTLED_CHILDREN.has(status)) return
         calls[event.index] = event.call
-        applyTool(draft, event.id, { structured: { output: { Code: { ...code, calls } } } }, false)
+        applyTool(draft, event.id, { structured: { output: { Code: { ...code, calls } } }, ...printed }, false)
       }
       return
     }
@@ -315,7 +320,17 @@ function structured(draft: Draft, notification: StructuredNotification) {
       put(draft, { type: "notice", key: `guidance:${event.task_id}:${event.id}`, text: guidanceQueuedText(label) })
       return
     }
+    case "notice":
+      put(draft, { type: "notice", key: `notice:${event.slot ?? notification.eventId}`, text: event.text, tone: event.tone, observation: event.observation })
+      return
   }
+}
+
+/** `tails` without what the call `id` printed, or undefined where they hold none of it. */
+function withoutTail(tails: ToolCallState["childTails"], id: string): ToolCallState["childTails"] {
+  if (tails === undefined || !Object.hasOwn(tails, id)) return undefined
+  const { [id]: _settled, ...rest } = tails
+  return rest
 }
 
 /** A child that ended, with nothing left that waits on it running. */
@@ -368,7 +383,8 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
             update.messageId ?? null,
             blockText(update.content),
             update.sessionUpdate === "user_message_chunk" ? promptMedia(update.content, update._meta) : [],
-            attribution(update._meta)
+            attribution(update._meta),
+            update.sessionUpdate === "user_message_chunk" ? peerCommission(update._meta) : null
           )
           return
         case "tool_call":
