@@ -14,6 +14,7 @@ use caudra_providers::{PeerScreening, PeerScreeningKind};
 use event_listener::Event;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use smol::Task;
 
 use super::{Delivery, SessionInner, lock};
 use crate::decisions::{ContentVerdict, DecisionContext, DecisionFeature, Decisions, Flag};
@@ -175,7 +176,7 @@ pub(super) enum Submitted {
 
 impl Screener {
     /// The screeners of a host, which stop once it drops `screener`.
-    pub(super) fn start(screener: &Arc<Self>) -> Vec<smol::Task<()>> {
+    pub(super) fn start(screener: &Arc<Self>) -> Vec<Task<()>> {
         (0..SCREENERS)
             .map(|_| smol::spawn(screen_through(Arc::downgrade(screener))))
             .collect()

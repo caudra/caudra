@@ -1579,8 +1579,8 @@ mod tests {
         Approval, CommissionError, CommissionState, DEADLINE_EXCEEDED, GUIDANCE_TOO_FAST,
         GUIDANCE_UNREAD, HistoryChannel, INTERRUPT_UNREAD, LEASE_MS, LONG_GUIDANCE, LONG_REPORT,
         MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE, MAX_REPORT_BYTES, MAX_REPORTS,
-        MAX_REPORTS_PER_MINUTE, MAX_UNREAD_GUIDANCE, REPORTS_EXHAUSTED, REPORTS_TOO_FAST,
-        ReportKind,
+        MAX_REPORTS_PER_MINUTE, MAX_UNREAD_GUIDANCE, NewMessage, REPORTS_EXHAUSTED,
+        REPORTS_TOO_FAST, ReportKind,
     };
     use caudra_storage::sessions::StoredPeerControls;
     use event_listener::Event;
@@ -1781,10 +1781,7 @@ mod tests {
         }
 
         /// Messages the hub's history recorded that `matches`.
-        async fn recorded(
-            &self,
-            matches: fn(&caudra_storage::messages::NewMessage) -> bool,
-        ) -> usize {
+        async fn recorded(&self, matches: fn(&NewMessage) -> bool) -> usize {
             self.hub
                 .0
                 .history

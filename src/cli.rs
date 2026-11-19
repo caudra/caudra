@@ -847,7 +847,7 @@ pub enum Command {
         #[command(subcommand)]
         action: AgentAction,
     },
-    /// List, approve, reject, and cancel the commissions agents on this machine's hub request of each other
+    /// List, show, approve, reject, guide, and cancel the commissions that agents on this machine's hub request of each other
     Commissions {
         #[command(subcommand)]
         action: CommissionAction,
@@ -960,12 +960,12 @@ pub enum MessageAction {
     Pause,
     /// Let the hub of this machine's server wake agents and deliver the mail it queued again
     Resume,
-    /// Manage the ingress tokens webhooks post messages to this machine's hub with
+    /// Manage the ingress tokens that let webhooks post messages to this machine's hub
     Tokens {
         #[command(subcommand)]
         action: TokenAction,
     },
-    /// Manage the subscriptions a subscribe token streams the hub's mail events through
+    /// Manage the subscriptions through which a subscribe token streams the hub's mail events
     Subscriptions {
         #[command(subcommand)]
         action: SubscriptionAction,
@@ -1004,7 +1004,7 @@ pub enum AgentAction {
         #[arg(long)]
         json: bool,
     },
-    /// Change an agent's definition, refused when another change landed since it was read
+    /// Change an agent's definition, refused when another change replaced it since it was read
     #[command(group(
         ArgGroup::new("agent_changes")
             .required(true)
@@ -1039,7 +1039,7 @@ pub enum AgentAction {
     Pause(AgentTarget),
     /// Wake the agent again for the mail queued while it was paused
     Resume(AgentTarget),
-    /// Retire the agent for good, which turns its messaging name into a tombstone
+    /// Retire the agent for good, after which its messaging name refuses mail
     Retire(AgentTarget),
     /// Give a retired messaging name to another agent; senders must then name that agent's id
     Reclaim {
@@ -1082,10 +1082,10 @@ pub struct AgentDefinitionArgs {
     /// The most permissive permission mode the agent's conversation may run in
     #[arg(long, value_name = "MODE", value_enum)]
     pub ceiling: Option<CeilingArg>,
-    /// Wakes of the agent that may run at once
+    /// How many wakes of the agent may run at once
     #[arg(long, value_name = "N")]
     pub max_concurrent: Option<NonZeroU32>,
-    /// Wakes of the agent an hour may start
+    /// How many wakes of the agent may start in an hour
     #[arg(long, value_name = "N")]
     pub per_hour: Option<NonZeroU32>,
 }
@@ -1291,7 +1291,7 @@ pub struct TokenLimitArgs {
     /// Message bytes the token may send a day
     #[arg(long, value_name = "BYTES", value_parser = value_parser!(u64).range(1..=i64::MAX as u64))]
     pub daily_bytes: Option<u64>,
-    /// US dollars at list price the agent turns this token's messages start may spend a day
+    /// US dollars, at list price, that the agent turns this token's messages start may spend a day
     #[arg(long, value_name = "USD")]
     pub daily_usd: Option<f64>,
 }

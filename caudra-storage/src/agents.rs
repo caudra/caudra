@@ -152,7 +152,7 @@ pub enum AgentError {
     TooManyAgents { maximum: usize },
     #[error("alias {0:?} is bound to another agent")]
     AliasTaken(String),
-    #[error("alias {0:?} is retired; reclaim it naming its last agent")]
+    #[error("alias {0:?} is retired; reclaim it with the id of its last agent")]
     AliasRetired(String),
     #[error("alias {0:?} is live; retire it before reclaiming it")]
     AliasLive(String),

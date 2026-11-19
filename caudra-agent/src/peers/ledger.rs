@@ -21,8 +21,7 @@ use super::{
     lock,
 };
 
-pub(super) const UNEXPECTED_ANSWER: &str =
-    "The messaging hub answered with something else than was asked";
+pub(super) const UNEXPECTED_ANSWER: &str = "The messaging hub's answer does not match the request";
 
 /// An operation on the hub's consumer groups for one session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

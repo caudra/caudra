@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client::Client;
-use crate::link::{MAIL_OFF, local_hub};
-use crate::mail_ingress::{MailError, MailIngress, now_ms, service};
+use crate::link::{MAIL_OFF, local_hub, now_ms};
+use crate::mail_ingress::{MailError, MailIngress, service};
 use crate::routes::AppState;
 use crate::{ServeError, ServeRecord};
 
@@ -431,7 +431,7 @@ fn describe(reason: &str) -> String {
         TOO_MANY_AGENTS => "The hub holds as many persistent agents as it may; retire one first",
         ALIAS_TAKEN => "Another agent answers to that messaging name",
         ALIAS_RETIRED => {
-            "That messaging name is retired; name the agent by its id, or reclaim the name naming its last agent"
+            "That messaging name is retired; name the agent by its id, or reclaim the name with the id of its last agent"
         }
         ALIAS_LIVE => "That messaging name is live; retire its agent before reclaiming it",
         RECLAIM_MISMATCH => {

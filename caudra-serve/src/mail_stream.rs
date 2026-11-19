@@ -36,7 +36,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::lifetime::Lifetime;
-use crate::mail_ingress::{MailError, MailIngress, OUT_OF_SCOPE, now_ms, service};
+use crate::link::now_ms;
+use crate::mail_ingress::{MailError, MailIngress, OUT_OF_SCOPE, service};
 use crate::routes::AppState;
 
 pub(crate) const STREAM_PATH: &str = "/api/mail/stream";
@@ -573,7 +574,8 @@ mod tests {
         SUBSCRIPTION_NOT_FOUND, SUBSCRIPTION_PATH, SUBSCRIPTIONS_PATH, SUPERSEDED_EVENT,
         SubscriptionView, TOO_MANY_SUBSCRIPTIONS,
     };
-    use crate::mail_ingress::{OUT_OF_SCOPE, PUBLISH_PATH, UNAVAILABLE, now_ms};
+    use crate::link::now_ms;
+    use crate::mail_ingress::{OUT_OF_SCOPE, PUBLISH_PATH, UNAVAILABLE};
     use crate::mail_tokens::{CreatedToken, TOKEN_PATH, TOKENS_PATH};
     use crate::test_server::{Reply, TestServer};
     use crate::{Access, Messaging};

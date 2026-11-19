@@ -19,7 +19,8 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::random_token;
-use crate::mail_ingress::{BODY_LIMIT, MailError, MailIngress, now_ms, service};
+use crate::link::now_ms;
+use crate::mail_ingress::{BODY_LIMIT, MailError, MailIngress, service};
 use crate::routes::AppState;
 
 pub(crate) const TOKENS_PATH: &str = "/api/mail/tokens";

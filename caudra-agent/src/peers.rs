@@ -39,6 +39,7 @@ use caudra_terminal_host::status::{PaneShell, PaneState, PaneSubagent};
 use event_listener::Event;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use smol::Task;
 use tracing::warn;
 
 use crate::AgentMode;
@@ -167,7 +168,7 @@ const RATE_EXCEEDED: &str = "Recipient peer message rate limit reached";
 const DUPLICATE: &str = "The same text from this sender arrived within the last minute";
 pub const SUPERSEDED: &str = "A newer progress report on the same commission replaced it";
 pub const GUIDANCE_DROPPED: &str = "Its commission finished before a turn read it";
-pub const INTERRUPTED_BY_GUIDANCE: &str = "Guidance arrived on the commission this session works on: stopping the step working on it, so the next step reads it";
+pub const INTERRUPTED_BY_GUIDANCE: &str = "Guidance arrived on the commission this session works on. Stopping this step so the next one reads it";
 const NOT_SUBSCRIBED: &str = "The recipient is not subscribed to this topic or to broadcasts";
 const PUBLISH_RATE_EXCEEDED: &str = "Publication rate limit reached; publish again in a minute";
 const DIRECT_PUBLICATION: &str =
@@ -659,7 +660,7 @@ struct HostInner {
     settlements: Arc<Settlements>,
     spends: Arc<Spends>,
     screener: Arc<Screener>,
-    _screeners: Vec<smol::Task<()>>,
+    _screeners: Vec<Task<()>>,
 }
 
 /// A [`PeerHost`] that does not keep its host alive.
@@ -669,9 +670,9 @@ pub struct WeakPeerHost(Weak<HostInner>);
 struct Attached {
     link: Arc<dyn MailLink>,
     /// What tells the hub this host's roster, unless the hub reads it.
-    pushing: Option<(Arc<RosterPush>, smol::Task<()>)>,
-    _settling: smol::Task<()>,
-    _reporting: smol::Task<()>,
+    pushing: Option<(Arc<RosterPush>, Task<()>)>,
+    _settling: Task<()>,
+    _reporting: Task<()>,
 }
 
 /// The link a host sends through, with what pushes its roster unless the

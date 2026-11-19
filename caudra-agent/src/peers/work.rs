@@ -14,6 +14,7 @@ use caudra_providers::{Message, PeerAssignment};
 use caudra_storage::messages::{WorkGroup, WorkItem, WorkOutcome, WorkState};
 use event_listener::{Event, EventListener};
 use serde::{Deserialize, Serialize};
+use smol::Timer;
 use tracing::warn;
 
 use super::commission::OwnedCommission;
@@ -586,7 +587,7 @@ fn items(answer: WorkAnswer) -> Option<Vec<WorkItem>> {
 fn heartbeat(session: Weak<SessionInner>, token: String) {
     smol::spawn(async move {
         loop {
-            smol::Timer::after(HEARTBEAT).await;
+            Timer::after(HEARTBEAT).await;
             let Some(session) = session.upgrade() else {
                 return;
             };

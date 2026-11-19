@@ -23,6 +23,7 @@ use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use smol::Task;
 use thiserror::Error;
 use tracing::warn;
 
@@ -803,8 +804,8 @@ pub struct MailClient {
     outbound: flume::Sender<MailFrame>,
     calls: Arc<Calls>,
     reads_roster: bool,
-    _reader: smol::Task<()>,
-    _companion: Option<smol::Task<()>>,
+    _reader: Task<()>,
+    _companion: Option<Task<()>>,
 }
 
 impl MailClient {
@@ -816,7 +817,7 @@ impl MailClient {
         node: SenderNode,
         outbound: flume::Sender<MailFrame>,
         inbound: flume::Receiver<MailFrame>,
-        companion: Option<smol::Task<()>>,
+        companion: Option<Task<()>>,
     ) -> Arc<Self> {
         Self::link(host, node, (outbound, inbound), companion, false)
     }
@@ -825,7 +826,7 @@ impl MailClient {
         host: &PeerHost,
         node: SenderNode,
         (outbound, inbound): (flume::Sender<MailFrame>, flume::Receiver<MailFrame>),
-        companion: Option<smol::Task<()>>,
+        companion: Option<Task<()>>,
         reads_roster: bool,
     ) -> Arc<Self> {
         let host_ref = host.downgrade();
@@ -1260,17 +1261,17 @@ mod tests {
     };
     use caudra_storage::sessions::PermissionMode;
     use futures_lite::io::Cursor;
+    use serde_json::Value;
     use test_case::test_case;
-
-    use crate::peers::commission::{
-        CommissionAnswer, CommissionFinish, CommissionOp, CommissionTag, GuidanceFrom, GuidanceTag,
-    };
 
     use super::{
         HUB_LOST, LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand, MailError, MailFrame,
         SettlementOutcome, SettlementToken, TurnSpend, decode, encode, read_frame,
     };
     use crate::native::{WirePeerDecision, WirePeerDecisionResult};
+    use crate::peers::commission::{
+        CommissionAnswer, CommissionFinish, CommissionOp, CommissionTag, GuidanceFrom, GuidanceTag,
+    };
     use crate::peers::ledger::{
         ChannelRead, HistoryNote, HistoryRead, LedgerFailure, PublishRefusal, PublishRefusalKind,
         WorkAdmission, WorkAnswer, WorkOp,
@@ -1538,7 +1539,7 @@ mod tests {
     #[test]
     fn a_frame_carries_its_version_and_type() {
         let bytes = encode(&MailFrame::List { id: 3 }).unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes[4..]).unwrap();
+        let body: Value = serde_json::from_slice(&bytes[4..]).unwrap();
         assert_eq!(
             body,
             serde_json::json!({"v": MAIL_VERSION, "type": "list", "id": 3})

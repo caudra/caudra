@@ -221,6 +221,7 @@ mod tests {
 
     use caudra_storage::StateDir;
     use caudra_storage::id::SessionId;
+    use smol::Task;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
@@ -314,7 +315,7 @@ mod tests {
         Spends::retrying(Journal::new(Some(state.clone())), Duration::ZERO)
     }
 
-    fn report(spends: &Arc<Spends>, hub: &Arc<ScriptedHub>) -> smol::Task<()> {
+    fn report(spends: &Arc<Spends>, hub: &Arc<ScriptedHub>) -> Task<()> {
         smol::spawn(report_through(
             Arc::clone(spends),
             Arc::clone(hub) as Arc<dyn MailLink>,

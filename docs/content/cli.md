@@ -140,6 +140,7 @@ caudra message tokens revoke mtk_01m74j70wseejvse8rx38arjz7
 | `--rate <N>` | Requests a minute, 60 by default |
 | `--daily-messages <N>` | Messages a day, 1,000 by default |
 | `--daily-bytes <BYTES>` | Message bytes a day, 32 MiB by default |
+| `--daily-usd <USD>` | US dollars at list price that the agent turns the token's messages start may spend a day. No limit by default |
 | `--signed` | With `create`, also require an HMAC signature on each request, made with a signing key printed once |
 | `--subscribe` | With `create`, make a token that only [streams the hub's events](/docs/messaging/#stream-events-to-a-program) and can never send. It takes no `--to`, `--topic`, or `--signed` |
 | `--json` | Print each token as one JSON object. With `create`, the object holds the secret and any signing key |
@@ -170,6 +171,10 @@ caudra message subscriptions remove mtk_01m74j70wseejvse8rx38arjz7 sub_01m74j70w
 | `--json` | Print each subscription as one JSON object |
 
 A refused command, such as a subscription for a token that can send, exits 1 with the reason.
+
+### Pause the hub
+
+`caudra message pause` stops the hub of this machine's server from delivering queued mail and waking agents. It keeps queueing what arrives. `caudra message resume` delivers what waited. Both need `caudra serve` running on this machine with messaging on.
 
 ### Check the setup
 
@@ -231,7 +236,7 @@ caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first
 
 | Command | Action |
 |---|---|
-| `list` | Show commissions, newest request first. `--state`, `--awaiting-approval`, and `--agent` filter them |
+| `list` | Show commissions, newest request first, the newest 20 by default. `--state`, `--awaiting-approval`, and `--agent` filter them, and `-n` prints up to 200 |
 | `show <ID>` | Show one commission, the text of its request, and its latest notes |
 | `approve <ID>` | Approve a request that waits for your approval. The assignee still accepts it |
 | `reject <ID> --reason <TEXT>` | Reject a request that waits for your approval. Its requester reads why |

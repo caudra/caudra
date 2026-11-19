@@ -21,7 +21,6 @@ use caudra_storage::sessions::SessionError;
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, StatusCode};
-use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -29,6 +28,7 @@ use tokio::sync::Semaphore;
 
 use crate::auth::{is_token, require_ingress_origin};
 use crate::inbox::MAX_INBOX_STREAMS;
+use crate::link::now_ms;
 use crate::mail_stream::{self, MAX_EVENT_STREAMS};
 use crate::routes::AppState;
 
@@ -287,10 +287,6 @@ fn verify_signature(key: &[u8], body: &[u8], signature: &str) -> Result<(), Mail
     mac.update(body);
     mac.verify_slice(&digest)
         .map_err(|_| MailError::unauthorized())
-}
-
-pub(crate) fn now_ms() -> u64 {
-    Timestamp::now().as_millisecond().max(0) as u64
 }
 
 fn reservation_response(reserved: Reservation, now: u64) -> Result<Option<Response>, MailError> {

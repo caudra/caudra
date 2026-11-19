@@ -162,7 +162,7 @@ pub(crate) fn requested_assignee(message: &DisplayMessage) -> Option<String> {
 /// The divider a watched session's span marker draws in the transcript.
 pub(crate) fn span_divider(span: &CommissionSpan) -> String {
     format!(
-        "{} · {} attempt {} ({})",
+        "{}{SEPARATOR}{} attempt {} ({})",
         if span.kind.opens() {
             SPAN_OPENED
         } else {

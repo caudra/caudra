@@ -13,6 +13,7 @@ use caudra_storage::messages::{
     Commission, CommissionNote, CommissionState, DEADLINE_EXCEEDED, ReportKind,
 };
 use serde::{Deserialize, Serialize};
+use smol::Timer;
 use tracing::warn;
 
 use super::ledger::{LedgerFailure, UNEXPECTED_ANSWER, picked};
@@ -768,7 +769,7 @@ impl PeerHost {
 fn heartbeat(session: Weak<SessionInner>, token: String) {
     smol::spawn(async move {
         loop {
-            smol::Timer::after(HEARTBEAT).await;
+            Timer::after(HEARTBEAT).await;
             let Some(session) = session.upgrade() else {
                 return;
             };

@@ -3201,7 +3201,7 @@ fn policy_rank(policy: &InboundPolicy) -> u8 {
 fn policy_description(policy: &InboundPolicy) -> &'static str {
     match policy {
         InboundPolicy::Auto => {
-            "Delivers from every agent session linked to your hub, on any machine, and holds scripts and webhooks for approval. Senders may run with other permissions."
+            "Delivers from every agent session linked to your hub, on any machine, and holds scripts and webhooks for approval unless content screening finds them clean. Senders may run with other permissions."
         }
         InboundPolicy::Accept => {
             "Delivers from any session or script, subject to rate limits and safety boundaries; every accepted message may start a billable turn."

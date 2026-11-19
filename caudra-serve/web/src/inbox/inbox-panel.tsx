@@ -14,7 +14,7 @@ import { failureText, useApp, type AppState } from "@/store"
 import { CommissionGuide } from "#web/watch/commission-guide"
 import { relativeTime } from "#web/workbench/source-control/graph/format"
 
-export const INBOX_DETAIL = "Messages to your persistent agents that wait for your review or did not arrive, agents that wait for your approval, the commissions agents request of each other and those that failed, and group work paused for you to retry or cancel."
+export const INBOX_DETAIL = "What waits for you at the hub: messages held for your review or not delivered, agents that wait on you, commissions to approve or that failed, and group work paused for you to retry or cancel."
 const AWAITING_APPROVAL = "Awaiting your approval"
 const ASKING: Record<Exclude<CommissionAction, "approve">, { title: string; detail: string; confirm: string }> = {
   reject: { title: "Reject commission", detail: "The request is declined, and its requester reads your reason.", confirm: "Reject" },
