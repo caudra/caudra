@@ -3,7 +3,7 @@ import { z } from "zod"
 import { NEWER_SERVER } from "@/acp/composer"
 import type { QueuedDelivery } from "@/acp/controls"
 import { describeMarks, type Mark, type ShotElement } from "@/annotate/marks"
-import { expandedText, foldRanges, renumbered, withoutExpanded, type Paste, type TextRange } from "@/composer/pastes"
+import { disjoint, expandedText, foldRanges, withoutExpanded, type Paste, type TextRange } from "@/composer/pastes"
 import { within } from "@/lib/paths"
 import { randomId } from "@/lib/random-id"
 
@@ -28,7 +28,9 @@ export const MAX_CONTEXT_TOTAL_BYTES = 64 * 1024
 export const CONTEXT_TOO_LARGE = "Each quote must be 16 KiB or smaller. Select less text."
 export const CONTEXTS_TOO_LARGE = "Keep quotes under 64 KiB in total. Remove one first."
 const CONTEXT_SCHEME = "context:"
-const wireRangeSchema = z.object({ start: z.number().int().nonnegative(), end: z.number().int().nonnegative() })
+const MAX_WIRE_OFFSET = 2 ** 32 - 1
+const wireOffset = z.number().int().nonnegative().max(MAX_WIRE_OFFSET)
+const wireRangeSchema = z.object({ start: wireOffset, end: wireOffset })
 const pasteMetaSchema = z.object({ caudra: z.object({ pasteRanges: z.array(z.unknown()) }) })
 export const WITH_MARKS = ", with marks"
 const ATTACHMENT_LABELS: Record<Attachment["kind"], string> = {
@@ -72,12 +74,12 @@ export interface Draft {
 export type Delivery = QueuedDelivery | "steer"
 export const EMPTY_DRAFT: Draft = { text: "", attachments: [] }
 
-/** `first`, then what `second` adds to it, its chips renumbered when their ids are taken. */
+/** `first`, then what `second` adds to it, chips renumbered where the two would clash. */
 export function joinedDrafts(first: Draft, second: Draft): Draft {
-  const added = renumbered(second, first)
-  const pastes = [...(first.pastes ?? []), ...added.pastes]
+  const [kept, added] = disjoint(first, second)
+  const pastes = [...kept.pastes, ...added.pastes]
   return {
-    text: [first.text, added.text].filter(Boolean).join(DRAFT_JOINER),
+    text: [kept.text, added.text].filter(Boolean).join(DRAFT_JOINER),
     attachments: [...first.attachments, ...second.attachments],
     ...(pastes.length && { pastes })
   }
@@ -290,20 +292,14 @@ export function worktreeFileMention(cwd: string, root: string, path: string): At
 }
 
 /** The folds a text block's `_meta.caudra.pasteRanges` names, moved by
- * `base`. A range that is not two whole offsets, or that splits a surrogate
- * pair, is dropped. */
+ * `base`. A range that is not two whole offsets within the block is dropped;
+ * `foldRanges` drops the rest that the server would. */
 function blockPasteRanges(block: Extract<ContentBlock, { type: "text" }>, base: number): TextRange[] {
   const entries = pasteMetaSchema.safeParse(block._meta).data?.caudra.pasteRanges ?? []
   return entries.flatMap((entry) => {
     const range = wireRangeSchema.safeParse(entry).data
-    return range && !splitsPair(block.text, range.start) && !splitsPair(block.text, range.end)
-      ? [{ start: base + range.start, end: base + range.end }]
-      : []
+    return range && range.end <= block.text.length ? [{ start: base + range.start, end: base + range.end }] : []
   })
-}
-
-function splitsPair(text: string, offset: number): boolean {
-  return /[\uD800-\uDBFF]/.test(text.charAt(offset - 1)) && /[\uDC00-\uDFFF]/.test(text.charAt(offset))
 }
 
 export function draftFromBlocks(blocks: ContentBlock[]): Draft {

@@ -1,36 +1,36 @@
 import { useEffect, useRef, useState } from "react"
 import type { EditorView } from "@codemirror/view"
+import { toast } from "sonner"
 
-import { byteLength } from "@/composer/draft"
-import { chipRanges, pasteLines, replacePaste } from "@/composer/pastes"
+import { byteLength, draftRefusal, type Draft } from "@/composer/draft"
+import { EDIT_PASTE_TITLE, holdsChip, linesLabel, replacePaste, spliced } from "@/composer/pastes"
 import { formatBytes } from "#web/binary/summary"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { editField } from "#web/composer/paste-field"
 import type { PasteEditorProps } from "#web/composer/paste-editor"
-import { counted } from "#web/lib/clipboard"
 import { PasteEditorBody } from "./paste-editor-body"
 
-export const PASTE_EDITOR_TITLE = "Edit pasted text"
 export const DISCARD_QUESTION = "Discard your edits?"
 export const KEEP_EDITING = "Keep editing"
 export const DISCARD = "Discard"
 export const SAVE = "Save"
 export const INSERT_AS_TEXT = "Insert as text"
 export const REMOVE = "Remove"
-const CANCEL = "Cancel"
+export const CANCEL = "Cancel"
 const SAVE_KEY = "s"
 const EDITOR_PANELS = ".cm-panel"
 
 type Edit = (field: HTMLTextAreaElement) => void
 
-/** Edits chip `id`'s text. Every way out closes the dialog first and edits
- * the field after, once the dialog's focus trap lets go of it, so the edit
- * goes through the field's own undo. A chip that leaves the draft closes the
- * dialog without touching the field. */
-export default function PasteEditorDialog({ id, draft, field, setDraft, close }: PasteEditorProps) {
-  const range = chipRanges(draft).find((chip) => chip.id === id)
-  const paste = range && draft.pastes?.find((entry) => entry.id === id)
+/** Edits `chip`'s text. Every way out closes the dialog first and edits the
+ * field after, once the dialog's focus trap lets go of it, so the edit goes
+ * through the field's own undo. A chip that leaves its place in the draft
+ * closes the dialog, and nothing touches the field unless the field still
+ * shows the chip where it was. A Save or Cancel leaves the caret after the
+ * chip, where Enter sends. */
+export default function PasteEditorDialog({ chip, draft, field, live, setDraft, close }: PasteEditorProps) {
+  const paste = holdsChip(draft, chip) ? draft.pastes?.find((entry) => entry.id === chip.id) : undefined
   const [text, setText] = useState(paste?.text ?? "")
   const [confirming, setConfirming] = useState(false)
   const view = useRef<EditorView | null>(null)
@@ -41,24 +41,32 @@ export default function PasteEditorDialog({ id, draft, field, setDraft, close }:
     if (gone) close()
   }, [gone, close])
 
-  if (!range || !paste) return null
+  if (!paste) return null
   const dirty = text !== paste.text
   const blank = text.trim() === ""
   const finish = (edit: Edit) => {
     after.current = edit
     close()
   }
-  const toChip: Edit = (input) => input.setSelectionRange(range.start, range.start)
-  const cancel = () => finish(toChip)
+  const fits = (next: Draft) => {
+    const refusal = draftRefusal(next)
+    if (refusal) toast.error(refusal)
+    return refusal === null
+  }
+  const cancel = () => finish((input) => input.setSelectionRange(chip.end, chip.end))
   const save = () => {
     if (blank) return
-    const replaced = dirty ? replacePaste(draft, id, text) : null
+    const replaced = dirty ? replacePaste(draft, chip, text) : null
     if (!replaced) return cancel()
+    const next = { ...draft, pastes: replaced.pastes }
+    if (!fits(spliced(next, chip.start, chip.end, replaced.label))) return
     finish((input) => {
-      setDraft({ ...draft, pastes: replaced.pastes })
-      editField(input, range.start, range.end, replaced.label)
-      toChip(input)
+      setDraft(next)
+      editField(input, chip.start, chip.end, replaced.label)
     })
+  }
+  const insert = () => {
+    if (fits(spliced(draft, chip.start, chip.end, text))) finish((input) => editField(input, chip.start, chip.end, text))
   }
   const keepEditing = () => {
     setConfirming(false)
@@ -73,11 +81,12 @@ export default function PasteEditorDialog({ id, draft, field, setDraft, close }:
         data-testid="paste-editor"
         onOpenAutoFocus={(event) => event.preventDefault()}
         onCloseAutoFocus={(event) => {
-          event.preventDefault()
           const input = field.current
-          if (!input || !after.current) return
+          const edit = after.current
+          if (!input || !edit || !live()) return
+          event.preventDefault()
           input.focus()
-          after.current(input)
+          edit(input)
         }}
         onEscapeKeyDown={(event) => {
           if (event.target instanceof Element && event.target.closest(EDITOR_PANELS)) return event.preventDefault()
@@ -98,9 +107,9 @@ export default function PasteEditorDialog({ id, draft, field, setDraft, close }:
         }}
       >
         <DialogHeader>
-          <DialogTitle>{PASTE_EDITOR_TITLE}</DialogTitle>
+          <DialogTitle>{EDIT_PASTE_TITLE}</DialogTitle>
           <DialogDescription>
-            {counted(pasteLines(text), "line", "lines")} · {formatBytes(byteLength(text))}
+            {linesLabel(text)} · {formatBytes(byteLength(text))}
           </DialogDescription>
         </DialogHeader>
         <PasteEditorBody value={paste.text} onChange={setText} view={view} />
@@ -116,10 +125,10 @@ export default function PasteEditorDialog({ id, draft, field, setDraft, close }:
           </div>
         )}
         <DialogFooter>
-          <Button variant="destructive" className="sm:me-auto" onClick={() => finish((input) => editField(input, range.start, range.end, ""))}>
+          <Button variant="destructive" className="sm:me-auto" onClick={() => finish((input) => editField(input, chip.start, chip.end, ""))}>
             {REMOVE}
           </Button>
-          <Button variant="outline" onClick={() => finish((input) => editField(input, range.start, range.end, text))}>
+          <Button variant="outline" onClick={insert}>
             {INSERT_AS_TEXT}
           </Button>
           <Button variant="outline" onClick={cancel}>

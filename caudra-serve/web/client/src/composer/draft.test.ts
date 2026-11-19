@@ -40,7 +40,7 @@ import {
   type ImageAttachment
 } from "@/composer/draft"
 import { readCatalog, modelGroups } from "@/composer/catalog"
-import { expandedText, pasteLabel, type Paste } from "@/composer/pastes"
+import { chipRanges, expandedText, pasteLabel, type Paste } from "@/composer/pastes"
 import {
   NEWER_SERVER,
   PDF_FEATURE,
@@ -444,6 +444,19 @@ test("a draft joined after one with chips renumbers its own, and taking it back 
     _meta: { caudra: { pasteRanges: [...FOLDS.caudra.pasteRanges, { start: second, end: second + PASTE.text.length }] } }
   }])
   expect(withoutDraft(joined, CHIPPED)).toEqual({ ...CHIPPED, pastes: joined.pastes })
+})
+
+const PROSE: Draft = { text: `Quoting ${pasteLabel(PASTE)} as typed`, attachments: [] }
+
+test.each<[string, Draft, Draft]>([
+  ["two drafts with chips of the same id", CHIPPED, CHIPPED],
+  ["prose naming the first draft's chip", CHIPPED, PROSE],
+  ["prose naming the second draft's chip", PROSE, CHIPPED],
+  ["prose naming a paste the first draft keeps only for undo", { text: "Earlier", attachments: [], pastes: [PASTE] }, PROSE]
+])("joining %s expands to the two drafts expanded and joined", (_, first, second) => {
+  const joined = joinedDrafts(first, second)
+  expect(expandedText(joined).text).toBe([expandedText(first).text, expandedText(second).text].join("\n"))
+  expect(chipRanges(joined)).toHaveLength(chipRanges(first).length + chipRanges(second).length)
 })
 
 test("taking back a draft whose chip text was folded differently still finds it", () => {

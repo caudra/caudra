@@ -6,7 +6,7 @@ import { PDF_FEATURE } from "@/acp/composer"
 import type { ChatSession, Readiness } from "@/chat/types"
 import { draftRefusal, EMPTY_DRAFT, hasPrompt, type Draft } from "@/composer/draft"
 import { promptDefers } from "@/composer/lanes"
-import { chipRanges, type ChipRange, type TextRange } from "@/composer/pastes"
+import { chipRanges, editChipLabel, linesLabel, type ChipRange, type TextRange } from "@/composer/pastes"
 import { MENU_LABELS, NEXT_LABEL, SEND_DELIVERY, SEND_LABEL, SEND_TIPS, type SendAction } from "@/composer/send-keys"
 import { completeDraft, type Suggestion } from "@/composer/suggestions"
 import { featureNotice } from "@/connection/compatibility"
@@ -15,8 +15,8 @@ import { useSuggestions } from "@/headless/use-suggestions"
 import type { ListedSession } from "@/sessions/api"
 import { controlsOf, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
 import { HeldPrompts } from "~/composer/held-prompts"
-import { holdsChip, linesLabel, previewLine, textChange } from "~/composer/paste-edits"
-import { PASTE_TITLE, PasteEditor, type PasteTarget } from "~/composer/paste-editor"
+import { holdsChip, previewLine, textChange } from "~/composer/paste-edits"
+import { PasteEditor, type PasteTarget } from "~/composer/paste-editor"
 import { PICK_SOURCES, pickAttachment, type PickSource } from "~/composer/pick-attachment"
 import { nativeNotifier } from "~/servers/notifier"
 
@@ -196,13 +196,13 @@ function PasteChips({ draft, disabled, open }: { draft: Draft; disabled: boolean
   const pastes = new Map(draft.pastes?.map((paste) => [paste.id, paste]))
   const chips = chipRanges(draft).flatMap((chip) => {
     const paste = pastes.get(chip.id)
-    return paste ? [{ chip, preview: previewLine(paste.text), lines: linesLabel(paste.text) }] : []
+    return paste ? [{ chip, preview: previewLine(paste.text), lines: linesLabel(paste.text), label: editChipLabel(paste.text) }] : []
   })
   if (chips.length === 0) return null
   return (
     <ScrollView horizontal keyboardShouldPersistTaps="handled" className="grow-0">
-      {chips.map(({ chip, preview, lines }) => (
-        <Pressable key={chip.start} testID={`paste-chip-${chip.id}`} accessibilityRole="button" accessibilityLabel={`${PASTE_TITLE}, ${lines}`} disabled={disabled}
+      {chips.map(({ chip, preview, lines, label }) => (
+        <Pressable key={chip.start} testID={`paste-chip-${chip.id}`} accessibilityRole="button" accessibilityLabel={label} disabled={disabled}
           onPress={() => open(chip)} className="mr-2 min-h-11 max-w-64 flex-row items-center gap-2 rounded-md border border-border bg-muted px-3">
           <Text numberOfLines={1} className="shrink font-mono text-sm text-foreground">{preview}</Text>
           <Text className="text-xs text-muted-foreground">{lines}</Text>

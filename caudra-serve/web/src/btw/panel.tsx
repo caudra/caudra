@@ -120,7 +120,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const log = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const backdrop = useRef<HTMLDivElement>(null)
-  const chips = useChipField({ scope: sessionId, field: input, backdrop, draft, current, setDraft })
+  const chips = useChipField({ scope: `${sessionId}:btw`, field: input, backdrop, draft, current, setDraft })
   const opener = useRef<HTMLElement | null>(null)
   const following = useRef(true)
   const running = btwRunning(thread)
@@ -197,7 +197,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
           <div className="composer-field rounded-lg border border-input">
             <Highlights ref={backdrop} text={draft.text} tokens={withChips(draft, [])} caret={chips.caret} />
             <Textarea
-              ref={input}
+              ref={chips.fieldRef}
               dir="auto"
               value={draft.text}
               onChange={(event) => setDraft({ ...current(), text: event.target.value })}

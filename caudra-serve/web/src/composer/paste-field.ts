@@ -1,7 +1,9 @@
-import type { Draft } from "@/composer/draft"
-import { chipAt, chipRanges, expandSelection, foldPaste, pasteLines, snapCaret, type SnapDirection } from "@/composer/pastes"
+import { draftRefusal, type Draft } from "@/composer/draft"
+import { chipAt, chipRanges, expandSelection, foldPaste, snapCaret, spliced, widened, type ChipRange, type Paste, type SnapDirection } from "@/composer/pastes"
 
-type ChipKey = Pick<KeyboardEvent, "key" | "shiftKey" | "ctrlKey" | "altKey" | "metaKey" | "preventDefault">
+const COMPOSING_KEY_CODE = 229
+
+type ChipKey = Pick<KeyboardEvent, "key" | "keyCode" | "shiftKey" | "ctrlKey" | "altKey" | "metaKey" | "preventDefault">
 type ClipboardCopy = Pick<ClipboardEvent, "clipboardData" | "preventDefault">
 
 /** Replaces `start` to `end` of `field` with `text` as typing would, so the
@@ -18,36 +20,56 @@ export function editField(field: HTMLTextAreaElement, start: number, end: number
   field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: text ? "insertText" : "deleteContentBackward" }))
 }
 
-/** Folds a paste of `text` into a chip at `field`'s selection. Its paste goes
- * to `setDraft` before the label goes in, so the label names a paste the
- * draft holds. Answers the chip's line count. */
-export function foldInto(field: HTMLTextAreaElement, draft: Draft, setDraft: (draft: Draft) => void, text: string): number {
+/** Folds a paste of `text` into a chip over `field`'s selection, widened over
+ * every chip it cuts into. Its paste goes to `setDraft` before the label goes
+ * in, so the label names a paste the draft holds. Answers the new paste, or
+ * why the draft would refuse it, when nothing changes. */
+export function foldInto(field: HTMLTextAreaElement, draft: Draft, setDraft: (draft: Draft) => void, text: string): Paste | string {
+  const { start, end } = widened(draft, field.selectionStart, field.selectionEnd)
   const { pastes, label } = foldPaste(draft, text)
+  const refusal = draftRefusal(spliced({ ...draft, pastes }, start, end, label))
+  if (refusal) return refusal
   setDraft({ ...draft, pastes })
-  editField(field, field.selectionStart, field.selectionEnd, label)
-  return pasteLines(pastes.at(-1)!.text)
+  editField(field, start, end, label)
+  return pastes.at(-1)!
+}
+
+/** Widens a selection that cuts into a chip to cover it, keeping the end the
+ * selection grows from, so typing over it never leaves part of a label. */
+export function widenSelection(field: HTMLTextAreaElement, draft: Draft) {
+  const { selectionStart: start, selectionEnd: end, selectionDirection } = field
+  if (start === end) return
+  const range = widened(draft, start, end)
+  if (range.start !== start || range.end !== end) field.setSelectionRange(range.start, range.end, selectionDirection ?? undefined)
 }
 
 /** Moves a caret that landed inside a chip's label to the label's edge
- * `direction` says. A caret mid-composition stays where the IME put it. */
+ * `direction` says, and widens a selection over the chips it cuts into. A
+ * caret mid-composition stays where the IME put it. */
 export function snapSelection(field: HTMLTextAreaElement, draft: Draft, direction: SnapDirection) {
+  if (field.dataset.composing !== undefined) return
   const { selectionStart: start, selectionEnd: end } = field
-  if (start !== end || field.dataset.composing !== undefined) return
+  if (start !== end) return widenSelection(field, draft)
   const snapped = snapCaret(draft, start, direction)
   if (snapped !== start) field.setSelectionRange(snapped, snapped)
 }
 
 /** Handles a chip's own keys: Enter on the chip the caret starts opens it,
- * and Backspace after a chip or Delete before one removes it whole. Answers
- * whether the key was the chip's. */
-export function chipKey(event: ChipKey, field: HTMLTextAreaElement, draft: Draft, open: (id: number) => void): boolean {
+ * and Backspace after a chip or Delete before one removes it whole. A key
+ * over a selection first widens it over the chips it cuts into. Keys an IME
+ * is composing with are left alone. Answers whether the key was the chip's. */
+export function chipKey(event: ChipKey, field: HTMLTextAreaElement, draft: Draft, open: (chip: ChipRange) => void): boolean {
+  if (event.keyCode === COMPOSING_KEY_CODE || field.dataset.composing !== undefined) return false
   const { selectionStart: caret, selectionEnd: end } = field
-  if (caret !== end) return false
+  if (caret !== end) {
+    widenSelection(field, draft)
+    return false
+  }
   if (event.key === "Enter") {
     const chip = chipAt(draft, caret)
     if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || chip?.start !== caret) return false
     event.preventDefault()
-    open(chip.id)
+    open(chip)
     return true
   }
   if ((event.key !== "Backspace" && event.key !== "Delete") || event.metaKey) return false
@@ -68,6 +90,9 @@ export function copyChips(event: ClipboardCopy, field: HTMLTextAreaElement, draf
   if (copied === field.value.slice(start, end)) return false
   event.preventDefault()
   event.clipboardData.setData("text/plain", copied)
-  if (cut) editField(field, snapCaret(draft, start, "backward"), snapCaret(draft, end, "forward"), "")
+  if (cut) {
+    const range = widened(draft, start, end)
+    editField(field, range.start, range.end, "")
+  }
   return true
 }

@@ -74,9 +74,10 @@ const savedSchema = z
   .refine((value) => Object.keys(value).length <= DRAFT_SESSION_LIMIT)
 type SavedDrafts = z.infer<typeof savedSchema>
 
+/** Whether the text `entry` sends, its chips expanded, keeps to the message's text limit. */
 function withinTextBudget(entry: z.infer<typeof savedEntrySchema>): boolean {
   const inline = entry.attachments?.filter((item) => item.kind === "text") ?? []
-  const texts = [entry.text, ...inline.map((item) => item.text), ...(entry.pastes ?? []).map((paste) => paste.text)]
+  const texts = [expandedText({ text: entry.text, attachments: [], pastes: entry.pastes }).text, ...inline.map((item) => item.text)]
   return inline.length <= MAX_ATTACHMENTS && texts.reduce((sum, text) => sum + byteLength(text), 0) <= MAX_TEXT_BYTES
 }
 
@@ -151,6 +152,7 @@ export function createComposerSlice(
       )
       const entries: SavedDrafts = {}
       let size = 2
+      let cut = false
       for (const id of ids) {
         const draft = controlsOf(get(), id).queueEdit?.stash ?? drafts[id]
         const attachments = (draft?.attachments ?? []).flatMap((item): z.infer<typeof savedAttachmentSchema>[] =>
@@ -159,14 +161,10 @@ export function createComposerSlice(
         )
         const pastes = draft ? referencedPastes(draft) : []
         const returned = returnedGuidance[id]
-        const entry: SavedDrafts[string] = {
-          text: draft?.text ?? "",
-          ...(attachments.length && { attachments }),
-          ...(pastes.length && { pastes }),
-          history: [],
-          ...(returned && { returned })
-        }
-        if (!withinTextBudget(entry)) continue
+        const plain: SavedDrafts[string] = { text: draft?.text ?? "", history: [], ...(returned && { returned }) }
+        const whole = { ...plain, ...(attachments.length && { attachments }), ...(pastes.length && { pastes }) }
+        const entry = withinTextBudget(whole) ? whole : withinTextBudget(plain) ? plain : { ...plain, text: "" }
+        if (id === sessionId) cut = entry !== whole
         let entrySize = byteLength(JSON.stringify(entry)) + byteLength(JSON.stringify(id)) + 2
         if (size + entrySize > STORAGE_LIMIT) continue
         for (const text of promptHistory[id] ?? []) {
@@ -182,7 +180,7 @@ export function createComposerSlice(
       try {
         storage.setItem(COMPOSER_STORAGE, JSON.stringify(entries))
         set({
-          draftStorageError: entries[sessionId]
+          draftStorageError: entries[sessionId] && !cut
             ? null
             : "This draft is too large to save. Keep this tab open."
         })

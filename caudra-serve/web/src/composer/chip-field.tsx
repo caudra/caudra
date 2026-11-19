@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -10,23 +11,23 @@ import {
   type SyntheticEvent,
   type UIEvent
 } from "react"
+import { toast } from "sonner"
 
 import { EMPTY_DRAFT, type Draft } from "@/composer/draft"
-import { chipRanges, shouldFold, type ChipRange } from "@/composer/pastes"
+import { chipRanges, holdsChip, linesLabel, shouldFold, type ChipRange } from "@/composer/pastes"
 import type { TokenRange } from "@/composer/suggestions"
 import { PasteChips } from "#web/composer/paste-chips"
 import { PasteEditor } from "#web/composer/paste-editor"
-import { chipKey, copyChips, foldInto, snapSelection } from "#web/composer/paste-field"
+import { chipKey, copyChips, foldInto, snapSelection, widenSelection } from "#web/composer/paste-field"
 import { useAnnouncer } from "#web/composer/use-announcer"
-import { counted } from "#web/lib/clipboard"
 
 import "#web/composer/composer.css"
 
 export type Highlight = TokenRange | (ChipRange & { kind: "paste" })
 
-/** What a screen reader hears when a paste folds into a chip. */
-export function foldedText(lines: number): string {
-  return `Pasted ${counted(lines, "line", "lines")}, folded. Enter on the chip edits it.`
+/** What a screen reader hears when a paste of `text` folds into a chip. */
+export function foldedText(text: string): string {
+  return `Pasted ${linesLabel(text)} as a chip. Press Enter at its start to edit it.`
 }
 
 /** `tokens` with `draft`'s chips among them, dropping any token a chip covers. */
@@ -50,6 +51,8 @@ export function Highlights({ text, tokens, caret, ref }: { text: string; tokens:
           key={token.start}
           data-kind={token.kind}
           data-paste-id={token.kind === "paste" ? token.id : undefined}
+          data-start={token.kind === "paste" ? token.start : undefined}
+          data-end={token.kind === "paste" ? token.end : undefined}
           data-focused={token.kind === "paste" && token.start === caret ? "" : undefined}
         >
           {text.slice(token.start, token.end)}
@@ -76,7 +79,9 @@ export function useLocalDraft(): [Draft, () => Draft, (draft: Draft) => void] {
 }
 
 export interface ChipFieldOptions {
-  /** What the chips belong to. Another scope closes the editor. */
+  /** Whose draft the field edits: the session, and which of its drafts, the
+   * main one, the side question's, or a queued prompt open for editing.
+   * Another scope closes the editor without writing anything. */
   scope: string
   field: RefObject<HTMLTextAreaElement | null>
   backdrop: RefObject<HTMLDivElement | null>
@@ -91,41 +96,58 @@ export interface ChipFieldOptions {
   disabled?: boolean
 }
 
+/** The chip open in the editor, at the place it was opened from. */
+interface Target {
+  scope: string
+  chip: ChipRange
+}
+
 /** Paste chips for a field drawn over `Highlights`: folding, caret snapping,
  * chip keys, copy and cut, the click layer, the announcement, and the
- * editor, which edits only this field's draft. Its handlers go on the field,
- * and its nodes after it, inside the same positioned box. */
+ * editor, which edits only this field's draft. `fieldRef` goes on the field
+ * with its handlers, and its nodes after it, inside the same positioned box. */
 export function useChipField({ scope, field, backdrop, draft, current, setDraft, takeLarge, disabled = false }: ChipFieldOptions) {
   const [caret, setCaret] = useState<number | null>(null)
-  const [editing, setEditing] = useState<{ scope: string; id: number } | null>(null)
+  const [editing, setEditing] = useState<Target | null>(null)
   const [spoken, announce] = useAnnouncer()
   const keyed = useRef(false)
   const lastCaret = useRef<number | null>(null)
+  const liveScope = useRef(scope)
   const takePaste = useRef<(field: HTMLTextAreaElement, text: string, cancel: () => void) => void>(() => undefined)
 
   useEffect(() => setEditing(null), [scope])
 
+  liveScope.current = scope
   takePaste.current = (input, text, cancel) => {
+    widenSelection(input, current())
     if (takeLarge?.(text)) cancel()
     else if (shouldFold(text)) {
       cancel()
-      announce(foldedText(foldInto(input, current(), setDraft, text)))
+      const folded = foldInto(input, current(), setDraft, text)
+      if (typeof folded === "string") toast.error(folded)
+      else announce(foldedText(folded.text))
     }
   }
 
-  useEffect(() => {
-    const input = field.current
-    if (!input) return
-    const pasted = (event: InputEvent) => {
-      if (event.inputType !== "insertFromPaste" || !event.cancelable) return
-      takePaste.current(input, event.dataTransfer?.getData("text/plain") || event.data || "", () => event.preventDefault())
-    }
-    input.addEventListener("beforeinput", pasted)
-    return () => input.removeEventListener("beforeinput", pasted)
-  }, [field])
+  const fieldRef = useCallback(
+    (input: HTMLTextAreaElement | null) => {
+      field.current = input
+      if (!input) return
+      const pasted = (event: InputEvent) => {
+        if (event.inputType !== "insertFromPaste" || !event.cancelable) return
+        takePaste.current(input, event.dataTransfer?.getData("text/plain") || event.data || "", () => event.preventDefault())
+      }
+      input.addEventListener("beforeinput", pasted)
+      return () => {
+        input.removeEventListener("beforeinput", pasted)
+        if (field.current === input) field.current = null
+      }
+    },
+    [field]
+  )
 
-  const open = (id: number) => {
-    if (!disabled) setEditing({ scope, id })
+  const open = (chip: ChipRange) => {
+    if (!disabled) setEditing({ scope, chip })
   }
   const nodes: ReactNode = (
     <>
@@ -135,14 +157,24 @@ export function useChipField({ scope, field, backdrop, draft, current, setDraft,
       </p>
     </>
   )
-  const editor: ReactNode = editing?.scope === scope && (
-    <PasteEditor key={`${editing.scope}:${editing.id}`} id={editing.id} draft={draft} field={field} setDraft={setDraft} close={() => setEditing(null)} />
+  const target = editing?.scope === scope ? editing : null
+  const editor: ReactNode = target && (
+    <PasteEditor
+      key={`${target.scope}:${target.chip.id}:${target.chip.start}`}
+      chip={target.chip}
+      draft={draft}
+      field={field}
+      live={() => liveScope.current === target.scope && holdsChip(current(), target.chip)}
+      setDraft={setDraft}
+      close={() => setEditing(null)}
+    />
   )
 
   return {
     caret,
     /** Whether the editor is open on one of this field's chips. */
-    editing: editing?.scope === scope,
+    editing: target !== null,
+    fieldRef,
     nodes,
     editor,
     /** Handles a chip's own key, answering whether it did. */

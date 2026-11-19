@@ -87,12 +87,6 @@ export function previewLine(text: string): string {
   return line.slice(0, isLowSurrogate(line, PREVIEW_MAX_UNITS) ? PREVIEW_MAX_UNITS - 1 : PREVIEW_MAX_UNITS)
 }
 
-/** How many lines `text` holds, as its chip shows them: "12 lines". */
-export function linesLabel(text: string): string {
-  const lines = Math.max(1, text.split("\n").length)
-  return `${lines} ${lines === 1 ? "line" : "lines"}`
-}
-
 function pasted(text: string): boolean {
   return text.trim() !== "" && text.split(LINE_BREAK).length >= FOLD_MIN_LINES
 }

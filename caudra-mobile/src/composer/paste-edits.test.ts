@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import type { Draft } from "@/composer/draft"
 import { chipRanges, expandedText, pasteLabel } from "@/composer/pastes"
-import { holdsChip, insertion, linesLabel, previewLine, replaceChip, savePaste, textChange } from "./paste-edits"
+import { holdsChip, insertion, previewLine, replaceChip, savePaste, textChange } from "./paste-edits"
 
 const PASTE = "one\ntwo\nthree"
 const EDITED = "four\nfive\nsix\nseven"
@@ -90,13 +90,6 @@ test("a chip that moved or broke is neither saved nor replaced", () => {
     expect(savePaste(draft, CHIP, EDITED)).toBeNull()
     expect(replaceChip(draft, CHIP, "")).toBeNull()
   }
-})
-
-test.each([
-  ["one", "1 line"],
-  [PASTE, "3 lines"],
-])("linesLabel counts %j as %s", (text, expected) => {
-  expect(linesLabel(text)).toBe(expected)
 })
 
 test.each([

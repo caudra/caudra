@@ -381,11 +381,27 @@ test.each([
   expect(restored.promptHistory[SESSION]).toEqual([FIRST])
 })
 
-test("pastes count toward a saved draft's text budget", () => {
+const HALF: Paste = { id: 1, text: `${"x".repeat(MAX_TEXT_BYTES / 2)}\n\n` }
+
+test.each([
+  ["once", `${FIRST} ${pasteLabel(HALF)}`, true],
+  ["as often as its chips show it", `${FIRST} ${pasteLabel(HALF)} ${pasteLabel(HALF)}`, false]
+])("a saved paste counts toward the text budget %s", (_, text, loads) => {
   const { saved } = fixture()
-  const pastes = [{ id: 1, text: "x".repeat(MAX_TEXT_BYTES) }]
-  saved.setItem(COMPOSER_STORAGE, JSON.stringify({ [SESSION]: { text: FIRST, pastes, history: [] } }))
-  expect(fixture(saved).store.getState().drafts[SESSION]).toBeUndefined()
+  saved.setItem(COMPOSER_STORAGE, JSON.stringify({ [SESSION]: { text, pastes: [HALF], history: [] } }))
+  expect(fixture(saved).store.getState().drafts[SESSION] !== undefined).toBe(loads)
+})
+
+test("a draft whose chips pass the text budget saves its history and its text without them, and says so", async () => {
+  const { store, saved } = fixture()
+  await store.getState().newSession("/project")
+  store.getState().submitDraft(SESSION, draft(FIRST), "queue")
+  const text = `${FOLLOWUP} ${pasteLabel(HALF)} ${pasteLabel(HALF)}`
+  store.getState().setDraft(SESSION, { text, attachments: [], pastes: [HALF] })
+
+  const restored = fixture(saved).store.getState()
+  expect([restored.drafts[SESSION], restored.promptHistory[SESSION]]).toEqual([draft(text), [FIRST]])
+  expect(store.getState().draftStorageError).not.toBeNull()
 })
 
 test("a draft with chips sends its expanded text with where each chip lies, and remembers the text", async () => {

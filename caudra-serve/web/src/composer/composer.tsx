@@ -117,7 +117,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const pdf = useApp((state) => sessionFeatures(state, session.id).includes(PDF_FEATURE))
   const lanes = useApp((state) => sessionFeatures(state, session.id).includes(QUEUE_LANES_FEATURE))
   const defers = useApp((state) => promptDefers(session.turn !== null, controlsOf(state, session.id).queue))
-  const queueEdit = useApp((state) => controlsOf(state, session.id).queueEdit !== null)
+  const queueEditId = useApp((state) => controlsOf(state, session.id).queueEdit?.id ?? null)
+  const queueEdit = queueEditId !== null
   const editGone = useApp((state) => {
     const { queue, queueEdit } = controlsOf(state, session.id)
     return queueEdit !== null && !(queue && editedEntry(queue.items, queueEdit))
@@ -162,7 +163,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const tokens = useMemo(() => withChips(draft, tokenRanges(draft.text, known)), [draft, known])
   const current = () => store.getState().drafts[session.id] ?? EMPTY_DRAFT
   const chips = useChipField({
-    scope: session.id,
+    scope: `${session.id}:${queueEdit ? `queue:${queueEditId}` : "main"}`,
     field: input,
     backdrop,
     draft,
@@ -478,7 +479,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         <div className="composer-field">
           <Highlights ref={backdrop} text={draft.text} tokens={tokens} caret={chips.caret} />
           <Textarea
-            ref={input}
+            ref={chips.fieldRef}
             dir="auto"
             maxLength={MAX_TEXT_BYTES}
             value={draft.text}

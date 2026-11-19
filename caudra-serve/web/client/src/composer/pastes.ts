@@ -3,6 +3,9 @@ import type { Draft } from "@/composer/draft"
 const FOLD_MIN_UNITS = 150
 const FOLD_MIN_LINES = 3
 const LABEL = /\[Pasted (\d+) lines? #(\d+)\]/g
+const HIGH_SURROGATE = /[\uD800-\uDBFF]/
+const LOW_SURROGATE = /[\uDC00-\uDFFF]/
+export const EDIT_PASTE_TITLE = "Edit pasted text"
 
 export interface Paste {
   id: number
@@ -16,6 +19,8 @@ export interface ChipRange extends TextRange {
   id: number
 }
 export type SnapDirection = "backward" | "forward" | "nearest"
+/** A draft's text and the pastes its labels may show. */
+type Labelled = { text: string; pastes: Paste[] }
 
 /** Whether a paste of `text` folds into a chip, as the TUI decides it. */
 export function shouldFold(text: string): boolean {
@@ -28,9 +33,19 @@ export function pasteLines(text: string): number {
   return Math.max(1, lineCount(text))
 }
 
-export function pasteLabel({ id, text }: Paste): string {
+/** How many lines a chip holding `text` has, in words: "12 lines". */
+export function linesLabel(text: string): string {
   const lines = pasteLines(text)
-  return `[Pasted ${lines} ${lines === 1 ? "line" : "lines"} #${id}]`
+  return `${lines} ${lines === 1 ? "line" : "lines"}`
+}
+
+/** What a chip holding `text` is called to a screen reader. */
+export function editChipLabel(text: string): string {
+  return `${EDIT_PASTE_TITLE}, ${linesLabel(text)}`
+}
+
+export function pasteLabel({ id, text }: Paste): string {
+  return `[Pasted ${linesLabel(text)} #${id}]`
 }
 
 /** Where `draft`'s text holds a chip: a label whose id `draft.pastes` has and
@@ -52,24 +67,32 @@ export function snapCaret(draft: Draft, offset: number, direction: SnapDirection
   return direction === "backward" ? chip.start : chip.end
 }
 
+/** `start` to `end` widened to cover every chip it cuts into. */
+export function widened(draft: Draft, start: number, end: number): TextRange {
+  return { start: snapCaret(draft, start, "backward"), end: snapCaret(draft, end, "forward") }
+}
+
+/** Whether `chip` still sits in `draft` where it did. */
+export function holdsChip(draft: Draft, chip: ChipRange): boolean {
+  return chipRanges(draft).some(({ start, end, id }) => start === chip.start && end === chip.end && id === chip.id)
+}
+
+/** `draft` with `start` to `end` of its text replaced by `text`. */
+export function spliced(draft: Draft, start: number, end: number, text: string): Draft {
+  return { ...draft, text: draft.text.slice(0, start) + text + draft.text.slice(end) }
+}
+
 /** A new paste of `text` for `draft`, and the label that shows it. Its id is
  * one `draft` has never held or named, so undo can bring back older labels. */
 export function foldPaste(draft: Draft, text: string): { pastes: Paste[]; label: string } {
-  const paste = { id: nextId(draft), text: normalizedPaste(text) }
+  const paste = { id: idsAfter(takenIds(draft))(), text: normalizedPaste(text) }
   return { pastes: [...(draft.pastes ?? []), paste], label: pasteLabel(paste) }
 }
 
-/** Chip `id` holding `text` instead: a new paste whose label replaces the
- * chip at `range`, while the old paste stays for undo. Null when `draft` has
- * no such chip. */
-export function replacePaste(draft: Draft, id: number, text: string): { pastes: Paste[]; label: string; range: ChipRange } | null {
-  const range = chipRanges(draft).find((chip) => chip.id === id)
-  return range ? { ...foldPaste(draft, text), range } : null
-}
-
-/** `draft` with chip `id` turned back into the text it holds. */
-export function expandChip(draft: Draft, id: number): Draft {
-  return { ...draft, text: rewrite(draft, (paste) => (paste.id === id ? paste.text : pasteLabel(paste))).text }
+/** `chip` holding `text` instead: a new paste whose label replaces it, while
+ * the old paste stays for undo. Null when `chip` is no longer where it was. */
+export function replacePaste(draft: Draft, chip: ChipRange, text: string): { pastes: Paste[]; label: string } | null {
+  return holdsChip(draft, chip) ? foldPaste(draft, text) : null
 }
 
 /** The text `draft` sends, every chip expanded, and where each chip's text lies in it. */
@@ -79,12 +102,19 @@ export function expandedText(draft: Draft): { text: string; ranges: TextRange[] 
 }
 
 /** The draft that folds `ranges` of `text` into chips, the inverse of
- * `expandedText`. Ranges out of bounds, empty, or overlapping one before them are dropped. */
+ * `expandedText`. As the server reads them, in the order given: a range out
+ * of bounds, empty, splitting a surrogate pair, or starting before the end of
+ * one kept is dropped, and the ranges after it still fold. */
 export function foldRanges(text: string, ranges: readonly TextRange[]): Draft {
-  const first = nextId({ text, attachments: [] })
+  const next = idsAfter(takenIds({ text, attachments: [] }))
   const kept: ChipRange[] = []
-  for (const { start, end } of ranges.filter(({ start, end }) => Number.isInteger(start) && Number.isInteger(end)).sort((a, b) => a.start - b.start)) {
-    if (start >= (kept.at(-1)?.end ?? 0) && start < end && end <= text.length) kept.push({ start, end, id: first + kept.length })
+  for (const { start, end } of ranges) {
+    if (
+      Number.isInteger(start) && Number.isInteger(end) &&
+      start >= (kept.at(-1)?.end ?? 0) && start < end && end <= text.length &&
+      !splitsPair(text, start) && !splitsPair(text, end)
+    )
+      kept.push({ start, end, id: next() })
   }
   const pastes = kept.map(({ start, end, id }) => ({ id, text: text.slice(start, end) }))
   return { text: labelText(text, kept), attachments: [], ...(pastes.length && { pastes }) }
@@ -98,18 +128,31 @@ export function referencedPastes(draft: Draft): Paste[] {
 
 /** The text a copy of `start` to `end` takes, a chip it touches expanded whole. */
 export function expandSelection(draft: Draft, start: number, end: number): string {
-  const selected = draft.text.slice(snapCaret(draft, start, "backward"), snapCaret(draft, end, "forward"))
-  return expandedText({ ...draft, text: selected }).text
+  const range = widened(draft, start, end)
+  return expandedText({ ...draft, text: draft.text.slice(range.start, range.end) }).text
 }
 
-/** `draft`'s text and the pastes its chips show, renumbered above every id
- * `before` holds or names when any of them is taken, so the two can join. */
-export function renumbered(draft: Draft, before: Draft): { text: string; pastes: Paste[] } {
-  const taken = nextId(before) - 1
-  const pastes = referencedPastes(draft)
-  const offset = pastes.every((paste) => paste.id > taken) ? 0 : Math.max(nextId(draft), taken + 1) - 1
-  const moved = (paste: Paste) => ({ id: paste.id + offset, text: paste.text })
-  return { text: rewrite(draft, (paste) => pasteLabel(moved(paste))).text, pastes: pastes.map(moved) }
+/** The text and pastes of `first` and of `second`, ids moved so the two can
+ * join with each chip showing its own paste and each prose label staying
+ * prose: a chip of `second` whose id `first` holds or names, and a chip of
+ * `first` whose id `second` names in prose, moves to an id neither holds or
+ * names. A paste of `first` only undo could bring back, whose id `second`
+ * names, is dropped. */
+export function disjoint(first: Draft, second: Draft): [Labelled, Labelled] {
+  const held = takenIds(first)
+  const next = idsAfter(new Set([...held, ...takenIds(second)]))
+  const added = moved(second, referencedPastes(second), (id) => held.has(id), next)
+  const named = takenIds({ text: added.text, attachments: [] })
+  const shown = new Set(chipRanges(first).map((chip) => chip.id))
+  const kept = (first.pastes ?? []).filter((paste) => shown.has(paste.id) || !named.has(paste.id))
+  return [moved(first, kept, (id) => named.has(id), next), added]
+}
+
+/** `draft`'s text with `pastes`, each chip whose id `clashes` relabelled with `next`. */
+function moved(draft: Draft, pastes: Paste[], clashes: (id: number) => boolean, next: () => number): Labelled {
+  const ids = new Map(pastes.filter((paste) => clashes(paste.id)).map((paste) => [paste.id, next()]))
+  const renamed = (paste: Paste) => ({ id: ids.get(paste.id) ?? paste.id, text: paste.text })
+  return { text: rewrite(draft, (paste) => pasteLabel(renamed(paste))).text, pastes: pastes.map(renamed) }
 }
 
 /** `whole`'s text without `start` to `end` of its expanded text. A chip that
@@ -140,11 +183,28 @@ function chips({ text, pastes }: Draft): (TextRange & { paste: Paste })[] {
   })
 }
 
-/** One above every id `draft` holds or names in a label, prose included, so
- * no label already typed can come to mean a new paste. */
-function nextId({ text, pastes = [] }: Draft): number {
-  const named = [...text.matchAll(LABEL)].map((match) => Number(match[2]))
-  return [...pastes.map((paste) => paste.id), ...named].reduce((max, id) => Math.max(max, id), 0) + 1
+/** Every id `draft` holds or names in a label, prose included, so no label
+ * already typed can come to mean a new paste. */
+function takenIds({ text, pastes = [] }: Draft): Set<number> {
+  return new Set([...pastes.map((paste) => paste.id), ...[...text.matchAll(LABEL)].map((match) => Number(match[2]))])
+}
+
+/** Gives out safe integer ids `taken` lacks, taking each: one above the
+ * largest safe id taken, or the smallest free one once that is the largest
+ * safe integer. Ids past it, which a typed label can name, count as free. */
+function idsAfter(taken: Set<number>): () => number {
+  return () => {
+    let id = 1
+    for (const held of taken) if (held < Number.MAX_SAFE_INTEGER && held >= id) id = held + 1
+    if (taken.has(id)) id = 1
+    while (taken.has(id)) id++
+    taken.add(id)
+    return id
+  }
+}
+
+function splitsPair(text: string, offset: number): boolean {
+  return HIGH_SURROGATE.test(text.charAt(offset - 1)) && LOW_SURROGATE.test(text.charAt(offset))
 }
 
 /** `draft`'s text with each chip replaced by what `render` makes of its

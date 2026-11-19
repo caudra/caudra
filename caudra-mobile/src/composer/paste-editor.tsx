@@ -2,10 +2,10 @@ import { useContext, useState } from "react"
 import { Text, TextInput } from "react-native"
 
 import { draftRefusal, EMPTY_DRAFT, type Draft } from "@/composer/draft"
-import type { ChipRange, Paste } from "@/composer/pastes"
+import { linesLabel, type ChipRange, type Paste } from "@/composer/pastes"
 import { StoreContext } from "@/store"
 import { BottomSheet, Buttons, SheetButton } from "~/asks/controls"
-import { linesLabel, replaceChip, savePaste } from "~/composer/paste-edits"
+import { replaceChip, savePaste } from "~/composer/paste-edits"
 import { nativeNotifier } from "~/servers/notifier"
 
 export const PASTE_TITLE = "Edit pasted text"

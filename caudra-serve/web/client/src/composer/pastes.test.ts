@@ -2,16 +2,18 @@ import { expect, test } from "bun:test"
 
 import type { Draft } from "@/composer/draft"
 import {
+  EDIT_PASTE_TITLE,
   chipAt,
   chipRanges,
-  expandChip,
+  disjoint,
+  editChipLabel,
   expandSelection,
   expandedText,
   foldPaste,
   foldRanges,
+  linesLabel,
   pasteLabel,
   referencedPastes,
-  renumbered,
   replacePaste,
   shouldFold,
   snapCaret,
@@ -92,11 +94,20 @@ test.each([
   expect(foldRanges("abcdef", ranges)).toEqual({ text: "abcdef", attachments: [] })
 })
 
-test("of overlapping ranges only the first folds, whatever order they come in", () => {
+test("as the server reads ranges, one starting before the end of the one kept before it is dropped", () => {
   expect(foldRanges("abcdef", [{ start: 2, end: 5 }, { start: 0, end: 3 }])).toEqual({
-    text: "[Pasted 1 line #1]def",
+    text: "ab[Pasted 1 line #1]f",
     attachments: [],
-    pastes: [{ id: 1, text: "abc" }]
+    pastes: [{ id: 1, text: "cde" }]
+  })
+})
+
+test("a range that splits an emoji is dropped, and the ranges after it still fold", () => {
+  const text = "😀abc😀de"
+  expect(foldRanges(text, [{ start: 1, end: 3 }, { start: 2, end: 6 }, { start: 3, end: 5 }, { start: 7, end: 9 }])).toEqual({
+    text: "😀a[Pasted 1 line #1]😀[Pasted 1 line #2]",
+    attachments: [],
+    pastes: [{ id: 1, text: "bc" }, { id: 2, text: "de" }]
   })
 })
 
@@ -111,27 +122,48 @@ test("a fold takes an id above every one held or named, normalising line ends", 
   expect(foldPaste({ text: "", attachments: [] }, "x").label).toBe("[Pasted 1 line #1]")
 })
 
+test.each([
+  ["the largest safe integer", Number.MAX_SAFE_INTEGER, 2],
+  ["one past it", Number.MAX_SAFE_INTEGER + 1, 2],
+  ["far past it", 1e30, 2]
+])("a typed label naming %s leaves the next fold a free safe id", (_, named, id) => {
+  const draft: Draft = { text: `[Pasted 1 line #${BigInt(named)}] ${LOG_LABEL}`, attachments: [], pastes: [LOG] }
+  const folded = foldPaste(draft, "x")
+  expect(folded.pastes.at(-1)?.id).toBe(id)
+  const twice = foldPaste({ ...draft, text: `${draft.text}${folded.label}`, pastes: folded.pastes }, "y")
+  expect(twice.pastes.at(-1)?.id).toBe(id + 1)
+})
+
+test.each([
+  ["one", "1 line"],
+  ["", "1 line"],
+  [LOG.text, "3 lines"]
+])("the lines label of %j is %s, and names the chip's edit", (text, lines) => {
+  expect(linesLabel(text)).toBe(lines)
+  expect(editChipLabel(text)).toBe(`${EDIT_PASTE_TITLE}, ${lines}`)
+})
+
 test("a prose label keeps its meaning after the next fold", () => {
   const draft: Draft = { text: LOG_LABEL, attachments: [] }
   const { pastes, label } = foldPaste(draft, LOG.text)
   expect(chipRanges({ ...draft, text: `${draft.text}${label}`, pastes }).map((chip) => chip.id)).toEqual([2])
 })
 
+const LOG_CHIP = { start: LOG_START, end: LOG_END, id: LOG.id }
+
 test("replacing a paste mints a new id and keeps the old paste for undo", () => {
   const edited = "one\ntwo"
-  const replaced = replacePaste(TWO_CHIPS, LOG.id, edited)!
-  expect(replaced).toEqual({
-    pastes: [LOG, DIFF, { id: 3, text: edited }],
-    label: "[Pasted 2 lines #3]",
-    range: { start: LOG_START, end: LOG_END, id: LOG.id }
-  })
+  const replaced = replacePaste(TWO_CHIPS, LOG_CHIP, edited)!
+  expect(replaced).toEqual({ pastes: [LOG, DIFF, { id: 3, text: edited }], label: "[Pasted 2 lines #3]" })
   const undone = { ...TWO_CHIPS, pastes: replaced.pastes }
   expect(expandedText(undone).text).toBe(expandedText(TWO_CHIPS).text)
-  expect(replacePaste(TWO_CHIPS, 9, edited)).toBeNull()
 })
 
-test("expanding one chip leaves the others folded", () => {
-  expect(expandChip(TWO_CHIPS, DIFF.id)).toEqual({ ...TWO_CHIPS, text: `${BEFORE}${LOG_LABEL}${BETWEEN}${DIFF.text}${AFTER}` })
+test.each([
+  ["an unknown id", { ...LOG_CHIP, id: 9 }],
+  ["a moved range", { ...LOG_CHIP, start: LOG_START + 1, end: LOG_END + 1 }]
+])("a chip with %s is not replaced", (_, chip) => {
+  expect(replacePaste(TWO_CHIPS, chip, "x")).toBeNull()
 })
 
 test("orphaned pastes are not referenced", () => {
@@ -172,21 +204,28 @@ test.each([
 test.each([
   ["keeps ids when none is taken", { text: "", attachments: [] }, TWO_CHIPS.text, [LOG, DIFF]],
   [
-    "moves every id above those taken",
+    "moves only the ids taken",
     { text: LOG_LABEL, attachments: [], pastes: [LOG] },
-    `${BEFORE}[Pasted 3 lines #3]${BETWEEN}[Pasted 4 lines #4]${AFTER}`,
-    [{ ...LOG, id: 3 }, { ...DIFF, id: 4 }]
+    `${BEFORE}[Pasted 3 lines #3]${BETWEEN}${DIFF_LABEL}${AFTER}`,
+    [{ ...LOG, id: 3 }, DIFF]
   ],
   [
-    "moves above ids only named in prose",
-    { text: "[Pasted 1 line #5]", attachments: [] },
-    `${BEFORE}[Pasted 3 lines #6]${BETWEEN}[Pasted 4 lines #7]${AFTER}`,
-    [{ ...LOG, id: 6 }, { ...DIFF, id: 7 }]
+    "moves ids only named in prose",
+    { text: "[Pasted 1 line #2]", attachments: [] },
+    `${BEFORE}${LOG_LABEL}${BETWEEN}[Pasted 4 lines #3]${AFTER}`,
+    [LOG, { ...DIFF, id: 3 }]
   ]
-])("renumbering %s", (_, before, text, pastes) => {
-  expect(renumbered(TWO_CHIPS, before)).toEqual({ text, pastes })
+])("joining after a draft that %s", (_, before, text, pastes) => {
+  expect(disjoint(before, TWO_CHIPS)[1]).toEqual({ text, pastes })
 })
 
-test("renumbering drops orphaned pastes", () => {
-  expect(renumbered({ ...TWO_CHIPS, text: DIFF_LABEL }, { text: "", attachments: [] }).pastes).toEqual([DIFF])
+test("joining drops the pastes only undo could bring back from the draft added", () => {
+  expect(disjoint({ text: "", attachments: [] }, { ...TWO_CHIPS, text: DIFF_LABEL })[1].pastes).toEqual([DIFF])
+})
+
+test("joining before a draft whose prose names a chip's id moves the chip, and drops an undo-only paste it names", () => {
+  const orphan: Paste = { id: 7, text: "gone" }
+  const [kept, added] = disjoint({ ...TWO_CHIPS, pastes: [LOG, DIFF, orphan] }, { text: `${LOG_LABEL} [Pasted 1 line #7]`, attachments: [] })
+  expect(kept).toEqual({ text: `${BEFORE}[Pasted 3 lines #8]${BETWEEN}${DIFF_LABEL}${AFTER}`, pastes: [{ ...LOG, id: 8 }, DIFF] })
+  expect(added).toEqual({ text: `${LOG_LABEL} [Pasted 1 line #7]`, pastes: [] })
 })

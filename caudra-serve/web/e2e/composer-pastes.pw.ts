@@ -20,6 +20,10 @@ const SECOND = pasteLabel({ id: 2, text: EDITED })
 const EXPANDED = `${BEFORE}${PASTED}${AFTER}`
 const SENT_BLOCK = { type: "text", text: EXPANDED, _meta: { caudra: { pasteRanges: [{ start: BEFORE.length, end: BEFORE.length + PASTED.length }] } } }
 
+const FILLER_LINES = 40
+const WHEEL_PX = 120
+const CHIP_NAME = "Edit pasted text, 3 lines"
+
 type SentPrompt = { prompt: { type: string; text?: string }[] }
 
 /** Pastes `text` into `input` through a clipboard event, as a paste from the system clipboard arrives. */
@@ -65,7 +69,7 @@ test("a multi-line paste folds into a chip that edits, undoes, survives a reload
   await pasteText(input, PASTED)
   await expect(input).toHaveValue(`${BEFORE}${FIRST}${AFTER}`)
 
-  const chip = page.getByRole("button", { name: "Edit pasted text, 3 lines", exact: true })
+  const chip = page.getByRole("button", { name: CHIP_NAME, exact: true })
   await chip.hover()
   await expect(page.getByTestId("paste-preview")).toHaveText(PASTED)
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-composer-paste-chip.png`), animations: "disabled" })
@@ -83,6 +87,7 @@ test("a multi-line paste folds into a chip that edits, undoes, survives a reload
   await expect(editor).not.toBeVisible()
   await expect(input).toHaveValue(`${BEFORE}${SECOND}${AFTER}`)
   await expect(input).toBeFocused()
+  expect(await input.evaluate((element: HTMLTextAreaElement) => element.selectionStart)).toBe(BEFORE.length + SECOND.length)
 
   await page.keyboard.press("ControlOrMeta+z")
   await expect(input).toHaveValue(`${BEFORE}${FIRST}${AFTER}`)
@@ -123,11 +128,40 @@ test("a prompt queued with a chip opens for editing with the chip back", async (
   await page.getByRole("menuitem", { name: ACTION_LABELS.edit, exact: true }).click()
   await expect(page.getByTestId("queue-editing")).toBeVisible()
   await expect(input).toHaveValue(`${BEFORE}${FIRST}${AFTER}`)
-  await expect(page.getByRole("button", { name: "Edit pasted text, 3 lines", exact: true })).toBeAttached()
+  await expect(page.getByRole("button", { name: CHIP_NAME, exact: true })).toBeAttached()
 
   await page.getByTestId("queue-edit-save").click()
   await expect(page.getByTestId("queue-editing")).toHaveCount(0)
   await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
   await expect(page.getByTestId("user-message").filter({ hasText: PASTED.split("\n")[0] })).toBeVisible()
   await expect(page.getByTestId("chat").getByText(FIRST)).toHaveCount(0)
+})
+
+test("a wheel over a chip scrolls the field, and a right click on a chip reaches the field", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "a wheel and a right click are a mouse's")
+  test.setTimeout(120_000)
+  await opened(page, `composer-pastes-pointer-${info.project.name}`)
+  const input = page.getByTestId("prompt")
+  await input.fill("\n".repeat(FILLER_LINES))
+  await caretAt(input, 0)
+  await pasteText(input, PASTED)
+  await input.evaluate((element) => (element.scrollTop = 0))
+  const chip = page.getByRole("button", { name: CHIP_NAME, exact: true })
+
+  await chip.hover()
+  await page.mouse.wheel(0, WHEEL_PX)
+  await expect.poll(() => input.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
+
+  await input.evaluate((element) => (element.scrollTop = 0))
+  await page.evaluate(() =>
+    window.addEventListener("contextmenu", (event) => {
+      document.body.dataset.menuTarget = (event.target as Element).getAttribute("data-testid") ?? ""
+      event.preventDefault()
+    })
+  )
+  await chip.click({ button: "right" })
+  await expect(page.locator("body")).toHaveAttribute("data-menu-target", "prompt")
+  await expect(page.getByTestId("paste-editor")).toHaveCount(0)
+  await chip.click()
+  await expect(page.getByTestId("paste-editor")).toBeVisible()
 })
