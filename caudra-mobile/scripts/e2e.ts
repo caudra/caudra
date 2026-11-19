@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process"
-import { appendFile, chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { appendFile, chmod, copyFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
@@ -24,6 +24,11 @@ const PROMOTED = process.env.MOBILE_LIVE_PROMOTED
 const LIVE_WAIT_MS = 60_000
 const POLL_MS = 500
 const AM_KILL_WAIT_MS = 5_000
+const RESUME_WAIT_MS = 10_000
+const METRO = 8081
+const METRO_PORT = `tcp:${METRO}`
+const METRO_MANIFEST = `http://127.0.0.1:${METRO}/`
+const MANIFEST_HEADERS = { "expo-platform": "android", accept: "application/expo+json,application/json" }
 const DISMISSED = "refused a live push: DISMISSED"
 /** The card's text while its first todo runs, which live-swipe.yaml opens the shade on. */
 const SWIPED_TEXT = "Now: Fix the bug"
@@ -214,6 +219,31 @@ async function killApp() {
   await until("the app's process to end", async () => (await pid()) === null)
 }
 
+/**
+ * A debug build runs the bundle it loaded from Metro at launch, even when that Metro since served another checkout or
+ * older sources. Checks that Metro serves this checkout, then restarts the app so it loads the current bundle.
+ */
+async function freshBundle() {
+  type Manifest = { extra?: { expoClient?: { _internal?: { projectRoot?: string } } } }
+  const manifest = await fetch(METRO_MANIFEST, { headers: MANIFEST_HEADERS }).then((answer) => answer.json() as Promise<Manifest>).catch(() => null)
+  const served = manifest?.extra?.expoClient?._internal?.projectRoot
+  const here = await realpath(MOBILE)
+  if (!served || (await realpath(served).catch(() => served)) !== here) {
+    throw new Error(`Metro on port ${METRO} serves ${served ?? "no Expo project"}, not ${here}. Start it with \`bun run start\` in ${here}.`)
+  }
+  await killApp()
+  // A start sent while the activity manager still removes the killed app's task can be lost, so it repeats until the app shows.
+  await until("the restarted app to show", async () => {
+    await openApp("/")
+    return until("the app's activity to resume", resumed, RESUME_WAIT_MS).catch(() => false)
+  })
+}
+
+async function resumed(): Promise<boolean> {
+  const activities = await run(ADB, ["-s", SERIAL, "shell", "dumpsys", "activity", "activities"])
+  return /topResumedActivity=.*/.exec(activities)?.[0].includes(`${APP}/`) ?? false
+}
+
 /** Swipes the card away across the open shade, as a person would, and closes the shade once it is gone. */
 async function swipeCard() {
   const shown = textBounds(await run(ADB, ["-s", SERIAL, "exec-out", "uiautomator", "dump", "/dev/tty"]), SWIPED_TEXT)
@@ -312,10 +342,11 @@ try {
   reversed.push(port)
   if (APP.endsWith(".debug")) {
     const mappings = await run(ADB, ["-s", SERIAL, "reverse", "--list"])
-    if (!mappings.includes("tcp:8081 tcp:8081")) {
-      await run(ADB, ["-s", SERIAL, "reverse", "--no-rebind", "tcp:8081", "tcp:8081"])
-      reversed.push("tcp:8081")
+    if (!mappings.includes(`${METRO_PORT} ${METRO_PORT}`)) {
+      await run(ADB, ["-s", SERIAL, "reverse", "--no-rebind", METRO_PORT, METRO_PORT])
+      reversed.push(METRO_PORT)
     }
+    await freshBundle()
   }
   const values = {
     APP_ID: APP, PAIRING_LINK: await pairingLink(), SESSION_ID: session,
