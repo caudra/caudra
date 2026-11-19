@@ -50,6 +50,9 @@ pub const MAX_UNACKED: usize = 256;
 pub(crate) const MAX_EVENT_STREAMS: usize = 64;
 const MAX_FILTER_ENTRIES: usize = 64;
 const POLL_EVERY: Duration = Duration::from_millis(500);
+/// Storage reads in a row that may fail, each retried after [`POLL_EVERY`],
+/// before a stream ends; its client resumes after its stored ack.
+const MAX_FAILED_READS: usize = 3;
 const SWEEP_EVERY: Duration = Duration::from_secs(10 * 60);
 const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(15);
 /// A stream ends at this age, and its program opens another.
@@ -355,6 +358,7 @@ async fn stream(
         window: Window::after(subscription.acked_seq),
         ready: VecDeque::new(),
         ended: false,
+        failed_reads: 0,
     };
     reader.ready.push_back(
         Event::default().event(SUBSCRIBED_EVENT).data(
@@ -443,6 +447,7 @@ struct Reader {
     window: Window,
     ready: VecDeque<Event>,
     ended: bool,
+    failed_reads: usize,
 }
 
 impl Reader {
@@ -454,9 +459,16 @@ impl Reader {
             if self.ended {
                 return None;
             }
-            if let Err(error) = self.read().await {
-                warn!(?error, subscription = %self.id, "mail event stream ended");
-                return None;
+            match self.read().await {
+                Ok(()) => self.failed_reads = 0,
+                Err(error) if self.failed_reads < MAX_FAILED_READS => {
+                    self.failed_reads += 1;
+                    warn!(?error, subscription = %self.id, attempt = self.failed_reads, "mail event stream read failed, retrying");
+                }
+                Err(error) => {
+                    warn!(?error, subscription = %self.id, "mail event stream ended");
+                    return None;
+                }
             }
             if self.ready.is_empty() && !self.ended {
                 time::sleep(POLL_EVERY).await;
