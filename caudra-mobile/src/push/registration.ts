@@ -30,6 +30,10 @@ const ACTION_REQUIRED = "ACTION_REQUIRED"
 const INVALID_KEY = "The server returned no push key."
 const REGISTRATION_FAILED = "The push service could not register this phone. Try again or change the push service."
 const DISTRIBUTOR_REQUIRED = "Install a push service app such as ntfy, then try again. Allow it to run in the background and exempt it from battery optimization."
+/** How long the push service gets to answer a registration before it is asked again, doubling each time. */
+export const ANSWER_WAIT_MS = 10_000
+export const REGISTRATION_RETRIES = 3
+export const NO_ANSWER = "The push service did not answer. Check the phone's connection and try again, or change the push service."
 
 export type PushStatus = "off" | "starting" | "on" | "server-off" | "unavailable" | "permission" | "error"
 export interface RegistrationState {
@@ -84,6 +88,7 @@ export function createRegistration(deps: RegistrationDeps) {
   let epoch = 0
   let forgotten = false
   let work = Promise.resolve()
+  let answer: ReturnType<typeof setTimeout> | undefined
 
   function status(value: PushStatus, detail: string | null = null) {
     if (forgotten) return
@@ -123,7 +128,21 @@ export function createRegistration(deps: RegistrationDeps) {
     if (generation === epoch) status("on")
   }
 
-  function start() {
+  /** Asks again when the push service neither answers nor fails, as the embedded FCM distributor does when Google Play services is unavailable. */
+  function awaitAnswer(generation: number, attempt: number) {
+    clearTimeout(answer)
+    answer = setTimeout(() => {
+      if (forgotten || generation !== epoch) return
+      if (attempt < REGISTRATION_RETRIES) {
+        void start(attempt + 1)
+        return
+      }
+      ++epoch
+      status("error", NO_ANSWER)
+    }, ANSWER_WAIT_MS * 2 ** attempt)
+  }
+
+  function start(attempt = 0) {
     const generation = ++epoch
     return enqueue(async () => {
       if (forgotten || generation !== epoch) return
@@ -138,12 +157,13 @@ export function createRegistration(deps: RegistrationDeps) {
       if (forgotten || generation !== epoch) return
       const subscription = deps.subscription()
       if (subscription) await upload(subscription, generation)
+      else awaitAnswer(generation, attempt)
     })
   }
 
   return {
     state,
-    start,
+    start: () => start(),
     async lastAccepted() {
       const response = await request(PUSH_PATH)
       return deliverySchema.parse(await response.json()).last_accepted
@@ -180,10 +200,12 @@ export function createRegistration(deps: RegistrationDeps) {
       status("permission")
     },
     registered(subscription: Subscription) {
+      clearTimeout(answer)
       const generation = epoch
       return enqueue(() => upload(subscription, generation))
     },
     unregistered() {
+      clearTimeout(answer)
       status("off")
       return enqueue(removeSubscription)
     },

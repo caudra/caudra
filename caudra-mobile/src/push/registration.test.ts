@@ -1,6 +1,6 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, jest, test } from "bun:test"
 
-import { createRegistration, DELETE_KEY, PREFERENCE_KEY, PUSH_PATH, STATUS_KEY, VAPID_PATH, pushFailure, type RegistrationDeps } from "./registration"
+import { ANSWER_WAIT_MS, createRegistration, DELETE_KEY, NO_ANSWER, PREFERENCE_KEY, PUSH_PATH, REGISTRATION_RETRIES, STATUS_KEY, VAPID_PATH, pushFailure, type RegistrationDeps } from "./registration"
 
 const KEY = "server-vapid-key"
 const SUBSCRIPTION = { endpoint: "https://push.example/subscription", p256dh: "public-key", auth: "auth-secret" }
@@ -30,7 +30,51 @@ function setup(preference: boolean | null = true) {
   return { registration, deps, storage, requests, keys, unregistered: () => unregistered }
 }
 
+/** Counts registrations that found no endpoint yet, resolving `next` at each one, since a retry runs from a timer. */
+function countRegistrations(deps: RegistrationDeps) {
+  let next = Promise.withResolvers<void>()
+  let count = 0
+  deps.subscription = () => { count++; next.resolve(); return null }
+  return {
+    count: () => count,
+    async after(ms: number) {
+      next = Promise.withResolvers<void>()
+      jest.advanceTimersByTime(ms)
+      await next.promise
+    },
+  }
+}
+
+afterEach(() => { jest.useRealTimers() })
+
 describe("push registration", () => {
+  test("asks a push service that never answers again, then says it did not answer", async () => {
+    jest.useFakeTimers()
+    const { registration, deps, requests } = setup()
+    const registrations = countRegistrations(deps)
+    await registration.start()
+    for (let attempt = 0; attempt < REGISTRATION_RETRIES; attempt++) {
+      expect(registration.state.getState().status).toBe("starting")
+      await registrations.after(ANSWER_WAIT_MS * 2 ** attempt)
+    }
+    expect(registrations.count()).toBe(REGISTRATION_RETRIES + 1)
+    jest.advanceTimersByTime(ANSWER_WAIT_MS * 2 ** REGISTRATION_RETRIES)
+    expect(registration.state.getState()).toMatchObject({ status: "error", detail: NO_ANSWER })
+    expect(requests.every(({ init }) => init?.method !== "PUT")).toBe(true)
+  })
+
+  test("an endpoint that arrives stops asking the push service again", async () => {
+    jest.useFakeTimers()
+    const { registration, deps } = setup()
+    const registrations = countRegistrations(deps)
+    await registration.start()
+    await registrations.after(ANSWER_WAIT_MS)
+    await registration.registered(SUBSCRIPTION)
+    jest.advanceTimersByTime(ANSWER_WAIT_MS * 2 ** REGISTRATION_RETRIES * 2)
+    expect(registrations.count()).toBe(2)
+    expect(registration.state.getState().status).toBe("on")
+  })
+
   test("waits for the explainer, and remembers declining it", async () => {
     const { registration, storage, keys } = setup(null)
     expect(registration.state.getState().enabled).toBeNull()

@@ -30,6 +30,8 @@ const LIVE_WAIT_MS = 60_000
 const POLL_MS = 500
 const AM_KILL_WAIT_MS = 5_000
 const RESUME_WAIT_MS = 10_000
+/** How long pairing may take to hand the server the app's push subscription. */
+const PUSH_WAIT_MS = 60_000
 const PROGRESS_STYLE = "ProgressStyle"
 /** The live turn's todo count, and the length LiveCard.kt gives each todo's segment. */
 const LIVE_STEPS = 3
@@ -130,7 +132,8 @@ async function prepareReceipt() {
   return head
 }
 
-async function seed(origin: string): Promise<string> {
+/** The runner's session for the app to open, and the token the runner signed in with. */
+async function seed(origin: string): Promise<{ session: string; token: string }> {
   const link = new URL(await pairingLink())
   const login = await fetch(`${origin}/auth/login`, {
     method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
@@ -177,7 +180,7 @@ async function seed(origin: string): Promise<string> {
     const { sessionId } = await request<{ sessionId: string }>("session/new", { cwd: PROJECT, mcpServers: [] })
     await request("session/set_config_option", { sessionId, configId: "permissions", value: "ask" })
     await request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Prepare the mobile test session." }] })
-    return sessionId
+    return { session: sessionId, token }
   } finally {
     socket.close()
   }
@@ -205,6 +208,14 @@ async function until<T>(what: string, probe: () => Promise<T | null | false>, ms
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}; artifacts: ${ROOT}`)
     await Bun.sleep(POLL_MS)
   }
+}
+
+/** Whether a device signed in to the server at `origin` handed it a push subscription, as the runner's `token` sees. */
+async function pushSubscribed(origin: string, token: string): Promise<boolean> {
+  const answer = await fetch(`${origin}/api/devices`, { headers: { Origin: origin, Authorization: `Bearer ${token}` } })
+  if (!answer.ok) throw new Error(`The device list failed (${answer.status}); artifacts: ${ROOT}`)
+  const devices = await answer.json() as { push: string | null }[]
+  return devices.some((device) => device.push !== null)
 }
 
 async function card(): Promise<LiveCard | null> {
@@ -288,6 +299,9 @@ async function freshBundle() {
 }
 
 async function resumed(): Promise<boolean> {
+  // The killed app's record can stay on top a moment after its process died, so a lost start would pass for a resumed one.
+  const running = await run(ADB, ["-s", SERIAL, "shell", "pidof", APP]).then((output) => output.trim() !== "", () => false)
+  if (!running) return false
   const activities = await run(ADB, ["-s", SERIAL, "shell", "dumpsys", "activity", "activities"])
   return /topResumedActivity=.*/.exec(activities)?.[0].includes(`${APP}/`) ?? false
 }
@@ -391,7 +405,7 @@ try {
   const server = child(BINARY, ["serve", "--port", "0", "--no-plugins"])
   server.stderr!.on("data", (chunk) => { void appendFile(join(ROOT, "server.log"), chunk) })
   const origin = await ready(server)
-  const session = await seed(origin)
+  const { session, token } = await seed(origin)
   const port = `tcp:${new URL(origin).port}`
   await run(ADB, ["-s", SERIAL, "reverse", "--no-rebind", port, port])
   reversed.push(port)
@@ -417,6 +431,8 @@ try {
   await openApp("/pair")
   const maestroArgs = ["--device", SERIAL, "test", "--debug-output", ROOT, ...Object.entries(values).flatMap(([key, value]) => ["-e", `${key}=${value}`])]
   try {
+    await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/pairing.yaml")], true)
+    await until("the app's push subscription on the server", () => pushSubscribed(origin, token), PUSH_WAIT_MS)
     await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/flow.yaml")], true)
     await liveFlows(maestroArgs)
     // The last live flow leaves a chat open, with its composer focused, so Back would only close the keyboard.
