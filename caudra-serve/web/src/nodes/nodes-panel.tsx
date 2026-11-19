@@ -25,7 +25,8 @@ import {
   SheetTitle,
 } from "#web/components/ui/sheet"
 import { HelpButton } from "#web/docs/help-button"
-import { formatTime, type PanelSheet } from "#web/devices/devices-panel"
+import type { PanelSheet } from "#web/devices/devices-panel"
+import { formatTime } from "@/devices/text"
 import { TUI_GRANT, type LinkedNode, type NodeInstance, type NodePolicy } from "@/nodes/api"
 import { PairDialog } from "#web/nodes/pair-dialog"
 import type { ProcessKind } from "@/events/stream"

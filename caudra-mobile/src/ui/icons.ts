@@ -77,7 +77,7 @@ import SquareXIcon from "lucide-react-native/icons/square-x"
 import StethoscopeIcon from "lucide-react-native/icons/stethoscope"
 import TargetIcon from "lucide-react-native/icons/target"
 import TextSearchIcon from "lucide-react-native/icons/text-search"
-import Trash2Icon from "lucide-react-native/icons/trash-2"
+import TrashIcon from "lucide-react-native/icons/trash"
 import Undo2Icon from "lucide-react-native/icons/undo-2"
 import UsersIcon from "lucide-react-native/icons/users"
 import WaypointsIcon from "lucide-react-native/icons/waypoints"
@@ -143,7 +143,7 @@ export const icons = {
   search: SearchIcon,
   archive: ArchiveIcon,
   unarchive: ArchiveRestoreIcon,
-  delete: Trash2Icon,
+  delete: TrashIcon,
   devices: MonitorSmartphoneIcon,
   pin: PinIcon,
   newSession: MessageSquarePlusIcon,

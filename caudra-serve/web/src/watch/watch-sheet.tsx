@@ -6,7 +6,7 @@ import { useWatchedTranscript } from "@/chat/transcript"
 import type { CommissionNote } from "@/inbox/api"
 import { remoteTitle, STATE_LABELS } from "@/inbox/model"
 import { useApp } from "@/store"
-import { formatTime } from "#web/devices/devices-panel"
+import { formatTime } from "@/devices/text"
 import { WatchedSession, WatchStatus, WatchSteering } from "./watch-parts"
 
 export const WATCH_DETAIL = "Read-only. Closing this view leaves the work running."

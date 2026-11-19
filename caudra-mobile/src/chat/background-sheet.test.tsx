@@ -1,13 +1,13 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
 
-import { AUTOMATION_FEATURE, WORKFLOW_FEATURE, type AutomationEntry, type ControlResult, type WorkflowRun } from "@/acp/controls"
+import { AUTOMATION_FEATURE, WORKFLOW_FEATURE, type AutomationEntry, type ControlResult, type WorkflowEntry, type WorkflowRun } from "@/acp/controls"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import type { Subagent } from "@/chat/types"
-import { ARM_LABEL, AUTOMATIONS_LABEL, AUTOMATIONS_PAUSED_TEXT, DISARM_LABEL, PAUSE_ALL_LABEL, RUN_ACTION_LABELS, WORKFLOWS_LABEL } from "@/controls/model"
+import { ARM_LABEL, AUTOMATIONS_LABEL, AUTOMATIONS_PAUSED_TEXT, DISARM_LABEL, PAUSE_ALL_LABEL, RUN_ACTION_LABELS, WORKFLOW_STARTED_TEXT, WORKFLOWS_LABEL, workflowEntryLabel } from "@/controls/model"
 import { LIST_FEATURE, READ_ONLY_TASKS, stopTaskText, TRANSCRIPT_FEATURE, type Task, type TaskList } from "@/orchestration/model"
 import { StoreContext, type AppState, type AppStore } from "@/store"
-import { BackgroundSheet } from "~/chat/background-sheet"
+import { BackgroundSheet, START, START_WORKFLOW, WORKFLOW_INPUT } from "~/chat/background-sheet"
 import { openStore, SESSION, sessionWith } from "~/test/chat-session"
 
 const AGENT: Task = {
@@ -23,6 +23,11 @@ const CHILD: Subagent = { id: AGENT.task_id, label: AGENT.label, state: "working
 const SETTLED: WorkflowRun = { run_id: "run-1", display_name: "Review the release", status: "completed", revision: 3, outbox_pending: true }
 const ARMED: AutomationEntry = { name: "nightly", description: "Runs the suite at night", armed: { at: 1 }, status: "idle" }
 const IDLE: AutomationEntry = { ...ARMED, name: "triage", armed: null }
+const REVIEW: WorkflowEntry = { name: "review-changes", description: "Reviews the working tree", trusted: true }
+const RESEARCH: WorkflowEntry = { name: "deep-research", description: "Researches a question", trusted: false }
+const STARTED: WorkflowRun = { run_id: "run-2", display_name: "Deep research", status: "running", revision: 1, outbox_pending: false }
+const QUESTION = "how does smol schedule blocking work"
+const START_REFUSED = "The workflow is not trusted."
 
 afterEach(() => { jest.clearAllMocks() })
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
@@ -131,4 +136,59 @@ test("automations arm, disarm and pause from the sheet", async () => {
   await fireEvent.press(screen.getByRole("button", { name: PAUSE_ALL_LABEL }))
   expect(automationControl).toHaveBeenCalledWith(SESSION, { action: "pause" })
   expect(screen.getByText(AUTOMATIONS_PAUSED_TEXT)).toBeOnTheScreen()
+})
+
+/** A session whose workflow control lists `REVIEW` and `RESEARCH`, has no runs, and starts `STARTED`. */
+function workflowStore(features = [WORKFLOW_FEATURE]) {
+  const store = storeWith(features)
+  const workflowControl = jest.fn<AppState["workflowControl"]>(async (_, request): Promise<ControlResult> => {
+    if (request.action === "list") return { kind: "catalog", detail: { entries: [REVIEW, RESEARCH] } }
+    if (request.action === "start") return { kind: "started", detail: STARTED }
+    return { kind: "runs", detail: [] }
+  })
+  store.setState({ workflowControl })
+  return { store, workflowControl }
+}
+
+test("Start lists the catalog, marks a workflow not trusted, and starts the first one without arguments", async () => {
+  const { store, workflowControl } = workflowStore()
+  await renderSheet(store)
+  await fireEvent.press(await screen.findByRole("button", { name: START_WORKFLOW }))
+  expect(screen.getByRole("radio", { name: workflowEntryLabel(REVIEW) })).toBeChecked()
+  expect(screen.getByRole("radio", { name: workflowEntryLabel(RESEARCH) })).not.toBeChecked()
+  expect(workflowEntryLabel(RESEARCH)).not.toBe(RESEARCH.name)
+  await fireEvent.press(screen.getByRole("button", { name: START }))
+  expect(workflowControl).toHaveBeenLastCalledWith(SESSION, { action: "start", name: REVIEW.name })
+  expect(screen.getByText(WORKFLOW_STARTED_TEXT)).toBeOnTheScreen()
+  expect(screen.getByText(STARTED.display_name)).toBeOnTheScreen()
+  expect(screen.queryByLabelText(WORKFLOW_INPUT)).toBeNull()
+})
+
+test("a picked workflow starts with its input as the query and objective", async () => {
+  const { store, workflowControl } = workflowStore()
+  await renderSheet(store)
+  await fireEvent.press(await screen.findByRole("button", { name: START_WORKFLOW }))
+  await fireEvent.press(screen.getByRole("radio", { name: workflowEntryLabel(RESEARCH) }))
+  await fireEvent.changeText(screen.getByLabelText(WORKFLOW_INPUT), QUESTION)
+  await fireEvent.press(screen.getByRole("button", { name: START }))
+  expect(workflowControl).toHaveBeenLastCalledWith(SESSION, { action: "start", name: RESEARCH.name, args: { query: QUESTION, objective: QUESTION } })
+})
+
+test("a refused start keeps the choice and says why", async () => {
+  const { store, workflowControl } = workflowStore()
+  await renderSheet(store)
+  await fireEvent.press(await screen.findByRole("button", { name: START_WORKFLOW }))
+  workflowControl.mockRejectedValueOnce(new Error(START_REFUSED))
+  await fireEvent.changeText(screen.getByLabelText(WORKFLOW_INPUT), QUESTION)
+  await fireEvent.press(screen.getByRole("button", { name: START }))
+  expect(screen.getByText(START_REFUSED)).toBeOnTheScreen()
+  expect(screen.getByLabelText(WORKFLOW_INPUT)).toHaveDisplayValue(QUESTION)
+})
+
+test("a session without workflows offers no Start", async () => {
+  const { store, workflowControl } = workflowStore([LIST_FEATURE])
+  await renderSheet(store)
+  await screen.findByText(AGENT.label)
+  expect(screen.queryByRole("button", { name: START_WORKFLOW })).toBeNull()
+  expect(workflowControl).not.toHaveBeenCalled()
 })

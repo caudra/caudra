@@ -14,16 +14,8 @@ import {
   type NotSaved,
   type PairingOutcome,
 } from "@/devices/api"
-import {
-  DeviceList,
-  NO_DEVICES,
-  NOT_SAVED,
-  RECENT,
-  UNSAVED_SIGN_OUTS,
-  formatTime,
-  lastUsed,
-  pushText,
-} from "#web/devices/devices-panel"
+import { DeviceList, NO_DEVICES } from "#web/devices/devices-panel"
+import { formatTime, lastUsed, NOT_SAVED, pushText, RECENT, UNSAVED_SIGN_OUTS } from "@/devices/text"
 import {
   LINK_CANCELLED,
   LINK_EXPIRED,
