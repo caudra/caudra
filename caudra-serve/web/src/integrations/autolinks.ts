@@ -1,6 +1,6 @@
 import type { Element, Root, RootContent, Text } from "hast"
 import type { Autolink, Repo } from "@/integrations/schema"
-import { sameHost } from "./connection"
+import { sameHost } from "@/integrations/connection"
 
 const TOKENS = /[A-Za-z0-9_./@#!-]+/g
 const NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/

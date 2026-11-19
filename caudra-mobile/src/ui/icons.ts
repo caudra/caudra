@@ -35,6 +35,7 @@ import HandIcon from "lucide-react-native/icons/hand"
 import HistoryIcon from "lucide-react-native/icons/rotate-ccw-clock"
 import ImageIcon from "lucide-react-native/icons/image"
 import ImagePlusIcon from "lucide-react-native/icons/image-plus"
+import KanbanIcon from "lucide-react-native/icons/kanban"
 import KeyRoundIcon from "lucide-react-native/icons/key-round"
 import LayersIcon from "lucide-react-native/icons/layers"
 import ListChecksIcon from "lucide-react-native/icons/list-checks"
@@ -135,6 +136,7 @@ export const icons = {
   archive: ArchiveIcon,
   pin: PinIcon,
   newSession: MessageSquarePlusIcon,
+  board: KanbanIcon,
   approve: CheckIcon,
   deny: XIcon,
   question: MessageCircleQuestionIcon,

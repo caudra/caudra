@@ -54,6 +54,10 @@ export interface BoardState {
   launchFromCard: (origin: CardOrigin, cwd: string, text: string) => void
   /** Links the session new session tab `tab` started to its card once its node saves it. */
   launchedSession: (tab: TabId, session: string) => void
+  /** Links `session`, started from `origin`'s card outside a new session tab, to the card once its node saves it. */
+  owesCardLink: (origin: CardOrigin, session: string) => void
+  /** The workbench API of `worktree`, on its node and instance. */
+  worktreeClient: (worktree: WorktreeRef) => WorktreeClient
   /** Sessions started from a card that the server has not linked yet, by
    * session id, kept across reloads until it does. */
   cardLinks: Record<string, PendingLink>
@@ -64,6 +68,8 @@ export interface BoardState {
   /** Stops owing `session` a link to its card, as when it is deleted. */
   forgetCardLink: (session: string) => void
 }
+
+export type WorktreeClient = ReturnType<typeof workbenchClient>
 
 export function createBoardSlice(fetch: Fetch, storage: TokenStorage, notify: Notifier): StateCreator<AppState, [], [], BoardState> {
   return (set, get) => {
@@ -81,10 +87,12 @@ export function createBoardSlice(fetch: Fetch, storage: TokenStorage, notify: No
       const { [session]: _linked, ...rest } = get().cardLinks
       keep(rest)
     }
+    const worktreeClient = ({ worktree, node, instance }: WorktreeRef) =>
+      workbenchClient(worktree, { node, instance, token: () => storage.getItem(DEVICE_TOKEN), fetch })
+    const owe = (origin: CardOrigin, session: string) => keep({ ...get().cardLinks, [session]: { ...origin, at: Date.now() } })
     const link = async ({ worktree, card }: CardOrigin, session: string) => {
-      const client = workbenchClient(worktree.worktree, { node: worktree.node, instance: worktree.instance, token: () => storage.getItem(DEVICE_TOKEN), fetch })
       try {
-        await boardApi(client).linkSession(card, session, true)
+        await boardApi(worktreeClient(worktree)).linkSession(card, session, true)
         forget(session)
       } catch (error) {
         const refused = error instanceof WorkbenchError && error.status < SERVER_ERROR_STATUS
@@ -117,8 +125,10 @@ export function createBoardSlice(fetch: Fetch, storage: TokenStorage, notify: No
         if (launch === undefined) return
         const { text: _text, ...origin } = launch
         set({ cardLaunches: rest })
-        keep({ ...get().cardLinks, [session]: { ...origin, at: Date.now() } })
+        owe(origin, session)
       },
+      owesCardLink: owe,
+      worktreeClient,
       cardLinks: storedLinks(storage, Date.now()),
       linkSavedLaunches: () => {
         const { cardLinks, statuses, known } = get()

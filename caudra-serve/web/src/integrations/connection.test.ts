@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { tabId } from "@/center/model"
 import { integrationsClient } from "@/integrations/client"
-import { connectionForHost, descriptorForHost, normalizeHost, sameHost } from "./connection"
+import { connectionForHost, descriptorForHost, normalizeHost, sameHost } from "@/integrations/connection"
 import { CONNECTION, DESCRIPTOR, HOST, REQUEST } from "./testing"
 
 test("connection matching folds host case without discarding the port", () => {

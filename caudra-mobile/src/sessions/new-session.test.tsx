@@ -1,11 +1,13 @@
 import { beforeEach, expect, jest, test } from "@jest/globals"
 import { fireEvent, render, screen } from "@testing-library/react-native"
+import { router } from "expo-router"
 
 import { EMPTY_DRAFT } from "@/composer/draft"
 import { SELF_NODE, nodeIdSchema } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
 import { NO_NEW_SESSIONS, StoreContext, type AppState } from "@/store"
+import { queueHref } from "~/navigation/routes"
 import { NewSession, type NewSessionStart } from "~/sessions/new-session"
 import { quietStore } from "~/test/quiet-store"
 
@@ -34,6 +36,7 @@ const CLOSED: LinkedNode = {
 }
 
 const mockLeave = jest.fn()
+jest.mock("expo-router", () => ({ router: { push: jest.fn() } }))
 jest.mock("~/navigation/leave-screen", () => ({ useLeaveScreen: () => mockLeave }))
 
 beforeEach(() => {
@@ -42,7 +45,10 @@ beforeEach(() => {
 
 async function renderNewSession(state: Partial<AppState>, outcome: Partial<AppState> = { activeSessionId: STARTED }, start?: NewSessionStart) {
   const store = quietStore()
-  const newSession = jest.fn<AppState["newSession"]>(async () => store.setState(outcome))
+  const newSession = jest.fn<AppState["newSession"]>(async () => {
+    store.setState(outcome)
+    return outcome.activeSessionId ?? null
+  })
   const idle = async () => undefined
   store.setState({
     connection: "online",
@@ -125,4 +131,13 @@ test("with no project listed there is nothing to start", async () => {
 
   expect(screen.getByText(NO_PROJECTS)).toBeOnTheScreen()
   expect(screen.getByTestId("start-session")).toBeDisabled()
+})
+
+test("the chosen checkout's project queue is a tap away", async () => {
+  await renderNewSession({})
+
+  await fireEvent.press(screen.getByTestId("worktree-feature"))
+  await fireEvent.press(screen.getByTestId("open-queue"))
+
+  expect(router.push).toHaveBeenCalledWith(queueHref({ node: SELF_NODE, worktree: FEATURE.id }))
 })

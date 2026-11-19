@@ -63,6 +63,10 @@ Open **Turn receipt** from the chat header or a finished session row. The receip
 
 A linked pull request shows its review decision and checks. **Not run** means the host reported no checks. **Unknown** means the phone could not verify a result. **Stale** means the checks do not cover the checkout shown, for example because it has uncommitted edits. Tap a failed check or a diff hunk to add a fix request to the session's draft. Edit it in chat before sending.
 
+### Hand work to Caudra
+
+In **New session**, choose a project, then tap **Project queue**. It lists the open cards on the project's [board](/docs/board/) and, when a connected [code host](/docs/integrations/) serves the project's repository, the open issues assigned to you there. **Hand to Caudra** opens **New session** on the machine and in the checkout of the card or issue, and shows the message the session gets: the card's text and the board instruction from [Start session](/docs/board/#sessions), or the issue's title, link, and body. A card's session starts in a checkout of the card's project. If that checkout is no longer on the machine, **New session** says so and starts nothing. **Start session** puts the message in the new chat's composer, where you edit it before sending. Once the server saves the session, the app links it to its card. If the card or issue changed since you opened it, **Start session** shows the new text and starts nothing until you tap it again.
+
 ### Move a session from the computer
 
 A session that a TUI on the computer holds open takes no prompts on the phone. Above the composer, a note names the holder and its process, such as `Open in a TUI (pid 1234)`. On Linux and macOS, the note offers two moves to the server:

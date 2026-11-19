@@ -11,3 +11,6 @@ export function descriptorForHost(catalog: Integrations | null | undefined, host
   const connection = connectionForHost(catalog, host)
   return catalog?.integrations.find(descriptor => descriptor.id === connection?.integration)
 }
+export function issueConnections(catalog: Integrations) {
+  return catalog.connections.filter(connection => catalog.integrations.some(descriptor => descriptor.id === connection.integration && descriptor.capabilities.issues))
+}

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { useApp } from "@/store"
 import type { RequestRef, SearchQuery, SearchResult } from "@/integrations/schema"
-import { sameHost } from "../connection"
+import { sameHost } from "@/integrations/connection"
 import { chunks, SEARCH_BATCH, SEARCH_CAP, SEARCH_PAGE, SEARCH_STALE_MS, type SearchBatch, type SearchRow } from "./search-model"
 import { requestKey } from "./sweep-model"
 

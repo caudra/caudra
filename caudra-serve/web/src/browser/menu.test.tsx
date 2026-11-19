@@ -73,7 +73,7 @@ async function mount(open: ProjectSession = OPEN, projects: Project[] = [PROJECT
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string) => undefined)
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string): Promise<string | null> => null)
   store.setState({ projectTree: projects, newSession, sessions: { [open.id]: { ...emptySession(open.id, open.cwd), title: open.title } } } as unknown as Partial<AppState>)
   store.getState().openCenterTab(TAB)
   const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${open.id}`] }))

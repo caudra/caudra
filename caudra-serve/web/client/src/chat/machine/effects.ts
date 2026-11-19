@@ -50,7 +50,7 @@ export type Effect =
   | { type: "LeaseReady"; lease: string; channel: number }
   | { type: "LeaseFailed"; lease: string; error: Failure }
   /** `option` answers a `ChangedOption` request. */
-  | { type: "Done"; request: string; error?: string; option?: OptionOutcome }
+  | { type: "Done"; request: string; error?: string; option?: OptionOutcome; session?: string }
   | { type: "Held"; sessionId: string; count: number }
   | { type: "ReceiveSessionMeta"; sessionId: string; meta: unknown }
   | { type: "SeeRun"; sessionId: string; runId: number | null }

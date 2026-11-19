@@ -100,7 +100,7 @@ function newSessionAnswered(ctx: Ctx, msg: Extract<Msg, { type: "NewSessionAnswe
   ctx.m.chatError = null
   emit(ctx, { type: "ShowSession", sessionId: msg.sessionId, placement: start.placement })
   emit(ctx, { type: "RefreshProjects", cwd: start.cwd, node: start.node })
-  emit(ctx, { type: "Done", request: msg.request })
+  emit(ctx, { type: "Done", request: msg.request, session: msg.sessionId })
 }
 
 function newSessionFailed(ctx: Ctx, msg: Extract<Msg, { type: "NewSessionFailed" }>) {

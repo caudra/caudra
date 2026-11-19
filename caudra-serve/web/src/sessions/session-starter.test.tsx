@@ -36,6 +36,7 @@ function mountStarter({ cwd, sends, projectTree = [APP] }: { cwd?: string; sends
   })
   const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string, _placement?: ChatPlacement) => {
     store.setState({ activeSessionId: STARTED })
+    return STARTED
   })
   const submitDraft = mock((_session: string, _draft: Draft, _delivery: string) => true)
   const setDraft = mock((_session: string, _draft: Draft) => undefined)

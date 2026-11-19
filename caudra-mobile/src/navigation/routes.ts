@@ -1,4 +1,7 @@
+import type { WorktreeRef } from "@/center/model"
+import { handoffPlaceSchema, handoffSourceSchema, type HandoffSource } from "@/dispatch/handoff"
 import type { NodeId } from "@/lib/node"
+import type { LinkParams } from "@/navigation/prompt-link"
 import type { PushTarget } from "@/push/route"
 
 export const HOME_ROUTE = "/"
@@ -10,6 +13,7 @@ const CHAT_ROUTE = "/n/[node]/s/[session]" as const
 const FILE_ROUTE = "/files/[node]/[worktree]" as const
 const CHANGES_ROUTE = "/changes/[node]/[session]" as const
 const TERMINAL_ROUTE = "/terminal/[node]/[id]" as const
+const QUEUE_ROUTE = "/queue/[node]/[worktree]" as const
 
 export interface FilePlace {
   node: NodeId
@@ -27,6 +31,33 @@ export function chatHref(node: NodeId, session: string) {
 /** The new session screen, carrying the draft `handOff` kept under `share`. */
 export function newSessionHref(share: string) {
   return { pathname: NEW_SESSION_ROUTE, params: { share } }
+}
+
+/** The new session screen, offering a session started from `source`. */
+export function handoffHref(source: HandoffSource) {
+  return { pathname: NEW_SESSION_ROUTE, params: { handoff: JSON.stringify(source) } }
+}
+
+/** The source a new session screen's `handoff` parameter names, or undefined when it names none well formed. */
+export function handoffOf(params: LinkParams): HandoffSource | undefined {
+  if (typeof params.handoff !== "string") return undefined
+  try {
+    const source = handoffSourceSchema.safeParse(JSON.parse(params.handoff))
+    return source.success ? source.data : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** The checkout a project queue screen's parameters name, or undefined when they name none well formed. */
+export function queuePlaceOf(params: Record<string, string | string[] | undefined>): WorktreeRef | undefined {
+  const place = handoffPlaceSchema.safeParse(params)
+  return place.success ? place.data : undefined
+}
+
+/** The open board cards and issues of the project `place` checks out. */
+export function queueHref({ node, instance, worktree }: WorktreeRef) {
+  return { pathname: QUEUE_ROUTE, params: { node, worktree, ...(instance === undefined ? {} : { instance }) } }
 }
 
 export function fileHref({ node, instance, worktree, path, line }: FilePlace) {

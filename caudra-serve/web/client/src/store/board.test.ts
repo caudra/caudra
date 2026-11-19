@@ -112,6 +112,20 @@ test("a deleted session's waiting link is forgotten and never sent", async () =>
   expect(JSON.parse(storage.items.get(CARD_LINKS_KEY)!)).toEqual({})
 })
 
+test("a session started from a card outside a tab is linked to it once listed, and only once", async () => {
+  const { app, links } = store(memoryStorage(), () => Response.json(BOARD))
+  app.getState().owesCardLink(ORIGIN, SESSION)
+  await settled()
+  expect(links).toEqual([])
+
+  listed(app)
+  listed(app)
+  await settled()
+
+  expect(links).toEqual([{ card: CARD, session: SESSION, launched: true }])
+  expect(app.getState().cardLinks).toEqual({})
+})
+
 test("a link waiting longer than a day is forgotten at load", () => {
   const storage = memoryStorage()
   storage.setItem(CARD_LINKS_KEY, JSON.stringify({ [SESSION]: { ...ORIGIN, at: Date.now() - CARD_LINK_TTL_MS - 1 } }))

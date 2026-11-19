@@ -1,6 +1,6 @@
 import { nodeOf } from "@/lib/node"
 import type { Project, Worktree } from "@/projects/api"
-import { sameHost } from "../connection"
+import { sameHost } from "@/integrations/connection"
 import type { CheckoutSource, RequestRef } from "@/integrations/schema"
 
 const MAX_SLUG = 80

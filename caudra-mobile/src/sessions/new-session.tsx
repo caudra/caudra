@@ -1,9 +1,11 @@
-import { useContext, useEffect, useState, type ReactNode } from "react"
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react"
 import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native"
+import { router } from "expo-router"
 import { useShallow } from "zustand/react/shallow"
 
 import { modelGroups } from "@/composer/catalog"
 import { EMPTY_DRAFT, hasPrompt, type Draft } from "@/composer/draft"
+import { createHandoffs, HANDOFF_BUSY, HANDOFF_CHANGED, HANDOFF_DONE, type HandoffOutcome, type HandoffSource } from "@/dispatch/handoff"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { linkedPlace } from "@/navigation/prompt-link"
 import type { NodeInstance } from "@/nodes/api"
@@ -12,7 +14,11 @@ import { NO_PROJECTS, type Project } from "@/projects/api"
 import { placeOptions } from "@/sessions/place"
 import { START_FAILED, startModels, startSession } from "@/sessions/start"
 import { newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
+import { useHandoff } from "~/dispatch/use-handoff"
 import { useLeaveScreen } from "~/navigation/leave-screen"
+import { queueHref } from "~/navigation/routes"
+import { Icon } from "~/ui/icon"
+import { icons } from "~/ui/icons"
 
 export const NEW_SESSION = "New session"
 export const THIS_MACHINE = "This machine"
@@ -27,7 +33,16 @@ const MESSAGE = "Message"
 const DETACHED = "Detached HEAD"
 const MAIN_CHECKOUT = "Main checkout"
 const ROOT = "root:"
+export const PROJECT_QUEUE = "Project queue"
+export const HANDOFF_NOTE = "It waits unsent in the new chat's composer, where you can edit it."
+export const CHECKOUT_GONE = "This checkout is no longer on that machine."
+export const HANDOFF_INTERRUPTED = "The connection dropped before the session started. Start again."
+const TRY_AGAIN = "Try again"
 const PROCESS_KINDS: Record<NodeInstance["process_kind"], string> = { tui: "Terminal UI", headless: "Headless", server: "Server" }
+const HANDOFF_NOTES: Partial<Record<HandoffOutcome["kind"], string>> = { busy: HANDOFF_BUSY, done: HANDOFF_DONE, interrupted: HANDOFF_INTERRUPTED }
+
+/** Each card or issue starts one session per app run, whichever screen starts it. */
+const startHandoff = createHandoffs()
 
 /** A directory a session may start in: a project's root, or a root the machine shares. */
 interface Place {
@@ -73,6 +88,8 @@ export interface NewSessionStart {
   draft: Draft
   node?: NodeId
   project?: string
+  /** A board card or an issue to start from, whose checkout is offered first. */
+  handoff?: HandoffSource
 }
 
 const BLANK_START: NewSessionStart = { draft: EMPTY_DRAFT }
@@ -98,6 +115,41 @@ function Carried({ draft }: { draft: Draft }) {
   )
 }
 
+/** What a handed over card or issue asks, as read now, and why it cannot be read. */
+function HandedOver({ handoff }: { handoff: ReturnType<typeof useHandoff> }) {
+  const { shown, error, changed } = handoff
+  return (
+    <Section title={MESSAGE}>
+      {changed && (
+        <Text testID="handoff-changed" className="text-sm text-destructive">
+          {HANDOFF_CHANGED}
+        </Text>
+      )}
+      {shown !== null ? (
+        <View testID="handoff-draft" className="gap-1 rounded-md border border-border px-3 py-2">
+          <Text className="font-medium text-foreground">{shown.title}</Text>
+          <Text selectable className="text-sm text-foreground">
+            {shown.text}
+          </Text>
+        </View>
+      ) : error === null ? (
+        <ActivityIndicator testID="handoff-loading" />
+      ) : null}
+      {error !== null && (
+        <View className="flex-row items-center gap-3">
+          <Text testID="handoff-error" className="flex-1 text-sm text-destructive">
+            {error}
+          </Text>
+          <Pressable testID="handoff-retry" accessibilityRole="button" onPress={handoff.retry} className="rounded-md border border-border px-3 py-2">
+            <Text className="text-foreground">{TRY_AGAIN}</Text>
+          </Pressable>
+        </View>
+      )}
+      <Text className="text-xs text-muted-foreground">{HANDOFF_NOTE}</Text>
+    </Section>
+  )
+}
+
 /** Picks a machine, a project, its worktree and a model, then starts a session there and leaves for its chat,
  * where `start`'s draft waits unsent. */
 export function NewSession({ start: opening = BLANK_START }: { start?: NewSessionStart }) {
@@ -107,10 +159,13 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   const refreshProjects = useApp((state) => state.refreshProjects)
   const refreshModels = useApp((state) => state.refreshModels)
   const remotes = useApp(useShallow(remoteMachines))
-  const [chosenNode, setNode] = useState<NodeId>(opening.node ?? SELF_NODE)
-  const node = chosenNode === SELF_NODE || remotes.some((remote) => remote.id === chosenNode) ? chosenNode : SELF_NODE
+  const [source] = useState(opening.handoff)
+  const handoff = useHandoff(source)
+  const pinned = source?.kind === "card"
+  const [chosenNode, setNode] = useState<NodeId>(source?.place.node ?? opening.node ?? SELF_NODE)
+  const node = chosenNode === SELF_NODE || chosenNode === source?.place.node || remotes.some((remote) => remote.id === chosenNode) ? chosenNode : SELF_NODE
   const machine = remotes.find((remote) => remote.id === node)
-  const [chosenInstance, setInstance] = useState<string>()
+  const [chosenInstance, setInstance] = useState(source?.place.instance)
   const instance = chosenInstance ?? soleInstance(machine)?.instance
   const refusal = machine === undefined ? null : newSessionRefusal(machine, instance)
   const { needsInstance, projects, roots } = placeOptions(machine, instance, useApp((state) => projectsOf(state, node)))
@@ -119,18 +174,38 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
     ...roots.map((root) => ({ key: `${ROOT}${root}`, label: root, cwd: root })),
   ]
   const [chosenPlace, setPlace] = useState<string>()
-  const linked = linkedPlace(projects ?? [], opening.project)
-  const place = places.find((candidate) => candidate.key === chosenPlace) ?? places.find((candidate) => candidate.key === linked?.id) ?? places[0]
+  const handed = projects?.find((project) => project.worktrees?.some((tree) => tree.id === source?.place.worktree))
+  const linked = handed ?? linkedPlace(projects ?? [], opening.project)
+  const place = pinned
+    ? places.find((candidate) => candidate.key === handed?.id)
+    : (places.find((candidate) => candidate.key === chosenPlace) ?? places.find((candidate) => candidate.key === linked?.id) ?? places[0])
   const worktrees = place?.project?.worktrees ?? []
-  const [chosenWorktree, setWorktree] = useState<string>()
-  const worktree = worktrees.find((tree) => tree.id === chosenWorktree) ?? worktrees.find((tree) => tree.main)
-  const cwd = worktree?.root ?? place?.cwd
+  const [chosenWorktree, setWorktree] = useState(source?.place.worktree)
+  const onSource = source !== undefined && chosenWorktree === source.place.worktree
+  const worktree = worktrees.find((tree) => tree.id === chosenWorktree) ?? (onSource ? undefined : worktrees.find((tree) => tree.main))
+  const cwd = onSource ? worktree?.root : (worktree?.root ?? place?.cwd)
+  const checkoutGone = onSource && worktree === undefined && projects !== undefined
   const catalog = useApp((state) => startModels(state, node, instance))
   const [model, setModel] = useState<string>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [note, setNote] = useState<string | null>(null)
+  const starting = useRef(false)
+  const mounted = useRef(false)
+  const connections = useRef(0)
   const leave = useLeaveScreen()
   const reachable = online && refusal === null && !needsInstance
+
+  useEffect(() => {
+    mounted.current = true
+    const unsubscribe = store.subscribe((state, previous) => {
+      if (state.connection !== previous.connection) connections.current += 1
+    })
+    return () => {
+      mounted.current = false
+      unsubscribe()
+    }
+  }, [store])
 
   useEffect(() => {
     if (!online) return
@@ -152,26 +227,46 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   }
 
   async function start() {
-    if (cwd === undefined) return
+    if (cwd === undefined || starting.current) return
+    starting.current = true
     setBusy(true)
     setError(null)
+    setNote(null)
+    const startHere = (text: string, attachments = opening.draft.attachments) =>
+      startSession(store, { node, instance, cwd }, { model, placement: "route", text, attachments, sends: false })
     try {
-      const { text, attachments } = opening.draft
-      await startSession(store, { node, instance, cwd }, { model, placement: "route", text, attachments, sends: false })
-      leave()
+      if (source === undefined) {
+        await startHere(opening.draft.text)
+        leave()
+      } else if (handoff.shown !== null) {
+        const connection = connections.current
+        const outcome = await startHandoff(source, handoff.shown, {
+          read: handoff.read,
+          proceed: () => mounted.current && connections.current === connection,
+          start: (text) => startHere(text, []),
+          started: (session) => {
+            if (source.kind === "card") store.getState().owesCardLink({ worktree: source.place, card: source.card }, session)
+          },
+        })
+        if (outcome.kind === "changed") handoff.showChanged(outcome.current)
+        else if (outcome.kind === "started") {
+          if (mounted.current) leave()
+        } else setNote(HANDOFF_NOTES[outcome.kind] ?? null)
+      }
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : START_FAILED)
     } finally {
+      starting.current = false
       setBusy(false)
     }
   }
 
-  const ready = reachable && cwd !== undefined && !busy
+  const ready = reachable && cwd !== undefined && !busy && (source === undefined || handoff.shown !== null)
   const defaultName = catalog?.models.find((candidate) => candidate.id === catalog.defaultModel)?.name
   return (
     <ScrollView testID="new-session-form" className="flex-1" contentContainerClassName="gap-5 p-4" keyboardShouldPersistTaps="handled">
-      <Carried draft={opening.draft} />
-      {remotes.length > 0 && (
+      {source === undefined ? <Carried draft={opening.draft} /> : <HandedOver handoff={handoff} />}
+      {remotes.length > 0 && !pinned && (
         <Section title={MACHINE}>
           <Choice id="machine-self" label={THIS_MACHINE} selected={node === SELF_NODE} onPress={() => chooseNode(SELF_NODE)} />
           {remotes.map((remote) => {
@@ -190,7 +285,7 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
           })}
         </Section>
       )}
-      {machine !== undefined && machine.instances.length > 1 && (
+      {machine !== undefined && machine.instances.length > 1 && !pinned && (
         <Section title={INSTANCE}>
           {machine.instances.map((row) => (
             <Choice
@@ -208,7 +303,7 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
           ))}
         </Section>
       )}
-      {!needsInstance && refusal === null && (
+      {!needsInstance && refusal === null && !pinned && (
         <Section title={PROJECT}>
           {projects === undefined && roots.length === 0 ? (
             <ActivityIndicator testID="projects-loading" />
@@ -245,6 +340,17 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
           ))}
         </Section>
       )}
+      {worktree !== undefined && source === undefined && (
+        <Pressable
+          testID="open-queue"
+          accessibilityRole="button"
+          onPress={() => router.push(queueHref({ node, instance: worktree.instance ?? instance, worktree: worktree.id }))}
+          className="flex-row items-center gap-2 self-start rounded-md border border-border px-3 py-2"
+        >
+          <Icon icon={icons.board} size="sm" />
+          <Text className="text-foreground">{PROJECT_QUEUE}</Text>
+        </Pressable>
+      )}
       {catalog !== null && (
         <Section title={MODEL}>
           <Choice id="model-default" label={DEFAULT_MODEL} detail={defaultName} selected={model === undefined} onPress={() => setModel(undefined)} />
@@ -267,9 +373,19 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
           {refusal}
         </Text>
       )}
+      {checkoutGone && (
+        <Text testID="checkout-gone" className="text-sm text-destructive">
+          {CHECKOUT_GONE}
+        </Text>
+      )}
       {error !== null && (
         <Text testID="new-session-error" className="text-sm text-destructive">
           {error}
+        </Text>
+      )}
+      {note !== null && (
+        <Text testID="handoff-note" className="text-sm text-muted-foreground">
+          {note}
         </Text>
       )}
       <Pressable

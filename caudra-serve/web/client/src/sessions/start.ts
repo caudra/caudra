@@ -34,11 +34,9 @@ export function placeRefusal(state: AppState, place: Pick<SessionPlace, "node" |
 export async function startSession(store: AppStore, place: SessionPlace, { model, placement, text = "", attachments = [], sends = true }: StartOptions = {}): Promise<string> {
   const refusal = placeRefusal(store.getState(), place)
   if (refusal !== null) throw new Error(refusal)
-  const previous = store.getState().activeSessionId
-  await store.getState().newSession(place.cwd, model, place.node, place.instance, placement)
+  const session = await store.getState().newSession(place.cwd, model, place.node, place.instance, placement)
   const state = store.getState()
-  const session = state.activeSessionId
-  if (state.chatError || session === null || session === previous) throw new Error(state.chatError ?? START_FAILED)
+  if (session === null) throw new Error(state.chatError ?? START_FAILED)
   const draft = { text: text.trim(), attachments }
   if (hasPrompt(draft) && !(sends && state.submitDraft(session, draft, "queue"))) state.setDraft(session, draft)
   return session

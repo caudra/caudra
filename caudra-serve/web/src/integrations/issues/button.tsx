@@ -1,7 +1,7 @@
 import { Button } from "#web/components/ui/button"
 import { useShell } from "#web/components/shell"
 import { useIntegrations } from "../use-integrations"
-import { issueConnections } from "./model"
+import { issueConnections } from "@/integrations/connection"
 
 export function IssuesButton() {
   const { data } = useIntegrations()

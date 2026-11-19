@@ -24,6 +24,8 @@ import { sessionsApi, type SessionsApi } from "@/sessions/api"
 import type { AppState } from "@/store"
 import { DEVICE_TOKEN, SignedOut, UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
 
+type Done = Extract<Effect, { type: "Done" }>
+
 const NO_TICKET = "The Caudra server gave no chat ticket"
 export const CLOSE_UNANSWERED = "The chat lost the server before it let go of the session"
 const NOT_FOUND = 404
@@ -122,6 +124,8 @@ export interface ChatRuntime {
   request: (build: (request: string) => Msg) => Promise<void>
   /** Like `request`, for a `ChangedOption`: what the session answered. */
   changeOption: (build: (request: string) => Msg) => Promise<OptionOutcome>
+  /** Like `request`, for a `StartedNewSession`: the session it started, or null when it started none. */
+  startSession: (build: (request: string) => Msg) => Promise<string | null>
   /** The open channel to `key`, or null while there is none. */
   channel: (key: string) => AcpChannel | null
   /** The open channel to the instance `sessionId` shows on. */
@@ -164,7 +168,7 @@ export function createChatRuntime(
   const resolvers = new Map<RequestId, ((answer: AskAnswer) => void)[]>()
   const timers = new Map<string, () => void>()
   const asks = new Map<string, Set<AbortController>>()
-  const waiters = new Map<string, { resolve: (option: OptionOutcome | undefined) => void; reject: (error: Error) => void }>()
+  const waiters = new Map<string, { resolve: (done: Done) => void; reject: (error: Error) => void }>()
   const leases = new Map<string, { resolve: (through: AcpChannel) => void; reject: (error: Error) => void }>()
   const apis = new Map<string, SessionsApi>()
   /** Each session's latest send waiting on `beforePrompt`, which the next waits for. */
@@ -526,7 +530,7 @@ export function createChatRuntime(
         return
       case "Done": {
         const waiter = settleWaiter(waiters, effect.request)
-        if (effect.error === undefined) waiter?.resolve(effect.option)
+        if (effect.error === undefined) waiter?.resolve(effect)
         else waiter?.reject(new Error(effect.error))
         return
       }
@@ -616,9 +620,9 @@ export function createChatRuntime(
   }
 
   /** Dispatches the message `build` makes for a fresh request id, settled by `settle` once the update says it is done. */
-  function awaited<T>(build: (request: string) => Msg, settle: (option: OptionOutcome | undefined) => T): Promise<T> {
+  function awaited<T>(build: (request: string) => Msg, settle: (done: Done) => T): Promise<T> {
     const request = `request:${++requests}`
-    const done = new Promise<T>((resolve, reject) => waiters.set(request, { resolve: (option) => resolve(settle(option)), reject }))
+    const done = new Promise<T>((resolve, reject) => waiters.set(request, { resolve: (answer) => resolve(settle(answer)), reject }))
     dispatch(build(request))
     return done
   }
@@ -626,7 +630,8 @@ export function createChatRuntime(
   return {
     dispatch,
     request: (build) => awaited(build, () => undefined),
-    changeOption: (build) => awaited(build, (option) => option ?? OPTION_UNAVAILABLE),
+    changeOption: (build) => awaited(build, ({ option }) => option ?? OPTION_UNAVAILABLE),
+    startSession: (build) => awaited(build, ({ session }) => session ?? null),
     channel,
     channelFor: (sessionId) => channel(sessionKey(get(), sessionId)),
     live,

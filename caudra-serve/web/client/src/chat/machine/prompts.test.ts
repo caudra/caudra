@@ -170,7 +170,7 @@ test("a new session the instance cannot start yet is asked for again, then shows
       { type: "ReceiveSessionMeta", sessionId: NEW_SESSION, meta: undefined },
       { type: "ShowSession", sessionId: NEW_SESSION, placement: "tab" },
       { type: "RefreshProjects", cwd: DIR, node: SELF },
-      { type: "Done", request: START },
+      { type: "Done", request: START, session: NEW_SESSION },
     ]),
     model((current) => {
       expect(current.activeSessionId).toBe(NEW_SESSION)

@@ -368,6 +368,16 @@ test("new sessions open on the server's default or the chosen model, and prompts
   expect(steer!._meta).toEqual({ promptId: expect.any(String), caudra: { delivery: STEER_DELIVERY, messageId } })
 })
 
+test("overlapping new sessions each resolve to the session they started, not the one shown last", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+
+  const started = await Promise.all([store.getState().newSession(DIR), store.getState().newSession(DIR, CHOSEN_MODEL)])
+
+  expect(started).toEqual([SESSION, SECOND_SESSION])
+  expect(store.getState().activeSessionId).toBe(SECOND_SESSION)
+})
+
 test.each(DELIVERY_NOTICES)("a %s delivery notification renders once as a chat notice", async (kind, message) => {
   const agent = new ScriptedAgent()
   const { store } = start(agent)

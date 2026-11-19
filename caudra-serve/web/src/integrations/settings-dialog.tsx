@@ -9,7 +9,7 @@ import { ExternalLink, IntegrationFailure } from "./parts"
 import { integrationIcon } from "./registry"
 import type { Connection, Descriptor } from "@/integrations/schema"
 import { useIntegrations } from "./use-integrations"
-import { normalizeHost } from "./connection"
+import { normalizeHost } from "@/integrations/connection"
 
 export const DISCONNECT_WARNING = "Caudra deletes the saved connection and its credentials. To use this service again, connect again."
 export const SECURE_CONTEXT_REQUIRED = "Use HTTPS, localhost, or a Tailscale address to send a token. This page is not a secure context, so Caudra will not send your credentials."

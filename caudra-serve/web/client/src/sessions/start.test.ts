@@ -9,9 +9,12 @@ import { createAppStore, OFFLINE, type AppState } from "@/store"
 
 const STARTED = "s-started"
 const EARLIER = "s-earlier"
+const SECOND = "s-second"
 const CWD = "/work/app"
+const OTHER_CWD = "/work/docs"
 const MODEL = "scripted/scripted"
 const PROMPT = "Fix the failing build"
+const OTHER_PROMPT = "Update the docs"
 const REFUSED = "The directory is outside the shared roots"
 const CATALOG = { defaultModel: MODEL, models: [] }
 const REMOTE: LinkedNode = {
@@ -20,7 +23,7 @@ const REMOTE: LinkedNode = {
   created_at: null, last_seen: null, revoked_at: null,
 }
 
-/** A store whose `newSession` leaves `outcome` in the state. */
+/** A store whose `newSession` leaves `outcome` in the state and answers the session it makes active. */
 function storeAnswering(outcome: Partial<AppState>) {
   const store = createAppStore({
     fetch: () => new Promise(() => undefined),
@@ -32,7 +35,10 @@ function storeAnswering(outcome: Partial<AppState>) {
     setTimeout: () => () => undefined,
     page: { protocol: "https:", host: "caudra.test", assign: () => undefined },
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string, _placement?: ChatPlacement) => store.setState(outcome))
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string, _placement?: ChatPlacement) => {
+    store.setState(outcome)
+    return outcome.activeSessionId ?? null
+  })
   const submitDraft = mock((_session: string, _draft: Draft, _delivery: string) => true)
   const setDraft = mock((_session: string, _draft: Draft) => undefined)
   store.setState({ nodeListing: { kind: "listed", nodes: [REMOTE] }, activeSessionId: EARLIER, newSession, submitDraft, setDraft })
@@ -91,4 +97,23 @@ test.each<[string, string[], typeof CATALOG | null]>([
   store.setState({ serverFeatures, modelCatalog: CATALOG })
 
   expect(startModels(store.getState(), SELF_NODE)).toEqual(expected)
+})
+
+test("overlapping starts each put their prompt in the session they started, whichever shows last", async () => {
+  const { store, newSession, setDraft } = storeAnswering({})
+  const started: Record<string, string> = { [CWD]: STARTED, [OTHER_CWD]: SECOND }
+  const finish: Array<() => void> = []
+  newSession.mockImplementation((cwd) => new Promise((resolve) => finish.push(() => {
+    store.setState({ activeSessionId: started[cwd]! })
+    resolve(started[cwd]!)
+  })))
+
+  const first = startSession(store, { node: SELF_NODE, cwd: CWD }, { text: PROMPT, sends: false })
+  const second = startSession(store, { node: SELF_NODE, cwd: OTHER_CWD }, { text: OTHER_PROMPT, sends: false })
+  await Promise.resolve()
+  finish[1]!()
+  finish[0]!()
+
+  expect([await first, await second]).toEqual([STARTED, SECOND])
+  expect(setDraft.mock.calls).toEqual([[SECOND, { text: OTHER_PROMPT, attachments: [] }], [STARTED, { text: PROMPT, attachments: [] }]])
 })

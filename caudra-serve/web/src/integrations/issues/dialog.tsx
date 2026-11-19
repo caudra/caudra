@@ -5,10 +5,10 @@ import { useShell } from "#web/components/shell"
 import { useApp } from "@/store"
 import { useWorkbenchClient, useWorktree } from "#web/workbench/use-worktree"
 import { IntegrationFailure } from "../parts"
-import { sameHost } from "../connection"
+import { issueConnections, sameHost } from "@/integrations/connection"
 import { useIntegrations } from "../use-integrations"
 import { useIntegrationRead } from "../use-read"
-import { ISSUE_REPOSITORY_REQUIRED, issueConnections } from "./model"
+import { ISSUE_REPOSITORY_REQUIRED } from "./model"
 import { IssueSearch } from "./search"
 
 type Remote = { host: string; path: string } | null

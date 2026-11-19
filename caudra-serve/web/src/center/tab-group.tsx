@@ -45,7 +45,7 @@ import {
 import { FileTypeIcon } from "#web/components/file-icon"
 import { collectRepositories, scopedRepositories, searchNoun } from "#web/integrations/change-requests/search-model"
 import { requestNames } from "#web/integrations/change-requests/naming"
-import { descriptorForHost } from "#web/integrations/connection"
+import { descriptorForHost } from "@/integrations/connection"
 import { Button } from "#web/components/ui/button"
 import {
   ContextMenu,

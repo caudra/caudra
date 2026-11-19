@@ -151,7 +151,7 @@ function projectsStore(answer: Answer) {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string) => undefined)
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string): Promise<string | null> => null)
   const listSessions = mock(async (_cursor?: string) => NO_SESSIONS)
   store.setState({ listSessions, newSession })
   return {

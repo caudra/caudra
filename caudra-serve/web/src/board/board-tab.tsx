@@ -28,7 +28,8 @@ import { boardApi, type Board, type BoardApi, type BoardCard, type BoardLane } f
 import { CardDialog } from "./card-dialog"
 import { CARD_DRAG_TYPE, dropIndex, LANE_DRAG_TYPE, LaneColumn, type BoardActions, type Dragged } from "./lane"
 import { boardMarkdown, cardMarkdown, COPIED_BOARD, COPIED_CARD, COPY_SOURCE } from "./markdown"
-import { activityOf, boardLabels, boardRepositories, boardSessions, checkoutNameAt, dropPlace, filtering, launchDraft, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
+import { activityOf, boardLabels, boardRepositories, boardSessions, checkoutNameAt, dropPlace, filtering, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
+import { launchDraft } from "@/board/launch"
 import { useBoard } from "./use-board"
 
 const MARKDOWN_TYPE = "text/markdown;charset=utf-8"

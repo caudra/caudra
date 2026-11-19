@@ -130,8 +130,9 @@ export interface ChatState {
   chatError: string | null
   /** Opens a fresh session in `cwd` on `node`, the server's own unless
    * given, on `model` when given, and shows it as `placement` says, in a new
-   * tab unless given. */
-  newSession: (cwd: string, model?: string, node?: NodeId, instance?: string, placement?: ChatPlacement) => Promise<void>
+   * tab unless given. Resolves to the session it started, or null when it
+   * started none. */
+  newSession: (cwd: string, model?: string, node?: NodeId, instance?: string, placement?: ChatPlacement) => Promise<string | null>
   /** Prompts kept until their server takes them, oldest first. */
   outbox: readonly OutboxEntry[]
   /** Why the last change to the held prompts did not happen: the device could not save it. */
@@ -384,7 +385,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       mcpResources: async (sessionId) => explained(opened(sessionId).mcpResources(sessionId)),
       mcpRead: async (sessionId, server, uri) => explained(opened(sessionId).mcpRead(sessionId, server, uri)),
       newSession: (cwd, model, node = SELF_NODE, instance, placement = "tab") =>
-        runtime.request((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(instance === undefined ? {} : { instance }) })),
+        runtime.startSession((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(instance === undefined ? {} : { instance }) })),
       send: (sessionId, text, draft) => {
         if (!takes(sessionId)) return false
         return dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, content: [{ type: "text", text }], ...(draft === undefined ? {} : { draft }) })

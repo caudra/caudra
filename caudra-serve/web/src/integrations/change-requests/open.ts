@@ -2,7 +2,7 @@ import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { usePanel } from "#web/router"
 import { useApp } from "@/store"
 import type { RequestRef } from "@/integrations/schema"
-import { normalizeHost } from "../connection"
+import { normalizeHost } from "@/integrations/connection"
 
 export function useOpenChangeRequest() {
   const open = useApp(state => state.openCenterTab)

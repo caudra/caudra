@@ -1,7 +1,7 @@
 import { z } from "zod"
 import type { Project } from "@/projects/api"
 import type { Connection, Descriptor, Integrations, SearchEntry } from "@/integrations/schema"
-import { normalizeHost, sameHost } from "../connection"
+import { normalizeHost, sameHost } from "@/integrations/connection"
 import { requestKey } from "./sweep-model"
 
 export const SEARCH_CAP = 500

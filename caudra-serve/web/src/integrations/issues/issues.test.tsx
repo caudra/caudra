@@ -5,7 +5,8 @@ import { issueDetailSchema, issueSchema, type IssueDetail } from "@/integrations
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount, REPO, TIME } from "../testing"
 import { IssuePicker } from "./dialog"
 import { IssueDetailPane } from "./detail"
-import { ISSUE_REPOSITORY_REQUIRED, issueConnections, issueText } from "./model"
+import { issueConnections } from "@/integrations/connection"
+import { ISSUE_REPOSITORY_REQUIRED, issueText } from "./model"
 import { ISSUE_SEARCH_DELAY, IssueSearch } from "./search"
 
 const SESSION = "issue-session"
@@ -148,7 +149,10 @@ test("start a session picks a place, starts there and attaches the issue to its 
   const close = mock()
   const busy = mock()
   const { store, router } = await mount(<IssueDetailPane connection={CONNECTION.id} issueKey={ISSUE.key} close={close} onBusyChange={busy} />, async () => Response.json(ISSUE))
-  const create = mock(async () => { store.setState({ activeSessionId: SESSION }) })
+  const create = mock(async () => {
+    store.setState({ activeSessionId: SESSION })
+    return SESSION
+  })
   store.setState({ projectTree: [], nodeListing: { kind: "listed", nodes: [] }, newSession: create, refreshModels: async () => {} })
   await click(button("Start a session"))
   await act(async () => { await import("#web/sessions/session-starter"); await import("#web/sessions/place-picker") })
