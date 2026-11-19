@@ -13,6 +13,7 @@ type Choice = { value: string; name: string; detail?: string }
 type ChoiceGroup = { heading: string | null; choices: Choice[] }
 
 export const LIVE_NOTE = "A run is going on. Switch now to use the selected one from its next request."
+export const PICKED_LIVE_TEXT = "Applies to the next prompt unless you switch now."
 export const OPTION_UNAVAILABLE_TEXT = "The session is not ready, so the setting did not change."
 export const SWITCH_UNAVAILABLE_TEXT = "The run ended or the session is not ready, so nothing switched."
 const LIVE_OPTIONS = [MODEL_OPTION, EFFORT_OPTION]
@@ -37,9 +38,9 @@ function switchable(state: AppState, sessionId: string, id: string): boolean {
 }
 
 /** The choices of one of the session's settings, the current one picked. A
- * pick applies to the next prompt and closes the sheet once the session takes
- * it. While a run goes on, Switch now moves the run to the selected model or
- * effort as well. */
+ * pick applies to the next prompt once the session takes it, and closes the
+ * sheet. While a run that can switch goes on, the sheet stays open, and Switch
+ * now moves the run to the selected model or effort as well. */
 export function OptionSheet({ sessionId, option, ready, onClose }: { sessionId: string; option: SelectOption; ready: boolean; onClose: () => void }) {
   const store = useContext(StoreContext)!
   const model = option.id === MODEL_OPTION
@@ -51,6 +52,8 @@ export function OptionSheet({ sessionId, option, ready, onClose }: { sessionId: 
   const waiting = option.id === MODE_OPTION ? pendingMode([option], inForce) : null
   const { said, pending, run } = useControl()
   const [search, setSearch] = useState("")
+  const [picked, setPicked] = useState<string | null>(null)
+  const selected = picked ?? option.currentValue
   const disabled = !ready || pending
 
   useEffect(() => {
@@ -69,6 +72,10 @@ export function OptionSheet({ sessionId, option, ready, onClose }: { sessionId: 
       const outcome = await store.getState().setOption(sessionId, option.id, value)
       switch (outcome.status) {
         case "ok":
+          if (switchable(store.getState(), sessionId, option.id)) {
+            setPicked(value)
+            return PICKED_LIVE_TEXT
+          }
           onClose()
           return null
         case "refused":
@@ -83,7 +90,7 @@ export function OptionSheet({ sessionId, option, ready, onClose }: { sessionId: 
     void run(async () => {
       const state = store.getState()
       if (!switchable(state, sessionId, option.id)) throw new Error(SWITCH_UNAVAILABLE_TEXT)
-      await state.liveSwitch(sessionId, model ? { model: option.currentValue } : { thinking: option.currentValue })
+      await state.liveSwitch(sessionId, model ? { model: selected } : { thinking: selected })
       return SWITCHED_TEXT
     })
   }
@@ -112,7 +119,7 @@ export function OptionSheet({ sessionId, option, ready, onClose }: { sessionId: 
                 key={choice.value}
                 label={choice.name}
                 description={choice.detail}
-                picked={choice.value === option.currentValue}
+                picked={choice.value === selected}
                 many={false}
                 disabled={disabled}
                 onPress={() => pick(choice.value)}

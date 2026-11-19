@@ -38,7 +38,7 @@ import {
 } from "@/controls/model"
 import { StoreContext, type AppState, type AppStore } from "@/store"
 import { NO_CONTROLS } from "@/store/controls"
-import { LIVE_NOTE, OPTION_UNAVAILABLE_TEXT } from "~/composer/option-sheet"
+import { LIVE_NOTE, OPTION_UNAVAILABLE_TEXT, PICKED_LIVE_TEXT } from "~/composer/option-sheet"
 import { ComposerToolbar } from "~/composer/toolbar"
 import { quietStore } from "~/test/quiet-store"
 import { usageLabel } from "~/usage/gauge"
@@ -216,7 +216,7 @@ test("a session that stops being ready after the sheet opened answers unavailabl
   expect(screen.getByRole("radio", { name: "Deep model" })).toBeDisabled()
 })
 
-test("while a run goes on, a pick alone applies to the next prompt and never switches the run", async () => {
+test("while a run goes on, a pick keeps the sheet open with the pick checked and never switches the run", async () => {
   const { store, session } = setup({ features: [LIVE_SWITCH_FEATURE], turn: RUNNING })
   const setOption = answering(OPTION_APPLIED)
   const liveSwitch = jest.fn<AppState["liveSwitch"]>(async () => {})
@@ -227,18 +227,33 @@ test("while a run goes on, a pick alone applies to the next prompt and never swi
   await fireEvent.press(screen.getByRole("radio", { name: "High" }))
   expect(setOption).toHaveBeenCalledWith(SESSION, "effort", "high")
   expect(liveSwitch).not.toHaveBeenCalled()
-  expect(screen.queryByTestId("sheet-effort")).toBeNull()
+  expect(screen.getByTestId("sheet-effort")).toBeOnTheScreen()
+  expect(screen.getByRole("radio", { name: "High" })).toBeChecked()
+  expect(screen.getByText(PICKED_LIVE_TEXT)).toBeOnTheScreen()
 })
 
-test("Switch now moves the running turn to the selected effort", async () => {
+test("Switch now after a pick moves the running turn to the picked effort", async () => {
   const { store, session } = setup({ features: [LIVE_SWITCH_FEATURE], turn: RUNNING })
   const liveSwitch = jest.fn<AppState["liveSwitch"]>(async () => {})
-  store.setState({ liveSwitch })
+  store.setState({ setOption: answering(OPTION_APPLIED), liveSwitch })
   await renderToolbar(store, session)
   await fireEvent.press(screen.getByTestId("chip-effort"))
+  await fireEvent.press(screen.getByRole("radio", { name: "High" }))
   await fireEvent.press(screen.getByRole("button", { name: SWITCH_NOW }))
-  expect(liveSwitch).toHaveBeenCalledWith(SESSION, { thinking: "low" })
+  expect(liveSwitch).toHaveBeenCalledWith(SESSION, { thinking: "high" })
   expect(screen.getByText(SWITCHED_TEXT)).toBeOnTheScreen()
+})
+
+test.each([
+  ["an effort pick with no run going on", "effort", "High", null],
+  ["a mode pick during a run, which Switch now cannot move", "mode", "Plan", RUNNING],
+])("%s closes the sheet", async (_, id, choice, turn) => {
+  const { store, session } = setup({ features: [LIVE_SWITCH_FEATURE], turn })
+  store.setState({ setOption: answering(OPTION_APPLIED) })
+  await renderToolbar(store, session)
+  await fireEvent.press(screen.getByTestId(`chip-${id}`))
+  await fireEvent.press(screen.getByRole("radio", { name: choice }))
+  expect(screen.queryByTestId(`sheet-${id}`)).toBeNull()
 })
 
 test.each([
