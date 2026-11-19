@@ -36,7 +36,7 @@ export default (): ExpoConfig => {
         monochromeImage: "./assets/android-icon-monochrome.png",
       },
       permissions: ["android.permission.POST_NOTIFICATIONS"],
-      blockedPermissions: ["android.permission.READ_EXTERNAL_STORAGE"],
+      blockedPermissions: ["android.permission.READ_EXTERNAL_STORAGE", "android.permission.SYSTEM_ALERT_WINDOW", "android.permission.VIBRATE"],
       predictiveBackGestureEnabled: true,
     },
     plugins: [
@@ -44,6 +44,7 @@ export default (): ExpoConfig => {
       ["expo-image-picker", { microphonePermission: false, cameraPermission: "Allow Caudra to take a photo to attach to your message." }],
       ["expo-secure-store", { configureAndroidBackup: false }],
       "./plugins/with-push-backup",
+      "./plugins/with-camera-storage-limit",
       "./plugins/with-share-intents",
       "./plugins/with-android-signing",
       ["./plugins/with-ios-push", { apsEnvironment: apnsEnvironment }],

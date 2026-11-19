@@ -29,6 +29,12 @@ Read the `expo` major version in `package.json` and check `https://docs.expo.dev
 - Typecheck with `bunx tsc --noEmit`.
 - Android allows cleartext HTTP to every host (`usesCleartextTraffic`). A network security config cannot narrow it to private, CGNAT or Tailscale ranges: its `domain` entries match host names literally, never address ranges. The pairing challenge, not the platform, keeps the token off hosts that only share an address with the server.
 
+## Android builds
+
+`make mobile-android` builds the x86_64 debug APK for Metro. For an arm64 phone, configure the dev signing key (see `keystore.properties.example`) and run `make mobile-android-arm64`. Install it with `adb install -r target/mobile/caudra-dev-arm64.apk`. The dev APK bundles the JavaScript and needs no Metro server. The build checks the APK's permissions, DEX classes and 16 KB page alignment.
+
+Only debug requests the overlay permission for React Native dev tools. Neither build requests storage read access. Both limit storage write access to Android 9 and earlier, where `expo-image-picker` requires it to take a photo for the composer.
+
 ## Android tests
 
 - `make mobile-android-test` runs the push and intents modules' JVM tests without a device.

@@ -80,6 +80,7 @@ help:
 		'  make mobile-android-test  Run the Android push and intents modules'"'"' JVM unit tests' \
 		'  make mobile-android-install  Install the debug APK on the device ANDROID_SERIAL names' \
 		'  make mobile-android-dev  Build the release-like dev APK, signed with the key keystore.properties names' \
+		'  make mobile-android-arm64  Build and check the release-like dev APK for an arm64 phone' \
 		'  make mobile-page-size-check  Check the native libraries of MOBILE_APK load on 16 KB pages' \
 		'  make mobile-e2e     Run the Maestro flows against a fresh server on the device ANDROID_SERIAL names' \
 		'  make ci             Run local application CI checks' \
@@ -246,7 +247,7 @@ MOBILE_DEV_APK := $(MOBILE_DIR)/android/app/build/outputs/apk/release/app-releas
 MOBILE_APK ?= $(MOBILE_DEBUG_APK)
 GOOGLE_PROPRIETARY_CLASSES := ^C .*[[:space:]](com\.google\.firebase|com\.google\.android\.gms)\.
 
-.PHONY: mobile-check mobile-android mobile-android-test mobile-android-dev mobile-apk-check mobile-page-size-check mobile-android-install mobile-e2e
+.PHONY: mobile-check mobile-android mobile-android-test mobile-android-dev mobile-android-arm64 mobile-apk-check mobile-release-permissions-check mobile-page-size-check mobile-android-install mobile-e2e
 mobile-check:
 	cd $(WEB_DIR) && $(BUN) install --frozen-lockfile
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run scripts/check-shared-deps.ts && $(BUN) run typecheck && $(BUN) test && $(BUN) run test:components
@@ -263,7 +264,15 @@ mobile-android-test:
 mobile-android-dev:
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=dev $(BUN) x expo prebuild --platform android --no-install
 	cd $(MOBILE_DIR)/android && APP_VARIANT=dev ANDROID_HOME=$(ANDROID_HOME) ./gradlew assembleRelease -PreactNativeArchitectures=$(MOBILE_ABIS)
-	$(MAKE) mobile-apk-check mobile-page-size-check MOBILE_APK=$(MOBILE_DEV_APK)
+	$(MAKE) mobile-apk-check mobile-page-size-check mobile-release-permissions-check MOBILE_APK=$(MOBILE_DEV_APK)
+
+mobile-android-arm64:
+	$(MAKE) mobile-android-dev MOBILE_ABIS=arm64-v8a
+	mkdir -p target/mobile
+	cp $(MOBILE_DEV_APK) target/mobile/caudra-dev-arm64.apk
+
+mobile-release-permissions-check:
+	@"$(ANDROID_HOME)/cmdline-tools/latest/bin/apkanalyzer" manifest print "$(MOBILE_APK)" | $(PYTHON) $(MOBILE_DIR)/scripts/check-release-permissions.py
 
 mobile-apk-check:
 	@test -f "$(MOBILE_APK)" || { echo "$(MOBILE_APK) is missing; build the APK first"; exit 1; }
