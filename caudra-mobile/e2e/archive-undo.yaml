@@ -1,8 +1,6 @@
 appId: ${APP_ID}
 ---
 # Swipes a session row left to archive it, then takes the archive back with Undo.
-- tapOn:
-    id: filter-all
 - extendedWaitUntil:
     visible:
       id: session-${SESSION_ID}

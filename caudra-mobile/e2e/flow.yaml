@@ -5,3 +5,12 @@ appId: ${APP_ID}
 - runFlow: controls.yaml
 - runFlow: permission.yaml
 - runFlow: push-tap.yaml
+- back
+- runFlow: archive-undo.yaml
+# The live flows start in the chat push-tap.yaml opened.
+- tapOn:
+    id: session-${SESSION_ID}
+- extendedWaitUntil:
+    visible:
+      id: prompt
+    timeout: 30000

@@ -16,11 +16,12 @@ appId: ${APP_ID}
 - pressKey: Home
 - waitForAnimationToEnd
 - runScript: release.js
+# An expanded alert shows the reply under its body, in one text with it.
 - runFlow:
     file: notification-shade.yaml
     env:
-      SHADE_TEXT: "Finished its turn"
-- tapOn: "Finished its turn"
+      SHADE_TEXT: "Finished its turn.*"
+- tapOn: "Finished its turn.*"
 - extendedWaitUntil:
     visible: ${HOLD_DONE}
     timeout: 30000
