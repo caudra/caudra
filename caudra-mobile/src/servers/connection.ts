@@ -1,6 +1,7 @@
 import { router } from "expo-router"
 import { CryptoDigestAlgorithm, digest, getRandomBytes } from "expo-crypto"
 import { fetch as nativeFetch } from "expo/fetch"
+import * as expoNetwork from "expo-network"
 import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { openAcpSocket, socketUrl, type AcpSocket } from "@/acp/socket"
@@ -19,6 +20,7 @@ import type { OpenNodeTerminalSocket } from "@/store/terminals"
 import { openTerminalSocket, terminalSocketUrl } from "@/terminal/link"
 import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddresses, probeOrder, type Address } from "~/servers/address"
 import { createGate } from "~/servers/gate"
+import { watchNetwork } from "~/servers/network-watch"
 import { parsePairingLink } from "~/servers/pairing-link"
 import type { ServerRecord } from "~/servers/registry"
 import { forgetWhenSignedOut } from "~/servers/forget-offline"
@@ -67,9 +69,9 @@ export interface ServerConnection {
   show: (sessionId: string, node: NodeId) => void
   /** Leaves `sessionId`'s chat, unless another one showed since. */
   leave: (sessionId: string) => void
-  /** Picks the address that answers, lets requests through, and connects again. */
+  /** Picks the address that answers, lets requests through, and connects again. Until `suspend`, a change of the phone's network does both again. */
   wake: () => Promise<void>
-  /** Holds every request and closes the server's sockets, for the app in the background. */
+  /** Holds every request and closes the server's sockets, for the app in the background, and stops watching the network. */
   suspend: () => void
   /** Signs this device out at the server where it can be reached, or once its pairing was cancelled, only at an address that already proved the paired server. */
   signOut: () => Promise<void>
@@ -127,6 +129,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   let cancelReprobe: (() => void) | null = null
   let reprobeMs = REPROBE_FIRST_MS
   let cancelSave: (() => void) | null = null
+  let stopWatching: (() => void) | null = null
   const gate = createGate()
   const sockets = new Set<AcpSocket>()
   /** Which origin handed out each ticket not used yet, and in which trust generation, so its socket opens there while that generation lasts. */
@@ -407,6 +410,43 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     if (store.getState().connection === "online") store.getState().resume()
   }
 
+  async function resume() {
+    awake = true
+    await pick()
+    if (!awake || cancelled()) return
+    gate.open()
+    const state = store.getState()
+    if (!started) {
+      started = true
+      await state.connect(null)
+      state.watch()
+    } else {
+      const wasOnline = state.connection === "online"
+      state.followEvents()
+      await state.refresh()
+      if (wasOnline && store.getState().connection === "online") store.getState().resume()
+    }
+    if (store.getState().connection === "unreachable") reprobe()
+    await learnAddresses()
+  }
+
+  function pause() {
+    saveCopy()
+    awake = false
+    invalidate()
+    stopReprobing()
+    gate.close()
+    store.getState().stopEvents()
+    for (const socket of sockets) socket.close()
+  }
+
+  /** A server proved on the network the phone just left proves nothing on this one, so the app checks again as it does after waking. */
+  function networkChanged() {
+    if (!awake) return
+    pause()
+    void resume()
+  }
+
   /** Where a sign-out goes: the address that proves itself, or once the pairing was cancelled, only one that proved itself already, without probing. With none, the app forgets the device and leaves it listed on the server. */
   async function signOutVia(): Promise<Fetch | null> {
     if (!cancelled()) {
@@ -439,32 +479,13 @@ export function createConnection(server: ServerRecord, { storage, notify, change
       if (routed === sessionId) routeTo(null)
     },
     wake: async () => {
-      awake = true
-      await pick()
-      if (!awake || cancelled()) return
-      gate.open()
-      const state = store.getState()
-      if (!started) {
-        started = true
-        await state.connect(null)
-        state.watch()
-      } else {
-        const wasOnline = state.connection === "online"
-        state.followEvents()
-        await state.refresh()
-        if (wasOnline && store.getState().connection === "online") store.getState().resume()
-      }
-      if (store.getState().connection === "unreachable") reprobe()
-      await learnAddresses()
+      stopWatching ??= watchNetwork(expoNetwork, networkChanged)
+      await resume()
     },
     suspend: () => {
-      saveCopy()
-      awake = false
-      invalidate()
-      stopReprobing()
-      gate.close()
-      store.getState().stopEvents()
-      for (const socket of sockets) socket.close()
+      stopWatching?.()
+      stopWatching = null
+      pause()
     },
     signOut: async () => {
       const send = await signOutVia()

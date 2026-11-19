@@ -14,6 +14,9 @@ const TOKEN = "device-token"
 const DEVICES_PATH = "/api/devices"
 const SERVER: ServerRecord = { id: "server", name: "home", addresses: [{ kind: "direct", url: HOME_LAN }], lastWorking: HOME_LAN }
 const OK = 200
+const WIFI = "WIFI"
+const CELLULAR = "CELLULAR"
+const PHONE_IP = "192.168.1.30"
 
 const sha256: Sha256 = async (data) => new Uint8Array(await crypto.subtle.digest("SHA-256", data))
 
@@ -28,8 +31,18 @@ jest.mock("expo-crypto", () => ({
   getRandomBytes: (bytes: number) => crypto.getRandomValues(new Uint8Array(bytes)),
 }))
 jest.mock("expo-router", () => ({ router: { navigate: jest.fn() } }))
+type MockNetworkState = { type: string; isConnected: boolean }
+const mockNetwork = new Set<(state: MockNetworkState) => void>()
+jest.mock("expo-network", () => ({
+  addNetworkStateListener: (listener: (state: MockNetworkState) => void) => {
+    mockNetwork.add(listener)
+    return { remove: () => void mockNetwork.delete(listener) }
+  },
+  getNetworkStateAsync: async () => ({ type: WIFI, isConnected: true }),
+  getIpAddressAsync: async () => PHONE_IP,
+}))
 
-/** The paired server at `HOME_LAN`: it proves `VECTOR`, and answers each challenge only once the test lets it. */
+/** The paired server at `HOME_LAN`: it proves `VECTOR`, lists no devices, answers each challenge only once the test lets it, and nothing else. */
 function homeServer() {
   const sent: Sent[] = []
   const held: Answer[] = []
@@ -37,7 +50,8 @@ function homeServer() {
   mockFetch.mockImplementation(async (url, init) => {
     sent.push({ url, init })
     const { pathname } = new URL(url)
-    if (pathname !== CHALLENGE_PATH) return Response.json([], { status: OK })
+    if (pathname === DEVICES_PATH) return Response.json([], { status: OK })
+    if (pathname !== CHALLENGE_PATH) return new Promise<Response>(() => undefined)
     const { nonce } = JSON.parse(String(init.body)) as { nonce: string }
     const bytes = Uint8Array.from(atob(nonce.replaceAll("-", "+").replaceAll("_", "/") + "="), (char) => char.charCodeAt(0))
     const proof = await expectedProof(sha256, VECTOR, new Headers(init.headers).get("Origin")!, bytes)
@@ -51,7 +65,8 @@ function homeServer() {
     if (next === undefined) answered += 1
     else next()
   }
-  return { sent, tokensSeen, answer }
+  const challenges = () => sent.filter(({ url }) => new URL(url).pathname === CHALLENGE_PATH).length
+  return { sent, tokensSeen, answer, challenges }
 }
 
 function memoryStorage(entries: Record<string, string>): TokenStorage {
@@ -76,6 +91,11 @@ function connect(pairingSignal?: AbortSignal) {
 /** Lets every settled promise run its callbacks. */
 async function settle() {
   for (let turn = 0; turn < 20; turn += 1) await Promise.resolve()
+}
+
+/** Lets timers and the platform's digests run until `ready` holds, a bounded number of turns. */
+async function until(ready: () => boolean) {
+  for (let turn = 0; turn < 50 && !ready(); turn += 1) await new Promise((resolve) => setTimeout(resolve, 0))
 }
 
 beforeEach(() => {
@@ -137,4 +157,32 @@ test("a cancelled pairing with no address proved forgets the device without send
   await connection.signOut()
 
   expect(mockFetch).not.toHaveBeenCalled()
+})
+
+test("a change of network forgets the proof at once, and the token waits until the address proves itself again", async () => {
+  const server = homeServer()
+  const connection = connect()
+  const proving = connection.request(DEVICES_PATH)
+  await settle()
+  server.answer()
+  await proving
+  void connection.wake()
+  await settle()
+  server.answer()
+  await until(() => connection.media.getState() !== null)
+  const tokensBefore = server.tokensSeen().length
+  const challengesBefore = server.challenges()
+  expect(connection.media.getState()?.origin).toBe(HOME_LAN)
+
+  for (const listener of mockNetwork) listener({ type: CELLULAR, isConnected: true })
+  const mediaAfter = connection.media.getState()
+  const listing = connection.request(DEVICES_PATH)
+  await until(() => server.challenges() > challengesBefore)
+
+  expect([mediaAfter, server.challenges(), server.tokensSeen().length]).toEqual([null, challengesBefore + 1, tokensBefore])
+  server.answer()
+  await listing
+  expect(server.tokensSeen().slice(tokensBefore)).toContain(DEVICES_PATH)
+  connection.suspend()
+  expect(mockNetwork.size).toBe(0)
 })
