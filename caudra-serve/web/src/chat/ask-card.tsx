@@ -10,7 +10,7 @@ import { QuestionCard } from "#web/chat/question-card"
 import { BoundedText } from "#web/chat/show-more"
 import { Diff, ToolContent } from "#web/chat/tool-content"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
-import { commandOf } from "@/chat/tools/model"
+import { commandOf, inputDiff } from "@/chat/tools/model"
 import type { Ask } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "#web/components/ui/card"
@@ -20,20 +20,6 @@ import { rejects, shownOptions, UNTITLED_ASK, type Answer, type PermissionAsk } 
 type FormAsk = Extract<Ask, { kind: "form" }>
 
 const INPUT_LABEL = "Input"
-
-/** The file a file tool would write and what it would put there, from its
- * input: an edit's replaced and replacing text, or a whole new file. */
-export function inputDiff(rawInput: unknown): { path: string; oldText: string | null; newText: string } | null {
-  const input = typeof rawInput === "object" && rawInput !== null ? (rawInput as Record<string, unknown>) : null
-  const path = input?.filePath ?? input?.path
-  if (typeof path !== "string") {
-    return null
-  }
-  if (typeof input?.oldString === "string" && typeof input.newString === "string") {
-    return { path, oldText: input.oldString, newText: input.newString }
-  }
-  return typeof input?.content === "string" ? { path, oldText: null, newText: input.content } : null
-}
 
 /** Everything the call would be run with, as a tree drawn only while open,
  * and open when nothing above shows it. */

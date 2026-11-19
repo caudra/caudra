@@ -16,8 +16,11 @@ import {
   TIP_NEXT,
   TIP_PUT_ASIDE,
 } from "@/chat/ask-words"
+import { clipLines, clipText, type Clipped } from "@/chat/budget"
 import { askingChild } from "@/chat/children/session"
+import { lineDiff, type DiffLine } from "@/chat/diff"
 import { isDeferred, type QuestionAsk } from "@/chat/question"
+import { commandOf, inputDiff } from "@/chat/tools/model"
 import type { Ask, RequestId } from "@/chat/types"
 import { useApp } from "@/store"
 
@@ -27,7 +30,7 @@ export type PermissionAsk = Extract<Ask, { kind: "permission" }>
 export const UNTITLED_ASK = "Allow this tool call?"
 const REJECTS: ReadonlySet<PermissionOptionKind> = new Set(["reject_once", "reject_always"])
 const UNSAFE_PREVIEW = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
-const REVIEW_CHARS = 32_768
+const UNSAFE_BLOCK = /[\0-\x08\x0b-\x1f\x7f-\x9f\p{Cf}\p{Zl}\p{Zp}]/u
 const ACCESS = new Set(["read", "list", "write", "execute", "search", "connect"])
 const TARGET_KIND = new Set(["file", "directory", "url", "command", "query"])
 
@@ -44,7 +47,53 @@ function targetRow(value: unknown): string | null {
   return `${row.access} ${row.kind}: ${row.target}${row.attributes ? ` ${JSON.stringify(row.attributes)}` : ""}`
 }
 
-/** Everything a text-only permission sheet must show before offering a grant. */
+/** Whether `text` reads as it is in a block that keeps its line breaks and tabs. */
+function safeBlock(text: string): boolean {
+  return !UNSAFE_BLOCK.test(text)
+}
+
+function uncut(clipped: { hidden: number; uncounted: boolean } | null): boolean {
+  return clipped === null || (clipped.hidden === 0 && !clipped.uncounted)
+}
+
+/** What the call would do, in the form a small screen shows best: a shell
+ * command with its working directory, or the change a file tool would make. */
+export type PermissionAction =
+  | { kind: "command"; command: Clipped<string>; workdir: string | null }
+  | { kind: "diff"; path: string; wholeFile: boolean; lines: Clipped<DiffLine[]> }
+
+/** The action `input` names, and the keys of `input` it shows. */
+function actionOf(input: Record<string, unknown>): { action: PermissionAction; shown: string[] } | null {
+  const command = commandOf(input)
+  const workdir = typeof input.workdir === "string" && safePreview(input.workdir) ? input.workdir : null
+  if (command !== null && safeBlock(command) && (input.workdir === undefined || workdir !== null)) {
+    return { action: { kind: "command", command: clipText(command, 1), workdir }, shown: workdir === null ? ["command"] : ["command", "workdir"] }
+  }
+  const diff = inputDiff(input)
+  if (diff === null || !safePreview(diff.path) || !safeBlock(diff.newText) || !safeBlock(diff.oldText ?? "")) return null
+  const lines = clipLines(lineDiff(diff.oldText ?? "", diff.newText), 1)
+  return {
+    action: { kind: "diff", path: diff.path, wholeFile: diff.oldText === null, lines },
+    shown: [typeof input.filePath === "string" ? "filePath" : "path", ...(diff.oldText === null ? ["content"] : ["oldString", "newString"])],
+  }
+}
+
+/** The server's words about the call, its scopes and any cautions, or null
+ * when it sent something a text sheet cannot show. */
+function notesOf(content: PermissionAsk["toolCall"]["content"]): string | null {
+  const texts = (content ?? []).map((item) => (item.type === "content" && item.content.type === "text" && safeBlock(item.content.text) ? item.content.text : null))
+  return texts.every((text) => text !== null) ? texts.join("\n\n") : null
+}
+
+/** What a sheet that cut a block short says about the rest. */
+export function cutNote(hidden: number, uncounted: boolean): string {
+  if (uncounted) return hidden > 0 ? `And more than ${hidden} lines.` : "And more lines."
+  return `And ${hidden} more ${hidden === 1 ? "line" : "lines"}.`
+}
+
+/** Everything a permission sheet without the web's views must show before
+ * offering a grant, and whether it shows all of it: what the call does, the
+ * rest of its input, the targets it reaches, and the server's notes. */
 export function permissionReview({ toolCall, replaced, options }: PermissionAsk) {
   const meta = toolCall._meta?.caudra
   const rows = meta && typeof meta === "object" && "permissionTargets" in meta ? meta.permissionTargets : null
@@ -52,10 +101,26 @@ export function permissionReview({ toolCall, replaced, options }: PermissionAsk)
   const target = targets.length && targets.every(Boolean) ? targets.join("\n") : ""
   const tool = meta && typeof meta === "object" && "permissionTool" in meta ? meta.permissionTool : null
   const title = typeof tool === "string" && tool.trim() && safePreview(tool) && toolCall.title && safePreview(toolCall.title) ? `${tool}: ${toolCall.title}` : ""
-  const input = toolCall.rawInput
-  const operation = input && typeof input === "object" && !Array.isArray(input) && safePreview(input) ? JSON.stringify(input, null, 2) : ""
-  const faithful = !replaced && !!title && !!target && !!operation && target.length + operation.length + title.length <= REVIEW_CHARS && options.every((o) => safePreview(o.name))
-  return { faithful, title, target: target.slice(0, REVIEW_CHARS), operation: operation.slice(0, REVIEW_CHARS) }
+  const raw = toolCall.rawInput
+  const object = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null
+  const found = object && actionOf(object)
+  const rest = object && Object.fromEntries(Object.entries(object).filter(([key]) => !found?.shown.includes(key)))
+  const restShown = rest !== null && safePreview(rest)
+  const input = rest && restShown && Object.keys(rest).length > 0 ? clipText(JSON.stringify(rest, null, 2), 1) : null
+  const action = found?.action ?? null
+  const notes = notesOf(toolCall.content)
+  const clippedNotes = notes ? clipText(notes, 1) : null
+  const clippedTarget = clipText(target, 1)
+  const complete =
+    restShown &&
+    (action !== null || input !== null) &&
+    notes !== null &&
+    uncut(clippedTarget) &&
+    uncut(input) &&
+    uncut(clippedNotes) &&
+    uncut(action?.kind === "command" ? action.command : (action?.lines ?? null))
+  const faithful = !replaced && !!title && !!target && complete && options.every((o) => safePreview(o.name))
+  return { faithful, title, target: clippedTarget, action, input, notes: clippedNotes }
 }
 
 export function rejects(kind: PermissionOptionKind): boolean {

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { lineDiff, listing, type DiffLine } from "#web/chat/diff"
+import { lineDiff, listing, type DiffLine } from "@/chat/diff"
 
 const cases: [string, string, string, DiffLine[]][] = [
   ["a new file ending in a line break", "", "one\ntwo\n", [
