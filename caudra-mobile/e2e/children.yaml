@@ -1,0 +1,55 @@
+appId: ${APP_ID}
+---
+# Runs in the chat controls.yaml left idle: starts two children, guides the first from its conversation, and checks
+# that the guidance reached the first child alone. Each child streams its wait line, then holds its request until
+# release.js frees both.
+- tapOn:
+    id: prompt
+- setClipboard: ${CHILDREN_PROMPT}
+- pasteText
+- hideKeyboard
+- waitForAnimationToEnd
+- runFlow: send.yaml
+- extendedWaitUntil:
+    visible: "Conversation of ${CHILD_B_LABEL}"
+    timeout: 30000
+- tapOn: "Conversation of ${CHILD_B_LABEL}"
+- extendedWaitUntil:
+    visible: ${CHILD_B_WAIT}
+    timeout: 30000
+- tapOn:
+    id: back-to-main
+- tapOn: "Conversation of ${CHILD_A_LABEL}"
+- extendedWaitUntil:
+    visible: ${CHILD_A_WAIT}
+    timeout: 30000
+- assertNotVisible: ${CHILD_B_STARTED}
+- tapOn:
+    id: guide-input
+- setClipboard: ${CHILD_GUIDE}
+- pasteText
+# No hideKeyboard: on Android it presses Back, which closes the conversation.
+- tapOn:
+    id: guide-send
+- extendedWaitUntil:
+    visible: ${GUIDANCE_SENT}
+    timeout: 30000
+- runScript:
+    file: release.js
+    env:
+      RELEASE_COUNT: 2
+- extendedWaitUntil:
+    visible: ${CHILD_GUIDED_REPLY}
+    timeout: 30000
+- tapOn:
+    id: back-to-main
+- tapOn: "Conversation of ${CHILD_B_LABEL}"
+- extendedWaitUntil:
+    visible: ${CHILD_B_DONE}
+    timeout: 30000
+- assertNotVisible: ${CHILD_GUIDED_REPLY}
+- tapOn:
+    id: back-to-main
+- extendedWaitUntil:
+    visible: ${CHILDREN_REPLY}
+    timeout: 30000

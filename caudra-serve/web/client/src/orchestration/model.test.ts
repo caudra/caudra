@@ -16,6 +16,9 @@ import {
   guideTransition,
   lineage,
   MAX_GUIDANCE_BYTES,
+  nextDelivery,
+  stopTaskText,
+  type Delivery,
   selectsTask,
   selectsWorkflow,
   taskAgent,
@@ -191,4 +194,23 @@ describe("a Tasks panel link", () => {
   ] as const)("selects the workflow from %s: %p", (selection, selects) => {
     expect(selectsWorkflow(run, selection)).toBe(selects)
   })
+})
+
+test.each<[Delivery, number, Delivery]>([
+  ["sent", 0, "sent"],
+  ["sent", 1, "waiting"],
+  ["waiting", 2, "waiting"],
+  ["waiting", 0, "taken"],
+  ["taken", 1, "taken"],
+])("guidance %s with %d waiting becomes %s", (delivery, waiting, next) => {
+  expect(nextDelivery(delivery, waiting)).toBe(next)
+})
+
+test.each<["shell" | "agent", string, boolean, string]>([
+  ["shell", "running", false, "Stop task"],
+  ["shell", "running", true, "Stopping…"],
+  ["agent", "running", false, "Cancel subagent"],
+  ["agent", "cancelling", false, "Cancelling…"],
+])("a %s task that is %s says how it stops", (kind, state, busy, text) => {
+  expect(stopTaskText({ kind, state }, busy)).toBe(text)
 })

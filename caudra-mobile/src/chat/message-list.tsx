@@ -3,7 +3,7 @@ import { View } from "react-native"
 
 import { ConversationRunning } from "@/chat/streaming"
 import type { TimelineRow } from "@/chat/timeline"
-import { TranscriptContext, useRows, useSessionTranscript } from "@/chat/transcript"
+import { TranscriptContext, useRows, useSessionTranscript, type TranscriptSource } from "@/chat/transcript"
 import { TimelineItem } from "~/chat/rows"
 
 const ESTIMATED_ROW_PX = 64
@@ -21,10 +21,11 @@ function renderRow({ item }: { item: TimelineRow }) {
   )
 }
 
-/** The conversation of `sessionId`, which stays at its end while it grows
- * unless the reader scrolled away from it. */
-export function MessageList({ sessionId, running }: { sessionId: string; running: boolean }) {
-  const transcript = useSessionTranscript(sessionId)
+/** The conversation of `sessionId`, or `source` where given, which stays at
+ * its end while it grows unless the reader scrolled away from it. */
+export function MessageList({ sessionId, running, source }: { sessionId: string; running: boolean; source?: TranscriptSource }) {
+  const own = useSessionTranscript(sessionId)
+  const transcript = source ?? own
   const rows = useRows(transcript)
   return (
     <TranscriptContext value={transcript}>

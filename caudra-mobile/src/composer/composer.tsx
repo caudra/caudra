@@ -16,6 +16,7 @@ import type { ListedSession } from "@/sessions/api"
 import { controlsOf, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
 import { ClosedNote, HeldNote } from "~/composer/held-note"
 import { HeldPrompts } from "~/composer/held-prompts"
+import { PromptQueue } from "~/composer/queue"
 import { PICK_SOURCES, pickAttachment, type PickSource } from "~/composer/pick-attachment"
 import { ComposerToolbar } from "~/composer/toolbar"
 import { nativeNotifier } from "~/servers/notifier"
@@ -27,7 +28,6 @@ const PROMPT_PLACEHOLDER = "Ask Caudra"
 const DEFER_PLACEHOLDER = "Add a follow-up. Next waits for this run, Guide joins it."
 const STOP_LABEL = "Stop"
 const MAX_INPUT_LINES_CLASS = "max-h-40"
-const NO_QUEUE_LANE = "held"
 const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
 const SOURCE_ICONS: Record<PickSource, LucideIcon> = { Camera: icons.camera, Photos: icons.photos, File: icons.attach }
@@ -49,22 +49,6 @@ function ComposerButton({ label, icon, hint, onPress, disabled, tone, testID }: 
       <Icon icon={icon} size="sm" className={foreground} />
       <Text className={`text-sm font-medium ${foreground}`}>{label}</Text>
     </Pressable>
-  )
-}
-
-/** The prompts that wait in the owner's queue, one line each. */
-function Waiting({ sessionId }: { sessionId: string }) {
-  const items = useApp((state) => controlsOf(state, sessionId).queue?.items)
-  const waiting = items?.filter((item) => item.lane !== NO_QUEUE_LANE) ?? []
-  if (waiting.length === 0) return null
-  return (
-    <View testID="queue" className="gap-0.5 px-1">
-      {waiting.map((item) => (
-        <Text key={item.id} numberOfLines={1} className="text-xs text-muted-foreground">
-          {item.summary}
-        </Text>
-      ))}
-    </View>
   )
 }
 
@@ -127,7 +111,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       {session.readiness === "held" && session.blockedBy !== null && <HeldNote session={session} holder={session.blockedBy} />}
       {session.readiness === "closed" && session.closedFor !== null && <ClosedNote sessionId={session.id} worktree={session.closedFor} />}
       <HeldPrompts sessionId={session.id} />
-      <Waiting sessionId={session.id} />
+      <PromptQueue sessionId={session.id} />
       {draft.attachments.length > 0 && (
         <ScrollView horizontal keyboardShouldPersistTaps="handled" className="grow-0">
           {draft.attachments.map((item) => (

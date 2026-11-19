@@ -124,6 +124,11 @@ function listed(row: Subagent, task: Task): Subagent {
   }
 }
 
+/** The row of a child only the task list names. */
+export function listedChild(task: Task): Subagent {
+  return listed({ id: task.task_id, label: task.label, state: "working", tokens: null, activity: null, error: null }, task)
+}
+
 /** The child after a move to the background was asked, confirmed, or answered without one.
  * Only a working child is asked to move. */
 function backgrounded(row: Subagent, standing: ChildBackground): Subagent {
@@ -327,7 +332,7 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
             continue
           }
           if (known === undefined) {
-            subagents = [...subagents, listed({ id: task.task_id, label: task.label, state: "working", tokens: null, activity: null, error: null }, task)]
+            subagents = [...subagents, listedChild(task)]
             if (tier === null) change(task.task_id, kept, () => compose(newConversation(task.task_id, null, task.call_id, true)))
             else place(task.task_id, callId, tier)
             continue

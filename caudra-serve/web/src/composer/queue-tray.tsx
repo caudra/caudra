@@ -39,6 +39,7 @@ import {
   attachmentText,
   barredByCompact,
   dropTarget,
+  laneMove,
   moveOf,
   MOVES_WAIT_TEXT,
   offersTogether,
@@ -115,10 +116,6 @@ function rowMeta(item: OwnerQueueItem, mode: QueueMode): string[] {
     waitsForWork(item, mode) ? WAITS_FOR_WORK_TEXT : null,
     attachmentText(item.attachments),
   ].filter((part): part is string => part !== null)
-}
-
-function laneMove(item: OwnerQueueItem, action: "guide" | "next"): QueueMove {
-  return { kind: "lane", id: item.id, admission: action === "guide" ? "steer" : "queue", from: item.lane }
 }
 
 function Notice({ text, dismiss }: { text: string; dismiss: () => void }) {

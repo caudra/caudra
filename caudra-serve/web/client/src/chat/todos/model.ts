@@ -22,6 +22,12 @@ export const SHOW_TODOS = "Show todos"
 export const TOGGLE_TODOS = "Show or hide the todo list"
 export const TASK_LABEL = "Task:"
 export const TODO_TOOL = "todo_write"
+export const TODO_STATUS_LABELS: Record<TodoStatus, string> = {
+  completed: "Done",
+  in_progress: "In progress",
+  pending: "To do",
+  cancelled: "Cancelled",
+}
 const TODOS_TARGET = "todos"
 const SEPARATOR = " · "
 

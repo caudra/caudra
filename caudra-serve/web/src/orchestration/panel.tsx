@@ -22,19 +22,26 @@ import {
   GUIDE_FEATURE,
   IN_BACKGROUND_FACT,
   LIST_FEATURE,
+  LOADING_TASKS,
+  NO_TASKS,
+  READ_ONLY_TASKS,
+  REFRESH_TASKS,
+  TASKS_LABEL,
   TRANSCRIPT_FEATURE,
   TRANSCRIPT_TAIL_FEATURE,
   agentBudget,
   elapsed,
+  flattened,
   isTerminal,
   lineage,
   selectsTask,
   selectsWorkflow,
+  stateText,
+  stopTaskText,
   taskState,
   taskAgent,
   workflowSelection,
   type Task,
-  type TaskNode,
   type Workflow
 } from "@/orchestration/model"
 import { Transcript } from "./transcript"
@@ -50,22 +57,10 @@ const TASKS_PANEL = "tasks"
 const TASK_REFUSAL =
   "This server does not support the Tasks panel. Update Caudra on the server to use it."
 
-function flattened(nodes: TaskNode[]): { node: TaskNode; depth: number }[] {
-  const pending = nodes.map((node) => ({ node, depth: 0 })).reverse()
-  const rows: { node: TaskNode; depth: number }[] = []
-  while (pending.length) {
-    const row = pending.pop()!
-    rows.push(row)
-    for (const node of [...row.node.children].reverse())
-      pending.push({ node, depth: row.depth + 1 })
-  }
-  return rows
-}
-
 function StateBadge({ state }: { state: string }) {
   return (
     <Badge variant={["failed", "error"].includes(state) ? "destructive" : "secondary"}>
-      {state === "cancelling" ? "Cancelling" : state}
+      {stateText(state)}
     </Badge>
   )
 }
@@ -104,13 +99,7 @@ function StopTask({
             })
         }}
       >
-        {busy || task.state === "cancelling"
-          ? task.kind === "shell"
-            ? "Stopping…"
-            : "Cancelling…"
-          : task.kind === "shell"
-            ? "Stop task"
-            : "Cancel subagent"}
+        {stopTaskText(task, busy)}
       </Button>
       {task.kind === "agent" && !task.background && !disabled && (
         <BackgroundChild sessionId={sessionId} subagentId={task.task_id} className="min-h-11 self-start" say={setError} />
@@ -280,9 +269,9 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="orchestration-panel">
       <header className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1">
-        <h2 className="text-sm font-medium">Tasks</h2>
+        <h2 className="text-sm font-medium">{TASKS_LABEL}</h2>
         <Button variant="ghost" size="sm" className="min-h-11" onClick={refresh}>
-          Refresh tasks
+          {REFRESH_TASKS}
         </Button>
       </header>
       <div
@@ -292,7 +281,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
       >
         {readOnly && (
           <p role="status" className="text-sm text-muted-foreground">
-            This session is read-only. You can inspect its tasks but not guide or stop them.
+            {READ_ONLY_TASKS}
           </p>
         )}
         {error && (
@@ -302,7 +291,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
         )}
         {!data && !error && (
           <p role="status" className="text-sm text-muted-foreground">
-            Loading tasks…
+            {LOADING_TASKS}
           </p>
         )}
         {search.task ? (
@@ -425,10 +414,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
               </p>
             )}
             {data && rows.length === 0 && (
-              <p className="text-sm text-muted-foreground">
-                No tasks yet. Subagents and background commands appear here when this session starts
-                them.
-              </p>
+              <p className="text-sm text-muted-foreground">{NO_TASKS}</p>
             )}
             <ol className="flex min-w-0 flex-col gap-2" aria-label="Task lineage">
               {rows.slice(0, shown).map(({ node, depth }) => {

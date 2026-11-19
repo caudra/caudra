@@ -1,36 +1,84 @@
 // Use the same glyph as the web for the same action.
+import ActivityIcon from "lucide-react-native/icons/activity"
 import ArchiveIcon from "lucide-react-native/icons/archive"
 import ArrowUpIcon from "lucide-react-native/icons/arrow-up"
+import BellIcon from "lucide-react-native/icons/bell"
+import BookMarkedIcon from "lucide-react-native/icons/book-bookmark"
+import BookOpenIcon from "lucide-react-native/icons/book-open"
 import BotIcon from "lucide-react-native/icons/bot"
+import BracesIcon from "lucide-react-native/icons/braces"
 import BrainIcon from "lucide-react-native/icons/brain"
 import CameraIcon from "lucide-react-native/icons/camera"
 import CheckIcon from "lucide-react-native/icons/check"
+import ChevronLeftIcon from "lucide-react-native/icons/chevron-left"
+import ChevronRightIcon from "lucide-react-native/icons/chevron-right"
+import CircleAlertIcon from "lucide-react-native/icons/circle-alert"
+import CircleIcon from "lucide-react-native/icons/circle"
 import ClipboardListIcon from "lucide-react-native/icons/clipboard-list"
+import CornerDownLeftIcon from "lucide-react-native/icons/corner-down-left"
 import CpuIcon from "lucide-react-native/icons/cpu"
+import EllipsisVerticalIcon from "lucide-react-native/icons/ellipsis-vertical"
+import ExternalLinkIcon from "lucide-react-native/icons/external-link"
 import FileDiffIcon from "lucide-react-native/icons/file-diff"
+import FilePenIcon from "lucide-react-native/icons/file-pen"
+import FilePlusIcon from "lucide-react-native/icons/file-plus"
+import FileTextIcon from "lucide-react-native/icons/file-text"
+import FlagIcon from "lucide-react-native/icons/flag"
+import FolderSearchIcon from "lucide-react-native/icons/folder-search"
 import GaugeIcon from "lucide-react-native/icons/gauge"
 import GitBranchIcon from "lucide-react-native/icons/git-branch"
+import GitForkIcon from "lucide-react-native/icons/git-fork"
+import GlobeIcon from "lucide-react-native/icons/globe"
 import HandIcon from "lucide-react-native/icons/hand"
+import HistoryIcon from "lucide-react-native/icons/rotate-ccw-clock"
 import ImageIcon from "lucide-react-native/icons/image"
+import ImagePlusIcon from "lucide-react-native/icons/image-plus"
+import KeyRoundIcon from "lucide-react-native/icons/key-round"
+import LayersIcon from "lucide-react-native/icons/layers"
+import ListChecksIcon from "lucide-react-native/icons/list-checks"
 import ListOrderedIcon from "lucide-react-native/icons/list-ordered"
+import ListTodoIcon from "lucide-react-native/icons/list-todo"
+import ListTreeIcon from "lucide-react-native/icons/list-tree"
+import LoaderCircleIcon from "lucide-react-native/icons/loader-circle"
+import LocateIcon from "lucide-react-native/icons/locate"
 import MessageCircleQuestionIcon from "lucide-react-native/icons/message-circle-question-mark"
 import MessageSquareIcon from "lucide-react-native/icons/message-square"
 import MessageSquarePlusIcon from "lucide-react-native/icons/message-square-plus"
 import MonitorIcon from "lucide-react-native/icons/monitor"
+import NotebookPenIcon from "lucide-react-native/icons/notebook-pen"
 import PaperclipIcon from "lucide-react-native/icons/paperclip"
+import PencilIcon from "lucide-react-native/icons/pencil"
 import PinIcon from "lucide-react-native/icons/pin"
+import PinOffIcon from "lucide-react-native/icons/pin-off"
+import PlugIcon from "lucide-react-native/icons/plug"
+import PlusIcon from "lucide-react-native/icons/plus"
+import RefreshCwIcon from "lucide-react-native/icons/refresh-cw"
+import RepeatIcon from "lucide-react-native/icons/repeat"
+import RotateCcwIcon from "lucide-react-native/icons/rotate-ccw"
+import ScrollTextIcon from "lucide-react-native/icons/scroll-text"
 import SearchIcon from "lucide-react-native/icons/search"
+import SendIcon from "lucide-react-native/icons/send"
 import SettingsIcon from "lucide-react-native/icons/settings"
-import SquareIcon from "lucide-react-native/icons/square"
+import ShieldAlertIcon from "lucide-react-native/icons/shield-alert"
+import SigmaIcon from "lucide-react-native/icons/sigma"
+import SlidersHorizontalIcon from "lucide-react-native/icons/sliders-horizontal"
 import SquareCheckIcon from "lucide-react-native/icons/square-check"
 import SquareDotIcon from "lucide-react-native/icons/square-dot"
+import SquareIcon from "lucide-react-native/icons/square"
 import SquareTerminalIcon from "lucide-react-native/icons/square-terminal"
 import SquareXIcon from "lucide-react-native/icons/square-x"
 import TargetIcon from "lucide-react-native/icons/target"
+import TextSearchIcon from "lucide-react-native/icons/text-search"
+import Undo2Icon from "lucide-react-native/icons/undo-2"
+import UsersIcon from "lucide-react-native/icons/users"
+import WaypointsIcon from "lucide-react-native/icons/waypoints"
+import WorkflowIcon from "lucide-react-native/icons/workflow"
 import WrenchIcon from "lucide-react-native/icons/wrench"
 import XIcon from "lucide-react-native/icons/x"
 
 import type { TodoStatus } from "@/chat/todos/model"
+import type { ToolEntry } from "@/chat/tools/registry"
+import type { Attention } from "@/sessions/organization"
 import type { LucideIcon } from "lucide-react-native"
 
 export const icons = {
@@ -47,6 +95,27 @@ export const icons = {
   diff: FileDiffIcon,
   terminal: SquareTerminalIcon,
   follow: PinIcon,
+  unfollow: PinOffIcon,
+  controls: SlidersHorizontalIcon,
+  menu: EllipsisVerticalIcon,
+  background: ListTreeIcon,
+  todos: ListChecksIcon,
+  edit: PencilIcon,
+  rename: PencilIcon,
+  retry: RotateCcwIcon,
+  fork: GitForkIcon,
+  revert: Undo2Icon,
+  workflow: WorkflowIcon,
+  automation: RepeatIcon,
+  add: PlusIcon,
+  refresh: RefreshCwIcon,
+  sendTest: SendIcon,
+  external: ExternalLinkIcon,
+  notifications: BellIcon,
+  previous: ChevronLeftIcon,
+  forward: ChevronRightIcon,
+  note: NotebookPenIcon,
+  permission: HandIcon,
   model: CpuIcon,
   effort: BrainIcon,
   plan: ClipboardListIcon,
@@ -71,4 +140,50 @@ export const icons = {
     completed: SquareCheckIcon,
     cancelled: SquareXIcon,
   } satisfies Record<TodoStatus, LucideIcon>,
+  attention: {
+    approval: ShieldAlertIcon,
+    input: MessageCircleQuestionIcon,
+    plan: ClipboardListIcon,
+    failed: CircleAlertIcon,
+    working: LoaderCircleIcon,
+    unseen: CircleIcon,
+  } satisfies Record<Attention, LucideIcon>,
 } as const
+
+/** The glyph of each tool row, by the name the shared tool registry gives it. */
+export const toolIcons = {
+  ActivityIcon,
+  BookMarkedIcon,
+  BookOpenIcon,
+  BotIcon,
+  BracesIcon,
+  CornerDownLeftIcon,
+  CpuIcon,
+  FileDiffIcon,
+  FilePenIcon,
+  FilePlusIcon,
+  FileTextIcon,
+  FlagIcon,
+  FolderSearchIcon,
+  GlobeIcon,
+  HistoryIcon,
+  ImageIcon,
+  ImagePlusIcon,
+  KeyRoundIcon,
+  LayersIcon,
+  ListTodoIcon,
+  ListTreeIcon,
+  LocateIcon,
+  MessageCircleQuestionIcon,
+  PlugIcon,
+  RepeatIcon,
+  ScrollTextIcon,
+  SearchIcon,
+  SigmaIcon,
+  SquareTerminalIcon,
+  TextSearchIcon,
+  UsersIcon,
+  WaypointsIcon,
+  WorkflowIcon,
+  WrenchIcon,
+} satisfies Record<ToolEntry["icon"], LucideIcon>

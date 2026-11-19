@@ -4,6 +4,7 @@ import { Text } from "react-native"
 import type { PermissionOption } from "@agentclientprotocol/sdk"
 import { permissionReview, type Answer, type PermissionAsk } from "@/headless/asks"
 import { Buttons, ErrorText, SheetButton } from "~/asks/controls"
+import { icons } from "~/ui/icons"
 
 export function PermissionCard({ ask, answer, asker }: { ask: PermissionAsk; answer: Answer; asker: string }) {
   const [confirm, setConfirm] = useState<{ ask: PermissionAsk; option: PermissionOption } | null>(null)
@@ -21,8 +22,8 @@ export function PermissionCard({ ask, answer, asker }: { ask: PermissionAsk; ans
       <Text className="text-sm text-muted-foreground">{faithful ? "This decision applies to this call only." : "Review on the computer to allow this call."}</Text>
       <ErrorText text={ask.policyDenied} />
       <Buttons>
-        {faithful && once && <SheetButton testID="permission-allow_once" tone="primary" label="Allow once" onPress={() => select(once)} />}
-        <SheetButton testID="permission-reject_once" label="Deny" onPress={() => deny ? select(deny) : answer(ask.requestId, { outcome: { outcome: "cancelled" } })} />
+        {faithful && once && <SheetButton testID="permission-allow_once" tone="primary" icon={icons.approve} label="Allow once" onPress={() => select(once)} />}
+        <SheetButton testID="permission-reject_once" icon={icons.deny} label="Deny" onPress={() => deny ? select(deny) : answer(ask.requestId, { outcome: { outcome: "cancelled" } })} />
       </Buttons>
       {faithful && lasting.length > 0 && <>
         <Text className="text-sm text-muted-foreground">Remember a decision</Text>

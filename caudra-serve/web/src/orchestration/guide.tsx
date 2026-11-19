@@ -7,7 +7,7 @@ import { Textarea } from "#web/components/ui/textarea"
 import { controlsOf, returnedOf, useApp } from "@/store"
 import { errorMessage } from "@/lib/error-message"
 import { GuidanceTray } from "./guidance-tray"
-import { GUIDANCE_SENT, GUIDE_FIELD, REPLACE, REPLACE_CURRENT, SEND_GUIDANCE, guidanceReason, guideTransition, type GuideTarget } from "@/orchestration/model"
+import { CONFIRM_REPLACE, GUIDANCE_SENT, GUIDE_FIELD, GUIDE_HINT, GUIDE_PLACEHOLDER, KEEP_TURN, REPLACE, REPLACE_CURRENT, REPLACEMENT_ACCEPTED, SEND_GUIDANCE, SENDING_GUIDANCE, guidanceReason, guideTransition, type GuideTarget } from "@/orchestration/model"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 
 export function Guide({
@@ -80,7 +80,7 @@ export function Guide({
         value={text}
         disabled={unavailable || busy || state.kind === "confirming"}
         className={compact ? "min-h-11 text-base md:text-sm" : "min-h-24 text-base"}
-        placeholder="What should this subagent do next?"
+        placeholder={GUIDE_PLACEHOLDER}
         onChange={(event) => {
           setText(event.target.value)
           setRestored(false)
@@ -95,8 +95,7 @@ export function Guide({
       />
       {(reason || !compact) && (
         <p className="text-xs text-muted-foreground">
-          {reason ??
-            "Send guidance queues your message for the next step. Replace stops the current turn and starts a new one with your message."}
+          {reason ?? GUIDE_HINT}
         </p>
       )}
       {state.kind === "confirming" ? (
@@ -105,9 +104,7 @@ export function Guide({
           role="group"
           aria-label="Confirm replacement"
         >
-          <p className="text-sm">
-            Stop this subagent's current turn and replace it? This cannot undo work already done.
-          </p>
+          <p className="text-sm">{CONFIRM_REPLACE}</p>
           <div className="flex flex-wrap gap-2">
             <Button
               className="min-h-11"
@@ -126,7 +123,7 @@ export function Guide({
               variant="outline"
               onClick={() => dispatch({ type: "cancel" })}
             >
-              Keep current turn
+              {KEEP_TURN}
             </Button>
           </div>
         </div>
@@ -137,7 +134,7 @@ export function Guide({
             disabled={unavailable || busy || !text.trim()}
             onClick={() => submit(false)}
           >
-            {busy ? "Sending…" : SEND_GUIDANCE}
+            {busy ? SENDING_GUIDANCE : SEND_GUIDANCE}
           </Button>
           <Button
             className="min-h-11"
@@ -166,7 +163,7 @@ export function Guide({
         <p role="status" className="text-sm">
           {state.guidance === "queued"
             ? GUIDANCE_SENT
-            : "Replacement accepted."}
+            : REPLACEMENT_ACCEPTED}
         </p>
       )}
     </section>

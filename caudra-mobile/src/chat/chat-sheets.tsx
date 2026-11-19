@@ -1,0 +1,28 @@
+import { todosOf } from "@/chat/todos/model"
+import { chatOpenFor, useApp } from "@/store"
+import { BackgroundSheet } from "~/chat/background-sheet"
+import { ChildSheet } from "~/chat/child-sheet"
+import { PromptSheet } from "~/chat/prompt-sheet"
+import { SessionControlsSheet } from "~/chat/session-controls"
+import type { ChatSheet } from "~/chat/sheets"
+import { TodoSheet } from "~/chat/todo-sheet"
+
+/** The one sheet open over the chat of `sessionId`, if any. */
+export function ChatSheets({ sessionId, sheet, open, close }: { sessionId: string; sheet: ChatSheet | null; open: (sheet: ChatSheet) => void; close: () => void }) {
+  const session = useApp((state) => state.sessions[sessionId])
+  const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
+  switch (sheet?.kind) {
+    case "controls":
+      return <SessionControlsSheet sessionId={sessionId} open={open} onClose={close} />
+    case "background":
+      return <BackgroundSheet sessionId={sessionId} open={open} onClose={close} />
+    case "todos":
+      return <TodoSheet items={todosOf(session, null)} task={null} onClose={close} />
+    case "child":
+      return <ChildSheet key={sheet.subagentId} sessionId={sessionId} subagentId={sheet.subagentId} task={sheet.task} ready={ready} onClose={close} />
+    case "prompt":
+      return <PromptSheet sessionId={sessionId} promptKey={sheet.key} onClose={close} />
+    default:
+      return null
+  }
+}

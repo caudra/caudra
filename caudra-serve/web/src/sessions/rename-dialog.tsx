@@ -2,7 +2,7 @@ import { lazy, Suspense, useContext, useEffect } from "react"
 
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
-import { RENAME_SESSION } from "#web/lib/menu-labels"
+import { RENAME_SESSION } from "@/sessions/rename"
 import type { ListedSession } from "@/sessions/api"
 import { StoreContext, useApp } from "@/store"
 

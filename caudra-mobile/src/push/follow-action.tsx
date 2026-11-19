@@ -6,6 +6,7 @@ import { errorMessage } from "@/lib/error-message"
 import { followKey, TOO_MANY_TEXT, tooManyFollows, type Live } from "~/push/live"
 import { usePush } from "~/push/provider"
 import { nativeNotifier } from "~/servers/notifier"
+import { icons } from "~/ui/icons"
 import { HeaderAction } from "~/workbench/header-action"
 
 export const FOLLOW = "Follow"
@@ -26,7 +27,7 @@ function Toggle({ live, node, session, tint }: { live: Live; node: string; sessi
     }
   }
 
-  return <HeaderAction testID="chat-follow" label={followed ? UNPIN : FOLLOW} tint={tint} disabled={busy} onPress={() => void toggle()} />
+  return <HeaderAction testID="chat-follow" label={followed ? UNPIN : FOLLOW} icon={followed ? icons.unfollow : icons.follow} tint={tint} disabled={busy} onPress={() => void toggle()} />
 }
 
 /** Pins the session's live progress card, or unpins it. Shown only where the phone has a card and this server sends push. */

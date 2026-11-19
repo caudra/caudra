@@ -1,14 +1,16 @@
 import type { LucideIcon } from "lucide-react-native"
-import { useState } from "react"
+import { useContext, useState } from "react"
 import { ScrollView, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native"
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg"
 import { useResolveClassNames } from "uniwind"
 
 import { AUTOPILOT_FEATURE, GOAL_FEATURE, GOAL_STATE_FEATURE, NO_GOAL_STATE, type QUEUED_MODES } from "@/acp/controls"
+import { panelTitle, progressText, todosOf } from "@/chat/todos/model"
 import type { ChatSession } from "@/chat/types"
 import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
 import { AUTOPILOT_LABEL, AUTOPILOT_STATES, choiceName, GOAL_LABEL, goalStatus, pendingMode, pendingModeText, pickerOptions, pursuedGoal, type SelectOption } from "@/controls/model"
 import { controlsOf, modelsOf, sessionFeatures, useApp } from "@/store"
+import { OpenSheet } from "~/chat/sheets"
 import { GoalSheet } from "~/composer/goal-sheet"
 import { OptionSheet } from "~/composer/option-sheet"
 import { IconButton } from "~/ui/icon-button"
@@ -55,13 +57,14 @@ function EdgeFade({ side }: { side: "start" | "end" }) {
 
 /** The session's settings, goal, autopilot and usage as a row of chips above
  * the message box, each shown only where the session offers it and opening a
- * sheet of its own. Without `settings`, as in a held or closed chat, only
- * usage shows. */
+ * sheet of its own, with the todo list's progress where it has one. Without
+ * `settings`, as in a held or closed chat, only todos and usage show. */
 export function ComposerToolbar({ session, ready, settings }: { session: ChatSession; ready: boolean; settings: boolean }) {
   const features = useApp((state) => sessionFeatures(state, session.id))
   const goalState = useApp((state) => controlsOf(state, session.id).goalState)
   const autopilotEvent = useApp((state) => controlsOf(state, session.id).runtime.autopilot)
   const catalog = useApp((state) => modelsOf(state, session.node, session.instance))
+  const openSheet = useContext(OpenSheet)
   const [open, setOpen] = useState<string | null>(null)
   const [width, setWidth] = useState(0)
   const [scrolled, setScrolled] = useState(0)
@@ -80,6 +83,7 @@ export function ComposerToolbar({ session, ready, settings }: { session: ChatSes
   const goalText = pursued ? `${pursued.condition} · ${goalStatus(pursued)}` : GOAL_LABEL
   const close = () => setOpen(null)
   const openOption = options.find((option) => option.id === open)
+  const todos = todosOf(session, null)
   const autopilotText = engaged === null ? AUTOPILOT_LABEL : `${AUTOPILOT_LABEL} ${engaged ? AUTOPILOT_STATES.on : AUTOPILOT_STATES.off}`
 
   return (
@@ -129,6 +133,9 @@ export function ComposerToolbar({ session, ready, settings }: { session: ChatSes
               disabled={!ready}
               onPress={() => setOpen(GOAL_SHEET)}
             />
+          )}
+          {todos.length > 0 && (
+            <IconButton testID="chip-todos" icon={icons.todos} label={panelTitle(todos, null)} chipLabel={label(progressText(todos))} onPress={() => openSheet({ kind: "todos" })} />
           )}
           <UsageChip sessionId={session.id} />
         </ScrollView>

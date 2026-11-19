@@ -31,6 +31,18 @@ export const GUIDANCE_SENT = "Guidance queued for the next step."
 export const SEND_GUIDANCE = "Send guidance"
 export const REPLACE = "Replace…"
 export const REPLACE_CURRENT = "Replace current turn"
+export const GUIDANCE_TAKEN = "The subagent took your guidance."
+export const GUIDE_PLACEHOLDER = "What should this subagent do next?"
+export const GUIDE_HINT = "Send guidance queues your message for the next step. Replace stops the current turn and starts a new one with your message."
+export const CONFIRM_REPLACE = "Stop this subagent's current turn and replace it? This cannot undo work already done."
+export const KEEP_TURN = "Keep current turn"
+export const REPLACEMENT_ACCEPTED = "Replacement accepted."
+export const SENDING_GUIDANCE = "Sending…"
+export const TASKS_LABEL = "Tasks"
+export const REFRESH_TASKS = "Refresh tasks"
+export const LOADING_TASKS = "Loading tasks…"
+export const NO_TASKS = "No tasks yet. Subagents and background commands appear here when this session starts them."
+export const READ_ONLY_TASKS = "This session is read-only. You can inspect its tasks but not guide or stop them."
 export const ACTIVE_STATES = new Set(["queued", "running"])
 const WORKFLOW_SELECTION = "workflow:"
 const INVOCATION_PREFIX = "inv"
@@ -83,6 +95,19 @@ export function lineage(tasks: readonly Task[]): TaskNode[] {
     }
   }
   return roots
+}
+
+/** The lineage's tasks in order, each parent before its children, with how deep each sits. */
+export function flattened(nodes: TaskNode[]): { node: TaskNode; depth: number }[] {
+  const pending = nodes.map((node) => ({ node, depth: 0 })).reverse()
+  const rows: { node: TaskNode; depth: number }[] = []
+  while (pending.length) {
+    const row = pending.pop()!
+    rows.push(row)
+    for (const node of [...row.node.children].reverse())
+      pending.push({ node, depth: row.depth + 1 })
+  }
+  return rows
 }
 
 /** What the Tasks panel's address selects to show `workflow`. */
@@ -188,6 +213,31 @@ export function agentBudget(workflow: Workflow) {
     percent: limit > 0 ? Math.min(100, (used / limit) * 100) : 0,
     remaining: Math.max(0, limit - used)
   }
+}
+
+/** Where guidance sent from here stands: sent, waiting in the task's list
+ * of guidance, or taken once that list held it and no longer does. */
+export type Delivery = "sent" | "waiting" | "taken"
+
+/** `delivery` once the task lists `waiting` pieces of guidance. */
+export function nextDelivery(delivery: Delivery, waiting: number): Delivery {
+  if (delivery === "taken") return delivery
+  if (waiting > 0) return "waiting"
+  return delivery === "waiting" ? "taken" : delivery
+}
+
+export const DELIVERY_TEXT: Record<Delivery, string> = { sent: GUIDANCE_SENT, waiting: GUIDANCE_SENT, taken: GUIDANCE_TAKEN }
+
+/** A task's state as its badge says it. */
+export function stateText(state: string): string {
+  return state === "cancelling" ? "Cancelling" : state
+}
+
+/** What the button that stops `task` says, while a stop is asked or not. */
+export function stopTaskText(task: Pick<Task, "kind" | "state">, busy: boolean): string {
+  const shell = task.kind === "shell"
+  if (busy || task.state === "cancelling") return shell ? "Stopping…" : "Cancelling…"
+  return shell ? "Stop task" : "Cancel subagent"
 }
 
 export function elapsed(task: Task, now = Date.now()): string {

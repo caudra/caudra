@@ -1,22 +1,31 @@
+import type { LucideIcon } from "lucide-react-native"
 import { createContext, memo, useContext, useState, type ReactNode } from "react"
 import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native"
 
 import { brief } from "@/chat/budget"
-import { CHILD_STATES } from "@/chat/children/words"
+import { delegatedAt } from "@/chat/children/session"
+import { childAsking, childStanding, DELEGATING_TOOL } from "@/chat/children/standing"
+import { CHILD_STATES, conversationLabel, OPEN_CONVERSATION } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
 import { useStreaming } from "@/chat/streaming"
 import type { TimelineRow } from "@/chat/timeline"
 import { headerOf, rowName, STATE_LABELS, type HeaderParts } from "@/chat/tools/model"
+import { toolEntry } from "@/chat/tools/registry"
 import { workSummary } from "@/chat/tools/summary"
 import { useItem, useMessageText, useShownItem, useTools, useTranscript } from "@/chat/transcript"
 import type { Ask, ChatItem, Execution, NoticeItem, RequestId, ToolCallState } from "@/chat/types"
 import { useClippedText } from "@/headless/clipped"
+import { taskWaiting, useApp } from "@/store"
 import { mediaKey, outputMedia, type MediaItem } from "@/media/model"
 import { Markdown } from "~/markdown/markdown"
 import { MONO } from "~/markdown/fonts"
 import { MediaView } from "~/chat/media"
 import { toolBodyText } from "@/chat/tools/text"
+import { PROMPT_ACTIONS } from "~/chat/prompt-sheet"
+import { OpenSheet, RowScopeContext } from "~/chat/sheets"
+import { Icon } from "~/ui/icon"
+import { icons, toolIcons } from "~/ui/icons"
 import { OpenFileAction } from "~/workbench/open-file-action"
 
 const STATE_GLYPHS: Record<Exclude<Execution, "running" | "cancelling">, string> = {
@@ -64,11 +73,25 @@ function MediaList({ items }: { items: readonly MediaItem[] }) {
 
 const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt: boolean }) {
   const media = useTranscript((transcript) => messageOf(transcript.entities[id])?.media) ?? NO_MEDIA
-  return (
-    <View testID={prompt ? "user-message" : "agent-message"} className={prompt ? "max-w-[90%] gap-2 self-end rounded-2xl bg-muted px-3 py-2" : "gap-2"}>
+  const open = useContext(OpenSheet)
+  const scope = useContext(RowScopeContext)
+  const body = (
+    <>
       <MessageText id={id} />
       <MediaList items={media} />
-    </View>
+    </>
+  )
+  if (!prompt) return <View testID="agent-message" className="gap-2">{body}</View>
+  return (
+    <Pressable
+      testID="user-message"
+      disabled={scope === null || scope.nested}
+      accessibilityHint={PROMPT_ACTIONS}
+      onLongPress={() => open({ kind: "prompt", key: id })}
+      className="max-w-[90%] gap-2 self-end rounded-2xl bg-muted px-3 py-2"
+    >
+      {body}
+    </Pressable>
   )
 })
 
@@ -118,10 +141,11 @@ function StateMark({ parts }: { parts: HeaderParts }) {
   return <Text className={`w-4 text-center text-sm ${parts.tone === null ? "text-muted-foreground" : TONE_CLASSES[parts.tone]}`}>{glyph}</Text>
 }
 
-function ToolLine({ parts }: { parts: HeaderParts }) {
+function ToolLine({ parts, icon }: { parts: HeaderParts; icon: LucideIcon }) {
   return (
     <View accessibilityLabel={`${rowName(parts)}, ${parts.state}`} className="min-w-0 flex-1 flex-row items-center gap-2">
       <StateMark parts={parts} />
+      <Icon icon={icon} size="sm" className="text-muted-foreground" />
       <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-foreground">
         <Text className="font-medium">{parts.verb}</Text>
         {parts.target !== "" && (
@@ -165,17 +189,52 @@ function settledMedia(call: ToolCallState): MediaItem[] {
   return output === undefined || "deferred" in output ? NO_MEDIA : outputMedia(output)
 }
 
+/** The child a delegating call started: how it stands, and the way into its conversation. */
+function Delegated({ callId, sessionId, callSessionId }: { callId: string; sessionId: string; callSessionId: string }) {
+  const open = useContext(OpenSheet)
+  const childId = useApp((state) => {
+    const session = state.sessions[sessionId]
+    return session === undefined ? undefined : delegatedAt(session, callSessionId, callId)
+  })
+  const subagent = useApp((state) => state.sessions[sessionId]?.subagents.find((row) => row.id === childId))
+  const asking = useApp((state) => childId !== undefined && childAsking(state.sessions[sessionId], childId))
+  const waiting = useApp((state) => (childId === undefined ? null : taskWaiting(state, sessionId, childId)))
+  if (childId === undefined) return null
+  const standing = childStanding(subagent, asking, waiting)
+  const label = subagent?.label || childId
+  return (
+    <Pressable
+      testID="open-child"
+      accessibilityRole="button"
+      accessibilityLabel={conversationLabel(label)}
+      accessibilityHint={OPEN_CONVERSATION}
+      onPress={() => open({ kind: "child", subagentId: childId })}
+      className="ml-5 min-h-11 flex-row items-center gap-2 rounded-md border border-border px-3"
+    >
+      <Icon icon={icons.subagent} size="sm" className="text-muted-foreground" />
+      <Text testID="child-standing" numberOfLines={1} className={`min-w-0 flex-1 text-sm ${standing.tone === null ? "text-muted-foreground" : TONE_CLASSES[standing.tone]}`}>
+        {standing.word}
+      </Text>
+      <Text className="text-sm text-primary">{OPEN_CONVERSATION}</Text>
+      <Icon icon={icons.forward} size="sm" className="text-primary" />
+    </Pressable>
+  )
+}
+
 const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   const item = useShownItem(id)
+  const scope = useContext(RowScopeContext)
   const [open, setOpen] = useState(false)
   if (item?.type !== "tool") return null
   const parts = headerOf(item.call)
+  const icon = toolIcons[toolEntry(item.call.structured?.card?.family, item.call.toolName).icon]
   return (
     <View testID="tool-row" className="gap-2">
-      <Fold line={<ToolLine parts={parts} />} open={open} toggle={() => setOpen(!open)}>
+      <Fold line={<ToolLine parts={parts} icon={icon} />} open={open} toggle={() => setOpen(!open)}>
         <ToolBody id={id} />
         <OpenFileAction call={item.call} />
       </Fold>
+      {scope !== null && item.call.toolName === DELEGATING_TOOL && <Delegated callId={item.id} sessionId={scope.sessionId} callSessionId={scope.callSessionId} />}
       <MediaList items={settledMedia(item.call)} />
     </View>
   )
@@ -240,17 +299,21 @@ function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?:
   )
 }
 
-function StatusLine({ label, state }: { label: string; state: string }) {
+function StatusLine({ label, state, icon, onPress, testID }: { label: string; state: string; icon: LucideIcon; onPress: () => void; testID: string }) {
   return (
-    <Text numberOfLines={1} className="text-sm text-muted-foreground">
-      <Text className="font-medium text-foreground">{label}</Text>
-      {`${TIME_SEPARATOR}${state}`}
-    </Text>
+    <Pressable testID={testID} accessibilityRole="button" onPress={onPress} className="min-h-8 flex-row items-center gap-2">
+      <Icon icon={icon} size="sm" className="text-muted-foreground" />
+      <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">
+        <Text className="font-medium text-foreground">{label}</Text>
+        {`${TIME_SEPARATOR}${state}`}
+      </Text>
+    </Pressable>
   )
 }
 
 const EventRow = memo(function EventRow({ id }: { id: string }) {
   const item = useItem(id)
+  const open = useContext(OpenSheet)
   switch (item?.type) {
     case "notice":
       return <NoticeRow item={item} />
@@ -259,9 +322,25 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
     case "ask":
       return <AskRow ask={item.ask} settled={item.settled} answer={item.answer} />
     case "subagent":
-      return <StatusLine label={item.subagent.label} state={item.subagent.activity ?? CHILD_STATES[item.subagent.state]} />
+      return (
+        <StatusLine
+          testID="subagent-row"
+          icon={icons.subagent}
+          label={item.subagent.label}
+          state={item.subagent.activity ?? CHILD_STATES[item.subagent.state]}
+          onPress={() => open({ kind: "child", subagentId: item.subagent.id })}
+        />
+      )
     case "task":
-      return <StatusLine label={item.task.command?.split("\n", 1)[0] ?? BACKGROUND_TASK} state={item.task.state ?? STATE_LABELS.running} />
+      return (
+        <StatusLine
+          testID="task-event-row"
+          icon={icons.shell}
+          label={item.task.command?.split("\n", 1)[0] ?? BACKGROUND_TASK}
+          state={item.task.state ?? STATE_LABELS.running}
+          onPress={() => open({ kind: "background" })}
+        />
+      )
     default:
       return null
   }

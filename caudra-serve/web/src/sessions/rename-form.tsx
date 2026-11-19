@@ -4,6 +4,7 @@ import { Button } from "#web/components/ui/button"
 import { DialogBody, DialogFooter, DialogForm } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
 import type { ListedSession } from "@/sessions/api"
+import { RENAME_FAILED, SAVE_LABEL, SESSION_RENAMED, SESSION_TITLE_LABEL } from "@/sessions/rename"
 import { useApp } from "@/store"
 
 /** Renames the focused session. Inside the title field it does nothing, so a question card never takes it. */
@@ -27,17 +28,17 @@ export default function RenameSession({
     event.preventDefault()
     if (!title.trim() || saving) return
     setSaving(true)
-    void change(session, { title: title.trim() }, "Session renamed")
+    void change(session, { title: title.trim() }, SESSION_RENAMED)
       .then(close)
       .catch((error) => {
-        setError(error instanceof Error ? error.message : "Could not rename the session")
+        setError(error instanceof Error ? error.message : RENAME_FAILED)
       })
       .finally(() => setSaving(false))
   }
   const fields = (
     <>
       <Input
-        aria-label="Session title"
+        aria-label={SESSION_TITLE_LABEL}
         autoFocus
         value={title}
         disabled={saving}
@@ -66,7 +67,7 @@ export default function RenameSession({
             Cancel
           </Button>
           <Button type="submit" disabled={saving || !title.trim()}>
-            Save
+            {SAVE_LABEL}
           </Button>
         </DialogFooter>
       </DialogForm>
@@ -76,7 +77,7 @@ export default function RenameSession({
       {fields}
       <div className="flex gap-1">
         <Button type="submit" size="sm" disabled={saving || !title.trim()}>
-          Save
+          {SAVE_LABEL}
         </Button>
         <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={close}>
           Cancel

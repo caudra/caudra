@@ -12,6 +12,8 @@ import { useServers } from "~/servers/provider"
 import type { ServerRecord } from "~/servers/registry"
 import { confirmSignOut, SIGN_OUT } from "~/servers/sign-out"
 import { SetupChecklist, useReached } from "~/servers/setup-checklist"
+import { Icon } from "~/ui/icon"
+import { icons } from "~/ui/icons"
 import { applePush, push } from "../../modules/push"
 
 const TITLE = "Settings"
@@ -100,7 +102,10 @@ function ServerSettings({ server }: { server: ServerRecord }) {
 
   return (
     <View className="gap-3 rounded-lg border border-border p-4">
-      <Text className="text-lg font-semibold text-foreground">{server.name}</Text>
+      <View className="flex-row items-center gap-2">
+        <Icon icon={icons.server} className="text-foreground" />
+        <Text className="text-lg font-semibold text-foreground">{server.name}</Text>
+      </View>
       <SetupChecklist reached={reached} allowed={allowed} accepted={last !== null} />
       <Text className="text-muted-foreground">{last ? `${LAST_ACCEPTED} ${new Date(last).toLocaleString()}. ${DELIVERY_WINDOW}` : DELIVERY_WINDOW}</Text>
       <View className="flex-row items-center justify-between gap-4">
@@ -109,12 +114,14 @@ function ServerSettings({ server }: { server: ServerRecord }) {
       </View>
       <Text className="text-muted-foreground">{!SUPPORTED ? NOT_SUPPORTED : !allowed && state.enabled ? STATUS.permission : state.detail ?? STATUS[state.status]}</Text>
       {SUPPORTED && state.enabled && state.status !== "on" && (
-        <Pressable testID={`push-retry-${server.id}`} disabled={busy} onPress={() => void enable(true)}>
+        <Pressable testID={`push-retry-${server.id}`} accessibilityRole="button" disabled={busy} onPress={() => void enable(true)} className="flex-row items-center gap-1.5">
+          <Icon icon={icons.refresh} size="sm" className="text-primary" />
           <Text className="text-primary">{TRY_AGAIN}</Text>
         </Pressable>
       )}
       {SUPPORTED && <>
-        <Pressable accessibilityRole="button" testID={`push-test-${server.id}`} disabled={!allowed || busy || !state.enabled} onPress={() => void sendTest()} className="rounded-md bg-primary p-3 disabled:opacity-50">
+        <Pressable accessibilityRole="button" testID={`push-test-${server.id}`} disabled={!allowed || busy || !state.enabled} onPress={() => void sendTest()} className="flex-row items-center justify-center gap-1.5 rounded-md bg-primary p-3 disabled:opacity-50">
+          <Icon icon={icons.sendTest} size="sm" className="text-primary-foreground" />
           <Text className="text-center text-primary-foreground">{SEND_TEST}</Text>
         </Pressable>
         <Text className="text-muted-foreground">{DELIVERY_DETAIL}</Text>
@@ -133,7 +140,10 @@ function LiveProgressSettings() {
   const promotion = useStore(manager.device, (device) => device.promotion)
   return (
     <View className="gap-3">
-      <Text className="text-lg font-semibold text-foreground">{LIVE_PROGRESS}</Text>
+      <View className="flex-row items-center gap-2">
+        <Icon icon={icons.follow} className="text-foreground" />
+        <Text className="text-lg font-semibold text-foreground">{LIVE_PROGRESS}</Text>
+      </View>
       <View className="flex-row items-center justify-between gap-4">
         <Text className="flex-1 text-foreground">{FOLLOW_TURNS}</Text>
         <Switch testID="live-follow-turns" accessibilityLabel={FOLLOW_TURNS} value={settings.followTurns} onValueChange={(followTurns) => manager.setLiveSettings({ ...settings, followTurns })} />
@@ -176,11 +186,15 @@ export default function SettingsScreen() {
   return (
     <ScrollView className="flex-1 bg-background" contentContainerClassName="gap-6 p-4 pb-12">
       <Stack.Screen options={{ title: TITLE }} />
-      {activeId && <Pressable accessibilityRole="button" className="min-h-11 justify-center rounded-md border border-border px-4" onPress={() => router.push("/usage")}>
+      {activeId && <Pressable accessibilityRole="button" className="min-h-11 flex-row items-center gap-2 rounded-md border border-border px-4" onPress={() => router.push("/usage")}>
+        <Icon icon={icons.usage} size="sm" className="text-foreground" />
         <Text className="text-foreground">Usage</Text>
       </Pressable>}
       <View className="gap-3">
-        <Text className="text-xl font-semibold text-foreground">{NOTIFICATIONS}</Text>
+        <View className="flex-row items-center gap-2">
+          <Icon icon={icons.notifications} size="lg" className="text-foreground" />
+          <Text className="text-xl font-semibold text-foreground">{NOTIFICATIONS}</Text>
+        </View>
         {!SUPPORTED && <Text className="text-muted-foreground">{NOT_SUPPORTED}</Text>}
         {push && <>
           <Text className="text-muted-foreground">{service ? serviceText(service.name, service.embedded) : NO_SERVICE}</Text>
@@ -189,7 +203,8 @@ export default function SettingsScreen() {
           </Pressable>
         </>}
         {SUPPORTED && <>
-          {!allowed && <Pressable testID="push-open-settings" onPress={() => void Linking.openSettings()}>
+          {!allowed && <Pressable testID="push-open-settings" accessibilityRole="button" onPress={() => void Linking.openSettings()} className="flex-row items-center gap-1.5">
+            <Icon icon={icons.external} size="sm" className="text-primary" />
             <Text className="text-primary">{OPEN_SETTINGS}</Text>
           </Pressable>}
           {error && <Text className="text-destructive">{error}</Text>}
@@ -197,7 +212,10 @@ export default function SettingsScreen() {
         {push && <LiveProgressSettings />}
       </View>
       <View className="gap-3">
-        <Text className="text-xl font-semibold text-foreground">{PAIRED_SERVERS}</Text>
+        <View className="flex-row items-center gap-2">
+          <Icon icon={icons.server} size="lg" className="text-foreground" />
+          <Text className="text-xl font-semibold text-foreground">{PAIRED_SERVERS}</Text>
+        </View>
         {servers.map((server) => <ServerSettings key={server.id} server={server} />)}
         {servers.length === 0 && <Text className="text-muted-foreground">{NO_SERVERS}</Text>}
       </View>

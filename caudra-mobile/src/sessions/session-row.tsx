@@ -11,6 +11,7 @@ import { nodeLabel, projectsOf, useApp, type AppState } from "@/store"
 import { chatHref } from "~/navigation/routes"
 import { receiptHref } from "~/receipt/link"
 import { RECEIPT_LABEL } from "@/receipt/review"
+import { SessionGlyph } from "~/sessions/session-glyph"
 import { SwipeRow } from "~/sessions/swipe-row"
 import { icons } from "~/ui/icons"
 
@@ -67,6 +68,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
         onPress={() => router.push(chatHref(nodeOf(session), session.id))}
       >
         <View className="flex-row items-center gap-2">
+          <SessionGlyph pill={pill} pinned={session.pinned} />
           <Text numberOfLines={1} className="flex-1 text-base text-foreground">
             {title}
           </Text>

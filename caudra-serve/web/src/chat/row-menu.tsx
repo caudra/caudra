@@ -2,11 +2,8 @@ import { CopyIcon, ExternalLinkIcon, FolderOpenIcon, GitForkIcon, PencilIcon, Ro
 import { useContext, useState, type ComponentProps } from "react"
 import { toast } from "sonner"
 
-import { FORK_FEATURE, RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
-import { REVERT_AT_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE, type RevertAnchor } from "@/acp/controls"
 import { CenterContext } from "#web/center/context"
 import { cut } from "@/chat/budget"
-import { isOpen } from "@/chat/calls"
 import { useDelegated } from "#web/chat/children/source"
 import { cite } from "#web/chat/cite"
 import { CITE_KEYS, CITE_LABEL, CITE_PROMPT, CITE_REPLY } from "#web/chat/cite-source"
@@ -21,54 +18,27 @@ import { callFile, copyValue, shownCommand, toolOutputText } from "@/chat/tools/
 import { ServicesContext, TranscriptContext, useItem } from "@/chat/transcript"
 import { turnFacts } from "@/chat/turn/facts"
 import { lastPrompt } from "@/chat/turns"
-import type { MessageItem, ToolItem } from "@/chat/types"
+import type { ToolItem } from "@/chat/types"
+import { canFork as forkable, forkPoint, idle, PROMPT_ACTION_LABELS, rowActions, rowAnchor, type RowItem } from "@/chat/row-actions"
 import { DropdownMenuItem, DropdownMenuSeparator, DropdownMenuShortcut } from "#web/components/ui/dropdown-menu"
-import { EditPromptDialog, idle, RevertRowDialog, usePromptRetry } from "#web/composer/prompt-actions"
-import { UNDO_REVERT_LABEL } from "#web/controls/model"
+import { EditPromptDialog, RevertRowDialog, usePromptRetry } from "#web/composer/prompt-actions"
 import { copy } from "#web/lib/clipboard"
-import { MESSAGE_ID_PATTERN, messageCreatedAt } from "@/lib/typeid"
+import { messageCreatedAt } from "@/lib/typeid"
 import { TaskLink } from "#web/orchestration/task-link"
 import { actionFailed } from "#web/sessions/session-row"
-import { chatOpenFor, controlsOf, sessionFeatures, StoreContext, useApp } from "@/store"
+import { controlsOf, sessionFeatures, StoreContext, useApp } from "@/store"
 
 const TIME = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
 const PROMPT_EXCERPT_CHARS = 60
 const NESTED_NOTE = "Fork and revert work from the main chat."
 const ACTION_LABELS = {
   copy: "Copy", copyCommand: "Copy command", copyInput: "Copy input", copyOutput: "Copy output",
-  cite: CITE_LABEL, edit: "Edit", retry: "Retry", forkBefore: "Fork before this prompt", fork: "Fork here",
-  revert: "Revert…", undo: UNDO_REVERT_LABEL, review: REVIEW_PASSAGES,
+  cite: CITE_LABEL, ...PROMPT_ACTION_LABELS, review: REVIEW_PASSAGES,
 } as const
 const COPY_NOUNS = { user: "Prompt", agent: "Response", thought: "Thinking" } as const
 
-type RowItem = MessageItem | ToolItem
 type Dialog = "edit" | "revert" | "review" | null
-type RowAction = keyof typeof ACTION_LABELS
-type CopyAction = Extract<RowAction, "copy" | "copyCommand" | "copyInput" | "copyOutput">
-
-export function rowAnchor(item: RowItem): RevertAnchor | null {
-  if (item.type === "tool") return item.id && !isOpen(item.call.execution) && item.call.execution !== "unknown" ? { toolCallId: item.id } : null
-  if (item.local === "pending") return null
-  const match = /^(user|agent|thought):([^:]+)(?::thought:(\d+))?$/.exec(item.key)
-  if (!match || !MESSAGE_ID_PATTERN.test(match[2])) return null
-  const [, role, messageId, part] = match
-  if (role === "thought") return part !== undefined && Number.isSafeInteger(Number(part)) ? { messageId, role, part: Number(part) } : null
-  return part === undefined ? { messageId, role: role as "user" | "agent" } : null
-}
-
-function rowActions(item: RowItem, options: { features: readonly string[]; ready: boolean; canFork: boolean; last: boolean; nested: boolean; pending: boolean }): RowAction[] {
-  const { features, ready, canFork, last, nested, pending } = options
-  if (nested) return []
-  const actions: RowAction[] = item.type === "message" && item.role !== "thought" && item.text !== "" ? ["cite"] : []
-  if (ready && pending && features.includes(REVERT_AT_FEATURE) && features.includes(UNREVERT_FEATURE)) actions.push("undo")
-  if (rowAnchor(item) === null) return actions
-  const prompt = item.type === "message" && item.role === "user"
-  if (ready && prompt && features.includes(REWIND_FEATURE)) actions.push("edit")
-  if (ready && prompt && last && features.includes(RETRY_FEATURE)) actions.push("retry")
-  if (canFork && features.includes(FORK_FEATURE) && (prompt || features.includes(REVERT_AT_FEATURE))) actions.push(prompt ? "forkBefore" : "fork")
-  if (ready && features.includes(REVERT_AT_FEATURE) && features.includes(REVERT_FEATURE)) actions.push("revert")
-  return actions
-}
+type CopyAction = "copy" | "copyCommand" | "copyInput" | "copyOutput"
 
 export function CopyMenuItem({ text, kind = "copy", noun }: { text: string; kind?: CopyAction; noun: string }) {
   return text === "" ? null : <DropdownMenuItem onSelect={() => void copy(text, noun, true)}><CopyIcon />{ACTION_LABELS[kind]}</DropdownMenuItem>
@@ -105,10 +75,7 @@ function Actions({ item, sessionId, nested, dialog }: { item: RowItem; sessionId
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const ready = useApp((state) => idle(state, sessionId))
   const prompt = item.type === "message" && item.role === "user"
-  const canFork = useApp((state) => {
-    const session = state.sessions[sessionId]
-    return chatOpenFor(state, sessionId) && session?.readiness === "ready" && !session.turn?.stopping && (prompt || idle(state, sessionId))
-  })
+  const canFork = useApp((state) => forkable(state, sessionId, prompt))
   const last = useApp((state) => state.sessions[sessionId] !== undefined && lastPrompt(state.sessions[sessionId].turns) === item.key)
   const pending = useApp((state) => controlsOf(state, sessionId).pendingRevert)
   const fork = useApp((state) => state.forkSession)
@@ -118,7 +85,7 @@ function Actions({ item, sessionId, nested, dialog }: { item: RowItem; sessionId
   const retry = usePromptRetry(sessionId, item.key)
   const actions = rowActions(item, { features, ready, canFork, last, nested, pending })
   const anchor = rowAnchor(item)
-  const forkAt = anchor && (features.includes(REVERT_AT_FEATURE) ? anchor : "messageId" in anchor ? anchor.messageId : null)
+  const forkAt = forkPoint(anchor, features)
   return <>
     <CopyItems item={item} />
     <DropdownMenuItem onSelect={() => dialog("review")}><TextQuoteIcon />{ACTION_LABELS.review}</DropdownMenuItem>

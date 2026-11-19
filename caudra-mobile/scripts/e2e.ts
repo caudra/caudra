@@ -3,9 +3,11 @@ import { appendFile, chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpat
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
-import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY } from "../../caudra-serve/web/e2e/model"
+import { CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_DONE, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_GUIDE, CHILD_GUIDED_REPLY, CHILDREN_PROMPT, CHILDREN_REPLY, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY } from "../../caudra-serve/web/e2e/model"
 import { liveCard, textBounds, type LiveCard } from "./live-card"
+import { CLIENT_CAPABILITIES } from "../../caudra-serve/web/client/src/acp/wire"
 import { NOTES } from "../../caudra-serve/web/client/src/receipt/review"
+import { GUIDANCE_SENT } from "../../caudra-serve/web/client/src/orchestration/model"
 
 const ROOT = await mkdtemp(join(tmpdir(), "mobile-e2e-"))
 const MOBILE = resolve(import.meta.dirname, "..")
@@ -170,7 +172,8 @@ async function seed(origin: string): Promise<string> {
     socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
   })
   try {
-    await request("initialize", { protocolVersion: 1, clientCapabilities: {} })
+    // A session keeps the child-work tier of the client that opened it, so the runner opens it as the app would.
+    await request("initialize", { protocolVersion: 1, clientCapabilities: CLIENT_CAPABILITIES })
     const { sessionId } = await request<{ sessionId: string }>("session/new", { cwd: PROJECT, mcpServers: [] })
     await request("session/set_config_option", { sessionId, configId: "permissions", value: "ask" })
     await request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Prepare the mobile test session." }] })
@@ -313,39 +316,45 @@ async function staysDismissed(how: string) {
 /** The live card through process death, Unpin, a swipe, its Review action, and the end of a turn. */
 async function liveFlows(maestroArgs: string[]) {
   const flow = (name: string, prompt = LIVE_PROMPT) => run(MAESTRO, [...maestroArgs, "-e", `LIVE_PROMPT_TEXT=${prompt}`, join(MOBILE, `e2e/${name}.yaml`)], true)
+  // A swipe from the top edge sometimes opens the shade only to close it again, try after try, so a flow that
+  // starts in the shade finds it open.
+  const shadeFlow = async (name: string) => {
+    await run(ADB, ["-s", SERIAL, "shell", "cmd", "statusbar", "expand-notifications"])
+    return flow(name)
+  }
   try {
     await flow("live-start")
     await cardAt(1)
     await killApp()
     await release()
     await cardAt(2)
-    await flow("live-unpin")
+    await shadeFlow("live-unpin")
     await staysDismissed("Unpin")
     passed(UNPIN_CHECK)
     await release()
-    await flow("live-finished")
+    await shadeFlow("live-finished")
 
     await flow("live-start", LIVE_AGAIN_PROMPT)
     await cardAt(1)
     await killApp()
-    await flow("live-swipe")
+    await shadeFlow("live-swipe")
     await swipeCard()
     await staysDismissed("a swipe")
     passed(SWIPE_CHECK)
     await release()
     await release()
-    await flow("live-finished")
+    await shadeFlow("live-finished")
 
     await flow("live-start", LIVE_AGAIN_PROMPT)
     await cardAt(1)
-    await flow("live-review")
+    await shadeFlow("live-review")
     passed(REVIEW_CHECK)
     for (const progress of [1, 2, 3]) {
       await cardAt(progress)
       await release()
     }
     await until("the live card to end with its turn", async () => !(await card()))
-    await flow("live-finished")
+    await shadeFlow("live-finished")
     passed(END_CHECK)
   } finally {
     console.log(liveSummary())
@@ -400,6 +409,7 @@ try {
     RECEIPT_FILE_LABEL: `${RECEIPT_FILE} · unstaged`, HUNK_LABEL: `${NOTES.fix} for ${RECEIPT_FILE} at line 1`,
     CHAT_PROMPT: IMAGE_PROMPT, CHAT_REPLY: IMAGE_REPLY,
     PERMISSION_PROMPT: NODE_PROMPT, PERMISSION_REPLY: NODE_REPLY,
+    CHILDREN_PROMPT, CHILDREN_REPLY, CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_B_DONE, CHILD_GUIDE, CHILD_GUIDED_REPLY, GUIDANCE_SENT,
     HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, LIVE_FIRST, LIVE_DONE, NEW_SESSION_PROMPT: SMOKE_PROMPT, NEW_SESSION_REPLY: SMOKE_REPLY, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
     SHARE_TEXT, LINK_PROMPT, PROMPT_LINK: `${SCHEME}://new?prompt=${encodeURIComponent(LINK_PROMPT)}`,
   }

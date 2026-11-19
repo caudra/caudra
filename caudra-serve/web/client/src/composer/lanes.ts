@@ -126,6 +126,11 @@ export type QueueMove =
   | { kind: "step"; id: number; up: boolean }
   | { kind: "lane"; id: number; admission: Exclude<Admission, "interrupt">; from: QueueLane }
 
+/** The move that takes `item` to Guide or to Up next. */
+export function laneMove(item: OwnerQueueItem, action: "guide" | "next"): QueueMove {
+  return { kind: "lane", id: item.id, admission: action === "guide" ? "steer" : "queue", from: item.lane }
+}
+
 export function sectionOf(item: OwnerQueueItem): Section | null {
   return SECTION_OF[item.lane]
 }

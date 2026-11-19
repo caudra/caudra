@@ -49,7 +49,7 @@ import {
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { copy } from "#web/lib/clipboard"
 import { EDITOR_KEYS, shellContext, TAB_KEYS, type Keybinding } from "#web/lib/keybindings"
-import { RENAME_SESSION } from "#web/lib/menu-labels"
+import { RENAME_SESSION } from "@/sessions/rename"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { newTerminalDirectory, newTerminalNode } from "#web/lib/session-directory"

@@ -43,6 +43,7 @@ import {
 import { dismissAction, laterAction, useStopFromAsk, type Answer, type AskSeat } from "@/headless/asks"
 import { useQuestionDraft } from "@/headless/question-form"
 import { Buttons, ErrorText, OptionRow, SheetButton } from "~/asks/controls"
+import { icons } from "~/ui/icons"
 
 const INPUT_CLASS = "min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground"
 const NUMBER_KEYBOARD = "decimal-pad"
@@ -175,7 +176,7 @@ function FormQuestions({ ask, answer, seat }: { ask: QuestionAsk; answer: Answer
         {!ask.replaced &&
           (reviewing ? (
             <>
-              <SheetButton testID="ask-send" label={SEND} tone="primary" onPress={send} />
+              <SheetButton testID="ask-send" icon={icons.send} label={SEND} tone="primary" onPress={send} />
               <SheetButton label={BACK} onPress={() => edit({ reviewing: false })} />
             </>
           ) : left > 0 ? (
@@ -184,13 +185,13 @@ function FormQuestions({ ask, answer, seat }: { ask: QuestionAsk; answer: Answer
               <SheetButton testID="ask-send-anyway" label={SEND_ANYWAY} tone="ghost" onPress={() => edit({ reviewing: true })} />
             </>
           ) : (
-            <SheetButton testID="ask-answer" label={SUBMIT} tone="primary" onPress={send} />
+            <SheetButton testID="ask-answer" icon={icons.send} label={SUBMIT} tone="primary" onPress={send} />
           ))}
         {ask.source !== null && <SheetButton label={DECLINE} onPress={() => answer(ask.requestId, { reply: QUESTION_DECLINED_REPLY })} />}
         {later !== null && <SheetButton testID="ask-later" label={later.label} onPress={later.run} />}
         <SheetButton label={dismiss.label} onPress={dismiss.run} />
-        {noted && <SheetButton testID="ask-note-toggle" label={noteLabel(draft)} tone="ghost" onPress={() => edit({ noting: !draft.noting })} />}
-        {stop !== null && <SheetButton testID="ask-stop" label={STOP_AGENT} tone="ghost" onPress={stop} />}
+        {noted && <SheetButton testID="ask-note-toggle" icon={icons.note} label={noteLabel(draft)} tone="ghost" onPress={() => edit({ noting: !draft.noting })} />}
+        {stop !== null && <SheetButton testID="ask-stop" icon={icons.stop} label={STOP_AGENT} tone="ghost" onPress={stop} />}
       </Buttons>
     </>
   )

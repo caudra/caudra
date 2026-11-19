@@ -4,17 +4,16 @@ import { toast } from "sonner"
 import { RETRY_FEATURE } from "@/acp/composer"
 import { UNREVERT_FEATURE, restoreText, type RevertAnchor } from "@/acp/controls"
 import { actionFailed } from "#web/sessions/session-row"
-import { lastPrompt } from "@/chat/turns"
-import { RESTORE_MODES } from "#web/controls/model"
+import { EDIT_FAILED, EDIT_PROMPT, EDIT_PROMPT_TEXT, EDIT_PROMPT_TITLE, idle, RESTORE_LABEL, RETRY_FAILED, REVERT_LABEL, revertText, revertTitle, UNDO_LABEL } from "@/chat/row-actions"
+import { lastPrompt, PROMPT_KEY } from "@/chat/turns"
+import { RESTORE_MODES } from "@/controls/model"
 import { SaidLine, SELECT_STYLE } from "#web/controls/parts"
 import { useControl } from "@/headless/use-control"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
-import { chatOpenFor, sessionFeatures, useApp, type AppState } from "@/store"
+import { sessionFeatures, useApp } from "@/store"
 import type { RestoreMode } from "@/store/controls"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
-
-const USER_KEY = "user:"
 
 export function fromText(label: string): string {
   return `From ${label}`
@@ -22,19 +21,13 @@ export function fromText(label: string): string {
 
 /** Who sent this prompt, when another controller of the session sent it. */
 export function PromptAttribution({ sessionId, messageKey }: { sessionId: string; messageKey: string }) {
-  const label = useApp((state) => state.attributions[sessionId]?.[messageKey.slice(USER_KEY.length)])
-  if (label === undefined || !messageKey.startsWith(USER_KEY)) return null
+  const label = useApp((state) => state.attributions[sessionId]?.[messageKey.slice(PROMPT_KEY.length)])
+  if (label === undefined || !messageKey.startsWith(PROMPT_KEY)) return null
   return (
     <p className="text-xs text-muted-foreground" data-testid="prompt-from">
       {fromText(label)}
     </p>
   )
-}
-
-/** Whether the session is open here, current, and waiting for nothing. */
-export function idle(state: AppState, sessionId: string): boolean {
-  const session = state.sessions[sessionId]
-  return chatOpenFor(state, sessionId) && session?.readiness === "ready" && session.turn === null && session.asks.length === 0
 }
 
 interface DialogProps {
@@ -56,11 +49,8 @@ export function EditPromptDialog({ sessionId, messageKey, open, onOpenChange }: 
         }}
       >
         <DialogHeader>
-          <DialogTitle>Edit this prompt?</DialogTitle>
-          <DialogDescription>
-            This removes the prompt and everything after it from the conversation in every tab. It replaces your
-            current draft. Files are not reverted.
-          </DialogDescription>
+          <DialogTitle>{EDIT_PROMPT_TITLE}</DialogTitle>
+          <DialogDescription>{EDIT_PROMPT_TEXT}</DialogDescription>
         </DialogHeader>
         <DialogFooter>
           <Button variant="outline" className="min-h-11" disabled={pending} onClick={() => onOpenChange(false)}>
@@ -72,19 +62,19 @@ export function EditPromptDialog({ sessionId, messageKey, open, onOpenChange }: 
             onClick={async () => {
               setPending(true)
               try {
-                await rewind(sessionId, messageKey.slice(USER_KEY.length))
+                await rewind(sessionId, messageKey.slice(PROMPT_KEY.length))
                 onOpenChange(false)
                 requestAnimationFrame(() =>
                   moveKeyboardTo(document.querySelector<HTMLTextAreaElement>(`[data-testid="chat"][data-session-id="${CSS.escape(sessionId)}"] [data-testid="prompt"]`))
                 )
               } catch (error) {
-                toast.error(error instanceof Error ? error.message : "Could not edit this prompt.")
+                toast.error(error instanceof Error ? error.message : EDIT_FAILED)
               } finally {
                 setPending(false)
               }
             }}
           >
-            Edit prompt
+            {EDIT_PROMPT}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -104,14 +94,11 @@ export function RevertRowDialog({ sessionId, at, open, onOpenChange }: Omit<Dial
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{before ? "Revert to before this prompt?" : "Revert to here?"}</DialogTitle>
-          <DialogDescription>
-            {before ? "This restores the conversation, the files, or both to before this prompt, in every tab." : "This keeps the conversation through this row, restores the files to that point, or does both, in every tab."}
-            {canUndo && " You can undo it until another prompt starts."}
-          </DialogDescription>
+          <DialogTitle>{revertTitle(before)}</DialogTitle>
+          <DialogDescription>{revertText(before, canUndo)}</DialogDescription>
         </DialogHeader>
         <DialogBody className="flex flex-col gap-4">
-          <select className={SELECT_STYLE} aria-label="Restore" value={mode} onChange={(event) => setMode(event.target.value as RestoreMode)}>
+          <select className={SELECT_STYLE} aria-label={RESTORE_LABEL} value={mode} onChange={(event) => setMode(event.target.value as RestoreMode)}>
             {Object.entries(RESTORE_MODES).map(([value, label]) => (
               <option key={value} value={value}>
                 {label}
@@ -131,7 +118,7 @@ export function RevertRowDialog({ sessionId, at, open, onOpenChange }: Omit<Dial
               const status = await revert(sessionId, at, mode)
               const text = restoreText(status)
               if (status === "applied" || status === "rewound") {
-                toast.success(text, { action: canUndo ? { label: "Undo", onClick: () => {
+                toast.success(text, { action: canUndo ? { label: UNDO_LABEL, onClick: () => {
                   void unrevert(sessionId).then((result) => toast.success(result)).catch(actionFailed)
                 } } : undefined })
                 onOpenChange(false)
@@ -139,7 +126,7 @@ export function RevertRowDialog({ sessionId, at, open, onOpenChange }: Omit<Dial
               return text
             })}
           >
-            Revert
+            {REVERT_LABEL}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -162,7 +149,7 @@ export function usePromptRetry(sessionId: string, messageKey: string) {
     try {
       await retryPrompt(sessionId)
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not retry this prompt.")
+      toast.error(error instanceof Error ? error.message : RETRY_FAILED)
     } finally {
       setPending(false)
     }

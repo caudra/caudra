@@ -9,6 +9,11 @@ export const ARRANGEMENT_FEATURE = "session/list/arrangement"
 export const FORK_METHOD = "_caudra/session/fork"
 export const RENAMED_NOTIFICATION = "_caudra/session/renamed"
 export const RENAME_CLOSED = "Rename is available when the session is closed"
+export const RENAME_SESSION = "Rename session"
+export const SESSION_TITLE_LABEL = "Session title"
+export const SESSION_RENAMED = "Session renamed"
+export const RENAME_FAILED = "Could not rename the session"
+export const SAVE_LABEL = "Save"
 export type RenameParams = { sessionId: string; title: string }
 export type ForkParams = { sessionId: string; cwd: string; mcpServers: [] } & ({ messageId?: string; at?: never } | { at: RevertAnchor; messageId?: never })
 

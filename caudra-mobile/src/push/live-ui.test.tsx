@@ -81,17 +81,17 @@ beforeEach(() => {
 test("Follow pins the session's card under the server's generation, and Unpin unfollows that generation", async () => {
   await renderWithPush(<FollowAction server={SERVER} node={NODE} session={SESSION} tint={undefined} />)
   const action = screen.getByTestId("chat-follow")
-  expect(action).toHaveTextContent(FOLLOW)
+  expect(action).toHaveAccessibleName(FOLLOW)
 
   await act(async () => { await fireEvent.press(action) })
   expect(fetch).toHaveBeenCalledWith(followPath(NODE, SESSION), expect.objectContaining({ method: "PUT" }))
   expect(native.armFollow).toHaveBeenLastCalledWith(SERVER, NODE, SESSION, GENERATION)
-  expect(screen.getByTestId("chat-follow")).toHaveTextContent(UNPIN)
+  expect(screen.getByTestId("chat-follow")).toHaveAccessibleName(UNPIN)
 
   await act(async () => { await fireEvent.press(screen.getByTestId("chat-follow")) })
   expect(native.disarmFollow).toHaveBeenCalledWith(SERVER, NODE, SESSION)
   expect(fetch).toHaveBeenLastCalledWith(followPath(NODE, SESSION, GENERATION), expect.objectContaining({ method: "DELETE" }))
-  expect(screen.getByTestId("chat-follow")).toHaveTextContent(FOLLOW)
+  expect(screen.getByTestId("chat-follow")).toHaveAccessibleName(FOLLOW)
 })
 
 test("Follow stays hidden while this server's notifications are off", async () => {

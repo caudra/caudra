@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react"
+import { useCallback, useMemo, useState } from "react"
 import { Text, View } from "react-native"
 import { Stack, useFocusEffect, useLocalSearchParams } from "expo-router"
 import { useHeaderHeight } from "expo-router/react-navigation"
@@ -8,16 +8,19 @@ import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 import { lastPrompt } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
+import { SESSION_CONTROLS } from "@/controls/model"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { linkedPrompt, linkedServer } from "@/navigation/prompt-link"
 import { sessionLabel } from "@/sessions/api"
 import { sessionWritable, StoreContext, useApp, type AppState } from "@/store"
 import { AttentionSeat } from "~/asks/attention"
 import { ActivityLine } from "~/chat/activity"
+import { ChatSheets } from "~/chat/chat-sheets"
 import { LoadFailure } from "~/chat/load-failure"
 import { MediaScopeContext, type MediaScope } from "~/chat/media"
 import { MessageList } from "~/chat/message-list"
 import { useSavedTranscript } from "~/chat/saved-transcript"
+import { OpenSheet, RowScopeContext, type ChatSheet, type RowScope } from "~/chat/sheets"
 import { Composer } from "~/composer/composer"
 import { PlanChoiceSheet } from "~/composer/plan-choice"
 import { FollowAction } from "~/push/follow-action"
@@ -28,29 +31,37 @@ import { ConnectionNote } from "~/servers/connection-note"
 import { SavedCopyNote } from "~/servers/saved-copy-note"
 import { ServerScreen } from "~/servers/server-screen"
 import { NextBlocked } from "~/sessions/next-blocked"
+import { icons } from "~/ui/icons"
 import { ChatActions } from "~/workbench/chat-actions"
+import { HeaderAction } from "~/workbench/header-action"
 
 const LOADING = "Loading…"
 const READY = "ready"
 const FILL = { flex: 1 }
 
-function Conversation({ session }: { session: ChatSession }) {
+function Conversation({ session, sheet, setSheet }: { session: ChatSession; sheet: ChatSheet | null; setSheet: (sheet: ChatSheet | null) => void }) {
   const writable = useApp((state) => sessionWritable(state, session.id))
   const ready = writable && session.readiness === READY
   const running = session.turn !== null
   const insets = useSafeAreaInsets()
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
   const media = useMemo<MediaScope>(() => ({ session: session.id, node: session.node, instance: session.instance }), [session.id, session.node, session.instance])
+  const scope = useMemo<RowScope>(() => ({ sessionId: session.id, callSessionId: session.id, nested: false }), [session.id])
   return (
     <MediaScopeContext value={media}>
-      <View className="flex-1 bg-background" style={{ paddingBottom: insets.bottom }}>
-        <AttentionSeat sessionId={session.id} asks={session.asks} writable={writable}>
-          <MessageList sessionId={session.id} running={running} />
-          <ActivityLine session={session} />
-        </AttentionSeat>
-        <Composer session={session} ready={ready} />
-        <PlanChoiceSheet sessionId={session.id} />
-      </View>
+      <OpenSheet value={setSheet}>
+        <RowScopeContext value={scope}>
+          <View className="flex-1 bg-background" style={{ paddingBottom: insets.bottom }}>
+            <AttentionSeat sessionId={session.id} asks={session.asks} writable={writable}>
+              <MessageList sessionId={session.id} running={running} />
+              <ActivityLine session={session} />
+            </AttentionSeat>
+            <Composer session={session} ready={ready} />
+            <PlanChoiceSheet sessionId={session.id} />
+          </View>
+          <ChatSheets sessionId={session.id} sheet={sheet} open={setSheet} close={() => setSheet(null)} />
+        </RowScopeContext>
+      </OpenSheet>
     </MediaScopeContext>
   )
 }
@@ -68,6 +79,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
   const title = listed ? sessionLabel(listed, session?.title) : (session?.title ?? sessionId)
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
+  const [sheet, setSheet] = useState<ChatSheet | null>(null)
 
   useFocusEffect(
     useCallback(() => {
@@ -83,6 +95,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
         <StoreContext.Provider value={connection.store}>
           <View className="flex-row">
             <FollowAction server={connection.id} node={node} session={sessionId} tint={tintColor} />
+            <HeaderAction testID="chat-controls" label={SESSION_CONTROLS} icon={icons.controls} tint={tintColor} onPress={() => setSheet({ kind: "controls" })} />
             <ChatActions sessionId={sessionId} tint={tintColor} />
           </View>
         </StoreContext.Provider>
@@ -92,7 +105,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
       {savedAt !== null && <SavedCopyNote savedAt={savedAt} />}
       {failure !== null && <LoadFailure failure={failure} sessionId={sessionId} node={node} />}
       {session !== undefined ? (
-        <Conversation session={session} />
+        <Conversation session={session} sheet={sheet} setSheet={setSheet} />
       ) : (
         failure === null && (
           <Text testID="chat-loading" className="p-4 text-sm text-muted-foreground">

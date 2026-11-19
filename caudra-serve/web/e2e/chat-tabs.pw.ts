@@ -5,7 +5,8 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { IMAGE_PROMPT, IMAGE_REPLY, SMOKE_PROMPT, SMOKE_REPLY } from "./model"
-import { RENAME_SESSION, SESSION_MENU } from "../src/lib/menu-labels"
+import { RENAME_SESSION } from "../client/src/sessions/rename"
+import { SESSION_MENU } from "../src/lib/menu-labels"
 import { chooseTab, expectTabCount, openNewTab, openTabActions } from "./tabs"
 import { startSession } from "./actions"
 

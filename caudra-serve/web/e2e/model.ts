@@ -71,6 +71,7 @@ export const CHILD_B_PROMPT = "Map the callees for the browser child-session che
 export const CHILD_B_LABEL = "Map the callees"
 export const CHILD_B_STARTED = "The second child searched the fixture."
 export const CHILD_B_WAIT = "The second child waits to be stopped."
+export const CHILD_B_DONE = "The second child finished without a stop."
 export const CHILD_GUIDE = "Ask the reader which callers matter."
 export const CHILD_GUIDED_REPLY = "The first child kept the direct callers."
 const childTask = (description: string, prompt: string) => ({ name: "task", arguments: { description, prompt, background: false, model: "scripted/scripted" } })
@@ -311,7 +312,7 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: CHILD_B_PROMPT, turns: [
     { text: CHILD_B_STARTED, tool: { name: "file_glob", arguments: { pattern: "*.txt" } } },
     { text: CHILD_B_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
-    { text: "The second child finished without a stop." },
+    { text: CHILD_B_DONE },
   ] },
   { prompt: CHILD_GUIDE, turns: [
     { tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },

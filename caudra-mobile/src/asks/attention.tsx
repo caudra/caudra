@@ -1,5 +1,5 @@
 import { useContext, useMemo, useState, type ReactNode } from "react"
-import { Alert, Pressable, Text, View } from "react-native"
+import { Alert, Text, View } from "react-native"
 import { useIsFocused } from "expo-router"
 
 import { APPROVAL_NEEDED, askPosition, asideText, DEFERRED_QUESTION, NEXT_ASK, PREVIOUS_ASK, QUESTION, SEAT_LABEL, SHOW_ASIDE } from "@/chat/ask-words"
@@ -13,9 +13,10 @@ import { FormCard } from "~/asks/form"
 import { PermissionCard } from "~/asks/permission"
 import { QuestionCard } from "~/asks/question"
 import { AttendAsk } from "~/chat/rows"
+import { Icon } from "~/ui/icon"
+import { IconButton } from "~/ui/icon-button"
+import { icons } from "~/ui/icons"
 
-const PREVIOUS_MARK = "‹"
-const NEXT_MARK = "›"
 const ANSWER_ASKS = "Answer"
 const NONE_CLOSED: ReadonlySet<RequestId> = new Set()
 
@@ -51,15 +52,11 @@ function heading(ask: Ask): string {
 function Stepper({ index, total, step }: { index: number; total: number; step: (by: number) => void }) {
   return (
     <View className="flex-row items-center">
-      <Pressable accessibilityLabel={PREVIOUS_ASK} onPress={() => step(-1)} className="size-11 items-center justify-center">
-        <Text className="text-xl text-foreground">{PREVIOUS_MARK}</Text>
-      </Pressable>
+      <IconButton icon={icons.previous} label={PREVIOUS_ASK} onPress={() => step(-1)} />
       <Text testID="ask-position" className="text-xs text-muted-foreground">
         {askPosition(index, total)}
       </Text>
-      <Pressable accessibilityLabel={NEXT_ASK} onPress={() => step(1)} className="size-11 items-center justify-center">
-        <Text className="text-xl text-foreground">{NEXT_MARK}</Text>
-      </Pressable>
+      <IconButton icon={icons.forward} label={NEXT_ASK} onPress={() => step(1)} />
     </View>
   )
 }
@@ -117,7 +114,10 @@ export function AttentionSeat({ sessionId, asks: open, writable, children }: { s
         {ask !== undefined && (
           <>
             <View className="flex-row items-center justify-between">
-              <Text className="text-sm font-medium text-muted-foreground">{heading(ask)}</Text>
+              <View className="flex-row items-center gap-2">
+                <Icon icon={ask.kind === "permission" ? icons.permission : icons.question} size="sm" className="text-muted-foreground" />
+                <Text className="text-sm font-medium text-muted-foreground">{heading(ask)}</Text>
+              </View>
               {asks.length > 1 && <Stepper index={index} total={asks.length} step={step} />}
             </View>
             <AskCard key={String(ask.requestId)} ask={ask} seat={seat} />

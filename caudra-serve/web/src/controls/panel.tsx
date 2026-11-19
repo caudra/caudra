@@ -26,6 +26,10 @@ import {
 import { DENSITIES, DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES, setDensity, useDensity } from "#web/chat/density"
 import { SidePanel, SidePanelBody } from "#web/components/side-panel"
 import {
+  ARM_LABEL,
+  AUTOMATIONS_LABEL,
+  AUTOMATIONS_PAUSED_TEXT,
+  AUTOMATIONS_RESUMED_TEXT,
   AUTOPILOT_HINT,
   AUTOPILOT_LABEL,
   AUTOPILOT_SETS_GOAL,
@@ -33,6 +37,7 @@ import {
   AUTOPILOT_STOPPED_TEXT,
   CANCEL_LABEL,
   CLEAR_GOAL_LABEL,
+  DISARM_LABEL,
   DISMISS_GOAL_LABEL,
   ENGAGE_AUTOPILOT,
   GOAL_CONDITION_LABEL,
@@ -40,16 +45,23 @@ import {
   GOAL_PLACEHOLDER,
   IDLE_HINT,
   NEW_GOAL_LABEL,
+  PAUSE_ALL_LABEL,
   REPLACE_GOAL_LABEL,
   REPLACE_GOAL_SUBMIT,
+  RESUME_ALL_LABEL,
+  RUN_ACTION_LABELS,
   SET_BY_AUTOPILOT,
   SET_GOAL_LABEL,
   STOP_AUTOPILOT,
   checksText,
   goalStatus,
   lastCheckText,
+  mergedRuns,
+  runActions,
+  UNDO_REVERT_LABEL,
+  WORKFLOWS_LABEL,
 } from "@/controls/model"
-import { mergedRuns, runActions, setAtText, UNDO_REVERT_LABEL } from "#web/controls/model"
+import { setAtText } from "#web/controls/model"
 import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE } from "#web/controls/parts"
 import { useControl } from "@/headless/use-control"
 import { Badge } from "#web/components/ui/badge"
@@ -62,8 +74,6 @@ import { hideKeyboard } from "#web/lib/soft-keyboard"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 
 export const WORKFLOW_STARTED_TEXT = "Workflow started."
-export const AUTOMATIONS_PAUSED_TEXT = "Automations paused."
-export const AUTOMATIONS_RESUMED_TEXT = "Automations resumed."
 
 type Act = (request: () => Promise<string | null>) => void
 
@@ -304,12 +314,12 @@ function WorkflowRow({
       <div className="flex flex-wrap gap-1">
         {actions.cancel && (
           <Button type="button" variant="ghost" size="sm" className="min-h-11" disabled={disabled} onClick={() => act(() => workflowControl(sessionId, { action: "cancel", runId: workflow.run_id }))}>
-            Cancel
+            {RUN_ACTION_LABELS.cancel}
           </Button>
         )}
         {actions.resume && (
           <Button type="button" variant="ghost" size="sm" className="min-h-11" disabled={disabled} onClick={() => act(() => workflowControl(sessionId, { action: "resume", runId: workflow.run_id }))}>
-            Resume
+            {RUN_ACTION_LABELS.resume}
           </Button>
         )}
         {actions.ack && (
@@ -321,7 +331,7 @@ function WorkflowRow({
             disabled={disabled}
             onClick={() => act(() => workflowControl(sessionId, { action: "ack", runId: workflow.run_id, revision: workflow.revision }))}
           >
-            Acknowledge
+            {RUN_ACTION_LABELS.ack}
           </Button>
         )}
       </div>
@@ -362,7 +372,7 @@ function WorkflowControls({ sessionId, ready }: { sessionId: string; ready: bool
   const runs = mergedRuns(listed, live)
   const name = chosen || catalog[0]?.name || ""
   return (
-    <ControlSection title="Workflows">
+    <ControlSection title={WORKFLOWS_LABEL}>
       <div className="flex flex-wrap gap-2">
         <select className={SELECT_STYLE} aria-label="Workflow" value={name} onChange={(event) => setChosen(event.target.value)}>
           {catalog.map((entry) => (
@@ -411,13 +421,13 @@ function AutomationControls({ sessionId, ready }: { sessionId: string; ready: bo
   }
   const disabled = !ready || pending
   return (
-    <ControlSection title="Automations">
+    <ControlSection title={AUTOMATIONS_LABEL}>
       <div className="flex flex-wrap gap-2">
         <Button type="button" variant="outline" className="min-h-11" disabled={disabled} onClick={() => act({ action: "pause" }, AUTOMATIONS_PAUSED_TEXT)}>
-          Pause all
+          {PAUSE_ALL_LABEL}
         </Button>
         <Button type="button" variant="outline" className="min-h-11" disabled={disabled} onClick={() => act({ action: "resume" }, AUTOMATIONS_RESUMED_TEXT)}>
-          Resume all
+          {RESUME_ALL_LABEL}
         </Button>
       </div>
       <SaidLine said={said} />
@@ -431,11 +441,11 @@ function AutomationControls({ sessionId, ready }: { sessionId: string; ready: bo
               </div>
               {entry.armed === null ? (
                 <Button type="button" variant="ghost" size="sm" className="min-h-11" disabled={disabled} onClick={() => act({ action: "arm", name: entry.name })}>
-                  Arm
+                  {ARM_LABEL}
                 </Button>
               ) : (
                 <Button type="button" variant="ghost" size="sm" className="min-h-11" disabled={disabled} onClick={() => act({ action: "disarm", name: entry.name })}>
-                  Disarm
+                  {DISARM_LABEL}
                 </Button>
               )}
             </li>

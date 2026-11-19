@@ -1,7 +1,11 @@
 import type { SessionConfigOption } from "@agentclientprotocol/sdk"
 import { expect, test } from "bun:test"
 
-import { optionChoices, pendingMode } from "@/controls/model"
+import type { WorkflowRun } from "@/acp/controls"
+
+import { mergedRuns, optionChoices, pendingMode, runActions } from "@/controls/model"
+
+const RUN_ID = "run-1"
 
 test("a grouped select option lists every value", () => {
   const options = [
@@ -35,4 +39,28 @@ test.each<[string, SessionConfigOption[], string | null, ReturnType<typeof pendi
   ["a session without a mode option shows nothing", [], "build", null],
 ])("%s", (_, options, inForce, expected) => {
   expect(pendingMode(options, inForce)).toEqual(expected)
+})
+
+
+function run(status: string, revision = 1, outbox_pending = false): WorkflowRun {
+  return { run_id: RUN_ID, display_name: "Release", status, revision, outbox_pending }
+}
+
+test.each([
+  ["active", { cancel: true, resume: false, ack: false }],
+  ["paused", { cancel: true, resume: true, ack: false }],
+  ["budget_limited", { cancel: true, resume: false, ack: false }],
+  ["interrupted", { cancel: false, resume: false, ack: false }],
+  ["failed", { cancel: false, resume: true, ack: false }],
+])("a %s workflow run offers %p", (status, actions) => {
+  expect(runActions(run(status))).toEqual(actions)
+})
+
+test("a settled run its launcher was not told of awaits an ack", () => {
+  expect(runActions(run("completed", 1, true)).ack).toBe(true)
+})
+
+test("a runtime snapshot replaces an older listed run but not a newer one", () => {
+  expect(mergedRuns([run("active", 2)], { [RUN_ID]: run("completed", 3) })).toEqual([run("completed", 3)])
+  expect(mergedRuns([run("completed", 3)], { [RUN_ID]: run("active", 2) })).toEqual([run("completed", 3)])
 })

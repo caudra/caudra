@@ -1,15 +1,9 @@
 import { SquareCheckIcon, SquareDotIcon, SquareIcon, SquareXIcon, type LucideIcon } from "lucide-react"
 
-import type { Todo, TodoStatus } from "@/chat/todos/model"
+import { TODO_STATUS_LABELS, type Todo, type TodoStatus } from "@/chat/todos/model"
 import "#web/chat/tools/tools.css"
 import "#web/chat/todos/todos.css"
 
-export const TODO_STATUS_LABELS: Record<TodoStatus, string> = {
-  completed: "Done",
-  in_progress: "In progress",
-  pending: "To do",
-  cancelled: "Cancelled",
-}
 /** The terminal UI's markers, `[✓]`, `[•]`, `[ ]` and `[x]`, as icons. */
 const MARKS: Record<TodoStatus, LucideIcon> = {
   completed: SquareCheckIcon,

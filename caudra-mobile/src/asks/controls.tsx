@@ -1,9 +1,11 @@
+import type { LucideIcon } from "lucide-react-native"
 import type { ReactNode } from "react"
 import { Modal, Pressable, ScrollView, Text, View } from "react-native"
 import { KeyboardAvoidingView } from "react-native-keyboard-controller"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 
 import type { Said } from "@/headless/use-control"
+import { Icon } from "~/ui/icon"
 
 const FILL = { flex: 1 }
 const SHEET_GAP_PX = 12
@@ -28,15 +30,17 @@ const LABEL_CLASSES: Record<Tone, string> = {
   destructive: "text-white",
 }
 
-export function SheetButton({ label, onPress, tone = "outline", disabled = false, testID }: { label: string; onPress: () => void; tone?: Tone; disabled?: boolean; testID?: string }) {
+export function SheetButton({ label, icon, onPress, tone = "outline", disabled = false, testID }: { label: string; icon?: LucideIcon; onPress: () => void; tone?: Tone; disabled?: boolean; testID?: string }) {
   return (
     <Pressable
       testID={testID}
       accessibilityRole="button"
+      accessibilityState={{ disabled }}
       disabled={disabled}
       onPress={onPress}
-      className={`min-h-11 items-center justify-center rounded-md px-4 ${BUTTON_CLASSES[tone]} ${disabled ? "opacity-50" : ""}`}
+      className={`min-h-11 flex-row items-center justify-center gap-1.5 rounded-md px-4 ${BUTTON_CLASSES[tone]} ${disabled ? "opacity-50" : ""}`}
     >
+      {icon && <Icon icon={icon} size="sm" className={LABEL_CLASSES[tone]} />}
       <Text className={`text-sm font-medium ${LABEL_CLASSES[tone]}`}>{label}</Text>
     </Pressable>
   )
