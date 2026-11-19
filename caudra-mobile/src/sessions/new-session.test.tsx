@@ -2,6 +2,7 @@ import { beforeEach, expect, jest, test } from "@jest/globals"
 import { fireEvent, render, screen } from "@testing-library/react-native"
 
 import { EMPTY_DRAFT } from "@/composer/draft"
+import { pasteLabel } from "@/composer/pastes"
 import { SELF_NODE, nodeIdSchema } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
@@ -17,6 +18,8 @@ const FEATURE: Worktree = { id: "feature", root: "/work/app-feature", branch: "f
 const APP: Project = { id: "app", root: MAIN.root, name: "app", worktrees: [MAIN, FEATURE], sessions: [] }
 const DOCS: Project = { id: "docs-id", root: "/work/docs", name: "docs", worktrees: [], sessions: [] }
 const PROMPT = "Summarize the open issues"
+const PASTE = { id: 1, text: "first issue\nsecond issue\nthird issue" }
+const PASTE_LABEL = pasteLabel(PASTE)
 const CATALOG = {
   defaultModel: "scripted/slow",
   models: [
@@ -77,14 +80,17 @@ test("starting runs the session in the chosen worktree on the chosen model, then
   expect(mockLeave).toHaveBeenCalled()
 })
 
-test("a carried prompt shows, then waits unsent in the new chat's composer", async () => {
-  const { store } = await renderNewSession({}, undefined, { draft: { text: PROMPT, attachments: [] } })
+test.each([
+  { name: "plain", draft: { text: PROMPT, attachments: [] }, expanded: PROMPT },
+  { name: "with a chip", draft: { text: `${PROMPT} ${PASTE_LABEL}`, attachments: [], pastes: [PASTE] }, expanded: `${PROMPT} ${PASTE.text}` },
+])("a carried $name prompt shows expanded, then waits unsent in the new chat's composer", async ({ draft, expanded }) => {
+  const { store } = await renderNewSession({}, undefined, { draft })
   const submitDraft = jest.spyOn(store.getState(), "submitDraft")
 
-  expect(screen.getByTestId("new-session-draft")).toHaveTextContent(PROMPT)
+  expect(screen.getByTestId("new-session-draft")).toHaveTextContent(expanded)
   await fireEvent.press(screen.getByTestId("start-session"))
 
-  expect(store.getState().drafts[STARTED]).toEqual({ text: PROMPT, attachments: [] })
+  expect(store.getState().drafts[STARTED]).toEqual({ text: expanded, attachments: [] })
   expect(submitDraft).not.toHaveBeenCalled()
   expect(mockLeave).toHaveBeenCalled()
 })

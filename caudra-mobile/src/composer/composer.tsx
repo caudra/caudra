@@ -1,11 +1,12 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
-import { useContext, useState } from "react"
+import { useContext, useRef, useState } from "react"
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native"
 
 import { PDF_FEATURE } from "@/acp/composer"
 import type { ChatSession, Readiness } from "@/chat/types"
-import { draftRefusal, EMPTY_DRAFT, hasPrompt } from "@/composer/draft"
+import { draftRefusal, EMPTY_DRAFT, hasPrompt, type Draft } from "@/composer/draft"
 import { promptDefers } from "@/composer/lanes"
+import { chipRanges, type Paste, type TextRange } from "@/composer/pastes"
 import { MENU_LABELS, NEXT_LABEL, SEND_DELIVERY, SEND_LABEL, SEND_TIPS, type SendAction } from "@/composer/send-keys"
 import { completeDraft, type Suggestion } from "@/composer/suggestions"
 import { featureNotice } from "@/connection/compatibility"
@@ -14,6 +15,8 @@ import { useSuggestions } from "@/headless/use-suggestions"
 import type { ListedSession } from "@/sessions/api"
 import { controlsOf, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
 import { HeldPrompts } from "~/composer/held-prompts"
+import { chipDeletion, foldedChange, linesLabel } from "~/composer/paste-edits"
+import { PasteEditor } from "~/composer/paste-editor"
 import { PICK_SOURCES, pickAttachment, type PickSource } from "~/composer/pick-attachment"
 import { nativeNotifier } from "~/servers/notifier"
 
@@ -71,6 +74,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const [cursor, setCursor] = useState<number | null>(null)
   const [selection, setSelection] = useState<{ start: number; end: number }>()
   const [reading, setReading] = useState(false)
+  const [editing, setEditing] = useState<Paste | null>(null)
+  const selected = useRef<TextRange>(undefined)
   const draft = useApp((state) => state.drafts[session.id] ?? EMPTY_DRAFT)
   const setDraft = useApp((state) => state.setDraft)
   const submitDraft = useApp((state) => state.submitDraft)
@@ -144,11 +149,13 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         editable={locked === null}
         value={draft.text}
         onChangeText={(text) => {
-          setSelection(undefined)
-          setDraft(session.id, { ...draft, text })
-          setCursor(text.length)
+          const change = foldedChange(draft, text, selected.current) ?? chipDeletion(draft, text, selected.current)
+          setSelection(change ? { start: change.caret, end: change.caret } : undefined)
+          setDraft(session.id, change?.draft ?? { ...draft, text })
+          setCursor(change?.caret ?? text.length)
         }}
         onSelectionChange={({ nativeEvent: { selection } }) => {
+          selected.current = selection
           setSelection(undefined)
           setCursor(selection.start === selection.end ? selection.end : null)
         }}
@@ -156,6 +163,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         placeholder={locked ?? (defers ? DEFER_PLACEHOLDER : PROMPT_PLACEHOLDER)}
         className={`min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground ${MAX_INPUT_LINES_CLASS}`}
       />
+      <PasteChips draft={draft} disabled={locked !== null} open={setEditing} />
+      {editing && <PasteEditor key={editing.id} sessionId={session.id} paste={editing} onClose={() => setEditing(null)} />}
       <View className="flex-row flex-wrap items-center justify-end gap-2">
         {locked === null && PICK_SOURCES.map((source) => (
           <Pressable key={source} accessibilityRole="button" accessibilityLabel={source} disabled={reading} onPress={() => void attach(source)} className="min-h-11 justify-center px-2">
@@ -176,6 +185,26 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         />
       </View>
     </View>
+  )
+}
+
+/** One chip per pasted text the draft folds, each opening its editor. */
+function PasteChips({ draft, disabled, open }: { draft: Draft; disabled: boolean; open: (paste: Paste) => void }) {
+  const pastes = new Map(draft.pastes?.map((paste) => [paste.id, paste]))
+  const chips = chipRanges(draft).flatMap(({ start, id }) => {
+    const paste = pastes.get(id)
+    return paste ? [{ start, paste, lines: linesLabel(paste.text) }] : []
+  })
+  if (chips.length === 0) return null
+  return (
+    <ScrollView horizontal keyboardShouldPersistTaps="handled" className="grow-0">
+      {chips.map(({ start, paste, lines }) => (
+        <Pressable key={start} testID={`paste-chip-${paste.id}`} accessibilityRole="button" accessibilityLabel={`Edit pasted text, ${lines}`} disabled={disabled}
+          onPress={() => open(paste)} className="mr-2 min-h-11 justify-center rounded-md border border-border bg-muted px-3">
+          <Text numberOfLines={1} className="font-mono text-sm text-foreground">{lines}</Text>
+        </Pressable>
+      ))}
+    </ScrollView>
   )
 }
 

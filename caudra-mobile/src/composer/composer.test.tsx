@@ -8,11 +8,13 @@ import { WAITS_FOR_CONNECTION } from "@/chat/outbox"
 import { emptySession } from "@/chat/reducer"
 import type { ChatSession, Readiness } from "@/chat/types"
 import { ATTACHMENTS_TOO_LARGE, MAX_ATTACHMENTS, type Attachment } from "@/composer/draft"
+import { expandedText, pasteLabel } from "@/composer/pastes"
 import { MENU_LABELS, NEXT_LABEL, SEND_DELIVERY, SEND_LABEL } from "@/composer/send-keys"
 import { featureNotice } from "@/connection/compatibility"
 import { MAY_HAVE_BEEN_SENT } from "@/headless/held-prompts"
-import { StoreContext, type AppState } from "@/store"
+import { StoreContext, type AppState, type AppStore } from "@/store"
 import { Composer, LOCKED_TEXT } from "~/composer/composer"
+import { DISCARD_QUESTION } from "~/composer/paste-editor"
 import { nativeNotifier } from "~/servers/notifier"
 import { quietStore } from "~/test/quiet-store"
 
@@ -21,10 +23,15 @@ const PROMPT = "Explain the failing test"
 const RUNNING = { promptId: null }
 const LOCKED: Readiness[] = ["held", "closed"]
 const URI = "file:///cache/diagram.png"
+const PASTED = "first line\nsecond line\nthird line"
+const PASTED_LABEL = pasteLabel({ id: 1, text: PASTED })
+const EDITED = "only line"
+const CHIP_NAME = "Edit pasted text, 3 lines"
 
 jest.mock("expo-image-picker", () => ({ launchImageLibraryAsync: jest.fn(), requestCameraPermissionsAsync: jest.fn(), launchCameraAsync: jest.fn() }))
 jest.mock("expo-document-picker", () => ({ getDocumentAsync: jest.fn() }))
 jest.mock("expo-file-system", () => ({ File: class { size = 1; base64 = async () => "YQ==" } }))
+jest.mock("react-native-safe-area-context", () => require("react-native-safe-area-context/jest/mock").default)
 afterEach(() => { jest.restoreAllMocks(); jest.clearAllMocks() })
 
 function session(readiness: Readiness, turn: ChatSession["turn"] = null): ChatSession {
@@ -199,6 +206,79 @@ test("a picked file cannot exceed the shared draft's attachment count", async ()
   await fireEvent.press(screen.getByRole("button", { name: "File" }))
   expect(error).toHaveBeenCalledWith(ATTACHMENTS_TOO_LARGE)
   expect(store.getState().drafts[SESSION]).toEqual({ text: PROMPT, attachments })
+})
+
+test("a multi-line paste folds into a chip under the box, a short insertion stays text, Backspace deletes the chip whole, and typing into a label makes it prose", async () => {
+  const store = quietStore()
+  await renderComposer(session("ready"), store)
+  const prompt = screen.getByTestId("prompt")
+
+  await fireEvent(prompt, "selectionChange", { nativeEvent: { selection: { start: 0, end: 0 } } })
+  await fireEvent.changeText(prompt, PASTED)
+  expect(store.getState().drafts[SESSION]).toEqual({ text: PASTED_LABEL, attachments: [], pastes: [{ id: 1, text: PASTED }] })
+  expect(screen.getByRole("button", { name: CHIP_NAME })).toBeTruthy()
+
+  await fireEvent.changeText(prompt, `${PASTED_LABEL} ok`)
+  expect(store.getState().drafts[SESSION].text).toBe(`${PASTED_LABEL} ok`)
+  expect(screen.getByRole("button", { name: CHIP_NAME })).toBeTruthy()
+
+  await fireEvent.changeText(prompt, `${PASTED_LABEL.slice(0, -1)} ok`)
+  expect(store.getState().drafts[SESSION].text).toBe(" ok")
+  expect(screen.queryByRole("button", { name: CHIP_NAME })).toBeNull()
+
+  await fireEvent.changeText(prompt, `${PASTED} ok`)
+  const label = pasteLabel({ id: 2, text: PASTED })
+  expect(store.getState().drafts[SESSION].text).toBe(`${label} ok`)
+  await fireEvent.changeText(prompt, `${label.replace("#", "# ")} ok`)
+  expect(store.getState().drafts[SESSION].text).toBe(`${label.replace("#", "# ")} ok`)
+  expect(screen.queryByRole("button", { name: CHIP_NAME })).toBeNull()
+})
+
+async function openChip(store: AppStore) {
+  store.getState().setDraft(SESSION, { text: `${PROMPT} ${PASTED_LABEL}`, attachments: [], pastes: [{ id: 1, text: PASTED }] })
+  await renderComposer(session("ready"), store)
+  await fireEvent.press(screen.getByRole("button", { name: CHIP_NAME }))
+  expect(screen.getByTestId("paste-text")).toHaveProp("value", PASTED)
+}
+
+test("Save puts the edited text under a new label, and a blank edit cannot be saved", async () => {
+  const store = quietStore()
+  await openChip(store)
+  await fireEvent.changeText(screen.getByTestId("paste-text"), " ")
+  expect(screen.getByTestId("paste-save")).toBeDisabled()
+  await fireEvent.changeText(screen.getByTestId("paste-text"), EDITED)
+  await fireEvent.press(screen.getByTestId("paste-save"))
+
+  expect(screen.queryByTestId("paste-editor")).toBeNull()
+  expect(store.getState().drafts[SESSION].text).toBe(`${PROMPT} ${pasteLabel({ id: 2, text: EDITED })}`)
+  expect(expandedText(store.getState().drafts[SESSION]).text).toBe(`${PROMPT} ${EDITED}`)
+})
+
+test("closing an edited paste asks first, and Keep editing keeps the edit", async () => {
+  const store = quietStore()
+  await openChip(store)
+  await fireEvent.changeText(screen.getByTestId("paste-text"), EDITED)
+  await fireEvent.press(screen.getByTestId("paste-cancel"))
+  expect(screen.getByText(DISCARD_QUESTION)).toBeTruthy()
+
+  await fireEvent.press(screen.getByTestId("paste-keep"))
+  expect(screen.getByTestId("paste-text")).toHaveProp("value", EDITED)
+  await fireEvent.press(screen.getByTestId("paste-cancel"))
+  await fireEvent.press(screen.getByTestId("paste-discard"))
+  expect(screen.queryByTestId("paste-editor")).toBeNull()
+  expect(store.getState().drafts[SESSION].text).toBe(`${PROMPT} ${PASTED_LABEL}`)
+})
+
+test.each([
+  { button: "paste-insert", text: `${PROMPT} ${PASTED}` },
+  { button: "paste-remove", text: `${PROMPT} ` },
+])("$button replaces the chip's label", async ({ button, text }) => {
+  const store = quietStore()
+  await openChip(store)
+  await fireEvent.press(screen.getByTestId(button))
+
+  expect(store.getState().drafts[SESSION].text).toBe(text)
+  expect(screen.queryByRole("button", { name: CHIP_NAME })).toBeNull()
 })
 
 test.each([true, false])("PDF selection follows the session's advertised PDF support (%s)", async (supported) => {
