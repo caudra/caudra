@@ -379,8 +379,15 @@ impl Tracker {
         let snapshot = latest.clone();
         let (phase, urgency) = match want {
             Want::End => (Phase::Ended, Urgency::High),
-            Want::Snapshot if follow.shown.is_none() => (Phase::Running, Urgency::High),
-            Want::Snapshot => (Phase::Running, Urgency::Normal),
+            Want::Snapshot
+                if follow
+                    .shown
+                    .as_ref()
+                    .is_some_and(|shown| shown.snapshot == snapshot) =>
+            {
+                (Phase::Running, Urgency::Normal)
+            }
+            Want::Snapshot => (Phase::Running, Urgency::High),
         };
         let generation = follow.generation;
         follow.shown = Some(Shown {
@@ -602,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn first_snapshot_is_urgent_and_progress_is_not() {
+    fn every_visible_change_is_urgent() {
         let mut world = World::new();
         let start = Instant::now();
         let followed = key(ONE_DEVICE);
@@ -623,7 +630,7 @@ mod tests {
             WALL_SECONDS + i64::try_from(TIMING.lease.as_secs()).unwrap()
         );
         assert_eq!(progress.len(), 1);
-        assert_eq!(progress[0].urgency, Urgency::Normal);
+        assert_eq!(progress[0].urgency, Urgency::High);
         assert_eq!(progress[0].rev, WALL_MILLIS + 1);
         assert_eq!(progress[0].snapshot.todos.as_ref().unwrap().done, 1);
     }

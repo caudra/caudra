@@ -67,6 +67,11 @@ const URGENCY_NORMAL: &str = "normal";
 /// newest it renders when it registers.
 const LIVE_VERSION: u32 = 1;
 const TOPIC: &str = "topic";
+/// FCM holds collapsible messages, which a `Topic` makes a web push, to a
+/// burst of 20 per app and device and then one every 3 minutes. Pushes to it
+/// go without one: the app drops a stale live snapshot itself, and a newer
+/// alert replaces an older one in the shade.
+const FCM_HOST: &str = "fcm.googleapis.com";
 const AES128GCM: &str = "aes128gcm";
 const OCTET_STREAM: &str = "application/octet-stream";
 /// 24 digest bytes make the 32 base64url characters RFC 8030 §5.4 allows.
@@ -419,8 +424,8 @@ fn request(
         .header(AUTHORIZATION, authorization)
         .body(body);
     match &message.topic {
-        Some(Topic(topic)) => request.header(TOPIC, topic),
-        None => request,
+        Some(Topic(topic)) if endpoint.host_str() != Some(FCM_HOST) => request.header(TOPIC, topic),
+        _ => request,
     }
 }
 
@@ -488,6 +493,7 @@ mod tests {
     };
 
     const ENDPOINT: &str = "https://updates.push.services.mozilla.com/wpush/v2/gAAAA";
+    const FCM_ENDPOINT: &str = "https://fcm.googleapis.com/fcm/send/capability";
     const PLAIN_ENDPOINT: &str = "http://updates.push.services.mozilla.com/wpush/v2/gAAAA";
     const CREDENTIALS_ENDPOINT: &str =
         "https://user:secret@updates.push.services.mozilla.com/wpush/v2/gAAAA";
@@ -614,6 +620,29 @@ mod tests {
         assert_eq!(headers[AUTHORIZATION], VAPID_HEADER);
         assert_eq!(topic.len(), BASE64URL_TOPIC_CHARS);
         assert!(URL_SAFE_NO_PAD.decode(topic).is_ok());
+    }
+
+    #[test_case(ENDPOINT, true ; "autopush_collapses")]
+    #[test_case(FCM_ENDPOINT, false ; "fcm_throttles_collapsible_pushes")]
+    fn push_request_names_its_topic_only_where_collapsing_is_free(endpoint: &str, named: bool) {
+        let message = Message {
+            payload: PAYLOAD,
+            ttl: Duration::from_secs(TTL_SECONDS),
+            topic: Some(Topic::of(SESSION)),
+            urgency: Urgency::High,
+        };
+
+        let built = request(
+            &Client::new(),
+            &Url::parse(endpoint).unwrap(),
+            &message,
+            VAPID_HEADER.to_owned(),
+            Vec::new(),
+        )
+        .build()
+        .unwrap();
+
+        assert_eq!(built.headers().contains_key(TOPIC), named);
     }
 
     #[test_case(true, true, false, Alert::Permission, true ; "background_browser")]

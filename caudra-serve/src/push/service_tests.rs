@@ -54,8 +54,7 @@ use super::triggers::{
 };
 use super::vapid::KEY_DIRECTORY;
 use super::{
-    AES128GCM, Live, LiveNotifier, Registration, TOPIC, TTL, Topic, URGENCY, URGENCY_HIGH,
-    URGENCY_NORMAL, WebPush,
+    AES128GCM, Live, LiveNotifier, Registration, TOPIC, TTL, Topic, URGENCY, URGENCY_HIGH, WebPush,
 };
 use crate::Access;
 use crate::connect::provider;
@@ -794,7 +793,7 @@ fn live_push_follows_a_turn_to_its_end() {
     let live_topic = topic(SELF_NODE, session);
     for (pushed, urgency) in [
         (&first, URGENCY_HIGH),
-        (&second, URGENCY_NORMAL),
+        (&second, URGENCY_HIGH),
         (&last, URGENCY_HIGH),
     ] {
         assert_eq!(pushed.headers[TTL], LIVE_TTL.as_secs().to_string().as_str());
