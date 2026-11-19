@@ -1946,7 +1946,7 @@ impl Projects {
             return Err(ProjectError::UnknownWorktree(worktree_id.to_owned()));
         }
         let destination = (!bare).then_some(project.root.as_path());
-        let holding = self.hold(Subject::Worktree, &name, &claims, destination, leaving)?;
+        let holding = self.hold(Subject::Worktree, &name, &claims, &[], destination, leaving)?;
         removing.moving(holding.moves.iter().map(|moving| moving.lease.id()));
         #[cfg(test)]
         self.paused(Step::Changing, &worktree.root);
@@ -2003,14 +2003,22 @@ impl Projects {
     /// Leaves project `id`, its worktrees with it, out of the listing until
     /// it is used again, as [`Self::list`] says, changing nothing on disk:
     /// the host's idle sessions in it close, its saved sessions are
-    /// archived, and the server's terminals in it close. Refused as a
-    /// worktree removal is while one of its sessions is busy or open in
-    /// another Caudra, or while a terminal is still starting in it, and then
-    /// nothing is archived or left out. Its sessions stay leased until they
-    /// are archived.
+    /// archived, and the server's terminals in it close. The places of the
+    /// other projects inside it stay as they are. Refused as a worktree
+    /// removal is while one of its sessions is busy or open in another
+    /// Caudra, or while a terminal is still starting in it, and then nothing
+    /// is archived or left out. Its sessions stay leased until they are
+    /// archived.
     pub(crate) fn remove_project(&self, id: &str) -> Result<(), ProjectError> {
-        let project = self.project(id)?;
+        let mut listed = self.list()?;
+        let at = listed
+            .iter()
+            .position(|project| project.id == id)
+            .ok_or_else(|| ProjectError::UnknownProject(id.to_owned()))?;
+        let project = listed.swap_remove(at);
         let roots = outermost(&project);
+        let nested = nested(&listed, &roots);
+        let except: Vec<&Path> = nested.iter().map(PathBuf::as_path).collect();
         let _removing = roots
             .iter()
             .map(|root| {
@@ -2029,9 +2037,16 @@ impl Projects {
                 Ok((root.clone(), claim))
             })
             .collect::<Result<Vec<_>, ProjectError>>()?;
-        let leaving = self.archiving(&project, &roots)?;
+        let leaving = self.archiving(&project, &roots, &except)?;
         let holding = self
-            .hold(Subject::Project, &project.name, &claims, None, leaving)
+            .hold(
+                Subject::Project,
+                &project.name,
+                &claims,
+                &except,
+                None,
+                leaving,
+            )
             .map_err(|error| match error {
                 ProjectError::ServerStopping => ProjectError::StoppingKeptProject,
                 error => error,
@@ -2039,7 +2054,7 @@ impl Projects {
         let inside: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         let terminals = self
             .terminals
-            .close_inside(&inside)
+            .close_inside(&inside, &except)
             .map_err(|_| ProjectError::TerminalStarting(project.name.clone()))?;
         let database = SessionDatabase::open_state(&self.storage)?;
         for lease in &holding.kept {
@@ -2076,11 +2091,13 @@ impl Projects {
 
     /// Every visible saved session `project` groups, and every other one
     /// working below `roots`, which the listing leaves out once its
-    /// directory is gone, each archived once the project is removed.
+    /// directory is gone, each archived once the project is removed. Of the
+    /// others, none below `except`, where the projects inside it are.
     fn archiving(
         &self,
         project: &Project,
         roots: &[PathBuf],
+        except: &[&Path],
     ) -> Result<Vec<Leaving>, ProjectError> {
         let listed: HashSet<SessionId> = project
             .sessions
@@ -2106,10 +2123,9 @@ impl Projects {
             .into_iter()
             .filter(|session| visible.contains(session.id))
             .filter(|session| {
+                let working = Working::new(Path::new(&session.cwd));
                 listed.contains(&session.id)
-                    || Working::new(Path::new(&session.cwd))
-                        .below(&below)
-                        .is_some()
+                    || working.below(&below).is_some() && working.below(except).is_none()
             })
             .map(|session| Leaving::Archives(session.into()))
             .collect())
@@ -2274,22 +2290,23 @@ impl Projects {
         }
     }
 
-    /// Has the ACP host close its sessions inside each claimed root, or move
-    /// those another process owns to `destination`, the main checkout, then
-    /// leases every session in `leaving` that did not move. Refused when the
-    /// host has one there busy or starting, which keeps the rest open and
-    /// asks about no root after, when one closed but has not stopped, when
-    /// one is still open once [`caudra_agent::worktree::CLOSING_WITHIN`]
-    /// runs out, when another process has one open, or when the host is
-    /// stopping. Any answer but closed or moved holds it, naming the sessions
-    /// asked about when the host named none. The host is asked once its
-    /// claims are in place, so the sessions it has there can only leave
-    /// meanwhile.
+    /// Has the ACP host close its sessions inside each claimed root but not
+    /// below `except`, or move those another process owns to `destination`,
+    /// the main checkout, then leases every session in `leaving` that did
+    /// not move. Refused when the host has one there busy or starting, which
+    /// keeps the rest open and asks about no root after, when one closed but
+    /// has not stopped, when one is still open once
+    /// [`caudra_agent::worktree::CLOSING_WITHIN`] runs out, when another
+    /// process has one open, or when the host is stopping. Any answer but
+    /// closed or moved holds it, naming the sessions asked about when the
+    /// host named none. The host is asked once its claims are in place, so
+    /// the sessions it has there can only leave meanwhile.
     fn hold(
         &self,
         subject: Subject,
         name: &str,
         claims: &[(PathBuf, HostClaim)],
+        except: &[&Path],
         destination: Option<&Path>,
         leaving: Vec<Leaving>,
     ) -> Result<Holding, ProjectError> {
@@ -2299,7 +2316,7 @@ impl Projects {
             .ok_or(ProjectError::ServerStopping)?;
         let places: Vec<(&HostClaim, Vec<SessionId>)> = claims
             .iter()
-            .map(|(root, claim)| (claim, inside(open_now.clone(), root)))
+            .map(|(root, claim)| (claim, inside(open_now.clone(), root, except)))
             .collect();
         let hosted: Vec<SessionId> = places
             .iter()
@@ -2413,6 +2430,29 @@ fn outermost(project: &Project) -> Vec<PathBuf> {
         }
     }
     kept
+}
+
+/// The roots of the `others` projects and of their checkouts that lie inside
+/// one of `roots`, each as written and where it leads, which a removal of
+/// the project at `roots` leaves alone.
+fn nested(others: &[Project], roots: &[PathBuf]) -> Vec<PathBuf> {
+    let resolved: Vec<PathBuf> = roots.iter().map(|root| judged(root)).collect();
+    let inner = |path: &PathBuf| {
+        roots
+            .iter()
+            .chain(&resolved)
+            .any(|root| path != root && path.starts_with(root))
+    };
+    others
+        .iter()
+        .flat_map(outermost)
+        .map(|root| {
+            let resolved = judged(&root);
+            [root, resolved]
+        })
+        .filter(|forms| forms.iter().any(inner))
+        .flatten()
+        .collect()
 }
 
 /// The id of the project `path` belongs to, `None` when it is gone.
@@ -2910,6 +2950,8 @@ mod tests {
     const HOME_FOLDER: &str = "machine/home";
     const WORK_FOLDER: &str = "machine/work";
     const DOT_FOLDER: &str = ".config";
+    const INNER_REPOSITORY: &str = "machine/library";
+    const GONE_FOLDER: &str = "gone";
     /// A checkout whose `.git` is a file.
     const CHECKOUT: &str = "Delta";
     const CLONED: &str = "gamma";
@@ -3008,6 +3050,8 @@ mod tests {
     const STILL_LISTED: &str = "a removed project must leave the listing until it is used again";
     const NOT_ARCHIVED: &str = "removing a project must archive its sessions";
     const ARCHIVED_ON_REFUSAL: &str = "a refused project removal must archive nothing";
+    const NESTED_ARCHIVED: &str =
+        "removing a project must leave the sessions of the projects inside it alone";
     const CLAIMED_DIRTY: &str =
         "a worktree with changes must be refused before the host is claimed";
     const SERVER_STOPPING: &str = "the server is stopping";
@@ -4996,6 +5040,49 @@ mod tests {
         assert!(fixture.archived(id), "{NOT_ARCHIVED}");
         assert_eq!(running, [kept]);
         assert!(fixture.host.claimed().is_empty(), "{CLAIM_KEPT}");
+    }
+
+    /// A folder that holds other projects, as a home folder does, takes
+    /// only its own sessions and terminals with it, and those whose
+    /// directory is gone, while the projects inside it stay as they were.
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_project_leaves_the_projects_inside_it_alone() {
+        let fixture = Fixture::new();
+        let parent = fixture.path(MACHINE);
+        fs::create_dir(&parent).unwrap();
+        let inner = fixture.repository(INNER_REPOSITORY);
+        fixture.projects.add(&parent).unwrap();
+        let own = fixture.session_in(&parent);
+        let gone = fixture.session_in(&parent.join(GONE_FOLDER));
+        let inner_saved = fixture.session_in(&inner);
+        let inner_folder = inner.join(NESTED);
+        fs::create_dir(&inner_folder).unwrap();
+        fixture.hosting(own, &parent, false, true);
+        fixture.hosting(SessionId::generate(), &inner_folder, false, true);
+        let terminals = fixture.projects.terminals();
+        open_terminal(&terminals, &parent).unwrap();
+        let kept = open_terminal(&terminals, &inner).unwrap();
+
+        fixture.projects.remove_project(&path_id(&parent)).unwrap();
+        let running: Vec<TerminalId> = terminals.list().into_iter().map(|info| info.id).collect();
+        terminals.close(kept).unwrap();
+
+        assert_eq!(fixture.host.closed(), [own]);
+        assert!(fixture.archived(own), "{NOT_ARCHIVED}");
+        assert!(fixture.archived(gone), "{NOT_ARCHIVED}");
+        assert!(!fixture.archived(inner_saved), "{NESTED_ARCHIVED}");
+        assert_eq!(running, [kept]);
+        let project = fixture.only_project();
+        assert_eq!(project.root, inner);
+        let sessions: Vec<SessionId> = fixture
+            .projects
+            .project_sessions(&project.id)
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        assert_eq!(sessions, [inner_saved], "{NESTED_ARCHIVED}");
     }
 
     #[test]

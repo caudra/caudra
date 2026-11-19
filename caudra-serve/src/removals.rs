@@ -445,16 +445,17 @@ impl HostClaim {
 
 /// The host's sessions, among `open`, working inside the worktree at
 /// `root`, each counted where its directory is written or leads now, as the
-/// host refuses a start inside a claimed worktree. One with no directory, a
-/// stored session the host deletes, holds nothing by path.
-pub(crate) fn inside(open: Vec<OpenSession>, root: &Path) -> Vec<SessionId> {
+/// host refuses a start inside a claimed worktree, apart from those below
+/// `except`. One with no directory, a stored session the host deletes,
+/// holds nothing by path.
+pub(crate) fn inside(open: Vec<OpenSession>, root: &Path, except: &[&Path]) -> Vec<SessionId> {
     let resolved = judged(root);
     open.into_iter()
         .filter(|session| {
-            session
-                .cwd
-                .as_deref()
-                .is_some_and(|cwd| Working::new(cwd).below(&[root, &resolved]).is_some())
+            session.cwd.as_deref().is_some_and(|cwd| {
+                let working = Working::new(cwd);
+                working.below(&[root, &resolved]).is_some() && working.below(except).is_none()
+            })
         })
         .map(|session| session.id)
         .collect()
@@ -564,7 +565,7 @@ mod tests {
         let layout = layout();
         let (id, open) = open_in(Some(layout.worktree.join(below)));
 
-        assert_eq!(inside(open, &layout.worktree), [id], "{HELD}");
+        assert_eq!(inside(open, &layout.worktree, &[]), [id], "{HELD}");
     }
 
     #[test]
@@ -573,7 +574,18 @@ mod tests {
         let (_, mut open) = open_in(Some(layout.outside.clone()));
         open.extend(open_in(None).1);
 
-        assert!(inside(open, &layout.worktree).is_empty());
+        assert!(inside(open, &layout.worktree, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_host_session_below_an_excepted_folder_holds_nothing() {
+        let layout = layout();
+        let excepted = layout.worktree.join(NESTED);
+        let (_, mut open) = open_in(Some(excepted.join(GONE)));
+        let (id, beside) = open_in(Some(layout.worktree.clone()));
+        open.extend(beside);
+
+        assert_eq!(inside(open, &layout.worktree, &[&excepted]), [id], "{HELD}");
     }
 
     /// A session counts where its directory leads, through a symlink into
@@ -589,7 +601,7 @@ mod tests {
         symlink(&layout.outside, layout.worktree.join(LINK)).unwrap();
         let (id, open) = open_in(Some(layout.base.join(through)));
 
-        assert_eq!(inside(open, &layout.worktree), [id], "{HELD}");
+        assert_eq!(inside(open, &layout.worktree, &[]), [id], "{HELD}");
     }
 
     /// What a removal still running has its sessions in, and where it moves
@@ -930,6 +942,6 @@ mod tests {
         symlink(&layout.worktree, &link).unwrap();
         let (id, open) = open_in(Some(layout.worktree.clone()));
 
-        assert_eq!(inside(open, &link), [id], "{HELD}");
+        assert_eq!(inside(open, &link, &[]), [id], "{HELD}");
     }
 }
