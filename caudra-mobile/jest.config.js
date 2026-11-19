@@ -15,6 +15,17 @@ const TRANSFORMED = [
   "standard-navigation",
   "@agentclientprotocol/sdk",
   "uniwind",
+  "mdast-util-",
+  "micromark",
+  "unist-util-",
+  "decode-named-character-reference",
+  "character-entities",
+  "devlop",
+  "ccount",
+  "escape-string-regexp",
+  "markdown-table",
+  "longest-streak",
+  "zwitch",
 ]
 const SCRIPTS = "\\.[jt]sx?$"
 const [babelJest, babelOptions] = require("jest-expo/jest-preset").transform[SCRIPTS]
