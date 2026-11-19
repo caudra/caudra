@@ -1013,6 +1013,8 @@ pub(crate) enum Step {
     Admitting,
     /// Once a change is let in and queued, before it runs.
     Queued,
+    /// Before a project removal leases and archives each of its sessions.
+    Archiving,
 }
 
 /// A storage step a test makes fail.
@@ -1179,11 +1181,15 @@ impl Leaving {
     }
 }
 
-/// The leases a removal holds until its sessions have moved, or have been
-/// archived.
+/// The leases a removal holds until its sessions have moved, and the
+/// sessions it archives, each leased again only while it is archived, so a
+/// removal of any size keeps few files open.
 struct Holding {
     moves: Vec<LeasedMove>,
-    kept: Vec<SessionLease>,
+    /// Those saved persistently, which stay where they are, held until the
+    /// removal ends.
+    _stays: Vec<SessionLease>,
+    archives: Vec<SessionId>,
 }
 
 impl Projects {
@@ -2007,8 +2013,9 @@ impl Projects {
     /// other projects inside it stay as they are. Refused as a worktree
     /// removal is while one of its sessions is busy or open in another
     /// Caudra, or while a terminal is still starting in it, and then nothing
-    /// is archived or left out. Its sessions stay leased until they are
-    /// archived.
+    /// is archived or left out. Each session is leased only while it is
+    /// archived, and one another Caudra opened meanwhile stays unarchived,
+    /// which keeps the project listed.
     pub(crate) fn remove_project(&self, id: &str) -> Result<(), ProjectError> {
         let mut listed = self.list()?;
         let at = listed
@@ -2057,8 +2064,24 @@ impl Projects {
             .close_inside(&inside, &except)
             .map_err(|_| ProjectError::TerminalStarting(project.name.clone()))?;
         let database = SessionDatabase::open_state(&self.storage)?;
-        for lease in &holding.kept {
-            match database.set_archived(lease.id(), true) {
+        let mut opened_since = 0;
+        for &session in &holding.archives {
+            #[cfg(test)]
+            self.paused(Step::Archiving, &project.root);
+            let _lease = match SessionLease::acquire(&self.storage, session) {
+                Ok(lease) => lease,
+                Err(SessionError::SessionInUse { .. }) => {
+                    tracing::warn!(
+                        project = %project.root.display(),
+                        %session,
+                        "a session opened while its project was removed stays unarchived"
+                    );
+                    opened_since += 1;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            match database.set_archived(session, true) {
                 Ok(()) | Err(SessionError::Storage(StorageError::NotFound(_))) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -2082,7 +2105,8 @@ impl Projects {
         self.changes.projects();
         tracing::info!(
             project = %project.root.display(),
-            archived = holding.kept.len(),
+            archived = holding.archives.len() - opened_since,
+            opened_since,
             terminals,
             "removed a project"
         );
@@ -2293,14 +2317,15 @@ impl Projects {
     /// Has the ACP host close its sessions inside each claimed root but not
     /// below `except`, or move those another process owns to `destination`,
     /// the main checkout, then leases every session in `leaving` that did
-    /// not move. Refused when the host has one there busy or starting, which
-    /// keeps the rest open and asks about no root after, when one closed but
-    /// has not stopped, when one is still open once
-    /// [`caudra_agent::worktree::CLOSING_WITHIN`] runs out, when another
-    /// process has one open, or when the host is stopping. Any answer but
-    /// closed or moved holds it, naming the sessions asked about when the
-    /// host named none. The host is asked once its claims are in place, so
-    /// the sessions it has there can only leave meanwhile.
+    /// not move, letting each it archives go again at once. Refused when the
+    /// host has one there busy or starting, which keeps the rest open and
+    /// asks about no root after, when one closed but has not stopped, when
+    /// one is still open once [`caudra_agent::worktree::CLOSING_WITHIN`]
+    /// runs out, when another process has one open, or when the host is
+    /// stopping. Any answer but closed or moved holds it, naming the sessions
+    /// asked about when the host named none. The host is asked once its
+    /// claims are in place, so the sessions it has there can only leave
+    /// meanwhile.
     fn hold(
         &self,
         subject: Subject,
@@ -2365,7 +2390,8 @@ impl Projects {
         .collect();
         let persistent = self.storage.for_class(StateClass::Persistent);
         let mut moves = Vec::with_capacity(leaving.len());
-        let mut kept = Vec::new();
+        let mut stays = Vec::new();
+        let mut archives = Vec::new();
         for leaving in leaving {
             let session = leaving.session();
             if held && hosted.contains(&session.id) || moved.contains(&session.id) {
@@ -2378,7 +2404,8 @@ impl Projects {
             match SessionLease::acquire(state_dir, session.id) {
                 Ok(lease) => match leaving {
                     Leaving::Moves(_, destination) => moves.push(LeasedMove { lease, destination }),
-                    Leaving::Stays(_) | Leaving::Archives(_) => kept.push(lease),
+                    Leaving::Stays(_) => stays.push(lease),
+                    Leaving::Archives(_) => archives.push(lease.id()),
                 },
                 Err(SessionError::SessionInUse { .. }) => open.push(HeldSession {
                     id: session.id,
@@ -2389,7 +2416,11 @@ impl Projects {
             }
         }
         if open.is_empty() {
-            Ok(Holding { moves, kept })
+            Ok(Holding {
+                moves,
+                _stays: stays,
+                archives,
+            })
         } else {
             Err(ProjectError::Held {
                 subject,
@@ -3052,6 +3083,10 @@ mod tests {
     const ARCHIVED_ON_REFUSAL: &str = "a refused project removal must archive nothing";
     const NESTED_ARCHIVED: &str =
         "removing a project must leave the sessions of the projects inside it alone";
+    const ARCHIVED_SESSIONS: usize = 3;
+    const LEASED_AT_ONCE: &str = "a project removal must lease no session it is not archiving";
+    const OPENED_ARCHIVED: &str =
+        "a session opened elsewhere during a project removal must stay unarchived";
     const CLAIMED_DIRTY: &str =
         "a worktree with changes must be refused before the host is claimed";
     const SERVER_STOPPING: &str = "the server is stopping";
@@ -5083,6 +5118,44 @@ mod tests {
             .map(|session| session.id)
             .collect();
         assert_eq!(sessions, [inner_saved], "{NESTED_ARCHIVED}");
+    }
+
+    /// A removal leases each session only while it archives it, so it keeps
+    /// few files open however many it archives, and one another Caudra
+    /// opens meanwhile stays unarchived and keeps the project listed.
+    #[test]
+    fn a_project_removal_leases_one_session_at_a_time() {
+        let mut fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let sessions: Vec<SessionId> = (0..ARCHIVED_SESSIONS)
+            .map(|_| fixture.session_in(&main))
+            .collect();
+        let opened = *sessions.last().unwrap();
+        let free = Arc::new(Mutex::new(Vec::new()));
+        let counted = Arc::clone(&free);
+        let held = Mutex::new(None);
+        let (state_dir, ids) = (fixture.state_dir.clone(), sessions.clone());
+        fixture.projects = fixture.rebuilt().pausing_at(Step::Archiving, move |_| {
+            let leasable = ids
+                .iter()
+                .filter(|&&id| SessionLease::acquire(&state_dir, id).is_ok())
+                .count();
+            counted.lock().unwrap().push(leasable);
+            held.lock()
+                .unwrap()
+                .get_or_insert_with(|| SessionLease::acquire(&state_dir, opened).unwrap());
+        });
+
+        fixture.projects.remove_project(&path_id(&main)).unwrap();
+
+        let mut expected = vec![ARCHIVED_SESSIONS - 1; ARCHIVED_SESSIONS];
+        expected[0] = ARCHIVED_SESSIONS;
+        assert_eq!(*free.lock().unwrap(), expected, "{LEASED_AT_ONCE}");
+        for &id in &sessions[..ARCHIVED_SESSIONS - 1] {
+            assert!(fixture.archived(id), "{NOT_ARCHIVED}");
+        }
+        assert!(!fixture.archived(opened), "{OPENED_ARCHIVED}");
+        assert_eq!(fixture.only_project().root, main);
     }
 
     #[test]
