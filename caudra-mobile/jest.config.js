@@ -26,6 +26,7 @@ const TRANSFORMED = [
   "markdown-table",
   "longest-streak",
   "zwitch",
+  "comark",
 ]
 const SCRIPTS = "\\.[jt]sx?$"
 const [babelJest, babelOptions] = require("jest-expo/jest-preset").transform[SCRIPTS]

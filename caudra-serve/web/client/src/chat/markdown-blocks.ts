@@ -1,13 +1,29 @@
+import { autoCloseMarkdown, type AutoCloseOptions } from "comark/auto-close"
+
 import { fenceAfter } from "@/chat/math-syntax"
 
 const CONTINUATION = /^(?:\s| {0,3}(?:[-*+]|\d{1,9}[.)])(?:\s|$)|>|\|)/
 const AMBIGUOUS_LINE = /^(?:[-*+\d`~$\\]|$)/
 const DOCUMENT_SYNTAX = /\]:|\[\^|\]\s*\[/
-const INLINE_DEPTH = 16
 const LINKED_PROTOCOLS = new Set(["http:", "https:", "mailto:"])
 /** How many steps a tail's start takes across its budget. */
 const TAIL_STEPS = 4
 const LINK_DEFINITION = /^ {0,3}\[[^\]^][^\]]*\]:/
+/** Plain Markdown, never component syntax. Inline `$` stays prose until it
+ * closes, so money is never set as maths. A half-written link shows as its
+ * label, and a half-written image gets no source, so neither is followed
+ * nor fetched. */
+const STREAMING_REPAIR: AutoCloseOptions = {
+  syntax: false,
+  attributes: false,
+  frontmatter: false,
+  blockMath: false,
+  inlineMath: false,
+  bracketMath: true,
+  linkMode: "text-only",
+  incompleteImagePlaceholder: "",
+  dropTrailingOpeners: true,
+}
 
 /** `href` as a link target when it is an absolute http(s) or mailto URL. */
 export function linkable(href: unknown): string | null {
@@ -20,27 +36,6 @@ export function linkable(href: unknown): string | null {
   } catch {
     return null
   }
-}
-
-function balancedEnd(line: string, start: number, open: string, close: string): number {
-  let depth = 1
-  for (let at = start + 1; at < line.length; at++) {
-    if (line[at] === "\\") at++
-    else if (line[at] === open) depth++
-    else if (line[at] === close && --depth === 0) return at
-  }
-  return -1
-}
-
-function closingRun(line: string, start: number, run: string): number {
-  for (let at = start; at < line.length; at++) {
-    if (line[at] === "\\") at++
-    else if (line.startsWith(run, at)) {
-      if (line[at - 1] !== run[0] && line[at + run.length] !== run[0]) return at
-      at += run.length - 1
-    }
-  }
-  return -1
 }
 
 export function wholeDocument(text: string): boolean {
@@ -114,60 +109,19 @@ export function markdownTail(text: string, chars: number): string {
   return text
 }
 
-/** Hold incomplete inline constructs rather than painting punctuation which
- * the next delta would remove. Fenced source is never changed. */
-export function streamingText(text: string, depth = 0): string {
-  if (depth === INLINE_DEPTH) return ""
-  const references = text.includes("]:")
+/** `text` as a live reply shows it: the constructs its last paragraph leaves
+ * open are closed rather than hidden, so nothing written is held back. Only
+ * an open display-math block is held, since half an equation cannot typeset,
+ * and an open code fence is shown as written. */
+export function streamingText(text: string): string {
   let fence: string | null = null
+  let opened = 0
   let offset = 0
   for (const line of text.split("\n")) {
-    const before = fence
+    if (fence === null) opened = offset
     fence = fenceAfter(fence, line)
-    if (before === null && fence?.startsWith("$")) {
-      const rest = text.slice(offset + line.length + 1).split("\n")
-      if (!rest.some((closing) => fenceAfter(fence, closing) === null)) return text.slice(0, offset)
-    }
-    if (before !== null || fence !== null) {
-      offset += line.length + 1
-      continue
-    }
-    if (/^ {0,3}[`~]{1,2}$/.test(line)) return text.slice(0, offset)
-    for (let at = 0; at < line.length; at++) {
-      const char = line[at]!
-      if (char === "\\") {
-        if (at === line.length - 1) return text.slice(0, offset + at)
-        if (line[at + 1] === "(" || line[at + 1] === "[") {
-          const close = line[at + 1] === "(" ? "\\)" : "\\]"
-          const end = text.indexOf(close, offset + at + 2)
-          if (end === -1) return text.slice(0, offset + at)
-        }
-        at++
-        continue
-      }
-      if (char === "[") {
-        const end = balancedEnd(line, at, "[", "]")
-        if (end === -1 || (end === line.length - 1 && !references)) return text.slice(0, offset + at - (line[at - 1] === "!" ? 1 : 0))
-        if (line[end + 1] === "(") {
-          const close = balancedEnd(line, end + 1, "(", ")")
-          if (close === -1) return text.slice(0, offset + at - (line[at - 1] === "!" ? 1 : 0))
-          at = close
-        } else at = end
-        continue
-      }
-      if (!"*_`$~".includes(char)) continue
-      if (char === "_" && /\w/.test(line[at - 1] ?? "") && /\w/.test(line[at + 1] ?? "")) continue
-      const run = new RegExp(`^\\${char}+`).exec(line.slice(at))![0]
-      if (/\s/.test(line[at + run.length] ?? "") && char !== "`") continue
-      const end = closingRun(line, at + run.length, run)
-      if (end === -1) return text.slice(0, offset + at)
-      if ("*_~".includes(char)) {
-        const inside = line.slice(at + run.length, end)
-        if (streamingText(inside, depth + 1) !== inside) return text.slice(0, offset + at)
-      }
-      at = end + run.length - 1
-    }
     offset += line.length + 1
   }
-  return text
+  if (fence === null) return autoCloseMarkdown(text, STREAMING_REPAIR)
+  return fence.startsWith("$") ? autoCloseMarkdown(text.slice(0, opened), STREAMING_REPAIR) : text
 }

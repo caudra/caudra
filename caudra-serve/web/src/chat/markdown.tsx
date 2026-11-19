@@ -111,13 +111,15 @@ export const LocalImages = createContext(true)
 
 /** A remote image as a link to it, never fetched, or as its label inside
  * another link, such as a badge. A local one as a thumbnail read through the
- * session's worktree, opening in the viewer. */
+ * session's worktree, opening in the viewer. One without a source, as a
+ * streaming reply's half-written image has, as its label alone. */
 function MarkdownImage({ src, alt }: { src: unknown; alt: string | undefined }) {
   const cwd = useMediaCwd()
   const target = useMediaTarget()
   const local = useContext(LocalImages)
   const insideLink = useContext(InsideLink)
   const resolver = useContext(MediaResolver)
+  if (!src) return <span>{alt}</span>
   const resolved = typeof src === "string" ? resolver?.resolve(src) : null
   if (resolved) return <RemoteImage url={resolved} alt={alt} linked={insideLink} />
   const remote = linkable(src)

@@ -14,6 +14,7 @@ import { TranscriptContext, fixedTranscript } from "@/chat/transcript"
 import { sessionOf } from "@/test/transcript"
 import type { MessageItem } from "@/chat/types"
 import { useHighlightNear } from "#web/chat/highlight-near"
+import { createMediaResolver, MediaResolver } from "#web/media/remote"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -54,24 +55,44 @@ describe("safe streaming boundaries", () => {
   })
 
   test.each([
-    ["Read **bold", "Read "],
+    ["Read **bold", "Read **bold**"],
     ["Read **bold**", "Read **bold**"],
-    ["Read [link](https://exa", "Read "],
+    ["Read _it", "Read _it_"],
+    ["Read `code", "Read `code`"],
+    ["Done.\nRead **bold", "Done.\nRead **bold**"],
+    ["Read [link](https://exa", "Read link"],
     ["Read [link](https://example.com)", "Read [link](https://example.com)"],
-    ["Read [link](https://example.com/a(b)", "Read "],
+    ["Read [link](https://example.com/a(b)", "Read link"],
     ["Read [link](https://example.com/a(b))", "Read [link](https://example.com/a(b))"],
-    ["Read **bold\\**", "Read "],
-    ["Read `code``", "Read "],
-    ["Read $x^", "Read "],
-    ["Read $x^2$", "Read $x^2$"],
-    ["Read \\(x", "Read "],
+    ["Read *", "Read"],
+    ["Read $x^", "Read $x^"],
+    ["Read $x^2$ now", "Read $x^2$ now"],
+    ["Read \\(x", "Read \\(x"],
     ["$$\nx^2\n", ""],
     ["$$\nx^2\n$$not a closing fence", ""],
     ["\\[\nx^2\n", ""],
+    ["Before **it\n\n$$\nx^2\n", "Before **it**\n\n"],
     ["```ts\nconst open = `", "```ts\nconst open = `"],
-    ["Read `code", "Read "],
-  ])("holds incomplete constructs: %s", (text, expected) => {
+  ])("closes incomplete constructs and holds open display math: %s", (text, expected) => {
     expect(streamingText(mathDelimiters(text))).toBe(expected)
+  })
+
+  test.each([
+    "Notes go in `notes.md` (~3000 words).\n\nNext.",
+    "Costs $5 per run.\n\nNext.",
+    "Edit notes/*.md files.\n\nNext.",
+    "See item [1]\n\nNext.",
+    "Wrapped `code\nspan` here.\n\nNext.",
+  ])("a stray delimiter on a finished line never hides what follows: %s", (text) => {
+    expect(streamingText(mathDelimiters(text))).toBe(text)
+  })
+
+  test("a half-written image shows its label and nothing is fetched or resolved", () => {
+    const resolver = createMediaResolver({ kind: "integration" }, { base: "https://forge.example.test/page", fetch: () => Promise.reject(new Error()) })
+    const html = renderToStaticMarkup(<MediaResolver value={resolver}><Markdown streaming text="Read ![shot](./sh" /></MediaResolver>)
+    expect(html).toContain("<span>shot</span>")
+    expect(html).not.toContain("forge.example.test")
+    expect(html).not.toContain("<img")
   })
 
   test("a partial fence is code immediately and a partial table becomes a table", () => {
