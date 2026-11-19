@@ -11,15 +11,22 @@ export interface NetworkEvents {
   getIpAddressAsync: () => Promise<string>
 }
 
+export interface NetworkHandlers {
+  /** Every event, within it: two Wi-Fi networks can look the same, so any event may mean another network. */
+  heard: () => void
+  /** A change of the network's type, its connectivity, or the phone's IP address. */
+  changed: () => void
+}
+
 type Seen = { type: string | undefined; connected: boolean | undefined; ip: string | null }
 
 /**
- * Calls `changed` when the phone's network changes its type, its connectivity, or the phone's IP address, until the
- * returned function stops it. A type or connectivity change calls it within the event. An address change calls it
- * once the address is read. An event before the first reading counts as a change, so nothing proved on another
- * network survives it.
+ * Calls `heard` on every network event, and `changed` when the phone's network changes its type, its connectivity,
+ * or the phone's IP address, until the returned function stops it. A type or connectivity change calls `changed`
+ * within the event. An address change calls it once the address is read. An event before the first reading counts as
+ * a change, so nothing proved on another network survives it.
  */
-export function watchNetwork(network: NetworkEvents, changed: () => void): () => void {
+export function watchNetwork(network: NetworkEvents, { heard, changed }: NetworkHandlers): () => void {
   let seen: Seen | null = null
   let reads = 0
   let stopped = false
@@ -34,6 +41,7 @@ export function watchNetwork(network: NetworkEvents, changed: () => void): () =>
 
   const subscription = network.addNetworkStateListener((state) => {
     if (stopped) return
+    heard()
     const same = seen !== null && seen.type === state.type && seen.connected === state.isConnected
     seen = { type: state.type, connected: state.isConnected, ip: same ? (seen?.ip ?? null) : null }
     if (!same) changed()

@@ -7,6 +7,8 @@ import type { Candidate } from "~/servers/address"
 
 /** Where the app keeps what its server gave it to prove itself later, beside the device token. */
 export const PAIRING = "caudra-pairing"
+/** Where the app keeps the origin the user's sign-in link pointed at, the one address a device with no pairing trusts. */
+export const SIGNED_IN_AT = "caudra-signed-in-at"
 export const CHALLENGE_PATH = "/api/devices/challenge"
 export const PAIRING_PATH = "/api/devices/self/pairing"
 /** Follows no redirect, so a request reaches the address it names or fails. */
@@ -23,10 +25,11 @@ const FORBIDDEN = 403
 const SERVICE_UNAVAILABLE = 503
 const REDIRECTS = { from: 300, to: 399 }
 const POST = "POST"
+const HTTPS = "https:"
 const JSON_TYPE = "application/json"
 const PAIRING_FIELD = "pairing"
-/** How a pick fails where no address answered at all, rather than one answering without proving itself. */
-const UNANSWERED: ReadonlySet<ConnectionFailure> = new Set(["unreachable", "timeout", "tls"])
+/** How a pick fails where no address answered at all, rather than one answering without proving itself, or where the only addresses that answered are ones this device without a pairing never sends its token to. */
+const PASSED_ON: ReadonlySet<ConnectionFailure> = new Set(["unreachable", "timeout", "tls", "unpaired-address"])
 
 const pairingSchema = z.object({ server: z.string(), device: z.string(), key: z.string() })
 const proofSchema = z.object({ proof: z.string() })
@@ -45,27 +48,33 @@ export interface TrustDeps {
   fetch: RawFetch
   sha256: Sha256
   random: (bytes: number) => Uint8Array<ArrayBuffer>
+  /** The server's HTTPS `caudra connect` origin, whose certificate names it, when it listed one. */
+  connectOrigin?: () => string | null
   /** Cancels every probe in flight, and each one after it. */
   signal?: AbortSignal
 }
 
 /** Which addresses proved, since the app last picked one or woke, that they are the server this device paired with. */
 export interface Trust {
-  /** Whether the device token may go to `origin`: one that proved itself, or any while the app keeps no pairing at all. */
+  /** Whether the device token may go to `origin`: one that proved itself, or while the app keeps no pairing at all, where it signed in or the HTTPS connect address. */
   admits: (origin: string) => boolean
-  /** Whether a 401 from `origin` means this device is signed out: one that proved itself, or any while the app keeps no pairing at all. */
+  /** Whether a 401 from `origin` means this device is signed out: an origin the token may go to. */
   vouches: (origin: string) => boolean
   /** Whether `origin` proved itself in this generation. */
   proved: (origin: string) => boolean
-  /** Counts the resets, so work begun before one can tell it is stale. */
+  /** Counts the resets and network changes, so work begun before one can tell it is stale. */
   generation: () => number
+  /** Counts what makes a proof by `origin` stale: every reset, and for an origin without HTTPS, every network change too. */
+  epoch: (origin: string) => number
   /** Forgets every address proved, before the app picks one again and when it goes to the background. */
   reset: () => void
+  /** Forgets every proof given over plain HTTP, since the phone's network may have changed under it. A proof over HTTPS stays: every request there checks the certificate that names the origin. */
+  moved: () => void
   /** Probes `candidate`: by challenge once the server gave a pairing, else by asking for its info as before. */
   probe: (candidate: Candidate) => Promise<ConnectionFailure | null>
   /** A sign-in at `origin` answered `body`: the device it made keeps the pairing the answer carries, and none from before. Throws when the pairing is there but unreadable. */
   signedIn: (origin: string, body: unknown) => void
-  /** Where this device signed in, while the app runs. */
+  /** Where this device last signed in. */
   signedInAt: () => string | null
   /** Keeps the pairing a server gave a device that signed in before servers handed it out with the token. */
   learn: (body: unknown) => void
@@ -170,10 +179,15 @@ export async function reread(response: Response): Promise<{ text: string; respon
   return { text, response: new Response(text, { status: response.status, statusText: response.statusText, headers: response.headers }) }
 }
 
-export function createTrust({ storage, fetch, sha256, random, signal: cancel }: TrustDeps): Trust {
+function overHttps(origin: string): boolean {
+  return new URL(origin).protocol === HTTPS
+}
+
+export function createTrust({ storage, fetch, sha256, random, connectOrigin = () => null, signal: cancel }: TrustDeps): Trust {
   const proved = new Set<string>()
   let generation = 0
-  let signedInAt: string | null = null
+  let resets = 0
+  const epoch = (origin: string) => (overHttps(origin) ? resets : generation)
 
   /** What `url` answers at `path`, sent as a page it served would send it, or why it did not. */
   async function answer(url: string, path: string, timeoutMs: number, body?: string): Promise<ConnectionFailure | Response> {
@@ -201,15 +215,15 @@ export function createTrust({ storage, fetch, sha256, random, signal: cancel }: 
     return sameBytes(given, await proofBytes(sha256, pairing, origin, nonce))
   }
 
-  /** Proves `url` for the generation the challenge began in, and only while that one lasts. */
+  /** Proves `url` for the epoch the challenge began in, and only while that one lasts. */
   async function challenge(pairing: Pairing, { url, timeoutMs }: Candidate): Promise<ConnectionFailure | null> {
-    const began = generation
+    const began = epoch(url)
     const nonce = random(NONCE_BYTES)
     const response = await answer(url, CHALLENGE_PATH, timeoutMs, JSON.stringify({ device: pairing.device, nonce: base64url(nonce) }))
     if (typeof response === "string") return response
     if (response.status === FORBIDDEN || response.status === SERVICE_UNAVAILABLE) return responseFailure(response.status, await response.text())
     if (!(await proves(pairing, url, nonce, response))) return "other-server"
-    if (generation === began) proved.add(url)
+    if (epoch(url) === began) proved.add(url)
     return null
   }
 
@@ -221,30 +235,42 @@ export function createTrust({ storage, fetch, sha256, random, signal: cancel }: 
 
   function reset() {
     generation += 1
+    resets += 1
     proved.clear()
   }
 
-  const unpaired = () => storedPairing(storage).kind === "none"
+  /** Where a device with no pairing may send its token, since no other address can prove it is the server: where the user's link pointed, and the address whose certificate names the server. */
+  function unpairedAdmits(origin: string): boolean {
+    return storedPairing(storage).kind === "none" && (origin === storage.getItem(SIGNED_IN_AT) || origin === connectOrigin())
+  }
+
+  const admits = (origin: string) => proved.has(origin) || unpairedAdmits(origin)
 
   return {
-    admits: (origin) => proved.has(origin) || unpaired(),
-    vouches: (origin) => proved.has(origin) || unpaired(),
+    admits,
+    vouches: admits,
     proved: (origin) => proved.has(origin),
     generation: () => generation,
+    epoch,
     reset,
+    moved: () => {
+      generation += 1
+      for (const origin of proved) if (!overHttps(origin)) proved.delete(origin)
+    },
     probe: async (candidate) => {
       const stored = storedPairing(storage)
       if (stored.kind === "unreadable") return "pairing-unreadable"
-      return stored.kind === "none" ? info(candidate) : challenge(stored.pairing, candidate).catch(transportFailure)
+      if (stored.kind === "paired") return challenge(stored.pairing, candidate).catch(transportFailure)
+      return unpairedAdmits(candidate.url) ? info(candidate) : "unpaired-address"
     },
     signedIn: (origin, body) => {
       const pairing = signInPairing(body)
       if (pairing === null) storage.removeItem(PAIRING)
       else storage.setItem(PAIRING, JSON.stringify(pairing))
+      storage.setItem(SIGNED_IN_AT, origin)
       reset()
-      signedInAt = origin
     },
-    signedInAt: () => signedInAt,
+    signedInAt: () => storage.getItem(SIGNED_IN_AT),
     learn: (body) => {
       storage.setItem(PAIRING, JSON.stringify(pairingSchema.parse(body)))
       reset()
@@ -289,7 +315,7 @@ export function guarded(trust: Trust, current: () => string, pick: () => Promise
     }
     const failure = trust.admits(current()) ? null : await pick()
     const at = current()
-    if (!trust.admits(at)) throw failure !== null && UNANSWERED.has(failure) ? new NoAnswer(failure) : new OtherServer()
+    if (!trust.admits(at)) throw failure !== null && PASSED_ON.has(failure) ? new NoAnswer(failure) : new OtherServer()
     const response = await answered(() => send(at, path, init), init?.signal)
     if (isRedirect(response.status)) throw new OtherServer()
     if (response.status === UNAUTHORIZED && !trust.vouches(at)) throw new OtherServer()

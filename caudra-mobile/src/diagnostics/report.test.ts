@@ -1,6 +1,12 @@
 import { expect, test } from "bun:test"
 
+import { Refused } from "@/lib/api"
+import { pushFailure, type PushFailure } from "~/push/registration"
 import { diagnosticsReport, serverLabel, type DiagnosticsInput, type ServerFacts } from "./report"
+
+const FORBIDDEN = 403
+const PLAIN_NAME = "Ada"
+const RELATIVE_PATH = "projects/plans/notes.txt"
 
 const MARKERS = {
   name: "Marker Laptop Name",
@@ -34,7 +40,12 @@ const SERVER: ServerFacts = {
   push: {
     enabled: true,
     status: "error",
-    error: `Could not reach ${MARKERS.directHost} (${MARKERS.tailnetAddress}) at ${MARKERS.lastWorking}/api/devices for ${MARKERS.account} in ${MARKERS.path}, session ${MARKERS.session} on ${MARKERS.name} with ${MARKERS.token} and https://${MARKERS.connectHost}/x`,
+    error: pushFailure(
+      new Refused(
+        `Could not reach ${MARKERS.directHost} (${MARKERS.tailnetAddress}) at ${MARKERS.lastWorking}/api/devices for ${MARKERS.account} in ${MARKERS.path}, session ${MARKERS.session} on ${MARKERS.name} with ${MARKERS.token} and https://${MARKERS.connectHost}/x`,
+        FORBIDDEN,
+      ),
+    ).failure,
     lastAccepted: "2026-11-19T10:00:00.000Z",
   },
   follows: [{ node: MARKERS.node, session: MARKERS.session, gen: 1 }, { node: MARKERS.node, session: "other", gen: 2 }],
@@ -58,9 +69,22 @@ test("no sensitive field reaches the report", () => {
 })
 
 test("a secret that long text would cut short is still redacted whole", () => {
-  const error = `${"a ".repeat(146)}${MARKERS.token}`
-  const report = diagnosticsReport({ ...INPUT, servers: [{ ...SERVER, push: { ...SERVER.push, error } }] })
+  const version = `${"a ".repeat(146)}${MARKERS.token}`
+  const report = diagnosticsReport({ ...INPUT, servers: [{ ...SERVER, version }] })
   expect(report.toLowerCase()).not.toContain("marker")
+})
+
+test.each<[string, Error, PushFailure]>([
+  ["a server refusal", new Refused(`${PLAIN_NAME} may not read ${RELATIVE_PATH}`, FORBIDDEN), { kind: "server-refused", httpStatus: FORBIDDEN }],
+  ["an unexpected error", new Error(`${PLAIN_NAME} could not open ${RELATIVE_PATH}`), { kind: "unexpected", httpStatus: null }],
+])("the report names %s by its kind, never by the words it holds", (_case, error, expected) => {
+  const failure = pushFailure(error)
+  const report = diagnosticsReport({ ...INPUT, servers: [{ ...SERVER, push: { ...SERVER.push, error: failure.failure } }] })
+
+  expect(failure.detail).toContain(PLAIN_NAME)
+  expect(JSON.parse(report).servers[0].push.error).toEqual(expected)
+  expect(report).not.toContain(PLAIN_NAME)
+  expect(report).not.toContain(RELATIVE_PATH)
 })
 
 test("the report keeps what diagnoses a connection, under stable server labels", () => {
@@ -75,10 +99,9 @@ test("the report keeps what diagnoses a connection, under stable server labels",
     failure: "timeout",
     probes: SERVER.probes,
     pairing: "paired",
-    push: { enabled: true, status: "error", lastAccepted: SERVER.push.lastAccepted },
+    push: { enabled: true, status: "error", error: { kind: "server-refused", httpStatus: FORBIDDEN }, lastAccepted: SERVER.push.lastAccepted },
     liveCards: { following: 2, unfollowsQueued: 1 },
     outbox: 1,
   })
-  expect(report.servers[0].push.error).toContain(serverLabel(0))
   expect(report.servers[1].push.error).toBeNull()
 })

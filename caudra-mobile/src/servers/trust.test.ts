@@ -10,6 +10,7 @@ import {
   guarded,
   NO_REDIRECTS,
   PAIRING,
+  SIGNED_IN_AT,
   storedPairing,
   UNREADABLE_SIGN_IN,
   type AddressedFetch,
@@ -40,6 +41,7 @@ const PROVED = "proved"
 const OTHER_SERVER = "other-server"
 const UNVOUCHED = "unvouched-origin"
 const UNREADABLE = "pairing-unreadable"
+const UNPAIRED_ADDRESS = "unpaired-address"
 const KEYLESS = "pairing-unavailable"
 const LOGIN_CODE = "login-code"
 const TIMEOUT = "timeout"
@@ -112,8 +114,13 @@ function paired(pairing: Pairing | null) {
   return memoryStorage({ [DEVICE_TOKEN]: TOKEN, ...(pairing && { [PAIRING]: JSON.stringify(pairing) }) })
 }
 
-function trustOn(storage: TokenStorage, raw: RawFetch, signal?: AbortSignal) {
-  return createTrust({ storage, fetch: raw, sha256, random: (bytes) => crypto.getRandomValues(new Uint8Array(bytes)), ...(signal && { signal }) })
+/** A device that signed in at `at` and keeps no pairing, as one of a server too old to give one. */
+function unpaired(at: string) {
+  return memoryStorage({ [DEVICE_TOKEN]: TOKEN, [SIGNED_IN_AT]: at })
+}
+
+function trustOn(storage: TokenStorage, raw: RawFetch, signal?: AbortSignal, connectOrigin?: () => string | null) {
+  return createTrust({ storage, fetch: raw, sha256, random: (bytes) => crypto.getRandomValues(new Uint8Array(bytes)), ...(signal && { signal }), ...(connectOrigin && { connectOrigin }) })
 }
 
 /** A host that answers only once `answer` is called, or fails once the request's signal aborts. */
@@ -258,8 +265,8 @@ test("an address proved before the app went to the background proves itself agai
   expect(app.trust.vouches(CONNECT)).toBe(true)
 })
 
-test("with no pairing kept at all, a 401 reaches the store, so an app of an old server learns it was signed out", async () => {
-  const app = connection(paired(null), { [HOME_LAN]: oldCaudra(UNAUTHORIZED) }, HOME_LAN)
+test("with no pairing kept at all, a 401 from where the device signed in reaches the store, so an app of an old server learns it was signed out", async () => {
+  const app = connection(unpaired(HOME_LAN), { [HOME_LAN]: oldCaudra(UNAUTHORIZED) }, HOME_LAN)
 
   expect((await app.fetch(INFO_PATH)).status).toBe(UNAUTHORIZED)
   expect(app.trust.vouches(HOME_LAN)).toBe(true)
@@ -272,8 +279,8 @@ test("a 401 from the address that proved the paired server reaches the store", a
   expect((await app.fetch(INFO_PATH)).status).toBe(UNAUTHORIZED)
 })
 
-test("an old server with no pairing is reached as before, a 401 to the probe included", async () => {
-  const app = connection(paired(null), { [HOME_LAN]: oldCaudra(UNAUTHORIZED), [CONNECT]: oldCaudra() }, CONNECT)
+test("an old server with no pairing is reached where the device signed in, a 401 to the probe included", async () => {
+  const app = connection(unpaired(HOME_LAN), { [HOME_LAN]: oldCaudra(UNAUTHORIZED), [CONNECT]: oldCaudra() }, CONNECT)
   await app.pick()
 
   expect(app.origin()).toBe(HOME_LAN)
@@ -318,6 +325,7 @@ test("signing in at an old server drops the pairing of the device before", async
   await app.fetch(LOGIN_PATH, { method: "POST" })
 
   expect(storedPairing(storage)).toEqual(NO_PAIRING)
+  expect(trustOn(storage, network({}).raw).admits(HOME_LAN)).toBe(true)
 })
 
 test.each<[string, object]>([
@@ -386,4 +394,67 @@ test("with an address answering but not proving itself, a request fails as anoth
   expect(failure).toBeInstanceOf(OtherServer)
   expect(transportFailure(failure)).toBe(OTHER_SERVER)
   expect(app.net.tokensSeen).toEqual({})
+})
+
+test("after a network event, the next request proves a plain HTTP address again before the token goes there", async () => {
+  let challenges = 0
+  const proving = caudra(VECTOR)
+  const app = connection(paired(VECTOR), { [HOME_LAN]: (path, init) => ((challenges += path === CHALLENGE_PATH ? 1 : 0), proving(path, init)) }, HOME_LAN)
+  await app.fetch(INFO_PATH)
+
+  app.trust.moved()
+
+  expect(app.trust.admits(HOME_LAN)).toBe(false)
+  await app.fetch(INFO_PATH)
+  expect([challenges, app.net.tokensSeen[HOME_LAN]?.length]).toEqual([2, 2])
+})
+
+test("a network event leaves a proof over HTTPS, whose certificate names the address", async () => {
+  const app = connection(paired(VECTOR), { [CONNECT]: caudra(VECTOR) }, CONNECT)
+  await app.pick()
+
+  app.trust.moved()
+
+  expect(app.trust.admits(CONNECT)).toBe(true)
+})
+
+test.each<[string, string, boolean]>([
+  ["over plain HTTP proves nothing", HOME_LAN, false],
+  ["over HTTPS still proves the address", CONNECT, true],
+])("a proof that arrives after a network event %s", async (_case, origin, kept) => {
+  const { host, answer } = held(caudra(VECTOR))
+  const trust = trustOn(paired(VECTOR), network({ [origin]: host }).raw)
+
+  const probing = trust.probe({ url: origin, timeoutMs: PROBE_MS })
+  trust.moved()
+  answer()
+
+  expect(await probing).toBeNull()
+  expect(trust.admits(origin)).toBe(kept)
+})
+
+test("with no pairing, the token goes where the device signed in, never to another address the server listed", async () => {
+  const app = connection(unpaired(CONNECT), { [HOME_LAN]: oldCaudra(), [CONNECT]: oldCaudra() }, HOME_LAN)
+
+  expect((await app.fetch(INFO_PATH)).ok).toBe(true)
+
+  expect(app.origin()).toBe(CONNECT)
+  expect(app.net.tokensSeen[HOME_LAN]).toBeUndefined()
+  expect(app.net.tokensSeen[CONNECT]).toHaveLength(1)
+})
+
+test("with no pairing, a 401 from an address other than where the device signed in never signs it out", async () => {
+  const app = connection(unpaired(CONNECT), { [HOME_LAN]: oldCaudra(UNAUTHORIZED) }, HOME_LAN)
+
+  const failure = await app.fetch(INFO_PATH).catch((error: unknown) => error)
+
+  expect(failure).toBeInstanceOf(NoAnswer)
+  expect(transportFailure(failure)).toBe(UNPAIRED_ADDRESS)
+  expect([app.trust.vouches(HOME_LAN), app.net.tokensSeen]).toEqual([false, {}])
+})
+
+test("with no pairing, the HTTPS connect address is trusted beside where the device signed in, and no other", () => {
+  const trust = trustOn(unpaired(HOME_LAN), network({}).raw, undefined, () => CONNECT)
+
+  expect([HOME_LAN, CONNECT, ELSEWHERE].map(trust.admits)).toEqual([true, true, false])
 })

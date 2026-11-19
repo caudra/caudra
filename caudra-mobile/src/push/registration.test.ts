@@ -59,7 +59,7 @@ describe("push registration", () => {
     }
     expect(registrations.count()).toBe(REGISTRATION_RETRIES + 1)
     jest.advanceTimersByTime(ANSWER_WAIT_MS * 2 ** REGISTRATION_RETRIES)
-    expect(registration.state.getState()).toMatchObject({ status: "error", detail: NO_ANSWER })
+    expect(registration.state.getState()).toMatchObject({ status: "error", detail: NO_ANSWER, failure: { kind: "push-service-silent", httpStatus: null } })
     expect(requests.every(({ init }) => init?.method !== "PUT")).toBe(true)
   })
 
@@ -137,7 +137,7 @@ describe("push registration", () => {
     deps.subscription = () => SUBSCRIPTION
     await registration.start()
     expect(requests.map(({ path }) => path)).toEqual([VAPID_PATH])
-    expect(registration.state.getState()).toMatchObject({ status: "error", detail: OFFLINE })
+    expect(registration.state.getState()).toMatchObject({ status: "error", detail: OFFLINE, failure: { kind: "push-service", httpStatus: null } })
   })
 
   test("remembers a disabled server without retrying or registering", async () => {
@@ -155,7 +155,7 @@ describe("push registration", () => {
     expect(pushFailure(Object.assign(new Error(UNAVAILABLE), { status: 409 })).status).toBe("unavailable")
     expect(pushFailure(Object.assign(new Error(DISABLED), { status: 409 })).status).toBe("server-off")
     expect(pushFailure(Object.assign(new Error(UNEXPLAINED), { status: 409 })).status).toBe("unavailable")
-    expect(pushFailure(new Error(OFFLINE))).toEqual({ status: "error", detail: OFFLINE })
+    expect(pushFailure(new Error(OFFLINE))).toEqual({ status: "error", detail: OFFLINE, failure: { kind: "unexpected", httpStatus: null } })
   })
 
   test("an endpoint callback after opting out never sends PUT", async () => {

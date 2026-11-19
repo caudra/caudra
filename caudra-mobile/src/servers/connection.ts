@@ -135,8 +135,8 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   let stopWatching: (() => void) | null = null
   const gate = createGate()
   const sockets = new Set<AcpSocket>()
-  /** Which origin handed out each ticket not used yet, and in which trust generation, so its socket opens there while that generation lasts. */
-  const tickets = new Map<string, { at: string; generation: number }>()
+  /** Which origin handed out each ticket not used yet, and in which trust epoch of that origin, so its socket opens there while that epoch lasts. */
+  const tickets = new Map<string, { at: string; epoch: number }>()
   /** Images read, as data URIs, by path, oldest first. */
   const images = new Map<string, string>()
   const probeFailure = createStore<ConnectionFailure | null>(() => null)
@@ -149,6 +149,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     fetch: nativeFetch,
     sha256,
     random: (bytes) => new Uint8Array(getRandomBytes(bytes)),
+    connectOrigin: () => httpsConnect(),
     ...(pairingSignal && { signal: pairingSignal }),
   })
 
@@ -172,12 +173,12 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     const headers = new Headers(init.headers)
     headers.set(ORIGIN_HEADER, at)
     headers.set(USER_AGENT_HEADER, USER_AGENT)
-    const generation = trust.generation()
+    const epoch = trust.epoch(at)
     const response = await nativeSend(url, path, { ...init, headers, credentials: NO_COOKIES, redirect: NO_REDIRECTS })
     if (!url.pathname.endsWith(TICKET_SUFFIX) || !response.ok) return response
     const { text, response: readable } = await reread(response)
     const ticket = ticketOf(text)
-    if (ticket !== null && trust.generation() === generation) tickets.set(ticket, { at, generation })
+    if (ticket !== null && trust.epoch(at) === epoch) tickets.set(ticket, { at, epoch })
     return readable
   }
   const fetchAt = (at: string): Fetch => (path, init) => sendAt(at, path, init)
@@ -209,11 +210,11 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     },
   }
 
-  /** The origin that handed out `ticket`, while the trust generation it was handed out in lasts and that origin may still have the token. Each ticket is used once. */
+  /** The origin that handed out `ticket`, while the trust epoch it was handed out in lasts and that origin may still have the token. Each ticket is used once. */
   function ticketOrigin(ticket: string): URL | null {
     const issued = tickets.get(ticket)
     tickets.delete(ticket)
-    if (issued === undefined || issued.generation !== trust.generation() || !trust.admits(issued.at)) return null
+    if (issued === undefined || issued.epoch !== trust.epoch(issued.at) || !trust.admits(issued.at)) return null
     return new URL(issued.at)
   }
 
@@ -315,7 +316,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     }
   })
 
-  /** Picks the first address that answers, which must prove it is the paired server once it gave this device a pairing, and resolves to why none did. A pick begun before a reset never counts. */
+  /** Picks the first address that answers, which must prove it is the paired server once it gave this device a pairing, and resolves to why none did. A pick begun before a reset or a network event never counts: while awake, it hands its callers to a fresh one. */
   function pick(): Promise<ConnectionFailure | null> {
     if (cancelled()) return Promise.resolve(null)
     if (picking !== null && picking.generation === trust.generation()) return picking.done
@@ -336,7 +337,8 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     }
     const done = firstReachable(probeOrder(addresses, lastWorking), noted)
       .then(({ url, failure }) => {
-        if (cancelled() || trust.generation() !== generation) return failure
+        if (cancelled()) return failure
+        if (trust.generation() !== generation) return awake ? pick() : failure
         if (url !== null) {
           origin = new URL(url)
           const stored = storedPairing(storage)
@@ -388,15 +390,20 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     }
   }
 
+  /** The server's HTTPS `caudra connect` origin, whose certificate names it, when it listed one. */
+  function httpsConnect(): string | null {
+    const connect = addresses.find((address) => address.kind === "connect" && new URL(address.url).protocol === HTTPS)
+    return connect === undefined ? null : new URL(connect.url).origin
+  }
+
   /**
    * Where a device that signed in before servers handed out a pairing with
-   * the token asks for one: the address it signed in at in this run, else
-   * the server's HTTPS `caudra connect` address, whose certificate names it.
+   * the token asks for one: the address it last signed in at, else the
+   * server's HTTPS `caudra connect` address.
    * Any other address could belong to another computer, so it never asks there.
    */
   function learningOrigin(): string | null {
-    const connect = addresses.find((address) => address.kind === "connect" && new URL(address.url).protocol === HTTPS)
-    return trust.signedInAt() ?? (connect === undefined ? null : new URL(connect.url).origin)
+    return trust.signedInAt() ?? httpsConnect()
   }
 
   /** Keeps what lets the server prove itself at another address later. A server too old to give it answers 404, and is asked again next time. */
@@ -467,6 +474,13 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     for (const socket of sockets) socket.close()
   }
 
+  /** Any network event may mean another network that looks the same, so no proof over plain HTTP counts any more, and the next request proves its address again. */
+  function networkHeard() {
+    if (!awake) return
+    trust.moved()
+    refreshMedia()
+  }
+
   /** A server proved on the network the phone just left proves nothing on this one, so the app checks again as it does after waking. */
   function networkChanged() {
     if (!awake) return
@@ -507,7 +521,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
       if (routed === sessionId) routeTo(null)
     },
     wake: async () => {
-      stopWatching ??= watchNetwork(expoNetwork, networkChanged)
+      stopWatching ??= watchNetwork(expoNetwork, { heard: networkHeard, changed: networkChanged })
       await resume()
     },
     suspend: () => {

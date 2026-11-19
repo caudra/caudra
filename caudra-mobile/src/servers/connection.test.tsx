@@ -189,6 +189,32 @@ test("a change of network forgets the proof at once, and the token waits until t
   expect(mockNetwork.size).toBe(0)
 })
 
+test("a network event that changes nothing visible still forgets the proof at once, before the address is read", async () => {
+  const server = homeServer()
+  const connection = connect()
+  const proving = connection.request(DEVICES_PATH)
+  await settle()
+  server.answer()
+  await proving
+  void connection.wake()
+  await settle()
+  server.answer()
+  await until(() => connection.media.getState() !== null)
+  const tokensBefore = server.tokensSeen().length
+  const challengesBefore = server.challenges()
+
+  for (const listener of mockNetwork) listener({ type: WIFI, isConnected: true })
+  const mediaAfter = connection.media.getState()
+  const listing = connection.request(DEVICES_PATH)
+  await until(() => server.challenges() > challengesBefore)
+
+  expect([mediaAfter, server.challenges(), server.tokensSeen().length]).toEqual([null, challengesBefore + 1, tokensBefore])
+  server.answer()
+  await listing
+  expect(server.tokensSeen().slice(tokensBefore)).toContain(DEVICES_PATH)
+  connection.suspend()
+})
+
 test("a pick notes how the address of each kind answered", async () => {
   const server = homeServer()
   const connection = connect()

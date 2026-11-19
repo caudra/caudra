@@ -30,7 +30,7 @@ async function serverFacts(server: ServerRecord, connection: ServerConnection | 
   const storage = registry.storageFor(server.id)
   const pairing = storedPairing(storage)
   const registration = manager.registration(server.id)
-  const { enabled, status, detail } = registration.state.getState()
+  const { enabled, status, failure: pushError } = registration.state.getState()
   const state = connection?.store.getState()
   const online = state?.connection === ONLINE
   return {
@@ -44,7 +44,7 @@ async function serverFacts(server: ServerRecord, connection: ServerConnection | 
     failure: state?.connectionFailure ?? connection?.probeFailure.getState() ?? null,
     probes: connection?.probes.getState() ?? {},
     pairing: pairing.kind,
-    push: { enabled, status, error: detail, lastAccepted: online && enabled ? await withinWait(registration.lastAccepted()) : null },
+    push: { enabled, status, error: pushError, lastAccepted: online && enabled ? await withinWait(registration.lastAccepted()) : null },
     follows: push?.follows(server.id) ?? [],
     pendingUnfollows: push?.pendingUnfollows().filter(({ instance }) => instance === server.id) ?? [],
     outbox: state?.outbox ?? [],

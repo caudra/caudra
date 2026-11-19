@@ -29,7 +29,7 @@ export function ConnectionNote({ connection, kind }: { connection: Pick<ServerCo
   return (
     <View testID="connection-note" className="gap-2 border-b border-border bg-muted px-4 py-2">
       <Text className="text-sm text-muted-foreground">{note}</Text>
-      {(state === "signed-out" || (state === "unreachable" && probed === "pairing-unreadable")) && (
+      {(state === "signed-out" || (state === "unreachable" && (probed === "pairing-unreadable" || probed === "unpaired-address"))) && (
         <Pressable onPress={() => router.push(PAIR_ROUTE)}>
           <Text className="text-primary">{PAIR_AGAIN}</Text>
         </Pressable>

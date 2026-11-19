@@ -3,6 +3,7 @@ import { createStore } from "zustand/vanilla"
 
 import { errorMessage } from "@/lib/error-message"
 import { Refused } from "@/lib/api"
+import { NoAnswer, OtherServer } from "@/connection/diagnosis"
 
 import type { Subscription } from "../../modules/push"
 
@@ -29,6 +30,8 @@ const TEST_UPGRADE = "Update caudra serve to send test notifications from this s
 const ACTION_REQUIRED = "ACTION_REQUIRED"
 const INVALID_KEY = "The server returned no push key."
 const REGISTRATION_FAILED = "The push service could not register this phone. Try again or change the push service."
+/** How a request that timed out or was cancelled fails. */
+const TRANSPORT_ABORTS: ReadonlySet<string> = new Set(["TimeoutError", "AbortError"])
 const DISTRIBUTOR_REQUIRED = "Install a push service app such as ntfy, then try again. Allow it to run in the background and exempt it from battery optimization."
 /** How long the push service gets to answer a registration before it is asked again, doubling each time. */
 export const ANSWER_WAIT_MS = 10_000
@@ -36,10 +39,19 @@ export const REGISTRATION_RETRIES = 3
 export const NO_ANSWER = "The push service did not answer. Check the phone's connection and try again, or change the push service."
 
 export type PushStatus = "off" | "starting" | "on" | "server-off" | "unavailable" | "permission" | "error"
+/** What kind of thing failed, from a fixed list, so a report can name it without quoting the message. */
+export type PushFailureKind = "server-refused" | "connection" | "no-push-key" | "push-service" | "push-service-silent" | "no-distributor" | "unexpected"
+export interface PushFailure {
+  kind: PushFailureKind
+  /** The server's HTTP status, when it refused. */
+  httpStatus: number | null
+}
 export interface RegistrationState {
   enabled: boolean | null
   status: PushStatus
+  /** The message the settings screen shows, which may quote the server or the push service. */
   detail: string | null
+  failure: PushFailure | null
 }
 interface Storage {
   getItem(key: string): string | null
@@ -70,11 +82,33 @@ function pushDisabled(error: Error): boolean {
   }
 }
 
-export function pushFailure(error: unknown): Pick<RegistrationState, "status" | "detail"> {
-  if (error instanceof Error && "status" in error && error.status === CONFLICT) {
-    return { status: pushDisabled(error) ? "server-off" : "unavailable", detail: null }
+/** A failure whose kind the registration knows where it happens. */
+class KnownFailure extends Error {
+  readonly kind: PushFailureKind
+
+  constructor(kind: PushFailureKind, message: string) {
+    super(message)
+    this.kind = kind
   }
-  return { status: "error", detail: errorMessage(error) }
+}
+
+function known(kind: PushFailureKind): PushFailure {
+  return { kind, httpStatus: null }
+}
+
+function failureKind(error: unknown): PushFailureKind {
+  if (error instanceof KnownFailure) return error.kind
+  if (error instanceof NoAnswer || error instanceof OtherServer || error instanceof TypeError) return "connection"
+  const name = typeof error === "object" && error !== null && "name" in error ? error.name : null
+  return typeof name === "string" && TRANSPORT_ABORTS.has(name) ? "connection" : "unexpected"
+}
+
+export function pushFailure(error: unknown): Pick<RegistrationState, "status" | "detail" | "failure"> {
+  const httpStatus = error instanceof Error && "status" in error && typeof error.status === "number" ? error.status : null
+  if (error instanceof Error && httpStatus === CONFLICT) {
+    return { status: pushDisabled(error) ? "server-off" : "unavailable", detail: null, failure: null }
+  }
+  return { status: "error", detail: errorMessage(error), failure: httpStatus === null ? known(failureKind(error)) : { kind: "server-refused", httpStatus } }
 }
 
 export function createRegistration(deps: RegistrationDeps) {
@@ -84,15 +118,16 @@ export function createRegistration(deps: RegistrationDeps) {
     enabled: preference === null ? null : preference === "true",
     status: remembered === "server-off" || remembered === "unavailable" ? remembered : "off",
     detail: null,
+    failure: null,
   }))
   let epoch = 0
   let forgotten = false
   let work = Promise.resolve()
   let answer: ReturnType<typeof setTimeout> | undefined
 
-  function status(value: PushStatus, detail: string | null = null) {
+  function status(value: PushStatus, detail: string | null = null, failure: PushFailure | null = null) {
     if (forgotten) return
-    state.setState({ status: value, detail })
+    state.setState({ status: value, detail, failure })
     deps.storage.setItem(STATUS_KEY, value)
   }
 
@@ -101,7 +136,7 @@ export function createRegistration(deps: RegistrationDeps) {
     const pending = work.then(run).catch((error: unknown) => {
       if (!forgotten && generation === epoch) {
         const failure = pushFailure(error)
-        status(failure.status, failure.detail)
+        status(failure.status, failure.detail, failure.failure)
       }
     })
     work = pending
@@ -138,7 +173,7 @@ export function createRegistration(deps: RegistrationDeps) {
         return
       }
       ++epoch
-      status("error", NO_ANSWER)
+      status("error", NO_ANSWER, known("push-service-silent"))
     }, ANSWER_WAIT_MS * 2 ** attempt)
   }
 
@@ -151,9 +186,13 @@ export function createRegistration(deps: RegistrationDeps) {
       status("starting")
       const response = await request(VAPID_PATH)
       const data: unknown = await response.json()
-      if (typeof data !== "object" || data === null || !("public_key" in data) || typeof data.public_key !== "string" || !data.public_key) throw new Error(INVALID_KEY)
+      if (typeof data !== "object" || data === null || !("public_key" in data) || typeof data.public_key !== "string" || !data.public_key) throw new KnownFailure("no-push-key", INVALID_KEY)
       if (forgotten || generation !== epoch) return
-      await deps.register(data.public_key)
+      try {
+        await deps.register(data.public_key)
+      } catch (error) {
+        throw new KnownFailure("push-service", errorMessage(error))
+      }
       if (forgotten || generation !== epoch) return
       const subscription = deps.subscription()
       if (subscription) await upload(subscription, generation)
@@ -218,7 +257,8 @@ export function createRegistration(deps: RegistrationDeps) {
     failed(reason: string) {
       if (!state.getState().enabled) return
       ++epoch
-      status("error", reason === ACTION_REQUIRED ? DISTRIBUTOR_REQUIRED : REGISTRATION_FAILED)
+      const required = reason === ACTION_REQUIRED
+      status("error", required ? DISTRIBUTOR_REQUIRED : REGISTRATION_FAILED, known(required ? "no-distributor" : "push-service"))
     },
     forget() {
       forgotten = true

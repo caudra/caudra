@@ -1,6 +1,6 @@
 import type { ConnectionFailure } from "@/connection/diagnosis"
 import type { Connection } from "@/store"
-import type { PushStatus } from "~/push/registration"
+import type { PushFailure, PushStatus } from "~/push/registration"
 import type { ProbeOutcomes } from "~/servers/address"
 
 const REDACTED = "[redacted]"
@@ -49,7 +49,8 @@ export interface ServerFacts {
   failure: ConnectionFailure | null
   probes: ProbeOutcomes
   pairing: "none" | "paired" | "unreadable"
-  push: { enabled: boolean | null; status: PushStatus; error: string | null; lastAccepted: string | null }
+  /** The push error by kind only: its message may name a person, a path or a host that no pattern catches. */
+  push: { enabled: boolean | null; status: PushStatus; error: PushFailure | null; lastAccepted: string | null }
   /** Counted only: each names a session. */
   follows: readonly unknown[]
   pendingUnfollows: readonly unknown[]
@@ -117,7 +118,7 @@ export function diagnosticsReport(input: DiagnosticsInput): string {
       failure: server.failure,
       probes: server.probes,
       pairing: server.pairing,
-      push: { ...server.push, error: optional(server.push.error) },
+      push: server.push,
       liveCards: { following: server.follows.length, unfollowsQueued: server.pendingUnfollows.length },
       outbox: server.outbox.length,
     })),

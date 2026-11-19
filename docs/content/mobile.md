@@ -3,9 +3,13 @@ title: "Mobile app"
 description: "Follow and steer sessions from your phone, and get a notification when a session needs you (experimental)."
 ---
 
-The Caudra app signs in to a running [`caudra serve`](/docs/serve/) like a browser does. It lists the server's sessions, streams chats, answers permission requests and questions, and opens files, changes, and terminals. With push turned on, the server sends the phone a notification when a session asks for permission, waits for an answer, finishes its turn, or stops with an error.
+The Caudra app signs in to a running [`caudra serve`](/docs/serve/) like a browser does. It lists the server's sessions, streams chats, answers permission requests and questions, and opens files, changes, and terminals. With push turned on, the server notifies the phone when a session asks for permission, waits for an answer, has a plan ready for review, finishes its turn, or stops with an error.
 
-The app is experimental. The Android app is in testing and not yet in an app store. The iOS app comes later.
+## Install and upgrade on Android
+
+The app is experimental. The Android APK is shared with testers and is not yet in an app store. Open the APK on your phone to install it. The iOS app comes later.
+
+To upgrade, open the new APK in the system installer or run `adb install -r caudra-dev-arm64.apk` from your computer. Install over the same app using an APK signed with the same key. This keeps your pairing, follows, and waiting messages. Do not uninstall first.
 
 ## Pair a server
 
@@ -28,13 +32,13 @@ After it signs in, the app asks the server for every address that reaches it: it
 
 When it starts, or after it lost the server, the app first tries the address that worked last. Then it tries the local and Tailscale addresses, waiting up to 3 seconds for each, and then the connect address, waiting up to 10 seconds. A phone paired at home therefore reaches the server through the relay when you leave, and reaches it directly again once it loses the relay. Linked nodes pick addresses the same way, as [Address fallback](/docs/connect/#address-fallback) describes.
 
-A private address such as `192.168.1.20` can belong to another computer on another network. So the server must prove it is the one the phone paired with before the app sends its device token there. The sign-in answer gives the app a pairing key, which is separate from the token. Each time the app picks an address, again after it returns from the background, and again when the phone's network changes its type, its connection, or the phone's IP address, it sends a random challenge that only its server can answer with that key. The server answers only for an address the connection itself shows. That is the IP address and port the challenge arrived on, the connect address when the challenge came through the relay, or loopback and `localhost` when the challenge arrived on loopback. A host that forwards the challenge to your server from another address therefore fails the check. Origins, host names, and IP addresses that `[serve] allowed_origins` or `allowed_hosts` lists pass as configured, so list only addresses that reach this server.
+A private address such as `192.168.1.20` can belong to another computer on another network. So the server must prove it is the one the phone paired with before the app sends its device token there. The sign-in answer gives the app a pairing key, which is separate from the token. Each time the app picks an address, again after it returns from the background, and again after any change the phone reports about its network, it sends a random challenge that only its server can answer with that key. The server answers only for an address the connection itself shows. That is the IP address and port the challenge arrived on, the connect address when the challenge came through the relay, or loopback and `localhost` when the challenge arrived on loopback. A host that forwards the challenge to your server from another address therefore fails the check. Origins, host names, and IP addresses that `[serve] allowed_origins` or `allowed_hosts` lists pass as configured, so list only addresses that reach this server.
 
 Behind a port forward, such as a router or Docker publishing the server's port, the challenge arrives on another address than the one the phone uses. The app then reports that the server cannot tell the address is its own. Add the address the phone uses to `[serve] allowed_origins`. A router that forwards a public port to the server's private address has another effect. Anyone who reaches the public port gets answers for that private address, so a host at the same private address on another network can relay the phone's challenge to your server and pass the check.
 
-The app skips an address that fails the check, redirects, or does not know the challenge, and reports that another server answered there. It loads chat images itself, only from an address that passed, and shows a cached chat's images as unavailable until one does. Only a 401 from an address that passed since the app last returned from the background or saw the network change signs the phone out. If the app cannot read the pairing key it kept, it sends the token nowhere and asks you to pair again.
+The app skips an address that fails the check, redirects, or does not know the challenge, and reports that another server answered there. It loads chat images itself, only from an address that passed, and shows a cached chat's images as unavailable until one does. A network change makes every address reached over plain HTTP pass the check again before the next request. An HTTPS address keeps its check, because the phone verifies its certificate on every request. Only a 401 from an address that passed since the app last returned from the background or saw the network change signs the phone out. If the app cannot read the pairing key it kept, it sends the token nowhere and asks you to pair again.
 
-A phone paired before this check has no pairing key yet. It fetches one once, from the address it signed in at while the app still runs, or from the connect address. It never fetches one from a local address it found on its own, so a phone that reaches the server only that way keeps working as before until you pair it again. A server older than this check gives no pairing key, and the app reaches it as before.
+A phone paired before this check has no pairing key yet. It fetches one once, from the address it signed in at or from the connect address. Until it has one, it sends its token only to those two addresses, and only they can sign it out. It never uses a local address it found on its own, and it asks you to pair again when no other address answers. A phone that an earlier version of the app signed in has no saved sign-in address, so without Connect it must pair again. A server older than this check gives no pairing key, so the app reaches it only at the address it signed in at or its connect address. Update `caudra serve` to use its other addresses.
 
 When the server makes a new `pairing.key`, it warns at startup that phones paired with it must pair again. When it cannot open `pairing.key`, for example because a parent of its state directory is writable by your group, it says why at startup. Browsers still sign in, but a phone can neither pair with it nor check it, and the app says that the server cannot open its pairing key. Fix what the warning names, then restart the server.
 
@@ -132,9 +136,11 @@ With [agent messaging](/docs/messaging/) on, the server also sends one when some
 
 When a turn ends while subagents or shell commands still run in the background, the finished notification waits until the last of them ends. If a new turn starts first, that turn's own end sends it. If a linked session goes offline while the notification waits, the server keeps it for up to 15 minutes.
 
-Each alert shows the session title. Tap it to open the chat. The server skips alerts while the app is connected, except when a session you follow finishes or fails. You can receive that alert as soon as you put the app in the background.
+Tap a session alert to open the chat. The server skips session alerts while the app is connected, except when a session you follow finishes or fails. You can receive that alert as soon as you put the app in the background.
 
-On Android 11 and later, the public lock screen alert shows the session title and a generic message. Unlock and expand the alert to see the command or question. With a screen lock and a verified HTTPS address for the paired server, you can deny a call, allow it once if the full operation and target fit, or pick from up to three answers. Android asks for your screen lock before sending. Tap the alert to open the chat for more choices, longer calls or sessions on linked machines.
+The public Android lock screen alert shows the session title, or **Caudra session** if there is none, and a generic message. A summary shows only counts. After you unlock, the app can use the first line of the prompt to name an untitled session. Expand the alert to see the command or question.
+
+On Android 11 and later, with a screen lock and a verified HTTPS address for the paired server, you can deny a call, allow it once if the full operation and target fit, or pick from up to three answers. Android asks for your screen lock before sending. Tap the alert to open the chat for more choices, longer calls or sessions on linked machines.
 
 The approval sheet shows the asking agent, permission scopes and tool input. To remember a decision, choose its lifetime and confirm. When the phone cannot show the scope, deny the call or review it on the computer. Answers do not wait in the offline queue.
 
@@ -170,7 +176,7 @@ With more than one distributor, **Change push service** in the app's settings pi
 
 ### What the push service sees
 
-The server sends each notification as [Web Push](https://www.rfc-editor.org/rfc/rfc8030), encrypted for the phone with a key that only the app holds ([RFC 8291](https://www.rfc-editor.org/rfc/rfc8291)). The title, the text, and the link to the session travel inside the encrypted part. The push service and the distributor see:
+The server sends each notification as [Web Push](https://www.rfc-editor.org/rfc/rfc8030), encrypted for the phone with a key that only the app holds ([RFC 8291](https://www.rfc-editor.org/rfc/rfc8291)). The session name, alert text, and link travel inside the encrypted part. Depending on the alert, it can also contain the command (up to 180 characters) and its target, the question and its options, or the first line of the reply and change counts. The push service and the distributor see:
 
 - The phone's subscription address, which identifies the app on that phone
 - When each notification is sent, and its size
