@@ -234,6 +234,8 @@ describe("a call's tier", () => {
     ["a todo list the model is still writing, before its card", shell({ toolName: TODO_TOOL, execution: "drafting" }, {}), "card"],
     ["a todo list the reader keeps collapsed", shell({ toolName: TODO_TOOL, execution: "succeeded" }, { card: COLLAPSED_TODO_CARD }), "row"],
     ["a failed todo list the reader keeps collapsed", shell({ toolName: TODO_TOOL, execution: "failed" }, { card: COLLAPSED_TODO_CARD }), "card"],
+    ["a batch", shell({ toolName: "batch", execution: "succeeded" }, { card: { ...READ_CARD, collapsed: false, family: "batch" } }), "card"],
+    ["a batch still running", shell({ toolName: "batch", execution: "running" }, { card: { ...READ_CARD, collapsed: false, family: "batch" } }), "card"],
     ["answered questions", shell({ toolName: "question", execution: "succeeded" }, { output: { Answers: [] } }), "card"],
     ["answered questions the reader keeps collapsed", shell({ toolName: "question", execution: "succeeded" }, { card: READ_CARD, output: { Answers: [] } }), "row"],
   ])("%s takes the %s tier", (_name, call, tier) => {
