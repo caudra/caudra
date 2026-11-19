@@ -429,6 +429,30 @@ const REMOTE_SUBS: &[Subcommand] = &[
     ),
 ];
 
+const GUIDANCE_TEXT: &[Arg] = &[Arg::text(
+    "text",
+    "What the assignee reads at its next step",
+    None,
+)];
+const CANCEL_REASON: &[Arg] = &[Arg::text("reason", "Why the work stops", None)];
+const WATCH_SUBS: &[Subcommand] = &[
+    Subcommand::new(
+        words::GUIDE_ARG,
+        "Guide the assignee of the commission this tab watches",
+        Node::args(GUIDANCE_TEXT),
+    ),
+    Subcommand::new(
+        words::INTERRUPT_ARG,
+        "Guide the assignee and stop the step it works on",
+        Node::args(GUIDANCE_TEXT),
+    ),
+    Subcommand::new(
+        words::CANCEL_ARG,
+        "Cancel the commission this tab watches",
+        Node::args(CANCEL_REASON),
+    ),
+];
+
 const LINK_SUBS: &[Subcommand] = &[
     Subcommand::new("status", "Show this TUI's links and policy", LEAF),
     Subcommand::new("on", "Enable linking for this TUI", LEAF),
@@ -474,6 +498,8 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand::new("/attach", "Open a session another node runs in a tab", Node::args(&[Arg::text("address", "<node>/<session>", Some(Source::AttachAddresses))]))
         .requires(&[Feature::Serve]),
     BuiltinCommand::new("/detach", "Close this remote tab, leaving its session running", LEAF)
+        .requires(&[Feature::Serve]),
+    BuiltinCommand::new("/watch", "Watch a commission's assignee read-only, or steer the commission this tab watches", Node::with(WATCH_SUBS, &[Arg::text("commission", "A commission id, com_…", None)]))
         .requires(&[Feature::Serve]),
     BuiltinCommand::new("/move-to-server", "Hand this session to caudra serve and keep it open here as a remote tab", Node::args(&[Arg::words("when", "", MOVE_NOW)]))
         .requires(&[Feature::Serve]),

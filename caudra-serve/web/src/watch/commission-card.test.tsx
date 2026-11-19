@@ -3,6 +3,8 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { toolOutputSchema, type ToolOutput } from "@/acp/structured"
+import { emptySession, reduce } from "@/chat/reducer"
+import { fixedTranscript } from "@/chat/transcript"
 import type { ToolItem } from "@/chat/types"
 import { COMMISSIONS_PATH, commissionPath, type CommissionView } from "@/inbox/api"
 import { STATE_LABELS } from "@/inbox/model"
@@ -11,6 +13,7 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { TEST_PAGE } from "@/test/page"
 import { runAt, sessionOf } from "@/test/transcript"
 import { requestedIn } from "@/watch/requested"
+import { MessageList } from "#web/chat/message-list"
 import { OutputBody } from "#web/chat/tools/bodies/output"
 import { toastNotifier } from "#web/lib/toast"
 import { until } from "#web/test/owner-agent"
@@ -145,4 +148,19 @@ test("a session that requested no commission shows no remote section", () => {
   const container = mount(store, <RemoteCommissions sessionId={SESSION} />)
 
   expect(container.querySelector('[data-testid="remote-commissions"]')).toBeNull()
+})
+
+test("a report from the assignee shows the commission's card under it, and Watch opens the live view", async () => {
+  const store = hubStore({ [commissionPath(COMMISSION)]: VIEW })
+  const reported = reduce(emptySession(SESSION, null), [{
+    type: "update",
+    update: { sessionUpdate: "user_message_chunk", messageId: "msg_report", content: { type: "text", text: PROGRESS }, _meta: { caudra: { peerCommission: COMMISSION } } },
+  }])
+  const container = mount(store, <MessageList transcript={fixedTranscript(reported)} />)
+  await rendered(() => container.querySelector('[data-testid="user-message"] [data-testid="watch-commission"]') !== null)
+
+  const report = container.querySelector('[data-testid="user-message"]')!
+  expect(report.querySelector(CARD)?.getAttribute("data-state")).toBe("in_progress")
+  await act(async () => report.querySelector<HTMLElement>('[data-testid="watch-commission"]')!.click())
+  expect(store.getState().watching?.commission).toBe(COMMISSION)
 })

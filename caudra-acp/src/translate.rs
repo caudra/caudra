@@ -49,6 +49,8 @@ pub(crate) const RETRY_TITLE: &str = "Retrying request, attempt";
 pub(crate) const META_TOOL_NAME: &str = "toolName";
 /// The commission an update's output was produced for.
 pub(crate) const META_COMMISSION: &str = "commission";
+/// The commission a peer's report or outcome is about, on the user message that delivered it.
+pub(crate) const META_PEER_COMMISSION: &str = "peerCommission";
 /// The PDFs a user's message carried, under [`META_NAMESPACE`].
 pub(crate) const META_DOCUMENTS: &str = "documents";
 /// What a call still open when its turn ended reports.
@@ -268,6 +270,13 @@ pub(crate) fn user_text(text: &str, message_id: &str) -> SessionUpdate {
         ContentBlock::Text(TextContent::new(text)),
         message_id,
     ))
+}
+
+/// The commission a peer's message reports on or says the outcome of, which the owner watches
+/// from it.
+fn reported_commission(msg: &Message) -> Option<&str> {
+    let commission = msg.peer_event.as_ref()?.commission.as_deref()?;
+    (commission.report.is_some() || commission.outcome.is_some()).then_some(commission.id.as_str())
 }
 
 fn tool_meta(name: &str) -> Meta {
@@ -987,7 +996,11 @@ impl<'a> Replay<'a> {
             return;
         }
         if let Some(text) = msg.user_text() {
-            self.updates.push(user_text(text, id));
+            let mut update = user_text(text, id);
+            if let Some(commission) = reported_commission(msg) {
+                structured::extend(&mut update, json!({ META_PEER_COMMISSION: commission }));
+            }
+            self.updates.push(update);
         }
         for block in &msg.content {
             match block {
@@ -1223,6 +1236,36 @@ pub(crate) mod tests {
         let json = updates_json(&[msg]);
         assert_eq!(json.len(), 1);
         assert_eq!(json[0]["content"]["text"], "what user typed");
+    }
+
+    const PEER_COMMISSION: &str = "com_01m74j70wseejvse8rx38arjz7";
+
+    #[test_case(json!({ "id": PEER_COMMISSION, "report": "progress" }), Some(PEER_COMMISSION) ; "report")]
+    #[test_case(json!({ "id": PEER_COMMISSION, "outcome": "completed" }), Some(PEER_COMMISSION) ; "outcome")]
+    #[test_case(json!({ "id": PEER_COMMISSION }), None ; "request")]
+    #[test_case(json!({ "id": PEER_COMMISSION, "guidance": "owner" }), None ; "guidance")]
+    fn a_peers_report_or_outcome_names_its_commission(
+        commission: serde_json::Value,
+        named: Option<&str>,
+    ) {
+        let mut delivered = Message::user("Halfway there".into());
+        delivered.peer_event = Some(
+            serde_json::from_value(json!({
+                "message_id": "pmsg_brisk-calm-otter",
+                "sender_name": "builder",
+                "reply_target": "builder",
+                "reply_to": null,
+                "commission": commission,
+            }))
+            .unwrap(),
+        );
+
+        let json = updates_json(&[delivered]);
+
+        assert_eq!(
+            json[0]["_meta"][META_NAMESPACE][META_PEER_COMMISSION].as_str(),
+            named
+        );
     }
 
     #[test]

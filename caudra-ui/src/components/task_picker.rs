@@ -18,10 +18,12 @@ use ratatui::text::Line;
 
 use crate::app::tasks::{TaskInfo, TaskStatus};
 use crate::components::code_view::{WrappedRows, truncation_line};
+use crate::components::commission_watch::WatchRequest;
 use crate::components::docs_link::DocsTopic;
 use crate::components::keybindings::{Bind, key};
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::modal::Modal;
+use crate::components::peer_card::commission_state;
 use crate::components::tooltip::Tip;
 use crate::components::{HISTORY_HINTS, Hint, Overlay, escape_terminal_controls, task_card};
 use crate::repaint::Cadence;
@@ -75,6 +77,12 @@ pub enum TaskPickerAction {
         run_id: String,
         origin: Option<String>,
     },
+    /// Committed to a commission the main chat's agent requested. The app puts the origin back
+    /// and opens the commission's live view.
+    Watch {
+        request: Box<WatchRequest>,
+        origin: Option<String>,
+    },
     Control {
         task: Box<TaskCard>,
         promote: bool,
@@ -98,6 +106,15 @@ pub struct TaskItem {
     runtime: Option<TaskCard>,
     /// The run of a workflow agent listed without a chat.
     workflow: Option<String>,
+    /// A commission the main chat's agent requested, which opens its live view.
+    commission: Option<Box<WatchRequest>>,
+}
+
+impl TaskItem {
+    /// Whether the row stands for a chat here, which previews and switches models.
+    fn opens_a_chat(&self) -> bool {
+        self.workflow.is_none() && self.commission.is_none()
+    }
 }
 
 impl PickerItem for TaskItem {
@@ -255,7 +272,7 @@ impl TaskPicker {
         }
         if SWITCH_MODEL.matches(key) {
             return match self.picker.selected_item() {
-                Some(item) if item.workflow.is_none() => {
+                Some(item) if item.opens_a_chat() => {
                     let id = item.id.clone();
                     self.close();
                     TaskPickerAction::SwitchModel(id)
@@ -378,8 +395,7 @@ impl TaskPicker {
     fn preview(&mut self) -> TaskPickerAction {
         match self.picker.selected_item() {
             Some(item)
-                if item.workflow.is_none()
-                    && self.previewed.as_deref() != Some(item.id.as_str()) =>
+                if item.opens_a_chat() && self.previewed.as_deref() != Some(item.id.as_str()) =>
             {
                 let id = item.id.clone();
                 self.previewed = Some(id.clone());
@@ -395,9 +411,10 @@ impl TaskPicker {
             PickerAction::Select(item) => {
                 let origin = self.origin.take();
                 self.close();
-                match item.workflow {
-                    Some(run_id) => TaskPickerAction::Inspect { run_id, origin },
-                    None => TaskPickerAction::Opened(item.id),
+                match (item.workflow, item.commission) {
+                    (Some(run_id), _) => TaskPickerAction::Inspect { run_id, origin },
+                    (None, Some(request)) => TaskPickerAction::Watch { request, origin },
+                    (None, None) => TaskPickerAction::Opened(item.id),
                 }
             }
             PickerAction::Close => {
@@ -487,10 +504,14 @@ fn build_items(tasks: Vec<TaskInfo>) -> Vec<TaskItem> {
             search: format!("{} {}", task.name, task.id),
             id,
             name: task.name,
-            suffix: task
-                .workflow
-                .as_ref()
-                .map_or(suffix, |workflow| Some(workflow.state)),
+            suffix: match (&task.workflow, &task.commission) {
+                (Some(workflow), _) => Some(workflow.state),
+                (None, Some(request)) => request
+                    .seen
+                    .as_deref()
+                    .map(|commission| commission_state(commission).0),
+                (None, None) => suffix,
+            },
             section: None,
             running: status == Some(TaskStatus::Working)
                 && task
@@ -499,6 +520,7 @@ fn build_items(tasks: Vec<TaskInfo>) -> Vec<TaskItem> {
                     .is_none_or(|runtime| runtime.kind != JobKind::Question),
             runtime: task.runtime,
             workflow: task.workflow.map(|workflow| workflow.run_id),
+            commission: task.commission,
         });
     }
     finished.sort_by_key(|item| Reverse(item.runtime.as_ref().map(|task| task.updated_at)));
@@ -519,6 +541,8 @@ mod tests {
     use crate::animation::test_clock::FrozenSpinner;
     use crate::app::tasks::WorkflowTask;
     use crate::components::key as key_event;
+    use caudra_storage::id::{AgentId, CommissionId};
+    use caudra_storage::messages::{Approval, Commission, CommissionState};
     use caudra_storage::tool_outputs::ToolOutputRef;
     use crossterm::event::{KeyCode, MouseButton, MouseEventKind};
     use ratatui::{Terminal, backend::TestBackend, style::Modifier};
@@ -1002,6 +1026,61 @@ mod tests {
         assert!(!picker.is_open());
     }
 
+    #[test_case(CommissionState::InProgress, TaskStatus::Working, "In progress"; "working")]
+    #[test_case(CommissionState::Completed, TaskStatus::Done, "Completed"; "completed")]
+    fn commission_rows_open_the_live_view_without_previewing(
+        state: CommissionState,
+        status: TaskStatus,
+        detail: &str,
+    ) {
+        let commission = Commission {
+            id: CommissionId::generate(),
+            requester: AgentId::generate(),
+            requester_route: String::new(),
+            assignee: AgentId::generate(),
+            key: String::new(),
+            state,
+            approval: Approval::None,
+            deadline_ms: None,
+            chain: None,
+            result: None,
+            evidence: Vec::new(),
+            reason: None,
+            progress: None,
+            revision: 1,
+            mail_row: None,
+            work: None,
+            created_ms: 0,
+            updated_ms: 0,
+            live: None,
+        };
+        let id = commission.id;
+        let mut row = task(&id.to_string(), LABEL, Some(status), false);
+        row.commission = Some(Box::new(WatchRequest {
+            commission: id,
+            seen: Some(Box::new(commission)),
+            assignee: None,
+        }));
+        let mut picker = TaskPicker::new();
+        picker.open(vec![task(MAIN_ID, "Main", None, true), row]);
+        assert!(matches!(
+            picker.handle_key(key_event(KeyCode::Down)),
+            TaskPickerAction::Consumed
+        ));
+        assert_eq!(
+            picker.picker.selected_item().unwrap().detail(),
+            Some(detail)
+        );
+        assert!(matches!(
+            picker.handle_key(key_event(KeyCode::Enter)),
+            TaskPickerAction::Watch { request, origin: Some(origin) }
+                if request.commission == id
+                    && request.seen.as_ref().is_some_and(|seen| seen.id == id)
+                    && origin == MAIN_ID
+        ));
+        assert!(!picker.is_open());
+    }
+
     #[test_case("succeeded"; "terminal")]
     #[test_case("cancelling"; "cancelling")]
     fn inactive_controls_are_disabled(state: &str) {
@@ -1044,6 +1123,7 @@ mod tests {
             focused,
             runtime: None,
             workflow: None,
+            commission: None,
         }
     }
 

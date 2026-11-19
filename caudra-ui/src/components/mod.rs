@@ -10,6 +10,7 @@ pub(crate) mod code_view;
 pub mod command;
 pub(crate) mod command_modal;
 pub(crate) mod command_text;
+pub mod commission_watch;
 pub(crate) mod commit_popup;
 pub(crate) mod completion;
 pub(crate) mod context_modal;
@@ -1160,6 +1161,10 @@ pub enum Action {
     PickAttachable,
     /// Closes the tab when it is remote, its session running on.
     Detach,
+    /// Opens a read-only tab on the session a commission's assignee works on it in.
+    WatchCommission(Box<commission_watch::WatchRequest>),
+    /// Guides or cancels the commission the tab watches.
+    SteerCommission(commission_watch::Steer),
     /// Hands the tab's session to the server of this state directory, then shows it again in a
     /// remote tab.
     MoveToServer(ReleaseWhen),

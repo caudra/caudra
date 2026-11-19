@@ -55,6 +55,7 @@ use caudra_workcell::editor_adapter::{
 };
 use caudra_workcell::{PatternObligationKind, RemoteConnectionStatus};
 
+use super::commissions::OwnerDesk;
 use super::worktree::{self, Executed, Handled};
 use super::{ConfigFlags, LuaLayers, load_recorded_settings, resolve_config, settings_reloader};
 use super::{Finish, restart};
@@ -1988,6 +1989,12 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 attacher,
                 lister,
                 mover,
+                commission_desk: stack
+                    .config
+                    .agent
+                    .features
+                    .enabled(Feature::Serve)
+                    .then(|| OwnerDesk::shared(storage.clone())),
                 attach: std::mem::take(&mut attach),
                 models_listed,
                 model,

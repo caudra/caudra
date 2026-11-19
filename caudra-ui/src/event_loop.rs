@@ -33,9 +33,10 @@ mod restore_hold;
 mod root_mcp;
 mod tab_saves;
 mod vacate_hook;
+mod watch;
 mod worktree_removal;
 
-pub use attach::{AttachLister, ServerMover, SessionAddress, TabAttacher};
+pub use attach::{Access, AttachLister, ServerMover, SessionAddress, TabAttacher};
 use attach::{
     Attached, Attachments, ForkedOnHost, ImplementedOnHost, Listed, Moved, RUNS_ELSEWHERE,
     runs_in_process,
@@ -53,6 +54,8 @@ use restore_hold::{RestoreHoldRequest, RestoreHolds, TabRestoreGuard};
 use root_mcp::{RootMcp, RootMcps};
 use tab_saves::{CdSaves, Landing, TabSaves};
 use vacate_hook::{TabVacateHook, VacateAsk, VacateAsks};
+pub use watch::{CommissionDesk, DeskError, OwnerCommission};
+use watch::{Placed, Steered};
 use worktree_removal::{
     LocalRemoval, Progress as RemovalProgress, REMOVAL_UNDER_WAY, refuse_open_elsewhere, works_in,
 };
@@ -412,6 +415,8 @@ pub struct EventLoopParams {
     /// Hands tabs' sessions to the server of this state directory, `None` while this process
     /// links to no hub.
     pub mover: Option<ServerMover>,
+    /// Reaches the commissions of the hub this machine's server runs, as their owner.
+    pub commission_desk: Option<Arc<dyn CommissionDesk>>,
     /// The sessions to attach remote tabs to once the loop starts.
     pub attach: Vec<SessionAddress>,
     /// The process's embedded host, which lists what this loop's discovery
@@ -2639,6 +2644,8 @@ enum Wake {
     ForkedOnHost(Box<ForkedOnHost>),
     ImplementedOnHost(Box<ImplementedOnHost>),
     Listed(Box<Listed>),
+    Placed(Box<Placed>),
+    Steered(Steered),
     Stepped(usize, Box<Landed>),
     Retitled(Retitled),
     Caveats(AutopilotCaveats),
@@ -2832,6 +2839,7 @@ impl<'t> EventLoop<'t> {
             attacher,
             lister,
             mover,
+            commission_desk,
             attach,
             models_listed,
             peer_host,
@@ -2954,7 +2962,7 @@ impl<'t> EventLoop<'t> {
         let pane_signals = PaneSignals::new(ui_config.notifications, host_reporter);
         let mut ctx = SpawnCtx {
             opener,
-            attachments: Attachments::new(attacher, lister, mover),
+            attachments: Attachments::new(attacher, lister, mover).with_desk(commission_desk),
             status_host: peer_host.clone(),
             peer_host: peer_host.filter(|host| {
                 host.messaging()
@@ -3464,6 +3472,12 @@ impl<'t> EventLoop<'t> {
             sel = sel.recv(&self.ctx.attachments.listed, |res| {
                 res.ok().map(|listed| Wake::Listed(Box::new(listed)))
             });
+            sel = sel.recv(&self.ctx.attachments.placed, |res| {
+                res.ok().map(|placed| Wake::Placed(Box::new(placed)))
+            });
+            sel = sel.recv(&self.ctx.attachments.steered, |res| {
+                res.ok().map(Wake::Steered)
+            });
             sel = sel.recv(&self.ctx.vacates.received, |res| res.ok().map(Wake::Vacate));
             sel = sel.recv(&self.ctx.host_asks.received, |res| {
                 res.ok().map(Wake::HostAsk)
@@ -3570,6 +3584,8 @@ impl<'t> EventLoop<'t> {
             Wake::ForkedOnHost(forked) => self.land_host_fork(*forked),
             Wake::ImplementedOnHost(implemented) => self.land_host_implementation(*implemented),
             Wake::Listed(listed) => self.land_listed(*listed),
+            Wake::Placed(placed) => self.land_placed(*placed),
+            Wake::Steered(steered) => self.land_steered(steered),
             Wake::Stepped(index, landed) => self.land_step(index, *landed),
             Wake::Retitled(Retitled { asker, outcome }) => self.answer(asker, outcome),
             Wake::Caveats(AutopilotCaveats { id, events }) => {
@@ -6464,6 +6480,8 @@ impl<'t> EventLoop<'t> {
             Action::Attach(address) => self.attach_session(idx, address),
             Action::PickAttachable => self.pick_attachable(idx),
             Action::Detach => self.detach_tab(idx),
+            Action::WatchCommission(request) => self.watch_commission(idx, *request),
+            Action::SteerCommission(steer) => self.steer_commission(idx, steer),
             Action::MoveToServer(when) => self.move_to_server(idx, when),
             Action::RemoteControl(args) => {
                 if matches!(

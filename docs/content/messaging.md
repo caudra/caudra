@@ -351,7 +351,15 @@ The tool's `show` action, `caudra commissions show`, and `GET /api/commissions/<
 
 Once an assignee claims the commission, these also return `live`: the `session` and `node` it runs on, the `attempt`, `claimed_ms`, and `finished_ms` once the attempt ended. The hub's API adds `watch`, the node a browser reaches that session through: `self` with the hub's `machine` name, or a linked node's id. To watch that work, pass the session and the commission's id to [`_caudra/session/observe`](/docs/acp/#observing-a-session-experimental). The assignee's session marks where it worked on the commission. The markers show in your view, and the model never sees them.
 
-In the [web UI](/docs/serve/#commissions-experimental), **Watch** on a commission opens this view for you. It shows the assignee's messages and tool calls as they happen, read-only, on a connection of its own that never prompts or controls the session. **Show whole conversation** widens it to the rest of the session. When it cannot show the work live, it says why and still shows the hub's state and notes.
+In the [web UI](/docs/serve/#commissions-experimental), **Watch** on a commission opens this view for you. It shows the assignee's messages and tool calls as they happen, read-only, on a connection of its own that never prompts or controls the session. **Show whole conversation** widens it to the rest of the session. When it cannot show the work live, it says why and still shows the hub's state and notes. A report or outcome that reaches a chat in the web UI shows the commission's card under the message, with **Watch**.
+
+#### Watch from the TUI
+
+In the TUI, a commission card that an attempt claimed shows a **Watch** row, as does a report or outcome from the assignee. Click the row, or run `/watch <commission>`, to open the assignee's session read-only in a tab of its own. `/tasks` also lists the commissions the main chat's agent requested, with their state and assignee, and Enter on one opens the same view. Watching needs `[experimental] serve` and the TUI linked to the hub that runs the commission.
+
+A fixed header above the transcript names the assignee, its machine, and the commission, and marks what follows as untrusted agent output. The TUI shows the assignee's whole session, so the header says so, and dividers mark where work on the commission starts and stops. When the view cannot open, the tab that asked says why: no attempt claimed the commission yet, the assignee's machine is offline, the session is private, paused, or closed, or the assignee's machine runs a Caudra that cannot open a session read-only. Closing the view leaves the work running.
+
+What you type in the view goes to the assignee as guidance. `/watch guide <text>` does the same, `/watch interrupt <text>` also stops the step the assignee works on, and `/watch cancel <reason>` cancels the commission. A TUI on the hub's machine steers as the owner. Elsewhere, the view steers as the requester when the tab that opened it requested the commission, within the requester's limits. Otherwise it says to guide the commission from the web UI or the phone.
 
 ### Guidance
 

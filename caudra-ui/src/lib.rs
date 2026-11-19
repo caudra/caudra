@@ -265,10 +265,14 @@ pub(crate) fn push_history_message(session: &mut AppSession, message: Message) {
 }
 
 pub(crate) use agent::AgentCommand;
+pub use components::commission_watch::{
+    LIVE_VIEW_OFFLINE, LIVE_VIEW_PRIVATE, LIVE_VIEW_READ_ONLY_UNSUPPORTED,
+};
 pub use components::link_modal::{ClientsSeen, HubPhase, LinkCondition, LinkStatus, LinkedHub};
 pub use event_loop::{
-    AttachLister, EventLoopParams, LinkCommand, LinkControl, LinkedTabs, ModelsListed, ServerMover,
-    SessionAddress, SettingsReloader, TabAttacher, TabHandoff, TabOpener,
+    Access, AttachLister, CommissionDesk, DeskError, EventLoopParams, LinkCommand, LinkControl,
+    LinkedTabs, ModelsListed, OwnerCommission, ServerMover, SessionAddress, SettingsReloader,
+    TabAttacher, TabHandoff, TabOpener,
 };
 
 pub struct SessionTab {

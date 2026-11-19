@@ -9,6 +9,7 @@ use caudra_config::InboundPolicy;
 use caudra_providers::{
     PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerMessageOrigin, PeerScreening, PeerScreeningKind,
 };
+use caudra_storage::id::CommissionId;
 use caudra_storage::messages::{Approval, Commission, CommissionNote, CommissionState, NoteKind};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -20,6 +21,7 @@ use ratatui::{
 use crate::components::code_view::{
     UNCONSTRAINED_WIDTH, WrappedRows, body_window, truncation_line,
 };
+use crate::components::commission_watch::watch_row;
 use crate::components::task_card::literal_body;
 use crate::components::tool_display::clamp_to_row;
 use crate::markdown::LinkMap;
@@ -421,6 +423,14 @@ pub(crate) fn delivery(
             ),
         ]));
     }
+    if let Some(commission) = origin
+        .commission
+        .as_deref()
+        .filter(|commission| commission.report.is_some() || commission.outcome.is_some())
+        .and_then(|commission| commission.id.parse::<CommissionId>().ok())
+    {
+        lines.push(watch_row(&commission.to_string()));
+    }
     if let Some(screening) = &origin.screening {
         lines.push(screening_line(screening));
     }
@@ -582,6 +592,9 @@ fn commission_lines(commission: &Commission, lines: &mut Vec<Line<'static>>) {
         Span::styled(SEPARATOR, theme.tool_dim),
         Span::styled(state, style),
     ]));
+    if commission.live.is_some() {
+        lines.push(watch_row(&commission.id.to_string()));
+    }
     if let Some(deadline) = commission
         .deadline_ms
         .and_then(|ms| i64::try_from(ms).ok())
@@ -615,7 +628,7 @@ fn commission_lines(commission: &Commission, lines: &mut Vec<Line<'static>>) {
     }
 }
 
-fn commission_state(commission: &Commission) -> (&'static str, Style) {
+pub(crate) fn commission_state(commission: &Commission) -> (&'static str, Style) {
     let theme = theme::current();
     match (commission.state, commission.approval) {
         (CommissionState::Requested, Approval::Pending) => {
@@ -731,12 +744,12 @@ mod tests {
     };
     use caudra_config::{InboundPolicy, ToolOutputLines};
     use caudra_providers::{
-        PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerAssignment, PeerAudience, PeerMessageOrigin,
-        PeerScreening, PeerScreeningKind,
+        PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerAssignment, PeerAudience, PeerCommission,
+        PeerMessageOrigin, PeerScreening, PeerScreeningKind,
     };
     use caudra_storage::id::{AgentId, CommissionId};
     use caudra_storage::messages::{
-        Approval, Commission, CommissionNote, CommissionState, NoteKind,
+        Approval, Commission, CommissionLive, CommissionNote, CommissionState, NoteKind,
     };
     use ratatui::text::Line;
     use test_case::test_case;
@@ -751,6 +764,7 @@ mod tests {
         WAKES_ON_MAIL, WITHHELD_LABEL, delivery, render,
     };
     use crate::components::code_view::{BatchViews, RenderLimits, RowTarget, render_tool_content};
+    use crate::components::commission_watch::{WATCH_HINT, watched_in};
     use crate::theme;
 
     const WIDTH: u16 = 120;
@@ -1802,5 +1816,67 @@ mod tests {
         assert!(!drawn.contains('\u{202e}'));
         assert!(!search.contains('\u{202e}'));
         assert!(drawn.contains("\\u{1b}]8;;evil\\u{7}\\r\\n\\t\\u{85}"));
+    }
+
+    fn watched(lines: &[Line<'static>]) -> Vec<CommissionId> {
+        lines.iter().filter_map(watched_in).collect()
+    }
+
+    #[test_case(true; "claimed")]
+    #[test_case(false; "unclaimed")]
+    fn a_commission_card_offers_its_live_view_once_an_attempt_claimed_it(claimed: bool) {
+        let mut commission = commission(CommissionState::InProgress, Approval::None);
+        commission.live = claimed.then(|| {
+            Box::new(CommissionLive {
+                route: TARGET.into(),
+                session: MESSAGE.into(),
+                node: MACHINE.into(),
+                generation: MESSAGE.into(),
+                attempt: ATTEMPT,
+                claimed_ms: SENT_MS,
+                finished_ms: None,
+            })
+        });
+        let id = commission.id;
+        let output = PeerOutput::Commission {
+            alias: None,
+            commission: Box::new(commission),
+            receipt: None,
+            notes: Vec::new(),
+        };
+
+        let (lines, _) = render(&output, usize::MAX, WIDTH);
+
+        assert_eq!(watched(&lines), if claimed { vec![id] } else { Vec::new() });
+        if claimed {
+            assert!(text(&lines).contains(WATCH_HINT), "{}", text(&lines));
+        }
+    }
+
+    #[test_case(Some("progress"), None, None, true; "report")]
+    #[test_case(None, Some("completed"), None, true; "outcome")]
+    #[test_case(None, None, None, false; "request")]
+    #[test_case(None, None, Some("owner"), false; "guidance")]
+    fn reports_and_outcomes_from_an_assignee_offer_its_live_view(
+        report: Option<&str>,
+        outcome: Option<&str>,
+        guidance: Option<&str>,
+        offered: bool,
+    ) {
+        let id = CommissionId::generate();
+        let origin = PeerMessageOrigin {
+            commission: Some(Box::new(PeerCommission {
+                id: id.to_string(),
+                deadline_ms: None,
+                outcome: outcome.map(str::to_owned),
+                report: report.map(str::to_owned),
+                guidance: guidance.map(str::to_owned),
+            })),
+            ..delivered()
+        };
+
+        let (lines, _, _) = delivery(&origin, BODY_LINES[0], WIDTH);
+
+        assert_eq!(watched(&lines), if offered { vec![id] } else { Vec::new() });
     }
 }

@@ -29,6 +29,7 @@ A command with an Experiment entry exists only while that switch is on under `[e
 | `/links` |  | List this machine's paired hubs |  | `serve` |
 | `/attach` | `[address]` | Open a session another node runs in a tab |  | `serve` |
 | `/detach` |  | Close this remote tab, leaving its session running |  | `serve` |
+| `/watch` | `[guide\|interrupt\|cancel\|<commission>]` | Watch a commission's assignee read-only, or steer the commission this tab watches |  | `serve` |
 | `/move-to-server` | `[now]` | Hand this session to caudra serve and keep it open here as a remote tab |  | `serve` |
 | `/compact` |  | Summarize and compact conversation history | Main only |  |
 | `/continue` |  | Resume an interrupted turn without adding a message | Main only |  |

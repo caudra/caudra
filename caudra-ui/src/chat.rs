@@ -11,6 +11,7 @@ use crossterm::event::MouseEvent;
 
 use crate::app::tasks::{TaskOutcome, TaskStatus};
 use crate::components::card_decisions::{self, CardDecision, DecisionState, DecisionSubject};
+use crate::components::commission_watch::WatchRequest;
 use crate::components::commit_popup::CommitIndex;
 use crate::components::messages::{MessageActionTarget, MessageDetails, MessagesPanel};
 use crate::components::producer::Producer;
@@ -1145,6 +1146,14 @@ impl Chat {
     /// The firing whose delivery a click at `row` landed on.
     pub(crate) fn automation_hit_at(&self, row: u16, area: Rect) -> Option<AutomationEventOrigin> {
         self.messages_panel.automation_hit_at(row, area)
+    }
+
+    pub(crate) fn commission_hit_at(&self, row: u16, area: Rect) -> Option<WatchRequest> {
+        self.messages_panel.commission_hit_at(row, area)
+    }
+
+    pub(crate) fn requested_commissions(&self) -> Vec<WatchRequest> {
+        self.messages_panel.requested_commissions()
     }
 
     pub(crate) fn task_prompt(&self, call_id: &str) -> Option<String> {

@@ -33,6 +33,9 @@ use super::{
 };
 use crate::animation::{live_elapsed, spinner_str};
 use crate::chat::batch_child_id;
+use crate::components::commission_watch::{
+    WatchRequest, requested_assignee, watch_request, watched_in,
+};
 use crate::components::commit_popup::CommitIndex;
 use crate::components::input::image_chip_label;
 use crate::components::keybindings::key;
@@ -50,6 +53,7 @@ use crate::render_worker::RenderWorker;
 use crate::selection::Selection;
 use crate::splash::{ColorTransition, Splash};
 use crate::theme;
+use caudra_agent::PeerOutput;
 use caudra_agent::types::{PatchedFile, TodoItem, WorkflowRunCard};
 use caudra_config::{ToolOutputLines, UiConfig};
 use caudra_grab::grab_leaf;
@@ -2711,6 +2715,55 @@ impl MessagesPanel {
             DisplayRole::AutomationDelivery(origin) => Some(origin.as_ref().clone()),
             _ => None,
         }
+    }
+
+    /// The commissions this chat's agent requested, in the order it asked, each as its latest
+    /// commission call saw it. A call names the agent's messaging name only on what it requested.
+    pub(crate) fn requested_commissions(&self) -> Vec<WatchRequest> {
+        let mut requested: Vec<WatchRequest> = Vec::new();
+        for message in &self.messages {
+            let Some(ToolOutput::Peers(PeerOutput::Commission {
+                commission, alias, ..
+            })) = message.tool_output.as_deref()
+            else {
+                continue;
+            };
+            match requested
+                .iter_mut()
+                .find(|seen| seen.commission == commission.id)
+            {
+                Some(seen) => seen.seen = Some(commission.clone()),
+                None if alias.is_some() => requested.push(WatchRequest {
+                    commission: commission.id,
+                    seen: Some(commission.clone()),
+                    assignee: requested_assignee(message),
+                }),
+                None => {}
+            }
+        }
+        requested
+    }
+
+    /// The commission whose watch row, on a commission card or on a report or outcome from its
+    /// assignee, is at `row`.
+    pub(crate) fn commission_hit_at(&self, row: u16, area: Rect) -> Option<WatchRequest> {
+        if area.height == 0 {
+            return None;
+        }
+        let width = self.viewport_width;
+        let doc_row = self.doc_row(row, area);
+        let (_, segment, start) = self.cache.segment_at_row(doc_row, width)?;
+        let rel = u16::try_from(doc_row - start).ok()?;
+        let line = segment.lines().get(segment.source_line_at(rel, width)?)?;
+        let commission = watched_in(line)?;
+        let message = match segment.tool_id.as_deref() {
+            Some(tool_id) => self
+                .messages
+                .iter()
+                .rfind(|msg| matches!(&msg.role, DisplayRole::Tool(tool) if tool.id == tool_id))?,
+            None => self.messages.get(segment.msg_index?)?,
+        };
+        Some(watch_request(commission, message))
     }
 
     pub(crate) fn task_prompt(&self, call_id: &str) -> Option<String> {

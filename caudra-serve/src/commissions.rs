@@ -438,6 +438,11 @@ fn commission_hub(state_dir: &StateDir) -> Result<ServeRecord, CommissionsError>
     local_hub(state_dir)?.ok_or(CommissionsError::NotTheHub)
 }
 
+/// Whether the server of `state_dir` runs, so its user owns the commissions its hub keeps.
+pub fn keeps_commissions(state_dir: &StateDir) -> bool {
+    commission_hub(state_dir).is_ok()
+}
+
 fn call<T: DeserializeOwned, B: Serialize>(
     state_dir: &StateDir,
     method: Method,

@@ -132,6 +132,7 @@ use take_over::{Releaser, TakeOvers};
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError, NativeJoin, NativeServing};
 pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT};
 pub use browser::over_socket_reach;
+pub use caudra_link::{CloseCode, LinkError};
 #[cfg(debug_assertions)]
 pub use connect::{CA_FILE_VAR, RELAY_ADDRESS_VAR};
 pub use connect::{

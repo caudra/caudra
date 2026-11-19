@@ -117,6 +117,9 @@ use crate::components::command::{
     CommandAction, CommandPalette, ParsedCommand, SEARCH_COMMAND, disabled_feature,
 };
 use crate::components::command_modal::{CommandModal, CommandModalAction};
+use crate::components::commission_watch::{
+    CommissionWatch, Steer, WatchCommand, WatchRequest, span_divider,
+};
 use crate::components::commit_popup::{CommitAction, CommitIndex, CommitPopup};
 use crate::components::context_modal::ContextModal;
 use crate::components::decisions_modal::{DecisionsFetchState, DecisionsModal};
@@ -888,6 +891,8 @@ pub struct App {
     pub(crate) shared_history: Option<SharedHistory>,
     /// The tab reads its session's events slower than the session sends them.
     pub(crate) lagging_events: bool,
+    /// The commission this read-only tab watches the assignee of.
+    pub(crate) commission_watch: Option<Box<CommissionWatch>>,
     /// What answers each question and permission prompt the session raised and the tab holds,
     /// replayed when a reload finds the session no longer waits on it.
     session_asks: HashMap<String, Envelope>,
@@ -1281,6 +1286,7 @@ impl App {
             decisions_slot: Arc::new(ArcSwapOption::empty()),
             shared_history: None,
             lagging_events: false,
+            commission_watch: None,
             session_asks: HashMap::new(),
             agent_rewrite_generation: 0,
             agent_first_run_id: 0,
@@ -5244,6 +5250,12 @@ impl App {
         if sub.is_empty() {
             return vec![];
         }
+        if self.commission_watch.is_some() {
+            return vec![Action::SteerCommission(Steer::Guide {
+                text: sub.text,
+                interrupt: false,
+            })];
+        }
         if self.intercept_inspection_submission(&sub.text) {
             return vec![];
         }
@@ -5398,6 +5410,12 @@ impl App {
     }
 
     fn handle_agent_event(&mut self, mut envelope: Envelope) -> Vec<Action> {
+        if let AgentEvent::CommissionSpan(span) = &envelope.event
+            && self.commission_watch.is_some()
+        {
+            let divider = DisplayMessage::new(DisplayRole::Notice, span_divider(span));
+            self.main_chat().push(divider);
+        }
         self.follow_runs(&mut envelope);
         self.note_session_ask(&envelope);
         let session_owned = self
@@ -6777,6 +6795,15 @@ impl App {
                 Err(usage) => self.flash_usage(usage),
             },
             "/detach" => vec![Action::Detach],
+            "/watch" => match WatchCommand::parse(&cmd.args) {
+                Ok(WatchCommand::Open(commission)) => {
+                    vec![Action::WatchCommission(Box::new(WatchRequest::of(
+                        commission,
+                    )))]
+                }
+                Ok(WatchCommand::Steer(steer)) => vec![Action::SteerCommission(steer)],
+                Err(usage) => self.flash_usage(usage),
+            },
             "/move-to-server" => match cmd.args.trim() {
                 "" => vec![Action::MoveToServer(ReleaseWhen::Idle)],
                 NOW_ARG => vec![Action::MoveToServer(ReleaseWhen::Now)],

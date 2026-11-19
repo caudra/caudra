@@ -3,18 +3,22 @@
 //! hub's agents.
 
 use std::io::{self, Write};
+use std::sync::Arc;
 
 use caudra_agent::peers::commission::INTERRUPT_DOWNGRADED;
 use caudra_agent::peers::handle_address;
 use caudra_serve::commissions::{
-    CommissionFilter, CommissionView, Decision, Guidance, OwnerAction, decide_commission,
-    guide_commission, list_commissions, show_commission,
+    CommissionFilter, CommissionView, CommissionsError, Decision, Guidance, OwnerAction,
+    decide_commission, guide_commission, keeps_commissions, list_commissions, show_commission,
 };
 use caudra_storage::StateDir;
+use caudra_storage::id::CommissionId;
 use caudra_storage::messages::{Approval, CommissionNote, NoteKind};
+use caudra_ui::{CommissionDesk, DeskError, OwnerCommission};
 use clap::ValueEnum;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
+use futures_lite::future::Boxed;
 
 use super::message::{SEPARATOR, local_time};
 use crate::cli::{Cli, CommissionAction, CommissionTarget};
@@ -141,6 +145,76 @@ fn name(value: impl ValueEnum) -> String {
         .to_possible_value()
         .map(|possible| possible.get_name().replace('-', "_"))
         .unwrap_or_default()
+}
+
+/// The TUI's way to the commissions of the hub the server of `state` runs, as their owner.
+pub(crate) struct OwnerDesk {
+    state: StateDir,
+}
+
+impl OwnerDesk {
+    pub(crate) fn shared(state: StateDir) -> Arc<dyn CommissionDesk> {
+        Arc::new(Self { state })
+    }
+
+    fn on<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&StateDir) -> Result<T, CommissionsError> + Send + 'static,
+    ) -> Boxed<Result<T, DeskError>> {
+        let state = self.state.clone();
+        Box::pin(async move {
+            smol::unblock(move || work(&state))
+                .await
+                .map_err(|error| match error {
+                    CommissionsError::NotTheHub => DeskError::NotTheHub,
+                    error => DeskError::Refused(error.to_string()),
+                })
+        })
+    }
+}
+
+impl CommissionDesk for OwnerDesk {
+    fn on_hub(&self) -> bool {
+        keeps_commissions(&self.state)
+    }
+
+    fn show(&self, id: CommissionId) -> Boxed<Result<OwnerCommission, DeskError>> {
+        self.on(move |state| {
+            let view = show_commission(state, &id)?;
+            Ok(OwnerCommission {
+                commission: view.commission,
+                assignee_alias: view.assignee_alias,
+                machine: view.watch.and_then(|place| place.machine),
+            })
+        })
+    }
+
+    fn guide(
+        &self,
+        id: CommissionId,
+        text: String,
+        interrupt: bool,
+    ) -> Boxed<Result<(), DeskError>> {
+        self.on(move |state| {
+            let revision = show_commission(state, &id)?.commission.revision;
+            let guidance = Guidance {
+                text,
+                interrupt,
+                revision,
+            };
+            guide_commission(state, &id, &guidance).map(drop)
+        })
+    }
+
+    fn cancel(&self, id: CommissionId, reason: String) -> Boxed<Result<(), DeskError>> {
+        self.on(move |state| {
+            let decision = Decision {
+                revision: show_commission(state, &id)?.commission.revision,
+                reason: Some(reason),
+            };
+            decide_commission(state, &id, OwnerAction::Cancel, &decision).map(drop)
+        })
+    }
 }
 
 fn write_commission(out: &mut impl Write, view: &CommissionView, json: bool) -> Result<()> {
