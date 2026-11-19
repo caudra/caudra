@@ -9,21 +9,12 @@ import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { formatTime, type PanelSheet } from "#web/devices/devices-panel"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { InboxRefused, SCREENING_LABELS, STALE_REVIEW, type CommissionAction, type CommissionView, type Decision, type HeldReview, type InboxItem, type PausedWork, type WorkAction } from "@/inbox/api"
-import { awaitsApproval, cancellable, itemKey, NO_COMMISSIONS, parties, recipient, sections, senderKind, senderName, STATE_LABELS, why } from "#web/inbox/model"
+import { awaitsApproval, cancellable, COMMISSION_DECIDED, EMPTY_INBOX, guidable, HELD_DECIDED, itemKey, latestNote, MESSAGING_OFF, NO_COMMISSIONS, NO_PAUSED_WORK, WORK_REVIEWED, parties, recipient, sections, senderKind, senderName, STATE_LABELS, watchable, why } from "@/inbox/model"
 import { failureText, useApp, type AppState } from "@/store"
+import { CommissionGuide } from "#web/watch/commission-guide"
 import { relativeTime } from "#web/workbench/source-control/graph/format"
 
 export const INBOX_DETAIL = "Messages to your persistent agents that wait for your review or did not arrive, agents that wait for your approval, the commissions agents request of each other, and group work paused for you to retry or cancel."
-export const EMPTY_INBOX = "Nothing waits on you."
-export const COMMISSION_DECIDED: Record<CommissionAction, string> = {
-  approve: "Approved. The assignee still decides whether to accept it.",
-  reject: "Rejected. Its requester is told why.",
-  cancel: "Cancelled. Its requester is told why.",
-}
-export const WORK_REVIEWED: Record<WorkAction, string> = {
-  retry: "Retried. A member of the group takes it next.",
-  cancel: "Cancelled.",
-}
 const AWAITING_APPROVAL = "Awaiting your approval"
 const ASKING: Record<Exclude<CommissionAction, "approve">, { title: string; detail: string; confirm: string }> = {
   reject: { title: "Reject commission", detail: "The request is declined, and its requester reads your reason.", confirm: "Reject" },
@@ -32,9 +23,6 @@ const ASKING: Record<Exclude<CommissionAction, "approve">, { title: string; deta
 type InboxFilter = "everything" | "commissions" | "work"
 const FILTERS: Record<InboxFilter, string> = { everything: "Everything", commissions: "Commissions", work: "Paused work" }
 const isFilter = (value: string): value is InboxFilter => Object.hasOwn(FILTERS, value)
-export const NO_PAUSED_WORK = "No group work waits for you."
-export const MESSAGING_OFF = "This hub routes no messages, so it has no inbox. Turn on cross-session messaging to use it."
-const DECIDED: Record<Decision, string> = { approve: "Approved.", reject: "Rejected." }
 
 /** The sessions that wait for their owner now, as one key that changes when they do. */
 function blockedSessions(state: AppState): string {
@@ -80,7 +68,7 @@ function ReviewHeld({ item, onClose }: { item: InboxItem | null; onClose: () => 
     setSaid(null)
     try {
       await decideHeld(row, review, decision)
-      setSaid(DECIDED[decision])
+      setSaid(HELD_DECIDED[decision])
       setReview(null)
     } catch (error) {
       setSaid(failureText(error, refresh))
@@ -139,10 +127,10 @@ function ReviewHeld({ item, onClose }: { item: InboxItem | null; onClose: () => 
   )
 }
 
-type Asked = { commission: CommissionView; action: Exclude<CommissionAction, "approve"> }
+export type Asked = { commission: CommissionView; action: Exclude<CommissionAction, "approve"> }
 
 /** Asks why the owner rejects or cancels a commission, which its requester reads. */
-function AskReason({ asked, busy, onDecide, onClose }: { asked: Asked | null; busy: boolean; onDecide: (reason: string) => void; onClose: () => void }) {
+export function AskReason({ asked, busy, onDecide, onClose }: { asked: Asked | null; busy: boolean; onDecide: (reason: string) => void; onClose: () => void }) {
   const [reason, setReason] = useState("")
   const returnFocus = useFocusReturn(asked !== null)
   useEffect(() => setReason(""), [asked])
@@ -168,7 +156,11 @@ function AskReason({ asked, busy, onDecide, onClose }: { asked: Asked | null; bu
 }
 
 function CommissionCard({ commission, now, busy, onAct }: { commission: CommissionView; now: number; busy: boolean; onAct: (commission: CommissionView, action: CommissionAction) => void }) {
+  const watchCommission = useApp((state) => state.watchCommission)
+  const [guiding, setGuiding] = useState(false)
   const awaiting = awaitsApproval(commission)
+  const note = latestNote(commission)
+  const guideShown = guiding && guidable(commission)
   return (
     <li className="flex flex-col gap-1 rounded-lg border p-3" data-testid="commission-item" data-state={commission.state}>
       <div className="flex flex-wrap items-center gap-2">
@@ -187,11 +179,19 @@ function CommissionCard({ commission, now, busy, onAct }: { commission: Commissi
           Due {formatTime(commission.deadline_ms)}
         </p>
       )}
-      {(commission.progress ?? commission.result ?? commission.reason) && (
-        <p className="text-xs text-muted-foreground break-words">{commission.reason ?? commission.result ?? commission.progress}</p>
-      )}
-      {(awaiting || cancellable(commission)) && (
+      {note && <p className="text-xs text-muted-foreground break-words" data-testid="commission-note">{note}</p>}
+      {(awaiting || cancellable(commission) || watchable(commission)) && (
         <div className="flex flex-wrap gap-2">
+          {watchable(commission) && (
+            <Button size="sm" variant="outline" onClick={() => watchCommission(commission.id)} data-testid="watch-commission">
+              Watch
+            </Button>
+          )}
+          {guidable(commission) && (
+            <Button size="sm" variant="outline" aria-expanded={guideShown} onClick={() => setGuiding(!guiding)} data-testid="guide-commission">
+              Guide
+            </Button>
+          )}
           {awaiting && (
             <Button size="sm" disabled={busy} onClick={() => onAct(commission, "approve")} data-testid="approve-commission">
               Approve
@@ -209,6 +209,7 @@ function CommissionCard({ commission, now, busy, onAct }: { commission: Commissi
           )}
         </div>
       )}
+      {guideShown && <CommissionGuide commission={commission} />}
     </li>
   )
 }

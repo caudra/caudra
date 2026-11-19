@@ -9,7 +9,7 @@ import type { Send } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import { pushTarget } from "@/push/route"
 import type { AppStore } from "@/store"
-import { chatHref, HOME_ROUTE, SETTINGS_ROUTE } from "~/navigation/routes"
+import { pushHref, SETTINGS_ROUTE } from "~/navigation/routes"
 import { apnsEnvironment, apnsSubscriber } from "~/push/apns"
 import { createLive, within, type Live } from "~/push/live"
 import { createRegistration, VAPID_PATH, type Registration, type RegistrationDeps } from "~/push/registration"
@@ -278,9 +278,7 @@ export function PushProvider({ manager, registry, show, shown, children }: { man
     if (!target && opened.path !== SETTINGS_ROUTE) { setOpened(null); return }
     if (activeId !== opened.instance) { show(opened.instance); return }
     setOpened(null)
-    // The app has no inbox, so a review alert opens the server's home.
-    if (target?.kind === "session") router.navigate(chatHref(target.route.node, target.route.session))
-    else router.navigate(target ? HOME_ROUTE : SETTINGS_ROUTE)
+    router.navigate(pushHref(target))
   }, [opened, navigation?.key, activeId, servers, show])
 
   async function answer(enabled: boolean) {

@@ -30,6 +30,7 @@ import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/st
 import { createShellSlice, type ShellState } from "@/store/shell"
 import { createStatusSlice, type StatusDeps, type StatusState } from "@/store/status"
 import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/store/terminals"
+import { createWatchSlice, type WatchState } from "@/store/watch"
 import { createWebhooksSlice, type WebhooksState } from "@/store/webhooks"
 
 const DEVTOOLS_NAME = "caudra"
@@ -53,6 +54,7 @@ export * from "@/store/sessions"
 export * from "@/store/shell"
 export * from "@/store/status"
 export * from "@/store/terminals"
+export * from "@/store/watch"
 export * from "@/store/webhooks"
 
 /** The page's one store: the server connection, the chat over it, the
@@ -82,6 +84,7 @@ export type AppState = ShellState &
   NodesState &
   OfflineState &
   WebhooksState &
+  WatchState &
   InboxState & {
     accountsClient: { list: () => Promise<Accounts>; refresh: () => Promise<void> }
   }
@@ -139,8 +142,11 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createOfflineSlice(deps.snapshotCache)(...slice),
     ...createWebhooksSlice(deps.fetch, deps.storage)(...slice),
     ...createInboxSlice(deps.fetch, deps.storage)(...slice),
+    ...createWatchSlice(deps)(...slice),
   }), { enabled: deps.dev ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {
+    const watched = state.watching === null ? undefined : state.commissionViews[state.watching.commission]
+    if (watched !== undefined && watched !== previous.commissionViews[watched.id] && watched !== state.watching?.view) state.heardCommission(watched)
     for (const id of Object.keys(state.reviewNotes)) {
       if (state.sessions[id]?.readiness === "closed" || (previous.sessions[id] && !state.sessions[id]) || state.connection === "signed-out") state.discardReview(id)
     }

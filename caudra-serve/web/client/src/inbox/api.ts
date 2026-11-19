@@ -16,8 +16,10 @@ const HOLDER_UNREACHABLE = "holder_unreachable"
 const DECISION_REFUSED = "decision_refused"
 const COMMISSION_NOT_FOUND = "commission_not_found"
 export const REVISION_CONFLICT = "revision_conflict"
-const WRONG_STATE = "wrong_state"
+export const WRONG_STATE = "wrong_state"
 const REASON_REQUIRED = "reason_required"
+const TEXT_REQUIRED = "text_required"
+const TOO_LARGE = "too_large"
 export const CHANGED_TEXT = "The commission changed since you read it. Look at it again before you decide."
 export const STALE_TEXT = "The message changed since you opened it. Review it again."
 export const GONE_TEXT = "The message is no longer held. Someone may have decided it already."
@@ -34,6 +36,8 @@ const REASONS: Record<string, string> = {
   [REVISION_CONFLICT]: CHANGED_TEXT,
   [WRONG_STATE]: "The commission moved on, so this no longer applies to it.",
   [REASON_REQUIRED]: "Give a reason.",
+  [TEXT_REQUIRED]: "Write the guidance first.",
+  [TOO_LARGE]: "Guidance takes at most 4 KiB.",
 }
 /** What a refusal of a review of paused work means, where it differs from mail. */
 const WORK_REASONS: Record<string, string> = {
@@ -60,6 +64,28 @@ const senderSchema = z.object({
 
 export const commissionStateSchema = z.enum(["requested", "accepted", "in_progress", "completed", "failed", "declined", "cancelled"])
 
+/** Where the commission's latest attempt runs: the session that claimed it, on which node. */
+const commissionLiveSchema = z.object({
+  session: z.string(),
+  node: z.string(),
+  attempt: z.number().int().positive(),
+  claimed_ms: millis,
+  finished_ms: millis.optional(),
+})
+
+/** A report the assignee sent, or guidance it was sent. */
+const commissionNoteSchema = z.object({
+  seq: z.number().int().nonnegative(),
+  kind: z.enum(["progress", "question", "blocked", "guidance"]),
+  author: z.string().nullable(),
+  body: z.string(),
+  interrupt: z.boolean().optional(),
+  created_ms: millis,
+})
+
+/** The node the browser reaches the attempt's session on: `self`, or a linked node's id. */
+const watchPlaceSchema = z.object({ node: z.string(), machine: z.string().optional() })
+
 const commissionSchema = z.object({
   id: z.string(),
   requester: z.string(),
@@ -76,7 +102,12 @@ const commissionSchema = z.object({
   text: z.string().nullable(),
   requester_alias: z.string().nullable(),
   assignee_alias: z.string().nullable(),
+  live: commissionLiveSchema.optional(),
+  notes: z.array(commissionNoteSchema).default([]),
+  watch: watchPlaceSchema.optional(),
 })
+
+const guidedSchema = z.object({ commission: commissionSchema, note: commissionNoteSchema, downgraded: z.boolean().default(false) })
 
 const commissionListSchema = z.object({
   items: z.array(commissionSchema),
@@ -157,6 +188,15 @@ export type Decided = z.infer<typeof decidedSchema>["result"]
 export type CommissionState = z.infer<typeof commissionStateSchema>
 export type CommissionView = z.infer<typeof commissionSchema>
 export type CommissionPage = z.infer<typeof commissionListSchema>
+export type CommissionNote = z.infer<typeof commissionNoteSchema>
+export type CommissionLive = z.infer<typeof commissionLiveSchema>
+export type WatchPlace = z.infer<typeof watchPlaceSchema>
+export type Guided = z.infer<typeof guidedSchema>
+/** The owner's guidance for a commission's assignee, sent at the revision the page read. */
+export interface CommissionGuidance {
+  text: string
+  interrupt: boolean
+}
 /** What the owner does with a commission; a rejection and a cancel say why. */
 export type CommissionAction = "approve" | "reject" | "cancel"
 export type PausedWork = z.infer<typeof pausedWorkSchema>
@@ -181,6 +221,11 @@ export interface InboxApi {
   review: (row: number) => Promise<HeldReview>
   decide: (row: number, review: Pick<HeldReview, "token" | "revision">, decision: Decision) => Promise<Decided>
   commissions: (before?: string) => Promise<CommissionPage>
+  /** One commission, with its latest notes. */
+  commission: (id: string) => Promise<CommissionView>
+  /** The commissions the agent `requester`, an id or messaging name, asked for. */
+  commissionsOf: (requester: string) => Promise<CommissionPage>
+  guideCommission: (commission: Pick<CommissionView, "id" | "revision">, guidance: CommissionGuidance) => Promise<Guided>
   decideCommission: (commission: Pick<CommissionView, "id" | "revision">, action: CommissionAction, reason?: string) => Promise<CommissionView>
   reviewWork: (work: PausedWork, action: WorkAction) => Promise<void>
 }
@@ -189,24 +234,27 @@ export function itemPath(row: number, action: "review" | "decision"): string {
   return `${INBOX_PATH}/${row}/${action}`
 }
 
-export function commissionPath(id: string, action: CommissionAction): string {
-  return `${COMMISSIONS_PATH}/${id}/${action}`
+export function commissionPath(id: string, action?: CommissionAction | "guide"): string {
+  const path = `${COMMISSIONS_PATH}/${encodeURIComponent(id)}`
+  return action === undefined ? path : `${path}/${action}`
 }
 
 export function workPath(name: string): string {
   return `${INBOX_PATH}/work/${encodeURIComponent(name)}`
 }
 
-const reasonSchema = z.object({ reason: z.string() })
+const reasonSchema = z.object({ reason: z.string(), detail: z.string().optional() })
 
 function explained(refused: Refused, reasons: Record<string, string>): Error {
-  let reason: string | undefined
+  let said: z.infer<typeof reasonSchema> | undefined
   try {
-    reason = reasonSchema.safeParse(JSON.parse(refused.message)).data?.reason
+    said = reasonSchema.safeParse(JSON.parse(refused.message)).data
   } catch {
     return refused
   }
-  return reason !== undefined && Object.hasOwn(reasons, reason) ? new InboxRefused(reason, reasons[reason]) : refused
+  if (said === undefined) return refused
+  if (said.detail !== undefined) return new InboxRefused(said.reason, said.detail)
+  return Object.hasOwn(reasons, said.reason) ? new InboxRefused(said.reason, reasons[said.reason]) : refused
 }
 
 /** The hub's inbox, as the signed-in browser. Listing throws `MessagingOff`
@@ -236,6 +284,14 @@ export function inboxApi(fetch: Fetch, storage: TokenStorage): InboxApi {
     commissions: async (before) => {
       const query = before === undefined ? "" : `?before=${before}`
       return commissionListSchema.parse(await (await send(`${COMMISSIONS_PATH}${query}`, undefined, true)).json())
+    },
+    commission: async (id) => commissionSchema.parse(await (await send(commissionPath(id))).json()),
+    commissionsOf: async (requester) =>
+      commissionListSchema.parse(await (await send(`${COMMISSIONS_PATH}?requester=${encodeURIComponent(requester)}`, undefined, true)).json()),
+    guideCommission: async (commission, { text, interrupt }) => {
+      const body = JSON.stringify({ text, revision: commission.revision, ...(interrupt ? { interrupt } : {}) })
+      const response = await send(commissionPath(commission.id, "guide"), { method: "POST", headers: { "Content-Type": "application/json" }, body })
+      return guidedSchema.parse(await response.json())
     },
     decideCommission: async (commission, action, reason) => {
       const body = JSON.stringify({ revision: commission.revision, ...(reason === undefined ? {} : { reason }) })

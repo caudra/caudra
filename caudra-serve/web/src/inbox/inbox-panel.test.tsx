@@ -20,8 +20,9 @@ import {
   type InboxItem,
   type InboxPage,
 } from "@/inbox/api"
-import { COMMISSION_DECIDED, EMPTY_INBOX, InboxList, MESSAGING_OFF, NO_PAUSED_WORK, WORK_REVIEWED } from "#web/inbox/inbox-panel"
-import { SECTIONS, WEBHOOK_LABEL } from "#web/inbox/model"
+import { InboxList } from "#web/inbox/inbox-panel"
+import { COMMISSION_DECIDED, EMPTY_INBOX, MESSAGING_OFF, NO_PAUSED_WORK, SECTIONS, WEBHOOK_LABEL, WORK_REVIEWED } from "@/inbox/model"
+import { GUIDANCE_QUEUED } from "#web/watch/commission-guide"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
 
 const NOT_FOUND = 404
@@ -77,6 +78,7 @@ const COMMISSION: CommissionView = {
   text: REQUEST,
   requester_alias: "planner",
   assignee_alias: "builder",
+  notes: [],
 }
 const AWAITING: InboxItem = { ...HELD, kind: "commission", row: null, agent: COMMISSION.assignee, alias: "builder", sender: null, commission: COMMISSION }
 const RUNNING: CommissionView = { ...COMMISSION, id: "com_01m74j70wseejvse8rx38arjz8", state: "in_progress", approval: "none" }
@@ -108,7 +110,7 @@ type Asked = { method: string; path: string; body?: unknown }
 
 /** A hub whose inbox answers `pages` by cursor, that records each request.
  * `decided` answers each decision, the first taking precedence. */
-function fakeHub(pages: Record<string, InboxPage | CommissionPage>, decided: Response[] = [], review: HeldReview = REVIEW) {
+function fakeHub(pages: Record<string, InboxPage | CommissionPage | CommissionView>, decided: Response[] = [], review: HeldReview = REVIEW) {
   const asked: Asked[] = []
   const fetch = async (path: string, init?: RequestInit) => {
     const method = init?.method ?? "GET"
@@ -341,6 +343,63 @@ test("the commissions filter lists every commission and cancels a running one, r
   expect(hub.asked).toContainEqual({ method: "POST", path: commissionPath(RUNNING.id, "cancel"), body: { revision: COMMISSION_REVISION, reason: REJECTION } })
   expect(hub.asked.filter((asked) => asked.path === COMMISSIONS_PATH)).toHaveLength(2)
   expect(byTestId("commission-said")?.textContent).toBe(COMMISSION_DECIDED.cancel)
+})
+
+const WATCHED: CommissionView = { ...RUNNING, live: { session: "ses_worker", node: "node-hub", attempt: 1, claimed_ms: SENT }, watch: { node: "self", machine: MACHINE } }
+const GUIDANCE = "Leave the lockfile alone"
+const CONFLICT_DETAIL = "The commission changed since it was read; show it again and retry"
+
+async function guideFrom(card: Element, text: string) {
+  await click(card.querySelector('[data-testid="guide-commission"]'))
+  const field = card.querySelector<HTMLTextAreaElement>('[data-testid="guide-text"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text)
+    field.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  await click(card.querySelector('[data-testid="send-guidance"]'))
+}
+
+test("a running commission offers Watch and Guide, and guidance goes out at the revision read", async () => {
+  const guided = Response.json({ commission: { ...WATCHED, revision: COMMISSION_REVISION + 1 }, note: { seq: 1, kind: "guidance", author: null, body: GUIDANCE, created_ms: SENT } })
+  const hub = fakeHub({ [INBOX_PATH]: page([HELD]), [COMMISSIONS_PATH]: { items: [WATCHED], next: null } }, [guided])
+  const store = hubStore(hub.fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+  await click(byTestId("inbox-filter-commissions"))
+  const card = document.querySelector(COMMISSION_ITEM)!
+
+  await guideFrom(card, GUIDANCE)
+
+  expect(hub.asked).toContainEqual({ method: "POST", path: commissionPath(WATCHED.id, "guide"), body: { text: GUIDANCE, revision: COMMISSION_REVISION } })
+  expect(card.querySelector('[data-testid="guide-said"]')?.textContent).toBe(GUIDANCE_QUEUED)
+  expect(store.getState().commissionViews[WATCHED.id]?.revision).toBe(COMMISSION_REVISION + 1)
+  await click(card.querySelector('[data-testid="watch-commission"]'))
+  expect(store.getState().watching?.commission).toBe(WATCHED.id)
+})
+
+test("guidance at a stale revision shows the hub's words and reads the commission again", async () => {
+  const stale = Response.json({ reason: REVISION_CONFLICT, detail: CONFLICT_DETAIL }, { status: CONFLICT })
+  const hub = fakeHub({ [INBOX_PATH]: page([HELD]), [COMMISSIONS_PATH]: { items: [WATCHED], next: null }, [commissionPath(WATCHED.id)]: { ...WATCHED, revision: COMMISSION_REVISION + 1 } }, [stale])
+  const store = hubStore(hub.fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+  await click(byTestId("inbox-filter-commissions"))
+  const card = document.querySelector(COMMISSION_ITEM)!
+
+  await guideFrom(card, GUIDANCE)
+
+  expect(card.querySelector('[data-testid="guide-said"]')?.textContent).toBe(CONFLICT_DETAIL)
+  expect(hub.asked).toContainEqual({ method: "GET", path: commissionPath(WATCHED.id) })
+  expect(store.getState().commissionViews[WATCHED.id]?.revision).toBe(COMMISSION_REVISION + 1)
+})
+
+test("a commission awaiting approval offers neither Watch nor Guide", async () => {
+  const store = hubStore(fakeHub({ [INBOX_PATH]: page([AWAITING]) }).fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+
+  expect(byTestId("watch-commission")).toBeNull()
+  expect(byTestId("guide-commission")).toBeNull()
 })
 
 test.each(["retry", "cancel"] as const)("paused group work shows its group and why, and %s sends the revision read", async (action) => {

@@ -61,6 +61,7 @@ fn on_hub(state: &StateDir, action: CommissionAction, out: &mut impl Write) -> R
                 state: wanted.map(name),
                 approval: awaiting_approval.then(|| Approval::Pending.as_str().to_owned()),
                 agent,
+                requester: None,
                 before: None,
                 limit: usize::try_from(limit).ok(),
             };

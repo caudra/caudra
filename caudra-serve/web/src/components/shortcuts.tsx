@@ -45,6 +45,7 @@ import {
 import { NodesPanel } from "#web/nodes/nodes-panel"
 import { WebhooksPanel } from "#web/webhooks/webhooks-panel"
 import { InboxPanel } from "#web/inbox/inbox-panel"
+import { WatchSheet } from "#web/watch/watch-sheet"
 import { usePanel } from "#web/router"
 import type { ListedSession } from "@/sessions/api"
 import { StoreContext, useApp, webhooksOn } from "@/store"
@@ -370,6 +371,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         onOpenChange={(open) => setSheet(open ? "inbox" : null)}
         onCloseAutoFocus={returnFromSheet}
       />
+      <WatchSheet />
       {sheet === "integrations" && <Suspense fallback={null}><IntegrationsDialog open onOpenChange={open => setSheet(open ? "integrations" : null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       {sheet === "issues" && <Suspense fallback={null}><IssuesDialog close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       {sheet === "accounts" && <Suspense fallback={null}><AccountsPanel close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}

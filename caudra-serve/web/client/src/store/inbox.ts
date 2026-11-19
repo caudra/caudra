@@ -2,10 +2,15 @@ import type { StateCreator } from "zustand/vanilla"
 
 import {
   inboxApi,
+  InboxRefused,
   MessagingOff,
   readInboxEvents,
+  REVISION_CONFLICT,
+  WRONG_STATE,
   type CommissionAction,
+  type CommissionGuidance,
   type CommissionView,
+  type Guided,
   type Decided,
   type Decision,
   type HeldReview,
@@ -15,6 +20,9 @@ import {
 } from "@/inbox/api"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
+
+/** Refusals that mean the commission changed since the page read it. */
+const STALE_COMMISSION = [REVISION_CONFLICT, WRONG_STATE]
 
 /** The hub's inbox as far as the page read it, or `off` while the hub routes no mail. */
 export type InboxListing = { kind: "listed"; items: InboxItem[]; next: number | null } | { kind: "off" }
@@ -43,6 +51,17 @@ export interface InboxState {
   /** The owner's `action` on `commission` at the revision the page read,
    * then both lists again. Throws what the hub said. */
   decideCommission: (commission: CommissionView, action: CommissionAction, reason?: string) => Promise<CommissionView>
+  /** Each commission the page read on its own, by id, as the hub last told it. */
+  commissionViews: Record<string, CommissionView>
+  /** Reads commission `id` from the hub into `commissionViews`. Throws what the hub said. */
+  readCommission: (id: string) => Promise<CommissionView>
+  /** Reads the commissions the agent `requester` asked for into
+   * `commissionViews`, newest first, answering their ids. */
+  readCommissionsOf: (requester: string) => Promise<string[]>
+  /** Sends the owner's guidance to the assignee of `commission` at the
+   * revision the page read. A stale revision reads the commission again
+   * before it throws, so the next try goes out at the current one. */
+  guideCommission: (commission: CommissionView, guidance: CommissionGuidance) => Promise<Guided>
   /** The owner retries or cancels paused group work as the page read it,
    * then the inbox again. Throws what the hub said. */
   reviewWork: (work: PausedWork, action: WorkAction) => Promise<void>
@@ -79,6 +98,18 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
       } catch (error) {
         if (attempt === commissionsRead && !(error instanceof MessagingOff)) set({ inboxError: failureText(error, get().refresh) })
       }
+    }
+
+    function keep(view: CommissionView): CommissionView {
+      set({ commissionViews: { ...get().commissionViews, [view.id]: view } })
+      return view
+    }
+
+    /** Reads commission `id` again after a refusal that says the page's copy
+     * is stale, without holding the refusal back for it. */
+    function rereadAfter(id: string, error: unknown) {
+      if (!(error instanceof InboxRefused) || !STALE_COMMISSION.includes(error.reason)) return
+      api.commission(id).then(keep, () => undefined)
     }
 
     /** The inbox, and the commissions once read. */
@@ -131,9 +162,29 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
       },
       decideCommission: async (commission, action, reason) => {
         try {
-          return await api.decideCommission(commission, action, reason)
+          return keep(await api.decideCommission(commission, action, reason))
+        } catch (error) {
+          rereadAfter(commission.id, error)
+          throw error
         } finally {
           changed()
+        }
+      },
+      commissionViews: {},
+      readCommission: async (id) => keep(await api.commission(id)),
+      readCommissionsOf: async (requester) => {
+        const page = await api.commissionsOf(requester)
+        set({ commissionViews: { ...get().commissionViews, ...Object.fromEntries(page.items.map((view) => [view.id, view])) } })
+        return page.items.map((view) => view.id)
+      },
+      guideCommission: async (commission, guidance) => {
+        try {
+          const guided = await api.guideCommission(commission, guidance)
+          keep(guided.commission)
+          return guided
+        } catch (error) {
+          rereadAfter(commission.id, error)
+          throw error
         }
       },
       reviewWork: async (work, action) => {

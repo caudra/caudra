@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { NO_COMMISSIONS } from "../src/inbox/model"
+import { NO_COMMISSIONS } from "../client/src/inbox/model"
 import { hideSidebarSheet, openSettings } from "./settings"
 
 const exec = promisify(execFile)

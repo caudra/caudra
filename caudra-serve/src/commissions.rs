@@ -12,11 +12,13 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use caudra_agent::peers::hub::OwnerRefusal;
+use caudra_agent::peers::mail::SenderNode;
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentError, AgentRegistry};
 use caudra_storage::id::CommissionId;
 use caudra_storage::messages::{
-    Commission, CommissionNote, CommissionQuery, ListedCommission, MAX_GUIDANCE_BYTES,
+    Commission, CommissionLive, CommissionNote, CommissionQuery, ListedCommission,
+    MAX_GUIDANCE_BYTES,
 };
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -29,6 +31,7 @@ use crate::client::Client;
 use crate::inbox::Aliases;
 use crate::link::{MAIL_OFF, local_hub};
 use crate::mail_ingress::{MailError, MailIngress, service};
+use crate::node::SELF_NODE;
 use crate::routes::AppState;
 use crate::{ServeError, ServeRecord};
 
@@ -64,6 +67,36 @@ pub struct CommissionView {
     /// The assignee's latest reports, oldest first, when shown on its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<CommissionNote>,
+    /// Where the owner's live view of its latest attempt opens, once one was claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<WatchPlace>,
+}
+
+/// The node whose ACP host serves the session a commission's attempt runs in,
+/// as the browser names it: `self` for the hub's own process, else the linked
+/// node's id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchPlace {
+    pub node: String,
+    /// The machine's name, where the hub is that machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+impl WatchPlace {
+    fn of(live: &CommissionLive, hub: &SenderNode) -> Self {
+        if live.node == hub.id {
+            Self {
+                node: SELF_NODE.to_owned(),
+                machine: Some(hub.label.clone()),
+            }
+        } else {
+            Self {
+                node: live.node.clone(),
+                machine: None,
+            }
+        }
+    }
 }
 
 /// Newest request first. `next` continues after the last one.
@@ -81,6 +114,9 @@ pub struct CommissionFilter {
     pub approval: Option<String>,
     /// The id or messaging name of the agent that requested or is assigned it.
     pub agent: Option<String>,
+    /// The id or messaging name of the agent that requested it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester: Option<String>,
     /// The `next` of the page before.
     pub before: Option<String>,
     pub limit: Option<usize>,
@@ -165,6 +201,9 @@ async fn list(
     };
     if let Some(agent) = filter.agent {
         query.agent = Some(registry(&mail, move |registry| named(registry, &agent)).await?);
+    }
+    if let Some(requester) = filter.requester {
+        query.requester = Some(registry(&mail, move |registry| named(registry, &requester)).await?);
     }
     let page = mail.router.commissions(query).await.map_err(refused)?;
     let items = viewed(&mail, page.commissions).await?;
@@ -284,11 +323,20 @@ pub(crate) async fn viewed(
     mail: &Arc<MailIngress>,
     listed: Vec<ListedCommission>,
 ) -> Result<Vec<CommissionView>, MailError> {
+    let hub = mail.node.clone();
     registry(mail, move |registry| {
         let mut aliases = Aliases::new(registry);
         listed
             .into_iter()
-            .map(|listed| view(listed, &mut aliases))
+            .map(|listed| {
+                let mut viewed = view(listed, &mut aliases)?;
+                viewed.watch = viewed
+                    .commission
+                    .live
+                    .as_deref()
+                    .map(|live| WatchPlace::of(live, &hub));
+                Ok(viewed)
+            })
             .collect()
     })
     .await
@@ -305,6 +353,7 @@ pub(crate) fn view(
         text: listed.text,
         notes: listed.notes,
         commission,
+        watch: None,
     })
 }
 
@@ -413,6 +462,7 @@ pub fn list_commissions(
         ("state", filter.state.clone()),
         ("approval", filter.approval.clone()),
         ("agent", filter.agent.clone()),
+        ("requester", filter.requester.clone()),
         ("before", filter.before.clone()),
         ("limit", filter.limit.map(|limit| limit.to_string())),
     ];
@@ -459,4 +509,47 @@ pub fn decide_commission(
         &at(action.path(), id),
         Some(decision),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_agent::peers::mail::SenderNode;
+    use caudra_storage::messages::CommissionLive;
+    use test_case::test_case;
+
+    use super::WatchPlace;
+    use crate::node::SELF_NODE;
+
+    const HUB: &str = "hub-node";
+    const HUB_LABEL: &str = "studio";
+    const LINKED: &str = "linked-node";
+
+    #[test_case(HUB, SELF_NODE, Some(HUB_LABEL); "on_the_hub")]
+    #[test_case(LINKED, LINKED, None; "on_a_linked_node")]
+    fn a_commission_is_watched_where_its_attempt_runs(
+        runs_on: &str,
+        node: &str,
+        machine: Option<&str>,
+    ) {
+        let live = CommissionLive {
+            route: String::new(),
+            session: String::new(),
+            node: runs_on.into(),
+            generation: String::new(),
+            attempt: 1,
+            claimed_ms: 0,
+            finished_ms: None,
+        };
+        let hub = SenderNode {
+            id: HUB.into(),
+            label: HUB_LABEL.into(),
+        };
+
+        let place = WatchPlace::of(&live, &hub);
+
+        assert_eq!(
+            (place.node.as_str(), place.machine.as_deref()),
+            (node, machine)
+        );
+    }
 }

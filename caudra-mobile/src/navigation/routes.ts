@@ -1,6 +1,8 @@
 import type { NodeId } from "@/lib/node"
+import type { PushTarget } from "@/push/route"
 
 export const HOME_ROUTE = "/"
+export const INBOX_ROUTE = "/inbox"
 export const PAIR_ROUTE = "/pair"
 export const SETTINGS_ROUTE = "/settings"
 export const NEW_SESSION_ROUTE = "/new" as const
@@ -36,6 +38,12 @@ export function fileHref({ node, instance, worktree, path, line }: FilePlace) {
 
 export function changesHref(node: NodeId, session: string) {
   return { pathname: CHANGES_ROUTE, params: { node, session } }
+}
+
+/** Where a tap on a push opens: a session's chat, the inbox, or the settings for a push without a target. */
+export function pushHref(target: PushTarget | null) {
+  if (target === null) return SETTINGS_ROUTE
+  return target.kind === "session" ? chatHref(target.route.node, target.route.session) : INBOX_ROUTE
 }
 
 export function terminalHref(node: NodeId, id: number) {

@@ -46,7 +46,7 @@ use crate::agents::{
 use crate::commissions::{
     APPROVE_PATH, COMMISSION_NOT_FOUND, COMMISSION_PATH, COMMISSIONS_PATH, CommissionList,
     CommissionView, Decision, GUIDE_PATH, Guidance, Guided, REASON_REQUIRED, REJECT_PATH,
-    TEXT_REQUIRED, TOO_LARGE, WRONG_STATE,
+    TEXT_REQUIRED, TOO_LARGE, WRONG_STATE, WatchPlace,
 };
 use crate::inbox::{
     DECISION_PATH, DecisionRequest, INBOX_EVENT, INBOX_EVENTS_PATH, INBOX_PATH, ITEM_NOT_FOUND,
@@ -1207,7 +1207,32 @@ fn a_claimed_commission_shows_where_it_runs_but_never_its_lease() {
         !live.session.is_empty() && !live.node.is_empty(),
         "{live:?}"
     );
+    assert_eq!(
+        view.watch,
+        Some(WatchPlace {
+            node: live.node.clone(),
+            machine: None
+        })
+    );
     assert!(!shown.body.contains(TOKEN_KEY), "{}", shown.body);
+}
+
+#[test_case(REQUESTER_ALIAS, true; "its_requester")]
+#[test_case(ALIAS, false; "its_assignee")]
+fn commissions_list_by_their_requester(requester: &str, listed: bool) {
+    let commissioning = Commissioning::new();
+    let id = commissioning.request().commission.id;
+
+    let reply = commissioning.rig.send(
+        Method::GET,
+        &format!("{COMMISSIONS_PATH}?requester={requester}"),
+        None,
+    );
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let page: CommissionList = serde_json::from_str(&reply.body).unwrap();
+    let ids: Vec<_> = page.items.iter().map(|view| view.commission.id).collect();
+    assert_eq!(ids, if listed { vec![id] } else { Vec::new() });
 }
 
 #[test]
