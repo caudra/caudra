@@ -18,6 +18,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::sync::watch;
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::Host;
 
@@ -43,6 +45,10 @@ const NO_RANDOM: &str = "No secure random source\n";
 pub(crate) const DEVICE_NOT_SAVED: &str = "This browser is not signed in: the server could not save its device list, so the sign-in would not survive a restart. See the server's log, then open a fresh link from `caudra serve pair`.\n";
 const NOT_A_LOGIN_CODE: &str = "not a login code this version of Caudra mints";
 const NOT_A_SECRET: &str = "not a server secret this version of Caudra writes";
+const NOT_A_PAIRING_ID: &str = "not a pairing id this version of Caudra mints";
+/// How long a settled pairing stays readable, so a watcher that asks again
+/// once its wait ran out still learns how it ended.
+const SETTLED_KEPT: Duration = Duration::from_secs(60);
 const TOKEN_BYTES: usize = 32;
 pub(crate) const SHA256_BYTES: usize = 32;
 const BEARER_SCHEME: &str = "Bearer";
@@ -189,6 +195,74 @@ impl fmt::Debug for LoginCode {
     }
 }
 
+/// Names one login code to whoever may watch what becomes of it, never the
+/// code itself, so no request line carries a code.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Deserialize)]
+#[serde(try_from = "String")]
+pub struct PairingId(String);
+
+impl TryFrom<String> for PairingId {
+    type Error = &'static str;
+
+    fn try_from(id: String) -> Result<Self, Self::Error> {
+        is_token(&id).then_some(Self(id)).ok_or(NOT_A_PAIRING_ID)
+    }
+}
+
+impl Serialize for PairingId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl fmt::Display for PairingId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// What became of a login code: still waiting, spent by the device that
+/// signed in, run out, or spent by signing out every device.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PairingState {
+    Pending,
+    SignedIn { label: String, address: String },
+    Expired,
+    Cancelled,
+}
+
+/// A fresh login code and what names it to its watchers.
+pub(crate) struct MintedCode {
+    pub code: LoginCode,
+    pub pairing: PairingId,
+}
+
+/// A browser signed in, and the code it spent.
+pub(crate) struct Redeemed {
+    pub token: DeviceToken,
+    pub pairing: PairingId,
+}
+
+/// One login code's fate, kept for its minter to watch.
+struct Pairing {
+    minter: Option<DeviceId>,
+    expires: Instant,
+    state: PairingState,
+}
+
+impl Pairing {
+    /// The command line watches every code, a browser only the ones it
+    /// minted, and a linked process none.
+    fn watched_by(&self, asker: &Principal) -> bool {
+        match asker {
+            Principal::Cli => true,
+            Principal::Device(id) => self.minter.as_ref() == Some(id),
+            Principal::Node(_) => false,
+        }
+    }
+}
+
 /// What a signed-in browser sends as its bearer token instead of the secret.
 #[derive(Serialize)]
 #[serde(transparent)]
@@ -260,8 +334,11 @@ impl<T> Codes<T> {
 
 /// The codes in flight, each kept with whoever a ticket opens a socket for.
 struct SignIn {
-    /// Each with the browser that minted it, `None` for the command line.
-    login_codes: Codes<Option<DeviceId>>,
+    /// Each with the browser that minted it, `None` for the command line,
+    /// and its pairing.
+    login_codes: Codes<(Option<DeviceId>, PairingId)>,
+    /// What became of each login code minted lately.
+    pairings: HashMap<PairingId, Pairing>,
     tickets: Codes<Principal>,
     terminal_tickets: Codes<(TerminalId, Principal)>,
     workbench_tickets: Codes<(String, Principal)>,
@@ -269,6 +346,44 @@ struct SignIn {
     /// How often every device was signed out, so a sign-in that spent its
     /// code before one finished signs nobody in.
     signed_out_all: u64,
+}
+
+impl SignIn {
+    /// A login code for `minter`, with a pairing that tells what becomes
+    /// of it. Pairings settled a while ago go.
+    fn mint_login_code(
+        &mut self,
+        now: Instant,
+        minter: Option<DeviceId>,
+    ) -> Result<MintedCode, ServeError> {
+        let pairing = PairingId(random_token()?);
+        let code = self
+            .login_codes
+            .mint(now, (minter.clone(), pairing.clone()))?;
+        self.pairings
+            .retain(|_, kept| now < kept.expires + SETTLED_KEPT);
+        self.pairings.insert(
+            pairing.clone(),
+            Pairing {
+                minter,
+                expires: now + LOGIN_CODE_LIFETIME,
+                state: PairingState::Pending,
+            },
+        );
+        Ok(MintedCode {
+            code: LoginCode(code),
+            pairing,
+        })
+    }
+
+    /// Settles `pairing` as `state`, once.
+    fn settle(&mut self, pairing: &PairingId, state: PairingState) {
+        if let Some(pairing) = self.pairings.get_mut(pairing)
+            && pairing.state == PairingState::Pending
+        {
+            pairing.state = state;
+        }
+    }
 }
 
 /// Who sent a request to `/api`. A browser may read and sign in another
@@ -293,6 +408,8 @@ pub(crate) struct Auth {
     /// device out, so neither holds the codes while it writes the devices.
     signing: Mutex<()>,
     devices: Arc<Devices>,
+    /// Told each time a pairing settles.
+    pairings_settled: watch::Sender<()>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -321,6 +438,7 @@ impl Auth {
             secret,
             sign_in: Mutex::new(SignIn {
                 login_codes: Codes::new(LOGIN_CODE_LIFETIME),
+                pairings: HashMap::new(),
                 tickets: Codes::new(TICKET_LIFETIME),
                 terminal_tickets: Codes::new(TERMINAL_TICKET_LIFETIME),
                 workbench_tickets: Codes::new(TICKET_LIFETIME),
@@ -329,6 +447,7 @@ impl Auth {
             }),
             signing: Mutex::new(()),
             devices: Arc::new(devices),
+            pairings_settled: watch::Sender::new(()),
         }
     }
 
@@ -342,8 +461,8 @@ impl Auth {
 
     /// A login code for the command line, which only signing out every
     /// device spends.
-    pub(crate) fn mint_login_code(&self, now: Instant) -> Result<LoginCode, ServeError> {
-        self.sign_in().login_codes.mint(now, None).map(LoginCode)
+    pub(crate) fn mint_login_code(&self, now: Instant) -> Result<MintedCode, ServeError> {
+        self.sign_in().mint_login_code(now, None)
     }
 
     /// A login code `minter` asks for. A browser's is bound to it: minted
@@ -355,17 +474,14 @@ impl Auth {
         &self,
         minter: &Principal,
         now: Instant,
-    ) -> Result<Option<LoginCode>, ServeError> {
+    ) -> Result<Option<MintedCode>, ServeError> {
         let Principal::Device(device) = minter else {
             return self.mint_login_code(now).map(Some);
         };
         let _signing = self.signing();
         self.devices
             .while_signed_in(device, Timestamp::now(), || {
-                self.sign_in()
-                    .login_codes
-                    .mint(now, Some(device.clone()))
-                    .map(LoginCode)
+                self.sign_in().mint_login_code(now, Some(device.clone()))
             })
             .transpose()
     }
@@ -375,21 +491,42 @@ impl Auth {
     /// every device cannot miss it: one that finishes after this spent its
     /// code refuses it, and one that starts after waits for its save. A code
     /// a browser minted signs nobody in once that browser is signed out.
+    ///
+    /// The code it spent settles as signed in by `label` from `address`, or
+    /// as cancelled when it signed nobody in.
     pub(crate) fn redeem(
         &self,
         code: &str,
         label: String,
+        address: String,
         now: Instant,
-    ) -> Result<DeviceToken, LoginRefusal> {
-        let (minter, signed_out_all) = {
+    ) -> Result<Redeemed, LoginRefusal> {
+        let ((minter, pairing), signed_out_all) = {
             let mut sign_in = self.sign_in();
-            let Some(minter) = sign_in.login_codes.redeem(code, now) else {
+            let Some(minted_for) = sign_in.login_codes.redeem(code, now) else {
                 tracing::debug!("refused an unknown or expired login code");
                 return Err(LoginRefusal::Unknown);
             };
-            (minter, sign_in.signed_out_all)
+            (minted_for, sign_in.signed_out_all)
         };
         let _signing = self.signing();
+        let added = self.add_device(minter.as_ref(), label.clone(), signed_out_all);
+        let state = match &added {
+            Ok(_) => PairingState::SignedIn { label, address },
+            Err(_) => PairingState::Cancelled,
+        };
+        self.settle(&pairing, state);
+        added.map(|token| Redeemed { token, pairing })
+    }
+
+    /// Signs in a device for a code `minter` minted, unless signing out
+    /// every device came between, or `minter` was signed out.
+    fn add_device(
+        &self,
+        minter: Option<&DeviceId>,
+        label: String,
+        signed_out_all: u64,
+    ) -> Result<DeviceToken, LoginRefusal> {
         if self.sign_in().signed_out_all != signed_out_all {
             tracing::debug!("refused a login code that signing out every device spent");
             return Err(LoginRefusal::Unknown);
@@ -404,18 +541,53 @@ impl Auth {
         let token = random_token().map_err(refusal)?;
         match self
             .devices
-            .add_by(
-                fingerprint(&token),
-                label,
-                Timestamp::now(),
-                minter.as_ref(),
-            )
+            .add_by(fingerprint(&token), label, Timestamp::now(), minter)
             .map_err(refusal)?
         {
             Some(_) => Ok(DeviceToken(token)),
             None => {
                 tracing::debug!("refused a login code whose browser was signed out");
                 Err(LoginRefusal::Unknown)
+            }
+        }
+    }
+
+    fn settle(&self, pairing: &PairingId, state: PairingState) {
+        self.sign_in().settle(pairing, state);
+        self.pairings_settled.send_replace(());
+    }
+
+    /// What became of `pairing`, once it settles or expires, or once `wait`
+    /// runs out while it is pending. `None` when it is unknown or `asker`
+    /// may not watch it.
+    pub(crate) async fn pairing_state(
+        &self,
+        pairing: &PairingId,
+        asker: &Principal,
+        wait: Duration,
+    ) -> Option<PairingState> {
+        let mut settled = self.pairings_settled.subscribe();
+        let waited = time::Instant::now() + wait;
+        loop {
+            let expires = {
+                let sign_in = self.sign_in();
+                let watched = sign_in
+                    .pairings
+                    .get(pairing)
+                    .filter(|watched| watched.watched_by(asker))?;
+                match &watched.state {
+                    PairingState::Pending if Instant::now() < watched.expires => watched.expires,
+                    PairingState::Pending => return Some(PairingState::Expired),
+                    state => return Some(state.clone()),
+                }
+            };
+            tokio::select! {
+                _ = settled.changed() => {}
+                () = time::sleep_until(waited.min(time::Instant::from_std(expires))) => {
+                    if time::Instant::now() >= waited {
+                        return Some(PairingState::Pending);
+                    }
+                }
             }
         }
     }
@@ -432,7 +604,13 @@ impl Auth {
             sign_in.workbench_tickets.clear();
             sign_in.playback_tickets.clear();
             sign_in.signed_out_all += 1;
+            for pairing in sign_in.pairings.values_mut() {
+                if pairing.state == PairingState::Pending {
+                    pairing.state = PairingState::Cancelled;
+                }
+            }
         }
+        self.pairings_settled.send_replace(());
         self.devices.sign_out_all()
     }
 
@@ -941,6 +1119,7 @@ pub(crate) mod tests {
         REVIEWS_PATH, STATE_PATH, THREADS_PATH, UPDATE_BRANCH_PATH, VIEWED_PATH,
     };
     use crate::interfaces::pair_interfaces;
+    use crate::pairing::{DEVICE_INVITATION_PATH, DEVICE_INVITATIONS_PATH};
     use crate::projects::{
         self, PROJECT_PATH, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH,
     };
@@ -962,6 +1141,7 @@ pub(crate) mod tests {
     const LOWERCASE_SCHEME: &str = "bearer";
     const COOKIE_NAME: &str = "caudra_serve";
     const LABEL: &str = "Firefox on Linux";
+    const ADDRESS: &str = "192.168.1.9:51000";
     const ONE_SECOND: Duration = Duration::from_secs(1);
     const WRONG_CODE_FLOOD: usize = 1000;
     const TERMINAL: TerminalId = TerminalId::new(1);
@@ -989,7 +1169,7 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 68] = [
+    const HUB_ROUTES: [(Method, &str); 70] = [
         (Method::GET, ACCOUNTS_PATH),
         (Method::POST, ACCOUNTS_REFRESH_PATH),
         (Method::GET, ADDRESSES_PATH),
@@ -1012,6 +1192,8 @@ pub(crate) mod tests {
         (Method::GET, DEVICES_PATH),
         (Method::DELETE, DEVICES_PATH),
         (Method::DELETE, DEVICE_PATH),
+        (Method::POST, DEVICE_INVITATIONS_PATH),
+        (Method::GET, DEVICE_INVITATION_PATH),
         (Method::POST, LOGIN_CODE_PATH),
         (Method::POST, SHUTDOWN_PATH),
         (Method::GET, INTEGRATIONS_PATH),
@@ -1161,11 +1343,13 @@ pub(crate) mod tests {
 
     /// A browser signed in to `auth`, as the device it became.
     pub(crate) fn signed_in(auth: &Auth, now: Instant) -> Principal {
-        let code = auth.mint_login_code(now).unwrap();
-        let token = auth.redeem(&code.0, LABEL.to_owned(), now).unwrap();
+        let code = auth.mint_login_code(now).unwrap().code;
+        let token = auth
+            .redeem(&code.0, LABEL.to_owned(), ADDRESS.to_owned(), now)
+            .unwrap();
         Principal::Device(
             auth.devices()
-                .admit_saving_later(fingerprint(&token.0), Timestamp::now())
+                .admit_saving_later(fingerprint(&token.token.0), Timestamp::now())
                 .unwrap(),
         )
     }
@@ -1268,10 +1452,11 @@ pub(crate) mod tests {
     fn login_code_works_until_it_expires(age: Duration, admitted: bool) {
         let minted = Instant::now();
         let (_dir, auth) = auth();
-        let code = auth.mint_login_code(minted).unwrap();
+        let code = auth.mint_login_code(minted).unwrap().code;
 
         assert_eq!(
-            auth.redeem(&code.0, LABEL.to_owned(), minted + age).is_ok(),
+            auth.redeem(&code.0, LABEL.to_owned(), ADDRESS.to_owned(), minted + age)
+                .is_ok(),
             admitted
         );
     }
@@ -1373,7 +1558,7 @@ pub(crate) mod tests {
     fn login_code_is_never_a_ticket() {
         let now = Instant::now();
         let (_dir, auth) = auth();
-        let code = auth.mint_login_code(now).unwrap();
+        let code = auth.mint_login_code(now).unwrap().code;
 
         assert!(auth.redeem_ticket(&code.0, now).is_none());
     }
@@ -1382,16 +1567,20 @@ pub(crate) mod tests {
     fn wrong_codes_never_hold_up_a_real_one() {
         let now = Instant::now();
         let (_dir, auth) = auth();
-        let code = auth.mint_login_code(now).unwrap();
+        let code = auth.mint_login_code(now).unwrap().code;
 
         for _ in 0..WRONG_CODE_FLOOD {
             assert_eq!(
-                auth.redeem(WRONG_TOKEN, LABEL.to_owned(), now).err(),
+                auth.redeem(WRONG_TOKEN, LABEL.to_owned(), ADDRESS.to_owned(), now)
+                    .err(),
                 Some(LoginRefusal::Unknown)
             );
         }
 
-        assert!(auth.redeem(&code.0, LABEL.to_owned(), now).is_ok());
+        assert!(
+            auth.redeem(&code.0, LABEL.to_owned(), ADDRESS.to_owned(), now)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1466,7 +1655,7 @@ pub(crate) mod tests {
     fn sign_out_all_spends_every_code_and_ticket() {
         let now = Instant::now();
         let (_dir, auth) = auth();
-        let code = auth.mint_login_code(now).unwrap();
+        let code = auth.mint_login_code(now).unwrap().code;
         let chat = auth.mint_ticket(Principal::Cli, now).unwrap();
         let terminal = auth
             .mint_terminal_ticket(TERMINAL, Principal::Cli, now)
@@ -1478,7 +1667,8 @@ pub(crate) mod tests {
         auth.sign_out_all().unwrap();
 
         assert_eq!(
-            auth.redeem(&code.0, LABEL.to_owned(), now).err(),
+            auth.redeem(&code.0, LABEL.to_owned(), ADDRESS.to_owned(), now)
+                .err(),
             Some(LoginRefusal::Unknown)
         );
         assert!(auth.redeem_ticket(&chat.0, now).is_none());
@@ -1514,7 +1704,7 @@ pub(crate) mod tests {
             Minter::TheSignedOutBrowser => leaving.clone(),
             Minter::AnotherBrowser => staying,
         };
-        let code = auth.mint_login_code_by(&minter, now).unwrap().unwrap();
+        let code = auth.mint_login_code_by(&minter, now).unwrap().unwrap().code;
         let Principal::Device(leaving) = leaving else {
             unreachable!("a sign-in makes a device")
         };
@@ -1522,7 +1712,8 @@ pub(crate) mod tests {
         assert!(auth.devices().sign_out(&leaving).unwrap());
 
         assert_eq!(
-            auth.redeem(&code.0, LABEL.to_owned(), now).is_ok(),
+            auth.redeem(&code.0, LABEL.to_owned(), ADDRESS.to_owned(), now)
+                .is_ok(),
             redeemed
         );
     }
@@ -1539,6 +1730,150 @@ pub(crate) mod tests {
 
         assert!(auth.mint_login_code_by(&leaving, now).unwrap().is_none());
         assert_eq!(redeemable_codes(&auth, now), 0);
+    }
+
+    /// What `asker` hears of `pairing` within `wait`.
+    fn told(
+        auth: &Auth,
+        pairing: &PairingId,
+        asker: &Principal,
+        wait: Duration,
+    ) -> Option<PairingState> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(auth.pairing_state(pairing, asker, wait))
+    }
+
+    fn signed_in_here() -> PairingState {
+        PairingState::SignedIn {
+            label: LABEL.to_owned(),
+            address: ADDRESS.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_spent_code_tells_who_signed_in_and_from_where() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let minted = auth.mint_login_code(now).unwrap();
+
+        let redeemed = auth
+            .redeem(&minted.code.0, LABEL.to_owned(), ADDRESS.to_owned(), now)
+            .unwrap();
+
+        assert_eq!(redeemed.pairing, minted.pairing);
+        assert_eq!(
+            told(&auth, &minted.pairing, &Principal::Cli, Duration::ZERO),
+            Some(signed_in_here())
+        );
+    }
+
+    #[test]
+    fn a_watcher_hears_the_sign_in_it_waits_for() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let minted = auth.mint_login_code(now).unwrap();
+        let signing_in = async {
+            auth.redeem(&minted.code.0, LABEL.to_owned(), ADDRESS.to_owned(), now)
+                .unwrap();
+        };
+
+        let (heard, ()) = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::join!(
+                    auth.pairing_state(&minted.pairing, &Principal::Cli, LOGIN_CODE_LIFETIME),
+                    signing_in
+                )
+            });
+
+        assert_eq!(heard, Some(signed_in_here()));
+    }
+
+    #[test_case(Duration::ZERO, PairingState::Pending ; "pending_while_fresh")]
+    #[test_case(LOGIN_CODE_LIFETIME, PairingState::Expired ; "expired_once_its_lifetime_passed")]
+    fn an_unspent_code_reads_pending_until_it_expires(age: Duration, state: PairingState) {
+        let (_dir, auth) = auth();
+        let minted = auth.mint_login_code(Instant::now() - age).unwrap();
+
+        assert_eq!(
+            told(&auth, &minted.pairing, &Principal::Cli, Duration::ZERO),
+            Some(state)
+        );
+    }
+
+    #[test]
+    fn signing_out_every_device_cancels_every_unspent_code() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let spent = auth.mint_login_code(now).unwrap();
+        auth.redeem(&spent.code.0, LABEL.to_owned(), ADDRESS.to_owned(), now)
+            .unwrap();
+        let unspent = auth.mint_login_code(now).unwrap();
+
+        auth.sign_out_all().unwrap();
+
+        let heard = [&spent, &unspent]
+            .map(|minted| told(&auth, &minted.pairing, &Principal::Cli, Duration::ZERO));
+        assert_eq!(
+            heard,
+            [Some(signed_in_here()), Some(PairingState::Cancelled)]
+        );
+    }
+
+    #[test]
+    fn a_code_spent_after_its_browser_signed_out_reads_cancelled() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let minter = signed_in(&auth, now);
+        let minted = auth.mint_login_code_by(&minter, now).unwrap().unwrap();
+        let Principal::Device(id) = &minter else {
+            unreachable!("a sign-in makes a device")
+        };
+        assert!(auth.devices().sign_out(id).unwrap());
+
+        assert!(
+            auth.redeem(&minted.code.0, LABEL.to_owned(), ADDRESS.to_owned(), now)
+                .is_err()
+        );
+        assert_eq!(
+            told(&auth, &minted.pairing, &Principal::Cli, Duration::ZERO),
+            Some(PairingState::Cancelled)
+        );
+    }
+
+    enum Watcher {
+        CommandLine,
+        Minter,
+        AnotherBrowser,
+        Node,
+    }
+
+    /// The command line watches every code, a browser only the codes it
+    /// minted, and a linked process none.
+    #[test_case(Watcher::CommandLine, true ; "command_line")]
+    #[test_case(Watcher::Minter, true ; "minter")]
+    #[test_case(Watcher::AnotherBrowser, false ; "another_browser")]
+    #[test_case(Watcher::Node, false ; "node")]
+    fn only_the_minter_and_the_command_line_watch_a_code(watcher: Watcher, watches: bool) {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let minter = signed_in(&auth, now);
+        let minted = auth.mint_login_code_by(&minter, now).unwrap().unwrap();
+        let asker = match watcher {
+            Watcher::CommandLine => Principal::Cli,
+            Watcher::Minter => minter,
+            Watcher::AnotherBrowser => signed_in(&auth, now),
+            Watcher::Node => Principal::Node(LABEL.to_owned()),
+        };
+
+        let heard = told(&auth, &minted.pairing, &asker, Duration::ZERO);
+
+        assert_eq!(heard.is_some(), watches);
     }
 
     #[test_case(Duration::ZERO, true ; "fresh")]
@@ -1638,11 +1973,12 @@ pub(crate) mod tests {
     fn sign_in_not_saved_is_refused_with_why() {
         let now = Instant::now();
         let (_dir, auth) = auth();
-        let code = auth.mint_login_code(now).unwrap();
+        let code = auth.mint_login_code(now).unwrap().code;
         auth.devices().probe.failing.store(true, Ordering::Relaxed);
 
         assert_eq!(
-            auth.redeem(&code.0, LABEL.to_owned(), now).err(),
+            auth.redeem(&code.0, LABEL.to_owned(), ADDRESS.to_owned(), now)
+                .err(),
             Some(LoginRefusal::NotSaved)
         );
     }
@@ -1974,7 +2310,7 @@ pub(crate) mod tests {
     fn login_code_is_unguessable_from_the_internet() {
         let (_directory, auth) = auth();
 
-        let code = auth.mint_login_code(Instant::now()).unwrap();
+        let code = auth.mint_login_code(Instant::now()).unwrap().code;
 
         assert!(URL_SAFE_NO_PAD.decode(&code.0).unwrap().len() >= INTERNET_CODE_BYTES);
     }

@@ -30,6 +30,8 @@ export const TERMINALS_EVENT = "terminals"
 export const BROWSER_EVENT = "browser"
 /** A repository's board changed: its clock moved. */
 export const BOARD_EVENT = "board"
+/** The browsers signed in to the server changed: their clock moved. */
+export const DEVICES_EVENT = "devices"
 const EVENT_FIELD = "event:"
 const DATA_FIELD = "data:"
 const EVENT_END = /\r?\n\r?\n/
@@ -139,6 +141,7 @@ export type StreamEvent =
   | { kind: typeof TERMINALS_EVENT; node: NodeId; terminals: TerminalInfo[] }
   | { kind: typeof BROWSER_EVENT; browser: BrowserNews }
   | { kind: typeof BOARD_EVENT; node: NodeId; repository: string; clock: number }
+  | { kind: typeof DEVICES_EVENT; clock: number }
   | { kind: typeof RENEW_EVENT }
 
 /** The presences among `values` that have a node event's shape, as one
@@ -197,6 +200,8 @@ export function parseEvents(text: string): { events: StreamEvent[]; rest: string
     } else if (name === BOARD_EVENT) {
       const { node, repository, clock } = value as { node: NodeId; repository: string; clock: number }
       events.push({ kind: BOARD_EVENT, node, repository, clock })
+    } else if (name === DEVICES_EVENT) {
+      events.push({ kind: DEVICES_EVENT, clock: (value as { clock: number }).clock })
     } else if (name === RENEW_EVENT) {
       events.push({ kind: RENEW_EVENT })
     }

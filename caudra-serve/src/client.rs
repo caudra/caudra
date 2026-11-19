@@ -27,7 +27,7 @@ use tokio::net::UnixStream;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time;
 
-use crate::auth::LOCALHOST;
+use crate::auth::{LOCALHOST, PairingId, PairingState};
 use crate::connect::ConnectStatus;
 use crate::connect::api::{CONNECT_PATH, ConnectChange};
 use crate::link::{INVITATIONS_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path};
@@ -35,6 +35,7 @@ use crate::mail_tokens::{
     COMMAND_PATH, ChangeToken, CreateToken, CreatedToken, TOKEN_PATH, TOKENS_PATH, TokenView,
 };
 use crate::node::SELF_PREFIX;
+use crate::pairing::{PAIRING_WAIT, pairing_path};
 use crate::routes::{LOGIN_CODE_PATH, LoginCodeReply, SHUTDOWN_PATH};
 use crate::take_over::{TAKE_OVER_PATH, TakeOverRequest};
 use crate::{ServeError, ServeRecord};
@@ -47,6 +48,8 @@ const MAX_NODES_REPLY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AGENT_REPLY_BYTES: usize = 64 * 1024 * 1024;
 const APPLICATION_JSON: &str = "application/json";
 const MAX_MAIL_REPLY_BYTES: usize = 16 * 1024 * 1024;
+/// How long past the server's own wait a watch may take to answer.
+const PAIRING_SLACK: Duration = Duration::from_secs(5);
 
 pub struct Client {
     runtime: Runtime,
@@ -70,6 +73,24 @@ impl Client {
             Body::empty(),
             MAX_REPLY_BYTES,
             timeout,
+        )?;
+        parse(record, &reply)
+    }
+
+    /// What became of the login code `pairing` names, once it settles or
+    /// the server's wait runs out.
+    pub(crate) fn pairing(
+        &self,
+        record: &ServeRecord,
+        pairing: &PairingId,
+    ) -> Result<PairingState, ServeError> {
+        let reply = self.send(
+            record,
+            Method::GET,
+            &pairing_path(pairing),
+            Body::empty(),
+            MAX_REPLY_BYTES,
+            PAIRING_WAIT + PAIRING_SLACK,
         )?;
         parse(record, &reply)
     }

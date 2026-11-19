@@ -1,5 +1,5 @@
 import { CheckIcon, QrCodeIcon } from "lucide-react"
-import { useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 
 import { InterfacePicker, useChosenInterface } from "#web/components/interface-picker"
 import { QrCode } from "#web/components/qr-code"
@@ -16,18 +16,90 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "#web/components/ui/dialog"
-import type { DevicePairing } from "@/devices/api"
+import type { DevicePairing, PairingOutcome } from "@/devices/api"
 import { countdown, useNow } from "#web/lib/countdown"
 import { useApp } from "@/store"
+import { SignedOut } from "@/store/shell"
 
 export const PAIR_DEVICE_DETAIL =
   "Pick the interface the other device reaches this server on. Scan the code with its camera, or open the link there. The link signs in one device, once."
 export const LINK_SECRET = "Whoever opens the link first signs in, so show it only to the device you pair."
 export const LINK_EXPIRED = "This link expired. Make a new one to pair a device."
 export const MAKING_LINK = "Making a sign-in link…"
+export const LINK_CANCELLED = "Signing out every device spent this link. Make a new one to pair a device."
+export const WATCH_RETRY_FIRST_MS = 1000
+export const WATCH_RETRY_MAX_MS = 15000
 
-type Pairing = { kind: "minting" } | { kind: "minted"; invitation: DevicePairing } | { kind: "refused"; reason: string }
+export function signedInText(label: string, address: string): string {
+  return `${label} signed in from ${address}.`
+}
+
+type Pairing =
+  | { kind: "minting" }
+  | { kind: "minted"; invitation: DevicePairing }
+  | { kind: "paired"; label: string; address: string }
+  | { kind: "expired" }
+  | { kind: "cancelled" }
+  | { kind: "refused"; reason: string }
 type PairLink = DevicePairing["links"][number]
+type WatchPairing = (pairing: string, signal: AbortSignal) => Promise<PairingOutcome | null>
+
+function pause(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    signal.addEventListener("abort", () => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+}
+
+/** Asks what became of `pairing` until it settles, backing off while the
+ * server is out of reach, and gives up once the browser is signed out or
+ * the server forgot the code. */
+async function follow(watch: WatchPairing, pairing: string, signal: AbortSignal): Promise<Pairing | null> {
+  let retryMs = WATCH_RETRY_FIRST_MS
+  while (!signal.aborted) {
+    let outcome: PairingOutcome | null
+    try {
+      outcome = await watch(pairing, signal)
+    } catch (error) {
+      if (error instanceof SignedOut) return null
+      await pause(retryMs, signal)
+      retryMs = Math.min(retryMs * 2, WATCH_RETRY_MAX_MS)
+      continue
+    }
+    if (outcome === null) return null
+    retryMs = WATCH_RETRY_FIRST_MS
+    switch (outcome.state) {
+      case "pending":
+        continue
+      case "signed_in":
+        return { kind: "paired", label: outcome.label, address: outcome.address }
+      case "expired":
+      case "cancelled":
+        return { kind: outcome.state }
+    }
+  }
+  return null
+}
+
+function NewLink({ text, testId, mint }: { text: string; testId: string; mint: () => void }) {
+  return (
+    <>
+      <DialogBody>
+        <p role="status" data-testid={testId}>
+          {text}
+        </p>
+      </DialogBody>
+      <DialogFooter>
+        <Button onClick={mint} data-testid="mint-again">
+          New link
+        </Button>
+      </DialogFooter>
+    </>
+  )
+}
 
 function LinkCode({ link }: { link: PairLink }) {
   const copied = useCopied()
@@ -55,20 +127,7 @@ function Minted({ invitation, mint }: { invitation: DevicePairing; mint: () => v
   const remaining = invitation.expires_at - useNow()
   const [chosen, choose] = useChosenInterface(invitation.links)
   if (remaining <= 0) {
-    return (
-      <>
-        <DialogBody>
-          <p role="status" data-testid="pair-link-expired">
-            {LINK_EXPIRED}
-          </p>
-        </DialogBody>
-        <DialogFooter>
-          <Button onClick={mint} data-testid="mint-again">
-            New link
-          </Button>
-        </DialogFooter>
-      </>
-    )
+    return <NewLink text={LINK_EXPIRED} testId="pair-link-expired" mint={mint} />
   }
   const link = invitation.links[chosen]
   return (
@@ -96,17 +155,36 @@ function Minted({ invitation, mint }: { invitation: DevicePairing; mint: () => v
 /** Mints a sign-in code each time it opens, and forgets it on close. */
 export function PairDeviceDialog() {
   const pair = useApp((state) => state.pairDevice)
+  const watchPairing = useApp((state) => state.watchPairing)
   const refreshDevices = useApp((state) => state.refreshDevices)
   const [pairing, setPairing] = useState<Pairing | null>(null)
   /** Counts the mints asked for, so one that answers after a close or a
    * newer mint shows nowhere. */
   const minting = useRef(0)
+  /** Stops asking what became of the code shown last. */
+  const watching = useRef<AbortController | null>(null)
+  useEffect(() => () => watching.current?.abort(), [])
+  const forget = () => {
+    minting.current++
+    watching.current?.abort()
+  }
   const mint = () => {
-    const attempt = ++minting.current
+    forget()
+    const attempt = minting.current
+    const watch = new AbortController()
+    watching.current = watch
     const settle = (next: Pairing) => attempt === minting.current && setPairing(next)
     setPairing({ kind: "minting" })
     pair().then(
-      (invitation) => settle({ kind: "minted", invitation }),
+      (invitation) => {
+        settle({ kind: "minted", invitation })
+        if (invitation.pairing === undefined) return
+        void follow(watchPairing, invitation.pairing, watch.signal).then((settled) => {
+          if (settled === null || watch.signal.aborted) return
+          settle(settled)
+          if (settled.kind === "paired") void refreshDevices()
+        })
+      },
       (error: unknown) => settle({ kind: "refused", reason: error instanceof Error ? error.message : String(error) })
     )
   }
@@ -114,7 +192,7 @@ export function PairDeviceDialog() {
     if (open) {
       mint()
     } else {
-      minting.current++
+      forget()
       setPairing(null)
       void refreshDevices()
     }
@@ -152,6 +230,26 @@ export function PairDeviceDialog() {
           </>
         )}
         {pairing?.kind === "minted" && <Minted invitation={pairing.invitation} mint={mint} />}
+        {pairing?.kind === "expired" && <NewLink text={LINK_EXPIRED} testId="pair-link-expired" mint={mint} />}
+        {pairing?.kind === "cancelled" && <NewLink text={LINK_CANCELLED} testId="pair-link-cancelled" mint={mint} />}
+        {pairing?.kind === "paired" && (
+          <>
+            <DialogBody>
+              <p role="status" className="flex items-center gap-2" data-testid="pair-signed-in">
+                <CheckIcon className="size-4 shrink-0" />
+                {signedInText(pairing.label, pairing.address)}
+              </p>
+            </DialogBody>
+            <DialogFooter>
+              <Button variant="outline" onClick={mint} data-testid="pair-another">
+                Pair another
+              </Button>
+              <Button onClick={() => openChange(false)} data-testid="pair-done">
+                Done
+              </Button>
+            </DialogFooter>
+          </>
+        )}
       </DialogContent>
     </Dialog>
   )

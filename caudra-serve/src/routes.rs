@@ -30,8 +30,8 @@ use crate::agents;
 #[cfg(feature = "web-ui")]
 use crate::assets::pages;
 use crate::auth::{
-    self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, Principal, request_host, require_cli,
-    require_credential, require_known_host, require_same_origin,
+    self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, PairingId, Principal, request_host,
+    require_cli, require_credential, require_known_host, require_same_origin,
 };
 use crate::commissions;
 use crate::compression::compressed;
@@ -49,13 +49,13 @@ use crate::mail_ingress::{self, MailIngress};
 use crate::mail_stream;
 use crate::mail_tokens;
 use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
-use crate::pairing::{self, DEVICE_INVITATIONS_PATH};
+use crate::pairing::{self, DEVICE_INVITATION_PATH, DEVICE_INVITATIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
 use crate::push::{self, Live, PushOff, WebPush};
 use crate::remote_media;
 use crate::websocket;
-use crate::{Ingress, Peer, SIGNED_IN_LINE, print_line};
+use crate::{Ingress, Peer, console};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
 pub(crate) const SHUTDOWN_PATH: &str = "/api/shutdown";
@@ -121,6 +121,10 @@ pub(crate) struct LoginCodeReply {
     /// The browser address while `caudra connect` is on.
     #[serde(default)]
     pub connect: Option<ConnectLink>,
+    /// What tells what becomes of `code`, `None` from a server too old to
+    /// say.
+    #[serde(default)]
+    pub pairing: Option<PairingId>,
 }
 
 pub(crate) struct AppState {
@@ -160,6 +164,7 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route(DEVICE_PATH, delete(devices::sign_out))
         .route(DEVICE_INVITATIONS_PATH, post(pairing::invite))
+        .route(DEVICE_INVITATION_PATH, get(pairing::watch))
         .merge(compressed_api())
         .merge(detect_language::routes())
         .merge(integrations::routes())
@@ -384,32 +389,36 @@ async fn login(
     let now = Instant::now();
     let auth = Arc::clone(&state.auth);
     let signing_in = label.clone();
-    let token = devices::off_workers(&lifetime, move || {
-        auth.redeem(&request.code, signing_in, now)
+    let address = peer.to_string();
+    let redeemed = devices::off_workers(&lifetime, move || {
+        auth.redeem(&request.code, signing_in, address, now)
     })
     .await
     .unwrap_or_else(|error| {
         tracing::error!(%error, "a sign-in did not finish");
         Err(LoginRefusal::NotSaved)
     });
-    let token = token?;
+    let redeemed = redeemed?;
     if let Some((ip, window)) = reservation {
         state.connect.successful_sign_in(ip, window);
     }
-    print_line(format_args!("{SIGNED_IN_LINE}: {label} from {peer}"));
-    Ok(Json(LoginReply { token }))
+    console::signed_in(&redeemed.pairing, &label, &peer.to_string());
+    Ok(Json(LoginReply {
+        token: redeemed.token,
+    }))
 }
 
 async fn login_code(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<LoginCodeReply>, StatusCode> {
     match state.auth.mint_login_code(Instant::now()) {
-        Ok(code) => Ok(Json(LoginCodeReply {
+        Ok(minted) => Ok(Json(LoginCodeReply {
             pid: process::id(),
-            code,
+            code: minted.code,
             interfaces: state.pair_interfaces.clone(),
             listens_beyond_loopback: state.listens_beyond_loopback,
             connect: state.connect.link(),
+            pairing: Some(minted.pairing),
         })),
         Err(error) => {
             tracing::error!(%error, "no login code");

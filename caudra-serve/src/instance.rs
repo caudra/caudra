@@ -32,7 +32,7 @@ use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
 
 use crate::acp_socket::SOCKET_LIMITS;
-use crate::auth::Secret;
+use crate::auth::{PairingId, Secret};
 use crate::client::Client;
 use crate::interfaces::PairChoice;
 use crate::{
@@ -122,7 +122,7 @@ impl fmt::Display for ServerUrl {
 /// reach it. Holding the serve lock decides which process is the server. On
 /// Unix the command line reaches it over `socket`, which no other user can
 /// connect to, and browsers over `url`. On Windows both use `url`.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServeRecord {
     pub pid: u32,
     pub version: String,
@@ -147,6 +147,9 @@ pub struct Running {
     /// What stands in for the `caudra connect` link while its browser
     /// address waits for its certificate.
     pub connect_waiting: Option<String>,
+    /// What tells what becomes of the code in the links, `None` from a
+    /// server too old to say.
+    pub pairing: Option<PairingId>,
 }
 
 /// What a `caudra serve` finds when it asks to serve its state directory.
@@ -456,6 +459,7 @@ fn confirm(
             .connect
             .filter(|connect| !connect.certified)
             .map(|connect| connect.waiting_line()),
+        pairing: reply.pairing,
         record,
     })
 }

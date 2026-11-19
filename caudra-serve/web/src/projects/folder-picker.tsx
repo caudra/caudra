@@ -7,7 +7,7 @@ import { Button } from "#web/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
 import type { NodeId } from "@/lib/node"
-import { baseName, childPath, folderCrumbs, parentPath } from "@/lib/paths"
+import { baseName, childPath, folderCrumbs, parentPath, throughDotFolder } from "@/lib/paths"
 import { toggleSetting } from "#web/lib/toggle-setting"
 import type { Folders } from "@/projects/api"
 import { projectsOf, useApp } from "@/store"
@@ -36,8 +36,9 @@ function useProjectParents(node: NodeId): string[] {
 }
 
 /** A dialog that browses `node`'s folders from `start`, or from its home or
- * first allowed root, and hands the folder shown to `pick`. `pick` answers
- * why it refused, or null, which closes the dialog. */
+ * first allowed root, and hands the folder shown to `pick`, or the path typed
+ * once it lists. `pick` answers why it refused, or null, which closes the
+ * dialog. A folder inside a dot folder lists its dot folders too. */
 export function FolderPicker({
   node,
   title,
@@ -57,25 +58,34 @@ export function FolderPicker({
 }) {
   const listFolders = useApp((state) => state.listFolders)
   const projectParents = useProjectParents(node)
-  const [hidden, setHidden] = useShowHidden()
+  const [remembered, remember] = useShowHidden()
+  const [throughDot, setThroughDot] = useState(false)
   const [listing, setListing] = useState<Folders | null>(null)
   const [typed, setTyped] = useState(start ?? "")
   const [error, setError] = useState<string | null>(null)
   const [picking, setPicking] = useState(false)
   const sequence = useRef(0)
   const shown = useRef(start)
+  const hidden = remembered || throughDot
 
-  const list = async (path: string | undefined) => {
+  /** Lists `path`, its dot folders too when `withHidden`, else when they are
+   * remembered or `path` goes through a dot folder, and answers the listing,
+   * or null when it failed or a later one overtook it. */
+  const list = async (path: string | undefined, withHidden?: boolean): Promise<Folders | null> => {
     const current = ++sequence.current
+    const dotted = withHidden === undefined && path !== undefined && throughDotFolder(path)
     try {
-      const folders = await listFolders(path, hidden, node)
-      if (current !== sequence.current) return
+      const folders = await listFolders(path, withHidden ?? (remembered || dotted), node)
+      if (current !== sequence.current) return null
       shown.current = folders.path
+      setThroughDot(dotted)
       setListing(folders)
       setTyped(folders.path)
       setError(null)
+      return folders
     } catch (failure) {
       if (current === sequence.current) setError(errorMessage(failure))
+      return null
     }
   }
 
@@ -84,15 +94,24 @@ export function FolderPicker({
     return () => {
       sequence.current++
     }
-  }, [hidden])
+  }, [])
+
+  const showHidden = (on: boolean) => {
+    remember(on)
+    void list(shown.current, on)
+  }
+
+  const trimmed = typed.trim()
+  const edited = trimmed !== "" && trimmed !== listing?.path ? trimmed : null
 
   const choose = async () => {
     if (listing === null) return
     setPicking(true)
-    const refused = await pick(listing.path)
+    const target = edited === null ? listing.path : (await list(edited))?.path
+    const refused = target === undefined ? undefined : await pick(target)
     setPicking(false)
     if (refused === null) close()
-    else setError(refused)
+    else if (refused !== undefined) setError(refused)
   }
 
   const goUp = (event: KeyboardEvent) => {
@@ -169,7 +188,7 @@ export function FolderPicker({
           </Button>
         </form>
         <label className="flex items-center gap-1.5 text-xs">
-          <input type="checkbox" checked={hidden} onChange={(event) => setHidden(event.target.checked)} data-testid="folder-hidden" />
+          <input type="checkbox" checked={hidden} onChange={(event) => showHidden(event.target.checked)} data-testid="folder-hidden" />
           {SHOW_HIDDEN}
         </label>
         {error !== null && (
@@ -205,7 +224,7 @@ export function FolderPicker({
           </Button>
           {extra?.(listing?.path ?? null)}
           <Button type="button" disabled={listing === null || picking} onClick={() => void choose()} data-testid="folder-pick">
-            {listing === null ? action : `${action} ${baseName(listing.path)}`}
+            {listing === null ? action : `${action} ${baseName(edited ?? listing.path)}`}
           </Button>
         </DialogFooter>
       </DialogContent>

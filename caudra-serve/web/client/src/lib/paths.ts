@@ -36,6 +36,11 @@ export function within(root: string, path: string): boolean {
   return path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`)
 }
 
+/** Whether `path` goes through a folder whose name starts with a dot. */
+export function throughDotFolder(path: string): boolean {
+  return path.split(/[\\/]/).some((name) => name.startsWith(".") && name !== "." && name !== "..")
+}
+
 /** Whether `path` starts at the top of a POSIX or a Windows file system. */
 export function isAbsolute(path: string): boolean {
   return path.startsWith("/") || /^[A-Za-z]:\\/.test(path)

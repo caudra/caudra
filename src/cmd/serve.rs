@@ -1,10 +1,12 @@
 use std::any::Any;
-use std::io::{self, IsTerminal, Stdout, Write};
+use std::io::{self, IsTerminal, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use caudra_acp::native::{LinkControllers, NativeLink};
@@ -17,19 +19,17 @@ use caudra_config::Feature;
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
     Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, LiveNodePolicy,
-    Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice, Projects,
-    RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed,
-    VERSION, find_interface, grant_tui, invite_node, no_interface_line, no_pair_line, node_lines,
-    pair_lines, pair_screen, pid_line, print_line, revoke_node, sessions_may_run,
+    Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice, PairingId,
+    PairingState, Projects, RUNNING_LINE, ReadyScreen, Running, SIGNED_IN_LINE, STOPPED_LINE,
+    ServeError, Server, SessionVisibility, StatusFeed, VERSION, erase, find_interface, grant_tui,
+    invite_node, no_interface_line, no_pair_line, node_lines, pair_lines, pair_screen, pid_line,
+    print_line, revoke_node, sessions_may_run, settled_pairing,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
 use caudra_storage::{EphemeralRoot, StateDir, hold_instance, paths};
 use color_eyre::Result;
 use color_eyre::eyre::Context;
-use crossterm::QueueableCommand;
-use crossterm::cursor::MoveToPreviousLine;
-use crossterm::terminal::{self, Clear, ClearType};
 use futures_lite::future::Boxed;
 use smol::{Timer, future};
 
@@ -52,9 +52,9 @@ const OTHER_VERSION: &str = "Pass --replace to serve this one instead.";
 const ASKING_WITHIN: Duration = Duration::from_secs(2);
 const HOST_STOPPED: &str = "Caudra's session host has stopped";
 const QUIT: &str = "q";
-const ESCAPE: char = '\x1b';
-/// The last character of the colour escapes a QR code prints.
-const ESCAPE_END: char = 'm';
+const PAIR_QUIT_PROMPT: &str = "Waiting for the other device to sign in. Press Enter to quit: ";
+const PAIR_CANCELLED: &str =
+    "Signing out every device spent this link. Run caudra serve pair again for a fresh one.";
 const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HTTP, which anyone on the network between them can read and change. Outside a network you trust, such as a tailnet, reach it through SSH forwarding (ssh -L) or a TLS proxy such as tailscale serve instead. Once another device has used a link below, sign in the next one with: caudra serve pair";
 
 /// The server's one ACP host, which every browser socket connects to until
@@ -458,31 +458,31 @@ pub fn run(
     if !bind.is_loopback() {
         eprintln!("{PLAIN_HTTP}");
     }
-    let ready = server.ready_lines(io::stdout().is_terminal());
+    let ready = server.ready_screen(io::stdout().is_terminal());
     served(server, ready, ephemeral_root, (logging, hold), held)?;
     print_line(STOPPED_LINE);
     Ok(ExitCode::SUCCESS)
 }
 
-/// Prints `ready`, the ready line and its links, then waits for the server
+/// Shows `ready`, the ready line and its links, then waits for the server
 /// to stop. Without links, stops it at once. Either stop passes on as
 /// [`held_while_running`] says, before the links' error.
 fn served(
     server: Server,
-    ready: Result<String, ServeError>,
+    ready: Result<ReadyScreen, ServeError>,
     ephemeral_root: Option<EphemeralRoot>,
     guards: impl Any,
     held: &mut HeldToExit,
 ) -> Result<(), ServeError> {
-    let stopped = match &ready {
+    let (stopped, ready) = match ready {
         Ok(ready) => {
-            print_line(ready);
-            server.wait()
+            server.show_ready(ready);
+            (server.wait(), Ok(()))
         }
-        Err(_) => server.stop(),
+        Err(error) => (server.stop(), Err(error)),
     };
     held_while_running(stopped, ephemeral_root, guards, held)?;
-    ready.map(drop)
+    ready
 }
 
 /// Passes on how the server stopped. A stop that may have left sessions
@@ -508,8 +508,9 @@ fn held_while_running(
 
 /// Shows the running server's sign-in links, all with one fresh login code.
 /// On a terminal, the QR code of the likeliest one, or of `interface`, and
-/// without `interface`, a numbered list to show another's. Otherwise each
-/// link as a labelled line, or `interface`'s alone.
+/// without `interface`, a numbered list to show another's, until a device
+/// signs in with the code. Otherwise each link as a labelled line, or
+/// `interface`'s alone.
 pub fn pair(interface: Option<&str>) -> Result<ExitCode> {
     let storage = StateDir::resolve().context("resolve data directory")?;
     let Some(running) = running_server(&storage)? else {
@@ -538,11 +539,12 @@ pub fn pair(interface: Option<&str>) -> Result<ExitCode> {
         println!("{}", pair_lines(printed));
         return Ok(ExitCode::SUCCESS);
     }
-    if interface.is_some() || links.len() == 1 {
+    let choices = interface.is_none() && links.len() > 1;
+    if !choices && running.pairing.is_none() {
         println!("{}", pair_screen(links, shown, false));
         return Ok(ExitCode::SUCCESS);
     }
-    choose(&storage, running, shown)
+    choose(&storage, running, shown, choices)
 }
 
 /// The running server, as [`Instance::claim`] found it, or `None` once it
@@ -557,84 +559,176 @@ fn running_server(storage: &StateDir) -> Result<Option<Running>> {
     }
 }
 
-/// Shows `shown`'s screen until the user quits with Enter, `q`, or the end
-/// of input, and redraws it in place with the link each number they type
-/// picks, minting a fresh code once the shown one may have expired.
-fn choose(storage: &StateDir, mut running: Running, mut shown: usize) -> Result<ExitCode> {
+/// What reaches the pair screen: a line typed, the end of input, or what
+/// became of a code.
+enum Heard {
+    Line(String),
+    End,
+    Settled(PairingId, PairingState),
+}
+
+/// What the pair screen does next.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Quit,
+    /// Redraws the screen with this link shown.
+    Show(usize),
+    /// Shows a fresh code at this link's interface.
+    Remint(usize),
+    SignedIn {
+        label: String,
+        address: String,
+    },
+    Cancelled,
+    /// Leaves the screen as it is: the news was about a code no longer shown.
+    Keep,
+}
+
+/// What the pair screen does with `heard` while it shows link `shown` of
+/// `links`, the code `current` names, and the numbered list with `choices`.
+/// `expired` says the code ran out though no server told so.
+fn step(
+    heard: Heard,
+    current: Option<&PairingId>,
+    shown: usize,
+    links: usize,
+    choices: bool,
+    expired: bool,
+) -> Step {
+    let answer = match heard {
+        Heard::End => return Step::Quit,
+        Heard::Settled(pairing, _) if current != Some(&pairing) => return Step::Keep,
+        Heard::Settled(_, PairingState::Pending) => return Step::Keep,
+        Heard::Settled(_, PairingState::SignedIn { label, address }) => {
+            return Step::SignedIn { label, address };
+        }
+        Heard::Settled(_, PairingState::Cancelled) => return Step::Cancelled,
+        Heard::Settled(_, PairingState::Expired) => return Step::Remint(shown),
+        Heard::Line(answer) => answer,
+    };
+    let answer = answer.trim();
+    if !choices || answer.is_empty() || answer.eq_ignore_ascii_case(QUIT) {
+        return Step::Quit;
+    }
+    let picked = answer
+        .parse::<usize>()
+        .ok()
+        .and_then(|number| number.checked_sub(1))
+        .filter(|index| *index < links)
+        .unwrap_or(shown);
+    match expired {
+        true => Step::Remint(picked),
+        false => Step::Show(picked),
+    }
+}
+
+/// Reads each line typed, then the end of input, into `heard`.
+fn read_lines(heard: &Sender<Heard>) {
+    loop {
+        let mut line = String::new();
+        let read = match io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => Heard::End,
+            Ok(_) => Heard::Line(line),
+        };
+        let ended = matches!(read, Heard::End);
+        if heard.send(read).is_err() || ended {
+            return;
+        }
+    }
+}
+
+/// Tells `heard` what becomes of the code `running` shows, once it settles.
+fn watch(running: &Running, heard: &Sender<Heard>) {
+    let Some(pairing) = running.pairing.clone() else {
+        return;
+    };
+    let record = running.record.clone();
+    let heard = heard.clone();
+    thread::spawn(move || match settled_pairing(&record, &pairing) {
+        Ok(state) => {
+            let _ = heard.send(Heard::Settled(pairing, state));
+        }
+        Err(error) => tracing::debug!(%error, "stopped watching the sign-in code"),
+    });
+}
+
+/// Shows `shown`'s screen until a device signs in with its code, or the user
+/// quits with Enter, `q`, or the end of input. With `choices`, redraws it in
+/// place with the link each number they type picks. Mints a fresh code once
+/// the shown one expired.
+fn choose(
+    storage: &StateDir,
+    mut running: Running,
+    mut shown: usize,
+    choices: bool,
+) -> Result<ExitCode> {
+    let (heard, hearing) = mpsc::channel();
+    let typed = heard.clone();
+    thread::spawn(move || read_lines(&typed));
+    watch(&running, &heard);
     let mut minted = Instant::now();
     let mut stdout = io::stdout();
     loop {
-        let screen = pair_screen(&running.pair_links, shown, true);
+        let mut screen = pair_screen(&running.pair_links, shown, choices);
+        if !choices {
+            screen.push_str(&format!("\n{PAIR_QUIT_PROMPT}"));
+        }
         write!(stdout, "{screen}")?;
         stdout.flush()?;
-        let mut answer = String::new();
-        if io::stdin().read_line(&mut answer)? == 0 {
-            writeln!(stdout)?;
-            return Ok(ExitCode::SUCCESS);
-        }
-        let answer = answer.trim();
-        if answer.is_empty() || answer.eq_ignore_ascii_case(QUIT) {
-            return Ok(ExitCode::SUCCESS);
-        }
-        let picked = answer
-            .parse::<usize>()
-            .ok()
-            .and_then(|number| number.checked_sub(1))
-            .filter(|index| *index < running.pair_links.len());
-        if minted.elapsed() >= LOGIN_CODE_LIFETIME {
-            let interface = running.pair_links[picked.unwrap_or(shown)]
-                .interface
-                .clone();
-            let Some(fresh) = running_server(storage)? else {
-                return Ok(ExitCode::FAILURE);
+        let (next, typed) = loop {
+            let Ok(next) = hearing.recv() else {
+                return Ok(ExitCode::SUCCESS);
             };
-            running = fresh;
-            minted = Instant::now();
-            shown = find_interface(&running.pair_links, &interface).unwrap_or_default();
-        } else if let Some(picked) = picked {
-            shown = picked;
+            let typed = match &next {
+                Heard::Line(line) => Some(line.trim_end().to_owned()),
+                Heard::End | Heard::Settled(..) => None,
+            };
+            let expired = running.pairing.is_none() && minted.elapsed() >= LOGIN_CODE_LIFETIME;
+            match step(
+                next,
+                running.pairing.as_ref(),
+                shown,
+                running.pair_links.len(),
+                choices,
+                expired,
+            ) {
+                Step::Keep => {}
+                next => break (next, typed),
+            }
+        };
+        if typed.is_none() {
+            writeln!(stdout)?;
         }
-        erase(&mut stdout, &format!("{screen}{answer}"))?;
-    }
-}
-
-/// Moves back to the first line of `screen` and clears from there, or when
-/// the terminal is too short to hold it, leaves it and starts below.
-fn erase(stdout: &mut Stdout, screen: &str) -> io::Result<()> {
-    let fits = terminal::size().map(|(columns, height)| (screen_rows(screen, columns), height));
-    if let Ok((rows, height)) = fits
-        && rows < height
-    {
-        stdout.queue(MoveToPreviousLine(rows))?;
-        stdout.queue(Clear(ClearType::FromCursorDown))?;
-    } else {
-        writeln!(stdout)?;
-    }
-    Ok(())
-}
-
-/// The terminal rows `text` takes in `columns`, counting each line's
-/// wrapping and none of its colour escapes.
-fn screen_rows(text: &str, columns: u16) -> u16 {
-    let columns = usize::from(columns.max(1));
-    let rows: usize = text
-        .split('\n')
-        .map(|line| visible_width(line).div_ceil(columns).max(1))
-        .sum();
-    u16::try_from(rows).unwrap_or(u16::MAX)
-}
-
-fn visible_width(line: &str) -> usize {
-    let mut width = 0;
-    let mut chars = line.chars();
-    while let Some(char) = chars.next() {
-        if char == ESCAPE {
-            chars.by_ref().find(|char| *char == ESCAPE_END);
-        } else {
-            width += 1;
+        if next != Step::Quit {
+            erase(
+                &mut stdout,
+                &format!("{screen}{}", typed.unwrap_or_default()),
+            )?;
+        }
+        match next {
+            Step::Quit => return Ok(ExitCode::SUCCESS),
+            Step::Show(picked) => shown = picked,
+            Step::Remint(picked) => {
+                let interface = running.pair_links[picked].interface.clone();
+                let Some(fresh) = running_server(storage)? else {
+                    return Ok(ExitCode::FAILURE);
+                };
+                running = fresh;
+                minted = Instant::now();
+                shown = find_interface(&running.pair_links, &interface).unwrap_or_default();
+                watch(&running, &heard);
+            }
+            Step::SignedIn { label, address } => {
+                println!("{SIGNED_IN_LINE}: {label} from {address}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            Step::Cancelled => {
+                eprintln!("{PAIR_CANCELLED}");
+                return Ok(ExitCode::FAILURE);
+            }
+            Step::Keep => {}
         }
     }
-    width
 }
 
 /// Prints a `caudra link` command for each address the running server is
@@ -737,12 +831,67 @@ mod tests {
     const CLOSE_IN_TIME_REFUSED: &str =
         "a close that ends before the wait runs out must count as closed";
 
-    #[test_case("abc", 80, 1 ; "short_line")]
-    #[test_case("abcdef", 3, 2 ; "line_that_wraps")]
-    #[test_case("abc\n\nde", 80, 3 ; "empty_line_takes_a_row")]
-    #[test_case("\x1b[30;107mabcd\x1b[0m", 4, 1 ; "colour_escapes_take_no_columns")]
-    fn screen_takes_a_row_per_line_and_per_wrap(text: &str, columns: u16, rows: u16) {
-        assert_eq!(screen_rows(text, columns), rows);
+    const LINKS: usize = 3;
+    const SHOWN: usize = 1;
+    const LABEL: &str = "Firefox on Android";
+    const ADDRESS: &str = "192.168.1.9:51000";
+
+    fn pairing(name: &str) -> PairingId {
+        PairingId::try_from(format!("{name:A<43}")).unwrap()
+    }
+
+    #[test_case("\n", true, false, Step::Quit ; "enter_quits")]
+    #[test_case("q\n", true, false, Step::Quit ; "q_quits")]
+    #[test_case("3\n", true, false, Step::Show(2) ; "number_shows_its_link")]
+    #[test_case("9\n", true, false, Step::Show(SHOWN) ; "number_past_the_list_keeps_the_link")]
+    #[test_case("x\n", true, false, Step::Show(SHOWN) ; "other_text_keeps_the_link")]
+    #[test_case("3\n", true, true, Step::Remint(2) ; "number_after_the_code_expired_mints_another")]
+    #[test_case("3\n", false, false, Step::Quit ; "any_line_quits_without_choices")]
+    fn a_typed_line_quits_or_picks_a_link(line: &str, choices: bool, expired: bool, next: Step) {
+        let shown = pairing("shown");
+
+        let heard = step(
+            Heard::Line(line.to_owned()),
+            Some(&shown),
+            SHOWN,
+            LINKS,
+            choices,
+            expired,
+        );
+
+        assert_eq!(heard, next);
+    }
+
+    #[test_case("shown", PairingState::SignedIn { label: LABEL.to_owned(), address: ADDRESS.to_owned() }, Step::SignedIn { label: LABEL.to_owned(), address: ADDRESS.to_owned() } ; "sign_in_ends_it")]
+    #[test_case("shown", PairingState::Expired, Step::Remint(SHOWN) ; "expiry_mints_another_at_the_same_link")]
+    #[test_case("shown", PairingState::Cancelled, Step::Cancelled ; "sign_out_of_every_device_ends_it")]
+    #[test_case("shown", PairingState::Pending, Step::Keep ; "pending_changes_nothing")]
+    #[test_case("superseded", PairingState::Expired, Step::Keep ; "a_code_no_longer_shown_changes_nothing")]
+    fn the_shown_code_settling_ends_or_renews_the_screen(
+        settled: &str,
+        state: PairingState,
+        next: Step,
+    ) {
+        let shown = pairing("shown");
+
+        let heard = step(
+            Heard::Settled(pairing(settled), state),
+            Some(&shown),
+            SHOWN,
+            LINKS,
+            true,
+            false,
+        );
+
+        assert_eq!(heard, next);
+    }
+
+    #[test]
+    fn the_end_of_input_quits() {
+        assert_eq!(
+            step(Heard::End, None, SHOWN, LINKS, true, false),
+            Step::Quit
+        );
     }
 
     /// Accounts that are signed in, never the machine's.
@@ -1124,7 +1273,7 @@ mod tests {
     fn stop_server(
         temp: &TempDir,
         host: Host,
-        ready: Result<String, ServeError>,
+        ready: Result<(), ServeError>,
     ) -> (Result<(), ServeError>, HeldToExit, StateDir, PathBuf) {
         #[cfg(unix)]
         fs::set_permissions(temp.path(), Permissions::from_mode(PRIVATE_MODE)).unwrap();
@@ -1156,6 +1305,7 @@ mod tests {
         let replacing = storage.clone();
         thread::spawn(move || Instance::replace(&replacing, &running.record, STOP_BUDGET));
         let mut held = HeldToExit::default();
+        let ready = ready.and_then(|()| server.ready_screen(false));
         let stopped = served(server, ready, Some(root), hold, &mut held);
         (stopped, held, storage, root_path)
     }
@@ -1183,8 +1333,7 @@ mod tests {
     fn failed_stop_keeps_the_signs_of_a_running_caudra_and_leaves_its_state_behind() {
         let temp = TempDir::new().unwrap();
 
-        let (stopped, held, storage, root) =
-            stop_server(&temp, Host { stops: false }, Ok(String::new()));
+        let (stopped, held, storage, root) = stop_server(&temp, Host { stops: false }, Ok(()));
 
         assert!(
             matches!(&stopped, Err(ServeError::AcpStop(error)) if error.to_string() == STOP_REFUSED),
@@ -1200,8 +1349,7 @@ mod tests {
     fn clean_stop_lets_every_guard_go() {
         let temp = TempDir::new().unwrap();
 
-        let (stopped, _held, storage, root) =
-            stop_server(&temp, Host { stops: true }, Ok(String::new()));
+        let (stopped, _held, storage, root) = stop_server(&temp, Host { stops: true }, Ok(()));
 
         assert!(stopped.is_ok(), "{stopped:?}");
         assert!(!instances_held(&storage));
