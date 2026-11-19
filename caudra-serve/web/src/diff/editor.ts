@@ -13,7 +13,35 @@ const HEADER_SIDE = -2
 export const DELETED_SIDE = -1
 /** Past the last line a widget sits below it, keeping the same order. */
 const END_SIDE = 4
+/** A hunk header's or fold's height in rem, which both draw and tell CodeMirror. */
+const SEPARATOR_REM = 2
+const ROOT_FONT_PX = 16
+/** Text whose width, over its length, is one character's in the editor's font. */
+const WIDTH_SAMPLE = "0123456789abcdefghijklmnopqrstuvwxyz"
 export type LineWidgetSpec = { key: string; side: Side; line: number }
+
+/** The heights a diff's widgets estimate, read from the editor's style rather than from
+ * CodeMirror, which has not measured anything when a new editor is first painted. `columns`,
+ * where lines wrap, is how many characters fit on a row. */
+export type Metrics = { lineHeight: number; separator: number; columns: number | null }
+
+export function metrics(view: EditorView, wrap: boolean): Metrics {
+  const style = getComputedStyle(view.contentDOM)
+  const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || ROOT_FONT_PX
+  let charWidth = view.defaultCharacterWidth
+  if (wrap) {
+    const context = document.createElement("canvas").getContext("2d")
+    if (context) {
+      context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
+      charWidth = context.measureText(WIDTH_SAMPLE).width / WIDTH_SAMPLE.length || charWidth
+    }
+  }
+  return {
+    lineHeight: parseFloat(style.lineHeight) || view.defaultLineHeight,
+    separator: rem * SEPARATOR_REM,
+    columns: wrap ? Math.max(1, Math.floor(view.contentDOM.clientWidth / charWidth)) : null,
+  }
+}
 
 /** What the widgets of a diff call back into. */
 export type Handlers = {
@@ -23,6 +51,8 @@ export type Handlers = {
   slot(hunk: number, element: HTMLElement, mounted: boolean): void
   lineSlot?(key: string): HTMLElement
   lineGap?(key: string): HTMLElement
+  /** The height a line widget last had on the page, or -1 before it had one. */
+  widgetHeight?(key: string): number
   lineAction?(side: Side, line: number, extend: boolean): void
 }
 
@@ -98,7 +128,7 @@ class GapWidget extends WidgetType {
   readonly rows: number
   readonly lineHeight: number
   constructor(rows: number, lineHeight: number) { super(); this.rows = rows; this.lineHeight = lineHeight }
-  eq(other: GapWidget) { return other.rows === this.rows }
+  eq(other: GapWidget) { return other.rows === this.rows && other.lineHeight === this.lineHeight }
   get estimatedHeight() { return this.rows * this.lineHeight }
   toDOM() {
     const gap = element("div", "dv-gap")
@@ -125,14 +155,26 @@ export class SpacerWidget extends GapWidget {
   get estimatedHeight() { return this.height }
 }
 
-class FoldWidget extends WidgetType {
+/** A widget as tall as a hunk header, set on its element so the estimate CodeMirror gets is
+ * the height it draws. */
+abstract class SeparatorWidget extends WidgetType {
+  readonly height: number
+  constructor(height: number) { super(); this.height = height }
+  get estimatedHeight() { return this.height }
+  protected sized(node: HTMLElement) {
+    node.style.height = `${this.height}px`
+    return node
+  }
+}
+
+class FoldWidget extends SeparatorWidget {
   readonly key: string
   readonly label: string
   readonly handlers: Handlers
-  constructor(key: string, label: string, handlers: Handlers) { super(); this.key = key; this.label = label; this.handlers = handlers }
-  eq(other: FoldWidget) { return other.key === this.key && other.label === this.label }
+  constructor(key: string, label: string, handlers: Handlers, height: number) { super(height); this.key = key; this.label = label; this.handlers = handlers }
+  eq(other: FoldWidget) { return other.key === this.key && other.label === this.label && other.height === this.height }
   toDOM() {
-    const button = element("button", "dv-fold", this.label)
+    const button = this.sized(element("button", "dv-fold", this.label))
     button.setAttribute("type", "button")
     button.dataset.fold = this.key
     button.addEventListener("click", () => this.handlers.expand(this.key))
@@ -148,16 +190,16 @@ class LinkWidget extends WidgetType {
   toDOM() { return linkButton(this.link, this.handlers) }
 }
 
-class HeaderWidget extends WidgetType {
+class HeaderWidget extends SeparatorWidget {
   readonly hunk: HunkRef
   readonly actions: boolean
   readonly handlers: Handlers
-  constructor(hunk: HunkRef, actions: boolean, handlers: Handlers) { super(); this.hunk = hunk; this.actions = actions; this.handlers = handlers }
+  constructor(hunk: HunkRef, actions: boolean, handlers: Handlers, height: number) { super(height); this.hunk = hunk; this.actions = actions; this.handlers = handlers }
   eq(other: HeaderWidget) {
-    return other.actions === this.actions && JSON.stringify(other.hunk) === JSON.stringify(this.hunk)
+    return other.actions === this.actions && other.height === this.height && JSON.stringify(other.hunk) === JSON.stringify(this.hunk)
   }
   toDOM() {
-    const header = element("div", "dv-hunk")
+    const header = this.sized(element("div", "dv-hunk"))
     header.dataset.hunk = String(this.hunk.index)
     header.append(element("span", "dv-hunk-kind", this.hunk.kind))
     if (this.hunk.scope) header.append(element("span", "dv-hunk-scope", this.hunk.scope))
@@ -192,7 +234,7 @@ function fill(parent: HTMLElement, text: string, from: number, to: number, token
 }
 
 /** A hunk's header or a fold, which split the diff's runs of lines. */
-export const isSeparator = (widget: WidgetType | null) => widget instanceof HeaderWidget || widget instanceof FoldWidget
+export const isSeparator = (widget: WidgetType | null) => widget instanceof SeparatorWidget
 
 /** Old lines drawn above the new ones they gave way to, in the unified view. */
 class DeletedWidget extends WidgetType {
@@ -203,8 +245,9 @@ class DeletedWidget extends WidgetType {
   readonly handlers: Handlers
   readonly widgets: LineWidgetSpec[]
   readonly actions: boolean
-  readonly lineHeight: number
-  constructor(lines: DeletedLine[], start: number, key: string, handlers: Handlers, widgets: LineWidgetSpec[], actions: boolean, lineHeight: number) {
+  /** How tall its lines draw, without the line widgets between them. */
+  readonly linesHeight: number
+  constructor(lines: DeletedLine[], start: number, key: string, handlers: Handlers, widgets: LineWidgetSpec[], actions: boolean, { lineHeight, columns }: Metrics) {
     super()
     this.lines = lines
     this.old = { start, end: start + lines.length }
@@ -212,10 +255,10 @@ class DeletedWidget extends WidgetType {
     this.handlers = handlers
     this.widgets = widgets
     this.actions = actions
-    this.lineHeight = lineHeight
+    this.linesHeight = lineHeight * (columns ? lines.reduce((rows, { text }) => rows + Math.max(1, Math.ceil(text.length / columns)), 0) : lines.length)
   }
   eq(other: DeletedWidget) { return other.key === this.key }
-  get estimatedHeight() { return this.lines.length * this.lineHeight }
+  get estimatedHeight() { return this.widgets.reduce((height, { key }) => height + Math.max(0, this.handlers.widgetHeight?.(key) ?? 0), this.linesHeight) }
   private rows(numbers: boolean, actions = false) { return this.lines.map((line, index) => ({ text: numbers ? String(line.number) : "", className: cellClass(line.kind), row: this.row(index), widgets: this.widgets.filter(widget => widget.line === line.number).map(widget => widget.key), action: actions ? line.number : undefined })) }
   get numbers() { return new NumberMarker(this.rows(true), this.handlers) }
   get cells() { return new NumberMarker(this.rows(false), this.handlers) }
@@ -254,6 +297,7 @@ class LineWidget extends WidgetType {
   readonly handlers: Handlers
   constructor(key: string, handlers: Handlers) { super(); this.key = key; this.handlers = handlers }
   eq(other: LineWidget) { return other.key === this.key }
+  get estimatedHeight() { return this.handlers.widgetHeight?.(this.key) ?? -1 }
   toDOM() { return this.handlers.lineSlot!(this.key) }
 }
 
@@ -320,12 +364,12 @@ export type SideInput = {
   layout: SideLayout
   /** Whether headers on this side offer an action slot. */
   actions: boolean
-  /** One row's height, for the widgets CodeMirror has not drawn yet. */
-  lineHeight: number
+  /** The heights of the widgets CodeMirror has not drawn yet. */
+  metrics: Metrics
   widgets?: LineWidgetSpec[]
 }
 
-function sideRanges({ side, doc, model, layout, actions, lineHeight, widgets = [] }: SideInput, handlers: Handlers) {
+function sideRanges({ side, doc, model, layout, actions, metrics, widgets = [] }: SideInput, handlers: Handlers) {
   const ranges: Range<Decoration>[] = []
   const cells: Range<GutterMarker>[] = []
   for (const [line, kind] of model.kinds[side]) {
@@ -341,13 +385,13 @@ function sideRanges({ side, doc, model, layout, actions, lineHeight, widgets = [
   }
   for (const link of model.links[side]) if (link.line <= doc.lines) ranges.push(Decoration.widget({ widget: new LinkWidget(link, handlers), side: 1 }).range(doc.line(link.line).to))
   for (const fold of layout.folds) {
-    const widget = new FoldWidget(fold.key, fold.label, handlers)
+    const widget = new FoldWidget(fold.key, fold.label, handlers, metrics.separator)
     ranges.push(fold.start < fold.end && fold.start <= doc.lines
       ? Decoration.replace({ widget, block: true }).range(doc.line(fold.start).from, doc.line(Math.min(fold.end - 1, doc.lines)).to)
       : blockBefore(doc, fold.start, widget, DELETED_SIDE))
   }
-  for (const gap of layout.gaps) ranges.push(blockBefore(doc, gap.before, new GapWidget(gap.rows, lineHeight), gap.opening ? DELETED_SIDE : GAP_SIDE))
-  for (const header of layout.headers) ranges.push(blockBefore(doc, header.before, new HeaderWidget(model.hunks[header.hunk], actions, handlers), HEADER_SIDE))
+  for (const gap of layout.gaps) ranges.push(blockBefore(doc, gap.before, new GapWidget(gap.rows, metrics.lineHeight), gap.opening ? DELETED_SIDE : GAP_SIDE))
+  for (const header of layout.headers) ranges.push(blockBefore(doc, header.before, new HeaderWidget(model.hunks[header.hunk], actions, handlers, metrics.separator), HEADER_SIDE))
   for (const widget of widgets) if (widget.line >= 1 && widget.line <= doc.lines) ranges.push(Decoration.widget({ widget: new LineWidget(widget.key, handlers), block: true, side: 1 }).range(doc.line(widget.line).to))
   return { ranges, cells: RangeSet.of(cells, true) }
 }
@@ -383,13 +427,13 @@ export function renderOldLines(parent: HTMLElement, old: OldText, model: DiffMod
 }
 
 /** The new text with the old lines between, in the unified view. */
-export function paintUnified(doc: Text, model: DiffModel, layout: UnifiedLayout, old: OldText, actions: boolean, handlers: Handlers, lineHeight: number, widgets: LineWidgetSpec[] = [], lineActions = false) {
+export function paintUnified(doc: Text, model: DiffModel, layout: UnifiedLayout, old: OldText, actions: boolean, handlers: Handlers, metrics: Metrics, widgets: LineWidgetSpec[] = [], lineActions = false) {
   const paired = new Map([...layout.oldLines].map(([next, before]) => [before, next]))
   const mapped = widgets.flatMap(widget => widget.side === "new" ? [widget] : paired.has(widget.line) ? [{ ...widget, line: paired.get(widget.line)! }] : [])
-  const { ranges, cells } = sideRanges({ side: "new", doc, model, layout, actions, lineHeight, widgets: mapped }, handlers)
+  const { ranges, cells } = sideRanges({ side: "new", doc, model, layout, actions, metrics, widgets: mapped }, handlers)
   for (const { before, old: lines } of layout.deleted) {
     const own = widgets.filter(widget => widget.side === "old" && widget.line >= lines.start && widget.line < lines.end).map(widget => ({ ...widget, line: old.fileLine(widget.line) }))
-    ranges.push(blockBefore(doc, before, new DeletedWidget(oldLines(old, model, lines), lines.start, `${lines.start}:${lines.end}:${old.version}`, handlers, own, lineActions, lineHeight), DELETED_SIDE))
+    ranges.push(blockBefore(doc, before, new DeletedWidget(oldLines(old, model, lines), lines.start, `${lines.start}:${lines.end}:${old.version}`, handlers, own, lineActions, metrics), DELETED_SIDE))
   }
   const numbers = [...layout.oldLines].filter(([line]) => line <= doc.lines).map(([line, number]) => numberMarker(old.fileLine(number)).range(doc.line(line).from))
   return setDiff.of({ decorations: Decoration.set(ranges, true), cells, numbers: RangeSet.of(numbers, true) })

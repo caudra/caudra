@@ -20,7 +20,7 @@ import { setWordWrap, wordWrap, wrapSlot } from "#web/workbench/word-wrap"
 import { useWordWrap } from "#web/workbench/word-wrap-setting"
 import { WrapButton } from "#web/workbench/wrap-button"
 import { align, aligner, clearSpacers, spacers } from "./align"
-import { lineActions, oldNumbers, paintSide, paintUnified, painted, type Handlers, type LineWidgetSpec } from "./editor"
+import { lineActions, metrics, oldNumbers, paintSide, paintUnified, painted, type Handlers, type LineWidgetSpec } from "./editor"
 import { FindBar, useDiffFind } from "./find-bar"
 import { deletedFind, deletedFindRows, findMarks, setFindMarks } from "./find-highlights"
 import { diffHighlight, diffLanguage } from "./highlight"
@@ -127,6 +127,7 @@ export default function DiffView(props: DiffViewProps) {
   // CodeMirror may discard its wrappers. Moving these targets, rather than changing a
   // portal's target, keeps React state alive even while its line is outside the viewport.
   const lineSlots = useRef(new Map<string, HTMLElement>())
+  const widgetHeights = useRef(new Map<string, number>())
   for (const widget of lineWidgets) {
     let slot = lineSlots.current.get(widget.key)
     if (!slot) {
@@ -218,13 +219,15 @@ export default function DiffView(props: DiffViewProps) {
       gap.style.height = `${lineSlots.current.get(key)?.getBoundingClientRect().height ?? 0}px`
       return gap
     },
+    widgetHeight: key => widgetHeights.current.get(key) ?? -1,
     lineAction: (side, line, extend) => latest.current.onLineAction?.(side, line, extend),
   }
 
   useEffect(() => {
     const keys = new Set(lineWidgets.map(widget => widget.key))
     if (!keys.size) return
-    const observer = new ResizeObserver(() => {
+    const observer = new ResizeObserver(entries => {
+      for (const { target } of entries) if (target.isConnected && target instanceof HTMLElement) widgetHeights.current.set(target.dataset.lineWidget!, target.getBoundingClientRect().height)
       for (const view of [views.current.old, views.current.new]) {
         for (const gap of view?.dom.querySelectorAll<HTMLElement>("[data-line-gap]") ?? []) gap.style.height = `${lineSlots.current.get(gap.dataset.lineGap!)?.getBoundingClientRect().height ?? 0}px`
         view?.requestMeasure()
@@ -329,8 +332,8 @@ export default function DiffView(props: DiffViewProps) {
       shown.current.deleted = []
       shown.current.alignment = measured
       shown.current.old = null
-      before?.dispatch({ effects: [paintSide({ side: "old", doc: before.state.doc, model, layout: spaced(layout.old), actions: false, lineHeight: before.defaultLineHeight, widgets: widgetLines.filter(widget => widget.side === "old") }, handlers.current), ...measured ? [] : [clearSpacers]] })
-      after.dispatch({ effects: [paintSide({ side: "new", doc: after.state.doc, model, layout: spaced(layout.new), actions, lineHeight: after.defaultLineHeight, widgets: widgetLines.filter(widget => widget.side === "new") }, handlers.current), ...measured ? [] : [clearSpacers]] })
+      before?.dispatch({ effects: [paintSide({ side: "old", doc: before.state.doc, model, layout: spaced(layout.old), actions: false, metrics: metrics(before, wrap), widgets: widgetLines.filter(widget => widget.side === "old") }, handlers.current), ...measured ? [] : [clearSpacers]] })
+      after.dispatch({ effects: [paintSide({ side: "new", doc: after.state.doc, model, layout: spaced(layout.new), actions, metrics: metrics(after, wrap), widgets: widgetLines.filter(widget => widget.side === "new") }, handlers.current), ...measured ? [] : [clearSpacers]] })
       measure()
       return
     }
@@ -339,7 +342,7 @@ export default function DiffView(props: DiffViewProps) {
     shown.current.deleted = layout.deleted
     const text = { doc: Text.of(old.split(LINE_BREAK)), tree: oldTree, highlighter, version: ++version.current, fileLine: (line: number) => fileLine(props.excerpt, "old", line) }
     shown.current.old = text
-    after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current, after.defaultLineHeight, widgetLines, commentActions) })
+    after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current, metrics(after, wrap), widgetLines, commentActions) })
   }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt, widgetLines, commentActions, wrap])
 
   useEffect(() => {
@@ -361,7 +364,10 @@ export default function DiffView(props: DiffViewProps) {
 
   useEffect(() => {
     const keys = new Set(lineWidgets.map(widget => widget.key))
-    for (const key of lineSlots.current.keys()) if (!keys.has(key)) lineSlots.current.delete(key)
+    for (const key of lineSlots.current.keys()) if (!keys.has(key)) {
+      lineSlots.current.delete(key)
+      widgetHeights.current.delete(key)
+    }
   }, [placement])
 
   const note = engineNote(structure.engine)
