@@ -27,6 +27,7 @@ import { controlsOf, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { RestoreMode } from "@/store/controls"
 import { BottomSheet, Buttons, OptionRow, SaidLine, SheetButton } from "~/asks/controls"
 import { nativeNotifier } from "~/servers/notifier"
+import { COPY, copyText } from "~/ui/clipboard"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
 
@@ -102,6 +103,10 @@ export function PromptSheet({ sessionId, promptKey, onClose }: { sessionId: stri
       return null
     })
   const undo = () => void run(() => store.getState().unrevert(sessionId))
+  const copy = () => {
+    onClose()
+    void copyText(item.text)
+  }
 
   const press: Record<MenuAction, () => void> = { edit: () => setStep("edit"), retry, forkBefore: fork, revert: () => setStep("revert"), undo }
 
@@ -114,7 +119,8 @@ export function PromptSheet({ sessionId, promptKey, onClose }: { sessionId: stri
       <Text numberOfLines={3} className="text-sm text-muted-foreground">{brief(item.text)}</Text>
       {step === "menu" && (
         <View className="gap-2">
-          {actions.length === 0 && <Text className="text-sm text-muted-foreground">{NO_ACTIONS}</Text>}
+          {item.text !== "" && <SheetButton icon={icons.copy} label={COPY} disabled={busy} onPress={copy} />}
+          {item.text === "" && actions.length === 0 && <Text className="text-sm text-muted-foreground">{NO_ACTIONS}</Text>}
           {actions.map((action) => <ActionRow key={action} action={action} disabled={busy} onPress={press[action]} />)}
         </View>
       )}

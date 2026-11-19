@@ -1,12 +1,17 @@
-import { expect, test } from "@jest/globals"
-import { render, screen } from "@testing-library/react-native"
+import { afterEach, expect, jest, test } from "@jest/globals"
+import { fireEvent, render, screen } from "@testing-library/react-native"
+import { setStringAsync } from "expo-clipboard"
 import { StyleSheet } from "react-native"
 
 import { LIGHT_SYNTAX } from "@/highlight/syntax"
 import { CodeBlock } from "~/markdown/code-block"
+import { Markdown } from "~/markdown/markdown"
+import { nativeNotifier } from "~/servers/notifier"
 
 const SCRIPT = `const answer = "yes"\nanswer.length`
 const DIFF = `@@ -1 +1 @@\n-old\n+new`
+
+afterEach(() => { jest.restoreAllMocks() })
 
 function colour(text: string) {
   return StyleSheet.flatten(screen.getByText(text).props.style).color
@@ -25,6 +30,16 @@ test("a diff block colours its lines at once", async () => {
   await render(<CodeBlock text={DIFF} language="diff" />)
   expect(colour("-old")).toBe(LIGHT_SYNTAX.red)
   expect(colour("+new")).toBe(LIGHT_SYNTAX.green)
+})
+
+test("a fence copies only its code, not the surrounding prose or a sibling block", async () => {
+  const notice = jest.spyOn(nativeNotifier, "message").mockImplementation(() => {})
+  await render(<Markdown text={["```diff", DIFF, "```", "", "Try this:", "", "```ts", SCRIPT, "```"].join("\n")} />)
+  const buttons = screen.getAllByRole("button", { name: "Copy code" })
+  expect(buttons).toHaveLength(2)
+  await fireEvent.press(buttons[1]!)
+  expect(setStringAsync).toHaveBeenCalledWith(SCRIPT)
+  expect(notice).toHaveBeenCalledWith("Copied")
 })
 
 test.each<[string | null]>([["brainfuck"], [null]])("a block in language %p stays plain", async (language) => {

@@ -1,5 +1,6 @@
-import { expect, jest, test } from "@jest/globals"
+import { afterEach, expect, jest, test } from "@jest/globals"
 import { fireEvent, render, screen } from "@testing-library/react-native"
+import { setStringAsync } from "expo-clipboard"
 
 import { subagentReport } from "@/acp/meta"
 import { delegationKey, reduceChildren } from "@/chat/children/session"
@@ -12,11 +13,13 @@ import type { ChatEvent, ChatItem, ChatSession, Subagent, ToolItem } from "@/cha
 import { StoreContext } from "@/store"
 import { TimelineItem } from "~/chat/rows"
 import { OpenSheet, RowScopeContext, type RowScope } from "~/chat/sheets"
+import { nativeNotifier } from "~/servers/notifier"
 import { openStore, promptItem, SESSION, sessionWith } from "~/test/chat-session"
 
 const CALL = "call-1"
 const CHILD: Subagent = { id: "child-1", label: "Fix the parser", state: "working", tokens: null, activity: null, error: null }
 const PROMPT = promptItem("msg_01h455vb4pex5vsknk084sn02q", "Find the failing test")
+const REPLY: ChatItem = { type: "message", key: "reply-1", role: "agent", text: "The **fix**:\n\n```ts\nconst ok = true" }
 const DELEGATION: ToolItem = {
   type: "tool", key: `tool:${CALL}`, id: CALL, early: null,
   call: { title: DELEGATING_TOOL, toolName: DELEGATING_TOOL, kind: "other", wire: { status: "in_progress", stage: null }, execution: "running", provenance: "ordinary", content: [], rawInput: {}, rawOutput: undefined, subagentId: null },
@@ -47,7 +50,8 @@ const LIVE_SPAWNED = {
   thinking: null,
 }
 
-jest.mock("~/markdown/markdown", () => ({ Markdown: () => null }))
+jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
+afterEach(() => { jest.restoreAllMocks() })
 
 function row(kind: TimelineRow["kind"], id: string): TimelineRow {
   return { kind, id, key: id, turn: "turn-0", size: kind, footer: null } as TimelineRow
@@ -56,7 +60,7 @@ function row(kind: TimelineRow["kind"], id: string): TimelineRow {
 async function renderRow(shown: TimelineRow, scope: RowScope = ROOT) {
   const delegations = { [CALL]: CHILD.id, [delegationKey(SESSION, CHILD_SESSION, CALL)]: GRANDCHILD.id }
   const store = openStore(sessionWith([PROMPT], { subagents: [CHILD, GRANDCHILD], delegations }), [])
-  const entities = { [PROMPT.key]: PROMPT, [DELEGATION.key]: DELEGATION, [SPAWNED.key]: SPAWNED }
+  const entities = { [PROMPT.key]: PROMPT, [REPLY.key]: REPLY, [DELEGATION.key]: DELEGATION, [SPAWNED.key]: SPAWNED }
   const open = jest.fn()
   await render(
     <StoreContext value={store}>
@@ -81,6 +85,16 @@ test("a long press on a prompt opens its actions", async () => {
 test("a child's prompts take no actions", async () => {
   await renderRow(row("prompt", PROMPT.key), { ...ROOT, nested: true })
   expect(screen.getByTestId("user-message")).toBeDisabled()
+})
+
+test.each([["Copy", REPLY.text], ["Copy as Markdown", `${REPLY.text}\n\`\`\``]])("a reply's %s copies the full row and closes the sheet", async (label, expected) => {
+  const notice = jest.spyOn(nativeNotifier, "message").mockImplementation(() => {})
+  await renderRow(row("reply", REPLY.key))
+  await fireEvent(screen.getByText("The fix:"), "longPress")
+  await fireEvent.press(screen.getByRole("button", { name: label }))
+  expect(setStringAsync).toHaveBeenLastCalledWith(expected)
+  expect(notice).toHaveBeenCalledWith("Copied")
+  expect(screen.queryByTestId("reply-sheet")).toBeNull()
 })
 
 test("a delegating call opens the conversation of the child it started", async () => {

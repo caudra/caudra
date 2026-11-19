@@ -6,6 +6,7 @@ import { brief } from "@/chat/budget"
 import { delegatedAt } from "@/chat/children/session"
 import { childAsking, childStanding, DELEGATING_TOOL } from "@/chat/children/standing"
 import { CHILD_STATES, conversationLabel, OPEN_CONVERSATION } from "@/chat/children/words"
+import { closeOpenBlocks } from "@/chat/copy-markdown"
 import { formatElapsed } from "@/chat/clock"
 import { observationParts } from "@/chat/observation"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
@@ -14,7 +15,7 @@ import type { TimelineRow } from "@/chat/timeline"
 import { headerOf, rowName, STATE_LABELS, type HeaderParts } from "@/chat/tools/model"
 import { toolEntry } from "@/chat/tools/registry"
 import { workSummary } from "@/chat/tools/summary"
-import { useItem, useMessageText, useShownItem, useTools, useTranscript } from "@/chat/transcript"
+import { TranscriptContext, useItem, useMessageText, useShownItem, useTools, useTranscript } from "@/chat/transcript"
 import type { Ask, ChatItem, Execution, NoticeItem, RequestId, ToolCallState } from "@/chat/types"
 import { useClippedText } from "@/headless/clipped"
 import { taskWaiting, useApp } from "@/store"
@@ -25,6 +26,8 @@ import { MediaView } from "~/chat/media"
 import { toolBodyText } from "@/chat/tools/text"
 import { PROMPT_ACTIONS } from "~/chat/prompt-sheet"
 import { OpenSheet, RowScopeContext } from "~/chat/sheets"
+import { BottomSheet, SheetButton } from "~/asks/controls"
+import { COPY, copyText } from "~/ui/clipboard"
 import { Icon } from "~/ui/icon"
 import { icons, toolIcons } from "~/ui/icons"
 import { OpenFileAction } from "~/workbench/open-file-action"
@@ -60,6 +63,8 @@ const BACKGROUND_TASK = "Background task"
 const NO_OUTPUT = "No output"
 const TIME_SEPARATOR = " · "
 const NO_MEDIA: MediaItem[] = []
+const REPLY_ACTIONS = "Reply actions"
+const COPY_MARKDOWN = "Copy as Markdown"
 
 /** Opens the sheet that answers the ask `requestId`. */
 export const AttendAsk = createContext<(requestId: RequestId) => void>(() => undefined)
@@ -76,6 +81,27 @@ function MediaList({ items }: { items: readonly MediaItem[] }) {
   return items.map((item) => <MediaView key={mediaKey(item)} item={item} />)
 }
 
+function ReplyRow({ id, children }: { id: string; children: ReactNode }) {
+  const transcript = useContext(TranscriptContext)
+  const [reply, setReply] = useState<string | null>(null)
+  const close = () => setReply(null)
+  const open = () => setReply(messageOf(transcript.get().entities[id])?.text || null)
+  const copy = (text: string) => {
+    close()
+    void copyText(text)
+  }
+  return <>
+    <Pressable testID="agent-message" accessible={false} accessibilityHint={REPLY_ACTIONS} onLongPress={open} className="gap-2">{children}</Pressable>
+    {reply !== null && (
+      <BottomSheet visible testID="reply-sheet" onClose={close}>
+        <Text accessibilityRole="header" className="text-base font-semibold text-foreground">{REPLY_ACTIONS}</Text>
+        <SheetButton icon={icons.copy} label={COPY} onPress={() => copy(reply)} />
+        <SheetButton icon={icons.copy} label={COPY_MARKDOWN} onPress={() => copy(closeOpenBlocks(reply))} />
+      </BottomSheet>
+    )}
+  </>
+}
+
 const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt: boolean }) {
   const media = useTranscript((transcript) => messageOf(transcript.entities[id])?.media) ?? NO_MEDIA
   const open = useContext(OpenSheet)
@@ -86,7 +112,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
       <MediaList items={media} />
     </>
   )
-  if (!prompt) return <View testID="agent-message" className="gap-2">{body}</View>
+  if (!prompt) return <ReplyRow key={id} id={id}>{body}</ReplyRow>
   return (
     <Pressable
       testID="user-message"

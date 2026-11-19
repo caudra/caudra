@@ -2,6 +2,7 @@
 import ActivityIcon from "lucide-react-native/icons/activity"
 import AlarmClockIcon from "lucide-react-native/icons/alarm-clock"
 import ArchiveIcon from "lucide-react-native/icons/archive"
+import ArchiveRestoreIcon from "lucide-react-native/icons/archive-restore"
 import ArrowUpIcon from "lucide-react-native/icons/arrow-up"
 import BellIcon from "lucide-react-native/icons/bell"
 import BellOffIcon from "lucide-react-native/icons/bell-off"
@@ -17,6 +18,7 @@ import ChevronRightIcon from "lucide-react-native/icons/chevron-right"
 import CircleAlertIcon from "lucide-react-native/icons/circle-alert"
 import CircleIcon from "lucide-react-native/icons/circle"
 import ClipboardListIcon from "lucide-react-native/icons/clipboard-list"
+import CopyIcon from "lucide-react-native/icons/copy"
 import CornerDownLeftIcon from "lucide-react-native/icons/corner-down-left"
 import CpuIcon from "lucide-react-native/icons/cpu"
 import EllipsisVerticalIcon from "lucide-react-native/icons/ellipsis-vertical"
@@ -48,6 +50,7 @@ import MessageCircleQuestionIcon from "lucide-react-native/icons/message-circle-
 import MessageSquareIcon from "lucide-react-native/icons/message-square"
 import MessageSquarePlusIcon from "lucide-react-native/icons/message-square-plus"
 import MonitorIcon from "lucide-react-native/icons/monitor"
+import MonitorSmartphoneIcon from "lucide-react-native/icons/monitor-smartphone"
 import MoonIcon from "lucide-react-native/icons/moon"
 import NotebookPenIcon from "lucide-react-native/icons/notebook-pen"
 import PaperclipIcon from "lucide-react-native/icons/paperclip"
@@ -74,6 +77,7 @@ import SquareXIcon from "lucide-react-native/icons/square-x"
 import StethoscopeIcon from "lucide-react-native/icons/stethoscope"
 import TargetIcon from "lucide-react-native/icons/target"
 import TextSearchIcon from "lucide-react-native/icons/text-search"
+import Trash2Icon from "lucide-react-native/icons/trash-2"
 import Undo2Icon from "lucide-react-native/icons/undo-2"
 import UsersIcon from "lucide-react-native/icons/users"
 import WaypointsIcon from "lucide-react-native/icons/waypoints"
@@ -106,6 +110,8 @@ export const icons = {
   background: ListTreeIcon,
   todos: ListChecksIcon,
   edit: PencilIcon,
+  copy: CopyIcon,
+  check: CheckIcon,
   rename: PencilIcon,
   retry: RotateCcwIcon,
   fork: GitForkIcon,
@@ -136,6 +142,9 @@ export const icons = {
   server: MonitorIcon,
   search: SearchIcon,
   archive: ArchiveIcon,
+  unarchive: ArchiveRestoreIcon,
+  delete: Trash2Icon,
+  devices: MonitorSmartphoneIcon,
   pin: PinIcon,
   newSession: MessageSquarePlusIcon,
   board: KanbanIcon,
