@@ -85,7 +85,8 @@
     {"sequence": 42, "epoch": 3, "optional": false, "envelope": {"event": {"type": "live_tool_buf", "body": {"id": "toolu_1", "buffer": {"buffer_id": 1, "revision": 1, "lines": [{"spans": [{"text": "hello", "style": "Default"}]}], "actions": []}}}, "subagent": null, "run_id": 7, "workflow": null, "task": null}},
     {"sequence": 42, "epoch": 3, "optional": false, "envelope": {"event": {"type": "tool_annotation", "body": {"id": "toolu_1", "annotation": "hello"}}, "subagent": null, "run_id": 7, "workflow": null, "task": null}},
     {"sequence": 42, "epoch": 3, "optional": true, "envelope": {"event": {"type": "prompt_progress", "body": {"processed": 1, "total": 2, "cache": 0}}, "subagent": null, "run_id": 7, "workflow": null, "task": null}},
-    {"sequence": 42, "epoch": 3, "optional": false, "envelope": {"event": {"type": "workflow", "body": {"kind": "log", "run_id": "task-1", "revision": 1, "at": 2, "message": "hello"}}, "subagent": null, "run_id": 7, "workflow": null, "task": null}}
+    {"sequence": 42, "epoch": 3, "optional": false, "envelope": {"event": {"type": "workflow", "body": {"kind": "log", "run_id": "task-1", "revision": 1, "at": 2, "message": "hello"}}, "subagent": null, "run_id": 7, "workflow": null, "task": null}},
+    {"sequence": 42, "epoch": 3, "optional": true, "envelope": {"event": {"type": "commission_span", "body": {"anchor": "itm_01m74j70wpepgtc2za8qwpbzaw", "commission": "com_01m74j70wseejvse8rx38arjz7", "attempt": 1, "kind": "claim", "at_ms": 2}}, "subagent": null, "run_id": 7, "workflow": null, "task": null}}
   ],
   "WireTabReportFrame": [
     {"sequence": 1, "report": {"report": "delivery", "body": {"Retrying": {"retry": {"attempt": 2, "delay": {"secs": 4, "nanos": 0}, "notice": true}, "error": "disk full"}}}},

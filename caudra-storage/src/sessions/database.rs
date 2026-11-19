@@ -62,7 +62,7 @@ macro_rules! messaging_downgrade {
     () => {
         concat!(
             crate::automation::rebuild_firings!(v57, "automation_firings_v58", "automation_actions_v58"),
-        "DROP TABLE mail_subscriptions; DROP TABLE mail_events; \
+        "DROP TABLE commission_spans; DROP TABLE mail_subscriptions; DROP TABLE mail_events; \
          DROP TABLE commission_notes; DROP TABLE commissions; \
          DROP TABLE spend_reports; DROP TABLE token_spend; DROP TABLE agent_spend; \
          DROP TABLE chains; DROP TABLE mail_links; \
@@ -1527,7 +1527,7 @@ fn full_schema() -> String {
 }
 
 /// What schema 58 adds for agent messaging, in order.
-const MESSAGING_SCHEMA: [&str; 9] = [
+const MESSAGING_SCHEMA: [&str; 10] = [
     crate::messages::PROVENANCE_COLUMNS,
     crate::mail_ingress::TABLES,
     crate::agents::TABLES,
@@ -1537,6 +1537,7 @@ const MESSAGING_SCHEMA: [&str; 9] = [
     crate::messages::COMMISSION_GROUP_SCHEMA,
     crate::messages::COMMISSIONS_TABLE,
     crate::mail_events::TABLES,
+    crate::commission_spans::TABLE,
 ];
 
 /// One turn on its way into [`usage_ledger`](USAGE_LEDGER_TABLE). Borrowed

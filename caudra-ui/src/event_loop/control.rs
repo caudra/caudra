@@ -8008,7 +8008,7 @@ mod tests {
                     let (method, mut params) = match feature.as_str().unwrap() {
                         "queue/messageId" | "prompt/pdf" | "prompt/planChoice" | "promptRetry"
                         | "session/new/model" | "session/compact" | "btw/shared"
-                        | "session/fork" => continue,
+                        | "session/fork" | "session/observe" => continue,
                         "queue" | "queue/details" => ("_caudra/queue/list", json!({})),
                         "queue/place" => (
                             "_caudra/queue/place",

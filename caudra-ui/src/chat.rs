@@ -586,7 +586,8 @@ impl Chat {
             AgentEvent::SubagentHistory { .. }
             | AgentEvent::Workflow(_)
             | AgentEvent::Aside(_)
-            | AgentEvent::AsideStep(_) => {}
+            | AgentEvent::AsideStep(_)
+            | AgentEvent::CommissionSpan(_) => {}
             AgentEvent::LiveToolBuf { id, body } => {
                 self.messages_panel.register_live_buf(id, body);
             }
@@ -2972,6 +2973,7 @@ mod tests {
                 revision: 1,
                 mail_row: None,
                 work: None,
+                live: None,
                 created_ms: 0,
                 updated_ms: 0,
             }],

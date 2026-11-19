@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 
 use caudra_automation::event::CommissionOutcome;
 use caudra_providers::PeerCommission;
+use caudra_storage::commission_spans::SpanKind;
 use caudra_storage::id::{AgentId, CommissionId};
 use caudra_storage::messages::{
     Commission, CommissionNote, CommissionState, DEADLINE_EXCEEDED, ReportKind,
@@ -361,6 +362,10 @@ pub(super) struct OwnedCommission {
     pub(super) id: CommissionId,
     pub(super) token: String,
     lease_until_ms: u64,
+    /// The hub's count of the claim, which the session's markers carry.
+    pub(super) attempt: u32,
+    /// A turn on it ended since the session last marked it.
+    pub(super) idle: bool,
 }
 
 #[cfg(test)]
@@ -371,6 +376,8 @@ impl OwnedCommission {
             id,
             token: String::new(),
             lease_until_ms: u64::MAX,
+            attempt: 1,
+            idle: false,
         }
     }
 }
@@ -527,11 +534,15 @@ impl PeerSession {
             } => Some((*commission, token, until_ms)),
             _ => None,
         })?;
+        let attempt = commission.live.as_ref().map_or(1, |live| live.attempt);
         lock(&self.0.state).work.commission = Some(OwnedCommission {
             id,
             token: token.clone(),
             lease_until_ms: until_ms,
+            attempt,
+            idle: false,
         });
+        self.0.mark_commission(id, attempt, SpanKind::Claim);
         heartbeat(Arc::downgrade(&self.0), token);
         self.0.host.changed.notify(usize::MAX);
         Ok(commission)
@@ -671,6 +682,9 @@ impl PeerSession {
             let mut state = lock(&self.0.state);
             if let Some(owned) = state.work.commission.take_if(|owned| owned.token == token) {
                 self.0.drop_guidance(&mut state, owned.id);
+                drop(state);
+                self.0
+                    .mark_commission(owned.id, owned.attempt, SpanKind::Finish);
                 self.0.host.changed.notify(usize::MAX);
             }
         }
@@ -724,20 +738,16 @@ impl PeerSession {
     /// asks the turn working on it to stop.
     pub(super) fn lose_commission(&self, id: CommissionId, reason: &str) {
         let mut state = lock(&self.0.state);
-        if state
-            .work
-            .commission
-            .take_if(|owned| owned.id == id)
-            .is_none()
-        {
+        let Some(owned) = state.work.commission.take_if(|owned| owned.id == id) else {
             return;
-        }
+        };
         self.0.drop_guidance(&mut state, id);
         state.work.notify(
             format!("Lost commission {id}: {reason}. Stopping the turn working on it."),
             true,
         );
         drop(state);
+        self.0.mark_commission(id, owned.attempt, SpanKind::Revoke);
         self.0.host.changed.notify(usize::MAX);
     }
 }

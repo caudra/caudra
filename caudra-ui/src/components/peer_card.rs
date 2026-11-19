@@ -1093,6 +1093,7 @@ mod tests {
             revision: 1,
             mail_row: None,
             work: None,
+            live: None,
             created_ms: 0,
             updated_ms: 0,
         }

@@ -76,7 +76,12 @@ impl Node for Echo {
         future::ready(StatusCode::NO_CONTENT.into_response()).boxed()
     }
 
-    fn join_native(&self, session: SessionId, controller: String) -> Option<NativeJoin> {
+    fn join_native(
+        &self,
+        session: SessionId,
+        controller: String,
+        _read_only: bool,
+    ) -> Option<NativeJoin> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

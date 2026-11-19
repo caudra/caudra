@@ -44,9 +44,9 @@ use crate::agents::{
     MESSAGING_STATUS_PATH, RECLAIM_MISMATCH, REVISION_CONFLICT, ReclaimAlias,
 };
 use crate::commissions::{
-    APPROVE_PATH, COMMISSION_NOT_FOUND, COMMISSIONS_PATH, CommissionList, CommissionView, Decision,
-    GUIDE_PATH, Guidance, Guided, REASON_REQUIRED, REJECT_PATH, TEXT_REQUIRED, TOO_LARGE,
-    WRONG_STATE,
+    APPROVE_PATH, COMMISSION_NOT_FOUND, COMMISSION_PATH, COMMISSIONS_PATH, CommissionList,
+    CommissionView, Decision, GUIDE_PATH, Guidance, Guided, REASON_REQUIRED, REJECT_PATH,
+    TEXT_REQUIRED, TOO_LARGE, WRONG_STATE,
 };
 use crate::inbox::{
     DECISION_PATH, DecisionRequest, INBOX_EVENT, INBOX_EVENTS_PATH, INBOX_PATH, ITEM_NOT_FOUND,
@@ -105,6 +105,8 @@ const WORK_MEMBER: &str = "member-session";
 const WORK_PLACEHOLDER: &str = "{work}";
 const UNKNOWN_WORK: &str = "work-unknown";
 const NEVER_LISTED_WORK: &str = "the inbox never listed the paused work";
+const NO_LOCATOR: &str = "a claimed commission must show where it runs";
+const TOKEN_KEY: &str = "\"token\"";
 
 /// Stands in for a node's ACP host as the hub's agent host reaches it: each
 /// open registers the agent's conversation as a messaging session of the
@@ -1176,6 +1178,36 @@ fn an_approved_commission_wakes_its_assignee_which_claims_it_and_leaves_the_inbo
             .collect::<Vec<_>>(),
         [id]
     );
+}
+
+#[test]
+fn a_claimed_commission_shows_where_it_runs_but_never_its_lease() {
+    let commissioning = Commissioning::new();
+    let waiting = commissioning.request();
+    let (id, revision) = (waiting.commission.id, waiting.commission.revision);
+    commissioning.decide(APPROVE_PATH, id, revision, None);
+    let woken = commissioning.host.session();
+    eventually(NEVER_DELIVERED, || {
+        woken.claim().is_some_and(|claim| {
+            claim.commit();
+            true
+        })
+    });
+    block_on(woken.accept_commission(id)).unwrap();
+
+    let shown = commissioning
+        .rig
+        .send(Method::GET, &at(COMMISSION_PATH, &id.to_string()), None);
+
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    let view: CommissionView = serde_json::from_str(&shown.body).unwrap();
+    let live = view.commission.live.expect(NO_LOCATOR);
+    assert_eq!((live.attempt, live.finished_ms), (1, None));
+    assert!(
+        !live.session.is_empty() && !live.node.is_empty(),
+        "{live:?}"
+    );
+    assert!(!shown.body.contains(TOKEN_KEY), "{}", shown.body);
 }
 
 #[test]

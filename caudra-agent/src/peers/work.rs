@@ -491,10 +491,10 @@ impl SessionState {
 
     /// Settles the work of a registration that is closing: offered work
     /// returns to the queue, and work a turn took in pauses, keeping its
-    /// lease while that turn may still run.
-    pub(super) fn close_work(&mut self) {
+    /// lease while that turn may still run. Answers the commission it let go.
+    pub(super) fn close_work(&mut self) -> Option<OwnedCommission> {
         self.release_offered();
-        self.work.commission = None;
+        let released = self.work.commission.take();
         let busy = self.descriptor.busy;
         let Some(work) = self
             .work
@@ -502,7 +502,7 @@ impl SessionState {
             .as_mut()
             .filter(|work| matches!(work.stage, Stage::Claimed(_) | Stage::Started))
         else {
-            return;
+            return released;
         };
         let (name, token) = (work.item.name.clone(), work.token.clone());
         if busy {
@@ -519,6 +519,7 @@ impl SessionState {
             stopped: !busy,
             reason: SESSION_CLOSED.into(),
         });
+        released
     }
 }
 

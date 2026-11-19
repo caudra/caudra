@@ -549,6 +549,7 @@ pub(super) async fn spawn_prepared_session(
             running_buffers: RunningBuffers::default(),
             asides: Vec::new(),
             wakes: held_wakes.clone(),
+            commission: None,
         }),
         ..SessionSnapshot::default()
     });
@@ -799,6 +800,10 @@ pub(super) async fn spawn_prepared_session(
                     permissions: Arc::clone(&permissions),
                     automations: live_automations.clone(),
                     agent: params.peer_agent,
+                    spans: {
+                        let events = events.clone();
+                        Arc::new(move |span| events.mark_commission(span))
+                    },
                     stop: Arc::new(move |peer: &PeerSession, why: RunStop| {
                         if why == RunStop::Guided {
                             cancel_session_run(&cancels, None, CancelTarget::Current);

@@ -758,6 +758,7 @@ fn saved_output_replays_with_the_same_structured_body(kind: &str) {
                 records: session.tool_records(),
                 turn_totals: session.turn_totals(),
                 decisions: &[],
+                spans: &[],
                 archived: 0,
             },
         );

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::id::SessionId;
 use flume::{Receiver, RecvError, RecvTimeoutError, Selector, SendError, Sender, TryRecvError};
 use tracing::warn;
@@ -621,6 +622,21 @@ impl SessionEvents {
         });
         state.broadcast(event);
         Ok(())
+    }
+
+    /// Publishes `span` as the main agent's, in the run the session is in.
+    pub(crate) fn mark_commission(&self, span: CommissionSpan) {
+        let run_id = lock(&self.0).snapshot.run_id;
+        let marker = Envelope {
+            event: AgentEvent::CommissionSpan(Box::new(span)),
+            subagent: None,
+            run_id,
+            workflow: None,
+            task: None,
+        };
+        if self.publish(marker).is_err() {
+            warn!(commission = %span.commission, kind = %span.kind, "commission marker not published: the session's events closed");
+        }
     }
 
     pub fn close(&self) {

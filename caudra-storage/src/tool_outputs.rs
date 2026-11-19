@@ -1400,7 +1400,7 @@ mod tests {
         database
             .connection()
             .execute_batch(&format!(
-                "DROP TABLE mail_subscriptions; DROP TABLE mail_events; \
+                "DROP TABLE commission_spans; DROP TABLE mail_subscriptions; DROP TABLE mail_events; \
                  DROP TABLE commission_notes; DROP TABLE commissions; \
                  DROP TABLE spend_reports; DROP TABLE token_spend; DROP TABLE agent_spend; \
                  DROP TABLE chains; DROP TABLE mail_links; \

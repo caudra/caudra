@@ -25,7 +25,7 @@ use tracing::warn;
 use crate::AgentMode;
 use crate::automation::handle::AutomationHandle;
 use crate::headless::{Live, peer_name};
-use crate::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, ScreenerSource};
+use crate::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, ScreenerSource, SpanSink};
 use crate::permissions::PermissionManager;
 
 const MAIL_SURFACE_KEY: &str = "surface";
@@ -249,6 +249,8 @@ pub(crate) struct PeerRegistrar {
     /// The persistent agent the session runs as.
     pub(crate) agent: Option<PeerAgent>,
     pub(crate) stop: PeerStop,
+    /// Publishes the commission markers the registration writes.
+    pub(crate) spans: SpanSink,
 }
 
 impl PeerRegistrar {
@@ -292,6 +294,7 @@ impl PeerRegistrar {
             })
             .detach();
         }
+        peer.set_span_sink(Arc::clone(&self.spans));
         if let Err(error) = peer.claim_handle() {
             warn!(%error, session = %session_id, "cross-session messaging name unavailable");
             notices.push(PeerNotice::Unnamed(error));

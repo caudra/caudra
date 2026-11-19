@@ -23,6 +23,7 @@ use caudra_providers::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::chains::{ChainStamp, MAX_CHAIN_ID_BYTES, MICROS_PER_USD};
+use caudra_storage::commission_spans::SpanKind;
 use caudra_storage::id::{
     AgentId, CommissionId, PeerMessage, PeerMessageId, SessionId, canonical_slug,
 };
@@ -81,7 +82,8 @@ pub use work::{
 use work::{Assignments, check_memberships};
 
 pub use command::{PeerAnswer, PeerCommand};
-use commission::CommissionTag;
+use commission::{CommissionTag, OwnedCommission};
+pub(crate) use spans::{SpanSink, keep_unsaved_spans, unsaved_spans};
 
 #[cfg(all(test, unix))]
 mod agent_tests;
@@ -100,6 +102,7 @@ mod screening_tests;
 pub mod script;
 mod settlement;
 pub mod setup;
+mod spans;
 mod spend;
 pub mod topics;
 mod work;
@@ -749,6 +752,8 @@ struct SessionState {
     /// Where the session's content screening comes from; none screens
     /// nothing, as with no decision engine.
     screener: Option<ScreenerSource>,
+    /// Where the commission markers this registration writes are published.
+    span_sink: Option<SpanSink>,
 }
 
 struct Arrival {
@@ -2202,6 +2207,7 @@ impl PeerHost {
                 observer: None,
                 node: Arc::clone(&self.0.node),
                 screener,
+                span_sink: None,
             }),
             route,
         });
@@ -3521,6 +3527,9 @@ impl PeerSession {
     pub fn end_turn(&self) {
         let (micros, chain) = {
             let mut state = lock(&self.0.state);
+            if let Some(owned) = &mut state.work.commission {
+                owned.idle = true;
+            }
             (mem::take(&mut state.turn_micros), state.cause_chain.clone())
         };
         if self.0.agent.is_none() && chain.is_none() {
@@ -3555,7 +3564,9 @@ impl PeerSession {
         let mut state = lock(&self.0.state);
         let claim = self.claim_locked(&mut state, true);
         if claim.is_none() {
-            self.0.close_locked(&mut state);
+            let released = self.0.close_locked(&mut state);
+            drop(state);
+            self.0.mark_released(released);
         }
         claim
     }
@@ -4227,12 +4238,14 @@ impl SessionState {
 
 impl SessionInner {
     fn close(&self) {
-        let mut state = lock(&self.state);
-        self.close_locked(&mut state);
+        let released = self.close_locked(&mut lock(&self.state));
+        self.mark_released(released);
     }
 
-    fn close_locked(&self, state: &mut SessionState) {
-        state.close_work();
+    /// Answers the commission the session let go, which the caller marks
+    /// through [`Self::mark_released`] once it unlocked `state`.
+    fn close_locked(&self, state: &mut SessionState) -> Option<OwnedCommission> {
+        let commission = state.close_work();
         state.open = false;
         state.epoch += 1;
         let mut released = 0;
@@ -4261,6 +4274,13 @@ impl SessionInner {
             self.host.settlements.release(agent);
         }
         self.host.changed.notify(usize::MAX);
+        commission
+    }
+
+    fn mark_released(&self, released: Option<OwnedCommission>) {
+        if let Some(owned) = released {
+            self.mark_commission(owned.id, owned.attempt, SpanKind::Release);
+        }
     }
 
     /// Queues `delivery`, held when policy says so, and shows it to the

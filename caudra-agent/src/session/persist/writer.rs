@@ -44,7 +44,7 @@ use caudra_storage::{StateClass, StateDir, StorageError, now_epoch};
 use tracing::warn;
 
 use crate::StoredSession;
-use crate::peers::PeerSession;
+use crate::peers::{PeerSession, keep_unsaved_spans, unsaved_spans};
 use crate::session::control::ControlError;
 
 const SAVE_FAILED_PREFIX: &str = "Session save failed";
@@ -1665,6 +1665,11 @@ impl Writer {
         };
         if let Some(peer) = peer {
             peer.checkpoint(session.messages(), &journal);
+        }
+        let spans = unsaved_spans(session.id);
+        if let Err(error) = database.insert_commission_spans(session.id, &spans) {
+            warn!(%error, session = %session.id, markers = spans.len(), "commission markers not saved; retried on the next save");
+            keep_unsaved_spans(session.id, spans);
         }
         self.report_session_growth(session.id, saved.logical_bytes());
         self.cursors.insert(session.id, saved);

@@ -1398,6 +1398,7 @@ mod tests {
             work: Some(WORK.into()),
             created_ms: ISSUED_MS,
             updated_ms: ISSUED_MS,
+            live: None,
         }
     }
 

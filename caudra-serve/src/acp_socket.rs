@@ -134,9 +134,14 @@ pub trait AcpConnector: HostSessions {
 
     /// Joins the running `session` for a native client the hub names
     /// `controller`, answering what serves the client's channel once the
-    /// host admitted it, or why it refused. `None` from a host that serves
-    /// no native client.
-    fn join_native(&self, _session: SessionId, _controller: String) -> Option<NativeJoin> {
+    /// host admitted it, or why it refused. A `read_only` client only
+    /// observes the session. `None` from a host that serves no native client.
+    fn join_native(
+        &self,
+        _session: SessionId,
+        _controller: String,
+        _read_only: bool,
+    ) -> Option<NativeJoin> {
         None
     }
 

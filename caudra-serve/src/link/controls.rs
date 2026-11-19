@@ -221,20 +221,22 @@ impl LinkedControl {
     /// Fails with [`CloseCode::LinkLost`] while no link to `hub` is open,
     /// and with the code the hub or node refused it with: `PolicyDenied`
     /// for an address it does not show or a link without the `tui` grant,
-    /// `VersionMismatch` for another native protocol version.
+    /// `VersionMismatch` for another native protocol version. A `read_only`
+    /// channel only observes the session.
     pub async fn open_native(
         &self,
         hub: &str,
         node_key: &str,
         session: SessionId,
         controller: &str,
+        read_only: bool,
     ) -> Result<Channel, LinkError> {
         let link = self
             .dialer
             .activity
             .link(hub)
             .ok_or(LinkError::Closed(CloseCode::LinkLost))?;
-        open_native(&link, node_key, session, controller).await
+        open_native(&link, node_key, session, controller, read_only).await
     }
 
     /// [`Self::open_native`] through the first hub that opens it: the hub
@@ -247,12 +249,13 @@ impl LinkedControl {
         node_key: String,
         session: SessionId,
         controller: String,
+        read_only: bool,
     ) -> impl Future<Output = Result<Channel, LinkError>> + Send + 'static {
         let links = nearest_first(self.dialer.activity.links().clone(), &node_key);
         let opening = self.runtime.spawn(async move {
             let mut refused = LinkError::Closed(CloseCode::LinkLost);
             for (_, link) in links {
-                match open_native(&link, &node_key, session, &controller).await {
+                match open_native(&link, &node_key, session, &controller, read_only).await {
                     Ok(channel) => return Ok(channel),
                     Err(error) => refused = error,
                 }

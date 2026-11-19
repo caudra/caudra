@@ -1062,6 +1062,7 @@ impl EventPump {
         // The first run of the session's current loop: a turn of one before
         // it that still reports ended at a boundary since.
         let mut first_run_id = events.snapshot.first_run_id;
+        outbound.working_on(events.snapshot.state.commission.as_ref());
 
         loop {
             let wake: Result<Envelope, Wake> = future::or(
@@ -1168,6 +1169,7 @@ impl EventPump {
                         }
                     }
                     outbound.boundary(&sid, &snapshot);
+                    outbound.working_on(snapshot.state.commission.as_ref());
                     outbound.todos_reread(&source.resources.load().history.load());
                     outbound.runs_ended_before(snapshot.first_run_id);
                     outbound.plan_settled();
@@ -1239,6 +1241,10 @@ impl EventPump {
                     return;
                 }
             };
+            if let AgentEvent::CommissionSpan(span) = &event {
+                outbound.commission_span(&sid, span);
+                continue;
+            }
             let run = session_run(run_id);
             // Subagent stream events stay out of the transcript, but their
             // turns and side calls still spend session money.

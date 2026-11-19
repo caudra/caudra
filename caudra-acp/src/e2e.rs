@@ -60,6 +60,7 @@ mod child_sessions;
 mod joins;
 mod lifetime;
 mod native;
+mod observe;
 mod plans;
 mod questions;
 pub(crate) mod remote;

@@ -1185,6 +1185,9 @@ impl<'h> Agent<'h> {
         // Every frontend enters here, so busy time is measured here; a turn
         // that failed was still busy.
         let busy_since = Instant::now();
+        if let Some(peers) = &self.peers {
+            peers.resume_commission();
+        }
         let mut result = self.run_retrying(peer_wake).await;
         if let Some(peers) = &self.peers {
             peers.end_turn();

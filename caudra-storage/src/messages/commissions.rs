@@ -50,10 +50,23 @@ CREATE TABLE commissions (
     held_mail       TEXT,
     outcome_due     INTEGER NOT NULL DEFAULT 0 CHECK (outcome_due IN (0, 1)),
     work_id         INTEGER REFERENCES group_work(id) ON DELETE SET NULL,
+    live_route      TEXT,
+    live_session    TEXT,
+    live_node       TEXT,
+    live_generation TEXT,
+    live_attempt    INTEGER CHECK (live_attempt >= 1),
+    claimed_ms      INTEGER,
+    finished_ms     INTEGER,
     created_ms      INTEGER NOT NULL,
     updated_ms      INTEGER NOT NULL,
     UNIQUE (requester_id, idempotency_key),
     CHECK ((chain_id IS NULL) = (hop IS NULL)),
+    CHECK ((claimed_ms IS NULL) = (live_route IS NULL)
+        AND (claimed_ms IS NULL) = (live_session IS NULL)
+        AND (claimed_ms IS NULL) = (live_node IS NULL)
+        AND (claimed_ms IS NULL) = (live_generation IS NULL)
+        AND (claimed_ms IS NULL) = (live_attempt IS NULL)),
+    CHECK (finished_ms IS NULL OR claimed_ms IS NOT NULL),
     CHECK (held_mail IS NULL OR approval = 'pending')
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX commissions_assignee ON commissions(assignee_id, state);
@@ -131,9 +144,10 @@ const OPEN_STATES: &str = "('requested', 'accepted', 'in_progress')";
 const COMMISSION_COLUMNS: &str = "c.commission_id, c.requester_id, c.requester_route, \
      c.assignee_id, c.idempotency_key, c.state, c.approval, c.deadline_ms, c.chain_id, c.hop, \
      c.result, c.evidence, c.reason, c.progress, c.revision, c.mail_row, w.name, c.created_ms, \
-     c.updated_ms";
+     c.updated_ms, c.live_route, c.live_session, c.live_node, c.live_generation, c.live_attempt, \
+     c.claimed_ms, c.finished_ms";
 /// How many columns [`COMMISSION_COLUMNS`] selects.
-const COMMISSION_FIELDS: usize = 19;
+const COMMISSION_FIELDS: usize = 26;
 const COMMISSION_FROM: &str = "FROM commissions c LEFT JOIN group_work w ON w.id = c.work_id";
 const LISTED_FROM: &str = "FROM commissions c LEFT JOIN group_work w ON w.id = c.work_id \
      LEFT JOIN messages m ON m.seq = w.seq";
@@ -301,6 +315,34 @@ pub struct Commission {
     pub work: Option<String>,
     pub created_ms: u64,
     pub updated_ms: u64,
+    /// Where its latest attempt ran, once one was claimed. Boxed, since most
+    /// commissions shown have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<Box<CommissionLive>>,
+}
+
+/// Where an attempt at a commission runs, which an owner's live view opens:
+/// the session that claimed it, on which node, and when. Never the lease
+/// token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommissionLive {
+    /// The route of the registration that claimed it.
+    pub route: String,
+    pub session: String,
+    pub node: String,
+    pub generation: String,
+    pub attempt: u32,
+    pub claimed_ms: u64,
+    /// When the attempt ended: settled, lapsed or taken back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<u64>,
+}
+
+/// Where the worker claiming a commission runs, beside its route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub node: String,
+    pub generation: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -825,13 +867,16 @@ impl Commissions<'_> {
         &mut self,
         id: &CommissionId,
         assignee: &AgentId,
-        worker: &Worker,
+        (worker, placement): (&Worker, &Placement),
         expected: u32,
         now_ms: u64,
     ) -> Result<Claimed, CommissionError> {
         let mut token = None;
-        let commission =
-            self.transition(id, Some(expected), now_ms, |transaction, commission, _| {
+        let commission = self.transition(
+            id,
+            Some(expected),
+            now_ms,
+            |transaction, commission, now| {
                 assigned(commission, assignee)?;
                 require(commission, &[CommissionState::Accepted], "claimed")?;
                 let current = item(transaction, commission)?;
@@ -842,10 +887,40 @@ impl Commissions<'_> {
                     });
                 }
                 token = Some(lease_item(transaction, current.id, worker, now_ms)?);
+                let live = CommissionLive {
+                    route: worker.route.clone(),
+                    session: worker.session.clone(),
+                    node: placement.node.clone(),
+                    generation: placement.generation.clone(),
+                    attempt: transaction.query_row(
+                        "SELECT max(attempt) FROM work_attempts WHERE work_id = ?1",
+                        [current.id],
+                        |row| row.get(0),
+                    )?,
+                    claimed_ms: now_ms,
+                    finished_ms: None,
+                };
+                transaction.execute(
+                    "UPDATE commissions SET live_route = ?2, live_session = ?3, live_node = ?4,
+                        live_generation = ?5, live_attempt = ?6, claimed_ms = ?7,
+                        finished_ms = NULL
+                     WHERE commission_id = ?1",
+                    params![
+                        commission.id.to_string(),
+                        live.route,
+                        live.session,
+                        live.node,
+                        live.generation,
+                        live.attempt,
+                        now,
+                    ],
+                )?;
+                commission.live = Some(Box::new(live));
                 commission.state = CommissionState::InProgress;
                 commission.progress = None;
                 Ok(())
-            })?;
+            },
+        )?;
         Ok(Claimed {
             commission,
             token: token.unwrap_or_default(),
@@ -1197,12 +1272,14 @@ impl Commissions<'_> {
 pub(super) fn follow_items(connection: &Connection, now: i64) -> Result<(), MessageLogError> {
     let mut followed = Vec::new();
     for update in [
-        "UPDATE commissions SET state = 'accepted', revision = revision + 1, updated_ms = ?1
+        "UPDATE commissions SET state = 'accepted', revision = revision + 1, updated_ms = ?1,
+             finished_ms = CASE WHEN claimed_ms IS NOT NULL THEN coalesce(finished_ms, ?1) END
          WHERE state = 'in_progress'
              AND work_id IN (SELECT id FROM group_work WHERE state = 'pending')
          RETURNING commission_id",
         "UPDATE commissions SET state = 'failed', revision = revision + 1, updated_ms = ?1,
              outcome_due = 1,
+             finished_ms = CASE WHEN claimed_ms IS NOT NULL THEN coalesce(finished_ms, ?1) END,
              reason = (SELECT reason FROM group_work w WHERE w.id = commissions.work_id)
          WHERE state IN ('accepted', 'in_progress')
              AND work_id IN (SELECT id FROM group_work WHERE state = 'failed')
@@ -1498,7 +1575,8 @@ fn end_item(
 /// Writes `commission` back under the next revision and appends its event.
 /// Mail held for an approval goes once the commission no longer awaits one,
 /// approved or finished. An outcome `due` waits in the same transaction for
-/// the hub to mail it, so no crash between the two loses it.
+/// the hub to mail it, so no crash between the two loses it. A claimed
+/// attempt ends once the commission is no longer in progress.
 fn store(
     connection: &Connection,
     commission: &mut Commission,
@@ -1507,11 +1585,18 @@ fn store(
 ) -> Result<(), CommissionError> {
     commission.revision += 1;
     commission.updated_ms = now_ms;
+    if commission.state != CommissionState::InProgress
+        && let Some(live) = &mut commission.live
+    {
+        live.finished_ms.get_or_insert(now_ms);
+    }
     connection.execute(
         "UPDATE commissions SET state = ?2, approval = ?3, result = ?4, evidence = ?5,
             reason = ?6, progress = ?7, revision = ?8, updated_ms = ?9,
             held_mail = CASE WHEN ?2 = 'requested' AND ?3 = 'pending' THEN held_mail END,
-            outcome_due = max(outcome_due, ?10)
+            outcome_due = max(outcome_due, ?10),
+            finished_ms = CASE WHEN claimed_ms IS NOT NULL AND ?2 != 'in_progress'
+                THEN coalesce(finished_ms, ?9) END
          WHERE commission_id = ?1",
         params![
             commission.id.to_string(),
@@ -1618,7 +1703,27 @@ fn commission_row(row: &Row<'_>) -> Result<Commission, SessionError> {
         work: row.get(16)?,
         created_ms: time(17)?,
         updated_ms: time(18)?,
+        live: live_row(row)?.map(Box::new),
     })
+}
+
+fn live_row(row: &Row<'_>) -> Result<Option<CommissionLive>, SessionError> {
+    let Some(route) = row.get::<_, Option<String>>(19)? else {
+        return Ok(None);
+    };
+    let time = |column| from_i64(row.get(column)?, TIME_FIELD);
+    Ok(Some(CommissionLive {
+        route,
+        session: row.get(20)?,
+        node: row.get(21)?,
+        generation: row.get(22)?,
+        attempt: row.get(23)?,
+        claimed_ms: time(24)?,
+        finished_ms: row
+            .get::<_, Option<i64>>(25)?
+            .map(|ms| from_i64(ms, TIME_FIELD))
+            .transpose()?,
+    }))
 }
 
 #[cfg(test)]
@@ -1629,11 +1734,12 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Approval, COMMISSION_EVENT, CommissionError, CommissionQuery, CommissionState, Commissions,
-        GUIDANCE_EXHAUSTED, GUIDANCE_TOO_FAST, GUIDANCE_UNREAD, INTERRUPT_UNREAD, LONG_GUIDANCE,
-        MAX_GUIDANCE, MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE, MAX_OWNER_GUIDANCE_PER_MINUTE,
-        MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_SHOWN_NOTES, MAX_UNREAD_GUIDANCE, NewCommission,
-        NewGuidance, NewReport, NoteKind, REPORT_WINDOW_MS, ReportKind, Requested,
+        Approval, COMMISSION_EVENT, CommissionError, CommissionLive, CommissionQuery,
+        CommissionState, Commissions, GUIDANCE_EXHAUSTED, GUIDANCE_TOO_FAST, GUIDANCE_UNREAD,
+        INTERRUPT_UNREAD, LONG_GUIDANCE, MAX_GUIDANCE, MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE,
+        MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_SHOWN_NOTES,
+        MAX_UNREAD_GUIDANCE, NewCommission, NewGuidance, NewReport, NoteKind, Placement,
+        REPORT_WINDOW_MS, ReportKind, Requested,
     };
     use crate::StateDir;
     use crate::id::{AgentId, CommissionId};
@@ -1669,6 +1775,11 @@ mod tests {
     const MAX_MESSAGES: u64 = 1_000;
     const HELD_MAIL: &str = "{\"text\":\"Review the change\"}";
     const PAGE: usize = 2;
+    const NODE: &str = "node-builder";
+    const GENERATION: &str = "gen1";
+    const LIVE_STORED: &str = "the stored locator must follow the claim";
+    const LIVE_ANSWERED: &str = "the answer must carry the stored locator";
+    const NO_TOKEN: &str = "a shown commission must never carry its lease token";
 
     #[derive(Debug, Clone, Copy)]
     enum Stage {
@@ -1784,7 +1895,7 @@ mod tests {
                 .claim(
                     &commission.id,
                     &assignee,
-                    &worker_named(worker),
+                    (&worker_named(worker), &placement()),
                     commission.revision,
                     now_ms,
                 )
@@ -1858,7 +1969,13 @@ mod tests {
                 Action::Accept => store.accept(&id, &caller, revision, NOW_MS),
                 Action::Decline => store.decline(&id, &caller, revision, REASON, NOW_MS),
                 Action::Claim => store
-                    .claim(&id, &caller, &worker_named(WORKER), revision, NOW_MS)
+                    .claim(
+                        &id,
+                        &caller,
+                        (&worker_named(WORKER), &placement()),
+                        revision,
+                        NOW_MS,
+                    )
                     .map(|claimed| claimed.commission),
                 Action::Progress => store
                     .report(&id, token, &report(ReportKind::Progress, caller), NOW_MS)
@@ -1877,6 +1994,62 @@ mod tests {
             body: NOTE.into(),
             message_id: NOTE_MAIL.into(),
         }
+    }
+
+    fn placement() -> Placement {
+        Placement {
+            node: NODE.into(),
+            generation: GENERATION.into(),
+        }
+    }
+
+    /// The locator a claim by [`WORKER`] at [`NOW_MS`] records.
+    fn claimed_live(finished_ms: Option<u64>) -> CommissionLive {
+        CommissionLive {
+            route: worker_named(WORKER).route,
+            session: WORKER.into(),
+            node: NODE.into(),
+            generation: GENERATION.into(),
+            attempt: 1,
+            claimed_ms: NOW_MS,
+            finished_ms,
+        }
+    }
+
+    #[test_case(Stage::Accepted, None ; "accepted_has_none")]
+    #[test_case(Stage::InProgress, Some(claimed_live(None)) ; "claimed_records_it")]
+    #[test_case(Stage::Completed, Some(claimed_live(Some(NOW_MS))) ; "finished_closes_it")]
+    fn the_locator_follows_the_claim(stage: Stage, live: Option<CommissionLive>) {
+        let mut fixture = Fixture::new();
+        let (commission, _) = fixture.reach(stage);
+        let stored = fixture.current(&commission.id);
+        assert_eq!(stored.live.as_deref(), live.as_ref(), "{LIVE_STORED}");
+        assert_eq!(commission.live, stored.live, "{LIVE_ANSWERED}");
+    }
+
+    #[test]
+    fn a_claim_after_a_lapsed_lease_opens_the_next_attempt() {
+        let mut fixture = Fixture::new();
+        let (commission, _) = fixture.reach(Stage::InProgress);
+        fixture.claim(&commission, OTHER_WORKER, LAPSED_MS);
+        let live = fixture.current(&commission.id).live.unwrap();
+        assert_eq!(
+            (
+                live.session.as_str(),
+                live.attempt,
+                live.claimed_ms,
+                live.finished_ms
+            ),
+            (OTHER_WORKER, 2, LAPSED_MS, None)
+        );
+    }
+
+    #[test]
+    fn the_locator_never_carries_the_lease_token() {
+        let mut fixture = Fixture::new();
+        let (commission, token) = fixture.reach(Stage::InProgress);
+        let shown = serde_json::to_string(&fixture.current(&commission.id)).unwrap();
+        assert!(!shown.contains(&token), "{NO_TOKEN}");
     }
 
     fn worker_named(session: &str) -> Worker {

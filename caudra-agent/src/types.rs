@@ -18,6 +18,7 @@ use caudra_providers::{
 use caudra_storage::autopilot::AutopilotEnd;
 use caudra_storage::background::{JobKind, JobOwner, ShellJobMetadata};
 use caudra_storage::cache_warming::{CacheWarmEpisode, HitSamples};
+use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::media::{MediaStore, StoredMedia};
@@ -174,6 +175,9 @@ const PEER_RECIPIENTS_FIELD: &str = "recipients";
 const PEER_NOTES_FIELD: &str = "notes";
 /// What the hub keeps of a commission for routing it, which no agent reads.
 const COMMISSION_INTERNAL_FIELDS: [&str; 3] = ["requester_route", "mail_row", "work"];
+/// Where a commission's latest attempt runs, whose route only the hub routes by.
+const LIVE_FIELD: &str = "live";
+const LIVE_ROUTE_FIELD: &str = "route";
 const PEER_NAME_LABEL: &str = "Name: ";
 const PEER_TARGET_LABEL: &str = "Target: ";
 const PEER_GROUPS_LABEL: &str = "\nGroups: ";
@@ -1881,6 +1885,9 @@ fn commission_view(commission: &Commission) -> Value {
     if let Some(fields) = value.as_object_mut() {
         for field in COMMISSION_INTERNAL_FIELDS {
             fields.remove(field);
+        }
+        if let Some(live) = fields.get_mut(LIVE_FIELD).and_then(Value::as_object_mut) {
+            live.remove(LIVE_ROUTE_FIELD);
         }
     }
     value
@@ -4061,6 +4068,10 @@ pub enum AgentEvent {
     /// A workflow run moved. Always sent under [`WORKFLOW_EVENT_RUN_ID`] with
     /// the run's provenance on the envelope.
     Workflow(Box<caudra_workflow::WorkflowEvent>),
+    /// The session started or stopped working on a commission: every event
+    /// published from an opening marker to the one that ends it is that
+    /// commission's. For display alone, never the model.
+    CommissionSpan(Box<CommissionSpan>),
 }
 
 impl From<AutopilotEvent> for AgentEvent {
@@ -5889,6 +5900,7 @@ mod tests {
             revision: 1,
             mail_row: None,
             work: None,
+            live: None,
             created_ms: PEER_SENT_MS,
             updated_ms: PEER_SENT_MS,
         }

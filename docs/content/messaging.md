@@ -349,6 +349,8 @@ When the commission finishes, the hub mails the requester its outcome once, even
 
 The tool's `show` action, `caudra commissions show`, and `GET /api/commissions/<id>` return the commission with its latest 8 notes, reports and guidance together.
 
+Once an assignee claims the commission, these also return `live`: the `session` and `node` it runs on, the `attempt`, `claimed_ms`, and `finished_ms` once the attempt ended. To watch that work, pass the session and the commission's id to [`_caudra/session/observe`](/docs/acp/#observing-a-session-experimental). The assignee's session marks where it worked on the commission. The markers show in your view, and the model never sees them.
+
 ### Guidance
 
 While a commission is accepted or in progress, its requester and you can send the assignee guidance. The requester uses the tool's `guide` action. You use `caudra commissions guide <id> <text>` or `POST /api/commissions/<id>/guide`. The hub records each piece of guidance as a note on the commission and mails it to the assignee's queue. The assignee reads it at its next step, labelled with the commission and its sender: guidance from the requester, by name, or guidance from the owner. Guidance can wake an idle or offline assignee within its budget and wake limits, as a report wakes the requester.

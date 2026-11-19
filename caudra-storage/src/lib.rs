@@ -19,6 +19,8 @@ pub mod cache_warming;
 pub mod chains;
 pub mod changelog;
 pub mod checkout;
+#[path = "sessions/commission_spans.rs"]
+pub mod commission_spans;
 pub mod commit_origins;
 pub mod commit_spool;
 pub mod decision_log;

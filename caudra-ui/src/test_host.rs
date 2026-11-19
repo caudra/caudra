@@ -453,7 +453,7 @@ fn native_slots(
                 .open_native(Open::Running { session }, TabParams::default())
                 .await
                 .map_err(|error| error.to_string())?;
-            let link = NativeLink::admit(joined, policy)?;
+            let link = NativeLink::admit(joined, policy, false)?;
             let (tab_end, host_end) = UnixStream::pair().map_err(|error| error.to_string())?;
             let serving = smol::spawn(async move {
                 link.serve(
@@ -650,7 +650,7 @@ fn remote_opener_over(
         let (ids, policy, links) = (Arc::clone(&ids), policy.clone(), Arc::clone(&links));
         Box::pin(async move {
             let joined = joining.await.map_err(|error| error.to_string())?;
-            let link = NativeLink::admit(joined, policy)?;
+            let link = NativeLink::admit(joined, policy, false)?;
             let (tab_end, host_end) = UnixStream::pair().map_err(|error| error.to_string())?;
             locked(&links.0).push(tab_end.clone());
             smol::spawn(async move {

@@ -21,6 +21,7 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::types::Answerer;
 use caudra_providers::ThinkingConfig;
+use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::id::SessionRef;
 use caudra_storage::sessions::{StoredMode, mark_opened};
 use flume::{Sender, WeakSender};
@@ -53,7 +54,7 @@ use crate::listing::{list_sessions, with_prompts};
 use crate::methods;
 use crate::native::SAVE_PERMISSION_RULE;
 use crate::outbound::{
-    Answer, AskKind, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Outbound, ReplayRead,
+    Answer, AskKind, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Observer, Outbound, ReplayRead,
     ReservedReplay,
 };
 use crate::ownership::SessionOwnership;
@@ -62,14 +63,14 @@ use crate::prompt_queue::{
     META_QUEUE, QUEUE_ADMISSION, QUEUE_DELIVERY, QUEUE_EDIT, QUEUE_GET, QUEUE_LIST, QUEUE_MOVE,
     QUEUE_PLACE, QUEUE_REMOVE, QUEUE_SEND, queue_listing,
 };
-use crate::restore::replay_stored;
+use crate::restore::{replay_stored, stored_spans};
 use crate::server::{Connection, Incoming, Queued, Server, SessionSlot};
 use crate::session::{SessionState, in_force_meta};
 use crate::tabs::{TAB_SESSION, withdraw_client};
 use crate::translate::META_NAMESPACE;
 use crate::{
-    agent_open, btw, changes, compose, controls, implement, locked, mcp_resources, rename, rewind,
-    task_queue, tasks,
+    agent_open, btw, changes, compose, controls, implement, locked, mcp_resources, observe, rename,
+    rewind, task_queue, tasks,
 };
 
 pub(crate) const INITIALIZE: &str = "initialize";
@@ -78,7 +79,7 @@ pub(crate) const SESSION_LOAD: &str = "session/load";
 const SESSION_RESUME: &str = "session/resume";
 const SESSION_FORK: &str = "session/fork";
 const SESSION_LIST: &str = "session/list";
-const SESSION_CLOSE: &str = "session/close";
+pub(crate) const SESSION_CLOSE: &str = "session/close";
 const SESSION_DELETE: &str = "session/delete";
 const SESSION_PROMPT: &str = "session/prompt";
 pub(crate) const SESSION_SET_MODE: &str = "session/set_mode";
@@ -137,7 +138,7 @@ struct TaskTarget {
 }
 
 /// Where a request naming a stored session goes.
-enum Target<'a> {
+pub(crate) enum Target<'a> {
     /// Answered once the session settles.
     Queued,
     Active(&'a mut SessionState),
@@ -152,12 +153,16 @@ pub(crate) struct Replayed {
     reading: ReplayRead,
     reserved: ReservedReplay,
     queue: Option<Value>,
+    /// What the connection watches when it only observes the session rather than loading it.
+    observer: Option<Observer>,
     result: Result<ReplaySnapshot, AcpError>,
 }
 
 struct ReplaySnapshot {
     updates: Vec<SessionUpdate>,
     through: Option<u64>,
+    /// The commission markers an observer is told of, none for a load.
+    spans: Vec<CommissionSpan>,
 }
 
 pub(crate) enum SelectedSetting {
@@ -262,7 +267,7 @@ impl Server {
         if raw.get("result").is_some() || raw.get("error").is_some() {
             if paused {
                 self.refuse_answer(from, &raw);
-            } else {
+            } else if !self.refuse_observer_answer(from, &raw) {
                 self.handle_response(from, &raw);
             }
             return;
@@ -278,6 +283,21 @@ impl Server {
                         request,
                     },
                     Err(control_paused()),
+                );
+            }
+            return;
+        }
+        if let Some(method) = raw.get("method").and_then(Value::as_str)
+            && let Some(observed) = self.observed_by(from, method, &raw)
+        {
+            if let Some(request) = id {
+                self.answer_observer(
+                    Caller {
+                        connection: from,
+                        request,
+                    },
+                    method,
+                    &observed,
                 );
             }
             return;
@@ -319,7 +339,7 @@ impl Server {
                 ))
     }
 
-    fn read_only_request(&self, method: &str, raw: &Value) -> bool {
+    pub(crate) fn read_only_request(&self, method: &str, raw: &Value) -> bool {
         match method {
             INITIALIZE
             | SESSION_LIST
@@ -373,6 +393,7 @@ impl Server {
                     rewind::SESSION_RETRY,
                     rename::SESSION_RENAME,
                     SESSION_CANCEL_FENCED,
+                    observe::SESSION_OBSERVE,
                     agent_open::AGENT_OPEN,
                     controls::WORKFLOW_CONTROL,
                     controls::AUTOMATION_CONTROL,
@@ -394,6 +415,7 @@ impl Server {
             agent_open::AGENT_OPEN => self.open_agent(caller, raw),
             SESSION_LOAD => self.reopen_session(caller, raw, Reopen::Load),
             SESSION_RESUME => self.reopen_session(caller, raw, Reopen::Resume),
+            observe::SESSION_OBSERVE => self.observe_session(caller, raw),
             SESSION_FORK => self.fork_session(caller, raw, None),
             rewind::SESSION_FORK_BEFORE => self.fork_before(caller, raw),
             rewind::SESSION_REWIND => self.rewind(caller, &raw),
@@ -657,7 +679,7 @@ impl Server {
                 let result = match how {
                     _ if connection.behind_on_replays() => Err(still_replaying()),
                     Reopen::Load => {
-                        return self.replay_active(caller, sid, cwd);
+                        return self.replay_active(caller, sid, cwd, None);
                     }
                     Reopen::Resume => state.outbound.join_served(connection).map(|unsent| {
                         cancel_unsent(state, &unsent);
@@ -708,7 +730,15 @@ impl Server {
         self.respond(caller, result);
     }
 
-    fn replay_active(&mut self, caller: Caller, session: SessionId, cwd: PathBuf) {
+    /// Replays the running `session` to the caller, then attaches it: as an observer of what
+    /// `observer` covers when there is one, which is shown the commission markers too.
+    pub(crate) fn replay_active(
+        &mut self,
+        caller: Caller,
+        session: SessionId,
+        cwd: PathBuf,
+        observer: Option<Observer>,
+    ) {
         let Some(SessionSlot::Active(state)) = self.sessions.get(&session) else {
             return;
         };
@@ -765,7 +795,18 @@ impl Server {
                                 }
                                 replay_stored(&tools, &storage, session_ref.id(), &cwd, tab)
                             })
-                            .map(|(updates, through)| ReplaySnapshot { updates, through }),
+                            .map(|(mut updates, through)| {
+                                let spans = observer.as_ref().map_or_else(Vec::new, |observer| {
+                                    let mut spans = stored_spans(&storage, session_ref.id());
+                                    observe::scope(observer, &mut updates, &mut spans);
+                                    spans
+                                });
+                                ReplaySnapshot {
+                                    updates,
+                                    through,
+                                    spans,
+                                }
+                            }),
                     ),
                 };
                 if let Some(events) = events.upgrade() {
@@ -777,6 +818,7 @@ impl Server {
                         reading,
                         reserved,
                         queue,
+                        observer,
                         result,
                     })));
                 }
@@ -794,6 +836,7 @@ impl Server {
             reading,
             reserved,
             queue,
+            observer,
             result,
         } = replayed;
         let Some(current) = self
@@ -820,7 +863,17 @@ impl Server {
             Some(SessionSlot::Active(state))
                 if reading.belongs_to(&state.outbound) && !self.stopping =>
             {
-                result.and_then(|ReplaySnapshot { updates, through }| {
+                result.and_then(|snapshot| {
+                    let ReplaySnapshot {
+                        updates,
+                        through,
+                        spans,
+                    } = snapshot;
+                    if let Some(observer) = observer.clone() {
+                        let answer = observe::observed(&session, &observer, &spans, true);
+                        reading.observe(&connection, &session, updates, through, observer)?;
+                        return ext_response(&answer);
+                    }
                     let unsent = reading.attach(&connection, &session, updates, through)?;
                     cancel_unsent(state, &unsent);
                     let mut response = load_response(state, self.model_specs.get(), &client);
@@ -839,7 +892,7 @@ impl Server {
             }
             _ => Err(request_cancelled()),
         };
-        let reopened = result.is_ok();
+        let reopened = result.is_ok() && observer.is_none();
         connection.respond(caller.request, result);
         if reopened && let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {
             if state
@@ -1506,7 +1559,7 @@ impl Server {
 
 /// Finds the session `sid` names, queueing `queued` behind one that is still
 /// starting or closing. One still stopping is refused at once.
-fn target<'a>(
+pub(crate) fn target<'a>(
     sessions: &'a mut HashMap<SessionId, SessionSlot>,
     failed: &HashMap<SessionId, FailedRuntime>,
     sid: &SessionId,
@@ -1548,7 +1601,7 @@ fn request_id(v: &Value) -> RequestId {
     RequestId::deserialize(v).unwrap_or(RequestId::Null)
 }
 
-fn session_scope(raw: &Value) -> Result<SessionId, AcpError> {
+pub(crate) fn session_scope(raw: &Value) -> Result<SessionId, AcpError> {
     SessionScoped::deserialize(params(raw))
         .map(|scoped| scoped.session_id)
         .map_err(|error| invalid_params(&error))

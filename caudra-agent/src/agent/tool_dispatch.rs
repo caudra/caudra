@@ -3340,6 +3340,7 @@ mod tests {
                 work: None,
                 created_ms: 0,
                 updated_ms: 0,
+                live: None,
             };
             ToolOutput::Peers(match self {
                 Self::TopicDirectory => PeerOutput::Topics {

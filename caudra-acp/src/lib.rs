@@ -27,6 +27,7 @@ mod mcp_resources;
 mod mcp_servers;
 pub mod methods;
 pub mod native;
+mod observe;
 mod outbound;
 mod owner;
 mod ownership;

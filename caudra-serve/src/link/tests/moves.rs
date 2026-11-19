@@ -496,7 +496,7 @@ async fn a_local_control_link_carries_no_channel_either_way() {
     );
 
     let from_the_hub = hub_end.open(header).await.map(drop);
-    let from_the_process = open_native(&holder.link, &holder.key, session, CONTROLLER)
+    let from_the_process = open_native(&holder.link, &holder.key, session, CONTROLLER, false)
         .await
         .map(drop);
 

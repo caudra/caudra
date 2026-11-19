@@ -73,6 +73,7 @@ fn attacher(control: LinkedControl, controller: RemoteController) -> TabAttacher
             address.node,
             address.session,
             controller.label.clone(),
+            false,
         );
         let ids = Arc::clone(&controller.ids);
         Box::pin(async move {

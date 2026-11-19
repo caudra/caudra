@@ -305,8 +305,14 @@ impl AcpConnector for SharedHost {
     }
 
     /// Joins the running `session` for a hub's native client, refused once the stop began,
-    /// while the host does not serve the session, or while it runs above the link's cap.
-    fn join_native(&self, session: SessionId, controller: String) -> Option<NativeJoin> {
+    /// while the host does not serve the session, or while it runs above the link's cap. A
+    /// `read_only` client only observes the session.
+    fn join_native(
+        &self,
+        session: SessionId,
+        controller: String,
+        read_only: bool,
+    ) -> Option<NativeJoin> {
         if self.stopping() {
             return None;
         }
@@ -318,7 +324,7 @@ impl AcpConnector for SharedHost {
         let controllers = Arc::clone(&self.controllers);
         Some(Box::pin(async move {
             let attachment = joining.await.map_err(|error| error.to_string())?;
-            let link = NativeLink::admit(attachment, policy)?;
+            let link = NativeLink::admit(attachment, policy, read_only)?;
             let serving: NativeServing = Box::new(move |input, output| {
                 Box::pin(async move { link.serve(&controllers, controller, input, output).await })
             });

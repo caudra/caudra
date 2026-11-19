@@ -8,6 +8,7 @@ use futures::{
 use serde::{Deserialize, Serialize};
 use std::{
     io,
+    ops::Not,
     pin::Pin,
     sync::{Arc, Mutex, atomic::AtomicUsize},
     task::{Context, Poll},
@@ -31,6 +32,7 @@ use crate::{
 pub const MAX_STREAMS: usize = 64;
 pub const MAX_DATA_STREAMS: usize = MAX_STREAMS - 1;
 const CONTROL_WIRE_ID: u32 = 1;
+const READ_ONLY_NOT_NATIVE: &str = "only a native channel opens read-only";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +71,11 @@ pub struct OpenHeader {
     pub session: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_version: Option<u32>,
+    /// A `native` channel that only observes its session: the host refuses whatever would
+    /// change it. A node that predates the field refuses the header rather than open it
+    /// writable.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub read_only: bool,
 }
 
 impl OpenHeader {
@@ -80,6 +87,7 @@ impl OpenHeader {
             controller,
             session: None,
             native_version: None,
+            read_only: false,
         }
     }
 
@@ -92,7 +100,8 @@ impl OpenHeader {
             return Err(LinkError::Closed(CloseCode::PolicyDenied));
         }
         match self.kind.as_str() {
-            "acp" | "http" | "mail" | "agent" => Ok(()),
+            "acp" | "http" | "mail" | "agent" if !self.read_only => Ok(()),
+            "acp" | "http" | "mail" | "agent" => Err(LinkError::Protocol(READ_ONLY_NOT_NATIVE)),
             "native"
                 if self.native_version.is_some()
                     && self.native_version == negotiated.native_version =>
@@ -676,5 +685,40 @@ async fn drive_control(
     match select(Box::pin(io), Box::pin(liveness.run(control))).await {
         Either::Left((Either::Left((result, _)) | Either::Right((result, _)), _))
         | Either::Right((result, _)) => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use test_case::test_case;
+
+    use super::*;
+
+    const REQUEST: &str = "request";
+    const CONTROLLER: &str = "laptop";
+    const NATIVE_VERSION: u32 = 1;
+
+    /// A header of `kind` that observes when `read_only` is admitted only where an observer
+    /// can be held to reads: a native channel.
+    #[test_case(ChannelKind::Acp, false => true ; "acp")]
+    #[test_case(ChannelKind::Acp, true => false ; "read_only_acp")]
+    #[test_case(ChannelKind::Native, false => true ; "native")]
+    #[test_case(ChannelKind::Native, true => true ; "read_only_native")]
+    fn only_a_native_channel_opens_read_only(kind: ChannelKind, read_only: bool) -> bool {
+        let negotiated = HelloAck {
+            addresses: Vec::new(),
+            link_version: WIRE_VERSION,
+            native_version: Some(NATIVE_VERSION),
+            features: BTreeSet::new(),
+            link_epoch: Counter(0),
+        };
+        let header = OpenHeader {
+            native_version: Some(NATIVE_VERSION),
+            read_only,
+            ..OpenHeader::new(kind, REQUEST.into(), CONTROLLER.into())
+        };
+        header.validate(&negotiated).is_ok()
     }
 }

@@ -3620,7 +3620,8 @@ impl EventPump {
             | AgentEvent::CacheHitSamples(_)
             | AgentEvent::TokenCalibration(_)
             | AgentEvent::LearnerActivity(_)
-            | AgentEvent::PromptProgress { .. } => {}
+            | AgentEvent::PromptProgress { .. }
+            | AgentEvent::CommissionSpan(_) => {}
             AgentEvent::Learned(notice) => self
                 .writer
                 .emit_system(LEARNING_SYSTEM_SUBTYPE, serde_json::to_value(notice)?)?,

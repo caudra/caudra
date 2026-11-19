@@ -216,9 +216,12 @@ impl Process {
         node_key: &str,
         session: SessionId,
     ) -> Result<Channel, LinkError> {
-        time::timeout(WAIT, open_native(&self.link, node_key, session, CONTROLLER))
-            .await
-            .expect(NEVER_ANSWERED)
+        time::timeout(
+            WAIT,
+            open_native(&self.link, node_key, session, CONTROLLER, false),
+        )
+        .await
+        .expect(NEVER_ANSWERED)
     }
 
     async fn held(&mut self) -> Held {

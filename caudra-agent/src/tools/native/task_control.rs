@@ -801,6 +801,9 @@ mod commission_tests {
             );
             assert_eq!(model["notes"][0]["body"], NOTE);
             assert!(model["commission"].get("requester_route").is_none());
+            let live = &model["commission"]["live"];
+            assert_eq!(live["attempt"], 1);
+            assert!(live["claimed_ms"].is_u64() && live.get("route").is_none());
         });
     }
 

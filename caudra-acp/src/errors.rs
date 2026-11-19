@@ -47,6 +47,11 @@ pub(crate) const SEND_AGAIN_TO_RETRY: &str = "send the prompt again to retry";
 pub(crate) const STOP_FAILED_KIND: &str = "stopFailed";
 pub(crate) const NO_PLAN: &str = "the session has no finished plan waiting to be implemented";
 pub(crate) const NO_PLAN_KIND: &str = "noPlan";
+pub(crate) const OBSERVING: &str = "this connection only observes the session, so it cannot prompt, queue, cancel, change settings or answer requests";
+pub(crate) const OBSERVING_KIND: &str = "observing";
+pub(crate) const PRIVATE_SESSION: &str =
+    "the session is private on its host, so it cannot be observed";
+pub(crate) const PRIVATE_SESSION_KIND: &str = "private";
 
 pub(crate) fn json_str(e: &(impl Display + ?Sized)) -> Value {
     Value::String(e.to_string())
@@ -112,6 +117,23 @@ pub(crate) fn control_paused() -> AcpError {
         ErrorCode::InvalidRequest,
         PAUSED,
         json!({ DATA_DETAILS: PAUSED, DATA_KIND: PAUSED_KIND }),
+    )
+}
+
+/// A request an observing connection may not make of the session it observes.
+pub(crate) fn observing() -> AcpError {
+    described(
+        ErrorCode::InvalidRequest,
+        OBSERVING,
+        json!({ DATA_DETAILS: OBSERVING, DATA_KIND: OBSERVING_KIND }),
+    )
+}
+
+pub(crate) fn private_session() -> AcpError {
+    described(
+        ErrorCode::InvalidRequest,
+        PRIVATE_SESSION,
+        json!({ DATA_DETAILS: PRIVATE_SESSION, DATA_KIND: PRIVATE_SESSION_KIND }),
     )
 }
 

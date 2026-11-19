@@ -13,8 +13,8 @@ use caudra_storage::id::{AgentId, CommissionId};
 use caudra_storage::messages::{
     Approval, Commission, CommissionError, CommissionNote, CommissionPage, CommissionQuery,
     CommissionState, DEADLINE_EXCEEDED, ListedCommission, MAX_SHOWN_NOTES, MessageLog,
-    MessageLogError, MessageRecipient, NewCommission, NewGuidance, NewReport, ReportKind,
-    Requested, Worker,
+    MessageLogError, MessageRecipient, NewCommission, NewGuidance, NewReport, Placement,
+    ReportKind, Requested, Worker,
 };
 use caudra_storage::sessions::PermissionMode;
 use futures_lite::future;
@@ -704,10 +704,22 @@ impl<S: MailStore> Router<S> {
                     name: None,
                     handle: Some(acting.handle),
                 };
+                let placement = Placement {
+                    node: lock(&self.state)
+                        .endpoints
+                        .get(&endpoint)
+                        .map_or_else(|| self.hub.id.clone(), |linked| linked.node.id.clone()),
+                    generation: route.generation.clone(),
+                };
                 let claimed = commissions(ledger, move |log| {
                     let current = assigned_to(log, id, agent)?;
-                    log.commissions()
-                        .claim(&id, &agent, &worker, current.revision, now)
+                    log.commissions().claim(
+                        &id,
+                        &agent,
+                        (&worker, &placement),
+                        current.revision,
+                        now,
+                    )
                 })
                 .await?;
                 CommissionAnswer::Claimed {
@@ -1512,6 +1524,7 @@ mod tests {
         AgentBudget, AgentDefinition, ConversationBinding, DEFAULT_MAX_HOPS, Revision, WakeLimits,
     };
     use caudra_storage::chains::{ChainStamp, DAY_MS, LinkRecipient, MailLink, Spend, SpendReport};
+    use caudra_storage::commission_spans::SpanKind;
     use caudra_storage::id::{AgentId, CommissionId, SessionId};
     use caudra_storage::messages::{
         Approval, CommissionError, CommissionState, DEADLINE_EXCEEDED, GUIDANCE_TOO_FAST,
@@ -1536,7 +1549,7 @@ mod tests {
     use super::super::super::{
         Delivery, FinishedCommission, INTERRUPTED_BY_GUIDANCE, MessageKey, PeerAudience, PeerHost,
         PeerSession, Route, STATUS_HELD, STATUS_QUEUED, SendOrigin, handle_address, lock,
-        message_name, push_roster, token, wall_ms,
+        message_name, push_roster, token, unsaved_spans, wall_ms,
     };
     use super::super::budget::CHAIN_TURNS_SPENT;
     use super::super::{
@@ -1551,6 +1564,7 @@ mod tests {
     };
 
     const HUB_NODE: &str = "hub";
+    const LOCATED_AT_CLAIM: &str = "the claim must locate the attempt on the assignee's machine";
     const NODES: [&str; 2] = ["laptop", "desktop"];
     const REQUESTING: usize = 0;
     const WORKING: usize = 1;
@@ -1591,6 +1605,7 @@ mod tests {
     const KEPT_LEASE: &str = "an interrupt must stop only the step and keep the lease";
     const TAKEN_BACK: &str =
         "the hub must take back guidance it still queues once the commission finished";
+    const SPANNED: &str = "a claim must open the span, only a turn after an ended one resumes it, and its end must close it";
     const REQUESTER_OBSERVES: &str =
         "only the requester must observe how its commission finished, once";
 
@@ -1928,8 +1943,24 @@ mod tests {
             let request = next_message(&fixture.assignee).await;
             let tag = request.peer_event.unwrap().commission.unwrap();
             assert_eq!((tag.id, tag.outcome), (id.to_string(), None));
-            fixture.assignee.accept_commission(id).await.unwrap();
+            let claimed = fixture.assignee.accept_commission(id).await.unwrap();
             assert_eq!(fixture.assignee.held_commission(), Some(id));
+            let live = claimed.live.as_deref().unwrap();
+            assert_eq!(
+                (
+                    live.node.as_str(),
+                    live.session.clone(),
+                    live.attempt,
+                    live.finished_ms
+                ),
+                (
+                    NODES[WORKING],
+                    fixture.assignee.session_id().to_string(),
+                    1,
+                    None
+                ),
+                "{LOCATED_AT_CLAIM}"
+            );
             let noted = fixture
                 .assignee
                 .report_commission(id, ReportKind::Progress, NOTE)
@@ -1949,6 +1980,8 @@ mod tests {
                 .unwrap();
             assert_eq!(done.state, CommissionState::Completed);
             assert_eq!(fixture.assignee.held_commission(), None);
+            let ended = done.live.as_deref().unwrap();
+            assert!(ended.finished_ms.is_some_and(|at| at >= live.claimed_ms));
             let outcome = next_message(&fixture.requester).await;
             let event = outcome.peer_event.clone().unwrap();
             assert!(event.external && event.reply_target.is_empty(), "{event:?}");
@@ -2395,6 +2428,53 @@ mod tests {
                 .await;
             assert_eq!(mailed, 1, "{ONE_MAIL}");
             assert!(fixture.assignee.claim().is_none(), "{NOT_MAILED}");
+        });
+    }
+
+    #[test_case(SpanKind::Finish; "finish")]
+    #[test_case(SpanKind::Revoke; "revoke")]
+    #[test_case(SpanKind::Release; "release")]
+    fn a_held_commission_marks_its_span_from_claim_to_how_it_ended(ending: SpanKind) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+            fixture.assignee.resume_commission();
+            fixture.assignee.end_turn();
+            fixture.assignee.resume_commission();
+            fixture.assignee.resume_commission();
+            match ending {
+                SpanKind::Finish => {
+                    fixture
+                        .assignee
+                        .complete_commission(id, RESULT, Vec::new())
+                        .await
+                        .unwrap();
+                }
+                SpanKind::Revoke => {
+                    let running = fixture.hub.commission(id).await.unwrap().commission;
+                    fixture
+                        .hub
+                        .cancel_commission(id, running.revision, REASON)
+                        .await
+                        .unwrap();
+                    lost_once(&fixture.assignee, CANCELLED_BY_OWNER).await;
+                }
+                _ => fixture.assignee.close(),
+            }
+
+            let marked: Vec<_> = unsaved_spans(fixture.assignee.session_id())
+                .iter()
+                .map(|span| (span.commission, span.attempt, span.kind))
+                .collect();
+            assert_eq!(
+                marked,
+                [
+                    (id, 1, SpanKind::Claim),
+                    (id, 1, SpanKind::Resume),
+                    (id, 1, ending)
+                ],
+                "{SPANNED}"
+            );
         });
     }
 

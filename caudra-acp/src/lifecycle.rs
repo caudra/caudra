@@ -64,7 +64,7 @@ use crate::owner::{Owner, SessionView};
 use crate::policy::ConnectionPolicy;
 use crate::restore::{
     Restored, load_history_from, replay, restored, restored_cost, restored_mode, restored_plan,
-    restored_usage, stored_bytes, stored_decisions, stored_model,
+    restored_usage, stored_bytes, stored_decisions, stored_model, stored_spans,
 };
 use crate::server::{Incoming, SharedMcp, TabAutomations, TabMcp, TabParams, TabWorkspace};
 use crate::session::{LiveMode, SessionState, selected_mode_id};
@@ -1071,7 +1071,11 @@ impl Starter<'_> {
             other => other,
         };
         let mut restored = match &prepared {
-            Some(prepared) => restored(prepared, stored_decisions(&ctx.storage, session.id()))?,
+            Some(prepared) => restored(
+                prepared,
+                stored_decisions(&ctx.storage, session.id()),
+                stored_spans(&ctx.storage, session.id()),
+            )?,
             None => {
                 #[cfg(test)]
                 reached(ctx, session, StartStep::ReadingHistory);

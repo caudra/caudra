@@ -22,6 +22,7 @@ use caudra_providers::{
 };
 use caudra_storage::autopilot::{AutopilotEnd, DecisionOutcome, DecisionPayload};
 use caudra_storage::background::{JobKind, JobOwner};
+use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::{Id, IdKind};
 use caudra_storage::sessions::{
@@ -224,6 +225,7 @@ carried!(
 );
 
 carried!(
+    CommissionSpan,
     PeerAudience,
     PeerScreening,
     WorkOutcome,

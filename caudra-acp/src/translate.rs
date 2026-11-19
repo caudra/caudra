@@ -47,6 +47,8 @@ pub(crate) const META_DELAY_MS: &str = "delayMs";
 pub(crate) const RETRY_TITLE: &str = "Retrying request, attempt";
 /// The tool a call ran, which the title and kind only describe.
 pub(crate) const META_TOOL_NAME: &str = "toolName";
+/// The commission an update's output was produced for.
+pub(crate) const META_COMMISSION: &str = "commission";
 /// The PDFs a user's message carried, under [`META_NAMESPACE`].
 pub(crate) const META_DOCUMENTS: &str = "documents";
 /// What a call still open when its turn ended reports.

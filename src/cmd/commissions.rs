@@ -36,6 +36,9 @@ const GUIDANCE_LABEL: &str = "guidance";
 const FROM_OWNER: &str = "from the owner";
 const FROM_REQUESTER: &str = "from the requester";
 const INTERRUPTING: &str = ", interrupt";
+const ATTEMPT_LABEL: &str = "attempt";
+const IN_SESSION: &str = "in session";
+const ENDED_LABEL: &str = "ended";
 
 pub fn run(action: CommissionAction, cli: &Cli) -> Result<()> {
     if cli.workcell.is_set() || cli.ephemeral {
@@ -194,6 +197,15 @@ fn render(view: &CommissionView) -> String {
         "{REQUESTED_LABEL} {}",
         local_time(commission.created_ms)
     ));
+    if let Some(live) = &commission.live {
+        parts.push(format!(
+            "{ATTEMPT_LABEL} {} {IN_SESSION} {}",
+            live.attempt, live.session
+        ));
+        if let Some(finished) = live.finished_ms {
+            parts.push(format!("{ENDED_LABEL} {}", local_time(finished)));
+        }
+    }
     for (label, value) in [
         (PROGRESS_LABEL, &commission.progress),
         (RESULT_LABEL, &commission.result),

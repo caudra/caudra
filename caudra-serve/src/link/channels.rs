@@ -329,13 +329,18 @@ pub(super) async fn serve_native(
 ) {
     let live = policy.as_ref().map(|(policy, _)| policy);
     let joined = match admitted_now(&header, &host, live).await {
-        Ok(session) => match host.node.join_native(session, header.controller.clone()) {
-            Some(joining) => joining.await.map_err(|error| {
-                tracing::debug!(%error, %session, "the host refused a native channel");
-                CloseCode::PolicyDenied
-            }),
-            None => Err(CloseCode::PolicyDenied),
-        },
+        Ok(session) => {
+            match host
+                .node
+                .join_native(session, header.controller.clone(), header.read_only)
+            {
+                Some(joining) => joining.await.map_err(|error| {
+                    tracing::debug!(%error, %session, "the host refused a native channel");
+                    CloseCode::PolicyDenied
+                }),
+                None => Err(CloseCode::PolicyDenied),
+            }
+        }
         Err(code) => Err(code),
     };
     let serving = match joined {
@@ -383,16 +388,19 @@ pub(super) fn native_address(node_key: &str, session: SessionId) -> String {
 }
 
 /// Opens a `native` channel over `link` to `session` on the node whose key
-/// is `node_key`, as controller `controller`.
+/// is `node_key`, as controller `controller`, which only observes the session
+/// when `read_only`.
 pub(super) async fn open_native(
     link: &Link,
     node_key: &str,
     session: SessionId,
     controller: &str,
+    read_only: bool,
 ) -> Result<Channel, LinkError> {
     let header = OpenHeader {
         session: Some(native_address(node_key, session)),
         native_version: Some(NATIVE_PROTOCOL_VERSION),
+        read_only,
         ..OpenHeader::new(
             ChannelKind::Native,
             random_id()?.to_string(),
