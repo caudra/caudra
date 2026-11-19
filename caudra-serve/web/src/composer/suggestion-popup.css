@@ -1,0 +1,23 @@
+.composer-popup {
+  position: absolute;
+  z-index: 40;
+  bottom: 100%;
+  left: 0.5rem;
+  right: 0.5rem;
+  max-height: min(18rem, 40dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 0 8px 24px #0002;
+}
+
+@container (max-width: 720px) {
+  .composer-popup {
+    left: 0;
+    right: 0;
+    border-radius: 0.75rem 0.75rem 0 0;
+  }
+}

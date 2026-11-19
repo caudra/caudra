@@ -19,6 +19,7 @@ import {
   type Unlisted,
   type WorkAction,
 } from "@/inbox/api"
+import { once } from "@/lib/once"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
@@ -72,6 +73,13 @@ export interface InboxState {
   /** Reads the inbox again each time the hub says it may have changed, until
    * the returned function stops it. */
   followInbox: () => () => void
+  /** Keeps commission `id` current while a card shows it: reads it now when
+   * the page has no copy, then again each time the hub says something
+   * changed, until the returned function stops it. */
+  showCommission: (id: string) => () => void
+  /** A report or outcome on commission `id` reached a chat: reads it again
+   * when a card shows it. */
+  heardOfCommission: (id: string) => void
 }
 
 export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], InboxState> {
@@ -81,6 +89,14 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
     let commissionsRead = 0
     let reading: Promise<void> | null = null
     let again = false
+    let inboxFollowers = 0
+    /** How many cards show each commission. */
+    const shown = new Map<string, number>()
+    /** Each commission being read again, and whether another read was asked for meanwhile. */
+    const rereading = new Map<string, boolean>()
+    let events: AbortController | null = null
+    /** The events stream failed, so cards leave it closed until none shows or the inbox opens it. */
+    let eventsFailed = false
 
     async function refreshInbox() {
       const attempt = ++listing
@@ -134,6 +150,56 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
           changed()
         }
       })
+    }
+
+    /** One read of commission `id` at a time, and one more after it when asked meanwhile. */
+    function reread(id: string) {
+      if (rereading.has(id)) {
+        rereading.set(id, true)
+        return
+      }
+      rereading.set(id, false)
+      void api
+        .commission(id)
+        .then(keep, () => undefined)
+        .finally(() => {
+          const more = rereading.get(id)
+          rereading.delete(id)
+          if (more && shown.has(id)) reread(id)
+        })
+    }
+
+    /** The hub said something may have changed: what the inbox and the cards show. */
+    function heard() {
+      if (inboxFollowers > 0) changed()
+      for (const id of shown.keys()) reread(id)
+    }
+
+    /** Opens the one events stream the inbox and the cards share, unless it is open. */
+    function listen() {
+      if (events !== null) return
+      const stop = new AbortController()
+      events = stop
+      void (async () => {
+        while (!stop.signal.aborted) {
+          try {
+            await readInboxEvents(fetch, storage, stop.signal, heard)
+          } catch {
+            break
+          }
+        }
+        if (events !== stop) return
+        events = null
+        eventsFailed = true
+      })()
+    }
+
+    /** Closes the events stream once neither the inbox nor a card wants it. */
+    function quiet() {
+      if (inboxFollowers > 0 || shown.size > 0) return
+      events?.abort()
+      events = null
+      eventsFailed = false
     }
 
     return {
@@ -214,17 +280,27 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
         }
       },
       followInbox: () => {
-        const stop = new AbortController()
-        void (async () => {
-          while (!stop.signal.aborted) {
-            try {
-              await readInboxEvents(fetch, storage, stop.signal, changed)
-            } catch {
-              return
-            }
-          }
-        })()
-        return () => stop.abort()
+        inboxFollowers++
+        listen()
+        return once(() => {
+          inboxFollowers--
+          quiet()
+        })
+      },
+      showCommission: (id) => {
+        const cards = shown.get(id) ?? 0
+        shown.set(id, cards + 1)
+        if (cards === 0 && get().commissionViews[id] === undefined) reread(id)
+        if (!eventsFailed) listen()
+        return once(() => {
+          const left = shown.get(id)! - 1
+          if (left > 0) shown.set(id, left)
+          else shown.delete(id)
+          quiet()
+        })
+      },
+      heardOfCommission: (id) => {
+        if (shown.has(id)) reread(id)
       },
     }
   }

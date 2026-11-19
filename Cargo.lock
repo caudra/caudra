@@ -1715,6 +1715,7 @@ dependencies = [
  "caudra-relay",
  "caudra-storage",
  "caudra-terminal-host",
+ "crossterm",
  "flate2",
  "flume",
  "futures-lite",

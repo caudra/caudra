@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import type { ContentBlock } from "@agentclientprotocol/sdk"
 
 import {
   ATTACHMENTS_TOO_LARGE,
@@ -39,6 +40,7 @@ import {
   type ImageAttachment
 } from "@/composer/draft"
 import { readCatalog, modelGroups } from "@/composer/catalog"
+import { chipRanges, expandedText, pasteLabel, type Paste } from "@/composer/pastes"
 import {
   NEWER_SERVER,
   PDF_FEATURE,
@@ -369,4 +371,96 @@ test("taking back a draft whose text was edited away still takes its attachments
     text: "rewritten",
     attachments: NEWER.attachments,
   })
+})
+
+const PASTE: Paste = { id: 1, text: "line one\nline two\nline three" }
+const CHIPPED: Draft = { text: `Review ${pasteLabel(PASTE)} now`, attachments: [], pastes: [PASTE] }
+const EXPANDED = `Review ${PASTE.text} now`
+
+const CHIP_START = "Review ".length
+const FOLDS = { caudra: { pasteRanges: [{ start: CHIP_START, end: CHIP_START + PASTE.text.length }] } }
+const EMOJI_PASTE: Paste = { id: 1, text: "😀 one\ntwo 😀\nthree" }
+const EMOJI_CHIPPED: Draft = { text: `😀 Review ${pasteLabel(EMOJI_PASTE)} 😀 now`, attachments: [], pastes: [EMOJI_PASTE] }
+
+test("a draft with chips sends and shows one block of expanded text, which names where each chip's text lies", () => {
+  expect(promptBlocks(CHIPPED)).toEqual([{ type: "text", text: EXPANDED, _meta: FOLDS }])
+  expect(promptLabel(CHIPPED)).toBe(EXPANDED)
+})
+
+test("a draft without chips sends its text block without paste ranges", () => {
+  expect(promptBlocks({ text: TEXT, attachments: [] })).toEqual([{ type: "text", text: TEXT }])
+})
+
+test.each([
+  ["ASCII", CHIPPED],
+  ["emoji around and inside the paste", EMOJI_CHIPPED]
+])("a draft with chips in %s folds back from the blocks it sends", (_, draft) => {
+  expect(draftFromBlocks(promptBlocks(draft))).toEqual(draft)
+})
+
+test("paste ranges of a later text block fold where its text joins the draft", () => {
+  const mention: ContentBlock = { type: "resource_link", name: "src/a.ts", uri: "file:///project/src/a.ts" }
+  const blocks: ContentBlock[] = [{ type: "text", text: TEXT }, mention, ...promptBlocks(CHIPPED)]
+  expect(draftFromBlocks(blocks)).toMatchObject({ text: `${TEXT}\n${CHIPPED.text}`, pastes: [PASTE] })
+})
+
+test.each<[string, unknown]>([
+  ["not a list", { caudra: { pasteRanges: "0-4" } }],
+  ["not under caudra", { pasteRanges: FOLDS.caudra.pasteRanges }],
+  ["a negative start", { caudra: { pasteRanges: [{ start: -1, end: 4 }] } }],
+  ["a fractional end", { caudra: { pasteRanges: [{ start: 0, end: 4.5 }] } }],
+  ["an end past the text", { caudra: { pasteRanges: [{ start: 0, end: EXPANDED.length + 1 }] } }],
+  ["an empty range", { caudra: { pasteRanges: [{ start: 2, end: 2 }] } }],
+  ["a missing end", { caudra: { pasteRanges: [{ start: 0 }] } }]
+])("paste ranges that are %s fold nothing", (_, meta) => {
+  expect(draftFromBlocks([{ type: "text", text: EXPANDED, _meta: meta as Record<string, unknown> }])).toEqual({ text: EXPANDED, attachments: [] })
+})
+
+test("a paste range that splits an emoji is dropped, and a valid one beside it still folds", () => {
+  const { text } = expandedText(EMOJI_CHIPPED)
+  const start = text.indexOf(EMOJI_PASTE.text)
+  const split = { start: 1, end: 3 }
+  const meta = { caudra: { pasteRanges: [split, { start, end: start + EMOJI_PASTE.text.length }] } }
+  expect(draftFromBlocks([{ type: "text", text, _meta: meta }])).toEqual(EMOJI_CHIPPED)
+})
+
+test("the text chips hold counts toward the message's text limit", () => {
+  const filler = "x".repeat(MAX_TEXT_BYTES - byteLength(EXPANDED))
+  expect(draftRefusal({ ...CHIPPED, text: `${CHIPPED.text}${filler}` })).toBeNull()
+  expect(draftRefusal({ ...CHIPPED, text: `${CHIPPED.text}${filler}x` })).toBe(TEXT_TOO_LARGE)
+})
+
+test("a draft joined after one with chips renumbers its own, and taking it back leaves the first's text", () => {
+  const joined = joinedDrafts(CHIPPED, CHIPPED)
+  expect(joined).toEqual({
+    text: `${CHIPPED.text}\nReview ${pasteLabel({ ...PASTE, id: 2 })} now`,
+    attachments: [],
+    pastes: [PASTE, { ...PASTE, id: 2 }]
+  })
+  const second = EXPANDED.length + 1 + CHIP_START
+  expect(promptBlocks(joined)).toEqual([{
+    type: "text",
+    text: `${EXPANDED}\n${EXPANDED}`,
+    _meta: { caudra: { pasteRanges: [...FOLDS.caudra.pasteRanges, { start: second, end: second + PASTE.text.length }] } }
+  }])
+  expect(withoutDraft(joined, CHIPPED)).toEqual({ ...CHIPPED, pastes: joined.pastes })
+})
+
+const PROSE: Draft = { text: `Quoting ${pasteLabel(PASTE)} as typed`, attachments: [] }
+
+test.each<[string, Draft, Draft]>([
+  ["two drafts with chips of the same id", CHIPPED, CHIPPED],
+  ["prose naming the first draft's chip", CHIPPED, PROSE],
+  ["prose naming the second draft's chip", PROSE, CHIPPED],
+  ["prose naming a paste the first draft keeps only for undo", { text: "Earlier", attachments: [], pastes: [PASTE] }, PROSE]
+])("joining %s expands to the two drafts expanded and joined", (_, first, second) => {
+  const joined = joinedDrafts(first, second)
+  expect(expandedText(joined).text).toBe([expandedText(first).text, expandedText(second).text].join("\n"))
+  expect(chipRanges(joined)).toHaveLength(chipRanges(first).length + chipRanges(second).length)
+})
+
+test("taking back a draft whose chip text was folded differently still finds it", () => {
+  const before: Draft = { text: "Earlier", attachments: [] }
+  const whole: Draft = { text: `Earlier\n${EXPANDED}`, attachments: [] }
+  expect(withoutDraft(whole, CHIPPED)).toEqual(before)
 })

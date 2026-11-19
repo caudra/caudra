@@ -5,6 +5,7 @@ import { useShallow } from "zustand/react/shallow"
 
 import { modelGroups } from "@/composer/catalog"
 import { EMPTY_DRAFT, hasPrompt, type Draft } from "@/composer/draft"
+import { expandedText } from "@/composer/pastes"
 import { createHandoffs, HANDOFF_BUSY, HANDOFF_CHANGED, HANDOFF_DONE, type HandoffOutcome, type HandoffSource } from "@/dispatch/handoff"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { linkedPlace } from "@/navigation/prompt-link"
@@ -102,7 +103,7 @@ function Carried({ draft }: { draft: Draft }) {
       <View testID="new-session-draft" className="gap-1 rounded-md border border-border px-3 py-2">
         {draft.text !== "" && (
           <Text numberOfLines={4} className="text-foreground">
-            {draft.text}
+            {expandedText(draft).text}
           </Text>
         )}
         {draft.attachments.map((item) => (
@@ -236,7 +237,7 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
       startSession(store, { node, instance, cwd }, { model, placement: "route", text, attachments, sends: false })
     try {
       if (source === undefined) {
-        await startHere(opening.draft.text)
+        await startHere(expandedText(opening.draft).text)
         leave()
       } else if (handoff.shown !== null) {
         const connection = connections.current

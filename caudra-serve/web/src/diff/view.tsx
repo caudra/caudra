@@ -19,8 +19,9 @@ import type { HunkAction } from "@/workbench/schema"
 import { setWordWrap, wordWrap, wrapSlot } from "#web/workbench/word-wrap"
 import { useWordWrap } from "#web/workbench/word-wrap-setting"
 import { WrapButton } from "#web/workbench/wrap-button"
-import { align, aligner, clearSpacers, spacers } from "./align"
-import { lineActions, oldNumbers, paintSide, paintUnified, painted, type Handlers, type LineWidgetSpec } from "./editor"
+import { clearSpacers, spacers } from "./align"
+import { ScrollAnchor } from "./anchor"
+import { lineActions, metrics, oldNumbers, paintSide, paintUnified, painted, type Handlers, type LineWidgetSpec } from "./editor"
 import { FindBar, useDiffFind } from "./find-bar"
 import { deletedFind, deletedFindRows, findMarks, setFindMarks } from "./find-highlights"
 import { diffHighlight, diffLanguage } from "./highlight"
@@ -127,6 +128,7 @@ export default function DiffView(props: DiffViewProps) {
   // CodeMirror may discard its wrappers. Moving these targets, rather than changing a
   // portal's target, keeps React state alive even while its line is outside the viewport.
   const lineSlots = useRef(new Map<string, HTMLElement>())
+  const widgetHeights = useRef(new Map<string, number>())
   for (const widget of lineWidgets) {
     let slot = lineSlots.current.get(widget.key)
     if (!slot) {
@@ -184,18 +186,9 @@ export default function DiffView(props: DiffViewProps) {
     if (hunk) latest.current.onHunkKey?.(action, hunk)
     return true
   }
-  const measuring = useRef(0)
-  const measure = () => {
-    if (measuring.current) return
-    measuring.current = requestAnimationFrame(() => {
-      measuring.current = 0
-      const { old: before, new: after } = views.current
-      const { alignment } = shown.current
-      if (before && after && alignment) align({ old: before, new: after }, alignment)
-    })
-  }
-  useEffect(() => () => cancelAnimationFrame(measuring.current), [])
-  const handlers = useRef<Handlers & { go: typeof go; hunkKey: typeof hunkKey; measure: typeof measure; minimap: () => void }>(null!)
+  const anchor = useRef<ScrollAnchor>(null!)
+  anchor.current ??= new ScrollAnchor(() => views.current, () => shown.current.alignment)
+  const handlers = useRef<Handlers & { go: typeof go; hunkKey: typeof hunkKey; minimap: () => void }>(null!)
   handlers.current ??= {
     expand: key => setExpanded(current => new Set(current).add(key)),
     reveal: target => reveal(target),
@@ -208,7 +201,6 @@ export default function DiffView(props: DiffViewProps) {
     }),
     go: step => go(step),
     hunkKey: (action, view) => hunkKey(action, view),
-    measure: () => measure(),
     minimap: () => map.current?.changed(),
     lineSlot: key => lineSlots.current.get(key)!,
     lineGap: key => {
@@ -218,13 +210,15 @@ export default function DiffView(props: DiffViewProps) {
       gap.style.height = `${lineSlots.current.get(key)?.getBoundingClientRect().height ?? 0}px`
       return gap
     },
+    widgetHeight: key => widgetHeights.current.get(key) ?? -1,
     lineAction: (side, line, extend) => latest.current.onLineAction?.(side, line, extend),
   }
 
   useEffect(() => {
     const keys = new Set(lineWidgets.map(widget => widget.key))
     if (!keys.size) return
-    const observer = new ResizeObserver(() => {
+    const observer = new ResizeObserver(entries => {
+      for (const { target } of entries) if (target.isConnected && target instanceof HTMLElement) widgetHeights.current.set(target.dataset.lineWidget!, target.getBoundingClientRect().height)
       for (const view of [views.current.old, views.current.new]) {
         for (const gap of view?.dom.querySelectorAll<HTMLElement>("[data-line-gap]") ?? []) gap.style.height = `${lineSlots.current.get(gap.dataset.lineGap!)?.getBoundingClientRect().height ?? 0}px`
         view?.requestMeasure()
@@ -248,7 +242,7 @@ export default function DiffView(props: DiffViewProps) {
         { key: "Alt-F5", run: () => { handlers.current.go(1); return true } },
         { key: "Shift-Alt-F5", run: () => { handlers.current.go(-1); return true } },
       ]),
-      hunkKeySlot.of([]), wrapSlot.of(wordWrap(wrap)), spacers, aligner(() => handlers.current.measure()),
+      hunkKeySlot.of([]), wrapSlot.of(wordWrap(wrap)), spacers, anchor.current.extension,
       lineActionSlot.of([]), minimapFeed(() => handlers.current.minimap()),
     ]
     const created = {
@@ -273,6 +267,8 @@ export default function DiffView(props: DiffViewProps) {
     revealed.current = null
     return () => { created.old?.destroy(); created.new?.destroy(); views.current = { old: null, new: null } }
   }, [path, mode, editable])
+
+  useEffect(() => anchor.current.attach(body.current!), [fit])
 
   useEffect(() => {
     if (!minimapShown || !main.current || !body.current) return
@@ -329,9 +325,9 @@ export default function DiffView(props: DiffViewProps) {
       shown.current.deleted = []
       shown.current.alignment = measured
       shown.current.old = null
-      before?.dispatch({ effects: [paintSide({ side: "old", doc: before.state.doc, model, layout: spaced(layout.old), actions: false, lineHeight: before.defaultLineHeight, widgets: widgetLines.filter(widget => widget.side === "old") }, handlers.current), ...measured ? [] : [clearSpacers]] })
-      after.dispatch({ effects: [paintSide({ side: "new", doc: after.state.doc, model, layout: spaced(layout.new), actions, lineHeight: after.defaultLineHeight, widgets: widgetLines.filter(widget => widget.side === "new") }, handlers.current), ...measured ? [] : [clearSpacers]] })
-      measure()
+      before?.dispatch({ effects: [paintSide({ side: "old", doc: before.state.doc, model, layout: spaced(layout.old), actions: false, metrics: metrics(before, wrap), widgets: widgetLines.filter(widget => widget.side === "old") }, handlers.current), ...measured ? [] : [clearSpacers]] })
+      after.dispatch({ effects: [paintSide({ side: "new", doc: after.state.doc, model, layout: spaced(layout.new), actions, metrics: metrics(after, wrap), widgets: widgetLines.filter(widget => widget.side === "new") }, handlers.current), ...measured ? [] : [clearSpacers]] })
+      anchor.current.align()
       return
     }
     shown.current.alignment = null
@@ -339,7 +335,7 @@ export default function DiffView(props: DiffViewProps) {
     shown.current.deleted = layout.deleted
     const text = { doc: Text.of(old.split(LINE_BREAK)), tree: oldTree, highlighter, version: ++version.current, fileLine: (line: number) => fileLine(props.excerpt, "old", line) }
     shown.current.old = text
-    after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current, after.defaultLineHeight, widgetLines, commentActions) })
+    after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current, metrics(after, wrap), widgetLines, commentActions) })
   }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt, widgetLines, commentActions, wrap])
 
   useEffect(() => {
@@ -361,7 +357,10 @@ export default function DiffView(props: DiffViewProps) {
 
   useEffect(() => {
     const keys = new Set(lineWidgets.map(widget => widget.key))
-    for (const key of lineSlots.current.keys()) if (!keys.has(key)) lineSlots.current.delete(key)
+    for (const key of lineSlots.current.keys()) if (!keys.has(key)) {
+      lineSlots.current.delete(key)
+      widgetHeights.current.delete(key)
+    }
   }, [placement])
 
   const note = engineNote(structure.engine)

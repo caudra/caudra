@@ -11,6 +11,5 @@ pub(crate) use log::{GoalLog, NO_GOAL_LOG};
 pub(crate) use panel::{FooterCommand, GOAL_CLEAR, GOAL_MODEL};
 pub(crate) use panel::{GoalPanel, LOWER_LABEL, PanelAction, PanelCommand, RAISE_LABEL};
 pub(crate) use status::{NO_GOAL, StatusContent};
-pub(crate) use text::{
-    cleared_after_error_row, evaluation_failed_row, evaluation_row, finished_row, not_met_row,
-};
+#[cfg(test)]
+pub(crate) use text::{cleared_after_error_row, finished_row, not_met_row};

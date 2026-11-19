@@ -1,22 +1,26 @@
 import { afterEach, expect, test } from "bun:test"
+import { PROTOCOL_VERSION } from "@agentclientprotocol/sdk"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { OBSERVE_FEATURE, SESSION_OBSERVE } from "@/acp/observe"
 import { toolOutputSchema, type ToolOutput } from "@/acp/structured"
 import { emptySession, reduce } from "@/chat/reducer"
 import { fixedTranscript } from "@/chat/transcript"
 import type { ToolItem } from "@/chat/types"
-import { COMMISSIONS_PATH, commissionPath, type CommissionView } from "@/inbox/api"
-import { STATE_LABELS } from "@/inbox/model"
+import { COMMISSIONS_PATH, commissionPath, INBOX_EVENTS_PATH, type CommissionView } from "@/inbox/api"
+import { STATE_LABELS, UNTRUSTED } from "@/inbox/model"
 import { SELF_NODE } from "@/lib/node"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
+import type { Fetch } from "@/store/shell"
 import { TEST_PAGE } from "@/test/page"
 import { runAt, sessionOf } from "@/test/transcript"
 import { requestedIn } from "@/watch/requested"
 import { MessageList } from "#web/chat/message-list"
 import { OutputBody } from "#web/chat/tools/bodies/output"
 import { toastNotifier } from "#web/lib/toast"
-import { until } from "#web/test/owner-agent"
+import { opened, OwnerAgent, SESSION as CHAT_SESSION, until } from "#web/test/owner-agent"
+import { CommissionCard, LIVE_WORK } from "#web/watch/commission-card"
 import { REMOTE_COMMISSIONS, RemoteCommissions } from "#web/watch/remote-commissions"
 
 const COMMISSION = "com_01"
@@ -50,7 +54,14 @@ const VIEW: CommissionView = {
   live: { session: "worker", node: "hub", attempt: 1, claimed_ms: 2 },
   watch: { node: SELF_NODE, machine: HUB },
 }
-const DONE: CommissionView = { ...VIEW, id: OTHER, state: "completed", result: RESULT, live: undefined, watch: undefined }
+const FINISHED: CommissionView = { ...VIEW, state: "completed", result: RESULT, live: undefined, watch: undefined }
+const DONE: CommissionView = { ...FINISHED, id: OTHER }
+const UNCLAIMED: CommissionView = { ...VIEW, state: "accepted", progress: null, live: undefined, watch: undefined }
+const WORKER = VIEW.live!.session
+const REPLY = "The linker flag was missing."
+const TOOL_TITLE = "Read build.rs"
+const CHANGED = 'event: inbox\ndata: {"version":1}\n\n'
+const ENCODER = new TextEncoder()
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -75,6 +86,50 @@ function hubStore(answers: Record<string, unknown>): AppStore {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
+}
+
+/** A hub holding the commission as `view` says, which streams its changes,
+ * and whose assignee's session the agent serves to observers. */
+class LiveHub {
+  view: CommissionView
+  readonly agent = new OwnerAgent()
+  streams = 0
+  /** How many observer sockets the page closed. */
+  closed = 0
+  private stream: ReadableStreamDefaultController<Uint8Array> | null = null
+
+  constructor(view: CommissionView) {
+    this.view = view
+    this.agent.answers.initialize = { protocolVersion: PROTOCOL_VERSION, agentCapabilities: { _meta: { caudra: { features: [OBSERVE_FEATURE] } } } }
+    this.agent.answers[SESSION_OBSERVE] = { sessionId: WORKER, live: true, commission: COMMISSION, spans: [] }
+  }
+
+  fetch: Fetch = async (input) => {
+    const path = String(input)
+    if (path === INBOX_EVENTS_PATH) {
+      this.streams++
+      return new Response(new ReadableStream<Uint8Array>({ start: (opened) => void (this.stream = opened) }))
+    }
+    return path === commissionPath(COMMISSION) ? Response.json(this.view) : Response.json({ ticket: "ticket" })
+  }
+
+  changed() {
+    this.stream!.enqueue(ENCODER.encode(CHANGED))
+  }
+
+  store(): AppStore {
+    return createAppStore({
+      page: TEST_PAGE,
+      fetch: this.fetch,
+      storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      openSocket: async () => ({ ...this.agent.socket(), close: () => void this.closed++ }),
+      notify: toastNotifier,
+      route: { read: () => null, write: () => undefined },
+      schedule: (flush) => queueMicrotask(flush),
+      newPromptId: () => crypto.randomUUID(),
+      setTimeout: () => () => undefined,
+    })
+  }
 }
 
 function mount(store: AppStore, node: ReactNode): HTMLElement {
@@ -163,4 +218,70 @@ test("a report from the assignee shows the commission's card under it, and Watch
   expect(report.querySelector(CARD)?.getAttribute("data-state")).toBe("in_progress")
   await act(async () => report.querySelector<HTMLElement>('[data-testid="watch-commission"]')!.click())
   expect(store.getState().watching?.commission).toBe(COMMISSION)
+})
+
+const card = (container: HTMLElement) => container.querySelector<HTMLElement>(CARD)!
+const toggle = (container: HTMLElement) => [...card(container).querySelectorAll<HTMLElement>("summary")].find((summary) => summary.textContent === LIVE_WORK)
+
+test("a card shown before an agent claims the commission gains Watch once the hub says it changed", async () => {
+  const hub = new LiveHub(UNCLAIMED)
+  const store = hub.store()
+  const container = mount(store, <CommissionCard id={COMMISSION} />)
+  await rendered(() => card(container).getAttribute("data-state") === "accepted" && hub.streams === 1)
+  expect(container.querySelector('[data-testid="watch-commission"]')).toBeNull()
+  expect(toggle(container)).toBeUndefined()
+
+  hub.view = VIEW
+  act(() => hub.changed())
+  await rendered(() => container.querySelector('[data-testid="watch-commission"]') !== null)
+
+  expect(card(container).getAttribute("data-state")).toBe("in_progress")
+  expect(toggle(container)).toBeDefined()
+})
+
+test("a report on the commission in the chat reads it again, so the card shows its state and latest word", async () => {
+  const hub = new LiveHub(VIEW)
+  const [store, agent] = await opened(hub.agent, undefined, hub.fetch)
+  const container = mount(store, <CommissionCard id={COMMISSION} />)
+  await rendered(() => card(container).getAttribute("data-state") === "in_progress")
+
+  hub.view = FINISHED
+  act(() => agent.push({
+    method: "session/update",
+    params: { sessionId: CHAT_SESSION, update: { sessionUpdate: "user_message_chunk", messageId: "msg_outcome", content: { type: "text", text: RESULT }, _meta: { caudra: { peerCommission: COMMISSION } } } },
+  }))
+  await rendered(() => card(container).getAttribute("data-state") === "completed")
+
+  expect(container.querySelector('[data-testid="commission-latest"]')?.textContent).toBe(RESULT)
+  expect(container.querySelector('[data-testid="watch-commission"]')).toBeNull()
+})
+
+test("live work opens under the card on one read-only connection, shows the assignee's messages and calls, and closes with it", async () => {
+  const hub = new LiveHub(VIEW)
+  const store = hub.store()
+  const container = mount(store, <CommissionCard id={COMMISSION} />)
+  await rendered(() => toggle(container) !== undefined)
+  expect(card(container).textContent).toContain(UNTRUSTED)
+
+  // Loaded ahead, as a lazy module that loads inside act only shows once act returns.
+  await import("#web/watch/inline-work")
+  await act(async () => toggle(container)!.click())
+  await rendered(() => hub.agent.requests(SESSION_OBSERVE).length === 1)
+  act(() => {
+    hub.agent.push({ method: "session/update", params: { sessionId: WORKER, update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: REPLY } } } })
+    hub.agent.push({ method: "session/update", params: { sessionId: WORKER, update: { sessionUpdate: "tool_call", toolCallId: "call_1", title: TOOL_TITLE, kind: "read", status: "completed" } } })
+  })
+  const transcript = () => card(container).querySelector('[data-testid="inline-transcript"]')
+  await rendered(() => transcript()?.textContent?.includes(REPLY) === true && transcript()?.querySelector(".tool-header") != null)
+
+  expect(hub.agent.requests(SESSION_OBSERVE)).toEqual([{ sessionId: WORKER, commission: COMMISSION }])
+  expect(hub.agent.requests("initialize")).toHaveLength(1)
+  expect(card(container).querySelector('[data-testid="guide-text"]')).not.toBeNull()
+  expect(card(container).querySelector('[data-testid="watch-cancel"]')).not.toBeNull()
+  expect(container.querySelector('[data-testid="composer"]')).toBeNull()
+
+  await act(async () => toggle(container)!.click())
+  await rendered(() => hub.closed === 1)
+  expect(card(container).querySelector('[data-testid="inline-work"]')).toBeNull()
+  expect(store.getState().inlineWatches).toEqual({})
 })

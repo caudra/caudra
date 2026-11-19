@@ -524,6 +524,7 @@ fn a_remote_tab_hears_each_report_its_hosts_runtime_makes_after_it_joined() {
 /// Queues a prompt through `control`, as a tab does.
 fn submit(control: &dyn SessionControl) {
     let input = AgentInput {
+        paste_ranges: Vec::new(),
         message: SAID.into(),
         message_id: None,
         mode: AgentMode::Build,

@@ -2786,6 +2786,7 @@ mod tests {
 
     fn replacement_input() -> AgentInput {
         AgentInput {
+            paste_ranges: Vec::new(),
             message: REPLACEMENT.into(),
             mode: AgentMode::Build,
             plan: None,

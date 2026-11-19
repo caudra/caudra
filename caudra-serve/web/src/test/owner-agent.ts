@@ -4,7 +4,7 @@ import { TEST_PAGE } from "@/test/page"
 import { CANCEL_FEATURE, COMPACT_FEATURE, QUEUE_LANES_FEATURE, QUEUE_LIST, type OwnerQueue } from "@/acp/controls"
 import type { AcpSocket } from "@/acp/socket"
 import { createAppStore, type AppStore } from "@/store"
-import type { TokenStorage } from "@/store/shell"
+import type { Fetch, TokenStorage } from "@/store/shell"
 import { itemsOf } from "@/chat/reducer"
 import { toastNotifier } from "#web/lib/toast"
 
@@ -131,10 +131,10 @@ export async function until(check: () => boolean) {
   }
 }
 
-export async function opened(agent = new OwnerAgent(), storage: TokenStorage = NO_STORAGE): Promise<[AppStore, OwnerAgent]> {
+export async function opened(agent = new OwnerAgent(), storage: TokenStorage = NO_STORAGE, fetch: Fetch = async () => Response.json({ ticket: "ticket" })): Promise<[AppStore, OwnerAgent]> {
   const store = createAppStore({
     page: TEST_PAGE,
-    fetch: async () => Response.json({ ticket: "ticket" }),
+    fetch,
     storage,
     openSocket: async () => agent.socket(),
     notify: toastNotifier,

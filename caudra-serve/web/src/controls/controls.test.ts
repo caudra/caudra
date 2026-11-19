@@ -3,6 +3,7 @@ import { createElement, type ReactElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { BTW_ASK, BTW_CANCEL, BTW_ENDED } from "@/acp/btw"
+import { itemsOf } from "@/chat/reducer"
 import { GOAL_CONTROL, LIVE_SWITCH, SESSION_REVERT, WORKFLOW_CONTROL } from "@/acp/controls"
 import { DENSITY_GROUP } from "#web/chat/density"
 import { fromText, PromptAttribution } from "#web/composer/prompt-actions"
@@ -155,11 +156,19 @@ test("a side question about a task names its run when stopped and shows the fina
 
   expect(agent.requests(BTW_ASK)).toEqual([{ sessionId: SESSION, question: QUESTION, taskId: TASK_ID }])
   expect(agent.requests(BTW_CANCEL)).toEqual([{ sessionId: SESSION, runId: RUN_ID }])
-  expect(store.getState().btwThreads[SESSION].exchanges[0]).toMatchObject({
+  const [exchange] = store.getState().btwThreads[SESSION].exchanges
+  expect(exchange).toMatchObject({
     taskId: TASK_ID,
     runId: RUN_ID,
-    steps: [{ type: "text", text: ANSWER }],
   })
+  expect(itemsOf(exchange.answer)).toMatchObject([{ role: "agent", text: ANSWER }])
+})
+
+test.each(["", "the retry loop"])("a catch-up sends an empty question and optional focus: %p", async (focus) => {
+  const [store, agent] = await adopted()
+  agent.answers[BTW_ASK] = AN_ADOPTED_TASK_ASIDE_PRESERVES_ITS_TARGET_AND_FINAL_ANSWER.asked
+  await store.getState().askBtw(SESSION, "", undefined, undefined, { catchUp: focus })
+  expect(agent.requests(BTW_ASK)).toEqual([{ sessionId: SESSION, question: "", catchUp: focus ? { focus } : {} }])
 })
 
 test("a side question about a form sends the form, and leaves a new thread to the next question", async () => {

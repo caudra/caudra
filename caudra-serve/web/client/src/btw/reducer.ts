@@ -1,9 +1,6 @@
-import type { BtwEnded, BtwStarted, BtwToolStatus, BtwUpdate } from "@/acp/btw"
-
-export type BtwStep =
-  | { type: "text"; text: string }
-  | { type: "thinking"; text: string }
-  | { type: "tool"; toolCallId: string; tool: string; status: BtwToolStatus; summary?: string }
+import type { BtwEnded, BtwStarted, BtwUpdate } from "@/acp/btw"
+import { emptySession, reduce } from "@/chat/reducer"
+import type { ChatEvent, ChatSession } from "@/chat/types"
 
 export interface BtwExchange {
   key: string
@@ -20,7 +17,8 @@ export interface BtwExchange {
   taskId?: string
   /** It asks about a question form this page or the terminal shows. */
   clarifying?: boolean
-  steps: BtwStep[]
+  catchUp?: boolean
+  answer: ChatSession
   outcome: "pending" | BtwEnded["outcome"]
   error?: string
 }
@@ -32,7 +30,7 @@ export interface BtwThread {
 }
 
 export type BtwAction =
-  | { type: "asked"; key: string; question: string; taskId?: string; clarifying?: boolean }
+  | { type: "asked"; key: string; question: string; taskId?: string; clarifying?: boolean; catchUp?: boolean }
   | { type: "accepted"; key: string; asideId: string; runId?: number }
   | { type: "refused"; key: string; error: string }
   | { type: "started"; started: BtwStarted }
@@ -44,8 +42,11 @@ export type BtwAction =
 export const UNSEEN_QUESTION = "Asked before this tab joined"
 /** Who asked a question the session's own terminal asked. */
 export const TERMINAL_ASKER = "the terminal"
-export const BTW_STOPPED = "Stopped."
+export { STOPPED_TEXT as BTW_STOPPED } from "@/chat/reducer"
 /** Why a question typed while another is answered waits. */
+/** What a catch-up shows until the server names it. */
+export const CATCHUP_QUESTION = "Catch me up"
+const SIDE_FAILED = "The side question failed."
 export const BTW_STILL_ANSWERING = "Still answering. Send this once it finishes."
 export const EMPTY_THREAD: BtwThread = { exchanges: [], fresh: false }
 
@@ -76,7 +77,7 @@ function foreign(notice: Notice): BtwExchange {
     question: null,
     asideId: notice.asideId,
     from: notice.controller?.label ?? TERMINAL_ASKER,
-    steps: [],
+    answer: startAnswer(notice.asideId),
     outcome: "pending"
   }
 }
@@ -96,22 +97,19 @@ function withAside(
   }
 }
 
-function step(steps: BtwStep[], update: BtwUpdate): BtwStep[] {
-  if (update.type !== "tool") {
-    const last = steps.at(-1)
-    const text = last?.type === update.type ? last.text + update.text : update.text
-    return [
-      ...(last?.type === update.type ? steps.slice(0, -1) : steps),
-      { type: update.type, text }
-    ]
+function startAnswer(id: string): ChatSession {
+  return reduce(emptySession(id, null), [{ type: "turn-started", promptId: null }])
+}
+
+function finish(exchange: BtwExchange, { outcome, error, answer }: Pick<BtwEnded, "outcome" | "error" | "answer">): BtwExchange {
+  const events: ChatEvent[] = []
+  if (answer && !Object.values(exchange.answer.entities).some((item) => item.type === "message" && item.role === "agent" && item.text)) {
+    events.push({ type: "update", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: answer } } })
   }
-  const { toolCallId, tool, status, summary } = update
-  const index = steps.findIndex((entry) => entry.type === "tool" && entry.toolCallId === toolCallId)
-  if (index < 0)
-    return [...steps, { type: "tool", toolCallId, tool, status, ...(summary && { summary }) }]
-  const earlier = steps[index] as Extract<BtwStep, { type: "tool" }>
-  if (earlier.status !== "running") return steps
-  return steps.with(index, { ...earlier, status, summary: summary ?? earlier.summary })
+  events.push({ type: "turn-ended", promptId: null,
+    stopReason: outcome === "answered" ? "end_turn" : outcome === "cancelled" ? "cancelled" : null,
+    error: outcome === "failed" ? error ?? SIDE_FAILED : null })
+  return { ...exchange, answer: reduce(exchange.answer, events), outcome, error }
 }
 
 export function reduceBtw(thread: BtwThread, action: BtwAction): BtwThread {
@@ -122,11 +120,12 @@ export function reduceBtw(thread: BtwThread, action: BtwAction): BtwThread {
           ...thread.exchanges,
           {
             key: action.key,
-            question: action.question,
+            question: action.catchUp ? CATCHUP_QUESTION : action.question,
+            ...(action.catchUp && { catchUp: true }),
             asideId: null,
             ...(action.taskId === undefined ? {} : { taskId: action.taskId }),
             ...(action.clarifying && { clarifying: true }),
-            steps: [],
+            answer: startAnswer(action.key),
             outcome: "pending"
           }
         ],
@@ -145,7 +144,8 @@ export function reduceBtw(thread: BtwThread, action: BtwAction): BtwThread {
                   ...(early?.threadId !== undefined && { threadId: early.threadId }),
                   asideId: action.asideId,
                   ...(action.runId === undefined ? {} : { runId: action.runId }),
-                  steps: early?.steps ?? [],
+                  question: exchange.catchUp ? early?.question ?? exchange.question : exchange.question,
+                  answer: early?.answer ?? exchange.answer,
                   outcome: early?.outcome ?? "pending",
                   error: early?.error
                 }
@@ -158,32 +158,25 @@ export function reduceBtw(thread: BtwThread, action: BtwAction): BtwThread {
         ...thread,
         exchanges: thread.exchanges.map((exchange) =>
           exchange.key === action.key
-            ? { ...exchange, outcome: "failed", error: action.error }
+            ? finish(exchange, { outcome: "failed", error: action.error })
             : exchange
         )
       }
     case "started":
       return withAside(thread, action.started, (exchange) => ({
         ...exchange,
-        question: exchange.question ?? action.started.question
+        question: exchange.catchUp ? action.started.question : exchange.question ?? action.started.question
       }))
-    case "update":
-      return withAside(thread, action.update, (exchange) => ({
+    case "update": {
+      const notice = action.update
+      if (notice.type !== "session") return thread
+      return withAside(thread, notice, (exchange) => ({
         ...exchange,
-        steps: step(exchange.steps, action.update)
-      }))
-    case "ended": {
-      const { outcome, answer, error } = action.ended
-      return withAside(thread, action.ended, (exchange) => ({
-        ...exchange,
-        outcome,
-        error,
-        steps:
-          answer !== undefined && !exchange.steps.some((entry) => entry.type === "text")
-            ? [...exchange.steps, { type: "text", text: answer }]
-            : exchange.steps
+        answer: reduce(exchange.answer, [{ type: "update", update: notice.update }])
       }))
     }
+    case "ended":
+      return withAside(thread, action.ended, (exchange) => finish(exchange, action.ended))
     case "new-thread":
       return { exchanges: [], fresh: true }
   }

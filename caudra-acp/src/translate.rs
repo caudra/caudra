@@ -31,6 +31,7 @@ use serde_json::{Map, Value, json};
 use tracing::warn;
 use url::Url;
 
+use crate::paste;
 use crate::structured::{
     self, ABANDONED, ANNOTATION, MODEL, OUTCOME, PROVENANCE, RESULT_TOKENS, REVISED,
     STRUCTURED_ONLY, THINKING,
@@ -225,7 +226,7 @@ pub(crate) fn prompt_echo(
 ) -> Vec<SessionUpdate> {
     let id = message_id.to_string();
     let mut blocks = Vec::new();
-    push_text(&mut blocks, text);
+    push_text(&mut blocks, text, 0, &[]);
     blocks.extend(images.iter().map(|image| {
         let mut source = image.clone();
         let _ = source.store_in(store);
@@ -933,6 +934,7 @@ fn document_block(document: &DocumentSource, media: &MediaStore) -> ContentBlock
 /// written from.
 pub(crate) fn prompt_blocks(
     text: &str,
+    mut paste_ranges: &[Range<usize>],
     images: &[ImageSource],
     documents: &[DocumentSource],
     media: &MediaStore,
@@ -942,11 +944,19 @@ pub(crate) fn prompt_blocks(
     let mut rest = 0;
     for (span, link) in root.map_or_else(Vec::new, |root| linked_files(text, root)) {
         let before = &text[rest..span.start];
-        push_text(&mut blocks, before.strip_suffix('\n').unwrap_or(before));
+        let before = before.strip_suffix('\n').unwrap_or(before);
+        let after = (span.end + 1).min(text.len());
+        let split = paste_ranges.partition_point(|r| r.end <= rest + before.len());
+        // A paste covering the mention or its separator must remain one editable text block.
+        if paste_ranges.get(split).is_some_and(|r| r.start < after) {
+            continue;
+        }
+        push_text(&mut blocks, before, rest, &paste_ranges[..split]);
+        paste_ranges = &paste_ranges[split..];
         blocks.push(ContentBlock::ResourceLink(link));
-        rest = (span.end + 1).min(text.len());
+        rest = after;
     }
-    push_text(&mut blocks, &text[rest..]);
+    push_text(&mut blocks, &text[rest..], rest, paste_ranges);
     blocks.extend(images.iter().map(|image| image_block(image, Some(media))));
     blocks.extend(
         documents
@@ -976,9 +986,9 @@ fn linked_files(text: &str, root: &Path) -> Vec<(Range<usize>, ResourceLink)> {
         .collect()
 }
 
-fn push_text(blocks: &mut Vec<ContentBlock>, text: &str) {
+fn push_text(blocks: &mut Vec<ContentBlock>, text: &str, base: usize, ranges: &[Range<usize>]) {
     if !text.is_empty() {
-        blocks.push(ContentBlock::Text(TextContent::new(text)));
+        blocks.push(ContentBlock::Text(paste::text_block(text, base, ranges)));
     }
 }
 

@@ -2,6 +2,7 @@
 //! queue panel's rows.
 
 use std::borrow::Cow;
+use std::ops::Range;
 #[cfg(test)]
 use std::sync::Arc;
 
@@ -34,20 +35,25 @@ impl From<QueueDraft> for InputState {
     }
 }
 
-impl From<Submission> for QueuedMessage {
-    fn from(sub: Submission) -> Self {
-        let trim_start = sub.draft.text.len() - sub.draft.text.trim_start().len();
-        let trim_end = trim_start + sub.text.len();
-        let paste_ranges = sub
-            .draft
+impl Submission {
+    pub(crate) fn trimmed_paste_ranges(&self) -> Vec<Range<usize>> {
+        let trim_start = self.draft.text.len() - self.draft.text.trim_start().len();
+        let trim_end = trim_start + self.text.len();
+        self.draft
             .paste_ranges
-            .into_iter()
+            .iter()
             .filter_map(|range| {
                 let start = range.start.max(trim_start);
                 let end = range.end.min(trim_end);
                 (start < end).then(|| start - trim_start..end - trim_start)
             })
-            .collect();
+            .collect()
+    }
+}
+
+impl From<Submission> for QueuedMessage {
+    fn from(sub: Submission) -> Self {
+        let paste_ranges = sub.trimmed_paste_ranges();
         Self {
             text: sub.text,
             images: sub.images,
@@ -168,6 +174,7 @@ mod tests {
 
     fn input(mode: AgentMode) -> AgentInput {
         AgentInput {
+            paste_ranges: Vec::new(),
             message: String::new(),
             mode,
             plan: None,
@@ -188,7 +195,6 @@ mod tests {
         QueueItem::Message {
             text: "t".into(),
             image_count: 0,
-            paste_ranges: Vec::new(),
             input: Box::new(input(mode)),
             run_id: 0,
             admission: PromptAdmission::Queue,

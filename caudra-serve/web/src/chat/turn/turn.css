@@ -124,6 +124,13 @@
   width: 0.875rem;
   height: 1.25rem;
 }
+.chat-notice[data-tone="warning"] { --notice-mark: var(--tool-warning); }
+.chat-notice[data-tone="error"] { --notice-mark: var(--destructive); color: var(--foreground); }
+.chat-notice[data-tone="success"] { --notice-mark: var(--git-added); }
+.chat-notice[data-tone="autopilot"] { --notice-mark: var(--primary); }
+.chat-notice > svg, .chat-observation > summary > svg {
+  color: var(--notice-mark, currentColor);
+}
 .chat-observation {
   display: block;
 }

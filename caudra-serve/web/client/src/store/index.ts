@@ -153,8 +153,9 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createWatchSlice(deps)(...slice),
   }), { enabled: deps.dev ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {
-    const watched = state.watching === null ? undefined : state.commissionViews[state.watching.commission]
-    if (watched !== undefined && watched !== previous.commissionViews[watched.id] && watched !== state.watching?.view) state.heardCommission(watched)
+    if (state.commissionViews !== previous.commissionViews) {
+      for (const view of Object.values(state.commissionViews)) if (view !== previous.commissionViews[view.id]) state.heardCommission(view)
+    }
     for (const id of Object.keys(state.reviewNotes)) {
       if (state.sessions[id]?.readiness === "closed" || (previous.sessions[id] && !state.sessions[id]) || state.connection === "signed-out") state.discardReview(id)
     }

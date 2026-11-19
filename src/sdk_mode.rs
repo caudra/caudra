@@ -1589,6 +1589,7 @@ impl PromptContext<'_> {
             .map(|(_, commit)| commit)
             .collect();
         AgentInput {
+            paste_ranges: Vec::new(),
             message: prompt,
             mode,
             plan: None,

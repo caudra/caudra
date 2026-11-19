@@ -480,6 +480,10 @@ impl CommandPalette {
         self
     }
 
+    pub(crate) fn custom_commands(&self) -> &Arc<[CustomCommand]> {
+        &self.custom
+    }
+
     pub(crate) fn set_custom_commands(&mut self, commands: Arc<[CustomCommand]>) {
         self.custom = commands;
         self.reindex();

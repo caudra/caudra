@@ -110,6 +110,7 @@ impl Server {
                         let root = root.and_then(|root| root.canonicalize().ok());
                         prompt_blocks(
                             &before.text,
+                            &[],
                             &before.images,
                             &before.documents,
                             &media,
@@ -488,7 +489,14 @@ mod tests {
         let rest = format!("{PROMPT_TEXT} @{LINKED_FILE}\n{lines}");
         let text = format!("{PROMPT_TEXT}\n@{LINKED_FILE}\n{rest}");
 
-        let blocks = prompt_blocks(&text, &[], &[], &MediaStore::new(&state_dir()), Some(&root));
+        let blocks = prompt_blocks(
+            &text,
+            &[],
+            &[],
+            &[],
+            &MediaStore::new(&state_dir()),
+            Some(&root),
+        );
 
         let uri = Url::from_file_path(root.join(LINKED_FILE)).unwrap();
         assert_eq!(
@@ -536,7 +544,7 @@ mod tests {
         let image = ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA));
         let document = DocumentSource::attached(PDF_URI, PDF_DATA).unwrap();
         let media = MediaStore::new(&state_dir());
-        let prompt = prompt_blocks(PROMPT_TEXT, &[image], &[document], &media, None);
+        let prompt = prompt_blocks(PROMPT_TEXT, &[], &[image], &[document], &media, None);
         web_fixture("session-rewind-result", &json!(Rewound { prompt }));
         let retry = RetryRequest {
             session_id: SessionId::from(FIXTURE_SESSION_ID),

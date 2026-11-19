@@ -3,20 +3,20 @@ import { PlusIcon, FileTextIcon, PaperclipIcon, PencilIcon, SquareIcon } from "l
 import {
   useContext,
   useEffect,
-  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
-  type Ref
+  type KeyboardEvent
 } from "react"
 import { toast } from "sonner"
 
 import type { ChatSession } from "@/chat/types"
 import { PDF_FEATURE, NEWER_SERVER } from "@/acp/composer"
 import { BTW_FEATURE } from "@/acp/btw"
-import { QUEUE_LANES_FEATURE } from "@/acp/controls"
+import { BTW_CATCHUP_FEATURE, QUEUE_LANES_FEATURE } from "@/acp/controls"
+import { CATCHUP_COMMAND } from "@/btw/commands"
+import { SuggestionPopup, useSuggestionKeys } from "#web/composer/suggestion-popup"
 import { MCP_RESOURCES_FEATURE } from "@/acp/mcp"
 import { Annotator } from "#web/annotate/annotator"
 import { PendingReview } from "#web/chat/review-panel"
@@ -47,6 +47,9 @@ import {
   editedEntry,
   promptDefers
 } from "@/composer/lanes"
+import { expandedText } from "@/composer/pastes"
+import { Highlights, useChipField, withChips } from "#web/composer/chip-field"
+import { composing } from "#web/composer/paste-field"
 import { PlanChoiceDialog } from "#web/composer/plan-choice"
 import { QueueTray, type TrayHandle } from "#web/composer/queue-tray"
 import { SendButton, SendHints } from "#web/composer/send-button"
@@ -57,8 +60,7 @@ import { ForkWarning } from "#web/sessions/fork-button"
 import {
   completeDraft,
   tokenRanges,
-  type Suggestion,
-  type TokenRange
+  type Suggestion
 } from "@/composer/suggestions"
 import {
   findResource,
@@ -88,25 +90,11 @@ const QUEUE_COMMAND = "/queue"
 const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
 const NO_HISTORY: string[] = []
-const BTW_PROMPT = /^\/btw(?:\s+([\s\S]*))?$/
+const SIDE_PROMPT = /^\/(btw|catchup)(?:\s+([\s\S]*))?$/
 const BTW_COMMAND: AvailableCommand = {
   name: "btw",
   description: "Ask a side question that never enters the conversation",
   input: { hint: "question" }
-}
-
-function Highlights({ text, tokens, ref }: { text: string; tokens: TokenRange[]; ref: Ref<HTMLDivElement> }) {
-  return (
-    <div ref={ref} className="composer-backdrop" aria-hidden dir="auto">
-      {tokens.map((token, index) => [
-        text.slice(tokens[index - 1]?.end ?? 0, token.start),
-        <mark key={token.start} data-kind={token.kind}>
-          {text.slice(token.start, token.end)}
-        </mark>
-      ])}
-      {text.slice(tokens.at(-1)?.end ?? 0)}{" "}
-    </div>
-  )
 }
 
 export function Composer({ session, ready }: { session: ChatSession; ready: boolean }) {
@@ -116,14 +104,13 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const submitDraft = useApp((state) => state.submitDraft)
   const listedCommands = useApp((state) => state.commands[session.id] ?? NO_COMMANDS)
   const btw = useApp((state) => sessionFeatures(state, session.id).includes(BTW_FEATURE))
+  const catchUp = useApp((state) => sessionFeatures(state, session.id).includes(BTW_CATCHUP_FEATURE))
   const setBtwOpen = useApp((state) => state.setBtwOpen)
   const askBtw = useApp((state) => state.askBtw)
   const commands = useMemo(
-    () =>
-      btw && !listedCommands.some((command) => command.name === BTW_COMMAND.name)
-        ? [...listedCommands, BTW_COMMAND]
-        : listedCommands,
-    [btw, listedCommands]
+    () => [...listedCommands, ...[...(btw ? [BTW_COMMAND] : []), ...(catchUp ? [CATCHUP_COMMAND] : [])]
+      .filter(({ name }) => !listedCommands.some((command) => command.name === name))],
+    [btw, catchUp, listedCommands]
   )
   const listed = useApp((state) => state.listed ?? NO_SESSIONS)
   const history = useApp((state) => state.promptHistory[session.id] ?? NO_HISTORY)
@@ -131,7 +118,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const pdf = useApp((state) => sessionFeatures(state, session.id).includes(PDF_FEATURE))
   const lanes = useApp((state) => sessionFeatures(state, session.id).includes(QUEUE_LANES_FEATURE))
   const defers = useApp((state) => promptDefers(session.turn !== null, controlsOf(state, session.id).queue))
-  const queueEdit = useApp((state) => controlsOf(state, session.id).queueEdit !== null)
+  const queueEditId = useApp((state) => controlsOf(state, session.id).queueEdit?.id ?? null)
+  const queueEdit = queueEditId !== null
   const editGone = useApp((state) => {
     const { queue, queueEdit } = controlsOf(state, session.id)
     return queueEdit !== null && !(queue && editedEntry(queue.items, queueEdit))
@@ -152,10 +140,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const upload = useRef<HTMLInputElement>(null)
   const tray = useRef<TrayHandle>(null)
   const uploadPdf = useRef<HTMLInputElement>(null)
-  const listId = useId()
   const [cursor, setCursor] = useState(draft.text.length)
   const [dismissed, setDismissed] = useState(true)
-  const [selected, setSelected] = useState(0)
   const [historyIndex, setHistoryIndex] = useState(-1)
   const [reading, setReading] = useState(0)
   const [knownFiles, setKnownFiles] = useState<ReadonlySet<string>>(() => new Set())
@@ -173,7 +159,22 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     }),
     [commands, listed, knownFiles]
   )
-  const tokens = useMemo(() => tokenRanges(draft.text, known), [draft.text, known])
+  const tokens = useMemo(() => withChips(draft, tokenRanges(draft.text, known)), [draft, known])
+  const current = () => store.getState().drafts[session.id] ?? EMPTY_DRAFT
+  const chips = useChipField({
+    scope: `${session.id}:${queueEdit ? `queue:${queueEditId}` : "main"}`,
+    field: input,
+    backdrop,
+    draft,
+    current,
+    setDraft: (next) => setDraft(session.id, next),
+    takeLarge: (text) => {
+      if (!largePaste(text)) return false
+      attach([textAttachment(text)])
+      return true
+    },
+    disabled: locked !== null
+  })
 
   useLayoutEffect(() => {
     const textarea = input.current
@@ -268,16 +269,12 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   }
 
   const suggestions = listSuggestions(fileQuery === null ? [] : resourceSuggestions(resources, fileQuery))
-  const activeIndex = Math.min(selected, Math.max(0, suggestions.length - 1))
-
-  useEffect(() => {
-    document.getElementById(`${listId}-${activeIndex}`)?.scrollIntoView?.({ block: "nearest" })
-  }, [listId, activeIndex])
+  const palette = useSuggestionKeys(trigger, suggestions, choose, () => setDismissed(true))
 
   function updateText(text: string, position: number) {
-    setDraft(session.id, { ...draft, text })
+    setDraft(session.id, { ...current(), text })
     setCursor(position)
-    setSelected(0)
+    palette.reset()
     setHistoryIndex(-1)
     setDismissed(false)
   }
@@ -327,12 +324,14 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       return
     }
     if (action === "replace" && !lanes && defers) return
-    const aside = ready && btw ? BTW_PROMPT.exec(draft.text.trim()) : null
-    if (aside) {
+    const aside = ready && (btw || catchUp) ? SIDE_PROMPT.exec(expandedText(draft).text.trim()) : null
+    if (aside && (aside[1] === "btw" ? btw : catchUp)) {
+      const rest = aside[2]?.trim() ?? ""
       setDraft(session.id, { ...draft, text: "" })
       setCursor(0)
       setBtwOpen(session.id)
-      if (aside[1]?.trim()) void askBtw(session.id, aside[1].trim())
+      if (aside[1] === "catchup") void askBtw(session.id, "", undefined, undefined, { catchUp: rest })
+      else if (rest) void askBtw(session.id, rest)
       return
     }
     const refusal = sendRefusal(store.getState(), session.id, draft)
@@ -350,27 +349,9 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.nativeEvent.isComposing) return
-    if (trigger && event.key === "Escape") {
-      event.preventDefault()
-      event.stopPropagation()
-      setDismissed(true)
-      return
-    }
-    if (trigger && suggestions.length && !event.metaKey && !event.ctrlKey) {
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        event.preventDefault()
-        setSelected(
-          (activeIndex + (event.key === "ArrowDown" ? 1 : -1) + suggestions.length) % suggestions.length
-        )
-        return
-      }
-      if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey)) {
-        event.preventDefault()
-        choose(suggestions[activeIndex])
-        return
-      }
-    }
+    if (event.nativeEvent.isComposing || composing(event.nativeEvent, event.currentTarget)) return
+    if (chips.onKeyDown(event)) return
+    if (palette.onKeyDown(event)) return
     const action = sendActionOf(event)
     if (action) {
       event.preventDefault()
@@ -401,46 +382,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       <QueueTray sessionId={session.id} ref={tray} returnFocus={() => moveKeyboardTo(input.current)} />
       <PlanChoiceDialog sessionId={session.id} input={input} />
       {trigger && (
-        <div className="composer-popup">
-          <div className="flex items-center justify-between px-3 py-2 text-xs text-muted-foreground">
-            <span>{trigger.kind === "command" ? "Commands" : "Files and sessions"}</span>
-            <span>Esc to close</span>
-          </div>
-          <ul id={listId} role="listbox" aria-label={trigger.kind === "command" ? "Commands" : "Mentions"}>
-            {suggestions.map((item, index) => (
-              <li key={item.id} role="presentation">
-                {item.group && item.group !== suggestions[index - 1]?.group && (
-                  <p className="px-3 pt-2 pb-1 text-xs font-medium text-muted-foreground">{item.group}</p>
-                )}
-                <button
-                  id={`${listId}-${index}`}
-                  type="button"
-                  role="option"
-                  aria-selected={index === activeIndex}
-                  className={`flex min-h-11 w-full flex-col px-3 py-2 text-left ${index === activeIndex ? "bg-accent text-accent-foreground" : "hover:bg-accent/50"}`}
-                  data-keeps-keyboard
-                  onClick={() => choose(item)}
-                >
-                  <span className="w-full truncate text-sm">{item.label}</span>
-                  <span className="w-full truncate text-xs text-muted-foreground">{item.detail}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
-          {trigger.kind === "mention" && resources?.connecting && (
-            <p className="px-3 pb-2 text-xs text-muted-foreground" role="status">
-              {MCP_CONNECTING}
-            </p>
-          )}
-          {!suggestions.length && (
-            <p className="px-3 pb-3 text-sm text-muted-foreground">
-              {filesError ??
-                (trigger.kind === "command"
-                  ? "No matching commands."
-                  : "No matches. You can still type a path or session ID.")}
-            </p>
-          )}
-        </div>
+        <SuggestionPopup {...palette.popup} kind={trigger.kind} error={filesError}
+          status={trigger.kind === "mention" && resources?.connecting ? MCP_CONNECTING : undefined} />
       )}
       {queueEdit && (
         <p className="composer-editing" role="status" data-testid="queue-editing">
@@ -456,6 +399,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         annotate={setAnnotating}
       />
       <PendingReview key={session.id} sessionId={session.id} />
+      {chips.editor}
       {annotating && (
         <Annotator
           image={annotating}
@@ -473,25 +417,32 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         }}
       >
         <div className="composer-field">
-          <Highlights ref={backdrop} text={draft.text} tokens={tokens} />
+          <Highlights ref={backdrop} text={draft.text} tokens={tokens} caret={chips.caret} />
           <Textarea
-            ref={input}
+            ref={chips.fieldRef}
             dir="auto"
             maxLength={MAX_TEXT_BYTES}
             value={draft.text}
             onChange={(event) => updateText(event.target.value, event.target.selectionStart)}
-            onSelect={(event) => setCursor(event.currentTarget.selectionStart)}
-            onKeyDown={onKeyDown}
-            onScroll={(event) => {
-              if (backdrop.current) backdrop.current.scrollTop = event.currentTarget.scrollTop
+            onSelect={(event) => {
+              chips.onSelect(event)
+              setCursor(event.currentTarget.selectionStart)
             }}
+            onPointerDown={chips.onPointerDown}
+            onKeyDown={onKeyDown}
+            onCopy={chips.onCopy}
+            onCut={chips.onCut}
+            onScroll={chips.onScroll}
             onCompositionStart={(event) => {
               event.currentTarget.dataset.composing = ""
             }}
             onCompositionEnd={(event) => {
               delete event.currentTarget.dataset.composing
             }}
-            onBlur={() => setDismissed(true)}
+            onBlur={() => {
+              setDismissed(true)
+              chips.onBlur()
+            }}
             onFocus={() => setDismissed(false)}
             disabled={locked !== null}
             onPaste={(event) => {
@@ -501,11 +452,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
                 void readFiles(files)
                 return
               }
-              const text = event.clipboardData.getData("text/plain")
-              if (largePaste(text)) {
-                event.preventDefault()
-                attach([textAttachment(text)])
-              }
+              chips.onPaste(event)
             }}
             placeholder={
               locked ?? (queueEdit ? EDIT_PLACEHOLDER : defers ? DEFER_PLACEHOLDER : PROMPT_PLACEHOLDER)
@@ -514,11 +461,9 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             data-testid="prompt"
             aria-label="Message"
             enterKeyHint="send"
-            aria-autocomplete="list"
-            aria-controls={trigger ? listId : undefined}
-            aria-expanded={trigger !== null}
-            aria-activedescendant={trigger && suggestions.length ? `${listId}-${activeIndex}` : undefined}
+            {...palette.field}
           />
+          {chips.nodes}
         </div>
         <div className="mt-1 flex min-w-0 items-center gap-1">
           <input

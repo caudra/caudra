@@ -1001,7 +1001,7 @@ pub enum AgentAction {
         #[arg(long, value_name = "NODE")]
         node: Option<String>,
         /// The absolute directory the agent works in, on its node
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, id = "agent_cwd", value_name = "DIR")]
         cwd: String,
         #[command(flatten)]
         definition: AgentDefinitionArgs,
@@ -1017,7 +1017,7 @@ pub enum AgentAction {
         ArgGroup::new("agent_changes")
             .required(true)
             .multiple(true)
-            .args(["cwd", "model", "default_model", "profile", "default_profile", "inbound", "ceiling", "max_concurrent", "per_hour", "enable", "disable"])
+            .args(["agent_cwd", "model", "default_model", "agent_profile", "default_profile", "inbound", "ceiling", "max_concurrent", "per_hour", "enable", "disable"])
     ))]
     Edit {
         #[command(flatten)]
@@ -1026,7 +1026,7 @@ pub enum AgentAction {
         #[arg(long, value_name = "N")]
         revision: Option<u32>,
         /// The absolute directory the agent works in, on its node
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, id = "agent_cwd", value_name = "DIR")]
         cwd: Option<String>,
         #[command(flatten)]
         definition: AgentDefinitionArgs,
@@ -1034,7 +1034,7 @@ pub enum AgentAction {
         #[arg(long, conflicts_with = "model")]
         default_model: bool,
         /// Open new conversations with the default system prompt profile
-        #[arg(long, conflicts_with = "profile")]
+        #[arg(long, conflicts_with = "agent_profile")]
         default_profile: bool,
         /// Let the agent wake again
         #[arg(long, conflicts_with = "disable")]
@@ -1082,7 +1082,7 @@ pub struct AgentDefinitionArgs {
     #[arg(long, value_name = "SPEC")]
     pub model: Option<String>,
     /// The system prompt profile new conversations open with
-    #[arg(long, value_name = "PROFILE")]
+    #[arg(long, id = "agent_profile", value_name = "PROFILE")]
     pub profile: Option<String>,
     /// What the agent's conversation does with mail it receives
     #[arg(long, value_name = "POLICY", value_enum)]
@@ -2368,6 +2368,10 @@ mod tests {
     const AUTOMATION_ARGS_FILE_NAME: &str = "goals.json";
     const FIRST_HUB: &str = "work";
     const SECOND_HUB: &str = "home";
+    const AGENT_ALIAS: &str = "builder";
+    const AGENT_CWD: &str = "/tmp/builder";
+    const AGENT_PROFILE: &str = "reviewer";
+    const AGENT_NOT_PARSED: &str = "expected an agents create or edit";
 
     #[test]
     fn tui_hub_selection_is_repeatable_and_keeps_the_link_subcommand() {
@@ -3803,5 +3807,70 @@ mod tests {
             ])
             .is_err()
         );
+    }
+    #[test_case(&["caudra", "agents", "create", "--alias", AGENT_ALIAS, "--cwd", AGENT_CWD], Some(AGENT_CWD), None ; "create_cwd")]
+    #[test_case(&["caudra", "agents", "create", "--alias", AGENT_ALIAS, "--cwd", AGENT_CWD, "--profile", AGENT_PROFILE], Some(AGENT_CWD), Some(AGENT_PROFILE) ; "create_profile")]
+    #[test_case(&["caudra", "agents", "edit", AGENT_ALIAS, "--cwd", AGENT_CWD], Some(AGENT_CWD), None ; "edit_cwd")]
+    #[test_case(&["caudra", "agents", "edit", AGENT_ALIAS, "--profile", AGENT_PROFILE], None, Some(AGENT_PROFILE) ; "edit_profile")]
+    fn agent_directory_and_profile_never_select_a_workcell(
+        args: &[&str],
+        cwd: Option<&str>,
+        profile: Option<&str>,
+    ) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(!cli.workcell.is_set());
+        let (parsed_cwd, definition) = match cli.command {
+            Some(Command::Agents {
+                action:
+                    AgentAction::Create {
+                        cwd, definition, ..
+                    },
+            }) => (Some(cwd), definition),
+            Some(Command::Agents {
+                action:
+                    AgentAction::Edit {
+                        cwd, definition, ..
+                    },
+            }) => (cwd, definition),
+            _ => panic!("{AGENT_NOT_PARSED}"),
+        };
+        assert_eq!(parsed_cwd.as_deref(), cwd);
+        assert_eq!(definition.profile.as_deref(), profile);
+    }
+
+    /// A subcommand arg that takes a global arg's id overrides it, and clap
+    /// copies its value up to the global one. That is only right when both
+    /// are the same flag.
+    #[test]
+    fn subcommand_args_never_take_the_id_of_another_global_flag() {
+        fn clashes(
+            command: &ClapCommand,
+            globals: &[(String, Option<String>)],
+            clashing: &mut Vec<String>,
+        ) {
+            for subcommand in command.get_subcommands() {
+                for arg in subcommand
+                    .get_arguments()
+                    .filter(|arg| !arg.is_global_set())
+                {
+                    if globals.iter().any(|(id, long)| {
+                        id == arg.get_id().as_str() && long.as_deref() != arg.get_long()
+                    }) {
+                        clashing.push(format!("{} {}", subcommand.get_name(), arg.get_id()));
+                    }
+                }
+                clashes(subcommand, globals, clashing);
+            }
+        }
+        let mut root = Cli::command();
+        root.build();
+        let globals: Vec<_> = root
+            .get_arguments()
+            .filter(|arg| arg.is_global_set())
+            .map(|arg| (arg.get_id().to_string(), arg.get_long().map(str::to_owned)))
+            .collect();
+        let mut clashing = Vec::new();
+        clashes(&root, &globals, &mut clashing);
+        assert!(clashing.is_empty(), "{clashing:?}");
     }
 }

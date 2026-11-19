@@ -4,6 +4,7 @@ import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import {
   BOARD_EVENT,
   BROWSER_EVENT,
+  DEVICES_EVENT,
   INFO_EVENT,
   NODE_EVENT,
   NODES_EVENT,
@@ -50,6 +51,7 @@ test.each([
   [BOARD_EVENT, { node: SELF_NODE, repository: PROJECT.root, clock: 3 }, { kind: BOARD_EVENT, node: SELF_NODE, repository: PROJECT.root, clock: 3 }],
   [TERMINALS_EVENT, { node: SELF_NODE, terminals: [TERMINAL] }, { kind: TERMINALS_EVENT, node: SELF_NODE, terminals: [TERMINAL] }],
   [BROWSER_EVENT, NEWS, { kind: BROWSER_EVENT, browser: NEWS }],
+  [DEVICES_EVENT, { clock: 4 }, { kind: DEVICES_EVENT, clock: 4 }],
 ])("a %s event is told", (name, data, told) => {
   expect(parseEvents(frame(name, data)).events).toEqual([told as StreamEvent])
 })

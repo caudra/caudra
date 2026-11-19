@@ -3,6 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import {
   BOARD_EVENT,
   BROWSER_EVENT,
+  DEVICES_EVENT,
   INFO_EVENT,
   NODE_EVENT,
   PROJECTS_EVENT,
@@ -131,6 +132,9 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     /** The session clock each node last told on this stream and the ones it
      * renewed into, so a renewed stream's opening lists nothing again. */
     const clocks = new Map<NodeId, number>()
+    /** The devices clock last told, so an open Devices panel lists again only
+     * when a browser signed in or out. */
+    let devicesClock: number | null = null
     /** The versions and builds the user was told of, once each for the page's life. */
     const announced = new Set<string>()
     /** The sessions that stopped working less than {@link WORKING_GRACE_MS}
@@ -242,6 +246,10 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         get().hearBrowser(event.browser)
       } else if (event.kind === BOARD_EVENT) {
         set({ boardClocks: { ...get().boardClocks, [boardKey(event.node, event.repository)]: event.clock } })
+      } else if (event.kind === DEVICES_EVENT) {
+        if (devicesClock === event.clock) return
+        devicesClock = event.clock
+        if (get().devices !== null) void get().refreshDevices()
       } else if (event.kind === RENEW_EVENT) {
         renewed = true
       }

@@ -126,8 +126,9 @@ export interface NoticeItem extends DecisionHost {
   text: string
   /** How the turn it closes ended, where it closes one: with an error, or stopped. */
   ended?: "error" | "stopped"
-  /** What the harness showed a child's model, which only its live stream tells. */
-  observation?: true
+  tone?: Extract<StructuredEvent, { type: "notice" }>["tone"]
+  /** What the harness showed the model, with the first line as its title. */
+  observation?: boolean
 }
 
 export type TimelineEventItem = DecisionHost & (

@@ -38,7 +38,7 @@ use http::header::CONNECTION;
 #[cfg(test)]
 use serde::Deserialize;
 use serde::Serialize;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
@@ -84,6 +84,8 @@ pub(crate) const SESSIONS_EVENT: &str = "sessions";
 pub(crate) const BROWSER_EVENT: &str = "browser";
 pub(crate) const NODE_EVENT: &str = "node";
 pub(crate) const NODES_EVENT: &str = "nodes";
+/// The signed-in devices changed: their clock moved.
+pub(crate) const DEVICES_EVENT: &str = "devices";
 /// A repository's board changed: its clock moved.
 pub(crate) const BOARD_EVENT: &str = "board";
 /// The last event of a stream that reached its age, which its page answers
@@ -369,7 +371,8 @@ pub(crate) struct NodePresence {
 /// What the streams were told: every session open anywhere, each node
 /// that linked, unlinked, was revoked, or shared a policy since the server
 /// started, the lists of the server's own node and of each linked one, and
-/// the clock of each board of the server's own node.
+/// the clock of each board of the server's own node, and the clock of the
+/// signed-in devices.
 #[derive(Default)]
 struct Told {
     sessions: BTreeMap<SessionId, SessionStatus>,
@@ -377,6 +380,14 @@ struct Told {
     lists: Lists,
     linked: BTreeMap<String, Lists>,
     boards: Arc<BTreeMap<String, u64>>,
+    devices: u64,
+}
+
+/// A `devices` event: the signed-in devices may have changed.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub(crate) struct DevicesTold {
+    pub clock: u64,
 }
 
 /// What a node lists, each as its event tells it, `None` until first
@@ -630,6 +641,7 @@ struct Sources {
     /// browsers.
     projects: Arc<Projects>,
     clock: Arc<Mutex<SessionsClock>>,
+    devices: watch::Receiver<u64>,
 }
 
 /// The sessions open anywhere as last asked.
@@ -650,7 +662,9 @@ impl EventHub {
     /// Starts the hub on the current runtime. It asks nothing until a stream
     /// opens, and stops with `stop`. Every stream opens with `info`. The
     /// sessions and lists of the nodes linked to `links` are told as they
-    /// announce them, and the lists of `projects` as it says they changed.
+    /// announce them, the lists of `projects` as it says they changed, and
+    /// the clock of the signed-in devices as `devices` moves it.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn start(
         feed: StatusFeed,
         host: Arc<dyn AcpConnector>,
@@ -658,6 +672,7 @@ impl EventHub {
         links: Option<Arc<LinkHub>>,
         info: &ServerInfo,
         projects: Arc<Projects>,
+        devices: watch::Receiver<u64>,
         stop: CancellationToken,
     ) -> Self {
         let (joins, joined) = mpsc::unbounded_channel();
@@ -669,6 +684,7 @@ impl EventHub {
             info: json(info),
             projects,
             clock: Arc::default(),
+            devices,
         };
         tokio::spawn(sources.run(joined, stop));
         Self {
@@ -694,6 +710,7 @@ impl Sources {
         let mut listings = JoinSet::new();
         let mut changes = self.projects.changes().subscribe();
         let mut seen = Seen::default();
+        let mut devices = self.devices.clone();
         let mut sent = Told::default();
         let mut lists = Lists::default();
         let mut listed_for: Option<Versions> = None;
@@ -738,6 +755,7 @@ impl Sources {
                 () = self.feed.0.changed.streams(), if open => {}
                 () = linked_changes(self.links.as_deref()), if open => {}
                 Ok(()) = changes.changed(), if asking => {}
+                Ok(()) = devices.changed(), if open => {}
                 Some(asked) = polls.join_next() => {
                     if let Some(asked) = self.settle(asked) {
                         lists.clock = Some(asked.clock);
@@ -786,6 +804,7 @@ impl Sources {
                     .map(LinkHub::lists)
                     .unwrap_or_default(),
                 boards: Arc::clone(&seen.boards),
+                devices: *devices.borrow_and_update(),
             };
             let counts = changes.borrow_and_update().clone();
             let asking = !streams.is_empty() || !waiting.is_empty();
@@ -1109,11 +1128,13 @@ fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
             };
             (BOARD_EVENT, json(&told))
         });
+    let devices = (current.devices != sent.devices).then(|| told_devices(current.devices));
     sessions
         .chain(nodes)
         .chain(own)
         .chain(linked)
         .chain(boards)
+        .chain(devices)
         .collect()
 }
 
@@ -1169,8 +1190,9 @@ fn list_changes<'a>(
 /// The events a stream opens with: `info`, every session in `current`,
 /// every node presence in it, when it has any, then the lists of the
 /// server's own node and of each linked node: its projects, its terminals,
-/// its session list clock, then each of its browsers. However many there
-/// are, a stream opens with them all, ahead of its buffer.
+/// its session list clock, then each of its browsers, and last the clock of
+/// the signed-in devices. However many there are, a stream opens with them
+/// all, ahead of its buffer.
 fn opening(info: &str, current: &Told) -> Vec<(&'static str, String)> {
     let snapshot = (
         SNAPSHOT_EVENT,
@@ -1188,7 +1210,12 @@ fn opening(info: &str, current: &Told) -> Vec<(&'static str, String)> {
         .into_iter()
         .chain(nodes)
         .chain(lists)
+        .chain([told_devices(current.devices)])
         .collect()
+}
+
+fn told_devices(clock: u64) -> (&'static str, String) {
+    (DEVICES_EVENT, json(&DevicesTold { clock }))
 }
 
 fn told_clock(node: &str, clock: u64) -> (&'static str, String) {
@@ -1320,12 +1347,12 @@ mod tests {
     /// Far past the age of any stream a test runs.
     const NEVER_AGES: Duration = Duration::from_secs(24 * 60 * 60);
     const CLOSE_CYCLES: usize = 1_000;
-    /// The server's info, a snapshot of the sessions and one list of the
-    /// nodes.
-    const OPENING_EVENTS: usize = 3;
+    /// The server's info, a snapshot of the sessions, one list of the nodes
+    /// and the devices clock.
+    const OPENING_EVENTS: usize = 4;
     /// The server's info, a snapshot of the sessions, the projects, the
-    /// terminals and the session list clock.
-    const LISTED_OPENING_EVENTS: usize = 5;
+    /// terminals, the session list clock and the devices clock.
+    const LISTED_OPENING_EVENTS: usize = 6;
     /// A node's projects, terminals, session list clock and one browser.
     const NODE_LIST_EVENTS: usize = 4;
     const LINKED_NODES: usize = 30;
@@ -1457,6 +1484,7 @@ mod tests {
             projects: Arc::new(projects_of(&state_dir)),
             clock: Arc::default(),
             state_dir,
+            devices: watch::Sender::new(0).subscribe(),
         }
     }
 
@@ -2360,7 +2388,8 @@ mod tests {
                 PROJECTS_EVENT,
                 TERMINALS_EVENT,
                 SESSIONS_EVENT,
-                BROWSER_EVENT
+                BROWSER_EVENT,
+                DEVICES_EVENT
             ]
         );
         assert_eq!(opened[0].1, SERVER_INFO);
@@ -2393,6 +2422,7 @@ mod tests {
         &[BOARD_EVENT];
         "a_board_changed"
     )]
+    #[test_case(Told { devices: 1, ..listing(1, &[PROJECT_ID]) }, &[DEVICES_EVENT]; "the_devices_changed")]
     #[test_case(listing(1, &[PROJECT_ID, OTHER_PROJECT_ID]), &[BROWSER_EVENT]; "a_browser_came")]
     #[test_case(listing(1, &[]), &[BROWSER_EVENT]; "a_browser_went")]
     fn only_the_lists_that_changed_are_told(current: Told, told: &[&str]) {
@@ -2470,6 +2500,22 @@ mod tests {
     }
 
     #[test]
+    fn a_device_signed_in_is_told_to_an_open_stream() {
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
+        let mut events = Events::open(&server);
+        let opened = events.next_named(&server, DEVICES_EVENT)["clock"]
+            .as_u64()
+            .unwrap();
+
+        server.device_token();
+
+        let told = events.next_named(&server, DEVICES_EVENT)["clock"]
+            .as_u64()
+            .unwrap();
+        assert!(told > opened, "{told} <= {opened}");
+    }
+
+    #[test]
     fn a_stream_opens_with_the_lists_of_the_node() {
         let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
         let mut events = Events::open(&server);
@@ -2486,7 +2532,8 @@ mod tests {
                 SNAPSHOT_EVENT,
                 PROJECTS_EVENT,
                 TERMINALS_EVENT,
-                SESSIONS_EVENT
+                SESSIONS_EVENT,
+                DEVICES_EVENT
             ]
         );
         assert_eq!(opened[0].1["pid"], process::id());

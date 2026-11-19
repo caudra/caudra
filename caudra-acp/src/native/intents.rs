@@ -138,7 +138,7 @@ impl NodeSession {
             documents,
             mentions,
             commits,
-            paste_ranges: _,
+            paste_ranges,
             plan,
             preamble,
             prompt,
@@ -163,6 +163,7 @@ impl NodeSession {
             .map_err(|error| error.to_string())?;
         let mode = self.mode.get();
         Ok(AgentInput {
+            paste_ranges,
             message: text,
             message_id,
             plan: plan.or_else(|| mode.plan_target()),

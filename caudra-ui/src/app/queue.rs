@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::mem;
-use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -106,7 +105,7 @@ impl TaskQueues<'_> {
         }
     }
 
-    fn begin_edit(&self, task_id: &str, id: QueueItemId) -> Result<String, QueueChangeRefusal> {
+    fn begin_edit(&self, task_id: &str, id: QueueItemId) -> Result<InputDraft, QueueChangeRefusal> {
         match self {
             Self::Local(registry) => registry.begin_edit(task_id, id),
             Self::Copied(copy) => copy.begin_task_edit(task_id, id),
@@ -117,11 +116,11 @@ impl TaskQueues<'_> {
         &self,
         task_id: &str,
         id: QueueItemId,
-        text: String,
+        draft: InputDraft,
     ) -> Result<(), QueueChangeRefusal> {
         match self {
-            Self::Local(registry) => registry.finish_edit(task_id, id, text),
-            Self::Copied(copy) => copy.finish_task_edit(task_id, id, text),
+            Self::Local(registry) => registry.finish_edit(task_id, id, draft),
+            Self::Copied(copy) => copy.finish_task_edit(task_id, id, draft),
         }
     }
 
@@ -207,7 +206,6 @@ pub(crate) struct PromptSubmission {
     input: Box<AgentInput>,
     prepared: bool,
     text: String,
-    paste_ranges: Vec<Range<usize>>,
     goal: Option<String>,
     controller: Option<Controller>,
 }
@@ -234,7 +232,6 @@ impl PromptSubmission {
         QueueItem::Message {
             image_count: self.input.images.len(),
             text: self.text,
-            paste_ranges: self.paste_ranges,
             input: self.input,
             run_id: UNTAGGED_RUN,
             admission,
@@ -1271,7 +1268,6 @@ impl App {
         }
         let Some(QueueItem::Message {
             text,
-            paste_ranges,
             input,
             admission,
             prepared,
@@ -1284,7 +1280,6 @@ impl App {
         };
         let submission = PromptSubmission {
             text,
-            paste_ranges,
             input,
             prepared,
             goal: None,
@@ -1339,7 +1334,6 @@ impl App {
         let ahead = shared.sender().ahead_of(id);
         let Some(QueueItem::Message {
             text,
-            paste_ranges,
             input,
             admission,
             prepared,
@@ -1351,7 +1345,6 @@ impl App {
         };
         let submission = PromptSubmission {
             text,
-            paste_ranges,
             input,
             prepared,
             goal: None,
@@ -1443,10 +1436,7 @@ impl App {
                     .task_queues()
                     .map(|queues| queues.begin_edit(&task_id, id));
                 match began {
-                    Some(Ok(text)) => InputDraft {
-                        text,
-                        paste_ranges: Vec::new(),
-                    },
+                    Some(Ok(draft)) => draft,
                     Some(Err(refusal)) => return self.task_guidance_refused(refusal),
                     None => return,
                 }
@@ -1511,7 +1501,14 @@ impl App {
             QueueTarget::Task(task_id) => {
                 let landed = self.task_queues().is_some_and(|queues| {
                     queues
-                        .finish_edit(task_id, editor.id, sub.text.clone())
+                        .finish_edit(
+                            task_id,
+                            editor.id,
+                            InputDraft {
+                                text: sub.text.clone(),
+                                paste_ranges: sub.trimmed_paste_ranges(),
+                            },
+                        )
                         .is_ok()
                 });
                 if !landed {
@@ -1666,7 +1663,6 @@ impl App {
             text: input.message.clone(),
             input,
             prepared: true,
-            paste_ranges: Vec::new(),
             goal: None,
             controller,
         };
@@ -1678,7 +1674,6 @@ impl App {
             input: Box::new(self.build_agent_input(&msg)),
             prepared: false,
             text: msg.text,
-            paste_ranges: msg.paste_ranges,
             goal: None,
             controller: None,
         }
@@ -1835,12 +1830,8 @@ impl App {
                     .unwrap_or_default();
                 for ask in refused {
                     match ask {
-                        RefusedTaskAsk::Edit { task_id, text } => {
-                            let draft = InputDraft {
-                                text: text.clone(),
-                                paste_ranges: Vec::new(),
-                            };
-                            self.keep_unsent_guidance(&task_id, text, draft);
+                        RefusedTaskAsk::Edit { task_id, draft } => {
+                            self.keep_unsent_guidance(&task_id, draft.text.clone(), draft);
                         }
                         RefusedTaskAsk::Begin(id) => self.close_refused_task_edit(id),
                     }
@@ -2025,7 +2016,7 @@ impl App {
                 self.input_box.set_state(InputState::new(
                     InputDraft {
                         text,
-                        paste_ranges: submission.paste_ranges.clone(),
+                        paste_ranges: submission.input.paste_ranges.clone(),
                     },
                     submission.input.images.clone(),
                 ));
@@ -2054,7 +2045,6 @@ impl App {
                 input: Box::new(input),
                 prepared: false,
                 text,
-                paste_ranges: Vec::new(),
                 goal: None,
                 controller: None,
             },
@@ -2459,7 +2449,6 @@ impl App {
                 input: Box::new(input),
                 prepared: true,
                 text: prompt.text,
-                paste_ranges: prompt.paste_ranges,
                 goal: None,
                 controller: prompt.controller,
             },

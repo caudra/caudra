@@ -308,7 +308,6 @@ mod tests {
         QueueItem::Message {
             text: PROMPT.into(),
             image_count: 0,
-            paste_ranges: Vec::new(),
             input: Box::new(app.build_agent_input(&prompt())),
             run_id: app.run_id,
             admission: PromptAdmission::Interrupt,

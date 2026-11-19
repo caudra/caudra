@@ -1,27 +1,22 @@
 //! The App's half of the goal log: draining what the goal handle journals into
 //! the session's log, the `/goal` panel, and the rows a resume restores.
 
+use caudra_agent::AgentEvent;
+use caudra_agent::notice::{SessionNotice, session_notice};
 use caudra_agent::session::control::ControlReply;
 use caudra_storage::StateDir;
-use caudra_storage::goal_log::{GoalEnd, GoalLogWrite};
+use caudra_storage::goal_log::GoalLogWrite;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionDatabase;
 
 use super::App;
 use crate::components::audit_log::{COPIED_ENTRY, PanelTab, ROW_NOT_LOADED};
-use crate::components::goal_panel::{
-    GoalLog, NO_GOAL_LOG, PanelAction, PanelCommand, cleared_after_error_row, evaluation_row,
-};
-use crate::components::{Action, DisplayMessage, DisplayRole, Overlay};
+use crate::components::goal_panel::{GoalLog, NO_GOAL_LOG, PanelAction, PanelCommand};
+use crate::components::{Action, DisplayMessage, Overlay};
 use crate::repaint::Dirty;
 
-const GOAL_LOG: &str = "goal";
 /// The goal log only describes the main agent's goal.
 const MAIN_CHAT: usize = 0;
-
-/// Where a restored log row goes: after the history items the session held
-/// when it was made, ordered by when it was made among rows placed alike.
-pub(super) type LogPlace = (usize, u64);
 
 /// The session's whole goal log, for the panel's Log tab.
 fn load_goal_log(storage: &StateDir, session_id: SessionId) -> Result<GoalLog, String> {
@@ -36,6 +31,16 @@ fn load_goal_log(storage: &StateDir, session_id: SessionId) -> Result<GoalLog, S
 }
 
 impl App {
+    /// A finished goal's row goes where its verdict's `seq` jumps to, which the event lacks.
+    pub(super) fn push_goal_notice(&mut self, event: &AgentEvent, seq: Option<u64>) {
+        if let Some(notice) = session_notice(event, 0) {
+            self.main_chat().push(DisplayMessage::notice(SessionNotice {
+                seq: notice.seq.or(seq),
+                ..notice
+            }));
+        }
+    }
+
     /// Hands what the goal handle journaled to the writer, after the
     /// session's row so the log has one to reference. A goal's start or end
     /// is placed at the history the session holds now, and never before a
@@ -123,33 +128,5 @@ impl App {
         };
         self.goal_panel.close();
         self.scroll_main_to(row);
-    }
-
-    /// The transcript rows the stored log drew live, each with where a
-    /// restore places it among the turns: every check whose verdict or
-    /// failure stood, and every goal the run cleared after an error.
-    pub(super) fn goal_log_rows(&self) -> Vec<(LogPlace, DisplayMessage)> {
-        let evaluations = self
-            .read_session_log(GOAL_LOG, SessionDatabase::load_goal_evaluations)
-            .into_iter()
-            .filter_map(|evaluation| {
-                let (tone, text) = evaluation_row(&evaluation)?;
-                Some((
-                    (evaluation.history_len, evaluation.at_ms),
-                    DisplayMessage::goal_evaluation(evaluation.seq, tone, text),
-                ))
-            });
-        let cleared = self
-            .read_session_log(GOAL_LOG, SessionDatabase::load_goals)
-            .into_iter()
-            .filter_map(|goal| {
-                let Some(GoalEnd::Error { message }) = &goal.end else {
-                    return None;
-                };
-                let place = (goal.ended_history_len?, goal.ended_at_ms?);
-                let row = cleared_after_error_row(&goal.condition, message);
-                Some((place, DisplayMessage::new(DisplayRole::Error, row)))
-            });
-        evaluations.chain(cleared).collect()
     }
 }

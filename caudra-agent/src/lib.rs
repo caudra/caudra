@@ -39,6 +39,7 @@ pub use commits::CommitRef;
 pub mod mentions;
 pub mod native;
 pub use mentions::Mention;
+pub mod notice;
 pub(crate) mod sigil;
 pub mod task_guidance;
 pub(crate) mod task_set;
@@ -110,6 +111,7 @@ pub use subagent_history::{
 };
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use caudra_storage::id::MessageId;
@@ -235,6 +237,8 @@ pub struct McpPromptRef {
 #[derive(Clone)]
 pub struct AgentInput {
     pub message: String,
+    /// UTF-8 byte ranges of folded pastes in `message`, for queued prompt editors.
+    pub paste_ranges: Vec<Range<usize>>,
     /// The id `message` is stored under, for a caller that shows it before
     /// the agent takes it. Without one the agent picks it.
     pub message_id: Option<MessageId>,
@@ -263,10 +267,39 @@ pub struct AgentInput {
     pub resume: bool,
 }
 
+/// Editable text with UTF-8 byte ranges for the pastes a composer folds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputDraft {
+    pub text: String,
+    pub paste_ranges: Vec<Range<usize>>,
+}
+
+impl InputDraft {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+}
+
+impl From<String> for InputDraft {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            paste_ranges: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for InputDraft {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
 impl AgentInput {
     /// Replaces user-authored content without changing admission identity or run settings.
     pub fn replace_content(&mut self, input: Self) {
         self.message = input.message;
+        self.paste_ranges = input.paste_ranges;
         self.images = input.images;
         self.documents = input.documents;
         self.mentions = input.mentions;

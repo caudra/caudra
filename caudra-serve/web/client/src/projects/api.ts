@@ -164,6 +164,19 @@ export function inProject(project: Project, cwd: string): boolean {
   return [project.root, ...checkoutRoots(project)].some((root) => within(root, cwd))
 }
 
+/** Whether `cwd` is in `project` and in none of the other `projects` listed
+ * inside it, which a removal of `project` leaves alone. */
+export function ownedBy(project: Project, projects: Project[], cwd: string): boolean {
+  if (!inProject(project, cwd)) return false
+  const own = new Set([project.root, ...checkoutRoots(project)])
+  return !projects.some(
+    (other) =>
+      other.instance === project.instance &&
+      other.id !== project.id &&
+      [other.root, ...checkoutRoots(other)].some((root) => !own.has(root) && inProject(project, root) && within(root, cwd))
+  )
+}
+
 function projectRow(group: SessionGroup, projects: Project[]): Project | undefined {
   return projects.find((project) => project.instance === group.instance && projectGroup(project).sessions === group.sessions)
 }
@@ -202,7 +215,8 @@ function listedKey(row: { id: string; instance?: string }): string {
 /** Which tabs on `node` showed what its listing `before` held and `after`
  * no longer does: a gone checkout's files, diffs, graph, commits and
  * merges, a gone project's browser, and the chats of the sessions in a gone
- * project, wherever `cwdOf` places them. */
+ * project, wherever `cwdOf` places them, but not in a project still listed
+ * inside it. */
 export function goneTabs(
   node: NodeId,
   before: Project[],
@@ -218,7 +232,7 @@ export function goneTabs(
     if (tab.kind === "browser" || tab.kind === "browser-new") return projects.some((project) => project.id === tab.project)
     if (tab.kind !== "chat") return false
     const cwd = cwdOf(tab.session)
-    return cwd !== undefined && projects.some((project) => project.instance === tab.instance && inProject(project, cwd))
+    return cwd !== undefined && projects.some((project) => project.instance === tab.instance && ownedBy(project, after, cwd))
   }
 }
 

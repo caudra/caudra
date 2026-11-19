@@ -6,6 +6,7 @@ import { DEVICE_TOKEN, refusalOf, type Fetch, type TokenStorage } from "@/store/
 
 export const DEVICES_PATH = "/api/devices"
 export const DEVICE_INVITATIONS_PATH = "/api/devices/invitations"
+const NOT_FOUND = 404
 /** The server signed the browser out but could not save that: it removed
  * its list of browsers instead, or could not remove that either. */
 export const INTERNAL_SERVER_ERROR = 500
@@ -44,9 +45,23 @@ export const devicePairingSchema = z.object({
    * every link is on loopback. */
   advice: z.string().optional(),
   connect_waiting: z.string().optional(),
+  /** What to ask what became of the code, absent from a server too old to
+   * say. */
+  pairing: z.string().optional(),
 })
 
 export type DevicePairing = z.infer<typeof devicePairingSchema>
+
+/** What became of a sign-in code: still waiting, used by a device, run out,
+ * or spent by signing out every device. */
+export const pairingOutcomeSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("pending") }),
+  z.object({ state: z.literal("signed_in"), label: z.string(), address: z.string() }),
+  z.object({ state: z.literal("expired") }),
+  z.object({ state: z.literal("cancelled") }),
+])
+
+export type PairingOutcome = z.infer<typeof pairingOutcomeSchema>
 
 /** A sign-out the server could not save, and why. */
 export class SignOutNotSaved extends Error {}
@@ -58,20 +73,31 @@ export interface DevicesApi {
   signOutAll: () => Promise<void>
   /** Mints a sign-in code for another device. */
   pair: () => Promise<DevicePairing>
+  /** What became of the code `pairing` names, after waiting a while for it
+   * to settle, or null once the server no longer knows it. */
+  watch: (pairing: string, signal: AbortSignal) => Promise<PairingOutcome | null>
 }
 
 export function devicePath(id: string): string {
   return `${DEVICES_PATH}/${encodeURIComponent(id)}`
 }
 
+export function invitationPath(pairing: string): string {
+  return `${DEVICE_INVITATIONS_PATH}/${encodeURIComponent(pairing)}`
+}
+
 /** The device routes, as the signed-in browser. */
 export function devicesApi(fetch: Fetch, storage: TokenStorage): DevicesApi {
-  async function call(path: string, method: string): Promise<Response> {
+  function send(path: string, method: string, signal?: AbortSignal): Promise<Response> {
     const token = storage.getItem(DEVICE_TOKEN)
-    const response = await fetch(path, {
+    return fetch(path, {
       method,
       headers: token ? { Authorization: `Bearer ${token}` } : {},
+      signal,
     })
+  }
+  async function call(path: string, method: string): Promise<Response> {
+    const response = await send(path, method)
     if (method === "DELETE" && SIGN_OUT_NOT_SAVED.includes(response.status)) {
       throw new SignOutNotSaved(await response.text())
     }
@@ -89,5 +115,11 @@ export function devicesApi(fetch: Fetch, storage: TokenStorage): DevicesApi {
       await call(DEVICES_PATH, "DELETE")
     },
     pair: async () => devicePairingSchema.parse(await (await call(DEVICE_INVITATIONS_PATH, "POST")).json()),
+    watch: async (pairing, signal) => {
+      const response = await send(invitationPath(pairing), "GET", signal)
+      if (response.status === NOT_FOUND) return null
+      if (!response.ok) throw await refusalOf(response)
+      return pairingOutcomeSchema.parse(await response.json())
+    },
   }
 }

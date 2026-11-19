@@ -2603,18 +2603,23 @@ fn line_commission(line: &str) -> Option<String> {
 }
 
 /// The lines of a replay: each update, then the events it carried, the
-/// decisions it hosts and, after the last of a turn, the turn's totals, as
-/// the events a structured client reads them from.
+/// decisions it hosts, the notices that follow it and, after the last of a
+/// turn, the turn's totals, as the events a structured client reads them from.
 fn replay_lines(sid: &SessionId, updates: Vec<SessionUpdate>) -> Vec<Line> {
     updates
         .into_iter()
         .flat_map(|mut update| {
             let carried = structured::take_carried(&mut update)
                 .into_iter()
-                .filter_map(|event| {
+                .filter_map(|carried| {
+                    let mut params =
+                        json!({ "sessionId": sid, "runId": null, "event": carried.event });
+                    if let Some(id) = carried.event_id {
+                        params["eventId"] = json!(id);
+                    }
                     frame(Notification {
                         method: Arc::from(structured::EVENT_METHOD),
-                        params: Some(json!({ "sessionId": sid, "runId": null, "event": event })),
+                        params: Some(params),
                     })
                 });
             frame(session_notification(sid, update, None))
@@ -2802,6 +2807,7 @@ mod tests {
         WithdrawnGuidance {
             id: QueueItemId::new(),
             text: text.into(),
+            paste_ranges: Vec::new(),
             attachments: GuidanceAttachments::default(),
             to,
         }

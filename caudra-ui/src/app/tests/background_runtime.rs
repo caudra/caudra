@@ -560,7 +560,6 @@ fn enqueue<T: Into<Action>>(app: &App, handles: &AgentHandles, actions: Vec<T>) 
             .push(QueueItem::Message {
                 text: input.message.clone(),
                 image_count: input.images.len(),
-                paste_ranges: Vec::new(),
                 input,
                 run_id: app.run_id,
                 admission: PromptAdmission::Queue,

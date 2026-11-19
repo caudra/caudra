@@ -31,7 +31,7 @@ use jiff::{SignedDuration, Timestamp};
 #[cfg(unix)]
 use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::{self, JoinError};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
@@ -362,6 +362,8 @@ pub(crate) struct Devices {
     saving: Mutex<()>,
     /// Wakes [`Devices::expire_when_due`] when a device signs in.
     signed_in: Notify,
+    /// Moves each time the list changes.
+    clock: watch::Sender<u64>,
     #[cfg(test)]
     pub(crate) probe: WriteProbe,
 }
@@ -409,9 +411,19 @@ impl Devices {
             held: Mutex::new(held),
             saving: Mutex::new(()),
             signed_in: Notify::new(),
+            clock: watch::Sender::new(0),
             #[cfg(test)]
             probe: WriteProbe::default(),
         })
+    }
+
+    /// What tells each change to the list.
+    pub(crate) fn changes(&self) -> watch::Receiver<u64> {
+        self.clock.subscribe()
+    }
+
+    fn changed(&self) {
+        self.clock.send_modify(|clock| *clock += 1);
     }
 
     #[cfg(test)]
@@ -491,7 +503,9 @@ impl Devices {
                 signed_out: self.stop.child_token(),
             },
         );
+        drop(held);
         self.signed_in.notify_one();
+        self.changed();
         Ok(Some(id))
     }
 
@@ -524,6 +538,8 @@ impl Devices {
             if let Some(expired) = held.devices.remove(&digest) {
                 expired.signed_out.cancel();
             }
+            drop(held);
+            self.changed();
             return Admission {
                 device: None,
                 changed: true,
@@ -610,6 +626,7 @@ impl Devices {
             };
             device.record.push = registration;
         }
+        self.changed();
         self.save_in_turn()?;
         Ok(true)
     }
@@ -652,6 +669,7 @@ impl Devices {
             .and_then(|device| device.record.push.take_if(|push| push.endpoint == endpoint))
             .is_some();
         if forgotten {
+            self.changed();
             self.keep_later();
         }
     }
@@ -705,6 +723,7 @@ impl Devices {
         drop(held);
         if expired > 0 {
             tracing::info!(expired, "signed out expired devices");
+            self.changed();
             self.keep_later();
         }
         next
@@ -756,6 +775,7 @@ impl Devices {
                 None => return Ok(false),
             }
         }
+        self.changed();
         self.save_sign_outs()?;
         Ok(true)
     }
@@ -772,6 +792,7 @@ impl Devices {
                     .insert(device.record.id.clone(), device.record);
             }
         }
+        self.changed();
         self.save_sign_outs()
     }
 
@@ -1109,6 +1130,7 @@ mod tests {
     const NOT_EXPIRED: &str = "a device stayed signed in past its expiry";
     const SAVED_ANYWAY: &str = "a write that failed was reported saved";
     const RETRY_IGNORED: &str = "a retry of a sign-out not saved found no device";
+    const CLOCK_STILL: &str = "the devices changed but their clock did not move";
     const FIREFOX_ANDROID: &str =
         "Mozilla/5.0 (Android 14; Mobile; rv:128.0) Gecko/128.0 Firefox/128.0";
     const SAFARI_IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
@@ -1369,8 +1391,13 @@ mod tests {
             ..SERVE_LIMITS
         });
         let auth = &server.server.auth;
-        auth.redeem(&server.login_code(), LABEL.to_owned(), Instant::now())
-            .unwrap();
+        auth.redeem(
+            &server.login_code(),
+            LABEL.to_owned(),
+            LABEL.to_owned(),
+            Instant::now(),
+        )
+        .unwrap();
         let device = String::from(auth.devices().list(None, Timestamp::now()).remove(0).id);
         let probe = &auth.devices().probe;
         let writes = probe.writes();
@@ -1659,6 +1686,26 @@ mod tests {
             load(&dir, now()).admit_settled(fingerprint(TOKEN), now()),
             None
         );
+    }
+
+    #[test_case(SignOut::One ; "one")]
+    #[test_case(SignOut::Every ; "every")]
+    fn the_clock_moves_as_a_device_signs_in_and_out(sign_out: SignOut) {
+        let dir = TempDir::new().unwrap();
+        let devices = load(&dir, now());
+        let clock = devices.changes();
+
+        let id = devices
+            .add(fingerprint(TOKEN), LABEL.to_owned(), now())
+            .unwrap();
+        let signed_in = *clock.borrow();
+        match sign_out {
+            SignOut::One => assert!(devices.sign_out(&id).unwrap()),
+            SignOut::Every => devices.sign_out_all().unwrap(),
+        }
+
+        assert!(signed_in > 0, "{CLOCK_STILL}");
+        assert!(*clock.borrow() > signed_in, "{CLOCK_STILL}");
     }
 
     /// With the file neither written nor removed, nothing on disk holds the

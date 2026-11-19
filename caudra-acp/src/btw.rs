@@ -4,21 +4,31 @@
 //! session's owner runs it and tells every attached client.
 
 use std::ops::Not;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use agent_client_protocol_schema::v1::{Error as AcpError, SessionId};
-use caudra_agent::agent::aside::{AsideChange, AsideEvent};
-use caudra_agent::session::control::{
-    AsideAdmission, AsidePrompt, AsideRequest, ControlError, Controller, SessionCommand,
+use agent_client_protocol_schema::v1::{Error as AcpError, SessionId, SessionUpdate};
+use caudra_agent::agent::aside::{
+    AsideChange, AsideEvent, AsideQuestion, AsideStep, AsideStepKind,
 };
+use caudra_agent::command::CustomCommand;
+use caudra_agent::session::control::{
+    AsideAdmission, AsideAsk, AsidePrompt, AsideRefusal, AsideRequest, ControlError, Controller,
+    SessionCommand,
+};
+use caudra_agent::tools::ToolRegistry;
+use caudra_agent::types::AgentEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::commands::custom_question;
 use crate::dispatch::ext_response;
 use crate::errors::{control_error, invalid_params, invalid_request, parse_params};
-use crate::locked;
-use crate::outbound::Caller;
+use crate::outbound::{Caller, Outbound};
 use crate::server::Server;
+use crate::session::{Calls, interrupt, streamed};
+use crate::translate::{self, MessageCursor};
+use crate::{locked, structured};
 
 pub(crate) const BTW_ASK: &str = "_caudra/btw/ask";
 pub(crate) const BTW_CANCEL: &str = "_caudra/btw/cancel";
@@ -29,18 +39,27 @@ pub(crate) const STILL_ANSWERING: &str = "a side question is still being answere
 pub(crate) const SEND_A_PROMPT_FIRST: &str =
     "this session has sent no request since it opened here: send a prompt first, then ask";
 pub(crate) const NO_ASIDES: &str = "this session cannot answer side questions";
+pub(crate) const NOTHING_TO_CATCH_UP: &str = "there is nothing to catch up on yet";
 pub(crate) const EMPTY_QUESTION: &str = "the side question is empty";
 pub(crate) const QUESTION_TOO_LARGE: &str = "the side question is over 64 KiB";
 pub(crate) const CONTEXT_TOO_LARGE: &str = "the side question's form context is over 64 KiB";
 pub(crate) const CONTEXT_EMPTY: &str = "the side question's form context is empty";
 pub(crate) const CLARIFY_UNSUPPORTED: &str =
     "this session does not take side questions about a question form";
+pub(crate) const CATCH_UP_WITH_QUESTION: &str =
+    "a catch-up asks no question: send an empty `question` beside `catchUp`";
+pub(crate) const CATCH_UP_FOCUS_TOO_LARGE: &str = "the catch-up's focus is over 64 KiB";
+pub(crate) const CATCH_UP_ABOUT_A_FORM: &str = "a catch-up cannot be about a question form";
 const MAX_QUESTION_BYTES: usize = 64 * 1024;
+/// The `type` of a `_caudra/btw/update` that carries one of the run's `session/update`s.
+#[cfg(test)]
+pub(crate) const SESSION_STEP: &str = "session";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Ask {
     session_id: SessionId,
+    #[serde(default)]
     question: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_id: Option<String>,
@@ -48,6 +67,8 @@ struct Ask {
     new_thread: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clarify: Option<Clarify>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catch_up: Option<CatchUp>,
 }
 
 /// The question form waiting on an answer that a side question is about, as the client shows
@@ -55,6 +76,13 @@ struct Ask {
 #[derive(Deserialize, Serialize)]
 struct Clarify {
     context: String,
+}
+
+/// The canned catch-up on the conversation, narrowed to `focus` when it names one.
+#[derive(Deserialize, Serialize)]
+struct CatchUp {
+    #[serde(default)]
+    focus: String,
 }
 
 #[derive(Serialize)]
@@ -110,20 +138,68 @@ struct Started<'a> {
 #[derive(Clone, Default)]
 pub(crate) struct Btw(Arc<Mutex<Option<u64>>>);
 
-/// What an ACP client asks: a question, a new thread, or a question about the form `clarify`
-/// names, asked in the thread of its own a clarification keeps.
-fn asked(question: String, new_thread: bool, clarify: Option<Clarify>) -> AsidePrompt {
-    match (clarify, new_thread) {
-        (Some(Clarify { context }), _) => AsidePrompt::Clarify {
+/// What an ACP client asks: a catch-up, a question, a new thread, or a question about the form
+/// `clarify` names, asked in the thread of its own a clarification keeps. A question naming one
+/// of the `custom` commands asks the command's text, headed by the line as typed, as the TUI's
+/// `/btw` asks it.
+fn asked(
+    question: String,
+    new_thread: bool,
+    clarify: Option<Clarify>,
+    catch_up: Option<CatchUp>,
+    custom: &[CustomCommand],
+) -> AsidePrompt {
+    if let Some(CatchUp { focus }) = catch_up {
+        return AsidePrompt::CatchUp(AsideAsk::catch_up(focus.trim()));
+    }
+    if let Some(Clarify { context }) = clarify {
+        return AsidePrompt::Clarify {
             ask: question.into(),
             context,
+        };
+    }
+    let ask = match custom_question(custom, &question) {
+        Some(text) => AsideAsk {
+            header: question,
+            question: AsideQuestion::text(text),
         },
-        (None, true) => AsidePrompt::NewThread(question.into()),
-        (None, false) => AsidePrompt::Question(question.into()),
+        None => question.into(),
+    };
+    if new_thread {
+        AsidePrompt::NewThread(ask)
+    } else {
+        AsidePrompt::Question(ask)
+    }
+}
+
+/// The run the owner started for a question, or why it started none.
+fn admitted(admission: Result<AsideAdmission, ControlError>) -> Result<u64, AcpError> {
+    match admission {
+        Ok(AsideAdmission::Started { run_id, .. }) => Ok(run_id),
+        Ok(AsideAdmission::Busy) => Err(invalid_request(STILL_ANSWERING)),
+        Ok(AsideAdmission::Unready) => Err(invalid_request(SEND_A_PROMPT_FIRST)),
+        Ok(AsideAdmission::Refused(AsideRefusal::NothingToCatchUp)) => {
+            Err(invalid_request(NOTHING_TO_CATCH_UP))
+        }
+        Ok(AsideAdmission::Refused(_)) | Err(ControlError::Unsupported(_)) => {
+            Err(invalid_request(NO_ASIDES))
+        }
+        Err(error) => Err(control_error(error)),
     }
 }
 
 fn validated(ask: &Ask) -> Result<(), AcpError> {
+    if let Some(catch_up) = &ask.catch_up {
+        return if !ask.question.trim().is_empty() {
+            Err(invalid_params(CATCH_UP_WITH_QUESTION))
+        } else if ask.clarify.is_some() {
+            Err(invalid_params(CATCH_UP_ABOUT_A_FORM))
+        } else if catch_up.focus.len() > MAX_QUESTION_BYTES {
+            Err(invalid_params(CATCH_UP_FOCUS_TOO_LARGE))
+        } else {
+            Ok(())
+        };
+    }
     if ask.question.trim().is_empty() {
         return Err(invalid_params(EMPTY_QUESTION));
     }
@@ -182,6 +258,181 @@ pub(crate) fn published(sid: &SessionId, event: &AsideEvent) -> (&'static str, V
     (method, params)
 }
 
+/// A step of a side question's answer as the session's own turn tells it: one of its
+/// `session/update`s, `_meta.caudra` included.
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "session")]
+struct SessionStep<'a> {
+    update: &'a SessionUpdate,
+}
+
+/// What the pump lends a side question's run for one of its steps.
+pub(crate) struct AsideProjection<'a> {
+    pub(crate) sid: &'a SessionId,
+    pub(crate) registry: &'a ToolRegistry,
+    pub(crate) cwd: &'a Path,
+    pub(crate) home: Option<&'a Path>,
+    pub(crate) outbound: &'a Outbound,
+}
+
+/// The live side question's run, whose messages and calls every attached client hears as
+/// `session` steps of `_caudra/btw/update`.
+#[derive(Default)]
+pub(crate) struct AsideStream(Option<(u64, AsideRun)>);
+
+struct AsideRun {
+    controller: Option<Controller>,
+    calls: Calls,
+    cards: structured::Stream,
+    reply: Option<MessageCursor>,
+}
+
+impl AsideStream {
+    /// Follows the runs `event` starts and ends, so each step names who asked.
+    pub(crate) fn heard(&mut self, event: &AsideEvent, cwd: &Path) {
+        match event.change {
+            AsideChange::Started { .. } => {
+                self.0 = Some((event.aside_id, AsideRun::new(cwd, event.controller.clone())));
+            }
+            AsideChange::Ended { .. }
+                if self
+                    .0
+                    .as_ref()
+                    .is_some_and(|(live, _)| *live == event.aside_id) =>
+            {
+                self.0 = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn observe(&mut self, projection: &AsideProjection, step: AsideStep) {
+        for params in self.updates(projection, step) {
+            projection.outbound.notify_ext(BTW_UPDATE, params);
+        }
+    }
+
+    /// The params of each update `step` makes of its run. Its events never reach the session's
+    /// chat as notices.
+    fn updates(&mut self, projection: &AsideProjection, step: AsideStep) -> Vec<Value> {
+        let AsideStep {
+            aside_id,
+            thread_id,
+            task_id,
+            clarifying,
+            step,
+        } = step;
+        let AsideStepKind::Event(event) = step else {
+            return Vec::new();
+        };
+        let run = match &mut self.0 {
+            Some((live, run)) if *live == aside_id => run,
+            slot => {
+                &mut slot
+                    .insert((aside_id, AsideRun::new(projection.cwd, None)))
+                    .1
+            }
+        };
+        let updates = run.updates(projection, &event);
+        let origin = Origin {
+            run_id: aside_id,
+            thread_id,
+            task_id: task_id.as_deref(),
+            controller: run.controller.as_ref(),
+            clarifying,
+        };
+        let aside = aside_id.to_string();
+        updates
+            .iter()
+            .map(|update| {
+                let mut params = notice(projection.sid, &aside, &origin);
+                extend(&mut params, &SessionStep { update });
+                params
+            })
+            .collect()
+    }
+}
+
+impl AsideRun {
+    fn new(cwd: &Path, controller: Option<Controller>) -> Self {
+        Self {
+            controller,
+            calls: Calls::default(),
+            cards: structured::Stream::new(cwd),
+            reply: None,
+        }
+    }
+
+    /// What `event` tells a client, as the session's own turn and a child session tell theirs.
+    fn updates(&mut self, projection: &AsideProjection, event: &AgentEvent) -> Vec<SessionUpdate> {
+        let fields = self
+            .cards
+            .call_fields(event, projection.registry, projection.outbound);
+        match event {
+            AgentEvent::MessageStarted {
+                id,
+                model,
+                thinking,
+            } => {
+                self.reply = Some(MessageCursor::stamped(
+                    id.to_string(),
+                    model,
+                    thinking.as_deref(),
+                ));
+                Vec::new()
+            }
+            AgentEvent::TextDelta { text } => vec![streamed(&mut self.reply).text(text)],
+            AgentEvent::ThinkingDelta { text } => vec![streamed(&mut self.reply).thought(text)],
+            AgentEvent::ThinkingBoundary => {
+                interrupt(&mut self.reply);
+                Vec::new()
+            }
+            AgentEvent::PermissionRequest(request) => {
+                self.calls.asked(&request.id).into_iter().collect()
+            }
+            AgentEvent::PermissionRequestResolved { request_id, .. } => {
+                self.calls.answered(request_id).into_iter().collect()
+            }
+            event => {
+                let Some(updates) = self.calls.project(
+                    projection.registry,
+                    projection.cwd,
+                    projection.home,
+                    event,
+                    &fields,
+                ) else {
+                    return Vec::new();
+                };
+                if matches!(
+                    event,
+                    AgentEvent::ToolStart(_)
+                        | AgentEvent::ToolInputDelta {
+                            preview: Some(_),
+                            ..
+                        }
+                ) {
+                    interrupt(&mut self.reply);
+                }
+                updates
+                    .into_iter()
+                    .map(|mut update| {
+                        structured::extend(&mut update, fields.clone());
+                        if matches!(update, SessionUpdate::ToolCall(_))
+                            && let Some(reply) = &self.reply
+                        {
+                            structured::extend(
+                                &mut update,
+                                json!({ translate::MESSAGE_ID: reply.id() }),
+                            );
+                        }
+                        update
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
 impl Server {
     /// Puts the question to the session's owner, which answers at admission
     /// and tells every attached client of the run on the session's stream.
@@ -199,7 +450,25 @@ impl Server {
             Err(error) => return self.respond(caller, Err(error)),
         };
         let controller = state.outbound.controller(caller.connection);
-        let prompt = asked(ask.question, ask.new_thread, ask.clarify);
+        // A catch-up in a new thread drops the old one first, as the TUI's `/new` before
+        // `/catchup` does; the owner takes the two in the order they are sent.
+        let forgetting = (ask.new_thread && ask.catch_up.is_some()).then(|| {
+            let task_id = ask.task_id.clone();
+            state.owner.command(|reply| {
+                SessionCommand::Aside(AsideRequest::Forget {
+                    task_id,
+                    clarifying: false,
+                    reply,
+                })
+            })
+        });
+        let prompt = asked(
+            ask.question,
+            ask.new_thread,
+            ask.clarify,
+            ask.catch_up,
+            &state.runtime.custom_commands,
+        );
         let starting = state.owner.command(|reply| {
             SessionCommand::Aside(AsideRequest::Start {
                 task_id: ask.task_id,
@@ -210,18 +479,16 @@ impl Server {
         });
         let (outbound, last) = (state.outbound.clone(), state.btw.clone());
         state.owner.dispatch(async move {
-            let result = match starting.await {
-                Ok(AsideAdmission::Started { run_id, .. }) => {
-                    *locked(&last.0) = Some(run_id);
-                    ext_response(&Asked::run(run_id))
+            let admission = async {
+                if let Some(forgetting) = forgetting {
+                    forgetting.await?;
                 }
-                Ok(AsideAdmission::Busy) => Err(invalid_request(STILL_ANSWERING)),
-                Ok(AsideAdmission::Unready) => Err(invalid_request(SEND_A_PROMPT_FIRST)),
-                Ok(AsideAdmission::Refused(_)) | Err(ControlError::Unsupported(_)) => {
-                    Err(invalid_request(NO_ASIDES))
-                }
-                Err(error) => Err(control_error(error)),
+                starting.await
             };
+            let result = admitted(admission.await).and_then(|run_id| {
+                *locked(&last.0) = Some(run_id);
+                ext_response(&Asked::run(run_id))
+            });
             outbound.reply(caller, result);
         });
     }
@@ -259,14 +526,21 @@ impl Server {
 mod tests {
     use caudra_agent::agent::aside::{AsideDelta, AsideEnd, AsideOutcome, AsideToolStatus};
     use caudra_agent::session::SessionEvents;
-
+    use caudra_agent::session::control::UnsupportedControl;
+    use caudra_agent::tools::ToolEffect;
+    use caudra_agent::types::{HOST_EVENT_RUN_ID, ToolAccounting, ToolDoneEvent, ToolStartEvent};
+    use caudra_agent::{Envelope, ToolOutput};
     use flume::Receiver;
     use test_case::test_case;
 
     use super::*;
     use crate::outbound::Frame;
     use crate::session::EventPump;
-    use crate::test_support::{PROMPT_ID, TestServer, chat_fixture, no_server, settled};
+    use crate::structured::OutputRequest;
+    use crate::test_support::{
+        CUSTOM_ARGS, CUSTOM_COMMAND_NAME, CUSTOM_RENDERED, FIXTURE_MESSAGE_ID, PROMPT_ID,
+        THOUGHT_CHUNK, TestServer, chat_fixture, custom_command, no_server, settled,
+    };
 
     const SID: &str = "ses_0vkjvr2phecyyz4a0pmkzqbyq8";
     const QUESTION: &str = "what does the retry loop back off to?";
@@ -282,6 +556,21 @@ mod tests {
     const CONTROLLER_ID: &str = "ctl_01j3st3cp3fn78z6gb3gpkwktg";
     const BTW_FRAME: &str = "a side question notification";
     const FORM: &str = "About: 1/1 · Region\nWhich region?\n(single answer)\n- eu\n- us";
+    const FOCUS: &str = "the retry loop";
+    const QUESTION_KIND: &str = "question";
+    const NEW_THREAD_KIND: &str = "new thread";
+    const CATCH_UP_KIND: &str = "catch-up";
+    const CLARIFY_KIND: &str = "clarification";
+    const MODEL: &str = "anthropic/claude-sonnet-5";
+    const THOUGHT: &str = "Looking for the loop";
+    const READ: &str = "const MAX_BACKOFF: Duration = Duration::from_secs(30);\n";
+    const REPLY_MESSAGE_ID: &str = "msg_01k8zpx2scfn79y451pb1x9sfq";
+    const TOOL_CALL: &str = "tool_call";
+    const TOOL_CALL_UPDATE: &str = "tool_call_update";
+    const MESSAGE_CHUNK: &str = "agent_message_chunk";
+    const COMPLETED: &str = "completed";
+    /// Where the fixture's side question runs, so its call's location reads the same anywhere.
+    const FIXTURE_CWD: &str = "/project";
 
     fn running(summary: Option<&str>) -> AsideDelta {
         AsideDelta::Tool {
@@ -403,6 +692,10 @@ mod tests {
     }
 
     #[test_case(json!({"question": "  \n"}), EMPTY_QUESTION ; "empty")]
+    #[test_case(json!({}), EMPTY_QUESTION ; "no_question")]
+    #[test_case(json!({"question": QUESTION, "catchUp": {}}), CATCH_UP_WITH_QUESTION ; "catch_up_with_a_question")]
+    #[test_case(json!({"catchUp": {}, "clarify": {"context": FORM}}), CATCH_UP_ABOUT_A_FORM ; "catch_up_about_a_form")]
+    #[test_case(json!({"catchUp": {"focus": "x".repeat(MAX_QUESTION_BYTES + 1)}}), CATCH_UP_FOCUS_TOO_LARGE ; "catch_up_focus_too_large")]
     #[test_case(json!({"question": "x".repeat(MAX_QUESTION_BYTES + 1)}), QUESTION_TOO_LARGE ; "too_large")]
     #[test_case(json!({"question": QUESTION, "clarify": {"context": "x".repeat(MAX_QUESTION_BYTES + 1)}}), CONTEXT_TOO_LARGE ; "form_too_large")]
     #[test_case(json!({"question": QUESTION, "clarify": {"context": " \n"}}), CONTEXT_EMPTY ; "empty_form")]
@@ -442,7 +735,10 @@ mod tests {
         extend(&mut params, &extra);
         let ask: Ask = serde_json::from_value(params).unwrap();
         let new_thread = ask.new_thread;
-        match (asked(ask.question, new_thread, ask.clarify), clarifies) {
+        match (
+            asked(ask.question, new_thread, ask.clarify, ask.catch_up, &[]),
+            clarifies,
+        ) {
             (AsidePrompt::Clarify { ask, context }, Some(form)) => {
                 assert_eq!(context, form);
                 assert_eq!(ask.question.text, QUESTION);
@@ -451,6 +747,278 @@ mod tests {
             (AsidePrompt::Question(_), None) => assert!(!new_thread),
             (_, clarifies) => panic!("the wrong kind of side question for {clarifies:?}"),
         }
+    }
+
+    /// The kind of prompt `prompt` is, with the line that heads it and the text asked.
+    fn shown(prompt: AsidePrompt) -> (&'static str, String, String) {
+        let (kind, ask) = match prompt {
+            AsidePrompt::Question(ask) => (QUESTION_KIND, ask),
+            AsidePrompt::NewThread(ask) => (NEW_THREAD_KIND, ask),
+            AsidePrompt::CatchUp(ask) => (CATCH_UP_KIND, ask),
+            AsidePrompt::Clarify { ask, .. } => (CLARIFY_KIND, ask),
+        };
+        (kind, ask.header, ask.question.text)
+    }
+
+    fn catch_up(focus: &str) -> (&'static str, String, String) {
+        shown(AsidePrompt::CatchUp(AsideAsk::catch_up(focus)))
+    }
+
+    fn typed(kind: &'static str, header: &str, text: &str) -> (&'static str, String, String) {
+        (kind, header.into(), text.into())
+    }
+
+    fn custom_line() -> String {
+        format!("/{CUSTOM_COMMAND_NAME} {CUSTOM_ARGS}")
+    }
+
+    /// A catch-up asks the canned prompt whatever thread it asks in; a line naming a custom
+    /// command asks the command's text under the line, except about a form, where it is asked
+    /// as typed.
+    #[test_case(json!({"question": QUESTION}) => typed(QUESTION_KIND, QUESTION, QUESTION) ; "plain")]
+    #[test_case(json!({"catchUp": {"focus": FOCUS}}) => catch_up(FOCUS) ; "catch_up")]
+    #[test_case(json!({"catchUp": {"focus": format!(" {FOCUS}\n")}}) => catch_up(FOCUS) ; "catch_up_trims_its_focus")]
+    #[test_case(json!({"catchUp": {}, "newThread": true}) => catch_up("") ; "catch_up_in_a_new_thread")]
+    #[test_case(json!({"question": custom_line()}) => typed(QUESTION_KIND, &custom_line(), CUSTOM_RENDERED) ; "custom_command")]
+    #[test_case(json!({"question": custom_line(), "newThread": true}) => typed(NEW_THREAD_KIND, &custom_line(), CUSTOM_RENDERED) ; "custom_command_in_a_new_thread")]
+    #[test_case(json!({"question": custom_line(), "clarify": {"context": FORM}}) => typed(CLARIFY_KIND, &custom_line(), &custom_line()) ; "custom_command_about_a_form")]
+    fn an_acp_ask_asks_what_it_names(extra: Value) -> (&'static str, String, String) {
+        let mut params = json!({"sessionId": SID});
+        extend(&mut params, &extra);
+        let ask: Ask = serde_json::from_value(params).unwrap();
+        shown(asked(
+            ask.question,
+            ask.new_thread,
+            ask.clarify,
+            ask.catch_up,
+            &[custom_command()],
+        ))
+    }
+
+    #[test_case(Ok(AsideAdmission::Refused(AsideRefusal::NothingToCatchUp)), NOTHING_TO_CATCH_UP ; "nothing_to_catch_up")]
+    #[test_case(Ok(AsideAdmission::Refused(AsideRefusal::NoConversation)), NO_ASIDES ; "no_conversation")]
+    #[test_case(Ok(AsideAdmission::Busy), STILL_ANSWERING ; "busy")]
+    #[test_case(Ok(AsideAdmission::Unready), SEND_A_PROMPT_FIRST ; "unready")]
+    #[test_case(Err(ControlError::Unsupported(UnsupportedControl::AsideThreads)), NO_ASIDES ; "unsupported")]
+    fn a_question_the_owner_refuses_says_why(
+        admission: Result<AsideAdmission, ControlError>,
+        refusal: &str,
+    ) {
+        assert_eq!(json!(admitted(admission).unwrap_err())["message"], refusal);
+    }
+
+    /// A catch-up in a new thread asks the owner to drop the old thread first, which a session
+    /// without side conversations refuses as it refuses the question.
+    #[test]
+    fn a_catch_up_reaches_the_owner() {
+        assert_eq!(
+            ask(json!({"catchUp": {"focus": FOCUS}, "newThread": true}))["error"]["message"],
+            json!(NO_ASIDES)
+        );
+    }
+
+    fn aside_envelope(step: AsideStep) -> Envelope {
+        Envelope {
+            event: AgentEvent::AsideStep(step),
+            subagent: None,
+            run_id: HOST_EVENT_RUN_ID,
+            workflow: None,
+            task: None,
+        }
+    }
+
+    fn aside_step(event: AgentEvent) -> AsideStep {
+        AsideStep {
+            aside_id: RUN_ID,
+            thread_id: THREAD_ID,
+            task_id: None,
+            clarifying: false,
+            step: AsideStepKind::Event(Box::new(event)),
+        }
+    }
+
+    fn message(id: &str) -> AgentEvent {
+        AgentEvent::MessageStarted {
+            id: id.parse().unwrap(),
+            model: MODEL.into(),
+            thinking: None,
+        }
+    }
+
+    fn read_start() -> AgentEvent {
+        AgentEvent::ToolStart(Box::new(ToolStartEvent {
+            id: TOOL_CALL_ID.into(),
+            tool: Arc::from(TOOL),
+            effect: ToolEffect::ReadOnly,
+            summary: SUMMARY.into(),
+            render_header: None,
+            annotation: None,
+            input: None,
+            raw_input: Some(json!({"path": SUMMARY})),
+            output: None,
+            early: false,
+        }))
+    }
+
+    fn read_done(output: &str) -> AgentEvent {
+        AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            id: TOOL_CALL_ID.into(),
+            tool: Arc::from(TOOL),
+            output: ToolOutput::Plain(output.into()),
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            written_paths: Vec::new(),
+            remote_written_paths: false,
+            output_ref: None,
+            output_limits: None,
+            model_suffix: None,
+            model_output: None,
+            model_output_from_ref: false,
+            documents: Vec::new(),
+            accounting: ToolAccounting::default(),
+        }))
+    }
+
+    /// A short answer: a thought, a `file_read` of `read`, printed live when `live`, and the
+    /// reply in a message of its own.
+    fn answer(read: &str, live: bool) -> Vec<AgentEvent> {
+        let printed = live.then(|| AgentEvent::ToolOutput {
+            id: TOOL_CALL_ID.into(),
+            content: READ.into(),
+        });
+        [
+            message(FIXTURE_MESSAGE_ID),
+            AgentEvent::ThinkingDelta {
+                text: THOUGHT.into(),
+            },
+            read_start(),
+        ]
+        .into_iter()
+        .chain(printed)
+        .chain([
+            read_done(read),
+            message(REPLY_MESSAGE_ID),
+            AgentEvent::TextDelta {
+                text: ANSWER.into(),
+            },
+        ])
+        .collect()
+    }
+
+    /// Every frame `frames` reads up to the end of the side question.
+    async fn until_ended(frames: &Receiver<Frame>) -> Vec<Value> {
+        let mut read = Vec::new();
+        loop {
+            let frame = settled(BTW_FRAME, frames.recv_async())
+                .await
+                .unwrap()
+                .message();
+            let ended = frame["method"] == BTW_ENDED;
+            read.push(frame);
+            if ended {
+                return read;
+            }
+        }
+    }
+
+    /// A side question's run reaches every attached client as the session's own turn would:
+    /// its call as `tool_call` then `tool_call_update` with its structured fields, its output
+    /// paged on the session, and its chunks under their messages. None of it is a notice in the
+    /// session's chat.
+    #[test]
+    fn an_aside_run_reaches_every_client_as_session_updates() {
+        smol::block_on(Box::pin(async {
+            let mut test = Box::new(TestServer::with_session());
+            let (other, other_frames) = test.connect();
+            assert!(
+                test.session()
+                    .outbound
+                    .join(&test.server.connections[&other].outbound)
+                    .is_empty()
+            );
+            test.session().outbound.structured(true);
+            let (publisher, _, events) = SessionEvents::channel(Default::default());
+            EventPump {
+                events,
+                ..test.session_mut().event_pump(no_server(), None)
+            }
+            .spawn();
+            let read = READ.repeat(structured::INLINE_BYTES / READ.len() + 1);
+            let started = AsideChange::Started {
+                question: QUESTION.into(),
+            };
+            publisher
+                .send(shared(started, Some(asker())).envelope())
+                .unwrap();
+            for event in answer(&read, true) {
+                publisher.send(aside_envelope(aside_step(event))).unwrap();
+            }
+            publisher
+                .send(shared(AsideChange::Ended { end: answered() }, None).envelope())
+                .unwrap();
+            let mut handles = Vec::new();
+            for frames in [&test.frames, &other_frames] {
+                let sent = until_ended(frames).await;
+                assert!(
+                    !sent
+                        .iter()
+                        .any(|frame| frame["method"] == structured::EVENT_METHOD),
+                    "{sent:?}"
+                );
+                let steps: Vec<&Value> = sent
+                    .iter()
+                    .filter(|frame| {
+                        frame["method"] == BTW_UPDATE && frame["params"]["type"] == SESSION_STEP
+                    })
+                    .map(|frame| &frame["params"])
+                    .collect();
+                let kinds: Vec<&Value> = steps
+                    .iter()
+                    .map(|step| &step["update"]["sessionUpdate"])
+                    .collect();
+                assert_eq!(
+                    kinds,
+                    [
+                        THOUGHT_CHUNK,
+                        TOOL_CALL,
+                        TOOL_CALL_UPDATE,
+                        TOOL_CALL_UPDATE,
+                        MESSAGE_CHUNK
+                    ]
+                );
+                for step in &steps {
+                    assert_eq!(step["runId"], RUN_ID);
+                    assert_eq!(step["asideId"], RUN_ID.to_string());
+                    assert_eq!(step["threadId"], THREAD_ID);
+                    assert_eq!(step["controller"]["label"], ASKER);
+                }
+                let [thought, call, _, done, reply] = steps[..] else {
+                    unreachable!("five steps were sent")
+                };
+                assert!(
+                    thought["update"]["messageId"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with(FIXTURE_MESSAGE_ID))
+                );
+                let caudra = &call["update"]["_meta"][translate::META_NAMESPACE];
+                assert_eq!(caudra[translate::MESSAGE_ID], FIXTURE_MESSAGE_ID);
+                assert!(caudra[structured::CARD].is_object(), "{call}");
+                assert_eq!(done["update"]["status"], COMPLETED);
+                let output = &done["update"]["_meta"][translate::META_NAMESPACE]["output"];
+                assert_eq!(output["deferred"], true);
+                assert_eq!(reply["update"]["messageId"], REPLY_MESSAGE_ID);
+                handles.push(output["handle"].clone());
+            }
+            assert_eq!(handles[0], handles[1]);
+            let page: OutputRequest = serde_json::from_value(json!({
+                "sessionId": test.sid, "toolCallId": TOOL_CALL_ID, "handle": handles[0],
+                "offset": 0, "limit": structured::PAGE_BYTES,
+            }))
+            .unwrap();
+            let (_, kept) = structured::bounded(&ToolOutput::Plain(read.into())).unwrap();
+            assert_eq!(test.session().outbound.output(&page), kept);
+        }));
     }
 
     #[test]
@@ -484,25 +1052,23 @@ mod tests {
     #[test]
     fn the_payloads_match_the_web_fixtures() {
         let sid = SessionId::new(SID);
-        let ask = Ask {
+        let ask = |question: &str, clarify: Option<Clarify>, catch_up: Option<CatchUp>| Ask {
             session_id: sid.clone(),
-            question: QUESTION.into(),
+            question: question.into(),
             task_id: None,
             new_thread: false,
-            clarify: None,
+            clarify,
+            catch_up,
         };
-        let clarify = Ask {
-            session_id: sid.clone(),
-            question: QUESTION.into(),
-            task_id: None,
-            new_thread: false,
-            clarify: Some(Clarify {
-                context: FORM.into(),
-            }),
-        };
+        let clarify = Some(Clarify {
+            context: FORM.into(),
+        });
+        let catch_up = Some(CatchUp {
+            focus: FOCUS.into(),
+        });
         let updates = [
             AsideDelta::Thinking {
-                text: "Looking for the loop".into(),
+                text: THOUGHT.into(),
             },
             running(Some(SUMMARY)),
             AsideDelta::Tool {
@@ -537,13 +1103,14 @@ mod tests {
                 None,
             )
         };
+        let asked = shared(
+            AsideChange::Started {
+                question: QUESTION.into(),
+            },
+            Some(asker()),
+        );
         let shared = [
-            shared(
-                AsideChange::Started {
-                    question: QUESTION.into(),
-                },
-                Some(asker()),
-            ),
+            asked.clone(),
             shared(
                 AsideChange::Update {
                     delta: running(Some(SUMMARY)),
@@ -558,8 +1125,26 @@ mod tests {
             json!({"method": method, "params": params})
         });
 
-        chat_fixture("btw-ask", &serde_json::to_value(ask).unwrap());
-        chat_fixture("btw-clarify", &serde_json::to_value(clarify).unwrap());
+        let (outbound, _frames) = Outbound::channel();
+        let registry = ToolRegistry::default();
+        let projection = AsideProjection {
+            sid: &sid,
+            registry: &registry,
+            cwd: Path::new(FIXTURE_CWD),
+            home: None,
+            outbound: &outbound,
+        };
+        let mut stream = AsideStream::default();
+        stream.heard(&asked, projection.cwd);
+        let steps: Vec<Value> = answer(READ, false)
+            .into_iter()
+            .flat_map(|event| stream.updates(&projection, aside_step(event)))
+            .collect();
+
+        chat_fixture("btw-ask", &json!(ask(QUESTION, None, None)));
+        chat_fixture("btw-clarify", &json!(ask(QUESTION, clarify, None)));
+        chat_fixture("btw-catchup", &json!(ask("", None, catch_up)));
+        chat_fixture("btw-session", &json!(steps));
         chat_fixture(
             "btw-asked",
             &serde_json::to_value(Asked::run(RUN_ID)).unwrap(),

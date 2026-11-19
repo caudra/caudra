@@ -24,7 +24,7 @@ export interface BtwState {
   receiveBtw: (sessionId: string, action: BtwAction) => void
   /** Asks about the conversation, about task `taskId` where the session
    * lists `btw/tasks`, or about the form `about` describes where it lists `btw/clarify`. */
-  askBtw: (sessionId: string, question: string, taskId?: string, about?: string) => Promise<void>
+  askBtw: (sessionId: string, question: string, taskId?: string, about?: string, options?: { catchUp: string }) => Promise<void>
   /** Stops the side question being answered, naming its native run. */
   stopBtw: (sessionId: string) => Promise<boolean>
 }
@@ -51,14 +51,15 @@ export function createBtwSlice(): StateCreator<AppState, [], [], BtwState> {
         }
       })
     },
-    askBtw: async (sessionId, question, taskId, about) => {
+    askBtw: async (sessionId, question, taskId, about, options) => {
       const { receiveBtw, btwAsk } = get()
       const clarifying = about !== undefined
       const fresh = !clarifying && (get().btwThreads[sessionId]?.fresh ?? false)
       const key = randomId()
-      receiveBtw(sessionId, { type: "asked", key, question, taskId, clarifying })
+      receiveBtw(sessionId, { type: "asked", key, question, taskId, clarifying, catchUp: !!options })
       try {
-        const { asideId, runId } = await btwAsk(sessionId, question, fresh, taskId, about)
+        const { asideId, runId } = await btwAsk(sessionId, options ? "" : question, fresh, taskId, about,
+          options && { focus: options.catchUp || undefined })
         receiveBtw(sessionId, { type: "accepted", key, asideId, runId })
       } catch (error) {
         receiveBtw(sessionId, {

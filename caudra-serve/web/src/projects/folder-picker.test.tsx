@@ -12,6 +12,8 @@ const HOME_DIR = "/home/me"
 const CODE = "/home/me/code"
 const APP = "/home/me/code/app"
 const ELSEWHERE = "/srv/site"
+const TYPED_HOME = "~/code"
+const DOTTED = "/home/me/.local"
 const HIDDEN_KEY = "caudra-folders-hidden"
 const UNREADABLE = "/home/me/code cannot be read: Permission denied"
 const REFUSED = "/home/me is already listed"
@@ -21,6 +23,7 @@ const PICKER = '[data-testid="folder-picker"]'
 const ROW = '[data-testid="folder-row"]'
 const SHORTCUT = '[data-testid="folder-shortcut"]'
 const PICK = '[data-testid="folder-pick"]'
+const PATH_INPUT = '[data-testid="folder-path"]'
 const ALERT = `${PICKER} [role="alert"]`
 const SUBFOLDERS: Record<string, Folders["folders"]> = {
   [HOME_DIR]: [{ name: "code", repository: false }],
@@ -92,6 +95,19 @@ async function shown(store: AppStore, pick: (path: string) => Promise<string | n
 async function click(element: Element | null | undefined) {
   expect(element).toBeInstanceOf(HTMLElement)
   act(() => (element as HTMLElement).click())
+  await settle()
+}
+
+async function type(text: string) {
+  const input = document.querySelector(PATH_INPUT) as HTMLInputElement
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text)
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+}
+
+async function submit() {
+  act(() => (document.querySelector(PATH_INPUT) as HTMLInputElement).form!.requestSubmit())
   await settle()
 }
 
@@ -173,4 +189,48 @@ test.each([
   expect(pick.mock.calls).toEqual([[HOME_DIR]])
   expect(close.mock.calls.length).toBe(open ? 0 : 1)
   expect(document.querySelector(ALERT)?.textContent ?? null).toBe(refusal)
+})
+
+test("an edited path is listed first and sent as the server names it", async () => {
+  const { store, asked } = foldersStore((path) => listed(path === TYPED_HOME ? CODE : path))
+  const pick = mock(async (_path: string) => null)
+  await shown(store, pick)
+
+  await type(TYPED_HOME)
+  expect(document.querySelector(PICK)?.textContent).toBe(`${ACTION} code`)
+  await click(document.querySelector(PICK))
+
+  expect(asked.at(-1)?.path).toBe(TYPED_HOME)
+  expect(pick.mock.calls).toEqual([[CODE]])
+})
+
+test("an edited path that does not list is not sent, and the browser says why", async () => {
+  const { store } = foldersStore((path) => (path === CODE ? new Response(`${UNREADABLE}\n`, { status: FORBIDDEN }) : listed(path)))
+  const pick = mock(async (_path: string) => null)
+  const close = await shown(store, pick)
+
+  await type(CODE)
+  await click(document.querySelector(PICK))
+
+  expect(pick.mock.calls).toEqual([])
+  expect(close.mock.calls.length).toBe(0)
+  expect(document.querySelector(ALERT)?.textContent).toBe(UNREADABLE)
+})
+
+test("a path through a dot folder lists its dot folders without remembering it, and unticking hides them", async () => {
+  const { store, asked } = foldersStore()
+  await shown(store)
+  const checkbox = () => document.querySelector(`${PICKER} input[type="checkbox"]`) as HTMLInputElement
+
+  await type(DOTTED)
+  await submit()
+
+  expect(asked.at(-1)).toEqual({ path: DOTTED, hidden: "true" })
+  expect(checkbox().checked).toBe(true)
+  expect(localStorage.getItem(HIDDEN_KEY)).toBeNull()
+  await click(checkbox())
+  expect(asked.at(-1)).toEqual({ path: DOTTED, hidden: "false" })
+  expect(checkbox().checked).toBe(false)
+  await click(crumb("me"))
+  expect(asked.at(-1)).toEqual({ path: HOME_DIR, hidden: "false" })
 })

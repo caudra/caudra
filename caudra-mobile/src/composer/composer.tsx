@@ -1,12 +1,13 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
 import type { LucideIcon } from "lucide-react-native"
-import { useContext, useState } from "react"
+import { useContext, useRef, useState } from "react"
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native"
 
 import { PDF_FEATURE } from "@/acp/composer"
 import type { ChatSession } from "@/chat/types"
-import { draftRefusal, EMPTY_DRAFT, hasPrompt } from "@/composer/draft"
+import { draftRefusal, EMPTY_DRAFT, hasPrompt, type Draft } from "@/composer/draft"
 import { promptDefers } from "@/composer/lanes"
+import { chipRanges, editChipLabel, linesLabel, type ChipRange, type TextRange } from "@/composer/pastes"
 import { MENU_LABELS, NEXT_LABEL, SEND_DELIVERY, SEND_LABEL, SEND_TIPS, type SendAction } from "@/composer/send-keys"
 import { completeDraft, type Suggestion } from "@/composer/suggestions"
 import { featureNotice } from "@/connection/compatibility"
@@ -16,6 +17,8 @@ import type { ListedSession } from "@/sessions/api"
 import { controlsOf, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
 import { ClosedNote, HeldNote } from "~/composer/held-note"
 import { HeldPrompts } from "~/composer/held-prompts"
+import { holdsChip, previewLine, textChange } from "~/composer/paste-edits"
+import { PasteEditor, type PasteTarget } from "~/composer/paste-editor"
 import { PromptQueue } from "~/composer/queue"
 import { PICK_SOURCES, pickAttachment, type PickSource } from "~/composer/pick-attachment"
 import { ComposerToolbar } from "~/composer/toolbar"
@@ -60,7 +63,11 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const [cursor, setCursor] = useState<number | null>(null)
   const [selection, setSelection] = useState<{ start: number; end: number }>()
   const [reading, setReading] = useState(false)
+  const [editing, setEditing] = useState<PasteTarget | null>(null)
+  const selected = useRef<TextRange>(undefined)
+  const lost = useRef("")
   const draft = useApp((state) => state.drafts[session.id] ?? EMPTY_DRAFT)
+  const editedPaste = editing?.sessionId === session.id && holdsChip(draft, editing.chip) ? draft.pastes?.find((paste) => paste.id === editing.chip.id) : undefined
   const setDraft = useApp((state) => state.setDraft)
   const submitDraft = useApp((state) => state.submitDraft)
   const stop = useApp((state) => state.stop)
@@ -136,11 +143,14 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         editable={locked === null}
         value={draft.text}
         onChangeText={(text) => {
-          setSelection(undefined)
-          setDraft(session.id, { ...draft, text })
-          setCursor(text.length)
+          const change = textChange(draft, text, selected.current, lost.current)
+          lost.current = change.lost
+          setSelection(change.caret === null ? undefined : { start: change.caret, end: change.caret })
+          setDraft(session.id, change.draft)
+          setCursor(change.caret ?? text.length)
         }}
         onSelectionChange={({ nativeEvent: { selection } }) => {
+          selected.current = selection
           setSelection(undefined)
           setCursor(selection.start === selection.end ? selection.end : null)
         }}
@@ -148,6 +158,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         placeholder={locked ?? (defers ? DEFER_PLACEHOLDER : PROMPT_PLACEHOLDER)}
         className={`min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground ${MAX_INPUT_LINES_CLASS}`}
       />
+      <PasteChips draft={draft} disabled={locked !== null} open={(chip) => setEditing({ sessionId: session.id, chip })} />
+      {editing && editedPaste && <PasteEditor key={`${editing.sessionId}:${editing.chip.start}:${editing.chip.id}`} target={editing} paste={editedPaste} onClose={() => setEditing(null)} />}
       <View className="flex-row flex-wrap items-center gap-1">
         {locked === null && PICK_SOURCES.map((source) => (
           <IconButton key={source} icon={SOURCE_ICONS[source]} label={source} disabled={reading} onPress={() => void attach(source)} />
@@ -168,6 +180,27 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         />
       </View>
     </View>
+  )
+}
+
+/** One chip per pasted text the draft folds, each opening its editor. */
+function PasteChips({ draft, disabled, open }: { draft: Draft; disabled: boolean; open: (chip: ChipRange) => void }) {
+  const pastes = new Map(draft.pastes?.map((paste) => [paste.id, paste]))
+  const chips = chipRanges(draft).flatMap((chip) => {
+    const paste = pastes.get(chip.id)
+    return paste ? [{ chip, preview: previewLine(paste.text), lines: linesLabel(paste.text), label: editChipLabel(paste.text) }] : []
+  })
+  if (chips.length === 0) return null
+  return (
+    <ScrollView horizontal keyboardShouldPersistTaps="handled" className="grow-0">
+      {chips.map(({ chip, preview, lines, label }) => (
+        <Pressable key={chip.start} testID={`paste-chip-${chip.id}`} accessibilityRole="button" accessibilityLabel={label} disabled={disabled}
+          onPress={() => open(chip)} className="mr-2 min-h-11 max-w-64 flex-row items-center gap-2 rounded-md border border-border bg-muted px-3">
+          <Text numberOfLines={1} className="shrink font-mono text-sm text-foreground">{preview}</Text>
+          <Text className="text-xs text-muted-foreground">{lines}</Text>
+        </Pressable>
+      ))}
+    </ScrollView>
   )
 }
 

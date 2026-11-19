@@ -23,6 +23,7 @@ import {
   type Delivery
 } from "@/composer/draft"
 import { promptDefers } from "@/composer/lanes"
+import { expandedText, referencedPastes } from "@/composer/pastes"
 import { fileProvider, type FileProvider } from "@/composer/suggestions"
 import { RETURNED_SEPARATOR, withReturned, type ReturnedGuidance } from "@/composer/task-lanes"
 import { signedIn } from "@/lib/api"
@@ -56,22 +57,29 @@ const savedAttachmentSchema = z.discriminatedUnion("kind", [
   contextSchema.extend({ kind: z.literal("context") }),
   z.object({ kind: z.literal("text"), name: z.string().max(MAX_TEXT_BYTES), text: z.string().max(MAX_TEXT_BYTES), inline: z.literal(true) }),
 ])
+const savedPastesSchema = z
+  .array(z.object({ id: z.number().int().positive(), text: z.string().max(MAX_TEXT_BYTES) }))
+  .optional()
+  .catch(undefined)
+const savedEntrySchema = z.object({
+  text: z.string().max(MAX_TEXT_BYTES),
+  contexts: z.array(contextSchema).optional(),
+  attachments: z.array(savedAttachmentSchema).optional(),
+  pastes: savedPastesSchema,
+  history: z.array(z.string().max(PERSISTED_TEXT_LIMIT)).max(HISTORY_LIMIT),
+  returned: z.record(z.string(), z.array(returnedSchema)).optional()
+})
 const savedSchema = z
-  .record(
-    z.string(),
-    z.object({
-      text: z.string().max(MAX_TEXT_BYTES),
-      contexts: z.array(contextSchema).optional(),
-      attachments: z.array(savedAttachmentSchema).optional(),
-      history: z.array(z.string().max(PERSISTED_TEXT_LIMIT)).max(HISTORY_LIMIT),
-      returned: z.record(z.string(), z.array(returnedSchema)).optional()
-    }).refine((entry) => {
-      const pastes = entry.attachments?.filter((item) => item.kind === "text") ?? []
-      return pastes.length <= MAX_ATTACHMENTS && byteLength(entry.text) + pastes.reduce((sum, paste) => sum + byteLength(paste.text), 0) <= MAX_TEXT_BYTES
-    })
-  )
+  .record(z.string(), savedEntrySchema.refine(withinTextBudget))
   .refine((value) => Object.keys(value).length <= DRAFT_SESSION_LIMIT)
 type SavedDrafts = z.infer<typeof savedSchema>
+
+/** Whether the text `entry` sends, its chips expanded, keeps to the message's text limit. */
+function withinTextBudget(entry: z.infer<typeof savedEntrySchema>): boolean {
+  const inline = entry.attachments?.filter((item) => item.kind === "text") ?? []
+  const texts = [expandedText({ text: entry.text, attachments: [], pastes: entry.pastes }).text, ...inline.map((item) => item.text)]
+  return inline.length <= MAX_ATTACHMENTS && texts.reduce((sum, text) => sum + byteLength(text), 0) <= MAX_TEXT_BYTES
+}
 
 export interface ComposerState {
   drafts: Record<string, Draft>
@@ -144,20 +152,19 @@ export function createComposerSlice(
       )
       const entries: SavedDrafts = {}
       let size = 2
+      let cut = false
       for (const id of ids) {
         const draft = controlsOf(get(), id).queueEdit?.stash ?? drafts[id]
         const attachments = (draft?.attachments ?? []).flatMap((item): z.infer<typeof savedAttachmentSchema>[] =>
           item.kind === "context" ? [{ kind: "context", label: item.name, text: item.text, source: item.source }]
             : item.kind === "text" && item.inline ? [{ kind: "text", name: item.name, text: item.text, inline: true }] : []
         )
+        const pastes = draft ? referencedPastes(draft) : []
         const returned = returnedGuidance[id]
-        const entry: SavedDrafts[string] = {
-          text: draft?.text ?? "",
-          ...(attachments.length && { attachments }),
-          history: [],
-          ...(returned && { returned })
-        }
-        if (entry.text.length > MAX_TEXT_BYTES) continue
+        const plain: SavedDrafts[string] = { text: draft?.text ?? "", history: [], ...(returned && { returned }) }
+        const whole = { ...plain, ...(attachments.length && { attachments }), ...(pastes.length && { pastes }) }
+        const entry = withinTextBudget(whole) ? whole : withinTextBudget(plain) ? plain : { ...plain, text: "" }
+        if (id === sessionId) cut = entry !== whole
         let entrySize = byteLength(JSON.stringify(entry)) + byteLength(JSON.stringify(id)) + 2
         if (size + entrySize > STORAGE_LIMIT) continue
         for (const text of promptHistory[id] ?? []) {
@@ -173,7 +180,7 @@ export function createComposerSlice(
       try {
         storage.setItem(COMPOSER_STORAGE, JSON.stringify(entries))
         set({
-          draftStorageError: entries[sessionId]
+          draftStorageError: entries[sessionId] && !cut
             ? null
             : "This draft is too large to save. Keep this tab open."
         })
@@ -199,7 +206,11 @@ export function createComposerSlice(
       drafts: Object.fromEntries(
         Object.entries(saved).map(([id, entry]) => [
           id,
-          { text: entry.text, attachments: entry.attachments?.map((item) => item.kind === "context" ? contextAttachment(item) : { ...textAttachment(item.text), name: item.name, inline: true as const }) ?? (entry.contexts ?? []).map(contextAttachment) }
+          {
+            text: entry.text,
+            attachments: entry.attachments?.map((item) => item.kind === "context" ? contextAttachment(item) : { ...textAttachment(item.text), name: item.name, inline: true as const }) ?? (entry.contexts ?? []).map(contextAttachment),
+            ...(entry.pastes?.length && { pastes: entry.pastes })
+          }
         ])
       ),
       promptHistory: Object.fromEntries(Object.entries(saved).map(([id, entry]) => [id, entry.history])),
@@ -272,22 +283,23 @@ export function createComposerSlice(
           sendRefusal(state, sessionId, draft)
         )
           return false
+        const { text } = expandedText(draft)
         if (!later && promptDefers(session.turn !== null, controlsOf(state, sessionId).queue) && delivery !== "steer") {
-          const compact = draft.text.trim().split(/\s/)[0] === COMPACT_PROMPT
+          const compact = text.trim().split(/\s/)[0] === COMPACT_PROMPT
           const features = sessionFeatures(state, sessionId)
           if (compact && !(features.includes(COMPACT_FEATURE) && features.includes(QUEUE_LANES_FEATURE))) return false
           if (!state.queuePrompt(sessionId, promptBlocks(draft), delivery, draft)) return false
         } else {
           const sent =
             draft.attachments.length === 0
-              ? state.send(sessionId, draft.text, draft)
+              ? state.send(sessionId, text, draft)
               : state.sendContent(sessionId, promptLabel(draft), promptBlocks(draft), draft)
           if (!sent) return false
         }
         set({
           promptHistory: {
             ...get().promptHistory,
-            [sessionId]: remember(get().promptHistory[sessionId] ?? [], draft.text)
+            [sessionId]: remember(get().promptHistory[sessionId] ?? [], text)
           }
         })
         if (controlsOf(get(), sessionId).queueNotice !== null) get().patchControls(sessionId, { queueNotice: null })

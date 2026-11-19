@@ -3,7 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import { scopeKey } from "@/center/model"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { instanceKey, selectTarget } from "@/nodes/routing"
-import { blockersOf, covers, goneTabs, groupHolds, groupProject, inProject, placed, projectGroup, projectsApi, worktreeGroup, type Blocker, type CloneRequest, type Folders, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { blockersOf, covers, goneTabs, groupHolds, groupProject, ownedBy, placed, projectGroup, projectsApi, worktreeGroup, type Blocker, type CloneRequest, type Folders, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { linkedMachines, remoteMachines, type AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
@@ -274,7 +274,7 @@ export function createProjectsSlice(
           return refuse(row, error)
         }
         const { group } = get()
-        if (group !== null && nodeOf(group) === node && group.instance === project.instance && inProject(project, group.root)) {
+        if (group !== null && nodeOf(group) === node && group.instance === project.instance && ownedBy(project, projectsOf(get(), node) ?? [], group.root)) {
           get().pickProject(null)
         }
         await refreshProjectsOf(node)

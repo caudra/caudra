@@ -15,6 +15,7 @@ import {
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import { insecureOrigin } from "@/test/insecure"
 import { promptBlocks } from "@/composer/draft"
+import { pasteLabel, type Paste } from "@/composer/pastes"
 import {
   COMPOSER_STORAGE,
   HISTORY_LIMIT,
@@ -354,4 +355,61 @@ test("model favourites update across clients", async () => {
   expect(store.getState().modelCatalog).toEqual(starred)
   await push(MODELS_CHANGED, CATALOG)
   expect(store.getState().modelCatalog).toEqual(CATALOG)
+})
+
+const PASTE: Paste = { id: 2, text: "one\ntwo\nthree" }
+const ORPHAN: Paste = { id: 1, text: "gone\nfrom\nthe draft" }
+const CHIPPED: Draft = { text: `${FIRST} ${pasteLabel(PASTE)}`, attachments: [], pastes: [ORPHAN, PASTE] }
+const EXPANDED = `${FIRST} ${PASTE.text}`
+
+test("paste chips survive store creation without the pastes no label shows", () => {
+  const { store, saved, memory } = fixture()
+  store.getState().setDraft(SESSION, CHIPPED)
+  expect(fixture(saved).store.getState().drafts[SESSION]).toEqual({ ...CHIPPED, pastes: [PASTE] })
+  expect(memory.get(COMPOSER_STORAGE)).not.toContain("gone")
+})
+
+test.each([
+  ["missing", undefined],
+  ["not a list", "pasted"],
+  ["with a bad id", [{ id: "2", text: PASTE.text }]]
+])("pastes %s restore the draft with its labels as prose", (_, pastes) => {
+  const { saved } = fixture()
+  saved.setItem(COMPOSER_STORAGE, JSON.stringify({ [SESSION]: { text: CHIPPED.text, pastes, history: [FIRST] } }))
+  const restored = fixture(saved).store.getState()
+  expect(promptBlocks(restored.drafts[SESSION])).toEqual([{ type: "text", text: CHIPPED.text }])
+  expect(restored.promptHistory[SESSION]).toEqual([FIRST])
+})
+
+const HALF: Paste = { id: 1, text: `${"x".repeat(MAX_TEXT_BYTES / 2)}\n\n` }
+
+test.each([
+  ["once", `${FIRST} ${pasteLabel(HALF)}`, true],
+  ["as often as its chips show it", `${FIRST} ${pasteLabel(HALF)} ${pasteLabel(HALF)}`, false]
+])("a saved paste counts toward the text budget %s", (_, text, loads) => {
+  const { saved } = fixture()
+  saved.setItem(COMPOSER_STORAGE, JSON.stringify({ [SESSION]: { text, pastes: [HALF], history: [] } }))
+  expect(fixture(saved).store.getState().drafts[SESSION] !== undefined).toBe(loads)
+})
+
+test("a draft whose chips pass the text budget saves its history and its text without them, and says so", async () => {
+  const { store, saved } = fixture()
+  await store.getState().newSession("/project")
+  store.getState().submitDraft(SESSION, draft(FIRST), "queue")
+  const text = `${FOLLOWUP} ${pasteLabel(HALF)} ${pasteLabel(HALF)}`
+  store.getState().setDraft(SESSION, { text, attachments: [], pastes: [HALF] })
+
+  const restored = fixture(saved).store.getState()
+  expect([restored.drafts[SESSION], restored.promptHistory[SESSION]]).toEqual([draft(text), [FIRST]])
+  expect(store.getState().draftStorageError).not.toBeNull()
+})
+
+test("a draft with chips sends its expanded text with where each chip lies, and remembers the text", async () => {
+  const { store, prompts } = fixture()
+  await store.getState().newSession("/project")
+  expect(store.getState().submitDraft(SESSION, CHIPPED, "queue")).toBe(true)
+  await settled()
+  const pasteRanges = [{ start: FIRST.length + 1, end: EXPANDED.length }]
+  expect(prompts()[0].params.prompt).toEqual([{ type: "text", text: EXPANDED, _meta: { caudra: { pasteRanges } } }])
+  expect(store.getState().promptHistory[SESSION]).toEqual([EXPANDED])
 })

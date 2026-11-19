@@ -4,8 +4,14 @@
 use std::time::Duration;
 
 use caudra_agent::GoalVerdict;
+#[cfg(test)]
+use caudra_agent::notice::goal;
+use caudra_agent::notice::goal::stored_verdict;
+#[cfg(test)]
+pub(crate) use caudra_agent::notice::goal::{cleared_after_error_row, not_met_row};
 use caudra_storage::goal_log::{GoalEnd, GoalEvaluationOutcome, StoredGoalEvaluation};
 
+#[cfg(test)]
 use crate::components::GoalTone;
 
 pub(crate) const ACTIVE_END: &str = "active";
@@ -22,74 +28,15 @@ pub(crate) const FAILED_STATUS: &str = "failed";
 pub(crate) const SKIPPED_STATUS: &str = "skipped";
 pub(crate) const DEFERRED_STATUS: &str = "deferred";
 pub(crate) const STALE_STATUS: &str = "stale";
-const ACHIEVED_LABEL: &str = "Goal achieved";
-const NOT_ACHIEVED_LABEL: &str = "Goal could not be achieved";
 const SECONDS_PER_HOUR: u64 = 3_600;
 const SECONDS_PER_MINUTE: u64 = 60;
 const PERCENT: f64 = 100.0;
 
-/// The row an applied not-met verdict draws.
-pub(crate) fn not_met_row(evaluation: u32, reason: &str) -> String {
-    format!("Goal not yet met (#{evaluation}): {reason}")
-}
-
-/// The row a failed check draws while its goal stays active.
-pub(crate) fn evaluation_failed_row(evaluation: u32, message: &str) -> String {
-    format!("Goal evaluation #{evaluation} failed; the goal remains active: {message}")
-}
-
 /// The row a goal's end by verdict draws, and the tone it draws in.
+#[cfg(test)]
 pub(crate) fn finished_row(verdict: GoalVerdict, reason: &str) -> (GoalTone, String) {
-    let (tone, label) = match verdict {
-        GoalVerdict::Met => (GoalTone::Done, ACHIEVED_LABEL),
-        GoalVerdict::Impossible | GoalVerdict::NotMet => (GoalTone::Error, NOT_ACHIEVED_LABEL),
-    };
-    (tone, format!("{label}: {reason}"))
-}
-
-/// The row a goal the run cleared after it failed draws.
-pub(crate) fn cleared_after_error_row(condition: &str, message: &str) -> String {
-    format!("Goal cleared after an unrecoverable error: {condition} ({message})")
-}
-
-/// The transcript row a logged check drew when it was made, if any: a verdict
-/// that took effect, or a failure that stood.
-pub(crate) fn evaluation_row(evaluation: &StoredGoalEvaluation) -> Option<(GoalTone, String)> {
-    match &evaluation.outcome {
-        GoalEvaluationOutcome::Reconsidered => Some((
-            GoalTone::Notice,
-            not_met_row(evaluation.evaluation, &evaluation.reason),
-        )),
-        GoalEvaluationOutcome::Applied => match stored_verdict(evaluation)? {
-            GoalVerdict::NotMet => Some((
-                GoalTone::Notice,
-                not_met_row(evaluation.evaluation, &evaluation.reason),
-            )),
-            verdict => Some(finished_row(verdict, &evaluation.reason)),
-        },
-        GoalEvaluationOutcome::Failed {
-            message,
-            applied: true,
-        } => Some((
-            GoalTone::Error,
-            evaluation_failed_row(evaluation.evaluation, message),
-        )),
-        GoalEvaluationOutcome::Failed { applied: false, .. }
-        | GoalEvaluationOutcome::Deferred
-        | GoalEvaluationOutcome::Stale
-        | GoalEvaluationOutcome::Skipped { .. } => None,
-    }
-}
-
-/// The evaluator's own verdict as the log stores it.
-fn stored_verdict(evaluation: &StoredGoalEvaluation) -> Option<GoalVerdict> {
-    [
-        GoalVerdict::Met,
-        GoalVerdict::NotMet,
-        GoalVerdict::Impossible,
-    ]
-    .into_iter()
-    .find(|verdict| evaluation.verdict.as_deref() == Some(verdict.to_string().as_str()))
+    let (tone, text) = goal::finished_row(verdict, reason);
+    (tone.into(), text)
 }
 
 pub(crate) fn end_label(end: Option<&GoalEnd>) -> &'static str {
@@ -169,21 +116,24 @@ pub(crate) fn format_duration(duration: Duration) -> String {
 
 #[cfg(test)]
 mod tests {
+    use caudra_agent::notice::goal::stored_evaluation_notice;
     use caudra_storage::goal_log::GoalEvaluationOutcome;
     use test_case::test_case;
 
     use super::*;
+    use crate::components::{DisplayMessage, DisplayRole};
 
     const REASON: &str = "the suite still fails";
     const MESSAGE: &str = "rate limited";
     const EVALUATION: u32 = 2;
+    const SEQ: u64 = 1;
 
     fn evaluation(
         verdict: Option<GoalVerdict>,
         outcome: GoalEvaluationOutcome,
     ) -> StoredGoalEvaluation {
         StoredGoalEvaluation {
-            seq: 1,
+            seq: SEQ,
             goal: 1,
             evaluation: EVALUATION,
             started_at_ms: 0,
@@ -205,20 +155,21 @@ mod tests {
         assert_eq!(format_duration(Duration::from_secs(3_668)), "1h 1m");
     }
 
-    #[test_case(Some(GoalVerdict::NotMet), GoalEvaluationOutcome::Applied, Some((GoalTone::Notice, not_met_row(EVALUATION, REASON))) ; "not_met")]
-    #[test_case(Some(GoalVerdict::Impossible), GoalEvaluationOutcome::Reconsidered, Some((GoalTone::Notice, not_met_row(EVALUATION, REASON))) ; "reconsidered_reads_not_met")]
-    #[test_case(Some(GoalVerdict::Met), GoalEvaluationOutcome::Applied, Some(finished_row(GoalVerdict::Met, REASON)) ; "met")]
-    #[test_case(Some(GoalVerdict::Impossible), GoalEvaluationOutcome::Applied, Some(finished_row(GoalVerdict::Impossible, REASON)) ; "impossible")]
-    #[test_case(None, GoalEvaluationOutcome::Failed { message: MESSAGE.into(), applied: true }, Some((GoalTone::Error, evaluation_failed_row(EVALUATION, MESSAGE))) ; "a_failure_that_stood")]
-    #[test_case(None, GoalEvaluationOutcome::Failed { message: MESSAGE.into(), applied: false }, None ; "a_failure_that_did_not")]
-    #[test_case(Some(GoalVerdict::Met), GoalEvaluationOutcome::Stale, None ; "stale")]
-    #[test_case(Some(GoalVerdict::Met), GoalEvaluationOutcome::Deferred, None ; "deferred")]
-    #[test_case(None, GoalEvaluationOutcome::Skipped { pass_probability: 0.1 }, None ; "skipped")]
-    fn a_check_redraws_the_row_it_drew(
+    #[test_case(Some(GoalVerdict::NotMet), GoalEvaluationOutcome::Applied, GoalTone::Notice ; "not_met")]
+    #[test_case(Some(GoalVerdict::Impossible), GoalEvaluationOutcome::Reconsidered, GoalTone::Notice ; "reconsidered_reads_not_met")]
+    #[test_case(Some(GoalVerdict::Met), GoalEvaluationOutcome::Applied, GoalTone::Done ; "met")]
+    #[test_case(Some(GoalVerdict::Impossible), GoalEvaluationOutcome::Applied, GoalTone::Error ; "impossible")]
+    #[test_case(None, GoalEvaluationOutcome::Failed { message: MESSAGE.into(), applied: true }, GoalTone::Error ; "a_failure_that_stood")]
+    fn a_check_redraws_its_row_in_its_tone(
         verdict: Option<GoalVerdict>,
         outcome: GoalEvaluationOutcome,
-        row: Option<(GoalTone, String)>,
+        tone: GoalTone,
     ) {
-        assert_eq!(evaluation_row(&evaluation(verdict, outcome)), row);
+        let notice = stored_evaluation_notice(&evaluation(verdict, outcome)).unwrap();
+
+        assert_eq!(
+            DisplayMessage::notice(notice).role,
+            DisplayRole::GoalEvaluation(SEQ, tone)
+        );
     }
 }

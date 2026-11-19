@@ -1,7 +1,9 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
+import { z } from "zod"
 import { NEWER_SERVER } from "@/acp/composer"
 import type { QueuedDelivery } from "@/acp/controls"
 import { describeMarks, type Mark, type ShotElement } from "@/annotate/marks"
+import { disjoint, expandedText, foldRanges, withoutExpanded, type Paste, type TextRange } from "@/composer/pastes"
 import { within } from "@/lib/paths"
 import { randomId } from "@/lib/random-id"
 
@@ -26,6 +28,10 @@ export const MAX_CONTEXT_TOTAL_BYTES = 64 * 1024
 export const CONTEXT_TOO_LARGE = "Each quote must be 16 KiB or smaller. Select less text."
 export const CONTEXTS_TOO_LARGE = "Keep quotes under 64 KiB in total. Remove one first."
 const CONTEXT_SCHEME = "context:"
+const MAX_WIRE_OFFSET = 2 ** 32 - 1
+const wireOffset = z.number().int().nonnegative().max(MAX_WIRE_OFFSET)
+const wireRangeSchema = z.object({ start: wireOffset, end: wireOffset })
+const pasteMetaSchema = z.object({ caudra: z.object({ pasteRanges: z.array(z.unknown()) }) })
 export const WITH_MARKS = ", with marks"
 const ATTACHMENT_LABELS: Record<Attachment["kind"], string> = {
   image: "Image",
@@ -62,28 +68,38 @@ export type ImageAttachment = Extract<Attachment, { kind: "image" }>
 export interface Draft {
   text: string
   attachments: Attachment[]
+  /** What the paste chips in `text` hold, by the id their labels name. */
+  pastes?: Paste[]
 }
 export type Delivery = QueuedDelivery | "steer"
 export const EMPTY_DRAFT: Draft = { text: "", attachments: [] }
 
-/** `first`, then what `second` adds to it. */
+/** `first`, then what `second` adds to it, chips renumbered where the two would clash. */
 export function joinedDrafts(first: Draft, second: Draft): Draft {
-  return { text: [first.text, second.text].filter(Boolean).join(DRAFT_JOINER), attachments: [...first.attachments, ...second.attachments] }
+  const [kept, added] = disjoint(first, second)
+  const pastes = [...kept.pastes, ...added.pastes]
+  return {
+    text: [kept.text, added.text].filter(Boolean).join(DRAFT_JOINER),
+    attachments: [...first.attachments, ...second.attachments],
+    ...(pastes.length && { pastes })
+  }
 }
 
-/** `whole` without the `part` that `joinedDrafts` added to it: its last
- * occurrence of `part`'s text with the line break that joined it, and
- * `part`'s attachments. */
+/** `whole` without the `part` that `joinedDrafts` added to it: the last
+ * occurrence of `part`'s expanded text in `whole`'s, with the line break that
+ * joined it, and `part`'s attachments. */
 export function withoutDraft(whole: Draft, part: Draft): Draft {
   const ids = new Set(part.attachments.map((attachment) => attachment.id))
-  const attachments = whole.attachments.filter((attachment) => !ids.has(attachment.id))
-  const at = part.text ? whole.text.lastIndexOf(part.text) : -1
-  if (at < 0) return { text: whole.text, attachments }
-  const end = at + part.text.length
-  const [start, stop] = at >= DRAFT_JOINER.length && whole.text.startsWith(DRAFT_JOINER, at - DRAFT_JOINER.length)
+  const left = { ...whole, attachments: whole.attachments.filter((attachment) => !ids.has(attachment.id)) }
+  const text = expandedText(whole).text
+  const removed = expandedText(part).text
+  const at = removed ? text.lastIndexOf(removed) : -1
+  if (at < 0) return left
+  const end = at + removed.length
+  const [start, stop] = at >= DRAFT_JOINER.length && text.startsWith(DRAFT_JOINER, at - DRAFT_JOINER.length)
     ? [at - DRAFT_JOINER.length, end]
-    : [at, whole.text.startsWith(DRAFT_JOINER, end) ? end + DRAFT_JOINER.length : end]
-  return { text: whole.text.slice(0, start) + whole.text.slice(stop), attachments }
+    : [at, text.startsWith(DRAFT_JOINER, end) ? end + DRAFT_JOINER.length : end]
+  return { ...left, text: withoutExpanded(whole, start, stop) }
 }
 
 export function byteLength(text: string): number {
@@ -101,7 +117,7 @@ export function imageRefusal(file: Pick<File, "size" | "type">): string | null {
 
 export function draftRefusal(draft: Draft): string | null {
   const textBytes =
-    byteLength(draft.text) +
+    byteLength(expandedText(draft).text) +
     draft.attachments.reduce(
       (size, item) =>
         size +
@@ -141,8 +157,9 @@ export function marksText(image: ImageAttachment): string | null {
 }
 
 export function promptBlocks(draft: Draft): ContentBlock[] {
+  const { text, ranges } = expandedText(draft)
   return [
-    ...(draft.text.trim() ? [{ type: "text" as const, text: draft.text }] : []),
+    ...(text.trim() ? [{ type: "text" as const, text, ...(ranges.length && { _meta: { caudra: { pasteRanges: ranges } } }) }] : []),
     ...draft.attachments.flatMap((attachment): ContentBlock[] => {
       switch (attachment.kind) {
         case "resource":
@@ -189,7 +206,7 @@ export function unquoted(draft: Draft, contexts: readonly Context[]): ContextAtt
 
 export function promptLabel(draft: Draft): string {
   return [
-    draft.text,
+    expandedText(draft).text,
     ...draft.attachments.map(
       (item) =>
         item.kind === "text" && item.inline ? item.text : `[${ATTACHMENT_LABELS[item.kind]}: ${item.name}${item.kind === "image" && item.marks?.list.length ? WITH_MARKS : ""}]`
@@ -274,13 +291,27 @@ export function worktreeFileMention(cwd: string, root: string, path: string): At
   return path.startsWith(prefix) ? fileMention(cwd, path.slice(prefix.length)) : null
 }
 
+/** The folds a text block's `_meta.caudra.pasteRanges` names, moved by
+ * `base`. A range that is not two whole offsets within the block is dropped;
+ * `foldRanges` drops the rest that the server would. */
+function blockPasteRanges(block: Extract<ContentBlock, { type: "text" }>, base: number): TextRange[] {
+  const entries = pasteMetaSchema.safeParse(block._meta).data?.caudra.pasteRanges ?? []
+  return entries.flatMap((entry) => {
+    const range = wireRangeSchema.safeParse(entry).data
+    return range && range.end <= block.text.length ? [{ start: base + range.start, end: base + range.end }] : []
+  })
+}
+
 export function draftFromBlocks(blocks: ContentBlock[]): Draft {
-  const text: string[] = []
+  let text: string | null = null
+  const ranges: TextRange[] = []
   const attachments: Attachment[] = []
   for (const block of blocks) {
     const id = randomId()
-    if (block.type === "text") text.push(block.text)
-    else if (block.type === "image")
+    if (block.type === "text") {
+      ranges.push(...blockPasteRanges(block, text === null ? 0 : text.length + DRAFT_JOINER.length))
+      text = text === null ? block.text : `${text}${DRAFT_JOINER}${block.text}`
+    } else if (block.type === "image")
       attachments.push({
         id,
         kind: "image",
@@ -305,7 +336,7 @@ export function draftFromBlocks(blocks: ContentBlock[]): Draft {
       attachments.push({ id, kind: "resource", name, size, block })
     }
   }
-  return { text: text.join("\n"), attachments }
+  return { ...foldRanges(text ?? "", ranges), attachments }
 }
 
 function resourceName(uri: string): string {

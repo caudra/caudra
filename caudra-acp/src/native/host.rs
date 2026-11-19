@@ -31,8 +31,8 @@ use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::types::Answerer;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
-    AgentInput, AgentMode, McpCommand, PromptAdmission, QueueChangeRefusal, QueueDelivery,
-    SettingsChange,
+    AgentInput, AgentMode, InputDraft, McpCommand, PromptAdmission, QueueChangeRefusal,
+    QueueDelivery, SettingsChange,
 };
 use caudra_automation::request::{AutomationRequest, SessionSignal};
 use caudra_automation::snapshot::PauseSource;
@@ -1061,11 +1061,11 @@ impl HostRpc {
                 ..
             } => self.guidance(
                 |guidance| guidance.begin_edit(&task_id, id),
-                |text| WireOutcome::QueueDraft {
-                    draft: text.map(|text| WireDraft {
-                        text,
+                |draft| WireOutcome::QueueDraft {
+                    draft: draft.map(|draft| WireDraft {
+                        text: draft.text,
                         images: Vec::new(),
-                        paste_ranges: Vec::new(),
+                        paste_ranges: draft.paste_ranges,
                     }),
                 },
             ),
@@ -1089,7 +1089,16 @@ impl HostRpc {
                 task_id: Some(task_id),
                 ..
             } => self.guidance(
-                |guidance| guidance.finish_edit(&task_id, id, prompt.text),
+                |guidance| {
+                    guidance.finish_edit(
+                        &task_id,
+                        id,
+                        InputDraft {
+                            text: prompt.text,
+                            paste_ranges: prompt.paste_ranges,
+                        },
+                    )
+                },
                 changed,
             ),
             WireOperation::QueueFinishEdit {
@@ -1536,14 +1545,13 @@ impl HostRpc {
 
     /// `prompt` as guidance or a queued draft, resolved as a prompt is.
     async fn queued(&self, prompt: WirePrompt) -> Result<QueuedMessage, WireControlError> {
-        let paste_ranges = prompt.paste_ranges.clone();
         let input = self.input(prompt).await?;
         Ok(QueuedMessage {
             text: input.message,
             images: input.images,
             mentions: input.mentions,
             commits: input.commits,
-            paste_ranges,
+            paste_ranges: input.paste_ranges,
         })
     }
 
@@ -2136,6 +2144,7 @@ mod tests {
 
     fn input(prompt: WirePrompt) -> AgentInput {
         AgentInput {
+            paste_ranges: prompt.paste_ranges,
             message: prompt.text,
             message_id: prompt.message_id,
             mode: AgentMode::Build,
@@ -4279,7 +4288,7 @@ mod tests {
                 Self::BeginEdit => TaskAsk::BeginEdit(id),
                 Self::FinishEdit => TaskAsk::FinishEdit {
                     id,
-                    text: EDITED_GUIDANCE.into(),
+                    draft: EDITED_GUIDANCE.into(),
                 },
                 Self::CancelEdit => TaskAsk::CancelEdit(id),
                 Self::Move => TaskAsk::Move { id, up: false },

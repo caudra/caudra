@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionInfoUpdate, SessionUpdate};
 use caudra_agent::agent::estimate_message_tokens;
+use caudra_agent::notice::NoticeLogs;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::batch::child_parent;
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -38,6 +39,7 @@ use tracing::{debug, warn};
 
 use crate::errors::{internal, json_str};
 use crate::listing::rfc3339;
+use crate::notices::replayed_notices;
 use crate::turn::META_DURATION_MS;
 use crate::{SessionView, structured, translate};
 
@@ -51,10 +53,12 @@ pub(crate) struct Restored {
     pub(crate) turn_totals: HashMap<MessageId, TurnTotals>,
     /// What the decision engine decided for the main agent, oldest first.
     pub(crate) decisions: Vec<StoredEngineDecision>,
+    /// The logs whose rows draw the session's notices.
+    pub(crate) notices: NoticeLogs,
     /// Where the session worked on commissions, oldest first.
     pub(crate) spans: Vec<CommissionSpan>,
     /// The transcript items a compaction left out of `history`, which a
-    /// decision's place in the transcript counts.
+    /// decision's and a notice's place in the transcript counts.
     pub(crate) archived: usize,
     pub(crate) history: Vec<HistoryItem>,
     /// The todo list the transcript last committed, read across its
@@ -88,6 +92,7 @@ pub(crate) struct Kept<'a> {
     pub(crate) records: &'a HashMap<String, ToolCallRecord>,
     pub(crate) turn_totals: &'a HashMap<MessageId, TurnTotals>,
     pub(crate) decisions: &'a [StoredEngineDecision],
+    pub(crate) notices: &'a NoticeLogs,
     pub(crate) spans: &'a [CommissionSpan],
     pub(crate) archived: usize,
 }
@@ -99,6 +104,7 @@ impl Restored {
             records: &self.records,
             turn_totals: &self.turn_totals,
             decisions: &self.decisions,
+            notices: &self.notices,
             spans: &self.spans,
             archived: self.archived,
         }
@@ -156,21 +162,31 @@ pub(crate) fn load_history_from(
 ) -> Result<Restored, AcpError> {
     let session = open_stored_session(session_id, storage)
         .map_err(|error| stored_not_found(session_id, &error))?;
+    let (decisions, notices) = stored_logs(storage, session_id);
     restored(
         &session,
-        stored_decisions(storage, session_id),
+        decisions,
+        notices,
         stored_spans(storage, session_id),
     )
 }
 
-/// The main agent's decisions storage keeps for `session_id`.
-pub(crate) fn stored_decisions(
+/// The main agent's decisions storage keeps for `session_id`, and the logs
+/// its notices are drawn from.
+pub(crate) fn stored_logs(
     storage: &StateDir,
     session_id: SessionId,
-) -> Vec<StoredEngineDecision> {
-    let stored = SessionDatabase::open_read_only(storage)
-        .and_then(|database| database.load_engine_decisions(session_id));
-    main_decisions(stored, session_id)
+) -> (Vec<StoredEngineDecision>, NoticeLogs) {
+    match SessionDatabase::open_read_only(storage) {
+        Ok(database) => (
+            main_decisions(database.load_engine_decisions(session_id), session_id),
+            NoticeLogs::read(&database, session_id),
+        ),
+        Err(error) => (
+            main_decisions(Err(error), session_id),
+            NoticeLogs::default(),
+        ),
+    }
 }
 
 /// The commission markers storage keeps for `session_id`.
@@ -197,7 +213,7 @@ pub(crate) fn read_history_from(
     storage: &StateDir,
     session_id: SessionId,
 ) -> Result<Restored, AcpError> {
-    let (session, decisions, spans) =
+    let (session, decisions, notices, spans) =
         read_stored(storage, session_id).map_err(|error| match error {
             SessionError::Storage(StorageError::NotFound(_)) => {
                 stored_not_found(session_id, &error)
@@ -207,21 +223,24 @@ pub(crate) fn read_history_from(
     restored(
         &session,
         main_decisions(decisions, session_id),
+        notices,
         readable_spans(spans, session_id),
     )
 }
 
-/// A stored session read on a read-only connection, and the decisions kept
-/// beside it, which a restore goes on without when they cannot be read.
+/// A stored session read on a read-only connection, and the decisions and
+/// notice logs kept beside it, which a restore goes on without when they
+/// cannot be read.
 fn read_stored(
     storage: &StateDir,
     session_id: SessionId,
-) -> Result<(StoredSession, StoredDecisions, StoredSpans), SessionError> {
+) -> Result<(StoredSession, StoredDecisions, NoticeLogs, StoredSpans), SessionError> {
     let database = SessionDatabase::open_read_only(storage)?;
     let session = database.load(session_id)?;
     Ok((
         session,
         database.load_engine_decisions(session_id),
+        NoticeLogs::read(&database, session_id),
         database.load_commission_spans(session_id),
     ))
 }
@@ -245,6 +264,7 @@ fn main_decisions(stored: StoredDecisions, session_id: SessionId) -> Vec<StoredE
 pub(crate) fn restored(
     session: &StoredSession,
     decisions: Vec<StoredEngineDecision>,
+    notices: NoticeLogs,
     spans: Vec<CommissionSpan>,
 ) -> Result<Restored, AcpError> {
     let recorded = if session
@@ -270,9 +290,10 @@ pub(crate) fn restored(
                 session.tool_outputs().get(call_id).map(Arc::as_ref)
             })
         });
-    let archived = if decisions
-        .iter()
-        .any(|row| matches!(row.anchor, StoredDecisionAnchor::History(_)))
+    let archived = if !notices.is_empty()
+        || decisions
+            .iter()
+            .any(|row| matches!(row.anchor, StoredDecisionAnchor::History(_)))
     {
         transcript_history_items(session.messages(), head).map_or(0, |transcript| {
             transcript.len().saturating_sub(history.len())
@@ -286,6 +307,7 @@ pub(crate) fn restored(
         records: session.tool_records().clone(),
         turn_totals: session.turn_totals().clone(),
         decisions,
+        notices,
         spans,
         archived,
         cwd: recorded,
@@ -326,6 +348,7 @@ pub(crate) fn replay(
         Some(&MediaStore::new(storage)),
     );
     carry_decisions(&mut updates, &ends, history, kept);
+    carry_notices(&mut updates, &ends, history, kept);
     carry_commissions(&mut updates, &ends, history, kept.spans);
     structured::replay(
         &mut updates,
@@ -360,15 +383,7 @@ fn carry_decisions(
             calls.entry(call.tool_call_id.to_string()).or_insert(at);
         }
     }
-    let item_ends: Option<Vec<usize>> = translate::message_spans(history).map(|spans| {
-        spans
-            .iter()
-            .scan(0, |items, (_, len)| {
-                *items += len;
-                Some(*items)
-            })
-            .collect()
-    });
+    let item_ends = item_ends(history);
     for row in kept.decisions {
         let Some(event) = structured::stored_decision(row) else {
             continue;
@@ -379,10 +394,7 @@ fn carry_decisions(
                 .as_ref()
                 .zip(len.checked_sub(kept.archived))
                 .filter(|(item_ends, items)| item_ends.last().is_some_and(|all| items <= all))
-                .map(|(item_ends, items)| {
-                    let messages = item_ends.partition_point(|end| *end <= items);
-                    messages.checked_sub(1).map_or(0, |last| ends[last])
-                }),
+                .map(|(item_ends, items)| shown_after(item_ends, ends, items)),
         };
         let Some(shown) = shown else {
             continue;
@@ -450,6 +462,50 @@ fn call_update(calls: &HashMap<String, usize>, mut call_id: &str) -> Option<usiz
             return Some(*at);
         }
         call_id = child_parent(call_id)?;
+    }
+}
+
+/// How many transcript items `history` holds once each of its messages is,
+/// unless its items do not line up with its messages.
+fn item_ends(history: &History) -> Option<Vec<usize>> {
+    translate::message_spans(history).map(|spans| {
+        spans
+            .iter()
+            .scan(0, |items, (_, len)| {
+                *items += len;
+                Some(*items)
+            })
+            .collect()
+    })
+}
+
+/// How many updates are shown once every message within the first `items`
+/// transcript items is.
+fn shown_after(item_ends: &[usize], ends: &[usize], items: usize) -> usize {
+    let messages = item_ends.partition_point(|end| *end <= items);
+    messages.checked_sub(1).map_or(0, |last| ends[last])
+}
+
+/// Puts each notice the replay tells on the last update shown of the messages
+/// before it, or on the first update when none is: what the harness wrote
+/// into the conversation after its item, and a logged row at the item its log
+/// counted. A replay with no update to carry one tells none.
+fn carry_notices(
+    updates: &mut [SessionUpdate],
+    ends: &[usize],
+    history: &History,
+    kept: &Kept<'_>,
+) {
+    let Some(item_ends) = item_ends(history) else {
+        return;
+    };
+    for notice in replayed_notices(history.active_items(), kept.notices, kept.archived) {
+        let (before, after) = updates.split_at_mut(shown_after(&item_ends, ends, notice.position));
+        before
+            .iter_mut()
+            .rev()
+            .chain(after)
+            .any(|update| structured::carry_notice(update, &notice));
     }
 }
 
@@ -529,10 +585,11 @@ pub(crate) fn replay_stored(
     let mut restored = match read_stored(storage, session) {
         Err(SessionError::Storage(StorageError::NotFound(_))) if tab => return Ok(Vec::new()),
         stored => {
-            let (stored, decisions, spans) = stored.map_err(|error| internal(&error))?;
+            let (stored, decisions, notices, spans) = stored.map_err(|error| internal(&error))?;
             restored(
                 &stored,
                 main_decisions(decisions, session),
+                notices,
                 readable_spans(spans, session),
             )?
         }
@@ -657,14 +714,19 @@ mod tests {
     use caudra_agent::tools::{TODOWRITE_TOOL_NAME, ToolEffect};
     use caudra_agent::types::{TodoPriority, TodoStatus};
     use caudra_agent::{
-        AgentEvent, BatchToolEntry, BatchToolStatus, PatchedFile, ToolAccounting, ToolOutput,
+        AgentEvent, BatchToolEntry, BatchToolStatus, EMPTY_RESPONSE_RULE, GoalVerdict, PatchedFile,
+        ToolAccounting, ToolOutput,
     };
     use caudra_config::decisions::FeatureMode;
     use caudra_providers::{
-        ContentBlock as MsgBlock, Message, ReasoningSource, ReasoningTransport, Role,
+        ContentBlock as MsgBlock, Message, ReasoningSource, ReasoningTransport, Role, SteeringKind,
         expand_message,
     };
+    use caudra_storage::account_switches::StoredAccountSwitch;
+    use caudra_storage::auth::now_millis;
+    use caudra_storage::autopilot::StoredAutopilotEngagement;
     use caudra_storage::commission_spans::SpanKind;
+    use caudra_storage::goal_log::{GoalEvaluationOutcome, StoredGoalEvaluation};
     use caudra_storage::sessions::{SESSIONS_DB_LOCK_FILE, Session};
     use caudra_storage::tool_calls::{AbandonReason, Abandonment, Provenance};
     use caudra_storage::tool_ledger::ToolOutcome;
@@ -981,6 +1043,7 @@ mod tests {
                 records: &HashMap::new(),
                 turn_totals: &kept,
                 decisions: &[],
+                notices: &NoticeLogs::default(),
                 spans: &[],
                 archived: 0,
             },
@@ -988,7 +1051,11 @@ mod tests {
 
         let carried: Vec<_> = updates
             .iter_mut()
-            .map(|update| structured::take_carried(update).pop())
+            .map(|update| {
+                structured::take_carried(update)
+                    .pop()
+                    .map(|carried| carried.event)
+            })
             .collect();
         let totals = |prompt: MessageId, cost_usd: Option<f64>, duration_ms: Option<u64>| {
             Some(json!({
@@ -1097,6 +1164,14 @@ mod tests {
     const CALL_STARTED: &str = "tool_call";
     const CALL_UPDATED: &str = "tool_call_update";
     const REPLAYED_SESSION: &str = "replayed";
+    const SWITCHED: &str = "Switched Anthropic account personal → work: you selected work.";
+    const NOT_MET: &str = "the suite still fails";
+    const STALL_PROMPT: &str = "Your last response was empty. Continue.";
+    const FIRST_STALL: &str = "stall:1";
+    const SWITCH_SEQ: u64 = 4;
+    const ENGAGEMENT: u32 = 2;
+    const CHECK_SEQ: u64 = 7;
+    const UNSAVED_CHECK_SEQ: u64 = 8;
 
     fn decided(feature: DecisionFeature, summary: &str, anchor: NoteAnchor) -> DecisionNote {
         DecisionNote::new(
@@ -1119,6 +1194,11 @@ mod tests {
             false,
         )
         .unwrap();
+        framed(updates, structured)
+    }
+
+    /// Every line a client, `structured` or not, is replayed of `updates`.
+    fn framed(updates: Vec<SessionUpdate>, structured: bool) -> Vec<Value> {
         let (loader, frames) = Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
         loader.structured(structured);
         let mut replay = loader.reserve_load().unwrap();
@@ -1264,6 +1344,147 @@ mod tests {
             .collect();
         assert_eq!(replayed, live);
         assert_eq!(replay_lines(&storage, session.id, false), plain);
+    }
+
+    fn switch(history_len: usize, at_ms: u64) -> StoredAccountSwitch {
+        StoredAccountSwitch {
+            seq: SWITCH_SEQ,
+            at_ms,
+            history_len,
+            provider: String::new(),
+            from_account: String::new(),
+            to_account: String::new(),
+            summary: SWITCHED.into(),
+        }
+    }
+
+    fn engaged(history_len: usize, at_ms: u64) -> StoredAutopilotEngagement {
+        StoredAutopilotEngagement {
+            engagement: ENGAGEMENT,
+            engaged_at_ms: at_ms,
+            engaged_history_len: history_len,
+            goal: None,
+            owns_goal: false,
+            ended_at_ms: None,
+            ended_history_len: None,
+            end: None,
+            continuations: 0,
+            cost_usd: 0.0,
+            subscription_cost_usd: 0.0,
+            elapsed_ms: 0,
+            retries: 0,
+        }
+    }
+
+    fn not_met(seq: u64, history_len: usize, at_ms: u64) -> StoredGoalEvaluation {
+        StoredGoalEvaluation {
+            seq,
+            goal: 1,
+            evaluation: 1,
+            started_at_ms: at_ms,
+            at_ms,
+            history_len,
+            verdict: Some(GoalVerdict::NotMet.to_string()),
+            reason: NOT_MET.into(),
+            outcome: GoalEvaluationOutcome::Applied,
+            model: None,
+            usage: None,
+            cost: None,
+        }
+    }
+
+    /// A line as the update kind it sends or the id of the event it tells.
+    fn told_id(line: &Value) -> String {
+        let params = &line["params"];
+        params["update"]["sessionUpdate"]
+            .as_str()
+            .or_else(|| params["eventId"].as_str())
+            .unwrap_or_else(|| panic!("{line}"))
+            .to_owned()
+    }
+
+    /// Each notice follows the last update shown before it: an account switch, a stall prompt
+    /// the harness wrote, an engagement and a goal check where their logs counted them, and a
+    /// check logged in a run storage does not hold yet left to that run. A plain client is
+    /// replayed none.
+    #[test]
+    fn a_replay_tells_each_notice_after_the_item_it_follows() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let items = history_items(&[
+            Message::user(RESTORED_PROMPT.into()),
+            Message::steering(
+                STALL_PROMPT.into(),
+                EMPTY_RESPONSE_RULE,
+                SteeringKind::Recovery,
+            ),
+            replied(),
+            Message::user(FOLLOW_UP.into()),
+            replied(),
+        ]);
+        let stall = items[1].id;
+        let unsaved = items.len() + 1;
+        let at_ms = now_millis();
+        let logs = NoticeLogs {
+            switches: vec![switch(1, at_ms)],
+            engagements: vec![engaged(3, at_ms)],
+            evaluations: vec![
+                not_met(CHECK_SEQ, 3, at_ms + 1),
+                not_met(UNSAVED_CHECK_SEQ, unsaved, at_ms + 1),
+            ],
+            ..NoticeLogs::default()
+        };
+        let history = History::restored(items).unwrap();
+        let replay = |structured| {
+            framed(
+                replay(
+                    &ToolRegistry::default(),
+                    &history,
+                    Path::new(PROJECT),
+                    &storage,
+                    &Kept {
+                        outputs: &HashMap::new(),
+                        records: &HashMap::new(),
+                        turn_totals: &HashMap::new(),
+                        decisions: &[],
+                        notices: &logs,
+                        spans: &[],
+                        archived: 0,
+                    },
+                ),
+                structured,
+            )
+        };
+
+        let lines = replay(true);
+
+        assert_eq!(
+            lines.iter().map(told_id).collect::<Vec<_>>(),
+            [
+                USER_CHUNK.to_owned(),
+                format!("stored:account_switch:{SWITCH_SEQ}"),
+                format!("history:{stall}"),
+                AGENT_CHUNK.to_owned(),
+                format!("stored:autopilot:{ENGAGEMENT}:engaged"),
+                format!("stored:goal:{CHECK_SEQ}"),
+                USER_CHUNK.to_owned(),
+                AGENT_CHUNK.to_owned(),
+            ]
+        );
+        let stalled = &lines[2]["params"];
+        assert_eq!(
+            (
+                &stalled["runId"],
+                &stalled["event"]["slot"],
+                &stalled["event"]["observation"]
+            ),
+            (&Value::Null, &json!(FIRST_STALL), &json!(true))
+        );
+        assert!(
+            replay(false)
+                .iter()
+                .all(|line| line["method"] != structured::EVENT_METHOD)
+        );
     }
 
     #[test_case(true; "missing_local_file")]

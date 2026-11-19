@@ -2015,7 +2015,6 @@ pub enum QueueItem {
     Message {
         text: String,
         image_count: usize,
-        paste_ranges: Vec<Range<usize>>,
         input: Box<AgentInput>,
         run_id: u64,
         admission: PromptAdmission,

@@ -5,6 +5,7 @@
 //! type needs a `Wire*` mirror.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -158,6 +159,7 @@ carried!(
     u64,
     i64,
     usize,
+    Range<usize>,
     f64,
     String,
     PathBuf,

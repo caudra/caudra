@@ -1,6 +1,6 @@
 import type { StateCreator } from "zustand/vanilla"
 
-import { devicesApi, SignOutNotSaved, type Device, type DevicePairing } from "@/devices/api"
+import { devicesApi, SignOutNotSaved, type Device, type DevicePairing, type PairingOutcome } from "@/devices/api"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
@@ -16,6 +16,9 @@ export interface DevicesState {
   signOutEveryDevice: () => Promise<void>
   /** Links that sign in one more browser, once. */
   pairDevice: () => Promise<DevicePairing>
+  /** What became of a code {@link pairDevice} minted, or null once the
+   * server no longer knows it. */
+  watchPairing: (pairing: string, signal: AbortSignal) => Promise<PairingOutcome | null>
 }
 
 export function createDevicesSlice(
@@ -76,6 +79,7 @@ export function createDevicesSlice(
         ),
       signOutEveryDevice: () => signOut(api.signOutAll, true),
       pairDevice: () => api.pair(),
+      watchPairing: (pairing, signal) => api.watch(pairing, signal),
     }
   }
 }

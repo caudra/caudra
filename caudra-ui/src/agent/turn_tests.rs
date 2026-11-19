@@ -219,6 +219,7 @@ fn only_input_nobody_wrote_is_automatic(
     automatic: bool,
 ) {
     let input = AgentInput {
+        paste_ranges: Vec::new(),
         message: message.into(),
         mode: AgentMode::Build,
         plan: None,

@@ -35,6 +35,8 @@
   --dv-text: #e1e4e8;
 }
 .dv-side { min-width: 0; overflow: hidden; }
+/* The diff keeps its own scroll anchor, see anchor.ts. */
+.dv .dv-body { overflow-anchor: none; }
 .dv .dv-minimap { position: relative; flex: none; }
 .dv .cm-editor { height: auto; }
 .dv .cm-editor .cm-scroller { overflow-x: auto; overflow-y: hidden; }
@@ -74,7 +76,7 @@
   background: repeating-linear-gradient(-45deg, transparent 0 4.24px, var(--dv-gap) 4.24px 5.66px) 5px 0 / 8px 8px;
 }
 .dv .dv-hunk {
-  display: flex; align-items: center; gap: 1ch; height: 2rem; padding: 0 1ch; overflow: hidden;
+  display: flex; align-items: center; gap: 1ch; padding: 0 1ch; overflow: hidden;
   background: var(--dv-separator); color: var(--dv-number); font-family: var(--font-sans); font-size: 0.75rem;
 }
 .dv .dv-hunk-scope { font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -92,7 +94,7 @@
   .dv .dv-hunk-actions button:not(:disabled, [aria-disabled="true"]):hover { background: var(--accent); }
 }
 .dv .dv-fold {
-  display: block; width: 100%; height: 2rem; padding: 0 1ch; text-align: left; cursor: pointer;
+  display: block; width: 100%; padding: 0 1ch; text-align: left; cursor: pointer;
   background: var(--dv-separator); color: var(--dv-number); font-family: var(--font-sans); font-size: 0.75rem;
 }
 .dv .dv-fold::before { content: "▸ "; }

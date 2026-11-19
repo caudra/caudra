@@ -1,0 +1,153 @@
+[
+  {
+    "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
+    "asideId": "17",
+    "runId": 17,
+    "threadId": 3,
+    "controller": {
+      "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
+      "label": "Firefox on macOS"
+    },
+    "type": "session",
+    "update": {
+      "sessionUpdate": "agent_thought_chunk",
+      "content": {
+        "type": "text",
+        "text": "Looking for the loop"
+      },
+      "messageId": "msg_01k8zpx2scfn79y451pb1x9sfp:thought:0",
+      "_meta": {
+        "caudra": {
+          "model": "anthropic/claude-sonnet-5",
+          "thinking": null
+        }
+      }
+    }
+  },
+  {
+    "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
+    "asideId": "17",
+    "runId": 17,
+    "threadId": 3,
+    "controller": {
+      "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
+      "label": "Firefox on macOS"
+    },
+    "type": "session",
+    "update": {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "toolu_01",
+      "title": "src/retry.rs",
+      "status": "in_progress",
+      "locations": [
+        {
+          "path": "/project/src/retry.rs"
+        }
+      ],
+      "rawInput": {
+        "path": "src/retry.rs"
+      },
+      "_meta": {
+        "caudra": {
+          "toolName": "file_read",
+          "stage": null,
+          "annotation": null,
+          "card": {
+            "collapsed": true,
+            "compact": false,
+            "write": false,
+            "row": true,
+            "live": null,
+            "label": "Reading",
+            "family": "file_read",
+            "verbs": {
+              "plain": "Read",
+              "present": "Reading",
+              "past": "Read"
+            },
+            "window": false
+          },
+          "messageId": "msg_01k8zpx2scfn79y451pb1x9sfp"
+        }
+      }
+    }
+  },
+  {
+    "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
+    "asideId": "17",
+    "runId": 17,
+    "threadId": 3,
+    "controller": {
+      "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
+      "label": "Firefox on macOS"
+    },
+    "type": "session",
+    "update": {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "toolu_01",
+      "status": "completed",
+      "content": [
+        {
+          "type": "content",
+          "content": {
+            "type": "text",
+            "text": "```\nconst MAX_BACKOFF: Duration = Duration::from_secs(30);\n\n```"
+          }
+        }
+      ],
+      "rawOutput": "const MAX_BACKOFF: Duration = Duration::from_secs(30);\n",
+      "_meta": {
+        "caudra": {
+          "toolName": "file_read",
+          "output": {
+            "Plain": {
+              "text": "const MAX_BACKOFF: Duration = Duration::from_secs(30);\n"
+            }
+          },
+          "annotation": null,
+          "stage": null,
+          "card": {
+            "collapsed": true,
+            "compact": false,
+            "write": false,
+            "row": true,
+            "live": null,
+            "label": "Read",
+            "family": "file_read",
+            "verbs": {
+              "plain": "Read",
+              "present": "Reading",
+              "past": "Read"
+            },
+            "window": false
+          }
+        }
+      }
+    }
+  },
+  {
+    "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
+    "asideId": "17",
+    "runId": 17,
+    "threadId": 3,
+    "controller": {
+      "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
+      "label": "Firefox on macOS"
+    },
+    "type": "session",
+    "update": {
+      "sessionUpdate": "agent_message_chunk",
+      "content": {
+        "type": "text",
+        "text": "Thirty seconds, doubling from one."
+      },
+      "messageId": "msg_01k8zpx2scfn79y451pb1x9sfq",
+      "_meta": {
+        "caudra": {
+          "model": "anthropic/claude-sonnet-5",
+          "thinking": null
+        }
+      }
+    }
+  }
+]

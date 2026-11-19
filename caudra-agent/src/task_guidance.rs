@@ -1,5 +1,6 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::id::ControllerId;
@@ -8,8 +9,8 @@ use flume::Receiver;
 use crate::background::{GuidanceAttachments, guidance_message};
 use crate::headless::Broadcast;
 use crate::{
-    AgentEvent, AgentInput, Envelope, GuidanceOrigin, QueueChangeRefusal, QueueDelivery,
-    QueueItemId, QueueRevision, Replacement, SteeringQueue, SteeringQueueEntry,
+    AgentEvent, AgentInput, Envelope, GuidanceOrigin, InputDraft, QueueChangeRefusal,
+    QueueDelivery, QueueItemId, QueueRevision, Replacement, SteeringQueue, SteeringQueueEntry,
 };
 
 /// What becomes of a user's guidance a task never read once the task ends.
@@ -42,6 +43,7 @@ pub struct TaskGuidanceListing {
 pub struct WithdrawnGuidance {
     pub id: QueueItemId,
     pub text: String,
+    pub paste_ranges: Vec<Range<usize>>,
     pub attachments: GuidanceAttachments,
     /// The controller that sent it, present as the task ended. `None` gives it to the host's
     /// own front end.
@@ -315,6 +317,7 @@ impl TaskGuidance {
         interrupt: bool,
     ) -> Option<Replacement> {
         input.message = GuidanceOrigin::Agent.text(&input.message);
+        input.paste_ranges.clear();
         self.guide_from(task_id, GuidanceOrigin::Agent, input, interrupt, None)
     }
 
@@ -365,8 +368,12 @@ impl TaskGuidance {
         })
     }
 
-    /// Starts editing a user's waiting `id`, answering its text.
-    pub fn begin_edit(&self, task_id: &str, id: QueueItemId) -> Result<String, QueueChangeRefusal> {
+    /// Starts editing a user's waiting `id`, answering its draft.
+    pub fn begin_edit(
+        &self,
+        task_id: &str,
+        id: QueueItemId,
+    ) -> Result<InputDraft, QueueChangeRefusal> {
         self.change_item(task_id, id, None, |queue| {
             queue.begin_edit(id).ok_or(QueueChangeRefusal::BeingEdited)
         })
@@ -379,10 +386,10 @@ impl TaskGuidance {
         &self,
         task_id: &str,
         id: QueueItemId,
-        text: String,
+        draft: InputDraft,
     ) -> Result<(), QueueChangeRefusal> {
         self.change_item(task_id, id, None, |queue| {
-            applied(queue.finish_edit(id, text), QueueChangeRefusal::Gone)
+            applied(queue.finish_edit(id, draft), QueueChangeRefusal::Gone)
         })
         .map_err(GuidanceRefusal::unfenced)
     }
@@ -407,7 +414,7 @@ impl TaskGuidance {
             queue
                 .begin_edit(id)
                 .ok_or(QueueChangeRefusal::BeingEdited)?;
-            applied(queue.finish_edit(id, text), QueueChangeRefusal::Gone)
+            applied(queue.finish_edit(id, text.into()), QueueChangeRefusal::Gone)
         })
     }
 
@@ -689,6 +696,7 @@ fn withdrawn(id: QueueItemId, input: AgentInput, to: Option<ControllerId>) -> Wi
         id,
         to,
         text: input.message,
+        paste_ranges: input.paste_ranges,
         attachments: GuidanceAttachments {
             images: input.images,
             mentions: input.mentions,
@@ -776,6 +784,27 @@ mod tests {
             .guide(TASK, input(text), interrupt, None)
             .expect(NO_QUEUE_HELD)
             .id
+    }
+
+    #[test_case(true; "folded_edit")]
+    #[test_case(false; "text_only_replacement")]
+    fn guidance_edits_replace_text_and_paste_ranges(folded: bool) {
+        let (registry, _queue, _receiver) = opened(GuidanceEnd::Withdraw);
+        let mut prompt = input(FIRST);
+        prompt.paste_ranges.push(0..FIRST.len());
+        let id = registry.guide(TASK, prompt, false, None).unwrap().id;
+        let opened = registry.begin_edit(TASK, id).unwrap();
+        assert_eq!(opened.text, FIRST);
+        assert_eq!(opened.paste_ranges.first(), Some(&(0..FIRST.len())));
+        let mut edited = InputDraft::from(EDITED);
+        if folded {
+            edited.paste_ranges.push(1..EDITED.len());
+            registry.finish_edit(TASK, id, edited.clone()).unwrap();
+        } else {
+            registry.cancel_edit(TASK, id).unwrap();
+            registry.edit(TASK, id, EDITED.into(), None).unwrap();
+        }
+        assert_eq!(registry.begin_edit(TASK, id).unwrap(), edited);
     }
 
     fn waiting(entries: &[SteeringQueueEntry]) -> Vec<(QueueItemId, PromptAdmission, bool)> {

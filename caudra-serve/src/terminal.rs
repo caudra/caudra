@@ -2301,9 +2301,13 @@ impl Terminals {
 
     /// Closes every terminal started inside one of `roots`, counted where
     /// its directory is written or leads, as [`Self::claim`] counts them,
-    /// and says how many. Refused, closing none, while one is still starting
-    /// there.
-    pub(crate) fn close_inside(&self, roots: &[&FsPath]) -> Result<usize, TerminalRefusal> {
+    /// and says how many, apart from those below `except`. Refused, closing
+    /// none, while one is still starting there.
+    pub(crate) fn close_inside(
+        &self,
+        roots: &[&FsPath],
+        except: &[&FsPath],
+    ) -> Result<usize, TerminalRefusal> {
         let resolved: Vec<PathBuf> = roots.iter().map(|root| judged(root)).collect();
         let below: Vec<&FsPath> = roots
             .iter()
@@ -2315,7 +2319,9 @@ impl Terminals {
             let inside: Vec<TerminalId> = open
                 .places
                 .iter()
-                .filter(|(_, place)| place.working.below(&below).is_some())
+                .filter(|(_, place)| {
+                    place.working.below(&below).is_some() && place.working.below(except).is_none()
+                })
                 .map(|(id, _)| *id)
                 .collect();
             if let Some(starting) = inside.iter().find(|id| open.places[*id].terminal.is_none()) {

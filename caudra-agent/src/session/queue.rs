@@ -81,7 +81,6 @@ impl QueueItem {
         Self::Message {
             text: input.message.clone(),
             image_count: input.images.len(),
-            paste_ranges: Vec::new(),
             input: Box::new(input),
             run_id,
             admission,
@@ -166,7 +165,6 @@ impl QueueItem {
         match self {
             Self::Message {
                 text,
-                paste_ranges,
                 input,
                 admission,
                 displayed: false,
@@ -175,7 +173,7 @@ impl QueueItem {
             } => Some(PendingPrompt {
                 text: text.clone(),
                 images: input.images.clone(),
-                paste_ranges: paste_ranges.clone(),
+                paste_ranges: input.paste_ranges.clone(),
                 admission: *admission,
                 controller: controller.clone(),
                 mode: Some(if input.mode.is_planning() {
@@ -451,14 +449,9 @@ impl QueueControl for QueueSender {
 
     fn begin_edit(&self, id: QueueItemId) -> Option<QueueDraft> {
         self.queue.begin_edit(id, |item| match item {
-            QueueItem::Message {
-                text,
-                paste_ranges,
-                input,
-                ..
-            } => Some(QueueDraft {
+            QueueItem::Message { text, input, .. } => Some(QueueDraft {
                 text: text.clone(),
-                paste_ranges: paste_ranges.clone(),
+                paste_ranges: input.paste_ranges.clone(),
                 images: input.images.clone(),
             }),
             QueueItem::Compact { .. } => None,
@@ -470,14 +463,13 @@ impl QueueControl for QueueSender {
             if let QueueItem::Message {
                 text: display,
                 image_count,
-                paste_ranges,
                 input,
                 ..
             } = item
             {
                 display.clone_from(&message.text);
                 *image_count = message.images.len();
-                paste_ranges.clone_from(&message.paste_ranges);
+                input.paste_ranges = message.paste_ranges;
                 input.message = message.text;
                 input.images = message.images;
                 input.mentions = message.mentions;
@@ -681,7 +673,6 @@ impl QueueSender {
             if let QueueItem::Message {
                 text,
                 image_count,
-                paste_ranges,
                 input,
                 prepared,
                 ..
@@ -689,7 +680,6 @@ impl QueueSender {
             {
                 text.clone_from(&replacement.message);
                 *image_count = replacement.images.len();
-                paste_ranges.clear();
                 input.replace_content(replacement);
                 *prepared = true;
             }
@@ -1641,6 +1631,7 @@ mod tests {
 
     fn input(mode: AgentMode) -> AgentInput {
         AgentInput {
+            paste_ranges: Vec::new(),
             message: String::new(),
             mode,
             plan: None,
@@ -1661,7 +1652,6 @@ mod tests {
         QueueItem::Message {
             text: "t".into(),
             image_count: 0,
-            paste_ranges: Vec::new(),
             input: Box::new(input(mode)),
             run_id: 0,
             admission: PromptAdmission::Queue,

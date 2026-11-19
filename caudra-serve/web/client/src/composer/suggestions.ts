@@ -92,7 +92,7 @@ export function completeDraft(draft: Draft, trigger: Trigger, item: Suggestion, 
   if (trigger.kind === "mention" && item.detail === "File" && cwd) {
     const link = fileMention(cwd, item.id)
     if (!link) return { error: "Choose a file inside this session's worktree." } as const
-    const next = { text: draft.text.slice(0, trigger.start) + draft.text.slice(trigger.end), attachments: [...draft.attachments, link] }
+    const next = { ...draft, text: draft.text.slice(0, trigger.start) + draft.text.slice(trigger.end), attachments: [...draft.attachments, link] }
     const error = draftRefusal(next)
     if (error) return { error } as const
     return { draft: next, cursor: trigger.start } as const
