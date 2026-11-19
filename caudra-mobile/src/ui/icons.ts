@@ -153,6 +153,7 @@ export const icons = {
   question: MessageCircleQuestionIcon,
   subagent: BotIcon,
   shell: SquareTerminalIcon,
+  interrupted: HistoryIcon,
   todo: {
     pending: SquareIcon,
     in_progress: SquareDotIcon,

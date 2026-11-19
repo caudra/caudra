@@ -18,6 +18,7 @@ import { lockedText, unsentText } from "@/headless/composer"
 import { useSuggestions } from "@/headless/use-suggestions"
 import type { ListedSession } from "@/sessions/api"
 import { controlsOf, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
+import { InterruptedBanner } from "~/chat/interrupted-banner"
 import { ClosedNote, HeldNote } from "~/composer/held-note"
 import { HeldPrompts } from "~/composer/held-prompts"
 import { holdsChip, previewLine, textChange } from "~/composer/paste-edits"
@@ -138,6 +139,7 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
     <View testID="composer" className="gap-2 border-t border-border bg-background px-3 py-2">
       {session.readiness === "held" && session.blockedBy !== null && <HeldNote session={session} holder={session.blockedBy} />}
       {session.readiness === "closed" && session.closedFor !== null && <ClosedNote sessionId={session.id} worktree={session.closedFor} />}
+      {session.interrupted !== null && <InterruptedBanner interrupted={session.interrupted} />}
       <HeldPrompts sessionId={session.id} />
       <PromptQueue sessionId={session.id} />
       {draft.attachments.length > 0 && (
