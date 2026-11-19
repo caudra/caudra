@@ -1,13 +1,16 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
 import type { LucideIcon } from "lucide-react-native"
-import { useContext, useRef, useState, type Ref } from "react"
+import { useContext, useMemo, useRef, useState, type Ref } from "react"
 import { Pressable, ScrollView, Text, TextInput, View, type TextInputInstance } from "react-native"
 
 import { PDF_FEATURE } from "@/acp/composer"
+import { composerCommands, openSidePrompt, sidePrompt } from "@/btw/commands"
+import { BTW_STILL_ANSWERING, btwRunning, EMPTY_THREAD } from "@/btw/reducer"
+import { ASK } from "@/btw/words"
 import type { ChatSession } from "@/chat/types"
 import { draftRefusal, EMPTY_DRAFT, hasPrompt, type Draft } from "@/composer/draft"
 import { promptDefers } from "@/composer/lanes"
-import { chipRanges, editChipLabel, linesLabel, type ChipRange, type TextRange } from "@/composer/pastes"
+import { chipRanges, editChipLabel, expandedText, linesLabel, type ChipRange, type TextRange } from "@/composer/pastes"
 import { MENU_LABELS, NEXT_LABEL, SEND_DELIVERY, SEND_LABEL, SEND_TIPS, type SendAction } from "@/composer/send-keys"
 import { completeDraft, type Suggestion } from "@/composer/suggestions"
 import { featureNotice } from "@/connection/compatibility"
@@ -75,16 +78,33 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
   const defers = useApp((state) => promptDefers(running, controlsOf(state, session.id).queue))
   const locked = lockedText(session.readiness)
   const later = useApp((state) => sendsLater(state, session.id))
-  const sendable = (ready || later) && !reading && hasPrompt(draft)
-  const commands = useApp((state) => state.commands[session.id] ?? NO_COMMANDS)
+  const features = useApp((state) => sessionFeatures(state, session.id))
+  const aside = useMemo(() => sidePrompt(features, expandedText(draft).text), [features, draft])
+  const sendable = (ready || (!aside && later)) && !reading && hasPrompt(draft)
+  const listedCommands = useApp((state) => state.commands[session.id] ?? NO_COMMANDS)
+  const commands = useMemo(() => composerCommands(features, listedCommands), [features, listedCommands])
   const listed = useApp((state) => state.listed ?? NO_SESSIONS)
   const pdfNotice = useApp((state) => featureNotice(sessionFeatures(state, session.id), PDF_FEATURE, "PDF attachments"))
   const { trigger, suggestions, filesError } = useSuggestions(session, draft.text, locked ? null : cursor, commands, listed)
+
+  function openAside(prompt: NonNullable<typeof aside>) {
+    const state = store.getState()
+    if ((prompt.catchUp || prompt.text) && btwRunning(state.btwThreads[session.id] ?? EMPTY_THREAD)) {
+      state.setBtwOpen(session.id)
+      return nativeNotifier.error(BTW_STILL_ANSWERING)
+    }
+    setDraft(session.id, { ...draft, text: "", pastes: [] })
+    setCursor(null)
+    setSelection(undefined)
+    openSidePrompt(state, session.id, prompt)
+  }
 
   function choose(item: Suggestion) {
     if (!trigger) return
     const next = completeDraft(draft, trigger, item, session.cwd)
     if (!next.draft) return nativeNotifier.error(next.error)
+    const prompt = trigger.kind === "command" ? sidePrompt(features, expandedText(next.draft).text) : null
+    if (prompt && ready) return openAside(prompt)
     setDraft(session.id, next.draft)
     setCursor(null)
     setSelection({ start: next.cursor, end: next.cursor })
@@ -108,6 +128,7 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
   }
 
   function send(action: SendAction) {
+    if (aside) return ready && openAside(aside)
     const refusal = sendRefusal(store.getState(), session.id, draft)
     if (refusal) return nativeNotifier.error(refusal)
     if (!submitDraft(session.id, draft, SEND_DELIVERY[action])) nativeNotifier.error(store.getState().outboxError ?? unsentText(running, draft.text))
@@ -167,14 +188,14 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
         ))}
         <View className="flex-1" />
         {running && locked === null && <IconButton testID="stop" icon={icons.stop} label={STOP_LABEL} onPress={() => stop(session.id)} disabled={!ready} />}
-        {defers && locked === null && (
+        {defers && !aside && locked === null && (
           <ComposerButton testID="guide" icon={icons.guide} label={MENU_LABELS.guide} hint={SEND_TIPS.guide} onPress={() => send("guide")} disabled={!ready || !sendable} tone="outline" />
         )}
         <ComposerButton
           testID="send"
-          icon={defers ? icons.next : icons.send}
-          label={defers ? NEXT_LABEL : SEND_LABEL}
-          hint={defers ? SEND_TIPS.next : undefined}
+          icon={aside ? icons.question : defers ? icons.next : icons.send}
+          label={aside ? ASK : defers ? NEXT_LABEL : SEND_LABEL}
+          hint={!aside && defers ? SEND_TIPS.next : undefined}
           onPress={() => send("next")}
           disabled={!sendable}
           tone="primary"

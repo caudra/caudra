@@ -15,6 +15,7 @@ import { sessionLabel } from "@/sessions/api"
 import { sessionWritable, StoreContext, useApp, type AppState } from "@/store"
 import { AttentionSeat } from "~/asks/attention"
 import { ActivityLine } from "~/chat/activity"
+import { BtwSheet } from "~/chat/btw-sheet"
 import { ChatSheets } from "~/chat/chat-sheets"
 import { LoadFailure } from "~/chat/load-failure"
 import { MediaScopeContext, type MediaScope } from "~/chat/media"
@@ -60,6 +61,7 @@ function Conversation({ session, sheet, setSheet }: { session: ChatSession; shee
             </AttentionSeat>
             <PlanReady sessionId={session.id} onRefine={() => messageBox.current?.focus()} />
             <Composer ref={messageBox} session={session} ready={ready} />
+            <BtwSheet sessionId={session.id} ready={ready} />
             <PlanChoiceSheet sessionId={session.id} />
           </View>
           <ChatSheets sessionId={session.id} sheet={sheet} open={setSheet} close={() => setSheet(null)} />

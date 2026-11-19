@@ -2,14 +2,30 @@ import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
 
+import { BTW_FEATURE } from "@/acp/btw"
 import { BTW_CATCHUP_FEATURE, BTW_NEW_THREAD_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
-import { btwCommands, btwLine } from "@/btw/commands"
+import { btwCommands, btwLine, composerCommands, sidePrompt } from "@/btw/commands"
 
 const { availableCommands: listed }: { availableCommands: AvailableCommand[] } = JSON.parse(
   readFileSync(new URL("../../../src/chat/fixtures/acp/available-commands-custom.json", import.meta.url), "utf8")
 )
 const custom = listed.find(({ name }) => name !== "compact")!
 const commands = btwCommands([BTW_TASKS_FEATURE, BTW_NEW_THREAD_FEATURE, BTW_CATCHUP_FEATURE], listed)
+
+test("composer commands preserve listed entries without duplicating the two shortcuts", () => {
+  const btw = { name: "btw", description: "From the session" }
+  const offered = composerCommands([BTW_FEATURE, BTW_CATCHUP_FEATURE], [...listed, btw])
+  expect(offered.slice(0, -1)).toEqual([...listed, btw])
+  expect(offered.at(-1)?.name).toBe("catchup")
+})
+
+test("side prompts require the matching feature and a whole leading command", () => {
+  expect(sidePrompt([BTW_FEATURE], " /btw  first\nsecond ")).toEqual({ catchUp: false, text: "first\nsecond" })
+  expect(sidePrompt([BTW_FEATURE], "/btween")).toBeNull()
+  expect(sidePrompt([BTW_FEATURE], "try /btw")).toBeNull()
+  expect(sidePrompt([BTW_FEATURE], "/catchup")).toBeNull()
+  expect(sidePrompt([BTW_CATCHUP_FEATURE], "/catchup tools")).toEqual({ catchUp: true, text: "tools" })
+})
 
 test("only side commands and session custom commands are offered", () => {
   expect(commands.map((cmd) => cmd.name)).toEqual(["new", "catchup", custom.name])

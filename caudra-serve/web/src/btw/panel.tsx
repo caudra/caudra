@@ -4,6 +4,7 @@ import { toast } from "sonner"
 
 import { BTW_TASKS_FEATURE } from "@/acp/controls"
 import { btwCommands, btwLine, sideCommandRefusal } from "@/btw/commands"
+import { ANSWERING, ASK, NEW_THREAD, SIDE_DESCRIPTION, SIDE_PLACEHOLDER, SIDE_QUESTION } from "@/btw/words"
 import {
   BTW_STILL_ANSWERING,
   btwRunning,
@@ -46,7 +47,7 @@ function Exchange({ exchange, newThread }: { exchange: BtwExchange; newThread: b
           className="flex items-center gap-2 text-xs text-muted-foreground before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border"
           data-testid="btw-thread-break"
         >
-          New thread
+          {NEW_THREAD}
         </p>
       )}
       <p className="ml-auto w-fit max-w-[90%] rounded-lg bg-muted px-3 py-2 whitespace-pre-wrap">
@@ -76,7 +77,7 @@ function Exchange({ exchange, newThread }: { exchange: BtwExchange; newThread: b
       </TranscriptContext>
       {exchange.outcome === "pending" && rows.length === 0 && (
         <p className="text-xs text-muted-foreground" role="status">
-          Answering…
+          {ANSWERING}
         </p>
       )}
     </article>
@@ -177,8 +178,8 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
     <SidePanel
       ref={panel}
       data-testid="btw-panel"
-      title="Side question"
-      description="Answered beside the conversation, with read-only tools. It never adds to the conversation."
+      title={SIDE_QUESTION}
+      description={SIDE_DESCRIPTION}
       closeLabel="Close side question"
       onClose={close}
     >
@@ -253,8 +254,8 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
               onCompositionEnd={(event) => {
                 delete event.currentTarget.dataset.composing
               }}
-              placeholder={about === undefined ? "Ask about this conversation" : ASK_ABOUT_FORM}
-              aria-label="Side question"
+              placeholder={about === undefined ? SIDE_PLACEHOLDER : ASK_ABOUT_FORM}
+              aria-label={SIDE_QUESTION}
               {...palette.field}
               className="composer-input border-0 bg-transparent p-1 shadow-none"
               data-testid="btw-input"
@@ -276,7 +277,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
                 disabled={running || thread.exchanges.length === 0}
                 onClick={() => receiveBtw(sessionId, { type: "new-thread" })}
               >
-                New thread
+                {NEW_THREAD}
               </Button>
             )}
             {running && (
@@ -302,7 +303,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
               data-keeps-keyboard
               disabled={!ready || running || !draft.text.trim()}
             >
-              Ask
+              {ASK}
             </Button>
           </div>
         </form>

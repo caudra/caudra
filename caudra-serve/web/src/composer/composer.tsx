@@ -13,9 +13,8 @@ import { toast } from "sonner"
 
 import type { ChatSession } from "@/chat/types"
 import { PDF_FEATURE, NEWER_SERVER } from "@/acp/composer"
-import { BTW_FEATURE } from "@/acp/btw"
-import { BTW_CATCHUP_FEATURE, QUEUE_LANES_FEATURE } from "@/acp/controls"
-import { CATCHUP_COMMAND } from "@/btw/commands"
+import { QUEUE_LANES_FEATURE } from "@/acp/controls"
+import { composerCommands, openSidePrompt, sidePrompt } from "@/btw/commands"
 import { SuggestionPopup, useSuggestionKeys } from "#web/composer/suggestion-popup"
 import { MCP_RESOURCES_FEATURE } from "@/acp/mcp"
 import { Annotator } from "#web/annotate/annotator"
@@ -90,12 +89,6 @@ const QUEUE_COMMAND = "/queue"
 const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
 const NO_HISTORY: string[] = []
-const SIDE_PROMPT = /^\/(btw|catchup)(?:\s+([\s\S]*))?$/
-const BTW_COMMAND: AvailableCommand = {
-  name: "btw",
-  description: "Ask a side question that never enters the conversation",
-  input: { hint: "question" }
-}
 
 export function Composer({ session, ready }: { session: ChatSession; ready: boolean }) {
   const store = useContext(StoreContext)!
@@ -103,15 +96,10 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const setDraft = useApp((state) => state.setDraft)
   const submitDraft = useApp((state) => state.submitDraft)
   const listedCommands = useApp((state) => state.commands[session.id] ?? NO_COMMANDS)
-  const btw = useApp((state) => sessionFeatures(state, session.id).includes(BTW_FEATURE))
-  const catchUp = useApp((state) => sessionFeatures(state, session.id).includes(BTW_CATCHUP_FEATURE))
+  const sideFeatures = useApp((state) => sessionFeatures(state, session.id))
   const setBtwOpen = useApp((state) => state.setBtwOpen)
   const askBtw = useApp((state) => state.askBtw)
-  const commands = useMemo(
-    () => [...listedCommands, ...[...(btw ? [BTW_COMMAND] : []), ...(catchUp ? [CATCHUP_COMMAND] : [])]
-      .filter(({ name }) => !listedCommands.some((command) => command.name === name))],
-    [btw, catchUp, listedCommands]
-  )
+  const commands = useMemo(() => composerCommands(sideFeatures, listedCommands), [sideFeatures, listedCommands])
   const listed = useApp((state) => state.listed ?? NO_SESSIONS)
   const history = useApp((state) => state.promptHistory[session.id] ?? NO_HISTORY)
   const storageError = useApp((state) => state.draftStorageError)
@@ -324,14 +312,11 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       return
     }
     if (action === "replace" && !lanes && defers) return
-    const aside = ready && (btw || catchUp) ? SIDE_PROMPT.exec(expandedText(draft).text.trim()) : null
-    if (aside && (aside[1] === "btw" ? btw : catchUp)) {
-      const rest = aside[2]?.trim() ?? ""
+    const aside = ready ? sidePrompt(sideFeatures, expandedText(draft).text) : null
+    if (aside) {
       setDraft(session.id, { ...draft, text: "" })
       setCursor(0)
-      setBtwOpen(session.id)
-      if (aside[1] === "catchup") void askBtw(session.id, "", undefined, undefined, { catchUp: rest })
-      else if (rest) void askBtw(session.id, rest)
+      openSidePrompt({ setBtwOpen, askBtw }, session.id, aside)
       return
     }
     const refusal = sendRefusal(store.getState(), session.id, draft)
