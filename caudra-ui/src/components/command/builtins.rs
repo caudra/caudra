@@ -748,4 +748,5 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         Node::with(SANDBOX_SUBS, &[]),
     )
     .requires(&[Feature::Sandboxes]),
+    BuiltinCommand::new("/pair-phone", "Show a QR code to sign the mobile app in", LEAF),
 ];

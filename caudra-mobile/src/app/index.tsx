@@ -12,18 +12,18 @@ import { HeaderAction } from "~/workbench/header-action"
 
 export default function Home() {
   const { registry, active } = useServers()
-  const name = useStore(registry.state, (state) => state.servers.find((server) => server.id === active?.id)?.name)
+  const shown = useStore(registry.state, (state) => state.servers.find((server) => server.id === active?.id))
   if (active === null) return <Redirect href={PAIR_ROUTE} />
   return (
     <View className="flex-1 bg-background">
       <Stack.Screen
         options={{
-          title: name,
+          title: shown?.name,
           headerRight: ({ tintColor }) => <HeaderAction testID="new-session" label={NEW_SESSION} tint={tintColor} onPress={() => router.push(NEW_SESSION_ROUTE)} />,
         }}
       />
       <ServerBar />
-      <ConnectionNote connection={active} />
+      <ConnectionNote connection={active} kind={shown?.addresses.find((address) => address.url === shown.lastWorking)?.kind} />
       <SessionList connection={active} />
     </View>
   )

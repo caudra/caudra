@@ -39,10 +39,11 @@ use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
+use super::TEST_PUSH_PATH;
 use super::api::{
     FOLLOW_PATH, FOLLOWS_PATH, NEWER_FOLLOW, NOT_A_DEVICE, PUSH_DISABLED, PUSH_UNAVAILABLE,
-    PushOff, SELF_PUSH_PATH, TOO_MANY_FOLLOWS, UNKNOWN_SESSION, UNREADABLE_SUBSCRIPTION,
-    VAPID_PATH,
+    PushOff, PushStatus, SELF_PUSH_PATH, TEST_BODY, TEST_URL, TOO_MANY_FOLLOWS, TestOutcome,
+    TestReceipt, UNKNOWN_SESSION, UNREADABLE_SUBSCRIPTION, VAPID_PATH,
 };
 use super::encryption::tests::{UNCOMPRESSED_POINT, open};
 use super::encryption::{AUTH_BYTES, PUBLIC_KEY_BYTES};
@@ -316,6 +317,57 @@ fn working(status: &StatusFeed, session: SessionId, state: PaneState) {
     status.hosted(session, Activity::new(state, Vec::new(), Vec::new()));
 }
 
+#[test_case(false, StatusCode::UNAUTHORIZED; "signed_out")]
+#[test_case(true, StatusCode::CONFLICT; "not_registered")]
+fn test_push_requires_subscription(signed_in: bool, expected: StatusCode) {
+    let service = PushService::start(Vec::new());
+    let server = TestServer::start_with_access(service.access());
+    let token = signed_in.then(|| server.device_token());
+    let reply = server.send(Method::POST, TEST_PUSH_PATH, |request| match token {
+        Some(ref token) => request.bearer_auth(token),
+        None => request,
+    });
+    assert_eq!(reply.status, expected, "{}", reply.body);
+}
+
+#[test_case(StatusCode::CREATED, TestOutcome::Accepted, true; "accepted")]
+#[test_case(StatusCode::BAD_REQUEST, TestOutcome::Rejected, false; "rejected")]
+fn test_push_reports_acceptance_and_limits_repeats(
+    upstream: StatusCode,
+    outcome: TestOutcome,
+    accepted: bool,
+) {
+    let service = PushService::start(vec![upstream]);
+    let server = TestServer::start_with_access(service.access());
+    let token = server.device_token();
+    let subscriber = Subscriber::new();
+    subscribe(&server, &token, &subscriber.registration(&service.endpoint));
+    let send = || {
+        server.send(Method::POST, TEST_PUSH_PATH, |request| {
+            request.bearer_auth(&token)
+        })
+    };
+    let reply = send();
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let receipt: TestReceipt = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(receipt.status, outcome);
+    assert_eq!(receipt.last_accepted.is_some(), accepted);
+    let pushed = service.received.recv_timeout(WAIT).expect(NO_PUSH);
+    let payload = subscriber.read(&pushed);
+    assert_eq!(payload[BODY_FIELD], TEST_BODY);
+    assert_eq!(payload[URL_FIELD], TEST_URL);
+    let status = server.send(Method::GET, SELF_PUSH_PATH, |request| {
+        request.bearer_auth(&token)
+    });
+    assert_eq!(
+        serde_json::from_str::<PushStatus>(&status.body)
+            .unwrap()
+            .last_accepted,
+        receipt.last_accepted
+    );
+    assert_eq!(send().status, StatusCode::TOO_MANY_REQUESTS);
+}
+
 #[test]
 fn push_permission_ask_reaches_a_device_without_an_open_socket() {
     let service = PushService::start(Vec::new());
@@ -472,6 +524,7 @@ fn push_vapid_key_is_an_uncompressed_point() {
 
 #[test_case(Method::GET, VAPID_PATH, PushOff::Disabled ; "vapid_disabled")]
 #[test_case(Method::PUT, SELF_PUSH_PATH, PushOff::Disabled ; "subscribe_disabled")]
+#[test_case(Method::POST, TEST_PUSH_PATH, PushOff::Disabled ; "test_push_disabled")]
 #[test_case(Method::DELETE, SELF_PUSH_PATH, PushOff::Disabled ; "unsubscribe_disabled")]
 #[test_case(Method::GET, FOLLOWS_PATH, PushOff::Disabled ; "follows_disabled")]
 #[test_case(Method::PUT, FOLLOW_PATH, PushOff::Disabled ; "follow_disabled")]
@@ -629,11 +682,28 @@ fn resubscribe(server: &TestServer, device: &DeviceId, endpoint: &str) -> Subscr
     subscriber
 }
 
-struct Terminal(ListedSession);
+struct Terminal(Mutex<ListedSession>);
 
 impl TerminalSessions for Terminal {
     fn listed(&self) -> Vec<ListedSession> {
-        vec![self.0.clone()]
+        vec![
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        ]
+    }
+}
+
+/// `session`, which a terminal holds, in `state` with one shell running and
+/// `done` of its todos done.
+fn held_by_terminal(session: SessionId, state: PaneState, done: usize) -> ListedSession {
+    ListedSession {
+        id: session,
+        activity: Some(Activity {
+            todos: Some(todos(done)),
+            ..Activity::new(state, Vec::new(), running_shells(1))
+        }),
     }
 }
 
@@ -643,19 +713,15 @@ fn terminal_follow_wakes_without_an_event_stream(state: PaneState, expected: &st
     let service = PushService::start(Vec::new());
     let stored = StoredSession::<StoredMessage, Value, Value>::new(TEST_MODEL, TEST_CWD);
     let session = stored.id;
-    let feed = StatusFeed::new(Arc::new(Terminal(ListedSession {
-        id: session,
-        activity: Some(Activity {
-            todos: Some(todos(0)),
-            ..Activity::new(state, Vec::new(), running_shells(1))
-        }),
-    })));
+    let terminal = Arc::new(Terminal(Mutex::new(held_by_terminal(session, state, 0))));
+    let feed = StatusFeed::new(terminal.clone());
     let server = TestServer::start_with_access_and_status(service.access(), feed);
     SessionDatabase::open_state(&server.state_dir)
         .unwrap()
         .save(&stored, None)
         .unwrap();
     let token = server.device_token();
+    let device = DeviceId::try_from(server.device_id(&token)).unwrap();
     let subscriber = Subscriber::new();
     subscribe(
         &server,
@@ -668,8 +734,16 @@ fn terminal_follow_wakes_without_an_event_stream(state: PaneState, expected: &st
     );
     let payload = subscriber.read(&service.received.recv_timeout(WAIT).expect(NO_PUSH));
     assert_eq!(payload[STATE_FIELD], expected);
-    assert!(payload[TODOS_FIELD].is_null());
-    assert_eq!(payload[SHELLS_FIELD], 0);
+    assert_eq!(
+        payload[TODOS_FIELD],
+        serde_json::to_value(todos(0)).unwrap()
+    );
+    assert_eq!(payload[SHELLS_FIELD], 1);
+
+    let subscriber = resubscribe(&server, &device, &service.endpoint);
+    *terminal.0.lock().unwrap() = held_by_terminal(session, state, 1);
+    let next = subscriber.read(&service.received.recv_timeout(WAIT).expect(NO_PUSH));
+    assert_eq!(next[TODOS_FIELD][DONE_FIELD], 1);
 }
 
 #[test]

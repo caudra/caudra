@@ -2067,10 +2067,16 @@ impl App {
     }
 
     pub(crate) fn set_link_status(&mut self, status: Option<LinkStatus>) {
-        if status.is_none() {
+        if status.is_none() && !self.link_modal.showing_phone() {
             self.link_modal.close();
         }
         self.status_bar.set_link(status);
+    }
+
+    pub(crate) fn finish_phone_pairing(&mut self, code: Option<String>) {
+        if self.link_modal.showing_phone() {
+            self.link_modal.phone(code);
+        }
     }
 
     pub(crate) fn open_link_modal(&mut self) {
@@ -6762,6 +6768,10 @@ impl App {
             return vec![];
         }
         match cmd.name.as_str() {
+            "/pair-phone" => {
+                self.link_modal.load_phone();
+                vec![Action::PairPhone]
+            }
             "/link" => match LinkCommand::parse(&cmd.args) {
                 Ok(Some(command)) => vec![Action::Link(command)],
                 Ok(None) => {

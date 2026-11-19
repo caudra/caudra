@@ -69,6 +69,9 @@ impl LinkCommand {
 }
 
 pub trait LinkControl: Send + Sync {
+    fn phone_qr(&self) -> Option<String> {
+        None
+    }
     fn status(&self) -> LinkStatus;
     fn set_enabled(&self, enabled: bool) -> Result<(), String>;
     fn set_paused(&self, paused: bool) -> Result<(), String>;
@@ -166,6 +169,7 @@ impl LinkedTabs {
 type TabAnswer = Sender<Result<SessionId, NewSessionError>>;
 
 pub(super) enum TabRequest {
+    PhoneCode(SessionId, Option<String>),
     LinkChanged,
     LinkResult(SessionId, Result<String, String>),
     PrivacyResult(SessionId, bool, Result<(), String>),
@@ -345,6 +349,22 @@ impl SessionRuntime {
 }
 
 impl EventLoop<'_> {
+    pub(super) fn pair_phone(&mut self, index: usize) {
+        let Some((control, sender)) = self
+            .linked
+            .as_ref()
+            .and_then(|linked| Some((linked.control.clone()?, linked.sender.clone())))
+        else {
+            self.sessions[index].app.finish_phone_pairing(None);
+            return;
+        };
+        let id = self.sessions[index].id();
+        smol::spawn(async move {
+            let code = smol::unblock(move || control.phone_qr()).await;
+            let _ = sender.send(TabRequest::PhoneCode(id, code));
+        })
+        .detach();
+    }
     pub(super) fn sync_linked_tabs(&mut self) {
         for runtime in &mut self.sessions {
             runtime.sync_link(self.linked.as_ref());
@@ -420,6 +440,11 @@ impl EventLoop<'_> {
 
     pub(super) fn open_linked_tab(&mut self, request: TabRequest) {
         match request {
+            TabRequest::PhoneCode(id, code) => {
+                if let Some(runtime) = self.sessions.iter_mut().find(|runtime| runtime.id() == id) {
+                    runtime.app.finish_phone_pairing(code);
+                }
+            }
             TabRequest::LinkChanged => self.refresh_link_status(),
             TabRequest::LinkResult(id, result) => {
                 if let Some(index) = self.sessions.iter().position(|runtime| runtime.id() == id) {

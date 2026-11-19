@@ -23,6 +23,7 @@ use url::Host;
 
 use crate::acp_socket::single;
 use crate::connect::{CONNECT_INTERFACE, ConnectLink, HTTPS_SCHEME};
+use crate::device_proof::refuse_pairing;
 use crate::devices::{DeviceId, Devices, UnsavedSignOut};
 use crate::instance::{HTTP_SCHEME, ServerUrl};
 use crate::interfaces::{PairChoice, PairInterface};
@@ -31,7 +32,7 @@ use crate::routes::AppState;
 use crate::terminal::TerminalId;
 use crate::{Ingress, ServeError};
 
-const UNAUTHORIZED: &str = "Unauthorized: open the link `caudra serve` or `caudra serve pair` prints, or send the secret in serve.json as a bearer token\n";
+pub(crate) const UNAUTHORIZED: &str = "Unauthorized: open the link `caudra serve` or `caudra serve pair` prints, or send the secret in serve.json as a bearer token\n";
 const LOGIN_REFUSED: &str = "This sign-in link was used already or has expired. Run `caudra serve`, or `caudra serve pair` for another device, for a fresh one.\n";
 const CLI_ONLY: &str = "Only the command line may do this, with the secret in serve.json\n";
 pub(crate) const TOO_MANY_SIGN_INS: &str =
@@ -301,11 +302,15 @@ pub(crate) enum LoginRefusal {
     NoRandom,
     NotSaved,
     TooMany,
+    /// The device asked for a pairing, and the server has no pairing key to
+    /// give it with its token, for the reason this names.
+    PairingUnavailable(String),
 }
 
 impl IntoResponse for LoginRefusal {
     fn into_response(self) -> Response {
         match self {
+            Self::PairingUnavailable(message) => return refuse_pairing(message),
             Self::Unknown => (StatusCode::UNAUTHORIZED, LOGIN_REFUSED),
             Self::TooMany => (StatusCode::TOO_MANY_REQUESTS, TOO_MANY_SIGN_INS),
             Self::NoRandom => (StatusCode::INTERNAL_SERVER_ERROR, NO_RANDOM),
@@ -380,7 +385,7 @@ impl Auth {
         code: &str,
         label: String,
         now: Instant,
-    ) -> Result<DeviceToken, LoginRefusal> {
+    ) -> Result<(DeviceToken, DeviceId), LoginRefusal> {
         let (minter, signed_out_all) = {
             let mut sign_in = self.sign_in();
             let Some(minter) = sign_in.login_codes.redeem(code, now) else {
@@ -412,7 +417,7 @@ impl Auth {
             )
             .map_err(refusal)?
         {
-            Some(_) => Ok(DeviceToken(token)),
+            Some(device) => Ok((DeviceToken(token), device)),
             None => {
                 tracing::debug!("refused a login code whose browser was signed out");
                 Err(LoginRefusal::Unknown)
@@ -653,20 +658,26 @@ fn bearer_tokens(headers: &HeaderMap) -> impl Iterator<Item = &str> {
 /// tunnel such as `ssh -L` that forwards from another one.
 pub(crate) struct Hosts {
     addresses: Vec<IpAddr>,
+    configured: Vec<IpAddr>,
     names: Vec<String>,
 }
 
 impl Hosts {
-    pub(crate) fn new(mut addresses: Vec<IpAddr>, allowed: &[Host<String>]) -> Self {
+    pub(crate) fn new(addresses: Vec<IpAddr>, allowed: &[Host<String>]) -> Self {
         let mut names = Vec::new();
+        let mut configured = Vec::new();
         for host in allowed {
             match host {
                 Host::Domain(name) => names.push(name.clone()),
-                Host::Ipv4(ip) => addresses.push((*ip).into()),
-                Host::Ipv6(ip) => addresses.push((*ip).into()),
+                Host::Ipv4(ip) => configured.push((*ip).into()),
+                Host::Ipv6(ip) => configured.push(IpAddr::from(*ip).to_canonical()),
             }
         }
-        Self { addresses, names }
+        Self {
+            addresses,
+            configured,
+            names,
+        }
     }
 
     fn admits(&self, host: &str) -> bool {
@@ -684,13 +695,7 @@ impl Hosts {
                 let (name, port) = host.split_at(host.find(':').unwrap_or(host.len()));
                 let admitted = match name.parse::<Ipv4Addr>() {
                     Ok(ip) => self.admits_address(ip.into()),
-                    Err(_) => {
-                        name.eq_ignore_ascii_case(LOCALHOST)
-                            || self
-                                .names
-                                .iter()
-                                .any(|known| known.eq_ignore_ascii_case(name))
-                    }
+                    Err(_) => self.admits_name(name),
                 };
                 (admitted, port)
             }
@@ -704,7 +709,24 @@ impl Hosts {
     }
 
     fn admits_address(&self, ip: IpAddr) -> bool {
-        ip.is_loopback() || self.addresses.contains(&ip)
+        ip.is_loopback() || self.addresses.contains(&ip) || self.configures_address(ip)
+    }
+
+    fn admits_name(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case(LOCALHOST) || self.configures_name(name)
+    }
+
+    /// Whether `[serve] allowed_hosts` lists the IP address `ip`, as against
+    /// one the server found on its own interfaces.
+    pub(crate) fn configures_address(&self, ip: IpAddr) -> bool {
+        self.configured.contains(&ip.to_canonical())
+    }
+
+    /// Whether `[serve] allowed_hosts` lists the DNS name `name`.
+    pub(crate) fn configures_name(&self, name: &str) -> bool {
+        self.names
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name))
     }
 }
 
@@ -913,6 +935,7 @@ pub(crate) mod tests {
     use crate::acp_socket::TICKET_PATH;
     use crate::addresses::ADDRESSES_PATH;
     use crate::connect::{CONNECT_DISABLE_PATH, CONNECT_PATH};
+    use crate::device_proof::{CHALLENGE_PATH, PAIRING_PATH};
     use crate::devices::{DEVICE_PATH, DEVICES_PATH, SIGN_OUT_NOT_SAVED, SIGN_OUT_UNTIL_RESTART};
     use crate::docs::{DOCS_PATH, DOCS_SEARCH_PATH};
     use crate::events::EVENTS_PATH;
@@ -932,7 +955,7 @@ pub(crate) mod tests {
     use crate::projects::{
         self, PROJECT_PATH, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH,
     };
-    use crate::push::{FOLLOW_PATH, FOLLOWS_PATH, SELF_PUSH_PATH, VAPID_PATH};
+    use crate::push::{FOLLOW_PATH, FOLLOWS_PATH, SELF_PUSH_PATH, TEST_PUSH_PATH, VAPID_PATH};
     use crate::remote_media::{MEDIA_PATH, TICKETS_PATH};
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
     use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
@@ -977,13 +1000,15 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 68] = [
+    const HUB_ROUTES: [(Method, &str); 71] = [
         (Method::GET, ACCOUNTS_PATH),
         (Method::POST, ACCOUNTS_REFRESH_PATH),
         (Method::GET, ADDRESSES_PATH),
         (Method::GET, VAPID_PATH),
         (Method::PUT, SELF_PUSH_PATH),
         (Method::DELETE, SELF_PUSH_PATH),
+        (Method::GET, SELF_PUSH_PATH),
+        (Method::POST, TEST_PUSH_PATH),
         (Method::GET, FOLLOWS_PATH),
         (Method::PUT, FOLLOW_PATH),
         (Method::DELETE, FOLLOW_PATH),
@@ -1046,6 +1071,7 @@ pub(crate) mod tests {
         (Method::POST, REPOSITORIES_PATH),
         (Method::GET, OWNERS_PATH),
         (Method::POST, TICKETS_PATH),
+        (Method::GET, PAIRING_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
     const NODE_ROUTES: [(Method, &str); 25] = [
@@ -1087,12 +1113,13 @@ pub(crate) mod tests {
         [own_acp_path(), self_path(TERMINAL_CONNECT_PATH)]
     }
 
-    /// The routes outside `/api`'s credential: the page, the login, remote
-    /// media by ticket, and the sockets.
+    /// The routes outside `/api`'s credential: the page, the login, the
+    /// device challenge, remote media by ticket, and the sockets.
     fn open_routes() -> impl Iterator<Item = (Method, String)> {
         [
             (Method::GET, PAGE_PATH),
             (Method::POST, LOGIN_PATH),
+            (Method::POST, CHALLENGE_PATH),
             (Method::GET, MEDIA_PATH),
         ]
         .map(|(method, path)| (method, path.to_owned()))
@@ -1150,7 +1177,7 @@ pub(crate) mod tests {
     /// A browser signed in to `auth`, as the device it became.
     pub(crate) fn signed_in(auth: &Auth, now: Instant) -> Principal {
         let code = auth.mint_login_code(now).unwrap();
-        let token = auth.redeem(&code.0, LABEL.to_owned(), now).unwrap();
+        let (token, _) = auth.redeem(&code.0, LABEL.to_owned(), now).unwrap();
         Principal::Device(
             auth.devices()
                 .admit_saving_later(fingerprint(&token.0), Timestamp::now())

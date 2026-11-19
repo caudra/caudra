@@ -20,7 +20,7 @@ use super::{
 };
 use crate::client::Client;
 use crate::instance::{REQUEST_TIMEOUT, Running};
-use crate::{ServeError, qr};
+use crate::{ServeError, ServeRecord, qr};
 
 const SIGN_IN_LINE: &str =
     "Open this link on another device to sign it in, once, within 5 minutes:";
@@ -47,6 +47,21 @@ const FLOODED_LOG: &str = "Warning: someone may be flooding the log for this dev
 const CHECKED_AT: &str = "Certificate Transparency: checked at";
 const TRANSPARENCY_UNKNOWN: &str = "Certificate Transparency: unknown. The last check failed:";
 const LAST_CHECK: &str = "The last full check succeeded at";
+
+impl ServeRecord {
+    pub fn connect_ready(&self) -> Result<bool, ServeError> {
+        let status = Client::new()?.connect(self, Method::GET, CONNECT_PATH, REQUEST_TIMEOUT)?;
+        Ok(phone_ready(&status, super::now()))
+    }
+}
+
+fn phone_ready(status: &ConnectStatus, now: u64) -> bool {
+    status.state == ConnectState::Online
+        && status.host.is_some()
+        && status
+            .certificate_valid_until
+            .is_some_and(|until| now < until)
+}
 
 /// Turns connect on in the running server, and answers its status, a link
 /// that signs a browser in once the browser address has its certificate,
@@ -512,8 +527,8 @@ mod tests {
         FLOODED_LOG, FOREIGN_CERTIFICATE, FORGOTTEN_LINE, KNOWN_NETWORKS, MORE_FOREIGN,
         MOVE_CONSEQUENCES, NO_REGISTRATION_LINE, RETIRING_LINE, ROTATED_LINE,
         ROTATION_PENDING_LABEL, RelayNetwork, TRANSPARENCY_UNKNOWN, TRUST_MODEL, TRUST_MODEL_URL,
-        TransparencyStatus, connect_forget, connect_location_change, label_pending_line, refused,
-        rotation_lines, status_lines, transparency_lines,
+        TransparencyStatus, connect_forget, connect_location_change, label_pending_line,
+        phone_ready, refused, rotation_lines, status_lines, transparency_lines,
     };
     use crate::ServeError;
     use crate::connect::store::{PendingRegistration, Store, StoredDevice, private_state};
@@ -724,6 +739,17 @@ mod tests {
             assert!(message.contains(HOSTED_LOCATIONS[0].relay.as_ref()));
             assert!(message.contains(MOVE_CONSEQUENCES));
         }
+    }
+
+    #[test_case(ConnectState::Registering, Some(VALID_UNTIL), false; "registering")]
+    #[test_case(ConnectState::Connecting, Some(VALID_UNTIL), false; "connecting")]
+    #[test_case(ConnectState::Online, None, false; "certificate_pending")]
+    #[test_case(ConnectState::Online, Some(VALID_UNTIL), true; "online_with_certificate")]
+    fn connect_phone_readiness(state: ConnectState, until: Option<u64>, expected: bool) {
+        assert_eq!(
+            phone_ready(&status(state, until), VALID_UNTIL - 1),
+            expected
+        );
     }
 
     fn status(state: ConnectState, until: Option<u64>) -> ConnectStatus {

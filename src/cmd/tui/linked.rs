@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use caudra_acp::native::{self, OperationIds};
 use caudra_acp::{AcpHost, AcpParams, TabParams};
@@ -8,8 +9,9 @@ use caudra_agent::worktree::Backend;
 use caudra_config::{Config, Feature, FeatureDisabled};
 use caudra_providers::{Model, Timeouts};
 use caudra_serve::{
-    AcpConnector, HostSessions, LinkPhase, LinkStore, LinkedControl, LinkedProcess, LiveNodePolicy,
-    NodeError, NodeParts, NodePolicy, Projects, Roots, StatusFeed, move_to_server,
+    AcpConnector, HostSessions, Instance, LinkPhase, LinkStore, LinkedControl, LinkedProcess,
+    LiveNodePolicy, NodeError, NodeParts, NodePolicy, Projects, Roots, StatusFeed, move_to_server,
+    pairing_qr,
 };
 use caudra_storage::id::ControllerId;
 use caudra_storage::{StateDir, paths};
@@ -26,6 +28,7 @@ use crate::cmd::serve::{PeerTerminals, SharedHost, told_to};
 const NATIVE_ONLY: &str = "This TUI serves only its open tabs";
 const LINKING_UNAVAILABLE: &str = "TUI linking is unavailable";
 const CONTROLLER_LABEL: &str = "TUI";
+const PAIR_WAIT: Duration = Duration::from_secs(5);
 
 /// What `/reload` keeps of a process's links: their switches, whether a
 /// client ever connected, and the controller its remote tabs attach as.
@@ -293,6 +296,12 @@ struct Controls {
 }
 
 impl LinkControl for Controls {
+    fn phone_qr(&self) -> Option<String> {
+        let storage = StateDir::resolve().ok()?;
+        let server = Instance::pairing(&storage, PAIR_WAIT).ok()??;
+        let link = server.pair_links.iter().find(|link| !link.is_loopback())?;
+        pairing_qr(&link.url)
+    }
     fn status(&self) -> LinkStatus {
         let status = self.control.status();
         let snapshot = self.control.policy();

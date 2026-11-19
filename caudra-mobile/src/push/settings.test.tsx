@@ -3,6 +3,8 @@ import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { createStore } from "zustand/vanilla"
 
 import type { TokenStorage } from "@/store"
+import type { Send } from "@/lib/api"
+import { PUSH_PATH, TEST_PUSH_PATH } from "~/push/registration"
 import SettingsScreen from "~/app/settings"
 import { createPushManager, PushProvider } from "~/push/provider"
 import type { Registry, RegistryState } from "~/servers/registry"
@@ -10,6 +12,7 @@ import { applePush } from "../../modules/push"
 
 const SERVER = "server-1"
 const OPEN_SETTINGS = "Open iOS Settings"
+const ACCEPTED_AT = "2026-11-18T10:00:00Z"
 
 jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, router: { push: jest.fn() }, useRootNavigationState: () => undefined }))
 jest.mock("../../modules/push", () => ({
@@ -22,7 +25,8 @@ jest.mock("../../modules/push", () => ({
     takeOpenedNotification: () => null,
   },
 }))
-jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: mockRegistry, signOut: jest.fn() }) }))
+const mockStore = createStore(() => ({ connection: "online" }))
+jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: mockRegistry, connectionFor: () => ({store: mockStore}), signOut: jest.fn() }) }))
 
 function memoryStorage(): TokenStorage {
   const items = new Map<string, string>([["caudra.push.enabled", "false"]])
@@ -42,9 +46,10 @@ const mockRegistry: Registry = {
 
 const notificationsAllowed = jest.mocked(applePush!.notificationsAllowed)
 const testNotification = jest.mocked(applePush!.testNotification)
+const send = jest.fn<Send>()
 
 async function renderSettings() {
-  const manager = createPushManager(mockRegistry, () => undefined)
+  const manager = createPushManager(mockRegistry, () => send)
   await render(
     <PushProvider manager={manager} registry={mockRegistry} show={() => undefined}>
       <SettingsScreen />
@@ -56,8 +61,10 @@ async function renderSettings() {
 }
 
 beforeEach(() => {
+  mockStore.setState({ connection: "online" })
   notificationsAllowed.mockReset().mockResolvedValue(false)
   testNotification.mockClear()
+  send.mockReset().mockResolvedValue(Response.json({ last_accepted: null }))
 })
 
 test("iOS settings have no push service to choose, and link to iOS Settings while notifications are blocked", async () => {
@@ -67,10 +74,26 @@ test("iOS settings have no push service to choose, and link to iOS Settings whil
   expect(screen.getByTestId(`push-enabled-${SERVER}`)).toBeEnabled()
 })
 
-test("the iOS test notification goes through the APNs module", async () => {
+test("the checklist follows the connection after the server goes offline", async () => {
+  await renderSettings()
+  expect(screen.getByText("Server reached: Yes")).toBeTruthy()
+  await act(() => mockStore.setState({ connection: "unreachable" }))
+  expect(screen.getByText("Server reached: Not yet")).toBeTruthy()
+})
+
+test("a server test records push service acceptance and does not post a local notification", async () => {
+  storage.setItem("caudra.push.enabled", "true")
+  let last: string | null = null
+  send.mockImplementation(async (path) => {
+    if (path === TEST_PUSH_PATH) last = ACCEPTED_AT
+    return Response.json({ status: "accepted", last_accepted: last })
+  })
   notificationsAllowed.mockResolvedValue(true)
   await renderSettings()
   expect(screen.queryByTestId("push-open-settings")).toBeNull()
-  await fireEvent.press(screen.getByTestId("push-local-test"))
-  expect(testNotification).toHaveBeenCalledWith(SERVER)
+  expect(send).toHaveBeenCalledWith(PUSH_PATH, expect.anything())
+  await fireEvent.press(screen.getByTestId(`push-test-${SERVER}`))
+  expect(send).toHaveBeenCalledWith(TEST_PUSH_PATH, expect.objectContaining({ method: "POST" }))
+  expect(await screen.findByText("Push service accepted the test: Yes")).toBeTruthy()
+  expect(testNotification).not.toHaveBeenCalled()
 })

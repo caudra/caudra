@@ -8,15 +8,21 @@ import { CONNECTION_NOTES, type ConnectionFailure } from "@/connection/diagnosis
 import { StoreContext } from "@/store"
 import { PAIR_ROUTE } from "~/navigation/routes"
 import { ConnectionNote } from "~/servers/connection-note"
+import { pairingFailureNote } from "~/servers/recovery"
 import { quietStore } from "~/test/quiet-store"
 
 jest.mock("expo-router", () => ({ router: { push: jest.fn() } }))
+
+test("a TLS proxy on the LAN does not get the Connect certificate advice", () => {
+  expect(pairingFailureNote("tls", "https://192.168.1.10")).not.toBe(CONNECTION_NOTES.tls)
+  expect(pairingFailureNote("tls", "https://quiet-otter.d.caudra.net")).toBe(CONNECTION_NOTES.tls)
+})
 
 async function showNote() {
   const store = quietStore()
   const probeFailure = createStore<ConnectionFailure | null>(() => null)
   const wake = jest.fn(async () => {})
-  await render(<StoreContext.Provider value={store}><ConnectionNote connection={{ wake, probeFailure }} /></StoreContext.Provider>)
+  await render(<StoreContext.Provider value={store}><ConnectionNote kind="connect" connection={{ wake, probeFailure }} /></StoreContext.Provider>)
   return { store, probeFailure, wake }
 }
 

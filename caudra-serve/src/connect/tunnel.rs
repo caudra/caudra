@@ -34,7 +34,7 @@ use super::{
     Backoff, Connect, ConnectFailure, ConnectState, RelayNetwork, Session, TUNNEL_RETRY_FIRST,
     TUNNEL_RETRY_LAST, provider, stopped,
 };
-use crate::{Ingress, Peer, SERVE_LIMITS, Tailnet, serve_connection};
+use crate::{Ingress, Peer, SERVE_LIMITS, serve_connection};
 
 /// What the acceptor offers a browser, HTTP/2 first. A node that dials in
 /// offers no protocol, so its WebSocket speaks HTTP/1.1.
@@ -178,7 +178,7 @@ async fn serve_stream(
         TokioIo::new(tls),
         router,
         Peer::from(open.client_addr),
-        Tailnet(false),
+        None,
         Ingress::Connect,
         SERVE_LIMITS.lifetime,
         stop,

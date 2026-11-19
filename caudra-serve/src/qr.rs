@@ -48,8 +48,7 @@ pub(crate) fn view(text: &str) -> Result<QrView, QrError> {
 /// `text` as a code the terminal shows two rows to a line, or `None` when
 /// it does not fit in one.
 pub(crate) fn terminal(text: &str) -> Option<String> {
-    let code = encode(text).ok()?;
-    let image = code.render::<Dense1x2>().build();
+    let image = pairing_qr(text)?;
     Some(
         image
             .lines()
@@ -57,6 +56,10 @@ pub(crate) fn terminal(text: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join("\n"),
     )
+}
+
+pub fn pairing_qr(text: &str) -> Option<String> {
+    Some(encode(text).ok()?.render::<Dense1x2>().build())
 }
 
 fn encode(text: &str) -> Result<QrCode, QrError> {

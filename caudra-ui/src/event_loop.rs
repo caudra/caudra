@@ -6463,6 +6463,7 @@ impl<'t> EventLoop<'t> {
             Action::Link(command) => self.link_command(idx, command),
             Action::Attach(address) => self.attach_session(idx, address),
             Action::PickAttachable => self.pick_attachable(idx),
+            Action::PairPhone => self.pair_phone(idx),
             Action::Detach => self.detach_tab(idx),
             Action::MoveToServer(when) => self.move_to_server(idx, when),
             Action::RemoteControl(args) => {

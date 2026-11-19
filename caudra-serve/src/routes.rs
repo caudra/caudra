@@ -35,6 +35,9 @@ use crate::auth::{
 use crate::compression::compressed;
 use crate::connect::{self, Connect, ConnectLink};
 use crate::detect_language;
+use crate::device_proof::{
+    self, CHALLENGE_PATH, PAIRING_PATH, Pairing, PairingKey, PairingUnavailable,
+};
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::docs;
 use crate::events::{self, EVENTS_PATH, EventHub};
@@ -92,11 +95,18 @@ pub(crate) struct ServerInfo {
 #[derive(Deserialize)]
 pub(crate) struct LoginRequest {
     pub code: String,
+    /// The app asks for a pairing. A browser never does.
+    #[serde(default)]
+    pub pairing: bool,
 }
 
+/// The token, and for a device that asked, the pairing it keeps with it to
+/// check this server before it sends the token anywhere.
 #[derive(Serialize)]
 pub(crate) struct LoginReply {
     pub token: DeviceToken,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<Pairing>,
 }
 
 /// A fresh login code, which server minted it, and where other devices reach
@@ -135,6 +145,8 @@ pub(crate) struct AppState {
     pub push: Result<Arc<WebPush>, PushOff>,
     pub live: Arc<Live>,
     pub accounts: Arc<Accounts>,
+    /// What proves this server to a paired phone, or why it has no key.
+    pub pairing: Result<PairingKey, PairingUnavailable>,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -152,6 +164,7 @@ pub(crate) fn router(state: AppState) -> Router {
             get(devices::list).delete(devices::sign_out_all),
         )
         .route(DEVICE_PATH, delete(devices::sign_out))
+        .route(PAIRING_PATH, get(device_proof::pairing))
         .route(DEVICE_INVITATIONS_PATH, post(pairing::invite))
         .merge(compressed_api())
         .merge(detect_language::routes())
@@ -171,6 +184,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(
             LOGIN_PATH,
             post(login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
+        )
+        .route(
+            CHALLENGE_PATH,
+            post(device_proof::challenge).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
         )
         .route(ACP_PATH, websocket::route(acp_socket::upgrade))
         .merge(remote_media::media_routes())
@@ -345,7 +362,9 @@ async fn info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
 }
 
 /// The one route without a credential: it trades a login code for a device
-/// token. Each sign-in shows on the server's terminal, so a code that leaked
+/// token, with a pairing where the device asks for one. It refuses that
+/// device while the server has no pairing key, so no token goes to an app
+/// that cannot check its server later. Each sign-in shows on the server's terminal, so a code that leaked
 /// does not go unnoticed. Through the `caudra connect` tunnel, sign-ins are
 /// limited by failures per network.
 async fn login(
@@ -356,6 +375,13 @@ async fn login(
     headers: HeaderMap,
     Json(request): Json<LoginRequest>,
 ) -> Result<Json<LoginReply>, LoginRefusal> {
+    let key = match (&state.pairing, request.pairing) {
+        (Ok(key), true) => Some(key),
+        (Err(unavailable), true) => {
+            return Err(LoginRefusal::PairingUnavailable(unavailable.to_string()));
+        }
+        (_, false) => None,
+    };
     let reservation = if ingress == Ingress::Connect
         && let Peer::Network(addr) = &peer
     {
@@ -379,12 +405,15 @@ async fn login(
         tracing::error!(%error, "a sign-in did not finish");
         Err(LoginRefusal::NotSaved)
     });
-    let token = token?;
+    let (token, device) = token?;
     if let Some((ip, window)) = reservation {
         state.connect.successful_sign_in(ip, window);
     }
     print_line(format_args!("{SIGNED_IN_LINE}: {label} from {peer}"));
-    Ok(Json(LoginReply { token }))
+    Ok(Json(LoginReply {
+        token,
+        pairing: key.map(|key| key.pairing(&device)),
+    }))
 }
 
 async fn login_code(

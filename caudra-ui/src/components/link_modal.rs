@@ -5,7 +5,7 @@ use caudra_grab::grab_scope;
 use crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
@@ -18,6 +18,12 @@ use crate::theme::{self, Theme};
 
 pub(crate) const TITLE: &str = " Link ";
 const WIDTH_PERCENT: u16 = 60;
+const PHONE_PERCENT: u16 = 100;
+const PHONE_TITLE: &str = " Pair a phone ";
+pub(crate) const PHONE_LOADING: &str = "Getting a pairing code…";
+const PHONE_SETUP: &str =
+    "Run caudra mobile setup on this computer to start a server your phone can reach.";
+const PHONE_RESIZE: &str = "Enlarge the terminal or run caudra serve pair to see the code.";
 const MAX_HEIGHT_PERCENT: u16 = 82;
 const H_PAD: u16 = 2;
 const H_PAD_STEP_WIDTH: u16 = 16;
@@ -173,15 +179,23 @@ fn client_count(clients: usize) -> String {
 /// copy, so a change in the links shows while it is open.
 pub struct LinkModal {
     open: bool,
+    phone: Option<PhoneCode>,
     scroll: ModalScroll,
     scrollbar: Scrollbar,
     popup: Rect,
+}
+
+enum PhoneCode {
+    Loading,
+    Unavailable,
+    Ready(String),
 }
 
 impl LinkModal {
     pub fn new() -> Self {
         Self {
             open: false,
+            phone: None,
             scroll: ModalScroll::new_top(),
             scrollbar: Scrollbar::default(),
             popup: Rect::default(),
@@ -189,11 +203,13 @@ impl LinkModal {
     }
 
     pub fn open(&mut self) {
+        self.phone = None;
         self.open = true;
         self.scroll.reset();
     }
 
     pub fn close(&mut self) {
+        self.phone = None;
         self.open = false;
         self.scroll.reset();
         self.scrollbar = Scrollbar::default();
@@ -202,6 +218,20 @@ impl LinkModal {
 
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub(crate) fn showing_phone(&self) -> bool {
+        self.phone.is_some()
+    }
+
+    pub(crate) fn load_phone(&mut self) {
+        self.open();
+        self.phone = Some(PhoneCode::Loading);
+    }
+
+    pub(crate) fn phone(&mut self, code: Option<String>) {
+        self.open();
+        self.phone = Some(code.map_or(PhoneCode::Unavailable, PhoneCode::Ready));
     }
 
     pub fn contains(&self, pos: Position) -> bool {
@@ -234,23 +264,58 @@ impl LinkModal {
         }
     }
 
-    pub fn view(&mut self, frame: &mut Frame, area: Rect, status: &LinkStatus) -> Rect {
+    pub fn view(&mut self, frame: &mut Frame, area: Rect, status: Option<&LinkStatus>) -> Rect {
         if !self.open {
             return Rect::default();
         }
         grab_scope!("link_modal", area);
 
         let theme = theme::current();
-        let lines = build_lines(status, &theme);
-        let content_width = content_width(area);
+        let width_percent = if self.showing_phone() {
+            PHONE_PERCENT
+        } else {
+            WIDTH_PERCENT
+        };
+        let height_percent = if self.showing_phone() {
+            PHONE_PERCENT
+        } else {
+            MAX_HEIGHT_PERCENT
+        };
+        let content_width = content_width(area, width_percent);
+        let (title, lines) = match (&self.phone, status) {
+            (Some(PhoneCode::Loading), _) => (PHONE_TITLE, vec![Line::from(PHONE_LOADING)]),
+            (Some(PhoneCode::Unavailable), _) => (PHONE_TITLE, vec![Line::from(PHONE_SETUP)]),
+            (Some(PhoneCode::Ready(code)), _)
+                if code
+                    .lines()
+                    .any(|line| line.width() > usize::from(content_width))
+                    || code.lines().count()
+                        > usize::from(area.height.saturating_sub(CHROME_LINES)) =>
+            {
+                (PHONE_TITLE, vec![Line::from(PHONE_RESIZE)])
+            }
+            (Some(PhoneCode::Ready(code)), _) => (
+                PHONE_TITLE,
+                code.lines()
+                    .map(|line| {
+                        Line::from(Span::styled(
+                            line.to_owned(),
+                            Style::new().fg(Color::Black).bg(Color::White),
+                        ))
+                    })
+                    .collect(),
+            ),
+            (None, Some(status)) => (TITLE, build_lines(status, &theme)),
+            (None, None) => return Rect::default(),
+        };
         let paragraph = Paragraph::new(lines.clone()).wrap(Wrap { trim: false });
         let total = u16::try_from(paragraph.line_count(content_width.max(1)))
             .unwrap_or(u16::MAX)
             .min(u16::MAX.saturating_sub(CHROME_LINES));
         let modal = Modal {
-            title: TITLE,
-            width_percent: WIDTH_PERCENT,
-            max_height_percent: MAX_HEIGHT_PERCENT,
+            title,
+            width_percent,
+            max_height_percent: height_percent,
         };
         let (popup, inner) = modal.render(frame, area, total);
         let horizontal_padding = horizontal_padding(inner.width);
@@ -401,8 +466,8 @@ fn padded(text: &str, width: usize) -> String {
     format!("{text}{}{COLUMN_GAP}", " ".repeat(fill))
 }
 
-fn content_width(area: Rect) -> u16 {
-    let inner = Modal::inner_width(area.width, WIDTH_PERCENT);
+fn content_width(area: Rect, width_percent: u16) -> u16 {
+    let inner = Modal::inner_width(area.width, width_percent);
     inner.saturating_sub(horizontal_padding(inner).saturating_mul(2))
 }
 
@@ -466,7 +531,7 @@ pub(crate) mod tests {
         modal.open();
         terminal
             .draw(|frame| {
-                modal.view(frame, frame.area(), status);
+                modal.view(frame, frame.area(), Some(status));
             })
             .unwrap();
         let buffer = terminal.backend().buffer();

@@ -2,16 +2,30 @@ import { z } from "zod"
 import { createStore } from "zustand/vanilla"
 
 import { errorMessage } from "@/lib/error-message"
+import { Refused } from "@/lib/api"
 
 import type { Subscription } from "../../modules/push"
 
 export const PUSH_PATH = "/api/devices/self/push"
+export const TEST_PUSH_PATH = `${PUSH_PATH}/test`
+const deliverySchema = z.object({ last_accepted: z.iso.datetime({ offset: true }).nullable() })
+const receiptSchema = deliverySchema.extend({ status: z.enum(["accepted", "gone", "retry", "rejected", "too_large", "failed"]) })
+const DELIVERY_ERRORS = {
+  gone: "The subscription expired. Turn notifications off and on again.",
+  retry: "The push service is busy or unreachable. Try again later.",
+  rejected: "The push service refused the notification. Try registering again.",
+  too_large: "The push service refused the notification size.",
+  failed: "The server could not send the test notification. Check the server log.",
+}
 export const VAPID_PATH = "/api/push/vapid"
 export const PREFERENCE_KEY = "caudra.push.enabled"
 export const STATUS_KEY = "caudra.push.status"
 export const DELETE_KEY = "caudra.push.delete"
 const REQUEST_TIMEOUT_MS = 15_000
 const CONFLICT = 409
+const NO_TEST_ROUTE = 404
+const METHOD_NOT_ALLOWED = 405
+const TEST_UPGRADE = "Update caudra serve to send test notifications from this server."
 const ACTION_REQUIRED = "ACTION_REQUIRED"
 const INVALID_KEY = "The server returned no push key."
 const REGISTRATION_FAILED = "The push service could not register this phone. Try again or change the push service."
@@ -130,6 +144,25 @@ export function createRegistration(deps: RegistrationDeps) {
   return {
     state,
     start,
+    async lastAccepted() {
+      const response = await request(PUSH_PATH)
+      return deliverySchema.parse(await response.json()).last_accepted
+    },
+    async testDelivery() {
+      const response = await request(TEST_PUSH_PATH, { method: "POST" }).catch((error: unknown) => {
+        if (!(error instanceof Refused)) throw error
+        if (error.status === NO_TEST_ROUTE || error.status === METHOD_NOT_ALLOWED) throw new Error(TEST_UPGRADE)
+        if (error.status === CONFLICT) {
+          let refusal: unknown
+          try { refusal = JSON.parse(error.message) } catch { throw error }
+          if (typeof refusal === "object" && refusal !== null && "message" in refusal && typeof refusal.message === "string") throw new Error(refusal.message)
+        }
+        throw error
+      })
+      const receipt = receiptSchema.parse(await response.json())
+      if (receipt.status !== "accepted") throw new Error(DELIVERY_ERRORS[receipt.status])
+      return receipt.last_accepted
+    },
     setEnabled(enabled: boolean, permitted = true) {
       ++epoch
       state.setState({ enabled })

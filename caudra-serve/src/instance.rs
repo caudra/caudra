@@ -172,6 +172,26 @@ pub struct Instance {
 }
 
 impl Instance {
+    /// Reads the published record and checks the answering server, without taking its lock or minting a credential.
+    pub fn probe(
+        state_dir: &StateDir,
+        budget: Duration,
+    ) -> Result<Option<ServeRecord>, ServeError> {
+        let Some(record) = read_record(&record_path(state_dir))? else {
+            return Ok(None);
+        };
+        match Client::new()?.ping(&record, REQUEST_TIMEOUT.min(budget)) {
+            Ok(()) => Ok(Some(record)),
+            Err(ServeError::Unreachable { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn pairing(state_dir: &StateDir, budget: Duration) -> Result<Option<Running>, ServeError> {
+        read_record(&record_path(state_dir))?
+            .map(|record| confirm(&Client::new()?, record, budget))
+            .transpose()
+    }
     /// Serves `state_dir`, or finds the server that does. A record can name a
     /// server that died and left it, or one that stopped listening and is
     /// about to let go, so a server that does not answer, or refuses the
@@ -693,6 +713,31 @@ mod tests {
         fs::symlink_metadata(path)
             .ok()
             .map(|metadata| (metadata.file_type(), metadata.mode() & MODE_BITS))
+    }
+
+    #[test_case(false; "absent")]
+    #[test_case(true; "running")]
+    fn probe_reads_the_record_without_claiming_the_state_directory(start: bool) {
+        let (temp, state_dir) = state_dir();
+        let server = start.then(|| {
+            won(&state_dir)
+                .serve(
+                    ANY_PORT,
+                    Access::default(),
+                    echo(),
+                    projects_of(&state_dir),
+                    no_status(),
+                    docs,
+                )
+                .unwrap()
+        });
+        let record = Instance::probe(&state_dir, SHORT_BUDGET).unwrap();
+        assert_eq!(record.map(|record| record.pid), start.then(process::id));
+        if let Some(server) = server {
+            server.stop().unwrap();
+        } else {
+            assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+        }
     }
 
     #[test]

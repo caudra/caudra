@@ -52,6 +52,7 @@ use crate::Access;
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
 use crate::addresses::{ADDRESSES_PATH, Address, AddressKind, Addresses};
 use crate::auth::{FOREIGN_ORIGIN, LOGIN_FRAGMENT, TOO_MANY_SIGN_INS, UNKNOWN_HOST};
+use crate::device_proof::CHALLENGE_PATH;
 use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH, NO_REFERRER};
 use crate::terminal::TERMINAL_PROTOCOL;
 use crate::test_server::{PAGE_PATH, Reply, TestServer, own_acp_path};
@@ -72,6 +73,11 @@ const LOOPBACK_HOST: &str = "127.0.0.1";
 const LOCALHOST: &str = "localhost";
 const WRONG_CODE: &str = "not-a-login-code";
 const TOKEN_FIELD: &str = "token";
+/// Any well-formed device id gets a proof, signed in or not.
+const CHALLENGE_DEVICE: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+const DEVICE_FIELD: &str = "device";
+const NONCE_FIELD: &str = "nonce";
+const CHALLENGE_NONCE: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
 const NEVER_ONLINE: &str = "connect never came online";
 const NEVER_CERTIFIED: &str = "connect never got its certificate";
 const H2: &[u8] = b"h2";
@@ -465,6 +471,39 @@ fn a_lost_label_is_replaced_and_only_the_new_address_reaches_the_server() {
         "{:?}",
         refused.ok().map(|reply| reply.status)
     );
+}
+
+/// A device's challenge for the connect address gets a proof only on a connection the relay
+/// carried, never at the server's own listener.
+#[test_case(true ; "through_the_relay")]
+#[test_case(false ; "at_a_listener")]
+fn the_connect_address_is_proved_only_through_the_relay(relayed: bool) {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = relay.certified(&hub);
+    let origin = OWN_ORIGIN.replace(HOST_PLACEHOLDER, &host);
+    let challenge = json!({
+        DEVICE_FIELD: CHALLENGE_DEVICE,
+        NONCE_FIELD: CHALLENGE_NONCE,
+    });
+
+    let reply = if relayed {
+        relay
+            .browse(
+                relay
+                    .browser(&host)
+                    .post(https_url(&host, CHALLENGE_PATH))
+                    .header(ORIGIN, &origin)
+                    .json(&challenge),
+            )
+            .unwrap()
+    } else {
+        hub.send(Method::POST, CHALLENGE_PATH, |request| {
+            request.header(ORIGIN, &origin).json(&challenge)
+        })
+    };
+
+    assert_eq!(reply.status == StatusCode::OK, relayed, "{}", reply.body);
 }
 
 /// Once the relay accepts the rotated label, the new address serves and the old one closes

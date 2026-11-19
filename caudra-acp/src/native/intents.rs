@@ -392,7 +392,10 @@ impl HostIntents for NodeIntents {
         Box::pin(async move {
             if let Some(cap) = admitting.await? {
                 let mode = &mut fork.session.meta.permission_mode;
-                *mode = Some(capped_mode(mode.take().unwrap_or_else(|| cap.clone()), &cap));
+                *mode = Some(capped_mode(
+                    mode.take().unwrap_or_else(|| cap.clone()),
+                    &cap,
+                ));
             }
             lua.adopt_fork(fork).await
         })

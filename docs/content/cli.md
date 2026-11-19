@@ -549,6 +549,12 @@ caudra --no-jit acp
 
 Starts an [ACP](/docs/acp/) server on stdio for editors like Zed. Subcommand flags are only `-m` / `--model`, `--yolo`, `--auto`, and `--login`. `--login` signs in as `caudra auth login` does and exits instead of serving, which is how editors run [terminal sign-in](/docs/acp/#authentication). `--ephemeral` must come before the subcommand. `-m`, `--account`, `--no-jit`, `--no-plugins`, `--no-rtk`, `--allowed-tools`, and `--disallowed-tools` work on either side.
 
+### `caudra mobile setup`
+
+Configure this computer for the experimental [mobile app](/docs/mobile/#pair-a-server). Setup asks before enabling `serve`, `connect`, and `push` in the global configuration. It can install a login service, restart the server, and print a pairing code. Choose Connect for HTTPS or pass `--lan IP` to listen on a trusted network address. `--yes` accepts all changes, including the restart and login service.
+
+Setup waits for Connect to come online with a valid certificate. A phone cannot use a loopback address. After pairing, use Settings to send a test notification. Once the push service accepts it, your phone should show it shortly.
+
 ### `caudra serve`
 
 ```bash
@@ -557,6 +563,8 @@ caudra serve --port 0
 caudra serve --bind ::1
 caudra serve --bind 0.0.0.0
 caudra serve --replace
+caudra serve install
+caudra serve uninstall
 caudra serve pair
 caudra serve pair --node
 caudra serve nodes list
@@ -565,6 +573,10 @@ caudra serve nodes tui <id> on
 ```
 
 Starts your [web server](/docs/serve/) on loopback and prints `Caudra server ready`, then a sign-in link. It serves the [web UI](/docs/serve/#web-ui). It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features), as does `caudra serve pair`. While a server runs, another `caudra serve` prints a fresh sign-in link for that server and its process ID, then exits with code 0, or 2 when the two versions differ. `--replace` stops the running server and starts in its place. `--port` defaults to `22837`, or `22838` in debug builds, and `0` picks any free port. `--bind` takes another IP address, such as `::1`, one address of this machine, or `0.0.0.0` or `::` for every address, so that [other devices](/docs/serve/#another-device) reach the server. On an address beyond loopback, it also prints a sign-in link for another device at each address that device reaches. `caudra serve pair` prints a sign-in link for another device. `caudra serve pair --node` prints a command that pairs another Caudra process with the server, `caudra serve nodes list` lists the paired processes, and `caudra serve nodes revoke` closes a process's links and refuses it from then on, as [Linked processes](/docs/serve/#linked-processes-experimental) describes. `caudra serve nodes tui <id> on` lets a node's TUI [attach to sessions](/docs/serve/#attach-a-tui-to-a-session) through the server, and `off` stops it. Pairing never allows it.
+
+`caudra serve install` asks before replacing the running server with a [login service](/docs/serve/#start-at-login). Pass `--yes` for unattended installation. Put `--bind IP` or `--port PORT` after `install` to set the service address. The installer copies `PATH`, not the rest of the shell environment. The service does not read shell startup files. Keep API keys in [Caudra secrets](/docs/secrets/) or use `caudra auth login`. `caudra serve uninstall` stops and removes the service.
+
+The login service runs with `--no-startup-link`, so it does not mint a sign-in link at startup. Run `caudra serve pair` when you need one.
 
 ### `caudra open`
 

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { outboxText, type OutboxEntry } from "@/chat/outbox"
+import { OtherServer } from "@/connection/diagnosis"
 import { createAppStore, INFO_PATH, type AppStore } from "@/store"
 import type { PageLocation } from "@/store/connect"
 
@@ -56,12 +57,15 @@ test("a server that refuses the device wipes what the app kept of it, on disk an
   expect(store.getState().savedCopy).toBeNull()
 })
 
-test("a server the app cannot reach keeps what the app kept of it", async () => {
-  const { store, wiped } = storeAnswering(() => Promise.reject(new TypeError(OFFLINE)))
+test.each([
+  ["a server the app cannot reach", () => new TypeError(OFFLINE), "unreachable"],
+  ["a 401 from an address that did not prove the paired server", () => new OtherServer(), "other-server"],
+] as const)("%s keeps what the app kept of it", async (_case, failure, diagnosis) => {
+  const { store, wiped } = storeAnswering(() => Promise.reject(failure()))
 
   await store.getState().refresh()
 
-  expect(store.getState().connection).toBe("unreachable")
+  expect(store.getState()).toMatchObject({ connection: "unreachable", connectionFailure: diagnosis })
   expect(wiped()).toBe(0)
   expect(store.getState().outbox).toHaveLength(1)
   expect(store.getState().savedCopy).not.toBeNull()

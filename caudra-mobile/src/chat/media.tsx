@@ -1,18 +1,21 @@
-import { createContext, useContext, useState } from "react"
-import { Image, Pressable, Text, type ImageURISource } from "react-native"
+import { createContext, useContext, useEffect, useState } from "react"
+import { Image, Pressable, Text } from "react-native"
 import { useStore } from "zustand"
+import { createStore } from "zustand/vanilla"
 
 import type { NodeId } from "@/lib/node"
 import { SESSION_FIELD, sourceUrl } from "@/media/source"
-import type { ImageSource, MediaItem } from "@/media/model"
-import { DEVICE_TOKEN } from "@/store"
+import type { MediaItem, MediaSource } from "@/media/model"
+import type { MediaAccess } from "~/servers/connection"
 import { useServers } from "~/servers/provider"
 
-const AUTHORIZATION = "Authorization"
 const DEFAULT_ASPECT = 4 / 3
 const IMAGE_MAX_HEIGHT = 320
-const NO_PREVIEW = "No preview on this phone"
+export const NO_PREVIEW = "No preview on this phone"
+export const NOT_REACHED = "The image shows once the server proves it is the one this phone paired with"
+export const LOADING = "Loading the image…"
 const NOT_LOADED = "The image did not load. Tap to try again."
+const NO_SERVER = createStore<MediaAccess | null>(() => null)
 
 /** The session the chat shows: the node and instance its media is read
  * from, and the root session the server finds a stored image's reference in. */
@@ -24,64 +27,73 @@ export interface MediaScope {
 
 export const MediaScopeContext = createContext<MediaScope | null>(null)
 
-/** Where the shown server answers, and the header that signs a read in. */
-function useServerAccess(): { origin: string; headers: Record<string, string> } | null {
-  const { registry, active } = useServers()
-  const origin = useStore(registry.state, (state) => {
-    const server = state.servers.find((known) => known.id === active?.id)
-    return server?.lastWorking ?? server?.addresses[0]?.url ?? null
-  })
-  if (active === null || origin === null) return null
-  const token = registry.storageFor(active.id).getItem(DEVICE_TOKEN)
-  return { origin, headers: token === null ? {} : { [AUTHORIZATION]: `Bearer ${token}` } }
+/** How the shown server's images are read while its address proves it is the paired one. */
+function useServerAccess(): MediaAccess | null {
+  const { active } = useServers()
+  return useStore(active?.media ?? NO_SERVER)
 }
 
-/** The address `source` is read from, signed in, or null where the phone cannot read it. */
-function imageUri(source: ImageSource, scope: MediaScope, access: { origin: string; headers: Record<string, string> }): ImageURISource | null {
-  if (source.type === "base64") return { uri: `data:${source.media_type};base64,${source.data}` }
+/** The path, with its query, the server reads a stored or worktree image at, or null where the phone cannot read it. */
+function imagePath(source: MediaSource, scope: MediaScope, origin: string): string | null {
   let path: string
   try {
     path = sourceUrl(source, null, scope.node, scope.instance)
   } catch {
     return null
   }
-  const url = new URL(path, access.origin)
+  const url = new URL(path, origin)
   if (source.type === "media") url.searchParams.set(SESSION_FIELD, scope.session)
-  return { uri: url.href, headers: access.headers }
+  return url.pathname + url.search
 }
 
-/** Tells one read of an image from another: its address and the header that signs it in. */
-function readKey(uri: ImageURISource): string {
-  return `${uri.uri}\n${uri.headers?.[AUTHORIZATION] ?? ""}`
-}
+/** What one read of an image came to: its data URI, or that it failed. */
+type Read = { path: string; uri: string } | { path: string; failed: true }
 
-function ChatImage({ source, title }: { source: ImageSource; title: string }) {
+function ServerImage({ source, title }: { source: MediaSource; title: string }) {
   const scope = useContext(MediaScopeContext)
   const access = useServerAccess()
-  const [aspect, setAspect] = useState(DEFAULT_ASPECT)
-  const [failed, setFailed] = useState<string | null>(null)
+  const [read, setRead] = useState<Read | null>(null)
   const [attempt, setAttempt] = useState(0)
-  const uri = scope === null || access === null ? null : imageUri(source, scope, access)
-  if (uri === null) return <MediaLabel title={title} detail={NO_PREVIEW} />
-  const key = readKey(uri)
-  if (failed === key) {
+  const path = scope === null || access === null ? null : imagePath(source, scope, access.origin)
+
+  useEffect(() => {
+    if (access === null || path === null) return
+    const controller = new AbortController()
+    access.read(path, controller.signal).then(
+      (uri) => setRead({ path, uri }),
+      () => {
+        if (!controller.signal.aborted) setRead({ path, failed: true })
+      },
+    )
+    return () => controller.abort()
+  }, [access, path, attempt])
+
+  if (scope === null) return <MediaLabel title={title} detail={NO_PREVIEW} />
+  if (read !== null && "uri" in read && (path === null || read.path === path)) return <ChatImage uri={read.uri} title={title} />
+  if (access === null) return <MediaLabel title={title} detail={NOT_REACHED} />
+  if (path === null) return <MediaLabel title={title} detail={NO_PREVIEW} />
+  if (read?.path === path && "failed" in read) {
     const retry = () => {
-      setFailed(null)
+      setRead(null)
       setAttempt(attempt + 1)
     }
     return <MediaLabel title={title} detail={NOT_LOADED} onPress={retry} />
   }
+  return <MediaLabel title={title} detail={LOADING} />
+}
+
+/** An image already in the phone's memory, which carries no credential. */
+function ChatImage({ uri, title }: { uri: string; title: string }) {
+  const [aspect, setAspect] = useState(DEFAULT_ASPECT)
   return (
     <Image
-      key={attempt}
       testID="chat-image"
       accessibilityLabel={title}
-      source={uri}
+      source={{ uri }}
       resizeMode="contain"
       className="w-full rounded-md bg-muted"
       style={{ aspectRatio: aspect, maxHeight: IMAGE_MAX_HEIGHT }}
       onLoad={({ nativeEvent }) => setAspect(nativeEvent.source.width / nativeEvent.source.height)}
-      onError={() => setFailed(key)}
     />
   )
 }
@@ -97,6 +109,8 @@ function MediaLabel({ title, detail, onPress }: { title: string; detail: string;
 
 /** An image read through the server, or a line naming media a phone does not preview. */
 export function MediaView({ item }: { item: MediaItem }) {
-  if (item.kind === "image") return <ChatImage source={item.source} title={item.title} />
-  return <MediaLabel title={item.title} detail={NO_PREVIEW} />
+  if (item.kind !== "image") return <MediaLabel title={item.title} detail={NO_PREVIEW} />
+  const { source } = item
+  if (source.type === "base64") return <ChatImage uri={`data:${source.media_type};base64,${source.data}`} title={item.title} />
+  return <ServerImage source={source} title={item.title} />
 }

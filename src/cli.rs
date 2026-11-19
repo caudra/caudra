@@ -670,6 +670,11 @@ pub enum Command {
         #[arg(long)]
         login: bool,
     },
+    /// Pair the experimental mobile app with this machine
+    Mobile {
+        #[command(subcommand)]
+        action: MobileAction,
+    },
     /// Start this user's Caudra web server, or show the one already running
     #[command(args_conflicts_with_subcommands = true)]
     Serve {
@@ -686,6 +691,9 @@ pub enum Command {
         /// Stop the running server and start this one in its place
         #[arg(long)]
         replace: bool,
+        /// Do not mint or print a sign-in link at startup
+        #[arg(long)]
+        no_startup_link: bool,
     },
     /// Serve this machine's sessions, files, and terminals to the hubs it
     /// paired with, until stopped
@@ -1094,7 +1102,34 @@ pub struct MessageArgs {
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum MobileAction {
+    /// Configure the server and print a one-time pairing link
+    Setup {
+        /// Accept each setup change without prompting
+        #[arg(long)]
+        yes: bool,
+        /// Listen on this IP on a trusted network instead of using Connect
+        #[arg(long, value_name = "IP", value_parser = parse_bind)]
+        lan: Option<IpAddr>,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum ServeAction {
+    /// Start the server at login under your user account
+    Install {
+        /// Accept restarting the server without prompting
+        #[arg(long)]
+        yes: bool,
+        /// Address for the login service to listen on
+        #[arg(long, value_name = "IP", value_parser = parse_bind)]
+        bind: Option<IpAddr>,
+        /// Port for the login service to listen on
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Stop the login service and remove it
+    Uninstall,
     /// Print a one-time link that signs another device in to the running server
     Pair {
         /// Print a one-time `caudra link` command that pairs another Caudra
@@ -1964,11 +1999,12 @@ mod tests {
         let cli = Cli::try_parse_from(args).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Serve { action: None, bind, port, replace: false }) if bind == ip && port == expected_port
+            Some(Command::Serve { action: None, bind, port, replace: false, no_startup_link: false }) if bind == ip && port == expected_port
         ));
     }
 
     #[test_case(&["caudra", "serve", "pair"], ServeAction::Pair { node: false, interface: None } ; "pair_device")]
+    #[test_case(&["caudra", "serve", "install", "--bind", "127.0.0.1", "--port", "0", "--yes"], ServeAction::Install { yes: true, bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), port: Some(0) }; "install_on_requested_socket")]
     #[test_case(&["caudra", "serve", "pair", "--interface", "tailscale0"], ServeAction::Pair { node: false, interface: Some("tailscale0".to_owned()) } ; "pair_device_at_an_interface")]
     #[test_case(&["caudra", "serve", "pair", "--node"], ServeAction::Pair { node: true, interface: None } ; "pair_node")]
     #[test_case(&["caudra", "serve", "nodes", "list"], ServeAction::Nodes { action: NodesAction::List } ; "list_nodes")]

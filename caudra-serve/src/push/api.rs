@@ -23,21 +23,24 @@
 //! follows go with its sign-in. While `[experimental] push` is off, every
 //! route answers 409.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use caudra_storage::id::SessionId;
 use http::StatusCode;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
 use super::follows::{FollowKey, Followed, Unfollowed};
-use super::{Registration, WebPush};
+use super::{Delivery, Message, Registration, Urgency, WebPush};
 use crate::auth::Principal;
 use crate::devices::{DeviceId, off_workers};
 use crate::lifetime::Lifetime;
@@ -45,6 +48,16 @@ use crate::routes::AppState;
 
 pub(crate) const VAPID_PATH: &str = "/api/push/vapid";
 pub(crate) const SELF_PUSH_PATH: &str = "/api/devices/self/push";
+pub(crate) const TEST_PUSH_PATH: &str = "/api/devices/self/push/test";
+pub(super) const TEST_BODY: &str = "Your Caudra server sent this notification.";
+const TEST_INTERVAL: Duration = Duration::from_secs(10);
+const TEST_TTL: Duration = Duration::from_secs(60);
+const TEST_TITLE: &str = "Caudra test notification";
+pub(super) const TEST_URL: &str = "/settings";
+const TEST_ID: &str = "push-test";
+const NOT_REGISTERED: &str = "Turn on notifications for this server first.";
+const MISSING_SUBSCRIPTION: &str = "not_registered";
+const LIMITED: &str = "Wait ten seconds before sending another test.";
 pub(crate) const FOLLOWS_PATH: &str = "/api/devices/self/follows";
 pub(crate) const FOLLOW_PATH: &str = "/api/devices/self/follows/{node}/{session}";
 pub(crate) const PUSH_DISABLED: &str = "Push notifications are experimental and off on the running server. Set `push = true` under [experimental] in the global caudra.toml, then restart caudra serve.";
@@ -128,13 +141,183 @@ struct VapidReply {
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(VAPID_PATH, get(vapid))
-        .route(SELF_PUSH_PATH, put(subscribe).delete(unsubscribe))
+        .route(
+            SELF_PUSH_PATH,
+            get(push_status).put(subscribe).delete(unsubscribe),
+        )
+        .route(TEST_PUSH_PATH, post(test_push))
         .route(FOLLOWS_PATH, get(follows))
         .route(FOLLOW_PATH, put(follow).delete(unfollow))
 }
 
 fn sender(state: &AppState) -> Result<&Arc<WebPush>, PushOff> {
     state.push.as_ref().map_err(|off| *off)
+}
+
+#[derive(Default)]
+pub(super) struct TestDeliveries(Mutex<HashMap<DeviceId, TestAttempt>>);
+
+struct TestAttempt {
+    signed_out: CancellationToken,
+    started: Instant,
+    accepted: Option<Timestamp>,
+}
+
+impl TestDeliveries {
+    fn reserve(&self, id: &DeviceId, signed_out: CancellationToken) -> bool {
+        let mut devices = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        devices.retain(|_, attempt| !attempt.signed_out.is_cancelled());
+        let now = Instant::now();
+        if let Some(last) = devices.get_mut(id) {
+            if now.duration_since(last.started) < TEST_INTERVAL {
+                return false;
+            }
+            last.started = now;
+        } else {
+            devices.insert(
+                id.clone(),
+                TestAttempt {
+                    signed_out,
+                    started: now,
+                    accepted: None,
+                },
+            );
+        }
+        true
+    }
+
+    fn accepted(&self, id: &DeviceId) {
+        if let Some(attempt) = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(id)
+        {
+            attempt.accepted = Some(Timestamp::now());
+        }
+    }
+
+    fn last(&self, id: &DeviceId) -> Option<Timestamp> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)?
+            .accepted
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct PushStatus {
+    pub(super) last_accepted: Option<Timestamp>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TestOutcome {
+    Accepted,
+    Gone,
+    Retry,
+    TooLarge,
+    Rejected,
+    Failed,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct TestReceipt {
+    pub(super) status: TestOutcome,
+    pub(super) last_accepted: Option<Timestamp>,
+}
+
+async fn push_status(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    let push = match sender(&state) {
+        Ok(push) => push,
+        Err(off) => return off.into_response(),
+    };
+    match device(principal) {
+        Ok(id) => Json(PushStatus {
+            last_accepted: push.tests.last(&id),
+        })
+        .into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+async fn test_push(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    let push = match sender(&state) {
+        Ok(push) => push,
+        Err(off) => return off.into_response(),
+    };
+    let id = match device(principal) {
+        Ok(id) => id,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let devices = state.auth.devices();
+    let now = Timestamp::now();
+    let Some(signed_out) = devices.closer(&Principal::Device(id.clone()), now) else {
+        return (StatusCode::UNAUTHORIZED, SIGNED_OUT).into_response();
+    };
+    let Some((_, registration)) = devices
+        .push_registrations(now)
+        .into_iter()
+        .find(|(device, _)| *device == id)
+    else {
+        return (
+            StatusCode::CONFLICT,
+            Json(Refusal {
+                reason: MISSING_SUBSCRIPTION,
+                message: NOT_REGISTERED.to_owned(),
+            }),
+        )
+            .into_response();
+    };
+    if !push.tests.reserve(&id, signed_out.clone()) {
+        return (StatusCode::TOO_MANY_REQUESTS, LIMITED).into_response();
+    }
+    let payload =
+        serde_json::json!({"id": TEST_ID, "title": TEST_TITLE, "body": TEST_BODY, "url": TEST_URL})
+            .to_string();
+    let message = Message {
+        payload: payload.as_bytes(),
+        ttl: TEST_TTL,
+        topic: None,
+        urgency: Urgency::High,
+    };
+    let delivery = match registration.subscription() {
+        Ok(sub) => tokio::select! {
+            biased;
+            () = signed_out.cancelled() => return (StatusCode::UNAUTHORIZED, SIGNED_OUT).into_response(),
+            delivery = push.send(&sub, &message) => delivery,
+        },
+        Err(error) => Err(error),
+    };
+    let status = match delivery {
+        Ok(Delivery::Delivered) => {
+            push.tests.accepted(&id);
+            TestOutcome::Accepted
+        }
+        Ok(Delivery::Gone) => {
+            devices.forget_push(&id, &registration.endpoint);
+            TestOutcome::Gone
+        }
+        Ok(Delivery::Retry { .. }) => TestOutcome::Retry,
+        Ok(Delivery::TooLarge) => TestOutcome::TooLarge,
+        Ok(Delivery::Rejected { .. }) => TestOutcome::Rejected,
+        Err(error) => {
+            tracing::warn!(%id, %error, "could not send test push");
+            TestOutcome::Failed
+        }
+    };
+    Json(TestReceipt {
+        status,
+        last_accepted: push.tests.last(&id),
+    })
+    .into_response()
 }
 
 fn device(principal: Principal) -> Result<DeviceId, (StatusCode, &'static str)> {

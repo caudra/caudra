@@ -38,12 +38,13 @@ use url::Url;
 
 use crate::connect::{ConnectFailure, RelayNetwork, client_tls};
 use crate::{Access, WARNING, print_warning};
+use api::TestDeliveries;
 use encryption::{AUTH_BYTES, MAX_PAYLOAD_BYTES, PUBLIC_KEY_BYTES, check_public_key, encrypt};
 use endpoint::Endpoint;
 use vapid::Vapid;
 
 #[cfg(test)]
-pub(crate) use api::{FOLLOW_PATH, FOLLOWS_PATH, SELF_PUSH_PATH, VAPID_PATH};
+pub(crate) use api::{FOLLOW_PATH, FOLLOWS_PATH, SELF_PUSH_PATH, TEST_PUSH_PATH, VAPID_PATH};
 pub(crate) use api::{PushOff, routes};
 pub(crate) use follows::Timing;
 pub(crate) use live::{Live, LiveNotifier};
@@ -270,6 +271,7 @@ pub(crate) enum Delivery {
 
 /// Sends Web Push messages as this server.
 pub(crate) struct WebPush {
+    tests: TestDeliveries,
     vapid: Vapid,
     tls: ClientConfig,
     allow_private: bool,
@@ -287,6 +289,7 @@ impl WebPush {
     pub(crate) fn open(state_dir: &Path, allow_private: bool) -> Result<Self, PushError> {
         Ok(Self {
             vapid: Vapid::open(state_dir)?,
+            tests: TestDeliveries::default(),
             tls: Arc::unwrap_or_clone(client_tls(&RelayNetwork::default())?),
             allow_private,
             #[cfg(test)]
@@ -305,6 +308,7 @@ impl WebPush {
         Ok(Self {
             vapid: Vapid::open(state_dir)?,
             tls: Arc::unwrap_or_clone(client_tls(&network)?),
+            tests: TestDeliveries::default(),
             allow_private: false,
             local: true,
         })

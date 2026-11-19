@@ -24,8 +24,8 @@ use ratatui::widgets::{Clear, Paragraph};
 use smol::Task;
 
 use crate::components::list_picker::{DISABLED_DIM, PickerItem};
-use crate::components::{SHORT_LIST_MATCH_THREADS, match_spans};
 use crate::components::mcp_completion::{AsyncAsk, CompletionAsk, complete};
+use crate::components::{SHORT_LIST_MATCH_THREADS, match_spans};
 use crate::input_document::char_to_byte;
 use crate::pointer;
 use crate::repaint::Dirty;
@@ -595,7 +595,12 @@ impl CommandPalette {
         mcp_prompts: &[McpPromptInfo],
         lua_commands: &[LuaCommandInfo],
     ) -> Nucleo<CommandItem> {
-        let nucleo = Nucleo::new(Config::DEFAULT, Arc::new(|| {}), SHORT_LIST_MATCH_THREADS, 1);
+        let nucleo = Nucleo::new(
+            Config::DEFAULT,
+            Arc::new(|| {}),
+            SHORT_LIST_MATCH_THREADS,
+            1,
+        );
         let injector = nucleo.injector();
 
         for item in Self::items(

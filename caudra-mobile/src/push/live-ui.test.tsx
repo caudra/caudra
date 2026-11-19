@@ -39,7 +39,7 @@ jest.mock("../../modules/push", () => ({
   },
   applePush: null,
 }))
-jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: mockRegistry, signOut: jest.fn() }) }))
+jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: mockRegistry, connectionFor: () => null, signOut: jest.fn() }) }))
 
 function memoryStorage(enabled: boolean): TokenStorage {
   const items = new Map<string, string>([["caudra.push.enabled", String(enabled)]])

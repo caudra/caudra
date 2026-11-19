@@ -1543,7 +1543,8 @@ fn a_fork_across_a_link_runs_no_higher_than_the_link_s_cap() {
         shut(host, opener);
 
         assert!(
-            mode.as_ref().is_some_and(|mode| *mode != PermissionMode::Yolo),
+            mode.as_ref()
+                .is_some_and(|mode| *mode != PermissionMode::Yolo),
             "{ABOVE_LINK_CAP}: {forked:?} {mode:?}"
         );
     });

@@ -7,6 +7,7 @@ mod images;
 mod link;
 mod logs;
 mod message;
+mod mobile;
 mod node;
 mod open;
 mod permissions;
@@ -14,6 +15,7 @@ mod restart;
 mod sandbox;
 mod sandbox_transfer;
 mod serve;
+mod service;
 mod storage;
 mod subcmd;
 mod tui;
@@ -46,7 +48,8 @@ use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_ui::SettingsReloader;
 
 use crate::cli::{
-    AuthAction, Cli, Command, McpAction, ServeAction, WorkcellAuthAction, normalize_tool_name,
+    AuthAction, Cli, Command, McpAction, MobileAction, ServeAction, WorkcellAuthAction,
+    normalize_tool_name,
 };
 use crate::docs;
 use crate::startup::Startup;
@@ -508,6 +511,10 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
             features.require(Feature::RemoteWorkcell)
         }
         Some(Command::Message { .. }) => features.require(Feature::CrossSessionMessaging),
+        Some(Command::Serve {
+            action: Some(ServeAction::Uninstall),
+            ..
+        }) => Ok(()),
         Some(Command::Serve { .. } | Command::Node { .. } | Command::Link { .. }) => {
             features.require(Feature::Serve)
         }
@@ -703,6 +710,17 @@ pub fn dispatch(
         }) => {
             acp::run(model.as_deref(), &cli)?;
         }
+        Some(Command::Mobile {
+            action: MobileAction::Setup { yes, lan },
+        }) => return mobile::setup(yes, lan).map(Finish::Exit),
+        Some(Command::Serve {
+            action: Some(ServeAction::Install { yes, bind, port }),
+            ..
+        }) => mobile::install(bind, port, yes)?,
+        Some(Command::Serve {
+            action: Some(ServeAction::Uninstall),
+            ..
+        }) => service::uninstall()?,
         Some(Command::Serve {
             action:
                 Some(ServeAction::Pair {
@@ -724,7 +742,10 @@ pub fn dispatch(
             port,
             bind,
             replace,
-        }) => return serve::run(port, bind, replace, &cli, held).map(Finish::Exit),
+            no_startup_link,
+        }) => {
+            return serve::run(port, bind, replace, no_startup_link, &cli, held).map(Finish::Exit);
+        }
         Some(Command::Node { roots, hubs, name }) => {
             return node::run(roots, hubs, name, &cli, held).map(Finish::Exit);
         }

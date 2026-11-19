@@ -17,6 +17,7 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 #[cfg(unix)]
 use rustix::process::geteuid;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 #[cfg(windows)]
 use tokio::net::TcpStream;
@@ -30,7 +31,7 @@ use crate::connect::ConnectStatus;
 use crate::connect::api::{CONNECT_PATH, ConnectChange};
 use crate::link::{INVITATIONS_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path};
 use crate::node::SELF_PREFIX;
-use crate::routes::{LOGIN_CODE_PATH, LoginCodeReply, SHUTDOWN_PATH};
+use crate::routes::{INFO_PATH, LOGIN_CODE_PATH, LoginCodeReply, SHUTDOWN_PATH};
 use crate::take_over::{TAKE_OVER_PATH, TakeOverRequest};
 use crate::{ServeError, ServeRecord};
 
@@ -46,11 +47,35 @@ pub(crate) struct Client {
     runtime: Runtime,
 }
 
+#[derive(Deserialize)]
+struct ServerPid {
+    pid: u32,
+}
+
 impl Client {
     pub(crate) fn new() -> Result<Self, ServeError> {
         Ok(Self {
             runtime: Builder::new_current_thread().enable_all().build()?,
         })
+    }
+
+    pub(crate) fn ping(&self, record: &ServeRecord, timeout: Duration) -> Result<(), ServeError> {
+        let reply = self.send(
+            record,
+            Method::GET,
+            INFO_PATH,
+            Body::empty(),
+            MAX_REPLY_BYTES,
+            timeout,
+        )?;
+        let ServerPid { pid } = parse(record, &reply)?;
+        if pid != record.pid {
+            return Err(ServeError::Impostor {
+                recorded: record.pid,
+                answered: pid,
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn login_code(

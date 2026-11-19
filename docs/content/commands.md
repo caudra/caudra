@@ -93,6 +93,7 @@ A command with an Experiment entry exists only while that switch is on under `[e
 | `/workbench` |  | Open the file explorer, editor and source control view |  |  |
 | `/remote` | `[status\|pending\|reconnect\|reconcile\|acknowledge]` | Remote status, pending operations, reconnect, reconcile or explicit acknowledgement | Main only | `remote_workcell` or `sandboxes` |
 | `/sandbox` | `[instances\|profiles\|images\|providers\|reconcile-network]` | Manage live sandboxes, profiles, images and providers; explicit reviewed actions, Doctor and recovery |  | `sandboxes` |
+| `/pair-phone` |  | Show a QR code to sign the mobile app in |  |  |
 
 ## Resuming after an interruption
 

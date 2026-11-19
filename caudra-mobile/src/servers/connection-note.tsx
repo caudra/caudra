@@ -7,12 +7,14 @@ import { bestFailure, CONNECTION_NOTES } from "@/connection/diagnosis"
 import { useApp } from "@/store"
 import { PAIR_ROUTE } from "~/navigation/routes"
 import type { ServerConnection } from "~/servers/connection"
+import type { AddressKind } from "~/servers/address"
+import { mobileConnectionNote } from "~/servers/recovery"
 
 const PAIR_AGAIN = "Pair again"
 const TRY_AGAIN = "Try again"
 
 /** What keeps the shown server from answering, with the way out of it. */
-export function ConnectionNote({ connection }: { connection: Pick<ServerConnection, "wake" | "probeFailure"> }) {
+export function ConnectionNote({ connection, kind }: { connection: Pick<ServerConnection, "wake" | "probeFailure">; kind?: AddressKind }) {
   const state = useApp((app) => app.connection)
   const failure = useApp((app) => app.connectionFailure)
   const version = useApp((app) => versionNotice(app.info?.version))
@@ -20,14 +22,14 @@ export function ConnectionNote({ connection }: { connection: Pick<ServerConnecti
   const note = {
     online: version,
     connecting: "Connecting…",
-    unreachable: CONNECTION_NOTES[bestFailure(failure ?? "unreachable", probed ?? "unreachable")],
+    unreachable: mobileConnectionNote(bestFailure(failure ?? "unreachable", probed ?? "unreachable"), kind),
     "signed-out": CONNECTION_NOTES["signed-out"],
   }[state]
   if (!note) return null
   return (
     <View testID="connection-note" className="gap-2 border-b border-border bg-muted px-4 py-2">
       <Text className="text-sm text-muted-foreground">{note}</Text>
-      {state === "signed-out" && (
+      {(state === "signed-out" || (state === "unreachable" && probed === "pairing-unreadable")) && (
         <Pressable onPress={() => router.push(PAIR_ROUTE)}>
           <Text className="text-primary">{PAIR_AGAIN}</Text>
         </Pressable>

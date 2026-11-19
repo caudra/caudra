@@ -1,7 +1,11 @@
 use super::*;
+use crate::components::link_modal::PHONE_LOADING;
 use test_case::test_case;
 
 const PEER_TOPICS_COMMAND: &str = "/topics subscribe ci.*";
+const PAIR_PHONE: &str = "/pair-phone";
+const SETUP_PHONE: &str = "caudra mobile setup";
+const QR_ROW: &str = "▄▄▀▀▄▄";
 
 const PEER_TOPICS_ARGS: &str = "subscribe ci.*";
 
@@ -640,6 +644,22 @@ fn moving_to_the_server_waits_for_idle_unless_told_now(command: &str, when: Opti
             assert_eq!(app.status_bar.flash_text(), Some(MOVE_TO_SERVER_USAGE));
         }
     }
+}
+
+#[test_case(None, SETUP_PHONE; "no_server")]
+#[test_case(Some(QR_ROW), QR_ROW; "server_qr")]
+fn pair_phone_shows_the_code_or_setup_in_a_modal(code: Option<&str>, expected: &str) {
+    let mut app = test_app();
+    assert!(matches!(
+        type_and_submit(&mut app, PAIR_PHONE).as_slice(),
+        [Action::PairPhone]
+    ));
+    assert!(rendered_wide(&mut app, LINK_WIDTH).contains(PHONE_LOADING));
+    app.finish_phone_pairing(code.map(str::to_owned));
+    assert!(rendered_wide(&mut app, LINK_WIDTH).contains(expected));
+    app.link_modal.close();
+    app.finish_phone_pairing(Some(QR_ROW.to_owned()));
+    assert!(!app.link_modal.is_open());
 }
 
 #[test]

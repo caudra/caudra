@@ -18,10 +18,10 @@ use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
     Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, ListedSession,
     LiveNodePolicy, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PairChoice, Projects,
-    RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed,
-    TerminalSessions, VERSION, find_interface, grant_tui, invite_node, no_interface_line,
-    no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line, revoke_node,
-    sessions_may_run,
+    READY_LINE, RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, SessionVisibility,
+    StatusFeed, TerminalSessions, VERSION, find_interface, grant_tui, invite_node,
+    no_interface_line, no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line,
+    revoke_node, sessions_may_run,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
@@ -405,6 +405,7 @@ pub fn run(
     port: u16,
     bind: IpAddr,
     replace: bool,
+    no_startup_link: bool,
     cli: &Cli,
     held: &mut HeldToExit,
 ) -> Result<ExitCode> {
@@ -467,7 +468,11 @@ pub fn run(
     if !bind.is_loopback() {
         eprintln!("{PLAIN_HTTP}");
     }
-    let ready = server.ready_lines(io::stdout().is_terminal());
+    let ready = if no_startup_link {
+        Ok(READY_LINE.to_owned())
+    } else {
+        server.ready_lines(io::stdout().is_terminal())
+    };
     served(server, ready, ephemeral_root, (logging, hold), held)?;
     print_line(STOPPED_LINE);
     Ok(ExitCode::SUCCESS)
@@ -554,16 +559,13 @@ pub fn pair(interface: Option<&str>) -> Result<ExitCode> {
     choose(&storage, running, shown)
 }
 
-/// The running server, as [`Instance::claim`] found it, or `None` once it
-/// said that none runs.
+/// A fresh pairing code from the published server, if present.
 fn running_server(storage: &StateDir) -> Result<Option<Running>> {
-    match Instance::claim(storage, CLAIM_BUDGET)? {
-        Claim::Won(_) => {
-            eprintln!("{NO_SERVER_LINE}");
-            Ok(None)
-        }
-        Claim::Running(running) => Ok(Some(running)),
+    let running = Instance::pairing(storage, CLAIM_BUDGET)?;
+    if running.is_none() {
+        eprintln!("{NO_SERVER_LINE}");
     }
+    Ok(running)
 }
 
 /// Shows `shown`'s screen until the user quits with Enter, `q`, or the end

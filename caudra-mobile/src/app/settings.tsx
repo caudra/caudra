@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { Linking, Platform, Pressable, ScrollView, Switch, Text, View } from "react-native"
 import Constants from "expo-constants"
 import { router, Stack } from "expo-router"
@@ -11,6 +11,7 @@ import type { PromotionStatus } from "../../modules/push"
 import { useServers } from "~/servers/provider"
 import type { ServerRecord } from "~/servers/registry"
 import { confirmSignOut, SIGN_OUT } from "~/servers/sign-out"
+import { SetupChecklist, useReached } from "~/servers/setup-checklist"
 import { applePush, push } from "../../modules/push"
 
 const TITLE = "Settings"
@@ -24,7 +25,7 @@ const NO_SERVICE = "No push service selected"
 const BUILT_IN_SERVICE = " (built-in FCM)"
 const OPEN_SETTINGS = Platform.select({ ios: "Open iOS Settings", default: "Open Android notification settings" })
 const SEND_TEST = "Send test notification"
-const LOCAL_TEST_DETAIL = "This posts a notification on this phone. It does not test delivery from your server."
+const DELIVERY_DETAIL = "Once the push service accepts the test, your phone should show the alert shortly."
 const NOT_SUPPORTED = "Push is not available on this platform yet."
 const LIVE_PROGRESS = "Live progress"
 const FOLLOW_TURNS = "Show progress of messages sent from this phone"
@@ -51,17 +52,42 @@ const STATUS: Record<PushStatus, string> = {
 }
 /** Whether this platform has a push module: UnifiedPush on Android, APNs on iOS. */
 const SUPPORTED = !!(push ?? applePush)
+const LAST_ACCEPTED = "Last accepted:"
+const DELIVERY_WINDOW = "Test history starts over when the server restarts."
 
 function serviceText(name: string, embedded: boolean): string {
   return `Push service: ${name}${embedded ? BUILT_IN_SERVICE : ""}`
 }
 
 function ServerSettings({ server }: { server: ServerRecord }) {
-  const { signOut } = useServers()
+  const { signOut, connectionFor } = useServers()
+  const reached = useReached(connectionFor(server.id))
   const manager = usePush()
   const allowed = useStore(manager.device, (device) => device.allowed)
-  const state = useStore(manager.registration(server.id).state)
+  const registration = manager.registration(server.id)
+  const state = useStore(registration.state)
   const [busy, setBusy] = useState(false)
+  const [last, setLast] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!SUPPORTED || busy || !reached) return
+    let current = true
+    void registration.lastAccepted().then((date) => { if (current) setLast(date) }, () => {})
+    return () => { current = false }
+  }, [registration, busy, reached])
+
+  async function sendTest() {
+    setBusy(true)
+    setError(null)
+    try {
+      setLast(await registration.testDelivery())
+    } catch (failure) {
+      setError(errorMessage(failure))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   async function enable(value: boolean) {
     setBusy(true)
@@ -75,6 +101,8 @@ function ServerSettings({ server }: { server: ServerRecord }) {
   return (
     <View className="gap-3 rounded-lg border border-border p-4">
       <Text className="text-lg font-semibold text-foreground">{server.name}</Text>
+      <SetupChecklist reached={reached} allowed={allowed} accepted={last !== null} />
+      <Text className="text-muted-foreground">{last ? `${LAST_ACCEPTED} ${new Date(last).toLocaleString()}. ${DELIVERY_WINDOW}` : DELIVERY_WINDOW}</Text>
       <View className="flex-row items-center justify-between gap-4">
         <Text className="text-foreground">{NOTIFICATIONS}</Text>
         <Switch testID={`push-enabled-${server.id}`} accessibilityLabel={`${NOTIFICATIONS} for ${server.name}`} value={state.enabled === true} disabled={!SUPPORTED || busy} onValueChange={(value) => void enable(value)} />
@@ -85,6 +113,13 @@ function ServerSettings({ server }: { server: ServerRecord }) {
           <Text className="text-primary">{TRY_AGAIN}</Text>
         </Pressable>
       )}
+      {SUPPORTED && <>
+        <Pressable accessibilityRole="button" testID={`push-test-${server.id}`} disabled={!allowed || busy || !state.enabled} onPress={() => void sendTest()} className="rounded-md bg-primary p-3 disabled:opacity-50">
+          <Text className="text-center text-primary-foreground">{SEND_TEST}</Text>
+        </Pressable>
+        <Text className="text-muted-foreground">{DELIVERY_DETAIL}</Text>
+        {error && <Text className="text-destructive">{error}</Text>}
+      </>}
       <Pressable testID={`settings-sign-out-${server.id}`} onPress={() => confirmSignOut(server.name, () => signOut(server.id))}>
         <Text className="text-destructive">{SIGN_OUT}</Text>
       </Pressable>
@@ -157,10 +192,6 @@ export default function SettingsScreen() {
           {!allowed && <Pressable testID="push-open-settings" onPress={() => void Linking.openSettings()}>
             <Text className="text-primary">{OPEN_SETTINGS}</Text>
           </Pressable>}
-          <Pressable testID="push-local-test" disabled={!allowed || !activeId} onPress={() => { if (activeId) (push ?? applePush)?.testNotification(activeId) }} className="rounded-md bg-primary p-3 disabled:opacity-50">
-            <Text className="text-center text-primary-foreground">{SEND_TEST}</Text>
-          </Pressable>
-          <Text className="text-muted-foreground">{LOCAL_TEST_DETAIL}</Text>
           {error && <Text className="text-destructive">{error}</Text>}
         </>}
         {push && <LiveProgressSettings />}

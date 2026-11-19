@@ -106,7 +106,8 @@ export function createShellSlice(
       })
       if (!response.ok) {
         const body = await response.text()
-        return responseFailure(response.status, body) === "origin" ? CONNECTION_NOTES.origin : body
+        const failure = responseFailure(response.status, body)
+        return failure === "origin" || failure === "pairing-unavailable" ? CONNECTION_NOTES[failure] : body
       }
       const { token } = (await response.json()) as { token: string }
       storage.setItem(DEVICE_TOKEN, token)

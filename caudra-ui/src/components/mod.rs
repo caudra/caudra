@@ -1153,6 +1153,7 @@ pub struct PlanHandoff {
 }
 
 pub enum Action {
+    PairPhone,
     Link(LinkCommand),
     /// Opens the session another process runs at the address in a remote tab.
     Attach(SessionAddress),

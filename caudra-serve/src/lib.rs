@@ -12,6 +12,7 @@ mod client;
 mod compression;
 mod connect;
 mod detect_language;
+mod device_proof;
 mod devices;
 mod docs;
 mod events;
@@ -31,6 +32,7 @@ mod plain_text;
 mod projects;
 mod push;
 mod qr;
+pub use qr::pairing_qr;
 mod remote_media;
 mod removals;
 mod roots;
@@ -106,6 +108,7 @@ use acp_socket::{SocketLimits, Sockets};
 use assets::web_ui_build;
 use auth::{Auth, Hosts, Secret};
 use connect::Connect;
+use device_proof::{KeyAge, PairingKey, PairingUnavailable};
 use devices::Devices;
 use events::EventHub;
 use holder::{PortHolder, by_holder, port_holder};
@@ -186,6 +189,7 @@ pub const NO_REACHABLE_ADDRESS: &str = "The Caudra server has no address another
 pub const REBIND_ADVICE: &str = "Restart it on an address other devices reach: caudra serve --replace --bind 0.0.0.0 for every address, or --bind with one address, such as a Tailscale one.";
 const PID_LINE_PREFIX: &str = "PID ";
 const WARNING: &str = "Warning: ";
+const NEW_PAIRING_KEY: &str = "This server made a new pairing key. Phones that learned its previous key take it for another server until they pair again.";
 const THREAD_NAME: &str = "caudra-serve";
 const STOP_THREAD_NAME: &str = "caudra-serve-stop";
 const STOP_PANICKED: &str = "the sessions' stop panicked";
@@ -580,6 +584,19 @@ impl Server {
             Timestamp::now(),
         )?;
         let auth = Arc::new(Auth::new(Secret::generate()?, devices));
+        let pairing = match PairingKey::open(&state_dir.persistent_path().join(SERVE_DIRECTORY)) {
+            Ok((key, KeyAge::New)) if !auth.devices().list(None, Timestamp::now()).is_empty() => {
+                print_warning(format_args!("{WARNING}{NEW_PAIRING_KEY}"));
+                Ok(key)
+            }
+            Ok((key, _)) => Ok(key),
+            Err(error) => {
+                tracing::warn!(%error, "the server starts without a pairing key");
+                let unavailable = PairingUnavailable::from(error);
+                print_warning(format_args!("{WARNING}{unavailable}"));
+                Err(unavailable)
+            }
+        };
         let push = push::sender(&state_dir.persistent_path().join(SERVE_DIRECTORY), &access);
         let accounts = Arc::new(Accounts::new(accounts::source(&access)));
         let pair_interfaces = pair_interfaces(bound, dual_stack);
@@ -722,6 +739,7 @@ impl Server {
             push,
             live,
             accounts,
+            pairing,
         });
         connect.serve(router.clone(), stop.clone(), runtime.handle().clone());
         if let Some(instance) = &serving.claim {
@@ -1051,20 +1069,28 @@ impl Tailnet {
     }
 }
 
+/// The socket address a connection reached the server at: one of the
+/// listener's own, never one a client names. A connection through the
+/// control socket or the `caudra connect` tunnel has none.
+#[derive(Clone)]
+pub(crate) struct Local(pub Option<SocketAddr>);
+
 /// The address a connection reached the server at, if it has one.
-trait LocalIp {
-    fn local_ip(&self) -> Option<IpAddr>;
+trait LocalAddr {
+    fn local(&self) -> Option<SocketAddr>;
 }
 
-impl LocalIp for TcpStream {
-    fn local_ip(&self) -> Option<IpAddr> {
-        self.local_addr().ok().map(|addr| addr.ip())
+impl LocalAddr for TcpStream {
+    fn local(&self) -> Option<SocketAddr> {
+        self.local_addr()
+            .ok()
+            .map(|addr| SocketAddr::new(addr.ip().to_canonical(), addr.port()))
     }
 }
 
 #[cfg(unix)]
-impl LocalIp for UnixStream {
-    fn local_ip(&self) -> Option<IpAddr> {
+impl LocalAddr for UnixStream {
+    fn local(&self) -> Option<SocketAddr> {
         None
     }
 }
@@ -1078,12 +1104,13 @@ pub(crate) enum Ingress {
     Connect,
 }
 
-/// Hands each request on a connection the [`Peer`] at its other end,
-/// whether the connection runs over [`Tailnet`], its [`Ingress`], and its
-/// [`Lifetime`].
+/// Hands each request on a connection the [`Peer`] at its other end, the
+/// [`Local`] address it reached, whether it runs over [`Tailnet`], its
+/// [`Ingress`], and its [`Lifetime`].
 struct WithPeer<S> {
     service: S,
     peer: Peer,
+    local: Local,
     tailnet: Tailnet,
     ingress: Ingress,
     lifetime: Lifetime,
@@ -1097,6 +1124,7 @@ impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> 
     fn call(&self, mut request: http::Request<B>) -> Self::Future {
         let extensions = request.extensions_mut();
         extensions.insert(self.peer.clone());
+        extensions.insert(self.local.clone());
         extensions.insert(self.tailnet);
         extensions.insert(self.ingress);
         extensions.insert(self.lifetime.clone());
@@ -1113,7 +1141,7 @@ pub(crate) async fn serve_connection<I>(
     io: I,
     router: Router,
     peer: Peer,
-    tailnet: Tailnet,
+    local: Option<SocketAddr>,
     ingress: Ingress,
     lifetime: Duration,
     stop: CancellationToken,
@@ -1123,8 +1151,9 @@ pub(crate) async fn serve_connection<I>(
     let lifetime = Lifetime::starting_now(lifetime);
     let service = WithPeer {
         service: TowerToHyperService::new(router),
+        tailnet: Tailnet::between(&peer, local.map(|local| local.ip())),
         peer,
-        tailnet,
+        local: Local(local),
         ingress,
         lifetime: lifetime.clone(),
     };
@@ -1291,7 +1320,7 @@ struct Pool<L> {
     limits: Limits,
 }
 
-impl<L: Listener<Addr: Into<Peer>, Io: LocalIp>> Pool<L> {
+impl<L: Listener<Addr: Into<Peer>, Io: LocalAddr>> Pool<L> {
     fn new(listener: L, limits: Limits) -> Self {
         Self {
             listener,
@@ -1307,11 +1336,10 @@ impl<L: Listener<Addr: Into<Peer>, Io: LocalIp>> Pool<L> {
             let accepted = async {
                 let slot = Arc::clone(&self.slots).acquire_owned().await.ok()?;
                 let (stream, peer) = self.listener.accept().await;
-                let peer = peer.into();
-                let tailnet = Tailnet::between(&peer, stream.local_ip());
-                Some((stream, peer, tailnet, slot))
+                let local = stream.local();
+                Some((stream, peer.into(), local, slot))
             };
-            let (stream, peer, tailnet, slot) = tokio::select! {
+            let (stream, peer, local, slot) = tokio::select! {
                 () = stop.cancelled() => break,
                 accepted = accepted => match accepted {
                     Some(accepted) => accepted,
@@ -1322,7 +1350,7 @@ impl<L: Listener<Addr: Into<Peer>, Io: LocalIp>> Pool<L> {
                 TokioIo::new(stream),
                 router.clone(),
                 peer,
-                tailnet,
+                local,
                 Ingress::Direct,
                 self.limits.lifetime,
                 stop.clone(),
@@ -1570,7 +1598,7 @@ mod tests {
             TokioIo::new(server),
             Router::new(),
             Peer::from(SocketAddr::from((Ipv4Addr::LOCALHOST, CONNECT_TEST_PORT))),
-            Tailnet(false),
+            None,
             ingress,
             SERVE_LIMITS.lifetime,
             CancellationToken::new(),
@@ -1629,7 +1657,7 @@ mod tests {
             TokioIo::new(server),
             router,
             Peer::from(SocketAddr::from((Ipv4Addr::LOCALHOST, CONNECT_TEST_PORT))),
-            Tailnet(false),
+            None,
             ingress,
             lifetime,
             stop.clone(),

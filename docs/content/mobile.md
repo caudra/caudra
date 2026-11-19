@@ -9,14 +9,14 @@ The app is experimental. The Android app is in testing and not yet in an app sto
 
 ## Pair a server
 
-The app reaches the server at an address it can open, as another device would. Start the server on such an address, or turn on [Connect](/docs/connect/), then make a sign-in link on the server's machine:
+On the computer that runs your sessions, choose how the phone will reach it:
 
-```bash
-caudra serve --bind 0.0.0.0
-caudra serve pair
-```
+- For access away from home, run `caudra mobile setup` and choose [Connect](/docs/connect/) for a private HTTPS address.
+- On a trusted network, run `caudra mobile setup --lan IP`, replacing `IP` with the computer's LAN address. Join the same network on your phone. Traffic on this address uses plain HTTP.
 
-The app opens on **Pair a server** until it has a server. Tap **Scan QR code** and point the camera at the code that `caudra serve pair` or **Pair a device** shows, or paste the link into the field and tap **Sign in**. A link signs in one device, once, within 5 minutes, as [Another device](/docs/serve/#another-device) describes.
+Setup asks which experimental features to enable and whether to start the server at login. Restarting the server stops its sessions. When the QR code appears, tap **Scan QR code** in the app. To get a fresh code, run `caudra serve pair` or enter `/pair-phone` in the TUI.
+
+If the camera is unavailable, paste the sign-in link into **Pair a server** and tap **Sign in**. A link signs in one device, once, within 5 minutes, as [Another device](/docs/serve/#another-device) describes.
 
 The app keeps its sign-in in the phone's encrypted storage. [Devices](/docs/serve/#devices) lists it as `Caudra app on Android`. **Sign out** in the app's settings signs the phone out and forgets the server. Signing the phone out in **Devices** works too, and the app then asks for a new link.
 
@@ -28,6 +28,20 @@ After it signs in, the app asks the server for every address that reaches it: it
 
 When it starts, or after it lost the server, the app first tries the address that worked last. Then it tries the local and Tailscale addresses, waiting up to 3 seconds for each, and then the connect address, waiting up to 10 seconds. A phone paired at home therefore reaches the server through the relay when you leave, and reaches it directly again once it loses the relay. Linked nodes pick addresses the same way, as [Address fallback](/docs/connect/#address-fallback) describes.
 
+A private address such as `192.168.1.20` can belong to another computer on another network. So the server must prove it is the one the phone paired with before the app sends its device token there. The sign-in answer gives the app a pairing key, which is separate from the token. Each time the app picks an address, and again after it returns from the background, it sends a random challenge that only its server can answer with that key. The server answers only for an address the connection itself shows. That is the IP address and port the challenge arrived on, the connect address when the challenge came through the relay, or loopback and `localhost` when the challenge arrived on loopback. A host that forwards the challenge to your server from another address therefore fails the check. Origins, host names, and IP addresses that `[serve] allowed_origins` or `allowed_hosts` lists pass as configured, so list only addresses that reach this server.
+
+Behind a port forward, such as a router or Docker publishing the server's port, the challenge arrives on another address than the one the phone uses. The app then reports that the server cannot tell the address is its own. Add the address the phone uses to `[serve] allowed_origins`. A router that forwards a public port to the server's private address has another effect. Anyone who reaches the public port gets answers for that private address, so a host at the same private address on another network can relay the phone's challenge to your server and pass the check.
+
+The app skips an address that fails the check, redirects, or does not know the challenge, and reports that another server answered there. It loads chat images itself, only from an address that passed, and shows a cached chat's images as unavailable until one does. Only a 401 from an address that passed since the app last returned from the background signs the phone out. If the app cannot read the pairing key it kept, it sends the token nowhere and asks you to pair again.
+
+A phone paired before this check has no pairing key yet. It fetches one once, from the address it signed in at while the app still runs, or from the connect address. It never fetches one from a local address it found on its own, so a phone that reaches the server only that way keeps working as before until you pair it again. A server older than this check gives no pairing key, and the app reaches it as before.
+
+When the server makes a new `pairing.key`, it warns at startup that phones paired with it must pair again. When it cannot open `pairing.key`, for example because a parent of its state directory is writable by your group, it says why at startup. Browsers still sign in, but a phone can neither pair with it nor check it, and the app says that the server cannot open its pairing key. Fix what the warning names, then restart the server.
+
+If you cancel a pairing after the server already signed the phone in, the app signs that device out only at an address that already passed the check. Otherwise the device stays in [Devices](/docs/serve/#devices) until you sign it out there or it expires.
+
+The check keeps the token away from the wrong server. It cannot hide plain HTTP from someone who intercepts traffic to your server, so use [Connect](/docs/connect/) or Tailscale on networks you do not trust.
+
 If the secure connection fails after you turn on Connect, allow a few minutes for the certificate. If the server refuses the origin, try a fresh pairing link or check `[serve] allowed_origins`. The app also reports timeouts and sign-outs. For a sign-out, tap **Pair again**. When you connect to an older server, the app warns if the version is too old and explains which controls need an upgrade.
 
 ## Use the app
@@ -35,11 +49,11 @@ If the secure connection fails after you turn on Connect, allow a few minutes fo
 - **Sessions.** Tap a session to open its chat. In **New session**, choose a project and model. If you have several machines, instances, or worktrees, choose where to run it. **Start session** opens the chat.
 - **Chat.** Replies, reasoning, and tool cards stream as they run. Code blocks show syntax colors for supported languages. Permission requests and questions open as sheets. While a turn runs, **Stop** ends it, and the composer queues a follow-up or guides the running turn.
 - **Composer.** Type `/` for commands or `@` to mention a file or session. Attach a file, choose a photo, or take one with the camera.
+- **Session controls.** A row of buttons above the message box shows the model, effort, Plan or Build, and the permission mode. Each opens a sheet of choices, and a choice applies to the next prompt. While a turn runs, the model or effort sheet stays open after a choice, and **Switch now** moves the running turn to it from its next request, where the session supports it. The **Goal** button sets, replaces, or clears the session's goal and shows its status. The **Autopilot** button turns autopilot on or off. The row shows only the controls the session offers, and a held or closed chat keeps only its usage. Scroll it sideways when it holds more buttons than fit.
 - **Changes, Terminal.** The chat's header opens the files each turn changed, as diffs, and a terminal in the session's directory. A file in a tool card or in **Changes** opens in an editor.
 
 ### Move a session from the computer
 
-- **Session controls.** A row of buttons above the message box shows the model, effort, Plan or Build, and the permission mode. Each opens a sheet of choices, and a choice applies to the next prompt. While a turn runs, the model or effort sheet stays open after a choice, and **Switch now** moves the running turn to it from its next request, where the session supports it. The **Goal** button sets, replaces, or clears the session's goal and shows its status. The **Autopilot** button turns autopilot on or off. The row shows only the controls the session offers, and a held or closed chat keeps only its usage. Scroll it sideways when it holds more buttons than fit.
 A session that a TUI on the computer holds open takes no prompts on the phone. Above the composer, a note names the holder and its process, such as `Open in a TUI (pid 1234)`. On Linux and macOS, the note offers two moves to the server:
 
 - **Move to server** asks the TUI to let go once its current turn ends. The app shows the wait.
@@ -102,7 +116,7 @@ In **Settings**, under **Live progress**, turn off **Show progress of messages s
 
 The Android app receives notifications through [UnifiedPush](https://unifiedpush.org/). It uses the UnifiedPush distributor installed on the phone, such as [ntfy](https://ntfy.sh/), Sunup, or NextPush. On a phone with Google Play services and no distributor, it uses its built-in distributor, which delivers through Firebase Cloud Messaging. On a phone with neither, the app says that notifications are unavailable.
 
-With more than one distributor, **Change push service** in the app's settings picks another. **Send test notification** shows a notification on the phone without the server, to check that Android allows the app's notifications. Some distributors, ntfy among them, keep a connection open and need Android's battery optimization turned off to deliver while the phone sleeps.
+With more than one distributor, **Change push service** in the app's settings picks another. Tap **Send test notification** under a paired server. **Last accepted** shows when the push service accepted the test. Your phone should show the alert shortly. Some distributors, ntfy among them, need Android's battery optimization turned off to deliver while the phone sleeps.
 
 ### What the push service sees
 

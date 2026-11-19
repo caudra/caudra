@@ -215,7 +215,7 @@ mod tests {
     };
     use crate::lifetime::Lifetime;
     use crate::test_server::TestServer;
-    use crate::{Ingress, Peer, SERVE_LIMITS, Tailnet, serve_connection};
+    use crate::{Ingress, Peer, SERVE_LIMITS, serve_connection};
 
     const CONTACT: &str = "abuse@example.test";
     const MESSAGE: &str = "This device was reported for abuse.";
@@ -316,7 +316,7 @@ mod tests {
             TokioIo::new(server),
             router,
             Peer::from(SocketAddr::from((Ipv4Addr::LOCALHOST, PEER_PORT))),
-            Tailnet(false),
+            None,
             Ingress::Direct,
             SERVE_LIMITS.lifetime,
             stop.clone(),

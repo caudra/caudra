@@ -1,43 +1,67 @@
 import { router } from "expo-router"
+import { CryptoDigestAlgorithm, digest, getRandomBytes } from "expo-crypto"
 import { fetch as nativeFetch } from "expo/fetch"
 import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { openAcpSocket, socketUrl, type AcpSocket } from "@/acp/socket"
 import { devicesApi } from "@/devices/api"
-import { responseFailure, transportFailure, type ConnectionFailure } from "@/connection/diagnosis"
+import { OtherServer, type ConnectionFailure } from "@/connection/diagnosis"
 import { signedIn, type Send } from "@/lib/api"
+import { toBase64 } from "@/lib/base64"
 import { errorMessage } from "@/lib/error-message"
 import { frameScheduler } from "@/lib/frame"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { Notifier } from "@/lib/notifier"
 import { randomId } from "@/lib/random-id"
-import { createAppStore, INFO_PATH, LOGIN_PATH, type AppState, type AppStore, type Fetch, type SessionRoute, type TokenStorage } from "@/store"
+import { createAppStore, DEVICE_TOKEN, INFO_PATH, LOGIN_PATH, type AppState, type AppStore, type Fetch, type SessionRoute, type TokenStorage } from "@/store"
 import type { PageLocation } from "@/store/connect"
-import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddresses, probeOrder, type Address, type Candidate } from "~/servers/address"
+import type { OpenNodeTerminalSocket } from "@/store/terminals"
+import { openTerminalSocket, terminalSocketUrl } from "@/terminal/link"
+import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddresses, probeOrder, type Address } from "~/servers/address"
 import { createGate } from "~/servers/gate"
 import { parsePairingLink } from "~/servers/pairing-link"
 import type { ServerRecord } from "~/servers/registry"
 import { forgetWhenSignedOut } from "~/servers/forget-offline"
 import type { ServerFiles } from "~/servers/server-files"
+import { createTrust, either, guarded, NO_COOKIES, NO_REDIRECTS, PAIRING_PATH, parsed, reread, storedPairing, type AddressedFetch } from "~/servers/trust"
 import { USER_AGENT } from "~/runtime/user-agent"
 import { chatHref } from "~/navigation/routes"
 
 const ORIGIN_HEADER = "Origin"
 const USER_AGENT_HEADER = "User-Agent"
+const CONTENT_TYPE = "Content-Type"
+const OCTET_STREAM = "application/octet-stream"
+const HTTPS = "https:"
+const TICKET_SUFFIX = "/ticket"
 const NO_ADDRESS = "The server has no address to reach it at"
 const REPROBE_FIRST_MS = 2000
 const REPROBE_MAX_MS = 60_000
 /** How long the app waits after a change before it saves its copy of the server again. */
 const SNAPSHOT_SAVE_MS = 5000
+/** How many images a connection keeps read, so a chat scrolled back and forth reads each once. */
+const IMAGES_KEPT = 16
+/** The close code a terminal socket that never dialled reports, as a dropped connection does. */
+const NEVER_DIALLED = 1006
 
 export type AddressChange = Partial<Pick<ServerRecord, "addresses" | "lastWorking">>
+
+/** Reads the image at `path` through the address that proves the paired server, as a data URI that carries no credential. */
+export type ReadImage = (path: string, signal: AbortSignal) => Promise<string>
+
+/** Where the shown server's images are read from, while its address proves it is the paired server. */
+export interface MediaAccess {
+  origin: string
+  read: ReadImage
+}
 
 /** One paired server: its store, and the address the app reaches it at. */
 export interface ServerConnection {
   readonly id: string
   readonly store: AppStore
   readonly probeFailure: StoreApi<ConnectionFailure | null>
-  /** Signed, address-aware requests without opening sockets or waiting for the foreground. */
+  /** How images are read while the current address proved it is the paired server, else null. */
+  readonly media: StoreApi<MediaAccess | null>
+  /** Signed, address-aware requests without opening sockets, held while the app is in the background. */
   request: Send
   /** Opens `sessionId`'s chat on `node`, as the web does when its address names the session. */
   show: (sessionId: string, node: NodeId) => void
@@ -47,7 +71,7 @@ export interface ServerConnection {
   wake: () => Promise<void>
   /** Holds every request and closes the server's sockets, for the app in the background. */
   suspend: () => void
-  /** Signs this device out at the server, where it can be reached. */
+  /** Signs this device out at the server where it can be reached, or once its pairing was cancelled, only at an address that already proved the paired server. */
   signOut: () => Promise<void>
 }
 
@@ -59,6 +83,8 @@ export interface ConnectionDeps {
   files: ServerFiles
   /** Follows the turn a prompt to `sessionId` on `node` starts, as the prompt goes out. */
   followTurn: (node: NodeId, sessionId: string) => Promise<void>
+  /** Cancels the sign-in and the first check of a server being paired, and all work the connection starts by itself after them. */
+  pairingSignal?: AbortSignal
 }
 
 function later(run: () => void, ms: number): () => void {
@@ -76,17 +102,16 @@ function copyChanged(state: AppState, previous: AppState): boolean {
   })
 }
 
-async function probe({ url, timeoutMs }: Candidate): Promise<ConnectionFailure | null> {
-  const signal = AbortSignal.timeout(timeoutMs)
-  try {
-    const response = await nativeFetch(new URL(INFO_PATH, url).href, { signal, headers: { Origin: url }, credentials: "omit" })
-    return response.ok ? null : responseFailure(response.status, response.status === 403 ? await response.text() : "")
-  } catch (error) {
-    return signal.aborted ? "timeout" : transportFailure(error)
-  }
+async function sha256(data: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  return new Uint8Array(await digest(CryptoDigestAlgorithm.SHA256, data))
 }
 
-export function createConnection(server: ServerRecord, { storage, notify, changed, files, followTurn }: ConnectionDeps): ServerConnection {
+function ticketOf(text: string): string | null {
+  const body = parsed(text)
+  return typeof body === "object" && body !== null && "ticket" in body && typeof body.ticket === "string" ? body.ticket : null
+}
+
+export function createConnection(server: ServerRecord, { storage, notify, changed, files, followTurn, pairingSignal }: ConnectionDeps): ServerConnection {
   const initial = server.lastWorking ?? server.addresses[0]?.url
   if (initial === undefined) throw new Error(NO_ADDRESS)
   let origin = new URL(initial)
@@ -96,29 +121,59 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   let routedNode: NodeId | undefined
   let awake = true
   let started = false
-  let picking: Promise<void> | null = null
+  /** The pick in flight, and the trust generation it began in. */
+  let picking: { generation: number; done: Promise<void> } | null = null
+  let learning = false
   let cancelReprobe: (() => void) | null = null
   let reprobeMs = REPROBE_FIRST_MS
   let cancelSave: (() => void) | null = null
   const gate = createGate()
   const sockets = new Set<AcpSocket>()
+  /** Which origin handed out each ticket not used yet, and in which trust generation, so its socket opens there while that generation lasts. */
+  const tickets = new Map<string, { at: string; generation: number }>()
+  /** Images read, as data URIs, by path, oldest first. */
+  const images = new Map<string, string>()
   const probeFailure = createStore<ConnectionFailure | null>(() => null)
+  const media = createStore<MediaAccess | null>(() => null)
+  let signingIn = pairingSignal
+  const cancelled = () => pairingSignal?.aborted === true
+  const trust = createTrust({
+    storage,
+    fetch: nativeFetch,
+    sha256,
+    random: (bytes) => new Uint8Array(getRandomBytes(bytes)),
+    ...(pairingSignal && { signal: pairingSignal }),
+  })
 
-  const addressedFetch: Fetch = async (path, init = {}) => {
-    const headers = new Headers(init.headers)
-    headers.set(ORIGIN_HEADER, origin.origin)
-    headers.set(USER_AGENT_HEADER, USER_AGENT)
-    // Native errors retain the certificate failure that the default fetch hides.
-    if (path === LOGIN_PATH || path === INFO_PATH) {
-      const signal = init.signal ?? AbortSignal.timeout(CONNECT_PROBE_MS)
-      try {
-        return await nativeFetch(new URL(path, origin).href, { ...init, headers, signal })
-      } catch (error) {
-        throw signal.aborted ? signal.reason : error
-      }
+  /** Sends through the native client, whose errors keep the certificate failure that the default fetch hides. A sign-in and the first check wait at most a probe's time, and stop when the pairing is cancelled. */
+  async function nativeSend(url: URL, path: string, init: RequestInit): Promise<Response> {
+    if (path !== LOGIN_PATH && path !== INFO_PATH) return nativeFetch(url.href, init)
+    const timeout = init.signal ?? AbortSignal.timeout(CONNECT_PROBE_MS)
+    const signal = signingIn === undefined ? timeout : either(timeout, signingIn)
+    try {
+      return await nativeFetch(url.href, { ...init, signal })
+    } catch (error) {
+      throw signal.aborted ? signal.reason : error
     }
-    return fetch(new URL(path, origin).href, { ...init, headers })
   }
+
+  /** Follows no redirect and sends no cookie, so a request reaches `at` or fails. Notes which origin handed out each ticket. */
+  const sendAt: AddressedFetch = async (at, path, init = {}) => {
+    const url = new URL(path, at)
+    if (url.origin !== at) throw new OtherServer()
+    const headers = new Headers(init.headers)
+    headers.set(ORIGIN_HEADER, at)
+    headers.set(USER_AGENT_HEADER, USER_AGENT)
+    const generation = trust.generation()
+    const response = await nativeSend(url, path, { ...init, headers, credentials: NO_COOKIES, redirect: NO_REDIRECTS })
+    if (!url.pathname.endsWith(TICKET_SUFFIX) || !response.ok) return response
+    const { text, response: readable } = await reread(response)
+    const ticket = ticketOf(text)
+    if (ticket !== null && trust.generation() === generation) tickets.set(ticket, { at, generation })
+    return readable
+  }
+  const fetchAt = (at: string): Fetch => (path, init) => sendAt(at, path, init)
+  const addressedFetch = guarded(trust, () => origin.origin, () => pick(), sendAt)
 
   const serverFetch: Fetch = async (path, init = {}) => {
     await gate.pass(init.signal)
@@ -146,18 +201,36 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     },
   }
 
+  /** The origin that handed out `ticket`, while the trust generation it was handed out in lasts and that origin may still have the token. Each ticket is used once. */
+  function ticketOrigin(ticket: string): URL | null {
+    const issued = tickets.get(ticket)
+    tickets.delete(ticket)
+    if (issued === undefined || issued.generation !== trust.generation() || !trust.admits(issued.at)) return null
+    return new URL(issued.at)
+  }
+
   async function openSocket(ticket: string, node: NodeId, instance?: string): Promise<AcpSocket> {
-    const socket = await openAcpSocket(socketUrl(page, node, instance), ticket)
+    const at = ticketOrigin(ticket)
+    if (at === null) throw new OtherServer()
+    const socket = await openAcpSocket(socketUrl(at, node, instance), ticket)
     if (!awake) socket.close()
     sockets.add(socket)
     void socket.closed.then(() => sockets.delete(socket))
     return socket
   }
 
+  const openNodeTerminalSocket: OpenNodeTerminalSocket = (id, ticket, events, node) => {
+    const at = ticketOrigin(ticket)
+    if (at !== null) return openTerminalSocket(terminalSocketUrl(at, id, node), ticket, events)
+    queueMicrotask(() => events.closed(NEVER_DIALLED))
+    return { send: () => {}, close: () => {} }
+  }
+
   const store = createAppStore({
     fetch: serverFetch,
     storage,
     openSocket,
+    openTerminalSocket: openNodeTerminalSocket,
     route,
     page,
     schedule: frameScheduler({ requestFrame: (run) => requestAnimationFrame(run), setTimeout: later }),
@@ -181,12 +254,50 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     store.getState().saveSnapshot()
   }
 
+  /** Reads through the gate and the address that proves the paired server, so the image component never holds the token. */
+  const readImage: ReadImage = async (path, signal) => {
+    const kept = images.get(path)
+    if (kept !== undefined) return kept
+    const response = await signedIn(serverFetch, storage)(path, { signal })
+    const type = (response.headers.get(CONTENT_TYPE) ?? OCTET_STREAM).split(";")[0]!.trim()
+    const uri = `data:${type};base64,${toBase64(new Uint8Array(await response.arrayBuffer()))}`
+    images.set(path, uri)
+    if (images.size > IMAGES_KEPT) images.delete(images.keys().next().value!)
+    return uri
+  }
+
+  /** Lets images be read at the current address only while it may have the token. */
+  function refreshMedia() {
+    const at = origin.origin
+    const shown = media.getState()
+    if (!awake || storage.getItem(DEVICE_TOKEN) === null || !trust.admits(at)) {
+      if (shown !== null) media.setState(null, true)
+      return
+    }
+    if (shown?.origin !== at) media.setState({ origin: at, read: readImage }, true)
+  }
+
+  /** Forgets every proof, the tickets handed out, and image reads at once, before any of them is used again. */
+  function invalidate() {
+    trust.reset()
+    tickets.clear()
+    refreshMedia()
+  }
+
   store.subscribe((state, previous) => {
     if (state.connection === previous.connection) return
+    signingIn = undefined
+    if (state.connection === "signed-out") {
+      trust.forget()
+      images.clear()
+    }
+    refreshMedia()
+    if (cancelled()) return
     if (state.connection === "online" && lastWorking !== origin.origin) {
       lastWorking = origin.origin
       changed({ lastWorking })
     }
+    if (state.connection === "online" && storedPairing(storage).kind === "none") void learnPairing()
     if (state.connection === "unreachable" && awake) {
       void pick()
       reprobe()
@@ -195,19 +306,29 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     }
   })
 
+  /** Picks the first address that answers, which must prove it is the paired server once it gave this device a pairing. A pick begun before a reset never counts. */
   function pick(): Promise<void> {
-    picking ??= firstReachable(probeOrder(addresses, lastWorking), probe)
+    if (cancelled()) return Promise.resolve()
+    if (picking !== null && picking.generation === trust.generation()) return picking.done
+    invalidate()
+    const generation = trust.generation()
+    const done = firstReachable(probeOrder(addresses, lastWorking), trust.probe)
       .then(({ url, failure }) => {
+        if (cancelled() || trust.generation() !== generation) return
         if (url !== null) origin = new URL(url)
         probeFailure.setState(failure)
       })
-      .finally(() => (picking = null))
-    return picking
+      .finally(() => {
+        if (picking?.generation === generation) picking = null
+        refreshMedia()
+      })
+    picking = { generation, done }
+    return done
   }
 
   /** Picks an address again while the server stays unreachable, waiting longer each time. */
   function reprobe() {
-    if (cancelReprobe !== null || !awake) return
+    if (cancelReprobe !== null || !awake || cancelled()) return
     cancelReprobe = later(() => void reprobeNow(), reprobeMs)
     reprobeMs = Math.min(reprobeMs * 2, REPROBE_MAX_MS)
   }
@@ -215,8 +336,9 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   async function reprobeNow() {
     cancelReprobe = null
     await pick()
-    if (!awake || store.getState().connection !== "unreachable") return
+    if (cancelled() || !awake || store.getState().connection !== "unreachable") return
     await store.getState().refresh()
+    if (cancelled()) return
     if (store.getState().connection === "unreachable") reprobe()
   }
 
@@ -233,6 +355,35 @@ export function createConnection(server: ServerRecord, { storage, notify, change
       changed({ addresses })
     } catch (error) {
       console.debug("Caudra kept the addresses it knew", error)
+    }
+  }
+
+  /**
+   * Where a device that signed in before servers handed out a pairing with
+   * the token asks for one: the address it signed in at in this run, else
+   * the server's HTTPS `caudra connect` address, whose certificate names it.
+   * Any other address could belong to another computer, so it never asks there.
+   */
+  function learningOrigin(): string | null {
+    const connect = addresses.find((address) => address.kind === "connect" && new URL(address.url).protocol === HTTPS)
+    return trust.signedInAt() ?? (connect === undefined ? null : new URL(connect.url).origin)
+  }
+
+  /** Keeps what lets the server prove itself at another address later. A server too old to give it answers 404, and is asked again next time. */
+  async function learnPairing() {
+    const from = learningOrigin()
+    if (learning || from === null) return
+    learning = true
+    try {
+      const response = await signedIn(fetchAt(from), storage)(PAIRING_PATH)
+      const body: unknown = await response.json()
+      if (cancelled() || storedPairing(storage).kind !== "none") return
+      trust.learn(body)
+      invalidate()
+    } catch (error) {
+      console.debug("Caudra has no pairing to check its server by", error)
+    } finally {
+      learning = false
     }
   }
 
@@ -256,12 +407,23 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     if (store.getState().connection === "online") store.getState().resume()
   }
 
+  /** Where a sign-out goes: the address that proves itself, or once the pairing was cancelled, only one that proved itself already, without probing. With none, the app forgets the device and leaves it listed on the server. */
+  async function signOutVia(): Promise<Fetch | null> {
+    if (!cancelled()) {
+      await pick()
+      return addressedFetch
+    }
+    const proved = [trust.signedInAt(), origin.origin].find((at) => at !== null && trust.proved(at))
+    return proved == null ? null : fetchAt(proved)
+  }
+
   return {
     id: server.id,
     store,
     probeFailure,
+    media,
     request: async (path, init) => {
-      const send = signedIn(addressedFetch, storage)
+      const send = signedIn(serverFetch, storage)
       try {
         return await send(path, init)
       } catch (error) {
@@ -279,7 +441,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     wake: async () => {
       awake = true
       await pick()
-      if (!awake) return
+      if (!awake || cancelled()) return
       gate.open()
       const state = store.getState()
       if (!started) {
@@ -298,14 +460,16 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     suspend: () => {
       saveCopy()
       awake = false
+      invalidate()
       stopReprobing()
       gate.close()
       store.getState().stopEvents()
       for (const socket of sockets) socket.close()
     },
     signOut: async () => {
-      await pick()
-      const devices = devicesApi(addressedFetch, storage)
+      const send = await signOutVia()
+      if (send === null) return
+      const devices = devicesApi(send, storage)
       const current = (await devices.list()).find((device) => device.current)
       if (current) await devices.signOut(current.id)
     },
