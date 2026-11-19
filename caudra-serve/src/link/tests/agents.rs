@@ -557,6 +557,24 @@ fn mail_for_an_agent_whose_node_cannot_open_it_stays_queued(
     assert!(host.opens().is_empty());
 }
 
+/// The wake that found the node stopped backs off longer than [`super::WAIT`],
+/// so only the node's link offering the mail again wakes the agent in time.
+#[test]
+fn mail_queued_while_its_agents_node_was_stopped_wakes_the_agent_once_the_node_links() {
+    let rig = routing_mail(None);
+    let machine = AgentMachine::paired(&rig);
+    let host = AgentHost::new(machine.peers.clone());
+    let agent = machine.agent(&rig, Some(ALIAS));
+    let sender = Machine::linked(&rig);
+    mail(&sender, ALIAS);
+    noted(&rig, &agent.agent.id, NODE_STOPPED);
+
+    let _node = machine.start(&host);
+
+    let woken = host.session();
+    eventually(NEVER_DELIVERED, || woken.has_pending());
+}
+
 #[test]
 fn mail_for_an_agent_whose_node_paused_remote_control_stays_queued() {
     let rig = routing_mail(None);

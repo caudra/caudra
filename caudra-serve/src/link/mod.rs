@@ -861,6 +861,11 @@ impl LinkHub {
         drop(linked);
         tracing::info!(node = %id, ?kind, process = ?hello.process_kind, "a node linked");
         self.changed.notify_one();
+        if carries == Carries::Channels
+            && let Some(waking) = self.mail_router().and_then(|router| router.wake_node(id))
+        {
+            tokio::spawn(waking);
+        }
         true
     }
 

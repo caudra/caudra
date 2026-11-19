@@ -237,6 +237,29 @@ impl<S: MailStore> MailRouter<S> {
         };
         Some(Arc::clone(&self.0).drain(pin))
     }
+
+    /// Offers the mail queued for the agents pinned to `node` again, waking
+    /// each that nothing holds without waiting out an earlier wake's backoff,
+    /// as once a process of that node linked. `None` when no mail waits.
+    pub fn wake_node(&self, node: &str) -> Option<MailTask> {
+        let pins = {
+            let mut state = lock(&self.0.state);
+            let waiting = state
+                .store
+                .waiting()
+                .inspect_err(|error| warn!(%error, node, "mail waiting for the node unread"))
+                .ok()?;
+            waiting
+                .into_iter()
+                .filter(|pin| pin.node == node)
+                .filter(|pin| {
+                    state.wakes.forget_backoff(&pin.agent);
+                    state.draining.insert(pin.agent)
+                })
+                .collect()
+        };
+        self.drains(pins)
+    }
 }
 
 impl<S: MailStore> Router<S> {
