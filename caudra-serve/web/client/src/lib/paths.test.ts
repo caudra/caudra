@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { childPath, folderCrumbs, isAbsolute, parentPath, within } from "@/lib/paths"
+import { childPath, folderCrumbs, isAbsolute, parentPath, throughDotFolder, within } from "@/lib/paths"
 
 test.each([
   { path: "/", crumbs: ["/"] },
@@ -39,4 +39,14 @@ test.each([
   { root: "/srv/app", path: "/srv", inside: false },
 ])("a path is within a root only at a folder boundary: $root, $path", ({ root, path, inside }) => {
   expect(within(root, path)).toBe(inside)
+})
+
+test.each([
+  { path: "~/.local/state", through: true },
+  { path: "/home/me/.config", through: true },
+  { path: "C:\\Users\\me\\.ssh", through: true },
+  { path: "/home/me/code", through: false },
+  { path: "/home/me/../code/./app", through: false },
+])("a path goes through a dot folder only where a name starts with a dot: $path", ({ path, through }) => {
+  expect(throughDotFolder(path)).toBe(through)
 })

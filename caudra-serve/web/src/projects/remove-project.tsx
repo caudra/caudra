@@ -16,11 +16,11 @@ import { browserProjectKey, isWorktreeTab, type CenterTab } from "@/center/model
 import { terminalLabel } from "@/terminal/api"
 import { nodeOf } from "@/lib/node"
 import { baseName } from "@/lib/paths"
-import { goneTabs, inProject, worktreeName, type Project, type Worktree } from "@/projects/api"
+import { goneTabs, ownedBy, worktreeName, type Project, type Worktree } from "@/projects/api"
 import { JumpLink, type Jump } from "#web/projects/jump"
 import { usePanel, useLeaveSession } from "#web/router"
 import { sessionAttention } from "@/sessions/organization"
-import { useApp, type AppState } from "@/store"
+import { projectsOf, useApp, type AppState } from "@/store"
 import { SHORT_HASH } from "@/workbench/model"
 
 export const REMOVE_PROJECT = "Remove"
@@ -54,7 +54,10 @@ export interface RemovalGroup {
 }
 
 /** What {@link removalPreview} reads. */
-export type RemovalState = Pick<AppState, "known" | "statuses" | "sessions" | "unseenSessions" | "terminals" | "browserPages" | "browserNews" | "center">
+export type RemovalState = Pick<
+  AppState,
+  "known" | "statuses" | "sessions" | "unseenSessions" | "terminals" | "browserPages" | "browserNews" | "center" | "projectTree" | "nodeProjects"
+>
 
 /** A session that holds a turn, or waits on the user within one. */
 function busy(state: RemovalState, id: string): boolean {
@@ -87,8 +90,9 @@ export function removalPreview(state: RemovalState, project: Project): RemovalGr
       return Object.hasOwn(state.statuses, session.id) ? { name, state: OPEN, jump } : { name, jump }
     })
     .sort((a, b) => STATE_ORDER.indexOf(a.state) - STATE_ORDER.indexOf(b.state))
+  const listed = projectsOf(state, node) ?? []
   const terminals = state.terminals
-    .filter((terminal) => nodeOf(terminal) === node && inProject(project, terminal.cwd))
+    .filter((terminal) => nodeOf(terminal) === node && ownedBy(project, listed, terminal.cwd))
     .map((terminal): RemovalItem => ({ name: terminalLabel(terminal), jump: { kind: "tab", tab: { kind: "terminal", id: terminal.id, node }, cwd: terminal.cwd } }))
   const key = browserProjectKey(node, project.id)
   const pages = (state.browserPages[key] ?? state.browserNews[key]?.tabs ?? []).map(
@@ -140,6 +144,8 @@ export function RemoveProjectDialog({ project, close }: { project: Project; clos
       browserPages: state.browserPages,
       browserNews: state.browserNews,
       center: state.center,
+      projectTree: state.projectTree,
+      nodeProjects: state.nodeProjects,
     }))
   )
   const groups = useMemo(() => removalPreview(read, project), [read, project])
@@ -149,7 +155,7 @@ export function RemoveProjectDialog({ project, close }: { project: Project; clos
   const showsOne = useApp((state) => {
     if (shown === null) return false
     const cwd = Object.hasOwn(state.known, shown) ? state.known[shown]!.cwd : state.sessions[shown]?.cwd
-    return typeof cwd === "string" && inProject(project, cwd)
+    return typeof cwd === "string" && ownedBy(project, projectsOf(state, nodeOf(project)) ?? [], cwd)
   })
   const working = groups.some((group) => group.items.some((item) => item.state === WORKING))
   const remove = async () => {

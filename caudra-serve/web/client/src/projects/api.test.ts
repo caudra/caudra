@@ -8,6 +8,7 @@ const OTHER_NODE = nodeIdSchema.parse("o".repeat(43))
 const IN_APP = "s-app"
 const IN_NOTES = "s-notes"
 const UNKNOWN = "s-unknown"
+const IN_WORK = "s-work"
 
 const tree = (id: string, root: string, main: boolean): Worktree => ({ id, root, branch: id, main, sessions: [] })
 const APP: Project = {
@@ -70,4 +71,12 @@ test("a removed worktree closes its own tabs but not its sessions' chats, which 
   const gone = goneTabs(SELF_NODE, [APP], [kept], cwdOf)
 
   expect([file("login"), file("app"), chat(IN_APP), browser("app")].map(gone)).toEqual([true, false, false, false])
+})
+
+test("a removed folder that holds other projects closes only its own chats", () => {
+  const work: Project = { id: "work", root: "/work", name: "work", worktrees: null, sessions: [] }
+  const cwds: Record<string, string> = { ...CWDS, [IN_WORK]: "/work/scratch" }
+  const gone = goneTabs(SELF_NODE, [work, APP, NOTES], [APP, NOTES], (session) => cwds[session])
+
+  expect([chat(IN_WORK), chat(IN_APP), chat(IN_NOTES), browser("work")].map(gone)).toEqual([true, false, false, true])
 })

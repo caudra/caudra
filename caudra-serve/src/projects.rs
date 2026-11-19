@@ -76,6 +76,7 @@ pub(crate) const FOLDERS_PATH: &str = "/folders";
 /// The most subfolders one folder listing names.
 const MAX_FOLDERS: usize = 2000;
 const HIDDEN_PREFIX: char = '.';
+const HOME_SHORTHAND: &str = "~";
 /// The roots a user added, kept beside the other small values of the state
 /// directory, so they outlive the server.
 const ADDED_PROJECTS: StateKey = StateKey {
@@ -1550,7 +1551,7 @@ impl Projects {
     /// Adds the project `path` is in, its main checkout when it is a
     /// checkout of a repository, and keeps it listed from now on.
     pub(crate) fn add(&self, path: &Path) -> Result<Project, ProjectError> {
-        let directory = absolute_directory(path)?;
+        let directory = absolute_directory(&expand_home(path, home().as_deref()))?;
         let root = locate(&directory).map_or(directory, |(root, _)| root);
         if self.roots.as_ref().is_some_and(|roots| !roots.holds(&root)) {
             return Err(ProjectError::OutsideRoots(root));
@@ -1571,9 +1572,9 @@ impl Projects {
         self.project(&id)
     }
 
-    /// The subfolders of `path`, its dot folders only when `hidden`. With no
-    /// `path`, those of the home folder, or of the first root when the roots
-    /// leave home out.
+    /// The subfolders of `path`, a leading `~` read as the home folder, its
+    /// dot folders only when `hidden`. With no `path`, those of the home
+    /// folder, or of the first root when the roots leave home out.
     pub(crate) fn folders(
         &self,
         path: Option<&Path>,
@@ -1593,12 +1594,13 @@ impl Projects {
     ) -> Result<Folders, ProjectError> {
         let roots = self.roots.as_deref();
         let held = |path: &Path| roots.is_none_or(|roots| roots.holds(path));
+        let typed = path.map(|path| expand_home(path, home.as_deref()));
         let home = home
             .and_then(|home| home.canonicalize().ok())
             .filter(|home| held(home));
         let root_paths = roots.map(|roots| roots.paths().into_owned());
-        let start = match path {
-            Some(path) => path.to_path_buf(),
+        let start = match typed {
+            Some(path) => path,
             None => home
                 .clone()
                 .or_else(|| root_paths.as_ref()?.first().cloned())
@@ -2491,6 +2493,15 @@ pub(crate) fn project_id(path: &Path) -> Option<String> {
     locate(path).map(|(root, _)| path_id(&root))
 }
 
+/// `path` with its leading `~` read as `home`, as a shell reads it, else as
+/// it is: `~user` stays relative.
+fn expand_home(path: &Path, home: Option<&Path>) -> PathBuf {
+    match (path.strip_prefix(HOME_SHORTHAND), home) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
 /// `path` resolved, when it is an absolute path to a directory.
 fn absolute_directory(path: &Path) -> Result<PathBuf, ProjectError> {
     if !path.is_absolute() {
@@ -2853,12 +2864,12 @@ mod tests {
 
     use super::{
         CHOOSE_DESTINATION, CLONE_ID, CLONE_PATH, CLONE_RUN_PATH, CLONE_THERE, Changing,
-        CloneProject, FOLDER_NAME, FOLDERS_PATH, Failing, Folders, HeldSession, HeldState,
-        LISTING_MOVES_THEM, MAX_FOLDERS, NAMED, NO_UPSTREAM, NOT_A_DIRECTORY, NOT_EMPTY,
+        CloneProject, FOLDER_NAME, FOLDERS_PATH, Failing, Folders, HOME_SHORTHAND, HeldSession,
+        HeldState, LISTING_MOVES_THEM, MAX_FOLDERS, NAMED, NO_UPSTREAM, NOT_A_DIRECTORY, NOT_EMPTY,
         NamedRemoteRef, PROJECT_PATH, PROJECT_WORKTREES_PATH, PROJECTS_PATH, Project, ProjectError,
         Projects, SESSION_PATH, STILL_OPEN, STILL_STOPPING, Step, Subject, TRACKS_ANOTHER,
-        UPSTREAM_OPTION, WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, clone_into, path_id,
-        repository_name, worktree_status,
+        UPSTREAM_OPTION, WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, clone_into, expand_home,
+        path_id, repository_name, worktree_status,
     };
     use crate::auth::LOCALHOST;
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
@@ -5427,6 +5438,59 @@ mod tests {
 
         assert_eq!(folders.truncated, truncated);
         assert_eq!(folders.folders.len(), FEW_FOLDERS);
+    }
+
+    #[test_case("~", Some("/home/me"), "/home/me" ; "home_alone")]
+    #[test_case("~/.local/state", Some("/home/me"), "/home/me/.local/state" ; "below_home")]
+    #[test_case("~/x", None, "~/x" ; "no_home")]
+    #[test_case("~me/x", Some("/home/me"), "~me/x" ; "another_users_home")]
+    #[test_case("/srv/~", Some("/home/me"), "/srv/~" ; "tilde_further_on")]
+    #[test_case(RELATIVE, Some("/home/me"), RELATIVE ; "relative")]
+    fn a_leading_tilde_reads_as_home(path: &str, home: Option<&str>, expected: &str) {
+        assert_eq!(
+            expand_home(Path::new(path), home.map(Path::new)),
+            Path::new(expected)
+        );
+    }
+
+    #[test_case(None ; "without_roots")]
+    #[test_case(Some(&[HOME_FOLDER]) ; "home_the_roots_hold")]
+    fn a_folder_below_home_is_reached_through_a_tilde(roots: Option<&[&str]>) {
+        let fixture = Fixture::new();
+        let home = fixture.path(HOME_FOLDER);
+        let inner = home.join(DOT_FOLDER).join(NESTED);
+        fs::create_dir_all(&inner).unwrap();
+        let projects = match roots {
+            Some(roots) => within(&fixture, roots),
+            None => fixture.rebuilt(),
+        };
+        let typed = Path::new(HOME_SHORTHAND).join(DOT_FOLDER).join(NESTED);
+
+        let folders = projects
+            .folders_within(Some(&typed), false, Some(home), MAX_FOLDERS)
+            .unwrap();
+
+        assert_eq!(folders.path, inner);
+    }
+
+    #[test]
+    fn a_tilde_outside_the_roots_is_refused_as_outside() {
+        let fixture = Fixture::new();
+        let home = fixture.path(HOME_FOLDER);
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(fixture.path(WORK_FOLDER)).unwrap();
+        let projects = within(&fixture, &[WORK_FOLDER]);
+
+        let error = projects
+            .folders_within(
+                Some(Path::new(HOME_SHORTHAND)),
+                false,
+                Some(home),
+                MAX_FOLDERS,
+            )
+            .unwrap_err();
+
+        assert!(matches!(error, ProjectError::OutsideRoots(_)), "{error}");
     }
 
     #[test_case(RELATIVE, false, StatusCode::BAD_REQUEST ; "relative")]
