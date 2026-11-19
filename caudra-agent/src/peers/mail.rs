@@ -1172,14 +1172,14 @@ mod tests {
     use caudra_storage::chains::ChainStamp;
     use caudra_storage::id::{AgentId, CommissionId, SessionId};
     use caudra_storage::messages::{
-        Approval, Commission, CommissionNote, CommissionState, ReportKind, WorkOutcome,
+        Approval, Commission, CommissionNote, CommissionState, NoteKind, ReportKind, WorkOutcome,
     };
     use caudra_storage::sessions::PermissionMode;
     use futures_lite::io::Cursor;
     use test_case::test_case;
 
     use crate::peers::commission::{
-        CommissionAnswer, CommissionFinish, CommissionOp, CommissionTag,
+        CommissionAnswer, CommissionFinish, CommissionOp, CommissionTag, GuidanceFrom, GuidanceTag,
     };
 
     use super::{
@@ -1342,10 +1342,11 @@ mod tests {
     fn stored_note() -> CommissionNote {
         CommissionNote {
             seq: 1,
-            kind: ReportKind::Question,
-            author: AgentId::generate(),
+            kind: NoteKind::Guidance,
+            author: None,
             body: TEXT.into(),
             message_id: MESSAGE_ID.into(),
+            interrupt: true,
             created_ms: ISSUED_MS,
         }
     }
@@ -1361,12 +1362,14 @@ mod tests {
     #[test_case(commission_op(CommissionOp::Complete { commission: CommissionId::generate(), token: SETTLEMENT_NONCE.into(), result: TEXT.into(), evidence: vec![WORK.into()] }); "commission_complete")]
     #[test_case(commission_op(CommissionOp::Fail { commission: CommissionId::generate(), token: SETTLEMENT_NONCE.into(), reason: TEXT.into() }); "commission_fail")]
     #[test_case(commission_op(CommissionOp::Cancel { commission: CommissionId::generate(), reason: TEXT.into() }); "commission_cancel")]
+    #[test_case(commission_op(CommissionOp::Guide { commission: CommissionId::generate(), text: TEXT.into(), interrupt: true }); "commission_guide")]
     #[test_case(commissioned(CommissionAnswer::Requested { commission: Box::new(stored_commission()), receipt: Some(SendReceipt::new(STATUS_QUEUED, MESSAGE_ID, None)) }); "commissioned_requested")]
     #[test_case(commissioned(CommissionAnswer::Commission { commission: Box::new(stored_commission()) }); "commissioned_one")]
     #[test_case(commissioned(CommissionAnswer::Shown { commission: Box::new(stored_commission()), notes: vec![stored_note()] }); "commissioned_shown")]
     #[test_case(commissioned(CommissionAnswer::Commissions { commissions: vec![stored_commission()], cut: false }); "commissioned_list")]
     #[test_case(commissioned(CommissionAnswer::Claimed { commission: Box::new(stored_commission()), token: SETTLEMENT_NONCE.into(), until_ms: ISSUED_MS }); "commissioned_claimed")]
     #[test_case(commissioned(CommissionAnswer::Renewed { until_ms: ISSUED_MS }); "commissioned_renewed")]
+    #[test_case(commissioned(CommissionAnswer::Guided { commission: Box::new(stored_commission()), note: Box::new(stored_note()), receipt: SendReceipt::new(STATUS_QUEUED, MESSAGE_ID, None) }); "commissioned_guided")]
     #[test_case(MailFrame::Commissioned { id: 12, result: Err(LedgerFailure::Refused { reason: STALE_REVIEW.into() }) }; "commissioned_refused")]
     #[test_case(MailFrame::Revoke { route: HOST.into(), commission: CommissionId::generate(), reason: TEXT.into() }; "revoke")]
     #[test_case(MailFrame::Hello { host: HOST.into() }; "hello")]
@@ -1423,7 +1426,12 @@ mod tests {
                     evidence: vec![HOST.into()],
                     reason: None,
                     chain: Some(HOST.into()),
+                    unread_guidance: 2,
                 })),
+                guidance: Some(GuidanceTag {
+                    from: GuidanceFrom::Owner,
+                    interrupt: true,
+                }),
             }),
             ..chained()
         };

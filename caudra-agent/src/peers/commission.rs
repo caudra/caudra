@@ -31,11 +31,14 @@ pub const NOT_HELD: &str =
 pub const ANOTHER_HELD: &str =
     "This session already works on another commission; finish or fail it first";
 pub const NAMED_TARGET: &str = "A commission goes to an agent's @name";
+pub const INTERRUPT_DOWNGRADED: &str = "The commission is accepted but not in progress, so the \
+     interrupt went out as plain guidance";
 
 /// What the hub attests about the commission a message carries: a request
 /// its assignee may take on, with `report`, a report its assignee sent the
-/// requester, or with `outcome`, how a commission its requester asked for
-/// finished. Only the hub sets it.
+/// requester, with `guidance`, guidance for its assignee, or with
+/// `outcome`, how a commission its requester asked for finished. Only the
+/// hub sets it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommissionTag {
@@ -53,6 +56,37 @@ pub struct CommissionTag {
     /// How it finished, on outcome mail only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish: Option<Box<CommissionFinish>>,
+    /// Guidance on it for its assignee, on guidance mail only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<GuidanceTag>,
+}
+
+/// Who sent guidance on a commission, as the hub attests it. Only the hub
+/// sets it, so no node can pass its own mail off as the owner's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuidanceFrom {
+    Requester,
+    /// The hub's owner, through its own interface, which no agent reaches.
+    Owner,
+}
+
+impl GuidanceFrom {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Requester => "requester",
+            Self::Owner => "owner",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuidanceTag {
+    pub from: GuidanceFrom,
+    /// It stops the step the assignee's turn works on once admitted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupt: bool,
 }
 
 /// What the hub attests about a finished commission to its requester. The
@@ -71,6 +105,14 @@ pub struct CommissionFinish {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<String>,
+    /// Guidance its assignee never confirmed it read, which the hub took
+    /// back as the commission finished.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unread_guidance: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 impl CommissionTag {
@@ -80,13 +122,28 @@ impl CommissionTag {
             deadline_ms: self.deadline_ms,
             outcome: self.outcome.map(|state| state.as_str().to_owned()),
             report: self.report.map(|kind| kind.as_str().to_owned()),
+            guidance: self
+                .guidance
+                .map(|guidance| guidance.from.as_str().to_owned()),
         })
     }
 
-    /// Whether it goes to the requester: a report on a commission its agent
-    /// asked for, or how that commission finished. Nothing can reply to it.
-    pub(super) fn to_requester(&self) -> bool {
-        self.outcome.is_some() || self.report.is_some()
+    /// Whether the hub relays it from the commission's own route, where
+    /// nothing listens, so nothing can reply to it: a report or an outcome
+    /// for the requester, or guidance for the assignee.
+    pub(super) fn relayed(&self) -> bool {
+        self.outcome.is_some() || self.report.is_some() || self.guidance.is_some()
+    }
+
+    /// Whether it is guidance the owner of the hub sent, which skips screening.
+    pub(super) fn owner_sent(&self) -> bool {
+        self.guidance
+            .is_some_and(|guidance| guidance.from == GuidanceFrom::Owner)
+    }
+
+    /// Whether it is guidance that stops the turn working on commission `id`.
+    pub(super) fn interrupts(&self, id: CommissionId) -> bool {
+        self.id == id && self.guidance.is_some_and(|guidance| guidance.interrupt)
     }
 
     /// Whether a newer report replaces it while no turn took it in.
@@ -184,6 +241,14 @@ pub enum CommissionOp {
         commission: CommissionId,
         reason: String,
     },
+    /// Mails the assignee of a commission the agent requested guidance,
+    /// which may `interrupt` the step its turn works on.
+    Guide {
+        commission: CommissionId,
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interrupt: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +281,12 @@ pub enum CommissionAnswer {
     Renewed {
         until_ms: u64,
     },
+    /// Guidance the hub noted and queued for the assignee.
+    Guided {
+        commission: Box<Commission>,
+        note: Box<CommissionNote>,
+        receipt: SendReceipt,
+    },
 }
 
 impl CommissionAnswer {
@@ -243,11 +314,31 @@ pub struct RequestedCommission {
     pub receipt: Option<SendReceipt>,
 }
 
+/// Guidance the hub noted on a commission and queued for its assignee.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuidedCommission {
+    pub commission: Commission,
+    pub note: CommissionNote,
+    pub receipt: SendReceipt,
+}
+
 /// The commission a session holds the lease on.
 pub(super) struct OwnedCommission {
     pub(super) id: CommissionId,
     pub(super) token: String,
     lease_until_ms: u64,
+}
+
+#[cfg(test)]
+impl OwnedCommission {
+    /// A lease on `id` that never lapses.
+    pub(super) fn held(id: CommissionId) -> Self {
+        Self {
+            id,
+            token: String::new(),
+            lease_until_ms: u64::MAX,
+        }
+    }
 }
 
 fn commission_of(answer: CommissionAnswer) -> Option<Commission> {
@@ -463,6 +554,34 @@ impl PeerSession {
         picked(cancelling.await, commission_of)
     }
 
+    /// Mails the assignee of commission `id`, which this session's agent
+    /// requested, guidance `text`, which `interrupt`s the step its turn works
+    /// on while the commission is in progress.
+    pub async fn guide_commission(
+        &self,
+        id: CommissionId,
+        text: &str,
+        interrupt: bool,
+    ) -> Result<GuidedCommission, String> {
+        let guiding = self.ledger().commission(CommissionOp::Guide {
+            commission: id,
+            text: text.to_owned(),
+            interrupt,
+        });
+        picked(guiding.await, |answer| match answer {
+            CommissionAnswer::Guided {
+                commission,
+                note,
+                receipt,
+            } => Some(GuidedCommission {
+                commission: *commission,
+                note: *note,
+                receipt,
+            }),
+            _ => None,
+        })
+    }
+
     /// The commission this session holds the lease on.
     pub fn held_commission(&self) -> Option<CommissionId> {
         lock(&self.0.state)
@@ -493,13 +612,8 @@ impl PeerSession {
     ) -> Result<Commission, String> {
         if !matches!(answer, Err(LedgerFailure::Unavailable { .. })) {
             let mut state = lock(&self.0.state);
-            if state
-                .work
-                .commission
-                .as_ref()
-                .is_some_and(|owned| owned.token == token)
-            {
-                state.work.commission = None;
+            if let Some(owned) = state.work.commission.take_if(|owned| owned.token == token) {
+                self.0.drop_guidance(&mut state, owned.id);
                 self.0.host.changed.notify(usize::MAX);
             }
         }
@@ -561,6 +675,7 @@ impl PeerSession {
         {
             return;
         }
+        self.0.drop_guidance(&mut state, id);
         state.work.notify(
             format!("Lost commission {id}: {reason}. Stopping the turn working on it."),
             true,

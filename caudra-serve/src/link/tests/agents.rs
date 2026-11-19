@@ -11,6 +11,7 @@ use std::thread;
 
 use caudra_agent::AgentMode;
 use caudra_agent::native::WirePeerDecision;
+use caudra_agent::peers::commission::GuidanceFrom;
 use caudra_agent::peers::hub::{MailStore, SqliteMailStore};
 use caudra_agent::peers::{
     PeerAgent, PeerDescriptor, PeerHost, PeerSession, STATUS_HELD, handle_address,
@@ -18,7 +19,7 @@ use caudra_agent::peers::{
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, WakeLimits};
 use caudra_storage::id::{AgentId, CommissionId, SessionRef};
-use caudra_storage::messages::{Approval, CommissionState};
+use caudra_storage::messages::{Approval, CommissionState, MAX_GUIDANCE_BYTES};
 use caudra_storage::sessions::{OpenSession, PermissionMode};
 use futures_lite::future::{self, block_on};
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -37,8 +38,9 @@ use crate::agents::{
     REVISION_CONFLICT, ReclaimAlias,
 };
 use crate::commissions::{
-    APPROVE_PATH, COMMISSIONS_PATH, CommissionList, CommissionView, Decision, REASON_REQUIRED,
-    REJECT_PATH,
+    APPROVE_PATH, COMMISSION_NOT_FOUND, COMMISSIONS_PATH, CommissionList, CommissionView, Decision,
+    GUIDE_PATH, Guidance, Guided, REASON_REQUIRED, REJECT_PATH, TEXT_REQUIRED, TOO_LARGE,
+    WRONG_STATE,
 };
 use crate::inbox::{
     DECISION_PATH, DecisionRequest, INBOX_EVENT, INBOX_EVENTS_PATH, INBOX_PATH, ITEM_NOT_FOUND,
@@ -88,6 +90,7 @@ const HOLD_INBOUND: &str = "hold";
 const REJECTION: &str = "Not this week";
 const UNKNOWN_COMMISSION: &str = "com_01m74j70wseejvse8rx38arjz7";
 const NEVER_CLAIMED: &str = "the requester never received the outcome";
+const GUIDANCE_TEXT: &str = "Deploy to staging first";
 
 /// Stands in for a node's ACP host as the hub's agent host reaches it: each
 /// open registers the agent's conversation as a messaging session of the
@@ -898,10 +901,24 @@ impl Commissioning {
             Some(serde_json::to_value(decision).unwrap()),
         )
     }
+
+    fn guide(&self, id: CommissionId, text: &str, revision: u32) -> Reply {
+        let guidance = Guidance {
+            text: text.into(),
+            interrupt: false,
+            revision,
+        };
+        self.rig.send(
+            Method::POST,
+            &at(GUIDE_PATH, &id.to_string()),
+            Some(serde_json::to_value(guidance).unwrap()),
+        )
+    }
 }
 
 #[test_case(Method::GET, COMMISSIONS_PATH; "list")]
 #[test_case(Method::POST, APPROVE_PATH; "approve")]
+#[test_case(Method::POST, GUIDE_PATH; "guide")]
 fn commissions_refuse_a_request_without_a_credential(method: Method, path: &str) {
     let rig = routing_mail(None);
 
@@ -1009,4 +1026,74 @@ fn a_rejected_commission_needs_a_reason_and_mails_its_requester() {
     );
     assert_eq!(commissioning.awaiting(), None);
     assert!(commissioning.host.opens().is_empty());
+}
+
+#[test]
+fn the_owners_guidance_reaches_the_running_assignee_unscreened_and_refuses_what_it_cannot_send() {
+    let commissioning = Commissioning::new();
+    let waiting = commissioning.request();
+    let id = waiting.commission.id;
+    let early = commissioning.guide(id, GUIDANCE_TEXT, waiting.commission.revision);
+    let approved = commissioning.decide(APPROVE_PATH, id, waiting.commission.revision, None);
+    let approved: CommissionView = serde_json::from_str(&approved.body).unwrap();
+    let woken = commissioning.host.session();
+    eventually(NEVER_DELIVERED, || {
+        woken.claim().is_some_and(|claim| {
+            claim.commit();
+            true
+        })
+    });
+    let running = block_on(woken.accept_commission(id)).unwrap();
+    assert!(running.revision > approved.commission.revision);
+
+    let refused = [
+        commissioning.guide(
+            UNKNOWN_COMMISSION.parse().unwrap(),
+            GUIDANCE_TEXT,
+            running.revision,
+        ),
+        commissioning.guide(id, " ", running.revision),
+        commissioning.guide(id, &"g".repeat(MAX_GUIDANCE_BYTES + 1), running.revision),
+        commissioning.guide(id, GUIDANCE_TEXT, running.revision - 1),
+        early,
+    ];
+    let guided = commissioning.guide(id, GUIDANCE_TEXT, running.revision);
+
+    assert_eq!(
+        refused
+            .iter()
+            .map(|reply| (reply.status, reason(reply)))
+            .collect::<Vec<_>>(),
+        [
+            (StatusCode::NOT_FOUND, COMMISSION_NOT_FOUND.to_owned()),
+            (StatusCode::BAD_REQUEST, TEXT_REQUIRED.to_owned()),
+            (StatusCode::BAD_REQUEST, TOO_LARGE.to_owned()),
+            (StatusCode::CONFLICT, REVISION_CONFLICT.to_owned()),
+            (StatusCode::CONFLICT, WRONG_STATE.to_owned()),
+        ]
+    );
+    assert_eq!(guided.status, StatusCode::OK, "{}", guided.body);
+    let guided: Guided = serde_json::from_str(&guided.body).unwrap();
+    assert_eq!(
+        (
+            guided.note.author,
+            guided.note.body.as_str(),
+            guided.downgraded
+        ),
+        (None, GUIDANCE_TEXT, false)
+    );
+    let mut origin = None;
+    eventually(NEVER_DELIVERED, || {
+        woken.claim().is_some_and(|claim| {
+            origin = claim.messages()[0].peer_event.clone();
+            claim.commit();
+            true
+        })
+    });
+    let origin = origin.unwrap();
+    assert_eq!(origin.screening, None);
+    assert_eq!(
+        origin.commission.unwrap().guidance.as_deref(),
+        Some(GuidanceFrom::Owner.as_str())
+    );
 }

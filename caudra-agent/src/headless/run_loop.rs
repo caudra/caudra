@@ -80,7 +80,7 @@ use crate::session::control::{
     CancelTarget, ControlError, QueueItem, QueueRemoval, RemoteDirectoryChange, Transition,
     TransitionReceipt, UnsupportedControl, WorkspaceRebindTarget,
 };
-use crate::session::peer_steward::{PeerRegistrar, PeerSlot};
+use crate::session::peer_steward::{PeerRegistrar, PeerSlot, RunStop};
 use crate::session::queue::{QueueReceiver, QueueSender, queue};
 use crate::session::scheduler::{
     AutomaticInput, DeliveryRetry, SESSION_STOP, SessionFacts, Verdict, WAKES_SUPPRESSED_RUN_ERROR,
@@ -799,7 +799,11 @@ pub(super) async fn spawn_prepared_session(
                     permissions: Arc::clone(&permissions),
                     automations: live_automations.clone(),
                     agent: params.peer_agent,
-                    stop: Arc::new(move |peer: &PeerSession| {
+                    stop: Arc::new(move |peer: &PeerSession, why: RunStop| {
+                        if why == RunStop::Guided {
+                            cancel_session_run(&cancels, None, CancelTarget::Current);
+                            return;
+                        }
                         if cancels
                             .current()
                             .is_some_and(|running| !cancels.automatic(running))

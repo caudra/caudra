@@ -184,6 +184,28 @@ caudra agents reclaim release --old agt_01m7c3q9v0e5k8s2t4w6y8z0ab --new agt_01m
 | `--enable`, `--disable` | With `edit`, let the agent wake, or keep it from waking while its mail queues |
 | `--json` | Print each agent as one JSON object |
 
+## caudra commissions
+
+`caudra commissions` reads and acts on the hub's [commissions](/docs/messaging/#commissions) as you, never as an agent. Commissions live on the hub, so these commands need `caudra serve` running on this machine with messaging on:
+
+```bash
+caudra commissions list --awaiting-approval
+caudra commissions show com_01m74j70wseejvse8rx38arjz7
+caudra commissions approve com_01m74j70wseejvse8rx38arjz7
+caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first" --interrupt
+```
+
+| Command | Action |
+|---|---|
+| `list` | Show commissions, newest request first. `--state`, `--awaiting-approval`, and `--agent` filter them |
+| `show <ID>` | Show one commission, the text of its request, and its latest notes |
+| `approve <ID>` | Approve a request that waits for your approval. The assignee still accepts it |
+| `reject <ID> --reason <TEXT>` | Reject a request that waits for your approval. Its requester reads why |
+| `guide <ID> <TEXT>` | Send the assignee of an accepted or running commission your [guidance](/docs/messaging/#guidance). With `--interrupt`, also stop the step it works on |
+| `cancel <ID> --reason <TEXT>` | Cancel an unfinished commission, which stops the assignee's work on it. Its requester reads why |
+
+`approve`, `reject`, `guide`, and `cancel` act on the current revision, or on the one `--revision <N>` names, and fail when another change replaced it. `--json` prints each commission as one JSON object.
+
 ## Flags by run path
 
 | Flag | TUI | `--print` | SDK (`stream-json`) |

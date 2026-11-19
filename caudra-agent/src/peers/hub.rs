@@ -22,7 +22,7 @@ use caudra_storage::agents::{
 use caudra_storage::chains::{
     Chain, ChainStamp, Charge, LinkRecipient, MailLink, Spend, SpendReport,
 };
-use caudra_storage::id::{AgentId, SessionId};
+use caudra_storage::id::{AgentId, CommissionId, SessionId};
 use caudra_storage::mail::{
     Admission as StoredAdmission, AdmissionStatus, InboxPage, InboxQuery, MailOutcome, OutcomeKind,
     Settlement,
@@ -827,6 +827,8 @@ struct RouterState<S> {
     node_sends: HashMap<String, VecDeque<u64>>,
     /// Send times by recipient agent, or route for a session that is none.
     recipient_sends: HashMap<String, VecDeque<u64>>,
+    /// When guidance last interrupted the assignee of each unfinished commission.
+    interrupts: HashMap<CommissionId, u64>,
 }
 
 struct Endpoint {
@@ -1012,6 +1014,7 @@ impl<S: MailStore> MailRouter<S> {
                 paused,
                 node_sends: HashMap::new(),
                 recipient_sends: HashMap::new(),
+                interrupts: HashMap::new(),
             }),
         });
         if watches {
@@ -2681,7 +2684,7 @@ mod tests {
     use caudra_storage::chains::{
         Chain, ChainStamp, Charge, DAY_MS, LinkRecipient, MailLink, Spend, SpendReport, day_of,
     };
-    use caudra_storage::id::{AgentId, MailTokenId, SessionId};
+    use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SessionId};
     use caudra_storage::mail::{
         Admission as StoredAdmission, InboxKind, InboxPage, InboxQuery, MailOutcome, OutcomeKind,
         Settlement,
@@ -2713,6 +2716,7 @@ mod tests {
     };
     #[cfg(unix)]
     use crate::peers::PeerHost;
+    use crate::peers::commission::{CommissionTag, GuidanceFrom, GuidanceTag};
     use crate::peers::mail::{
         CHARGE_UNRECORDED, CommandAnswer, LogChannel, MAIL_BACKLOG, MAIL_VERSION, MailCommand,
         MailError, MailFrame, MailSettlement, SenderNode, SettlementOutcome, SettlementToken,
@@ -3690,6 +3694,31 @@ mod tests {
         forged.sender.external_hold = external_hold;
         sender.send(&recipient.route.target(), forged);
         assert_eq!(reason(&sender.sent()), (STATUS_REFUSED, Some(NOT_ATTESTED)));
+    }
+
+    #[test_case(GuidanceFrom::Owner; "owner")]
+    #[test_case(GuidanceFrom::Requester; "requester")]
+    fn a_node_cannot_pass_its_mail_off_as_commission_guidance(from: GuidanceFrom) {
+        let hub = Hub::default();
+        let mut sender = Node::link(&hub, NODE, None);
+        let recipient = Node::link(&hub, OTHER_NODE, None);
+        let mut forged = delivery(&sender.route);
+        forged.commission = Some(CommissionTag {
+            id: CommissionId::generate(),
+            deadline_ms: None,
+            outcome: None,
+            report: None,
+            approved: true,
+            finish: None,
+            guidance: Some(GuidanceTag {
+                from,
+                interrupt: true,
+            }),
+        });
+        sender.send(&recipient.route.target(), forged);
+        let (id, received) = recipient.delivered();
+        recipient.answer(id, &received);
+        assert_eq!(received.commission, None);
     }
 
     #[test_case(true; "held")]

@@ -1,15 +1,15 @@
 use caudra_agent::{
     PeerOutput,
     peers::{
-        AssignedWork, PeerHistoryPage, PeerSummary, PublishReceipt, TopicActivity, handle_address,
-        literal,
+        AssignedWork, PeerHistoryPage, PeerSummary, PublishReceipt, TopicActivity,
+        commission::INTERRUPT_DOWNGRADED, handle_address, literal,
     },
 };
 use caudra_config::InboundPolicy;
 use caudra_providers::{
     PEER_SCRIPT_SENDER, PEER_WEBHOOK_SENDER, PeerMessageOrigin, PeerScreening, PeerScreeningKind,
 };
-use caudra_storage::messages::{Approval, Commission, CommissionState};
+use caudra_storage::messages::{Approval, Commission, CommissionNote, CommissionState, NoteKind};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ratatui::{
@@ -65,6 +65,11 @@ const PROGRESS_LABEL: &str = "Progress: ";
 const REPORT_LABEL: &str = "Report ";
 const EVIDENCE_LABEL: &str = "Evidence: ";
 const REQUEST_LABEL: &str = "Request: ";
+const GUIDANCE_LABEL: &str = "Guidance ";
+const GUIDANCE_RECEIPT_LABEL: &str = "Guidance: ";
+const FROM_OWNER: &str = "from the owner";
+const FROM_REQUESTER: &str = "from the requester";
+const INTERRUPTING: &str = ", interrupt";
 const SCREENING_LABEL: &str = "Screening: ";
 pub(crate) const ON_MACHINE: &str = " on ";
 
@@ -218,20 +223,33 @@ pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Lin
             commission_lines(commission, &mut lines);
             for note in notes {
                 lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("{REPORT_LABEL}{} ({}): ", note.seq, note.kind.as_str()),
-                        theme.tool_dim,
-                    ),
+                    Span::styled(note_heading(note), theme.tool_dim),
                     Span::styled(literal(&note.body, false), theme.tool),
                 ]));
             }
             if let Some(receipt) = receipt {
                 let (state, meaning) = receipt_state(&receipt.status);
+                let guidance = notes.iter().any(|note| {
+                    note.kind == NoteKind::Guidance && note.message_id == receipt.message_id
+                });
                 lines.push(Line::from(vec![
-                    Span::styled(REQUEST_LABEL, theme.tool_dim),
+                    Span::styled(
+                        if guidance {
+                            GUIDANCE_RECEIPT_LABEL
+                        } else {
+                            REQUEST_LABEL
+                        },
+                        theme.tool_dim,
+                    ),
                     Span::styled(state, receipt_style(&receipt.status)),
                     Span::styled(format!("{SEPARATOR}{meaning}"), theme.tool_dim),
                 ]));
+                if receipt.reason.as_deref() == Some(INTERRUPT_DOWNGRADED) {
+                    lines.push(Line::from(Span::styled(
+                        INTERRUPT_DOWNGRADED,
+                        theme.tool_dim,
+                    )));
+                }
             }
         }
         PeerOutput::Commissions { commissions } if commissions.is_empty() => {
@@ -505,6 +523,23 @@ fn work_lines(work: &AssignedWork, lines: &mut Vec<Line<'static>>) {
     }
 }
 
+/// What a note on a commission is and who sent it, before its body.
+fn note_heading(note: &CommissionNote) -> String {
+    match note.kind {
+        NoteKind::Guidance => format!(
+            "{GUIDANCE_LABEL}{} ({}{}): ",
+            note.seq,
+            if note.author.is_some() {
+                FROM_REQUESTER
+            } else {
+                FROM_OWNER
+            },
+            if note.interrupt { INTERRUPTING } else { "" }
+        ),
+        kind => format!("{REPORT_LABEL}{} ({}): ", note.seq, kind.as_str()),
+    }
+}
+
 fn commission_lines(commission: &Commission, lines: &mut Vec<Line<'static>>) {
     let theme = theme::current();
     let (state, style) = commission_state(commission);
@@ -666,17 +701,18 @@ mod tests {
     };
     use caudra_storage::id::{AgentId, CommissionId};
     use caudra_storage::messages::{
-        Approval, Commission, CommissionNote, CommissionState, ReportKind,
+        Approval, Commission, CommissionNote, CommissionState, NoteKind,
     };
     use ratatui::text::Line;
     use test_case::test_case;
 
     use super::{
-        AUDIENCE_LABEL, BROADCAST, BROADCASTS, EMPTY, EVIDENCE_LABEL, FROM_LABEL, GROUPS_LABEL,
-        NAME_LABEL, NO_COMMISSIONS, NO_MESSAGES, NO_RECIPIENTS, NO_TOPICS, NO_WORK, OLDER,
-        ON_MACHINE, PROGRESS_LABEL, QUEUED_LABEL, QUEUED_MEANING, REASON_LABEL, REPLY_TARGET_LABEL,
-        REPORT_LABEL, REQUEST_LABEL, RESULT_LABEL, SCREENING_LABEL, SEPARATOR, SKIPPED_LABEL,
-        TARGET_LABEL, TO_LABEL, TOPICS_LABEL, WITHHELD_LABEL, delivery, render,
+        AUDIENCE_LABEL, BROADCAST, BROADCASTS, EMPTY, EVIDENCE_LABEL, FROM_LABEL, FROM_OWNER,
+        FROM_REQUESTER, GROUPS_LABEL, GUIDANCE_LABEL, GUIDANCE_RECEIPT_LABEL, INTERRUPT_DOWNGRADED,
+        INTERRUPTING, NAME_LABEL, NO_COMMISSIONS, NO_MESSAGES, NO_RECIPIENTS, NO_TOPICS, NO_WORK,
+        OLDER, ON_MACHINE, PROGRESS_LABEL, QUEUED_LABEL, QUEUED_MEANING, REASON_LABEL,
+        REPLY_TARGET_LABEL, REPORT_LABEL, REQUEST_LABEL, RESULT_LABEL, SCREENING_LABEL, SEPARATOR,
+        SKIPPED_LABEL, TARGET_LABEL, TO_LABEL, TOPICS_LABEL, WITHHELD_LABEL, delivery, render,
     };
     use crate::components::code_view::{BatchViews, RenderLimits, RowTarget, render_tool_content};
     use crate::theme;
@@ -1043,10 +1079,11 @@ mod tests {
             }),
             notes: vec![CommissionNote {
                 seq: 1,
-                kind: ReportKind::Blocked,
-                author: AgentId::generate(),
+                kind: NoteKind::Blocked,
+                author: Some(AgentId::generate()),
                 body: NOTE.into(),
                 message_id: MESSAGE.into(),
+                interrupt: false,
                 created_ms: 0,
             }],
         };
@@ -1065,6 +1102,42 @@ mod tests {
         ] {
             assert!(drawn.contains(expected), "{drawn}");
         }
+    }
+
+    #[test_case(Some(AgentId::generate()), false, &format!("{GUIDANCE_LABEL}1 ({FROM_REQUESTER}): {NOTE}"), None; "from_the_requester")]
+    #[test_case(None, true, &format!("{GUIDANCE_LABEL}1 ({FROM_OWNER}{INTERRUPTING}): {NOTE}"), None; "an_owners_interrupt")]
+    #[test_case(Some(AgentId::generate()), false, GUIDANCE_RECEIPT_LABEL, Some(INTERRUPT_DOWNGRADED); "a_downgraded_interrupt")]
+    fn guidance_says_who_sent_it_and_whether_it_interrupts(
+        author: Option<AgentId>,
+        interrupt: bool,
+        expected: &str,
+        reason: Option<&str>,
+    ) {
+        let output = PeerOutput::Commission {
+            commission: Box::new(commission(CommissionState::InProgress, Approval::None)),
+            receipt: Some(SendReceipt {
+                status: "queued".into(),
+                message_id: MESSAGE.into(),
+                reason: reason.map(str::to_owned),
+            }),
+            notes: vec![CommissionNote {
+                seq: 1,
+                kind: NoteKind::Guidance,
+                author,
+                body: NOTE.into(),
+                message_id: MESSAGE.into(),
+                interrupt,
+                created_ms: 0,
+            }],
+        };
+        let (lines, _) = render(&output, usize::MAX, WIDTH);
+        let drawn = text(&lines);
+        assert!(drawn.contains(expected), "{drawn}");
+        assert_eq!(
+            drawn.contains(INTERRUPT_DOWNGRADED),
+            reason.is_some(),
+            "{drawn}"
+        );
     }
 
     #[test]

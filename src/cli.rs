@@ -1131,6 +1131,17 @@ pub enum CommissionAction {
         #[arg(long, value_name = "TEXT")]
         reason: String,
     },
+    /// Send the assignee of an accepted or running commission your guidance, which it reads at its next step and which may wake it
+    Guide {
+        #[command(flatten)]
+        target: CommissionTarget,
+        /// The guidance, at most 4 KiB
+        #[arg(value_name = "TEXT")]
+        text: String,
+        /// Also stop the step the assignee works on, while the commission is in progress
+        #[arg(long)]
+        interrupt: bool,
+    },
     /// Cancel an unfinished commission, which stops the assignee's work on it and tells its requester why
     Cancel {
         #[command(flatten)]

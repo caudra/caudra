@@ -1,7 +1,7 @@
 //! `/api/commissions`: the commissions the hub's agents request of each
 //! other, which the owner reads, approves or rejects while a request waits
-//! for an approval, and cancels, as the user and never as an agent. Approval
-//! is not acceptance: the assignee still accepts an approved request. Also
+//! for an approval, guides, and cancels, as the user and never as an agent.
+//! Approval is not acceptance: the assignee still accepts an approved request. Also
 //! the client `caudra commissions` reaches them with. Refusals answer
 //! `{"reason"}` as the mail endpoints do.
 
@@ -15,7 +15,9 @@ use caudra_agent::peers::hub::OwnerRefusal;
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentError, AgentRegistry};
 use caudra_storage::id::CommissionId;
-use caudra_storage::messages::{Commission, CommissionNote, CommissionQuery, ListedCommission};
+use caudra_storage::messages::{
+    Commission, CommissionNote, CommissionQuery, ListedCommission, MAX_GUIDANCE_BYTES,
+};
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -35,6 +37,7 @@ pub(crate) const COMMISSION_PATH: &str = "/api/commissions/{id}";
 pub(crate) const APPROVE_PATH: &str = "/api/commissions/{id}/approve";
 pub(crate) const REJECT_PATH: &str = "/api/commissions/{id}/reject";
 pub(crate) const CANCEL_PATH: &str = "/api/commissions/{id}/cancel";
+pub(crate) const GUIDE_PATH: &str = "/api/commissions/{id}/guide";
 const ID_PLACEHOLDER: &str = "{id}";
 const QUERY_SEPARATOR: char = '?';
 const DEFAULT_PAGE: usize = 50;
@@ -42,6 +45,8 @@ const COMMISSIONS_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const COMMISSION_NOT_FOUND: &str = "commission_not_found";
 pub(crate) const WRONG_STATE: &str = "wrong_state";
 pub(crate) const REASON_REQUIRED: &str = "reason_required";
+pub(crate) const TEXT_REQUIRED: &str = "text_required";
+pub(crate) const TOO_LARGE: &str = "too_large";
 const INVALID_FILTER: &str = "invalid_filter";
 const INVALID_REQUEST: &str = "invalid_request";
 pub const NO_COMMISSION_HUB: &str = "Commissions live on the hub, and no Caudra server runs on this machine. Start caudra serve here, or run the command on the hub's machine";
@@ -92,6 +97,28 @@ pub struct Decision {
     pub reason: Option<String>,
 }
 
+/// The owner's guidance for the assignee of the commission at `revision`,
+/// which may `interrupt` the step the assignee works on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Guidance {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupt: bool,
+    pub revision: u32,
+}
+
+/// The owner's guidance as the hub noted it, and the commission after it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Guided {
+    pub commission: CommissionView,
+    pub note: CommissionNote,
+    /// The interrupt went out as plain guidance: the commission was
+    /// accepted, not in progress.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub downgraded: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnerAction {
     Approve,
@@ -116,6 +143,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(APPROVE_PATH, post(approve))
         .route(REJECT_PATH, post(reject))
         .route(CANCEL_PATH, post(cancel))
+        .route(GUIDE_PATH, post(guide))
 }
 
 async fn list(
@@ -201,6 +229,31 @@ async fn decide(
     }
     .map_err(refused)?;
     Ok(Json(shown(&mail, id).await?))
+}
+
+async fn guide(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(guidance): Json<Guidance>,
+) -> Result<Json<Guided>, MailError> {
+    let mail = service(&state)?;
+    let id = commission_id(&id)?;
+    if guidance.text.trim().is_empty() {
+        return Err(MailError::bad(TEXT_REQUIRED));
+    }
+    if guidance.text.len() > MAX_GUIDANCE_BYTES {
+        return Err(MailError::bad(TOO_LARGE));
+    }
+    let (_, note) = mail
+        .router
+        .guide_commission(id, guidance.revision, guidance.text, guidance.interrupt)
+        .await
+        .map_err(refused)?;
+    Ok(Json(Guided {
+        commission: shown(&mail, id).await?,
+        downgraded: guidance.interrupt && !note.interrupt,
+        note,
+    }))
 }
 
 fn given(reason: Option<String>) -> Result<String, MailError> {
@@ -318,9 +371,11 @@ fn describe(reason: &str) -> String {
         COMMISSION_NOT_FOUND => "The hub has no commission with that id",
         REVISION_CONFLICT => "The commission changed since it was read; show it again and retry",
         WRONG_STATE => {
-            "The commission is not in a state that allows this: only a request awaiting approval is approved or rejected, and a finished commission is never cancelled"
+            "The commission is not in a state that allows this: only a request awaiting approval is approved or rejected, only an accepted or running commission is guided, and a finished commission is never cancelled"
         }
         REASON_REQUIRED => "Give a reason",
+        TEXT_REQUIRED => "Give the guidance text",
+        TOO_LARGE => "Guidance takes at most 4 KiB",
         INVALID_FILTER => "That is not a commission state, approval, or id",
         INVALID_REQUEST => "The hub refused the request as invalid; keep the reason short",
         other => return format!("The hub refused: {other}"),
@@ -379,6 +434,15 @@ pub fn show_commission(
         &at(COMMISSION_PATH, id),
         None::<&()>,
     )
+}
+
+/// The owner's `guidance` for the assignee of commission `id`.
+pub fn guide_commission(
+    state_dir: &StateDir,
+    id: &CommissionId,
+    guidance: &Guidance,
+) -> Result<Guided, CommissionsError> {
+    call(state_dir, Method::POST, &at(GUIDE_PATH, id), Some(guidance))
 }
 
 /// The owner's `action` on commission `id` under `decision`.

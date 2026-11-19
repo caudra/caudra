@@ -4,13 +4,14 @@
 
 use std::io::{self, Write};
 
+use caudra_agent::peers::commission::INTERRUPT_DOWNGRADED;
 use caudra_agent::peers::handle_address;
 use caudra_serve::commissions::{
-    CommissionFilter, CommissionView, Decision, OwnerAction, decide_commission, list_commissions,
-    show_commission,
+    CommissionFilter, CommissionView, Decision, Guidance, OwnerAction, decide_commission,
+    guide_commission, list_commissions, show_commission,
 };
 use caudra_storage::StateDir;
-use caudra_storage::messages::Approval;
+use caudra_storage::messages::{Approval, CommissionNote, NoteKind};
 use clap::ValueEnum;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
@@ -31,6 +32,10 @@ const PROGRESS_LABEL: &str = "progress";
 const RESULT_LABEL: &str = "result";
 const REASON_LABEL: &str = "reason";
 const REPORT_LABEL: &str = "report";
+const GUIDANCE_LABEL: &str = "guidance";
+const FROM_OWNER: &str = "from the owner";
+const FROM_REQUESTER: &str = "from the requester";
+const INTERRUPTING: &str = ", interrupt";
 
 pub fn run(action: CommissionAction, cli: &Cli) -> Result<()> {
     if cli.workcell.is_set() || cli.ephemeral {
@@ -69,12 +74,41 @@ fn on_hub(state: &StateDir, action: CommissionAction, out: &mut impl Write) -> R
             let shown = show_commission(state, &target.commission)?;
             return write_commission(out, &shown, target.json);
         }
+        CommissionAction::Guide {
+            target,
+            text,
+            interrupt,
+        } => {
+            let guidance = Guidance {
+                text,
+                interrupt,
+                revision: revision(state, &target)?,
+            };
+            let guided = guide_commission(state, &target.commission, &guidance)?;
+            write_commission(out, &guided.commission, target.json)?;
+            if guided.downgraded && !target.json {
+                writeln!(out, "{INTERRUPT_DOWNGRADED}")?;
+            }
+            return Ok(());
+        }
         CommissionAction::Approve(target) => (target, OwnerAction::Approve, None),
         CommissionAction::Reject { target, reason } => (target, OwnerAction::Reject, Some(reason)),
         CommissionAction::Cancel { target, reason } => (target, OwnerAction::Cancel, Some(reason)),
     };
     let decided = decide(state, &target, action, reason)?;
     write_commission(out, &decided, target.json)
+}
+
+/// The revision `target` names, or else the current one.
+fn revision(state: &StateDir, target: &CommissionTarget) -> Result<u32> {
+    Ok(match target.revision {
+        Some(revision) => revision,
+        None => {
+            show_commission(state, &target.commission)?
+                .commission
+                .revision
+        }
+    })
 }
 
 /// The owner's `action` on `target`, at the revision it names or else the
@@ -85,15 +119,10 @@ fn decide(
     action: OwnerAction,
     reason: Option<String>,
 ) -> Result<CommissionView> {
-    let revision = match target.revision {
-        Some(revision) => revision,
-        None => {
-            show_commission(state, &target.commission)?
-                .commission
-                .revision
-        }
+    let decision = Decision {
+        revision: revision(state, target)?,
+        reason,
     };
-    let decision = Decision { revision, reason };
     Ok(decide_commission(
         state,
         &target.commission,
@@ -119,16 +148,26 @@ fn write_commission(out: &mut impl Write, view: &CommissionView, json: bool) -> 
             writeln!(out, "  {text}")?;
         }
         for note in &view.notes {
-            writeln!(
-                out,
-                "  {REPORT_LABEL} {} ({}): {}",
-                note.seq,
-                note.kind.as_str(),
-                note.body
-            )?;
+            writeln!(out, "  {}: {}", note_heading(note), note.body)?;
         }
     }
     Ok(())
+}
+
+fn note_heading(note: &CommissionNote) -> String {
+    match note.kind {
+        NoteKind::Guidance => format!(
+            "{GUIDANCE_LABEL} {} ({}{})",
+            note.seq,
+            if note.author.is_some() {
+                FROM_REQUESTER
+            } else {
+                FROM_OWNER
+            },
+            if note.interrupt { INTERRUPTING } else { "" }
+        ),
+        kind => format!("{REPORT_LABEL} {} ({})", note.seq, kind.as_str()),
+    }
 }
 
 fn render(view: &CommissionView) -> String {
@@ -195,6 +234,9 @@ mod tests {
     #[test_case(&["caudra", "commissions", "reject", ID], false; "reject_needs_a_reason")]
     #[test_case(&["caudra", "commissions", "cancel", ID, "--reason", "Superseded"], true; "cancel")]
     #[test_case(&["caudra", "commissions", "cancel", ID], false; "cancel_needs_a_reason")]
+    #[test_case(&["caudra", "commissions", "guide", ID, "Use the release branch"], true; "guide")]
+    #[test_case(&["caudra", "commissions", "guide", ID, "Stop and rebase", "--interrupt", "--revision", "3"], true; "guide_with_an_interrupt")]
+    #[test_case(&["caudra", "commissions", "guide", ID], false; "guide_needs_text")]
     fn commission_commands_parse_only_when_complete(args: &[&str], accepted: bool) {
         assert_eq!(parsed(args).is_some(), accepted);
     }

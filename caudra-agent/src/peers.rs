@@ -23,7 +23,9 @@ use caudra_providers::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::chains::{ChainStamp, MAX_CHAIN_ID_BYTES, MICROS_PER_USD};
-use caudra_storage::id::{AgentId, PeerMessage, PeerMessageId, SessionId, canonical_slug};
+use caudra_storage::id::{
+    AgentId, CommissionId, PeerMessage, PeerMessageId, SessionId, canonical_slug,
+};
 use caudra_storage::mail_journal::{JournalEntry, JournalStatus};
 pub use caudra_storage::messages::{
     ChannelSummary, HistoryVersion, MessageChannel, QueuedWork, WorkGroup, WorkItem, WorkOutcome,
@@ -153,6 +155,8 @@ pub const NEEDS_SERVE: &str =
 const RATE_EXCEEDED: &str = "Recipient peer message rate limit reached";
 const DUPLICATE: &str = "The same text from this sender arrived within the last minute";
 pub const SUPERSEDED: &str = "A newer progress report on the same commission replaced it";
+pub const GUIDANCE_DROPPED: &str = "Its commission finished before a turn read it";
+pub const INTERRUPTED_BY_GUIDANCE: &str = "Guidance arrived on the commission this session works on: stopping the step working on it, so the next step reads it";
 const NOT_SUBSCRIBED: &str = "The recipient is not subscribed to this topic or to broadcasts";
 const PUBLISH_RATE_EXCEEDED: &str = "Publication rate limit reached; publish again in a minute";
 const DIRECT_PUBLICATION: &str =
@@ -1370,13 +1374,9 @@ impl Delivery {
     }
 
     /// Whether nothing can reply to the sender: a script outside every
-    /// session, or the hub telling a requester about its commission.
+    /// session, or the hub relaying commission mail.
     fn unanswerable(&self) -> bool {
-        self.sender.external
-            || self
-                .commission
-                .as_ref()
-                .is_some_and(CommissionTag::to_requester)
+        self.sender.external || self.commission.as_ref().is_some_and(CommissionTag::relayed)
     }
 
     /// A stored topic message as `target` would have received it live.
@@ -3961,7 +3961,7 @@ impl SessionState {
             || delivery
                 .commission
                 .as_ref()
-                .is_some_and(|tag| tag.approved || tag.to_requester())
+                .is_some_and(|tag| tag.approved || tag.relayed())
         {
             return None;
         }
@@ -4081,12 +4081,31 @@ impl SessionState {
     /// Settles what screening means for `item`: the label it carries, the
     /// hold only its owner may release, and whether it waits for a turn or
     /// for review.
-    fn admit_screened(&self, item: &mut InboxItem, judgement: Judgement) {
+    fn admit_screened(&mut self, item: &mut InboxItem, judgement: Judgement) {
         item.origin.screening = judgement.screening;
         item.screen_hold = judgement.hold;
         item.state = self
             .hold_reason(item)
             .map_or(ItemState::Pending, |reason| ItemState::Held(reason.into()));
+        self.interrupt_for(item);
+    }
+
+    /// Asks the turn working on this session's commission to stop its step
+    /// once guidance that interrupts it waits for that turn, never while
+    /// the guidance is held.
+    fn interrupt_for(&mut self, item: &InboxItem) {
+        let Some(held) = self.work.commission.as_ref().map(|owned| owned.id) else {
+            return;
+        };
+        if matches!(item.state, ItemState::Pending)
+            && item
+                .delivery
+                .commission
+                .as_ref()
+                .is_some_and(|tag| tag.interrupts(held))
+        {
+            self.work.interrupt(INTERRUPTED_BY_GUIDANCE.into());
+        }
     }
 
     /// Reports whether a received message waits for a turn or for review.
@@ -4244,33 +4263,50 @@ impl SessionInner {
     /// Drops the progress reports `delivery` replaces that no turn or
     /// automation took yet, settling each with the hub.
     fn supersede(&self, state: &mut SessionState, delivery: &Delivery) {
-        let Some(newer) = &delivery.commission else {
-            return;
-        };
+        if let Some(newer) = &delivery.commission {
+            self.drop_unread(state, |older| older.superseded_by(newer), SUPERSEDED);
+        }
+    }
+
+    /// Drops the guidance on commission `id` that no turn or automation took
+    /// yet, once this session no longer works on it, settling each with the
+    /// hub, which told the requester it went unread.
+    fn drop_guidance(&self, state: &mut SessionState, id: CommissionId) {
+        self.drop_unread(
+            state,
+            |tag| tag.id == id && tag.guidance.is_some(),
+            GUIDANCE_DROPPED,
+        );
+    }
+
+    /// Drops the commission mail `dropped` picks that no turn or automation
+    /// took yet, settling each with the hub and reporting it dropped.
+    fn drop_unread(
+        &self,
+        state: &mut SessionState,
+        dropped: impl Fn(&CommissionTag) -> bool,
+        reason: &str,
+    ) {
         let mut released = 0;
-        let mut superseded = Vec::new();
+        let mut gone = Vec::new();
         state.inbox.retain(|item| {
-            let replaced = matches!(
+            let drops = matches!(
                 item.state,
                 ItemState::Screening | ItemState::Pending | ItemState::Held(_)
-            ) && item
-                .delivery
-                .commission
-                .as_ref()
-                .is_some_and(|older| older.superseded_by(newer));
-            if replaced {
+            ) && item.delivery.commission.as_ref().is_some_and(&dropped);
+            if drops {
                 released += item.bytes;
                 if let Some(settlement) = &item.settlement {
                     self.host
                         .settlements
                         .journal_then_owe(settlement, SettlementOutcome::Settled);
                 }
-                superseded.push(item.delivery.clone());
+                gone.push(item.delivery.clone());
             }
-            !replaced
+            !drops
         });
-        for older in &superseded {
-            state.report(older, STATUS_DROPPED, Some(SUPERSEDED));
+        for delivery in &gone {
+            state.report(delivery, STATUS_DROPPED, Some(reason));
         }
         state.bytes -= released;
         self.host.bytes.fetch_sub(released, Ordering::AcqRel);
@@ -4279,6 +4315,16 @@ impl SessionInner {
     /// What screening means for `delivery` now: its cached verdict, or none
     /// while a screener checks it and tells this session once it is done.
     fn judgement(&self, state: &SessionState, delivery: &Delivery) -> Option<Judgement> {
+        if delivery
+            .commission
+            .as_ref()
+            .is_some_and(CommissionTag::owner_sent)
+        {
+            return Some(Judgement {
+                screening: None,
+                hold: None,
+            });
+        }
         let key = ScreenKey::of(delivery);
         match state.screening() {
             None => Some(judge(None, None)),
@@ -4877,7 +4923,7 @@ mod tests {
 
     use crate::native::WirePeerCommand;
 
-    use super::commission::CommissionTag;
+    use super::commission::{CommissionTag, GuidanceFrom, GuidanceTag};
     use super::hub::{
         ALIAS_HELD, HOP_LIMIT, HubHistory, LOOPBACK_LABEL, LOOPBACK_NODE, MAIL_RETENTION,
         MailRouter, MemoryMailStore, RouterOptions,
@@ -5529,6 +5575,8 @@ mod tests {
         ApprovedCommissionRequest,
         CommissionOutcome,
         CommissionReport,
+        RequesterGuidance,
+        OwnerGuidance,
     }
 
     /// `delivery` as the hub delivers it from `origin`.
@@ -5544,6 +5592,7 @@ mod tests {
             report: None,
             approved,
             finish: None,
+            guidance: None,
         };
         match origin {
             Origin::SameWorkspace => {}
@@ -5580,6 +5629,21 @@ mod tests {
                     ..commission(false, None)
                 });
             }
+            Origin::RequesterGuidance | Origin::OwnerGuidance => {
+                delivery.sender.node = Some(remote);
+                delivery.sender.canonical_cwd = None;
+                let from = match origin {
+                    Origin::OwnerGuidance => GuidanceFrom::Owner,
+                    _ => GuidanceFrom::Requester,
+                };
+                delivery.commission = Some(CommissionTag {
+                    guidance: Some(GuidanceTag {
+                        from,
+                        interrupt: true,
+                    }),
+                    ..commission(false, None)
+                });
+            }
         }
         delivery
     }
@@ -5595,6 +5659,8 @@ mod tests {
     #[test_case(InboundPolicy::Auto, Origin::ApprovedCommissionRequest, QUEUED, None; "auto_approved_commission_request")]
     #[test_case(InboundPolicy::Auto, Origin::CommissionOutcome, QUEUED, None; "auto_commission_outcome")]
     #[test_case(InboundPolicy::Auto, Origin::CommissionReport, QUEUED, None; "auto_commission_report")]
+    #[test_case(InboundPolicy::Hold, Origin::RequesterGuidance, QUEUED, None; "hold_requester_guidance")]
+    #[test_case(InboundPolicy::Hold, Origin::OwnerGuidance, QUEUED, None; "hold_owner_guidance")]
     #[test_case(InboundPolicy::Accept, Origin::SameWorkspace, QUEUED, None; "accept_same_workspace")]
     #[test_case(InboundPolicy::Accept, Origin::OtherWorkspaceAndMode, QUEUED, None; "accept_other_workspace_and_mode")]
     #[test_case(InboundPolicy::Accept, Origin::RemoteMachine, QUEUED, None; "accept_remote_machine")]

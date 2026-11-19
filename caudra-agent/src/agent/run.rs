@@ -37,8 +37,9 @@ use super::goal::{
 };
 use super::goal_progress::{GoalPace, GoalTurn, Judgement, MAX_GOAL_WAITS, turn_fingerprint};
 use super::history::{
-    CANCEL_MARKER, History, SHUTDOWN_MARKER, sanitize_cancelled_history, sanitize_failed_history,
-    sanitize_shutdown_history, settle_failed_attempt, user_request,
+    CANCEL_MARKER, GUIDED_MARKER, History, SHUTDOWN_MARKER, sanitize_cancelled_history,
+    sanitize_failed_history, sanitize_guided_history, sanitize_shutdown_history,
+    settle_failed_attempt, user_request,
 };
 use super::instructions::LoadedInstructions;
 use super::live_switch::LiveSwitch;
@@ -1205,6 +1206,10 @@ impl<'h> Agent<'h> {
         if top_level {
             caudra_otel::emit::active_time(busy_since.elapsed());
         }
+        let guided = self
+            .peers
+            .as_ref()
+            .is_some_and(PeerSession::take_interrupted);
         let reason = match result {
             Ok(reason) => reason,
             Err(AgentError::Cancelled) => {
@@ -1212,12 +1217,22 @@ impl<'h> Agent<'h> {
                     .background
                     .as_ref()
                     .is_some_and(BackgroundTasks::interrupting);
+                let (history, rollback_len) = (&mut *self.history, self.rollback_len);
                 let (closed, marker) = if shutdown {
-                    let closed = sanitize_shutdown_history(self.history, self.rollback_len);
-                    (closed, SHUTDOWN_MARKER)
+                    (
+                        sanitize_shutdown_history(history, rollback_len),
+                        SHUTDOWN_MARKER,
+                    )
+                } else if guided {
+                    (
+                        sanitize_guided_history(history, rollback_len),
+                        GUIDED_MARKER,
+                    )
                 } else {
-                    let closed = sanitize_cancelled_history(self.history, self.rollback_len);
-                    (closed, CANCEL_MARKER)
+                    (
+                        sanitize_cancelled_history(history, rollback_len),
+                        CANCEL_MARKER,
+                    )
                 };
                 if closed {
                     let _ = self.event_tx.send(AgentEvent::Injected {
@@ -1272,15 +1287,16 @@ impl<'h> Agent<'h> {
                 return Err(e);
             }
         };
-        if matches!(reason, DoneReason::MaxTurns | DoneReason::Cancelled)
-            && let Some(background) = &self.background
-        {
+        let stopped = match reason {
+            DoneReason::MaxTurns => true,
+            DoneReason::Cancelled => !guided,
+            _ => false,
+        };
+        if stopped && let Some(background) = &self.background {
             background.suppress_wakes();
         }
         self.settle_peer_work(Some(reason)).await;
-        if matches!(reason, DoneReason::MaxTurns | DoneReason::Cancelled)
-            || steering::lock(&self.steering).turn_limit_reached(self.config.max_turns)
-        {
+        if stopped || steering::lock(&self.steering).turn_limit_reached(self.config.max_turns) {
             self.suppress_peer_wakes();
         }
         self.close_peer_session();

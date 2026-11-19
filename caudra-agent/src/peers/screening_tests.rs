@@ -12,6 +12,7 @@ use caudra_storage::sessions::StoredPeerControls;
 use tempfile::TempDir;
 use test_case::test_case;
 
+use super::commission::OwnedCommission;
 use super::hub::MAIL_RETENTION;
 use super::mail::{MailSettlement, SettlementToken};
 use super::screening::testing::{CLEAN, FLAGGED, REQUEST, Reply, screening, source};
@@ -19,7 +20,7 @@ use super::screening::{MAX_SCREENING_JOBS, QUEUE_FULL, ScreenKey};
 use super::tests::{Origin, delivery, descriptor, directory, host, sent_from};
 use super::{
     Delivery, HELD_EXTERNAL, HELD_FOR_REVIEW, HELD_SCREENED, HELD_UNSCREENED, PeerAgent,
-    PeerDecision, PeerHost, PeerSession, SCREENING, STATUS_HELD, STATUS_QUEUED, wall_ms,
+    PeerDecision, PeerHost, PeerSession, SCREENING, STATUS_HELD, STATUS_QUEUED, lock, wall_ms,
 };
 use crate::decisions::{DecisionContext, Decisions};
 
@@ -144,6 +145,8 @@ fn outcome(session: &PeerSession) -> (Option<String>, Option<PeerScreeningKind>)
 #[test_case(ADVISE, FLAGGED, Origin::CommissionReport, None, FLAGGED_LABEL; "advise_flagged_commission_report")]
 #[test_case(ENFORCE, CLEAN, Origin::CommissionReport, None, None; "enforce_clean_commission_report")]
 #[test_case(ENFORCE, FLAGGED, Origin::CommissionReport, Some(HELD_SCREENED), FLAGGED_LABEL; "enforce_flagged_commission_report")]
+#[test_case(ADVISE, FLAGGED, Origin::RequesterGuidance, None, FLAGGED_LABEL; "advise_flagged_requester_guidance")]
+#[test_case(ENFORCE, FLAGGED, Origin::RequesterGuidance, Some(HELD_SCREENED), FLAGGED_LABEL; "enforce_flagged_requester_guidance")]
 fn screening_decides_whether_a_message_reaches_the_model(
     mode: Option<FeatureMode>,
     reply: Reply,
@@ -163,6 +166,32 @@ fn screening_decides_whether_a_message_reaches_the_model(
     smol::block_on(session.screened());
     assert_eq!(outcome(&session), (held.map(str::to_owned), label));
     assert_eq!(screened.calls(), usize::from(screens));
+}
+
+/// Requester guidance that interrupts the commission a session works on
+/// stops its step only once screening admits it; the owner's skips screening.
+#[test_case(Origin::RequesterGuidance, CLEAN, None, true; "clean_requester_guidance")]
+#[test_case(Origin::RequesterGuidance, FLAGGED, Some(HELD_SCREENED), true; "flagged_requester_guidance")]
+#[test_case(Origin::OwnerGuidance, FLAGGED, None, false; "owner_guidance")]
+fn guidance_interrupts_only_once_screening_admits_it(
+    origin: Origin,
+    reply: Reply,
+    held: Option<&str>,
+    screened_once: bool,
+) {
+    let screened = Screened::new(ENFORCE, reply);
+    let session = screened.session(InboundPolicy::Auto);
+    let mut guidance = sent_from(delivery(&session), origin);
+    guidance.text = IMPERATIVE.into();
+    let id = guidance.commission.as_ref().unwrap().id;
+    lock(&session.0.state).work.commission = Some(OwnedCommission::held(id));
+
+    receive(&session, guidance);
+    smol::block_on(session.screened());
+
+    assert_eq!(session.take_interrupt(true), held.is_none());
+    assert_eq!(outcome(&session).0.as_deref(), held);
+    assert_eq!(screened.calls(), usize::from(screened_once));
 }
 
 #[test_case(FLAGGED; "flagged")]

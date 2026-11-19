@@ -65,12 +65,15 @@ CREATE INDEX commissions_outcome_due ON commissions(updated_ms) WHERE outcome_du
 CREATE TABLE commission_notes (
     commission_id TEXT NOT NULL REFERENCES commissions(commission_id) ON DELETE CASCADE,
     seq           INTEGER NOT NULL CHECK (seq >= 1),
-    kind          TEXT NOT NULL CHECK (kind IN ('progress', 'question', 'blocked')),
-    author        TEXT NOT NULL,
+    kind          TEXT NOT NULL CHECK (kind IN ('progress', 'question', 'blocked', 'guidance')),
+    author        TEXT,
     body          TEXT NOT NULL,
     message_id    TEXT NOT NULL,
+    interrupt     INTEGER NOT NULL DEFAULT 0 CHECK (interrupt IN (0, 1)),
     created_ms    INTEGER NOT NULL,
-    PRIMARY KEY (commission_id, seq)
+    PRIMARY KEY (commission_id, seq),
+    CHECK (author IS NOT NULL OR kind = 'guidance'),
+    CHECK (interrupt = 0 OR kind = 'guidance')
 ) STRICT, WITHOUT ROWID;
 "#;
 
@@ -90,6 +93,23 @@ pub const REPORTS_EXHAUSTED: &str =
     "Report capacity exhausted: complete the commission with a concise result";
 pub const REPORTS_TOO_FAST: &str =
     "A commission takes at most 4 reports a minute: wait, or complete it with a concise result";
+pub const MAX_GUIDANCE_BYTES: usize = 4 * 1024;
+/// Guidance a requester sends one commission, in all and in any minute.
+pub const MAX_GUIDANCE: usize = 32;
+pub const MAX_GUIDANCE_PER_MINUTE: usize = 2;
+/// Guidance the hub's owner sends one commission in any minute.
+pub const MAX_OWNER_GUIDANCE_PER_MINUTE: usize = 6;
+pub const GUIDANCE_EXHAUSTED: &str =
+    "This commission took all the guidance it takes: cancel it and request a new one";
+pub const GUIDANCE_TOO_FAST: &str =
+    "Guidance on this commission comes too fast: wait a minute and send it again";
+pub const LONG_GUIDANCE: &str = "guidance is too long";
+/// Guidance from the requester its assignee has yet to read, at most.
+pub const MAX_UNREAD_GUIDANCE: usize = 8;
+pub const GUIDANCE_UNREAD: &str = "The assignee has not read 8 pieces of guidance on this \
+     commission yet: wait until it reads them";
+pub const INTERRUPT_UNREAD: &str = "An interrupt on this commission waits unread: send plain \
+     guidance, or wait until the assignee reads it";
 /// Commissions not yet finished, across every agent.
 pub const MAX_OPEN_COMMISSIONS: usize = 1_000;
 pub const MAX_OPEN_PER_ASSIGNEE: usize = 100;
@@ -133,7 +153,11 @@ const LONG_REASON: &str = "reason is too long";
 pub const LONG_REPORT: &str = "report is too long";
 const KIND_FIELD: &str = "commission_notes.kind";
 const REPORT_WINDOW_MS: u64 = 60_000;
-const NOTE_COLUMNS: &str = "seq, kind, author, body, message_id, created_ms";
+const NOTE_COLUMNS: &str = "seq, kind, author, body, message_id, interrupt, created_ms";
+/// Delivery statuses of mail the hub or the recipient still holds unread.
+const UNREAD_STATUSES: &str = "('pending', 'queued', 'held', 'unknown')";
+/// Delivery statuses of mail the recipient's conversation took in.
+const READ_STATUSES: &str = "('delivered', 'consumed')";
 const HOLDER_QUERY: &str = "SELECT c.commission_id, w.owner_route FROM commissions c
      JOIN group_work w ON w.id = c.work_id WHERE w.state = 'leased'";
 
@@ -181,6 +205,27 @@ text_enum! {
     }
 }
 
+// What a note on a commission is: one of the assignee's reports, or
+// guidance its requester or the hub's owner sent the assignee.
+text_enum! {
+    NoteKind as "commission note kind" {
+        Progress = "progress",
+        Question = "question",
+        Blocked = "blocked",
+        Guidance = "guidance",
+    }
+}
+
+impl From<ReportKind> for NoteKind {
+    fn from(kind: ReportKind) -> Self {
+        match kind {
+            ReportKind::Progress => Self::Progress,
+            ReportKind::Question => Self::Question,
+            ReportKind::Blocked => Self::Blocked,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CommissionError {
     #[error(transparent)]
@@ -208,6 +253,16 @@ pub enum CommissionError {
     ReportsExhausted,
     #[error("{REPORTS_TOO_FAST}")]
     ReportsTooFast,
+    #[error("only the requester may do this")]
+    NotRequester,
+    #[error("{GUIDANCE_EXHAUSTED}")]
+    GuidanceExhausted,
+    #[error("{GUIDANCE_TOO_FAST}")]
+    GuidanceTooFast,
+    #[error("{GUIDANCE_UNREAD}")]
+    GuidanceUnread,
+    #[error("{INTERRUPT_UNREAD}")]
+    InterruptUnread,
 }
 
 impl From<rusqlite::Error> for CommissionError {
@@ -305,15 +360,20 @@ pub struct ListedCommission {
     pub notes: Vec<CommissionNote>,
 }
 
-/// A report the assignee sent the requester while it held the lease.
+/// A report the assignee sent the requester while it held the lease, or
+/// guidance the assignee was sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommissionNote {
     pub seq: u32,
-    pub kind: ReportKind,
-    pub author: AgentId,
+    pub kind: NoteKind,
+    /// The agent that wrote it; none for the hub's owner.
+    pub author: Option<AgentId>,
     pub body: String,
-    /// The mail that carried it to the requester.
+    /// The mail that carried it.
     pub message_id: String,
+    /// Guidance that stops the step the assignee works on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupt: bool,
     pub created_ms: u64,
 }
 
@@ -323,6 +383,18 @@ pub struct NewReport {
     pub author: AgentId,
     pub body: String,
     pub message_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewGuidance {
+    /// The requester, or none for the hub's owner.
+    pub author: Option<AgentId>,
+    pub body: String,
+    /// The route the hub mails all guidance on the commission from, whose
+    /// deliveries tell which the assignee has read.
+    pub route: String,
+    pub message_id: String,
+    pub interrupt: bool,
 }
 
 /// Newest first. `next` continues after the last commission when more follow.
@@ -423,6 +495,22 @@ impl Commissions<'_> {
         }
         notes.reverse();
         Ok(notes)
+    }
+
+    /// How much guidance on commission `id`, mailed from `route`, its
+    /// assignee's conversation has not taken in.
+    pub fn unread_guidance(&self, id: &CommissionId, route: &str) -> Result<u32, CommissionError> {
+        Ok(self.database.connection().query_row(
+            &format!(
+                "SELECT count(*) FROM commission_notes n
+                 WHERE n.commission_id = ?1 AND n.kind = ?3 AND NOT EXISTS (
+                     SELECT 1 FROM messages m JOIN deliveries d ON d.seq = m.seq
+                     WHERE m.sender_route = ?2 AND m.message_id = n.message_id
+                         AND d.status IN {READ_STATUSES})"
+            ),
+            params![id.to_string(), route, NoteKind::Guidance.as_str()],
+            |row| row.get(0),
+        )?)
     }
 
     /// Up to `limit` finished commissions whose outcome the hub has yet to
@@ -791,51 +879,98 @@ impl Commissions<'_> {
         let mut noted = None;
         let commission = self.transition(id, None, now_ms, |transaction, commission, now| {
             held(transaction, commission, token, now, "reported on")?;
-            let (count, recent, last): (i64, i64, u32) = transaction.query_row(
-                "SELECT count(*), count(CASE WHEN created_ms > ?2 THEN 1 END),
-                     coalesce(max(seq), 0)
-                 FROM commission_notes WHERE commission_id = ?1",
-                params![
-                    commission.id.to_string(),
-                    sql_ms(now_ms.saturating_sub(REPORT_WINDOW_MS))?
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-            if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_REPORTS {
+            let tally = tally(transaction, commission, None, now_ms)?;
+            if tally.reports >= MAX_REPORTS {
                 return Err(CommissionError::ReportsExhausted);
             }
-            if usize::try_from(recent).unwrap_or(usize::MAX) >= MAX_REPORTS_PER_MINUTE {
+            if tally.recent_reports >= MAX_REPORTS_PER_MINUTE {
                 return Err(CommissionError::ReportsTooFast);
             }
             let note = CommissionNote {
-                seq: last + 1,
-                kind: report.kind,
-                author: report.author,
+                seq: tally.last + 1,
+                kind: report.kind.into(),
+                author: Some(report.author),
                 body: report.body.clone(),
                 message_id: report.message_id.clone(),
+                interrupt: false,
                 created_ms: now_ms,
             };
-            transaction.execute(
-                &format!(
-                    "INSERT INTO commission_notes (commission_id, {NOTE_COLUMNS})
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
-                ),
-                params![
-                    commission.id.to_string(),
-                    note.seq,
-                    note.kind.as_str(),
-                    note.author.to_string(),
-                    note.body,
-                    note.message_id,
-                    now,
-                ],
-            )?;
-            if note.kind == ReportKind::Progress {
+            insert_note(transaction, commission, &note, now)?;
+            if report.kind == ReportKind::Progress {
                 commission.progress = Some(note.body.clone());
             }
             noted = Some(note);
             Ok(())
         })?;
+        noted
+            .map(|note| (commission, note))
+            .ok_or(CommissionError::Unknown(*id))
+    }
+
+    /// Records guidance its requester or, with no author, the hub's owner
+    /// sends the assignee of an accepted or in-progress commission, checked
+    /// against `expected` when given. An interrupt stands only while the
+    /// commission is in progress, and is noted as plain guidance otherwise.
+    /// A requester sends at most [`MAX_GUIDANCE`] in all,
+    /// [`MAX_GUIDANCE_PER_MINUTE`] in any minute and [`MAX_UNREAD_GUIDANCE`]
+    /// the assignee has not read, the owner at most
+    /// [`MAX_OWNER_GUIDANCE_PER_MINUTE`]. One interrupt from the requester
+    /// waits unread at most; the owner's skip that count.
+    pub fn guide(
+        &mut self,
+        id: &CommissionId,
+        expected: Option<u32>,
+        guidance: &NewGuidance,
+        now_ms: u64,
+    ) -> Result<(Commission, CommissionNote), CommissionError> {
+        bounded(&guidance.body, MAX_GUIDANCE_BYTES, LONG_GUIDANCE)?;
+        let mut noted = None;
+        let commission =
+            self.transition(id, expected, now_ms, |transaction, commission, now| {
+                require(
+                    commission,
+                    &[CommissionState::Accepted, CommissionState::InProgress],
+                    "guided",
+                )?;
+                if guidance
+                    .author
+                    .is_some_and(|author| author != commission.requester)
+                {
+                    return Err(CommissionError::NotRequester);
+                }
+                let tally = tally(transaction, commission, guidance.author.as_ref(), now_ms)?;
+                let (most, per_minute) = match guidance.author {
+                    Some(_) => (MAX_GUIDANCE, MAX_GUIDANCE_PER_MINUTE),
+                    None => (usize::MAX, MAX_OWNER_GUIDANCE_PER_MINUTE),
+                };
+                if tally.guidance >= most {
+                    return Err(CommissionError::GuidanceExhausted);
+                }
+                if tally.recent_guidance >= per_minute {
+                    return Err(CommissionError::GuidanceTooFast);
+                }
+                let interrupt =
+                    guidance.interrupt && commission.state == CommissionState::InProgress;
+                let unread = unread(transaction, commission, guidance)?;
+                if guidance.author.is_some() && unread.sent >= MAX_UNREAD_GUIDANCE {
+                    return Err(CommissionError::GuidanceUnread);
+                }
+                if interrupt && guidance.author.is_some() && unread.interrupts > 0 {
+                    return Err(CommissionError::InterruptUnread);
+                }
+                let note = CommissionNote {
+                    seq: tally.last + 1,
+                    kind: NoteKind::Guidance,
+                    author: guidance.author,
+                    body: guidance.body.clone(),
+                    message_id: guidance.message_id.clone(),
+                    interrupt,
+                    created_ms: now_ms,
+                };
+                insert_note(transaction, commission, &note, now)?;
+                noted = Some(note);
+                Ok(())
+            })?;
         noted
             .map(|note| (commission, note))
             .ok_or(CommissionError::Unknown(*id))
@@ -1199,6 +1334,118 @@ fn held(
     Ok(current)
 }
 
+/// The notes on a commission so far, and in the last minute: its reports,
+/// and the guidance `author` sent, the hub's owner's when none.
+struct Tally {
+    reports: usize,
+    recent_reports: usize,
+    guidance: usize,
+    recent_guidance: usize,
+    last: u32,
+}
+
+fn tally(
+    connection: &Connection,
+    commission: &Commission,
+    author: Option<&AgentId>,
+    now_ms: u64,
+) -> Result<Tally, CommissionError> {
+    let (reports, recent_reports, guidance, recent_guidance, last): (i64, i64, i64, i64, u32) =
+        connection.query_row(
+            "SELECT count(CASE WHEN kind != ?3 THEN 1 END),
+                 count(CASE WHEN kind != ?3 AND created_ms > ?2 THEN 1 END),
+                 count(CASE WHEN kind = ?3 AND author IS ?4 THEN 1 END),
+                 count(CASE WHEN kind = ?3 AND author IS ?4 AND created_ms > ?2 THEN 1 END),
+                 coalesce(max(seq), 0)
+             FROM commission_notes WHERE commission_id = ?1",
+            params![
+                commission.id.to_string(),
+                sql_ms(now_ms.saturating_sub(REPORT_WINDOW_MS))?,
+                NoteKind::Guidance.as_str(),
+                author.map(ToString::to_string),
+            ],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+    let count = |count: i64| usize::try_from(count).unwrap_or(usize::MAX);
+    Ok(Tally {
+        reports: count(reports),
+        recent_reports: count(recent_reports),
+        guidance: count(guidance),
+        recent_guidance: count(recent_guidance),
+        last,
+    })
+}
+
+/// Guidance on a commission its assignee has not read yet: what the
+/// author of `guidance` sent, and the interrupts among all of it.
+struct Unread {
+    sent: usize,
+    interrupts: usize,
+}
+
+fn unread(
+    connection: &Connection,
+    commission: &Commission,
+    guidance: &NewGuidance,
+) -> Result<Unread, CommissionError> {
+    let (sent, interrupts): (i64, i64) = connection.query_row(
+        &format!(
+            "SELECT count(CASE WHEN n.author IS ?4 THEN 1 END),
+                 count(CASE WHEN n.interrupt = 1 THEN 1 END)
+             FROM commission_notes n
+             WHERE n.commission_id = ?1 AND n.kind = ?3 AND NOT EXISTS (
+                 SELECT 1 FROM messages m JOIN deliveries d ON d.seq = m.seq
+                 WHERE m.sender_route = ?2 AND m.message_id = n.message_id
+                     AND d.status NOT IN {UNREAD_STATUSES})"
+        ),
+        params![
+            commission.id.to_string(),
+            guidance.route,
+            NoteKind::Guidance.as_str(),
+            guidance.author.map(|author| author.to_string()),
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let count = |count: i64| usize::try_from(count).unwrap_or(usize::MAX);
+    Ok(Unread {
+        sent: count(sent),
+        interrupts: count(interrupts),
+    })
+}
+
+fn insert_note(
+    connection: &Connection,
+    commission: &Commission,
+    note: &CommissionNote,
+    now: i64,
+) -> Result<(), CommissionError> {
+    connection.execute(
+        &format!(
+            "INSERT INTO commission_notes (commission_id, {NOTE_COLUMNS})
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+        ),
+        params![
+            commission.id.to_string(),
+            note.seq,
+            note.kind.as_str(),
+            note.author.map(|author| author.to_string()),
+            note.body,
+            note.message_id,
+            note.interrupt,
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
 /// Cancels the commission's unfinished item, voiding its token at once.
 fn cancel_item(
     connection: &Connection,
@@ -1332,10 +1579,14 @@ fn note_row(row: &Row<'_>) -> Result<CommissionNote, SessionError> {
     Ok(CommissionNote {
         seq: row.get(0)?,
         kind: parse_column(row, 1, KIND_FIELD)?,
-        author: agent_id(row, 2)?,
+        author: row
+            .get::<_, Option<String>>(2)?
+            .map(|_| agent_id(row, 2))
+            .transpose()?,
         body: row.get(3)?,
         message_id: row.get(4)?,
-        created_ms: from_i64(row.get(5)?, TIME_FIELD)?,
+        interrupt: row.get(5)?,
+        created_ms: from_i64(row.get(6)?, TIME_FIELD)?,
     })
 }
 
@@ -1368,20 +1619,24 @@ fn commission_row(row: &Row<'_>) -> Result<Commission, SessionError> {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
+
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
     use super::{
         Approval, COMMISSION_EVENT, CommissionError, CommissionQuery, CommissionState, Commissions,
-        MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_SHOWN_NOTES, NewCommission, NewReport,
-        REPORT_WINDOW_MS, ReportKind, Requested,
+        GUIDANCE_EXHAUSTED, GUIDANCE_TOO_FAST, GUIDANCE_UNREAD, INTERRUPT_UNREAD, LONG_GUIDANCE,
+        MAX_GUIDANCE, MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE, MAX_OWNER_GUIDANCE_PER_MINUTE,
+        MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_SHOWN_NOTES, MAX_UNREAD_GUIDANCE, NewCommission,
+        NewGuidance, NewReport, NoteKind, REPORT_WINDOW_MS, ReportKind, Requested,
     };
     use crate::StateDir;
     use crate::id::{AgentId, CommissionId};
     use crate::mail_events::MailEvents;
     use crate::messages::{
-        Commission, LEASE_MS, MessageAudience, MessageLog, MessageLogError, MessageSender,
-        NewMessage, Retention, WorkRefusal, Worker,
+        Commission, LEASE_MS, MessageAudience, MessageLog, MessageLogError, MessageRecipient,
+        MessageSender, NewMessage, Retention, WorkRefusal, Worker,
     };
 
     const NOW_MS: u64 = 1_800_000_000_000;
@@ -1396,6 +1651,13 @@ mod tests {
     const NOTE: &str = "Halfway";
     const NOTE_MAIL: &str = "0123456789abcdef0123456789abcdef";
     const QUESTION: &str = "Which branch?";
+    const GUIDANCE: &str = "Use the release branch";
+    const GUIDANCE_ROUTE: &str = "hub:commission:1";
+    const ASSIGNEE_ADDRESS: &str = "@builder#agt_1";
+    const QUEUED: &str = "queued";
+    const HELD: &str = "held";
+    const DELIVERED: &str = "delivered";
+    const DROPPED: &str = "dropped";
     const WORKER: &str = "worker-session";
     const OTHER_WORKER: &str = "other-worker-session";
     const UNHELD_TOKEN: &str = "never-issued";
@@ -2038,7 +2300,7 @@ mod tests {
 
         assert_eq!(
             (note.seq, note.kind, note.body.as_str()),
-            (1, kind, QUESTION)
+            (1, kind.into(), QUESTION)
         );
         assert_eq!(reported.progress.as_deref(), progress);
         let shown = fixture
@@ -2118,6 +2380,270 @@ mod tests {
             .outcome_mailed(&commission.id)
             .unwrap();
         assert!(fixture.commissions().due_outcomes(PAGE).unwrap().is_empty());
+    }
+
+    fn guidance(author: Option<AgentId>, interrupt: bool) -> NewGuidance {
+        NewGuidance {
+            author,
+            body: GUIDANCE.into(),
+            route: GUIDANCE_ROUTE.into(),
+            message_id: NOTE_MAIL.into(),
+            interrupt,
+        }
+    }
+
+    impl Fixture {
+        /// Records the mail that carried guidance `message_id` to the
+        /// assignee, which reached `status`.
+        fn mail_guidance(&mut self, message_id: &str, status: &str) {
+            let mut message = self.new_keyed(message_id, GUIDANCE, false).request;
+            message.sender.route = GUIDANCE_ROUTE.into();
+            let recipient = MessageRecipient {
+                session: ASSIGNEE_ADDRESS.into(),
+                name: None,
+                handle: None,
+            };
+            self.log
+                .record(&message, slice::from_ref(&recipient))
+                .unwrap();
+            self.log
+                .transition(GUIDANCE_ROUTE, message_id, &recipient, status, None, NOW_MS)
+                .unwrap();
+        }
+    }
+
+    #[test_case(Stage::Accepted, false; "accepted_downgrades_an_interrupt")]
+    #[test_case(Stage::InProgress, true; "in_progress_keeps_an_interrupt")]
+    fn guidance_is_noted_while_the_commission_is_accepted_or_in_progress(
+        stage: Stage,
+        interrupts: bool,
+    ) {
+        let mut fixture = Fixture::new();
+        let (commission, _) = fixture.reach(stage);
+        let requester = fixture.requester;
+
+        let (guided, note) = fixture
+            .commissions()
+            .guide(
+                &commission.id,
+                None,
+                &guidance(Some(requester), true),
+                NOW_MS,
+            )
+            .unwrap();
+
+        assert_eq!(
+            (note.kind, note.author, note.interrupt),
+            (NoteKind::Guidance, Some(requester), interrupts)
+        );
+        assert_eq!(guided.revision, commission.revision + 1);
+        let shown = fixture
+            .commissions()
+            .listed(&commission.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown.notes, [note]);
+    }
+
+    #[test_case(Stage::Requested; "requested")]
+    #[test_case(Stage::AwaitingApproval; "awaiting_approval")]
+    #[test_case(Stage::Completed; "completed")]
+    #[test_case(Stage::Cancelled; "cancelled")]
+    fn guidance_outside_an_accepted_or_running_commission_is_refused(stage: Stage) {
+        let mut fixture = Fixture::new();
+        let (commission, _) = fixture.reach(stage);
+        let requester = fixture.requester;
+
+        let refused = fixture
+            .commissions()
+            .guide(
+                &commission.id,
+                None,
+                &guidance(Some(requester), false),
+                NOW_MS,
+            )
+            .unwrap_err();
+
+        assert!(
+            matches!(refused, CommissionError::WrongState { .. }),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn guidance_from_another_agent_is_refused_and_the_owner_writes_without_one() {
+        let mut fixture = Fixture::new();
+        let (commission, _) = fixture.reach(Stage::InProgress);
+        let assignee = fixture.assignee;
+
+        let refused = fixture
+            .commissions()
+            .guide(
+                &commission.id,
+                None,
+                &guidance(Some(assignee), false),
+                NOW_MS,
+            )
+            .unwrap_err();
+        let stale = fixture
+            .commissions()
+            .guide(
+                &commission.id,
+                Some(commission.revision - 1),
+                &guidance(None, false),
+                NOW_MS,
+            )
+            .unwrap_err();
+        let (_, owned) = fixture
+            .commissions()
+            .guide(
+                &commission.id,
+                Some(commission.revision),
+                &guidance(None, false),
+                NOW_MS,
+            )
+            .unwrap();
+
+        assert!(
+            matches!(refused, CommissionError::NotRequester),
+            "{refused:?}"
+        );
+        assert!(
+            matches!(stale, CommissionError::RevisionConflict { .. }),
+            "{stale:?}"
+        );
+        assert_eq!(owned.author, None);
+    }
+
+    #[test_case(true, MAX_GUIDANCE_BYTES + 1, 1, 0, None, CommissionError::Invalid(LONG_GUIDANCE).to_string(); "too_long")]
+    #[test_case(true, GUIDANCE.len(), MAX_GUIDANCE_PER_MINUTE + 1, 0, None, GUIDANCE_TOO_FAST.to_owned(); "requester_too_fast")]
+    #[test_case(true, GUIDANCE.len(), MAX_UNREAD_GUIDANCE + 1, REPORT_WINDOW_MS, Some(QUEUED), GUIDANCE_UNREAD.to_owned(); "requester_unread")]
+    #[test_case(true, GUIDANCE.len(), MAX_GUIDANCE + 1, REPORT_WINDOW_MS, Some(DELIVERED), GUIDANCE_EXHAUSTED.to_owned(); "requester_exhausted")]
+    #[test_case(false, GUIDANCE.len(), MAX_OWNER_GUIDANCE_PER_MINUTE + 1, 0, None, GUIDANCE_TOO_FAST.to_owned(); "owner_too_fast")]
+    fn guidance_past_its_caps_is_refused(
+        from_requester: bool,
+        bytes: usize,
+        sent: usize,
+        apart_ms: u64,
+        reached: Option<&str>,
+        refusal: String,
+    ) {
+        let mut fixture = Fixture::new();
+        let (commission, _) = fixture.reach(Stage::Accepted);
+        let mut now_ms = NOW_MS;
+        let mut last = Ok(());
+        for index in 0..sent {
+            let new = NewGuidance {
+                body: "g".repeat(bytes),
+                message_id: format!("{NOTE_MAIL}{index}"),
+                ..guidance(from_requester.then_some(fixture.requester), false)
+            };
+            now_ms += apart_ms;
+            last = fixture
+                .commissions()
+                .guide(&commission.id, None, &new, now_ms)
+                .map(drop);
+            if let Some(status) = reached {
+                fixture.mail_guidance(&new.message_id, status);
+            }
+        }
+
+        assert_eq!(last.unwrap_err().to_string(), refusal);
+        let notes = fixture
+            .commissions()
+            .notes(&commission.id, MAX_GUIDANCE + 1)
+            .unwrap();
+        assert_eq!(notes.len(), sent - 1);
+    }
+
+    #[test_case(QUEUED, Some(INTERRUPT_UNREAD); "unread")]
+    #[test_case(HELD, Some(INTERRUPT_UNREAD); "held")]
+    #[test_case(DELIVERED, None; "read")]
+    fn one_interrupt_waits_unread_at_most(reached: &str, refusal: Option<&str>) {
+        let mut fixture = Fixture::new();
+        let (commission, _) = fixture.reach(Stage::InProgress);
+        let requester = fixture.requester;
+        fixture
+            .commissions()
+            .guide(
+                &commission.id,
+                None,
+                &guidance(Some(requester), true),
+                NOW_MS,
+            )
+            .unwrap();
+        fixture.mail_guidance(NOTE_MAIL, reached);
+
+        let again = NewGuidance {
+            message_id: OTHER_KEY.into(),
+            ..guidance(Some(requester), true)
+        };
+        let guided = fixture
+            .commissions()
+            .guide(&commission.id, None, &again, NOW_MS);
+
+        assert_eq!(
+            guided.err().map(|refused| refused.to_string()),
+            refusal.map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn guidance_its_assignee_never_took_in_is_unread() {
+        let mut fixture = Fixture::new();
+        let (commission, _) = fixture.reach(Stage::InProgress);
+        let requester = fixture.requester;
+        let reached = [Some(DELIVERED), Some(QUEUED), Some(DROPPED), None];
+        for (index, status) in reached.iter().enumerate() {
+            let new = NewGuidance {
+                message_id: format!("{NOTE_MAIL}{index}"),
+                ..guidance(Some(requester), false)
+            };
+            fixture
+                .commissions()
+                .guide(
+                    &commission.id,
+                    None,
+                    &new,
+                    NOW_MS + index as u64 * REPORT_WINDOW_MS,
+                )
+                .unwrap();
+            if let Some(status) = status {
+                fixture.mail_guidance(&new.message_id, status);
+            }
+        }
+
+        let unread = fixture
+            .commissions()
+            .unread_guidance(&commission.id, GUIDANCE_ROUTE)
+            .unwrap();
+
+        assert_eq!(unread, 3);
+    }
+
+    #[test]
+    fn guidance_leaves_the_assignees_reports_their_own_caps() {
+        let mut fixture = Fixture::new();
+        let (commission, token) = fixture.reach(Stage::InProgress);
+        let requester = fixture.requester;
+        for _ in 0..MAX_GUIDANCE_PER_MINUTE {
+            fixture
+                .commissions()
+                .guide(
+                    &commission.id,
+                    None,
+                    &guidance(Some(requester), false),
+                    NOW_MS,
+                )
+                .unwrap();
+        }
+        let new = report(ReportKind::Question, fixture.assignee);
+        for _ in 0..MAX_REPORTS_PER_MINUTE {
+            fixture
+                .commissions()
+                .report(&commission.id, &token, &new, NOW_MS)
+                .unwrap();
+        }
     }
 
     #[test]

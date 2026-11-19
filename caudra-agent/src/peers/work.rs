@@ -179,6 +179,10 @@ pub(super) struct Assignments {
     taps: Vec<Weak<TapInner>>,
     /// A notice asked the turn working on the item to stop, and the runtime has not stopped it.
     stop: bool,
+    /// Guidance asked the turn working on the commission to stop its step.
+    interrupt: bool,
+    /// The runtime stopped a turn for guidance, whose end keeps wakes on.
+    interrupted: bool,
     acquiring: bool,
     polled: Option<Instant>,
     /// Disconnects once the history answers the pause a cancellation asked
@@ -355,6 +359,11 @@ impl Assignments {
             .retain(|tap| WorkTap::log(tap, |log| log.notice(notice.clone())));
         self.log.notice(notice);
         self.stop |= stop;
+    }
+
+    pub(super) fn interrupt(&mut self, text: String) {
+        self.notify(text, false);
+        self.interrupt = true;
     }
 
     fn record(&mut self, report: WorkReported) {
@@ -1016,6 +1025,33 @@ impl PeerSession {
     /// stop. The notices stay for whoever shows them.
     pub fn take_stop(&self) -> bool {
         mem::take(&mut lock(&self.0.state).work.stop)
+    }
+
+    /// Whether guidance since the last call asked the turn working on this
+    /// session's commission to stop its step, which only a `running` turn
+    /// can. The turn it stops ends without holding this session's wakes, so
+    /// the next turn reads the guidance.
+    pub fn take_interrupt(&self, running: bool) -> bool {
+        let mut state = lock(&self.0.state);
+        let stops = mem::take(&mut state.work.interrupt) && running;
+        state.work.interrupted |= stops;
+        stops
+    }
+
+    /// Asks the turn working on this session's commission to stop its step,
+    /// as admitted guidance that interrupts it does.
+    #[cfg(test)]
+    pub(crate) fn interrupt_turn(&self) {
+        lock(&self.0.state)
+            .work
+            .interrupt(super::INTERRUPTED_BY_GUIDANCE.into());
+        self.0.host.changed.notify(usize::MAX);
+    }
+
+    /// Whether the runtime stopped this session's turn for guidance since
+    /// the last call.
+    pub fn take_interrupted(&self) -> bool {
+        mem::take(&mut lock(&self.0.state).work.interrupted)
     }
 
     /// [`Self::request_pause`] for a cancellation that does not wait on it: a pause the

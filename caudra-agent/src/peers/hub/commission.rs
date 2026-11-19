@@ -12,8 +12,9 @@ use caudra_storage::chains::ChainStamp;
 use caudra_storage::id::{AgentId, CommissionId};
 use caudra_storage::messages::{
     Approval, Commission, CommissionError, CommissionNote, CommissionPage, CommissionQuery,
-    DEADLINE_EXCEEDED, ListedCommission, MAX_SHOWN_NOTES, MessageLog, MessageLogError,
-    MessageRecipient, NewCommission, NewReport, ReportKind, Requested, Worker,
+    CommissionState, DEADLINE_EXCEEDED, ListedCommission, MAX_SHOWN_NOTES, MessageLog,
+    MessageLogError, MessageRecipient, NewCommission, NewGuidance, NewReport, ReportKind,
+    Requested, Worker,
 };
 use caudra_storage::sessions::PermissionMode;
 use futures_lite::future;
@@ -22,7 +23,8 @@ use thiserror::Error;
 use tracing::warn;
 
 use super::super::commission::{
-    CommissionAnswer, CommissionFinish, CommissionOp, CommissionTag, agent_address,
+    CommissionAnswer, CommissionFinish, CommissionOp, CommissionTag, GuidanceFrom, GuidanceTag,
+    INTERRUPT_DOWNGRADED, agent_address,
 };
 use super::super::ledger::LedgerFailure;
 use super::super::mail::{MailError, MailFrame, SenderNode};
@@ -48,6 +50,16 @@ pub const SELF_COMMISSION: &str = "An agent cannot commission itself";
 pub const CANCELLED_BY_REQUESTER: &str = "Its requester cancelled it";
 pub const CANCELLED_BY_OWNER: &str = "Its owner cancelled it";
 pub const AWAITING_APPROVAL: &str = "The hub holds it until the assignee's owner approves it";
+pub const GUIDE_REQUESTER_ONLY: &str = "Only a commission's requester may guide it";
+pub const INTERRUPT_COOLING: &str = "Guidance interrupted this commission less than 10 minutes \
+     ago: send plain guidance, or wait";
+/// Why the hub took back guidance still queued as its commission finished.
+pub const GUIDANCE_UNREAD: &str = "The commission finished before its assignee read the guidance";
+/// How long an interrupt keeps another from its commission.
+pub const INTERRUPT_COOLDOWN_MS: u64 = 10 * 60 * 1000;
+/// The name the owner's guidance goes out under.
+const OWNER_SENDER: &str = "owner";
+const UNREAD_GUIDANCE_LABEL: &str = "Guidance not confirmed read by the assignee: ";
 /// The name outcome mail goes out under.
 const OUTCOME_SENDER: &str = "commissions";
 /// An assignee whose definition holds every inbound message needs its
@@ -100,6 +112,11 @@ impl OwnerRefusal {
             | CommissionError::IdempotencyMismatch
             | CommissionError::ReportsExhausted
             | CommissionError::ReportsTooFast
+            | CommissionError::NotRequester
+            | CommissionError::GuidanceExhausted
+            | CommissionError::GuidanceTooFast
+            | CommissionError::GuidanceUnread
+            | CommissionError::InterruptUnread
             | CommissionError::TooManyOpen { .. } => Self::WrongState(error.to_string()),
         })
     }
@@ -107,8 +124,37 @@ impl OwnerRefusal {
 
 impl From<LedgerFailure> for OwnerRefusal {
     fn from(failure: LedgerFailure) -> Self {
-        Self::Unavailable(failure.reason())
+        match failure {
+            LedgerFailure::Refused { reason } => Self::WrongState(reason),
+            LedgerFailure::Unavailable { reason } => Self::Unavailable(reason),
+        }
     }
+}
+
+impl From<OwnerRefusal> for LedgerFailure {
+    fn from(refusal: OwnerRefusal) -> Self {
+        match refusal {
+            OwnerRefusal::Unavailable(reason) => Self::Unavailable { reason },
+            refusal => Self::Refused {
+                reason: refusal.to_string(),
+            },
+        }
+    }
+}
+
+/// Who sends guidance on a commission, as the hub knows them.
+struct Guide {
+    /// The requester; none for the hub's owner.
+    author: Option<AgentId>,
+    name: String,
+    node: SenderNode,
+}
+
+/// Guidance the hub noted and queued for a commission's assignee.
+struct Guided {
+    commission: Commission,
+    note: CommissionNote,
+    receipt: SendReceipt,
 }
 
 /// The agent a session acts as: the one its granted alias is pinned to.
@@ -316,8 +362,9 @@ fn assigned_to(
     Ok(commission)
 }
 
-/// What the requester of `commission` reads of how it finished.
-fn outcome_text(commission: &Commission) -> String {
+/// What the requester of `commission` reads of how it finished, with how
+/// much guidance its assignee never confirmed it read.
+fn outcome_text(commission: &Commission, unread_guidance: u32) -> String {
     let mut text = format!("Commission {} {}.", commission.id, commission.state);
     if let Some(result) = &commission.result {
         text.push_str(&format!("\nResult: {result}"));
@@ -327,6 +374,9 @@ fn outcome_text(commission: &Commission) -> String {
     }
     if let Some(reason) = &commission.reason {
         text.push_str(&format!("\nReason: {reason}"));
+    }
+    if unread_guidance > 0 {
+        text.push_str(&format!("\n{UNREAD_GUIDANCE_LABEL}{unread_guidance}"));
     }
     text
 }
@@ -340,6 +390,7 @@ fn request_tag(commission: &Commission, approved: bool) -> CommissionTag {
         report: None,
         approved,
         finish: None,
+        guidance: None,
     }
 }
 
@@ -366,12 +417,13 @@ fn commission_route(commission: &CommissionId) -> Route {
     }
 }
 
-/// Hub mail to the requester of `commission` from its route, on its chain
-/// at the request's hop, never a hop further, so reports and outcome never
-/// run a chain out of hops. The requester knows it by its commission tag,
-/// which only the hub sets.
-fn requester_mail(
+/// Hub mail to `target`, a party to `commission`, from its route, on its
+/// chain at the request's hop, never a hop further, so reports, guidance and
+/// outcome never run a chain out of hops. The recipient knows it by its
+/// commission tag, which only the hub sets.
+fn commission_mail(
     commission: &Commission,
+    target: String,
     (message_id, name, node): (String, String, SenderNode),
     text: String,
     tag: CommissionTag,
@@ -379,7 +431,7 @@ fn requester_mail(
     Delivery {
         message_id,
         issued_ms: wall_ms(),
-        target: commission.requester_route.clone(),
+        target,
         sender: Sender {
             route: commission_route(&commission.id),
             name,
@@ -408,7 +460,7 @@ fn requester_mail(
 /// assignee holds.
 fn outcome_delivery(
     commission: &Commission,
-    assignee: Option<String>,
+    (assignee, unread_guidance): (Option<String>, u32),
     hub: &SenderNode,
 ) -> Delivery {
     let finish = CommissionFinish {
@@ -420,15 +472,17 @@ fn outcome_delivery(
             .chain
             .as_ref()
             .map(|chain| chain.chain_id.clone()),
+        unread_guidance,
     };
-    requester_mail(
+    commission_mail(
         commission,
+        commission.requester_route.clone(),
         (
             derived_token(&commission.id, OUTCOME_PART),
             OUTCOME_SENDER.into(),
             hub.clone(),
         ),
-        outcome_text(commission),
+        outcome_text(commission, unread_guidance),
         CommissionTag {
             outcome: Some(commission.state),
             finish: Some(Box::new(finish)),
@@ -441,16 +495,17 @@ fn outcome_delivery(
 /// requester from the assignee's `alias` on its machine `node`.
 fn report_delivery(
     commission: &Commission,
-    note: &CommissionNote,
+    (kind, note): (ReportKind, &CommissionNote),
     alias: &str,
     node: SenderNode,
 ) -> Delivery {
-    requester_mail(
+    commission_mail(
         commission,
+        commission.requester_route.clone(),
         (note.message_id.clone(), handle_address(alias), node),
         note.body.clone(),
         CommissionTag {
-            report: Some(note.kind),
+            report: Some(kind),
             ..request_tag(commission, false)
         },
     )
@@ -520,6 +575,7 @@ impl<S: MailStore> Router<S> {
                 | CommissionOp::List { .. }
                 | CommissionOp::Renew { .. }
                 | CommissionOp::Progress { .. }
+                | CommissionOp::Guide { .. }
         );
         let answer = match op {
             CommissionOp::Request {
@@ -644,6 +700,28 @@ impl<S: MailStore> Router<S> {
                 .await?;
                 self.owe_outcomes().await;
                 commission(failed)
+            }
+            CommissionOp::Guide {
+                commission: id,
+                text,
+                interrupt,
+            } => {
+                let node = lock(&self.state)
+                    .endpoints
+                    .get(&endpoint)
+                    .map(|linked| linked.node.clone())
+                    .ok_or_else(|| LedgerFailure::unavailable(HELLO_FIRST))?;
+                let guide = Guide {
+                    author: Some(agent),
+                    name: handle_address(&acting.handle),
+                    node,
+                };
+                let guided = self.guide(id, None, guide, (text, interrupt)).await?;
+                CommissionAnswer::Guided {
+                    commission: Box::new(guided.commission),
+                    note: Box::new(guided.note),
+                    receipt: guided.receipt,
+                }
             }
             CommissionOp::Cancel {
                 commission: id,
@@ -897,7 +975,7 @@ impl<S: MailStore> Router<S> {
         let receipt = self
             .mail_requester(
                 &commission,
-                report_delivery(&commission, &note, &acting.handle, node),
+                report_delivery(&commission, (kind, &note), &acting.handle, node),
             )
             .await;
         if receipt.status != STATUS_QUEUED {
@@ -915,20 +993,11 @@ impl<S: MailStore> Router<S> {
         delivery: Delivery,
     ) -> SendReceipt {
         let target = commission.requester_route.clone();
+        let ledger = match self.recorded(commission, &delivery, &target).await {
+            Ok(ledger) => ledger,
+            Err(receipt) => return receipt,
+        };
         let message_id = delivery.message_id.clone();
-        let Ok(ledger) = self.ledger() else {
-            return SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(NOT_RECORDED));
-        };
-        let recipient = MessageRecipient {
-            session: target.clone(),
-            name: None,
-            handle: None,
-        };
-        let entry = delivery.history_entry((self.options.clock)());
-        if let Err(error) = ledger.history.record(entry, vec![recipient]).await {
-            warn!(%error, commission = %commission.id, "commission mail not recorded");
-            return SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(NOT_RECORDED));
-        }
         let replaced = lock(&self.state).coalesce(&commission.requester, &delivery);
         if let Some(replaced) = replaced {
             ledger.history.receipt(
@@ -942,6 +1011,168 @@ impl<S: MailStore> Router<S> {
         }
         let stamp = delivery.chain.clone().unwrap_or_else(|| root(&delivery));
         self.mail(delivery, &target, stamp)
+    }
+
+    /// Records `delivery` about `commission` to `target` in the hub's
+    /// history, answering the history, or the receipt of mail it could not
+    /// record.
+    async fn recorded(
+        &self,
+        commission: &Commission,
+        delivery: &Delivery,
+        target: &str,
+    ) -> Result<&HubHistory, SendReceipt> {
+        let unrecorded =
+            || SendReceipt::new(STATUS_UNAVAILABLE, &delivery.message_id, Some(NOT_RECORDED));
+        let ledger = self.ledger().map_err(|_| unrecorded())?;
+        let recipient = MessageRecipient {
+            session: target.to_owned(),
+            name: None,
+            handle: None,
+        };
+        let entry = delivery.history_entry((self.options.clock)());
+        if let Err(error) = ledger.history.record(entry, vec![recipient]).await {
+            warn!(%error, commission = %commission.id, "commission mail not recorded");
+            return Err(unrecorded());
+        }
+        Ok(ledger)
+    }
+
+    /// Notes `text` from `guide` for the assignee of commission `id`, at
+    /// revision `expected` when given, and mails it to the assignee on the
+    /// commission's chain at the request's hop, where it may wake the
+    /// assignee as any mail does. An interrupt stops the assignee's step only
+    /// while the commission is in progress, and never within
+    /// [`INTERRUPT_COOLDOWN_MS`] of the last one.
+    async fn guide(
+        self: &Arc<Self>,
+        id: CommissionId,
+        expected: Option<u32>,
+        guide: Guide,
+        (text, interrupt): (String, bool),
+    ) -> Result<Guided, OwnerRefusal> {
+        let ledger = self.ledger()?;
+        let now = (self.options.clock)();
+        let current = owned(ledger, move |log| load(log, id)).await?;
+        if guide
+            .author
+            .is_some_and(|author| author != current.requester)
+        {
+            return Err(OwnerRefusal::WrongState(GUIDE_REQUESTER_ONLY.into()));
+        }
+        let target = {
+            let mut state = lock(&self.state);
+            if interrupt
+                && current.state == CommissionState::InProgress
+                && state
+                    .interrupts
+                    .get(&id)
+                    .is_some_and(|last| now < last.saturating_add(INTERRUPT_COOLDOWN_MS))
+            {
+                return Err(OwnerRefusal::WrongState(INTERRUPT_COOLING.into()));
+            }
+            let alias = state
+                .store
+                .alias(&current.assignee)
+                .map_err(OwnerRefusal::Unavailable)?
+                .ok_or_else(|| OwnerRefusal::WrongState(ALIAS_RETIRED.into()))?;
+            if let Some(stamp) = &current.chain {
+                state.chain_admits(&current.assignee, stamp, now)?;
+            }
+            agent_address(&alias, &current.assignee)
+        };
+        let from = match guide.author {
+            Some(_) => GuidanceFrom::Requester,
+            None => GuidanceFrom::Owner,
+        };
+        let new = NewGuidance {
+            author: guide.author,
+            body: text,
+            route: commission_route(&id).target(),
+            message_id: message_name().map_err(OwnerRefusal::Unavailable)?,
+            interrupt,
+        };
+        let (commission, note) = owned(ledger, move |log| {
+            log.commissions().guide(&id, expected, &new, now)
+        })
+        .await?;
+        self.commissions_changed();
+        if note.interrupt {
+            lock(&self.state).interrupts.insert(id, now);
+        }
+        let delivery = commission_mail(
+            &commission,
+            target.clone(),
+            (note.message_id.clone(), guide.name, guide.node),
+            note.body.clone(),
+            CommissionTag {
+                guidance: Some(GuidanceTag {
+                    from,
+                    interrupt: note.interrupt,
+                }),
+                ..request_tag(&commission, false)
+            },
+        );
+        let mut receipt = match self.recorded(&commission, &delivery, &target).await {
+            Ok(_) => {
+                let stamp = delivery.chain.clone().unwrap_or_else(|| root(&delivery));
+                self.mail(delivery, &target, stamp)
+            }
+            Err(receipt) => receipt,
+        };
+        if receipt.status != STATUS_QUEUED {
+            return Err(admission_failure(Admission::Answer(receipt)).into());
+        }
+        if interrupt && !note.interrupt {
+            receipt.reason = Some(INTERRUPT_DOWNGRADED.into());
+        }
+        Ok(Guided {
+            commission,
+            note,
+            receipt,
+        })
+    }
+
+    /// Takes back the guidance on finished `commission` the hub still
+    /// queues for its assignee, answering how much of all of it the
+    /// assignee never confirmed it read.
+    async fn take_back_guidance(&self, commission: &Commission) -> u32 {
+        let route = commission_route(&commission.id).target();
+        let now = (self.options.clock)();
+        {
+            let mut state = lock(&self.state);
+            state.interrupts.remove(&commission.id);
+            let queued = state
+                .store
+                .queued(&commission.assignee)
+                .inspect_err(
+                    |error| warn!(%error, commission = %commission.id, "queued guidance unread"),
+                )
+                .unwrap_or_default();
+            for row in queued {
+                if row.mail.sender_route != route
+                    || row.admission.is_some()
+                    || state.offered.contains_key(&row.id)
+                {
+                    continue;
+                }
+                if let Err(error) = state.store.reject(row.id, GUIDANCE_UNREAD, now) {
+                    warn!(%error, row = row.id, "unread guidance not taken back");
+                }
+            }
+        }
+        let Ok(ledger) = self.ledger() else {
+            return 0;
+        };
+        let id = commission.id;
+        commissions(ledger, move |log| {
+            log.commissions().unread_guidance(&id, &route)
+        })
+        .await
+        .unwrap_or_else(|failure| {
+            warn!(reason = %failure.reason(), commission = %id, "unread guidance not counted");
+            0
+        })
     }
 
     /// Mails the outcomes requesters are owed now. One that waits has the
@@ -982,7 +1213,8 @@ impl<S: MailStore> Router<S> {
                         warn!(%error, commission = %commission.id, "commission assignee alias unread");
                         None
                     });
-                let delivery = outcome_delivery(&commission, assignee, &self.hub);
+                let unread = self.take_back_guidance(&commission).await;
+                let delivery = outcome_delivery(&commission, (assignee, unread), &self.hub);
                 let receipt = self.mail_requester(&commission, delivery).await;
                 if outcome_waits(&receipt) {
                     waiting = true;
@@ -1117,6 +1349,29 @@ impl<S: MailStore> MailRouter<S> {
         Ok(rejected)
     }
 
+    /// Sends the assignee of commission `id`, at revision `expected`, the
+    /// owner's guidance `text`, which skips the assignee's screening and may
+    /// `interrupt` its step. Answers the note, whose interrupt is off when
+    /// the commission was accepted but not yet in progress.
+    pub async fn guide_commission(
+        &self,
+        id: CommissionId,
+        expected: u32,
+        text: String,
+        interrupt: bool,
+    ) -> Result<(Commission, CommissionNote), OwnerRefusal> {
+        let guide = Guide {
+            author: None,
+            name: OWNER_SENDER.into(),
+            node: self.0.hub.clone(),
+        };
+        let guided = self
+            .0
+            .guide(id, Some(expected), guide, (text, interrupt))
+            .await?;
+        Ok((guided.commission, guided.note))
+    }
+
     /// Cancels commission `id` at revision `expected` as its requester's
     /// cancel does, stopping the turn working on it, and mails its requester.
     pub async fn cancel_commission(
@@ -1194,9 +1449,11 @@ mod tests {
     use caudra_storage::chains::{ChainStamp, DAY_MS, LinkRecipient, MailLink, Spend, SpendReport};
     use caudra_storage::id::{AgentId, CommissionId, SessionId};
     use caudra_storage::messages::{
-        Approval, CommissionError, CommissionState, DEADLINE_EXCEEDED, HistoryChannel, LEASE_MS,
-        LONG_REPORT, MAX_REPORT_BYTES, MAX_REPORTS, MAX_REPORTS_PER_MINUTE, REPORTS_EXHAUSTED,
-        REPORTS_TOO_FAST, ReportKind,
+        Approval, CommissionError, CommissionState, DEADLINE_EXCEEDED, GUIDANCE_TOO_FAST,
+        GUIDANCE_UNREAD, HistoryChannel, INTERRUPT_UNREAD, LEASE_MS, LONG_GUIDANCE, LONG_REPORT,
+        MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE, MAX_REPORT_BYTES, MAX_REPORTS,
+        MAX_REPORTS_PER_MINUTE, MAX_UNREAD_GUIDANCE, REPORTS_EXHAUSTED, REPORTS_TOO_FAST,
+        ReportKind,
     };
     use caudra_storage::sessions::StoredPeerControls;
     use event_listener::Event;
@@ -1205,15 +1462,16 @@ mod tests {
     use test_case::test_case;
 
     use super::super::super::commission::{
-        CommissionAnswer, CommissionOp, NOT_HELD, RequestedCommission,
+        CommissionAnswer, CommissionOp, GuidanceFrom, INTERRUPT_DOWNGRADED, NOT_HELD,
+        RequestedCommission,
     };
     use super::super::super::ledger::picked;
     use super::super::super::mail::{MailFuture, SenderNode};
     use super::super::super::tests::{Recorder, descriptor, directory, observe};
     use super::super::super::{
-        Delivery, FinishedCommission, MessageKey, PeerAudience, PeerHost, PeerSession, Route,
-        STATUS_HELD, STATUS_QUEUED, SendOrigin, handle_address, lock, message_name, push_roster,
-        token, wall_ms,
+        Delivery, FinishedCommission, INTERRUPTED_BY_GUIDANCE, MessageKey, PeerAudience, PeerHost,
+        PeerSession, Route, STATUS_HELD, STATUS_QUEUED, SendOrigin, handle_address, lock,
+        message_name, push_roster, token, wall_ms,
     };
     use super::super::budget::CHAIN_TURNS_SPENT;
     use super::super::{
@@ -1221,8 +1479,9 @@ mod tests {
         RouterOptions, WakeHost, WakeRequest, WakeSender, attach_remote, usd_micros,
     };
     use super::{
-        AWAITING_APPROVAL, CANCELLED_BY_OWNER, CANCELLED_BY_REQUESTER, OUTCOME_PART,
-        OUTCOME_SENDER, OwnerRefusal, REQUESTER_ONLY, commission_route, derived_token,
+        AWAITING_APPROVAL, CANCELLED_BY_OWNER, CANCELLED_BY_REQUESTER, GUIDE_REQUESTER_ONLY,
+        INTERRUPT_COOLDOWN_MS, INTERRUPT_COOLING, OUTCOME_PART, OUTCOME_SENDER, OWNER_SENDER,
+        OwnerRefusal, REQUESTER_ONLY, UNREAD_GUIDANCE_LABEL, commission_route, derived_token,
         outcome_delivery,
     };
 
@@ -1261,6 +1520,12 @@ mod tests {
     const REPORT_SPACING_MS: u64 = 15_001;
     /// More report rounds than a chain has hops.
     const ROUNDS: usize = 12;
+    const GUIDANCE: &str = "Pin the toolchain instead";
+    /// Keeps guidance within what a commission takes a minute.
+    const GUIDANCE_SPACING_MS: u64 = 30_001;
+    const KEPT_LEASE: &str = "an interrupt must stop only the step and keep the lease";
+    const TAKEN_BACK: &str =
+        "the hub must take back guidance it still queues once the commission finished";
     const REQUESTER_OBSERVES: &str =
         "only the requester must observe how its commission finished, once";
 
@@ -1345,6 +1610,45 @@ mod tests {
             let accepted = self.assignee.accept_commission(id).await.unwrap();
             assert_eq!(accepted.state, CommissionState::InProgress);
             id
+        }
+
+        /// A commission the assignee accepted but holds no lease on yet.
+        async fn accepted(&self) -> CommissionId {
+            let id = self.request(TEXT, None).await.unwrap().commission.id;
+            next_message(&self.assignee).await;
+            let accepting = self
+                .assignee
+                .ledger()
+                .commission(CommissionOp::Accept { commission: id });
+            let accepted = picked(accepting.await, |answer| match answer {
+                CommissionAnswer::Commission { commission } => Some(*commission),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(accepted.state, CommissionState::Accepted);
+            id
+        }
+
+        /// The owner's guidance on `id` at its current revision.
+        async fn owner_guides(
+            &self,
+            id: CommissionId,
+            interrupt: bool,
+        ) -> Result<bool, OwnerRefusal> {
+            let revision = self.hub.commission(id).await.unwrap().commission.revision;
+            self.hub
+                .guide_commission(id, revision, GUIDANCE.into(), interrupt)
+                .await
+                .map(|(_, note)| note.interrupt)
+        }
+
+        /// Turns the clock `by` in steps the assignee's lease outlives.
+        async fn advance_holding(&self, by: u64) {
+            let token = token_of(&self.assignee);
+            for _ in 0..by.div_ceil(LEASE_MS / 2) {
+                self.advance(LEASE_MS / 2);
+                assert!(self.assignee.renew_commission(&token).await);
+            }
         }
 
         /// Messages the hub's history recorded that `matches`.
@@ -2122,6 +2426,24 @@ mod tests {
             .collect()
     }
 
+    /// The texts of the mail the hub queues for the assignee from `id`'s route.
+    fn queued_guidance(fixture: &Fixture, id: CommissionId) -> Vec<String> {
+        let assignee = fixture.agent(ASSIGNEE);
+        let route = commission_route(&id).target();
+        lock(&fixture.hub.0.state)
+            .store
+            .queued(&assignee)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.mail.sender_route == route)
+            .map(|row| {
+                serde_json::from_str::<Delivery>(&row.mail.delivery)
+                    .unwrap()
+                    .text
+            })
+            .collect()
+    }
+
     /// The chain position the hub gave the requester's mail `message_id` from `id`'s route.
     fn requester_stamp(fixture: &Fixture, id: CommissionId, message_id: &str) -> ChainStamp {
         let requester = LinkRecipient::Agent(fixture.agent(REQUESTER));
@@ -2169,7 +2491,7 @@ mod tests {
                     .iter()
                     .map(|note| (note.kind, note.body.as_str()))
                     .collect::<Vec<_>>(),
-                [(kind, NOTE)]
+                [(kind.into(), NOTE)]
             );
         }));
     }
@@ -2459,7 +2781,7 @@ mod tests {
             assert!(queued_reports(&fixture, id).is_empty(), "{OUTCOME_OWED}");
             lock(&fixture.hub.0.state).store.full = false;
             let alias = Some(ASSIGNEE.to_owned());
-            let delivery = outcome_delivery(&finished, alias, fixture.hub.hub());
+            let delivery = outcome_delivery(&finished, (alias, 0), fixture.hub.hub());
             let queued = fixture.hub.0.mail_requester(&finished, delivery).await;
             assert_eq!(queued.status, STATUS_QUEUED);
 
@@ -2482,6 +2804,351 @@ mod tests {
                 1,
                 "{ONE_MAIL}"
             );
+        }));
+    }
+
+    #[test_case(false; "accepted")]
+    #[test_case(true; "in_progress")]
+    fn requester_guidance_reaches_the_assignee_from_the_requesters_machine(running: bool) {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = if running {
+                fixture.running(None).await
+            } else {
+                fixture.accepted().await
+            };
+
+            let guided = fixture
+                .requester
+                .guide_commission(id, GUIDANCE, true)
+                .await
+                .unwrap();
+
+            assert_eq!(guided.note.interrupt, running);
+            assert_eq!(
+                guided.receipt.reason.as_deref() == Some(INTERRUPT_DOWNGRADED),
+                !running
+            );
+            let guidance = next_message(&fixture.assignee).await;
+            let event = guidance.peer_event.unwrap();
+            assert_eq!(
+                (
+                    event.sender_name.as_str(),
+                    event.sender_machine.as_deref(),
+                    event.reply_target.as_str()
+                ),
+                (
+                    handle_address(REQUESTER).as_str(),
+                    Some(NODES[REQUESTING]),
+                    ""
+                )
+            );
+            let tag = event.commission.unwrap();
+            assert_eq!(
+                (tag.id, tag.guidance.as_deref()),
+                (id.to_string(), Some(GuidanceFrom::Requester.as_str()))
+            );
+        }));
+    }
+
+    #[test]
+    fn guidance_comes_only_from_the_requester_and_only_before_the_commission_finished() {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+
+            let from_assignee = fixture
+                .assignee
+                .guide_commission(id, GUIDANCE, false)
+                .await
+                .unwrap_err();
+            fixture
+                .assignee
+                .complete_commission(id, RESULT, Vec::new())
+                .await
+                .unwrap();
+            let finished = fixture
+                .requester
+                .guide_commission(id, GUIDANCE, false)
+                .await
+                .unwrap_err();
+
+            assert_eq!(from_assignee, GUIDE_REQUESTER_ONLY);
+            assert_eq!(
+                finished,
+                CommissionError::WrongState {
+                    state: CommissionState::Completed,
+                    action: "guided",
+                }
+                .to_string()
+            );
+            assert!(fixture.hub.commission(id).await.unwrap().notes.is_empty());
+        }));
+    }
+
+    #[test_case(1, MAX_GUIDANCE_BYTES + 1, 0, CommissionError::Invalid(LONG_GUIDANCE).to_string(); "too_long")]
+    #[test_case(MAX_GUIDANCE_PER_MINUTE + 1, NOTE.len(), 0, GUIDANCE_TOO_FAST.to_owned(); "too_fast")]
+    #[test_case(MAX_UNREAD_GUIDANCE + 1, NOTE.len(), GUIDANCE_SPACING_MS, GUIDANCE_UNREAD.to_owned(); "too_much_unread")]
+    fn guidance_past_its_caps_is_refused_at_the_hub(
+        sent: usize,
+        bytes: usize,
+        spacing_ms: u64,
+        refusal: String,
+    ) {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.accepted().await;
+            fixture.hub.set_paused(true).unwrap();
+            let text = "g".repeat(bytes);
+            let mut last = Ok(());
+            for _ in 0..sent {
+                fixture.advance(spacing_ms);
+                last = fixture
+                    .requester
+                    .guide_commission(id, &text, false)
+                    .await
+                    .map(drop);
+            }
+
+            assert_eq!(last.unwrap_err(), refusal);
+            assert_eq!(queued_guidance(&fixture, id).len(), sent - 1);
+        }));
+    }
+
+    #[test_case(false; "within_its_budget")]
+    #[test_case(true; "its_budget_spent")]
+    fn guidance_wakes_an_offline_persistent_assignee_only_as_its_budget_allows(spent: bool) {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.accepted().await;
+            fixture.assignee.close();
+            let budget = AgentBudget {
+                daily_usd: Some(DAILY_USD),
+                ..AgentBudget::default()
+            };
+            let assignee = fixture.define(ACCEPT, Some(budget));
+            if spent {
+                let now = fixture.now();
+                lock(&fixture.hub.0.state)
+                    .store
+                    .report(
+                        &SpendReport {
+                            turn_key: token().unwrap(),
+                            agent: Some(assignee),
+                            chain_id: None,
+                            spend: Spend {
+                                micros: usd_micros(DAILY_USD),
+                                turns: 1,
+                            },
+                        },
+                        now,
+                    )
+                    .unwrap();
+            }
+            let (woken, wakes) = flume::unbounded();
+            fixture.hub.set_wake_host(
+                Arc::new(WakeProbe(woken)),
+                Some(Arc::new(Budgets::default())),
+            );
+
+            fixture
+                .requester
+                .guide_commission(id, GUIDANCE, false)
+                .await
+                .unwrap();
+
+            let pin = lock(&fixture.hub.0.state)
+                .store
+                .pin(ASSIGNEE)
+                .unwrap()
+                .unwrap();
+            let retried = fixture.hub.0.request_wake(&pin).await;
+            if spent {
+                assert!(!retried && wakes.is_empty(), "{WAKE_WITHIN_BUDGET}");
+                assert_eq!(
+                    queued_guidance(&fixture, id),
+                    [GUIDANCE],
+                    "{SUPPRESSED_HOLDS}"
+                );
+            } else {
+                assert_eq!(wakes.recv_async().await, Ok(assignee));
+            }
+        }));
+    }
+
+    #[test]
+    fn an_interrupt_stops_the_assignees_step_and_keeps_its_lease() {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+
+            fixture
+                .requester
+                .guide_commission(id, GUIDANCE, true)
+                .await
+                .unwrap();
+            pending(&fixture.assignee).await;
+
+            assert!(
+                fixture.assignee.take_interrupt(true) && !fixture.assignee.take_interrupt(true),
+                "{KEPT_LEASE}"
+            );
+            assert!(!fixture.assignee.take_stop(), "{KEPT_LEASE}");
+            assert_eq!(fixture.assignee.held_commission(), Some(id), "{KEPT_LEASE}");
+            let notices = fixture.assignee.take_work_notices();
+            assert!(
+                notices
+                    .iter()
+                    .any(|notice| !notice.stop && notice.text == INTERRUPTED_BY_GUIDANCE),
+                "{notices:?}"
+            );
+        }));
+    }
+
+    #[test]
+    fn interrupts_cool_down_and_wait_unread_one_at_a_time_but_the_owner_skips_the_count() {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+            fixture.hub.set_paused(true).unwrap();
+            let requester_interrupts = || fixture.requester.guide_commission(id, GUIDANCE, true);
+
+            assert!(requester_interrupts().await.unwrap().note.interrupt);
+            assert_eq!(requester_interrupts().await.unwrap_err(), INTERRUPT_COOLING);
+            assert_eq!(
+                fixture.owner_guides(id, true).await,
+                Err(OwnerRefusal::WrongState(INTERRUPT_COOLING.into()))
+            );
+            fixture.advance_holding(INTERRUPT_COOLDOWN_MS).await;
+            assert_eq!(requester_interrupts().await.unwrap_err(), INTERRUPT_UNREAD);
+            assert_eq!(fixture.owner_guides(id, true).await, Ok(true));
+            assert_eq!(queued_guidance(&fixture, id).len(), 2);
+        }));
+    }
+
+    #[test]
+    fn owner_guidance_reaches_the_assignee_as_the_owners() {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.accepted().await;
+
+            assert_eq!(fixture.owner_guides(id, true).await, Ok(false));
+
+            let guidance = next_message(&fixture.assignee).await;
+            let event = guidance.peer_event.unwrap();
+            assert_eq!(
+                (event.sender_name.as_str(), event.sender_machine.as_deref()),
+                (OWNER_SENDER, Some(HUB_NODE))
+            );
+            assert_eq!(
+                event.commission.unwrap().guidance.as_deref(),
+                Some(GuidanceFrom::Owner.as_str())
+            );
+            let notes = fixture.hub.commission(id).await.unwrap().notes;
+            assert_eq!(
+                notes
+                    .iter()
+                    .map(|note| (note.author, note.interrupt))
+                    .collect::<Vec<_>>(),
+                [(None, false)]
+            );
+        }));
+    }
+
+    #[test]
+    fn guidance_unread_when_the_commission_finishes_is_taken_back_and_counted_in_the_outcome() {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+            fixture.hub.set_paused(true).unwrap();
+            for _ in 0..MAX_GUIDANCE_PER_MINUTE {
+                fixture
+                    .requester
+                    .guide_commission(id, GUIDANCE, false)
+                    .await
+                    .unwrap();
+            }
+
+            fixture
+                .assignee
+                .complete_commission(id, RESULT, Vec::new())
+                .await
+                .unwrap();
+
+            assert!(queued_guidance(&fixture, id).is_empty(), "{TAKEN_BACK}");
+            if let Some(drain) = fixture.hub.set_paused(false).unwrap() {
+                smol::spawn(drain).detach();
+            }
+            let outcome = next_message(&fixture.requester).await;
+            let unread = format!("{UNREAD_GUIDANCE_LABEL}{MAX_GUIDANCE_PER_MINUTE}");
+            assert!(
+                outcome
+                    .display_text
+                    .as_deref()
+                    .is_some_and(|text| text.contains(&unread)),
+                "{outcome:?}"
+            );
+        }));
+    }
+
+    #[test]
+    fn guidance_stays_at_the_requests_hop() {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let sender_route = Route {
+                host: token().unwrap(),
+                session: SessionId::generate(),
+                generation: token().unwrap(),
+            }
+            .target();
+            let now = fixture.now();
+            lock(&fixture.hub.0.state)
+                .store
+                .link(&MailLink {
+                    recipient: LinkRecipient::Session(fixture.requester.session_id().to_string()),
+                    sender_route: sender_route.clone(),
+                    message_id: CAUSE.into(),
+                    stamp: ChainStamp {
+                        chain_id: CHAIN.into(),
+                        hop: DEFAULT_MAX_HOPS - 1,
+                    },
+                    created_ms: now,
+                })
+                .unwrap();
+            lock(&fixture.requester.0.state).cause = Some(MessageKey {
+                sender_route,
+                message_id: CAUSE.into(),
+            });
+            let id = fixture.running(None).await;
+            let stamp = fixture
+                .hub
+                .commission(id)
+                .await
+                .unwrap()
+                .commission
+                .chain
+                .unwrap();
+            assert_eq!(stamp.hop, DEFAULT_MAX_HOPS);
+
+            for round in 0..MAX_GUIDANCE_PER_MINUTE {
+                let guided = fixture
+                    .requester
+                    .guide_commission(id, &round.to_string(), false)
+                    .await
+                    .unwrap();
+                next_message(&fixture.assignee).await;
+                let assignee = LinkRecipient::Agent(fixture.agent(ASSIGNEE));
+                let linked = lock(&fixture.hub.0.state)
+                    .store
+                    .linked(
+                        &assignee,
+                        &commission_route(&id).target(),
+                        &guided.note.message_id,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(linked.stamp, stamp);
+            }
         }));
     }
 }

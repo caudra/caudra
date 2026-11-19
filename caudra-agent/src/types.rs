@@ -21,7 +21,7 @@ use caudra_storage::cache_warming::{CacheWarmEpisode, HitSamples};
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::media::{MediaStore, StoredMedia};
-use caudra_storage::messages::{Approval, Commission, CommissionNote, CommissionState};
+use caudra_storage::messages::{Approval, Commission, CommissionNote, CommissionState, NoteKind};
 use caudra_storage::sessions::UnrecordedCall;
 use caudra_storage::token_calibration::StoredCalibration;
 pub use caudra_storage::tool_calls::{AbandonReason, Abandonment, Provenance};
@@ -46,6 +46,7 @@ use crate::code::output::{CodeCall, CodeOutput, CodeProgressEvent};
 use crate::decisions::{DecisionNote, PendingDecision};
 use crate::mcp::kind::McpServerKind;
 use crate::mcp::output::McpOutput;
+use crate::peers::commission::INTERRUPT_DOWNGRADED;
 use crate::peers::{
     AssignedWork, PeerHistoryPage, PeerSummary, PublishReceipt, STATUS_HELD, STATUS_QUEUED,
     STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, SendReceipt, TopicActivity,
@@ -133,6 +134,11 @@ const ENTRY_NOUN: &str = "entry";
 const ENTRIES_NOUN: &str = "entries";
 const TOOL_OUTPUT_LOADED: &str = "loaded";
 const PEER_SESSION_NOUN: &str = "session";
+const GUIDANCE_FROM_REQUESTER: &str = "guidance from the requester";
+const GUIDANCE_FROM_OWNER: &str = "guidance from the owner";
+const INTERRUPT_LABEL: &str = " (interrupt)";
+const REQUEST_RECEIPT: &str = "Request";
+const GUIDANCE_RECEIPT: &str = "Guidance";
 const PEER_SESSIONS_EMPTY: &str = "No other live local sessions.";
 const PEER_RECEIPT_ACCEPTED: &str = "Acceptance is not model delivery or completed work.";
 const PEER_RECEIPT_UNKNOWN: &str = "Acceptance is unconfirmed. Do not retry as a new message.";
@@ -1614,16 +1620,28 @@ impl PeerOutput {
             } => {
                 let mut text = commission_display(commission);
                 if let Some(receipt) = receipt {
+                    let guidance = notes.iter().any(|note| {
+                        note.kind == NoteKind::Guidance && note.message_id == receipt.message_id
+                    });
                     text.push_str(&format!(
-                        "\nRequest {}: {}",
+                        "\n{} {}: {}",
+                        if guidance {
+                            GUIDANCE_RECEIPT
+                        } else {
+                            REQUEST_RECEIPT
+                        },
                         receipt.message_id.escape_debug(),
                         status_label(&receipt.status)
                     ));
+                    if receipt.reason.as_deref() == Some(INTERRUPT_DOWNGRADED) {
+                        text.push_str(&format!("\n{INTERRUPT_DOWNGRADED}"));
+                    }
                 }
                 for note in notes {
                     text.push_str(&format!(
-                        "\n{} {}: {}",
-                        note.kind.as_str(),
+                        "\n{}{} {}: {}",
+                        note_label(note),
+                        if note.interrupt { INTERRUPT_LABEL } else { "" },
                         note.seq,
                         literal(&note.body, false)
                     ));
@@ -1824,6 +1842,14 @@ fn work_display(work: &AssignedWork) -> String {
 
 /// One commission as a person reads it, with every peer-supplied field
 /// escaped.
+fn note_label(note: &CommissionNote) -> &'static str {
+    match (note.kind, note.author) {
+        (NoteKind::Guidance, None) => GUIDANCE_FROM_OWNER,
+        (NoteKind::Guidance, Some(_)) => GUIDANCE_FROM_REQUESTER,
+        (kind, _) => kind.as_str(),
+    }
+}
+
 fn commission_display(commission: &Commission) -> String {
     let mut lines = vec![format!(
         "{}{CARD_ANNOTATION_SEPARATOR}{}",
@@ -4912,7 +4938,7 @@ mod tests {
     use test_case::test_case;
 
     use caudra_storage::id::{AgentId, CommissionId};
-    use caudra_storage::messages::ReportKind;
+    use caudra_storage::messages::{NoteKind, ReportKind};
 
     use crate::peers::{QueuedWork, RecipientReceipt, StoredPeerMessage};
 
@@ -5801,10 +5827,11 @@ mod tests {
         (commission.state, commission.approval) = (state, approval);
         let note = CommissionNote {
             seq: 1,
-            kind: ReportKind::Question,
-            author: commission.assignee,
+            kind: NoteKind::Question,
+            author: Some(commission.assignee),
             body: PEER_HOSTILE.into(),
             message_id: PEER_HOSTILE.into(),
+            interrupt: false,
             created_ms: 0,
         };
         let output = PeerOutput::Commission {

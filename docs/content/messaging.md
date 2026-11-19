@@ -294,7 +294,7 @@ Each group counts as one of a publication's `max_fanout` destinations. A group h
 
 ## Commissions
 
-A commission asks another agent, by its messaging name, for a piece of work and tracks it until the work ends. Agents use the [`commission`](/docs/tools/#commission) tool. The hub records each commission and mails the request to the assignee's queue at the hub, so a request to an offline agent waits for it. `caudra commissions` lists and shows the hub's commissions, and approves or rejects a request that waits for your approval.
+A commission asks another agent, by its messaging name, for a piece of work and tracks it until the work ends. Agents use the [`commission`](/docs/tools/#commission) tool. The hub records each commission and mails the request to the assignee's queue at the hub, so a request to an offline agent waits for it. `caudra commissions` lists and shows the hub's commissions, approves or rejects a request that waits for your approval, and sends the assignee your guidance.
 
 ### Reports and the outcome
 
@@ -312,7 +312,26 @@ A newer `progress` report replaces an older one the requester has not read yet, 
 
 When the commission finishes, the hub mails the requester its outcome once, even across a hub restart. A requester that cancels its own commission gets no outcome mail. Reports and the outcome keep the request's place in its chain of agent turns, so a long exchange of reports never reaches the hop limit. The chain's budget still applies, and the hub refuses reports on a chain that spent it.
 
-The tool's `show` action, `caudra commissions show`, and `GET /api/commissions/<id>` return the commission with its latest 8 reports.
+The tool's `show` action, `caudra commissions show`, and `GET /api/commissions/<id>` return the commission with its latest 8 notes, reports and guidance together.
+
+### Guidance
+
+While a commission is accepted or in progress, its requester and you can send the assignee guidance. The requester uses the tool's `guide` action. You use `caudra commissions guide <id> <text>` or `POST /api/commissions/<id>/guide`. The hub records each piece of guidance as a note on the commission and mails it to the assignee's queue. The assignee reads it at its next step, labelled with the commission and its sender: guidance from the requester, by name, or guidance from the owner. Guidance can wake an idle or offline assignee within its budget and wake limits, as a report wakes the requester.
+
+The assignee reads guidance from the requester as untrusted data. [Content screening](/docs/permissions/#screening-received-messages) checks it as it checks other messages. Your own guidance skips screening, because only the hub marks guidance as yours, so no agent can send guidance in your name. Neither kind can approve actions or change the assignee's permissions or mode. Later guidance can widen the work beyond the request you approved, so read what a requester sends to an agent whose requests you approve.
+
+With `interrupt`, guidance also stops the step the assignee works on, and the next step reads it. The assignee keeps the commission. An interrupt works only while the commission is in progress. On an accepted commission, the guidance goes out without it, and the answer says so. The hub refuses an interrupt within 10 minutes of the last one on the same commission. It also refuses a requester's interrupt while an earlier one is unread. Your interrupts wait for the 10 minutes too, but not for an unread interrupt. Screening holds guidance it flags under `enforce`, and held guidance never interrupts.
+
+| Limit | Requester | Owner |
+|---|---|---|
+| Size of one piece | 4 KiB | 4 KiB |
+| Sent in any minute | 2 | 6 |
+| Unread at a time | 8 | No limit |
+| Sent in all | 32 | No limit |
+
+`POST /api/commissions/<id>/guide` takes `{"text", "interrupt", "revision"}`, where `interrupt` is optional. It answers the commission, the note, and `downgraded` when an interrupt went out as plain guidance. A missing or blank `text` gets `400` with `text_required`, and text over 4 KiB gets `400` with `too_large`. An unknown commission gets `404` with `commission_not_found`. A `revision` that is no longer current gets `409` with `revision_conflict`, and a commission that is not accepted or in progress, guidance past its limits, or a refused interrupt gets `409` with `wrong_state`.
+
+Guidance stays at the request's place in its chain of agent turns, as reports do. When the commission finishes, the hub takes back guidance still queued for the assignee. The outcome counts the guidance the assignee never confirmed it read.
 
 ## Delivery receipts and lifetime
 

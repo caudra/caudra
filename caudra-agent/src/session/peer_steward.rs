@@ -199,15 +199,20 @@ impl PeerSteward {
     }
 
     /// While the session runs, keeps its peers told of a changed hold and calls `stop` when the
-    /// history takes back the item a turn works on.
-    fn watch(self: &Arc<Self>, stop: impl Fn() + Send + 'static) -> Task<()> {
+    /// history takes back the item a turn works on, or guidance interrupts its commission.
+    fn watch(self: &Arc<Self>, stop: impl Fn(RunStop) + Send + 'static) -> Task<()> {
         let steward = Arc::clone(self);
         smol::spawn(async move {
             loop {
                 let changed = steward.peer.notified();
                 let held = steward.changed();
-                if steward.peer.take_stop() && steward.busy.load(Ordering::Acquire) {
-                    stop();
+                let running = steward.busy.load(Ordering::Acquire);
+                let lost = steward.peer.take_stop() && running;
+                if lost {
+                    stop(RunStop::Lost);
+                }
+                if steward.peer.take_interrupt(running && !lost) {
+                    stop(RunStop::Guided);
                 }
                 steward.sync();
                 future::or(changed, held).await;
@@ -220,8 +225,18 @@ impl PeerSteward {
     }
 }
 
-/// Stops the run working on an item the history took back from `peer`.
-pub(crate) type PeerStop = Arc<dyn Fn(&PeerSession) + Send + Sync>;
+/// Why the run working on `peer`'s work stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunStop {
+    /// The history took back the item it works on.
+    Lost,
+    /// Guidance on its commission stops only its step: the work and the
+    /// queue behind the run stay.
+    Guided,
+}
+
+/// Stops the run working on `peer`'s work.
+pub(crate) type PeerStop = Arc<dyn Fn(&PeerSession, RunStop) + Send + Sync>;
 
 /// What the session registers its peer with, each time it does.
 pub(crate) struct PeerRegistrar {
@@ -293,7 +308,7 @@ impl PeerRegistrar {
             Arc::clone(&self.permissions),
         );
         let stop = Arc::clone(&self.stop);
-        let watch = steward.watch(move || stop(&peer));
+        let watch = steward.watch(move |why| stop(&peer, why));
         Some(LivePeer {
             steward,
             _watch: watch,
@@ -505,7 +520,7 @@ impl PeerSlot {
         Self(Arc::new(SlotInner {
             state: Mutex::new(SlotState {
                 live: Some(LivePeer {
-                    _watch: steward.watch(|| {}),
+                    _watch: steward.watch(|_| {}),
                     steward,
                 }),
                 ..SlotState::default()
@@ -665,8 +680,8 @@ mod tests {
             let steward = steward(held.worker.clone(), None);
             steward.started(true, false);
             let (stopped, stops) = flume::bounded(1);
-            let _watch = steward.watch(move || {
-                let _ = stopped.try_send(());
+            let _watch = steward.watch(move |why| {
+                let _ = stopped.try_send(why);
             });
 
             held.lose().await;
@@ -675,7 +690,31 @@ mod tests {
                 Timer::after(DEADLINE).await;
                 panic!("{STOPPED} within {DEADLINE:?}");
             };
-            future::or(async { stops.recv_async().await.unwrap() }, deadline).await;
+            let why = future::or(async { stops.recv_async().await.unwrap() }, deadline).await;
+            assert_eq!(why, RunStop::Lost, "{STOPPED}");
+        });
+    }
+
+    #[test]
+    fn guidance_stops_only_the_running_step() {
+        smol::block_on(async {
+            let held = held_work().await;
+            let steward = steward(held.worker.clone(), None);
+            steward.started(true, false);
+            let (stopped, stops) = flume::bounded(1);
+            let _watch = steward.watch(move |why| {
+                let _ = stopped.try_send(why);
+            });
+
+            held.worker.interrupt_turn();
+
+            let deadline = async {
+                Timer::after(DEADLINE).await;
+                panic!("{STOPPED} within {DEADLINE:?}");
+            };
+            let why = future::or(async { stops.recv_async().await.unwrap() }, deadline).await;
+            assert_eq!(why, RunStop::Guided, "{STOPPED}");
+            assert!(held.worker.take_interrupted(), "{STOPPED}");
         });
     }
 }
