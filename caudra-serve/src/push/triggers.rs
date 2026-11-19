@@ -578,7 +578,8 @@ impl Notifier {
     }
 }
 
-/// The title from the node that holds the session, or [`UNTITLED`] if it has none.
+/// What the node that holds the session calls it: its title, else its first
+/// prompt on this server, or [`UNTITLED`] if neither is known.
 pub(super) async fn session_title(
     state_dir: &StateDir,
     links: Option<&LinkHub>,
@@ -593,11 +594,11 @@ pub(super) async fn session_title(
     let state_dir = state_dir.clone();
     let read = task::spawn_blocking(move || {
         SessionDatabase::open_read_only_nonblocking(&state_dir)
-            .and_then(|database| database.session_title(session))
+            .and_then(|database| database.session_name(session))
     })
     .await;
     match read {
-        Ok(Ok(Some(title))) if !title.trim().is_empty() => title,
+        Ok(Ok(Some(name))) => name,
         Ok(Ok(_)) => UNTITLED.to_owned(),
         Ok(Err(error)) => {
             tracing::debug!(%error, %session, "could not read a session's title for a push");

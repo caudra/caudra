@@ -12,7 +12,9 @@ use zstd::stream::read::Decoder;
 
 use crate::history_search::strip_reminders;
 use crate::id::SessionId;
-use crate::sessions::{SessionDatabase, SessionError, decompress_payload, deserialize_json};
+use crate::sessions::{
+    DEFAULT_TITLE, SessionDatabase, SessionError, decompress_payload, deserialize_json,
+};
 
 /// The longest prompt preview, in characters.
 const PROMPT_PREVIEW_CHARS: usize = 280;
@@ -72,6 +74,32 @@ impl SessionDatabase {
             last_prompt,
             last_reply,
         })
+    }
+
+    /// What to call a session where a person must tell it apart: its title,
+    /// else the first line of its first typed prompt, as the session lists
+    /// name it. `None` for a session with neither, the placeholder title
+    /// counting as none.
+    pub fn session_name(&self, id: SessionId) -> Result<Option<String>, SessionError> {
+        if let Some(title) = self
+            .session_title(id)?
+            .filter(|title| !title.trim().is_empty() && title != DEFAULT_TITLE)
+        {
+            return Ok(Some(title));
+        }
+        let first = self.newest(
+            id.as_bytes().as_slice(),
+            FIRST_ITEMS,
+            USER_KIND,
+            prompt_text,
+        )?;
+        Ok(first.and_then(|prompt| {
+            prompt
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)
+        }))
     }
 
     /// What `read` makes of the first item of `kind` in the order `items`
@@ -178,6 +206,7 @@ mod tests {
     use crate::id::ItemId;
     use crate::sessions::Session;
     use crate::sessions::database::compress_payload;
+    use crate::sessions::lease::SessionLease;
 
     type TestSession = Session<Value, Value, Value>;
 
@@ -191,6 +220,7 @@ mod tests {
     const ANSWER: &str = "The retry loop sleeps too long.";
     const EARLIER: &str = "The test passes on its own.";
     const WIDE_CHAR: &str = "é";
+    const TITLE: &str = "Retry test fix";
 
     fn user(text: &str) -> Value {
         json!({"type": USER_KIND, "text": text, "origin": TURN_ORIGIN})
@@ -285,6 +315,32 @@ mod tests {
         })]);
 
         assert_eq!(previewed.first_prompt.as_deref(), Some(TYPED));
+    }
+
+    #[test_case(Some(TITLE), vec![user(FIRST)], Some(TITLE); "titled")]
+    #[test_case(Some("  "), vec![user(&format!("{REMINDER}\n{FIRST}\n{LAST}"))], Some(FIRST); "blank_title_named_by_the_first_line_typed")]
+    #[test_case(None, vec![user(FIRST), user(LAST)], Some(FIRST); "untitled_named_by_the_first_prompt")]
+    #[test_case(None, Vec::new(), None; "nothing_to_name_it_by")]
+    fn a_session_is_named_by_its_title_else_its_first_prompt(
+        title: Option<&str>,
+        items: Vec<Value>,
+        expected: Option<&str>,
+    ) {
+        let temp = TempDir::new().unwrap();
+        let state = StateDir::from_path(temp.path().to_path_buf());
+        let mut database = SessionDatabase::open(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.replace_messages(items.into_iter().map(with_id).collect());
+        database.save(&session, None).unwrap();
+        if let Some(title) = title {
+            let lease = SessionLease::acquire(&state, session.id).unwrap();
+            database.rename(&lease, title).unwrap();
+        }
+
+        assert_eq!(
+            database.session_name(session.id).unwrap().as_deref(),
+            expected
+        );
     }
 
     #[test_case(json!({"id": "a", "type": "tool_result", "content": ANSWER}), true; "other_kind")]
