@@ -1,5 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+  <uses-permission android:name="android.permission.USE_BIOMETRIC" />
   <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
   <application>
     <service android:name="ai.caudra.push.PushReceiver" android:exported="false">
@@ -8,6 +9,9 @@
       </intent-filter>
     </service>
     <receiver android:name="ai.caudra.push.LiveDismissReceiver" android:exported="false" />
+    <activity android:name="ai.caudra.push.AnswerActivity" android:exported="false"
+      android:excludeFromRecents="true" android:taskAffinity=""
+      android:theme="@android:style/Theme.Translucent.NoTitleBar" />
     <activity
       android:name="ai.caudra.push.PushOpenActivity"
       android:exported="false"

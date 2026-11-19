@@ -85,6 +85,7 @@ use server::JoinHook;
 
 pub use activity::{ActivityChange, ActivitySink, SessionActivity};
 pub use auth::{AcpAccounts, check_credentials};
+pub use changes::reported_edit_counts;
 pub use claims::{Activity, IdleClose, WorktreeClaim};
 pub use errors::still_stopping_notice;
 pub use lifecycle::STOP_WITHIN;

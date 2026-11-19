@@ -4786,6 +4786,7 @@ mod tests {
         manager.pending().entry(manager.id).or_default().insert(
             id.clone(),
             PendingPermission {
+                notification_id: caudra_storage::id::RequestId::generate(),
                 request,
                 evaluation: Some(EvaluationContext {
                     revision,
@@ -4837,6 +4838,7 @@ mod tests {
         manager.pending().entry(manager.id).or_default().insert(
             request.id.clone(),
             PendingPermission {
+                notification_id: caudra_storage::id::RequestId::generate(),
                 request,
                 evaluation: None,
                 project: None,

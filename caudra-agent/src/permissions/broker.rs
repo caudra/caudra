@@ -2,6 +2,7 @@ use super::{AutopilotNote, PermissionAnswer, PermissionManager, PermissionReques
 use crate::session::query::Revisioned;
 use crate::types::Answerer;
 use crate::{AgentEvent, CancelToken, CancelTrigger, EventSender};
+use caudra_storage::id::RequestId;
 use event_listener::Event;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,7 +14,7 @@ use tracing::warn;
 #[derive(Default)]
 pub(super) struct PermissionBroker {
     pub(super) mutation_gate: Mutex<()>,
-    // Claim/register under this lock; evaluate policy, commit storage, and send only after release.
+    // Never evaluate policy or commit storage under the pending lock.
     pub(super) pending: Mutex<HashMap<u64, HashMap<String, PendingPermission>>>,
     pub(super) revision: AtomicU64,
     pub(super) changed: Event,
@@ -117,6 +118,7 @@ impl PendingRegistration<'_> {
 }
 
 pub(super) struct PendingPermission {
+    pub(super) notification_id: RequestId,
     pub(super) request: PermissionRequest,
     pub(super) evaluation: Option<super::enforce::EvaluationContext>,
     pub(super) project: Option<PathBuf>,
@@ -175,6 +177,44 @@ impl PermissionManager {
     /// The first answer wins. Autopilot may only answer for this one call,
     /// and never a prompt a human has claimed.
     pub fn answer_as(&self, request_id: &str, answer: PermissionAnswer, by: Answerer) -> bool {
+        self.answer_matching(request_id, answer, by, None)
+    }
+
+    pub fn notification_request(&self) -> Option<(RequestId, PermissionRequest)> {
+        let pending = self.pending();
+        let mut requests = pending
+            .get(&self.id)?
+            .values()
+            .filter(|p| !p.abandoned && !p.answering);
+        let request = requests.next()?;
+        requests
+            .next()
+            .is_none()
+            .then(|| (request.notification_id, request.request.clone()))
+    }
+
+    pub fn answer_notification(&self, id: RequestId, allow: bool) -> bool {
+        let Some((current, request)) = self.notification_request() else {
+            return false;
+        };
+        if current != id {
+            return false;
+        }
+        let answer = if allow {
+            PermissionAnswer::AllowOnce
+        } else {
+            PermissionAnswer::Deny
+        };
+        self.answer_matching(&request.id, answer, Answerer::User, Some(id))
+    }
+
+    fn answer_matching(
+        &self,
+        request_id: &str,
+        answer: PermissionAnswer,
+        by: Answerer,
+        notification: Option<RequestId>,
+    ) -> bool {
         let autopilot = by == Answerer::Autopilot;
         if autopilot && !answer.autopilot_may_give() {
             return false;
@@ -191,7 +231,8 @@ impl PermissionManager {
             else {
                 return false;
             };
-            if candidate.answering
+            if notification.is_some_and(|id| candidate.notification_id != id)
+                || candidate.answering
                 || candidate.abandoned
                 || (autopilot && candidate.claimed_by_human)
                 || candidate.cancel.is_cancelled()
@@ -217,15 +258,30 @@ impl PermissionManager {
             warn!(%error, request_id, "permission decision was not committed");
             return false;
         }
-        let answered = remove_pending(&mut self.pending(), self.id, request_id);
+        let delivered =
+            self.deliver_claim(request_id, &sender, PendingDecision::Explicit(answer, by));
         drop(context_revision);
-        if let Some(answered) = answered {
-            let _ = answered
-                .sender
-                .try_send(PendingDecision::Explicit(answer, by));
-        }
         self.notify_policy_changed(request_id);
-        true
+        delivered
+    }
+
+    fn deliver_claim(
+        &self,
+        request_id: &str,
+        sender: &flume::Sender<PendingDecision>,
+        decision: PendingDecision,
+    ) -> bool {
+        let mut pending = self.pending();
+        if !pending
+            .get(&self.id)
+            .and_then(|requests| requests.get(request_id))
+            .is_some_and(|p| p.answering && p.sender.same_channel(sender))
+        {
+            return false;
+        }
+        remove_pending(&mut pending, self.id, request_id).is_some_and(|p| {
+            !p.abandoned && !p.cancel.is_cancelled() && sender.try_send(decision).is_ok()
+        })
     }
 
     /// A human took the prompt: autopilot may no longer answer it, and its
@@ -1337,6 +1393,7 @@ mod tests {
         manager.pending().entry(manager.id).or_default().insert(
             CONTROLLED_REQUEST.into(),
             super::PendingPermission {
+                notification_id: caudra_storage::id::RequestId::generate(),
                 request: request.clone(),
                 evaluation: None,
                 project: None,
@@ -1405,6 +1462,7 @@ mod tests {
         manager.pending().entry(manager.id).or_default().insert(
             CONTROLLED_REQUEST.into(),
             super::PendingPermission {
+                notification_id: caudra_storage::id::RequestId::generate(),
                 request,
                 evaluation: None,
                 project: None,
@@ -1445,6 +1503,45 @@ mod tests {
 
     fn guided_denial() -> PermissionAnswer {
         PermissionAnswer::DenyWithGuidance(DENY_GUIDANCE.into())
+    }
+
+    #[test_case(())]
+    fn phone_and_desktop_race_for_one_registration(_: ()) {
+        let manager = Arc::new(default_mgr());
+        let (_call, events) = pending_call(&manager);
+        events.recv().unwrap();
+        let (id, _) = manager.notification_request().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            let phone = threads.spawn(|| {
+                barrier.wait();
+                manager.answer_notification(id, false)
+            });
+            barrier.wait();
+            let desktop = manager.answer(CONTROLLED_REQUEST, PermissionAnswer::AllowOnce);
+            assert_ne!(phone.join().unwrap(), desktop);
+        });
+        assert!(!manager.answer_notification(id, true));
+    }
+
+    #[test_case(())]
+    fn cancellation_between_claim_and_send_refuses_delivery(_: ()) {
+        let manager = Arc::new(default_mgr());
+        let (waiter, events) = pending_call(&manager);
+        events.recv().unwrap();
+        let sender = {
+            let mut pending = manager.pending();
+            let request = pending
+                .get_mut(&manager.id)
+                .unwrap()
+                .get_mut(CONTROLLED_REQUEST)
+                .unwrap();
+            request.answering = true;
+            request.sender.clone()
+        };
+        smol::block_on(waiter.cancel());
+        let answer = super::PendingDecision::Explicit(PermissionAnswer::AllowOnce, Answerer::User);
+        assert!(!manager.deliver_claim(CONTROLLED_REQUEST, &sender, answer));
     }
 
     #[test_case(Answerer::User, Answerer::Autopilot; "the_user_first")]

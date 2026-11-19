@@ -13,6 +13,8 @@ import android.os.Bundle
 import android.os.Build
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.os.bundleOf
@@ -164,13 +166,19 @@ internal object PushNotifications {
     manager.activeNotifications.filter { it.tag?.startsWith("$instance:") == true }.forEach { manager.cancel(it.tag, it.id) }
   }
 
+  @Synchronized fun cancelAnswered(context: Context, instance: String, session: String, request: String) {
+    val manager = context.getSystemService(NotificationManager::class.java)
+    val tag = "$instance:$session"
+    if (manager.activeNotifications.any { it.tag == tag && it.notification.extras.getString(EXTRA_REQUEST) == request }) manager.cancel(tag, NOTIFICATION_ID)
+  }
+
   fun permitted(context: Context): Boolean {
     val allowed = Build.VERSION.SDK_INT < NOTIFICATION_PERMISSION_API || ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     if (!allowed) Log.w(TAG, "notifications are not allowed")
     return allowed
   }
 
-  fun notify(context: Context, payload: JSONObject, instance: String) {
+  @Synchronized fun notify(context: Context, payload: JSONObject, instance: String) {
     if (!permitted(context)) return
     val manager = NotificationManagerCompat.from(context)
     manager.createNotificationChannel(NotificationChannel(CHANNEL, CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH))
@@ -178,15 +186,24 @@ internal object PushNotifications {
     val body = payload.optString("body")
     val tag = "$instance:${payload.optString("id")}"
     val path = payload.optString("url")
+    val detail = runCatching { alertDetail(payload) }.getOrElse { AlertDetail(body) }
+    val open = openIntent(context, path, instance)
     val notification = NotificationCompat.Builder(context, CHANNEL)
       .setSmallIcon(android.R.drawable.sym_action_chat)
       .setContentTitle(title)
       .setContentText(body)
-      .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-      .setContentIntent(openIntent(context, path, instance))
+      .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(detail.text))
+      .setContentIntent(open)
       .setAutoCancel(true)
-      .build()
-    manager.notify(tag, NOTIFICATION_ID, notification)
+    notification.setPublicVersion(NotificationCompat.Builder(context, CHANNEL)
+      .setSmallIcon(android.R.drawable.sym_action_chat).setContentTitle(title).setContentText(body).build())
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && detail.actions.isNotEmpty()
+      && BiometricManager.from(context).canAuthenticate(DEVICE_CREDENTIAL) == BiometricManager.BIOMETRIC_SUCCESS && AnswerKeys.read(context, instance) != null) {
+      notification.addExtras(bundleOf(EXTRA_REQUEST to detail.actions.first().request))
+      for (action in detail.actions) notification.addAction(0, action.label, action.intent(context, instance, payload.getString("id"), title, detail.text))
+    }
+    manager.notify(tag, NOTIFICATION_ID, notification.build())
   }
 
   fun openIntent(context: Context, path: String, instance: String): PendingIntent {

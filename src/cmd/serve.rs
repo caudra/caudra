@@ -285,6 +285,47 @@ impl AcpConnector for SharedHost {
         Some(connection.into())
     }
 
+    fn mobile_session(&self, session: SessionId) -> Boxed<Option<caudra_serve::MobileSession>> {
+        let joining = self
+            .host()
+            .as_ref()
+            .filter(|_| self.policy.is_none() && !self.stopping())
+            .map(|host| host.open_native(Open::Running { session }, TabParams::default()));
+        Box::pin(async move {
+            let attachment = joining?.await.ok()?;
+            let reads = attachment.reads;
+            let question = attachment
+                .events
+                .snapshot
+                .state
+                .pending_asks
+                .iter()
+                .find_map(|ask| match &ask.envelope.event {
+                    caudra_agent::AgentEvent::Question(q)
+                        if reads.answers.is_pending(&q.request_id) =>
+                    {
+                        Some((**q).clone())
+                    }
+                    _ => None,
+                });
+            Some(caudra_serve::MobileSession {
+                permissions: reads.permissions,
+                answers: reads.answers,
+                history: reads.shares.history,
+                question,
+            })
+        })
+    }
+
+    fn recorded_edit_counts(
+        &self,
+        storage: &StateDir,
+        session: SessionId,
+        head: caudra_storage::id::ItemId,
+    ) -> Option<(usize, usize, usize)> {
+        caudra_acp::reported_edit_counts(storage, session, head)
+    }
+
     /// Joins the running `session` for a hub's native client, refused once the stop began,
     /// while the host does not serve the session, or while it runs above the link's cap.
     fn join_native(&self, session: SessionId, controller: String) -> Option<NativeJoin> {

@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use caudra_config::ToolKey;
 use caudra_storage::permission_patterns::PatternDefinition;
 use caudra_storage::permission_state::{
     BROWSE_DIRECT, BROWSE_RECURSION_ATTRIBUTE, BROWSE_RECURSIVE, FILESYSTEM_BROWSE_CONTRACTS,
 };
+use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -418,7 +420,50 @@ impl StructuredPermissionDecision {
         }
     }
 }
+static UNSAFE_PREVIEW: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").expect("Unicode display categories")
+});
+
+pub fn safe_preview_text(text: &str) -> bool {
+    !UNSAFE_PREVIEW.is_match(text)
+}
+
+fn safe_preview_value(value: &Value) -> bool {
+    match value {
+        Value::String(s) => safe_preview_text(s),
+        Value::Object(fields) => fields
+            .iter()
+            .all(|(key, v)| safe_preview_text(key) && safe_preview_value(v)),
+        Value::Array(items) => items.iter().all(safe_preview_value),
+        _ => true,
+    }
+}
+
 impl PermissionRequest {
+    /// The exact targets and access modes a small text surface can represent. Unknown resource
+    /// kinds need their own rendering, notably the authority and host of remote resources.
+    pub fn mobile_targets(&self) -> Option<Vec<Value>> {
+        if self.resources.is_empty()
+            || !self.input.is_object()
+            || !safe_preview_value(&self.input)
+            || !safe_preview_text(&self.tool.to_string())
+            || !safe_preview_text(&self.presentation.action)
+            || self.scopes.iter().any(|s| !safe_preview_text(s))
+            || self.mcp.is_some()
+            || !self.presentation.advisories.is_empty()
+        {
+            return None;
+        }
+        self.resources.iter().map(|resource| {
+            let access = resource.access.as_ref()?;
+            if resource.value.trim().is_empty() || !safe_preview_text(&resource.value) || !matches!(resource.kind, PermissionResourceKind::File | PermissionResourceKind::Directory | PermissionResourceKind::Url | PermissionResourceKind::Query | PermissionResourceKind::Command) { return None; }
+            let public = json!(resource);
+            let attributes = public.get("attributes");
+            if attributes.is_some_and(|a| !safe_preview_value(a)) { return None; }
+            Some(json!({"access": access, "kind": kind_noun(&resource.kind), "target": resource.value, "attributes": attributes}))
+        }).collect()
+    }
+
     pub fn from_legacy(
         id: String,
         tool: ToolKey,

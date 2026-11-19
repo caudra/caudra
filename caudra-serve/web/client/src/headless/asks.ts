@@ -26,6 +26,37 @@ export type PermissionAsk = Extract<Ask, { kind: "permission" }>
 
 export const UNTITLED_ASK = "Allow this tool call?"
 const REJECTS: ReadonlySet<PermissionOptionKind> = new Set(["reject_once", "reject_always"])
+const UNSAFE_PREVIEW = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
+const REVIEW_CHARS = 32_768
+const ACCESS = new Set(["read", "list", "write", "execute", "search", "connect"])
+const TARGET_KIND = new Set(["file", "directory", "url", "command", "query"])
+
+export function safePreview(value: unknown): boolean {
+  if (typeof value === "string") return !UNSAFE_PREVIEW.test(value)
+  return !value || typeof value !== "object" || Object.entries(value).every(([key, item]) => safePreview(key) && safePreview(item))
+}
+
+function targetRow(value: unknown): string | null {
+  if (!value || typeof value !== "object" || !safePreview(value)) return null
+  const row = value as Record<string, unknown>
+  if (typeof row.access !== "string" || !ACCESS.has(row.access) || typeof row.kind !== "string" || !TARGET_KIND.has(row.kind) || typeof row.target !== "string" || !row.target.trim()) return null
+  if (row.attributes != null && (typeof row.attributes !== "object" || Array.isArray(row.attributes) || !Object.values(row.attributes).every((a) => typeof a === "string"))) return null
+  return `${row.access} ${row.kind}: ${row.target}${row.attributes ? ` ${JSON.stringify(row.attributes)}` : ""}`
+}
+
+/** Everything a text-only permission sheet must show before offering a grant. */
+export function permissionReview({ toolCall, replaced, options }: PermissionAsk) {
+  const meta = toolCall._meta?.caudra
+  const rows = meta && typeof meta === "object" && "permissionTargets" in meta ? meta.permissionTargets : null
+  const targets = Array.isArray(rows) ? rows.map(targetRow) : []
+  const target = targets.length && targets.every(Boolean) ? targets.join("\n") : ""
+  const tool = meta && typeof meta === "object" && "permissionTool" in meta ? meta.permissionTool : null
+  const title = typeof tool === "string" && tool.trim() && safePreview(tool) && toolCall.title && safePreview(toolCall.title) ? `${tool}: ${toolCall.title}` : ""
+  const input = toolCall.rawInput
+  const operation = input && typeof input === "object" && !Array.isArray(input) && safePreview(input) ? JSON.stringify(input, null, 2) : ""
+  const faithful = !replaced && !!title && !!target && !!operation && target.length + operation.length + title.length <= REVIEW_CHARS && options.every((o) => safePreview(o.name))
+  return { faithful, title, target: target.slice(0, REVIEW_CHARS), operation: operation.slice(0, REVIEW_CHARS) }
+}
 
 export function rejects(kind: PermissionOptionKind): boolean {
   return REJECTS.has(kind)

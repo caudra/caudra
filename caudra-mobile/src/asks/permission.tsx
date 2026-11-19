@@ -1,40 +1,37 @@
-import { useMemo } from "react"
+import { useState } from "react"
 import { Text } from "react-native"
 
-import { DISMISS } from "@/chat/ask-words"
-import { brief } from "@/chat/budget"
-import { commandOf } from "@/chat/tools/model"
-import { rejects, shownOptions, UNTITLED_ASK, type Answer, type PermissionAsk } from "@/headless/asks"
+import type { PermissionOption } from "@agentclientprotocol/sdk"
+import { permissionReview, type Answer, type PermissionAsk } from "@/headless/asks"
 import { Buttons, ErrorText, SheetButton } from "~/asks/controls"
-import { CodeBlock } from "~/markdown/code-block"
 
-const JSON_INDENT = 2
-
-/** The call to allow: what it runs, else its whole input, and the options by
- * the agent's own names. One that stands in for a call too long to show can
- * only be rejected or dismissed. */
-export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: Answer }) {
-  const { toolCall } = ask
-  const command = commandOf(toolCall.rawInput)
-  const input = useMemo(() => (toolCall.rawInput == null ? null : JSON.stringify(toolCall.rawInput, null, JSON_INDENT)), [toolCall.rawInput])
-  const shown = command ?? input
+export function PermissionCard({ ask, answer, asker }: { ask: PermissionAsk; answer: Answer; asker: string }) {
+  const [confirm, setConfirm] = useState<{ ask: PermissionAsk; option: PermissionOption } | null>(null)
+  const { faithful, title, target, operation } = permissionReview(ask)
+  const once = ask.options.find((option) => option.kind === "allow_once")
+  const deny = ask.options.find((option) => option.kind === "reject_once")
+  const select = (option: PermissionOption) => answer(ask.requestId, { outcome: { outcome: "selected", optionId: option.optionId } })
+  const lasting = ask.options.filter((option) => option.kind === "allow_always" || option.kind === "reject_always")
   return (
     <>
-      <Text className="text-base font-semibold text-foreground">{brief(toolCall.title || UNTITLED_ASK)}</Text>
-      {shown !== null && <CodeBlock text={shown} />}
+      <Text className="text-sm text-muted-foreground">Requested by {asker}</Text>
+      <Text className="text-base font-semibold text-foreground">{title}</Text>
+      <Text selectable className="text-foreground">{target}</Text>
+      <Text selectable className="font-mono text-foreground">{operation}</Text>
+      <Text className="text-sm text-muted-foreground">{faithful ? "This decision applies to this call only." : "Review on the computer to allow this call."}</Text>
       <ErrorText text={ask.policyDenied} />
       <Buttons>
-        {shownOptions(ask).map((option) => (
-          <SheetButton
-            key={option.optionId}
-            testID={`permission-${option.kind}`}
-            label={brief(option.name)}
-            tone={rejects(option.kind) ? "outline" : "primary"}
-            onPress={() => answer(ask.requestId, { outcome: { outcome: "selected", optionId: option.optionId } })}
-          />
-        ))}
-        {ask.replaced && <SheetButton label={DISMISS} onPress={() => answer(ask.requestId, { outcome: { outcome: "cancelled" } })} />}
+        {faithful && once && <SheetButton testID="permission-allow_once" tone="primary" label="Allow once" onPress={() => select(once)} />}
+        <SheetButton testID="permission-reject_once" label="Deny" onPress={() => deny ? select(deny) : answer(ask.requestId, { outcome: { outcome: "cancelled" } })} />
       </Buttons>
+      {faithful && lasting.length > 0 && <>
+        <Text className="text-sm text-muted-foreground">Remember a decision</Text>
+        {lasting.map((option) => <SheetButton key={option.optionId} label={option.name} onPress={() => setConfirm({ ask, option })} />)}
+        {confirm?.ask === ask && <Buttons>
+          <SheetButton label={`Confirm: ${confirm.option.name}`} onPress={() => select(confirm.option)} />
+          <SheetButton label="Cancel" onPress={() => setConfirm(null)} />
+        </Buttons>}
+      </>}
     </>
   )
 }

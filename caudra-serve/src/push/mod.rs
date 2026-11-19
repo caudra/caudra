@@ -2,6 +2,8 @@
 //! (RFC 8291), signed for the push service with the server's VAPID key
 //! (RFC 8292), and sent only to endpoints the policy in [`endpoint`] admits.
 
+mod answers;
+pub use answers::MobileSession;
 mod api;
 mod encryption;
 mod endpoint;
@@ -44,7 +46,9 @@ use endpoint::Endpoint;
 use vapid::Vapid;
 
 #[cfg(test)]
-pub(crate) use api::{FOLLOW_PATH, FOLLOWS_PATH, SELF_PUSH_PATH, TEST_PUSH_PATH, VAPID_PATH};
+pub(crate) use api::{
+    ANSWER_PATH, FOLLOW_PATH, FOLLOWS_PATH, SELF_PUSH_PATH, TEST_PUSH_PATH, VAPID_PATH,
+};
 pub(crate) use api::{PushOff, routes};
 pub(crate) use follows::Timing;
 pub(crate) use live::{Live, LiveNotifier};

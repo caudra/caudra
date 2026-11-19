@@ -1001,7 +1001,7 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 73] = [
+    const HUB_ROUTES: [(Method, &str); 74] = [
         (Method::GET, ACCOUNTS_PATH),
         (Method::POST, ACCOUNTS_REFRESH_PATH),
         (Method::GET, ADDRESSES_PATH),
@@ -1010,12 +1010,13 @@ pub(crate) mod tests {
         (Method::DELETE, SELF_PUSH_PATH),
         (Method::GET, SELF_PUSH_PATH),
         (Method::POST, TEST_PUSH_PATH),
+        (Method::POST, crate::push::ANSWER_PATH),
         (Method::GET, FOLLOWS_PATH),
         (Method::PUT, FOLLOW_PATH),
         (Method::DELETE, FOLLOW_PATH),
-        (Method::GET, CONNECT_PATH),
         (Method::GET, SEEN_PATH),
         (Method::PUT, LOOK_PATH),
+        (Method::GET, CONNECT_PATH),
         (Method::POST, CONNECT_PATH),
         (Method::DELETE, CONNECT_PATH),
         (Method::POST, CONNECT_DISABLE_PATH),

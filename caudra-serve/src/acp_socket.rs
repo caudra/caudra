@@ -11,7 +11,8 @@ use axum::extract::{Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use caudra_link::CloseCode as LinkCloseCode;
-use caudra_storage::id::SessionId;
+use caudra_storage::StateDir;
+use caudra_storage::id::{ItemId, SessionId};
 use futures_lite::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -29,6 +30,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 use tokio_tungstenite::tungstenite::{Bytes, Error as SocketError, Message};
 use tokio_util::sync::CancellationToken;
 
+use crate::MobileSession;
 use crate::auth::{Principal, Ticket};
 use crate::devices::DeviceId;
 use crate::link::Selection;
@@ -125,6 +127,19 @@ pub trait AcpConnector: HostSessions {
         max_line: usize,
         controller: Option<String>,
     ) -> Option<u64>;
+
+    fn mobile_session(&self, _session: SessionId) -> BoxFuture<'static, Option<MobileSession>> {
+        Box::pin(async { None })
+    }
+
+    fn recorded_edit_counts(
+        &self,
+        _storage: &StateDir,
+        _session: SessionId,
+        _head: ItemId,
+    ) -> Option<(usize, usize, usize)> {
+        None
+    }
 
     /// Stops every session, blocking until they have. The server calls it
     /// once its sockets have closed and lets go of its claim only once it

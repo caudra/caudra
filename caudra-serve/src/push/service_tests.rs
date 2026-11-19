@@ -317,6 +317,19 @@ fn working(status: &StatusFeed, session: SessionId, state: PaneState) {
     status.hosted(session, Activity::new(state, Vec::new(), Vec::new()));
 }
 
+#[test_case(())]
+fn alert_answer_to_a_closed_session_is_stale(_: ()) {
+    let service = PushService::start(Vec::new());
+    let server = TestServer::start_with_access(service.access());
+    let path = super::ANSWER_PATH.replace("{session}", &SessionId::generate().to_string());
+    let token = server.device_token();
+    let answer = json!({"action": "deny", "request": caudra_storage::id::RequestId::generate()});
+    let reply = server.send(Method::POST, &path, |request| {
+        request.bearer_auth(&token).json(&answer)
+    });
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+}
+
 #[test_case(false, StatusCode::UNAUTHORIZED; "signed_out")]
 #[test_case(true, StatusCode::CONFLICT; "not_registered")]
 fn test_push_requires_subscription(signed_in: bool, expected: StatusCode) {

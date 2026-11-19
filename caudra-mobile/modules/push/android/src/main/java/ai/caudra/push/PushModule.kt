@@ -27,6 +27,8 @@ class PushModule : Module() {
     Name("CaudraPush")
     Events(EVENT)
 
+    Function("bindAnswers") { instance: String, binding: String? -> AnswerKeys.bind(context, instance, binding) }
+
     OnCreate {
       PushEvents.sink = { type, body ->
         body.putString("type", type)
@@ -68,6 +70,7 @@ class PushModule : Module() {
 
     Function("unregisterInstance") { instance: String ->
       PushStore(context).allow(instance, false)
+      AnswerKeys.bind(context, instance, null)
       UnifiedPush.unregister(context, instance)
       PushStore(context).clear(instance)
       LiveStore(context).forget(instance)

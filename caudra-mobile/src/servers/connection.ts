@@ -2,6 +2,7 @@ import { router } from "expo-router"
 import { CryptoDigestAlgorithm, digest, getRandomBytes } from "expo-crypto"
 import { fetch as nativeFetch } from "expo/fetch"
 import * as expoNetwork from "expo-network"
+import { push } from "../../modules/push"
 import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { openAcpSocket, socketUrl, type AcpSocket } from "@/acp/socket"
@@ -164,6 +165,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   const sendAt: AddressedFetch = async (at, path, init = {}) => {
     const url = new URL(path, at)
     if (url.origin !== at) throw new OtherServer()
+    if (path === LOGIN_PATH) push?.bindAnswers(server.id, null)
     const headers = new Headers(init.headers)
     headers.set(ORIGIN_HEADER, at)
     headers.set(USER_AGENT_HEADER, USER_AGENT)
@@ -291,6 +293,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     if (state.connection === previous.connection) return
     signingIn = undefined
     if (state.connection === "signed-out") {
+      push?.bindAnswers(server.id, null)
       trust.forget()
       images.clear()
     }
@@ -318,7 +321,14 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     const done = firstReachable(probeOrder(addresses, lastWorking), trust.probe)
       .then(({ url, failure }) => {
         if (cancelled() || trust.generation() !== generation) return
-        if (url !== null) origin = new URL(url)
+        if (url !== null) {
+          origin = new URL(url)
+          const stored = storedPairing(storage)
+          const token = storage.getItem(DEVICE_TOKEN)
+          if (origin.protocol === HTTPS && trust.proved(origin.origin) && stored.kind === "paired" && token) {
+            push?.bindAnswers(server.id, JSON.stringify({ origin: origin.origin, token, ...stored.pairing }))
+          }
+        }
         probeFailure.setState(failure)
       })
       .finally(() => {
@@ -489,6 +499,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     },
     signOut: async () => {
       const send = await signOutVia()
+      push?.bindAnswers(server.id, null)
       if (send === null) return
       const devices = devicesApi(send, storage)
       const current = (await devices.list()).find((device) => device.current)

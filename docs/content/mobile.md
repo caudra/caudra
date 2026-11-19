@@ -102,7 +102,11 @@ When a turn ends while subagents or shell commands still run in the background, 
 
 Each alert shows the session title. Tap it to open the chat. The server skips alerts while the app is connected, except when a session you follow finishes or fails. You can receive that alert as soon as you put the app in the background.
 
-A device gets at most 6 alerts a minute, and the server drops the rest. When the push service answers that it is busy or failing, the server tries up to 4 times, waiting 5, 10, and then 20 seconds between tries, or as long as the push service asks, up to 1 hour. The push service keeps an undelivered alert for 1 day. A newer alert for the same session replaces one the phone has not received yet.
+On Android 11 and later, the public lock screen alert shows the session title and a generic message. Unlock and expand the alert to see the command or question. With a screen lock and a verified HTTPS address for the paired server, you can deny a call, allow it once if the full operation and target fit, or pick from up to three answers. Android asks for your screen lock before sending. Tap the alert to open the chat for more choices, longer calls or sessions on linked machines.
+
+The approval sheet shows the asking agent, permission scopes and tool input. To remember a decision, choose its lifetime and confirm. When the phone cannot show the scope, deny the call or review it on the computer. Answers do not wait in the offline queue.
+
+A device gets at most 6 alerts a minute. On phones, at most 4 can be completion or error alerts. When the push service answers that it is busy or failing, the server tries up to 4 times, waiting 5, 10, and then 20 seconds between tries, or as long as the push service asks, up to 1 hour. The push service keeps an undelivered alert for 1 day. A newer alert for the same session replaces one the phone has not received yet.
 
 **Devices** shows which push service a phone uses, such as `Notifications through ntfy.sh`. Signing a phone out deletes its subscription. When the push service answers that the subscription is gone, the server deletes it too.
 

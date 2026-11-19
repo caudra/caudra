@@ -502,6 +502,7 @@ impl PendingRegistration<'_> {
                     && candidate.sender.same_channel(&self.sender)
             })?;
         request.presentation.advisories = advisories;
+        candidate.notification_id = caudra_storage::id::RequestId::generate();
         candidate.request.presentation.advisories = request.presentation.advisories.clone();
         self.event_tx
             .send(AgentEvent::PermissionRequestUpdated(Box::new(

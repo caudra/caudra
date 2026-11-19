@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::answers::Choice;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
@@ -50,6 +51,7 @@ pub(crate) const VAPID_PATH: &str = "/api/push/vapid";
 pub(crate) const SELF_PUSH_PATH: &str = "/api/devices/self/push";
 pub(crate) const TEST_PUSH_PATH: &str = "/api/devices/self/push/test";
 pub(super) const TEST_BODY: &str = "Your Caudra server sent this notification.";
+pub(crate) const ANSWER_PATH: &str = "/api/devices/self/push/answer/{session}";
 const TEST_INTERVAL: Duration = Duration::from_secs(10);
 const TEST_TTL: Duration = Duration::from_secs(60);
 const TEST_TITLE: &str = "Caudra test notification";
@@ -145,6 +147,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
             SELF_PUSH_PATH,
             get(push_status).put(subscribe).delete(unsubscribe),
         )
+        .route(ANSWER_PATH, post(answer))
         .route(TEST_PUSH_PATH, post(test_push))
         .route(FOLLOWS_PATH, get(follows))
         .route(FOLLOW_PATH, put(follow).delete(unfollow))
@@ -226,6 +229,29 @@ pub(super) enum TestOutcome {
 pub(super) struct TestReceipt {
     pub(super) status: TestOutcome,
     pub(super) last_accepted: Option<Timestamp>,
+}
+
+async fn answer(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(session): Path<SessionId>,
+    Json(answer): Json<Choice>,
+) -> Response {
+    if let Err(reason) = sender(&state) {
+        return reason.into_response();
+    }
+    if let Err(reason) = device(principal) {
+        return reason.into_response();
+    }
+    let Some(session) = state.host.mobile_session(session).await else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    match tokio::task::spawn_blocking(move || session.answer(answer)).await {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::CONFLICT,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+    .into_response()
 }
 
 async fn push_status(

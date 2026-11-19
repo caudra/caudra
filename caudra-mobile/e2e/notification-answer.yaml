@@ -1,0 +1,19 @@
+appId: ${APP_ID}
+---
+# Start with chat open on a paired HTTPS server. The fixture issues the ask
+# after Home. Capture adb shell dumpsys notification before the action tap.
+- pressKey: Home
+- runFlow:
+    file: notification-shade.yaml
+    env:
+      SHADE_TEXT: Allow once
+- tapOn: Allow once
+- inputText: ${DEVICE_PIN}
+- pressKey: Enter
+- launchApp:
+    stopApp: false
+- extendedWaitUntil:
+    visible: ${PERMISSION_REPLY}
+    timeout: 30000
+- assertNotVisible:
+    id: permission-allow_once

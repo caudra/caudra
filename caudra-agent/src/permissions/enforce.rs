@@ -347,6 +347,9 @@ impl PendingRegistration<'_> {
                     .clone_from(&candidate.request.presentation.autopilot);
                 let changed = request.presentation != updated.presentation
                     || request.options != updated.options;
+                if changed {
+                    candidate.notification_id = caudra_storage::id::RequestId::generate();
+                }
                 candidate.request = updated.clone();
                 *request = updated;
                 if current.automatic {
@@ -950,6 +953,7 @@ impl PermissionManager {
             requests.insert(
                 request_id.to_owned(),
                 PendingPermission {
+                    notification_id: caudra_storage::id::RequestId::generate(),
                     request: request.clone(),
                     evaluation: Some(context.clone()),
                     project: canonical_project,
@@ -4290,6 +4294,7 @@ pub(super) mod tests {
         manager.pending().entry(manager.id).or_default().insert(
             CONTROLLED_REQUEST.into(),
             PendingPermission {
+                notification_id: caudra_storage::id::RequestId::generate(),
                 request: request.clone(),
                 evaluation: None,
                 project: None,
@@ -4345,6 +4350,7 @@ pub(super) mod tests {
         manager.pending().entry(manager.id).or_default().insert(
             CONTROLLED_REQUEST.into(),
             PendingPermission {
+                notification_id: caudra_storage::id::RequestId::generate(),
                 request: replacement.clone(),
                 evaluation: None,
                 project: None,
@@ -5121,6 +5127,7 @@ pub(super) mod tests {
         manager.pending().entry(manager.id).or_default().insert(
             request_id.clone(),
             PendingPermission {
+                notification_id: caudra_storage::id::RequestId::generate(),
                 request: request.clone(),
                 evaluation: Some(context.clone()),
                 project: None,

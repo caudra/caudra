@@ -129,6 +129,7 @@ pub(crate) struct LoginCodeReply {
 }
 
 pub(crate) struct AppState {
+    pub host: Arc<dyn crate::AcpConnector>,
     pub auth: Arc<Auth>,
     pub info: ServerInfo,
     pub docs: DocsLibrary,
@@ -175,8 +176,8 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(link::routes())
         .merge(connect::routes())
         .merge(push::routes())
-        .merge(addresses::routes())
         .merge(device_sessions::routes())
+        .merge(addresses::routes())
         .merge(accounts::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(

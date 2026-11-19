@@ -65,6 +65,7 @@ interface NotificationEvents {
 }
 
 interface PushModule extends NotificationEvents {
+  bindAnswers(instance: string, binding: string | null): void
   distributors(): Distributor[]
   useDistributor(id: string | null): void
   useCurrentOrDefaultDistributor(): Promise<string | null>

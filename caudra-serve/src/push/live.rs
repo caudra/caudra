@@ -55,7 +55,7 @@ pub(crate) struct Live {
     changed: Notify,
     feed: StatusFeed,
     links: Option<Arc<LinkHub>>,
-    state_dir: StateDir,
+    pub(super) state_dir: StateDir,
     timing: Timing,
     clock: fn() -> Timestamp,
 }

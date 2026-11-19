@@ -149,6 +149,7 @@ pub use link::{
     node_lines, pair_hub, remove_hub, revoke_node,
 };
 pub use projects::Projects;
+pub use push::MobileSession;
 pub use removals::{Holders, HostClaim, IdleClose};
 pub use roots::Roots;
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
@@ -667,6 +668,7 @@ impl Server {
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
             if let Ok(push) = &push {
                 Notifier {
+                    host: Arc::clone(&acp),
                     live: Arc::clone(&live),
                     push: Arc::clone(push),
                     devices: Arc::clone(auth.devices()),
@@ -725,6 +727,7 @@ impl Server {
             links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
         }
         let router = routes::router(AppState {
+            host: Arc::clone(&acp),
             auth: Arc::clone(&auth),
             info,
             docs,

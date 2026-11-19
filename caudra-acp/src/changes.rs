@@ -263,6 +263,38 @@ fn may_write(effect: ToolEffect) -> bool {
     )
 }
 
+/// Counts file edits recorded for the last prompt, only if the stored history
+/// already includes the reply that triggered the notification.
+pub fn reported_edit_counts(
+    storage: &caudra_storage::StateDir,
+    session: caudra_storage::id::SessionId,
+    head: caudra_storage::id::ItemId,
+) -> Option<(usize, usize, usize)> {
+    let stored = read_history_from(storage, session).ok()?;
+    if stored.history.last()?.id != head {
+        return None;
+    }
+    let transcript = Transcript {
+        outputs: &stored.outputs,
+        records: &stored.records,
+        registry: &ToolRegistry::new(),
+        cwd: stored.cwd.as_deref()?,
+    };
+    let turns = turns(&stored.history);
+    let reported = transcript.edits(turns.last()?);
+    if reported.edits.is_empty() && reported.may_miss_edits {
+        return None;
+    }
+    let mut paths = std::collections::HashSet::new();
+    let (mut added, mut removed) = (0usize, 0usize);
+    for edit in reported.edits {
+        paths.insert(edit.path);
+        added = added.saturating_add(edit.additions);
+        removed = removed.saturating_add(edit.deletions);
+    }
+    Some((paths.len(), added, removed))
+}
+
 impl<'a> Transcript<'a> {
     fn effect(&self, call: &Call<'_>) -> ToolEffect {
         self.registry

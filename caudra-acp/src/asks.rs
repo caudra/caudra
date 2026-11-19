@@ -38,7 +38,7 @@ use crate::outbound::{
 };
 use crate::session::SessionState;
 use crate::task_queue::CLIENT_TASK_QUEUE;
-use crate::translate::OpenCalls;
+use crate::translate::{META_NAMESPACE, OpenCalls};
 use crate::{elicitation, locked, permissions};
 
 /// The client `_meta` flag that asks for questions through
@@ -67,6 +67,8 @@ const ACTION_FIELD: &str = "action";
 const ACCEPT_ACTION: &str = "accept";
 const CANCEL_ACTION: &str = "cancel";
 const TOOL_CALL_FIELD: &str = "toolCall";
+const MOBILE_TARGETS: &str = "permissionTargets";
+const MOBILE_TOOL: &str = "permissionTool";
 
 /// How the client said, on `initialize`, it can be asked things.
 #[derive(Clone, Default)]
@@ -709,6 +711,25 @@ fn permission_request(
     if let Some(card) = card {
         tool_call.fields.kind = card.fields.kind;
         tool_call.meta.clone_from(&card.meta);
+    }
+    if let Some(targets) = request.mobile_targets()
+        && let Some(fields) = tool_call
+            .meta
+            .get_or_insert_with(Default::default)
+            .entry(META_NAMESPACE.to_owned())
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+    {
+        fields.insert(MOBILE_TARGETS.into(), json!(targets));
+        fields.insert(MOBILE_TOOL.into(), json!(request.tool.to_string()));
+    } else if let Some(fields) = tool_call
+        .meta
+        .as_mut()
+        .and_then(|meta| meta.get_mut(META_NAMESPACE))
+        .and_then(Value::as_object_mut)
+    {
+        fields.remove(MOBILE_TARGETS);
+        fields.remove(MOBILE_TOOL);
     }
     AgentRequest::RequestPermissionRequest(RequestPermissionRequest::new(
         sid.clone(),

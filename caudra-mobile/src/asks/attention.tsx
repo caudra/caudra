@@ -1,12 +1,13 @@
-import { useMemo, useState, type ReactNode } from "react"
-import { Pressable, Text, View } from "react-native"
+import { useContext, useMemo, useState, type ReactNode } from "react"
+import { Alert, Pressable, Text, View } from "react-native"
 import { useIsFocused } from "expo-router"
 
 import { APPROVAL_NEEDED, askPosition, asideText, DEFERRED_QUESTION, NEXT_ASK, PREVIOUS_ASK, QUESTION, SEAT_LABEL, SHOW_ASIDE } from "@/chat/ask-words"
 import { askDraftKey, isDeferred } from "@/chat/question"
 import type { Ask, RequestId } from "@/chat/types"
-import type { AskSeat } from "@/headless/asks"
-import { useApp } from "@/store"
+import { safePreview, type Answer, type AskSeat } from "@/headless/asks"
+import { askingChild } from "@/chat/children/session"
+import { sessionWritable, StoreContext, useApp } from "@/store"
 import { BottomSheet, SheetButton } from "~/asks/controls"
 import { FormCard } from "~/asks/form"
 import { PermissionCard } from "~/asks/permission"
@@ -19,13 +20,25 @@ const ANSWER_ASKS = "Answer"
 const NONE_CLOSED: ReadonlySet<RequestId> = new Set()
 
 function AskCard({ ask, seat }: { ask: Ask; seat: AskSeat }) {
-  const answer = useApp((state) => state.answer)
+  const store = useContext(StoreContext)
+  const child = askingChild(ask)
+  const name = useApp((state) => state.sessions[seat.sessionId]?.subagents.find((row) => row.id === child)?.label)
+  const answer: Answer = (id, reply) => {
+    const state = store?.getState()
+    if (state?.connection !== "online") {
+      Alert.alert("Answer not sent", "Your phone is offline. Reconnect and answer the request again.")
+      return
+    }
+    if (!sessionWritable(state, seat.sessionId) || !state.sessions[seat.sessionId]?.asks.includes(ask)) return
+    state.answer(id, reply)
+  }
   switch (ask.kind) {
     case "permission":
-      return <PermissionCard ask={ask} answer={answer} />
+      return <PermissionCard ask={ask} answer={answer} asker={name || child || ask.childSessionId || "the root agent"} />
     case "form":
       return <FormCard ask={ask} answer={answer} />
     case "question":
+      if (!safePreview(ask.questions)) return <Text className="text-foreground">Review this question on the computer.</Text>
       return <QuestionCard ask={ask} answer={answer} seat={seat} />
   }
 }

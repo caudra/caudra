@@ -19,7 +19,6 @@ pub use command_pattern::{PatternFault, PatternGrade, PatternParts, grade_comman
 pub use sed_script::{sed_only_prints, sed_written_files};
 use structured::NORMALIZED_COMMAND_ATTRIBUTE;
 pub(crate) use structured::hex_encode;
-pub use structured::review;
 pub use structured::{
     ALL_PROJECTS_HISTORY, AutoNote, AutopilotNote, BOARD_RESOURCE, COMMAND_EXACT_PREFIX,
     COMMAND_GROUP_PREFIX, COMMAND_OBSERVATION_ATTRIBUTE, COMMAND_OBSERVATION_BINDING_ATTRIBUTE,
@@ -44,6 +43,7 @@ pub use structured::{
     permission_rules_resource_standing, prepared_command_binding, resource_constraint_matches,
     selected_input, selected_input_digest, selected_input_pointer, update_presentation_coverage,
 };
+pub use structured::{review, safe_preview_text};
 
 pub mod editor;
 mod manager;

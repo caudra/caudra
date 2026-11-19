@@ -13,23 +13,26 @@ use caudra_storage::sessions::SessionDatabase;
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use jiff::Timestamp;
 use serde::Serialize;
+use serde_json::Value;
 use tokio::task;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use super::live::wake_at;
+use super::live::{LIVE_BUDGET_BYTES, wake_at};
 use super::{Delivery, Live, Message, Registration, Timing, Topic, Urgency, WebPush};
 use crate::acp_socket::Sockets;
 use crate::devices::{DeviceId, Devices};
 use crate::events::StatusFeed;
 use crate::link::LinkHub;
 use crate::node::SELF_NODE;
+use caudra_agent::permissions::safe_preview_text;
 
 /// How long the push service keeps a message for a device that is offline.
 pub(super) const KEEP_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// Each device gets at most this many pushes in [`RATE_WINDOW`]; the rest
 /// are dropped, as the app shows every session once opened.
 pub(super) const RATE_BURST: usize = 6;
+const RESERVED: usize = 2;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// Tries of one push a throttled or failing push service gets.
 const MAX_ATTEMPTS: u32 = 4;
@@ -38,6 +41,7 @@ const MAX_ATTEMPTS: u32 = 4;
 const FIRST_BACKOFF: Duration = Duration::from_secs(5);
 /// Well inside the push payload limit with the JSON around it.
 const MAX_TITLE_CHARS: usize = 200;
+const COMPACT_CHARS: usize = 48;
 const TITLE_ELLIPSIS: char = '…';
 pub(super) const UNTITLED: &str = "Caudra session";
 pub(super) const APP_URL_PREFIX: &str = "caudra://n/";
@@ -93,9 +97,11 @@ impl Alert {
 
 /// What the app shows, and opens on a tap.
 #[derive(Serialize)]
-struct Payload<'a> {
+struct Payload {
     id: String,
-    title: &'a str,
+    #[serde(flatten)]
+    detail: Option<Value>,
+    title: String,
     body: &'static str,
     url: String,
 }
@@ -103,22 +109,25 @@ struct Payload<'a> {
 /// Lets each device have [`RATE_BURST`] pushes in any [`RATE_WINDOW`].
 #[derive(Default)]
 struct RateLimit {
-    sent: HashMap<DeviceId, VecDeque<Instant>>,
+    sent: HashMap<DeviceId, VecDeque<(Instant, bool)>>,
 }
 
 impl RateLimit {
-    fn admit(&mut self, device: &DeviceId, now: Instant) -> bool {
+    fn admit(&mut self, device: &DeviceId, now: Instant, routine_phone: bool) -> bool {
         let sent = self.sent.entry(device.clone()).or_default();
         while sent
             .front()
-            .is_some_and(|&at| now.duration_since(at) >= RATE_WINDOW)
+            .is_some_and(|&(at, _)| now.duration_since(at) >= RATE_WINDOW)
         {
             sent.pop_front();
         }
-        if sent.len() >= RATE_BURST {
+        if sent.len() >= RATE_BURST
+            || (routine_phone
+                && sent.iter().filter(|(_, routine)| *routine).count() >= RATE_BURST - RESERVED)
+        {
             return false;
         }
-        sent.push_back(now);
+        sent.push_back((now, routine_phone));
         true
     }
 
@@ -134,6 +143,7 @@ fn backoff(attempt: u32) -> Duration {
 
 /// Pushes to the apps as sessions change, until the server stops.
 pub(crate) struct Notifier {
+    pub host: Arc<dyn crate::AcpConnector>,
     pub live: Arc<Live>,
     pub push: Arc<WebPush>,
     pub devices: Arc<Devices>,
@@ -410,8 +420,8 @@ impl Notifier {
         let recipients: Vec<_> = subscribed
             .into_iter()
             .filter(|(device, registration)| registration.receives_alert(self.sockets.device_open(device), alert, || self.live.receives_end(device, node, session, now)))
-            .filter(|(device, _)| {
-                let admitted = limit.admit(device, now);
+            .filter(|(device, registration)| {
+                let admitted = limit.admit(device, now, !registration.browser && matches!(alert, Alert::Finished | Alert::Failed));
                 if !admitted {
                     tracing::debug!(%device, %session, ?alert, "dropped a push past the device's rate");
                 }
@@ -434,7 +444,23 @@ impl Notifier {
         let node = node.to_owned();
         tokio::spawn(async move {
             let title = notifier.live.title(&node, session).await;
-            let payload = match payload(session, &node, &title, alert) {
+            let detail = if node == SELF_NODE && alert != Alert::Failed {
+                let notifier = Arc::clone(&notifier);
+                let live = notifier.host.mobile_session(session).await;
+                task::spawn_blocking(move || {
+                    live?.detail(alert, |head| {
+                        notifier
+                            .host
+                            .recorded_edit_counts(&notifier.live.state_dir, session, head)
+                    })
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            let payload = match payload(session, &node, &title, alert, detail.as_ref()) {
                 Ok(payload) => payload,
                 Err(error) => {
                     tracing::error!(%error, %session, "could not encode a push");
@@ -591,19 +617,81 @@ pub(super) fn shortened(title: &str, max_chars: usize) -> String {
 }
 
 /// The JSON a push carries, `title` cut short enough that it fits.
-fn payload(
+pub(super) fn payload(
     session: SessionId,
     node: &str,
     title: &str,
     alert: Alert,
+    detail: Option<&Value>,
 ) -> Result<Vec<u8>, serde_json::Error> {
-    let title = shortened(title, MAX_TITLE_CHARS);
-    serde_json::to_vec(&Payload {
+    let mut message = Payload {
+        detail: detail.cloned(),
         id: session.to_string(),
-        title: &title,
+        title: shortened(
+            if safe_preview_text(title) {
+                title
+            } else {
+                UNTITLED
+            },
+            MAX_TITLE_CHARS,
+        ),
         body: alert.body(),
         url: format!("{APP_URL_PREFIX}{node}{SESSION_SEGMENT}{session}"),
-    })
+    };
+    for step in [
+        Shrink::Descriptions,
+        Shrink::Scope,
+        Shrink::Preview,
+        Shrink::Detail,
+    ] {
+        let bytes = serde_json::to_vec(&message)?;
+        if bytes.len() <= LIVE_BUDGET_BYTES {
+            return Ok(bytes);
+        }
+        message.shrink(step);
+    }
+    serde_json::to_vec(&message)
+}
+
+enum Shrink {
+    Descriptions,
+    Scope,
+    Preview,
+    Detail,
+}
+
+impl Payload {
+    fn shrink(&mut self, step: Shrink) {
+        match step {
+            Shrink::Descriptions => {
+                if let Some(q) = self.detail.as_mut().and_then(|d| d.get_mut("question"))
+                    && let Some(options) = q["options"].as_array_mut()
+                {
+                    for option in options {
+                        if let Some(o) = option.as_object_mut() {
+                            o.remove("description");
+                        }
+                    }
+                    q["select"] = false.into();
+                }
+            }
+            Shrink::Scope => {
+                if let Some(p) = self.detail.as_mut().and_then(|d| d.get_mut("permission")) {
+                    p["scope"] = "".into();
+                    p["allow"] = false.into();
+                }
+            }
+            Shrink::Preview => {
+                self.title = shortened(&self.title, COMPACT_CHARS);
+                if let Some(p) = self.detail.as_mut().and_then(|d| d.get_mut("permission"))
+                    && let Some(command) = p["command"].as_str()
+                {
+                    p["command"] = shortened(command, COMPACT_CHARS).into();
+                }
+            }
+            Shrink::Detail => self.detail = None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -975,11 +1063,54 @@ mod tests {
         let mut limit = RateLimit::default();
         let start = Instant::now();
         for _ in 0..sent {
-            assert!(limit.admit(&device(ONE_DEVICE), start));
+            assert!(limit.admit(&device(ONE_DEVICE), start, false));
         }
 
-        assert_eq!(limit.admit(&device(ONE_DEVICE), start + later), admitted);
-        assert!(limit.admit(&device(OTHER_DEVICE), start + later));
+        assert_eq!(
+            limit.admit(&device(ONE_DEVICE), start + later, false),
+            admitted
+        );
+        assert!(limit.admit(&device(OTHER_DEVICE), start + later, false));
+    }
+
+    #[test_case([true,true,true,true,false,false]; "completions_before_asks")]
+    #[test_case([false,false,true,true,true,true]; "asks_before_completions")]
+    #[test_case([false; RATE_BURST]; "six_browser_completions")]
+    fn routine_and_total_have_separate_limits(order: [bool; RATE_BURST]) {
+        let mut limit = RateLimit::default();
+        let now = Instant::now();
+        let device = device(ONE_DEVICE);
+        for routine in order {
+            assert!(limit.admit(&device, now, routine));
+            if limit.sent[&device]
+                .iter()
+                .filter(|(_, routine)| *routine)
+                .count()
+                == RATE_BURST - super::RESERVED
+            {
+                assert!(!limit.admit(&device, now, true));
+            }
+        }
+        assert!(!limit.admit(&device, now, false));
+    }
+
+    #[test_case(32; "four_byte_text_fits")]
+    #[test_case(1000; "oversize_detail_omitted")]
+    fn encrypted_alert_detail_stays_in_budget(chars: usize) {
+        let text = LONG_TITLE_CHAR.to_string().repeat(chars);
+        let detail = serde_json::json!({"question": {"text": text, "options": [&text, &text, &text, &text]}});
+        let sent = payload(
+            SessionId::generate(),
+            NODE,
+            &text,
+            Alert::Question,
+            Some(&detail),
+        )
+        .unwrap();
+        assert!(sent.len() <= crate::push::live::LIVE_BUDGET_BYTES);
+        let parsed: Value = serde_json::from_slice(&sent).unwrap();
+        assert!(parsed.get("kind").is_none());
+        assert_eq!(parsed.get("question").is_some(), chars == 32);
     }
 
     #[test_case(0, FIRST_BACKOFF ; "first")]
@@ -995,7 +1126,7 @@ mod tests {
         let session = SessionId::generate();
 
         let sent: Value =
-            serde_json::from_slice(&payload(session, NODE, TITLE, alert).unwrap()).unwrap();
+            serde_json::from_slice(&payload(session, NODE, TITLE, alert, None).unwrap()).unwrap();
 
         assert_eq!(sent[ID_FIELD], session.to_string());
         assert_eq!(sent[TITLE_FIELD], TITLE);
@@ -1010,7 +1141,7 @@ mod tests {
     fn payload_cuts_a_long_title_to_fit_the_app() {
         let title: String = iter::repeat_n(LONG_TITLE_CHAR, LONG_TITLE_CHARS).collect();
 
-        let sent = payload(SessionId::generate(), NODE, &title, Alert::Finished).unwrap();
+        let sent = payload(SessionId::generate(), NODE, &title, Alert::Finished, None).unwrap();
 
         let read: Value = serde_json::from_slice(&sent).unwrap();
         assert!(sent.len() <= MAX_APP_PAYLOAD_BYTES, "{}", sent.len());
