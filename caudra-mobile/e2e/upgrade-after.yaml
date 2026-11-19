@@ -1,0 +1,15 @@
+appId: ${APP_ID}
+---
+# The upgraded app, still out of reach of the server, kept the pairing, the follow, and the waiting message.
+- extendedWaitUntil:
+    visible:
+      id: session-${SESSION_ID}
+    timeout: 60000
+- tapOn:
+    id: session-${SESSION_ID}
+- extendedWaitUntil:
+    visible:
+      id: held-prompts
+    timeout: 30000
+- assertVisible: ${UPGRADE_PROMPT}
+- assertVisible: "Unpin"

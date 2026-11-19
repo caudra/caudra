@@ -7,7 +7,7 @@ import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { openAcpSocket, socketUrl, type AcpSocket } from "@/acp/socket"
 import { devicesApi } from "@/devices/api"
-import { OtherServer, type ConnectionFailure } from "@/connection/diagnosis"
+import { NoAnswer, OtherServer, transportFailure, type ConnectionFailure } from "@/connection/diagnosis"
 import { signedIn, type Send } from "@/lib/api"
 import { toBase64 } from "@/lib/base64"
 import { errorMessage } from "@/lib/error-message"
@@ -19,7 +19,7 @@ import { createAppStore, DEVICE_TOKEN, INFO_PATH, LOGIN_PATH, type AppState, typ
 import type { PageLocation } from "@/store/connect"
 import type { OpenNodeTerminalSocket } from "@/store/terminals"
 import { openTerminalSocket, terminalSocketUrl } from "@/terminal/link"
-import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddresses, probeOrder, type Address } from "~/servers/address"
+import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddresses, probeOrder, type Address, type AddressKind, type Candidate, type ProbeOutcome, type ProbeOutcomes } from "~/servers/address"
 import { createGate } from "~/servers/gate"
 import { watchNetwork } from "~/servers/network-watch"
 import { parsePairingLink } from "~/servers/pairing-link"
@@ -62,6 +62,8 @@ export interface ServerConnection {
   readonly id: string
   readonly store: AppStore
   readonly probeFailure: StoreApi<ConnectionFailure | null>
+  /** How the last probe of each kind of address ended, for diagnostics. */
+  readonly probes: StoreApi<ProbeOutcomes>
   /** How images are read while the current address proved it is the paired server, else null. */
   readonly media: StoreApi<MediaAccess | null>
   /** Signed, address-aware requests without opening sockets, held while the app is in the background. */
@@ -125,7 +127,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   let awake = true
   let started = false
   /** The pick in flight, and the trust generation it began in. */
-  let picking: { generation: number; done: Promise<void> } | null = null
+  let picking: { generation: number; done: Promise<ConnectionFailure | null> } | null = null
   let learning = false
   let cancelReprobe: (() => void) | null = null
   let reprobeMs = REPROBE_FIRST_MS
@@ -138,6 +140,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   /** Images read, as data URIs, by path, oldest first. */
   const images = new Map<string, string>()
   const probeFailure = createStore<ConnectionFailure | null>(() => null)
+  const probes = createStore<ProbeOutcomes>(() => ({}))
   const media = createStore<MediaAccess | null>(() => null)
   let signingIn = pairingSignal
   const cancelled = () => pairingSignal?.aborted === true
@@ -312,15 +315,28 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     }
   })
 
-  /** Picks the first address that answers, which must prove it is the paired server once it gave this device a pairing. A pick begun before a reset never counts. */
-  function pick(): Promise<void> {
-    if (cancelled()) return Promise.resolve()
+  /** Picks the first address that answers, which must prove it is the paired server once it gave this device a pairing, and resolves to why none did. A pick begun before a reset never counts. */
+  function pick(): Promise<ConnectionFailure | null> {
+    if (cancelled()) return Promise.resolve(null)
     if (picking !== null && picking.generation === trust.generation()) return picking.done
     invalidate()
     const generation = trust.generation()
-    const done = firstReachable(probeOrder(addresses, lastWorking), trust.probe)
+    const answered = new Set<AddressKind>()
+    /** Notes how `candidate`'s probe ended under its address's kind, where no other address of that kind answered in this pick. */
+    const noted = (candidate: Candidate) => {
+      const kind = addresses.find((address) => address.url === candidate.url)?.kind ?? pairedKind(candidate.url)
+      const note = (outcome: ProbeOutcome) => {
+        if (trust.generation() !== generation || answered.has(kind)) return
+        if (outcome === "answered") answered.add(kind)
+        probes.setState({ [kind]: outcome })
+      }
+      const probe = trust.probe(candidate)
+      void probe.then((failure) => note(failure ?? "answered"), (error: unknown) => note(transportFailure(error)))
+      return probe
+    }
+    const done = firstReachable(probeOrder(addresses, lastWorking), noted)
       .then(({ url, failure }) => {
-        if (cancelled() || trust.generation() !== generation) return
+        if (cancelled() || trust.generation() !== generation) return failure
         if (url !== null) {
           origin = new URL(url)
           const stored = storedPairing(storage)
@@ -330,6 +346,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
           }
         }
         probeFailure.setState(failure)
+        return failure
       })
       .finally(() => {
         if (picking?.generation === generation) picking = null
@@ -471,13 +488,14 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     id: server.id,
     store,
     probeFailure,
+    probes,
     media,
     request: async (path, init) => {
       const send = signedIn(serverFetch, storage)
       try {
         return await send(path, init)
       } catch (error) {
-        if (!(error instanceof TypeError)) throw error
+        if (!(error instanceof NoAnswer)) throw error
         await pick()
         return send(path, init)
       }

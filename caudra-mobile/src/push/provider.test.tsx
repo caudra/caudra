@@ -1,9 +1,12 @@
-import { expect, jest, test } from "@jest/globals"
+import { afterEach, expect, jest, test } from "@jest/globals"
 import { act, render, screen, waitFor } from "@testing-library/react-native"
+import { router } from "expo-router"
 import { createStore } from "zustand/vanilla"
 
 import { signedIn } from "@/lib/api"
+import { pushTarget } from "@/push/route"
 import type { Fetch, TokenStorage } from "@/store"
+import { pushHref } from "~/navigation/routes"
 import { followPath } from "~/push/live"
 import { createPushManager, PushProvider } from "~/push/provider"
 import { VAPID_PATH } from "~/push/registration"
@@ -12,6 +15,8 @@ import { quietStore } from "~/test/quiet-store"
 import { push } from "../../modules/push"
 
 const SERVER = "server-1"
+const OTHER_SERVER = "server-2"
+const CHAT_PATH = "/n/self/s/0190abcd"
 const VAPID_KEY = "vapid-key"
 const OK = 200
 const NO_CONTENT = 204
@@ -19,13 +24,14 @@ const CONFLICT = 409
 const FORGOTTEN = "server-gone"
 const UNFOLLOW = { instance: SERVER, node: "self", session: "0190abcd", gen: 1_795_000_000_100 }
 
-jest.mock("expo-router", () => ({ router: { navigate: jest.fn() }, useRootNavigationState: () => undefined }))
+let mockNavigation: { key: string } | undefined
+jest.mock("expo-router", () => ({ router: { navigate: jest.fn() }, useRootNavigationState: () => mockNavigation }))
 jest.mock("../../modules/push", () => ({
   push: {
     notificationsAllowed: () => false,
     distributors: () => [],
     addListener: () => ({ remove: () => undefined }),
-    takeOpenedNotification: () => null,
+    takeOpenedNotification: jest.fn(() => null),
     takeUnregistered: () => [],
     pendingUnfollows: jest.fn(() => []),
     acknowledgeUnfollow: jest.fn(),
@@ -42,10 +48,18 @@ function memoryStorage(): TokenStorage {
   return { getItem: (key) => items.get(key) ?? null, setItem: (key, value) => void items.set(key, value), removeItem: (key) => void items.delete(key) }
 }
 
+afterEach(() => {
+  mockNavigation = undefined
+})
+
 function oneServer(): Registry {
+  return registryOf([SERVER], SERVER)
+}
+
+function registryOf(ids: string[], activeId: string): Registry {
   const storage = memoryStorage()
   return {
-    state: createStore<RegistryState>()(() => ({ servers: [{ id: SERVER, name: SERVER, addresses: [], lastWorking: null }], activeId: SERVER })),
+    state: createStore<RegistryState>()(() => ({ servers: ids.map((id) => ({ id, name: id, addresses: [], lastWorking: null })), activeId })),
     storageFor: () => storage,
     save: () => undefined,
     update: () => undefined,
@@ -100,4 +114,24 @@ test("queued unfollows of a server no longer paired are dropped, and the rest go
   expect(native.acknowledgeUnfollow).toHaveBeenCalledWith(FORGOTTEN, UNFOLLOW.node, UNFOLLOW.session, UNFOLLOW.gen)
   expect(fetch).toHaveBeenCalledWith(followPath(UNFOLLOW.node, UNFOLLOW.session, UNFOLLOW.gen), expect.objectContaining({ method: "DELETE" }))
   await waitFor(() => expect(native.acknowledgeUnfollow).toHaveBeenCalledWith(SERVER, UNFOLLOW.node, UNFOLLOW.session, UNFOLLOW.gen))
+})
+
+test("a notification from a server other than the one shown switches to its server before opening the chat", async () => {
+  const registry = registryOf([SERVER, OTHER_SERVER], OTHER_SERVER)
+  const show = jest.fn((id: string) => registry.state.setState({ activeId: id }))
+  const manager = createPushManager(registry, () => undefined)
+  native.pendingUnfollows.mockReturnValue([])
+  native.takeOpenedNotification.mockReturnValueOnce({ instance: SERVER, path: CHAT_PATH })
+  mockNavigation = { key: "root" }
+
+  await render(
+    <PushProvider manager={manager} registry={registry} show={show}>
+      {null}
+    </PushProvider>
+  )
+
+  const navigate = jest.mocked(router.navigate)
+  await waitFor(() => expect(navigate).toHaveBeenCalledWith(pushHref(pushTarget(CHAT_PATH))))
+  expect(show).toHaveBeenCalledWith(SERVER)
+  expect(show.mock.invocationCallOrder[0]).toBeLessThan(navigate.mock.invocationCallOrder[0]!)
 })

@@ -1,0 +1,18 @@
+appId: ${APP_ID}
+---
+# On the previous build: follows the session, so the upgraded app must still show it followed.
+- extendedWaitUntil:
+    visible:
+      id: session-${SESSION_ID}
+    timeout: 30000
+- tapOn:
+    id: session-${SESSION_ID}
+- extendedWaitUntil:
+    visible:
+      id: prompt
+    timeout: 30000
+- tapOn:
+    id: chat-follow
+- extendedWaitUntil:
+    visible: "Unpin"
+    timeout: 15000

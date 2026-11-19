@@ -39,6 +39,17 @@ export class OtherServer extends Error {
   }
 }
 
+/** What a request throws where no address of the paired server answered at all, with the reason the probes gave. */
+export class NoAnswer extends Error {
+  readonly failure: ConnectionFailure
+
+  constructor(failure: ConnectionFailure) {
+    super(CONNECTION_NOTES[failure])
+    this.name = "NoAnswer"
+    this.failure = failure
+  }
+}
+
 export function bestFailure(first: ConnectionFailure, other: ConnectionFailure): ConnectionFailure {
   return PRIORITY[other] > PRIORITY[first] ? other : first
 }
@@ -61,6 +72,7 @@ export function responseFailure(status: number, body: string): ConnectionFailure
 
 export function transportFailure(error: unknown): ConnectionFailure {
   if (error instanceof OtherServer) return "other-server"
+  if (error instanceof NoAnswer) return error.failure
   const text = error instanceof Error ? `${error.name}: ${error.message} ${error.cause ?? ""}` : String(error)
   if (/timed?\s*out/i.test(text)) return "timeout"
   return TLS_ERROR.test(text) ? "tls" : "unreachable"

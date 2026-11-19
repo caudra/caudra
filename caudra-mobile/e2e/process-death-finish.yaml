@@ -1,0 +1,17 @@
+appId: ${APP_ID}
+---
+# The relaunched app finds the turn still running, then shows it finish once the model goes on.
+- extendedWaitUntil:
+    visible:
+      id: session-${SESSION_ID}
+    timeout: 60000
+- tapOn:
+    id: session-${SESSION_ID}
+- extendedWaitUntil:
+    visible: ${RESUME_STATUS}
+    timeout: 30000
+- assertNotVisible: ${RESUME_DONE}
+- runScript: release.js
+- extendedWaitUntil:
+    visible: ${RESUME_DONE}
+    timeout: 30000

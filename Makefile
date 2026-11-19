@@ -83,6 +83,7 @@ help:
 		'  make mobile-android-arm64  Build and check the release-like dev APK for an arm64 phone' \
 		'  make mobile-page-size-check  Check the native libraries of MOBILE_APK load on 16 KB pages' \
 		'  make mobile-e2e     Run the Maestro flows against a fresh server on the device ANDROID_SERIAL names' \
+		'  make mobile-e2e-release  Install the dev APK and run the Maestro flows on it; MOBILE_PREVIOUS_APK adds the upgrade check' \
 		'  make ci             Run local application CI checks' \
 		'Cargo flags: make build ARGS="--release"' \
 		'Program arguments: make run ARGS="-- auth login"' \
@@ -245,16 +246,18 @@ MOBILE_ABIS ?= x86_64
 MOBILE_DEBUG_APK := $(MOBILE_DIR)/android/app/build/outputs/apk/debug/app-debug.apk
 MOBILE_DEV_APK := $(MOBILE_DIR)/android/app/build/outputs/apk/release/app-release.apk
 MOBILE_APK ?= $(MOBILE_DEBUG_APK)
+MOBILE_PREVIOUS_APK ?=
+MOBILE_BUILD = $(shell git rev-parse --short=9 HEAD 2>/dev/null)
 GOOGLE_PROPRIETARY_CLASSES := ^C .*[[:space:]](com\.google\.firebase|com\.google\.android\.gms)\.
 
-.PHONY: mobile-check mobile-android mobile-android-test mobile-android-dev mobile-android-arm64 mobile-apk-check mobile-release-permissions-check mobile-page-size-check mobile-android-install mobile-e2e
+.PHONY: mobile-check mobile-android mobile-android-test mobile-android-dev mobile-android-arm64 mobile-apk-check mobile-release-permissions-check mobile-page-size-check mobile-android-install mobile-e2e mobile-e2e-release
 mobile-check:
 	cd $(WEB_DIR) && $(BUN) install --frozen-lockfile
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run scripts/check-shared-deps.ts && $(BUN) run typecheck && $(BUN) test && $(BUN) run test:components
 
 mobile-android:
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=debug $(BUN) x expo prebuild --platform android --no-install
-	cd $(MOBILE_DIR)/android && ANDROID_HOME=$(ANDROID_HOME) ./gradlew assembleDebug -PreactNativeArchitectures=$(MOBILE_ABIS)
+	cd $(MOBILE_DIR)/android && CAUDRA_MOBILE_BUILD=$(MOBILE_BUILD) ANDROID_HOME=$(ANDROID_HOME) ./gradlew assembleDebug -PreactNativeArchitectures=$(MOBILE_ABIS)
 	$(MAKE) mobile-apk-check
 
 mobile-android-test:
@@ -263,7 +266,7 @@ mobile-android-test:
 
 mobile-android-dev:
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=dev $(BUN) x expo prebuild --platform android --no-install
-	cd $(MOBILE_DIR)/android && APP_VARIANT=dev ANDROID_HOME=$(ANDROID_HOME) ./gradlew assembleRelease -PreactNativeArchitectures=$(MOBILE_ABIS)
+	cd $(MOBILE_DIR)/android && APP_VARIANT=dev CAUDRA_MOBILE_BUILD=$(MOBILE_BUILD) ANDROID_HOME=$(ANDROID_HOME) ./gradlew assembleRelease -PreactNativeArchitectures=$(MOBILE_ABIS)
 	$(MAKE) mobile-apk-check mobile-page-size-check mobile-release-permissions-check MOBILE_APK=$(MOBILE_DEV_APK)
 
 mobile-android-arm64:
@@ -286,6 +289,10 @@ mobile-page-size-check:
 
 mobile-e2e:
 	ANDROID_HOME=$(ANDROID_HOME) $(BUN) $(MOBILE_DIR)/scripts/e2e.ts
+
+mobile-e2e-release:
+	MOBILE_E2E_APK=$(abspath $(MOBILE_DEV_APK)) MOBILE_E2E_PREVIOUS_APK=$(if $(MOBILE_PREVIOUS_APK),$(abspath $(MOBILE_PREVIOUS_APK))) MOBILE_APP_ID=ai.caudra.app.dev MOBILE_SCHEME=caudra-dev \
+		ANDROID_HOME=$(ANDROID_HOME) $(BUN) $(MOBILE_DIR)/scripts/e2e.ts
 
 mobile-android-install:
 	$(ANDROID_HOME)/platform-tools/adb install -r $(MOBILE_DEBUG_APK)

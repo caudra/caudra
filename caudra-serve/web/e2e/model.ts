@@ -26,6 +26,14 @@ export const IMAGE_REPLY = "The pasted image reached the scripted model."
 export const HOLD_PROMPT = "Hold this composer turn until released."
 export const HOLD_STATUS = "The composer test turn is waiting for release."
 export const HOLD_DONE = "The held turn has finished."
+export const RESUME_PROMPT = "Hold this turn while the phone app restarts."
+export const RESUME_STATUS = "The turn waits while the phone app restarts."
+export const RESUME_DONE = "The turn finished after the phone app restarted."
+export const HANDOFF_PROMPT = "Hold this turn while the phone changes networks."
+export const HANDOFF_STATUS = "The turn waits while the phone changes networks."
+export const HANDOFF_DONE = "The turn finished after the phone changed networks."
+export const UPGRADE_PROMPT = "Send this message once the upgraded app reconnects."
+export const UPGRADE_REPLY = "The message kept across the app upgrade arrived."
 export const STEER_PROMPT = "Use this steering instruction in the active turn."
 export const STEER_REPLY = "The steering instruction reached the active turn."
 export const QUEUE_PROMPT = "Run the edited composer follow-up."
@@ -363,6 +371,9 @@ export const SCENARIOS: Scenario[] = [{
     { text: W8B_MARKDOWN },
   ] },
   { prompt: HOLD_PROMPT, turns: [{ text: HOLD_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: HOLD_DONE }] },
+  { prompt: RESUME_PROMPT, turns: [{ text: RESUME_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: RESUME_DONE }] },
+  { prompt: HANDOFF_PROMPT, turns: [{ text: HANDOFF_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: HANDOFF_DONE }] },
+  { prompt: UPGRADE_PROMPT, turns: [{ text: UPGRADE_REPLY }] },
   { prompt: STEER_PROMPT, turns: [{ text: STEER_REPLY }] },
   { prompt: QUEUE_PROMPT, turns: [{ text: QUEUE_REPLY }] },
   { prompt: QUEUE_SECOND_PROMPT, turns: [{ text: QUEUE_SECOND_REPLY }] },

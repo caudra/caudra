@@ -204,7 +204,7 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
   }
 }
 
-type PushManager = ReturnType<typeof createPushManager>
+export type PushManager = ReturnType<typeof createPushManager>
 const PushContext = createContext<PushManager | null>(null)
 
 export function usePush(): PushManager {

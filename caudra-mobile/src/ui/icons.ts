@@ -71,6 +71,7 @@ import SquareDotIcon from "lucide-react-native/icons/square-dot"
 import SquareIcon from "lucide-react-native/icons/square"
 import SquareTerminalIcon from "lucide-react-native/icons/square-terminal"
 import SquareXIcon from "lucide-react-native/icons/square-x"
+import StethoscopeIcon from "lucide-react-native/icons/stethoscope"
 import TargetIcon from "lucide-react-native/icons/target"
 import TextSearchIcon from "lucide-react-native/icons/text-search"
 import Undo2Icon from "lucide-react-native/icons/undo-2"
@@ -114,6 +115,7 @@ export const icons = {
   add: PlusIcon,
   refresh: RefreshCwIcon,
   sendTest: SendIcon,
+  diagnostics: StethoscopeIcon,
   external: ExternalLinkIcon,
   notifications: BellIcon,
   mute: BellOffIcon,

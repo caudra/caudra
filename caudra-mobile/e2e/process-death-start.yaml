@@ -1,0 +1,14 @@
+appId: ${APP_ID}
+---
+# Sends a prompt whose turn waits, then leaves the app so the runner can end its process mid-turn.
+- tapOn:
+    id: prompt
+- setClipboard: ${RESUME_PROMPT}
+- pasteText
+- hideKeyboard
+- waitForAnimationToEnd
+- runFlow: send.yaml
+- extendedWaitUntil:
+    visible: ${RESUME_STATUS}
+    timeout: 30000
+- pressKey: Home

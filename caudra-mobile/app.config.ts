@@ -52,6 +52,6 @@ export default (): ExpoConfig => {
       ["expo-build-properties", { android: { usesCleartextTraffic: true } }],
     ],
     experiments: { typedRoutes: true, tsconfigPaths: false },
-    extra: { appVariant: current, apnsEnvironment },
+    extra: { appVariant: current, apnsEnvironment, build: process.env.CAUDRA_MOBILE_BUILD ?? null },
   }
 }

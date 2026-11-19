@@ -1,6 +1,6 @@
 import { z } from "zod"
 
-import { OtherServer, responseFailure, transportFailure, type ConnectionFailure } from "@/connection/diagnosis"
+import { NoAnswer, OtherServer, responseFailure, transportFailure, type ConnectionFailure } from "@/connection/diagnosis"
 import { fromBase64, toBase64 } from "@/lib/base64"
 import { INFO_PATH, LOGIN_PATH, UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
 import type { Candidate } from "~/servers/address"
@@ -25,6 +25,8 @@ const REDIRECTS = { from: 300, to: 399 }
 const POST = "POST"
 const JSON_TYPE = "application/json"
 const PAIRING_FIELD = "pairing"
+/** How a pick fails where no address answered at all, rather than one answering without proving itself. */
+const UNANSWERED: ReadonlySet<ConnectionFailure> = new Set(["unreachable", "timeout", "tls"])
 
 const pairingSchema = z.object({ server: z.string(), device: z.string(), key: z.string() })
 const proofSchema = z.object({ proof: z.string() })
@@ -254,15 +256,27 @@ export function createTrust({ storage, fetch, sha256, random, signal: cancel }: 
   }
 }
 
+async function answered(send: () => Promise<Response>, signal: AbortSignal | null | undefined): Promise<Response> {
+  try {
+    return await send()
+  } catch (error) {
+    if (signal?.aborted === true || error instanceof OtherServer || error instanceof NoAnswer) throw error
+    throw new NoAnswer(transportFailure(error))
+  }
+}
+
 /**
  * `send` behind `trust`: the device token reaches only an address that proved
  * in this wake that it is the paired server, picking one first where the
  * current one has not, and a 401 from any other address throws `OtherServer`
  * rather than signing this device out. A redirect fails as an address that
- * did not prove itself. A sign-in goes where the user's link points, asks for a
- * pairing, and keeps the one its answer carries.
+ * did not prove itself. Where the pick finds no address that answers at all,
+ * the request throws `NoAnswer` with the pick's reason, since no other server
+ * was there either, and so does a proved address that stops answering, rather
+ * than the client's error, which names the address. A sign-in goes where the
+ * user's link points, asks for a pairing, and keeps the one its answer carries.
  */
-export function guarded(trust: Trust, current: () => string, pick: () => Promise<void>, send: AddressedFetch): Fetch {
+export function guarded(trust: Trust, current: () => string, pick: () => Promise<ConnectionFailure | null>, send: AddressedFetch): Fetch {
   return async (path, init) => {
     if (path === LOGIN_PATH) {
       const at = current()
@@ -273,10 +287,10 @@ export function guarded(trust: Trust, current: () => string, pick: () => Promise
       trust.signedIn(at, parsed(text))
       return response
     }
-    if (!trust.admits(current())) await pick()
+    const failure = trust.admits(current()) ? null : await pick()
     const at = current()
-    if (!trust.admits(at)) throw new OtherServer()
-    const response = await send(at, path, init)
+    if (!trust.admits(at)) throw failure !== null && UNANSWERED.has(failure) ? new NoAnswer(failure) : new OtherServer()
+    const response = await answered(() => send(at, path, init), init?.signal)
     if (isRedirect(response.status)) throw new OtherServer()
     if (response.status === UNAUTHORIZED && !trust.vouches(at)) throw new OtherServer()
     return response

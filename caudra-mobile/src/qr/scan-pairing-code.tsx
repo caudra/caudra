@@ -33,6 +33,8 @@ export function ScanPairingCode({ onLink }: { onLink: (link: string) => void }) 
   const [active, setActive] = useState(AppState.currentState === "active")
   const [unrelated, setUnrelated] = useState(false)
   const delivered = useRef(false)
+  /** The attempt that already asked for the camera. Android's dialog sends the app to the background, so coming back must only read the answer, never ask again. */
+  const asked = useRef<number | null>(null)
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (value) => setActive(value === "active"))
@@ -52,7 +54,10 @@ export function ScanPairingCode({ onLink }: { onLink: (link: string) => void }) 
         }
         let permission = await camera.getCameraPermission()
         if (cancelled) return
-        if (!permission.granted && permission.canAskAgain) permission = await camera.requestCameraPermission()
+        if (!permission.granted && permission.canAskAgain && asked.current !== attempt) {
+          asked.current = attempt
+          permission = await camera.requestCameraPermission()
+        }
         if (cancelled) return
         setCanAskAgain(permission.canAskAgain)
         setState(permission.granted ? "starting" : "permission-denied")

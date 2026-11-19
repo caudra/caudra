@@ -1,0 +1,28 @@
+appId: ${APP_ID}
+---
+# Back in reach, the upgraded app sends the kept message once. The follow ends with that turn, and the session can be pinned and unpinned again.
+- extendedWaitUntil:
+    notVisible:
+      id: held-prompts
+    timeout: 60000
+- extendedWaitUntil:
+    visible: ${UPGRADE_REPLY}
+    timeout: 30000
+- assertNotVisible:
+    text: ${UPGRADE_PROMPT}
+    index: 1
+- extendedWaitUntil:
+    visible: "Follow"
+    timeout: 15000
+- tapOn:
+    id: chat-follow
+    retryTapIfNoChange: false
+- extendedWaitUntil:
+    visible: "Unpin"
+    timeout: 15000
+- tapOn:
+    id: chat-follow
+    retryTapIfNoChange: false
+- extendedWaitUntil:
+    visible: "Follow"
+    timeout: 15000

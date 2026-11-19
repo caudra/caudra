@@ -1,6 +1,6 @@
 import { beforeEach, expect, jest, test } from "@jest/globals"
 
-import { OtherServer } from "@/connection/diagnosis"
+import { CONNECTION_NOTES, NoAnswer, OtherServer } from "@/connection/diagnosis"
 import { SILENT } from "@/lib/notifier"
 import { DEVICE_TOKEN, type TokenStorage } from "@/store/shell"
 import { createConnection, type ConnectionDeps } from "~/servers/connection"
@@ -17,6 +17,8 @@ const OK = 200
 const WIFI = "WIFI"
 const CELLULAR = "CELLULAR"
 const PHONE_IP = "192.168.1.30"
+/** How the native client fails to reach an address: its message names the address, which the app never shows. */
+const REFUSED_AT_ADDRESS = "fetch failed: java.net.ConnectException: Failed to connect to /192.168.1.20:22837"
 
 const sha256: Sha256 = async (data) => new Uint8Array(await crypto.subtle.digest("SHA-256", data))
 
@@ -185,4 +187,58 @@ test("a change of network forgets the proof at once, and the token waits until t
   expect(server.tokensSeen().slice(tokensBefore)).toContain(DEVICES_PATH)
   connection.suspend()
   expect(mockNetwork.size).toBe(0)
+})
+
+test("a pick notes how the address of each kind answered", async () => {
+  const server = homeServer()
+  const connection = connect()
+
+  const listing = connection.request(DEVICES_PATH)
+  await settle()
+  expect(connection.probes.getState()).toEqual({})
+
+  server.answer()
+  await listing
+
+  expect(connection.probes.getState()).toEqual({ direct: "answered" })
+})
+
+test("once Wi-Fi goes off and no address answers, the store and a chat's failure say the server is unreachable, not another server", async () => {
+  const server = homeServer()
+  const connection = connect()
+  const proving = connection.request(DEVICES_PATH)
+  await settle()
+  server.answer()
+  await proving
+  void connection.wake()
+  await settle()
+  server.answer()
+  await until(() => connection.media.getState() !== null)
+
+  mockFetch.mockImplementation(() => Promise.reject(new TypeError("Network request failed")))
+  try {
+    for (const listener of mockNetwork) listener({ type: CELLULAR, isConnected: true })
+    await until(() => connection.store.getState().connection === "unreachable")
+    await connection.store.getState().refresh()
+
+    expect(connection.store.getState().connectionFailure).toBe("unreachable")
+    await expect(connection.request(DEVICES_PATH)).rejects.toThrow(CONNECTION_NOTES.unreachable)
+  } finally {
+    connection.suspend()
+  }
+})
+
+test("a proved address that stops answering before the phone notices fails as unreachable, without the client's error naming the address", async () => {
+  const server = homeServer()
+  const connection = connect()
+  const proving = connection.request(DEVICES_PATH)
+  await settle()
+  server.answer()
+  await proving
+
+  mockFetch.mockImplementation(() => Promise.reject(new Error(REFUSED_AT_ADDRESS)))
+  const failure = await connection.request(DEVICES_PATH).catch((error: unknown) => error)
+
+  expect(failure).toBeInstanceOf(NoAnswer)
+  expect((failure as Error).message).toBe(CONNECTION_NOTES.unreachable)
 })

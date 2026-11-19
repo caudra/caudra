@@ -126,6 +126,7 @@ To work on one test, start the servers once with `eval "$(python3 scripts/mcp-se
 | `make mobile-android` | Builds the debug APK, which loads its JavaScript from Metro (`bunx expo start` in `caudra-mobile/`), and checks that it holds no Firebase or Google Play services classes |
 | `make mobile-android-dev` | Builds a release APK signed with the upload key that `caudra-mobile/keystore.properties` or the environment names, as `keystore.properties.example` shows, and also checks its native libraries for 16 KB pages |
 | `make mobile-e2e` | Runs the Maestro flows in `caudra-mobile/e2e/` on an emulator against a private `caudra serve` with a scripted model. `CAUDRA_BIN` names the binary, by default `target/debug/caudra` from `make build`, and `ANDROID_SERIAL` the emulator |
+| `make mobile-e2e-release` | Installs the `make mobile-android-dev` APK with `adb install -r` and runs the same flows on it, without Metro. Ending the app's process needs a userdebug emulator image. With `MOBILE_PREVIOUS_APK` naming an older dev APK signed with the same key, it pairs that build first, then upgrades in place and checks that the pairing, a followed session, and a waiting message survive |
 
 Builds need the Android SDK in `ANDROID_HOME`, by default `~/Android/sdk`, and JDK 17. `MOBILE_ABIS`, by default `x86_64`, sets the ABIs to build. Never commit `android/`, `ios/`, or a keystore.
 

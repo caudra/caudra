@@ -1,0 +1,22 @@
+appId: ${APP_ID}
+---
+# With camera access revoked, denying it at the prompt explains why the scan cannot start and leaves the link field to paste into.
+- extendedWaitUntil:
+    visible:
+      id: scan
+    timeout: 60000
+- tapOn:
+    id: scan
+- extendedWaitUntil:
+    visible:
+      id: com.android.permissioncontroller:id/permission_deny_button
+    timeout: 15000
+- tapOn:
+    id: com.android.permissioncontroller:id/permission_deny_button
+- extendedWaitUntil:
+    visible: "Camera access is off.*"
+    timeout: 15000
+- assertVisible: "Allow camera"
+- assertVisible:
+    id: pairing-link
+- back

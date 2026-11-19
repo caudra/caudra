@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { OtherServer, PAIRING_UNAVAILABLE, UNVOUCHED_ORIGIN } from "@/connection/diagnosis"
+import { CONNECTION_NOTES, NoAnswer, OtherServer, PAIRING_UNAVAILABLE, transportFailure, UNVOUCHED_ORIGIN } from "@/connection/diagnosis"
 import { DEVICE_TOKEN, INFO_PATH, LOGIN_PATH, UNAUTHORIZED, type TokenStorage } from "@/store/shell"
 import { firstReachable, probeOrder, type Address } from "~/servers/address"
 import {
@@ -43,6 +43,8 @@ const UNREADABLE = "pairing-unreadable"
 const KEYLESS = "pairing-unavailable"
 const LOGIN_CODE = "login-code"
 const TIMEOUT = "timeout"
+/** How the native client fails a request its caller aborted: a plain error, so only the signal tells it apart. */
+const ABORTED = "fetch failed: The operation was aborted."
 const PROBE_MS = 1000
 const LONG_PROBE_MS = 60_000
 const NO_PAIRING = { kind: "none" }
@@ -133,8 +135,9 @@ function connection(storage: TokenStorage, hosts: Record<string, Handler>, start
   let origin = start
   const pick = async () => {
     trust.reset()
-    const { url } = await firstReachable(probeOrder(ADDRESSES, null), trust.probe)
+    const { url, failure } = await firstReachable(probeOrder(ADDRESSES, null), trust.probe)
     if (url !== null) origin = url
+    return failure
   }
   const send: AddressedFetch = (at, path, init = {}) => {
     const headers = new Headers(init.headers)
@@ -337,4 +340,50 @@ test("a pairing learned from the server is kept without proving anything, and fo
 
   trust.forget()
   expect(storedPairing(storage)).toEqual(NO_PAIRING)
+})
+
+test("with no address answering at all, a request fails as unreachable and sends no token", async () => {
+  const app = connection(paired(VECTOR), {}, HOME_LAN)
+
+  const failure = await app.fetch(INFO_PATH).catch((error: unknown) => error)
+
+  expect(failure).toBeInstanceOf(NoAnswer)
+  expect([transportFailure(failure), (failure as Error).message]).toEqual(["unreachable", CONNECTION_NOTES.unreachable])
+  expect(app.net.tokensSeen).toEqual({})
+})
+
+test("a proved address that stops answering fails as unreachable, without naming the address", async () => {
+  const hosts: Record<string, Handler> = { [HOME_LAN]: caudra(VECTOR) }
+  const app = connection(paired(VECTOR), hosts, HOME_LAN)
+  await app.fetch(INFO_PATH)
+  delete hosts[HOME_LAN]
+
+  const failure = await app.fetch(INFO_PATH).catch((error: unknown) => error)
+
+  expect(failure).toBeInstanceOf(NoAnswer)
+  expect([transportFailure(failure), (failure as Error).message]).toEqual(["unreachable", CONNECTION_NOTES.unreachable])
+})
+
+test("a request its caller aborts fails with the client's abort, not as unreachable", async () => {
+  const aborted = new Error(ABORTED)
+  const hosts: Record<string, Handler> = { [HOME_LAN]: caudra(VECTOR) }
+  const app = connection(paired(VECTOR), hosts, HOME_LAN)
+  await app.fetch(INFO_PATH)
+  hosts[HOME_LAN] = (_path, init) => new Promise((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(aborted)))
+  const abort = new AbortController()
+
+  const pending = app.fetch(INFO_PATH, { signal: abort.signal }).catch((error: unknown) => error)
+  abort.abort()
+
+  expect(await pending).toBe(aborted)
+})
+
+test("with an address answering but not proving itself, a request fails as another server", async () => {
+  const app = connection(paired(VECTOR), { [HOME_LAN]: caudra(OTHER_PAIRING) }, HOME_LAN)
+
+  const failure = await app.fetch(INFO_PATH).catch((error: unknown) => error)
+
+  expect(failure).toBeInstanceOf(OtherServer)
+  expect(transportFailure(failure)).toBe(OTHER_SERVER)
+  expect(app.net.tokensSeen).toEqual({})
 })

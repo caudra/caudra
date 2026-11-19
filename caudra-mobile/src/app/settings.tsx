@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react"
-import { Linking, Platform, Pressable, ScrollView, Switch, Text, View } from "react-native"
+import { Linking, Platform, Pressable, ScrollView, Share, Switch, Text, View } from "react-native"
 import Constants from "expo-constants"
 import { router, Stack } from "expo-router"
 import { useStore } from "zustand"
 
 import { errorMessage } from "@/lib/error-message"
+import { collectDiagnostics } from "~/diagnostics/collect"
+import { diagnosticsReport } from "~/diagnostics/report"
 import { NotificationPolicySettings } from "~/push/policy-settings"
 import { usePush } from "~/push/provider"
 import type { PushStatus } from "~/push/registration"
@@ -57,6 +59,9 @@ const STATUS: Record<PushStatus, string> = {
 const SUPPORTED = !!(push ?? applePush)
 const LAST_ACCEPTED = "Last accepted:"
 const DELIVERY_WINDOW = "Test history starts over when the server restarts."
+const EXPORT_DIAGNOSTICS = "Export diagnostics"
+const EXPORT_DETAIL = "Builds a report of versions, connection, and push state for you to share. It leaves out prompts, titles, server names, addresses, paths, and tokens. The app uploads nothing itself."
+const DIAGNOSTICS_TITLE = "Caudra diagnostics"
 
 function serviceText(name: string, embedded: boolean): string {
   return `Push service: ${name}${embedded ? BUILT_IN_SERVICE : ""}`
@@ -165,6 +170,37 @@ function LiveProgressSettings() {
   )
 }
 
+function ExportDiagnostics() {
+  const { registry, connectionFor } = useServers()
+  const manager = usePush()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  async function share() {
+    setBusy(true)
+    setError(null)
+    try {
+      const report = diagnosticsReport(await collectDiagnostics(registry, connectionFor, manager))
+      await Share.share({ title: DIAGNOSTICS_TITLE, message: report })
+    } catch (cause) {
+      setError(errorMessage(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <View className="gap-2">
+      <Pressable testID="export-diagnostics" accessibilityRole="button" disabled={busy} onPress={() => void share()} className="min-h-11 flex-row items-center gap-2 rounded-md border border-border px-4 disabled:opacity-50">
+        <Icon icon={icons.diagnostics} size="sm" className="text-foreground" />
+        <Text className="text-foreground">{EXPORT_DIAGNOSTICS}</Text>
+      </Pressable>
+      <Text className="text-muted-foreground">{EXPORT_DETAIL}</Text>
+      {error && <Text className="text-destructive">{error}</Text>}
+    </View>
+  )
+}
+
 export default function SettingsScreen() {
   const { registry } = useServers()
   const manager = usePush()
@@ -222,6 +258,7 @@ export default function SettingsScreen() {
         {servers.map((server) => <ServerSettings key={server.id} server={server} />)}
         {servers.length === 0 && <Text className="text-muted-foreground">{NO_SERVERS}</Text>}
       </View>
+      <ExportDiagnostics />
       <Text className="text-muted-foreground">{APP_NAME} {Constants.expoConfig?.version ?? ""}</Text>
     </ScrollView>
   )

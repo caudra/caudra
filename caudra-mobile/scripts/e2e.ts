@@ -3,11 +3,12 @@ import { appendFile, chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpat
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
-import { CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_DONE, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_GUIDE, CHILD_GUIDED_REPLY, CHILDREN_PROMPT, CHILDREN_REPLY, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY } from "../../caudra-serve/web/e2e/model"
+import { CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_DONE, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_GUIDE, CHILD_GUIDED_REPLY, CHILDREN_PROMPT, CHILDREN_REPLY, HANDOFF_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, RESUME_DONE, RESUME_PROMPT, RESUME_STATUS, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY, UPGRADE_PROMPT, UPGRADE_REPLY } from "../../caudra-serve/web/e2e/model"
 import { liveCard, textBounds, type LiveCard } from "./live-card"
 import { CLIENT_CAPABILITIES } from "../../caudra-serve/web/client/src/acp/wire"
 import { NOTES } from "../../caudra-serve/web/client/src/receipt/review"
 import { GUIDANCE_SENT } from "../../caudra-serve/web/client/src/orchestration/model"
+import { CONNECTION_NOTES } from "../../caudra-serve/web/client/src/connection/diagnosis"
 
 const ROOT = await mkdtemp(join(tmpdir(), "mobile-e2e-"))
 const MOBILE = resolve(import.meta.dirname, "..")
@@ -15,6 +16,11 @@ const NAMESPACE = `mobile-e2e-${process.pid}`
 const SERIAL = process.env.ANDROID_SERIAL ?? "emulator-5554"
 const APP = process.env.MOBILE_APP_ID ?? "ai.caudra.app.debug"
 const SCHEME = process.env.MOBILE_SCHEME ?? "caudra-debug"
+/** The APK to install with `adb install -r` before the run, as for a release build that runs without Metro. */
+const APK = process.env.MOBILE_E2E_APK
+/** An older build of the same app to pair first, then upgrade in place to `APK`. */
+const PREVIOUS_APK = process.env.MOBILE_E2E_PREVIOUS_APK
+const CAMERA = "android.permission.CAMERA"
 const SDK = process.env.ANDROID_HOME ?? join(homedir(), "Android/sdk")
 const ADB = join(SDK, "platform-tools/adb")
 const MAESTRO = process.env.MAESTRO_BIN ?? join(homedir(), ".maestro/bin/maestro")
@@ -273,8 +279,9 @@ async function killApp() {
   if (await until("am kill to end the app", async () => (await pid()) === null, AM_KILL_WAIT_MS).catch(() => false)) return
   // `am kill` spares a process Android does not count as cached, as after a card's dismissal starts it. The low-memory
   // killer does not wait for that, and neither does a kill from the app's own user.
+  // `run-as` needs a debuggable build. A release build on a userdebug image is killed as root instead.
   const running = await pid()
-  if (running) await run(ADB, ["-s", SERIAL, "shell", "run-as", APP, "kill", "-9", running])
+  if (running) await run(ADB, ["-s", SERIAL, "shell", "run-as", APP, "kill", "-9", running]).catch(() => run(ADB, ["-s", SERIAL, "shell", "su", "0", "kill", "-9", running]))
   await until("the app's process to end", async () => (await pid()) === null)
 }
 
@@ -291,9 +298,13 @@ async function freshBundle() {
     throw new Error(`Metro on port ${METRO} serves ${served ?? "no Expo project"}, not ${here}. Start it with \`bun run start\` in ${here}.`)
   }
   await killApp()
-  // A start sent while the activity manager still removes the killed app's task can be lost, so it repeats until the app shows.
+  await launch("/")
+}
+
+/** Opens `path` in an app whose process just ended. A start sent while the activity manager still removes the killed app's task can be lost, so it repeats until the app shows. */
+async function launch(path: string) {
   await until("the restarted app to show", async () => {
-    await openApp("/")
+    await openApp(path)
     return until("the app's activity to resume", resumed, RESUME_WAIT_MS).catch(() => false)
   })
 }
@@ -375,6 +386,39 @@ async function liveFlows(maestroArgs: string[]) {
   }
 }
 
+async function install(apk: string) {
+  console.log(`Installing ${apk}`)
+  await run(ADB, ["-s", SERIAL, "install", "-r", apk])
+}
+
+/**
+ * Takes the server out of the app's reach and changes the phone's network: Wi-Fi goes off, so the app moves to the
+ * emulator's cellular network, and the tunnel that `adb reverse` gives the app to the server closes. The tunnel would
+ * otherwise reach the server whatever network the phone is on. Returns what puts both back, which a caller runs in a
+ * `finally`.
+ */
+async function goOffline(port: string): Promise<() => Promise<void>> {
+  const wifiWasOn = (await run(ADB, ["-s", SERIAL, "shell", "settings", "get", "global", "wifi_on"])).trim() !== "0"
+  await run(ADB, ["-s", SERIAL, "reverse", "--remove", port])
+  await run(ADB, ["-s", SERIAL, "shell", "svc", "wifi", "disable"])
+  return async () => {
+    await run(ADB, ["-s", SERIAL, "reverse", port, port])
+    if (wifiWasOn) await run(ADB, ["-s", SERIAL, "shell", "svc", "wifi", "enable"])
+  }
+}
+
+/** Revokes the camera so the pair screen asks for it again, then puts back the access it had. */
+async function withoutCamera(check: () => Promise<unknown>) {
+  const granted = (await run(ADB, ["-s", SERIAL, "shell", "dumpsys", "package", APP])).includes(`${CAMERA}: granted=true`)
+  await run(ADB, ["-s", SERIAL, "shell", "pm", "revoke", APP, CAMERA])
+  await run(ADB, ["-s", SERIAL, "shell", "pm", "clear-permission-flags", APP, CAMERA, "user-set", "user-fixed"])
+  try {
+    await check()
+  } finally {
+    if (granted) await run(ADB, ["-s", SERIAL, "shell", "pm", "grant", APP, CAMERA])
+  }
+}
+
 /**
  * Opens `path` in the app. Starting an activity preserves existing pairings and does not force-stop push receivers,
  * but it leaves open a notification shade that a failed flow left over it, so that closes first.
@@ -409,6 +453,8 @@ try {
   const port = `tcp:${new URL(origin).port}`
   await run(ADB, ["-s", SERIAL, "reverse", "--no-rebind", port, port])
   reversed.push(port)
+  if (PREVIOUS_APK) await install(PREVIOUS_APK)
+  else if (APK) await install(APK)
   if (APP.endsWith(".debug")) {
     const mappings = await run(ADB, ["-s", SERIAL, "reverse", "--list"])
     if (!mappings.includes(`${METRO_PORT} ${METRO_PORT}`)) {
@@ -424,26 +470,58 @@ try {
     CHAT_PROMPT: IMAGE_PROMPT, CHAT_REPLY: IMAGE_REPLY,
     PERMISSION_PROMPT: NODE_PROMPT, PERMISSION_REPLY: NODE_REPLY,
     CHILDREN_PROMPT, CHILDREN_REPLY, CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_B_DONE, CHILD_GUIDE, CHILD_GUIDED_REPLY, GUIDANCE_SENT,
-    HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, LIVE_FIRST, LIVE_DONE, NEW_SESSION_PROMPT: SMOKE_PROMPT, NEW_SESSION_REPLY: SMOKE_REPLY, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
+    HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, RESUME_PROMPT, RESUME_STATUS, RESUME_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HANDOFF_DONE, UPGRADE_PROMPT, UPGRADE_REPLY, UNREACHABLE_NOTE: CONNECTION_NOTES.unreachable, LIVE_FIRST, LIVE_DONE, NEW_SESSION_PROMPT: SMOKE_PROMPT, NEW_SESSION_REPLY: SMOKE_REPLY, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
     SHARE_TEXT, LINK_PROMPT, PROMPT_LINK: `${SCHEME}://new?prompt=${encodeURIComponent(LINK_PROMPT)}`,
   }
   console.log(`Mobile e2e on ${SERIAL}; artifacts: ${ROOT}`)
   await openApp("/pair")
   const maestroArgs = ["--device", SERIAL, "test", "--debug-output", ROOT, ...Object.entries(values).flatMap(([key, value]) => ["-e", `${key}=${value}`])]
+  const maestro = (name: string) => run(MAESTRO, [...maestroArgs, join(MOBILE, `e2e/${name}.yaml`)], true)
   try {
-    await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/pairing.yaml")], true)
+    await maestro("pairing")
     await until("the app's push subscription on the server", () => pushSubscribed(origin, token), PUSH_WAIT_MS)
-    await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/flow.yaml")], true)
+    if (PREVIOUS_APK && APK) {
+      await maestro("upgrade-before")
+      const restore = await goOffline(port)
+      try {
+        await maestro("upgrade-hold")
+        await install(APK)
+        await launch("/")
+        await maestro("upgrade-after")
+      } finally {
+        await restore()
+      }
+      await maestro("upgrade-sent")
+      await openApp("/")
+    }
+    await maestro("flow")
+    await maestro("process-death-start")
+    await killApp()
+    await launch("/")
+    await maestro("process-death-finish")
+    await maestro("handoff-start")
+    const restore = await goOffline(port)
+    try {
+      await maestro("offline")
+      await release()
+    } finally {
+      await restore()
+    }
+    await maestro("handoff-finish")
     await liveFlows(maestroArgs)
     // The last live flow leaves a chat open, with its composer focused, so Back would only close the keyboard.
     await openApp("/")
-    await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/new-session.yaml")], true)
+    await maestro("new-session")
     // Maestro cannot send a share, so another app's share comes from adb before the flow that answers it.
     await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.SEND", "-t", "text/plain", "--es", "android.intent.extra.TEXT", SHARE_TEXT, APP])
-    await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/share.yaml")], true)
+    await maestro("share")
+    await withoutCamera(async () => {
+      await launch("/pair")
+      await maestro("qr-denied")
+    })
   } finally {
     await openApp("/")
-    await run(MAESTRO, [...maestroArgs, join(MOBILE, "e2e/cleanup.yaml")], true).catch(() => {
+    await maestro("cleanup").catch(() => {
       console.error(`Could not forget the test pairing. Remove ${new URL(origin).host} in the app's settings.`)
     })
   }

@@ -12,6 +12,10 @@ const PROBE_ORDER: Record<AddressKind, number> = { direct: 0, tailscale: 1, conn
 
 export type AddressKind = (typeof ADDRESS_KINDS)[number]
 
+/** How the last probe of an address of some kind ended: it answered, or why it did not. */
+export type ProbeOutcome = "answered" | ConnectionFailure
+export type ProbeOutcomes = Partial<Record<AddressKind, ProbeOutcome>>
+
 /** Where the app reaches a server: an origin such as `http://192.168.1.20:22837`. */
 export interface Address {
   kind: AddressKind

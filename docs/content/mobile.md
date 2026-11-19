@@ -100,6 +100,14 @@ If you send while disconnected, the message waits above the composer. **Edit** p
 
 Until the server answers, the app shows a dated copy of the session list and up to five recent chats. The outbox and saved chats stay in private files for each server. Android backup excludes them. Forgetting a server erases its files, including messages still waiting to go out. The app also erases them when the server signs the phone out.
 
+### Export diagnostics
+
+**Export diagnostics** in **Settings** builds a short report and opens the share sheet, where you choose the app that receives it. The app never uploads the report itself.
+
+The report lists the app version, build, and variant, and the Android or iOS version. For each paired server it lists the server version, the features the server offers, the connection state, and how the last check of each address kind went (direct, Tailscale, or `caudra connect`). It also lists the push service kind, the registration status and last error, when the server last accepted a test notification, the notification permission, the number of live cards, and how many messages wait in the outbox.
+
+The report leaves out prompts, session titles and IDs, tokens, pairing keys, addresses, host and node names, file paths, and account names. It calls the servers server 1, server 2, and so on, in the order of **Paired servers**.
+
 ## Push notifications (experimental)
 
 Push is off by default, and a server on Windows cannot send it. Set `push` under `[experimental]` in the server's global `caudra.toml`, then restart `caudra serve`:
