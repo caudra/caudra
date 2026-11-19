@@ -39,6 +39,7 @@ import {
   type ImageAttachment
 } from "@/composer/draft"
 import { readCatalog, modelGroups } from "@/composer/catalog"
+import { pasteLabel, type Paste } from "@/composer/pastes"
 import {
   NEWER_SERVER,
   PDF_FEATURE,
@@ -369,4 +370,36 @@ test("taking back a draft whose text was edited away still takes its attachments
     text: "rewritten",
     attachments: NEWER.attachments,
   })
+})
+
+const PASTE: Paste = { id: 1, text: "line one\nline two\nline three" }
+const CHIPPED: Draft = { text: `Review ${pasteLabel(PASTE)} now`, attachments: [], pastes: [PASTE] }
+const EXPANDED = `Review ${PASTE.text} now`
+
+test("a draft with chips sends and shows one block of expanded text", () => {
+  expect(promptBlocks(CHIPPED)).toEqual([{ type: "text", text: EXPANDED }])
+  expect(promptLabel(CHIPPED)).toBe(EXPANDED)
+})
+
+test("the text chips hold counts toward the message's text limit", () => {
+  const filler = "x".repeat(MAX_TEXT_BYTES - byteLength(EXPANDED))
+  expect(draftRefusal({ ...CHIPPED, text: `${CHIPPED.text}${filler}` })).toBeNull()
+  expect(draftRefusal({ ...CHIPPED, text: `${CHIPPED.text}${filler}x` })).toBe(TEXT_TOO_LARGE)
+})
+
+test("a draft joined after one with chips renumbers its own, and taking it back leaves the first's text", () => {
+  const joined = joinedDrafts(CHIPPED, CHIPPED)
+  expect(joined).toEqual({
+    text: `${CHIPPED.text}\nReview ${pasteLabel({ ...PASTE, id: 2 })} now`,
+    attachments: [],
+    pastes: [PASTE, { ...PASTE, id: 2 }]
+  })
+  expect(promptBlocks(joined)).toEqual([{ type: "text", text: `${EXPANDED}\n${EXPANDED}` }])
+  expect(withoutDraft(joined, CHIPPED)).toEqual({ ...CHIPPED, pastes: joined.pastes })
+})
+
+test("taking back a draft whose chip text was folded differently still finds it", () => {
+  const before: Draft = { text: "Earlier", attachments: [] }
+  const whole: Draft = { text: `Earlier\n${EXPANDED}`, attachments: [] }
+  expect(withoutDraft(whole, CHIPPED)).toEqual(before)
 })

@@ -2,6 +2,7 @@ import type { ContentBlock } from "@agentclientprotocol/sdk"
 import { NEWER_SERVER } from "@/acp/composer"
 import type { QueuedDelivery } from "@/acp/controls"
 import { describeMarks, type Mark, type ShotElement } from "@/annotate/marks"
+import { expandedText, renumbered, withoutExpanded, type Paste } from "@/composer/pastes"
 import { within } from "@/lib/paths"
 import { randomId } from "@/lib/random-id"
 
@@ -62,28 +63,38 @@ export type ImageAttachment = Extract<Attachment, { kind: "image" }>
 export interface Draft {
   text: string
   attachments: Attachment[]
+  /** What the paste chips in `text` hold, by the id their labels name. */
+  pastes?: Paste[]
 }
 export type Delivery = QueuedDelivery | "steer"
 export const EMPTY_DRAFT: Draft = { text: "", attachments: [] }
 
-/** `first`, then what `second` adds to it. */
+/** `first`, then what `second` adds to it, its chips renumbered when their ids are taken. */
 export function joinedDrafts(first: Draft, second: Draft): Draft {
-  return { text: [first.text, second.text].filter(Boolean).join(DRAFT_JOINER), attachments: [...first.attachments, ...second.attachments] }
+  const added = renumbered(second, first)
+  const pastes = [...(first.pastes ?? []), ...added.pastes]
+  return {
+    text: [first.text, added.text].filter(Boolean).join(DRAFT_JOINER),
+    attachments: [...first.attachments, ...second.attachments],
+    ...(pastes.length && { pastes })
+  }
 }
 
-/** `whole` without the `part` that `joinedDrafts` added to it: its last
- * occurrence of `part`'s text with the line break that joined it, and
- * `part`'s attachments. */
+/** `whole` without the `part` that `joinedDrafts` added to it: the last
+ * occurrence of `part`'s expanded text in `whole`'s, with the line break that
+ * joined it, and `part`'s attachments. */
 export function withoutDraft(whole: Draft, part: Draft): Draft {
   const ids = new Set(part.attachments.map((attachment) => attachment.id))
-  const attachments = whole.attachments.filter((attachment) => !ids.has(attachment.id))
-  const at = part.text ? whole.text.lastIndexOf(part.text) : -1
-  if (at < 0) return { text: whole.text, attachments }
-  const end = at + part.text.length
-  const [start, stop] = at >= DRAFT_JOINER.length && whole.text.startsWith(DRAFT_JOINER, at - DRAFT_JOINER.length)
+  const left = { ...whole, attachments: whole.attachments.filter((attachment) => !ids.has(attachment.id)) }
+  const text = expandedText(whole).text
+  const removed = expandedText(part).text
+  const at = removed ? text.lastIndexOf(removed) : -1
+  if (at < 0) return left
+  const end = at + removed.length
+  const [start, stop] = at >= DRAFT_JOINER.length && text.startsWith(DRAFT_JOINER, at - DRAFT_JOINER.length)
     ? [at - DRAFT_JOINER.length, end]
-    : [at, whole.text.startsWith(DRAFT_JOINER, end) ? end + DRAFT_JOINER.length : end]
-  return { text: whole.text.slice(0, start) + whole.text.slice(stop), attachments }
+    : [at, text.startsWith(DRAFT_JOINER, end) ? end + DRAFT_JOINER.length : end]
+  return { ...left, text: withoutExpanded(whole, start, stop) }
 }
 
 export function byteLength(text: string): number {
@@ -101,7 +112,7 @@ export function imageRefusal(file: Pick<File, "size" | "type">): string | null {
 
 export function draftRefusal(draft: Draft): string | null {
   const textBytes =
-    byteLength(draft.text) +
+    byteLength(expandedText(draft).text) +
     draft.attachments.reduce(
       (size, item) =>
         size +
@@ -141,8 +152,9 @@ export function marksText(image: ImageAttachment): string | null {
 }
 
 export function promptBlocks(draft: Draft): ContentBlock[] {
+  const { text } = expandedText(draft)
   return [
-    ...(draft.text.trim() ? [{ type: "text" as const, text: draft.text }] : []),
+    ...(text.trim() ? [{ type: "text" as const, text }] : []),
     ...draft.attachments.flatMap((attachment): ContentBlock[] => {
       switch (attachment.kind) {
         case "resource":
@@ -189,7 +201,7 @@ export function unquoted(draft: Draft, contexts: readonly Context[]): ContextAtt
 
 export function promptLabel(draft: Draft): string {
   return [
-    draft.text,
+    expandedText(draft).text,
     ...draft.attachments.map(
       (item) =>
         item.kind === "text" && item.inline ? item.text : `[${ATTACHMENT_LABELS[item.kind]}: ${item.name}${item.kind === "image" && item.marks?.list.length ? WITH_MARKS : ""}]`

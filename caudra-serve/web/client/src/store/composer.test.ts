@@ -15,6 +15,7 @@ import {
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import { insecureOrigin } from "@/test/insecure"
 import { promptBlocks } from "@/composer/draft"
+import { pasteLabel, type Paste } from "@/composer/pastes"
 import {
   COMPOSER_STORAGE,
   HISTORY_LIMIT,
@@ -354,4 +355,44 @@ test("model favourites update across clients", async () => {
   expect(store.getState().modelCatalog).toEqual(starred)
   await push(MODELS_CHANGED, CATALOG)
   expect(store.getState().modelCatalog).toEqual(CATALOG)
+})
+
+const PASTE: Paste = { id: 2, text: "one\ntwo\nthree" }
+const ORPHAN: Paste = { id: 1, text: "gone\nfrom\nthe draft" }
+const CHIPPED: Draft = { text: `${FIRST} ${pasteLabel(PASTE)}`, attachments: [], pastes: [ORPHAN, PASTE] }
+const EXPANDED = `${FIRST} ${PASTE.text}`
+
+test("paste chips survive store creation without the pastes no label shows", () => {
+  const { store, saved, memory } = fixture()
+  store.getState().setDraft(SESSION, CHIPPED)
+  expect(fixture(saved).store.getState().drafts[SESSION]).toEqual({ ...CHIPPED, pastes: [PASTE] })
+  expect(memory.get(COMPOSER_STORAGE)).not.toContain("gone")
+})
+
+test.each([
+  ["missing", undefined],
+  ["not a list", "pasted"],
+  ["with a bad id", [{ id: "2", text: PASTE.text }]]
+])("pastes %s restore the draft with its labels as prose", (_, pastes) => {
+  const { saved } = fixture()
+  saved.setItem(COMPOSER_STORAGE, JSON.stringify({ [SESSION]: { text: CHIPPED.text, pastes, history: [FIRST] } }))
+  const restored = fixture(saved).store.getState()
+  expect(promptBlocks(restored.drafts[SESSION])).toEqual([{ type: "text", text: CHIPPED.text }])
+  expect(restored.promptHistory[SESSION]).toEqual([FIRST])
+})
+
+test("pastes count toward a saved draft's text budget", () => {
+  const { saved } = fixture()
+  const pastes = [{ id: 1, text: "x".repeat(MAX_TEXT_BYTES) }]
+  saved.setItem(COMPOSER_STORAGE, JSON.stringify({ [SESSION]: { text: FIRST, pastes, history: [] } }))
+  expect(fixture(saved).store.getState().drafts[SESSION]).toBeUndefined()
+})
+
+test("a draft with chips sends and remembers its expanded text", async () => {
+  const { store, prompts } = fixture()
+  await store.getState().newSession("/project")
+  expect(store.getState().submitDraft(SESSION, CHIPPED, "queue")).toBe(true)
+  await settled()
+  expect(prompts()[0].params.prompt).toEqual([{ type: "text", text: EXPANDED }])
+  expect(store.getState().promptHistory[SESSION]).toEqual([EXPANDED])
 })

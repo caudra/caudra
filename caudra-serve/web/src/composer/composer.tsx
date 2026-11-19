@@ -47,6 +47,7 @@ import {
   editedEntry,
   promptDefers
 } from "@/composer/lanes"
+import { expandedText } from "@/composer/pastes"
 import { PlanChoiceDialog } from "#web/composer/plan-choice"
 import { QueueTray, type TrayHandle } from "#web/composer/queue-tray"
 import { SendButton, SendHints } from "#web/composer/send-button"
@@ -327,7 +328,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       return
     }
     if (action === "replace" && !lanes && defers) return
-    const aside = ready && btw ? BTW_PROMPT.exec(draft.text.trim()) : null
+    const aside = ready && btw ? BTW_PROMPT.exec(expandedText(draft).text.trim()) : null
     if (aside) {
       setDraft(session.id, { ...draft, text: "" })
       setCursor(0)
