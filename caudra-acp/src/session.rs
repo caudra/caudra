@@ -1058,7 +1058,8 @@ impl EventPump {
         // When a cancelled turn stops waiting for its own end.
         let mut drain_deadline: Option<Instant> = None;
         let mut runs_announced = true;
-        let mut cards = structured::Stream::new(&cwd);
+        let mut cards = structured::Stream::new(&cwd)
+            .following(&source.resources.load().history.load().messages);
         // The first run of the session's current loop: a turn of one before
         // it that still reports ended at a boundary since.
         let mut first_run_id = events.snapshot.first_run_id;
@@ -1168,7 +1169,8 @@ impl EventPump {
                         }
                     }
                     outbound.boundary(&sid, &snapshot);
-                    outbound.todos_reread(&source.resources.load().history.load());
+                    let history = source.resources.load().history.load();
+                    outbound.todos_reread(&history);
                     outbound.runs_ended_before(snapshot.first_run_id);
                     outbound.plan_settled();
                     planning_runs.clear();
@@ -1197,7 +1199,7 @@ impl EventPump {
                     reply = None;
                     compaction = None;
                     turn_spend = translate::TurnSpend::default();
-                    cards = structured::Stream::new(&cwd);
+                    cards = structured::Stream::new(&cwd).following(&history.messages);
                     continue;
                 }
                 Err(Wake::Cancelled) => {
@@ -2333,6 +2335,7 @@ mod tests {
     use crate::child_work::SUBAGENT_FINISHED;
     use crate::errors::DATA_DETAILS;
     use crate::lifecycle::{STOP_WITHIN, close_session};
+    use crate::notices::NOTICE_EVENT;
     use crate::outbound::{
         AskCaps, AskKind, BOUNDARY_METHOD, CANCEL_REQUEST_METHOD, ConnectionId, Frame,
         REQUEST_RESOLVED_METHOD, TURN_ENDED_METHOD, TURN_STARTED_METHOD,
@@ -3195,6 +3198,7 @@ mod tests {
                 .map(|frame| frame.message())
                 .filter(|message| message["method"] == structured::EVENT_METHOD)
                 .map(|message| message["params"]["event"].clone())
+                .filter(|event| event["type"] != NOTICE_EVENT)
                 .collect();
             assert_eq!(actual, expected);
         });
@@ -4390,6 +4394,7 @@ mod tests {
         let totals: Vec<_> = updates
             .iter_mut()
             .flat_map(structured::take_carried)
+            .map(|carried| carried.event)
             .collect();
 
         let live: Vec<_> = sent(true, events)

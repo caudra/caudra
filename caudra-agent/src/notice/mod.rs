@@ -16,7 +16,7 @@ use crate::AgentEvent;
 
 pub use format::{format_elapsed, markdown_code_span};
 pub use injected::{InjectedOrigin, InjectedRow, InjectedRows, injected_title, is_injected_item};
-pub use stored::{NoticeLogs, StoredNotice, log_row_position, stored_notices};
+pub use stored::{NoticeLogs, NoticeSource, StoredNotice, log_row_position, stored_notices};
 
 /// What a notice is about, named on the wire in snake case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

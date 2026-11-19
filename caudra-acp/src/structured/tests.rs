@@ -10,6 +10,7 @@ use caudra_agent::decisions::{
     DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome, PendingDecision, PendingPhase,
     ScreeningVerdict,
 };
+use caudra_agent::notice::NoticeLogs;
 use caudra_agent::tools::{ToolEffect, ToolRegistry};
 use caudra_agent::types::AutopilotEvent;
 use caudra_agent::{
@@ -35,7 +36,8 @@ use super::{
     stored_output,
 };
 use crate::asks::ClientProfile;
-use crate::outbound::{ConnectionId, Frame, Outbound};
+use crate::notices::NOTICE_EVENT;
+use crate::outbound::{ConnectionId, Frame, Frames, Outbound};
 use crate::test_support::{Wire, transports};
 use crate::{restore, translate};
 
@@ -462,10 +464,18 @@ fn runtime_events_contract(_: ()) {
         let session = SessionId::new(WORKFLOW_RUN);
         let mut stream = super::Stream::new(Path::new(CWD));
         let registry = ToolRegistry::new();
+        let raw = |frames: &Frames| {
+            frames
+                .queue
+                .try_iter()
+                .map(|frame| wire.value(frame.message()))
+                .filter(|frame| frame["params"]["event"]["type"] != NOTICE_EVENT)
+                .collect::<Vec<_>>()
+        };
         for (event, expected) in runtime_events() {
             stream.observe(&event, &registry, &audience, &session, Some(EVENT_RUN));
-            let first = wire.value(first_frames.queue.try_recv().unwrap().message());
-            let second = wire.value(second_frames.queue.try_recv().unwrap().message());
+            let [first] = raw(&first_frames).try_into().unwrap();
+            let [second] = raw(&second_frames).try_into().unwrap();
             assert_eq!(first, second);
             assert_eq!(first["method"], super::EVENT_METHOD);
             assert_eq!(first["params"]["sessionId"], session.0.as_ref());
@@ -714,6 +724,7 @@ fn saved_output_replays_with_the_same_structured_body(kind: &str) {
                 records: session.tool_records(),
                 turn_totals: session.turn_totals(),
                 decisions: &[],
+                notices: &NoticeLogs::default(),
                 archived: 0,
             },
         );

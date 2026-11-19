@@ -273,6 +273,12 @@ Changes made in the web UI, the TUI, or by autopilot use this notification, incl
 
 A session loaded again reads its goal and autopilot from the owner or saved session. A pending kickoff or saved timed wait stays `waiting`; a stalled goal stays `stalled`. Other unfinished goals reopen as `idle`, including an interrupted evaluation. Stop, an evaluator failure, or a run limit also leaves a retained goal `idle` when nothing is scheduled.
 
+#### Session notices
+
+Structured clients whose session lists `session/notices` get the rows the TUI writes into a session as `_caudra/event` events of type `notice`. These cover goal checks and results, autopilot rows, model reroutes, account switches, and reminders and messages Caudra added to the conversation. Each event has `kind`, `tone` (`info`, `success`, `warning`, `error`, or `autopilot`), and `text`. `observation: true` marks text the model was shown, whose first line is its title. A later notice with the same `slot` replaces the earlier row. Without a `slot`, show one row per `eventId`, even if two rows have the same text.
+
+Live notices carry the run's `runId`, and a connection that attaches mid-turn gets each one once. A load replays the saved ones after the message they follow, with a `null` `runId`. Notices that only report a wait, such as a deferred goal check, are not saved.
+
 #### Revert and unrevert
 
 `_caudra/session/revert` works as a [conversation revert](/docs/sessions/#conversation-revert) or a [file revert](/docs/sessions/#file-revert) does in the TUI. A revert with `mode` `files` or `both` first answers `preview` and changes nothing. Send the same revert again to run it. The preview belongs to the session, so any attached client, or the TUI that owns the session, can confirm it. Only the first confirm runs. The next confirm finds nothing to run and is refused.
@@ -532,6 +538,7 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `session/new/model` | An explicit model spec in the new-session request's `_meta.caudra.model` |
 | `workflow`, `automation`, `goal`, `autopilot` | The corresponding [native control](#native-session-controls-experimental) method |
 | `goal/state` | `_meta.caudra.goalState` and `_caudra/goal/state`, as [Goal and autopilot state](#goal-and-autopilot-state) describes. Only clients with structured output see it |
+| `session/notices` | `notice` events, as [Session notices](#session-notices) describes. Only clients with structured output see it |
 | `session/revert`, `session/unrevert` | Conversation and file restore controls |
 | `session/revertAt` | `at` on `_caudra/session/revert` and `_caudra/session/fork`, `_meta.caudra.pendingRevert`, and `_caudra/session/revertPending`, as [Revert at an anchor](#revert-at-an-anchor) describes. Only clients with structured output see it |
 | `session/liveSwitch`, `session/retryNow` | Change the active conversation's model or thinking, or wake its retry delay |

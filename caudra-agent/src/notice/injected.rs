@@ -186,7 +186,8 @@ impl InjectedRows {
 
     /// The row a restored history item draws, `None` for one that draws none or that
     /// [`is_injected_item`] does not count. A stall left one prompt per attempt behind:
-    /// consecutive ones share a slot, so restoring them keeps one row, as a live run did.
+    /// consecutive ones share a slot, so restoring them keeps one row, as a live run did. A
+    /// person's message between them ends the stall.
     pub fn restore(&mut self, item: &HistoryItem, show_reminders: bool) -> Option<InjectedRow> {
         let HistoryItemKind::User {
             text,
@@ -232,7 +233,10 @@ impl InjectedRows {
                     slot,
                 });
             }
-            (None, None, None) => return None,
+            (None, None, None) => {
+                self.stall_open = false;
+                return None;
+            }
         };
         Some(InjectedRow {
             origin,
@@ -389,30 +393,24 @@ mod tests {
         )
     }
 
-    #[test]
-    fn restored_stall_prompts_share_a_slot_until_another_row_comes_between() {
-        let items = History::new(vec![
-            stall_item(),
-            stall_item(),
-            Message::synthetic(REMINDER.into()),
-            stall_item(),
-        ])
-        .into_items();
+    #[test_case(Message::synthetic(REMINDER.into()) ; "a_reminder")]
+    #[test_case(Message::user(PLAN.into()) ; "a_persons_prompt")]
+    fn restored_stall_prompts_share_a_slot_until_another_message_comes_between(between: Message) {
+        let items =
+            History::new(vec![stall_item(), stall_item(), between, stall_item()]).into_items();
         let mut rows = InjectedRows::default();
 
         let slots: Vec<_> = items
             .iter()
-            .filter_map(|item| rows.restore(item, true))
-            .map(|row| row.slot)
+            .filter_map(|item| rows.restore(item, true)?.slot)
             .collect();
 
         assert_eq!(
             slots,
             [
-                Some(format!("{STALL_SLOT}:1")),
-                Some(format!("{STALL_SLOT}:1")),
-                None,
-                Some(format!("{STALL_SLOT}:2")),
+                format!("{STALL_SLOT}:1"),
+                format!("{STALL_SLOT}:1"),
+                format!("{STALL_SLOT}:2"),
             ]
         );
     }

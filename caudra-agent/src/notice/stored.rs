@@ -2,6 +2,7 @@
 //! goal log's checks and cleared goals, the autopilot log's engagements and decisions, and the
 //! account switches.
 
+use std::fmt;
 use std::iter;
 
 use caudra_providers::HistoryItem;
@@ -33,6 +34,35 @@ pub struct StoredNotice {
     /// Unix milliseconds.
     pub at_ms: u64,
     pub notice: SessionNotice,
+    pub source: NoticeSource,
+}
+
+/// The log row a notice was drawn from, named as the live event that drew it names it where
+/// that event can, so a front end shown both can tell they are one row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeSource {
+    /// A goal check, by its seq: a verdict that took effect, a failure that stood, or the end
+    /// its verdict made.
+    GoalCheck(u64),
+    /// A goal the run cleared after an error, by its number.
+    GoalCleared(u32),
+    Engaged(u32),
+    Ended(u32),
+    AutopilotDecision(u64),
+    AccountSwitch(u64),
+}
+
+impl fmt::Display for NoticeSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GoalCheck(seq) => write!(f, "goal:{seq}"),
+            Self::GoalCleared(goal) => write!(f, "goal_cleared:{goal}"),
+            Self::Engaged(engagement) => write!(f, "autopilot:{engagement}:engaged"),
+            Self::Ended(engagement) => write!(f, "autopilot:{engagement}:ended"),
+            Self::AutopilotDecision(seq) => write!(f, "autopilot_decision:{seq}"),
+            Self::AccountSwitch(seq) => write!(f, "account_switch:{seq}"),
+        }
+    }
 }
 
 /// The session logs that hold notices.
@@ -70,35 +100,39 @@ fn read_log<T>(
 impl NoticeLogs {
     /// Every log of `session_id`, each one that cannot be read left empty.
     pub fn load(storage: &StateDir, session_id: SessionId) -> Self {
-        let database = match SessionDatabase::open(storage) {
-            Ok(database) => database,
+        match SessionDatabase::open(storage) {
+            Ok(database) => Self::read(&database, session_id),
             Err(error) => {
                 warn!(%error, %session_id, "session logs unreadable; resuming without them");
-                return Self::default();
+                Self::default()
             }
-        };
+        }
+    }
+
+    /// Every log of `session_id` on `database`, each one that cannot be read left empty.
+    pub fn read(database: &SessionDatabase, session_id: SessionId) -> Self {
         Self {
             decisions: read_log(
-                &database,
+                database,
                 session_id,
                 AUTOPILOT_LOG,
                 SessionDatabase::load_autopilot_decisions,
             ),
             engagements: read_log(
-                &database,
+                database,
                 session_id,
                 AUTOPILOT_LOG,
                 SessionDatabase::load_autopilot_engagements,
             ),
             evaluations: read_log(
-                &database,
+                database,
                 session_id,
                 GOAL_LOG,
                 SessionDatabase::load_goal_evaluations,
             ),
-            goals: read_log(&database, session_id, GOAL_LOG, SessionDatabase::load_goals),
+            goals: read_log(database, session_id, GOAL_LOG, SessionDatabase::load_goals),
             switches: read_log(
-                &database,
+                database,
                 session_id,
                 ACCOUNT_SWITCH_LOG,
                 SessionDatabase::load_account_switches,
@@ -109,14 +143,30 @@ impl NoticeLogs {
     /// The notices among `items`, in transcript order, rows at one place in the order they were
     /// made. Each comes at the history length its log recorded, or later when that count is
     /// stale (see [`log_row_position`]).
-    pub fn place(self, items: &[HistoryItem]) -> Vec<StoredNotice> {
+    pub fn place(&self, items: &[HistoryItem]) -> Vec<StoredNotice> {
+        self.place_in(items, 0)
+    }
+
+    /// Whether no log holds a row.
+    pub fn is_empty(&self) -> bool {
+        self.decisions.is_empty()
+            && self.engagements.is_empty()
+            && self.evaluations.is_empty()
+            && self.goals.is_empty()
+            && self.switches.is_empty()
+    }
+
+    /// [`Self::place`] among `items` that start at transcript item `archived`, as they do after
+    /// a compaction left the first `archived` out. A row logged among those is left out too.
+    pub fn place_in(&self, items: &[HistoryItem], archived: usize) -> Vec<StoredNotice> {
         let decisions = self.decisions.iter().map(|decision| {
             let order = (
                 decision.history_len,
                 decision.engagement.unwrap_or_default(),
                 AutopilotRow::Decision,
             );
-            (order, decision.at_ms, decision_notice(decision))
+            let source = NoticeSource::AutopilotDecision(decision.seq);
+            (order, decision.at_ms, decision_notice(decision), source)
         });
         let engagements = self.engagements.iter().flat_map(|engagement| {
             let number = engagement.engagement;
@@ -128,6 +178,7 @@ impl NoticeLogs {
                 ),
                 engagement.engaged_at_ms,
                 autopilot_row(ENGAGED_ROW.to_owned()),
+                NoticeSource::Engaged(number),
             );
             let ended = engagement
                 .ended_history_len
@@ -137,6 +188,7 @@ impl NoticeLogs {
                         (history_len, number, AutopilotRow::Ended),
                         engagement.ended_at_ms.unwrap_or(engagement.engaged_at_ms),
                         autopilot_row(ended_row(end, engagement)),
+                        NoticeSource::Ended(number),
                     )
                 });
             iter::once(engaged).chain(ended)
@@ -145,10 +197,11 @@ impl NoticeLogs {
         autopilot.sort_by(|(left, ..), (right, ..)| left.cmp(right));
         let autopilot = autopilot
             .into_iter()
-            .map(|((history_len, ..), at_ms, notice)| (history_len, at_ms, notice));
+            .map(|((history_len, ..), at_ms, notice, source)| (history_len, at_ms, notice, source));
         let evaluations = self.evaluations.iter().filter_map(|evaluation| {
             let notice = stored_evaluation_notice(evaluation)?;
-            Some((evaluation.history_len, evaluation.at_ms, notice))
+            let source = NoticeSource::GoalCheck(evaluation.seq);
+            Some((evaluation.history_len, evaluation.at_ms, notice, source))
         });
         let cleared = self.goals.iter().filter_map(|goal| {
             let Some(GoalEnd::Error { message }) = &goal.end else {
@@ -158,6 +211,7 @@ impl NoticeLogs {
                 goal.ended_history_len?,
                 goal.ended_at_ms?,
                 cleared_notice(&goal.condition, message),
+                NoticeSource::GoalCleared(goal.goal),
             ))
         });
         let switches = self.switches.iter().map(|switch| {
@@ -165,16 +219,20 @@ impl NoticeLogs {
                 switch.history_len,
                 switch.at_ms,
                 stored_switch_notice(switch),
+                NoticeSource::AccountSwitch(switch.seq),
             )
         });
         let mut placed: Vec<_> = autopilot
             .chain(evaluations)
             .chain(cleared)
             .chain(switches)
-            .map(|(history_len, at_ms, notice)| StoredNotice {
-                position: log_row_position(items, history_len, at_ms),
-                at_ms,
-                notice,
+            .filter_map(|(history_len, at_ms, notice, source)| {
+                Some(StoredNotice {
+                    position: log_row_position(items, history_len.checked_sub(archived)?, at_ms),
+                    at_ms,
+                    notice,
+                    source,
+                })
             })
             .collect();
         placed.sort_by_key(|stored| (stored.position, stored.at_ms));
