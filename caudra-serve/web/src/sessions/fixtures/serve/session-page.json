@@ -9,6 +9,7 @@
       "model": "test/model",
       "firstPrompt": "rotate the deploy keys before the deploy",
       "lastPrompt": "check the keys",
+      "lastReply": "The deploy keys are rotated.",
       "pinned": true,
       "pinOrder": 4,
       "archivedAt": null

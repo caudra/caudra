@@ -1,39 +1,92 @@
-import { Pressable, Text, View } from "react-native"
+import { Alert, Pressable, Text, View } from "react-native"
 import { router } from "expo-router"
 
-import { nodeOf } from "@/lib/node"
-import { promptSnippet, sessionLabel, type ListedSession } from "@/sessions/api"
+import { errorMessage } from "@/lib/error-message"
+import { nodeOf, SELF_NODE } from "@/lib/node"
+import { placeLabel } from "@/projects/api"
+import { outcomeLine, sessionLabel, type ListedSession } from "@/sessions/api"
 import { ATTENTION_LABELS, needsUser, sessionAttention } from "@/sessions/organization"
-import { useApp } from "@/store"
+import { BLOCKERS, blockerDetail, waited, waitingSince } from "@/sessions/triage"
+import { nodeLabel, projectsOf, useApp, type AppState } from "@/store"
 import { chatHref } from "~/navigation/routes"
+import { SwipeRow } from "~/sessions/swipe-row"
+import { icons } from "~/ui/icons"
 
-/** One session in the home list: its title, its latest prompt, and what it wants of the user. */
+export const ARCHIVE = "Archive"
+export const PIN = "Pin"
+export const UNPIN = "Unpin"
+export const SESSION_ARCHIVED = "Session archived"
+export const SESSION_PINNED = "Session pinned"
+export const SESSION_UNPINNED = "Session unpinned"
+const ERROR_TITLE = "Error"
+const PLACE_SEPARATOR = " · "
+
+/** Where `session` works: its project and checkout, and the machine when it is not the server's own. */
+export function placeLine(state: AppState, session: ListedSession): string {
+  const node = nodeOf(session)
+  const place = placeLabel(session.cwd, projectsOf(state, node) ?? [])
+  return node === SELF_NODE ? place : `${place}${PLACE_SEPARATOR}${nodeLabel(state, node)}`
+}
+
+/** One session in the home list: its title, what it waits on and for how
+ * long, what it last came to, and where it works. A swipe archives or pins it,
+ * each with an Undo. */
 export function SessionRow({ session }: { session: ListedSession }) {
   const title = sessionLabel(session, useApp((state) => state.sessions[session.id]?.title))
   const pill = useApp((state) => sessionAttention(state, session.id))
-  const snippet = promptSnippet(session, title)
+  const detail = useApp((state) => blockerDetail(state.sessions[session.id]))
+  const heard = useApp((state) => state.heardWaiting[session.id])
+  const place = useApp((state) => placeLine(state, session))
+  const changeSession = useApp((state) => state.changeSession)
+  const waiting = needsUser(pill)
+  const since = waiting ? waitingSince(session, heard) : null
+  const blocker = waiting && pill !== null ? [BLOCKERS[pill], since === null ? null : waited(since, Date.now())].filter(Boolean).join(PLACE_SEPARATOR) : null
+  const outcome = outcomeLine(session, title)
+  const pinLabel = session.pinned ? UNPIN : PIN
+
+  function change(patch: { archived?: boolean; pinned?: boolean }, label: string) {
+    changeSession(session, patch, label).catch((error: unknown) => Alert.alert(ERROR_TITLE, errorMessage(error)))
+  }
+  const archive = () => change({ archived: true }, SESSION_ARCHIVED)
+  const pin = () => change({ pinned: !session.pinned }, session.pinned ? SESSION_UNPINNED : SESSION_PINNED)
 
   return (
-    <Pressable
-      testID={`session-${session.id}`}
-      className="gap-1 border-b border-border px-4 py-3 active:bg-accent"
-      onPress={() => router.push(chatHref(nodeOf(session), session.id))}
-    >
-      <View className="flex-row items-center gap-2">
-        <Text numberOfLines={1} className="flex-1 text-base text-foreground">
-          {title}
-        </Text>
-        {pill !== null && (
-          <Text className={`rounded-md px-2 py-0.5 text-xs ${needsUser(pill) ? "bg-destructive text-white" : "bg-muted text-muted-foreground"}`}>
-            {ATTENTION_LABELS[pill]}
+    <SwipeRow left={{ label: ARCHIVE, icon: icons.archive, run: archive }} right={{ label: pinLabel, icon: icons.pin, run: pin }}>
+      <Pressable
+        testID={`session-${session.id}`}
+        accessibilityRole="button"
+        accessibilityActions={[
+          { name: "archive", label: ARCHIVE },
+          { name: "pin", label: pinLabel },
+        ]}
+        onAccessibilityAction={({ nativeEvent }) => (nativeEvent.actionName === "archive" ? archive() : pin())}
+        className="gap-1 border-b border-border px-4 py-3 active:bg-accent"
+        onPress={() => router.push(chatHref(nodeOf(session), session.id))}
+      >
+        <View className="flex-row items-center gap-2">
+          <Text numberOfLines={1} className="flex-1 text-base text-foreground">
+            {title}
+          </Text>
+          {pill !== null && (
+            <Text className={`rounded-md px-2 py-0.5 text-xs ${waiting ? "bg-destructive text-white" : "bg-muted text-muted-foreground"}`}>
+              {ATTENTION_LABELS[pill]}
+            </Text>
+          )}
+        </View>
+        {blocker !== null && (
+          <Text testID={`blocker-${session.id}`} numberOfLines={2} className="text-sm font-medium text-destructive">
+            {detail === null ? blocker : `${blocker}${PLACE_SEPARATOR}${detail}`}
           </Text>
         )}
-      </View>
-      {snippet !== null && (
-        <Text numberOfLines={1} className="text-sm text-muted-foreground">
-          {snippet}
+        {outcome !== null && (
+          <Text numberOfLines={1} className="text-sm text-muted-foreground">
+            {outcome}
+          </Text>
+        )}
+        <Text numberOfLines={1} className="text-xs text-muted-foreground">
+          {place}
         </Text>
-      )}
-    </Pressable>
+      </Pressable>
+    </SwipeRow>
   )
 }

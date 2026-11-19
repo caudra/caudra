@@ -38,6 +38,7 @@ use crate::detect_language;
 use crate::device_proof::{
     self, CHALLENGE_PATH, PAIRING_PATH, Pairing, PairingKey, PairingUnavailable,
 };
+use crate::device_sessions::{self, DeviceSessions};
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::docs;
 use crate::events::{self, EVENTS_PATH, EventHub};
@@ -147,6 +148,7 @@ pub(crate) struct AppState {
     pub accounts: Arc<Accounts>,
     /// What proves this server to a paired phone, or why it has no key.
     pub pairing: Result<PairingKey, PairingUnavailable>,
+    pub device_sessions: DeviceSessions,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -174,6 +176,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(connect::routes())
         .merge(push::routes())
         .merge(addresses::routes())
+        .merge(device_sessions::routes())
         .merge(accounts::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(

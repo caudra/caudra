@@ -22,6 +22,7 @@ const ARCHIVED_NOT_BOOLEAN: &str = "_meta.caudra.archived must be true or false"
 pub(crate) const UNTITLED: &str = "Untitled session";
 pub(crate) const META_FIRST_PROMPT: &str = "firstPrompt";
 const META_LAST_PROMPT: &str = "lastPrompt";
+const META_LAST_REPLY: &str = "lastReply";
 /// Asks a listing for the archived sessions alone.
 const META_ARCHIVED: &str = "archived";
 
@@ -88,6 +89,7 @@ fn session_info(database: &SessionDatabase, row: SessionListing) -> SessionInfo 
             "model": row.model,
             META_FIRST_PROMPT: preview.first_prompt,
             META_LAST_PROMPT: preview.last_prompt,
+            META_LAST_REPLY: preview.last_reply,
             "pinned": pin_order.is_some(),
             "pinOrder": pin_order,
             "archivedAt": row.arrangement.archived_at.and_then(rfc3339),
@@ -117,7 +119,7 @@ fn previewed(database: &SessionDatabase, id: CaudraSessionId) -> SessionPreview 
     })
 }
 
-/// `listed` with each session's first and last prompt as storage holds them. Storage that
+/// `listed` with each session's first and last prompt and last reply as storage holds them. Storage that
 /// cannot be read at once, without waiting on a lock or a writer, previews nothing rather than
 /// failing the listing.
 pub(crate) fn with_prompts(
@@ -143,6 +145,7 @@ pub(crate) fn with_prompts(
             .or_insert_with(|| json!({}));
         caudra[META_FIRST_PROMPT] = json!(preview.first_prompt);
         caudra[META_LAST_PROMPT] = json!(preview.last_prompt);
+        caudra[META_LAST_REPLY] = json!(preview.last_reply);
     }
     listed
 }
@@ -403,6 +406,7 @@ mod tests {
 
         assert_eq!(wire["_meta"][META_NAMESPACE]["firstPrompt"], Value::Null);
         assert_eq!(wire["_meta"][META_NAMESPACE]["lastPrompt"], Value::Null);
+        assert_eq!(wire["_meta"][META_NAMESPACE][META_LAST_REPLY], Value::Null);
     }
 
     #[test]

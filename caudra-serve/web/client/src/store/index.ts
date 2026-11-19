@@ -25,6 +25,7 @@ import { createNodesSlice, type NodesState } from "@/store/nodes"
 import { createOfflineSlice, type OfflineState } from "@/store/offline"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
 import { createReviewSlice, type ReviewState } from "@/store/review"
+import { createSeenSlice, heardWaiting, lookedSessions, type SeenState } from "@/store/seen"
 import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/store/sessions"
 import { createShellSlice, type ShellState } from "@/store/shell"
 import { createStatusSlice, type StatusDeps, type StatusState } from "@/store/status"
@@ -46,6 +47,7 @@ export * from "@/store/docs"
 export * from "@/store/nodes"
 export * from "@/store/offline"
 export * from "@/store/projects"
+export * from "@/store/seen"
 export * from "@/store/sessions"
 export * from "@/store/shell"
 export * from "@/store/status"
@@ -68,6 +70,7 @@ export type AppState = ShellState &
   SessionsState &
   ProjectsState &
   ReviewState &
+  SeenState &
   StatusState &
   TerminalsState &
   DevicesState &
@@ -122,6 +125,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createSessionsSlice(deps)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
     ...createReviewSlice(...slice),
+    ...createSeenSlice(deps.fetch, deps.storage)(...slice),
     ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, bundleBuild: null, announceUpdate: notify.update, ...deps })(...slice),
     ...createTerminalsSlice(deps)(...slice),
     ...createDevicesSlice(deps.fetch, deps.storage, deps.beforeSignOut)(...slice),
@@ -138,12 +142,23 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     if (state.connection === "online" && previous.connection !== "online") {
       state.resume()
       state.followEvents()
+      void state.refreshLooked()
     }
     if (state.statuses !== previous.statuses || state.known !== previous.known || state.cardLinks !== previous.cardLinks) state.linkSavedLaunches()
     if (state.statuses !== previous.statuses || state.sessions !== previous.sessions) {
       const ids = new Set([...Object.keys(state.statuses), ...Object.keys(state.sessions)])
       const order = workingOrder(state.workingOrder, [...ids].filter((id) => sessionAttention(state, id) === "working"))
       if (order !== state.workingOrder) store.setState({ workingOrder: order })
+      const waiting = heardWaiting(state, state.heardWaiting, Date.now())
+      if (waiting !== state.heardWaiting) store.setState({ heardWaiting: waiting })
+    }
+    if (state.center !== previous.center || state.activeSessionId !== previous.activeSessionId || state.statuses !== previous.statuses) {
+      const before = lookedSessions(previous)
+      const now = lookedSessions(state)
+      for (const id of new Set([...before, ...now])) {
+        const finished = previous.statuses[id]?.state === "working" && state.statuses[id]?.state !== "working"
+        if (before.has(id) !== now.has(id) || (now.has(id) && finished)) state.markLooked(id)
+      }
     }
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopEvents()

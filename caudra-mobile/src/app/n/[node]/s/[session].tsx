@@ -27,6 +27,7 @@ import type { ServerConnection } from "~/servers/connection"
 import { ConnectionNote } from "~/servers/connection-note"
 import { SavedCopyNote } from "~/servers/saved-copy-note"
 import { ServerScreen } from "~/servers/server-screen"
+import { NextBlocked } from "~/sessions/next-blocked"
 import { ChatActions } from "~/workbench/chat-actions"
 
 const LOADING = "Loading…"
@@ -87,6 +88,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
         </StoreContext.Provider>
       ) }} />
       <ConnectionNote connection={connection} />
+      <NextBlocked sessionId={sessionId} />
       {savedAt !== null && <SavedCopyNote savedAt={savedAt} />}
       {failure !== null && <LoadFailure failure={failure} sessionId={sessionId} node={node} />}
       {session !== undefined ? (

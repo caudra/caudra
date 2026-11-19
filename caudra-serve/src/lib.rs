@@ -13,6 +13,7 @@ mod compression;
 mod connect;
 mod detect_language;
 mod device_proof;
+mod device_sessions;
 mod devices;
 mod docs;
 mod events;
@@ -109,6 +110,7 @@ use assets::web_ui_build;
 use auth::{Auth, Hosts, Secret};
 use connect::Connect;
 use device_proof::{KeyAge, PairingKey, PairingUnavailable};
+use device_sessions::DeviceSessions;
 use devices::Devices;
 use events::EventHub;
 use holder::{PortHolder, by_holder, port_holder};
@@ -740,6 +742,9 @@ impl Server {
             live,
             accounts,
             pairing,
+            device_sessions: DeviceSessions::load(
+                &state_dir.persistent_path().join(SERVE_DIRECTORY),
+            ),
         });
         connect.serve(router.clone(), stop.clone(), runtime.handle().clone());
         if let Some(instance) = &serving.claim {

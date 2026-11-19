@@ -49,6 +49,8 @@ pub(crate) struct GroupedSession {
     pub model: Option<String>,
     pub first_prompt: Option<String>,
     pub last_prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reply: Option<String>,
     #[serde(flatten)]
     pub arrangement: Arrangement,
 }
@@ -167,6 +169,7 @@ fn listed(database: &SessionDatabase, row: Arranged) -> GroupedSession {
         model: preview.model,
         first_prompt: preview.first_prompt,
         last_prompt: preview.last_prompt,
+        last_reply: preview.last_reply,
         arrangement: arrangement.into(),
     }
 }

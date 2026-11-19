@@ -24,7 +24,7 @@ export default function Home() {
       />
       <ServerBar />
       <ConnectionNote connection={active} kind={shown?.addresses.find((address) => address.url === shown.lastWorking)?.kind} />
-      <SessionList connection={active} />
+      <SessionList connection={active} serverName={shown?.name} />
     </View>
   )
 }

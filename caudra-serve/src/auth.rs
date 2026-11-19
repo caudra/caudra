@@ -955,6 +955,7 @@ pub(crate) mod tests {
     use crate::projects::{
         self, PROJECT_PATH, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH,
     };
+    use crate::device_sessions::{LOOK_PATH, SEEN_PATH};
     use crate::push::{FOLLOW_PATH, FOLLOWS_PATH, SELF_PUSH_PATH, TEST_PUSH_PATH, VAPID_PATH};
     use crate::remote_media::{MEDIA_PATH, TICKETS_PATH};
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
@@ -1000,7 +1001,7 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 71] = [
+    const HUB_ROUTES: [(Method, &str); 73] = [
         (Method::GET, ACCOUNTS_PATH),
         (Method::POST, ACCOUNTS_REFRESH_PATH),
         (Method::GET, ADDRESSES_PATH),
@@ -1013,6 +1014,8 @@ pub(crate) mod tests {
         (Method::PUT, FOLLOW_PATH),
         (Method::DELETE, FOLLOW_PATH),
         (Method::GET, CONNECT_PATH),
+        (Method::GET, SEEN_PATH),
+        (Method::PUT, LOOK_PATH),
         (Method::POST, CONNECT_PATH),
         (Method::DELETE, CONNECT_PATH),
         (Method::POST, CONNECT_DISABLE_PATH),

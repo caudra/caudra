@@ -570,6 +570,15 @@ impl Devices {
         done
     }
 
+    /// When device `id` signed in, while it is signed in at `now`.
+    pub(crate) fn signed_in_at(&self, id: &DeviceId, now: Timestamp) -> Option<Timestamp> {
+        self.held()
+            .devices
+            .values()
+            .find(|device| device.record.id == *id && now < device.record.expires_at)
+            .map(|device| device.record.created_at)
+    }
+
     /// The label device `id` signed in under, while it is signed in.
     pub(crate) fn label(&self, id: &DeviceId) -> Option<String> {
         self.held()

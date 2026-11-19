@@ -1,6 +1,7 @@
 //! What a history picker previews of a session: the first and the last prompt
-//! its person typed, and its model. Items are scanned from either end, and a
-//! payload is decompressed whole only once its head shows a user item.
+//! its person typed, the first line of the agent's latest reply, and its
+//! model. Items are scanned from either end, and a payload is decompressed
+//! whole only once its head shows the kind sought.
 
 use std::io::Read;
 
@@ -19,6 +20,12 @@ const PROMPT_PREVIEW_CHARS: usize = 280;
 const KIND_PROBE_BYTES: u64 = 512;
 const KIND_TAG: &[u8] = br#""type":""#;
 const USER_KIND: &str = "user";
+const ASSISTANT_KIND: &str = "assistant_text";
+const COMPLETE_STATE: &str = "complete";
+const STATE_FIELD: &str = "state";
+const COMPACTION_FIELD: &str = "is_compaction_summary";
+/// What a reply's first line may start with that only formats it.
+const LINE_MARKS: &[char] = &['#', '>'];
 const TURN_ORIGIN: &str = "turn";
 const TYPE_FIELD: &str = "type";
 const ORIGIN_FIELD: &str = "origin";
@@ -36,12 +43,14 @@ pub struct SessionPreview {
     pub model: Option<String>,
     pub first_prompt: Option<String>,
     pub last_prompt: Option<String>,
+    /// The first line of the agent's latest complete reply.
+    pub last_reply: Option<String>,
 }
 
 impl SessionDatabase {
-    /// A session's model and its first and last typed prompt, trimmed, cut
-    /// to [`PROMPT_PREVIEW_CHARS`], and without images, mentions, or the
-    /// reminders Caudra adds.
+    /// A session's model, its first and last typed prompt, and the first
+    /// line of its latest reply, trimmed, cut to [`PROMPT_PREVIEW_CHARS`],
+    /// and without images, mentions, or the reminders Caudra adds.
     pub fn session_preview(&self, id: SessionId) -> Result<SessionPreview, SessionError> {
         let session = id.as_bytes().as_slice();
         let model = self
@@ -49,39 +58,51 @@ impl SessionDatabase {
             .query_row(MODEL_QUERY, params![session], |row| row.get::<_, String>(0))
             .optional()?
             .filter(|model| !model.is_empty());
-        let first_prompt = self.typed_prompt(session, FIRST_ITEMS)?;
-        let last_prompt = match first_prompt {
-            Some(_) => self.typed_prompt(session, LAST_ITEMS)?,
-            None => None,
+        let first_prompt = self.newest(session, FIRST_ITEMS, USER_KIND, prompt_text)?;
+        let (last_prompt, last_reply) = match first_prompt {
+            Some(_) => (
+                self.newest(session, LAST_ITEMS, USER_KIND, prompt_text)?,
+                self.newest(session, LAST_ITEMS, ASSISTANT_KIND, reply_line)?,
+            ),
+            None => (None, None),
         };
         Ok(SessionPreview {
             model,
             first_prompt,
             last_prompt,
+            last_reply,
         })
     }
 
-    fn typed_prompt(&self, session: &[u8], items: &str) -> Result<Option<String>, SessionError> {
+    /// What `read` makes of the first item of `kind` in the order `items`
+    /// selects that it makes anything of.
+    fn newest(
+        &self,
+        session: &[u8],
+        items: &str,
+        kind: &str,
+        read: fn(&Value) -> Option<String>,
+    ) -> Result<Option<String>, SessionError> {
         let mut statement = self.connection().prepare_cached(items)?;
         let mut rows = statement.query(params![session])?;
         while let Some(row) = rows.next()? {
             let stored = row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
-            if known_not_user(stored) {
+            if known_not(stored, kind) {
                 continue;
             }
             let payload: Value =
                 deserialize_json(&decompress_payload(stored, PAYLOAD_FIELD)?, PAYLOAD_FIELD)?;
-            if let Some(prompt) = prompt_text(&payload) {
-                return Ok(Some(prompt));
+            if let Some(text) = read(&payload) {
+                return Ok(Some(text));
             }
         }
         Ok(None)
     }
 }
 
-/// Whether a payload's head already shows another kind than a user item:
-/// its kind tag is found before any nested value and is complete.
-fn known_not_user(stored: &[u8]) -> bool {
+/// Whether a payload's head already shows another kind than `kind`: its
+/// kind tag is found before any nested value and is complete.
+fn known_not(stored: &[u8], kind: &str) -> bool {
     let mut head = Vec::new();
     let probed = Decoder::with_buffer(stored)
         .and_then(|decoder| decoder.take(KIND_PROBE_BYTES).read_to_end(&mut head));
@@ -100,10 +121,11 @@ fn known_not_user(stored: &[u8]) -> bool {
     {
         return false;
     }
-    let kind = &head[tag + KIND_TAG.len()..];
-    kind.iter()
+    let found = &head[tag + KIND_TAG.len()..];
+    found
+        .iter()
         .position(|&byte| byte == b'"')
-        .is_some_and(|end| &kind[..end] != USER_KIND.as_bytes())
+        .is_some_and(|end| &found[..end] != kind.as_bytes())
 }
 
 /// What the person typed, as the title reads it: the display text when there
@@ -116,10 +138,33 @@ fn prompt_text(payload: &Value) -> Option<String> {
         Some(display) => display.trim().to_owned(),
         None => strip_reminders(payload[TEXT_FIELD].as_str()?),
     };
+    cut(&mut text);
+    (!text.is_empty()).then_some(text)
+}
+
+/// The first line of a complete reply that says something, without the
+/// marks that only format it.
+fn reply_line(payload: &Value) -> Option<String> {
+    if payload[TYPE_FIELD] != ASSISTANT_KIND
+        || payload[STATE_FIELD] != COMPLETE_STATE
+        || payload[COMPACTION_FIELD] == true
+    {
+        return None;
+    }
+    let mut line = payload[TEXT_FIELD]
+        .as_str()?
+        .lines()
+        .map(|line| line.trim_start_matches(LINE_MARKS).trim())
+        .find(|line| !line.is_empty())?
+        .to_owned();
+    cut(&mut line);
+    Some(line)
+}
+
+fn cut(text: &mut String) {
     if let Some((end, _)) = text.char_indices().nth(PROMPT_PREVIEW_CHARS) {
         text.truncate(end);
     }
-    (!text.is_empty()).then_some(text)
 }
 
 #[cfg(test)]
@@ -144,6 +189,7 @@ mod tests {
     const EXPANDED: &str = "explain src/lib.rs\n<file>fn main() {}</file>";
     const REMINDER: &str = "<system-reminder>\n# Environment\n</system-reminder>";
     const ANSWER: &str = "The retry loop sleeps too long.";
+    const EARLIER: &str = "The test passes on its own.";
     const WIDE_CHAR: &str = "é";
 
     fn user(text: &str) -> Value {
@@ -184,6 +230,7 @@ mod tests {
                 model: Some(MODEL.to_owned()),
                 first_prompt: Some(FIRST.to_owned()),
                 last_prompt: Some(LAST.to_owned()),
+                last_reply: Some(ANSWER.to_owned()),
             }
         );
     }
@@ -197,6 +244,22 @@ mod tests {
 
         assert_eq!(previewed.first_prompt, None);
         assert_eq!(previewed.last_prompt, None);
+        assert_eq!(previewed.last_reply, None);
+    }
+
+    fn reply(text: &str, state: &str) -> Value {
+        json!({"type": ASSISTANT_KIND, "text": text, "state": state})
+    }
+
+    #[test_case(reply(&format!("\n## {ANSWER}\nMore detail."), COMPLETE_STATE), Some(ANSWER); "first_line_without_its_heading")]
+    #[test_case(reply(ANSWER, "interrupted"), Some(EARLIER); "interrupted_reply_skipped")]
+    #[test_case(json!({"type": ASSISTANT_KIND, "text": ANSWER, "state": COMPLETE_STATE, COMPACTION_FIELD: true}), Some(EARLIER); "compaction_summary_skipped")]
+    #[test_case(reply("  \n> ", COMPLETE_STATE), Some(EARLIER); "blank_reply_skipped")]
+    #[test_case(user(LAST), Some(EARLIER); "prompt_after_the_reply")]
+    fn previews_the_latest_reply_that_says_something(last: Value, expected: Option<&str>) {
+        let previewed = preview(vec![user(FIRST), reply(EARLIER, COMPLETE_STATE), last]);
+
+        assert_eq!(previewed.last_reply.as_deref(), expected);
     }
 
     #[test]
@@ -231,6 +294,6 @@ mod tests {
     fn the_probe_rules_out_only_what_its_head_proves(payload: Value, expected: bool) {
         let stored = compress_payload(&payload.to_string()).unwrap();
 
-        assert_eq!(known_not_user(&stored), expected);
+        assert_eq!(known_not(&stored, USER_KIND), expected);
     }
 }

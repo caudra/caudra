@@ -23,6 +23,8 @@ export interface ListedSession extends Partial<SessionArrangement> {
   model?: string
   firstPrompt?: string | null
   lastPrompt?: string | null
+  /** The first line of the agent's latest complete reply. */
+  lastReply?: string | null
   /** The node that listed it, the server's own when absent. */
   node?: NodeId
   instance?: string
@@ -43,6 +45,7 @@ export function listedSession(info: SessionInfo): ListedSession {
     name: first ?? title ?? info.sessionId,
     firstPrompt: first,
     lastPrompt: typeof fields.lastPrompt === "string" ? fields.lastPrompt : null,
+    ...(typeof fields.lastReply === "string" ? { lastReply: fields.lastReply } : {}),
     ...(typeof fields.model === "string" ? { model: fields.model } : {}),
     ...(info.updatedAt ? { updatedAt: info.updatedAt } : {}),
     ...(typeof fields.pinned === "boolean"
@@ -70,6 +73,12 @@ export function sessionLabel(session: ListedSession, openTitle: string | null | 
 export function promptSnippet(session: ListedSession, title: string): string | null {
   const prompt = (session.lastPrompt ?? session.firstPrompt)?.replace(/\s+/g, " ").trim()
   return prompt && prompt.toLowerCase() !== title.trim().toLowerCase() ? prompt : null
+}
+
+/** What the session last came to: the first line of its latest reply, else
+ * the prompt {@link promptSnippet} shows. */
+export function outcomeLine(session: ListedSession, title: string): string | null {
+  return session.lastReply?.replace(/\s+/g, " ").trim() || promptSnippet(session, title)
 }
 
 /** A page of the server's session list, and where the next one starts. */

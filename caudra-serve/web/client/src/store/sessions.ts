@@ -134,7 +134,7 @@ function byId(rows: ListedSession[]): Record<string, ListedSession> {
   return Object.fromEntries(rows.map((row) => [row.id, row]))
 }
 
-/** `row` as learned, keeping the title, name, prompts, and model `known`
+/** `row` as learned, keeping the title, name, prompts, reply, and model `known`
  * gave it where the row has none of its own. */
 function learned(row: ListedSession, known: ListedSession | undefined): ListedSession {
   if (!known) return row
@@ -144,6 +144,7 @@ function learned(row: ListedSession, known: ListedSession | undefined): ListedSe
     name: row.name === row.id ? known.name : row.name,
     firstPrompt: row.firstPrompt ?? known.firstPrompt,
     lastPrompt: row.lastPrompt ?? known.lastPrompt,
+    lastReply: row.lastReply ?? known.lastReply,
     model: row.model ?? known.model,
   }
 }

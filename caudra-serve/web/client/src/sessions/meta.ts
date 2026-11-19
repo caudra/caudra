@@ -82,7 +82,8 @@ export type SessionPlacement = z.infer<typeof sessionPlacementSchema>
 
 export const groupedSessionSchema = z.strictObject({
   id: z.string(), cwd: z.string(), title: z.string(), name: z.string(), updatedAt: z.string().optional(),
-  model: z.string().optional(), firstPrompt: z.string().nullable(), lastPrompt: z.string().nullable(), ...arrangement,
+  model: z.string().optional(), firstPrompt: z.string().nullable(), lastPrompt: z.string().nullable(),
+  lastReply: z.string().optional(), ...arrangement,
 })
 export const sessionPageSchema = z.strictObject({
   sessions: z.array(groupedSessionSchema), nextCursor: z.string().nullable(),
@@ -103,7 +104,7 @@ export const listedSessionSchema = z.strictObject({
   _meta: z.strictObject({
     caudra: z.strictObject({
       model: z.string(), firstPrompt: z.string().nullable(), lastPrompt: z.string().nullable(),
-      pinned: z.boolean(), pinOrder: z.number().int().nullable(), archivedAt: z.string().nullable(),
+      lastReply: z.string().nullish(), pinned: z.boolean(), pinOrder: z.number().int().nullable(), archivedAt: z.string().nullable(),
     }),
   }),
 })

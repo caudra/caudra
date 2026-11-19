@@ -720,6 +720,7 @@ pub(crate) mod tests {
     const BLESS: &str = "CAUDRA_SERVE_BLESS";
     const FIXTURE_ID: &str = "ses_01k8zpx2scfn79y451pb1x9sfp";
     const FIXTURE_CWD: &str = "/work/project";
+    const FIXTURE_REPLY: &str = "The deploy keys are rotated.";
     const FIXTURE_TIME: i64 = 1_793_000_000;
     const FIXTURE_ARCHIVED_AT: u64 = 1_793_000_600;
     const ID_FIELD: &str = "id";
@@ -922,6 +923,7 @@ pub(crate) mod tests {
                 model: Some(MODEL.to_owned()),
                 first_prompt: Some(BEST.to_owned()),
                 last_prompt: Some(GOOD.to_owned()),
+                last_reply: Some(FIXTURE_REPLY.to_owned()),
                 arrangement: pinned_at(PIN_PLACE),
             }],
             next_cursor: None,

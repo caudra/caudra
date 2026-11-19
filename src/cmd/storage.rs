@@ -1141,7 +1141,7 @@ mod tests {
     const RECLAIMABLE_FIELD: &str = "snapshot_garbage_bytes";
     const BACKUPS_LINE: &str = "only database backups";
 
-    #[test_case(Some(SessionPreview { model: Some("anthropic/claude-opus-4-6".into()), first_prompt: Some("fix the build".into()), last_prompt: None }), json!(["anthropic/claude-opus-4-6", "fix the build", null]); "previewed")]
+    #[test_case(Some(SessionPreview { model: Some("anthropic/claude-opus-4-6".into()), first_prompt: Some("fix the build".into()), last_prompt: None, last_reply: None }), json!(["anthropic/claude-opus-4-6", "fix the build", null]); "previewed")]
     #[test_case(None, json!([null, null, null]); "not_previewed")]
     fn a_session_row_carries_its_preview_in_snake_case(
         preview: Option<SessionPreview>,

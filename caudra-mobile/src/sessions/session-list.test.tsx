@@ -1,27 +1,40 @@
 import { expect, jest, test } from "@jest/globals"
-import { act, render, screen } from "@testing-library/react-native"
+import { act, fireEvent, render, screen } from "@testing-library/react-native"
 
+import type { SessionStatus } from "@/events/stream"
 import type { ListedSession } from "@/sessions/api"
-import { StoreContext } from "@/store"
+import { BLOCKERS } from "@/sessions/triage"
+import { StoreContext, type AppState, type AppStore } from "@/store"
 import { savedCopyText } from "~/servers/saved-copy-note"
-import { SessionList } from "~/sessions/session-list"
+import { INBOX_EMPTY, SessionList, STATUS_STALE } from "~/sessions/session-list"
+import { SESSION_ARCHIVED } from "~/sessions/session-row"
 import { quietStore } from "~/test/quiet-store"
 
 const SAVED_AT = Date.UTC(2026, 10, 18, 9, 30)
 const SAVED: ListedSession = { id: "saved", cwd: "/repo", title: "Fix the flaky test", name: "saved" }
 const LIVE: ListedSession = { id: "live", cwd: "/repo", title: "Ship the release", name: "live" }
+const BLOCKED: ListedSession = { id: "blocked", cwd: "/repo", title: "Rotate the keys", name: "blocked", updatedAt: new Date(SAVED_AT).toISOString() }
+const DONE: ListedSession = { id: "done", cwd: "/repo", title: "Bump the version", name: "done", updatedAt: new Date(SAVED_AT + 60_000).toISOString(), lastReply: "The version is bumped." }
 const CONNECTION = { wake: async () => undefined }
 
 jest.mock("expo-router", () => ({ router: { push: jest.fn() } }))
 
-test("before the server lists its sessions, the list shows the saved copy and says so, until the server's own list replaces it", async () => {
-  const store = quietStore()
-  store.setState({ listed: null, savedCopy: { savedAt: SAVED_AT, listed: [SAVED], transcripts: [] } })
+function blocked(session: string): SessionStatus {
+  return { session, state: { blocked: "permission" }, subagents: [], more: 0, holder: "server" }
+}
+
+async function show(store: AppStore) {
   await render(
     <StoreContext value={store}>
       <SessionList connection={CONNECTION} />
     </StoreContext>
   )
+}
+
+test("before the server lists its sessions, the list shows the saved copy and says so, until the server's own list replaces it", async () => {
+  const store = quietStore()
+  store.setState({ listed: null, savedCopy: { savedAt: SAVED_AT, listed: [SAVED], transcripts: [] } })
+  await show(store)
 
   expect(screen.getByTestId("saved-copy")).toHaveTextContent(savedCopyText(SAVED_AT))
   expect(screen.getByTestId(`session-${SAVED.id}`)).toBeOnTheScreen()
@@ -33,12 +46,60 @@ test("before the server lists its sessions, the list shows the saved copy and sa
 })
 
 test("with no saved copy, the list waits for the server", async () => {
-  await render(
-    <StoreContext value={quietStore()}>
-      <SessionList connection={CONNECTION} />
-    </StoreContext>
-  )
+  await show(quietStore())
 
   expect(screen.queryByTestId("saved-copy")).toBeNull()
   expect(screen.queryByTestId("start-first-session")).toBeNull()
+})
+
+test("a home with a session waiting opens on Needs you, with what it waits for, and All lists the rest", async () => {
+  const store = quietStore()
+  store.setState({ listed: [BLOCKED, LIVE], statuses: { [BLOCKED.id]: blocked(BLOCKED.id) } })
+  await show(store)
+
+  expect(screen.getByTestId(`blocker-${BLOCKED.id}`)).toHaveTextContent(BLOCKERS.approval!, { exact: false })
+  expect(screen.queryByTestId(`session-${LIVE.id}`)).toBeNull()
+
+  await fireEvent.press(screen.getByTestId("filter-all"))
+  expect(screen.getByTestId(`session-${LIVE.id}`)).toBeOnTheScreen()
+})
+
+test("once nothing waits, Needs you says the inbox is empty", async () => {
+  const store = quietStore()
+  store.setState({ listed: [LIVE] })
+  await show(store)
+
+  await fireEvent.press(screen.getByTestId("filter-needs"))
+
+  expect(screen.getByTestId("inbox-empty")).toHaveTextContent(INBOX_EMPTY, { exact: false })
+})
+
+test("Finished since you looked lists what changed after the last look, with what it came to", async () => {
+  const store = quietStore()
+  store.setState({ listed: [BLOCKED, DONE], looked: { since: SAVED_AT - 60_000, at: { [BLOCKED.id]: SAVED_AT + 1 } } })
+  await show(store)
+
+  await fireEvent.press(screen.getByTestId("filter-finished"))
+
+  expect(screen.getByTestId(`session-${DONE.id}`)).toHaveTextContent(DONE.lastReply!, { exact: false })
+  expect(screen.queryByTestId(`session-${BLOCKED.id}`)).toBeNull()
+})
+
+test("archiving a row goes through the store's change, which offers the Undo", async () => {
+  const store = quietStore()
+  const changeSession = jest.fn<AppState["changeSession"]>(async () => undefined)
+  store.setState({ listed: [LIVE], changeSession })
+  await show(store)
+
+  await fireEvent(screen.getByTestId(`session-${LIVE.id}`), "accessibilityAction", { nativeEvent: { actionName: "archive" } })
+
+  expect(changeSession).toHaveBeenCalledWith(LIVE, { archived: true }, SESSION_ARCHIVED)
+})
+
+test("while the live status reconnects, the list says it may be out of date", async () => {
+  const store = quietStore()
+  store.setState({ listed: [LIVE], connection: "online", statusLive: false })
+  await show(store)
+
+  expect(screen.getByTestId("status-stale")).toHaveTextContent(STATUS_STALE)
 })
