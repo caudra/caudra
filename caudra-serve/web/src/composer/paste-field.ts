@@ -6,6 +6,12 @@ const COMPOSING_KEY_CODE = 229
 type ChipKey = Pick<KeyboardEvent, "key" | "keyCode" | "shiftKey" | "ctrlKey" | "altKey" | "metaKey" | "preventDefault">
 type ClipboardCopy = Pick<ClipboardEvent, "clipboardData" | "preventDefault">
 
+/** Whether an IME is composing with `event`'s key, which Safari reports only
+ * through its key code on the key that commits a composition. */
+export function composing(event: Pick<KeyboardEvent, "keyCode">, field: HTMLTextAreaElement): boolean {
+  return event.keyCode === COMPOSING_KEY_CODE || field.dataset.composing !== undefined
+}
+
 /** Replaces `start` to `end` of `field` with `text` as typing would, so the
  * browser's undo takes it back. Where the browser has no `execCommand`, or
  * refuses it, the text goes in through the element's own value setter, which
@@ -59,7 +65,7 @@ export function snapSelection(field: HTMLTextAreaElement, draft: Draft, directio
  * over a selection first widens it over the chips it cuts into. Keys an IME
  * is composing with are left alone. Answers whether the key was the chip's. */
 export function chipKey(event: ChipKey, field: HTMLTextAreaElement, draft: Draft, open: (chip: ChipRange) => void): boolean {
-  if (event.keyCode === COMPOSING_KEY_CODE || field.dataset.composing !== undefined) return false
+  if (composing(event, field)) return false
   const { selectionStart: caret, selectionEnd: end } = field
   if (caret !== end) {
     widenSelection(field, draft)

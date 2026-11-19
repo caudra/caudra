@@ -48,6 +48,7 @@ import {
 } from "@/composer/lanes"
 import { expandedText } from "@/composer/pastes"
 import { Highlights, useChipField, withChips } from "#web/composer/chip-field"
+import { composing } from "#web/composer/paste-field"
 import { PlanChoiceDialog } from "#web/composer/plan-choice"
 import { QueueTray, type TrayHandle } from "#web/composer/queue-tray"
 import { SendButton, SendHints } from "#web/composer/send-button"
@@ -352,7 +353,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.nativeEvent.isComposing) return
+    if (event.nativeEvent.isComposing || composing(event.nativeEvent, event.currentTarget)) return
     if (chips.onKeyDown(event)) return
     if (trigger && event.key === "Escape") {
       event.preventDefault()

@@ -93,6 +93,14 @@ test("Enter on the chip the caret starts opens the editor and sends nothing", as
   expect(agent.requests(PROMPT)).toEqual([])
 })
 
+test("Enter that commits an IME composition sends nothing", async () => {
+  const [input, store] = await composer({ text: BEFORE, attachments: [] })
+
+  key(input, "Enter", { keyCode: COMPOSING_KEY_CODE })
+
+  expect(draftOf(store).text).toBe(BEFORE)
+})
+
 test.each([
   ["Backspace after", "Backspace", BEFORE.length + LABEL.length],
   ["Delete before", "Delete", BEFORE.length]
