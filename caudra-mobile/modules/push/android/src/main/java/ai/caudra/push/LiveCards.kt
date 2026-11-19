@@ -156,12 +156,12 @@ internal object LiveCards {
     val text = cardText(snapshot, countsOnly)
     val open = PushNotifications.openIntent(context, snapshot.url, instance)
     val public = NotificationCompat.Builder(context, CHANNEL)
-      .setSmallIcon(android.R.drawable.sym_action_chat)
+      .caudraIcon(context)
       .setContentTitle(text.publicTitle)
       .setContentText(text.publicText)
       .build()
     val builder = NotificationCompat.Builder(context, CHANNEL)
-      .setSmallIcon(android.R.drawable.sym_action_chat)
+      .caudraIcon(context)
       .setContentTitle(text.title)
       .setContentText(text.text)
       .setSubText(text.subText)
@@ -184,7 +184,7 @@ internal object LiveCards {
 
   private fun progressStyle(context: Context, todos: LiveTodos?): NotificationCompat.ProgressStyle {
     val style = NotificationCompat.ProgressStyle()
-      .setProgressTrackerIcon(IconCompat.createWithResource(context, android.R.drawable.sym_action_chat))
+      .setProgressTrackerIcon(IconCompat.createWithResource(context, R.drawable.ic_progress_caudra))
     val spec = todos?.let(::progressSpec)?.takeIf { it.segments.isNotEmpty() } ?: return style.setProgressIndeterminate(true)
     return style
       .setProgressSegments(spec.segments.map { NotificationCompat.ProgressStyle.Segment(it.length).setColor(SEGMENT_COLORS.getValue(it.status)) })

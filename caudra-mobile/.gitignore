@@ -12,6 +12,7 @@ expo-env.d.ts
 # Native
 .kotlin/
 modules/*/android/build/
+modules/push/android/src/main/res/
 *.orig.*
 *.jks
 *.p8

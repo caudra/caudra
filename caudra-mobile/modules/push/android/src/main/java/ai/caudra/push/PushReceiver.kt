@@ -156,6 +156,10 @@ internal fun delivery(payload: JSONObject, foreground: Boolean): Delivery = when
 private fun inForeground(): Boolean =
   RunningAppProcessInfo().also(ActivityManager::getMyMemoryState).importance == RunningAppProcessInfo.IMPORTANCE_FOREGROUND
 
+/** Caudra's status bar glyph and accent, which `plugins/with-notification-icon.js` writes from the favicon at prebuild. */
+internal fun NotificationCompat.Builder.caudraIcon(context: Context): NotificationCompat.Builder =
+  setSmallIcon(R.drawable.ic_stat_caudra).setColor(ContextCompat.getColor(context, R.color.caudra_accent))
+
 internal object PushNotifications {
   fun test(context: Context, instance: String) {
     notify(context, JSONObject().put("id", TEST_ID).put("title", TEST_TITLE).put("body", TEST_BODY).put("url", "/settings"), instance)
@@ -189,7 +193,7 @@ internal object PushNotifications {
     val detail = runCatching { alertDetail(payload) }.getOrElse { AlertDetail(body) }
     val open = openIntent(context, path, instance)
     val notification = NotificationCompat.Builder(context, CHANNEL)
-      .setSmallIcon(android.R.drawable.sym_action_chat)
+      .caudraIcon(context)
       .setContentTitle(title)
       .setContentText(body)
       .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -197,7 +201,7 @@ internal object PushNotifications {
       .setContentIntent(open)
       .setAutoCancel(true)
     notification.setPublicVersion(NotificationCompat.Builder(context, CHANNEL)
-      .setSmallIcon(android.R.drawable.sym_action_chat).setContentTitle(title).setContentText(body).build())
+      .caudraIcon(context).setContentTitle(title).setContentText(body).build())
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && detail.actions.isNotEmpty()
       && BiometricManager.from(context).canAuthenticate(DEVICE_CREDENTIAL) == BiometricManager.BIOMETRIC_SUCCESS && AnswerKeys.read(context, instance) != null) {
       notification.addExtras(bundleOf(EXTRA_REQUEST to detail.actions.first().request))
