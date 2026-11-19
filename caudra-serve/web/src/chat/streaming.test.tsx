@@ -27,6 +27,10 @@ const CASES = [
   "$$\nx\n\n= y\n$$\n\nDone.",
   "first\r\n\r\nsecond\r\n\r\nDone.",
 ]
+/** Enough paragraphs to pass a thought window's budget several times over. */
+const LONG_THOUGHT_PARAGRAPHS = 300
+/** How many paragraphs, at least, arrive between moves of the window's start. */
+const PARAGRAPHS_PER_MOVE = 10
 let root: Root | undefined
 afterEach(() => {
   if (root) act(() => root!.unmount())
@@ -130,7 +134,7 @@ describe("thinking summary", () => {
     }
     draw("# Inspecting cancellation\nEarlier reasoning.\nNewest reasoning.")
     act(() => host.querySelector<HTMLButtonElement>("button")!.click())
-    const window = host.querySelector<HTMLPreElement>("pre")!
+    const window = host.querySelector<HTMLElement>(`[role="group"][aria-label="${LIVE_REASONING}"]`)!
     act(() => window.dispatchEvent(new WheelEvent("wheel", { deltaY: -1, bubbles: true })))
     expect(pageWheels).toBe(1)
     act(() => window.focus())
@@ -146,6 +150,30 @@ describe("thinking summary", () => {
     expect(host.textContent).toContain(FOLLOWING)
     expect(host.querySelector(`[role="group"][aria-label="${LIVE_REASONING}"]`)).toBe(window)
     expect(host.querySelector('[data-testid="clock"]')).not.toBeNull()
+  })
+
+  test("a live window past its budget draws its earlier blocks again only when its start steps on", () => {
+    const host = document.createElement("div")
+    document.body.append(host)
+    root = createRoot(host)
+    const draw = (text: string) => {
+      const item: MessageItem = { type: "message", key: "thought", role: "thought", text }
+      act(() => root!.render(<TranscriptContext value={fixedTranscript(sessionOf([item]))}><ConversationRunning value><Thinking item={item} /></ConversationRunning></TranscriptContext>))
+    }
+    let text = ""
+    draw(text)
+    act(() => host.querySelector<HTMLButtonElement>("button.thought-line")!.click())
+    let first: string | null | undefined
+    let moves = 0
+    for (let step = 0; step < LONG_THOUGHT_PARAGRAPHS; step++) {
+      text += `Step ${step} of weighing the **plan** again.\n\n`
+      draw(text)
+      const now = host.querySelector(`[role="group"][aria-label="${LIVE_REASONING}"] .markdown > :first-child`)?.textContent
+      if (first !== undefined && now !== first) moves++
+      first = now
+    }
+    expect(moves).toBeGreaterThan(0)
+    expect(moves * PARAGRAPHS_PER_MOVE).toBeLessThan(LONG_THOUGHT_PARAGRAPHS)
   })
 })
 

@@ -133,9 +133,9 @@ export const DRAFT_REPLY = "The command written a part at a time ran."
 export const DRAFT_COMMAND = 'echo "alpha" && echo "beta gamma"'
 export const THINK_PROMPT = "Think it through before reading the fixture."
 export const THINK_REPLY = "The thought ended before this reply."
-/** More lines than an open thought's window shows, so it has an end to keep in view. */
+/** More paragraphs than an open thought's window shows, so it has an end to keep in view. */
 export const THINK_LINES = 40
-export const THINK_TEXT = Array.from({ length: THINK_LINES }, (_, line) => `Step ${line + 1} of weighing the fixture.`).join("\n")
+export const THINK_TEXT = Array.from({ length: THINK_LINES }, (_, line) => `Step ${line + 1} of weighing the fixture.`).join("\n\n")
 /** Where the model splits `DRAFT_COMMAND`'s arguments as it streams them: the
  * first two parts end on the `\` of an escaped quote, the fourth starts with one. */
 const DRAFT_CUTS = [18, 25, 35, 45]

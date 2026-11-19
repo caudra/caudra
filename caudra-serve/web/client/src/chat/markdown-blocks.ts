@@ -5,6 +5,9 @@ const AMBIGUOUS_LINE = /^(?:[-*+\d`~$\\]|$)/
 const DOCUMENT_SYNTAX = /\]:|\[\^|\]\s*\[/
 const INLINE_DEPTH = 16
 const LINKED_PROTOCOLS = new Set(["http:", "https:", "mailto:"])
+/** How many steps a tail's start takes across its budget. */
+const TAIL_STEPS = 4
+const LINK_DEFINITION = /^ {0,3}\[[^\]^][^\]]*\]:/
 
 /** `href` as a link target when it is an absolute http(s) or mailto URL. */
 export function linkable(href: unknown): string | null {
@@ -65,6 +68,50 @@ export function markdownBlocks(text: string): string[] {
   }
   blocks.push(text.slice(start))
   return blocks
+}
+
+/** The link definitions in `text` before `end`, outside fences, as a block of their own. */
+function definitionsBefore(text: string, end: number): string {
+  const definitions: string[] = []
+  let fence: string | null = null
+  for (const line of text.slice(0, end).split("\n")) {
+    if (fence === null && LINK_DEFINITION.test(line)) definitions.push(line)
+    fence = fenceAfter(fence, line)
+  }
+  return definitions.length === 0 ? "" : `${definitions.join("\n")}\n\n`
+}
+
+/** The newest whole blocks of `text` within `chars`. When the newest block
+ * alone is longer, it starts at a line in it instead, its fence opened again,
+ * or mid-line when that line is the last. The start moves only in steps of
+ * a quarter of `chars`, so between steps the blocks before the last keep
+ * their places and text. Link definitions before the start come along, since
+ * the blocks kept may use them. */
+export function markdownTail(text: string, chars: number): string {
+  const step = Math.ceil(chars / TAIL_STEPS)
+  const from = Math.ceil((text.length - chars) / step) * step
+  if (from <= 0) return text
+  const blocks = markdownBlocks(text)
+  let offset = 0
+  for (const block of blocks) {
+    if (offset >= from) return definitionsBefore(text, offset) + text.slice(offset)
+    offset += block.length
+  }
+  offset = text.length - blocks.at(-1)!.length
+  const lines = text.slice(offset).split("\n")
+  let fence: string | null = null
+  let opener = ""
+  for (const [index, line] of lines.entries()) {
+    if (offset >= from || index === lines.length - 1) {
+      const cut = Math.max(offset, from)
+      return definitionsBefore(text, cut) + (fence === null ? "" : `${opener}\n`) + text.slice(cut)
+    }
+    const after = fenceAfter(fence, line)
+    if (fence === null && after !== null) opener = line
+    fence = after
+    offset += line.length + 1
+  }
+  return text
 }
 
 /** Hold incomplete inline constructs rather than painting punctuation which
