@@ -44,6 +44,29 @@ test("the key row and the keyboard consume the same Control latch", async () => 
   expect(input.mock.calls).toEqual([["\x03", false], ["c", false], ["\x1b[1;5A", false], ["\x1bOA", false]])
 })
 
+test("Alt holds for one key, alone or with Control, and tells the host", () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const altHeld = mock()
+  const session = open({ input, altHeld })
+  session.press("Alt")
+  session.xterm.input("b", true)
+  session.xterm.input("b", true)
+  session.press("Alt")
+  session.press("Control")
+  session.xterm.input("c", true)
+  session.press("Alt")
+  session.press("Escape")
+  session.press("Alt")
+  session.press("PageUp")
+  expect(input.mock.calls).toEqual([["\x1bb", false], ["b", false], ["\x1b\x03", false], ["\x1b\x1b", false], ["\x1b[5;3~", false]])
+  expect(altHeld.mock.calls.slice(0, 2)).toEqual([[true], [false]])
+})
+
+test("the keyboard field asks for no suggestions or corrections", () => {
+  const field = open({}).xterm.textarea
+  expect(["autocomplete", "autocapitalize", "autocorrect", "spellcheck"].map((name) => field?.getAttribute(name))).toEqual(["off", "off", "off", "false"])
+})
+
 test("write passes terminal signals to the host before acknowledging drawn output", async () => {
   const title = mock()
   const clipboard = mock()

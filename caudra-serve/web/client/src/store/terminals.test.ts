@@ -128,6 +128,14 @@ test("a reload shows the chat when the terminal it showed is gone", async () => 
   expect(store.getState().center.tabs[tabOf(GONE)]).toBeUndefined()
 })
 
+test("refreshing the server's own terminals leaves a linked machine's terminals in place", async () => {
+  const { store, requests } = rig([terminal(SHOWN)])
+  store.getState().hearTerminals(NODE, [terminal(SHOWN)])
+  await store.getState().refreshTerminals(SELF_NODE)
+  expect(requests.at(-1)).toEqual({ method: "GET", path: TERMINALS_PATH, body: null })
+  expect(store.getState().terminals).toEqual([terminal(SHOWN), { ...terminal(SHOWN), node: NODE }])
+})
+
 test("closing the shown terminal deletes it and shows the chat", async () => {
   const { store, requests, storage, hear } = rig([terminal(SHOWN)])
   hear()

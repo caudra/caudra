@@ -8,7 +8,7 @@ import { getNonce } from "get-nonce"
 import type { TerminalSize } from "@/terminal/api"
 import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
 import { DEFAULT_PREDICT, type Grid, type PredictEvent, type PredictSetting, shown as predicted, startPredictor, step } from "@/terminal/predict"
-import { extraKeyBytes, withControl, type ExtraKey } from "#web/terminal/extra-keys"
+import { extraKeyBytes, withAlt, withControl, type KeyRowKey } from "#web/terminal/extra-keys"
 import { linkHandler, type OpenWindow } from "#web/terminal/links"
 import { measuredSize, renderService } from "#web/terminal/measure"
 import { attachOsc, PromptMarks, type TerminalSignals } from "#web/terminal/osc"
@@ -28,6 +28,8 @@ const IMAGE_STORAGE_MB = 16
 /** How often a terminal ages its predictions and reads the round trip. */
 const PREDICT_TICK_MS = 250
 const ALTERNATE_BUFFER = "alternate"
+/** Keeps a touch keyboard's suggestions and corrections out of what is typed. */
+const TEXTAREA_ATTRIBUTES = { autocomplete: "off", autocapitalize: "off", autocorrect: "off", spellcheck: "false" }
 
 interface SessionOptions {
   fontSize: number
@@ -43,6 +45,8 @@ export interface TerminalSessionHost extends Omit<TerminalSignals, "prompt" | "c
   resize: (size: TerminalSize) => void
   fontSizeSettled: (size: number) => void
   controlHeld: (held: boolean) => void
+  /** Only a key row with Alt says it. */
+  altHeld?: (held: boolean) => void
   clipboard: (text: string, source: "osc" | "selection") => void
   openUrl: OpenWindow
   openFile: (file: FileRef) => void
@@ -176,9 +180,16 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     control = held
     host.controlHeld(held)
   }
+  let alt = false
+  const setAlt = (held: boolean) => {
+    alt = held
+    host.altHeld?.(held)
+  }
   const typed = xterm.onData((data) => {
-    send(control ? withControl(data) : data, false)
+    const controlled = control ? withControl(data) : data
+    send(alt ? withAlt(controlled) : controlled, false)
     setControl(false)
+    setAlt(false)
   })
   const binary = xterm.onBinary((data) => send(data, true))
   const copied = xterm.onSelectionChange(() => {
@@ -231,7 +242,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     resize: setFontSize,
     resized: host.fontSizeSettled,
   })
-  xterm.textarea?.setAttribute("autocomplete", "off")
+  for (const [name, value] of Object.entries(TEXTAREA_ATTRIBUTES)) xterm.textarea?.setAttribute(name, value)
   return {
     xterm,
     write: (bytes: Uint8Array, done: () => void) => xterm.write(bytes, done),
@@ -241,6 +252,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       overlay.draw([])
       marks.dispose()
       setControl(false)
+      setAlt(false)
       xterm.reset()
     },
     setFontSize,
@@ -250,9 +262,10 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       const line = marks.next(xterm.buffer.active.viewportY, direction)
       if (line !== null) xterm.scrollToLine(line)
     },
-    press: (key: ExtraKey | "Control") => {
+    press: (key: KeyRowKey) => {
       if (key === "Control") setControl(!control)
-      else xterm.input(extraKeyBytes(key, { applicationCursor: xterm.modes.applicationCursorKeysMode, control }), true)
+      else if (key === "Alt") setAlt(!alt)
+      else xterm.input(extraKeyBytes(key, { applicationCursor: xterm.modes.applicationCursorKeysMode, control, alt }), true)
     },
     dispose: () => {
       generation++

@@ -1,7 +1,10 @@
 const ESC = "\x1b"
-/** The modifier parameter xterm sends for Ctrl in `CSI 1 ; 5 A`. */
-const CONTROL_PARAMETER = 5
-const ARROW_FINALS = { ArrowUp: "A", ArrowDown: "B", ArrowRight: "C", ArrowLeft: "D" } as const
+/** xterm's modifier parameter, as in `CSI 1 ; 5 A`: one, plus 2 for Alt and 4 for Ctrl. */
+const NO_MODIFIERS = 1
+const ALT_PARAMETER = 2
+const CONTROL_PARAMETER = 4
+const CURSOR_FINALS = { ArrowUp: "A", ArrowDown: "B", ArrowRight: "C", ArrowLeft: "D", Home: "H", End: "F" } as const
+const PAGE_NUMBERS = { PageUp: 5, PageDown: 6 } as const
 const LOWERCASE_A = 0x61
 const LOWERCASE_Z = 0x7a
 const CASE_BIT = 0x20
@@ -9,8 +12,10 @@ const CONTROL_FIRST = 0x40
 const CONTROL_LAST = 0x5f
 const CONTROL_MASK = 0x1f
 
-export type Arrow = keyof typeof ARROW_FINALS
-export type ExtraKey = "Escape" | "Tab" | Arrow
+export type ExtraKey = "Escape" | "Tab" | keyof typeof CURSOR_FINALS | keyof typeof PAGE_NUMBERS
+/** A key the row holds down until the next key. */
+export type Latch = "Control" | "Alt"
+export type KeyRowKey = ExtraKey | Latch
 
 export const SHOW_KEYBOARD = "Show keyboard"
 export const HIDE_KEYBOARD = "Hide keyboard"
@@ -26,16 +31,33 @@ export const KEY_ROW: { key: ExtraKey | "Control"; label: string; name: string }
   { key: "ArrowRight", label: "→", name: "Right arrow" }
 ]
 
-/** What a terminal's keyboard sends for `key`. Arrows follow DECCKM and
- * carry xterm's Ctrl parameter while Ctrl is held. */
+/** The app's row: the page's keys, Alt, and the keys that move by line and page. */
+export const APP_KEY_ROW: { key: KeyRowKey; label: string; name: string }[] = [
+  ...KEY_ROW.slice(0, 2),
+  { key: "Alt", label: "Alt", name: "Alt" },
+  ...KEY_ROW.slice(2),
+  { key: "Home", label: "Home", name: "Home" },
+  { key: "End", label: "End", name: "End" },
+  { key: "PageUp", label: "PgUp", name: "Page up" },
+  { key: "PageDown", label: "PgDn", name: "Page down" }
+]
+
+/** What a terminal's keyboard sends for `key`. Arrows, Home and End follow
+ * DECCKM, and those and the page keys carry xterm's modifier parameter while
+ * Ctrl or Alt is held. Escape and Tab leave the latches to the typed text. */
 export function extraKeyBytes(
   key: ExtraKey,
-  { applicationCursor, control }: { applicationCursor: boolean; control: boolean }
+  { applicationCursor, control, alt }: { applicationCursor: boolean; control: boolean; alt: boolean }
 ): string {
   if (key === "Escape") return ESC
   if (key === "Tab") return "\t"
-  const final = ARROW_FINALS[key]
-  if (control) return `${ESC}[1;${CONTROL_PARAMETER}${final}`
+  const modifiers = NO_MODIFIERS + (alt ? ALT_PARAMETER : 0) + (control ? CONTROL_PARAMETER : 0)
+  if (key === "PageUp" || key === "PageDown") {
+    const number = PAGE_NUMBERS[key]
+    return modifiers === NO_MODIFIERS ? `${ESC}[${number}~` : `${ESC}[${number};${modifiers}~`
+  }
+  const final = CURSOR_FINALS[key]
+  if (modifiers !== NO_MODIFIERS) return `${ESC}[1;${modifiers}${final}`
   return `${ESC}${applicationCursor ? "O" : "["}${final}`
 }
 
@@ -51,4 +73,11 @@ export function withControl(typed: string): string {
   return upper >= CONTROL_FIRST && upper <= CONTROL_LAST
     ? String.fromCharCode(upper & CONTROL_MASK)
     : typed
+}
+
+/** `typed` as Alt held with it would send it: one character after ESC, as
+ * xterm's meta key sends. Anything longer, a paste or a key's sequence,
+ * passes unchanged. */
+export function withAlt(typed: string): string {
+  return [...typed].length === 1 ? ESC + typed : typed
 }

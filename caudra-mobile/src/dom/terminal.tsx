@@ -5,18 +5,25 @@ import { DomPage } from "~/dom/page"
 import "@xterm/xterm/css/xterm.css"
 
 import { useDOMImperativeHandle, type DOMImperativeFactory, type DOMProps } from "expo/dom"
+import { KeyboardIcon, KeyboardOffIcon } from "lucide-react"
 import { useEffect, useRef, useState, type Ref } from "react"
 
 import { fromBase64 } from "@/lib/base64"
 import type { TerminalSize } from "@/terminal/api"
 import type { FileRef } from "@/terminal/file-links"
 import type { Progress } from "@/terminal/signals"
-import { KEY_ROW } from "#web/terminal/extra-keys"
+import { PASTE } from "#web/terminal/clipboard"
+import { APP_KEY_ROW, HIDE_KEYBOARD, SHOW_KEYBOARD, type Latch } from "#web/terminal/extra-keys"
 import type { TerminalNotification } from "#web/terminal/osc"
 import { openTerminalSession, type TerminalSession } from "#web/terminal/session"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", "Droid Sans Mono", monospace'
-const CONTROL = "Control"
+const KEY_CLASS = "min-h-11 min-w-11 shrink-0 px-3 font-mono text-xs hover:bg-accent aria-pressed:bg-accent aria-pressed:text-accent-foreground"
+const SCROLL_KEPT = { preventScroll: true }
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+}
 
 export interface TerminalHandle extends DOMImperativeFactory {
   /** Draws output number `write` of the stream, base64 encoded, and calls `onDrawn(write)` once drawn.
@@ -24,8 +31,12 @@ export interface TerminalHandle extends DOMImperativeFactory {
   write: (write: unknown, output: unknown) => void
   /** Clears the screen and its scrollback, before a new stream replays the terminal. */
   reset: () => void
+  /** The screen drew all the output the shell sent for input up to `seq`. */
   echoed: (seq: unknown) => void
+  /** The link's smoothed round trip in milliseconds, or null before it measured one. */
   setRtt: (srtt: unknown) => void
+  /** Pastes `text` as the keyboard would, bracketed when the program asked for it. */
+  paste: (text: unknown) => void
 }
 
 /**
@@ -49,6 +60,8 @@ export default function TerminalDom({
   onDrawn: (write: number) => Promise<void>
   /** A pinch settled on a new font size. */
   onFontSize: (size: number) => Promise<void>
+  /** The Paste key: the app reads its clipboard and hands the text to `paste`. */
+  onPaste: () => Promise<void>
   onTitle?: (title: string) => Promise<void>
   onCwd?: (path: string) => Promise<void>
   onNotify?: (notification: TerminalNotification) => Promise<void>
@@ -65,23 +78,28 @@ export default function TerminalDom({
   const latestFontSize = useRef(fontSize)
   const callbacks = useRef(props)
   callbacks.current = props
-  const [controlHeld, setControlHeld] = useState(false)
+  const [held, setHeld] = useState<Record<Latch, boolean>>({ Control: false, Alt: false })
+  const [typing, setTyping] = useState(false)
+  const hold = (latch: Latch, down: boolean) => setHeld((latches) => (latches[latch] === down ? latches : { ...latches, [latch]: down }))
 
   useDOMImperativeHandle(
     ref,
     () => ({
       write: (write, output) => {
-        if (typeof write === "number" && typeof output === "string") terminal.current?.write(fromBase64(output), () => void callbacks.current.onDrawn(write))
+        if (isCount(write) && typeof output === "string") terminal.current?.write(fromBase64(output), () => void callbacks.current.onDrawn(write))
       },
       reset: () => {
         rtt.current = null
         terminal.current?.reset()
       },
       echoed: (seq) => {
-        if (typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0) terminal.current?.echoed(seq)
+        if (isCount(seq)) terminal.current?.echoed(seq)
       },
       setRtt: (srtt) => {
         if (srtt === null || (typeof srtt === "number" && Number.isFinite(srtt) && srtt >= 0)) rtt.current = srtt
+      },
+      paste: (text) => {
+        if (typeof text === "string" && text !== "") terminal.current?.xterm.paste(text)
       },
     }),
     []
@@ -95,7 +113,8 @@ export default function TerminalDom({
       rtt: () => rtt.current,
       resize: (size) => void callbacks.current.onResize(size),
       fontSizeSettled: (size) => void callbacks.current.onFontSize(size),
-      controlHeld: setControlHeld,
+      controlHeld: (down) => hold("Control", down),
+      altHeld: (down) => hold("Alt", down),
       title: (title) => void callbacks.current.onTitle?.(title),
       cwd: (path) => void callbacks.current.onCwd?.(path),
       notify: (notification) => void callbacks.current.onNotify?.(notification),
@@ -106,8 +125,13 @@ export default function TerminalDom({
       openFile: (file) => void callbacks.current.onOpenFile?.(file),
     })
     terminal.current = session
+    const typed = () => setTyping(element.contains(document.activeElement))
+    element.addEventListener("focusin", typed)
+    element.addEventListener("focusout", typed)
     void callbacks.current.onReady()
     return () => {
+      element.removeEventListener("focusin", typed)
+      element.removeEventListener("focusout", typed)
       terminal.current = null
       session.dispose()
     }
@@ -118,25 +142,39 @@ export default function TerminalDom({
     terminal.current?.setFontSize(fontSize)
   }, [fontSize])
 
+  const field = () => terminal.current?.xterm.textarea
   return (
     <DomPage dark={dark}>
       <div className="relative min-h-0 flex-1 touch-none overflow-hidden bg-black" data-testid="terminal-screen">
         <div ref={host} className="absolute inset-1" />
       </div>
       <div role="group" aria-label="Terminal keys" className="flex shrink-0 overflow-x-auto border-t bg-background">
-        {KEY_ROW.map(({ key, label, name }) => (
+        {APP_KEY_ROW.map(({ key, label, name }) => (
           <button
             key={key}
             type="button"
             aria-label={name}
-            aria-pressed={key === CONTROL ? controlHeld : undefined}
-            className="min-h-11 min-w-11 shrink-0 px-3 font-mono text-xs hover:bg-accent aria-pressed:bg-accent aria-pressed:text-accent-foreground"
+            aria-pressed={key === "Control" || key === "Alt" ? held[key] : undefined}
+            className={KEY_CLASS}
             onPointerDown={(event) => event.preventDefault()}
             onClick={() => terminal.current?.press(key)}
           >
             {label}
           </button>
         ))}
+        <button type="button" className={KEY_CLASS} onPointerDown={(event) => event.preventDefault()} onClick={() => void callbacks.current.onPaste()}>
+          {PASTE}
+        </button>
+        <button
+          type="button"
+          aria-label={typing ? HIDE_KEYBOARD : SHOW_KEYBOARD}
+          data-testid="terminal-keyboard"
+          className="sticky right-0 ml-auto flex min-h-11 min-w-11 shrink-0 items-center justify-center bg-background px-3 hover:bg-accent [&_svg]:size-4"
+          onPointerDown={(event) => event.preventDefault()}
+          onClick={() => (typing ? field()?.blur() : field()?.focus(SCROLL_KEPT))}
+        >
+          {typing ? <KeyboardOffIcon /> : <KeyboardIcon />}
+        </button>
       </div>
     </DomPage>
   )
