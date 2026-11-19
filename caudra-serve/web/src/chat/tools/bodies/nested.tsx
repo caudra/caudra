@@ -10,7 +10,8 @@ import { copyValue } from "@/chat/tools/model"
 import { Entries, kindOf, Text, type OutputKind } from "#web/chat/tools/bodies/kit"
 import { FallbackBody, OutputBody } from "#web/chat/tools/bodies/output"
 import { ToolHeader } from "#web/chat/tools/header"
-import { DecisionDetails } from "#web/chat/tools/decisions"
+import { DecisionAnswerBody } from "#web/chat/tools/bodies/decision-answer"
+import type { DecisionAnswer } from "@/chat/tools/decision-answers"
 import { clockOf, exitLabel, foundNothing, isFailure, outputProblem, PROBLEM_LABELS, provenanceParts, rowName, STATE_LABELS, toolDetails, verbFor, type HeaderParts, type LeftBehind, type Tone } from "@/chat/tools/model"
 import { Nest } from "#web/chat/tools/nesting"
 import { useOpen } from "#web/chat/tools/pins"
@@ -41,6 +42,8 @@ export interface NestedCall {
   provenance?: Exclude<Provenance, "ordinary">
   revised?: boolean
   abandoned?: LeftBehind
+  /** A snippet's `decide()` or `rerank()` answer, drawn in place of its output. */
+  answer?: DecisionAnswer
 }
 
 function toneOf(execution: Execution, warned: boolean): Tone {
@@ -90,9 +93,8 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
       {open && (
         <Nest>
           <div className="tool-body">
-            <DecisionDetails decisions={call.decisions} />
             {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
-            {output ? <OutputBody output={output} depth={depth + 1} scope={scope} input={call.input} /> : call.output !== undefined && <FallbackBody value={call.output} />}
+            {call.answer ? <DecisionAnswerBody answer={call.answer} /> : output ? <OutputBody output={output} depth={depth + 1} scope={scope} input={call.input} /> : call.output !== undefined && <FallbackBody value={call.output} />}
             {call.error && <Text text={call.error} />}
             <ProvenanceNote call={call} />
           </div>

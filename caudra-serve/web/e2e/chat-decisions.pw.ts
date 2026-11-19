@@ -40,13 +40,21 @@ test("decisions stay on the folded call and its prompt across a reload", async (
     await expect(details).toHaveAttribute("data-slot", phone ? "sheet-content" : "popover-content")
     if (phone) await expect(details).toHaveAttribute("data-side", "bottom")
     const verdict = details.getByRole("list", { name: "Decision details" })
-    await expect(verdict).toContainText("shadow · content_screening")
-    await expect(verdict).toContainText("Screening: flagged")
+    await expect(verdict).toContainText("content_screening")
+    await expect(verdict.locator(".decision-tag")).toHaveText(["shadow", "screening flagged"])
+    await expect(verdict.locator(".decision-line")).toContainText(["injection"])
     await expect(card).toHaveAttribute("data-open", "false")
     await page.keyboard.press("Escape")
     await expect(details).toBeHidden()
     await expect(toolChip).toBeFocused()
     await expect(card).toHaveAttribute("data-open", "false")
+    if (!phone) {
+      await page.mouse.move(0, 0)
+      await toolChip.hover()
+      await expect(details).toBeVisible()
+      await page.mouse.move(0, 0)
+      await expect(details).toBeHidden()
+    }
 
     await page.reload()
     await expect(promptChip).toBeVisible()

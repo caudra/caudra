@@ -2,6 +2,7 @@ import { useMemo } from "react"
 
 import type { CodeCall } from "@/acp/structured"
 import { CodeBlock } from "#web/chat/code-block"
+import { answerSummary, decisionAnswer } from "@/chat/tools/decision-answers"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
 import { Caption, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { NestedCalls, type NestedCall } from "#web/chat/tools/bodies/nested"
@@ -46,10 +47,11 @@ function sourceOf(input: unknown): string {
 }
 
 function hostCall(call: CodeCall): NestedCall {
+  const answer = call.status === "success" ? decisionAnswer(call) : null
   return {
     tool: call.hosted?.tool ?? `${call.server}.${call.tool}`,
     execution: EXECUTIONS[call.status],
-    target: call.title ?? call.called_as ?? `${call.server}.${call.tool}`,
+    target: answer ? answerSummary(answer) : (call.title ?? call.called_as ?? `${call.server}.${call.tool}`),
     qualifier: call.status === "refused" ? REFUSED : undefined,
     annotation: call.hosted?.annotation,
     durationMs: call.duration_ms,
@@ -57,7 +59,8 @@ function hostCall(call: CodeCall): NestedCall {
     output: call.hosted?.output ?? (call.output && { Mcp: call.output }),
     input: call.input,
     error: call.error ?? call.failure,
-    opened: call.hosted?.effect === "mutating",
+    opened: answer !== null || call.hosted?.effect === "mutating",
+    ...(answer ? { answer } : {}),
   }
 }
 

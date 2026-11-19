@@ -15,7 +15,7 @@ import { Nest, useNestingDepth } from "#web/chat/tools/nesting"
 import { toolIcons } from "#web/chat/tools/icons"
 import { toolEntry } from "@/chat/tools/registry"
 import { headerDecisions } from "@/chat/decisions"
-import { DecisionChips, DecisionDetails } from "#web/chat/tools/decisions"
+import { DecisionChips } from "#web/chat/tools/decisions"
 import { formatCost } from "@/chat/turn/facts"
 import { transcriptKeys, type Turns } from "@/chat/turns"
 import type { Subagent, ToolCallState, ToolItem, Transcript } from "@/chat/types"
@@ -237,7 +237,6 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
       </>
     }>
       {subagent && <ChildFacts subagent={subagent} />}
-      {item && <DecisionDetails decisions={headerDecisions(item)} />}
       {subagent?.prompt && (
         <div className="delegation-brief">
           <Details title={BRIEF}>

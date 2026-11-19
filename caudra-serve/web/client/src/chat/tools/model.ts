@@ -4,7 +4,7 @@ import { TODO_TOOL, todoTarget } from "@/chat/todos/model"
 import { isOpen } from "@/chat/calls"
 import { formatElapsed } from "@/chat/clock"
 import type { CountFact, RowFacts } from "@/chat/count-facts"
-import { fallbackVerb, toolEntry, type Verbs } from "@/chat/tools/registry"
+import { fallbackVerb, runsCommand, toolEntry, type Verbs } from "@/chat/tools/registry"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 
 /** The kinds of call whose `filePath` argument names the one file they read or change. */
@@ -216,9 +216,10 @@ function previewTarget(call: ToolCallState): string | null {
 
 /** The command a call runs, else what the model has written of it so far. */
 export function shownCommand(call: Pick<ToolCallState, "rawInput" | "structured" | "toolName">): string | null {
+  const { structured } = call
+  if (!runsCommand(structured?.card?.family, call.toolName)) return null
   const command = commandOf(call.rawInput)
   if (command !== null) return command
-  const { structured } = call
   const preview = structured?.preview
   if (!preview || "deferred" in preview || toolEntry(structured.card?.family, call.toolName).drafts !== "command") return null
   return preview.body
