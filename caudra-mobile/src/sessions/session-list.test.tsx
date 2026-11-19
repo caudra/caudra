@@ -15,6 +15,7 @@ const SAVED: ListedSession = { id: "saved", cwd: "/repo", title: "Fix the flaky 
 const LIVE: ListedSession = { id: "live", cwd: "/repo", title: "Ship the release", name: "live" }
 const BLOCKED: ListedSession = { id: "blocked", cwd: "/repo", title: "Rotate the keys", name: "blocked", updatedAt: new Date(SAVED_AT).toISOString() }
 const DONE: ListedSession = { id: "done", cwd: "/repo", title: "Bump the version", name: "done", updatedAt: new Date(SAVED_AT + 60_000).toISOString(), lastReply: "The version is bumped." }
+const OTHER: ListedSession = { id: "other", cwd: "/elsewhere", title: "Tidy the docs", name: "other" }
 const CONNECTION = { wake: async () => undefined }
 
 jest.mock("expo-router", () => ({ router: { push: jest.fn() } }))
@@ -102,4 +103,16 @@ test("while the live status reconnects, the list says it may be out of date", as
   await show(store)
 
   expect(screen.getByTestId("status-stale")).toHaveTextContent(STATUS_STALE)
+})
+
+test("grouped by project, each project's heading stays at the top while its sessions scroll under it", async () => {
+  const store = quietStore()
+  store.setState({ listed: [LIVE, OTHER] })
+  await show(store)
+  expect(screen.queryAllByRole("header")).toHaveLength(0)
+
+  await fireEvent.press(screen.getByTestId("grouping"))
+
+  expect(screen.getAllByRole("header").map((header) => header.props.children)).toEqual(["repo", "elsewhere"])
+  expect(screen.getByTestId("sessions").props.stickyHeaderIndices).toHaveLength(2)
 })

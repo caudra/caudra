@@ -223,9 +223,13 @@ export function SessionList({ connection, serverName }: { connection: Pick<Serve
           keyExtractor={(row) => row.id}
           renderItem={({ item }) => <SessionRow session={item} />}
           renderSectionHeader={({ section }) =>
-            section.label === "" ? null : <Text className="bg-muted px-4 py-1 text-xs font-medium text-muted-foreground">{section.label}</Text>
+            section.label === "" ? null : (
+              <Text accessibilityRole="header" className="border-b border-border bg-muted px-4 py-1 text-xs font-medium text-muted-foreground">
+                {section.label}
+              </Text>
+            )
           }
-          stickySectionHeadersEnabled={false}
+          stickySectionHeadersEnabled
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} />}
           onEndReached={() => {
             if (filter === "all" || filter === "finished") void showMore()
