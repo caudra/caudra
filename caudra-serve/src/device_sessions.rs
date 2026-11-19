@@ -338,9 +338,7 @@ mod tests {
     }
 
     fn seen(server: &TestServer, token: &str) -> Value {
-        let reply = server.send(Method::GET, SEEN_PATH, |request| {
-            request.bearer_auth(token)
-        });
+        let reply = server.send(Method::GET, SEEN_PATH, |request| request.bearer_auth(token));
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         serde_json::from_str(&reply.body).unwrap()
     }
@@ -371,7 +369,10 @@ mod tests {
         assert!(before[SINCE_FIELD].as_i64().unwrap() > 0);
         assert_eq!(looked_at(&before, session), None);
         assert_eq!(looked_at(&after_the_browser, session), Some(on_the_browser));
-        assert_eq!(looked_at(&seen(&server, &browser), session), Some(on_the_phone));
+        assert_eq!(
+            looked_at(&seen(&server, &browser), session),
+            Some(on_the_phone)
+        );
         assert!(on_the_phone >= on_the_browser);
     }
 
@@ -446,7 +447,13 @@ mod tests {
         let sessions: Vec<SessionId> = (0..=MAX_SESSIONS).map(|_| SessionId::generate()).collect();
         for (offset, session) in (0_i64..).zip(&sessions) {
             marks
-                .look(device(DEVICE_ID), SELF_NODE.to_owned(), *session, wall(offset), |_| true)
+                .look(
+                    device(DEVICE_ID),
+                    SELF_NODE.to_owned(),
+                    *session,
+                    wall(offset),
+                    |_| true,
+                )
                 .unwrap();
         }
 
@@ -463,10 +470,22 @@ mod tests {
         let marks = DeviceSessions::load(dir.path());
         let session = SessionId::generate();
         marks
-            .look(device(DEVICE_ID), SELF_NODE.to_owned(), session, wall(0), |_| true)
+            .look(
+                device(DEVICE_ID),
+                SELF_NODE.to_owned(),
+                session,
+                wall(0),
+                |_| true,
+            )
             .unwrap();
         marks
-            .look(device(OTHER_DEVICE_ID), SELF_NODE.to_owned(), session, wall(1), |_| true)
+            .look(
+                device(OTHER_DEVICE_ID),
+                SELF_NODE.to_owned(),
+                session,
+                wall(1),
+                |_| true,
+            )
             .unwrap();
 
         let both = marks.seen(|_| true);

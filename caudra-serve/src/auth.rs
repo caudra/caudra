@@ -936,6 +936,7 @@ pub(crate) mod tests {
     use crate::addresses::ADDRESSES_PATH;
     use crate::connect::{CONNECT_DISABLE_PATH, CONNECT_PATH};
     use crate::device_proof::{CHALLENGE_PATH, PAIRING_PATH};
+    use crate::device_sessions::{LOOK_PATH, SEEN_PATH};
     use crate::devices::{DEVICE_PATH, DEVICES_PATH, SIGN_OUT_NOT_SAVED, SIGN_OUT_UNTIL_RESTART};
     use crate::docs::{DOCS_PATH, DOCS_SEARCH_PATH};
     use crate::events::EVENTS_PATH;
@@ -955,7 +956,6 @@ pub(crate) mod tests {
     use crate::projects::{
         self, PROJECT_PATH, PROJECT_WORKTREES_PATH, SESSION_PATH, WORKTREE_PATH,
     };
-    use crate::device_sessions::{LOOK_PATH, SEEN_PATH};
     use crate::push::{FOLLOW_PATH, FOLLOWS_PATH, SELF_PUSH_PATH, TEST_PUSH_PATH, VAPID_PATH};
     use crate::remote_media::{MEDIA_PATH, TICKETS_PATH};
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
