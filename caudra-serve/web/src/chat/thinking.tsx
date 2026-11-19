@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react"
 import { CITE_THINKING } from "#web/chat/cite-source"
 import type { MessageItem } from "@/chat/types"
 import { Clock } from "#web/chat/clock-leaf"
+import { brief } from "@/chat/budget"
 import { formatElapsed } from "@/chat/clock"
 import { FollowOutput } from "#web/chat/follow-output"
 import { useFollowingWindow } from "#web/chat/following-window"
@@ -12,6 +13,7 @@ import { markdownTail } from "@/chat/markdown-blocks"
 import { messageDetails } from "#web/chat/message-details"
 import { useRowDetailsKey } from "#web/chat/row-details"
 import { ChatRowMenu } from "#web/chat/row-menu"
+import { THOUGHT_TITLE } from "#web/chat/selection-markdown"
 import { keepFoldInSight, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
 import { useStreaming } from "@/chat/streaming"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
@@ -56,7 +58,7 @@ export function Thinking({ item }: { item: MessageItem }) {
     </>
   )
   return (
-    <section className={`thought ${STICKY_SCOPE}`} data-testid="thought" data-cite={CITE_THINKING} {...detailsKey.row}>
+    <section className={`thought ${STICKY_SCOPE}`} data-testid="thought" data-cite={CITE_THINKING} {...{ [THOUGHT_TITLE]: title === null ? undefined : brief(title) }} {...detailsKey.row}>
       <div className={`thought-header ${STICKY_HEADER}`}>
         {foldable ? (
           <button

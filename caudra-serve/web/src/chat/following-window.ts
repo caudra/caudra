@@ -23,6 +23,22 @@ function atEnd(node: HTMLElement): boolean {
   return node.scrollHeight - node.scrollTop - node.clientHeight <= AT_END_PX
 }
 
+/** For a box in a call's body that scrolls on its own: while `live`, each
+ * change of `content` keeps its end in view, unless the reader scrolled it
+ * back, until they scroll it to its end again. */
+export function useStickToEnd<T extends HTMLElement>(content: unknown, live: boolean) {
+  const ref = useRef<T>(null)
+  const following = useRef(true)
+  useLayoutEffect(() => {
+    const node = ref.current
+    if (live && following.current && node) node.scrollTop = node.scrollHeight
+  }, [content, live])
+  const onScroll = useCallback((event: UIEvent<T>) => {
+    following.current = atEnd(event.currentTarget)
+  }, [])
+  return { ref, onScroll }
+}
+
 interface FollowingWindow<T> {
   /** What the window shows: the live content, or what it held when the reader paused it. */
   shown: T

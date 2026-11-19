@@ -301,6 +301,8 @@ A picture copies as a Markdown image reference, such as `![plot](out/plot.png)`.
 
 The role prefix is part of the interface and never reaches the clipboard.
 
+The [web UI](/docs/serve/#chat) copies chat selections the same way.
+
 In WSL, every copy also asks the terminal to take the text with OSC 52, so it
 reaches the Windows clipboard even when WSLg does not pass it on. Orca needs
 Allow TUI Clipboard Writes (OSC 52) for this. Current Orca releases turn it on

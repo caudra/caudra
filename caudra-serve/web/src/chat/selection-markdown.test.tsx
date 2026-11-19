@@ -1,0 +1,151 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { act, type ReactNode } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { SECTION_BREAK } from "@/chat/copy-markdown"
+import { Markdown } from "#web/chat/markdown"
+import { copyAsMarkdown, MESSAGE_LIST, selectionMarkdown, THOUGHT_TITLE } from "#web/chat/selection-markdown"
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+const MIXED = "# Title with **bold**\n\nA paragraph with `code` and *italic*.\n\n- first item\n- second item\n\n```rust\nfn main() {}\n```\n\n| Name | Value |\n| --- | --- |\n| foo | 42 |\n\nTrailing text."
+const PROMPT = "Run **it**"
+const REPLY = "Done, see `out.txt`."
+const COMMAND = "ls -la"
+const THOUGHT = "Checking the plan"
+
+let root: Root | null = null
+
+async function mount(children: ReactNode): Promise<HTMLElement> {
+  const container = document.createElement("div")
+  document.body.append(container)
+  root = createRoot(container)
+  await act(async () => root!.render(<div {...{ [MESSAGE_LIST]: true }}>{children}</div>))
+  return container.firstElementChild as HTMLElement
+}
+
+function Row({ kind, index, children }: { kind: string; index: number; children: ReactNode }) {
+  return <div data-row-key={`row-${index}`} data-row-index={index} data-kind={kind}>{children}</div>
+}
+
+function Reply({ text, index = 0, kind = "reply" }: { text: string; index?: number; kind?: string }) {
+  return <Row kind={kind} index={index}><article><button type="button">⋮</button><Markdown text={text} /></article></Row>
+}
+
+/** The point `at` characters into the first text node in `root` holding `text`, from its start. */
+function pointIn(root: Element, text: string, at = 0): [Text, number] {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const index = (node as Text).data.indexOf(text)
+    if (index >= 0) return [node as Text, index + at]
+  }
+  throw new Error(`no text ${text}`)
+}
+
+function between(start: [Text, number], end: [Text, number]): Range {
+  const range = document.createRange()
+  range.setStart(...start)
+  range.setEnd(...end)
+  return range
+}
+
+function whole(root: Element): Range {
+  const range = document.createRange()
+  range.selectNodeContents(root)
+  return range
+}
+
+afterEach(() => {
+  act(() => root?.unmount())
+  root = null
+  document.getSelection()?.removeAllRanges()
+  document.body.replaceChildren()
+})
+
+describe("copying one reply", () => {
+  test.each<[string, string]>([
+    ["mixed_document", MIXED],
+    ["heading_hashes", "# Heading"],
+    ["emphasis_delimiters", "**bold** and _italic_"],
+    ["bullets", "- alpha\n- beta"],
+    ["code_fences", "```rust\nfn x() {}\n```"],
+    ["table_pipes", "| a | b |\n| --- | --- |\n| 1 | 2 |"],
+    ["inline_code_backticks", "Use `cargo test` now."],
+    ["display_math", "$$\nE = mc^2\n$$"],
+    ["currency_is_not_math", "It costs $5 and $10 total."],
+    ["two_code_blocks_and_prose", "Before.\n\n```sh\nls\n```\n\nBetween.\n\n````text\n```\n````\n\nAfter."],
+  ])("selecting all of %s copies its source", async (_name, text) => {
+    const list = await mount(<Reply text={text} />)
+    expect(selectionMarkdown(whole(list), list)).toBe(text)
+  })
+
+  test("a sweep that stops inside a word keeps the emphasis before it", async () => {
+    const list = await mount(<Reply text="Some **bold** words" />)
+    expect(selectionMarkdown(between(pointIn(list, "Some"), pointIn(list, "words", 2)), list)).toBe("Some **bold** wo")
+  })
+
+  test("a sweep that starts inside emphasis keeps its opening", async () => {
+    const list = await mount(<Reply text="Some **bold** words" />)
+    expect(selectionMarkdown(between(pointIn(list, "bold"), pointIn(list, "words", 5)), list)).toBe("**bold** words")
+  })
+
+  test("a sweep from a list item's text keeps its marker", async () => {
+    const list = await mount(<Reply text={"- alpha\n- beta"} />)
+    expect(selectionMarkdown(between(pointIn(list, "beta"), pointIn(list, "beta", 4)), list)).toBe("- beta")
+  })
+
+  test.each<[string, string, string]>([
+    ["a code block", "ls", "Intro.\n\n```sh\nls\n```"],
+    ["a table", "42", "Intro.\n\n| Name | Value |\n| --- | --- |\n| foo | 42 |"],
+  ])("a sweep that ends inside %s copies all of it", async (_name, inside, expected) => {
+    const list = await mount(<Reply text={`${expected}\n\nAfter.`} />)
+    expect(selectionMarkdown(between(pointIn(list, "Intro"), pointIn(list, inside, 1)), list)).toBe(expected)
+  })
+
+  test("a sweep inside one code block is left to the browser", async () => {
+    const list = await mount(<Reply text={"```sh\nls -la\n```"} />)
+    expect(selectionMarkdown(between(pointIn(list, "ls"), pointIn(list, "ls", 2)), list)).toBeNull()
+  })
+})
+
+describe("copying several rows", () => {
+  test("each row is a section under its heading, collapsed rows only their line", async () => {
+    const list = await mount(
+      <>
+        <Reply kind="prompt" index={0} text={PROMPT} />
+        <Row kind="thinking" index={1}>
+          <section className="thought" {...{ [THOUGHT_TITLE]: THOUGHT }}>
+            <div className="thought-header"><button type="button" className="thought-line" aria-expanded={false}><span className="thought-title">Thought: {THOUGHT}</span><span className="thought-time">· 3s</span></button></div>
+          </section>
+        </Row>
+        <Row kind="tool" index={2}>
+          <section className="tool" data-tool="shell" data-status="succeeded" data-open="true">
+            <div className="tool-header"><button type="button" className="tool-toggle" aria-expanded><span className="tool-verb">Ran</span><span className="tool-target">{COMMAND}</span></button><button type="button">⋮</button></div>
+            <div className="tool-body"><pre>total 0</pre></div>
+          </section>
+        </Row>
+        <Reply index={3} text={REPLY} />
+      </>
+    )
+    expect(selectionMarkdown(whole(list), list)).toBe(
+      [
+        `## User\n\n${PROMPT}`,
+        `## Thinking: ${THOUGHT}\n\n_View: collapsed | Duration: 3s_`,
+        `## Tool: \`shell\`\n\n_Status: success | View: open_\n\nRan ${COMMAND}\n\n\`\`\`\`text\n\`\`\`text\ntotal 0\n\`\`\`\n\`\`\`\``,
+        `## Assistant\n\n${REPLY}`,
+      ].join(SECTION_BREAK)
+    )
+  })
+
+  test("a copy fills the clipboard with the Markdown and keeps the HTML", async () => {
+    const list = await mount(<><Reply kind="prompt" index={0} text={PROMPT} /><Reply index={1} text={REPLY} /></>)
+    document.getSelection()!.removeAllRanges()
+    document.getSelection()!.addRange(whole(list))
+    const data = new DataTransfer()
+    const event = new ClipboardEvent("copy", { bubbles: true, cancelable: true, clipboardData: data })
+    copyAsMarkdown(event, list)
+    expect(event.defaultPrevented).toBe(true)
+    expect(data.getData("text/plain")).toBe(`## User\n\n${PROMPT}${SECTION_BREAK}## Assistant\n\n${REPLY}`)
+    expect(data.getData("text/html")).toMatch(/<strong[^>]*>it<\/strong>/)
+  })
+})

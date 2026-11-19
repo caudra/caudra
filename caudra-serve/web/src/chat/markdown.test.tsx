@@ -15,6 +15,7 @@ import type { Role } from "@/chat/types"
 const RECORDING = new URL("./fixtures/second-tab.jsonl", import.meta.url)
 const FENCE_LINE = /^\s*```/m
 const MARKUP_SLACK = 4 * 1024
+const SOURCE_SPANS = / data-source-(?:start|end|atomic)="[^"]*"/g
 const HUGE_BYTES = 8 * 1024 * 1024
 const REPLY = [
   "Here is **bold** text.",
@@ -61,13 +62,16 @@ async function asDocument(text: string): Promise<string> {
   return new Response(prelude).text()
 }
 
+/** Markup without the source spans every element drawn from Markdown carries. */
+const withoutSources = (markup: string) => markup.replace(SOURCE_SPANS, "")
+
 const said = (role: Role, text: string) =>
-  renderToStaticMarkup(<MessageList transcript={sourceOf([{ type: "message", key: "m", role, text }])} />)
+  withoutSources(renderToStaticMarkup(<MessageList transcript={sourceOf([{ type: "message", key: "m", role, text }])} />))
 
 /** The rendered markup of each agent reply in `texts`, rendered together. */
 function replies(texts: string[]): string[] {
   const items = texts.map((text, index) => ({ type: "message" as const, key: `m${index}`, role: "agent" as const, text }))
-  return renderToStaticMarkup(<MessageList transcript={sourceOf(items)} />).split('data-testid="agent-message"').slice(1)
+  return withoutSources(renderToStaticMarkup(<MessageList transcript={sourceOf(items)} />)).split('data-testid="agent-message"').slice(1)
 }
 
 /** The ids the footnote reference and the footnote of `markup` carry. */
@@ -149,7 +153,7 @@ describe("Markdown from the agent", () => {
 
     expect(markup).not.toContain("<img")
     expect(markup).toContain('aria-label="Open image: the chart"')
-    expect(markup).toMatch(/<p[^>]*>See <span[^>]*><button/)
+    expect(markup).toMatch(/<p[^>]*>See (?:<span[^>]*>)+<button/)
   })
 
   test("a prompt renders markdown with the same safety rules as a reply", () => {

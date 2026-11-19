@@ -18,6 +18,7 @@ import { ReviewCard } from "#web/chat/review-card"
 import { messageDetails } from "#web/chat/message-details"
 import { useRowDetailsKey } from "#web/chat/row-details"
 import { ChatRowMenu } from "#web/chat/row-menu"
+import { COPY_SKIP } from "#web/chat/selection-markdown"
 import { Thinking } from "#web/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
 import { BoundedText } from "#web/chat/show-more"
@@ -193,7 +194,7 @@ function BackgroundTaskRow({ task }: { task: TaskReport }) {
       </>
     }>
       {task.command && <CodeBlock text={task.command} language={COMMAND_LANGUAGE} />}
-      {task.output && <BoundedText text={task.output} className="tool-tail" />}
+      {task.output && <BoundedText text={task.output} className="tool-tail" live={isOpen(execution)} />}
       <Facts
         facts={[
           task.command ? task.taskId : undefined,
@@ -203,7 +204,7 @@ function BackgroundTaskRow({ task }: { task: TaskReport }) {
         ]}
       />
       <ChildControls id={task.taskId} kind="task" active={isOpen(execution)} />
-      <div className="delegation-actions">
+      <div className="delegation-actions" {...{ [COPY_SKIP]: true }}>
         <TaskLink taskId={task.taskId} className={COMPACT_LINK} />
       </div>
     </ChildFrame>

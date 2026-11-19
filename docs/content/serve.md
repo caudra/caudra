@@ -374,6 +374,10 @@ Every prompt, reply, reasoning row, and tool card has a `⋮` menu. Its header s
 
 Prompt menus offer **Copy**, **Cite in composer**, **Edit**, and **Retry** on the last prompt where the session supports it. **Fork before this prompt** opens a new session with the earlier conversation and leaves the original unchanged. Replies, reasoning, and completed tool calls offer **Fork here** where the session supports it. **Revert…** opens a dialog to restore the conversation, files, or both. A prompt reverts to before that prompt. Other rows keep the conversation through that row. A file revert first prepares a preview without changing anything. Select **Revert** again to apply it. Where the session supports undo, the result offers **Undo**, and **Undo the last revert** stays in row menus and Controls while it is available. Rows inside a subagent offer facts, copy, and review actions. Tool menus also copy input or output and open available files, full output, or subagents.
 
+Copying selected chat text gives its Markdown, as the TUI does. Inside one row, you get that row's Markdown source. Across rows, each row gets a section under a heading such as `## User` or ``## Tool: `shell` ``. A selection inside one code block copies the code as shown. **Cite in composer** quotes the same Markdown. See [Copying](/docs/markdown/#copying).
+
+While a tool card's output grows, its scroll box follows the end. Scroll up to stop following, and scroll back to the bottom to follow again.
+
 **Review passages** in a row menu lets you select source lines, collect notes across rows, and insert them into the composer as one collapsed paste. See [Review in the web UI](/docs/review/#in-the-web-ui).
 
 What the decision engine decided shows as `◆` chips on tool cards, batch rows, and the message or notice a turn's decision belongs to, as [Decision rows in the transcript](/docs/permissions/#decision-rows-in-the-transcript) describes. Click or tap them for the details.

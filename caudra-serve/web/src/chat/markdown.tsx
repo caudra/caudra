@@ -29,6 +29,8 @@ import { mathDelimiters, remarkMathGuards } from "@/chat/math-syntax"
 import { linkable, markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
 import { Streaming } from "@/chat/streaming"
 import { More } from "#web/chat/show-more"
+import { holdMarkdownSource, MARKDOWN_SOURCE } from "#web/chat/selection-markdown"
+import { rehypeSourceSpans, SOURCE_START, sourceAttributes } from "@/chat/source-spans"
 import { rehypeTaskStates } from "#web/chat/task-states"
 import { cn } from "#web/lib/utils"
 import { useMediaCwd, useMediaTarget } from "#web/media/context"
@@ -50,7 +52,19 @@ const Diagram = lazy(() => import("#web/chat/mermaid"))
 const MathText = lazy(() => import("#web/chat/math"))
 const HtmlMarkdown = lazy(() => import("#web/chat/html-markdown"))
 
-function Pre({ children }: { children?: ReactNode }) {
+/** `children`, drawn for `node` by a component of ours, in a box that carries
+ * where `node` came from in the source, when it has a place there. */
+function Sourced({ node, block = false, children }: { node: ExtraProps["node"]; block?: boolean; children: ReactNode }) {
+  const source = sourceAttributes(node?.properties)
+  if (source[SOURCE_START] === undefined) return children
+  return block ? <div {...source}>{children}</div> : <span {...source}>{children}</span>
+}
+
+function Pre({ node, children }: { node?: ExtraProps["node"]; children?: ReactNode }) {
+  return <Sourced node={node} block><FencedBlock>{children}</FencedBlock></Sourced>
+}
+
+function FencedBlock({ children }: { children?: ReactNode }) {
   const streaming = useContext(Streaming)
   const child = Children.toArray(children)[0]
   if (!isValidElement<{ className?: string; children?: ReactNode }>(child)) return <pre>{children}</pre>
@@ -164,33 +178,34 @@ export const COMPONENTS: Components = {
       )
     }
     const target = linkable(href)
-    return target === null ? <span>{children}</span> : <Link href={target}>{children}</Link>
+    return target === null ? <span {...sourceAttributes(node?.properties)}>{children}</span> : <Sourced node={node}><Link href={target}>{children}</Link></Sourced>
   },
-  img: ({ src, alt }) => <MarkdownImage src={src} alt={alt} />,
+  img: ({ src, alt, node }) => <Sourced node={node}><MarkdownImage src={src} alt={alt} /></Sourced>,
   picture: ({ children }) => <>{children}</>,
   source: () => null,
   pre: Pre,
   code: InlineCode,
   input: ({ node: _node, ...props }) => <TaskBox {...props} />,
-  table: ({ children }) => (
-    <div className="overflow-x-auto">
+  table: ({ children, node }) => (
+    <div className="overflow-x-auto" {...sourceAttributes(node?.properties)}>
       <table>{children}</table>
     </div>
   ),
 }
 
-function InlineCode({ children, className }: { children?: ReactNode; className?: string }) {
+function InlineCode({ children, className, node }: { children?: ReactNode; className?: string; node?: ExtraProps["node"] }) {
   const streaming = useContext(Streaming)
   return className?.includes("math-inline")
-    ? <Suspense fallback={streaming ? null : <code>{children}</code>}><MathText text={String(children)} /></Suspense>
-    : <code className={className}>{children}</code>
+    ? <Sourced node={node}><Suspense fallback={streaming ? null : <code>{children}</code>}><MathText text={String(children)} /></Suspense></Sourced>
+    : <code className={className} {...sourceAttributes(node?.properties)}>{children}</code>
 }
 
 type Density = "compact" | "document"
 
-const Block = memo(function Block({ text, ids, skipHtml }: { text: string; ids: Options["remarkRehypeOptions"]; skipHtml?: boolean }) {
+/** One block of agent text, `base` characters into the whole it is part of. */
+const Block = memo(function Block({ text, base = 0, ids, skipHtml }: { text: string; base?: number; ids: Options["remarkRehypeOptions"]; skipHtml?: boolean }) {
   const extraPlugins = useContext(MarkdownPlugins)
-  const plugins = useMemo(() => [rehypeTaskStates, ...extraPlugins], [extraPlugins])
+  const plugins = useMemo<NonNullable<Options["rehypePlugins"]>>(() => [rehypeTaskStates, ...extraPlugins, [rehypeSourceSpans, { base }]], [extraPlugins, base])
   return (
     <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={plugins} remarkRehypeOptions={ids} components={COMPONENTS} skipHtml={skipHtml}>
       {text}
@@ -209,6 +224,16 @@ export function MarkdownDocument({ text }: { text: string }) {
       </ReactMarkdown>
     </div>
   )
+}
+
+/** Where each of `blocks` starts in the text they split. */
+function blockBases(blocks: readonly string[]): number[] {
+  let base = 0
+  return blocks.map((block) => {
+    const start = base
+    base += block.length
+    return start
+  })
 }
 
 /** `value` as it was at most `wait` ms ago: each change shows once `wait`
@@ -272,8 +297,12 @@ export function Markdown({
     () => (html ? [shown] : wholeDocument(whole) ? [whole] : markdownBlocks(shown)),
     [html, whole, shown]
   )
+  const bases = useMemo(() => blockBases(blocks), [blocks])
   const follow = useContext(FollowOutput)
   const host = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (!html) holdMarkdownSource(host.current!, blocks.join(""))
+  }, [html, blocks])
   useLayoutEffect(follow, [follow, blocks])
   useEffect(() => {
     const observer = new ResizeObserver(follow)
@@ -282,13 +311,13 @@ export function Markdown({
   }, [follow])
   return (
     <div className="markdown-frame flex flex-col">
-      <Streaming value={streaming}><div ref={host} className={cn("markdown relative min-w-0 break-words", className)} data-density={density} data-streaming={streaming || undefined}>
+      <Streaming value={streaming}><div ref={host} className={cn("markdown relative min-w-0 break-words", className)} data-density={density} data-streaming={streaming || undefined} {...{ [MARKDOWN_SOURCE]: html ? undefined : true }}>
         {html ? (
           <Suspense fallback={<Block text={shown} ids={ids} skipHtml />}>
             <HtmlMarkdown text={onTaskToggle ? clipped : shown} prefix={ids.clobberPrefix} onTaskToggle={onTaskToggle} />
           </Suspense>
         ) : (
-          blocks.map((block, index) => <Block key={index} text={block} ids={ids} />)
+          blocks.map((block, index) => <Block key={index} text={block} base={bases[index]} ids={ids} />)
         )}
       </div></Streaming>
       <More hidden={hidden} uncounted={uncounted} onMore={() => setPages(pages + 1)} />
