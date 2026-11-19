@@ -454,7 +454,7 @@ mod peer_tests {
                 })
                 .expect(PEER_TOOL_RESULT);
             assert!(!done.is_error, "{}", done.output.as_text());
-            let ToolOutput::Peers(PeerOutput::Sessions { sessions }) = &done.output else {
+            let ToolOutput::Peers(PeerOutput::Sessions { sessions, .. }) = &done.output else {
                 panic!("{PEER_TOOL_RESULT}");
             };
             assert_eq!(sessions.len(), 1);

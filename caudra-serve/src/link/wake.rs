@@ -166,6 +166,16 @@ impl WakeHost for AgentWaker {
             .spawn(wake(links, Arc::clone(&self.own), asked));
         Box::pin(async move { woken.await.unwrap_or_else(|_| deferred(HUB_STOPPED)) })
     }
+
+    fn reaches(&self, node: &str) -> bool {
+        self.links.upgrade().is_some_and(|links| {
+            node == node_id(links.acceptor.identity())
+                || links
+                    .linked()
+                    .get(node)
+                    .is_some_and(|linked| linked.serving().next().is_some())
+        })
+    }
 }
 
 /// What the router asked to wake, as it read the registry.

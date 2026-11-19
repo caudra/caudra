@@ -3366,6 +3366,7 @@ mod tests {
                     commission: Box::new(commission()),
                     receipt: None,
                     notes: Vec::new(),
+                    alias: None,
                 },
                 Self::CommissionList => PeerOutput::Commissions {
                     commissions: vec![commission()],

@@ -109,7 +109,7 @@ Example: `const { sessions } = await messaging.sessions()`, then `await messagin
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Returns `{ sessions }`: each live session's `target`, `title`, `cwd`, `busy`, `blocked`, `inbound` policy, and the `topics`, `broadcasts` and `groups` it takes.",
+            page: "Returns `{ sessions, asleep }`: each live session's `target`, `title`, `cwd`, `busy`, `blocked`, `inbound` policy, and the `topics`, `broadcasts` and `groups` it takes; then, when there are any, each persistent agent with no live session: its `target`, `machine`, `cwd`, whether it is `wakeable`, and a `note`. Mail to an agent that is asleep queues at the hub, which wakes it when it is `wakeable`.",
         },
         MemberDoc {
             name: SEND,

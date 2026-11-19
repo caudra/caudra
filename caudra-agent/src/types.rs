@@ -47,6 +47,7 @@ use crate::decisions::{DecisionNote, PendingDecision};
 use crate::mcp::kind::McpServerKind;
 use crate::mcp::output::McpOutput;
 use crate::peers::commission::INTERRUPT_DOWNGRADED;
+use crate::peers::mail::RegisteredAgent;
 use crate::peers::{
     AssignedWork, PeerHistoryPage, PeerSummary, PublishReceipt, STATUS_HELD, STATUS_QUEUED,
     STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, SendReceipt, TopicActivity,
@@ -134,6 +135,14 @@ const ENTRY_NOUN: &str = "entry";
 const ENTRIES_NOUN: &str = "entries";
 const TOOL_OUTPUT_LOADED: &str = "loaded";
 const PEER_SESSION_NOUN: &str = "session";
+const PEER_ASLEEP_ONE: &str = "agent asleep";
+const PEER_ASLEEP_MANY: &str = "agents asleep";
+const PEER_ASLEEP_FIELD: &str = "asleep";
+const PEER_ASLEEP_STATE: &str = "asleep";
+const PEER_WAKES_NOTE: &str = "Mail to it queues at the hub and wakes it";
+const PEER_NAMED_FIELD: &str = "requester_name";
+const PEER_NAMED_LABEL: &str = "This session now answers to ";
+const PEER_NAMED_NOTE: &str = "This session held no messaging name, so the hub gave it this one. The outcome and reports reach it there";
 const GUIDANCE_FROM_REQUESTER: &str = "guidance from the requester";
 const GUIDANCE_FROM_OWNER: &str = "guidance from the owner";
 const INTERRUPT_LABEL: &str = " (interrupt)";
@@ -1402,8 +1411,12 @@ fn headed(heading: String, mut rows: Vec<String>) -> Vec<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PeerOutput {
+    /// The live sessions, then the persistent agents no session holds,
+    /// whose mail the hub queues.
     Sessions {
         sessions: Vec<PeerSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        asleep: Vec<RegisteredAgent>,
     },
     Sent {
         target: String,
@@ -1434,6 +1447,9 @@ pub enum PeerOutput {
         receipt: Option<SendReceipt>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notes: Vec<CommissionNote>,
+        /// The messaging name the hub gave this session for its request.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
     },
     /// The commissions this session's agent requested or was given.
     Commissions {
@@ -1460,7 +1476,14 @@ impl PeerOutput {
 
     pub fn annotation(&self) -> String {
         match self {
-            Self::Sessions { sessions } => counted(sessions.len(), PEER_SESSION_NOUN),
+            Self::Sessions { sessions, asleep } if asleep.is_empty() => {
+                counted(sessions.len(), PEER_SESSION_NOUN)
+            }
+            Self::Sessions { sessions, asleep } => format!(
+                "{}{CARD_ANNOTATION_SEPARATOR}{}",
+                counted(sessions.len(), PEER_SESSION_NOUN),
+                tally(asleep.len(), PEER_ASLEEP_ONE, PEER_ASLEEP_MANY)
+            ),
             Self::Topics { topics } => counted(topics.len(), PEER_TOPIC_NOUN),
             Self::Work { work } => counted(work.len(), PEER_ASSIGNMENT_NOUN),
             Self::Reported { work } => work_state_label(&work.state).into(),
@@ -1501,8 +1524,10 @@ impl PeerOutput {
 
     pub fn as_display_text(&self) -> String {
         match self {
-            Self::Sessions { sessions } if sessions.is_empty() => PEER_SESSIONS_EMPTY.into(),
-            Self::Sessions { sessions } => sessions
+            Self::Sessions { sessions, asleep } if sessions.is_empty() && asleep.is_empty() => {
+                PEER_SESSIONS_EMPTY.into()
+            }
+            Self::Sessions { sessions, asleep } => sessions
                 .iter()
                 .map(|peer| {
                     let state = if peer.blocked {
@@ -1535,6 +1560,7 @@ impl PeerOutput {
                     }
                     text
                 })
+                .chain(asleep.iter().map(asleep_display))
                 .collect::<Vec<_>>()
                 .join("\n\n"),
             Self::Sent { target, receipt } => {
@@ -1617,8 +1643,15 @@ impl PeerOutput {
                 commission,
                 receipt,
                 notes,
+                alias,
             } => {
                 let mut text = commission_display(commission);
+                if let Some(alias) = alias {
+                    text.push_str(&format!(
+                        "\n{PEER_NAMED_LABEL}{}",
+                        handle_address(alias).escape_debug()
+                    ));
+                }
                 if let Some(receipt) = receipt {
                     let guidance = notes.iter().any(|note| {
                         note.kind == NoteKind::Guidance && note.message_id == receipt.message_id
@@ -1725,9 +1758,16 @@ impl PeerOutput {
     /// What the model reads, and what a `code` snippet's `messaging` call receives.
     pub fn model_value(&self) -> Value {
         match self {
-            Self::Sessions { sessions } => json!({
-                "sessions": sessions.iter().map(addressed).collect::<Vec<_>>(),
-            }),
+            Self::Sessions { sessions, asleep } => {
+                let mut value = json!({
+                    "sessions": sessions.iter().map(addressed).collect::<Vec<_>>(),
+                });
+                if !asleep.is_empty() {
+                    value[PEER_ASLEEP_FIELD] =
+                        json!(asleep.iter().map(asleep_view).collect::<Vec<_>>());
+                }
+                value
+            }
             Self::Sent { target, receipt } => json!({
                 "target": target,
                 "status": receipt.status,
@@ -1781,6 +1821,7 @@ impl PeerOutput {
                 commission,
                 receipt,
                 notes,
+                alias,
             } => {
                 let mut value = json!({
                     "notice": PEER_COMMISSION_NOTICE,
@@ -1790,6 +1831,12 @@ impl PeerOutput {
                 if !notes.is_empty() {
                     value[PEER_NOTES_FIELD] = json!(notes);
                 }
+                if let Some(alias) = alias {
+                    value[PEER_NAMED_FIELD] = json!({
+                        "target": handle_address(alias),
+                        "note": PEER_NAMED_NOTE,
+                    });
+                }
                 value
             }
             Self::Commissions { commissions } => json!({
@@ -1798,6 +1845,34 @@ impl PeerOutput {
             }),
         }
     }
+}
+
+/// An agent asleep as the model reads it: the target that reaches it and
+/// whether mail to it wakes it.
+fn asleep_view(agent: &RegisteredAgent) -> Value {
+    json!({
+        "target": handle_address(&agent.alias),
+        "state": PEER_ASLEEP_STATE,
+        "wakeable": agent.wakeable,
+        "machine": agent.node,
+        "cwd": agent.cwd,
+        "note": agent.reason.as_deref().unwrap_or(PEER_WAKES_NOTE),
+    })
+}
+
+/// An agent asleep as a person reads it, with every field escaped.
+fn asleep_display(agent: &RegisteredAgent) -> String {
+    format!(
+        "{} · {PEER_ASLEEP_STATE} · {}\nMachine: {}\nWorkspace: {}",
+        handle_address(&agent.alias).escape_debug(),
+        agent
+            .reason
+            .as_deref()
+            .unwrap_or(PEER_WAKES_NOTE)
+            .escape_debug(),
+        agent.node.escape_debug(),
+        agent.cwd.escape_debug(),
+    )
 }
 
 /// A commission as an agent reads it, without what only the hub routes by.
@@ -2846,7 +2921,9 @@ impl ToolOutput {
             Self::Index(IndexOutput::Directory { listing, .. }) => listing.is_empty(),
             Self::Shell(output) => output.stdout.is_empty() && output.stderr.is_empty(),
             Self::Memory(output) => output.is_empty(),
-            Self::Peers(PeerOutput::Sessions { sessions }) => sessions.is_empty(),
+            Self::Peers(PeerOutput::Sessions { sessions, asleep }) => {
+                sessions.is_empty() && asleep.is_empty()
+            }
             Self::Peers(PeerOutput::Topics { topics }) => topics.is_empty(),
             Self::Peers(PeerOutput::Work { work }) => work.is_empty(),
             Self::Peers(PeerOutput::Commissions { commissions }) => commissions.is_empty(),
@@ -5449,6 +5526,7 @@ mod tests {
             sessions: (0..count)
                 .map(|_| peer_summary(Some(PEER_HANDLE)))
                 .collect(),
+            asleep: Vec::new(),
         })
     }
 
@@ -5521,6 +5599,7 @@ mod tests {
         let target = peer_summary(handle).target;
         let sessions = PeerOutput::Sessions {
             sessions: vec![peer_summary(handle)],
+            asleep: Vec::new(),
         };
         let publication = PeerOutput::Published {
             receipt: PublishReceipt {
@@ -5556,7 +5635,7 @@ mod tests {
             "blocked": false,
             "inbound": "auto",
         }]}});
-        let ToolOutput::Peers(PeerOutput::Sessions { sessions }) =
+        let ToolOutput::Peers(PeerOutput::Sessions { sessions, .. }) =
             serde_json::from_value(stored).unwrap()
         else {
             panic!("expected stored peer sessions");
@@ -5774,7 +5853,7 @@ mod tests {
     #[test_case(peer_publication(&[PEER_QUEUED, PEER_UNKNOWN], 1); "publication")]
     #[test_case(peer_topics(2); "topic_directory")]
     #[test_case(peer_history(1, 2, Some(PEER_CURSOR)); "history_page")]
-    #[test_case(ToolOutput::Peers(PeerOutput::Commission { commission: Box::new(peer_commission(PEER_HOSTILE)), receipt: Some(SendReceipt { status: PEER_QUEUED.into(), message_id: PEER_HOSTILE.into(), reason: None }), notes: Vec::new() }); "requested_commission")]
+    #[test_case(ToolOutput::Peers(PeerOutput::Commission { commission: Box::new(peer_commission(PEER_HOSTILE)), receipt: Some(SendReceipt { status: PEER_QUEUED.into(), message_id: PEER_HOSTILE.into(), reason: None }), notes: Vec::new(), alias: None }); "requested_commission")]
     #[test_case(ToolOutput::Peers(PeerOutput::Commissions { commissions: vec![peer_commission(PEER_HOSTILE)] }); "commission_list")]
     fn peer_output_survives_storage_with_both_projections(output: ToolOutput) {
         let stored = serde_json::to_string(&output).unwrap();
@@ -5838,6 +5917,7 @@ mod tests {
             commission: Box::new(commission),
             receipt: None,
             notes: vec![note],
+            alias: None,
         };
         assert_eq!(output.annotation(), label);
         assert_eq!(
@@ -5885,6 +5965,15 @@ mod tests {
                     groups: vec![PEER_HOSTILE.into()],
                 })
                 .into(),
+            asleep: vec![RegisteredAgent {
+                alias: PEER_HANDLE.into(),
+                agent: AgentId::generate(),
+                node: PEER_HOSTILE.into(),
+                cwd: PEER_HOSTILE.into(),
+                live: false,
+                wakeable: false,
+                reason: Some(PEER_HOSTILE.into()),
+            }],
         }
     }
 
@@ -5946,11 +6035,12 @@ mod tests {
     }
 
     #[test_case(hostile_sessions(), "/sessions/0/target"; "session_fields")]
+    #[test_case(hostile_sessions(), "/asleep/0/machine"; "asleep_agent_fields")]
     #[test_case(hostile_receipt(), "/target"; "receipt_fields")]
     #[test_case(hostile_publication(), "/recipients/0/target"; "publication_fields")]
     #[test_case(hostile_topics(), "/topics/0/topic"; "topic_fields")]
     #[test_case(hostile_history(), "/messages/0/text"; "history_fields")]
-    #[test_case(PeerOutput::Commission { commission: Box::new(peer_commission(PEER_HOSTILE)), receipt: None, notes: Vec::new() }, "/commission/result"; "commission_fields")]
+    #[test_case(PeerOutput::Commission { commission: Box::new(peer_commission(PEER_HOSTILE)), receipt: None, notes: Vec::new(), alias: None }, "/commission/result"; "commission_fields")]
     #[test_case(PeerOutput::Commissions { commissions: vec![peer_commission(PEER_HOSTILE)] }, "/commissions/0/evidence/0"; "commission_list_fields")]
     fn peer_display_escapes_untrusted_fields_without_changing_model_values(
         output: PeerOutput,
@@ -5964,7 +6054,7 @@ mod tests {
         assert_eq!(model.pointer(target), Some(&json!(PEER_HOSTILE)));
     }
 
-    #[test_case(PeerOutput::Commission { commission: Box::new(peer_commission(PEER_HOSTILE)), receipt: None, notes: Vec::new() }, "/commission"; "one_commission")]
+    #[test_case(PeerOutput::Commission { commission: Box::new(peer_commission(PEER_HOSTILE)), receipt: None, notes: Vec::new(), alias: None }, "/commission"; "one_commission")]
     #[test_case(PeerOutput::Commissions { commissions: vec![peer_commission(PEER_HOSTILE)] }, "/commissions/0"; "commission_list")]
     fn a_commission_reads_without_what_the_hub_routes_by(output: PeerOutput, pointer: &str) {
         let value = output.model_value();

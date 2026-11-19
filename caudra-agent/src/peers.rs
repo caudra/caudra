@@ -47,7 +47,9 @@ use history::MessageHistory;
 pub use history::history_retention;
 use ledger::{ChannelRead, HistoryAnswer, HistoryNote, HistoryRead, Ledger, picked};
 pub use mail::SenderNode;
-use mail::{MailFrame, MailLink, MailSettlement, SettlementOutcome, TurnSpend};
+use mail::{
+    Directory, MailFrame, MailLink, MailSettlement, RegisteredAgent, SettlementOutcome, TurnSpend,
+};
 pub use observe::{
     FinishedCommission, MessageKey, MessageObserver, ObservedMessage, ObservedSender, SendFailure,
     SendFailureKind, SendOrigin, StoredDelivery, WorkCursor, WorkPause, WorkReported,
@@ -97,6 +99,7 @@ mod screening;
 mod screening_tests;
 pub mod script;
 mod settlement;
+pub mod setup;
 mod spend;
 pub mod topics;
 mod work;
@@ -2217,8 +2220,9 @@ impl PeerHost {
             lock(&self.0.reserved).insert(session, claim);
             return Ok(());
         }
-        let holder = self.0.discover().await.ok().and_then(|peers| {
-            peers
+        let holder = self.0.discover().await.ok().and_then(|directory| {
+            directory
+                .peers
                 .into_iter()
                 .find(|peer| peer.handle.as_deref() == Some(handle))
         });
@@ -2512,6 +2516,16 @@ impl PeerSession {
         Ok(())
     }
 
+    /// Answers to `handle`, which the hub granted this session, in place of
+    /// the name it claimed, until the session registers again.
+    pub(super) fn answer_to(&self, handle: &str) -> Result<(), String> {
+        let handle = parse_handle(handle)?;
+        if lock(&self.0.state).claimed_handle().as_deref() == Some(handle.as_str()) {
+            return Ok(());
+        }
+        self.hold(HandleClaim { handle })
+    }
+
     /// The messaging name this registration answers to, which may differ
     /// from the stored one in [`Self::controls`].
     pub fn handle(&self) -> Option<String> {
@@ -2588,17 +2602,35 @@ impl PeerSession {
     }
 
     pub async fn list(&self) -> Result<Vec<PeerInfo>, String> {
+        self.directory().await.map(|directory| directory.peers)
+    }
+
+    /// The hub's directory without this session.
+    async fn directory(&self) -> Result<Directory, String> {
         lock(&self.0.state).ensure_open()?;
-        let peers = self.0.host.discover().await?;
+        let mut directory = self.0.host.discover().await?;
         lock(&self.0.state).ensure_open()?;
-        Ok(peers
-            .into_iter()
-            .filter(|peer| peer.target != self.0.route.target())
-            .collect())
+        directory
+            .peers
+            .retain(|peer| peer.target != self.0.route.target());
+        if let Some(agent) = self.0.agent {
+            directory.asleep.retain(|asleep| asleep.agent != agent);
+        }
+        Ok(directory)
     }
 
     pub async fn list_named(&self) -> Result<Vec<PeerSummary>, String> {
         self.list_named_without(&HashSet::new()).await
+    }
+
+    /// The live sessions as [`Self::list_named`] lists them, then the
+    /// persistent agents no session holds now, whose mail the hub queues.
+    pub async fn list_with_asleep(
+        &self,
+    ) -> Result<(Vec<PeerSummary>, Vec<RegisteredAgent>), String> {
+        let directory = self.directory().await?;
+        let sessions = self.named(directory.peers, &HashSet::new())?;
+        Ok((sessions, directory.asleep))
     }
 
     /// [`Self::list_named`] without the sessions in `hidden`. A handle another session
@@ -2607,7 +2639,15 @@ impl PeerSession {
         &self,
         hidden: &HashSet<SessionId>,
     ) -> Result<Vec<PeerSummary>, String> {
-        let mut peers = self.list().await?;
+        let peers = self.list().await?;
+        self.named(peers, hidden)
+    }
+
+    fn named(
+        &self,
+        mut peers: Vec<PeerInfo>,
+        hidden: &HashSet<SessionId>,
+    ) -> Result<Vec<PeerSummary>, String> {
         forget_shared_handles(&mut peers);
         let mut state = lock(&self.0.state);
         state.ensure_open()?;
@@ -4700,8 +4740,9 @@ impl HostInner {
                 .any(|session| lock(&session.state).claimed_handle().as_deref() == Some(handle))
     }
 
-    /// The sessions that take messages, as the hub's directory lists them.
-    async fn discover(&self) -> Result<Vec<PeerInfo>, String> {
+    /// The sessions that take messages and the agents asleep, as the hub's
+    /// directory lists them.
+    async fn discover(&self) -> Result<Directory, String> {
         if !self.messaging {
             return Err(MESSAGING_OFF.into());
         }
@@ -4929,7 +4970,7 @@ mod tests {
         ALIAS_HELD, HOP_LIMIT, HubHistory, LOOPBACK_LABEL, LOOPBACK_NODE, MAIL_RETENTION,
         MailRouter, MemoryMailStore, RouterOptions,
     };
-    use super::mail::{MailFuture, MailLink};
+    use super::mail::{Directory, MailFuture, MailLink};
     use super::script::tests::{hosted, script, script_hub, script_publish, script_send};
     use super::{
         AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOCK_SKEW, CLOSED, DIRECT_PUBLICATION,
@@ -9369,8 +9410,8 @@ mod tests {
             &self.node
         }
 
-        fn directory(&self) -> MailFuture<'_, Result<Vec<PeerInfo>, String>> {
-            Box::pin(async { Ok(Vec::new()) })
+        fn directory(&self) -> MailFuture<'_, Result<Directory, String>> {
+            Box::pin(async { Ok(Directory::default()) })
         }
 
         fn send(&self, _target: String, delivery: Delivery) -> MailFuture<'_, SendReceipt> {

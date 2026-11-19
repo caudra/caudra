@@ -20,6 +20,31 @@ inbound = "auto"
 
 With `cross_session_messaging` on and `serve` off, a TUI starts without messaging and warns that it needs `serve = true`. A TUI started with `--name`, `--topic`, `--receive-broadcasts`, or `--group` does not start. A project, an inbound setting, or a saved session cannot enable the experiment. With the switch off, Caudra takes no messages and exposes no messaging tools or peer-triggered wakes. Messages already in a conversation stay readable in its transcript.
 
+## Check your setup
+
+Run `caudra message check` on each machine to see what messaging needs there. It runs with the switches off too, so it can tell you to turn them on. Each line starts with `ok`, `note`, `warning`, or `error`, and a line that fails says how to fix it. The command exits with a nonzero code when any line is an error.
+
+```text
+ok: Cross-session messaging is on
+ok: The serve switch is on
+ok: This machine's link carries mail
+ok: Hub: paired hub studio
+ok: Agent @release: wakes on mail
+warning: No decision engine is configured, so messages are delivered unscreened. Pick one with `caudra decisions use <name>`, or add one with `caudra auth login --decision`
+```
+
+It checks these, in order:
+
+- The `cross_session_messaging` and `serve` switches.
+- Whether `[link] services` carries `mail`.
+- The hub that holds this machine's mail, which is this machine's server or a paired hub, and whether it answers. With no hub, the check says how to start or pair one.
+- Whether the hub's owner paused mail.
+- This machine's [persistent agents](#persistent-agents), and whether mail wakes each one now.
+- The decision engine that [screens received messages](/docs/permissions/#screening-received-messages). With no engine, or with `content_screening` off, messages are delivered unscreened, and the check warns.
+- Push notifications, when the hub is this machine's server.
+
+The hub answers the same check, as it sees it, at [`GET /api/messaging/status`](#agents-and-the-inbox-over-http).
+
 ## The hub
 
 Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, headless sessions, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/#linked-processes-experimental) to the same hub. Messages travel over that link, so they need its `mail` service, which `[link] services` lists by default. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
@@ -109,16 +134,19 @@ Only the server or a `caudra node` on the pinned machine opens the conversation,
 - More than one process on the machine could open the conversation.
 - The agent is paused or disabled.
 
+Discovery, in `/peers` and for the agent, lists persistent agents with no live conversation after the live sessions, marked `asleep`. Mail to an agent that is asleep queues at the hub and wakes it. Each entry says whether mail wakes the agent now, and why not when it cannot, for example when the agent is paused or its machine is not linked. Discovery lists at most 128 entries, live sessions first.
+
 By default an agent wakes once at a time and at most 60 times an hour. Set other limits with `--max-concurrent` and `--per-hour`. An agent's conversation saves each message before the hub deletes its copy, and a message held for your approval stays held across a restart of the agent's process.
 
 `caudra agents retire` retires an agent for good. Its messaging name then refuses mail with `This messaging name was retired`, so mail meant for the old agent never reaches another one. To give the name to a new agent, run `caudra agents reclaim` with both agent ids. Senders must then address the new agent as `@name#agt_…`, with its id, and the hub still refuses a plain `@name`.
 
 ### Agents and the inbox over HTTP
 
-The hub serves its agents and its inbox under `/api`, with the same credential as the rest of the [API](/docs/serve/#api). A path that names an agent takes its id or its messaging name. Every route answers `503` with `{"reason": "mail_unavailable"}` while the hub has messaging off.
+The hub serves its agents and its inbox under `/api`, with the same credential as the rest of the [API](/docs/serve/#api). A path that names an agent takes its id or its messaging name. Every route but `GET /api/messaging/status` answers `503` with `{"reason": "mail_unavailable"}` while the hub has messaging off.
 
 | Route | What it does |
 |---|---|
+| `GET /api/messaging/status` | Returns the [setup check](#check-your-setup) as the hub sees it: `facts`, then `lines`, each with a `level` and a `text`, then `passed`. Its agents are those of every machine, each with `wakeable` and, when it cannot wake, a `reason`. Screening belongs to each session's own machine, so only `caudra message check` reports it |
 | `GET /api/agents` | Lists the agents that are not retired, each with its `agent`, `alias`, `revision`, and `conversation` |
 | `POST /api/agents` | Creates an agent from `{"alias", "node", "definition"}`. `alias` and `node` are optional |
 | `GET /api/agents/<agent>` | Returns one agent |
@@ -298,6 +326,8 @@ Each group counts as one of a publication's `max_fanout` destinations. A group h
 ## Commissions
 
 A commission asks another agent, by its messaging name, for a piece of work and tracks it until the work ends. Agents use the [`commission`](/docs/tools/#commission) tool. The hub records each commission and mails the request to the assignee's queue at the hub, so a request to an offline agent waits for it. `caudra commissions` lists and shows the hub's commissions, approves or rejects a request that waits for your approval, and sends the assignee your guidance.
+
+The outcome and reports go to the requester's messaging name. A session that holds none when it requests, such as one whose chosen name a session in another process holds, gets a name from the hub. The hub generates it from the session id, as it generates other names, and pins it to the session's machine. The tool's answer names it, and the session answers to it from then on. The hub forgets a generated name 30 days after its session was last seen, unless mail still waits for it.
 
 ### Reports and the outcome
 

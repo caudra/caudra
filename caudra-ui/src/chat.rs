@@ -2887,6 +2887,7 @@ mod tests {
 
     fn restored_discovery() -> PeerOutput {
         PeerOutput::Sessions {
+            asleep: Vec::new(),
             sessions: vec![PeerSummary {
                 target: PEER_TARGET.into(),
                 title: MAIN_NAME.into(),

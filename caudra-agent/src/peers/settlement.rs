@@ -435,7 +435,7 @@ mod tests {
 
     use super::{Settlements, delivered, settle_through};
     use crate::peers::mail::{
-        MailFuture, MailLink, MailSettlement, SettlementOutcome, SettlementToken,
+        Directory, MailFuture, MailLink, MailSettlement, SettlementOutcome, SettlementToken,
     };
     use crate::peers::{Delivery, PeerInfo, STATUS_QUEUED, SendReceipt, SenderNode, lock, wall_ms};
 
@@ -473,8 +473,8 @@ mod tests {
             &self.node
         }
 
-        fn directory(&self) -> MailFuture<'_, Result<Vec<PeerInfo>, String>> {
-            Box::pin(async { Ok(Vec::new()) })
+        fn directory(&self) -> MailFuture<'_, Result<Directory, String>> {
+            Box::pin(async { Ok(Directory::default()) })
         }
 
         fn send(&self, _target: String, delivery: Delivery) -> MailFuture<'_, SendReceipt> {

@@ -46,7 +46,7 @@ Labels are partial evidence, not a complete evaluation dataset. Tool-search actu
 
 ## caudra message
 
-Send and read [cross-session messages](/docs/messaging/#messages-from-scripts) from scripts without starting an agent. This experimental command needs `experimental.cross_session_messaging`:
+Send and read [cross-session messages](/docs/messaging/#messages-from-scripts) from scripts without starting an agent. This experimental command needs `experimental.cross_session_messaging`, except for [`check`](#check-the-setup):
 
 ```bash
 caudra message publish --topic ci.failures "Build 1042 failed"
@@ -144,6 +144,14 @@ caudra message tokens revoke mtk_01m74j70wseejvse8rx38arjz7
 | `--json` | Print each token as one JSON object. With `create`, the object holds the secret and any signing key |
 
 `create` prints the secret, and with `--signed` the signing key, only this once, and warns on stderr to store them. The hub keeps only a hash of the secret, so a lost secret means a new token. A token's message reaches the recipient from `<LABEL> (webhook)`, with no reply target.
+
+### Check the setup
+
+`caudra message check` checks what messaging needs on this machine and prints one line for each check, starting with `ok`, `note`, `warning`, or `error`. A line that fails says how to fix it. It exits 1 when any line is an error, else 0. Unlike the other subcommands, it runs with `experimental.cross_session_messaging` off. [Check your setup](/docs/messaging/#check-your-setup) lists what it checks:
+
+```bash
+caudra message check
+```
 
 ## caudra agents
 

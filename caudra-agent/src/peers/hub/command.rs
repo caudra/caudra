@@ -269,6 +269,9 @@ impl<S: MailStore> MailRouter<S> {
             MailCommand::CancelWork { work } => {
                 self.managed(move |log| log.cancel_work(&work, now)).await?
             }
+            MailCommand::Status => CommandAnswer::Status {
+                status: Box::new(self.status(Some(&node.id))),
+            },
         })
     }
 

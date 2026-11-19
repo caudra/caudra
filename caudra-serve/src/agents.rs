@@ -1,6 +1,7 @@
 //! `/api/agents`: the owner's persistent agents on the hub, with their
 //! definitions, lifecycle and aliases, and the client `caudra agents` reaches
-//! them with. Refusals answer `{"reason"}` as the mail endpoints do.
+//! them with, and `/api/messaging/status`, the setup check as the hub sees
+//! it. Refusals answer `{"reason"}` as the mail endpoints do.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +11,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use caudra_agent::peers::parse_handle;
+use caudra_agent::peers::setup::{HubReach, SetupFacts, SetupReport};
 use caudra_storage::StateDir;
 use caudra_storage::agents::{
     Agent, AgentDefinition, AgentError, AgentRegistry, AliasBinding, ConversationBinding,
@@ -34,6 +36,7 @@ const PAUSE_PATH: &str = "/api/agents/{id}/pause";
 const RESUME_PATH: &str = "/api/agents/{id}/resume";
 const RETIRE_PATH: &str = "/api/agents/{id}/retire";
 const RECLAIM_PATH: &str = "/api/agents/{id}/reclaim";
+pub(crate) const MESSAGING_STATUS_PATH: &str = "/api/messaging/status";
 const ID_PLACEHOLDER: &str = "{id}";
 const AGENTS_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const AGENT_NOT_FOUND: &str = "agent_not_found";
@@ -126,6 +129,33 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(RESUME_PATH, post(resume))
         .route(RETIRE_PATH, post(retire))
         .route(RECLAIM_PATH, post(reclaim))
+        .route(MESSAGING_STATUS_PATH, get(messaging_status))
+}
+
+/// The setup check as this server sees it: whether it routes mail, the
+/// persistent agents of every machine and whether each wakes, and push.
+/// Screening is each session's machine's, so the check there reports it.
+async fn messaging_status(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<SetupReport>, MailError> {
+    let hub = match state.mail.clone() {
+        Some(mail) => HubReach::Local {
+            status: tokio::task::spawn_blocking(move || mail.router.status(None))
+                .await
+                .map_err(MailError::internal)?,
+        },
+        None => HubReach::Failed {
+            reason: MAIL_OFF.to_owned(),
+        },
+    };
+    Ok(Json(SetupReport::of(SetupFacts {
+        messaging: state.mail.is_some(),
+        serve: true,
+        mail_service: None,
+        hub,
+        screening: None,
+        push: Some(state.push.is_ok()),
+    })))
 }
 
 async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<AgentView>>, MailError> {

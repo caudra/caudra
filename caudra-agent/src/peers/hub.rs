@@ -40,12 +40,13 @@ pub use command::{ExternalSender, HubHistory};
 
 use super::mail::{
     MAIL_BACKLOG, MailClient, MailError, MailFrame, MailFuture, MailSettlement, SenderNode,
-    SettlementOutcome, SettlementToken, fit_peers,
+    SettlementOutcome, SettlementToken,
 };
 
 mod budget;
 mod command;
 mod commission;
+mod directory;
 mod inbox;
 mod ledger;
 mod memory;
@@ -59,6 +60,7 @@ use super::{
 };
 pub use budget::{Budgets, usd_micros};
 pub use commission::{AWAITING_APPROVAL, CANCELLED_BY_OWNER, OwnerRefusal};
+pub use directory::{AGENT_DISABLED, AGENT_PAUSED, HUB_PAUSED, NO_WAKER, NODE_UNLINKED};
 pub use inbox::{HubReview, InboxRefusal, WorkReview};
 pub use wake::{
     AdmissionRefusal, AdmissionRequest, Stage, WakeAdmission, WakeHost, WakeRequest, WakeSender,
@@ -1119,14 +1121,22 @@ impl<S: MailStore> MailConnection<S> {
             }
             MailFrame::List { id } => {
                 let tasks = self.router.refresh();
-                let state = lock(&router.state);
-                state.helloed(self.endpoint)?;
-                let peers = state.directory(id);
-                state.endpoints[&self.endpoint]
-                    .outbound
-                    .try_send(MailFrame::Peers { id, peers })
+                let (peers, asleep, host, outbound) = {
+                    let mut state = lock(&router.state);
+                    state.helloed(self.endpoint)?;
+                    let mut registered = state.registered(None);
+                    registered.retain(|registered| !registered.live());
+                    (
+                        state.listed(),
+                        registered,
+                        state.wakes.host().cloned(),
+                        state.endpoints[&self.endpoint].outbound.clone(),
+                    )
+                };
+                let asleep = directory::reached(asleep, host.as_ref());
+                outbound
+                    .try_send(directory::directory_frame(id, peers, asleep))
                     .map_err(|_| MailError::Protocol(NODE_BACKLOG))?;
-                drop(state);
                 Ok(join(tasks))
             }
             MailFrame::Send {
@@ -2001,13 +2011,6 @@ impl<S: MailStore> RouterState<S> {
             .collect()
     }
 
-    fn directory(&self, id: u64) -> Vec<PeerInfo> {
-        let mut peers = self.listed();
-        peers.truncate(MAX_DIRECTORY);
-        fit_peers(&mut peers, |peers| MailFrame::Peers { id, peers });
-        peers
-    }
-
     /// The live session holding `pin`'s alias, by endpoint and route.
     fn holder(&mut self, pin: &AgentPin) -> Option<(u64, String)> {
         let owner = *self.owners.get(&pin.alias)?;
@@ -2678,8 +2681,8 @@ mod tests {
     use caudra_providers::PeerAudience;
     use caudra_storage::StateDir;
     use caudra_storage::agents::{
-        Agent, AgentBudget, AgentDefinition, ConversationBinding, DEFAULT_MAX_HOPS, Resolution,
-        Revision, WakeLimits,
+        Agent, AgentBudget, AgentDefinition, ConversationBinding, DEFAULT_MAX_HOPS, Lifecycle,
+        Resolution, Revision, WakeLimits,
     };
     use caudra_storage::chains::{
         Chain, ChainStamp, Charge, DAY_MS, LinkRecipient, MailLink, Spend, SpendReport, day_of,
@@ -2703,12 +2706,13 @@ mod tests {
         CHAIN_SPENT, CHAIN_TURNS_SPENT, DAILY_SPENT, TOKEN_SPENT, WAKES_CONCURRENT, WAKES_PER_HOUR,
     };
     use super::command::NO_HUB_HISTORY;
+    use super::directory::directory_frame;
     use super::{
         ALIAS_HELD, AgentPin, CHAIN_STOPPED, ExternalSender, HELLO_FIRST, HOP_LIMIT, HUB_FRAME,
         HUB_FULL, HUB_RATE_LIMITED, HUB_STORE, HubHistory, INVALID_CAUSE, MAIL_RETENTION,
-        MAX_AGENT_MAIL, MAX_HUB_MAIL, MailConnection, MailCounts, MailRouter, MailStore, MailTask,
-        MemoryMailStore, NO_ANSWER, NOT_ATTESTED, NewMail, QUEUED_AT_HUB, QueuedMail,
-        RECIPIENT_BACKLOG, RouterOptions, SqliteMailStore, root,
+        MAX_AGENT_MAIL, MAX_DIRECTORY, MAX_HUB_MAIL, MailConnection, MailCounts, MailRouter,
+        MailStore, MailTask, MemoryMailStore, NO_ANSWER, NOT_ATTESTED, NewMail, QUEUED_AT_HUB,
+        QueuedMail, RECIPIENT_BACKLOG, RouterOptions, SqliteMailStore, root,
     };
     use super::{
         AdmissionRefusal, AdmissionRequest, Budgets, MAIL_PAUSED, NODE_RATE_LIMITED,
@@ -2719,8 +2723,8 @@ mod tests {
     use crate::peers::commission::{CommissionTag, GuidanceFrom, GuidanceTag};
     use crate::peers::mail::{
         CHARGE_UNRECORDED, CommandAnswer, LogChannel, MAIL_BACKLOG, MAIL_VERSION, MailCommand,
-        MailError, MailFrame, MailSettlement, SenderNode, SettlementOutcome, SettlementToken,
-        TurnSpend, decode, encode,
+        MailError, MailFrame, MailSettlement, RegisteredAgent, SenderNode, SettlementOutcome,
+        SettlementToken, TurnSpend, decode, encode,
     };
     #[cfg(unix)]
     use crate::peers::tests::{descriptor, directory};
@@ -2742,6 +2746,9 @@ mod tests {
     const TOPIC: &str = "ci.builds";
     const CALL: u64 = 1;
     const ALIAS: &str = "ci-watcher";
+    const WAKEABLE_ALIAS: &str = "night-owl";
+    const PAUSED_ALIAS: &str = "paused-owl";
+    const UNLINKED_ALIAS: &str = "far-owl";
     const MISSING_ALIAS: &str = "nobody-here";
     const TEXT: &str = "The nightly build failed";
     const NAME: &str = "peer";
@@ -3456,6 +3463,160 @@ mod tests {
             },
         );
         agent
+    }
+
+    /// Registers a persistent agent under `alias`, pinned to `node`, that no
+    /// session holds.
+    fn asleep(hub: &Hub, alias: &str, node: &str) -> AgentId {
+        let mut state = lock(&hub.router.0.state);
+        let agent = AgentId::generate();
+        state
+            .store
+            .insert_pin(&AgentPin {
+                agent,
+                alias: alias.into(),
+                node: node.into(),
+                origin_hub: HUB.into(),
+                generated: false,
+                created_ms: wall_ms(),
+                seen_ms: wall_ms(),
+            })
+            .unwrap();
+        state.store.agents.get_mut(&agent).unwrap().persistent = true;
+        state.store.revisions.insert(
+            agent,
+            Revision {
+                agent,
+                revision: 1,
+                created_ms: wall_ms(),
+                definition: AgentDefinition {
+                    cwd: "/".into(),
+                    model: None,
+                    profile: None,
+                    mode: "build".into(),
+                    inbound_policy: "auto".into(),
+                    permission_ceiling: "ask".into(),
+                    enabled: true,
+                    wake: WakeLimits {
+                        max_concurrent: 1.try_into().unwrap(),
+                        per_hour: 1.try_into().unwrap(),
+                    },
+                    budget: None,
+                    subscriptions: Default::default(),
+                },
+            },
+        );
+        agent
+    }
+
+    /// A wake host whose linked machines are `nodes`; it wakes nothing.
+    struct Linked(Vec<&'static str>);
+
+    impl super::WakeHost for Linked {
+        fn wake<'a>(
+            &'a self,
+            _: &'a AgentId,
+            _: &'a Revision,
+            _: Option<&'a ConversationBinding>,
+            _: &'a super::WakeSender,
+        ) -> super::MailFuture<'a, super::WakeRequest> {
+            Box::pin(future::ready(super::WakeRequest::Deferred {
+                reason: NO_ANSWER.into(),
+            }))
+        }
+
+        fn reaches(&self, node: &str) -> bool {
+            self.0.contains(&node)
+        }
+    }
+
+    fn listed(node: &Node) -> (Vec<PeerInfo>, Vec<RegisteredAgent>) {
+        node.receive(MailFrame::List { id: CALL });
+        match node.next() {
+            MailFrame::Peers { peers, asleep, .. } => (peers, asleep),
+            frame => panic!("expected the directory, got {frame:?}"),
+        }
+    }
+
+    #[test]
+    fn the_directory_lists_agents_asleep_after_live_sessions_and_says_which_wake() {
+        let hub = Hub::default();
+        let lister = Node::link(&hub, NODE, None);
+        let unlinked = asleep(&hub, UNLINKED_ALIAS, THIRD_NODE);
+        let wakeable = asleep(&hub, WAKEABLE_ALIAS, NODE);
+        let paused = asleep(&hub, PAUSED_ALIAS, NODE);
+        lock(&hub.router.0.state)
+            .store
+            .agents
+            .get_mut(&paused)
+            .unwrap()
+            .lifecycle = Lifecycle::Paused;
+        let squatter = Node::link(&hub, OTHER_NODE, Some(WAKEABLE_ALIAS));
+        assert!(matches!(squatter.next(), MailFrame::Conflict { .. }));
+        let (_, asleep) = listed(&lister);
+        assert!(
+            asleep.iter().all(|agent| !agent.wakeable
+                && agent.reason.as_deref()
+                    == Some(if agent.agent == paused {
+                        super::AGENT_PAUSED
+                    } else {
+                        super::NO_WAKER
+                    })),
+            "{asleep:?}"
+        );
+        hub.router.set_wake_host(Arc::new(Linked(vec![NODE])), None);
+        let (peers, asleep) = listed(&lister);
+        assert_eq!(peers.len(), 2);
+        assert!(
+            peers
+                .iter()
+                .all(|peer| peer.handle.as_deref() != Some(WAKEABLE_ALIAS)),
+            "{peers:?}"
+        );
+        let shown: Vec<_> = asleep
+            .iter()
+            .map(|agent| (agent.agent, agent.wakeable, agent.reason.as_deref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (wakeable, true, None),
+                (unlinked, false, Some(super::NODE_UNLINKED)),
+                (paused, false, Some(super::AGENT_PAUSED)),
+            ]
+        );
+        let CommandAnswer::Status { status } = lister.command(MailCommand::Status) else {
+            panic!("expected the hub's status");
+        };
+        assert_eq!(
+            status
+                .agents
+                .iter()
+                .map(|agent| agent.agent)
+                .collect::<Vec<_>>(),
+            [wakeable, paused]
+        );
+    }
+
+    #[test_case(MAX_DIRECTORY, 0; "full_of_live_sessions")]
+    #[test_case(MAX_DIRECTORY - 1, 1; "room_for_one")]
+    fn agents_asleep_fill_only_what_the_directory_cap_leaves(live: usize, shown: usize) {
+        let peers = (0..live).map(|_| peer(&route(NAME), None)).collect();
+        let sleeping = (0..2)
+            .map(|index| RegisteredAgent {
+                alias: format!("{ALIAS}-{index}"),
+                agent: AgentId::generate(),
+                node: NODE.into(),
+                cwd: "/".into(),
+                live: false,
+                wakeable: true,
+                reason: None,
+            })
+            .collect();
+        let MailFrame::Peers { peers, asleep, .. } = directory_frame(CALL, peers, sleeping) else {
+            panic!("expected the directory");
+        };
+        assert_eq!((peers.len(), asleep.len()), (live, shown));
     }
 
     struct WakeProbe {

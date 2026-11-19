@@ -960,6 +960,8 @@ pub enum MessageAction {
         #[command(subcommand)]
         action: TokenAction,
     },
+    /// Check this machine's messaging setup and say how to fix what fails
+    Check,
 }
 
 #[derive(Subcommand)]
@@ -3153,6 +3155,25 @@ mod tests {
             .chain(flags)
             .chain(&[MESSAGE_TEXT]);
         assert_eq!(Cli::try_parse_from(args).is_ok(), valid);
+    }
+
+    #[test_case(&[], true; "bare")]
+    #[test_case(&["--json"], false; "unknown_flag")]
+    fn message_check_takes_no_arguments(flags: &[&str], valid: bool) {
+        let args = ["caudra", "message", "check"].iter().chain(flags);
+        let parsed = Cli::try_parse_from(args).ok().map(|cli| cli.command);
+        assert_eq!(parsed.is_some(), valid, "{}", flags.join(" "));
+        if let Some(command) = parsed {
+            assert!(
+                matches!(
+                    command,
+                    Some(Command::Message {
+                        action: MessageAction::Check
+                    })
+                ),
+                "{MESSAGE_NOT_PARSED}"
+            );
+        }
     }
 
     #[test_case(MESSAGING_NAME; "bare_name")]

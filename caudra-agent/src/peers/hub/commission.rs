@@ -32,13 +32,14 @@ use super::super::script::script_session;
 use super::super::{
     Delivery, HANDLE_PREFIX, INVALID_TARGET, NOT_RECORDED, Route, STATUS_DROPPED, STATUS_HELD,
     STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_UNAVAILABLE, SUPERSEDED, SendReceipt, Sender,
-    UNKNOWN_HANDLE, WireMode, handle_address, lock, message_name, parse_handle, wall_ms,
+    UNKNOWN_HANDLE, WireMode, generated_handles, handle_address, lock, message_name, parse_handle,
+    wall_ms,
 };
 use super::command::{HubHistory, rows};
 use super::{
     ALIAS_AGENT_REQUIRED, ALIAS_RETIRED, Admission, AdmissionRefusal, CHAIN_STOPPED, HELLO_FIRST,
     HUB_FULL, MailConnection, MailRouter, MailStore, MailTask, NOT_ATTESTED, QUEUED_AT_HUB, Router,
-    RouterState, Stage, root,
+    RouterState, Stage, TOO_MANY_CLAIMS, root,
 };
 use crate::permissions::hex_encode;
 
@@ -188,6 +189,36 @@ impl<S> RouterState<S> {
             session: route.session.to_string(),
             handle,
         })
+    }
+
+    /// Grants a requesting session that holds no alias the first free name
+    /// generated from its id, pinned to its machine as a roster would pin it,
+    /// so the outcome and reports reach it. A session of a persistent agent
+    /// keeps the alias it is bound to.
+    fn name_requester(&mut self, endpoint: u64, route: &Route, now: u64, hub: &SenderNode)
+    where
+        S: MailStore,
+    {
+        let named = self
+            .owners
+            .values()
+            .any(|owner| owner.endpoint == endpoint && owner.session == route.session);
+        let unbound = self.endpoints.get(&endpoint).is_some_and(|linked| {
+            linked
+                .roster
+                .iter()
+                .any(|peer| peer.session_id == route.session && peer.agent.is_none())
+        });
+        if named || !unbound {
+            return;
+        }
+        for alias in generated_handles(route.session) {
+            match self.claim(endpoint, route.session, &alias, now, hub) {
+                Ok(()) => return,
+                Err(reason) if reason == TOO_MANY_CLAIMS => return,
+                Err(_) => {}
+            }
+        }
     }
 
     /// The agent `target`, `@alias` or `@alias#agt_...`, names, with the
@@ -558,11 +589,18 @@ impl<S: MailStore> Router<S> {
     ) -> Result<CommissionAnswer, LedgerFailure> {
         let ledger = self.ledger()?;
         let now = (self.options.clock)();
-        let (route, acting) = {
+        let (route, acting, unlisted) = {
             let mut state = lock(&self.state);
             let route = state.attested_route(endpoint, route)?;
+            if matches!(op, CommissionOp::Request { .. }) {
+                state.name_requester(endpoint, &route, now, &self.hub);
+            }
             let acting = state.acting(endpoint, &route)?;
-            (route, acting)
+            let unlisted = !state
+                .owners
+                .get(&acting.handle)
+                .is_some_and(|owner| owner.listed);
+            (route, acting, unlisted)
         };
         let agent = acting.agent;
         let commission = |commission: Commission| CommissionAnswer::Commission {
@@ -584,14 +622,20 @@ impl<S: MailStore> Router<S> {
                 deadline_ms,
                 delivery,
             } => {
-                self.request(
-                    endpoint,
-                    &route,
-                    acting,
-                    (&target, key, deadline_ms),
-                    *delivery,
-                )
-                .await?
+                let alias = unlisted.then(|| acting.handle.clone());
+                let mut answer = self
+                    .request(
+                        endpoint,
+                        &route,
+                        acting,
+                        (&target, key, deadline_ms),
+                        *delivery,
+                    )
+                    .await?;
+                if let CommissionAnswer::Requested { alias: named, .. } = &mut answer {
+                    *named = alias;
+                }
+                answer
             }
             CommissionOp::Show { commission: id } => {
                 let (shown, notes) = commissions(ledger, move |log| {
@@ -862,6 +906,7 @@ impl<S: MailStore> Router<S> {
                 return Ok(CommissionAnswer::Requested {
                     commission: Box::new(commission),
                     receipt: None,
+                    alias: None,
                 });
             }
             Requested::Created(commission) => commission,
@@ -876,6 +921,7 @@ impl<S: MailStore> Router<S> {
             return Ok(CommissionAnswer::Requested {
                 commission: Box::new(commission),
                 receipt: Some(receipt),
+                alias: None,
             });
         }
         delivery.commission = Some(request_tag(&commission, false));
@@ -895,6 +941,7 @@ impl<S: MailStore> Router<S> {
         Ok(CommissionAnswer::Requested {
             commission: Box::new(commission),
             receipt: Some(receipt),
+            alias: None,
         })
     }
 
@@ -1533,7 +1580,7 @@ mod tests {
     /// only the test turns: a requester on one, its assignee on the other.
     struct Fixture {
         _hub_directory: TempDir,
-        _directories: [TempDir; 2],
+        directories: [TempDir; 2],
         clock: Arc<AtomicU64>,
         ticked: Arc<Event>,
         hub: MailRouter<MemoryMailStore>,
@@ -1565,7 +1612,7 @@ mod tests {
             let assignee = named(&hosts[WORKING], directories[WORKING].path(), ASSIGNEE).await;
             Self {
                 _hub_directory: hub_directory,
-                _directories: directories,
+                directories,
                 clock,
                 ticked,
                 hub,
@@ -1908,6 +1955,53 @@ mod tests {
                 (shown.result.as_deref(), shown.evidence),
                 (Some(RESULT), vec![EVIDENCE.to_owned()])
             );
+        });
+    }
+
+    #[test]
+    fn a_requester_without_an_alias_is_named_by_the_hub_and_its_outcome_reaches_it() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let host = &fixture.hosts[REQUESTING];
+            let unnamed = host
+                .register(descriptor(
+                    fixture.directories[REQUESTING].path(),
+                    InboundPolicy::Auto,
+                ))
+                .unwrap();
+            if let Some((link, Some(pushed))) = host.0.mail() {
+                push_roster(&Arc::downgrade(&host.0), link.as_ref(), &pushed).await;
+            }
+            assert_eq!(unnamed.handle(), None);
+            let requested = unnamed
+                .request_commission(&handle_address(ASSIGNEE), TEXT, KEY, None)
+                .await
+                .unwrap();
+            let alias = requested.alias.expect("the hub must name the requester");
+            assert_eq!(unnamed.handle().as_deref(), Some(alias.as_str()));
+            let id = requested.commission.id;
+            next_message(&fixture.assignee).await;
+            fixture.assignee.accept_commission(id).await.unwrap();
+            fixture
+                .assignee
+                .complete_commission(id, RESULT, Vec::new())
+                .await
+                .unwrap();
+            let outcome = next_message(&unnamed).await;
+            let tag = outcome.peer_event.unwrap().commission.unwrap();
+            assert_eq!(
+                (tag.id, tag.outcome.as_deref()),
+                (id.to_string(), Some(CommissionState::Completed.as_str()))
+            );
+            let again = unnamed
+                .request_commission(&handle_address(ASSIGNEE), OTHER_TEXT, OTHER_TEXT, None)
+                .await
+                .unwrap();
+            assert!(
+                again.alias.as_ref().is_none_or(|named| *named == alias),
+                "{again:?}"
+            );
+            assert_eq!(unnamed.handle().as_deref(), Some(alias.as_str()));
         });
     }
 

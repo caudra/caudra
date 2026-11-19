@@ -91,9 +91,13 @@ pub enum MailFrame {
     List {
         id: u64,
     },
+    /// The live sessions, then the persistent agents no session holds now,
+    /// whose mail the hub queues.
     Peers {
         id: u64,
         peers: Vec<PeerInfo>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        asleep: Vec<RegisteredAgent>,
     },
     /// `target` is `@alias`, `@alias#agt_...` or a route. Reclaimed aliases
     /// require the agent-qualified form.
@@ -268,6 +272,43 @@ pub struct TurnSpend {
     pub turns: u64,
 }
 
+/// A persistent agent the hub knows, as its directory and the setup check
+/// list it. Mail to an agent no live session holds queues at the hub, which
+/// wakes it while `wakeable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredAgent {
+    pub alias: String,
+    pub agent: AgentId,
+    /// The label of the machine it runs on, or its node id while unlinked.
+    pub node: String,
+    pub cwd: String,
+    /// A session of it is live now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live: bool,
+    pub wakeable: bool,
+    /// Why the hub cannot wake it now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The hub's directory: its live sessions, then the agents asleep.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Directory {
+    pub peers: Vec<PeerInfo>,
+    pub asleep: Vec<RegisteredAgent>,
+}
+
+/// What the hub tells the setup check: itself, whether mail is paused, and
+/// the persistent agents of the asking machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubStatus {
+    pub hub: SenderNode,
+    pub paused: bool,
+    pub agents: Vec<RegisteredAgent>,
+}
+
 /// What a client outside every session asks the hub. The hub records and
 /// sends a message as the external sender `from` names, attesting the
 /// machine itself; the client supplies no provenance.
@@ -329,6 +370,9 @@ pub enum MailCommand {
     CancelWork {
         work: String,
     },
+    /// The hub and the persistent agents of the asking machine, for the
+    /// setup check.
+    Status,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,6 +424,9 @@ pub enum CommandAnswer {
     WorkItem {
         item: WorkItem,
     },
+    Status {
+        status: Box<HubStatus>,
+    },
     Refused {
         reason: String,
     },
@@ -404,6 +451,19 @@ impl CommandAnswer {
                 id,
                 answer: Box::new(Self::Work { items }),
             }),
+            Self::Status { status } => {
+                let (hub, paused) = (status.hub.clone(), status.paused);
+                fit_list(&mut status.agents, |agents| MailFrame::Answer {
+                    id,
+                    answer: Box::new(Self::Status {
+                        status: Box::new(HubStatus {
+                            hub: hub.clone(),
+                            paused,
+                            agents,
+                        }),
+                    }),
+                });
+            }
             Self::Receipt { .. }
             | Self::Groups { .. }
             | Self::Group { .. }
@@ -458,8 +518,8 @@ pub enum SettlementOutcome {
 pub trait MailLink: Send + Sync {
     /// This instance's machine, as the hub welcomed it.
     fn node(&self) -> &SenderNode;
-    /// The hub's directory of messaging sessions.
-    fn directory(&self) -> MailFuture<'_, Result<Vec<PeerInfo>, String>>;
+    /// The hub's directory of messaging sessions and sleeping agents.
+    fn directory(&self) -> MailFuture<'_, Result<Directory, String>>;
     /// Sends `delivery` to `target`, an `@alias` or a route, and returns the
     /// hub's receipt.
     fn send(&self, target: String, delivery: Delivery) -> MailFuture<'_, SendReceipt>;
@@ -642,7 +702,7 @@ async fn within<T>(deadline: Duration, answer: impl Future<Output = Option<T>>) 
 #[derive(Default)]
 struct Calls {
     next: AtomicU64,
-    lists: Mutex<HashMap<u64, flume::Sender<Vec<PeerInfo>>>>,
+    lists: Mutex<HashMap<u64, flume::Sender<Directory>>>,
     sends: Mutex<HashMap<u64, flume::Sender<SendReceipt>>>,
     claims: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
     settlements: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
@@ -781,7 +841,9 @@ async fn read(
 ) {
     while let Ok(frame) = inbound.recv_async().await {
         match frame {
-            MailFrame::Peers { id, peers } => Calls::answer(&calls.lists, id, peers),
+            MailFrame::Peers { id, peers, asleep } => {
+                Calls::answer(&calls.lists, id, Directory { peers, asleep });
+            }
             MailFrame::Sent { id, receipt } => Calls::answer(&calls.sends, id, receipt),
             MailFrame::Claimed { id, refusal } => Calls::answer(&calls.claims, id, refusal),
             MailFrame::Settled { id, refusal } => Calls::answer(&calls.settlements, id, refusal),
@@ -946,7 +1008,7 @@ impl MailLink for MailClient {
         &self.node
     }
 
-    fn directory(&self) -> MailFuture<'_, Result<Vec<PeerInfo>, String>> {
+    fn directory(&self) -> MailFuture<'_, Result<Directory, String>> {
         Box::pin(async move {
             let (id, answer) = self.calls.open(&self.calls.lists);
             if self
@@ -1363,7 +1425,8 @@ mod tests {
     #[test_case(commission_op(CommissionOp::Fail { commission: CommissionId::generate(), token: SETTLEMENT_NONCE.into(), reason: TEXT.into() }); "commission_fail")]
     #[test_case(commission_op(CommissionOp::Cancel { commission: CommissionId::generate(), reason: TEXT.into() }); "commission_cancel")]
     #[test_case(commission_op(CommissionOp::Guide { commission: CommissionId::generate(), text: TEXT.into(), interrupt: true }); "commission_guide")]
-    #[test_case(commissioned(CommissionAnswer::Requested { commission: Box::new(stored_commission()), receipt: Some(SendReceipt::new(STATUS_QUEUED, MESSAGE_ID, None)) }); "commissioned_requested")]
+    #[test_case(commissioned(CommissionAnswer::Requested { commission: Box::new(stored_commission()), receipt: Some(SendReceipt::new(STATUS_QUEUED, MESSAGE_ID, None)), alias: None }); "commissioned_requested")]
+    #[test_case(commissioned(CommissionAnswer::Requested { commission: Box::new(stored_commission()), receipt: Some(SendReceipt::new(STATUS_QUEUED, MESSAGE_ID, None)), alias: Some(SENDER_NAME.into()) }); "commissioned_requested_named")]
     #[test_case(commissioned(CommissionAnswer::Commission { commission: Box::new(stored_commission()) }); "commissioned_one")]
     #[test_case(commissioned(CommissionAnswer::Shown { commission: Box::new(stored_commission()), notes: vec![stored_note()] }); "commissioned_shown")]
     #[test_case(commissioned(CommissionAnswer::Commissions { commissions: vec![stored_commission()], cut: false }); "commissioned_list")]

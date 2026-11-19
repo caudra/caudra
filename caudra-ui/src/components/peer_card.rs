@@ -36,6 +36,10 @@ const TOPICS_LABEL: &str = "Topics: ";
 const AUDIENCE_LABEL: &str = "Audience: ";
 const SKIPPED_LABEL: &str = "Not sent, over the fan-out limit: ";
 const BROADCASTS: &str = "Receives broadcasts";
+const ASLEEP: &str = "asleep";
+const WAKES_ON_MAIL: &str = "mail queues at the hub and wakes it";
+const MACHINE_LABEL: &str = "Machine: ";
+const ANSWERS_TO_LABEL: &str = "This session now answers to ";
 const NO_RECIPIENTS: &str = "No live recipients";
 const PUBLISHED_MEANING: &str = "acceptance is not proof of delivery or completion";
 const ACCEPTED: &[&str] = &["queued", "held"];
@@ -77,8 +81,8 @@ pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Lin
     let theme = theme::current();
     let mut lines = Vec::new();
     match output {
-        PeerOutput::Sessions { sessions } => {
-            if sessions.is_empty() {
+        PeerOutput::Sessions { sessions, asleep } => {
+            if sessions.is_empty() && asleep.is_empty() {
                 lines.push(Line::from(Span::styled(EMPTY, theme.tool_dim)));
             }
             for peer in sessions {
@@ -114,6 +118,28 @@ pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Lin
                 if !peer.groups.is_empty() {
                     lines.push(labelled(GROUPS_LABEL, &peer.groups.join(", "), theme.tool));
                 }
+            }
+            for agent in asleep {
+                if !lines.is_empty() {
+                    lines.push(Line::default());
+                }
+                lines.push(labelled(
+                    NAME_LABEL,
+                    &handle_address(&agent.alias),
+                    theme.tool_path,
+                ));
+                lines.push(Line::from(vec![
+                    Span::styled(ASLEEP, theme.tool),
+                    match &agent.reason {
+                        None => Span::styled(format!("{SEPARATOR}{WAKES_ON_MAIL}"), theme.tool_dim),
+                        Some(reason) => Span::styled(
+                            format!("{SEPARATOR}{}", reason.escape_debug()),
+                            theme.tool_warning,
+                        ),
+                    },
+                ]));
+                lines.push(labelled(MACHINE_LABEL, &agent.node, theme.tool));
+                lines.push(labelled(WORKSPACE_LABEL, &agent.cwd, theme.tool_path));
             }
         }
         PeerOutput::Sent { target, receipt } => {
@@ -219,8 +245,16 @@ pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Lin
             commission,
             receipt,
             notes,
+            alias,
         } => {
             commission_lines(commission, &mut lines);
+            if let Some(alias) = alias {
+                lines.push(labelled(
+                    ANSWERS_TO_LABEL,
+                    &handle_address(alias),
+                    theme.tool_path,
+                ));
+            }
             for note in notes {
                 lines.push(Line::from(vec![
                     Span::styled(note_heading(note), theme.tool_dim),
@@ -691,6 +725,7 @@ mod tests {
         peers::{
             AssignedWork, PeerHistoryPage, PeerSummary, PublishReceipt, QueuedWork,
             RecipientReceipt, SendReceipt, StoredPeerMessage, TopicActivity, handle_address,
+            hub::NODE_UNLINKED, mail::RegisteredAgent,
         },
         tools::{ToolEffect, native::peers::SEND_NAME},
     };
@@ -707,12 +742,13 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        AUDIENCE_LABEL, BROADCAST, BROADCASTS, EMPTY, EVIDENCE_LABEL, FROM_LABEL, FROM_OWNER,
-        FROM_REQUESTER, GROUPS_LABEL, GUIDANCE_LABEL, GUIDANCE_RECEIPT_LABEL, INTERRUPT_DOWNGRADED,
-        INTERRUPTING, NAME_LABEL, NO_COMMISSIONS, NO_MESSAGES, NO_RECIPIENTS, NO_TOPICS, NO_WORK,
-        OLDER, ON_MACHINE, PROGRESS_LABEL, QUEUED_LABEL, QUEUED_MEANING, REASON_LABEL,
-        REPLY_TARGET_LABEL, REPORT_LABEL, REQUEST_LABEL, RESULT_LABEL, SCREENING_LABEL, SEPARATOR,
-        SKIPPED_LABEL, TARGET_LABEL, TO_LABEL, TOPICS_LABEL, WITHHELD_LABEL, delivery, render,
+        ASLEEP, AUDIENCE_LABEL, BROADCAST, BROADCASTS, EMPTY, EVIDENCE_LABEL, FROM_LABEL,
+        FROM_OWNER, FROM_REQUESTER, GROUPS_LABEL, GUIDANCE_LABEL, GUIDANCE_RECEIPT_LABEL,
+        INTERRUPT_DOWNGRADED, INTERRUPTING, NAME_LABEL, NO_COMMISSIONS, NO_MESSAGES, NO_RECIPIENTS,
+        NO_TOPICS, NO_WORK, OLDER, ON_MACHINE, PROGRESS_LABEL, QUEUED_LABEL, QUEUED_MEANING,
+        REASON_LABEL, REPLY_TARGET_LABEL, REPORT_LABEL, REQUEST_LABEL, RESULT_LABEL,
+        SCREENING_LABEL, SEPARATOR, SKIPPED_LABEL, TARGET_LABEL, TO_LABEL, TOPICS_LABEL,
+        WAKES_ON_MAIL, WITHHELD_LABEL, delivery, render,
     };
     use crate::components::code_view::{BatchViews, RenderLimits, RowTarget, render_tool_content};
     use crate::theme;
@@ -885,6 +921,7 @@ mod tests {
         policy: &str,
     ) {
         let output = PeerOutput::Sessions {
+            asleep: Vec::new(),
             sessions: vec![PeerSummary {
                 busy,
                 blocked,
@@ -908,6 +945,7 @@ mod tests {
     #[test_case(None; "unnamed")]
     fn peers_show_their_name_in_place_of_their_target(handle: Option<&str>) {
         let output = PeerOutput::Sessions {
+            asleep: Vec::new(),
             sessions: vec![PeerSummary {
                 handle: handle.map(str::to_owned),
                 ..session()
@@ -953,6 +991,7 @@ mod tests {
         groups: &[&str],
     ) {
         let output = PeerOutput::Sessions {
+            asleep: Vec::new(),
             sessions: vec![PeerSummary {
                 topics: topics.iter().copied().map(str::to_owned).collect(),
                 broadcasts,
@@ -1071,6 +1110,7 @@ mod tests {
         let commission = commission(state, approval);
         let id = commission.id.to_string();
         let output = PeerOutput::Commission {
+            alias: None,
             commission: Box::new(commission),
             receipt: Some(SendReceipt {
                 status: "queued".into(),
@@ -1114,6 +1154,7 @@ mod tests {
         reason: Option<&str>,
     ) {
         let output = PeerOutput::Commission {
+            alias: None,
             commission: Box::new(commission(CommissionState::InProgress, Approval::None)),
             receipt: Some(SendReceipt {
                 status: "queued".into(),
@@ -1282,6 +1323,7 @@ mod tests {
     fn empty_discovery_explains_how_to_make_a_peer_reachable() {
         let (lines, truncated) = render(
             &PeerOutput::Sessions {
+                asleep: Vec::new(),
                 sessions: Vec::new(),
             },
             usize::MAX,
@@ -1291,11 +1333,43 @@ mod tests {
         assert!(!truncated);
     }
 
+    #[test_case(None, WAKES_ON_MAIL; "wakeable")]
+    #[test_case(Some(NODE_UNLINKED), NODE_UNLINKED; "cannot_wake")]
+    fn agents_asleep_follow_live_sessions_saying_whether_mail_wakes_them(
+        reason: Option<&str>,
+        expected: &str,
+    ) {
+        const ALIAS: &str = "night-owl";
+        let output = PeerOutput::Sessions {
+            sessions: vec![session()],
+            asleep: vec![RegisteredAgent {
+                alias: ALIAS.into(),
+                agent: AgentId::generate(),
+                node: MACHINE.into(),
+                cwd: WORKSPACE.into(),
+                live: false,
+                wakeable: reason.is_none(),
+                reason: reason.map(str::to_owned),
+            }],
+        };
+        let shown = text(&render(&output, usize::MAX, WIDTH).0);
+        let (live, asleep) = (
+            shown.find(TARGET).unwrap(),
+            shown.find(&handle_address(ALIAS)).unwrap(),
+        );
+        assert!(live < asleep, "{shown}");
+        assert!(
+            shown.contains(&format!("{ASLEEP}{SEPARATOR}{expected}")),
+            "{shown}"
+        );
+    }
+
     #[test]
     fn multiple_peers_can_be_expanded_beyond_the_collapsed_budget() {
         const OTHER: &str = "brave-gold-owl";
         const BUDGET: usize = 4;
         let output = PeerOutput::Sessions {
+            asleep: Vec::new(),
             sessions: vec![
                 session(),
                 PeerSummary {
@@ -1371,6 +1445,7 @@ mod tests {
             ..named.clone()
         };
         PeerOutput::Sessions {
+            asleep: Vec::new(),
             sessions: vec![named, unnamed],
         }
     }

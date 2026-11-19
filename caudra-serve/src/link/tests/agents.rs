@@ -12,7 +12,8 @@ use std::thread;
 use caudra_agent::AgentMode;
 use caudra_agent::native::WirePeerDecision;
 use caudra_agent::peers::commission::GuidanceFrom;
-use caudra_agent::peers::hub::{MailStore, SqliteMailStore, WorkReview};
+use caudra_agent::peers::hub::{MailStore, NODE_UNLINKED, SqliteMailStore, WorkReview};
+use caudra_agent::peers::setup::{HubReach, Level, MESSAGING_OFF, SetupReport};
 use caudra_agent::peers::{
     HELD_SCREENED_WORK, PeerAgent, PeerDescriptor, PeerHost, PeerSession, STATUS_HELD,
     handle_address, history_retention,
@@ -39,8 +40,8 @@ use super::{
     HUB_LABEL, INSTANCES_FIELD, PAUSED_FIELD, POLICY_FIELD, Rig, StatusStream, eventually,
 };
 use crate::agents::{
-    AGENT_PATH, AGENTS_PATH, ALIAS_RETIRED, AgentView, CreateAgent, EditAgent, RECLAIM_MISMATCH,
-    REVISION_CONFLICT, ReclaimAlias,
+    AGENT_PATH, AGENTS_PATH, ALIAS_RETIRED, AgentView, CreateAgent, EditAgent,
+    MESSAGING_STATUS_PATH, RECLAIM_MISMATCH, REVISION_CONFLICT, ReclaimAlias,
 };
 use crate::commissions::{
     APPROVE_PATH, COMMISSION_NOT_FOUND, COMMISSIONS_PATH, CommissionList, CommissionView, Decision,
@@ -786,6 +787,61 @@ fn the_inbox_is_unavailable_without_mail(path: &str) {
         reply.body
     );
     assert_eq!(reason(&reply), UNAVAILABLE);
+}
+
+fn messaging_status(rig: &Rig) -> SetupReport {
+    let reply = rig.send(Method::GET, MESSAGING_STATUS_PATH, None);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+/// Whether the hub's status says the agent `id` wakes, and why not.
+fn wakes(report: &SetupReport, id: &AgentId) -> (bool, Option<String>) {
+    let HubReach::Local { status } = &report.facts.hub else {
+        panic!("expected the hub's own status, got {report:?}");
+    };
+    let agent = status
+        .agents
+        .iter()
+        .find(|agent| agent.agent == *id)
+        .unwrap();
+    (agent.wakeable, agent.reason.clone())
+}
+
+#[test]
+fn the_messaging_status_says_which_agents_wake_once_their_node_links() {
+    let rig = routing_mail(None);
+    let machine = AgentMachine::paired(&rig);
+    let host = AgentHost::new(machine.peers.clone());
+    let agent = machine.agent(&rig, Some(ALIAS)).agent.id;
+
+    let unlinked = messaging_status(&rig);
+    let _node = machine.start(&host);
+    rig.until_online(&machine.id, true);
+    let linked = messaging_status(&rig);
+
+    assert!(unlinked.passed && unlinked.facts.messaging, "{unlinked:?}");
+    assert_eq!(
+        wakes(&unlinked, &agent),
+        (false, Some(NODE_UNLINKED.to_owned()))
+    );
+    assert_eq!(wakes(&linked, &agent), (true, None));
+}
+
+#[test]
+fn the_messaging_status_fails_without_mail() {
+    let rig = Rig::around(TestServer::start());
+
+    let report = messaging_status(&rig);
+
+    assert!(!report.passed && !report.facts.messaging, "{report:?}");
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|line| line.level == Level::Error && line.text == MESSAGING_OFF),
+        "{report:?}"
+    );
 }
 
 #[test]

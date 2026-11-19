@@ -40,6 +40,12 @@ pub trait WakeHost: Send + Sync {
         conversation: Option<&'a ConversationBinding>,
         sender: &'a WakeSender,
     ) -> MailFuture<'a, WakeRequest>;
+    /// Whether a process that could open an agent pinned to `node` is linked
+    /// now. The directory and the setup check ask it, never a wake.
+    fn reaches(&self, node: &str) -> bool {
+        let _ = node;
+        false
+    }
 }
 
 /// Where the hub asks [`WakeAdmission`] about mail.
@@ -108,6 +114,10 @@ struct Reservation {
 }
 
 impl Wakes {
+    pub(super) fn host(&self) -> Option<&Arc<dyn WakeHost>> {
+        self.host.as_ref()
+    }
+
     /// Drops `agent`'s reservation unless a wake of it runs now.
     fn forget_backoff(&mut self, agent: &AgentId) {
         if self

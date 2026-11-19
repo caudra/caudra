@@ -48,7 +48,8 @@ use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_ui::SettingsReloader;
 
 use crate::cli::{
-    AuthAction, Cli, Command, McpAction, ServeAction, WorkcellAuthAction, normalize_tool_name,
+    AuthAction, Cli, Command, McpAction, MessageAction, ServeAction, WorkcellAuthAction,
+    normalize_tool_name,
 };
 use crate::docs;
 use crate::startup::Startup;
@@ -509,6 +510,9 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
         Some(Command::Remote { .. }) if !features.enabled(Feature::Sandboxes) => {
             features.require(Feature::RemoteWorkcell)
         }
+        Some(Command::Message {
+            action: MessageAction::Check,
+        }) => Ok(()),
         Some(Command::Message { .. } | Command::Agents { .. } | Command::Commissions { .. }) => {
             features.require(Feature::CrossSessionMessaging)
         }
@@ -968,6 +972,7 @@ mod tests {
     #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), &["--group", MESSAGING_GROUP], true; "group_experiment_on")]
     #[test_case(FeatureFlags::NONE, &["message", "log"], false; "message_command_experiment_off")]
     #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), &["message", "log"], true; "message_command_experiment_on")]
+    #[test_case(FeatureFlags::NONE, &["message", "check"], true; "setup_check_experiment_off")]
     fn messaging_flags_require_the_experiment(
         features: FeatureFlags,
         flags: &[&str],

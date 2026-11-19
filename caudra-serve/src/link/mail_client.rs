@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use caudra_agent::peers::mail::{
     CommandAnswer, HUB_LOST, MailCommand, MailError, MailFrame, read_frame, write_frame,
 };
+use caudra_agent::peers::setup::HubReach;
 use caudra_agent::peers::{NO_HUB, PeerHost};
 use caudra_config::{LinkConfig, LinkService};
 use caudra_link::control::{Counter, Hello, ProcessKind};
@@ -48,6 +49,7 @@ pub const NOT_THE_HUB: &str = "Ingress tokens live on the hub that takes the web
 pub const MAIL_OFF: &str = "The Caudra server of this machine routes no mail. Set `cross_session_messaging = true` under [experimental], then restart it with caudra serve --replace";
 pub const NO_SUCH_TOKEN: &str =
     "The hub has no ingress token with that id. caudra message tokens list shows its tokens";
+const NO_STATUS: &str = "The hub did not send its status. Update Caudra on the hub's machine";
 
 /// Why a command reached no hub, or what failed on the way.
 #[derive(Debug, thiserror::Error)]
@@ -170,6 +172,24 @@ pub fn mail_command(
         .build()
         .map_err(ServeError::from)?
         .block_on(paired_command(store, &id, label, command))
+}
+
+/// The hub that holds this machine's mail, as [`mail_command`] chooses it,
+/// and its status, or why none answered, for the setup check.
+pub fn hub_reach(state_dir: &StateDir, link: &LinkConfig) -> HubReach {
+    let local =
+        link.mail_hub.is_none() && link.auto_local && matches!(local_hub(state_dir), Ok(Some(_)));
+    match mail_command(state_dir, link, MailCommand::Status) {
+        Ok(CommandAnswer::Status { status }) if local => HubReach::Local { status: *status },
+        Ok(CommandAnswer::Status { status }) => HubReach::Paired { status: *status },
+        Ok(_) => HubReach::Failed {
+            reason: NO_STATUS.to_owned(),
+        },
+        Err(MailHubError::NoHub) => HubReach::Missing,
+        Err(error) => HubReach::Failed {
+            reason: error.to_string(),
+        },
+    }
 }
 
 async fn paired_command(

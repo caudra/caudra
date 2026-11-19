@@ -7,14 +7,17 @@ use std::env;
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
+use caudra_agent::decisions::resolve_active_decisions;
 use caudra_agent::peers::mail::{CommandAnswer, LogChannel, MailCommand};
+use caudra_agent::peers::setup::{HubReach, Screening, SetupFacts, SetupLine, check, passed};
 use caudra_agent::peers::{
     MAX_BODY_BYTES, PublishReceipt, RecipientReceipt, handle_address, literal,
 };
-use caudra_config::LinkConfig;
+use caudra_config::providers::ProvidersConfig;
+use caudra_config::{Config, Feature, FeatureFlags, LinkConfig, LinkService};
 use caudra_lua::PluginHost;
 use caudra_providers::{PEER_SCRIPT_SENDER, PEER_SESSION_SENDER, PeerAudience};
-use caudra_serve::{mail_command, pause_mail};
+use caudra_serve::{hub_reach, mail_command, pause_mail};
 use caudra_storage::StateDir;
 use caudra_storage::messages::{
     DeliveryRecord, GroupChange, GroupPolicy, MessageSender, StoredMessage, WorkAttempt,
@@ -72,15 +75,51 @@ pub fn run(action: MessageAction, cli: &Cli) -> Result<ExitCode> {
         bail!(LOCAL_ONLY);
     }
     let cwd = env::current_dir().context("read the working directory")?;
-    let link = load_config(&PluginHost::disabled(), cli, &cwd, false)?.link;
+    let config = load_config(&PluginHost::disabled(), cli, &cwd, false)?;
     let state = StateDir::resolve().context("resolve data directory")?;
+    if let MessageAction::Check = action {
+        let facts = setup_facts(&state, &config, cli.startup.features)?;
+        return write_check(&check(&facts), &mut io::stdout().lock());
+    }
     on_machine(
         &state,
-        &link,
+        &config.link,
         action,
         &mut io::stdout().lock(),
         &mut io::stderr().lock(),
     )
+}
+
+/// What the setup check reads of this machine: its switches and link, the
+/// hub that holds its mail, and the decision engine its sessions screen with.
+fn setup_facts(state: &StateDir, config: &Config, features: FeatureFlags) -> Result<SetupFacts> {
+    let decisions = resolve_active_decisions(&config.decisions, state, ProvidersConfig::load)
+        .context("resolve the active decision endpoint")?;
+    let hub = hub_reach(state, &config.link);
+    let local = matches!(hub, HubReach::Local { .. });
+    Ok(SetupFacts {
+        messaging: features.enabled(Feature::CrossSessionMessaging),
+        serve: features.enabled(Feature::Serve),
+        mail_service: Some(config.link.services.contains(&LinkService::Mail)),
+        hub,
+        screening: Some(Screening {
+            engine: decisions.endpoint.map(|endpoint| endpoint.name),
+            mode: decisions.features.content_screening,
+        }),
+        push: local.then(|| features.enabled(Feature::Push)),
+    })
+}
+
+/// Prints `lines` as `level: text`, failing when one is an error.
+fn write_check(lines: &[SetupLine], out: &mut impl Write) -> Result<ExitCode> {
+    for line in lines {
+        writeln!(out, "{}: {}", line.level.label(), line.text)?;
+    }
+    Ok(if passed(lines) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 /// Runs `action` for the machine whose state is `state`: its ingress tokens
@@ -142,8 +181,11 @@ fn execute(
             manage_work(ask, action, out, warnings)?;
             return Ok(ExitCode::SUCCESS);
         }
-        MessageAction::Tokens { .. } | MessageAction::Pause | MessageAction::Resume => {
-            unreachable!("tokens and the pause switch never reach a mail hub")
+        MessageAction::Tokens { .. }
+        | MessageAction::Pause
+        | MessageAction::Resume
+        | MessageAction::Check => {
+            unreachable!("tokens, the pause switch and the setup check never reach a mail hub")
         }
         MessageAction::Publish { topic, message } => {
             let text = message_text(&message)?;
@@ -926,11 +968,13 @@ mod tests {
 
     use caudra_agent::peers::hub::{HubHistory, MailRouter, MemoryMailStore, RouterOptions};
     use caudra_agent::peers::mail::{CommandAnswer, MailCommand, SenderNode};
+    use caudra_agent::peers::setup::{HubReach, Level, SetupFacts, check};
     use caudra_agent::peers::{
         MAX_BODY_BYTES, NO_HUB, PublishReceipt, RecipientReceipt, history_retention,
     };
     use caudra_config::{LinkConfig, MessagingConfig};
     use caudra_providers::{PEER_SCRIPT_SENDER, PeerAudience};
+    use caudra_serve::hub_reach;
     use caudra_storage::StateDir;
     use caudra_storage::messages::{
         Assignment, DeliveryRecord, GroupPolicy, MessageAudience, MessageLog, MessageSender,
@@ -947,7 +991,7 @@ mod tests {
         ATTEMPT_LABEL, DELETED_GROUP, INDENT, LogEntry, NO_GROUPS, NO_WORK, NO_WORK_YET, NOT_UTF8,
         PATTERN_SEPARATOR, PAUSED, PAUSED_GROUP, QUEUED_WORK, REASON_LABEL, RESUMED_GROUP,
         RETRY_REPEATS, SEPARATOR, SKIPPED, TEXT_TOO_LONG, execute, on_machine, read_text,
-        render_entry, render_receipt, succeeded,
+        render_entry, render_receipt, succeeded, write_check,
     };
     use crate::cli::{Cli, Command};
 
@@ -1652,5 +1696,34 @@ mod tests {
             on_machine(&state, &link, action, &mut Vec::new(), &mut Vec::new()).unwrap_err();
 
         assert_eq!(refused.to_string(), NO_HUB);
+    }
+
+    #[test]
+    fn the_setup_check_of_a_machine_without_a_hub_fails_saying_how_to_get_one() {
+        let root = tempdir().unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(root.path(), Permissions::from_mode(OWNER_ONLY)).unwrap();
+        let state = StateDir::from_path(root.path().to_path_buf());
+        let facts = SetupFacts {
+            messaging: true,
+            serve: true,
+            mail_service: Some(true),
+            hub: hub_reach(&state, &LinkConfig::default()),
+            screening: None,
+            push: None,
+        };
+        let mut out = Vec::new();
+
+        let code = write_check(&check(&facts), &mut out).unwrap();
+
+        assert_eq!(facts.hub, HubReach::Missing);
+        assert_eq!(code, ExitCode::FAILURE);
+        let printed = String::from_utf8(out).unwrap();
+        assert!(
+            printed
+                .lines()
+                .any(|line| line == format!("{}: {NO_HUB}", Level::Error.label())),
+            "{printed}"
+        );
     }
 }

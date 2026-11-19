@@ -255,10 +255,13 @@ pub enum CommissionOp {
 #[serde(tag = "answer", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CommissionAnswer {
     /// `receipt` is the request mail's, absent when the key replayed an
-    /// earlier request.
+    /// earlier request. `alias` is the messaging name the hub gave the
+    /// requesting session, which held none, so the outcome reaches it.
     Requested {
         commission: Box<Commission>,
         receipt: Option<SendReceipt>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
     },
     Commission {
         commission: Box<Commission>,
@@ -312,6 +315,8 @@ pub struct RequestedCommission {
     pub commission: Commission,
     /// `None` when the key replayed an earlier request.
     pub receipt: Option<SendReceipt>,
+    /// The messaging name the hub gave this session for the request.
+    pub alias: Option<String>,
 }
 
 /// Guidance the hub noted on a commission and queued for its assignee.
@@ -393,16 +398,22 @@ impl PeerSession {
             push_roster(&Arc::downgrade(&self.0.host), link.as_ref(), &pushed).await;
         }
         let requesting = self.ledger().commission(request);
-        picked(requesting.await, |answer| match answer {
+        let requested = picked(requesting.await, |answer| match answer {
             CommissionAnswer::Requested {
                 commission,
                 receipt,
+                alias,
             } => Some(RequestedCommission {
                 commission: *commission,
                 receipt,
+                alias,
             }),
             _ => None,
-        })
+        })?;
+        if let Some(alias) = &requested.alias {
+            self.answer_to(alias)?;
+        }
+        Ok(requested)
     }
 
     pub async fn commission(&self, id: CommissionId) -> Result<Commission, String> {
