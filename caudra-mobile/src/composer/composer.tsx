@@ -1,7 +1,7 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
 import type { LucideIcon } from "lucide-react-native"
-import { useContext, useRef, useState } from "react"
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native"
+import { useContext, useRef, useState, type Ref } from "react"
+import { Pressable, ScrollView, Text, TextInput, View, type TextInputInstance } from "react-native"
 
 import { PDF_FEATURE } from "@/acp/composer"
 import type { ChatSession } from "@/chat/types"
@@ -58,7 +58,7 @@ function ComposerButton({ label, icon, hint, onPress, disabled, tone, testID }: 
 /** The message box: Send while the session is idle; while a run goes on,
  * Send waits for it, Guide joins it before its next model request, and Stop
  * ends it. */
-export function Composer({ session, ready }: { session: ChatSession; ready: boolean }) {
+export function Composer({ session, ready, ref }: { session: ChatSession; ready: boolean; ref?: Ref<TextInputInstance> }) {
   const store = useContext(StoreContext)!
   const [cursor, setCursor] = useState<number | null>(null)
   const [selection, setSelection] = useState<{ start: number; end: number }>()
@@ -135,6 +135,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       )}
       <ComposerToolbar session={session} ready={ready} settings={locked === null} />
       <TextInput
+        ref={ref}
         selection={selection}
         placeholderTextColorClassName="accent-muted-foreground"
         testID="prompt"

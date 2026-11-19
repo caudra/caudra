@@ -3,6 +3,7 @@ appId: ${APP_ID}
 - runFlow: receipt.yaml
 - runFlow: chat.yaml
 - runFlow: controls.yaml
+- runFlow: plan-ready.yaml
 - runFlow: children.yaml
 - runFlow: permission.yaml
 - runFlow: push-tap.yaml
