@@ -26,7 +26,11 @@ declare module "@tanstack/react-router" {
 /** The session the address names, a link from before ids had prefixes
  * included. */
 export function routedSession(router: AppRouter): string | null {
-  const match = router.matchRoutes(router.latestLocation.pathname).find((match) => match.routeId === sessionRoute.id)
+  return sessionAt(router, router.latestLocation.pathname)
+}
+
+function sessionAt(router: AppRouter, pathname: string): string | null {
+  const match = router.matchRoutes(pathname).find((match) => match.routeId === sessionRoute.id)
   return match ? currentSessionId((match.params as { sessionId: string }).sessionId) : null
 }
 
@@ -85,7 +89,8 @@ export function useLeaveSession(): () => void {
 export function usePanel() {
   const router = useRouter()
   const search = useRouterState({ select: (state) => panelSearch(state.location.search) })
-  const sessionId = routedSession(router)
+  const pathname = useRouterState({ select: (state) => state.location.pathname })
+  const sessionId = sessionAt(router, pathname)
   const panel = search.panel ?? readLayout(localStorage, sessionId).panel
   const setPanel = (panel: PanelSelection, details: Omit<PanelSearch, "panel"> = {}) => {
     saveLayout(localStorage, sessionId, { panel })
