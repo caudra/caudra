@@ -128,11 +128,16 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
     }
   }
 
+  /** Sends the draft the store holds now, not the one this render shows: a
+   * second tap that arrives before the screen catches up with a send finds
+   * it empty, where the rendered one would send the prompt again. */
   function send(action: SendAction) {
+    const current = store.getState().drafts[session.id] ?? EMPTY_DRAFT
+    if (!hasPrompt(current)) return
     if (aside) return ready && openAside(aside)
-    const refusal = sendRefusal(store.getState(), session.id, draft)
+    const refusal = sendRefusal(store.getState(), session.id, current)
     if (refusal) return nativeNotifier.error(refusal)
-    if (!submitDraft(session.id, draft, SEND_DELIVERY[action])) nativeNotifier.error(store.getState().outboxError ?? unsentText(running, draft.text))
+    if (!submitDraft(session.id, current, SEND_DELIVERY[action])) nativeNotifier.error(store.getState().outboxError ?? unsentText(running, current.text))
   }
 
   return (
