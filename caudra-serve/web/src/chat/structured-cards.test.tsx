@@ -8,7 +8,7 @@ import { toolOutputSchema, structuredEventNotificationSchema, type StructuredToo
 import { OutputBody } from "#web/chat/tools/bodies/output"
 import { emptySession, itemsOf, reduce } from "@/chat/reducer"
 import { rowDeriver, type GroupRow } from "@/chat/timeline"
-import { DETAILS_TITLE } from "#web/chat/row-details"
+import { DETAILS_TITLE } from "@/chat/row-actions"
 import { DETAIL_LABELS, PROVENANCE_LABELS, RESULT_TOKENS, STATE_LABELS, type Tier } from "@/chat/tools/model"
 import { REVIEW_APPROVAL, ToolView } from "#web/chat/tools/row"
 import { workSummary } from "@/chat/tools/summary"

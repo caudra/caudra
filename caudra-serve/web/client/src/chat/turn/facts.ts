@@ -85,6 +85,8 @@ export function sameFacts(one: TurnFacts | null, other: TurnFacts | null): boole
 }
 
 export const TURN_DETAILS = "This turn"
+export const COPY_PROMPT = "Copy prompt"
+export const COPY_RESPONSE = "Copy response"
 export const TURN_LABELS = {
   model: "Model",
   thinking: "Thinking",

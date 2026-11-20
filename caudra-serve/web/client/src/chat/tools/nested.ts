@@ -141,9 +141,13 @@ function hostCall(call: CodeCall, ranBy: Runner | undefined): NestedCall {
   }
 }
 
-/** Each host call the snippet `runner` made as a nested call. */
-export function snippetCalls(calls: readonly CodeCall[] | undefined, runner: Runner | undefined): NestedCall[] {
-  return (calls ?? []).map((call, i) => hostCall(call, ranByCall(runner, i)))
+/** Each host call the snippet `runner` made as a nested call, with the decisions taken about it. */
+export function snippetCalls(calls: readonly CodeCall[] | undefined, runner: Runner | undefined, decisions?: readonly Decision[]): NestedCall[] {
+  return (calls ?? []).map((call, i) => {
+    const ranBy = ranByCall(runner, i)
+    const nested = hostCall(call, ranBy)
+    return decisions === undefined ? nested : { ...nested, decisions: decisions.filter((d) => d.subject === ranBy?.id) }
+  })
 }
 
 /** How a run that did not finish well ended; a running or finished run says nothing here. */

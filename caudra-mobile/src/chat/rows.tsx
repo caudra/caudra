@@ -1,36 +1,37 @@
 import type { LucideIcon } from "lucide-react-native"
-import { createContext, memo, useContext, useState, type ReactNode } from "react"
+import { createContext, memo, useContext, useRef, useState } from "react"
 import { ActivityIndicator, Pressable, Text, View } from "react-native"
 
 import { brief } from "@/chat/budget"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { CHILD_STATES } from "@/chat/children/words"
-import { closeOpenBlocks } from "@/chat/copy-markdown"
 import { formatElapsed } from "@/chat/clock"
+import { headerDecisions, loudDecisions } from "@/chat/decisions"
 import { observationParts } from "@/chat/observation"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
 import { useStreaming } from "@/chat/streaming"
 import type { GroupRow, TimelineRow } from "@/chat/timeline"
-import { headerOf, STATE_LABELS, tierOf } from "@/chat/tools/model"
+import { ROW_LABELS } from "@/chat/row-actions"
+import { headerOf, rowName, STATE_LABELS, tierOf } from "@/chat/tools/model"
 import { useOpen } from "@/chat/tools/pins"
 import { toolEntry } from "@/chat/tools/registry"
 import { workSummary } from "@/chat/tools/summary"
-import { TranscriptContext, useItem, useMessageText, useShownItem, useTools, useTranscript } from "@/chat/transcript"
+import { useItem, useMessageText, useShownItem, useTools, useTranscript } from "@/chat/transcript"
 import type { Ask, ChatItem, NoticeItem, RequestId, ToolCallState } from "@/chat/types"
 import { documentMedia, mediaKey, outputMedia, type MediaItem } from "@/media/model"
 import { NoticeLine, PromptText } from "~/chat/row-details"
 import { Markdown } from "~/markdown/markdown"
+import { Clock } from "~/chat/clock"
+import { DecisionChips } from "~/chat/decisions"
 import { MediaView } from "~/chat/media"
-import { PROMPT_ACTIONS } from "~/chat/prompt-sheet"
 import { useFoldKey } from "~/chat/services"
-import { OpenSheet, RowScopeContext } from "~/chat/sheets"
+import { RowActions } from "~/chat/row-sheet"
+import { OpenSheet } from "~/chat/sheets"
 import { ToolBody } from "~/chat/tools/body"
 import { DeferredBody } from "~/chat/tools/deferred"
 import { Delegated } from "~/chat/tools/delegated"
 import { BodyButton } from "~/chat/tools/kit"
 import { Fold, ToolLine } from "~/chat/tools/line"
-import { BottomSheet, SheetButton, SheetTitle } from "~/asks/controls"
-import { COPY, copyText } from "~/ui/clipboard"
 import { Icon } from "~/ui/icon"
 import { icons, toolIcons } from "~/ui/icons"
 import { OpenFileAction } from "~/workbench/open-file-action"
@@ -49,8 +50,6 @@ export const EVENT_DETAILS = "Additional event details"
 export const LOAD_DETAILS = "Load details"
 const TIME_SEPARATOR = " · "
 const NO_MEDIA: MediaItem[] = []
-const REPLY_ACTIONS = "Reply actions"
-const COPY_MARKDOWN = "Copy as Markdown"
 
 /** Opens the sheet that answers the ask `requestId`. */
 export const AttendAsk = createContext<(requestId: RequestId) => void>(() => undefined)
@@ -67,74 +66,59 @@ function MediaList({ items }: { items: readonly MediaItem[] }) {
   return items.map((item) => <MediaView key={mediaKey(item)} item={item} />)
 }
 
-function ReplyRow({ id, children }: { id: string; children: ReactNode }) {
-  const transcript = useContext(TranscriptContext)
-  const [reply, setReply] = useState<string | null>(null)
-  const close = () => setReply(null)
-  const open = () => setReply(messageOf(transcript.get().entities[id])?.text || null)
-  const copy = (text: string) => {
-    close()
-    void copyText(text)
-  }
-  return <>
-    <Pressable testID="agent-message" accessible={false} accessibilityHint={REPLY_ACTIONS} onLongPress={open} className="gap-2">{children}</Pressable>
-    {reply !== null && (
-      <BottomSheet visible testID="reply-sheet" onClose={close} header={<SheetTitle>{REPLY_ACTIONS}</SheetTitle>} footer={<>
-        <SheetButton icon={icons.copy} label={COPY} onPress={() => copy(reply)} />
-        <SheetButton icon={icons.copy} label={COPY_MARKDOWN} onPress={() => copy(closeOpenBlocks(reply))} />
-      </>} />
-    )}
-  </>
-}
-
 const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt: boolean }) {
   const media = useTranscript((transcript) => messageOf(transcript.entities[id])?.media) ?? NO_MEDIA
-  const open = useContext(OpenSheet)
-  const scope = useContext(RowScopeContext)
-  const body = (
-    <>
-      {prompt ? <PromptText id={id} /> : <MessageText id={id} />}
-      <MediaList items={media} />
-    </>
-  )
-  if (!prompt) return <ReplyRow key={id} id={id}>{body}</ReplyRow>
+  const decisions = useTranscript((transcript) => messageOf(transcript.entities[id])?.decisions)
+  const label = prompt ? ROW_LABELS.prompt : ROW_LABELS.reply
   return (
-    <Pressable
-      testID="user-message"
-      disabled={scope === null || scope.nested}
-      accessibilityHint={PROMPT_ACTIONS}
-      onLongPress={() => open({ kind: "prompt", key: id })}
-      className="max-w-[90%] gap-2 self-end rounded-2xl bg-muted px-3 py-2"
-    >
-      {body}
-    </Pressable>
+    <RowActions target={{ kind: "item", key: id }} label={label}>
+      {(open) => (
+        <Pressable
+          testID={prompt ? "user-message" : "agent-message"}
+          accessible={false}
+          onLongPress={open}
+          className={prompt ? "max-w-[90%] gap-2 self-end rounded-2xl bg-muted px-3 py-2" : "gap-2"}
+        >
+          {prompt ? <PromptText id={id} /> : <MessageText id={id} />}
+          <MediaList items={media} />
+          <DecisionChips decisions={decisions} />
+        </Pressable>
+      )}
+    </RowActions>
   )
 })
 
 const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
   const item = messageOf(useItem(id))
   const live = useStreaming(id)
+  const since = useRef(Date.now())
   const [open, setOpen] = useState(false)
   if (item === undefined) return null
   const { title, body } = live ? liveReasoningSummary(item.text) : reasoningSummary(item.text)
   const time = !live && item.durationMs !== undefined ? `${TIME_SEPARATOR}${formatElapsed(item.durationMs)}` : ""
+  const header = thoughtHeader(title, live)
   const line = (
     <View className="min-w-0 flex-1 flex-row items-center gap-2">
       {live && <ActivityIndicator size="small" />}
       <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">
-        {thoughtHeader(title, live)}
+        {header}
         {time}
       </Text>
+      {live && <Clock since={since.current} prefix={TIME_SEPARATOR} testID="thought-clock" />}
     </View>
   )
   return (
-    <View testID="thought">
-      <Fold line={line} open={open} toggle={body === "" ? null : () => setOpen(!open)}>
-        <View className="pl-5 opacity-75">
-          <Markdown text={body} streaming={live} />
+    <RowActions target={{ kind: "item", key: id }} label={header}>
+      {(actions) => (
+        <View testID="thought">
+          <Fold line={line} open={open} toggle={body === "" ? null : () => setOpen(!open)} onLongPress={actions}>
+            <View className="pl-5 opacity-75">
+              <Markdown text={body} streaming={live} />
+            </View>
+          </Fold>
         </View>
-      </Fold>
-    </View>
+      )}
+    </RowActions>
   )
 })
 
@@ -154,14 +138,19 @@ export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   const parts = headerOf(item.call)
   const icon = toolIcons[toolEntry(item.call.structured?.card?.family, item.call.toolName).icon]
   return (
-    <View testID="tool-row" className="gap-2">
-      <Fold line={<ToolLine parts={parts} icon={icon} />} open={open} toggle={() => setOpen(!open)}>
-        <ToolBody item={item} />
-        <OpenFileAction call={item.call} />
-      </Fold>
-      {item.call.toolName === DELEGATING_TOOL && <Delegated callId={item.id} />}
-      <MediaList items={settledMedia(item.call)} />
-    </View>
+    <RowActions target={{ kind: "item", key: id }} label={rowName(parts)}>
+      {(actions) => (
+        <View testID="tool-row" className="gap-2">
+          <Fold line={<ToolLine parts={parts} icon={icon} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions}>
+            <ToolBody item={item} />
+            <OpenFileAction call={item.call} />
+          </Fold>
+          <DecisionChips decisions={headerDecisions(item)} />
+          {item.call.toolName === DELEGATING_TOOL && <Delegated callId={item.id} />}
+          <MediaList items={settledMedia(item.call)} />
+        </View>
+      )}
+    </RowActions>
   )
 })
 
@@ -193,6 +182,7 @@ const WorkGroupRow = memo(function WorkGroupRow({ row }: { row: GroupRow }) {
           ))}
         </View>
       </Fold>
+      {!open && <DecisionChips warnings decisions={loudDecisions(tools)} />}
     </View>
   )
 })
@@ -210,9 +200,12 @@ function NoticeRow({ item }: { item: NoticeItem }) {
     ) : line
   }
   return (
-    <Text testID="notice" className={`text-sm ${color}`}>
-      {item.text}
-    </Text>
+    <View className="gap-1">
+      <Text testID="notice" className={`text-sm ${color}`}>
+        {item.text}
+      </Text>
+      <DecisionChips decisions={item.decisions} />
+    </View>
   )
 }
 
@@ -271,10 +264,17 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
   const item = useItem(id)
   const open = useContext(OpenSheet)
   switch (item?.type) {
+    case "decision":
+      return <DecisionChips decisions={item.decisions} />
     case "notice":
       return <NoticeLine item={item}><NoticeRow item={item} /></NoticeLine>
     case "compaction":
-      return <Text className="text-center text-xs text-muted-foreground">{item.complete ? COMPACTED : COMPACTING}</Text>
+      return (
+        <View className="items-center gap-1">
+          <Text className="text-center text-xs text-muted-foreground">{item.complete ? COMPACTED : COMPACTING}</Text>
+          <DecisionChips decisions={item.decisions} />
+        </View>
+      )
     case "ask":
       return <AskRow ask={item.ask} settled={item.settled} answer={item.answer} />
     case "subagent":
@@ -291,13 +291,16 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
       return <DeferredEventRow item={item} />
     case "task":
       return (
-        <StatusLine
-          testID="task-event-row"
-          icon={icons.shell}
-          label={item.task.command?.split("\n", 1)[0] ?? BACKGROUND_TASK}
-          state={item.task.state ?? STATE_LABELS.running}
-          onPress={() => open({ kind: "background" })}
-        />
+        <>
+          <StatusLine
+            testID="task-event-row"
+            icon={icons.shell}
+            label={item.task.command?.split("\n", 1)[0] ?? BACKGROUND_TASK}
+            state={item.task.state ?? STATE_LABELS.running}
+            onPress={() => open({ kind: "background" })}
+          />
+          <DecisionChips decisions={item.decisions} />
+        </>
       )
     default:
       return null

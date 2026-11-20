@@ -169,6 +169,33 @@ function rerankAnswer(input: Fields | null, answer: unknown): DecisionAnswer | n
   return { helper: "rerank", query: textOf(input.query), total: candidates.length, kept, threshold: number(input.threshold), topK: number(input.top_k) }
 }
 
+export const KIND_TAGS: Record<VerdictKind, string> = { predicate: "Predicate", choice: "Choice", score: "Score" }
+export const ANSWER_LEADS = { judged: "Judged", query: "Query" } as const
+
+/** An option as its verdict names it: a score level with its number in front. */
+export function optionLabel(verdict: Pick<Verdict, "kind" | "options">, option: VerdictOption): string {
+  return verdict.kind === "score" ? `${verdict.options.indexOf(option)} ${option.label}` : option.label
+}
+
+export function runnerUpWords(verdict: Verdict): string | null {
+  const { runnerUp } = verdict
+  return runnerUp && `uncertain, runner-up ${optionLabel(verdict, runnerUp)} ${percent(runnerUp.probability)}`
+}
+
+/** Where a score question's expected level falls on its scale, in words and as a fill from 0 to 1. */
+export function scaleOf(verdict: Verdict): { words: string; fill: number } | null {
+  if (verdict.score === null) return null
+  const last = Math.max(1, verdict.options.length - 1)
+  return { words: `score ${verdict.score.toFixed(2)} on 0–${last}`, fill: Math.min(1, Math.max(0, verdict.score / last)) }
+}
+
+export const confidenceWords = (confidence: number) => `confidence ${confidence.toFixed(4)}`
+export const modelWords = (model: string) => `model ${model}`
+export const keptWords = (kept: number, total: number) => `Kept ${kept} of ${total}`
+export const thresholdWords = (threshold: number) => `threshold ${threshold.toFixed(2)}`
+export const topWords = (topK: number) => `top ${topK}`
+export const notKeptWords = (dropped: number) => `${dropped} not kept`
+
 /** The answer a snippet's `decide()` or `rerank()` received, or null for any other
  * call or any answer whose shape this does not know, which the generic body draws. */
 export function decisionAnswer(call: Pick<CodeCall, "helper" | "input" | "output">): DecisionAnswer | null {
@@ -185,7 +212,7 @@ export function answerSummary(answer: DecisionAnswer): string {
   if (answer.helper === "decide") {
     return answer.verdicts.map(({ name, winner }) => (winner ? `${name} ${winner.label} ${percent(winner.probability)}` : name)).join(SEPARATOR)
   }
-  const kept = `Kept ${answer.kept.length} of ${answer.total}`
+  const kept = keptWords(answer.kept.length, answer.total)
   const [best] = answer.kept
   return best ? `${kept}${SEPARATOR}${best.label} ${percent(best.score)}` : kept
 }

@@ -4,6 +4,7 @@ import { memo, useContext, useMemo } from "react"
 import { foldsAway, standsOut, useDensity } from "#web/chat/density"
 import { useFoldOutOfSight } from "#web/chat/near"
 import { keepFoldInSight, measureHeader, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
+import { loudDecisions } from "@/chat/decisions"
 import type { GroupRow } from "@/chat/timeline"
 import { DecisionChips } from "#web/chat/tools/decisions"
 import { StateSlot } from "#web/chat/tools/header"
@@ -51,7 +52,7 @@ export const WorkGroup = memo(function WorkGroup({ row }: { row: GroupRow }) {
             <LayersIcon className="tool-icon" aria-hidden />
             <span className="tool-summary">{summary.text}</span>
           </button>
-          {!open && <DecisionChips warnings decisions={tools.flatMap(tool => tool.decisions?.filter(d => d.state === "settled" && d.tone === "loud") ?? [])} />}
+          {!open && <DecisionChips warnings decisions={loudDecisions(tools)} />}
         </div>
       )}
       <Nest when={!single}>

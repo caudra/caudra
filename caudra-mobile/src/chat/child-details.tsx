@@ -9,7 +9,7 @@ import { formatTokens } from "@/chat/turn/facts"
 import type { Subagent } from "@/chat/types"
 import { prefillText, PROCESSING_PROMPT } from "@/status/prefill-words"
 import { useApp } from "@/store"
-import { Elapsed } from "~/chat/activity"
+import { Clock } from "~/chat/clock"
 import { TodoSheet } from "~/chat/todo-sheet"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
@@ -22,11 +22,11 @@ export function ChildFacts({ sessionId, subagent }: { sessionId: string; subagen
   if (!working && subagent.durationMs !== undefined) facts.push(formatElapsed(subagent.durationMs))
   return <View className="flex-row flex-wrap items-center gap-x-2">
     {facts.map((fact, index) => fact !== undefined && <Text key={index} className="text-xs text-muted-foreground">{fact}</Text>)}
-    {working && subagent.startedAt !== undefined && <Elapsed since={subagent.startedAt} testID="child-clock" />}
+    {working && subagent.startedAt !== undefined && <Clock since={subagent.startedAt} testID="child-clock" />}
   </View>
 }
 
-function PrefillLine({ progress, rate }: { progress: PrefillProgress; rate: number | null }) {
+export function PrefillLine({ progress, rate }: { progress: PrefillProgress; rate: number | null }) {
   const { processed, total, cache } = progress
   const read = percentOf(processed, total)
   const cached = percentOf(Math.min(cache, processed), total)

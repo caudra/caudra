@@ -2,8 +2,10 @@ import type { LucideIcon } from "lucide-react-native"
 import type { ReactNode } from "react"
 import { ActivityIndicator, Pressable, Text, View } from "react-native"
 
-import { rowName, type HeaderParts } from "@/chat/tools/model"
+import { formatElapsed } from "@/chat/clock"
+import { BLANK_CLOCK, rowName, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
 import type { Execution } from "@/chat/types"
+import { Clock } from "~/chat/clock"
 import { useFoldHeader } from "~/chat/pinned-fold"
 import { HeaderNotes } from "~/chat/row-details"
 import { MONO } from "~/markdown/fonts"
@@ -28,19 +30,22 @@ export const TONE_CLASSES: Record<NonNullable<HeaderParts["tone"]>, string> = {
   attention: "text-primary",
 }
 
-/** A line that opens to more on a tap. */
-export function Fold({ line, open, toggle, children }: { line: ReactNode; open: boolean; toggle: (() => void) | null; children?: ReactNode }) {
+/** A line that opens to more on a tap, and offers its row's actions on a long press where it has any. */
+export function Fold({ line, open, toggle, onLongPress, children }: { line: ReactNode; open: boolean; toggle: (() => void) | null; onLongPress?: () => void; children?: ReactNode }) {
   const pin = useFoldHeader(line, open ? toggle : null)
+  const actionable = toggle !== null || onLongPress !== undefined
   return (
     <View ref={pin.frame} onLayout={pin.onLayout} className="gap-1">
       <Pressable
         ref={pin.header}
         onLayout={pin.onLayout}
         testID="fold"
-        disabled={toggle === null}
+        disabled={!actionable}
+        accessibilityRole={actionable ? "button" : undefined}
         accessibilityState={toggle === null ? undefined : { expanded: open }}
         onPress={toggle ?? undefined}
-        className="min-h-8 flex-row items-center gap-2"
+        onLongPress={onLongPress}
+        className={`${actionable ? "min-h-11" : "min-h-8"} flex-row items-center gap-2`}
       >
         <Text className="w-3 text-xs text-muted-foreground">{toggle === null ? "" : open ? OPEN_MARK : CLOSED_MARK}</Text>
         {line}
@@ -56,7 +61,16 @@ function StateMark({ parts }: { parts: HeaderParts }) {
   return <Text className={`w-4 text-center text-sm ${parts.tone === null ? "text-muted-foreground" : TONE_CLASSES[parts.tone]}`}>{glyph}</Text>
 }
 
-/** A call's header: how it stands, its verb and target, and what qualifies its state. */
+const CLOCK_CLASSES = "text-xs text-muted-foreground"
+
+/** How long a call has run while it runs, or took once it ended, where its tool is timed. */
+function LineClock({ clock }: { clock: HeaderClock }) {
+  if (clock === null || clock === BLANK_CLOCK) return null
+  if ("since" in clock) return <Clock since={clock.since} testID="tool-clock" className={CLOCK_CLASSES} />
+  return <Text testID="tool-clock" className={CLOCK_CLASSES}>{formatElapsed(clock.ms)}</Text>
+}
+
+/** A call's header: how it stands, its verb and target, what qualifies its state, and its time. */
 export function ToolLine({ parts, icon }: { parts: HeaderParts; icon: LucideIcon }) {
   return (
     <View accessibilityLabel={`${rowName(parts)}, ${parts.state}`} className="min-w-0 flex-1 flex-row items-center gap-2">
@@ -76,6 +90,7 @@ export function ToolLine({ parts, icon }: { parts: HeaderParts; icon: LucideIcon
         </Text>
       )}
       <HeaderNotes parts={parts} />
+      <LineClock clock={parts.clock} />
     </View>
   )
 }

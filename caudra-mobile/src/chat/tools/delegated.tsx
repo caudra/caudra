@@ -1,17 +1,19 @@
 import { useContext } from "react"
-import { Pressable, Text } from "react-native"
+import { Pressable, Text, View } from "react-native"
 
 import { delegatedAt } from "@/chat/children/session"
 import { childAsking, childStanding } from "@/chat/children/standing"
 import { conversationLabel, OPEN_CONVERSATION } from "@/chat/children/words"
 import { taskWaiting, useApp } from "@/store"
+import { ChildFacts } from "~/chat/child-details"
 import { OpenSheet, RowScopeContext } from "~/chat/sheets"
 import { TONE_CLASSES } from "~/chat/tools/line"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
 
 /** The child the delegating call `callId` started, in the session the rows
- * belong to: how it stands, and the way into its conversation. */
+ * belong to: how it stands, how long it has run and what it used, and the
+ * way into its conversation. */
 export function Delegated({ callId }: { callId: string }) {
   const open = useContext(OpenSheet)
   const scope = useContext(RowScopeContext)
@@ -37,9 +39,12 @@ export function Delegated({ callId }: { callId: string }) {
       className="ml-5 min-h-11 flex-row items-center gap-2 rounded-md border border-border px-3"
     >
       <Icon icon={icons.subagent} size="sm" className="text-muted-foreground" />
-      <Text testID="child-standing" numberOfLines={1} className={`min-w-0 flex-1 text-sm ${standing.tone === null ? "text-muted-foreground" : TONE_CLASSES[standing.tone]}`}>
-        {standing.word}
-      </Text>
+      <View className="min-w-0 flex-1 py-1">
+        <Text testID="child-standing" numberOfLines={1} className={`text-sm ${standing.tone === null ? "text-muted-foreground" : TONE_CLASSES[standing.tone]}`}>
+          {standing.word}
+        </Text>
+        {subagent && <ChildFacts sessionId={sessionId} subagent={subagent} />}
+      </View>
       <Text className="text-sm text-primary">{OPEN_CONVERSATION}</Text>
       <Icon icon={icons.forward} size="sm" className="text-primary" />
     </Pressable>

@@ -9,6 +9,7 @@ import { toolEntry } from "@/chat/tools/registry"
 import { contentText } from "@/chat/tools/text"
 import { useLiveTail } from "@/chat/transcript"
 import type { ToolItem } from "@/chat/types"
+import { CallDecisions } from "~/chat/decisions"
 import { DeferredBody, type Loaded } from "~/chat/tools/deferred"
 import { LiveOutput, NotApplied, TextBlock } from "~/chat/tools/kit"
 import { OutputView } from "~/chat/tools/output"
@@ -70,7 +71,9 @@ export function ToolBody({ item }: { item: ToolItem }) {
   return (
     <View className="ml-5 gap-1">
       {command !== null && <CodeBlock text={command} language={COMMAND_LANGUAGE} />}
-      {shown !== null ? <ShownBody shown={shown} item={item} runner={runner} /> : sent !== null && <TextBlock text={sent} />}
+      <CallDecisions value={item.decisions}>
+        {shown !== null ? <ShownBody shown={shown} item={item} runner={runner} /> : sent !== null && <TextBlock text={sent} />}
+      </CallDecisions>
       <Printed id={item.key} empty={shown === null && sent === null} />
     </View>
   )
