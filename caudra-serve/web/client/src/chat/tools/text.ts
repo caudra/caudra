@@ -36,7 +36,8 @@ export function outputText(output: ToolOutput): string | null {
   return null
 }
 
-function contentText(content: readonly ToolCallContent[]): string | null {
+/** What the agent sent of a call as text: the new text of each diff, and each text part. */
+export function contentText(content: readonly ToolCallContent[]): string | null {
   return joined(
     content.map((part) => {
       if (part.type === "diff") return part.newText

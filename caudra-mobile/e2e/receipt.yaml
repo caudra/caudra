@@ -12,9 +12,11 @@ appId: ${APP_ID}
 - assertVisible: ${RECEIPT_CHECKS}
 - scrollUntilVisible:
     element: ${RECEIPT_HEAD}
+    centerElement: true
     direction: UP
 - scrollUntilVisible:
     element: ${RECEIPT_FILE_LABEL}
+    centerElement: true
     direction: UP
 - tapOn: ${RECEIPT_FILE_LABEL}
 - tapOn: ${HUNK_LABEL}

@@ -2,20 +2,20 @@ import { memo } from "react"
 
 import type { ToolOutput } from "@/acp/structured"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
-import { kindOf, MAX_NESTING, Text } from "#web/chat/tools/bodies/kit"
+import { Text } from "#web/chat/tools/bodies/kit"
+import type { Runner } from "@/chat/tools/nested"
+import { kindOf, MAX_NESTING, TOO_DEEP } from "@/chat/tools/output"
 import { bodyOf } from "#web/chat/tools/bodies/registry"
-
-export const TOO_DEEP = "Calls nested deeper than this are not shown."
 
 /** The one way any call's output is drawn, wherever it sits: the body its kind
  * names in the registry, inside a group named for the kind. A call inside a
- * batch or a snippet comes back here one level deeper. */
-export const OutputBody = memo(function OutputBody({ output, depth = 0, scope, input }: { output: ToolOutput; depth?: number; scope: string; input?: unknown }) {
+ * batch or a snippet comes back here one level deeper, with `runner` naming it. */
+export const OutputBody = memo(function OutputBody({ output, depth = 0, scope, runner, input }: { output: ToolOutput; depth?: number; scope: string; runner?: Runner; input?: unknown }) {
   const kind = kindOf(output)
   const { label, Body } = bodyOf(kind)
   return (
     <div data-card-kind={kind} role="group" aria-label={label} className="tool-output">
-      {depth >= MAX_NESTING ? <p>{TOO_DEEP}</p> : <Body value={(output as Record<string, unknown>)[kind] as never} depth={depth} scope={scope} input={input} />}
+      {depth >= MAX_NESTING ? <p>{TOO_DEEP}</p> : <Body value={(output as Record<string, unknown>)[kind] as never} depth={depth} scope={scope} runner={runner} input={input} />}
     </div>
   )
 })

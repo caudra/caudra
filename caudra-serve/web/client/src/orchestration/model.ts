@@ -133,7 +133,7 @@ export function selectsWorkflow(workflow: Pick<Workflow, "run_id">, selection: s
   return workflow.run_id === run || workflow.run_id === `${RUN_PREFIX}${PREFIX_SEPARATOR}${run}`
 }
 
-export function taskAgent(task: Task, agents: readonly Subagent[]): Subagent | undefined {
+export function taskAgent(task: Pick<Task, "task_id" | "invocation_id">, agents: readonly Subagent[]): Subagent | undefined {
   return agents.find((agent) => agent.id === task.task_id || agent.id === task.invocation_id)
 }
 

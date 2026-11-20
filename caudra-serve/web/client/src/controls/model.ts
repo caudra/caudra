@@ -1,6 +1,6 @@
 import type { SessionConfigOption } from "@agentclientprotocol/sdk"
 
-import { awaitsAck, type ActiveGoal, type GoalState, type GoalVerdict, type WorkflowEntry, type WorkflowRun } from "@/acp/controls"
+import { awaitsAck, type ActiveGoal, type GoalState, type GoalVerdict, type RuntimeState, type WorkflowEntry, type WorkflowRun } from "@/acp/controls"
 import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { RestoreMode } from "@/store/controls"
@@ -11,6 +11,9 @@ export const CONTROL_FAILED = "The session could not do that."
 export const SETTINGS_NOTE = "Changes apply to the next prompt."
 export const SWITCHED_TEXT = "Switched. The next request uses it."
 export const SWITCH_NOW = "Switch now"
+export const RETRY_NOW_LABEL = "Retry now"
+export const RETRYING_NOW_TEXT = "Retrying now."
+const MS_PER_SECOND = 1000
 export const CHOOSE_MODEL = "Choose a model"
 export const SEARCH_MODELS = "Search models"
 export const NO_MATCHING_MODELS = "No matching models."
@@ -37,6 +40,10 @@ export const AUTOMATIONS_PAUSED_TEXT = "Automations paused."
 export const AUTOMATIONS_RESUMED_TEXT = "Automations resumed."
 export const WORKFLOW_STARTED_TEXT = "Workflow started."
 const NOT_TRUSTED = " (not trusted)"
+
+export function retryWaitText(retry: NonNullable<RuntimeState["retry"]>): string {
+  return `Attempt ${retry.attempt} failed: ${retry.message}. Trying again in ${Math.ceil(retry.delayMs / MS_PER_SECOND)}s.`
+}
 
 /** A workflow in the catalog, marked where its project has not trusted it. */
 export function workflowEntryLabel(entry: WorkflowEntry): string {

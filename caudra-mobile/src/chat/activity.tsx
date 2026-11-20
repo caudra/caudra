@@ -1,43 +1,70 @@
-import { useEffect, useState } from "react"
+import type { ReactNode } from "react"
 import { ActivityIndicator, Text, View } from "react-native"
 
-import { formatElapsed } from "@/chat/clock"
+import { RETRY_NOW_FEATURE, type RuntimeState } from "@/acp/controls"
 import { lastTurn } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
+import { RETRY_NOW_LABEL, RETRYING_NOW_TEXT, retryWaitText } from "@/controls/model"
+import { useControl } from "@/headless/use-control"
 import { activityOf } from "@/status/activity"
+import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
+import { SaidLine, SheetButton } from "~/asks/controls"
+import { PrefillLine } from "~/chat/child-details"
+import { Clock } from "~/chat/clock"
+import { icons } from "~/ui/icons"
 
-const TICK_MS = 1000
 const CLOCK_SEPARATOR = "· "
 
-function Elapsed({ since }: { since: number }) {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), TICK_MS)
-    return () => clearInterval(timer)
-  }, [])
+function RetryControl({ sessionId, retry }: { sessionId: string; retry: NonNullable<RuntimeState["retry"]> }) {
+  const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
+  const retryNow = useApp((state) => state.retryNow)
+  const { pending, said, run } = useControl()
   return (
-    <Text testID="activity-clock" className="text-xs text-muted-foreground">
-      {CLOCK_SEPARATOR}
-      {formatElapsed(Math.max(0, now - since))}
-    </Text>
+    <View className="gap-1 px-2">
+      <View className="flex-row items-center gap-2">
+        <Text accessibilityLiveRegion="polite" className="min-w-0 flex-1 text-xs text-muted-foreground">{retryWaitText(retry)}</Text>
+        <SheetButton icon={icons.retry} label={RETRY_NOW_LABEL} disabled={!ready || pending} onPress={() => void run(async () => {
+          await retryNow(sessionId)
+          return RETRYING_NOW_TEXT
+        })} />
+      </View>
+      <SaidLine said={said} />
+    </View>
   )
 }
 
-/** One line over the composer: what the turn is doing and for how long, or that the session is ready. */
+export function RetryWait({ sessionId, children }: { sessionId: string; children?: ReactNode }) {
+  const retry = useApp((state) => sessionFeatures(state, sessionId).includes(RETRY_NOW_FEATURE) ? controlsOf(state, sessionId).runtime.retry : null)
+  return retry ? <RetryControl sessionId={sessionId} retry={retry} /> : children ?? null
+}
+
+/** One line over the composer: what the turn is doing and for how long, or
+ * that the session is ready. While the model reads the prompt, how far it
+ * has read stands in for what the turn is doing, unless the turn waits on
+ * the reader. */
 export function ActivityLine({ session }: { session: ChatSession }) {
   const activity = activityOf(session)
+  const { prefill } = session
   const startedAt = session.turn === null ? null : (lastTurn(session.turns)?.startedAt ?? null)
   return (
-    <View testID="activity" accessibilityRole="text" accessibilityLiveRegion="polite" className="min-h-6 flex-row items-center gap-2 px-4">
-      {activity.kind === "working" || activity.kind === "stopping" ? (
-        <ActivityIndicator size="small" colorClassName="accent-primary" />
-      ) : (
-        <View className={`size-2 rounded-full ${activity.kind === "waiting" ? "bg-destructive" : "bg-muted-foreground"}`} />
-      )}
-      <Text testID="activity-text" numberOfLines={1} className="min-w-0 shrink text-xs text-muted-foreground">
-        {activity.text}
-      </Text>
-      {startedAt !== null && <Elapsed since={startedAt} />}
-    </View>
+    <RetryWait sessionId={session.id}>
+      <View testID="activity" className="min-h-6 flex-row items-center gap-2 px-4">
+        {activity.kind === "working" || activity.kind === "stopping" ? (
+          <ActivityIndicator size="small" colorClassName="accent-primary" />
+        ) : (
+          <View className={`size-2 rounded-full ${activity.kind === "waiting" ? "bg-destructive" : "bg-muted-foreground"}`} />
+        )}
+        <View testID="activity-status" accessibilityRole="text" accessibilityLiveRegion="polite" className="min-w-0 shrink">
+          {prefill.progress !== null && activity.kind !== "waiting" ? (
+            <PrefillLine progress={prefill.progress} rate={prefill.rate.perSecond} />
+          ) : (
+            <Text testID="activity-text" numberOfLines={1} className="text-xs text-muted-foreground">
+              {activity.text}
+            </Text>
+          )}
+        </View>
+        {startedAt !== null && <Clock since={startedAt} prefix={CLOCK_SEPARATOR} testID="activity-clock" />}
+      </View>
+    </RetryWait>
   )
 }

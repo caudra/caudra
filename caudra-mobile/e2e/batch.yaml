@@ -1,0 +1,59 @@
+appId: ${APP_ID}
+---
+# Runs in the chat children.yaml left idle: one batch starts two children and a shell. The children show inside the
+# batch row, never as rows of their own, and each opens its own conversation. While the first child holds, the turn
+# picker scrolls away from the end, the reply arrives behind the jump-to-latest pill, and find lands on it.
+- tapOn:
+    id: prompt
+- setClipboard: ${BATCH_CHILDREN_PROMPT}
+- pasteText
+- hideKeyboard
+- waitForAnimationToEnd
+- runFlow: send.yaml
+- extendedWaitUntil:
+    visible: "Conversation of ${BATCH_CHILD_B_LABEL}"
+    timeout: 30000
+- assertVisible:
+    id: nested-calls
+- assertVisible: "Conversation of ${BATCH_CHILD_A_LABEL}"
+- assertNotVisible:
+    text: "Conversation of ${BATCH_CHILD_A_LABEL}"
+    index: 1
+- assertNotVisible:
+    text: "Conversation of ${BATCH_CHILD_B_LABEL}"
+    index: 1
+- tapOn: "Conversation of ${BATCH_CHILD_B_LABEL}"
+- extendedWaitUntil:
+    visible: ${BATCH_CHILD_B_DONE}
+    timeout: 30000
+- tapOn:
+    id: back-to-main
+- tapOn: "Conversation turns"
+- tapOn: "Go to turn 1"
+- extendedWaitUntil:
+    visible:
+      id: jump-to-latest
+    timeout: 10000
+- runScript:
+    file: release.js
+    env:
+      RELEASE_COUNT: 1
+- extendedWaitUntil:
+    visible: "Jump to latest · .*"
+    timeout: 30000
+- tapOn:
+    id: jump-to-latest
+- extendedWaitUntil:
+    visible: ${BATCH_CHILDREN_REPLY}
+    timeout: 30000
+- assertNotVisible:
+    id: jump-to-latest
+- tapOn:
+    id: chat-find
+- inputText: ${BATCH_CHILDREN_REPLY}
+- extendedWaitUntil:
+    visible: "1/1"
+    timeout: 10000
+- tapOn: "Close find"
+- assertVisible:
+    id: prompt

@@ -4,11 +4,15 @@ import { KeyboardAvoidingView } from "react-native-keyboard-controller"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { useShallow } from "zustand/react/shallow"
 
+import { backgroundAnswerText, offersBackground } from "@/chat/children/background"
 import { earlierThan } from "@/chat/children/reconcile"
 import { listedChild } from "@/chat/children/session"
 import { childAsking, childEnding, childStanding } from "@/chat/children/standing"
 import {
   BACK_TO_MAIN,
+  BACKGROUND_CHILD,
+  BACKGROUND_FAILED,
+  BACKGROUNDING_CHILD,
   GUIDANCE_QUEUED,
   LOAD_EARLIER,
   LOADING_EARLIER,
@@ -20,7 +24,7 @@ import {
 import { EMPTY_TRANSCRIPT } from "@/chat/reducer"
 import type { TranscriptSource } from "@/chat/transcript"
 import type { Subagent } from "@/chat/types"
-import { EMPTY_DRAFT, joinedDrafts } from "@/composer/draft"
+import { joinedDrafts } from "@/composer/draft"
 import { GUIDANCE_RETURNED_TEXT, GUIDANCE_TRAY_LABEL, RETURNED_SEPARATOR } from "@/composer/task-lanes"
 import { errorMessage } from "@/lib/error-message"
 import {
@@ -45,7 +49,9 @@ import {
 } from "@/orchestration/model"
 import { controlsOf, returnedOf, sessionFeatures, shownTaskQueue, StoreContext, taskWaiting, useApp, type AppState } from "@/store"
 import { Buttons, ErrorText, SheetButton } from "~/asks/controls"
-import { MessageList } from "~/chat/message-list"
+import { ChildFacts, ChildStrip } from "~/chat/child-details"
+import { CallList, MessageList } from "~/chat/message-list"
+import { RowServices } from "~/chat/services"
 import { RowScopeContext, type RowScope } from "~/chat/sheets"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
@@ -53,6 +59,7 @@ import { icons } from "~/ui/icons"
 export const GUIDE_UNSUPPORTED = "Update the server to guide or replace subagent turns."
 const FILL = { flex: 1 }
 const NO_WAITING: readonly string[] = []
+const NO_CALLS: readonly string[] = []
 
 /** The guidance `subagentId` has waiting: its task's list where the session keeps one, else what the session said it queued. */
 function waitingOf(state: AppState, sessionId: string, subagent: Subagent | undefined): readonly string[] {
@@ -68,9 +75,9 @@ function UnreadGuidance({ sessionId, subagentId }: { sessionId: string; subagent
   const returned = useApp((state) => returnedOf(state, sessionId, subagentId))
   if (!returned?.length) return null
   const move = () => {
-    const { takeReturnedGuidance, setDraft, drafts } = store.getState()
+    const { takeReturnedGuidance, updateOutsideDraft } = store.getState()
     const text = takeReturnedGuidance(sessionId, subagentId)
-    if (text !== null) setDraft(sessionId, joinedDrafts(drafts[sessionId] ?? EMPTY_DRAFT, { text, attachments: [] }))
+    if (text !== null) updateOutsideDraft(sessionId, (draft) => joinedDrafts(draft, { text, attachments: [] }))
   }
   return (
     <View testID="unread-guidance" accessibilityRole="alert" className="gap-1 rounded-md border border-border p-3">
@@ -88,13 +95,14 @@ function UnreadGuidance({ sessionId, subagentId }: { sessionId: string; subagent
 function ChildGuide({ sessionId, subagent, ready, waiting }: { sessionId: string; subagent: Subagent; ready: boolean; waiting: number }) {
   const store = useContext(StoreContext)!
   const supported = useApp((state) => sessionFeatures(state, sessionId).includes(GUIDE_FEATURE))
+  const canBackground = useApp((state) => offersBackground(state, sessionId, subagent.id))
   const returned = useApp((state) => returnedOf(state, sessionId, subagent.id))
   const ended = useApp((state) => controlsOf(state, sessionId).endedTasks[subagent.id] === true)
   const [text, setText] = useState("")
   const [restored, setRestored] = useState(false)
   const [guide, dispatch] = useReducer(guideTransition, { kind: "editing" })
   const [delivery, setDelivery] = useState<Delivery | null>(null)
-  const [stopError, setStopError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
   const submitting = useRef(false)
   const stopping = subagent.stopping === true
   const target: GuideTarget = { task_id: subagent.id, kind: "agent", state: stopping ? "cancelling" : "running" }
@@ -135,8 +143,18 @@ function ChildGuide({ sessionId, subagent, ready, waiting }: { sessionId: string
   }
 
   function stop() {
-    setStopError(null)
-    store.getState().stopChild(sessionId, subagent.id, "subagent").catch((failure: unknown) => setStopError(errorMessage(failure)))
+    setActionError(null)
+    store.getState().stopChild(sessionId, subagent.id, "subagent").catch((failure: unknown) => setActionError(errorMessage(failure)))
+  }
+
+  async function background() {
+    setActionError(null)
+    try {
+      const answer = await store.getState().backgroundChild(sessionId, subagent.id)
+      if (answer !== null) setActionError(backgroundAnswerText(answer))
+    } catch (failure) {
+      setActionError(failure instanceof Error ? failure.message : BACKGROUND_FAILED)
+    }
   }
 
   return (
@@ -172,12 +190,13 @@ function ChildGuide({ sessionId, subagent, ready, waiting }: { sessionId: string
         <Buttons>
           <SheetButton testID="guide-send" tone="primary" icon={icons.guide} label={busy ? SENDING_GUIDANCE : SEND_GUIDANCE} disabled={unavailable || busy || !text.trim()} onPress={() => submit(false)} />
           <SheetButton testID="guide-replace" label={REPLACE} disabled={unavailable || busy || !text.trim()} onPress={() => submit(true)} />
+          {canBackground && <SheetButton label={subagent.backgrounding ? BACKGROUNDING_CHILD : BACKGROUND_CHILD} disabled={subagent.backgrounding} onPress={() => void background()} />}
           <SheetButton testID="child-stop" icon={icons.stop} label={stopping ? STOPPING_CHILD : STOP_CHILD} disabled={!ready || stopping} onPress={stop} />
         </Buttons>
       )}
       {restored && <Text accessibilityLiveRegion="polite" testID="guidance-returned" className="text-sm text-foreground">{GUIDANCE_RETURNED_TEXT}</Text>}
       {guide.kind === "editing" && <ErrorText text={guide.error} />}
-      <ErrorText text={stopError} />
+      <ErrorText text={actionError} />
       {guide.kind === "sent" && (
         <Text testID="guide-status" accessibilityLiveRegion="polite" className="text-sm text-foreground">
           {guide.guidance === "queued" ? DELIVERY_TEXT[delivery ?? "sent"] : REPLACEMENT_ACCEPTED}
@@ -206,10 +225,11 @@ function useListedTask(sessionId: string, initial: Task | undefined): Task | und
   return initial && task
 }
 
-/** The conversation of the child `subagentId` over the whole screen, with
- * what it said last, the guidance waiting for it, and while it runs a way to
- * guide, replace or stop it. A child the session drew no row for, as one in
- * the background, stands on its listed `task`. Back closes it. */
+/** The conversation of the child `subagentId` over the whole screen, or the
+ * calls its parent's transcript holds of a child with no conversation of its
+ * own, with what it said last, the guidance waiting for it, and while it runs
+ * a way to guide, replace or stop it. A child the session drew no row for,
+ * as one in the background, stands on its listed `task`. Back closes it. */
 export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { sessionId: string; subagentId: string; task?: Task; ready: boolean; onClose: () => void }) {
   const store = useContext(StoreContext)!
   const insets = useSafeAreaInsets()
@@ -228,8 +248,12 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
     () => ({ subscribe: store.subscribe, get: () => store.getState().sessions[sessionId]?.childConversations[subagentId]?.shown ?? EMPTY_TRANSCRIPT }),
     [store, sessionId, subagentId]
   )
+  const projected = useApp((state) => state.sessions[sessionId]?.children[subagentId] ?? NO_CALLS)
+  const conversationEmpty = useApp((state) => !state.sessions[sessionId]?.childConversations[subagentId]?.shown.turns.order.length)
+  const projectedOnly = conversationEmpty && projected.length > 0
   const childSessionId = subagent?.childSessionId ?? `${sessionId}/${subagentId}`
-  const scope = useMemo<RowScope>(() => ({ sessionId, callSessionId: childSessionId, nested: true }), [sessionId, childSessionId])
+  const callSessionId = projectedOnly ? sessionId : childSessionId
+  const scope = useMemo<RowScope>(() => ({ sessionId, callSessionId, nested: true }), [sessionId, callSessionId])
   useEffect(() => {
     store.getState().openChild(sessionId, subagentId)
     return () => store.getState().openChild(sessionId, null)
@@ -247,6 +271,7 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
             <View className="min-w-0 flex-1">
               <Text accessibilityRole="header" numberOfLines={1} className="text-base font-semibold text-foreground">{label}</Text>
               <Text testID="child-state" className={`text-xs ${standing.tone === "failed" ? "text-destructive" : "text-muted-foreground"}`}>{standing.word}</Text>
+              {subagent && <ChildFacts sessionId={sessionId} subagent={subagent} />}
             </View>
           </View>
           {earlier !== null && (
@@ -255,7 +280,9 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
             </Buttons>
           )}
           <RowScopeContext value={scope}>
-            <MessageList sessionId={sessionId} running={working} source={source} />
+            <RowServices rootSessionId={sessionId} sessionId={callSessionId}>
+              {projectedOnly ? <CallList sessionId={sessionId} keys={projected} /> : <MessageList sessionId={sessionId} running={working} source={source} />}
+            </RowServices>
           </RowScopeContext>
           {ending && !working && (
             <ScrollView className="max-h-40 grow-0 rounded-md bg-muted p-2">
@@ -273,6 +300,7 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
             </View>
           )}
           <UnreadGuidance sessionId={sessionId} subagentId={subagentId} />
+          <ChildStrip key={subagentId} sessionId={sessionId} subagentId={subagentId} label={label} working={working} />
           {subagent && working && <ChildGuide sessionId={sessionId} subagent={subagent} ready={ready} waiting={waiting.length} />}
         </View>
       </KeyboardAvoidingView>

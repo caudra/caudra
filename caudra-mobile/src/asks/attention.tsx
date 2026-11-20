@@ -8,12 +8,11 @@ import type { Ask, RequestId } from "@/chat/types"
 import { safePreview, type Answer, type AskSeat } from "@/headless/asks"
 import { askingChild } from "@/chat/children/session"
 import { sessionWritable, StoreContext, useApp } from "@/store"
-import { BottomSheet, SheetButton } from "~/asks/controls"
+import { SheetFrame, SheetContent, SheetButton, SheetTitle } from "~/asks/controls"
 import { FormCard } from "~/asks/form"
 import { PermissionCard } from "~/asks/permission"
 import { QuestionCard } from "~/asks/question"
 import { AttendAsk } from "~/chat/rows"
-import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
 
@@ -39,7 +38,7 @@ function AskCard({ ask, seat }: { ask: Ask; seat: AskSeat }) {
     case "form":
       return <FormCard ask={ask} answer={answer} />
     case "question":
-      if (!safePreview(ask.questions)) return <Text className="text-foreground">Review this question on the computer.</Text>
+      if (!safePreview(ask.questions)) return <SheetContent><Text className="text-foreground">Review this question on the computer.</Text></SheetContent>
       return <QuestionCard ask={ask} answer={answer} seat={seat} />
   }
 }
@@ -110,20 +109,14 @@ export function AttentionSeat({ sessionId, asks: open, writable, children }: { s
           />
         </View>
       )}
-      <BottomSheet testID="attention-seat" visible={visible} onClose={close}>
-        {ask !== undefined && (
-          <>
-            <View className="flex-row items-center justify-between">
-              <View className="flex-row items-center gap-2">
-                <Icon icon={ask.kind === "permission" ? icons.permission : icons.question} size="sm" className="text-muted-foreground" />
-                <Text className="text-sm font-medium text-muted-foreground">{heading(ask)}</Text>
-              </View>
-              {asks.length > 1 && <Stepper index={index} total={asks.length} step={step} />}
-            </View>
-            <AskCard key={String(ask.requestId)} ask={ask} seat={seat} />
-          </>
-        )}
-      </BottomSheet>
+      <SheetFrame testID="attention-seat" visible={visible} onClose={close} header={ask &&
+        <View className="flex-row flex-wrap items-center justify-between">
+          <SheetTitle icon={ask.kind === "permission" ? icons.permission : icons.question}>{heading(ask)}</SheetTitle>
+          {asks.length > 1 && <Stepper index={index} total={asks.length} step={step} />}
+        </View>
+      }>
+        {ask && <AskCard key={String(ask.requestId)} ask={ask} seat={seat} />}
+      </SheetFrame>
     </AttendAsk>
   )
 }

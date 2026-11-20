@@ -1,12 +1,12 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
 import { modeInForce, omittedCount, peerCommission } from "@/acp/meta"
-import { attribution, type Attribution, type StructuredEvent, type StructuredNotification } from "@/acp/structured"
+import { attribution, type Attribution, type BatchEntry, type DeferredOutput, type StructuredEvent, type StructuredNotification, type ToolOutput } from "@/acp/structured"
 import { executionOf, isOpen } from "@/chat/calls"
-import { childCallId, splitChildId } from "@/chat/child-calls"
+import { childCallId, childPath } from "@/chat/child-calls"
 import { vendorCardKey } from "@/chat/children/vendor/ids"
 import { recordDecision, type DecisionEvent } from "@/chat/decisions"
-import { applyTool, callFields, defined, draftOf, markOpen, mint, notice, put, settled, tool, type Draft } from "@/chat/draft"
+import { applyTool, callFields, defined, draftOf, markOpen, mint, nestedChild, notice, put, settled, tool, type Draft } from "@/chat/draft"
 import { NO_PREFILL, prefillAfter } from "@/chat/prefill"
 import { isDeferred } from "@/chat/question"
 import { addUsage, lastKey, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, turnsWithout, turnUsage, type UsageTotals } from "@/chat/turns"
@@ -233,7 +233,7 @@ function placeDecision(draft: Draft, event: DecisionEvent) {
   const waits = draft.session.decisionWaits
   let host: ChatItem | undefined
   if ("tool" in anchor) {
-    const root = splitChildId(anchor.tool)?.root
+    const root = nestedChild(draft.entities, anchor.tool)?.root
     host = (root && tool(draft, root)) || tool(draft, anchor.tool)
     if (!host && event.type !== "decision") return
   } else {
@@ -291,28 +291,20 @@ function structured(draft: Draft, notification: StructuredNotification) {
       return
     case "batch_progress":
     case "code_progress": {
-      const item = tool(draft, event.id)
+      const nested = tool(draft, event.id) === undefined ? nestedChild(draft.entities, event.id) : null
+      const rowId = nested?.root ?? event.id
+      const item = tool(draft, rowId)
       if (item !== undefined && !isOpen(item.call.execution)) return
       if (event.index >= MAX_PROGRESS_ENTRIES) {
-        applyTool(draft, event.id, { structured: { annotation: "Additional live calls omitted. The completed output includes the full result." } }, false)
+        applyTool(draft, rowId, { structured: { annotation: "Additional live calls omitted. The completed output includes the full result." } }, false)
         return
       }
-      const output = item?.call.structured?.output
+      const path = nested === null ? [] : childPath(rowId, event.id)
+      const output = withProgress(item?.call.structured?.output, path, event)
+      if (output === null) return
       const status = event.type === "batch_progress" ? event.entry.status : event.call.status
       const tails = SETTLED_CHILDREN.has(status) ? withoutTail(item?.call.childTails, childCallId(event.id, event.index)) : undefined
-      const printed = tails === undefined ? {} : { childTails: tails }
-      if (event.type === "batch_progress") {
-        const entries = output && "Batch" in output ? output.Batch.entries.slice() : []
-        if (entries[event.index] && SETTLED_CHILDREN.has(entries[event.index].status) && !SETTLED_CHILDREN.has(status)) return
-        entries[event.index] = event.entry
-        applyTool(draft, event.id, { structured: { output: { Batch: { entries, text: "" } } }, ...printed }, false)
-      } else {
-        const code = output && "Code" in output ? output.Code : { code: "", outcome: { status: "running" as const } }
-        const calls = code.calls?.slice() ?? []
-        if (calls[event.index] && SETTLED_CHILDREN.has(calls[event.index].status) && !SETTLED_CHILDREN.has(status)) return
-        calls[event.index] = event.call
-        applyTool(draft, event.id, { structured: { output: { Code: { ...code, calls } } }, ...printed }, false)
-      }
+      applyTool(draft, rowId, { structured: { output }, ...(tails === undefined ? {} : { childTails: tails }) }, false)
       return
     }
     case "task_guidance_queued": {
@@ -324,6 +316,45 @@ function structured(draft: Draft, notification: StructuredNotification) {
       put(draft, { type: "notice", key: `notice:${event.slot ?? notification.eventId}`, text: event.text, tone: event.tone, observation: event.observation })
       return
   }
+}
+
+type Progress = Extract<StructuredEvent, { type: "batch_progress" | "code_progress" }>
+type NestedOutput = BatchEntry["output"]
+
+/** `output` with `progress` applied to the call `path` leads down to, or null
+ * where it would move a settled call back or no such call is known yet. */
+function withProgress(output: ToolOutput | DeferredOutput | undefined, path: readonly number[], progress: Progress): ToolOutput | null {
+  const [index, ...rest] = path
+  if (index === undefined) return progressed(output, progress)
+  if (output && "Batch" in output) {
+    const entry = output.Batch.entries[index]
+    const inner = entry && withProgress(entry.output as ToolOutput | undefined, rest, progress)
+    return inner ? { Batch: { ...output.Batch, entries: output.Batch.entries.with(index, { ...entry, output: inner as NestedOutput }) } } : null
+  }
+  if (output && "Code" in output) {
+    const calls = output.Code.calls ?? []
+    const hosted = calls[index]?.hosted
+    const inner = hosted && withProgress(hosted.output as ToolOutput | undefined, rest, progress)
+    return inner ? { Code: { ...output.Code, calls: calls.with(index, { ...calls[index], hosted: { ...hosted, output: inner as NestedOutput } }) } } : null
+  }
+  return null
+}
+
+/** The output of the batch or snippet `output` with the call `progress` names started or settled. */
+function progressed(output: ToolOutput | DeferredOutput | undefined, progress: Progress): ToolOutput | null {
+  const status = progress.type === "batch_progress" ? progress.entry.status : progress.call.status
+  const backwards = (previous: { status: string } | undefined) => previous !== undefined && SETTLED_CHILDREN.has(previous.status) && !SETTLED_CHILDREN.has(status)
+  if (progress.type === "batch_progress") {
+    const entries = output && "Batch" in output ? output.Batch.entries.slice() : []
+    if (backwards(entries[progress.index])) return null
+    entries[progress.index] = progress.entry
+    return { Batch: { entries, text: "" } }
+  }
+  const code = output && "Code" in output ? output.Code : { code: "", outcome: { status: "running" as const } }
+  const calls = code.calls?.slice() ?? []
+  if (backwards(calls[progress.index])) return null
+  calls[progress.index] = progress.call
+  return { Code: { ...code, calls } }
 }
 
 /** `tails` without what the call `id` printed, or undefined where they hold none of it. */

@@ -69,27 +69,43 @@ export function clipText(text: string, pages: number): Clipped<string> {
   }
 }
 
-/** The first of `lines` that `pages` pages hold, the last one cut short
- * when the characters run out. Reads `lines` only as far as the page goes,
- * and one line past it to tell whether more remain: `total` only says how
- * many, and only up to where counting stopped. */
+/** How much one page of a block holds: lines, characters, and characters of
+ * any one line. */
+export interface Budget {
+  lines: number
+  chars: number
+  lineChars: number
+}
+
+const PAGE: Budget = { lines: SHOWN_LINES, chars: SHOWN_CHARS, lineChars: Infinity }
+
+/** The first of `lines` that `pages` pages of `budget` hold, a line cut short
+ * where it runs past what one line or the page has left. Reads `lines` only
+ * as far as the page goes, and one line past it to tell whether more remain:
+ * `total` only says how many, and only up to where counting stopped. A line
+ * cut short counts as hidden. */
 export function clipLines<T extends { text: string }>(
   { lines, total, uncounted }: Counted<T>,
-  pages: number
+  pages: number,
+  budget: Budget = PAGE
 ): Clipped<T[]> {
   const shown: T[] = []
-  let chars = SHOWN_CHARS * pages
-  let cutShort = false
+  let chars = budget.chars * pages
+  let cutLines = 0
   const reading = lines[Symbol.iterator]()
   let next = reading.next()
-  for (; !next.done && shown.length < SHOWN_LINES * pages && chars > 0; next = reading.next()) {
+  for (; !next.done && shown.length < budget.lines * pages && chars > 0; next = reading.next()) {
     const line = next.value
-    cutShort = line.text.length > chars
-    shown.push(cutShort ? { ...line, text: cut(line.text, chars) } : line)
-    chars -= line.text.length + 1
+    const room = Math.min(chars, budget.lineChars * pages)
+    const cutShort = line.text.length > room
+    shown.push(cutShort ? { ...line, text: cut(line.text, room) } : line)
+    if (cutShort) {
+      cutLines++
+    }
+    chars -= Math.min(line.text.length, room) + 1
   }
-  if (next.done && !cutShort) {
+  if (next.done && cutLines === 0) {
     return { shown, hidden: 0, uncounted: false }
   }
-  return { shown, hidden: Math.max(total - shown.length + (cutShort ? 1 : 0), 0), uncounted }
+  return { shown, hidden: Math.max(total - shown.length + cutLines, 0), uncounted }
 }

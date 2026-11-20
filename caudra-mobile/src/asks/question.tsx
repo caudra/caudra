@@ -1,5 +1,5 @@
-import { useState } from "react"
-import { Linking, Pressable, Switch, Text, TextInput, View } from "react-native"
+import { useRef, useState } from "react"
+import { Linking, Pressable, ScrollView, Switch, Text, TextInput, View } from "react-native"
 
 import { QUESTION_ACCEPTED_REPLY, QUESTION_DECLINED_REPLY, questionReply, secretReply, type AskedQuestion } from "@/acp/controls"
 import {
@@ -42,7 +42,7 @@ import {
 } from "@/chat/question"
 import { dismissAction, laterAction, useStopFromAsk, type Answer, type AskSeat } from "@/headless/asks"
 import { useQuestionDraft } from "@/headless/question-form"
-import { Buttons, ErrorText, OptionRow, SheetButton } from "~/asks/controls"
+import { SheetContent, Buttons, ErrorText, OptionRow, SheetButton, type SheetScroll } from "~/asks/controls"
 import { icons } from "~/ui/icons"
 
 const INPUT_CLASS = "min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground"
@@ -57,17 +57,19 @@ function QuestionField({
   draft,
   marked,
   error,
+  onPosition,
   onChange,
 }: {
   question: AskedQuestion
   draft: QuestionDraft
   marked: boolean
   error: boolean
+  onPosition: (y: number) => void
   onChange: (draft: QuestionDraft) => void
 }) {
   const typed = isTyped(question)
   return (
-    <View testID="question-field" className={`gap-1 rounded-md p-2 ${marked ? "border border-primary" : ""}`}>
+    <View testID="question-field" onLayout={event => onPosition(event.nativeEvent.layout.y)} className={`gap-1 rounded-md p-2 ${marked ? "border border-primary" : ""}`}>
       <Text className="text-sm font-medium text-foreground">{brief(question.header)}</Text>
       <Text selectable className="text-sm text-foreground">
         {question.question}
@@ -127,6 +129,13 @@ function FormQuestions({ ask, answer, seat }: { ask: QuestionAsk; answer: Answer
   const { draft, edit, several, labels, answered, left, reviewing } = useQuestionDraft(seat.sessionId, ask)
   const [missing, setMissing] = useState<number[]>([])
   const [marked, setMarked] = useState(-1)
+  const scroll = useRef<SheetScroll>(null)
+  const positions = useRef<number[]>([])
+  const mark = (index: number) => {
+    setMarked(index)
+    const y = positions.current[index]
+    if (y !== undefined) scroll.current?.scrollTo({ y, animated: true })
+  }
   const stop = useStopFromAsk(seat.sessionId, ask)
   const noted = takesNote(ask)
   const note = noted ? draft.note : ""
@@ -137,12 +146,33 @@ function FormQuestions({ ask, answer, seat }: { ask: QuestionAsk; answer: Answer
     if (!("missing" in checked)) answer(ask.requestId, questionReply(checked.answers, note))
     else {
       setMissing(checked.missing)
-      setMarked(checked.missing[0])
+      mark(checked.missing[0])
       edit({ reviewing: false })
     }
   }
   return (
-    <>
+    <SheetContent scrollRef={scroll} footer={<>
+      {reviewing && <ScrollView className="max-h-24" keyboardShouldPersistTaps="handled"><Review questions={ask.questions} labels={labels} /></ScrollView>}
+      <Buttons>
+        {!ask.replaced &&
+          (reviewing ? (
+            <>
+              <SheetButton testID="ask-send" icon={icons.send} label={SEND} tone="primary" onPress={send} />
+              <SheetButton label={BACK} onPress={() => edit({ reviewing: false })} />
+            </>
+          ) : left > 0 ? (
+            <>
+              <SheetButton testID="ask-next-unanswered" label={nextUnansweredText(left)} tone="primary" onPress={() => mark(nextUnanswered(answered, marked))} />
+              <SheetButton testID="ask-send-anyway" label={SEND_ANYWAY} tone="ghost" onPress={() => edit({ reviewing: true })} />
+            </>
+          ) : (
+            <SheetButton testID="ask-answer" icon={icons.send} label={SUBMIT} tone="primary" onPress={send} />
+          ))}
+        {ask.source !== null && <SheetButton label={DECLINE} onPress={() => answer(ask.requestId, { reply: QUESTION_DECLINED_REPLY })} />}
+        {later !== null && <SheetButton testID="ask-later" label={later.label} onPress={later.run} />}
+        <SheetButton label={dismiss.label} onPress={dismiss.run} />
+      </Buttons>
+    </>}>
       <View className="flex-row items-start gap-2">
         <View className="min-w-0 flex-1">
           <Title text={questionTitle(ask)} />
@@ -156,6 +186,7 @@ function FormQuestions({ ask, answer, seat }: { ask: QuestionAsk; answer: Answer
           draft={draft.answers[index]}
           marked={index === marked}
           error={missing.includes(index)}
+          onPosition={y => { positions.current[index] = y }}
           onChange={(changed) => edit({ answers: draft.answers.map((each, at) => (at === index ? changed : each)), reviewing: false })}
         />
       ))}
@@ -171,29 +202,11 @@ function FormQuestions({ ask, answer, seat }: { ask: QuestionAsk; answer: Answer
           className={INPUT_CLASS}
         />
       )}
-      {reviewing && <Review questions={ask.questions} labels={labels} />}
       <Buttons>
-        {!ask.replaced &&
-          (reviewing ? (
-            <>
-              <SheetButton testID="ask-send" icon={icons.send} label={SEND} tone="primary" onPress={send} />
-              <SheetButton label={BACK} onPress={() => edit({ reviewing: false })} />
-            </>
-          ) : left > 0 ? (
-            <>
-              <SheetButton testID="ask-next-unanswered" label={nextUnansweredText(left)} tone="primary" onPress={() => setMarked(nextUnanswered(answered, marked))} />
-              <SheetButton testID="ask-send-anyway" label={SEND_ANYWAY} tone="ghost" onPress={() => edit({ reviewing: true })} />
-            </>
-          ) : (
-            <SheetButton testID="ask-answer" icon={icons.send} label={SUBMIT} tone="primary" onPress={send} />
-          ))}
-        {ask.source !== null && <SheetButton label={DECLINE} onPress={() => answer(ask.requestId, { reply: QUESTION_DECLINED_REPLY })} />}
-        {later !== null && <SheetButton testID="ask-later" label={later.label} onPress={later.run} />}
-        <SheetButton label={dismiss.label} onPress={dismiss.run} />
         {noted && <SheetButton testID="ask-note-toggle" icon={icons.note} label={noteLabel(draft)} tone="ghost" onPress={() => edit({ noting: !draft.noting })} />}
         {stop !== null && <SheetButton testID="ask-stop" icon={icons.stop} label={STOP_AGENT} tone="ghost" onPress={stop} />}
       </Buttons>
-    </>
+    </SheetContent>
   )
 }
 
@@ -202,7 +215,12 @@ function SecretQuestion({ ask, question, answer }: { ask: QuestionAsk; question:
   const [value, setValue] = useState("")
   const [everywhere, setEverywhere] = useState(false)
   return (
-    <>
+    <SheetContent footer={
+      <Buttons>
+        {!ask.replaced && <SheetButton label={SAVE} tone="primary" disabled={value === ""} onPress={() => answer(ask.requestId, secretReply(value, everywhere))} />}
+        <SheetButton label={DECLINE} onPress={() => answer(ask.requestId, secretReply(null, false))} />
+      </Buttons>
+    }>
       <Title text={brief(question.header)} />
       <Text selectable className="text-sm text-foreground">
         {question.question}
@@ -212,27 +230,24 @@ function SecretQuestion({ ask, question, answer }: { ask: QuestionAsk; question:
         <Switch value={everywhere} onValueChange={setEverywhere} />
         <Text className="text-sm text-foreground">{KEEP_EVERYWHERE}</Text>
       </Pressable>
-      <Buttons>
-        {!ask.replaced && <SheetButton label={SAVE} tone="primary" disabled={value === ""} onPress={() => answer(ask.requestId, secretReply(value, everywhere))} />}
-        <SheetButton label={DECLINE} onPress={() => answer(ask.requestId, secretReply(null, false))} />
-      </Buttons>
-    </>
+    </SheetContent>
   )
 }
 
 /** A page an MCP server asks the user to open, answered once they are done there. */
 function LinkQuestion({ ask, url, answer }: { ask: QuestionAsk; url: string; answer: Answer }) {
   return (
-    <>
-      <Title text={questionTitle(ask)} />
-      <Text className="text-sm text-primary underline" onPress={() => void Linking.openURL(url)}>
-        {`${OPEN} ${brief(url)}`}
-      </Text>
+    <SheetContent footer={
       <Buttons>
         {!ask.replaced && <SheetButton label={DONE} tone="primary" onPress={() => answer(ask.requestId, { reply: QUESTION_ACCEPTED_REPLY })} />}
         <SheetButton label={DECLINE} onPress={() => answer(ask.requestId, { reply: QUESTION_DECLINED_REPLY })} />
       </Buttons>
-    </>
+    }>
+      <Title text={questionTitle(ask)} />
+      <Text className="text-sm text-primary underline" onPress={() => void Linking.openURL(url)}>
+        {`${OPEN} ${brief(url)}`}
+      </Text>
+    </SheetContent>
   )
 }
 

@@ -173,13 +173,15 @@ export function tool(draft: Draft, id: string): ToolItem | undefined {
   return item?.type === "tool" ? item : undefined
 }
 
-/** The batch or snippet the transcript shows that ran its `index`th call
- * under `id`, or null: an id that merely holds a colon names a call of its own. */
+/** The batch or snippet the transcript shows that ran `id`, itself or through
+ * a call it ran, as its `index`th call, or null: an id that merely holds a
+ * colon names a call of its own. The nearest call the transcript shows decides. */
 export function nestedChild(entities: Readonly<Record<string, ChatItem>>, id: string): { root: string; index: number } | null {
-  const split = splitChildId(id)
-  if (split === null) return null
-  const root = entities[toolKey(split.root)]
-  return root?.type === "tool" && runsCalls(root.call) ? split : null
+  for (let split = splitChildId(id); split !== null; split = splitChildId(split.root)) {
+    const root = entities[toolKey(split.root)]
+    if (root !== undefined) return root.type === "tool" && runsCalls(root.call) ? split : null
+  }
+  return null
 }
 
 /** Keeps what the call `id`, run by the call `root`, printed so far on

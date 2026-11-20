@@ -1,5 +1,5 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 
 import { BTW_TASKS_FEATURE } from "@/acp/controls"
@@ -15,8 +15,7 @@ import {
 import { EMPTY_DRAFT } from "@/composer/draft"
 import { expandedText } from "@/composer/pastes"
 import { commandSuggestions, complete, triggerAt, type Suggestion } from "@/composer/suggestions"
-import { deriveRows } from "@/chat/timeline"
-import { fixedTranscript, ServicesContext, TranscriptContext, type ChatServices } from "@/chat/transcript"
+import { ServicesContext, TranscriptContext, useAsideTranscript, useRows, type ChatServices } from "@/chat/transcript"
 import { TimelineItem } from "#web/chat/timeline-row"
 import { SidePanel, SidePanelBody, SidePanelFooter } from "#web/components/side-panel"
 import { Button } from "#web/components/ui/button"
@@ -32,15 +31,18 @@ const NEAR_END_PX = 80
 const NO_COMMANDS: AvailableCommand[] = []
 export const ASK_ABOUT_FORM = "Ask about the question waiting for you"
 
-function Exchange({ exchange, newThread }: { exchange: BtwExchange; newThread: boolean }) {
-  const { answer } = exchange
-  const source = useMemo(() => fixedTranscript(answer), [answer])
-  const rows = useMemo(() => deriveRows(null, answer).rows, [answer])
+type ExchangeProps = Pick<BtwExchange, "question" | "from" | "taskId" | "clarifying" | "outcome"> & {
+  sessionId: string; exchangeKey: string; newThread: boolean
+}
+
+const Exchange = memo(function Exchange({ sessionId, exchangeKey, question, from, taskId, clarifying, outcome, newThread }: ExchangeProps) {
+  const source = useAsideTranscript(sessionId, exchangeKey)
+  const rows = useRows(source)
   return (
     <article
       className="flex min-w-0 flex-col gap-2 text-sm leading-6"
       data-testid="btw-exchange"
-      data-outcome={exchange.outcome}
+      data-outcome={outcome}
     >
       {newThread && (
         <p
@@ -51,38 +53,38 @@ function Exchange({ exchange, newThread }: { exchange: BtwExchange; newThread: b
         </p>
       )}
       <p className="ml-auto w-fit max-w-[90%] rounded-lg bg-muted px-3 py-2 whitespace-pre-wrap">
-        {exchange.question ?? <span className="text-muted-foreground">{UNSEEN_QUESTION}</span>}
+        {question ?? <span className="text-muted-foreground">{UNSEEN_QUESTION}</span>}
       </p>
-      {exchange.from !== undefined && (
+      {from !== undefined && (
         <p className="ml-auto text-xs text-muted-foreground" data-testid="btw-from">
-          {askedFrom(exchange.from)}
+          {askedFrom(from)}
         </p>
       )}
-      {exchange.clarifying && (
+      {clarifying && (
         <p className="ml-auto text-xs text-muted-foreground" data-testid="btw-clarifying">
           About the open question form
         </p>
       )}
-      {exchange.taskId !== undefined && (
+      {taskId !== undefined && (
         <p className="ml-auto text-xs text-muted-foreground" data-testid="btw-task">
-          {aboutTask(exchange.taskId)}
+          {aboutTask(taskId)}
         </p>
       )}
       <TranscriptContext value={source}>
         {rows.map((row) => (
-          <div key={row.key} className="min-w-0 max-w-full overflow-x-auto" role={row.kind === "notice" && exchange.outcome === "failed" ? "alert" : undefined}>
+          <div key={row.key} className="min-w-0 max-w-full overflow-x-auto" role={row.kind === "notice" && outcome === "failed" ? "alert" : undefined}>
             <TimelineItem row={row} />
           </div>
         ))}
       </TranscriptContext>
-      {exchange.outcome === "pending" && rows.length === 0 && (
+      {outcome === "pending" && rows.length === 0 && (
         <p className="text-xs text-muted-foreground" role="status">
           {ANSWERING}
         </p>
       )}
     </article>
   )
-}
+})
 
 /** A drawer beside the conversation, a sheet over the bottom on a phone. It
  * leaves the conversation readable, so a turn can be watched while it answers,
@@ -100,9 +102,11 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const commands = useMemo(() => btwCommands(features, listed), [features, listed])
   const newThreads = commands.some((command) => command.name === "new")
   const outputPage = useApp((state) => state.outputPage)
+  const showDecisions = useApp((state) => state.sessionControls[sessionId]?.showDecisions ?? true)
   const services = useMemo<ChatServices>(() => ({
+    showDecisions,
     outputPage: (id, handle, offset) => outputPage(sessionId, id, handle, offset)
-  }), [outputPage, sessionId])
+  }), [outputPage, sessionId, showDecisions])
   const receiveBtw = useApp((state) => state.receiveBtw)
   const ready = useApp(
     (state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready"
@@ -198,7 +202,13 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
           return (
             <Exchange
               key={exchange.key}
-              exchange={exchange}
+              sessionId={sessionId}
+              exchangeKey={exchange.key}
+              question={exchange.question}
+              from={exchange.from}
+              taskId={exchange.taskId}
+              clarifying={exchange.clarifying}
+              outcome={exchange.outcome}
               newThread={
                 before !== undefined && exchange.threadId !== undefined && before !== exchange.threadId
               }

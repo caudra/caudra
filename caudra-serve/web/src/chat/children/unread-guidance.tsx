@@ -1,9 +1,7 @@
-import { useContext } from "react"
-
-import { EMPTY_DRAFT, joinedDrafts } from "@/composer/draft"
+import { joinedDrafts } from "@/composer/draft"
 import { RETURNED_SEPARATOR } from "@/composer/task-lanes"
 import { Button } from "#web/components/ui/button"
-import { returnedOf, StoreContext, useApp } from "@/store"
+import { returnedOf, useApp } from "@/store"
 
 import { MOVE_TO_COMPOSER, UNREAD_GUIDANCE } from "@/chat/children/words"
 
@@ -13,12 +11,11 @@ import { MOVE_TO_COMPOSER, UNREAD_GUIDANCE } from "@/chat/children/words"
 export function UnreadGuidance({ sessionId, taskId }: { sessionId: string; taskId: string }) {
   const returned = useApp((state) => returnedOf(state, sessionId, taskId))
   const takeReturnedGuidance = useApp((state) => state.takeReturnedGuidance)
-  const setDraft = useApp((state) => state.setDraft)
-  const store = useContext(StoreContext)!
+  const updateOutsideDraft = useApp((state) => state.updateOutsideDraft)
   if (!returned?.length) return null
   const moveToComposer = () => {
     const text = takeReturnedGuidance(sessionId, taskId)
-    if (text !== null) setDraft(sessionId, joinedDrafts(store.getState().drafts[sessionId] ?? EMPTY_DRAFT, { text, attachments: [] }))
+    if (text !== null) updateOutsideDraft(sessionId, (draft) => joinedDrafts(draft, { text, attachments: [] }))
   }
   return (
     <div className="child-bar" data-testid="unread-guidance">

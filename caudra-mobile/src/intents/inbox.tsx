@@ -3,7 +3,7 @@ import Constants from "expo-constants"
 import { router } from "expo-router"
 
 import { PDF_FEATURE } from "@/acp/composer"
-import { draftRefusal, EMPTY_DRAFT, joinedDrafts } from "@/composer/draft"
+import { draftRefusal, joinedDrafts } from "@/composer/draft"
 import { featureNotice } from "@/connection/compatibility"
 import { errorMessage } from "@/lib/error-message"
 import { nodeOf } from "@/lib/node"
@@ -62,14 +62,12 @@ async function deliver(store: AppStore, shared: SharedContent, target: ShareTarg
   const features = target.kind === "session" ? sessionFeatures(state, target.session.id) : state.serverFeatures
   const pdfNotice = featureNotice(features, PDF_FEATURE, PDF_LABEL)
   const { draft, problems } = await sharedDraft(shared, (file) => fileAttachment(file, pdfNotice))
-  const filled = target.kind === "new" ? draft : joinedDrafts(store.getState().drafts[target.session.id] ?? EMPTY_DRAFT, draft)
+  const refusal = target.kind === "new" ? draftRefusal(draft) : store.getState().updateOutsideDraft(target.session.id, (current) => joinedDrafts(current, draft))
   if (target.kind === "new") {
-    router.navigate(newSessionHref(handOff(filled)))
+    router.navigate(newSessionHref(handOff(draft)))
   } else {
-    store.getState().setDraft(target.session.id, filled)
     router.navigate(chatHref(nodeOf(target.session), target.session.id))
   }
-  const refusal = draftRefusal(filled)
   return refusal === null ? problems : [...problems, refusal]
 }
 

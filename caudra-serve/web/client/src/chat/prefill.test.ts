@@ -1,9 +1,16 @@
 import { describe, expect, test } from "bun:test"
 
 import { answered, NO_PREFILL, progressed, rateLabel, sampled, stopped, type Prefill, type PrefillRate } from "@/chat/prefill"
+import { prefillText } from "@/status/prefill-words"
 
 const TOTAL = 4_000
 const NO_RATE: PrefillRate = { baseline: null, perSecond: null }
+
+test("the progress description includes cached tokens only where there are any", () => {
+  const progress = { processed: 25, total: 80, cache: 0 }
+  expect(prefillText(progress)).toBe("31% of 80 tokens")
+  expect(prefillText({ ...progress, cache: 15 })).toBe("31% of 80 tokens, 15 from cache")
+})
 
 /** The rate label after `samples` of `[processed, ms]`, each on the clock the test sets. */
 function rateAt(samples: readonly [number, number][]): string | null {

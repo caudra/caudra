@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react"
+import { useCallback, useRef, useState } from "react"
 
 import { failure } from "@/controls/model"
 
@@ -9,7 +9,10 @@ export type Said = { text: string; failed: boolean } | null
 export function useControl() {
   const [said, setSaid] = useState<Said>(null)
   const [pending, setPending] = useState(false)
+  const running = useRef(false)
   const run = useCallback(async (action: () => Promise<string | null>) => {
+    if (running.current) return
+    running.current = true
     setPending(true)
     try {
       const text = await action()
@@ -17,6 +20,7 @@ export function useControl() {
     } catch (error) {
       setSaid({ text: failure(error), failed: true })
     } finally {
+      running.current = false
       setPending(false)
     }
   }, [])
