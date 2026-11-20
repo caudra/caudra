@@ -296,24 +296,26 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
   })
   xterm.textarea?.setAttribute(AUTOCOMPLETE, OFF)
   const stopTyping = options.keyboardAppKeys ? typeKeyboardAppKeys(element, xterm) : () => undefined
-  const echoed = (seq: number) => predict({ kind: "echoed", seq, grid })
   const act = (mark: ScreenMark) => {
-    if (mark.kind === "echoed") echoed(mark.seq)
+    if (mark.kind === "echoed") predict({ kind: "echoed", seq: mark.seq, grid })
     else live = true
+  }
+  /** Draws `bytes`, acting on each of `marks` once the bytes before it drew, then calls `done`.
+   * Marks come in order, and those of a write before a reset do nothing. */
+  const write = (bytes: Uint8Array, done: () => void, marks: readonly PlacedMark[] = []) => {
+    const generationWritten = generation
+    let from = 0
+    for (const { at, mark } of marks) {
+      xterm.write(bytes.subarray(from, at), () => generationWritten === generation && act(mark))
+      from = Math.max(from, at)
+    }
+    xterm.write(bytes.subarray(from), done)
   }
   return {
     xterm,
-    /** Draws `bytes`, acting on each of `marks` once the bytes before it drew, then calls `done`.
-     * Marks come in order, and those of a write before a reset do nothing. */
-    write: (bytes: Uint8Array, done: () => void, marks: readonly PlacedMark[] = []) => {
-      const generationWritten = generation
-      let from = 0
-      for (const { at, mark } of marks) {
-        xterm.write(bytes.subarray(from, at), () => generationWritten === generation && act(mark))
-        from = Math.max(from, at)
-      }
-      xterm.write(bytes.subarray(from), done)
-    },
+    write,
+    /** Acts on `mark` once everything written before it drew, then calls `done`. */
+    mark: (mark: ScreenMark, done: () => void) => write(NOTHING, done, [{ at: 0, mark }]),
     /** Clears the screen and its scrollback once the writes before it drew, for a stream that
      * replays the terminal. Its clipboard writes, bells and notifications stay quiet until a
      * `live` mark. */
@@ -331,7 +333,6 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     },
     setFontSize,
     setPrediction: (setting: PredictSetting) => predict({ kind: "setting", setting }),
-    echoed,
     jumpPrompt: (direction: -1 | 1) => {
       const line = prompts.next(xterm.buffer.active.viewportY, direction)
       if (line !== null) xterm.scrollToLine(line)

@@ -159,11 +159,12 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       session.jumpPrompt(direction)
       return false
     })
+    session.reset()
     const link = linkTerminal(
       id,
       {
         write: session.write,
-        echoed: session.echoed,
+        mark: session.mark,
         open: (target) => openFromTerminal(tabId(terminalTab(id, node)), node, target),
         refused: (refused) => toast.error(refusedText(refused)),
       },

@@ -134,7 +134,7 @@ test("only input confirmed by the current stream enables the prediction overlay"
   session.xterm.input("a", true)
   expect(decorate).not.toHaveBeenCalled()
   await draw(session, "a")
-  session.echoed(seq)
+  await new Promise<void>((done) => session.mark({ kind: "echoed", seq }, done))
   session.xterm.input("b", true)
   expect(decorate).toHaveBeenCalledTimes(1)
   expect(session.xterm.buffer.active.getLine(0)?.translateToString(true)).toBe("a")
@@ -165,6 +165,16 @@ test("after a reset, the replay copies, rings and notifies nothing until its liv
   expect(bell).toHaveBeenCalledTimes(1)
   expect(notify).not.toHaveBeenCalled()
   expect(clipboard.mock.calls).toEqual([["new", "osc"]])
+})
+
+test("a live mark on its own lets the output after it ring", async () => {
+  const bell = mock()
+  const session = open({ bell })
+  session.reset()
+  await draw(session, BELL)
+  await new Promise<void>((done) => session.mark({ kind: "live" }, done))
+  await draw(session, BELL)
+  expect(bell).toHaveBeenCalledTimes(1)
 })
 
 test("a live mark written before a reset does not end the next replay", async () => {
