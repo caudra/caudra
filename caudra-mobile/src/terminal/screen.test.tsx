@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, expect, jest, test } from "@jest/globals"
-import { act, render } from "@testing-library/react-native"
+import { act, fireEvent, render } from "@testing-library/react-native"
 import { getStringAsync, setStringAsync } from "expo-clipboard"
 import { router } from "expo-router"
-import type { Ref } from "react"
+import type { ReactNode, Ref } from "react"
 import { Alert, Linking, type AlertButton } from "react-native"
 
 import { toBase64 } from "@/lib/base64"
 import type { NodeId } from "@/lib/node"
+import { EXIT_FULL_SCREEN, FULL_SCREEN } from "@/navigation/full-screen"
 import { StoreContext, type AppState, type AppStore } from "@/store"
 import type { TerminalInfo } from "@/terminal/api"
 import type { Screen, ScreenMark, TerminalLink } from "@/terminal/link"
@@ -42,16 +43,18 @@ const mockSight = { focused: true, server: 0 }
 const mockDom: { props: DomProps | null } = { props: null }
 const mockHeader: { title?: string } = {}
 
+type HeaderOptions = { title?: string; headerShown?: boolean; headerRight?: (props: { tintColor?: string }) => ReactNode }
+
 jest.mock("expo-clipboard", () => ({ setStringAsync: jest.fn(async () => true), getStringAsync: jest.fn(async () => "") }))
 jest.mock("expo-router", () => {
   const { useLayoutEffect } = jest.requireActual<typeof import("react")>("react")
   return {
     Stack: {
-      Screen: ({ options }: { options: { title?: string } }) => {
+      Screen: ({ options }: { options: HeaderOptions }) => {
         useLayoutEffect(() => {
           mockHeader.title = options.title
         })
-        return null
+        return options.headerShown === false ? null : options.headerRight?.({})
       },
     },
     router: { push: jest.fn(), back: jest.fn() },
@@ -60,6 +63,7 @@ jest.mock("expo-router", () => {
   }
 })
 jest.mock("expo-router/react-navigation", () => ({ useHeaderHeight: () => 0 }))
+jest.mock("expo-secure-store", () => ({ getItem: () => null, setItemAsync: async () => {} }))
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 jest.mock("~/servers/server-screen", () => ({
   ServerScreen: ({ children }: { children: (connection: { id: string }) => unknown }) => children({ id: `server-${mockSight.server}` }),
@@ -292,6 +296,18 @@ test("a bell or a notification shows a notice at most once an interval", async (
   await act(async () => jest.advanceTimersByTime(NOTICE_INTERVAL_MS))
   await dom().onNotify?.({ title: "Build", body: "done" })
   expect(notice.mock.calls).toEqual([[BELL_NOTICE], ["Build: done"]])
+})
+
+test("Full screen hides the header until Exit full screen, and the next terminal opens in full screen", async () => {
+  const first = await open()
+  await fireEvent.press(first.getByRole("button", { name: FULL_SCREEN }))
+  expect(first.queryByTestId("terminal-end")).toBeNull()
+
+  await first.unmount()
+  const next = await open([], true)
+  expect(next.queryByTestId("terminal-end")).toBeNull()
+  await fireEvent.press(next.getByRole("button", { name: EXIT_FULL_SCREEN }))
+  expect(next.getByTestId("terminal-end")).toBeOnTheScreen()
 })
 
 test("the header shows the program's title, else the directory, else the terminal's label", async () => {

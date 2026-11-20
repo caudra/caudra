@@ -5,6 +5,7 @@ import { router, Stack } from "expo-router"
 import { useStore } from "zustand"
 
 import { errorMessage } from "@/lib/error-message"
+import { FULL_SCREEN } from "@/navigation/full-screen"
 import { collectDiagnostics } from "~/diagnostics/collect"
 import { diagnosticsReport } from "~/diagnostics/report"
 import { ARCHIVED_ROUTE, DEVICES_ROUTE } from "~/navigation/routes"
@@ -16,6 +17,7 @@ import { useServers } from "~/servers/provider"
 import type { ServerRecord } from "~/servers/registry"
 import { confirmSignOut, SIGN_OUT } from "~/servers/sign-out"
 import { SetupChecklist, useReached } from "~/servers/setup-checklist"
+import { chooseFullScreen, useFullScreenChoice } from "~/ui/full-screen"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
 import { applePush, push } from "../../modules/push"
@@ -64,6 +66,13 @@ const EXPORT_DIAGNOSTICS = "Export diagnostics"
 const EXPORT_DETAIL = "Builds a report of versions, connection, and push state for you to share. It leaves out prompts, titles, server names, addresses, paths, and tokens. The app uploads nothing itself."
 const DIAGNOSTICS_TITLE = "Caudra diagnostics"
 const DEVICES = "Devices"
+const FULL_SCREEN_TERMINALS = "Open terminals in full screen"
+const FULL_SCREEN_CHATS = "Open chats in full screen"
+const FULL_SCREEN_SETS = "Full screen and Exit full screen in a terminal or chat change these too."
+const FULL_SCREEN_DETAIL = Platform.select({
+  android: `${FULL_SCREEN_SETS} Swipe in from an edge of the screen to show the system bars for a moment.`,
+  default: FULL_SCREEN_SETS,
+})
 const ARCHIVED_SESSIONS = "Archived sessions"
 
 function serviceText(name: string, embedded: boolean): string {
@@ -177,6 +186,28 @@ function LiveProgressSettings() {
   )
 }
 
+function FullScreenSettings() {
+  const terminal = useFullScreenChoice("terminal")
+  const chat = useFullScreenChoice("chat")
+  return (
+    <View className="gap-3">
+      <View className="flex-row items-center gap-2">
+        <Icon icon={icons.fullScreen} size="lg" className="text-foreground" />
+        <Text className="text-xl font-semibold text-foreground">{FULL_SCREEN}</Text>
+      </View>
+      <View className="flex-row items-center justify-between gap-4">
+        <Text className="flex-1 text-foreground">{FULL_SCREEN_TERMINALS}</Text>
+        <Switch testID="full-screen-terminals" accessibilityLabel={FULL_SCREEN_TERMINALS} value={terminal} onValueChange={(full) => chooseFullScreen("terminal", full)} />
+      </View>
+      <View className="flex-row items-center justify-between gap-4">
+        <Text className="flex-1 text-foreground">{FULL_SCREEN_CHATS}</Text>
+        <Switch testID="full-screen-chats" accessibilityLabel={FULL_SCREEN_CHATS} value={chat} onValueChange={(full) => chooseFullScreen("chat", full)} />
+      </View>
+      <Text className="text-muted-foreground">{FULL_SCREEN_DETAIL}</Text>
+    </View>
+  )
+}
+
 function ExportDiagnostics() {
   const { registry, connectionFor } = useServers()
   const manager = usePush()
@@ -265,6 +296,7 @@ export default function SettingsScreen() {
         </>}
         {push && <LiveProgressSettings />}
       </View>
+      <FullScreenSettings />
       <View className="gap-3">
         <View className="flex-row items-center gap-2">
           <Icon icon={icons.server} size="lg" className="text-foreground" />

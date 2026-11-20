@@ -9,12 +9,24 @@ import type { ChatSheet } from "~/chat/sheets"
 import { TodoSheet } from "~/chat/todo-sheet"
 
 /** The one sheet open over the chat of `sessionId`, if any. */
-export function ChatSheets({ sessionId, sheet, open, close }: { sessionId: string; sheet: ChatSheet | null; open: (sheet: ChatSheet) => void; close: () => void }) {
+export function ChatSheets({
+  sessionId,
+  sheet,
+  open,
+  close,
+  onFullScreen,
+}: {
+  sessionId: string
+  sheet: ChatSheet | null
+  open: (sheet: ChatSheet) => void
+  close: () => void
+  onFullScreen: () => void
+}) {
   const session = useApp((state) => state.sessions[sessionId])
   const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
   switch (sheet?.kind) {
     case "controls":
-      return <SessionControlsSheet sessionId={sessionId} open={open} onClose={close} />
+      return <SessionControlsSheet sessionId={sessionId} open={open} onClose={close} onFullScreen={onFullScreen} />
     case "notifications":
       return <SessionNotificationsSheet sessionId={sessionId} onClose={close} />
     case "background":

@@ -8,6 +8,8 @@ export function useForeground(): boolean {
   const [foreground, setForeground] = useState(AppState.currentState !== BACKGROUND)
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (state) => setForeground(state !== BACKGROUND))
+    // The app may have gone to the background between the first render and this subscription.
+    setForeground(AppState.currentState !== BACKGROUND)
     return () => subscription.remove()
   }, [])
   return foreground

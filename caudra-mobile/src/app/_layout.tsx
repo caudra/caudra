@@ -2,11 +2,11 @@ import "~/runtime/polyfills"
 import "../global.css"
 
 import { Suspense, use } from "react"
-import { Stack } from "expo-router"
 import { KeyboardProvider } from "react-native-keyboard-controller"
 import { useCSSVariable } from "uniwind"
 
 import { IntentsInbox } from "~/intents/inbox"
+import { AppStack } from "~/navigation/app-stack"
 import { loadRegistry } from "~/servers/registry"
 import { ServersProvider } from "~/servers/provider"
 
@@ -31,7 +31,7 @@ function useHeaderOptions() {
 function Servers() {
   return (
     <ServersProvider registry={use(registryLoad)}>
-      <Stack screenOptions={useHeaderOptions()} />
+      <AppStack screenOptions={useHeaderOptions()} />
       <IntentsInbox />
     </ServersProvider>
   )

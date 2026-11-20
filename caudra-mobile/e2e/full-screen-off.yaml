@@ -1,0 +1,32 @@
+appId: ${APP_ID}
+---
+# Starts on the sessions list. Turns off full screen for terminals and chats in Settings, since the choice stays on the
+# device from an earlier run that stopped in full screen.
+- tapOn:
+    id: settings
+- scrollUntilVisible:
+    element:
+      id: full-screen-chats
+- runFlow:
+    when:
+      visible:
+        id: full-screen-terminals
+        checked: true
+    commands:
+      - tapOn:
+          id: full-screen-terminals
+- runFlow:
+    when:
+      visible:
+        id: full-screen-chats
+        checked: true
+    commands:
+      - tapOn:
+          id: full-screen-chats
+- assertVisible:
+    id: full-screen-terminals
+    checked: false
+- assertVisible:
+    id: full-screen-chats
+    checked: false
+- back

@@ -33,6 +33,7 @@ import { ConnectionNote } from "~/servers/connection-note"
 import { SavedCopyNote } from "~/servers/saved-copy-note"
 import { ServerScreen } from "~/servers/server-screen"
 import { NextBlocked } from "~/sessions/next-blocked"
+import { FullScreenExit, fullScreenPadding, useFullScreen } from "~/ui/full-screen"
 import { icons } from "~/ui/icons"
 import { ChatActions } from "~/workbench/chat-actions"
 import { HeaderAction } from "~/workbench/header-action"
@@ -40,8 +41,19 @@ import { HeaderAction } from "~/workbench/header-action"
 const LOADING = "Loading…"
 const READY = "ready"
 const FILL = { flex: 1 }
+const FULL_SCREEN_KIND = "chat"
 
-function Conversation({ session, sheet, setSheet }: { session: ChatSession; sheet: ChatSheet | null; setSheet: (sheet: ChatSheet | null) => void }) {
+function Conversation({
+  session,
+  sheet,
+  setSheet,
+  onFullScreen,
+}: {
+  session: ChatSession
+  sheet: ChatSheet | null
+  setSheet: (sheet: ChatSheet | null) => void
+  onFullScreen: () => void
+}) {
   const writable = useApp((state) => sessionWritable(state, session.id))
   const ready = writable && session.readiness === READY
   const running = session.turn !== null
@@ -64,7 +76,7 @@ function Conversation({ session, sheet, setSheet }: { session: ChatSession; shee
             <BtwSheet sessionId={session.id} ready={ready} />
             <PlanChoiceSheet sessionId={session.id} />
           </View>
-          <ChatSheets sessionId={session.id} sheet={sheet} open={setSheet} close={() => setSheet(null)} />
+          <ChatSheets sessionId={session.id} sheet={sheet} open={setSheet} close={() => setSheet(null)} onFullScreen={onFullScreen} />
         </RowScopeContext>
       </OpenSheet>
     </MediaScopeContext>
@@ -85,6 +97,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
   const [sheet, setSheet] = useState<ChatSheet | null>(null)
+  const fullScreen = useFullScreen(FULL_SCREEN_KIND)
 
   useFocusEffect(
     useCallback(() => {
@@ -94,9 +107,14 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
   )
 
   return (
-    <KeyboardAvoidingView testID="chat" behavior="padding" keyboardVerticalOffset={headerHeight - insets.bottom} style={FILL}>
+    <KeyboardAvoidingView
+      testID="chat"
+      behavior="padding"
+      keyboardVerticalOffset={headerHeight - insets.bottom}
+      style={[FILL, fullScreenPadding(fullScreen.full, insets)]}
+    >
       {/* The header renders outside this screen's providers, and outlives them while a sign-out leaves the chat. */}
-      <Stack.Screen options={{ title, headerRight: ({ tintColor }) => (
+      <Stack.Screen options={{ title, headerShown: !fullScreen.full, headerRight: ({ tintColor }) => (
         <StoreContext.Provider value={connection.store}>
           <View className="flex-row">
             <FollowAction server={connection.id} node={node} session={sessionId} tint={tintColor} />
@@ -110,7 +128,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
       {savedAt !== null && <SavedCopyNote savedAt={savedAt} />}
       {failure !== null && <LoadFailure failure={failure} sessionId={sessionId} node={node} />}
       {session !== undefined ? (
-        <Conversation session={session} sheet={sheet} setSheet={setSheet} />
+        <Conversation session={session} sheet={sheet} setSheet={setSheet} onFullScreen={fullScreen.enter} />
       ) : (
         failure === null && (
           <Text testID="chat-loading" className="p-4 text-sm text-muted-foreground">
@@ -118,6 +136,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
           </Text>
         )
       )}
+      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} />}
     </KeyboardAvoidingView>
   )
 }

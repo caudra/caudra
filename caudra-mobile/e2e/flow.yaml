@@ -1,5 +1,6 @@
 appId: ${APP_ID}
 ---
+- runFlow: full-screen-off.yaml
 - runFlow: receipt.yaml
 - runFlow: chat.yaml
 - runFlow: copy.yaml
@@ -7,6 +8,7 @@ appId: ${APP_ID}
 - runFlow: plan-ready.yaml
 - runFlow: btw.yaml
 - runFlow: terminal.yaml
+- runFlow: full-screen.yaml
 - runFlow: children.yaml
 - runFlow: permission.yaml
 - runFlow: permission-lines.yaml
