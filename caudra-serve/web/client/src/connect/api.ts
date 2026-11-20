@@ -1,6 +1,6 @@
 import { z } from "zod"
 
-import { signedIn } from "@/lib/api"
+import { Refused, signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const CONNECT_PATH = "/api/connect"
@@ -31,6 +31,13 @@ export const TRANSPARENCY_UNKNOWN = "Certificate Transparency: unknown. The last
 export const LAST_CHECK = "The last full check succeeded at"
 export const FLOODED_LOG = "Warning: someone may be flooding the log for this device's name."
 export const MORE_FOREIGN = "more foreign certificates that expire sooner are not listed."
+export const TUNNEL_TRANSPORTS = { quic: "QUIC", websocket: "WebSocket" } as const
+export const HTTP3_STATES = {
+  on: "on",
+  off_by_config: "off: [connect] http3 is false",
+  relay_without_udp: "off: the relay takes no QUIC",
+  endpoint_down: "off: the QUIC endpoint did not start",
+} as const
 export const locationChoiceSchema = z.enum(["auto", "eu", "us"])
 export type LocationChoice = z.infer<typeof locationChoiceSchema>
 export const connectChangeSchema = z.object({ location: locationChoiceSchema.optional(), expected_device_id: z.string().nullable().optional() })
@@ -59,6 +66,11 @@ export const connectStatusSchema = z.object({
   label_pending: z.boolean().default(false),
   rotation_pending: z.string().nullable().default(null),
   rotation_refused: z.string().nullable().default(null),
+  /** What carries the tunnel while it is online. */
+  tunnel_transport: z.enum(["quic", "websocket"]).nullable().default(null),
+  /** Whether browsers reach the server over HTTP/3 while the tunnel is
+   * online, or why not. */
+  http3: z.enum(["on", "off_by_config", "relay_without_udp", "endpoint_down"]).nullable().default(null),
   transparency: z.object({
     checked_at: z.number().int().nonnegative().nullable(),
     error: z.string().nullable(),
@@ -82,7 +94,23 @@ export const connectStatusSchema = z.object({
 })
 
 export type ConnectStatus = z.infer<typeof connectStatusSchema>
+/** What carries the tunnel and whether HTTP/3 is on, while it is online. */
+export function transportLine(status: ConnectStatus): string | null {
+  if (!status.tunnel_transport || !status.http3) return null
+  return `Tunnel: ${TUNNEL_TRANSPORTS[status.tunnel_transport]}. HTTP/3: ${HTTP3_STATES[status.http3]}.`
+}
+
 export type ConnectAction = "enable" | "disable" | "forget" | "rotate"
+
+/** The refusal reason that says the device moved since the change was confirmed. */
+export const MOVED_REFUSAL = "stale"
+const refusalSchema = z.object({ reason: z.string() })
+
+/** Whether `error` is the server refusing a change because the device moved
+ * since it was confirmed, rather than for another reason such as being busy. */
+export function movedSinceConfirmation(error: unknown): boolean {
+  return error instanceof Refused && refusalSchema.safeParse(error.details).data?.reason === MOVED_REFUSAL
+}
 
 export function connectApi(fetch: Fetch, storage: TokenStorage) {
   const send = signedIn(fetch, storage)

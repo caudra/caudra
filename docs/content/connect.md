@@ -56,10 +56,12 @@ The QR code appears only in a terminal. Until the address has its [certificate](
 
 The Enable and Disable buttons in Devices save the same setting. The tunnel uses Caudra's proxy settings, including `NO_PROXY`. It supports HTTP CONNECT through an `http://` proxy, including Basic authentication. Other proxy schemes produce a status error instead of a direct connection.
 
+Right after you turn connect off, turning it on again can fail as busy for a couple of seconds while the tunnel closes. Try again in a moment.
+
 | Command | Effect |
 |---|---|
 | `caudra connect` | Turn connect on, wait for the tunnel, and print the address, a sign-in link, and a `caudra link` command |
-| `caudra connect status` | Print whether the running server is registering, dialling the relay, or online, its address, when its certificate expires, and any tunnel or certificate error. Exits with code 1 when no server runs |
+| `caudra connect status` | Print whether the running server is registering, dialling the relay, or online, its address, when its certificate expires, whether QUIC or a WebSocket carries the tunnel, whether browsers reach it over HTTP/3, and any tunnel or certificate error. Exits with code 1 when no server runs |
 | `caudra connect disable` | Close the tunnel and set `enabled = false`. The server keeps its name and certificate, so `caudra connect` brings back the same address |
 | `caudra connect forget` | Forget this device locally and queue revocation at the relay. The next `caudra connect` registers a new device. Works when no server runs too |
 | `caudra connect rotate` | Give the server a new secret label, and with it a new address. See [Rotate the address](#rotate-the-address) |
@@ -114,6 +116,10 @@ For a self-hosted relay, set `relay` instead. `location` does not apply and must
 Open the sign-in link that `caudra connect` prints, or scan its QR code. While the certificate is valid, `caudra serve pair` and **Pair a device** list **caudra connect** first, with the same one-time code as the other interfaces. Before that, they say that the address waits for its certificate and list the other interfaces. [Signing in](/docs/serve/#signing-in) works as it does at any other address. A browser keeps one sign-in per address, so a browser signed in on your LAN signs in once more at the connect address.
 
 While connect is on, the server answers requests for its connect address over HTTPS without an `allowed_hosts` entry.
+
+When the relay takes QUIC, browsers also reach the server over HTTP/3. Responses on HTTP/2 and HTTP/1.1 then carry an `Alt-Svc` header that names HTTP/3, so a browser switches on a later request. A connection keeps working when the tunnel reconnects or the browser changes networks. To keep browsers on HTTP/2 and HTTP/1.1, set `http3 = false` under [`[connect]`](/docs/configuration/#connect) and restart `caudra serve`. The server then refuses HTTP/3 connections, so a browser that remembered HTTP/3 goes back to HTTP/2 at once. `caudra connect status` and the web UI show whether HTTP/3 is on, and why not.
+
+The server dials its tunnel to the relay over QUIC. When QUIC does not reach the relay within 3 seconds, the tunnel runs over a WebSocket instead, and HTTP/3 still works through it. The server tries QUIC again after 30 seconds, then waits twice as long after each failure, at most 10 minutes. A QUIC tunnel that ends within 30 seconds counts as a failure. When an HTTP proxy carries the server's traffic to the relay, the tunnel always runs over a WebSocket and the server never tries QUIC. Moving the tunnel to QUIC closes the HTTP/2 and HTTP/1.1 connections that the WebSocket tunnel carried, and browsers open them again. HTTP/3 connections stay open. `caudra connect status` shows which one carries the tunnel.
 
 ## Linked nodes
 

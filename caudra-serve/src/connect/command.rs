@@ -6,12 +6,12 @@ use std::sync::Arc;
 use caudra_config::ConnectConfig;
 use caudra_config::connect::{LocationChoice, OWN_LOCATION_CONFLICT, RelayChoice};
 use caudra_connect::api::LABEL_CHANGES_PER_DAY;
-use http::{Method, StatusCode};
+use http::Method;
 use jiff::Timestamp;
 use tokio::runtime::Builder;
 use url::Url;
 
-use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, ConnectChange};
+use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, ConnectChange, Refusal};
 use super::transparency::{MAX_ENTRIES, TransparencyStatus};
 use super::{
     Connect, ConnectLink, ConnectRefusal, ConnectState, ConnectStatus, ENABLE_ANSWER_WITHIN,
@@ -399,6 +399,13 @@ fn status_lines(status: &ConnectStatus) -> String {
         };
         lines.push_str(&format!("\nLocation: {}{selected}.", location.name));
     }
+    if let (Some(transport), Some(http3)) = (status.tunnel_transport, status.http3) {
+        lines.push_str(&format!(
+            "\nTunnel: {}. HTTP/3: {}.",
+            transport.label(),
+            http3.label()
+        ));
+    }
     if status.host.is_some() {
         match status
             .certificate_valid_until
@@ -491,10 +498,12 @@ fn label_pending_line() -> String {
 /// The reason the server's connect answered, as the error to print.
 fn refused(error: ServeError) -> ServeError {
     match error {
-        ServeError::Refused { status, said, .. }
-            if status == StatusCode::CONFLICT || status == StatusCode::BAD_GATEWAY =>
+        ServeError::Refused { said, .. }
+            if let Ok(refusal) = serde_json::from_str::<Refusal>(&said) =>
         {
-            ServeError::ConnectRefused { reason: said }
+            ServeError::ConnectRefused {
+                reason: refusal.error,
+            }
         }
         error => error,
     }
@@ -526,14 +535,17 @@ mod tests {
         AUTO_DESTINATION, CAP_NOTICE, CHECKED_AT, Connect, ConnectState, ConnectStatus,
         FLOODED_LOG, FOREIGN_CERTIFICATE, FORGOTTEN_LINE, KNOWN_NETWORKS, MORE_FOREIGN,
         MOVE_CONSEQUENCES, NO_REGISTRATION_LINE, RETIRING_LINE, ROTATED_LINE,
-        ROTATION_PENDING_LABEL, RelayNetwork, TRANSPARENCY_UNKNOWN, TRUST_MODEL, TRUST_MODEL_URL,
-        TransparencyStatus, connect_forget, connect_location_change, label_pending_line,
-        phone_ready, refused, rotation_lines, status_lines, transparency_lines,
+        ROTATION_PENDING_LABEL, Refusal, RelayNetwork, TRANSPARENCY_UNKNOWN, TRUST_MODEL,
+        TRUST_MODEL_URL, TransparencyStatus, connect_forget, connect_location_change,
+        label_pending_line, phone_ready, refused, rotation_lines, status_lines, transparency_lines,
     };
     use crate::ServeError;
+    use crate::connect::quic::{Http3State, TunnelTransport};
     use crate::connect::store::{PendingRegistration, Store, StoredDevice, private_state};
     use crate::connect::transparency::ForeignCertificate;
-    use crate::connect::{ROTATION_LIMIT, SUSPENDED_DEVICE, SUSPENSION_LABEL, Suspension};
+    use crate::connect::{
+        ROTATION_LIMIT, RefusalReason, SUSPENDED_DEVICE, SUSPENSION_LABEL, Suspension,
+    };
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
     const RELAY: &str = "https://relay.caudra.net/";
@@ -561,12 +573,18 @@ mod tests {
     const SPOOFING_ISSUER: &str = "CN=R11\u{1b}[2K\rCertificate Transparency: checked at";
     const CARRIAGE_RETURN: char = '\r';
 
-    #[test_case((); "suspension_conflict")]
-    fn a_suspension_conflict_is_a_cli_error_not_a_success_status(_: ()) {
+    #[test_case(RefusalReason::Suspended ; "suspension_conflict")]
+    #[test_case(RefusalReason::Busy ; "busy")]
+    fn a_refusal_is_a_cli_error_not_a_success_status(reason: RefusalReason) {
+        let said = serde_json::to_string(&Refusal {
+            error: SUSPENSION_MESSAGE.into(),
+            reason,
+        })
+        .unwrap();
         let error = refused(ServeError::Refused {
             pid: process::id(),
             status: StatusCode::CONFLICT,
-            said: SUSPENSION_MESSAGE.into(),
+            said,
         });
         assert!(
             matches!(error, ServeError::ConnectRefused { reason } if reason == SUSPENSION_MESSAGE)
@@ -598,6 +616,7 @@ mod tests {
             enabled: false,
             relay: RelayChoice::Own(RELAY.parse().unwrap()),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
+            http3: true,
         };
         let error = connect_location_change(None, state.path(), config, None).unwrap_err();
         assert!(error.to_string().contains(SUSPENSION_LABEL));
@@ -633,6 +652,7 @@ mod tests {
             enabled: false,
             relay: RelayChoice::Hosted(LocationChoice::Auto),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
+            http3: true,
         };
         assert_eq!(
             connect_forget(None, state.path(), config).unwrap(),
@@ -656,6 +676,7 @@ mod tests {
             enabled: false,
             relay: RelayChoice::Hosted(LocationChoice::Auto),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
+            http3: true,
         };
         let host = kept.map(|id| {
             let location = HOSTED_LOCATIONS.iter().find(|location| location.id == id);
@@ -697,6 +718,7 @@ mod tests {
             enabled: false,
             relay: RelayChoice::Own(RELAY.parse().unwrap()),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
+            http3: true,
         };
         let result = connect_location_change(None, state.path(), config, Some(&choice));
         if refused {
@@ -731,6 +753,7 @@ mod tests {
             enabled: false,
             relay: RelayChoice::Hosted(LocationChoice::Auto),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
+            http3: true,
         };
         let preview = connect_location_change(None, state.path(), config, Some(&choice)).unwrap();
         assert_eq!(preview.device_id, Some(key.device_id()));
@@ -774,7 +797,25 @@ mod tests {
             rotation_pending: None,
             rotation_refused: None,
             transparency: TransparencyStatus::default(),
+            tunnel_transport: None,
+            http3: None,
         }
+    }
+
+    #[test_case(TunnelTransport::Quic, Http3State::On, "Tunnel: QUIC. HTTP/3: on." ; "quic_with_http3")]
+    #[test_case(TunnelTransport::WebSocket, Http3State::RelayWithoutUdp, "Tunnel: WebSocket. HTTP/3: off: the relay takes no QUIC." ; "websocket_without_udp")]
+    fn an_online_tunnel_says_what_carries_it(
+        transport: TunnelTransport,
+        http3: Http3State,
+        said: &str,
+    ) {
+        let online = ConnectStatus {
+            tunnel_transport: Some(transport),
+            http3: Some(http3),
+            ..status(ConnectState::Online, Some(VALID_UNTIL))
+        };
+
+        assert!(status_lines(&online).lines().any(|line| line == said));
     }
 
     #[test_case(ConnectState::Online, "caudra connect is online." ; "online")]

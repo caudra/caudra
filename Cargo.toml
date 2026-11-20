@@ -373,6 +373,9 @@ tokio-util = "0.7"
 tokio-tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
 quinn-proto = { version = "0.11.19", default-features = false }
+# A git pin: h3 0.0.8 on crates.io cannot parse `:protocol = websocket`.
+h3 = { git = "https://github.com/hyperium/h3", rev = "43745ad87e95b0c035ac9c547aad467303213425" }
+h3-quinn = { git = "https://github.com/hyperium/h3", rev = "43745ad87e95b0c035ac9c547aad467303213425", features = ["datagram"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }

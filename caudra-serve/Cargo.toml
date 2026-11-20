@@ -34,6 +34,8 @@ flume = { workspace = true }
 futures-lite = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 getrandom = { workspace = true }
+h3 = { workspace = true }
+h3-quinn = { workspace = true }
 hmac = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
@@ -46,6 +48,7 @@ memchr = { workspace = true }
 piper = { workspace = true }
 portable-pty = { workspace = true }
 qrcode = { workspace = true }
+quinn = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }

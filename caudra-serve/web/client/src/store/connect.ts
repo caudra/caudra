@@ -1,7 +1,7 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import type { ServerAddress } from "@/acp/socket"
-import { connectApi, type ConnectAction, type ConnectStatus, type LocationChoice } from "@/connect/api"
+import { connectApi, movedSinceConfirmation, type ConnectAction, type ConnectStatus, type LocationChoice } from "@/connect/api"
 import type { AppState } from "@/store"
 import { Refused } from "@/lib/api"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
@@ -87,7 +87,7 @@ export function createConnectSlice(fetch: Fetch, storage: TokenStorage, page: Pa
             try {
               const connectStatus = await api.status()
               set({ connectStatus })
-              if (!connectStatus.suspended) return connectStatus
+              if (movedSinceConfirmation(error) && !connectStatus.suspended) return connectStatus
             } catch (refreshError) {
               set({ connectError: failureText(refreshError, get().refresh) })
             }

@@ -23,6 +23,7 @@ const LOCATION_FIELD: &str = "location";
 pub const OWN_LOCATION_CONFLICT: &str = "location must be auto or unset when relay is set";
 const INVALID_LOCATION: &str = "location must be auto, eu, or us";
 const DEVICE_ZONE_FIELD: &str = "device_zone";
+const HTTP3_FIELD: &str = "http3";
 const HTTPS_SCHEME: &str = "https";
 const HTTP_SCHEME: &str = "http";
 const NOT_RELAY: &str = "is not an https:// URL of a relay, such as \"https://relay.example.net\"";
@@ -40,11 +41,13 @@ pub struct ConnectFileConfig {
     pub relay: Option<String>,
     pub location: Option<LocationChoice>,
     pub device_zone: Option<String>,
+    pub http3: Option<bool>,
 }
 
 impl ConnectFileConfig {
     pub(crate) fn merge(&mut self, overlay: Self) {
         self.enabled = overlay.enabled.or(self.enabled);
+        self.http3 = overlay.http3.or(self.http3);
         self.relay = overlay.relay.or(self.relay.take());
         self.location = overlay.location.or(self.location.take());
         self.device_zone = overlay.device_zone.or(self.device_zone.take());
@@ -58,6 +61,8 @@ pub struct ConnectConfig {
     pub enabled: bool,
     pub relay: RelayChoice,
     pub device_zone: String,
+    /// Whether browsers may reach the server over HTTP/3 when the relay takes client QUIC.
+    pub http3: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +138,16 @@ impl ConnectConfig {
             description: "The DNS zone for a self-hosted relay's device names. Ignored when relay is unset, since hosted locations always use d.caudra.net",
         },
         ConfigField {
+            name: HTTP3_FIELD,
+            ty: "bool",
+            default: ConfigValue::Bool(true),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Serves browsers over HTTP/3 when the relay accepts QUIC, and tells them so with an Alt-Svc header. Off keeps every browser on HTTP/2 and HTTP/1.1",
+        },
+        ConfigField {
             name: LOCATION_FIELD,
             ty: "string",
             default: ConfigValue::Str(AUTO_LOCATION_ID),
@@ -190,6 +205,7 @@ impl ConnectConfig {
             enabled: file.enabled.unwrap_or(false),
             relay,
             device_zone,
+            http3: file.http3.unwrap_or(true),
         })
     }
 }
@@ -278,6 +294,7 @@ mod tests {
 
         assert_eq!(config.device_zone, DEFAULT_DEVICE_ZONE);
         assert!(!config.enabled);
+        assert!(config.http3);
         assert_eq!(config.relay, RelayChoice::Hosted(LocationChoice::Auto));
     }
 
@@ -285,11 +302,12 @@ mod tests {
     #[test_case(LOCAL_RELAY ; "plain_http_on_loopback")]
     fn connect_reads_every_key(relay: &str) {
         let config = connect(&format!(
-            "enabled = true\nrelay = \"{relay}\"\ndevice_zone = \"{OWN_ZONE}\""
+            "enabled = true\nrelay = \"{relay}\"\ndevice_zone = \"{OWN_ZONE}\"\nhttp3 = false"
         ))
         .unwrap();
 
         assert!(config.enabled);
+        assert!(!config.http3);
         assert_eq!(config.relay, RelayChoice::Own(relay.parse().unwrap()));
         assert_eq!(config.device_zone, OWN_ZONE);
     }

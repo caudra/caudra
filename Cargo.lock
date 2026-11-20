@@ -1726,6 +1726,8 @@ dependencies = [
  "futures-lite",
  "futures-util",
  "getrandom 0.4.3",
+ "h3",
+ "h3-quinn",
  "hmac",
  "http",
  "hyper",
@@ -1739,6 +1741,7 @@ dependencies = [
  "piper",
  "portable-pty",
  "qrcode",
+ "quinn",
  "rcgen",
  "reqwest",
  "ring",
@@ -4612,6 +4615,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "h3"
+version = "0.0.8"
+source = "git+https://github.com/hyperium/h3?rev=43745ad87e95b0c035ac9c547aad467303213425#43745ad87e95b0c035ac9c547aad467303213425"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "futures-util",
+ "http",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
+name = "h3-datagram"
+version = "0.0.2"
+source = "git+https://github.com/hyperium/h3?rev=43745ad87e95b0c035ac9c547aad467303213425#43745ad87e95b0c035ac9c547aad467303213425"
+dependencies = [
+ "bytes",
+ "h3",
+]
+
+[[package]]
+name = "h3-quinn"
+version = "0.0.10"
+source = "git+https://github.com/hyperium/h3?rev=43745ad87e95b0c035ac9c547aad467303213425#43745ad87e95b0c035ac9c547aad467303213425"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "h3",
+ "h3-datagram",
+ "quinn",
+ "tokio-util",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7271,6 +7309,7 @@ checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
 dependencies = [
  "bytes",
  "cfg_aliases 0.2.2",
+ "futures-io",
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",
@@ -11494,6 +11533,7 @@ dependencies = [
  "percent-encoding",
  "proc-macro2",
  "quick-xml 0.42.0",
+ "quinn",
  "quote",
  "rand 0.10.3",
  "regex",

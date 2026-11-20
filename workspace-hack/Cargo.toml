@@ -75,6 +75,7 @@ once_cell = { version = "1" }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
 quick-xml = { version = "0.42", features = ["serialize"] }
+quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-ring"] }
 rand = { version = "0.10" }
 regex = { version = "1" }
 regex-automata = { version = "0.4" }
@@ -178,6 +179,7 @@ parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
+quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-ring"] }
 quote = { version = "1" }
 rand = { version = "0.10" }
 regex = { version = "1" }

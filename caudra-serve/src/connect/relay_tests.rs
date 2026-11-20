@@ -3,6 +3,7 @@
 //! server through it under the device's own name.
 
 use std::borrow::Cow;
+use std::fmt::Debug;
 use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -15,7 +16,7 @@ use axum::body::{Body, to_bytes};
 use caudra_config::ConnectConfig;
 use caudra_config::connect::{LocationChoice, RelayChoice};
 use caudra_connect::location::{EU_LOCATION_ID, HOSTED_LOCATIONS, Location, US_LOCATION_ID};
-use caudra_relay::testing::{TEST_DEVICE_ZONE, TestRelay, Topology};
+use caudra_relay::testing::{TEST_DEVICE_ZONE, TEST_RELAY_HOST, TestRelay, Topology};
 use caudra_relay::{Limits, RelayConfig};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
@@ -123,11 +124,11 @@ fn moving_location_revokes_the_old_device_and_auto_keeps_the_new_one(_: ()) {
         enabled: true,
         relay: RelayChoice::Hosted(LocationChoice::Eu),
         device_zone: TEST_DEVICE_ZONE.to_owned(),
+        http3: true,
     };
     let network = RelayNetwork {
         roots_pem: Some(format!("{}\n{}", eu.relay.root_pem(), us.relay.root_pem())),
-        relay_address: None,
-        transparency: None,
+        ..RelayNetwork::default()
     };
     let connect = Arc::new(Connect::with_locations(
         Some(config),
@@ -228,17 +229,46 @@ impl LocalRelay {
         self.relay.addr()
     }
 
+    /// A relay that takes neither client QUIC nor QUIC tunnels.
+    pub(crate) fn without_udp() -> Self {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(RELAY_THREADS)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut config = RelayConfig::new(TEST_RELAY_HOST, TEST_DEVICE_ZONE);
+        config.udp = false;
+        let relay = runtime
+            .block_on(TestRelay::start_with_config(config))
+            .unwrap();
+        Self { relay, runtime }
+    }
+
+    pub(crate) fn relay(&self) -> &TestRelay {
+        &self.relay
+    }
+
     /// Connect on, against this relay.
     pub(crate) fn access(&self) -> Access {
+        self.access_with(false, true)
+    }
+
+    /// [`Self::access`], with the tunnel kept on a WebSocket when
+    /// `tcp_only`, and `http3` as `[connect] http3`.
+    pub(crate) fn access_with(&self, tcp_only: bool, http3: bool) -> Access {
         Access {
             connect: Some(ConnectConfig {
                 enabled: true,
                 relay: RelayChoice::Own(self.relay.relay_url().clone()),
                 device_zone: TEST_DEVICE_ZONE.to_owned(),
+                http3,
             }),
             connect_network: Some(RelayNetwork {
                 roots_pem: Some(self.relay.root_pem().to_owned()),
                 relay_address: Some(self.relay.addr()),
+                relay_udp_address: Some(self.relay.udp_addr()),
+                tcp_only,
+                quic_retry_first: None,
                 transparency: None,
             }),
             ..Access::default()
@@ -257,21 +287,13 @@ impl LocalRelay {
 
     /// `hub`'s connect status once `wanted` holds, failing the test with
     /// `what` once [`WAIT`] has passed.
-    fn until(
+    pub(crate) fn until(
         &self,
         hub: &TestServer,
         what: &str,
         wanted: impl Fn(&ConnectStatus) -> bool,
     ) -> ConnectStatus {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let status = self.status(hub);
-            if wanted(&status) {
-                return status;
-            }
-            assert!(Instant::now() < deadline, "{what}: {status:?}");
-            thread::sleep(POLL);
-        }
+        polled(what, || self.status(hub), wanted)
     }
 
     /// The host `hub` is reached at once its tunnel is online.
@@ -403,6 +425,24 @@ pub(crate) fn opening(
 
 pub(crate) fn https_url(host: &str, path: &str) -> String {
     format!("{HTTPS_SCHEME}{host}{path}")
+}
+
+/// What `read` gives once `wanted` holds of it, failing the test with
+/// `what` once [`WAIT`] has passed.
+pub(crate) fn polled<T: Debug>(
+    what: &str,
+    mut read: impl FnMut() -> T,
+    wanted: impl Fn(&T) -> bool,
+) -> T {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let value = read();
+        if wanted(&value) {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "{what}: {value:?}");
+        thread::sleep(POLL);
+    }
 }
 
 fn sign_in(relay: &LocalRelay, host: &str, origin: &str, code: &str) -> Reply {

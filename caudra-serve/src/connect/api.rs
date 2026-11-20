@@ -10,10 +10,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use caudra_config::connect::LocationChoice;
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinError;
+use tokio::time;
 
 use super::{
-    Connect, ConnectLink, ConnectRefusal, ConnectStatus, ENABLE_ANSWER_WITHIN, ROTATE_ANSWER_WITHIN,
+    Connect, ConnectLink, ConnectRefusal, ConnectStatus, ENABLE_ANSWER_WITHIN, ENABLE_WAIT,
+    ROTATE_ANSWER_WITHIN, RefusalReason,
 };
 use crate::Ingress;
 use crate::auth::{Auth, Principal};
@@ -29,6 +33,14 @@ pub(crate) const CONNECT_ROTATE_PATH: &str = "/api/connect/rotate";
 pub(crate) struct ConnectChange {
     pub location: Option<LocationChoice>,
     pub expected_device_id: Option<String>,
+}
+
+/// What a refused connect route answers with: what to show, and which
+/// refusal it is.
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct Refusal {
+    pub error: String,
+    pub reason: RefusalReason,
 }
 
 /// What rotating answers: connect's status, and for a browser that asked
@@ -72,16 +84,27 @@ async fn enable_holding(
     change: ConnectChange,
 ) -> Response {
     let _hold = lifetime.hold(ENABLE_ANSWER_WITHIN);
-    answer(
+    let answer_by = time::Instant::now() + ENABLE_WAIT;
+    let started = detached(connect, |connect| async move {
         connect
-            .enable_at(change.location, change.expected_device_id)
-            .await,
-    )
+            .start_at(change.location, change.expected_device_id)
+            .await
+    })
+    .await;
+    match started {
+        Ok(Ok(())) => answer(connect.settled(answer_by).await),
+        Ok(Err(refusal)) => answer(Err(refusal)),
+        Err(error) => ended_uncleanly(&error),
+    }
 }
 
 /// `POST /api/connect/disable`: closes the tunnel and keeps the device.
 async fn disable(State(state): State<Arc<AppState>>) -> Response {
-    answer(state.connect.disable().await)
+    answer_detached(
+        &state.connect,
+        |connect| async move { connect.disable().await },
+    )
+    .await
 }
 
 /// `POST /api/connect/rotate`: gives the device a new secret address, once
@@ -158,7 +181,54 @@ fn sign_in_link(auth: &Auth, link: &ConnectLink, principal: &Principal) -> Optio
 
 /// `DELETE /api/connect`: revokes the device at the relay and wipes it here.
 async fn forget(State(state): State<Arc<AppState>>) -> Response {
-    answer(state.connect.forget().await)
+    answer_detached(
+        &state.connect,
+        |connect| async move { connect.forget().await },
+    )
+    .await
+}
+
+async fn answer_detached<F>(
+    connect: &Arc<Connect>,
+    change: impl FnOnce(Arc<Connect>) -> F,
+) -> Response
+where
+    F: Future<Output = Result<ConnectStatus, ConnectRefusal>> + Send + 'static,
+{
+    match detached(connect, change).await {
+        Ok(changed) => answer(changed),
+        Err(error) => ended_uncleanly(&error),
+    }
+}
+
+/// Stopping connect drains the connection a request came in on, which waits
+/// for that request and then drops it, so a change that can stop connect
+/// runs in a task of its own and is saved whether or not its answer gets
+/// out. One such task runs at a time, and a change asked for meanwhile is
+/// refused as busy, so requests cannot pile them up.
+async fn detached<T, F>(
+    connect: &Arc<Connect>,
+    change: impl FnOnce(Arc<Connect>) -> F,
+) -> Result<Result<T, ConnectRefusal>, JoinError>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, ConnectRefusal>> + Send + 'static,
+{
+    let Ok(slot) = Arc::clone(&connect.detached).try_lock_owned() else {
+        return Ok(Err(ConnectRefusal::Busy));
+    };
+    let change = change(Arc::clone(connect));
+    let detached = async move {
+        let changed = change.await;
+        drop(slot);
+        changed
+    };
+    tokio::spawn(detached).await
+}
+
+fn ended_uncleanly(error: &JoinError) -> Response {
+    tracing::error!(%error, "a connect change ended uncleanly");
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
 fn answer(result: Result<ConnectStatus, ConnectRefusal>) -> Response {
@@ -168,7 +238,10 @@ fn answer(result: Result<ConnectStatus, ConnectRefusal>) -> Response {
             tracing::warn!(%refusal, "a connect request did nothing");
             (
                 refusal.status(),
-                format!("{}\n", refusal.to_string().trim_end()),
+                Json(Refusal {
+                    error: refusal.to_string().trim_end().to_owned(),
+                    reason: refusal.reason(),
+                }),
             )
                 .into_response()
         }
@@ -179,10 +252,12 @@ fn answer(result: Result<ConnectStatus, ConnectRefusal>) -> Response {
 mod tests {
     use std::fs;
     use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+    use std::pin::pin;
     use std::sync::Arc;
     use std::time::Instant;
 
     use axum::body::{Body, to_bytes};
+    use axum::response::Response;
     use axum::routing::post;
     use axum::{Extension, Router};
     use caudra_config::ConnectConfig;
@@ -190,6 +265,7 @@ mod tests {
     use caudra_config::connect::{OWN_LOCATION_CONFLICT, RelayChoice};
     use caudra_connect::api::{DEFAULT_DEVICE_ZONE, SuspensionReason};
     use caudra_connect::location::EU_LOCATION_ID;
+    use futures_util::poll;
     use http::header::HOST;
     use http::{Method, Request, StatusCode};
     use hyper::client::conn::http1;
@@ -203,15 +279,16 @@ mod tests {
 
     use super::{
         CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, ConnectChange, ConnectLink,
-        ConnectStatus, Rotated, answer_rotation, enable_holding,
+        ConnectStatus, Refusal, RefusalReason, Rotated, answer_detached, answer_rotation,
+        enable_holding,
     };
     use crate::auth::tests::{auth, redeemable_codes, signed_in};
     use crate::auth::{LOCALHOST, Principal};
     use crate::connect::relay_tests::LocalRelay;
     use crate::connect::store::{Store, private_state};
     use crate::connect::{
-        Connect, ConnectState, ROTATION_OFF, RelayNetwork, STALE_CONNECT, SUSPENDED_DEVICE,
-        Suspension, UNAVAILABLE,
+        CONNECT_BUSY, Connect, ConnectRefusal, ConnectState, ROTATION_OFF, RelayNetwork,
+        STALE_CONNECT, SUSPENDED_DEVICE, Suspension, UNAVAILABLE,
     };
     use crate::lifetime::Lifetime;
     use crate::test_server::TestServer;
@@ -243,10 +320,12 @@ mod tests {
             request.bearer_auth(server.server.secret().expose())
         });
         assert_eq!(reply.status, StatusCode::CONFLICT);
-        assert_eq!(reply.body.trim(), suspension.to_string());
-        assert!(reply.body.contains(CONTACT));
-        assert!(reply.body.contains(MESSAGE));
-        assert!(reply.body.contains(SUSPENDED_DEVICE));
+        let refusal = refusal(&reply.body);
+        assert_eq!(refusal.reason, RefusalReason::Suspended);
+        assert_eq!(refusal.error, suspension.to_string());
+        assert!(refusal.error.contains(CONTACT));
+        assert!(refusal.error.contains(MESSAGE));
+        assert!(refusal.error.contains(SUSPENDED_DEVICE));
         let reply = server.send(Method::GET, CONNECT_PATH, |request| {
             request.bearer_auth(server.server.secret().expose())
         });
@@ -268,7 +347,11 @@ mod tests {
         });
         assert_eq!(reply.status, expected, "{}", reply.body);
         if expected == StatusCode::BAD_REQUEST {
-            assert_eq!(reply.body.trim(), OWN_LOCATION_CONFLICT);
+            let refusal = refusal(&reply.body);
+            assert_eq!(
+                (refusal.reason, refusal.error.as_str()),
+                (RefusalReason::OwnLocation, OWN_LOCATION_CONFLICT)
+            );
         }
         assert!(
             !server
@@ -296,6 +379,7 @@ mod tests {
                     .unwrap(),
             ),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
+            http3: true,
         };
         let connect = Arc::new(Connect::new(
             Some(config),
@@ -338,6 +422,57 @@ mod tests {
         assert_eq!(status.state, ConnectState::Registering);
         assert_eq!(status.tunnel_error, None);
         stop.cancel();
+    }
+
+    fn refusal(body: &str) -> Refusal {
+        serde_json::from_str(body).unwrap()
+    }
+
+    async fn refused(response: Response) -> (StatusCode, RefusalReason, String) {
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let refusal: Refusal = serde_json::from_slice(&body).unwrap();
+        (status, refusal.reason, refusal.error)
+    }
+
+    #[tokio::test]
+    async fn a_change_that_stops_connect_is_refused_while_another_runs() {
+        let state = private_state();
+        let connect = Arc::new(Connect::new(
+            None,
+            RelayNetwork::default(),
+            state.path(),
+            None,
+        ));
+        let (release, released) = oneshot::channel::<()>();
+        let mut first = pin!(answer_detached(&connect, |_| async move {
+            let _ = released.await;
+            Err(ConnectRefusal::Unavailable)
+        }));
+        assert!(poll!(first.as_mut()).is_pending());
+
+        let busy =
+            answer_detached(&connect, |connect| async move { connect.disable().await }).await;
+        release.send(()).unwrap();
+        let first = first.await;
+        let next =
+            answer_detached(&connect, |connect| async move { connect.disable().await }).await;
+
+        let unavailable = (
+            StatusCode::CONFLICT,
+            RefusalReason::Unavailable,
+            UNAVAILABLE.trim_end().to_owned(),
+        );
+        assert_eq!(
+            refused(busy).await,
+            (
+                StatusCode::CONFLICT,
+                RefusalReason::Busy,
+                CONNECT_BUSY.to_owned()
+            )
+        );
+        assert_eq!(refused(first).await, unavailable);
+        assert_eq!(refused(next).await, unavailable);
     }
 
     #[test]
@@ -383,7 +518,11 @@ mod tests {
             }
         );
         if moves {
-            assert_eq!(reply.body.trim(), STALE_CONNECT);
+            let refusal = refusal(&reply.body);
+            assert_eq!(
+                (refusal.reason, refusal.error.as_str()),
+                (RefusalReason::Stale, STALE_CONNECT)
+            );
         }
         assert_eq!(relay.status(&server).device_id, before.device_id);
     }
@@ -399,7 +538,11 @@ mod tests {
         let reply = server.send(method, path, |request| request.bearer_auth(&token));
 
         assert_eq!(reply.status, StatusCode::CONFLICT);
-        assert_eq!(reply.body, UNAVAILABLE);
+        let refusal = refusal(&reply.body);
+        assert_eq!(
+            (refusal.reason, refusal.error.as_str()),
+            (RefusalReason::Unavailable, UNAVAILABLE.trim_end())
+        );
     }
 
     #[test_case((); "connect_off")]
@@ -414,7 +557,11 @@ mod tests {
         });
 
         assert_eq!(reply.status, StatusCode::CONFLICT);
-        assert_eq!(reply.body.trim(), ROTATION_OFF);
+        let refusal = refusal(&reply.body);
+        assert_eq!(
+            (refusal.reason, refusal.error.as_str()),
+            (RefusalReason::Off, ROTATION_OFF)
+        );
     }
 
     enum SignOut {

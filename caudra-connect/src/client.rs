@@ -377,6 +377,11 @@ impl Tunnel {
         &self.stats
     }
 
+    /// Whether the tunnel runs over QUIC rather than a WebSocket.
+    pub fn is_quic(&self) -> bool {
+        self.connection.is_some()
+    }
+
     /// The next client connection the relay routed here, or why the tunnel ended:
     /// [`ConnectError::Closed`] once the relay finished the frame stream or closed the tunnel.
     pub async fn accept(&mut self) -> Result<(StreamOpen, TunnelStream)> {

@@ -19,9 +19,8 @@ pub const CONNECT_WIRE_VERSION: u16 = 2;
 pub const SUBPROTOCOL: &str = "caudra-connect.v1";
 /// The ALPN protocol of a QUIC tunnel between a device and its relay.
 pub const QUIC_ALPN: &[u8] = b"caudra-connect/2";
-/// The UDP payload the device's QUIC endpoint aims its packets at. A target only: the device
-/// should derive its inner MTU from the tunnel's `max_datagram_size`, so its packets ride
-/// DATAGRAM frames rather than the spill stream.
+/// The largest UDP payload the device's QUIC endpoint sends, where its path MTU discovery
+/// stops. A packet larger than a QUIC tunnel's DATAGRAM frames carry goes by the spill stream.
 pub const MAX_INNER_PACKET: usize = 1350;
 /// The largest client UDP payload the relay forwards, IPv4 at a 1500-byte MTU, and so the
 /// largest [`Packet`] either side sends.

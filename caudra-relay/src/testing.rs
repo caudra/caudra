@@ -940,6 +940,16 @@ impl TestRelay {
         Ok(tunnel)
     }
 
+    /// Closes the tunnel of the device called `name`, as a relay does to one it replaces.
+    pub fn kick(&self, name: &str) {
+        self.shared.tunnels.kick(name);
+    }
+
+    /// Resolves once the device called `name` has a tunnel up.
+    pub async fn online(&self, name: &str) {
+        self.shared.tunnels.online_soon(name).await;
+    }
+
     /// Lets a relay started with an unreachable CA reach its local one.
     pub fn reach_ca(&self) {
         if let Some(deferred) = &self.deferred {

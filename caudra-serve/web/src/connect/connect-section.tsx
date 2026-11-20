@@ -14,7 +14,7 @@ import {
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
-import { APPEAL, CAP_NOTICE, CONTACT_LABEL, FLOODED_LOG, FOREIGN_CERTIFICATE, KNOWN_NETWORKS, LABEL_PENDING, LABEL_PENDING_STATUS, LAST_CHECK, LOG_ENTRY_LABEL, MAYBE_ROTATED_AWAY, MORE_FOREIGN, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_LABEL, TRUST_MODEL_URL, locationChoiceSchema, type ConnectStatus, type LocationChoice } from "@/connect/api"
+import { APPEAL, CAP_NOTICE, CONTACT_LABEL, FLOODED_LOG, FOREIGN_CERTIFICATE, KNOWN_NETWORKS, LABEL_PENDING, LABEL_PENDING_STATUS, LAST_CHECK, LOG_ENTRY_LABEL, MAYBE_ROTATED_AWAY, MORE_FOREIGN, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_LABEL, TRUST_MODEL_URL, locationChoiceSchema, transportLine, type ConnectStatus, type LocationChoice } from "@/connect/api"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useApp } from "@/store"
 
@@ -100,6 +100,7 @@ export function ConnectSection() {
   const available = status && status.state !== "unavailable"
   const active = available && status.state !== "off"
   const here = status?.host === pageHost
+  const transport = status && transportLine(status)
   return (
     <section className="flex flex-col gap-2 border-b pb-4" aria-label={CONNECT_INTERFACE} data-testid="connect-section">
       <div className="flex items-center justify-between gap-2">
@@ -123,6 +124,7 @@ export function ConnectSection() {
           {CAP_NOTICE} {new Date(status.client_networks_capped_until).toLocaleString()}. {KNOWN_NETWORKS}
         </p>
       )}
+      {transport && <p className="text-xs text-muted-foreground" data-testid="connect-transport">{transport}</p>}
       {available && status.hosted && (
         <>
           <Select value={status.move_required ? "" : status.location_auto ? "auto" : status.location?.id ?? "auto"} disabled={busy !== null || status.suspended !== null} onValueChange={(value) => {

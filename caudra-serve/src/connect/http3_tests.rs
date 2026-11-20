@@ -1,0 +1,470 @@
+//! HTTP/3 end to end: a browser's QUIC through an in-process relay to the
+//! server's endpoint behind its tunnel, over either kind of tunnel.
+
+use std::cell::Cell;
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, load_global_config};
+use caudra_relay::testing::TestRelay;
+use h3::client::{RequestStream, SendRequest};
+use h3::error::{ConnectionError, StreamError};
+use h3_quinn::{BidiStream, OpenStreams};
+use http::header::{ALT_SVC, AUTHORIZATION, CONTENT_TYPE, ORIGIN, REFERRER_POLICY};
+use http::{HeaderMap, Method, Request, Response, StatusCode};
+use hyper::body::{Buf, Bytes};
+use quinn::crypto::rustls::QuicClientConfig;
+use quinn::{
+    ClientConfig as QuinnClientConfig, Connection, ConnectionError as QuicConnectionError,
+    Endpoint, TransportErrorCode,
+};
+use rustls::ClientConfig;
+use test_case::test_case;
+use tokio::task::JoinHandle;
+use tokio::time;
+
+use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH};
+use super::quic::{ALT_SVC_H3, Http3State, TunnelTransport};
+use super::relay_tests::{LocalRelay, https_url, polled};
+use super::{ConnectState, ConnectStatus};
+use crate::devices::DEVICES_PATH;
+use crate::events::EVENTS_PATH;
+use crate::http3::H3_ALPN;
+use crate::http3::udp_gate::{Gate, UdpGate};
+use crate::routes::{INFO_PATH, NO_REFERRER};
+use crate::test_server::{PAGE_PATH, Reply, TestServer};
+
+const WAIT: Duration = Duration::from_secs(20);
+const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const NEVER_CARRIED: &str = "connect never came online over the expected tunnel";
+const BEARER: &str = "Bearer ";
+const EVENT_STREAM: &str = "text/event-stream";
+/// The first wait before QUIC is tried again, short for a test.
+const QUIC_RETRY_FIRST: Duration = Duration::from_secs(1);
+const NEVER_UPGRADED: &str = "the tunnel never moved to QUIC";
+const NEVER_FELL_BACK: &str = "the tunnel never fell back to a WebSocket";
+const NOT_SEAMLESS: &str = "connect left Online while its tunnel moved to QUIC";
+const NEVER_SAVED: &str = "connect was never saved as off";
+const NEVER_STOPPED: &str = "connect never stopped";
+
+/// What moves under a live HTTP/3 connection.
+#[derive(Debug)]
+enum Move {
+    /// The relay drops the tunnel and the server dials it again.
+    TunnelReconnect,
+    /// The client sends from another address.
+    ClientRebind,
+}
+
+/// A browser's HTTP/3 connection to one host through the relay.
+struct H3Client {
+    endpoint: Endpoint,
+    requests: SendRequest<OpenStreams, Bytes>,
+    closed: JoinHandle<ConnectionError>,
+}
+
+impl H3Client {
+    async fn connect(relay: &TestRelay, host: &str) -> Self {
+        let (endpoint, connection) = quic_connect(relay, host).await.unwrap();
+        let (mut driver, requests) = h3::client::new(h3_quinn::Connection::new(connection))
+            .await
+            .unwrap();
+        let closed = tokio::spawn(async move { driver.wait_idle().await });
+        Self {
+            endpoint,
+            requests,
+            closed,
+        }
+    }
+
+    async fn open(
+        &mut self,
+        host: &str,
+        path: &str,
+        token: Option<&str>,
+    ) -> (Response<()>, RequestStream<BidiStream<Bytes>, Bytes>) {
+        self.request(Method::GET, host, path, token).await.unwrap()
+    }
+
+    async fn request(
+        &mut self,
+        method: Method,
+        host: &str,
+        path: &str,
+        token: Option<&str>,
+    ) -> Result<(Response<()>, RequestStream<BidiStream<Bytes>, Bytes>), StreamError> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(https_url(host, path))
+            .header(ORIGIN, https_url(host, ""));
+        if let Some(token) = token {
+            request = request.header(AUTHORIZATION, format!("{BEARER}{token}"));
+        }
+        let mut stream = self
+            .requests
+            .send_request(request.body(()).unwrap())
+            .await?;
+        stream.finish().await?;
+        let response = stream.recv_response().await?;
+        Ok((response, stream))
+    }
+
+    async fn get(&mut self, host: &str, path: &str, token: Option<&str>) -> Reply {
+        let (response, mut stream) = self.open(host, path, token).await;
+        let mut body = Vec::new();
+        while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+            body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+        Reply {
+            status: response.status(),
+            headers: response.headers().clone(),
+            body: String::from_utf8(body).unwrap(),
+        }
+    }
+}
+
+/// The client QUIC connection a browser opens to `host` at the relay.
+async fn quic_connect(
+    relay: &TestRelay,
+    host: &str,
+) -> Result<(Endpoint, Connection), QuicConnectionError> {
+    let mut tls = ClientConfig::clone(&relay.client_config());
+    tls.alpn_protocols = vec![H3_ALPN.to_vec()];
+    let config = QuinnClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+    let endpoint = Endpoint::client(SocketAddr::new(LOOPBACK, 0)).unwrap();
+    let connection = endpoint
+        .connect_with(config, relay.udp_addr(), host)
+        .unwrap()
+        .await?;
+    Ok((endpoint, connection))
+}
+
+/// The name the relay knows the device `status` reports by.
+fn device_name(status: &ConnectStatus) -> String {
+    let device_host = status.device_host.as_deref().unwrap();
+    device_host.split_once('.').unwrap().0.to_owned()
+}
+
+/// `hub`'s status once its certified tunnel runs over `transport` with
+/// HTTP/3 `http3`.
+fn carried(
+    relay: &LocalRelay,
+    hub: &TestServer,
+    transport: TunnelTransport,
+    http3: Http3State,
+) -> ConnectStatus {
+    relay.until(hub, NEVER_CARRIED, |status| {
+        status.state == ConnectState::Online
+            && status.certificate_valid_until.is_some()
+            && status.tunnel_transport == Some(transport)
+            && status.http3 == Some(http3)
+    })
+}
+
+fn alt_svc(headers: &HeaderMap) -> Option<&str> {
+    headers.get(ALT_SVC).and_then(|value| value.to_str().ok())
+}
+
+#[test_case(false, TunnelTransport::Quic ; "quic_tunnel")]
+#[test_case(true, TunnelTransport::WebSocket ; "websocket_tunnel")]
+fn a_browser_reaches_the_server_over_http3_through_either_tunnel(
+    tcp_only: bool,
+    transport: TunnelTransport,
+) {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access_with(tcp_only, true));
+    let host = carried(&relay, &hub, transport, Http3State::On)
+        .host
+        .unwrap();
+
+    let tcp = relay
+        .browse(relay.browser(&host).get(https_url(&host, PAGE_PATH)))
+        .unwrap();
+    let page = relay.block_on(async {
+        H3Client::connect(relay.relay(), &host)
+            .await
+            .get(&host, PAGE_PATH, None)
+            .await
+    });
+
+    assert_eq!(alt_svc(&tcp.headers), Some(ALT_SVC_H3));
+    let direct = hub.send(Method::GET, PAGE_PATH, |request| request);
+    assert_eq!(alt_svc(&direct.headers), None);
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(page.headers[REFERRER_POLICY], NO_REFERRER);
+    assert_eq!(page.body, tcp.body);
+}
+
+#[test_case(true ; "relay_without_udp")]
+#[test_case(false ; "http3_off")]
+fn no_http3_is_advertised_while_it_is_off(relay_without_udp: bool) {
+    let (relay, carrier) = match relay_without_udp {
+        true => (
+            LocalRelay::without_udp(),
+            (TunnelTransport::WebSocket, Http3State::RelayWithoutUdp),
+        ),
+        false => (
+            LocalRelay::start(),
+            (TunnelTransport::Quic, Http3State::OffByConfig),
+        ),
+    };
+    let hub = TestServer::start_with_access(relay.access_with(false, relay_without_udp));
+    let host = carried(&relay, &hub, carrier.0, carrier.1).host.unwrap();
+
+    let tcp = relay
+        .browse(relay.browser(&host).get(https_url(&host, PAGE_PATH)))
+        .unwrap();
+
+    assert_eq!(tcp.status, StatusCode::OK, "{}", tcp.body);
+    assert_eq!(alt_svc(&tcp.headers), None);
+}
+
+#[test]
+fn an_event_stream_over_http3_ends_when_its_device_signs_out() {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = carried(&relay, &hub, TunnelTransport::Quic, Http3State::On)
+        .host
+        .unwrap();
+    let leaving = hub.device_token();
+    let staying = hub.device_token();
+    let id = hub.device_id(&leaving);
+    let (mut client, mut events) = relay.block_on(async {
+        let mut client = H3Client::connect(relay.relay(), &host).await;
+        let (response, mut events) = client.open(&host, EVENTS_PATH, Some(&leaving)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], EVENT_STREAM);
+        assert!(events.recv_data().await.unwrap().is_some());
+        (client, events)
+    });
+
+    let signed_out = hub.send(Method::DELETE, &format!("{DEVICES_PATH}/{id}"), |request| {
+        request.bearer_auth(&staying)
+    });
+
+    assert_eq!(
+        signed_out.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        signed_out.body
+    );
+    relay.block_on(async {
+        time::timeout(WAIT, async {
+            while let Ok(Some(_)) = events.recv_data().await {}
+        })
+        .await
+        .unwrap();
+        let after = client.get(&host, INFO_PATH, Some(&leaving)).await;
+        assert_eq!(after.status, StatusCode::UNAUTHORIZED);
+    });
+}
+
+#[test]
+fn disabling_connect_closes_its_http3_connections() {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = carried(&relay, &hub, TunnelTransport::Quic, Http3State::On)
+        .host
+        .unwrap();
+    let mut client = relay.block_on(async {
+        let mut client = H3Client::connect(relay.relay(), &host).await;
+        assert_eq!(
+            client.get(&host, PAGE_PATH, None).await.status,
+            StatusCode::OK
+        );
+        client
+    });
+    let secret = hub.server.secret().expose().to_owned();
+
+    let disabled = hub.send_without_origin(Method::POST, CONNECT_DISABLE_PATH, |request| {
+        request.bearer_auth(secret)
+    });
+
+    assert_eq!(disabled.status, StatusCode::OK, "{}", disabled.body);
+    relay.block_on(async {
+        time::timeout(WAIT, &mut client.closed)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[test_case(Move::TunnelReconnect ; "tunnel_reconnect")]
+#[test_case(Move::ClientRebind ; "client_rebind")]
+fn an_http3_connection_outlives_a_move_beneath_it(moved: Move) {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let status = carried(&relay, &hub, TunnelTransport::Quic, Http3State::On);
+    let name = device_name(&status);
+    let host = status.host.unwrap();
+
+    let page = relay.block_on(async {
+        let mut client = H3Client::connect(relay.relay(), &host).await;
+        assert_eq!(
+            client.get(&host, PAGE_PATH, None).await.status,
+            StatusCode::OK
+        );
+        match moved {
+            Move::TunnelReconnect => {
+                relay.relay().kick(&name);
+                relay.relay().online(&name).await;
+            }
+            Move::ClientRebind => client
+                .endpoint
+                .rebind(UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).unwrap())
+                .unwrap(),
+        }
+        time::timeout(WAIT, client.get(&host, PAGE_PATH, None))
+            .await
+            .unwrap()
+    });
+
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+}
+
+#[test_case(false ; "upgrade_then_websocket_end")]
+#[test_case(true ; "websocket_end_while_quic_dials")]
+fn a_websocket_tunnel_moves_to_quic_under_a_live_http3_connection(websocket_ends_first: bool) {
+    let relay = LocalRelay::start();
+    let gate = relay.block_on(UdpGate::start(relay.relay().udp_addr(), Gate::Closed));
+    let mut access = relay.access();
+    let network = access.connect_network.as_mut().unwrap();
+    network.relay_udp_address = Some(gate.address);
+    network.quic_retry_first = Some(QUIC_RETRY_FIRST);
+    let hub = TestServer::start_with_access(access);
+    let status = carried(&relay, &hub, TunnelTransport::WebSocket, Http3State::On);
+    let name = device_name(&status);
+    let host = status.host.unwrap();
+    let mut client = relay.block_on(async {
+        let mut client = H3Client::connect(relay.relay(), &host).await;
+        assert_eq!(
+            client.get(&host, PAGE_PATH, None).await.status,
+            StatusCode::OK
+        );
+        client
+    });
+
+    if websocket_ends_first {
+        gate.set(Gate::Holding);
+        relay.block_on(gate.forwarded(1));
+        relay.relay().kick(&name);
+    }
+    gate.set(Gate::Open);
+    let interrupted = Cell::new(false);
+    relay.until(&hub, NEVER_UPGRADED, |status| {
+        interrupted.set(interrupted.get() || status.state != ConnectState::Online);
+        status.tunnel_transport == Some(TunnelTransport::Quic)
+    });
+    let page =
+        relay.block_on(async { time::timeout(WAIT, client.get(&host, PAGE_PATH, None)).await });
+
+    assert!(!interrupted.get(), "{NOT_SEAMLESS}");
+    assert_eq!(page.unwrap().status, StatusCode::OK);
+}
+
+#[test]
+fn a_quic_tunnel_that_keeps_dropping_falls_back_ever_longer() {
+    let relay = LocalRelay::start();
+    let mut access = relay.access();
+    access.connect_network.as_mut().unwrap().quic_retry_first = Some(QUIC_RETRY_FIRST);
+    let hub = TestServer::start_with_access(access);
+    let name = device_name(&carried(
+        &relay,
+        &hub,
+        TunnelTransport::Quic,
+        Http3State::On,
+    ));
+    let on = |transport| {
+        move |status: &ConnectStatus| {
+            status.state == ConnectState::Online && status.tunnel_transport == Some(transport)
+        }
+    };
+    relay.relay().kick(&name);
+    relay.until(&hub, NEVER_UPGRADED, on(TunnelTransport::Quic));
+
+    let waits: Vec<Duration> = (0..2)
+        .map(|_| {
+            let kicked = Instant::now();
+            relay.relay().kick(&name);
+            relay.until(&hub, NEVER_FELL_BACK, on(TunnelTransport::WebSocket));
+            relay.until(&hub, NEVER_UPGRADED, on(TunnelTransport::Quic));
+            kicked.elapsed()
+        })
+        .collect();
+
+    assert!(waits[0] >= QUIC_RETRY_FIRST, "{waits:?}");
+    assert!(waits[1] >= 2 * QUIC_RETRY_FIRST, "{waits:?}");
+}
+
+#[test]
+fn a_browser_is_refused_at_once_while_http3_is_off() {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access_with(false, false));
+    let host = carried(&relay, &hub, TunnelTransport::Quic, Http3State::OffByConfig)
+        .host
+        .unwrap();
+
+    let refused =
+        relay.block_on(async { time::timeout(WAIT, quic_connect(relay.relay(), &host)).await });
+
+    assert!(
+        matches!(
+            refused,
+            Ok(Err(QuicConnectionError::ConnectionClosed(ref close)))
+                if close.error_code == TransportErrorCode::CONNECTION_REFUSED
+        ),
+        "{:?}",
+        refused.map(|connected| connected.map(|_| ()))
+    );
+}
+
+#[test_case(Method::POST, CONNECT_DISABLE_PATH, false ; "disable")]
+#[test_case(Method::DELETE, CONNECT_PATH, true ; "forget")]
+fn a_change_over_http3_that_stops_connect_is_saved(method: Method, path: &str, forgets: bool) {
+    let relay = LocalRelay::start();
+    let access = relay.access();
+    let config = access.connect.clone().unwrap();
+    let hub = TestServer::start_with_access(access);
+    let config_path = hub.state_dir.persistent_path().join(CONFIG_FILE);
+    fs::write(
+        &config_path,
+        format!(
+            "version = {CONFIG_VERSION}\n[connect]\nenabled = true\nrelay = \"{}\"\ndevice_zone = \"{}\"\n",
+            relay.relay().relay_url(),
+            config.device_zone
+        ),
+    )
+    .unwrap();
+    let host = carried(&relay, &hub, TunnelTransport::Quic, Http3State::On)
+        .host
+        .unwrap();
+    let token = hub.device_token();
+
+    relay.block_on(async {
+        let mut client = H3Client::connect(relay.relay(), &host).await;
+        let _ = time::timeout(WAIT, client.request(method, &host, path, Some(&token))).await;
+    });
+
+    let saved = || {
+        load_global_config(&config_path)
+            .unwrap()
+            .settings
+            .into_config(false)
+            .unwrap()
+            .connect
+    };
+    polled(NEVER_SAVED, saved, |connect| !connect.enabled);
+    let status = relay.until(&hub, NEVER_STOPPED, |status| {
+        status.state == ConnectState::Off && (!forgets || status.device_id.is_none())
+    });
+    if forgets {
+        let mut access = relay.access();
+        access.connect = Some(saved());
+        let restarted = hub.restart_with_access(access);
+        assert_eq!(relay.status(&restarted).host, None);
+    } else {
+        assert!(status.device_id.is_some());
+    }
+}

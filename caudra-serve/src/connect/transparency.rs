@@ -1099,6 +1099,7 @@ mod tests {
                 enabled: false,
                 relay: RelayChoice::Own(RELAY.parse().unwrap()),
                 device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
+                http3: true,
             };
             Connect::new(
                 Some(config),

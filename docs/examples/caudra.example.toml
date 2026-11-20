@@ -1422,6 +1422,11 @@ version = 7
 # Type: string.
 # device_zone = "d.caudra.net"
 
+# Serves browsers over HTTP/3 when the relay accepts QUIC, and tells them so
+# with an Alt-Svc header. Off keeps every browser on HTTP/2 and HTTP/1.1.
+# Type: bool.
+# http3 = true
+
 # The hosted relay location. Auto measures latency from this server at
 # registration and keeps the fastest location. Changing location gives the
 # device a new address.
