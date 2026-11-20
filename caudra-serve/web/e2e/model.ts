@@ -220,6 +220,10 @@ export const NODE_PROMPT = "Write the note on the linked node."
 export const NODE_NOTE = "node-note.md"
 export const NODE_NOTE_TEXT = "# Written on the linked node\n"
 export const NODE_REPLY = "The note is written on the linked node."
+export const TWO_LINE_PROMPT = "Run the shell command that spans two lines once the phone allows it."
+export const TWO_LINE_FIRST = "echo first line > two-lines.txt"
+export const TWO_LINE_SECOND = "echo second line >> two-lines.txt"
+export const TWO_LINE_REPLY = "The shell command on two lines ran."
 export const CANCEL_PROMPT = "Read the fixture, then wait for the fenced stop."
 export const CANCEL_STATUS = "The fenced turn is waiting for Stop."
 export const AFTER_COMPACT_PROMPT = "Answer once the context is compacted."
@@ -422,6 +426,7 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: BTW_CATCHUP_FOCUS, turns: [{ text: BTW_CATCHUP_ANSWER }] },
   { prompt: BTW_COMMAND_PROMPT, turns: [{ text: BTW_COMMAND_ANSWER }] },
   { prompt: NODE_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: `printf '%s\\n' '${NODE_NOTE_TEXT.trim()}' > ${NODE_NOTE}` } } }, { text: NODE_REPLY }] },
+  { prompt: TWO_LINE_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: `${TWO_LINE_FIRST}\n${TWO_LINE_SECOND}` } } }, { text: TWO_LINE_REPLY }] },
   { prompt: CANCEL_PROMPT, turns: [{ tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: CANCEL_STATUS, hold: true }] },
   { prompt: AFTER_COMPACT_PROMPT, turns: [{ text: AFTER_COMPACT_REPLY }] },
   { prompt: PLAN_QUEUE_PROMPT, turns: [{ text: PLAN_QUEUE_REPLY }] },
