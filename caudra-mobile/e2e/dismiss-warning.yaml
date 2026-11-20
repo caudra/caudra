@@ -1,0 +1,12 @@
+appId: ${APP_ID}
+---
+# A debug build's warning toast can lie over the controls at the bottom, so its close button, right of its text, goes.
+- runFlow:
+    when:
+      visible: "Open debugger to view warnings."
+    commands:
+      - tapOn:
+          rightOf: "Open debugger to view warnings."
+          childOf:
+            text: "!, Open debugger to view warnings."
+      - assertNotVisible: "Open debugger to view warnings."

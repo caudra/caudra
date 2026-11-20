@@ -1,15 +1,7 @@
 appId: ${APP_ID}
 ---
-# Taps Send. A debug build's warning toast can lie over it, so the toast's close button, right of its text, goes first.
-- runFlow:
-    when:
-      visible: "Open debugger to view warnings."
-    commands:
-      - tapOn:
-          rightOf: "Open debugger to view warnings."
-          childOf:
-            text: "!, Open debugger to view warnings."
-      - assertNotVisible: "Open debugger to view warnings."
+# Taps Send, once no warning toast lies over it.
+- runFlow: dismiss-warning.yaml
 - tapOn:
     id: send
     retryTapIfNoChange: true

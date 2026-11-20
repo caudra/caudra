@@ -34,11 +34,17 @@ const ALTERNATE_BUFFER = "alternate"
 const AUTOCOMPLETE = "autocomplete"
 const OFF = "off"
 const NOTHING = new Uint8Array(0)
+/** The key code of a key a keyboard app types into the field, as Android's do for every key. */
+const IME_KEY_CODE = 229
+const DELETE_BACKWARD = "deleteContentBackward"
+const DELETE = "\x7f"
 
 interface SessionOptions {
   fontSize: number
   fontFamily?: string
   predict?: PredictSetting
+  /** Types a keyboard app's keys from their input events instead of xterm's field timer. */
+  keyboardAppKeys?: boolean
 }
 
 type InputSequence = number | null | void
@@ -128,6 +134,39 @@ function registerFiles(xterm: XTerm, openFile: (file: FileRef) => void) {
       provide(links.length > 0 ? links : undefined)
     },
   })
+}
+
+/** A keyboard app's key reaches the field as keydown 229 before its text does. xterm reads the
+ * field on a timer that can run before the text lands, then ignores the text's own input event, so
+ * the key is lost, and keys that come faster than the field send its text again. Outside a
+ * composition the 229 never reaches xterm, which then types each input event's text once. */
+function typeKeyboardAppKeys(element: HTMLElement, xterm: XTerm): () => void {
+  let composing = false
+  let skipped = 0
+  const keydown = (event: KeyboardEvent) => {
+    if (event.keyCode !== IME_KEY_CODE || event.isComposing || composing) {
+      skipped = 0
+      return
+    }
+    skipped++
+    event.stopPropagation()
+  }
+  const input = (event: Event) => {
+    if (skipped === 0) return
+    skipped--
+    if ((event as InputEvent).inputType === DELETE_BACKWARD) xterm.input(DELETE, true)
+  }
+  const started = () => {
+    composing = true
+  }
+  const ended = () => {
+    composing = false
+  }
+  const listeners = [["keydown", keydown], ["input", input], ["compositionstart", started], ["compositionend", ended]] as const
+  for (const [type, listener] of listeners) element.addEventListener(type, listener as EventListener, true)
+  return () => {
+    for (const [type, listener] of listeners) element.removeEventListener(type, listener as EventListener, true)
+  }
 }
 
 export function openTerminalSession(element: HTMLElement, options: SessionOptions, host: TerminalSessionHost) {
@@ -256,6 +295,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     resized: host.fontSizeSettled,
   })
   xterm.textarea?.setAttribute(AUTOCOMPLETE, OFF)
+  const stopTyping = options.keyboardAppKeys ? typeKeyboardAppKeys(element, xterm) : () => undefined
   const echoed = (seq: number) => predict({ kind: "echoed", seq, grid })
   const act = (mark: ScreenMark) => {
     if (mark.kind === "echoed") echoed(mark.seq)
@@ -304,6 +344,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     dispose: () => {
       generation++
       touches.dispose()
+      stopTyping()
       observer.disconnect()
       window.clearInterval(ticking)
       files.dispose()

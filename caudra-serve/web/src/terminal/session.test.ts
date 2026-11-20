@@ -8,10 +8,10 @@ const OPTIONS = { fontSize: DEFAULT_FONT_SIZE, predict: "always" } as const
 const encoder = new TextEncoder()
 const sessions: TerminalSession[] = []
 
-function open(overrides: Partial<TerminalSessionHost>) {
+function open(overrides: Partial<TerminalSessionHost>, options: Partial<Parameters<typeof openTerminalSession>[1]> = {}) {
   const element = document.body.appendChild(document.createElement("div"))
   const noop = () => undefined
-  const session = openTerminalSession(element, OPTIONS, {
+  const session = openTerminalSession(element, { ...OPTIONS, ...options }, {
     input: noop, rtt: () => null, resize: noop, fontSizeSettled: noop, controlHeld: noop,
     title: noop, bell: noop, notify: noop, progress: noop, clipboard: noop, cwd: noop,
     openUrl: noop, openFile: noop, ...overrides,
@@ -70,6 +70,47 @@ test("Alt holds for one key, alone or with Control, and tells the host", () => {
 test("the keyboard field asks for no suggestions or corrections", () => {
   const field = open({}).xterm.textarea
   expect(["autocomplete", "autocapitalize", "autocorrect", "spellcheck"].map((name) => field?.getAttribute(name))).toEqual(["off", "off", "off", "false"])
+})
+
+const KEYBOARD_APP_KEY = 229
+const KEY_DOWN = "keydown"
+const FIELD_TIMER = "timer"
+const DELETE_STEP = "delete"
+
+/** Plays what a keyboard app does: keydown 229, xterm's field timer running, and text or a delete
+ * landing in the field with its input event. */
+async function typeAsKeyboardApp(field: HTMLTextAreaElement, steps: string[]) {
+  for (const step of [...steps, FIELD_TIMER]) {
+    if (step === KEY_DOWN) field.dispatchEvent(new KeyboardEvent("keydown", { keyCode: KEYBOARD_APP_KEY, bubbles: true }))
+    else if (step === FIELD_TIMER) await new Promise((resolve) => setTimeout(resolve, 0))
+    else {
+      const deleting = step === DELETE_STEP
+      field.value = deleting ? field.value.slice(0, -1) : field.value + step
+      field.dispatchEvent(new InputEvent("input", { inputType: deleting ? "deleteContentBackward" : "insertText", data: deleting ? null : step, bubbles: true, composed: true }))
+    }
+  }
+}
+
+test.each([
+  ["a key whose text lands after xterm reads the field is typed", [KEY_DOWN, FIELD_TIMER, "a"], ["a"]],
+  ["keys faster than the field are typed once each", [KEY_DOWN, KEY_DOWN, KEY_DOWN, "a", "b", "c"], ["a", "b", "c"]],
+  ["a delete from a keyboard app erases one character", [KEY_DOWN, "a", KEY_DOWN, FIELD_TIMER, DELETE_STEP], ["a", "\x7f"]],
+])("%s", async (_, steps, typed) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input }, { keyboardAppKeys: true })
+  await typeAsKeyboardApp(session.xterm.textarea!, steps)
+  expect(input.mock.calls).toEqual(typed.map((data) => [data, false]))
+})
+
+test.each([
+  ["the web's default leaves a keyboard app's keydown to xterm and its key handler", false, [KEYBOARD_APP_KEY]],
+  ["keyboardAppKeys keeps a keyboard app's keydown from xterm", true, []],
+])("%s", async (_, keyboardAppKeys, seen) => {
+  const session = open({}, { keyboardAppKeys })
+  const handler = mock((_event: KeyboardEvent) => true)
+  session.xterm.attachCustomKeyEventHandler(handler)
+  await typeAsKeyboardApp(session.xterm.textarea!, [KEY_DOWN])
+  expect(handler.mock.calls.map(([event]) => event.keyCode)).toEqual(seen)
 })
 
 test("write passes terminal signals to the host before acknowledging drawn output", async () => {

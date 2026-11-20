@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { Alert, Linking, Text, View } from "react-native"
 import { getStringAsync } from "expo-clipboard"
+import Constants from "expo-constants"
 import { Stack, router, useIsFocused, useLocalSearchParams } from "expo-router"
 import { useHeaderHeight } from "expo-router/react-navigation"
 import { KeyboardAvoidingView } from "react-native-keyboard-controller"
@@ -31,6 +32,9 @@ const EXITED = "The shell exited."
 const FILL = { flex: 1 }
 const DOM_STYLE = { style: FILL }
 const LINK_FAILED = "Could not open the link."
+const RELEASE_VARIANT = "prod"
+/** Test builds let Maestro read the screen's rows. */
+const MIRROR_ROWS = Constants.expoConfig?.extra?.appVariant !== RELEASE_VARIANT
 
 const nextFrame: Schedule = (run) => {
   const frame = requestAnimationFrame(run)
@@ -111,6 +115,7 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
           ref={screen}
           fontSize={fontSize}
           dark={dark}
+          mirrorRows={MIRROR_ROWS}
           onReady={async () => setOpened((count) => count + 1)}
           onInput={async (data, binary) => link.current?.input(binary ? binaryBytes(data) : data) ?? null}
           onResize={async (size) => resizeTerminal(id, size, node)}

@@ -1,0 +1,13 @@
+appId: ${APP_ID}
+---
+# Goes back from a terminal to its chat. With the keyboard up, Back would only close the keyboard.
+- runFlow:
+    when:
+      visible: "Hide keyboard"
+    commands:
+      - tapOn: "Hide keyboard"
+- back
+- extendedWaitUntil:
+    visible:
+      id: chat
+    timeout: 30000

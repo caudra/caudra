@@ -48,11 +48,15 @@ export default function TerminalDom({
   ref,
   fontSize,
   dark,
+  mirrorRows,
   ...props
 }: {
   ref: Ref<TerminalHandle>
   fontSize: number
   dark: boolean
+  /** Mirrors the shown rows as transparent text, which is how a test reads them. xterm's screen
+   * reader mode would too, but then ignores a keyboard app's input events. */
+  mirrorRows: boolean
   /** The screen is open and takes output: from the start of the stream after a reload. */
   onReady: () => Promise<void>
   /** Typed text, or with `binary` one byte per character. Return the link's input sequence for local echo. */
@@ -74,6 +78,7 @@ export default function TerminalDom({
   dom?: DOMProps
 }) {
   const host = useRef<HTMLDivElement>(null)
+  const mirror = useRef<HTMLDivElement>(null)
   const terminal = useRef<TerminalSession | null>(null)
   const rtt = useRef<number | null>(null)
   const latestFontSize = useRef(fontSize)
@@ -108,7 +113,7 @@ export default function TerminalDom({
   useEffect(() => {
     const element = host.current
     if (element === null) return
-    const session = openTerminalSession(element, { fontSize: latestFontSize.current, fontFamily: FONT_FAMILY }, {
+    const session = openTerminalSession(element, { fontSize: latestFontSize.current, fontFamily: FONT_FAMILY, keyboardAppKeys: true }, {
       input: (data, binary) => callbacks.current.onInput(data, binary),
       rtt: () => rtt.current,
       resize: (size) => void callbacks.current.onResize(size),
@@ -138,6 +143,28 @@ export default function TerminalDom({
   }, [])
 
   useEffect(() => {
+    const xterm = terminal.current?.xterm
+    const rows = mirror.current
+    if (!mirrorRows || !xterm || !rows) return
+    const copy = () => {
+      const buffer = xterm.buffer.active
+      rows.replaceChildren(
+        ...Array.from({ length: xterm.rows }, (_, y) => {
+          const row = document.createElement("div")
+          row.textContent = buffer.getLine(buffer.viewportY + y)?.translateToString(true) ?? ""
+          return row
+        })
+      )
+    }
+    copy()
+    const rendered = xterm.onRender(copy)
+    return () => {
+      rendered.dispose()
+      rows.replaceChildren()
+    }
+  }, [mirrorRows])
+
+  useEffect(() => {
     latestFontSize.current = fontSize
     terminal.current?.setFontSize(fontSize)
   }, [fontSize])
@@ -147,6 +174,7 @@ export default function TerminalDom({
     <DomPage dark={dark}>
       <div className="relative min-h-0 flex-1 touch-none overflow-hidden bg-black" data-testid="terminal-screen">
         <div ref={host} className="absolute inset-1" />
+        <div ref={mirror} className="pointer-events-none absolute inset-1 overflow-hidden whitespace-pre text-transparent select-none" />
       </div>
       <div role="group" aria-label="Terminal keys" className="flex shrink-0 overflow-x-auto border-t bg-background">
         {APP_KEY_ROW.map(({ key, label, name }) => (
