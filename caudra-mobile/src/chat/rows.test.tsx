@@ -3,6 +3,8 @@ import { fireEvent, render, screen } from "@testing-library/react-native"
 import { setStringAsync } from "expo-clipboard"
 
 import { subagentReport } from "@/acp/meta"
+import { compileReview } from "@/chat/review"
+import { PROVENANCE_LABELS } from "@/chat/tools/model"
 import { delegationKey, reduceChildren } from "@/chat/children/session"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { conversationLabel } from "@/chat/children/words"
@@ -57,10 +59,10 @@ function row(kind: TimelineRow["kind"], id: string): TimelineRow {
   return { kind, id, key: id, turn: "turn-0", size: kind, footer: null } as TimelineRow
 }
 
-async function renderRow(shown: TimelineRow, scope: RowScope = ROOT) {
+async function renderRow(shown: TimelineRow, scope: RowScope = ROOT, item?: ChatItem) {
   const delegations = { [CALL]: CHILD.id, [delegationKey(SESSION, CHILD_SESSION, CALL)]: GRANDCHILD.id }
   const store = openStore(sessionWith([PROMPT], { subagents: [CHILD, GRANDCHILD], delegations }), [])
-  const entities = { [PROMPT.key]: PROMPT, [REPLY.key]: REPLY, [DELEGATION.key]: DELEGATION, [SPAWNED.key]: SPAWNED }
+  const entities = { [PROMPT.key]: PROMPT, [REPLY.key]: REPLY, [DELEGATION.key]: DELEGATION, [SPAWNED.key]: SPAWNED, ...(item && { [item.key]: item }) }
   const open = jest.fn()
   await render(
     <StoreContext value={store}>
@@ -80,6 +82,30 @@ test("a long press on a prompt opens its actions", async () => {
   const open = await renderRow(row("prompt", PROMPT.key))
   await fireEvent(screen.getByTestId("user-message"), "longPress")
   expect(open).toHaveBeenCalledWith({ kind: "prompt", key: PROMPT.key })
+})
+
+test("a prompt shows compiled notes between the surrounding paragraphs", async () => {
+  const review = compileReview([{ label: "tool result", quote: "Result", comment: "Check the count" }])
+  await renderRow(row("prompt", PROMPT.key), ROOT, { ...PROMPT, text: `Before\n${review}\nAfter` })
+  for (const text of ["Before", "Review · 1 note", "Tool result", "Result", "Check the count", "After"]) expect(screen.getByText(text)).toBeDefined()
+})
+
+test.each(["observation", "stopped", "autopilot", "warning", "success", "error", "info"] as const)("notice kind %s selects its glyph", async kind => {
+  const item = { type: "notice" as const, key: "n", text: "Notice", ...(kind === "stopped" ? { ended: kind } : kind === "observation" ? { observation: true } : { tone: kind }) }
+  await renderRow(row("notice", item.key), ROOT, item)
+  expect(screen.getByTestId(`notice-icon-${kind}`, { includeHiddenElements: true })).toBeDefined()
+})
+
+test("a collapsed tool header shows its live annotation and early provenance", async () => {
+  const item: ToolItem = { ...DELEGATION, call: { ...DELEGATION.call, toolName: "file_index", provenance: "early", structured: { annotation: "Reading symbols" } } }
+  await renderRow(row("tool", item.key), ROOT, item)
+  expect(screen.getByText(PROVENANCE_LABELS.early)).toBeDefined()
+  expect(screen.getByText("Reading symbols")).toBeDefined()
+})
+
+test("a turn ending in error needs no notice tone to show its error icon", async () => {
+  await renderRow(row("notice", "end"), ROOT, { type: "notice", key: "end", text: "Error", ended: "error" })
+  expect(screen.getByTestId("notice-icon-error", { includeHiddenElements: true })).toBeDefined()
 })
 
 test("a child's prompts take no actions", async () => {

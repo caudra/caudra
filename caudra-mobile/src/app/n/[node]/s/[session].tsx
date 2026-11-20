@@ -13,7 +13,8 @@ import { SESSION_CONTROLS } from "@/controls/model"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { linkedPrompt, linkedServer } from "@/navigation/prompt-link"
 import { sessionLabel } from "@/sessions/api"
-import { sessionWritable, StoreContext, useApp, type AppState } from "@/store"
+import { projectsOf, sessionWritable, StoreContext, useApp, type AppState } from "@/store"
+import { selectedWorktree } from "@/workbench/model"
 import { AttentionSeat } from "~/asks/attention"
 import { ActivityLine } from "~/chat/activity"
 import { BtwSheet } from "~/chat/btw-sheet"
@@ -63,7 +64,10 @@ function Conversation({
   const insets = useSafeAreaInsets()
   const messageBox = useRef<TextInputInstance>(null)
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
-  const media = useMemo<MediaScope>(() => ({ session: session.id, node: session.node, instance: session.instance }), [session.id, session.node, session.instance])
+  const projects = useApp(state => projectsOf(state, session.node))
+  const media = useMemo<MediaScope>(() => ({ session: session.id, node: session.node, instance: session.instance, cwd: session.cwd,
+    tree: selectedWorktree(projects?.filter(p => p.instance === session.instance) ?? null, session.id, session.cwd),
+  }), [projects, session.id, session.node, session.instance, session.cwd])
   const scope = useMemo<RowScope>(() => ({ sessionId: session.id, callSessionId: session.id, nested: false }), [session.id])
   return (
     <MediaScopeContext value={media}>

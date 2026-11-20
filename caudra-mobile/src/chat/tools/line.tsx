@@ -5,6 +5,7 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native"
 import { rowName, type HeaderParts } from "@/chat/tools/model"
 import type { Execution } from "@/chat/types"
 import { useFoldHeader } from "~/chat/pinned-fold"
+import { HeaderNotes } from "~/chat/row-details"
 import { MONO } from "~/markdown/fonts"
 import { Icon } from "~/ui/icon"
 
@@ -61,11 +62,12 @@ export function ToolLine({ parts, icon }: { parts: HeaderParts; icon: LucideIcon
           </Text>
         )}
       </Text>
-      {parts.qualifier !== null && parts.qualifier !== parts.state && (
+      {parts.qualifier !== null && (
         <Text numberOfLines={1} className={`max-w-32 text-xs ${parts.tone === null ? "text-muted-foreground" : TONE_CLASSES[parts.tone]}`}>
           {parts.qualifier}
         </Text>
       )}
+      <HeaderNotes parts={parts} />
     </View>
   )
 }

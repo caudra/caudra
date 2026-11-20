@@ -16,7 +16,8 @@ import { toolEntry } from "@/chat/tools/registry"
 import { workSummary } from "@/chat/tools/summary"
 import { TranscriptContext, useItem, useMessageText, useShownItem, useTools, useTranscript } from "@/chat/transcript"
 import type { Ask, ChatItem, NoticeItem, RequestId, ToolCallState } from "@/chat/types"
-import { mediaKey, outputMedia, type MediaItem } from "@/media/model"
+import { documentMedia, mediaKey, outputMedia, type MediaItem } from "@/media/model"
+import { NoticeLine, PromptText } from "~/chat/row-details"
 import { Markdown } from "~/markdown/markdown"
 import { MediaView } from "~/chat/media"
 import { PROMPT_ACTIONS } from "~/chat/prompt-sheet"
@@ -86,7 +87,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
   const scope = useContext(RowScopeContext)
   const body = (
     <>
-      <MessageText id={id} />
+      {prompt ? <PromptText id={id} /> : <MessageText id={id} />}
       <MediaList items={media} />
     </>
   )
@@ -133,7 +134,7 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
 
 function settledMedia(call: ToolCallState): MediaItem[] {
   const output = call.structured?.output
-  return output === undefined || "deferred" in output ? NO_MEDIA : outputMedia(output)
+  return [...(output === undefined || "deferred" in output ? NO_MEDIA : outputMedia(output)), ...documentMedia(call.structured?.documents)]
 }
 
 export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
@@ -241,7 +242,7 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
   const open = useContext(OpenSheet)
   switch (item?.type) {
     case "notice":
-      return <NoticeRow item={item} />
+      return <NoticeLine item={item}><NoticeRow item={item} /></NoticeLine>
     case "compaction":
       return <Text className="text-center text-xs text-muted-foreground">{item.complete ? COMPACTED : COMPACTING}</Text>
     case "ask":

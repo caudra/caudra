@@ -1,4 +1,4 @@
-import type { BlockContent, DefinitionContent, Nodes, PhrasingContent, RootContent, TableRow } from "mdast"
+import type { BlockContent, DefinitionContent, FootnoteDefinition, Nodes, PhrasingContent, RootContent, TableRow } from "mdast"
 import { fromMarkdown } from "mdast-util-from-markdown"
 import { gfmFromMarkdown } from "mdast-util-gfm"
 import { gfm } from "micromark-extension-gfm"
@@ -7,13 +7,14 @@ import { linkable } from "@/chat/markdown-blocks"
 
 export type Emphasis = "strong" | "emphasis" | "delete"
 
-/** Text inside a block, as the native renderer draws it. A link that is no
- * http(s) or mailto address keeps its text with a null target. */
 export type Inline =
   | { type: "text"; text: string }
   | { type: "code"; text: string }
   | { type: "styled"; style: Emphasis; children: Inline[] }
   | { type: "link"; href: string | null; children: Inline[] }
+  | { type: "file"; path: string; line?: number; children: Inline[] }
+  | { type: "image"; src: string; alt: string }
+  | { type: "footnote"; number: number }
   | { type: "break" }
 
 export interface ListItem {
@@ -22,8 +23,6 @@ export interface ListItem {
   children: Block[]
 }
 
-/** A block of agent Markdown, reduced to what a phone draws. Raw HTML shows as
- * text, an image as a link to it, and a table cell holds inline text only. */
 export type Block =
   | { type: "paragraph"; children: Inline[] }
   | { type: "heading"; depth: number; children: Inline[] }
@@ -32,23 +31,32 @@ export type Block =
   | { type: "quote"; children: Block[] }
   | { type: "table"; header: Inline[][]; rows: Inline[][][] }
   | { type: "rule" }
+  | { type: "definition"; number: number; children: Block[] }
 
-const IMAGE_LABEL = "Image"
 const FIRST_ITEM = 1
 const STYLES: Partial<Record<PhrasingContent["type"], Emphasis>> = { strong: "strong", emphasis: "emphasis", delete: "delete" }
 
 /** Link reference definitions by identifier: the first of each wins, as CommonMark says. */
-type Definitions = ReadonlyMap<string, string>
+type Definitions = { links: Map<string, string>; notes: Map<string, FootnoteDefinition>; numbers: Map<string, number> }
 
-function definitionsOf(node: Nodes, found = new Map<string, string>()): Definitions {
-  if (node.type === "definition" && !found.has(node.identifier)) found.set(node.identifier, node.url)
+function definitionsOf(node: Nodes, found: Definitions = { links: new Map(), notes: new Map(), numbers: new Map() }): Definitions {
+  if (node.type === "definition" && !found.links.has(node.identifier)) found.links.set(node.identifier, node.url)
+  if (node.type === "footnoteDefinition" && !found.notes.has(node.identifier)) found.notes.set(node.identifier, node)
   if ("children" in node) for (const child of node.children) definitionsOf(child, found)
   return found
 }
 
-function referenced(definitions: Definitions, identifier: string): string | null {
-  const url = definitions.get(identifier)
-  return url === undefined ? null : linkable(url)
+function link(url: string, children: Inline[]): Inline {
+  const href = linkable(url)
+  const local = url.replace(/^file:\/\/(?=\/[^/])/i, "")
+  if (!href && local && !/^(?:[a-z][a-z\d+.-]*:|\/\/|[?#])/i.test(local)) {
+    try {
+      const path = decodeURIComponent(local.split(/[?#]/)[0]!)
+      const line = Number(/#L([1-9]\d*)(?:-L\d+)?$/.exec(local)?.[1])
+      if (path && !/[\x00-\x1f\\]/.test(path)) return { type: "file", path, ...(Number.isSafeInteger(line) && { line }), children }
+    } catch { /* Malformed escapes leave only the label. */ }
+  }
+  return { type: "link", href, children }
 }
 
 function inlines(nodes: readonly PhrasingContent[], definitions: Definitions): Inline[] {
@@ -67,17 +75,18 @@ function inline(node: PhrasingContent, definitions: Definitions): Inline[] {
     case "delete":
       return [{ type: "styled", style: STYLES[node.type]!, children: inlines(node.children, definitions) }]
     case "link":
-      return [{ type: "link", href: linkable(node.url), children: inlines(node.children, definitions) }]
     case "linkReference":
-      return [{ type: "link", href: referenced(definitions, node.identifier), children: inlines(node.children, definitions) }]
+      return [link(node.type === "link" ? node.url : definitions.links.get(node.identifier) ?? "", inlines(node.children, definitions))]
     case "image":
-      return [{ type: "link", href: linkable(node.url), children: [{ type: "text", text: node.alt || IMAGE_LABEL }] }]
     case "imageReference":
-      return [{ type: "link", href: referenced(definitions, node.identifier), children: [{ type: "text", text: node.alt || IMAGE_LABEL }] }]
+      return [{ type: "image", src: node.type === "image" ? node.url : definitions.links.get(node.identifier) ?? "", alt: node.alt ?? "" }]
     case "break":
       return [{ type: "break" }]
-    case "footnoteReference":
-      return [{ type: "text", text: `[${node.label ?? node.identifier}]` }]
+    case "footnoteReference": {
+      const number = definitions.numbers.get(node.identifier) ?? definitions.numbers.size + 1
+      definitions.numbers.set(node.identifier, number)
+      return [{ type: "footnote", number }]
+    }
     default:
       return []
   }
@@ -118,8 +127,6 @@ function block(node: RootContent | BlockContent | DefinitionContent, definitions
     }
     case "thematicBreak":
       return [{ type: "rule" }]
-    case "footnoteDefinition":
-      return [{ type: "quote", children: [{ type: "paragraph", children: [{ type: "text", text: `[${node.label ?? node.identifier}]` }] }, ...blocks(node.children, definitions)] }]
     default:
       return []
   }
@@ -128,5 +135,11 @@ function block(node: RootContent | BlockContent | DefinitionContent, definitions
 /** `text` as GitHub-flavoured Markdown, in blocks the native renderer draws. */
 export function parseMarkdown(text: string): Block[] {
   const root = fromMarkdown(text, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] })
-  return blocks(root.children, definitionsOf(root))
+  const definitions = definitionsOf(root)
+  const result = blocks(root.children, definitions)
+  for (const [id, number] of definitions.numbers) {
+    const note = definitions.notes.get(id)
+    if (note) result.push({ type: "definition", number, children: blocks(note.children, definitions) })
+  }
+  return result
 }

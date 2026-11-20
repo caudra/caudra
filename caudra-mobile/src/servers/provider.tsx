@@ -12,7 +12,7 @@ import { createConnection, type ConnectionDeps, type ServerConnection } from "~/
 import { nativeNotifier } from "~/servers/notifier"
 import { parsePairingLink } from "~/servers/pairing-link"
 import type { Registry, ServerRecord } from "~/servers/registry"
-import { serverFiles, sweepServerFiles } from "~/servers/server-files"
+import { serverFiles, sweepPreviews, sweepServerFiles } from "~/servers/server-files"
 import { createPushManager, PushProvider } from "~/push/provider"
 
 /** How long signing out waits on a server before the app forgets it all the same. */
@@ -92,6 +92,7 @@ export function ServersProvider({ registry, children }: { registry: Registry; ch
         void registry.flush()
       } else if (state === "active" && backgrounded.current) {
         backgrounded.current = false
+        sweepPreviews()
         void active?.wake()
       }
     })

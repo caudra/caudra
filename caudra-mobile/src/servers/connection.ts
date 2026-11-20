@@ -49,7 +49,7 @@ const NEVER_DIALLED = 1006
 export type AddressChange = Partial<Pick<ServerRecord, "addresses" | "lastWorking">>
 
 /** Reads the image at `path` through the address that proves the paired server, as a data URI that carries no credential. */
-export type ReadImage = (path: string, signal: AbortSignal) => Promise<string>
+export type ReadImage = (path: string, signal: AbortSignal, refresh?: boolean) => Promise<string>
 
 /** Where the shown server's images are read from, while its address proves it is the paired server. */
 export interface MediaAccess {
@@ -264,7 +264,8 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   }
 
   /** Reads through the gate and the address that proves the paired server, so the image component never holds the token. */
-  const readImage: ReadImage = async (path, signal) => {
+  const readImage: ReadImage = async (path, signal, refresh) => {
+    if (refresh) images.delete(path)
     const kept = images.get(path)
     if (kept !== undefined) return kept
     const response = await signedIn(serverFetch, storage)(path, { signal })
