@@ -42,6 +42,8 @@ const MOUSE = "mouse"
 const SELECTION = "Selection"
 /** One toast for every terminal copy, so a drag that copies its selection as it grows shows one. */
 const COPIED_SOURCE = "terminal"
+/** Where keyboard apps type every key as keydown 229, which xterm's own handling loses or doubles. */
+const KEYBOARD_APP_SYSTEM = /Android/
 
 /** Copies what a terminal's program or its selection gave, says how much
  * with `said`, and logs `failure` when the browser refuses. */
@@ -124,7 +126,11 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
         focusTab(tabId(terminalTab(id, node)))
       }
     }
-    const session = openTerminalSession(element, { fontSize: latestFontSize.current, predict: latestSetting.current }, {
+    const session = openTerminalSession(element, {
+      fontSize: latestFontSize.current,
+      predict: latestSetting.current,
+      keyboardAppKeys: KEYBOARD_APP_SYSTEM.test(navigator.userAgent),
+    }, {
       input: (data, binary) => linked.current?.input(binary ? Uint8Array.from(data, (char) => char.charCodeAt(0)) : data),
       rtt: () => linked.current?.rtt?.srtt ?? null,
       resize: (size) => resizeTerminal(id, size, node),
