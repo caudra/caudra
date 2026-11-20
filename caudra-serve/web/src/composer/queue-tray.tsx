@@ -17,12 +17,7 @@ import {
 import { toast } from "sonner"
 
 import {
-  QUEUE_CONTENT_FEATURE,
-  QUEUE_PLACE_FEATURE,
   QUEUE_REFUSAL_TEXTS,
-  QUEUE_REPLACE_FEATURE,
-  QUEUE_SEND_FEATURE,
-  controllerLabel,
   type OwnerQueue,
   type OwnerQueueChange,
   type OwnerQueueItem,
@@ -33,10 +28,7 @@ import {
   COLLAPSE_LABEL,
   DELIVERY_TIPS,
   DISMISS_LABEL,
-  EDITING_TEXT,
-  MODE_NAMES,
   SECTION_NAMES,
-  attachmentText,
   barredByCompact,
   dropTarget,
   laneMove,
@@ -55,11 +47,10 @@ import {
   TOGETHER_LABEL,
   TRAY_LABEL,
   traySections,
-  WAITS_FOR_WORK_TEXT,
+  rowMeta,
   waitingCount,
-  waitsForWork,
   type DropTarget,
-  type QueueAbilities,
+  queueAbilities,
   type QueueAction,
   type QueueMode,
   type QueueMove,
@@ -83,7 +74,6 @@ import { chatOpenFor, controlsOf, movesFull, noticeOf, sessionFeatures, shownQue
 const CHANGE_FAILED = "Could not update the queue."
 const KEYBOARD_HELP =
   "Up and Down move between prompts. Alt+Up and Alt+Down reorder. Period opens the actions. Escape returns to the message box."
-const COMPACT_TEXT = "Waits here. No prompt moves past it."
 const ACTION_KEYS: Partial<Record<QueueAction, string>> = { send: "S", edit: "E", guide: "G", next: "N", replace: "R", delete: "D" }
 const KEY_ACTIONS: Record<string, QueueAction> = { s: "send", e: "edit", g: "guide", n: "next", r: "replace", d: "delete", Delete: "delete" }
 const MENU_KEYS = new Set([".", "Enter"])
@@ -106,16 +96,6 @@ interface HeldFocus {
 
 function rowLabel(item: OwnerQueueItem, mode: QueueMode): string {
   return item.lane === "compact" ? item.summary : `${item.summary}. ${rowMeta(item, mode).join(", ")}`
-}
-
-function rowMeta(item: OwnerQueueItem, mode: QueueMode): string[] {
-  if (item.editing) return [EDITING_TEXT]
-  return [
-    controllerLabel(item.controller),
-    item.mode ? MODE_NAMES[item.mode] : null,
-    waitsForWork(item, mode) ? WAITS_FOR_WORK_TEXT : null,
-    attachmentText(item.attachments),
-  ].filter((part): part is string => part !== null)
 }
 
 function Notice({ text, dismiss }: { text: string; dismiss: () => void }) {
@@ -289,10 +269,7 @@ function TrayBody({
 }) {
   const store = useContext(StoreContext)!
   const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
-  const place = useApp((state) => sessionFeatures(state, sessionId).includes(QUEUE_PLACE_FEATURE))
-  const send = useApp((state) => sessionFeatures(state, sessionId).includes(QUEUE_SEND_FEATURE))
-  const replace = useApp((state) => sessionFeatures(state, sessionId).includes(QUEUE_REPLACE_FEATURE))
-  const content = useApp((state) => sessionFeatures(state, sessionId).includes(QUEUE_CONTENT_FEATURE))
+  const features = useApp((state) => sessionFeatures(state, sessionId))
   const selected = useApp((state) => selectedMode(state.sessions[sessionId]?.configOptions ?? []))
   const inForce = useApp((state) => state.sessions[sessionId]?.inForce ?? null)
   const mode: QueueMode = { selected, inForce }
@@ -300,7 +277,7 @@ function TrayBody({
   const changeOwnerQueue = useApp((state) => state.changeOwnerQueue)
   const moveQueued = useApp((state) => state.moveQueued)
   const editQueued = useApp((state) => state.editQueued)
-  const abilities: QueueAbilities = { place, send, replace, content }
+  const abilities = queueAbilities(features)
   const helpId = useId()
   const list = useRef<HTMLDivElement>(null)
   const [focused, setFocused] = useState<number | null>(null)
@@ -544,7 +521,7 @@ function TrayBody({
                         <p className={expanded.has(item.id) ? "whitespace-pre-wrap" : "line-clamp-2"} data-testid="queue-row-text">
                           {item.summary}
                         </p>
-                        <p className="queue-row-meta">{item.lane === "compact" ? COMPACT_TEXT : rowMeta(item, mode).join(" · ")}</p>
+                        <p className="queue-row-meta">{rowMeta(item, mode).join(" · ")}</p>
                       </div>
                       {badged && (
                         <span className="queue-drag-badge" data-refused={target === null ? "" : undefined} data-testid="queue-drag-badge">

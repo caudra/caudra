@@ -17,6 +17,7 @@ import { RENAME_SESSION, SAVE_LABEL, SESSION_RENAMED, SESSION_TITLE_LABEL } from
 import { chatOpenFor, controlsOf, sessionFeatures, StoreContext, useApp } from "@/store"
 import { requestedIn } from "@/watch/requested"
 import { BottomSheet, SaidLine, SheetButton, SheetTitle } from "~/asks/controls"
+import { RetryWait } from "~/chat/activity"
 import type { ChatSheet } from "~/chat/sheets"
 import { SESSION_NOTIFICATIONS, useSilence } from "~/push/session-notifications"
 import { Icon } from "~/ui/icon"
@@ -119,6 +120,7 @@ export function SessionControlsSheet({
         <SaidLine said={said} />
       </>}>
       {listing !== undefined && <Rename key={listing.id} listed={listing} />}
+      <RetryWait sessionId={sessionId} />
       <SheetRow testID="open-notifications" icon={silence === null ? icons.notifications : icons.mute} label={silence === null ? SESSION_NOTIFICATIONS : `${SESSION_NOTIFICATIONS}: ${silence}`} onPress={() => open({ kind: "notifications" })} />
       {todos.length > 0 && <SheetRow testID="open-todos" icon={icons.todos} label={panelTitle(todos, null)} onPress={() => open({ kind: "todos" })} />}
       {hasTasks && <SheetRow testID="open-background" icon={icons.background} label={TASKS_LABEL} onPress={() => open({ kind: "background" })} />}

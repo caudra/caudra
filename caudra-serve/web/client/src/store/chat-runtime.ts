@@ -8,7 +8,7 @@ import type { OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { chatTab } from "@/center/model"
 import type { ModelCatalog } from "@/composer/catalog"
-import { EMPTY_DRAFT, joinedDrafts, withoutDraft } from "@/composer/draft"
+import { joinedDrafts, withoutDraft } from "@/composer/draft"
 import { Refused } from "@/lib/api"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { ActionLog, actionLogEnabled, exposeActionLog } from "@/lib/action-log"
@@ -586,10 +586,10 @@ export function createChatRuntime(
         get().attribute(effect.sessionId, effect.messageId, effect.label)
         return
       case "ReturnDraft":
-        get().setDraft(effect.sessionId, joinedDrafts(get().drafts[effect.sessionId] ?? EMPTY_DRAFT, effect.draft))
+        get().updateOutsideDraft(effect.sessionId, (draft) => joinedDrafts(draft, effect.draft))
         return
       case "TakeDraft":
-        get().setDraft(effect.sessionId, withoutDraft(get().drafts[effect.sessionId] ?? EMPTY_DRAFT, effect.draft))
+        get().updateOutsideDraft(effect.sessionId, (draft) => withoutDraft(draft, effect.draft), { quiet: true })
         return
       case "SetCommands":
         set({ commands: { ...get().commands, [effect.sessionId]: effect.commands } })

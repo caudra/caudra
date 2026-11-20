@@ -1,7 +1,6 @@
 import { useCallback, useState } from "react"
 import { Pressable, Text, View } from "react-native"
 import { router, useFocusEffect } from "expo-router"
-import { draftRefusal, EMPTY_DRAFT } from "@/composer/draft"
 import type { NodeId } from "@/lib/node"
 import { finishedTurn, replyText } from "@/receipt/turn"
 import { NOTES } from "@/receipt/review"
@@ -37,12 +36,8 @@ export function ReceiptScreen({ connection, node, sessionId }: { connection: Pic
   }, [connection, sessionId, node]))
 
   function draft(text: string) {
-    const state = connection.store.getState()
-    const previous = state.drafts[sessionId] ?? EMPTY_DRAFT
-    const next = { ...previous, text: previous.text ? `${previous.text}\n\n${text}` : text }
-    const refusal = draftRefusal(next)
+    const refusal = connection.store.getState().updateOutsideDraft(sessionId, (previous) => ({ ...previous, text: previous.text ? `${previous.text}\n\n${text}` : text }), { requireSendable: true })
     if (refusal) return nativeNotifier.error(refusal)
-    state.setDraft(sessionId, next)
     router.dismissTo(chatHref(node, sessionId))
   }
 

@@ -189,9 +189,13 @@ describe("guidance a child ended without reading", () => {
 
   const unread = (container: HTMLElement) => container.querySelector(UNREAD)?.textContent ?? null
 
-  test("shows where its composer was and moves to the main message box", () => {
+  test.each([false, true])("moves to the main draft even if it is stashed (editing: %s)", (editing) => {
     const { store } = storeWith(() => Promise.resolve(), () => Promise.resolve({ guidance: "queued" }), [TASK_QUEUE_FEATURE])
     store.getState().setDraft(PARENT, { text: HALF_WRITTEN, attachments: [] })
+    if (editing) {
+      store.getState().patchControls(PARENT, { queueEdit: { id: 1, messageId: null, stash: store.getState().drafts[PARENT] } })
+      store.getState().setDraft(PARENT, { text: CHILD.label, attachments: [] })
+    }
     store.getState().receiveTaskQueue({ sessionId: PARENT, taskId: CHILD.id, revision: 1, delivery: "separate", items: [], ended: true, withdrawn: [{ id: "g1", text: GUIDANCE }] })
     const { container } = mount(store, { ...CHILD, state: "stopped" })
     const shown = container.textContent
@@ -199,6 +203,10 @@ describe("guidance a child ended without reading", () => {
     act(() => [...container.querySelectorAll("button")].find((found) => found.textContent === MOVE_TO_COMPOSER)!.click())
 
     expect(shown).toBe(`${UNREAD_GUIDANCE}${GUIDANCE}${MOVE_TO_COMPOSER}`)
+    if (editing) {
+      expect(store.getState().drafts[PARENT].text).toBe(CHILD.label)
+      act(() => store.getState().cancelQueueEdit(PARENT))
+    }
     expect(store.getState().drafts[PARENT]).toEqual(joinedDrafts({ text: HALF_WRITTEN, attachments: [] }, { text: GUIDANCE, attachments: [] }))
     expect(container.textContent).toBe("")
   })
