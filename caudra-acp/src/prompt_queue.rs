@@ -6,17 +6,17 @@ use agent_client_protocol_schema::v1::{
     AgentResponse, ContentBlock, Error as AcpError, PromptResponse, SessionId, StopReason,
 };
 use caudra_agent::session::control::{
-    ControlError, QueueAdmission, QueueAttachments, QueueLane, QueueListing, QueuePrompt,
-    QueueRequest, QueuedMode, SessionCommand,
+    ControlError, Controller, QueueAdmission, QueueAttachments, QueueLane, QueueListing,
+    QueueOutcome, QueuePrompt, QueueRequest, QueuedMode, SessionCommand,
 };
 use caudra_agent::{AgentInput, PromptAdmission, QueueDelivery, QueueItemId};
 use caudra_storage::id::MessageId;
 use caudra_storage::media::MediaStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tracing::warn;
+use tracing::{info, info_span, warn};
 
-use crate::dispatch::ext_response;
+use crate::dispatch::{SESSION_PROMPT, ext_response};
 use crate::errors::{STEER_COMPACT, control_error, invalid_request, parse_params, session_ended};
 use crate::locked;
 use crate::methods::{MODE_BUILD, MODE_PLAN};
@@ -50,6 +50,10 @@ pub(crate) const STATUS_STALE: &str = "stale";
 pub(crate) const REASON_BEING_EDITED: &str = "beingEdited";
 pub(crate) const DELIVERY_SEPARATE: &str = "separate";
 pub(crate) const DELIVERY_BATCH: &str = "batch";
+pub(crate) const OUTCOME_SUBMITTED: &str = "submitted";
+const OUTCOME_REPEATED: &str = "repeated";
+const OUTCOME_STORED: &str = "stored";
+pub(crate) const OUTCOME_REFUSED: &str = "refused";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -441,42 +445,56 @@ impl SessionState {
         let submission = prepare(group);
         let delivery = directive.delivery;
         let plan_choice = directive.plan_choice;
-        let (submission, controller) = {
-            let mut pending = locked(&self.pending);
-            if let Some(group) = directive.message {
-                if pending.turns.duplicate(group, &caller, &self.outbound) {
-                    return Ok(());
-                }
-                if self.owner.handle().holds_message(group) {
-                    // History remembers the message, not the original ACP outcome or usage.
-                    self.outbound.reply(
-                        caller,
-                        Ok(AgentResponse::PromptResponse(PromptResponse::new(
-                            StopReason::EndTurn,
-                        ))),
-                    );
-                    return Ok(());
-                }
-            }
-            if pending.agent_gone {
-                return Err(session_ended());
-            }
-            pending.turns.admits(delivery)?;
-            let submission = submission?;
-            let compact = matches!(submission, Submission::Compact);
-            if compact && delivery == Delivery::Steer {
-                return Err(invalid_request(STEER_COMPACT));
-            }
-            let controller = pending.turns.controller(caller.connection, &self.outbound);
-            pending.turns.push(Prompt::new(
-                group,
-                caller,
-                directive,
-                controller.clone(),
-                compact,
-            ))?;
-            (submission, controller)
+        let (message_len, images) = match &submission {
+            Ok(Submission::Turn(input)) => (input.message.len(), input.images.len()),
+            _ => (0, 0),
         };
+        let span = info_span!(
+            "prompt_intake",
+            source = SESSION_PROMPT,
+            session_id = %self.owner.session(),
+            message_id = %group,
+            client_message_id = directive.message.is_some(),
+            prompt_id = %directive.identity.id,
+            ?delivery,
+            connection = ?caller.connection,
+            request_id = ?caller.request,
+            message_len,
+            images,
+        );
+        let (submission, controller) = match self.intake(group, caller, directive, submission) {
+            Ok(Intake::Taken(submission, controller)) => (submission, controller),
+            Ok(Intake::Repeated) => {
+                info!(
+                    parent: &span,
+                    outcome = OUTCOME_REPEATED,
+                    "a prompt repeated one the session owes or answered lately"
+                );
+                return Ok(());
+            }
+            Ok(Intake::Stored) => {
+                info!(
+                    parent: &span,
+                    outcome = OUTCOME_STORED,
+                    "a prompt repeated a message the conversation holds"
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                info!(
+                    parent: &span,
+                    outcome = OUTCOME_REFUSED,
+                    error = %error.message,
+                    "a prompt was refused"
+                );
+                return Err(error);
+            }
+        };
+        info!(
+            parent: &span,
+            outcome = OUTCOME_SUBMITTED,
+            "a prompt went to the session's queue"
+        );
         let admitting: AdmissionFuture = match submission {
             Submission::Compact => Box::pin(self.owner.command(move |reply| {
                 SessionCommand::Queue(QueueRequest::Compact {
@@ -508,6 +526,11 @@ impl SessionState {
         let sid = self.id();
         self.owner.dispatch(async move {
             let outcome = admitting.await.map_err(control_error);
+            info!(
+                parent: &span,
+                admission = admission_name(&outcome),
+                "the session's queue answered a prompt"
+            );
             let taken = locked(&pending).turns.receipt(group, outcome, &outbound);
             if taken && let Some(listing) = listing {
                 announce_queue(
@@ -519,6 +542,53 @@ impl SessionState {
             }
         });
         Ok(())
+    }
+
+    /// Takes a prompt in among those the session owes answers, once
+    /// [`Turns::admits`] lets it in, unless its message id repeats one the
+    /// session owes, answered lately, or holds, which answers it instead.
+    fn intake(
+        &self,
+        group: MessageId,
+        caller: Caller,
+        directive: PromptDirective,
+        submission: Result<Submission, AcpError>,
+    ) -> Result<Intake, AcpError> {
+        let delivery = directive.delivery;
+        let mut pending = locked(&self.pending);
+        if directive.message.is_some() {
+            if pending.turns.duplicate(group, &caller, &self.outbound) {
+                return Ok(Intake::Repeated);
+            }
+            if self.owner.handle().holds_message(group) {
+                // History remembers the message, not the original ACP outcome or usage.
+                self.outbound.reply(
+                    caller,
+                    Ok(AgentResponse::PromptResponse(PromptResponse::new(
+                        StopReason::EndTurn,
+                    ))),
+                );
+                return Ok(Intake::Stored);
+            }
+        }
+        if pending.agent_gone {
+            return Err(session_ended());
+        }
+        pending.turns.admits(delivery)?;
+        let submission = submission?;
+        let compact = matches!(submission, Submission::Compact);
+        if compact && delivery == Delivery::Steer {
+            return Err(invalid_request(STEER_COMPACT));
+        }
+        let controller = pending.turns.controller(caller.connection, &self.outbound);
+        pending.turns.push(Prompt::new(
+            group,
+            caller,
+            directive,
+            controller.clone(),
+            compact,
+        ))?;
+        Ok(Intake::Taken(submission, controller))
     }
 
     /// Takes the prompt `caller` sent out of the queue. Its removal answers
@@ -541,6 +611,30 @@ impl SessionState {
             }
         });
         true
+    }
+}
+
+/// How [`SessionState::intake`] took a prompt in.
+enum Intake {
+    /// Among those the session owes answers, to hand to its queue.
+    Taken(Submission, Controller),
+    /// Its message id names a prompt the session owes, or answered lately, whose answer is its own.
+    Repeated,
+    /// Its message id names a message the conversation holds, so it was answered at once.
+    Stored,
+}
+
+/// What the session's queue did with a prompt, for the log.
+fn admission_name(outcome: &Result<QueueAdmission, AcpError>) -> &'static str {
+    match outcome {
+        Ok(admission) => match admission.outcome {
+            QueueOutcome::Started { .. } => "started",
+            QueueOutcome::Queued(_) => "queued",
+            QueueOutcome::Steered(_) => "steered",
+            QueueOutcome::Replaced { .. } => "replaced",
+            QueueOutcome::Refused(_) => "refused",
+        },
+        Err(_) => "failed",
     }
 }
 
