@@ -62,17 +62,17 @@ export function RevealRow({ label, onMore, children }: { label: string; onMore: 
   }
   return (
     <View className="overflow-hidden">
-      <Animated.View testID="row-reveal" style={{ transform: [{ translateX: offset }] }} {...responder.handlers}>
+      <View collapsable={false} className="absolute inset-y-0 right-0 justify-center pl-2" style={{ width: REVEAL_PX }} importantForAccessibility={open ? "auto" : "no-hide-descendants"}>
+        <MoreButton
+          label={label}
+          onPress={() => {
+            responder.rest(false)
+            onMore()
+          }}
+        />
+      </View>
+      <Animated.View testID="row-reveal" className="bg-background" style={{ transform: [{ translateX: offset }] }} {...responder.handlers}>
         {children}
-        <View className="absolute inset-y-0 justify-center pl-2" style={{ left: "100%", width: REVEAL_PX }} importantForAccessibility={open ? "auto" : "no-hide-descendants"}>
-          <MoreButton
-            label={label}
-            onPress={() => {
-              responder.rest(false)
-              onMore()
-            }}
-          />
-        </View>
       </Animated.View>
     </View>
   )
