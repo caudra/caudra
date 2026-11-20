@@ -14968,7 +14968,7 @@ mod tests {
         "an attached session must keep its record where its front end keeps it";
 
     #[cfg(unix)]
-    const HANDED_PEER_TOOLS: &str = "a session handed a peer host must keep the peer tools";
+    const HANDED_PEER_TOOLS: &str = "a session handed a peer host must reach its peers from `code`, never declaring the peer tools";
 
     #[cfg(unix)]
     const OWN_PEER: &str = "a session handed a peer host must register one peer of its own";
@@ -15011,7 +15011,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_session_handed_a_peer_host_registers_its_peer_and_keeps_the_peer_tools() {
+    fn a_session_handed_a_peer_host_registers_its_peer_and_reaches_it_from_code() {
         smol::block_on(async {
             let directory = tempfile::Builder::new()
                 .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
@@ -15057,12 +15057,18 @@ mod tests {
             shutdown_interactive(handle).await;
 
             let tools = session.provider.tools.lock().unwrap();
-            let offered = tools[0]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|tool| tool["name"] == crate::tools::native::peers::LIST_NAME);
-            assert!(offered, "{HANDED_PEER_TOOLS}");
+            let offered = |name: &str| {
+                tools[0]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|tool| tool["name"] == name)
+            };
+            assert!(offered(CODE_TOOL_NAME), "{HANDED_PEER_TOOLS}");
+            assert!(
+                !offered(crate::tools::native::peers::LIST_NAME),
+                "{HANDED_PEER_TOOLS}"
+            );
             assert_eq!(listed, 1, "{OWN_PEER}");
         });
     }

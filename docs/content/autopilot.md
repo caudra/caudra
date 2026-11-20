@@ -112,7 +112,7 @@ Approving switches to build mode and starts a turn that implements the plan, as 
 | The evaluator says the goal is impossible | The goal finishes | The delegate gives one second opinion for each goal. It agrees, or continues the work with guidance |
 | A provider error that stays after the usual retries | The run fails | The run retries after 1, 2, 4, 8, and 16 minutes, then every 30 minutes, up to `error_retries`, each with a fresh retry budget. Calls that already ran never run again. When the retries run out, autopilot ends |
 | An unrecoverable error, such as a rejected request | The goal is cleared and the run fails | Autopilot ends |
-| Group work taken and not reported | The run ends | One reminder for each item asks the agent to report it with `work_assignment` |
+| Group work taken and not reported | The run ends | One reminder for each item asks the agent to report it with `messaging.complete_work` in the `code` tool |
 
 Three reviews in a row that continue, with no input from you between them, are the limit. The fourth review is left to you, so a stuck loop stops before the budget does.
 

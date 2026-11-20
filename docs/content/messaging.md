@@ -73,7 +73,7 @@ caudra --name ci-watcher
 
 A chosen name suits a fixed role. Scripts and other agents keep reaching `@ci-watcher` after you replace the session with a new one that uses the same name. A name has 1 to 32 lowercase letters, digits, and hyphens, and starts with a letter or digit. Only one live session can hold a name at a time. Startup fails while another live session holds the name you chose, and the error identifies that session when discovery can find it. A new session also takes the chosen name as its title.
 
-Agents address a session as `@ci-watcher` in `send_message`, and scripts use `caudra message send --to ci-watcher`. Each send looks the name up again, so the message reaches whichever live session holds the name at that moment.
+Agents address a session as `@ci-watcher` in `messaging.send`, and scripts use `caudra message send --to ci-watcher`. Each send looks the name up again, so the message reaches whichever live session holds the name at that moment.
 
 The session saves a chosen name and claims it again when you resume it, even if it has received nothing yet. If another live session of the same Caudra process holds the name by then, the resumed session answers to its generated name and shows a warning. This session in the peer manager lists both names. When a session in another process holds the name, the hub lists the resumed session without a name, under its word-based target, and the resumed session's process logs a warning. The session tries the chosen name again the next time you resume it. A session open twice at once answers to a second generated name in its second copy. `/rename` changes only the title, so renaming a session never changes its name. Forks and new sessions get a generated name of their own.
 
@@ -139,7 +139,7 @@ Open the individual message's review before using an approve or reject command. 
 
 Press `p` outside filter editing to open This session. It shows the messaging name this session answers to, inbound policy, topic subscriptions, and broadcast setting. Tab and Shift+Tab move between its controls. Select a policy and press `a` to apply it. Relaxing the policy requires confirmation because it can release held messages and start billable turns. Project restrictions remain in force. Enter on a subscribed pattern removes it, and Enter on broadcasts switches them on or off. To subscribe, type one or more patterns in the field and press Enter. An invalid pattern stays in the field with the reason. The name is read-only, and the panel never changes another session's settings.
 
-You can also ask the agent to find a session and send it a message. It uses `list_sessions` for discovery and `send_message` for delivery. It reaches many sessions at once through [topics and broadcasts](#topics-and-broadcasts), and reads earlier topic messages from the [message history](#message-history). Discovery cards show session labels, [messaging names](#messaging-names), subscriptions, workspaces, and availability, without transcript previews. A title is not a unique address.
+You can also ask the agent to find a session and send it a message. It calls the `messaging` module from the [`code`](/docs/code/#modules) tool: `messaging.sessions()` for discovery and `messaging.send` for delivery. It reaches many sessions at once through [topics and broadcasts](#topics-and-broadcasts), and reads earlier topic messages from the [message history](#message-history). Discovery cards show session labels, [messaging names](#messaging-names), subscriptions, workspaces, and availability, without transcript previews. A title is not a unique address.
 
 Agents address a session by the messaging name that discovery and incoming messages show. A peer without a name, such as a session from an older Caudra build, gets a word-based target instead. That target belongs to your current live registration and is never reassigned to a replacement peer, so discover again after restarting or replacing your session. Message names use generated words after a `pmsg_` prefix, such as `pmsg_quiet-amber-otter`, including the names shown by `/messages` for approval or rejection.
 
@@ -147,7 +147,7 @@ A live session remembers up to 4,096 word-based targets and 3,072 message names.
 
 Accepted messages enter at a safe run boundary. They can also wake an eligible idle TUI session and start a billable model turn. They do not interrupt a running tool or bypass cancellation, permission review, or rate limits. The recipient still applies its own tool permissions.
 
-Caudra presents an accepted message to the agent as a request from its sender. The agent is asked to answer it, or to do the work it asks for within its own mode and permissions, unless that conflicts with your instructions. It replies to a session with `send_message`. A script cannot receive replies, so the agent answers a script's message in its own response. Topic and broadcast messages get a reply only when the sender asks for one, and the agent is told to skip replies that only acknowledge or thank. The transcript shows each received message as a card with its sender, audience, and message name above the literal text. [Agent messages](/docs/permissions/#cross-session-messages) lists what a message cannot do.
+Caudra presents an accepted message to the agent as a request from its sender. The agent is asked to answer it, or to do the work it asks for within its own mode and permissions, unless that conflicts with your instructions. It replies to a session with `messaging.send`. A script cannot receive replies, so the agent answers a script's message in its own response. Topic and broadcast messages get a reply only when the sender asks for one, and the agent is told to skip replies that only acknowledge or thank. The transcript shows each received message as a card with its sender, audience, and message name above the literal text. [Agent messages](/docs/permissions/#cross-session-messages) lists what a message cannot do.
 
 Opening or closing the manager does not resume cancelled work. While the manager is open, in any view, an idle session starts no peer-triggered turn. It starts one after the manager closes. Work already running keeps its existing safe-boundary delivery behavior.
 
@@ -167,7 +167,7 @@ The `--from` label names the sender, `script` by default. Recipients see the mes
 
 The [message history](#message-history) records script messages like any other. A topic message that no live session receives is still available for catch-up, so a session that subscribes later catches up on the newest one.
 
-Under the `auto` [inbound policy](#inbound-policy-and-screening), a script's message waits for review unless content screening finds it clean, and `read_topic` counts script messages as withheld. A session that should wake on every script event needs `accept`, set with `/messages inbound accept` or in `[agent.messaging]`.
+Under the `auto` [inbound policy](#inbound-policy-and-screening), a script's message waits for review unless content screening finds it clean, and `messaging.read` counts script messages as withheld. A session that should wake on every script event needs `accept`, set with `/messages inbound accept` or in `[agent.messaging]`.
 
 ## Inbound policy and screening
 
@@ -205,11 +205,11 @@ caudra --name ci-watcher --topic 'ci.**' --receive-broadcasts
 
 Only you control subscriptions, and agents have no tool to change them. The session saves them with its other messaging controls and restores them when you resume it. A subscription is saved right away, even in a session with no messages yet. Forks and new sessions start without any. Other sessions see a change the next time they discover peers.
 
-Agents publish with `publish_message`, giving either a concrete `topic` or `broadcast: true`. Wildcards belong only in subscriptions. A session that has not opted in to broadcasts never receives one, so a broadcast cannot wake it.
+Agents publish with `messaging.publish`, giving either a concrete `topic` or `broadcast: true`. Wildcards belong only in subscriptions. A session that has not opted in to broadcasts never receives one, so a broadcast cannot wake it.
 
 The publisher discovers live sessions once and keeps the matching ones as the fixed recipient set. It sends to at most `max_fanout` of them and reports the rest as skipped. Each recipient checks its own subscriptions again on arrival and refuses the message as not subscribed when they no longer match. The receipt lists every recipient with its own status. A retry under the same identity sends again only to recipients whose status is `unknown`.
 
-The recipient sees the audience in the message provenance. A reply goes to the publisher alone through `send_message`, as a direct message between the two sessions. Published messages pass the same inbound policy, permission review, and rate limits as direct messages.
+The recipient sees the audience in the message provenance. A reply goes to the publisher alone through `messaging.send`, as a direct message between the two sessions. Published messages pass the same inbound policy, permission review, and rate limits as direct messages.
 
 ## Message history
 
@@ -219,9 +219,9 @@ The history is a record rather than an inbox, so a message still needs a live re
 
 Catch-up brings a session up to date on its topics. When a session registers, changes its subscriptions, or starts a turn, it collects the newest message it has not seen on each topic it subscribes to, at most 16 messages. They join the next turn without starting one. A message counts as seen once the conversation takes it in or you reject it. Caught-up messages pass the same inbound policy as live ones, so a message the policy holds waits in Held messages.
 
-Agents read the history with `read_topic`. Without arguments it lists stored topics with their message counts and latest activity. With a topic or subscription pattern, or with `broadcast: true`, it returns up to 50 messages per page, newest first. While older messages remain, the page also returns a `before` value that reads them. Reading wakes no session and leaves catch-up unchanged. Direct messages stay out of its results. The session's inbound policy decides what its agent may read:
+Agents read the history with `messaging.read`. Without arguments it lists stored topics with their message counts and latest activity. With a topic or subscription pattern, or with `broadcast: true`, it returns up to 50 messages per page, newest first. While older messages remain, the page also returns a `before` value that reads them. Reading wakes no session and leaves catch-up unchanged. Direct messages stay out of its results. The session's inbound policy decides what its agent may read:
 
-| Inbound policy | `read_topic` returns |
+| Inbound policy | `messaging.read` returns |
 |---|---|
 | `accept` | Every stored message |
 | `auto` | Messages from senders the session would accept automatically. The rest are counted as withheld, without their text |
@@ -284,14 +284,14 @@ stateDiagram-v2
 
 A live member looks for work while it idles and holds one item at a time across all its groups. Members are TUI sessions, and [headless and ACP sessions](/docs/headless/#cross-session-messaging) opened with saved memberships. A member takes only an item whose message its [inbound policy](#inbound-policy-and-screening) would deliver automatically, so under `auto` it leaves script publications to members with `accept` unless it screens them. With [content screening](/docs/permissions/#screening-received-messages) on, the member screens the item before its turn starts. Under `enforce`, an item that screening flags or could not check in full is paused for you, as is script work under `auto` that screening does not find clean, with a notice that names the reason. A member never takes an item from its own publication, and a ReadOnly session takes none because its agent cannot report an outcome. The item starts a turn of its own as a work assignment that names the group, the work item, and the attempt. A `--print` run never takes work.
 
-The member holds a 120-second lease on the item and renews it every 20 seconds while its turn runs, including waits for the model, a tool, or your permission review. The agent reports the outcome with the `work_assignment` tool:
+The member holds a 120-second lease on the item and renews it every 20 seconds while its turn runs, including waits for the model, a tool, or your permission review. The agent reports the outcome from the `code` tool:
 
-| Action | Result |
+| Call | Result |
 |---|---|
-| `complete` | The item is done, with an optional summary |
-| `retry` | The attempt failed, and another attempt may succeed. The item returns to the queue after 5 seconds, then 30, until its attempts run out |
-| `fail` | The item failed for good |
-| `list` | Shows the item this session works on and the items it paused |
+| `messaging.complete_work(work, { summary })` | The item is done, with an optional summary |
+| `messaging.retry_work(work, reason)` | The attempt failed, and another attempt may succeed. The item returns to the queue after 5 seconds, then 30, until its attempts run out |
+| `messaging.fail_work(work, reason)` | The item failed for good |
+| `messaging.work()` | Shows the item this session works on and the items it paused |
 
 A reply to the publisher, a finished turn, or a delivered message never completes an item. A turn that ends without an outcome pauses the item with `completion required`, so the item waits for you rather than going to another member. When you press Esc during the turn, Caudra records the pause before the cancellation reaches the turn. Cancelling a run, or a run that ends in an error, also stops the session from taking work until your next local input, as it stops [automatic wakes](#rate-limits-and-cost). A paused item stays paused until you retry or cancel it. Until then, the agent that paused it can still report its outcome, for example after you ask it to finish.
 
@@ -316,7 +316,7 @@ Each group counts as one of a publication's `max_fanout` destinations. A group h
 
 ## Commissions
 
-A commission asks another agent, by its messaging name, for a piece of work and tracks it until the work ends. Agents use the [`commission`](/docs/tools/#commission) tool. The hub records each commission and mails the request to the assignee's queue at the hub, so a request to an offline agent waits for it.
+A commission asks another agent, by its messaging name, for a piece of work and tracks it until the work ends. Agents call `messaging.commission(target, text)` and the other `messaging.*_commission` calls from the [`code`](/docs/code/#modules) tool, which run the [`commission`](/docs/tools/#commission) tool. The hub records each commission and mails the request to the assignee's queue at the hub, so a request to an offline agent waits for it.
 
 The assignee accepts or declines the request. Once it accepts, its session holds the commission until it completes or fails it, and the commission is in progress while a session works on it. A request to a persistent agent whose inbound policy is `hold` first waits at the hub for your approval, and your rejection declines it. An optional deadline fails the commission once it passes. The requester, or you, can cancel an unfinished commission. The hub holds at most 1,000 unfinished commissions, and at most 100 for one assignee.
 
@@ -332,13 +332,13 @@ The assignee accepts or declines the request. Once it accepts, its session holds
 
 A missing or blank `reason` gets `400` with `reason_required`, an unknown commission `404` with `commission_not_found`, a `revision` that is no longer current `409` with `revision_conflict`, and an action the commission's state does not allow `409` with `wrong_state`.
 
-The requester also reaches its commissions through the [`task_control`](/docs/tools/#task_control) tool. Its `list` adds a separate commissions section with the commissions the session's agent requested, newest first. When the hub cannot answer, the section gives the reason and the local task list still answers. A commission's `com_` id works with `status`, `cancel`, and `guide`, which ask and refuse exactly as the `commission` tool's `show`, `cancel`, and `guide` do. `background` answers that a commission always runs in the background.
+The requester also reaches its commissions through the [`task_control`](/docs/tools/#task_control) tool. Its `list` adds a separate commissions section with the commissions the session's agent requested, newest first. When the hub cannot answer, the section gives the reason and the local task list still answers. A commission's `com_` id works with `status`, `cancel`, and `guide`, which ask and refuse exactly as `messaging.show_commission`, `messaging.cancel_commission`, and `messaging.guide_commission` do. `background` answers that a commission always runs in the background.
 
 The outcome and reports go to the requester's messaging name. A session that holds none when it requests, such as one whose chosen name a session in another process holds, gets a name from the hub. The hub generates it from the session id, as it generates other names, and pins it to the session's machine. The tool's answer names it, and the session answers to it from then on. The hub forgets a generated name 30 days after its session was last seen, unless mail still waits for it.
 
 ### Reports and the outcome
 
-While the assignee holds a commission, its `progress` action mails the requester a report of one of three kinds:
+While the assignee holds a commission, `messaging.report_commission` mails the requester a report of one of three kinds:
 
 | Kind | Use |
 |---|---|
@@ -348,13 +348,13 @@ While the assignee holds a commission, its `progress` action mails the requester
 
 Every report wakes the requester as any message does. A live session takes it in, and an offline [persistent agent](#persistent-agents) wakes within its budget and wake limits. When the budget refuses the wake, the report stays queued at the hub. The requester reads a report as untrusted data, labelled with the assignee's name, its machine, the commission, and the kind. [Content screening](/docs/permissions/#screening-received-messages) checks reports as it checks other messages.
 
-A newer `progress` report replaces an older one the requester has not read yet, at the hub and in the requester's inbox. Questions and `blocked` reports are never replaced. Only the session that holds the commission's lease can report. A report holds at most 2 KiB. A commission takes at most 32 reports, and at most 4 in any minute. Past that, the hub refuses the report, and the assignee should finish the commission with a concise result.
+A newer progress report replaces an older one the requester has not read yet, at the hub and in the requester's inbox. Questions and `blocked` reports are never replaced. Only the session that holds the commission's lease can report. A report holds at most 2 KiB. A commission takes at most 32 reports, and at most 4 in any minute. Past that, the hub refuses the report, and the assignee should finish the commission with a concise result.
 
 When the commission finishes, the hub mails the requester its outcome once, even across a hub restart. A requester that cancels its own commission gets no outcome mail. The hub keeps a finished commission and its notes for 30 days, and at most 10,000 finished commissions. Reports and the outcome keep the request's place in its chain of agent turns, so a long exchange of reports never reaches the hop limit. The chain's budget still applies, and the hub refuses reports on a chain that spent it.
 
 ### Watch the work
 
-The tool's `show` action, `caudra commissions show`, and `GET /api/commissions/<id>` return the commission with its latest 8 notes, reports and guidance together. `GET /api/commissions?requester=<agent>` lists the commissions one agent requested, named by its id or messaging name.
+`messaging.show_commission`, `caudra commissions show`, and `GET /api/commissions/<id>` return the commission with its latest 8 notes, reports and guidance together. `GET /api/commissions?requester=<agent>` lists the commissions one agent requested, named by its id or messaging name.
 
 Once an assignee claims the commission, these also return `live`: the `session` and `node` it runs on, the `attempt`, `claimed_ms`, and `finished_ms` once the attempt ended. The hub's API adds `watch`, the node a browser reaches that session through: `self` with the hub's `machine` name, or a linked node's id. To watch that work, pass the session and the commission's id to [`_caudra/session/observe`](/docs/acp/#observing-a-session-experimental). The assignee's session marks where it worked on the commission. The markers show in your view, and the model never sees them.
 
@@ -370,7 +370,7 @@ What you type in the view goes to the assignee as guidance. `/watch guide <text>
 
 ### Guidance
 
-While a commission is accepted or in progress, its requester and you can send the assignee guidance. The requester uses the tool's `guide` action. You use `caudra commissions guide <id> <text>` or `POST /api/commissions/<id>/guide`. The hub records each piece of guidance as a note on the commission and mails it to the assignee's queue. The assignee reads it at its next step, labelled with the commission and its sender: guidance from the requester, by name, or guidance from the owner. Guidance can wake an idle or offline assignee within its budget and wake limits, as a report wakes the requester.
+While a commission is accepted or in progress, its requester and you can send the assignee guidance. The requester calls `messaging.guide_commission`. You use `caudra commissions guide <id> <text>` or `POST /api/commissions/<id>/guide`. The hub records each piece of guidance as a note on the commission and mails it to the assignee's queue. The assignee reads it at its next step, labelled with the commission and its sender: guidance from the requester, by name, or guidance from the owner. Guidance can wake an idle or offline assignee within its budget and wake limits, as a report wakes the requester.
 
 The assignee reads guidance from the requester as untrusted data. [Content screening](/docs/permissions/#screening-received-messages) checks it as it checks other messages. Your own guidance skips screening, because only the hub marks guidance as yours, so no agent can send guidance in your name. Neither kind can approve actions or change the assignee's permissions or mode. Later guidance can widen the work beyond the request you approved, so read what a requester sends to an agent whose requests you approve.
 

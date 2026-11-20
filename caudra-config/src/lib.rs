@@ -514,6 +514,12 @@ pub const CODE_HOSTED_TOOLS: &[&str] = &[
     "execution_environment",
     "workflow",
     "automation",
+    "list_sessions",
+    "send_message",
+    "publish_message",
+    "read_topic",
+    "commission",
+    "work_assignment",
 ];
 
 /// `INTERNAL_COMPANION_TOOL_NAMES` overlaps the native list: it marks tools

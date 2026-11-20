@@ -493,8 +493,9 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::agent::tool_dispatch::{CONTENT_CAUTION, Screened};
+    use crate::agent::tool_dispatch::{self, CONTENT_CAUTION, Emit, Screened};
     use crate::code::gateway::Gateway;
+    use crate::code::hosted::hosted_module;
     use crate::code::runner::{ScriptErrorKind, ScriptHost, ScriptInvocation, ScriptReply};
     use crate::decisions::{Flag, Withholding};
     use crate::peers::screening_testing::{CLEAN, FLAGGED, Reply, screening};
@@ -521,6 +522,8 @@ mod tests {
     const NOTE: &str = "Waiting on the runner image";
     const BLOCKED: &str = "blocked";
     const EVIDENCE: &str = "a1b2c3d";
+    const TOPIC_NAME: &str = "ci.failures";
+    const DIRECT_CALL_ID: &str = "direct-send";
     const INTERNAL_FIELDS: [&str; 3] = ["requester_route", "mail_row", "work"];
 
     /// Fails when `text`, a JSON answer, has a key the requester keeps to itself.
@@ -615,6 +618,7 @@ mod tests {
         assert_eq!(documented, methods);
         for tool in TOOL_NAMES {
             assert!(METHODS.iter().any(|method| method.tool == *tool), "{tool}");
+            assert_eq!(hosted_module(tool), Some(MESSAGING_MODULE), "{tool}");
         }
     }
 
@@ -758,6 +762,16 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_read_only_session_lists_its_work() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let gateway = fixture.gateway(&AgentMode::ReadOnly, PermissionMode::Yolo);
+            let value = invoke(&gateway, WORK, Vec::new()).await.unwrap();
+            assert_eq!(value.pointer("/work"), Some(&json!([])), "{value}");
+        });
+    }
+
     #[test_case(FeatureMode::Enforce, FLAGGED, Screened::Withheld; "withheld_returns_only_the_notice")]
     #[test_case(FeatureMode::Advise, FLAGGED, Screened::Cautioned; "flagged_keeps_the_object_with_a_caution")]
     #[test_case(FeatureMode::Enforce, CLEAN, Screened::Quiet; "clean_object_is_unchanged")]
@@ -828,6 +842,68 @@ mod tests {
             let text = value.to_string();
             assert!(!text.contains(&route), "{text}");
             assert_no_internal_fields(&text);
+        });
+    }
+
+    /// Read-only mode refuses every call that changes state, before the peer tool runs.
+    #[test_case(PUBLISH, &[TEXT], json!({"topic": TOPIC_NAME}) ; "publish")]
+    #[test_case(COMPLETE_WORK, &[WORK_ID], json!({}) ; "complete_work")]
+    #[test_case(ACCEPT_COMMISSION, &[], json!({}) ; "accept_commission")]
+    #[test_case(CANCEL_COMMISSION, &[REASON], json!({}) ; "cancel_commission")]
+    fn read_only_refuses_a_change(member: &str, args: &[&str], options: Value) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let requested = fixture
+                .requester
+                .request_commission(ASSIGNEE_TARGET, TEXT, KEY, None)
+                .await
+                .unwrap()
+                .commission;
+            let gateway = fixture.gateway(&AgentMode::ReadOnly, PermissionMode::Yolo);
+            let id = requested.id.to_string();
+            let by_commission = member.ends_with(COMMISSION);
+            let args = by_commission
+                .then_some(id.as_str())
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(|arg| json!(arg))
+                .chain([options])
+                .collect();
+            let error = invoke(&gateway, member, args).await.unwrap_err();
+            assert_eq!(error.kind, ScriptErrorKind::Permission, "{error:?}");
+            assert!(
+                error.message.contains(READ_ONLY_TOOL_RESTRICTED),
+                "{error:?}"
+            );
+            let state = fixture.requester.commission(requested.id).await.unwrap();
+            assert_eq!(json!(state.state), REQUESTED);
+        });
+    }
+
+    /// The model reaches a peer tool only through `messaging`: a direct call runs nothing and
+    /// names the module call to make instead.
+    #[test]
+    fn a_direct_peer_tool_call_names_its_module_call() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let done = tool_dispatch::run(
+                &ctx.registry,
+                None,
+                DIRECT_CALL_ID.to_owned(),
+                SEND_NAME,
+                &json!({"target": ASSIGNEE_TARGET, "text": TEXT}),
+                &ctx,
+                Emit::Silent,
+            )
+            .await;
+            assert!(done.is_error);
+            let text = done.composed_model_output();
+            assert!(
+                text.contains(&format!("{MESSAGING_MODULE}.{SEND}(")),
+                "{text}"
+            );
+            assert!(fixture.assignee.claim().is_none());
         });
     }
 

@@ -94,7 +94,8 @@ use crate::tools::native::plan::{self, PlanTarget};
 use crate::tools::native::report_to_parent::GUIDANCE_PREFIX;
 use crate::tools::native::skill::{self, SkillInventoryEntry};
 use crate::tools::{
-    BATCH_TOOL_NAME, MEMORY_TOOL_NAME, QUESTION_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME,
+    BATCH_TOOL_NAME, CODE_TOOL_NAME, MEMORY_TOOL_NAME, QUESTION_TOOL_NAME, SKILL_TOOL_NAME,
+    TASK_TOOL_NAME,
 };
 use crate::tools::{Deadline, FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolContext};
 use crate::types::{AbandonReason, AutopilotEvent, CompactOutcome, TodoItem, TodoStatus};
@@ -2262,7 +2263,11 @@ impl<'h> Agent<'h> {
         let Some(autopilot) = self.engaged_autopilot() else {
             return false;
         };
-        if self.mode.is_read_only() || !self.tool_context().tool_available(WORK_NAME) {
+        let ctx = self.tool_context();
+        if self.mode.is_read_only()
+            || !ctx.tool_available(WORK_NAME)
+            || !ctx.tool_available(CODE_TOOL_NAME)
+        {
             return false;
         }
         let Some(work) = self

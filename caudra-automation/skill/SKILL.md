@@ -1066,7 +1066,7 @@ if (item.work === state.last) {
     return;
 }
 state.last = item.work;
-await message(`Work item ${item.work} in group ${item.group} paused because your turn ended without an outcome. Finish it, then report with work_assignment.`);
+await message(`Work item ${item.work} in group ${item.group} paused because your turn ended without an outcome. Finish it, then report it from the code tool with messaging.complete_work("${item.work}").`);
 ```
 
 `idle.work` lists the work outcomes of the busy period that just ended, and `find` gives `undefined` when none matches. An item paused with `completion_required` waits for a person, though the agent that paused it can still report its outcome. The script asks once per item: `state.last` holds the item it asked about, so a second pause of the same item notifies the user instead. Items paused for another reason, such as `turn_limit`, are left to the user.

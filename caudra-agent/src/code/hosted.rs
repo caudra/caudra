@@ -8,7 +8,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::names::{
-    AUTOMATION_MODULE, BROWSER_MODULE, HOST_MODULE, IMAGE_MODULE, RENDER_MODULE, WORKFLOW_MODULE,
+    AUTOMATION_MODULE, BROWSER_MODULE, HOST_MODULE, IMAGE_MODULE, MESSAGING_MODULE, RENDER_MODULE,
+    WORKFLOW_MODULE,
 };
 
 const DETAIL_FIELD: &str = "detail";
@@ -38,6 +39,36 @@ const HOSTED_CALLS: &[(&str, &str, &str)] = &[
         "await automation.<action>(...)",
     ),
     ("browser", BROWSER_MODULE, "await browser.<action>(...)"),
+    (
+        "list_sessions",
+        MESSAGING_MODULE,
+        "await messaging.sessions()",
+    ),
+    (
+        "send_message",
+        MESSAGING_MODULE,
+        "await messaging.send(target, text, { reply_to })",
+    ),
+    (
+        "publish_message",
+        MESSAGING_MODULE,
+        "await messaging.publish(text, { topic })",
+    ),
+    (
+        "read_topic",
+        MESSAGING_MODULE,
+        "await messaging.read({ topic })",
+    ),
+    (
+        "commission",
+        MESSAGING_MODULE,
+        "await messaging.commission(target, text) or messaging.<action>_commission(commission, ...)",
+    ),
+    (
+        "work_assignment",
+        MESSAGING_MODULE,
+        "await messaging.work() or messaging.<action>_work(work, ...)",
+    ),
 ];
 
 /// One module call of a hosted tool, carried on the call's context: dispatch accepts the tool for

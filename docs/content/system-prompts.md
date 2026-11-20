@@ -123,7 +123,7 @@ MCP selectors use `server.tool` names, with the server's configured name and the
 | `delegation` | `task`, `task_control`, `workflow` (`workflow` and `automation` in `code`) |
 | `support` | `batch`, `question`, `todo_write`, `plan` |
 | `images` | `view_image`, `image_generate` (`image` in `code`) |
-| `messaging` | `list_sessions`, `send_message`, `publish_message`, `read_topic` |
+| `messaging` | `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, `commission` (`messaging` in `code`) |
 
 Select `memory` and `skill` individually. `code` is always available, so a profile that disables it fails to load. When a group turns off a tool reached from `code`, its module throws an error with the reason. Messaging is optional and separate from support and delegation. It still requires its experimental opt-in, an eligible main-session runtime, peer inbound controls, and outgoing permissions.
 

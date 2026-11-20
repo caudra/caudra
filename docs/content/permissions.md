@@ -45,7 +45,7 @@ A user-created fork starts with no conversation grants and no inherited explicit
 
 ## Agent messages {#cross-session-messages}
 
-[Agent messaging](/docs/messaging/) needs the global experimental opt-in in every participating process. Tool permission rules cannot enable it. `send_message` and `publish_message` are side effects subject to outgoing authorization. Rules can treat them differently, because one publication can reach many sessions and wake each of them. ReadOnly sessions cannot send or publish. Plan sessions ask before either unless [YOLO mode](#yolo-mode) is on.
+[Agent messaging](/docs/messaging/) needs the global experimental opt-in in every participating process. Tool permission rules cannot enable it. `messaging.send` and `messaging.publish` in the [`code`](/docs/code/#modules) tool are side effects subject to outgoing authorization. They ask, and rules match them, as the `send_message` and `publish_message` tools that run them. Rules can treat them differently, because one publication can reach many sessions and wake each of them. ReadOnly sessions cannot send or publish. Plan sessions ask before either unless [YOLO mode](#yolo-mode) is on.
 
 Receiving has a separate policy under `[agent.messaging]`:
 
@@ -60,9 +60,9 @@ Project configuration may only tighten the effective policy, in the order `accep
 
 The policy treats direct messages, topic messages, and broadcasts alike. Subscriptions decide which publications reach a session at all, and the policy then decides whether each one waits for review. Rate limits are the only volume control. Two sessions that deliver to each other automatically can keep starting billable turns until you press Esc in either one. See [rate limits and cost](/docs/messaging/#rate-limits-and-cost).
 
-The same policy limits what `read_topic` returns from the [message history](/docs/messaging/#message-history). Under `auto`, stored messages from senders that do not qualify for automatic delivery are counted without their text. Under `hold` or `refuse`, the agent cannot read the history. Reading has no side effects, so it needs no outgoing authorization.
+The same policy limits what `messaging.read` returns from the [message history](/docs/messaging/#message-history). Under `auto`, stored messages from senders that do not qualify for automatic delivery are counted without their text. Under `hold` or `refuse`, the agent cannot read the history. Reading has no side effects, so it needs no outgoing authorization.
 
-A [consumer group](/docs/messaging/#consumer-groups) member takes only work whose message its policy would deliver automatically. Under `auto` it takes work from a script or webhook only once [content screening](#screening-received-messages) finds it clean, and without screening it leaves that work to members with `accept`. Under `hold` or `refuse` it takes none. `/groups` counts the queued work the policy skips. `work_assignment` reports on the session's own work. Its `list` action only reads. `complete`, `retry`, and `fail` change shared work state, so ReadOnly sessions cannot report, and Plan sessions ask first unless [YOLO mode](#yolo-mode) is on. No tool creates, joins, or changes a group.
+A [consumer group](/docs/messaging/#consumer-groups) member takes only work whose message its policy would deliver automatically. Under `auto` it takes work from a script or webhook only once [content screening](#screening-received-messages) finds it clean, and without screening it leaves that work to members with `accept`. Under `hold` or `refuse` it takes none. `/groups` counts the queued work the policy skips. `messaging.complete_work`, `messaging.retry_work`, and `messaging.fail_work` report on the session's own work, and ask as the `work_assignment` tool. `messaging.work()` only reads. The reports change shared work state, so ReadOnly sessions cannot report, and Plan sessions ask first unless [YOLO mode](#yolo-mode) is on. No tool creates, joins, or changes a group.
 
 The history keeps every message as plain text, including direct messages. File permissions prevent other users from reading it, but any program running as your user can read it, for example with [`caudra message log`](/docs/cli/#caudra-message).
 
@@ -89,7 +89,7 @@ The transcript card, the peer manager's review, and the web inbox's review show 
 
 Group work is screened the same way before a member works on it. A machine that screened a message as mail reuses that verdict for the work it became. Under `advise`, the member works on a flagged item, the model reads the caution, and the session tightens. Under `enforce`, an item that screening flags or could not check in full is paused instead, and no member takes it until you retry it. A member under `auto` pauses work from a script or webhook the same way, in any mode, unless screening finds it clean. The session shows a notice that names the item and the reason, and `/groups` counts it as paused. `/groups retry <work>` hands it to a member with its caution.
 
-Results of the messaging tools that carry another session's words are screened like a web page: `read_topic` history, `commission` `show` and `list`, and `work_assignment` `list`. Under `advise` the model reads a flagged result with a caution, and under `enforce` it is withheld from the model. The topic list and session list carry no message text and are not screened.
+Results of the messaging tools that carry another session's words are screened like a web page: `messaging.read` history, `messaging.show_commission` and `messaging.commissions()`, and `messaging.work()`. Under `advise` the model reads a flagged result with a caution, and under `enforce` it is withheld from the model. The topic list and session list carry no message text and are not screened.
 
 ## Permission prompts
 
@@ -917,7 +917,7 @@ Use [`caudra decisions`](/docs/cli/#caudra-decisions) to inspect configuration a
 
 An explicit `/yolo` choice is stored with the root conversation. A user-created fork and `/new` start without that explicit state. `--yolo` selects YOLO at startup.
 
-YOLO approves each call once and stores no rule, so turning it off brings back the prompts your rules do not cover. In plan mode it also skips the prompts for commands plan mode cannot prove read-only, for `send_message` and `publish_message`, and for `execution_environment`. Plan mode still refuses what it always refuses, such as file writes outside the plan.
+YOLO approves each call once and stores no rule, so turning it off brings back the prompts your rules do not cover. In plan mode it also skips the prompts for commands plan mode cannot prove read-only, for `messaging.send` and `messaging.publish`, and for `execution_environment`. Plan mode still refuses what it always refuses, such as file writes outside the plan.
 
 YOLO bypasses decision-engine permission advice, Auto screening, and permission-related shell-effect checks, including in plan mode. Shell duration, content screening, tool search, skill selection, goal prescreening, subagent routing, the question-tool nudge, and the [reranking features](/docs/configuration/#reranking) still follow their feature settings. An unreachable engine can still show its chip as offline. Deterministic denies and hard capability restrictions still apply.
 

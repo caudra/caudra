@@ -41,6 +41,7 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `history` | `search`, `read`, `sessions`: [past conversations](#search-past-conversations) |
 | `board` | `list`, `read`, `create`, `update`, `move`, `link`, `unlink`: the repository's [board](/docs/board/#agents) |
 | `mcp` | `search`, `servers`, `resources`, `read_resource`. Each MCP server is also a namespace of its own, such as `github` |
+| `messaging` | `sessions`, `send`, `publish`, `read`, `work` and the `*_work` calls, `commission`, `commissions` and the `*_commission` calls: [agent messaging](/docs/messaging/), experimental |
 | `decisions` | `decide`, `rerank`: [judgements from the decision engine](#decisions-and-reranking) |
 | `image` | `generate`: a raster image, as [Image generation](#image-generation) describes |
 | `host` | `environment`: the capabilities of the machine that runs commands |
@@ -277,7 +278,7 @@ The card shows each call as a row. A `decide()` row lists its verdicts, such as 
 
 ## Tools reached from `code`
 
-Four built-in tools are not offered to the model on their own. The model calls them as module calls, which keeps them out of every request until they are needed:
+These built-in tools are not offered to the model on their own. The model calls them as module calls, which keeps them out of every request until they are needed:
 
 | Call | Runs the tool |
 |---|---|
@@ -285,8 +286,14 @@ Four built-in tools are not offered to the model on their own. The model calls t
 | `await host.environment()` | `execution_environment` |
 | `await workflow.<action>(...)` | `workflow` |
 | `await automation.<action>(...)` | `automation` |
+| `await messaging.sessions()` | `list_sessions` |
+| `await messaging.send(target, text, { reply_to })` | `send_message` |
+| `await messaging.publish(text, { topic, broadcast })` | `publish_message` |
+| `await messaging.read({ topic, broadcast })` | `read_topic` |
+| `await messaging.work()`, `messaging.<action>_work(work, ...)` | `work_assignment` |
+| `await messaging.commission(target, text)`, `messaging.<action>_commission(commission, ...)` | `commission` |
 
-A module call runs its tool exactly as a direct call did. The tool keeps its permission rules, its [tool group](/docs/system-prompts/#tool-groups), plan mode and read-only checks, change records, [usage](/docs/context/#inspect-the-active-window) under its own name, and its card. `host.environment()` describes the machine the session's commands run on, a [remote Workcell](/docs/remote-workspaces/) included. The snippet receives an object: the saved `path` of an image, the host's facts and commands, or the workflow and automation runtime's own records.
+A module call runs its tool exactly as a direct call did. The tool keeps its permission rules, its [tool group](/docs/system-prompts/#tool-groups), plan mode and read-only checks, change records, [usage](/docs/context/#inspect-the-active-window) under its own name, and its card. `host.environment()` describes the machine the session's commands run on, a [remote Workcell](/docs/remote-workspaces/) included. The snippet receives an object: the saved `path` of an image, the host's facts and commands, the workflow and automation runtime's own records, or the peer tools' answers.
 
 A direct call of one of these tools, on its own or inside `batch`, fails with the module call to use instead.
 
