@@ -5,7 +5,7 @@ import { browserProjectKey } from "@/center/model"
 import { signedIn } from "@/lib/api"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { usePanel } from "#web/router"
-import { projectsOf, sessionNode, useApp, type AppState } from "@/store"
+import { projectNode, projectsOf, sessionNode, useApp, type AppState } from "@/store"
 import { browserClient, type Viewer } from "./client"
 import { selectedProject } from "./model"
 
@@ -55,7 +55,7 @@ export interface SessionBrowserProject {
 /** The project whose browser a new browser tab opens: the open session's,
  * or the picked project's, on the node that holds it. */
 export function sessionBrowserProject(state: AppState, sessionId: string | null): SessionBrowserProject {
-  const node = sessionId ? sessionNode(state, sessionId) : nodeOf(state.group)
+  const node = projectNode(state, sessionId ? sessionNode(state, sessionId) : nodeOf(state.group))
   const cwd = sessionId ? (state.sessions[sessionId]?.cwd ?? null) : (state.group?.root ?? null)
   return { node, cwd, project: selectedProject(projectsOf(state, node), sessionId, cwd)?.id ?? null }
 }

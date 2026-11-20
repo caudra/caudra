@@ -58,6 +58,12 @@ export function isLocalNode(state: Pick<NodesState, "nodeListing">, node: NodeId
   return listedNode(state, node)?.kind === "local"
 }
 
+/** The node whose projects and browsers `node` works with: the server's own
+ * for a process of this machine. */
+export function projectNode(state: Pick<NodesState, "nodeListing">, node: NodeId): NodeId {
+  return isLocalNode(state, node) ? SELF_NODE : node
+}
+
 /** The paired machines whose projects the page lists: those linked now. */
 export function linkedMachines(state: Pick<NodesState, "nodeListing">): LinkedNode[] {
   return remoteMachines(state).filter((node) => node.online)
