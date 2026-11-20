@@ -9,7 +9,7 @@ import { toBase64 } from "@/lib/base64"
 import type { NodeId } from "@/lib/node"
 import { StoreContext, type AppState, type AppStore } from "@/store"
 import type { TerminalInfo } from "@/terminal/api"
-import type { Screen, TerminalLink } from "@/terminal/link"
+import type { Screen, ScreenMark, TerminalLink } from "@/terminal/link"
 import type { OpenTarget } from "@/terminal/open"
 import { PING_SEEN_MS } from "@/terminal/rtt"
 import TerminalRoute from "~/app/terminal/[node]/[id]"
@@ -18,6 +18,7 @@ import type { TerminalHandle } from "~/dom/terminal"
 import { fileHref } from "~/navigation/routes"
 import { nativeNotifier } from "~/servers/notifier"
 import { quietStore } from "~/test/quiet-store"
+import { CANCEL_LINK, OPEN_LINK, OPEN_LINK_ASK } from "~/terminal/targets"
 import { ALLOW_COPY, BELL_NOTICE, COPY_ASK, NOTICE_INTERVAL_MS, SELECTION_SETTLE_MS } from "~/terminal/use-signals"
 import { COPIED } from "~/ui/clipboard"
 
@@ -30,11 +31,14 @@ const OSC_TITLE = "vim notes.md"
 const SEQ = 7
 const SRTT = 42
 const TARGET: OpenTarget = { worktree: "tree", root: "/repo", branch: null, loose: false, path: "src/main.rs", line: 4, column: null }
+const ECHOED: ScreenMark = { kind: "echoed", seq: SEQ }
+const WEB_LINK = "https://caudra.ai/docs"
 const encoder = new TextEncoder()
 
 type DomProps = Omit<Parameters<typeof TerminalDom>[0], "ref">
 
-const mockHandle = { write: jest.fn(), reset: jest.fn(), echoed: jest.fn(), setRtt: jest.fn(), paste: jest.fn() }
+const mockHandle = { write: jest.fn(), reset: jest.fn(), setRtt: jest.fn(), paste: jest.fn() }
+const mockSight = { focused: true, server: 0 }
 const mockDom: { props: DomProps | null } = { props: null }
 const mockHeader: { title?: string } = {}
 
@@ -51,13 +55,15 @@ jest.mock("expo-router", () => {
       },
     },
     router: { push: jest.fn(), back: jest.fn() },
-    useIsFocused: () => true,
+    useIsFocused: () => mockSight.focused,
     useLocalSearchParams: () => mockParams,
   }
 })
 jest.mock("expo-router/react-navigation", () => ({ useHeaderHeight: () => 0 }))
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
-jest.mock("~/servers/server-screen", () => ({ ServerScreen: ({ children }: { children: (connection: object) => unknown }) => children({}) }))
+jest.mock("~/servers/server-screen", () => ({
+  ServerScreen: ({ children }: { children: (connection: { id: string }) => unknown }) => children({ id: `server-${mockSight.server}` }),
+}))
 jest.mock("~/dom/terminal", () => {
   const { useImperativeHandle } = jest.requireActual<typeof import("react")>("react")
   return {
@@ -79,7 +85,19 @@ function dom(): DomProps {
   return mockDom.props
 }
 
-async function open(terminals: TerminalInfo[] = []) {
+let rerender: () => Promise<void>
+
+function tree() {
+  return (
+    <StoreContext value={store}>
+      <TerminalRoute />
+    </StoreContext>
+  )
+}
+
+/** Opens the terminal on a server of its own, so no other test's answers carry over, unless `again`. */
+async function open(terminals: TerminalInfo[] = [], again = false) {
+  if (!again) mockSight.server++
   store = quietStore()
   fakeLink = { input: jest.fn(() => SEQ), dispose: jest.fn(), rtt: null }
   store.setState({
@@ -89,16 +107,20 @@ async function open(terminals: TerminalInfo[] = []) {
       return fakeLink as unknown as TerminalLink
     },
   })
-  await render(
-    <StoreContext value={store}>
-      <TerminalRoute />
-    </StoreContext>
-  )
+  const view = await render(tree())
+  rerender = () => act(async () => view.rerender(tree()))
   await act(() => dom().onReady())
+  return view
+}
+
+async function blur() {
+  mockSight.focused = false
+  await rerender()
 }
 
 beforeEach(() => {
   jest.useFakeTimers()
+  mockSight.focused = true
 })
 
 afterEach(() => {
@@ -108,27 +130,24 @@ afterEach(() => {
   delete mockHeader.title
 })
 
-test("output handed within one frame crosses as one write, and every callback runs in order once it is drawn", async () => {
+test("output and marks handed within one frame cross as one write, and every callback runs in order once it is drawn", async () => {
   await open()
   const drawn: string[] = []
   screen.write(encoder.encode("one"), () => drawn.push("one"))
-  screen.write(encoder.encode(""), () => drawn.push("echo"))
+  screen.mark?.(ECHOED, () => drawn.push("echo"))
   screen.write(encoder.encode("two"), () => drawn.push("two"))
   expect(mockHandle.write).not.toHaveBeenCalled()
 
   await act(async () => jest.advanceTimersToNextFrame())
-  expect(mockHandle.write.mock.calls).toEqual([[1, toBase64(encoder.encode("onetwo"))]])
+  expect(mockHandle.write.mock.calls).toEqual([[1, toBase64(encoder.encode("onetwo")), [{ at: "one".length, mark: ECHOED }]]])
   expect(drawn).toEqual([])
 
   await act(() => dom().onDrawn(1))
   expect(drawn).toEqual(["one", "echo", "two"])
 })
 
-test("the link's echo and round trip reach the screen, the round trip only when it changed", async () => {
+test("the link's round trip reaches the screen only when it changed", async () => {
   await open()
-  screen.echoed?.(SEQ)
-  expect(mockHandle.echoed).toHaveBeenCalledWith(SEQ)
-
   await act(async () => jest.advanceTimersByTime(PING_SEEN_MS))
   expect(mockHandle.setRtt).not.toHaveBeenCalled()
   fakeLink.rtt = { srtt: SRTT }
@@ -153,8 +172,7 @@ test("a program copies only once allowed, and the screen asks only once", async 
   expect(ask.mock.calls[0]?.[0]).toBe(COPY_ASK)
   expect(setStringAsync).not.toHaveBeenCalled()
 
-  const buttons = ask.mock.calls[0]?.[2] as AlertButton[]
-  await act(async () => buttons.find((button) => button.text === ALLOW_COPY)?.onPress?.())
+  await pressed(ask, ALLOW_COPY)
   await act(() => dom().onClipboard?.("third", "osc"))
   expect(jest.mocked(setStringAsync).mock.calls).toEqual([["first"], ["third"]])
   expect(ask).toHaveBeenCalledTimes(1)
@@ -178,13 +196,76 @@ test("the Paste key hands the app's clipboard to the screen", async () => {
   expect(mockHandle.paste).toHaveBeenCalledWith("pasted")
 })
 
-test("only web links open", async () => {
+function pressed(ask: jest.SpiedFunction<typeof Alert.alert>, text: string) {
+  const buttons = ask.mock.calls.at(-1)?.[2] as AlertButton[]
+  return act(async () => buttons.find((button) => button.text === text)?.onPress?.())
+}
+
+test("a web link a program printed opens once the person chose Open, and no other link asks", async () => {
+  const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined)
   const openURL = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined)
   await open()
-  await dom().onOpenUrl?.("https://caudra.ai/docs")
+  await dom().onOpenUrl?.(WEB_LINK)
   await dom().onOpenUrl?.("javascript:alert(1)")
   await dom().onOpenUrl?.("intent://scan#Intent;end")
-  expect(openURL.mock.calls).toEqual([["https://caudra.ai/docs"]])
+  expect(ask.mock.calls.map(([title, body]) => [title, body])).toEqual([[OPEN_LINK_ASK, WEB_LINK]])
+  expect(ask.mock.calls[0]?.[2]).toContainEqual({ text: CANCEL_LINK, style: "cancel" })
+  expect(openURL).not.toHaveBeenCalled()
+
+  await pressed(ask, OPEN_LINK)
+  expect(openURL.mock.calls).toEqual([[WEB_LINK]])
+})
+
+test("a link chosen after the screen went away opens nothing", async () => {
+  const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined)
+  const openURL = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined)
+  await open()
+  await dom().onOpenUrl?.(WEB_LINK)
+  await blur()
+  await pressed(ask, OPEN_LINK)
+  expect(openURL).not.toHaveBeenCalled()
+})
+
+test("a file found after the screen went away opens nothing and says nothing", async () => {
+  const notice = jest.spyOn(nativeNotifier, "message").mockImplementation(() => undefined)
+  await open()
+  const found = Promise.withResolvers<OpenTarget>()
+  await act(async () => store.setState({ resolveClickedFile: () => found.promise }))
+  const opening = dom().onOpenFile?.({ path: TARGET.path })
+  await blur()
+  found.resolve(TARGET)
+  await act(async () => opening)
+  expect(router.push).not.toHaveBeenCalled()
+  expect(notice).not.toHaveBeenCalled()
+})
+
+test("an answer to a program's copy after the screen went away copies nothing, and the answer outlasts the screen", async () => {
+  const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined)
+  jest.spyOn(nativeNotifier, "message").mockImplementation(() => undefined)
+  const view = await open()
+  await dom().onClipboard?.("first", "osc")
+  await blur()
+  await pressed(ask, ALLOW_COPY)
+  expect(setStringAsync).not.toHaveBeenCalled()
+
+  await view.unmount()
+  mockSight.focused = true
+  await open([], true)
+  await act(() => dom().onClipboard?.("second", "osc"))
+  expect(jest.mocked(setStringAsync).mock.calls).toEqual([["second"]])
+  expect(ask).toHaveBeenCalledTimes(1)
+})
+
+test("a hidden screen copies nothing, and a selection that rests after the screen went away stays uncopied", async () => {
+  const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined)
+  await open()
+  await dom().onClipboard?.("selected", "selection")
+  await blur()
+  await dom().onClipboard?.("program", "osc")
+  await dom().onClipboard?.("later", "selection")
+  await act(async () => jest.advanceTimersByTime(SELECTION_SETTLE_MS))
+  expect(setStringAsync).not.toHaveBeenCalled()
+  expect(ask).not.toHaveBeenCalled()
 })
 
 test("a file the terminal printed opens in the files screen, and one that does not open says why", async () => {

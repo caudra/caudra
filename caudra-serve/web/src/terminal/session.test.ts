@@ -1,6 +1,7 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test"
 
 import { DEFAULT_FONT_SIZE } from "@/terminal/font-size"
+import type { PlacedMark } from "@/terminal/link"
 import { openTerminalSession, type TerminalSession, type TerminalSessionHost } from "#web/terminal/session"
 
 const OPTIONS = { fontSize: DEFAULT_FONT_SIZE, predict: "always" } as const
@@ -19,8 +20,12 @@ function open(overrides: Partial<TerminalSessionHost>) {
   return session
 }
 
-function draw(session: TerminalSession, output: string) {
-  return new Promise<void>((done) => session.write(encoder.encode(output), done))
+function draw(session: TerminalSession, output: string, marks: PlacedMark[] = []) {
+  return new Promise<void>((done) => session.write(encoder.encode(output), done, marks))
+}
+
+function firstLine(session: TerminalSession) {
+  return session.xterm.buffer.active.getLine(0)?.translateToString(true)
 }
 
 afterEach(() => {
@@ -92,4 +97,53 @@ test("only input confirmed by the current stream enables the prediction overlay"
   session.xterm.input("b", true)
   expect(decorate).toHaveBeenCalledTimes(1)
   expect(session.xterm.buffer.active.getLine(0)?.translateToString(true)).toBe("a")
+})
+
+const BELL = "\x07"
+const COPY_OLD = "\x1b]52;c;b2xk\x07"
+const COPY_NEW = "\x1b]52;c;bmV3\x07"
+const NOTIFY = "\x1b]9;done\x07"
+const CLEAR_LINE = "\r\x1b[2K"
+
+test("a reset waits for the writes before it, so their output never draws over the new stream", async () => {
+  const session = open({})
+  session.write(encoder.encode("old"), () => undefined)
+  session.reset()
+  await draw(session, "new")
+  expect(firstLine(session)).toBe("new")
+})
+
+test("after a reset, the replay copies, rings and notifies nothing until its live mark", async () => {
+  const bell = mock()
+  const notify = mock()
+  const clipboard = mock()
+  const session = open({ bell, notify, clipboard })
+  session.reset()
+  const replay = BELL + NOTIFY + COPY_OLD
+  await draw(session, replay + BELL + COPY_NEW, [{ at: replay.length, mark: { kind: "live" } }])
+  expect(bell).toHaveBeenCalledTimes(1)
+  expect(notify).not.toHaveBeenCalled()
+  expect(clipboard.mock.calls).toEqual([["new", "osc"]])
+})
+
+test("a live mark written before a reset does not end the next replay", async () => {
+  const bell = mock()
+  const session = open({ bell })
+  session.write(encoder.encode(""), () => undefined, [{ at: 0, mark: { kind: "live" } }])
+  session.reset()
+  await draw(session, BELL)
+  expect(bell).not.toHaveBeenCalled()
+})
+
+test.each([
+  ["an echo mark judges the prediction against the screen at its place in the write", 1, 1],
+  ["an echo mark past the output that cleared the echo judges it wrong", "a".length + CLEAR_LINE.length, 0],
+])("%s", async (_, at, decorations) => {
+  let seq = 0
+  const session = open({ input: () => ++seq })
+  const decorate = spyOn(session.xterm, "registerDecoration")
+  session.xterm.input("a", true)
+  await draw(session, "a" + CLEAR_LINE, [{ at, mark: { kind: "echoed", seq } }])
+  session.xterm.input("b", true)
+  expect(decorate).toHaveBeenCalledTimes(decorations)
 })

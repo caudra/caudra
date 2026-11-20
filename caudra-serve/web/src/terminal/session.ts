@@ -6,6 +6,7 @@ import { Terminal as XTerm, type ILink } from "@xterm/xterm"
 import { getNonce } from "get-nonce"
 
 import type { TerminalSize } from "@/terminal/api"
+import type { PlacedMark, ScreenMark } from "@/terminal/link"
 import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
 import { DEFAULT_PREDICT, type Grid, type PredictEvent, type PredictSetting, shown as predicted, startPredictor, step } from "@/terminal/predict"
 import { extraKeyBytes, withAlt, withControl, type KeyRowKey } from "#web/terminal/extra-keys"
@@ -28,8 +29,11 @@ const IMAGE_STORAGE_MB = 16
 /** How often a terminal ages its predictions and reads the round trip. */
 const PREDICT_TICK_MS = 250
 const ALTERNATE_BUFFER = "alternate"
-/** Keeps a touch keyboard's suggestions and corrections out of what is typed. */
-const TEXTAREA_ATTRIBUTES = { autocomplete: "off", autocapitalize: "off", autocorrect: "off", spellcheck: "false" }
+/** Keeps a touch keyboard's suggestions out of what is typed. xterm's field
+ * already turns off its corrections, capitals and spelling. */
+const AUTOCOMPLETE = "autocomplete"
+const OFF = "off"
+const NOTHING = new Uint8Array(0)
 
 interface SessionOptions {
   fontSize: number
@@ -161,19 +165,24 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     char: ({ x, y }) => xterm.buffer.active.getLine(y)?.getCell(x)?.getChars() ?? "",
   }
   let generation = 0
+  const predictTyped = (data: string, seq: InputSequence) => {
+    if (typeof seq !== "number") return
+    const buffer = xterm.buffer.active
+    const cursor = { x: buffer.cursorX, y: buffer.baseY + buffer.cursorY }
+    predict({ kind: "typed", data, seq, cursor, grid, now: performance.now() })
+  }
   const send = (data: string, binary: boolean) => {
     const generationSent = generation
     const result = host.input(data, binary)
-    const typed = (seq: InputSequence) => {
-      if (typeof seq !== "number" || !Number.isSafeInteger(seq)) return
-      // A bridge reply can arrive after a reset, its echo, or the reply to a newer key.
-      if (generationSent !== generation || seq <= Math.max(predictor.echoed, predictor.typed)) return
-      const buffer = xterm.buffer.active
-      const cursor = { x: buffer.cursorX, y: buffer.baseY + buffer.cursorY }
-      predict({ kind: "typed", data, seq, cursor, grid, now: performance.now() })
+    if (!(result instanceof Promise)) {
+      predictTyped(data, result)
+      return
     }
-    if (result instanceof Promise) void result.then(typed)
-    else typed(result)
+    void result.then((seq) => {
+      // A bridge reply can arrive after a reset, its echo, or the reply to a newer key.
+      if (typeof seq !== "number" || !Number.isSafeInteger(seq)) return
+      if (generationSent === generation && seq > Math.max(predictor.echoed, predictor.typed)) predictTyped(data, seq)
+    })
   }
   let control = false
   const setControl = (held: boolean) => {
@@ -185,7 +194,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     alt = held
     host.altHeld?.(held)
   }
-  const typed = xterm.onData((data) => {
+  const keyed = xterm.onData((data) => {
     const controlled = control ? withControl(data) : data
     send(alt ? withAlt(controlled) : controlled, false)
     setControl(false)
@@ -196,12 +205,16 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     const selection = xterm.getSelection()
     if (selection !== "") host.clipboard(selection, "selection")
   })
-  const marks = new PromptMarks()
+  // Off from a reset until the replay that follows it ends, so a replay fires no side effect again.
+  let live = true
+  const prompts = new PromptMarks()
   const osc = attachOsc(xterm, {
     ...host,
-    clipboard: (text) => host.clipboard(text, "osc"),
+    bell: () => live && host.bell(),
+    notify: (notification) => live && host.notify(notification),
+    clipboard: (text) => live && host.clipboard(text, "osc"),
     prompt: (state) => predict({ kind: "prompt", state }),
-  }, marks)
+  }, prompts)
   const switched = xterm.buffer.onBufferChange((buffer) => predict({ kind: "screen", alternate: buffer.type === ALTERNATE_BUFFER }))
   const resized = xterm.onResize(() => predict({ kind: "resize" }))
   const ticking = window.setInterval(() => {
@@ -242,24 +255,45 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     resize: setFontSize,
     resized: host.fontSizeSettled,
   })
-  for (const [name, value] of Object.entries(TEXTAREA_ATTRIBUTES)) xterm.textarea?.setAttribute(name, value)
+  xterm.textarea?.setAttribute(AUTOCOMPLETE, OFF)
+  const echoed = (seq: number) => predict({ kind: "echoed", seq, grid })
+  const act = (mark: ScreenMark) => {
+    if (mark.kind === "echoed") echoed(mark.seq)
+    else live = true
+  }
   return {
     xterm,
-    write: (bytes: Uint8Array, done: () => void) => xterm.write(bytes, done),
+    /** Draws `bytes`, acting on each of `marks` once the bytes before it drew, then calls `done`.
+     * Marks come in order, and those of a write before a reset do nothing. */
+    write: (bytes: Uint8Array, done: () => void, marks: readonly PlacedMark[] = []) => {
+      const generationWritten = generation
+      let from = 0
+      for (const { at, mark } of marks) {
+        xterm.write(bytes.subarray(from, at), () => generationWritten === generation && act(mark))
+        from = Math.max(from, at)
+      }
+      xterm.write(bytes.subarray(from), done)
+    },
+    /** Clears the screen and its scrollback once the writes before it drew, for a stream that
+     * replays the terminal. Its clipboard writes, bells and notifications stay quiet until a
+     * `live` mark. */
     reset: () => {
       generation++
+      live = false
       predictor = startPredictor(predictor.setting)
       overlay.draw([])
-      marks.dispose()
       setControl(false)
       setAlt(false)
-      xterm.reset()
+      xterm.write(NOTHING, () => {
+        prompts.dispose()
+        xterm.reset()
+      })
     },
     setFontSize,
     setPrediction: (setting: PredictSetting) => predict({ kind: "setting", setting }),
-    echoed: (seq: number) => predict({ kind: "echoed", seq, grid }),
+    echoed,
     jumpPrompt: (direction: -1 | 1) => {
-      const line = marks.next(xterm.buffer.active.viewportY, direction)
+      const line = prompts.next(xterm.buffer.active.viewportY, direction)
       if (line !== null) xterm.scrollToLine(line)
     },
     press: (key: KeyRowKey) => {
@@ -273,7 +307,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       observer.disconnect()
       window.clearInterval(ticking)
       files.dispose()
-      typed.dispose()
+      keyed.dispose()
       copied.dispose()
       binary.dispose()
       switched.dispose()

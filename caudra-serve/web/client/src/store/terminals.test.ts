@@ -40,6 +40,8 @@ const SESSION = "s1"
 const SIZE: TerminalSize = { cols: 120, rows: 40, cellWidth: 9, cellHeight: 17.5, pixelWidth: 1080, pixelHeight: 700 }
 const NOT_FOUND = 404
 const NO_CONTENT = 204
+const BAD_REQUEST = 400
+const REFUSAL = "No such directory"
 const OPEN_SUFFIX = "/open"
 const CLICKED = { path: "src/a.ts", line: 3 }
 const CLICKED_TARGET = { worktree: "w1", root: DIR, branch: null, loose: false, path: CLICKED.path, line: CLICKED.line, column: null }
@@ -79,14 +81,18 @@ function memoryStorage(): TokenStorage {
 
 const tabOf = (id: number, node: NodeId = SELF_NODE) => tabId(terminalTab(id, node))
 
-/** A store over a server that runs `running`, recording every request. */
-function rig(running: TerminalInfo[], storage = memoryStorage(), opened: OpenNotice | null = null) {
+/** A store over a server that runs `running`, recording every request. A
+ * new terminal is `started`, or a refusal with that text. */
+function rig(running: TerminalInfo[], storage = memoryStorage(), opened: OpenNotice | null = null, started: TerminalInfo | string = terminal(SHOWN)) {
   const requests: { method: string; path: string; body: unknown }[] = []
   const store: AppStore = createAppStore({
     page: TEST_PAGE,
     fetch: (async (path: string, init?: RequestInit) => {
       const method = init?.method ?? "GET"
       requests.push({ method, path, body: init?.body === undefined ? null : JSON.parse(String(init.body)) })
+      if (path === TERMINALS_PATH && method === "POST") {
+        return typeof started === "string" ? new Response(started, { status: BAD_REQUEST }) : Response.json(started)
+      }
       if (path === TERMINALS_PATH) {
         return Response.json(running)
       }
@@ -226,12 +232,22 @@ test("what a terminal says of itself lasts until it closes", async () => {
   expect(store.getState().terminalStatus).toEqual({})
 })
 
-test("a new terminal asks the server for a shell in the directory", async () => {
+test("a new terminal asks the server for a shell in the directory, and answers the one it started", async () => {
   const { store, requests } = rig([])
 
-  await store.getState().openTerminal(DIR)
+  const started = await store.getState().openTerminal(DIR)
 
   expect(requests).toEqual([{ method: "POST", path: TERMINALS_PATH, body: { cwd: DIR } }])
+  expect(started).toEqual(terminal(SHOWN))
+})
+
+test("a terminal the server refused answers why, and keeps it as the terminal error", async () => {
+  const { store } = rig([], memoryStorage(), null, REFUSAL)
+
+  const started = await store.getState().openTerminal(DIR)
+
+  expect(started).toBe(REFUSAL)
+  expect(store.getState().terminalError).toBe(REFUSAL)
 })
 
 test("a resize tells the server the new size", async () => {

@@ -1,20 +1,20 @@
 import { useContext, useState } from "react"
 import { View, type ColorValue } from "react-native"
-import { router } from "expo-router"
+import { router, useIsFocused } from "expo-router"
 
 import { nodeOf } from "@/lib/node"
 import { newTerminalRefusal, StoreContext, useApp } from "@/store"
 import { changesHref, terminalHref } from "~/navigation/routes"
+import { useCurrentCheck } from "~/navigation/use-current-check"
 import { receiptHref } from "~/receipt/link"
 import { RECEIPT_LABEL } from "@/receipt/review"
 import { nativeNotifier } from "~/servers/notifier"
-import { runningShell, startedShell } from "~/terminal/pick"
+import { runningShell } from "~/terminal/pick"
 import { icons } from "~/ui/icons"
 import { HeaderAction } from "~/workbench/header-action"
 
 const CHANGES = "Changes"
 const TERMINAL = "Terminal"
-const NOT_STARTED = "The server started no terminal."
 
 /** The chat header's ways out to the session's changed files and to a shell in its directory. */
 export function ChatActions({ sessionId, tint }: { sessionId: string; tint: ColorValue | undefined }) {
@@ -25,6 +25,7 @@ export function ChatActions({ sessionId, tint }: { sessionId: string; tint: Colo
   const terminalAllowed = useApp((state) => newTerminalRefusal(state, node) === null)
   const shellCwd = terminalAllowed ? cwd : null
   const [starting, setStarting] = useState(false)
+  const current = useCurrentCheck(useIsFocused(), store)
 
   async function showShell(directory: string) {
     if (store === null) return
@@ -34,15 +35,16 @@ export function ChatActions({ sessionId, tint }: { sessionId: string; tint: Colo
       router.push(terminalHref(node, running.id))
       return
     }
+    const still = current()
     setStarting(true)
+    let started
     try {
-      await openTerminal(directory, undefined, node)
+      started = await openTerminal(directory, undefined, node)
     } finally {
       setStarting(false)
     }
-    const after = store.getState()
-    const started = startedShell(terminals, after.terminals, node, directory)
-    if (started === null) nativeNotifier.error(after.terminalError ?? NOT_STARTED)
+    if (!still()) return
+    if (typeof started === "string") nativeNotifier.error(started)
     else router.push(terminalHref(node, started.id))
   }
 

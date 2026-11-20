@@ -4,7 +4,7 @@ import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { NodeInstance } from "@/nodes/api"
 import type { Project } from "@/projects/api"
 import type { TerminalInfo } from "@/terminal/api"
-import { runningShell, shellDirectories, startedShell } from "./pick"
+import { runningShell, shellDirectories } from "./pick"
 
 const CWD = "/home/me/project"
 const OTHER_NODE = nodeIdSchema.parse("A".repeat(43))
@@ -36,18 +36,4 @@ test.each<[string, TerminalInfo[], TerminalInfo | null]>([
   ["no shell on another node", [{ ...SHELL, node: OTHER_NODE }], null],
 ])("the running shell is %s", (_, terminals, expected) => {
   expect(runningShell(terminals, SELF_NODE, CWD)).toEqual(expected)
-})
-
-test("the started shell is the one not listed before", () => {
-  const started = { ...SHELL, id: 7 }
-  expect(startedShell([SHELL], [started, SHELL], SELF_NODE, CWD)).toEqual(started)
-})
-
-test("a node's shell with the id of the server's own still counts as started", () => {
-  const started = { ...SHELL, node: OTHER_NODE }
-  expect(startedShell([SHELL], [SHELL, started], OTHER_NODE, CWD)).toEqual(started)
-})
-
-test("nothing started when the list did not grow", () => {
-  expect(startedShell([SHELL], [SHELL], SELF_NODE, CWD)).toBeNull()
 })

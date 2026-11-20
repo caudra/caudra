@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test"
 
-import { OutputBatches } from "./output-batch"
+import type { PlacedMark } from "@/terminal/link"
+
+import { marksOf, OutputBatches } from "./output-batch"
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -9,14 +11,18 @@ function rig() {
   const frames: (() => void)[] = []
   const cancelled: (() => void)[] = []
   const sent: [number, string][] = []
+  const marked: PlacedMark[][] = []
   const batches = new OutputBatches(
     (run) => {
       frames.push(run)
       return () => cancelled.push(run)
     },
-    (write, output) => sent.push([write, decoder.decode(output)])
+    (write, output, marks) => {
+      sent.push([write, decoder.decode(output)])
+      marked.push(marks)
+    }
   )
-  return { batches, frames, cancelled, sent }
+  return { batches, frames, cancelled, sent, marked }
 }
 
 test("output handed in one frame crosses as one write, and its drawn answer runs every callback in order", () => {
@@ -62,4 +68,41 @@ test("a cleared link's output never runs, and the next link's writes get new num
 
   expect(sent).toEqual([[1, "old"], [2, "new"]])
   expect(drawn).toEqual(["new"])
+})
+
+const ECHOED = { kind: "echoed", seq: 3 } as const
+const LIVE = { kind: "live" } as const
+
+test("a mark crosses with the byte of the write it came after, and its drawn callback runs in order", () => {
+  const { batches, frames, sent, marked } = rig()
+  const drawn: string[] = []
+  batches.mark(LIVE, () => drawn.push("live"))
+  batches.write(encoder.encode("ab"), () => drawn.push("ab"))
+  batches.mark(ECHOED, () => drawn.push("echoed"))
+  batches.write(encoder.encode("c"), () => drawn.push("c"))
+  frames[0]!()
+  batches.drawn(1)
+
+  expect(sent).toEqual([[1, "abc"]])
+  expect(marked).toEqual([[{ at: 0, mark: LIVE }, { at: 2, mark: ECHOED }]])
+  expect(drawn).toEqual(["live", "ab", "echoed", "c"])
+})
+
+test.each([
+  ["marks in order within the output", [{ at: 0, mark: LIVE }, { at: 2, mark: ECHOED }], 2],
+  ["no marks", [], 0],
+])("the bridge's %s pass", (_, marks, length) => {
+  expect(marksOf(marks, length)).toEqual(marks)
+})
+
+test.each([
+  ["not a list", { at: 0, mark: LIVE }],
+  ["a mark past the output", [{ at: 3, mark: LIVE }]],
+  ["marks out of order", [{ at: 2, mark: LIVE }, { at: 1, mark: ECHOED }]],
+  ["a fractional place", [{ at: 0.5, mark: LIVE }]],
+  ["an unknown kind", [{ at: 0, mark: { kind: "beep" } }]],
+  ["an echo without its number", [{ at: 0, mark: { kind: "echoed" } }]],
+  ["a negative echo", [{ at: 0, mark: { kind: "echoed", seq: -1 } }]],
+])("the bridge's marks with %s are dropped", (_, marks) => {
+  expect(marksOf(marks, 2)).toEqual([])
 })

@@ -16,6 +16,7 @@ import { PASTE } from "#web/terminal/clipboard"
 import { APP_KEY_ROW, HIDE_KEYBOARD, SHOW_KEYBOARD, type Latch } from "#web/terminal/extra-keys"
 import type { TerminalNotification } from "#web/terminal/osc"
 import { openTerminalSession, type TerminalSession } from "#web/terminal/session"
+import { marksOf } from "~/terminal/output-batch"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", "Droid Sans Mono", monospace'
 const KEY_CLASS = "min-h-11 min-w-11 shrink-0 px-3 font-mono text-xs hover:bg-accent aria-pressed:bg-accent aria-pressed:text-accent-foreground"
@@ -26,13 +27,13 @@ function isCount(value: unknown): value is number {
 }
 
 export interface TerminalHandle extends DOMImperativeFactory {
-  /** Draws output number `write` of the stream, base64 encoded, and calls `onDrawn(write)` once drawn.
-   * The bridge types arguments only as JSON, so they are checked. */
-  write: (write: unknown, output: unknown) => void
-  /** Clears the screen and its scrollback, before a new stream replays the terminal. */
+  /** Draws output number `write` of the stream, base64 encoded, acting on each of `marks` at its
+   * byte, and calls `onDrawn(write)` once drawn. The bridge types arguments only as JSON, so they
+   * are checked. */
+  write: (write: unknown, output: unknown, marks: unknown) => void
+  /** Clears the screen and its scrollback, before a new stream replays the terminal, and keeps
+   * the replay's side effects quiet until its live mark. */
   reset: () => void
-  /** The screen drew all the output the shell sent for input up to `seq`. */
-  echoed: (seq: unknown) => void
   /** The link's smoothed round trip in milliseconds, or null before it measured one. */
   setRtt: (srtt: unknown) => void
   /** Pastes `text` as the keyboard would, bracketed when the program asked for it. */
@@ -85,15 +86,14 @@ export default function TerminalDom({
   useDOMImperativeHandle(
     ref,
     () => ({
-      write: (write, output) => {
-        if (isCount(write) && typeof output === "string") terminal.current?.write(fromBase64(output), () => void callbacks.current.onDrawn(write))
+      write: (write, output, marks) => {
+        if (!isCount(write) || typeof output !== "string") return
+        const bytes = fromBase64(output)
+        terminal.current?.write(bytes, () => void callbacks.current.onDrawn(write), marksOf(marks, bytes.length))
       },
       reset: () => {
         rtt.current = null
         terminal.current?.reset()
-      },
-      echoed: (seq) => {
-        if (isCount(seq)) terminal.current?.echoed(seq)
       },
       setRtt: (srtt) => {
         if (srtt === null || (typeof srtt === "number" && Number.isFinite(srtt) && srtt >= 0)) rtt.current = srtt

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react"
 import { Alert } from "react-native"
 
+import { useCurrentCheck } from "~/navigation/use-current-check"
 import { nativeNotifier } from "~/servers/notifier"
 import { copyText } from "~/ui/clipboard"
 
@@ -14,21 +15,24 @@ export const NOTICE_INTERVAL_MS = 5000
 /** How long a selection rests before it is copied, so a drag copies once. */
 export const SELECTION_SETTLE_MS = 500
 
-type CopyConsent = "ask" | "asking" | "allowed" | "refused"
+type CopyConsent = "asking" | "allowed" | "refused"
+
+/** What the person answered each terminal, by the key its screen names it with, until the app quits. */
+const consents = new Map<string, CopyConsent>()
 
 /**
- * What a terminal screen says of its programs' notifications and clipboard writes. A notice shows
- * only while `shown`, at most one per interval. A program copies only once the person allowed it,
- * which the screen asks the first time, and a selection copies once it rests.
+ * What a terminal screen says of its programs' notifications and clipboard writes, only while
+ * `shown`. A notice shows at most once per interval. A program copies only once the person allowed
+ * it, which the app asks once per `terminal` while it runs, and a selection copies once it rests.
  */
-export function useTerminalSignals(shown: boolean) {
+export function useTerminalSignals(shown: boolean, terminal: string) {
   const visible = useRef(shown)
   visible.current = shown
+  const current = useCurrentCheck(shown, terminal)
   const lastNotice = useRef(-Infinity)
-  const consent = useRef<CopyConsent>("ask")
   const selection = useRef<ReturnType<typeof setTimeout>>(undefined)
 
-  useEffect(() => () => clearTimeout(selection.current), [])
+  useEffect(() => () => clearTimeout(selection.current), [shown, terminal])
 
   const notice = (text: string) => {
     const now = Date.now()
@@ -38,31 +42,37 @@ export function useTerminalSignals(shown: boolean) {
   }
 
   const copyForProgram = (text: string) => {
-    if (consent.current === "allowed") {
+    const consent = consents.get(terminal)
+    if (consent === "allowed") {
       void copyText(text)
       return
     }
-    if (consent.current !== "ask") return
-    consent.current = "asking"
+    if (consent !== undefined) return
+    consents.set(terminal, "asking")
+    const still = current()
     Alert.alert(COPY_ASK, COPY_ASK_BODY, [
-      { text: REFUSE_COPY, style: "cancel", onPress: () => void (consent.current = "refused") },
+      { text: REFUSE_COPY, style: "cancel", onPress: () => void consents.set(terminal, "refused") },
       {
         text: ALLOW_COPY,
         onPress: () => {
-          consent.current = "allowed"
-          void copyText(text)
+          consents.set(terminal, "allowed")
+          if (still()) void copyText(text)
         },
       },
     ])
   }
 
   const clipboard = (text: string, source: "osc" | "selection") => {
+    if (!visible.current) return
     if (source === "osc") {
       copyForProgram(text)
       return
     }
     clearTimeout(selection.current)
-    selection.current = setTimeout(() => void copyText(text), SELECTION_SETTLE_MS)
+    const still = current()
+    selection.current = setTimeout(() => {
+      if (still()) void copyText(text)
+    }, SELECTION_SETTLE_MS)
   }
 
   return { notice, clipboard }

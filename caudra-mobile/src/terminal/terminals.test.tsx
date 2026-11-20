@@ -22,6 +22,10 @@ const REMOTE: LinkedNode = { id: NODE, kind: "remote", label: "Laptop", online: 
 const RUNNING: TerminalInfo = { id: 1, command: null, cwd: `${ROOT}/app`, exited: false }
 const EXITED: TerminalInfo = { id: 2, command: "build", cwd: `${ROOT}/tools`, exited: true }
 const mockActive = {}
+const STARTED = 7
+/** A shell another client started in the same directory at the same time. */
+const ELSEWHERE = 8
+const REFUSAL = "No such directory"
 
 jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, router: { push: jest.fn() },
   useFocusEffect: (effect: () => void) => require("react").useEffect(effect, [effect]),
@@ -34,13 +38,16 @@ async function setup(state: Partial<AppState> = {}) {
   const refresh = jest.fn<AppState["refreshTerminals"]>(async () => {})
   const close = jest.fn<AppState["closeTerminal"]>(async () => {})
   const open = jest.fn<AppState["openTerminal"]>(async (cwd, _, node) => {
-    store.setState(previous => ({ terminals: [...previous.terminals, { ...RUNNING, id: 7, node, cwd }] }))
+    const started = { ...RUNNING, id: STARTED, node, cwd }
+    const elsewhere = { ...started, id: ELSEWHERE }
+    store.setState(previous => ({ terminals: [...previous.terminals, elsewhere, started] }))
+    return started
   })
   store.setState({ connection: "online", nodeListing: { kind: "listed", nodes: [REMOTE] },
     refreshNodes: async () => {}, refreshProjects: async () => {}, refreshTerminals: refresh, closeTerminal: close, openTerminal: open, ...state,
   })
-  await render(<StoreContext value={store}><TerminalsScreen /></StoreContext>)
-  return { refresh, close, open }
+  const view = await render(<StoreContext value={store}><TerminalsScreen /></StoreContext>)
+  return { refresh, close, open, view }
 }
 
 test("shows status and command on the selected machine and opens an existing terminal without starting one", async () => {
@@ -76,7 +83,27 @@ test("New shell starts in the chosen worktree on its machine and opens the new I
   await fireEvent.press(screen.getByRole("button", { name: "New shell" }))
   await fireEvent.press(screen.getByRole("button", { name: cwd }))
   expect(open).toHaveBeenCalledWith(cwd, undefined, NODE)
-  expect(router.push).toHaveBeenCalledWith(terminalHref(NODE, 7))
+  expect(jest.mocked(router.push).mock.calls).toEqual([[terminalHref(NODE, STARTED)]])
+})
+
+test("a shell the server refused says why and opens nothing", async () => {
+  await setup({ projectTree: [{ id: "app", name: "App", root: ROOT, sessions: [], worktrees: [] }],
+    openTerminal: async () => REFUSAL })
+  await fireEvent.press(screen.getByRole("button", { name: "New shell" }))
+  await fireEvent.press(screen.getByRole("button", { name: ROOT }))
+  expect(screen.getByRole("alert")).toHaveTextContent(REFUSAL)
+  expect(router.push).not.toHaveBeenCalled()
+})
+
+test("a shell that starts after the screen went away opens nothing", async () => {
+  const started = Promise.withResolvers<TerminalInfo>()
+  const { view } = await setup({ projectTree: [{ id: "app", name: "App", root: ROOT, sessions: [], worktrees: [] }],
+    openTerminal: () => started.promise })
+  await fireEvent.press(screen.getByRole("button", { name: "New shell" }))
+  await fireEvent.press(screen.getByRole("button", { name: ROOT }))
+  await view.unmount()
+  await act(async () => started.resolve({ ...RUNNING, id: STARTED, cwd: ROOT }))
+  expect(router.push).not.toHaveBeenCalled()
 })
 
 test("a machine with no terminal service shows its refusal instead of starting a shell", async () => {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { Linking, Text, View } from "react-native"
+import { Alert, Linking, Text, View } from "react-native"
 import { getStringAsync } from "expo-clipboard"
 import { Stack, router, useIsFocused, useLocalSearchParams } from "expo-router"
 import { useHeaderHeight } from "expo-router/react-navigation"
@@ -15,11 +15,12 @@ import { PING_SEEN_MS } from "@/terminal/rtt"
 import TerminalDom, { type TerminalHandle } from "~/dom/terminal"
 import { useDark } from "~/dom/use-dark"
 import { fileHref } from "~/navigation/routes"
+import { useCurrentCheck } from "~/navigation/use-current-check"
 import { nativeNotifier } from "~/servers/notifier"
 import { ServerScreen } from "~/servers/server-screen"
 import { binaryBytes } from "~/terminal/bytes"
 import { OutputBatches, type Schedule } from "~/terminal/output-batch"
-import { isWebLink, targetPlace } from "~/terminal/targets"
+import { CANCEL_LINK, isWebLink, OPEN_LINK, OPEN_LINK_ASK, targetPlace } from "~/terminal/targets"
 import { useForeground } from "~/terminal/use-foreground"
 import { BELL_NOTICE, useTerminalSignals } from "~/terminal/use-signals"
 import { HeaderAction } from "~/workbench/header-action"
@@ -41,15 +42,16 @@ const nextFrame: Schedule = (run) => {
  * and only while the screen has focus and the app is in the foreground: each open socket takes one of
  * the relay's connections.
  */
-function TerminalScreen({ node, id }: { node: NodeId; id: number }) {
+function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id: number }) {
   const screen = useRef<TerminalHandle>(null)
   const link = useRef<TerminalLink | null>(null)
-  const [batches] = useState(() => new OutputBatches(nextFrame, (write, output) => screen.current?.write(write, toBase64(output))))
+  const [batches] = useState(() => new OutputBatches(nextFrame, (write, output, marks) => screen.current?.write(write, toBase64(output), marks)))
   const [opened, setOpened] = useState(0)
   const foreground = useForeground()
   const focused = useIsFocused()
   const shown = foreground && focused
-  const signals = useTerminalSignals(shown)
+  const current = useCurrentCheck(shown)
+  const signals = useTerminalSignals(shown, `${server}/${terminalKey(id, node)}`)
   const dark = useDark()
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
@@ -67,7 +69,7 @@ function TerminalScreen({ node, id }: { node: NodeId; id: number }) {
   useEffect(() => {
     if (opened === 0 || !shown) return
     screen.current?.reset()
-    const linked = linkTerminal(id, { write: (output, drawn) => batches.write(output, drawn), echoed: (seq) => screen.current?.echoed(seq) }, node)
+    const linked = linkTerminal(id, { write: (output, drawn) => batches.write(output, drawn), mark: (mark, drawn) => batches.mark(mark, drawn) }, node)
     link.current = linked
     let rtt: number | null = null
     const measuring = setInterval(() => {
@@ -115,8 +117,9 @@ function TerminalScreen({ node, id }: { node: NodeId; id: number }) {
           onDrawn={async (write) => batches.drawn(write)}
           onFontSize={async (size) => setFontSize(size)}
           onPaste={async () => {
+            const still = current()
             const text = await getStringAsync().catch(() => "")
-            screen.current?.paste(text)
+            if (still()) screen.current?.paste(text)
           }}
           onTitle={async (title) => updateStatus(id, node, { title: title || null })}
           onCwd={async (cwd) => updateStatus(id, node, { cwd })}
@@ -125,10 +128,22 @@ function TerminalScreen({ node, id }: { node: NodeId; id: number }) {
           onBell={async () => signals.notice(BELL_NOTICE)}
           onClipboard={async (text, source) => signals.clipboard(text, source)}
           onOpenUrl={async (url) => {
-            if (isWebLink(url)) await Linking.openURL(url).catch(() => nativeNotifier.error(LINK_FAILED))
+            if (!isWebLink(url)) return
+            const still = current()
+            Alert.alert(OPEN_LINK_ASK, url, [
+              { text: CANCEL_LINK, style: "cancel" },
+              {
+                text: OPEN_LINK,
+                onPress: () => {
+                  if (still()) void Linking.openURL(url).catch(() => nativeNotifier.error(LINK_FAILED))
+                },
+              },
+            ])
           }}
           onOpenFile={async (file) => {
+            const still = current()
             const target = await resolveClickedFile(id, node, file)
+            if (!still()) return
             if (typeof target === "string") nativeNotifier.message(target)
             else router.push(fileHref(targetPlace(projects, node, target)))
           }}
@@ -141,5 +156,5 @@ function TerminalScreen({ node, id }: { node: NodeId; id: number }) {
 
 export default function TerminalRoute() {
   const params = useLocalSearchParams<{ node: string; id: string }>()
-  return <ServerScreen>{() => <TerminalScreen node={nodeIdSchema.parse(params.node)} id={Number(params.id)} />}</ServerScreen>
+  return <ServerScreen>{(connection) => <TerminalScreen server={connection.id} node={nodeIdSchema.parse(params.node)} id={Number(params.id)} />}</ServerScreen>
 }

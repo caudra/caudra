@@ -74,8 +74,9 @@ export interface TerminalsState {
   hearTerminals: (node: NodeId, terminals: TerminalInfo[]) => void
   /** Starts a terminal in `cwd` on `node`, the server's own unless given,
    * running the server's Caudra on session `resume` when there is one, and
-   * shows it in a tab, in pane `group` when given. */
-  openTerminal: (cwd: string, resume?: string, node?: NodeId, group?: GroupId) => Promise<void>
+   * shows it in a tab, in pane `group` when given. Answers the terminal, or
+   * why it did not start. */
+  openTerminal: (cwd: string, resume?: string, node?: NodeId, group?: GroupId) => Promise<TerminalInfo | string>
   closeTerminal: (id: number, node?: NodeId) => Promise<void>
   /** Opens the session in Caudra's terminal UI in a new terminal, once the
    * chat here let go of it, in the pane its chat tab was in. */
@@ -284,8 +285,10 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
           const terminal = await api(node).open(cwd, resume)
           set({ terminals: [...get().terminals, terminal], terminalError: null })
           get().openCenterTab(terminalTab(terminal.id, node), { group, focus: true })
+          return terminal
         } catch (error) {
           set({ terminalError: message(error) })
+          return message(error)
         }
       },
       closeTerminal: async (id, node = SELF_NODE) => {

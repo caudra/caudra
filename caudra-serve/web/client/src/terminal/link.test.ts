@@ -29,6 +29,7 @@ import {
   terminalSocketUrl,
   type LinkDeps,
   type Screen,
+  type ScreenMark,
   type SocketEvents,
 } from "@/terminal/link"
 import type { OpenRefused, OpenTarget } from "@/terminal/open"
@@ -685,6 +686,63 @@ test("input returns its number, and an echo ack reaches the screen once the outp
   expect(numbers).toEqual([FIRST_INPUT, FIRST_INPUT + 1])
   expect(beforeDrawn).toEqual([])
   expect(echoed).toEqual([FIRST_INPUT])
+})
+
+/** A screen that takes marks, logging its output and marks in the order the link handed them. */
+function markingScreen() {
+  const handed: (string | ScreenMark)[] = []
+  const screen: Screen = {
+    write: (bytes, drawn) => {
+      handed.push(decoder.decode(bytes))
+      drawn()
+    },
+    echoed: () => handed.push("echoed outside the output"),
+    mark: (mark, drawn) => {
+      handed.push(mark)
+      drawn()
+    },
+  }
+  return { screen, handed }
+}
+
+test("a screen that takes marks hears an echo ack as a mark where it came in the output", async () => {
+  const { screen, handed } = markingScreen()
+  const { opened, settled } = rig(undefined, false, screen)
+  await settled()
+  opened[0]!.events.frame(control(REPLAY_ALL, false))
+
+  opened[0]!.events.frame(output(TYPED))
+  opened[0]!.events.frame(notice({ echoAck: FIRST_INPUT }))
+  opened[0]!.events.frame(output(MORE))
+
+  expect(handed).toEqual([{ kind: "live" }, TYPED, { kind: "echoed", seq: FIRST_INPUT }, MORE])
+})
+
+test("only the first replay of a link ends with a live mark", async () => {
+  const { screen, handed } = markingScreen()
+  const { opened, settled, fire } = rig(undefined, false, screen)
+  await settled()
+  opened[0]!.events.frame(output(EARLIER))
+  opened[0]!.events.frame(control(EARLIER.length, false))
+  opened[0]!.events.frame(output(LIVE))
+
+  opened[0]!.events.closed(DROPPED)
+  await fire()
+  opened[1]!.events.frame(output(MORE))
+  opened[1]!.events.frame(control(EARLIER.length + LIVE.length + MORE.length, false))
+
+  expect(handed).toEqual([EARLIER, { kind: "live" }, LIVE, MORE])
+})
+
+test("a sync link's first frame is where live output starts", async () => {
+  const { screen, handed } = markingScreen()
+  const { opened, settled } = rig(undefined, false, screen, false, "sync")
+  await settled()
+
+  opened[0]!.events.frame(screenFrame(SCREEN))
+  opened[0]!.events.frame(screenFrame(SCREEN, FRAME_NUMBER + 1))
+
+  expect(handed).toEqual([SCREEN, { kind: "live" }, SCREEN])
 })
 
 test("a file a program asked to open, and one refused, reach the screen as the server told them", async () => {
