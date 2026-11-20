@@ -42,13 +42,31 @@ export const SCREEN_RESET = new TextEncoder().encode("\x18\x1bc")
 export const SILENCE_NOTICE_MS = 3000
 export const INPUT_DROPPED_TEXT = "Dropped input typed while reconnecting"
 
+/** A point in a terminal's output that its screen acts on once it drew
+ * everything before it. */
+export type ScreenMark =
+  /** The shell's output for input up to `seq` ends here. */
+  | { kind: "echoed"; seq: number }
+  /** The link's first replay ends here, and live output starts. */
+  | { kind: "live" }
+
+/** A mark at byte `at` of one write's output. */
+export interface PlacedMark {
+  at: number
+  mark: ScreenMark
+}
+
 /** Where a terminal's output shows. */
 export interface Screen {
   /** Draws `output` after what it was handed before, then calls `drawn`,
    * which may come later. */
   write: (output: Uint8Array, drawn: () => void) => void
-  /** It drew all the output the shell sent for input up to `seq`. */
+  /** It drew all the output the shell sent for input up to `seq`. A screen
+   * without `mark` hears it once an empty write after that output drew. */
   echoed?: (seq: number) => void
+  /** Acts on `mark` once it drew the output handed before it, then calls
+   * `drawn`, which may come later. */
+  mark?: (mark: ScreenMark, drawn: () => void) => void
   /** A program in the terminal asked this page to open a file. */
   open?: (target: OpenTarget) => void
   /** A file a program in the terminal asked for did not open. */
@@ -178,6 +196,8 @@ export class TerminalLink {
   private readonly client = randomId()
   /** Input dropped since the last socket went, which the screen said. */
   private droppedSaid = false
+  /** The screen heard where the link's first replay ended. */
+  private replayed = false
   private seen = true
   private seenAt: number
   private heardAt: number
@@ -381,20 +401,30 @@ export class TerminalLink {
       case undefined:
         this.dispatch({ kind: "invalid" })
         break
-      case "resumed":
+      case "resumed": {
         this.retryMs = RETRY_FIRST_MS
+        const replaying = this.flow.replay !== null
         this.dispatch({ kind: "control", cursor: control.cursor, truncated: control.truncated })
+        if (replaying) {
+          this.wentLive()
+        }
         break
+      }
       case "inputAck":
         this.inputs.acked(control.seq)
         break
       case "echoAck": {
         const { seq } = control
         if (this.flow.replay === null && this.flow.held === null) {
-          this.screen.write(NOTHING, () => {
-            this.screen.echoed?.(seq)
-            this.deps.metrics?.echoed(seq, this.deps.now())
-          })
+          const measured = () => this.deps.metrics?.echoed(seq, this.deps.now())
+          if (this.screen.mark) {
+            this.screen.mark({ kind: "echoed", seq }, measured)
+          } else {
+            this.screen.write(NOTHING, () => {
+              this.screen.echoed?.(seq)
+              measured()
+            })
+          }
         }
         break
       }
@@ -446,6 +476,7 @@ export class TerminalLink {
             socket?.send(ack)
           }
         })
+        this.wentLive()
         break
       }
       case "reset":
@@ -470,6 +501,17 @@ export class TerminalLink {
         this.screen.write(encoder.encode(`\r\n[${LINK_END_TEXT[effect.why]}]\r\n`), () => undefined)
         break
     }
+  }
+
+  /** Marks where the output the server held before this link ends: after the
+   * first raw socket's replay, or the first frame of a sync one. Later
+   * sockets replay only what the screen never had. */
+  private wentLive() {
+    if (this.replayed || this.disposed) {
+      return
+    }
+    this.replayed = true
+    this.screen.mark?.({ kind: "live" }, () => undefined)
   }
 
   private retry() {

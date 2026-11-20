@@ -16,7 +16,8 @@
       "zustand": ["./node_modules/zustand"],
       "zustand/*": ["./node_modules/zustand/*"],
       "@agentclientprotocol/sdk": ["./node_modules/@agentclientprotocol/sdk"],
-      "@xterm/*": ["../caudra-serve/web/node_modules/@xterm/*"]
+      "@xterm/*": ["../caudra-serve/web/node_modules/@xterm/*"],
+      "lucide-react": ["../caudra-serve/web/node_modules/lucide-react"]
     }
   },
   "include": ["**/*.ts", "**/*.tsx", ".expo/types/**/*.ts", "expo-env.d.ts"],

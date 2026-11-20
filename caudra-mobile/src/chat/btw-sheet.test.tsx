@@ -20,6 +20,7 @@ const FEATURES = [BTW_FEATURE, BTW_CATCHUP_FEATURE]
 const notice = { sessionId: SESSION, asideId: ASIDE }
 
 jest.mock("react-native-safe-area-context", () => require("react-native-safe-area-context/jest/mock").default)
+jest.mock("expo-router", () => ({ ...jest.requireActual<object>("expo-router"), useIsFocused: () => true }))
 
 async function chat(serverFeatures = FEATURES) {
   const store = quietStore()

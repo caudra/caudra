@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react"
-import { Text, View } from "react-native"
+import { Alert, Linking, Text, View } from "react-native"
+import { getStringAsync } from "expo-clipboard"
+import Constants from "expo-constants"
 import { Stack, router, useIsFocused, useLocalSearchParams } from "expo-router"
 import { useHeaderHeight } from "expo-router/react-navigation"
 import { KeyboardAvoidingView } from "react-native-keyboard-controller"
@@ -7,14 +9,21 @@ import { useSafeAreaInsets } from "react-native-safe-area-context"
 
 import { toBase64 } from "@/lib/base64"
 import { nodeIdSchema, nodeOf, type NodeId } from "@/lib/node"
-import { useApp } from "@/store"
+import { projectsOf, terminalKey, useApp } from "@/store"
 import { terminalLabel } from "@/terminal/api"
 import type { TerminalLink } from "@/terminal/link"
+import { PING_SEEN_MS } from "@/terminal/rtt"
 import TerminalDom, { type TerminalHandle } from "~/dom/terminal"
 import { useDark } from "~/dom/use-dark"
+import { fileHref } from "~/navigation/routes"
+import { useCurrentCheck } from "~/navigation/use-current-check"
+import { nativeNotifier } from "~/servers/notifier"
 import { ServerScreen } from "~/servers/server-screen"
 import { binaryBytes } from "~/terminal/bytes"
+import { OutputBatches, type Schedule } from "~/terminal/output-batch"
+import { CANCEL_LINK, isWebLink, OPEN_LINK, OPEN_LINK_ASK, targetPlace } from "~/terminal/targets"
 import { useForeground } from "~/terminal/use-foreground"
+import { BELL_NOTICE, useTerminalSignals } from "~/terminal/use-signals"
 import { HeaderAction } from "~/workbench/header-action"
 
 const TITLE = "Terminal"
@@ -22,59 +31,70 @@ const END = "End"
 const EXITED = "The shell exited."
 const FILL = { flex: 1 }
 const DOM_STYLE = { style: FILL }
+const LINK_FAILED = "Could not open the link."
+const RELEASE_VARIANT = "prod"
+/** Test builds let Maestro read the screen's rows. */
+const MIRROR_ROWS = Constants.expoConfig?.extra?.appVariant !== RELEASE_VARIANT
+
+const nextFrame: Schedule = (run) => {
+  const frame = requestAnimationFrame(run)
+  return () => cancelAnimationFrame(frame)
+}
 
 /**
  * One server terminal. Its socket lives here on the native side, as the store's link opens it,
  * and only while the screen has focus and the app is in the foreground: each open socket takes one of
  * the relay's connections.
  */
-function TerminalScreen({ node, id }: { node: NodeId; id: number }) {
+function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id: number }) {
   const screen = useRef<TerminalHandle>(null)
   const link = useRef<TerminalLink | null>(null)
-  const written = useRef(0)
-  const drawn = useRef(new Map<number, () => void>())
+  const [batches] = useState(() => new OutputBatches(nextFrame, (write, output, marks) => screen.current?.write(write, toBase64(output), marks)))
   const [opened, setOpened] = useState(0)
   const foreground = useForeground()
   const focused = useIsFocused()
   const shown = foreground && focused
+  const current = useCurrentCheck(shown)
+  const signals = useTerminalSignals(shown, `${server}/${terminalKey(id, node)}`)
   const dark = useDark()
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
   const linkTerminal = useApp((state) => state.linkTerminal)
   const resizeTerminal = useApp((state) => state.resizeTerminal)
   const closeTerminal = useApp((state) => state.closeTerminal)
+  const resolveClickedFile = useApp((state) => state.resolveClickedFile)
+  const updateStatus = useApp((state) => state.updateTerminalStatus)
+  const projects = useApp((state) => projectsOf(state, node))
   const fontSize = useApp((state) => state.terminalFontSize)
   const setFontSize = useApp((state) => state.setTerminalFontSize)
   const info = useApp((state) => state.terminals.find((terminal) => terminal.id === id && nodeOf(terminal) === node))
+  const status = useApp((state) => state.terminalStatus[terminalKey(id, node)])
 
   useEffect(() => {
     if (opened === 0 || !shown) return
-    const pending = drawn.current
     screen.current?.reset()
-    const linked = linkTerminal(
-      id,
-      {
-        write: (output, done) => {
-          const write = ++written.current
-          pending.set(write, done)
-          screen.current?.write(write, toBase64(output))
-        },
-      },
-      node
-    )
+    const linked = linkTerminal(id, { write: (output, drawn) => batches.write(output, drawn), mark: (mark, drawn) => batches.mark(mark, drawn) }, node)
     link.current = linked
+    let rtt: number | null = null
+    const measuring = setInterval(() => {
+      const srtt = linked.rtt?.srtt ?? null
+      if (srtt === rtt) return
+      rtt = srtt
+      screen.current?.setRtt(srtt)
+    }, PING_SEEN_MS)
     return () => {
+      clearInterval(measuring)
       linked.dispose()
       link.current = null
-      pending.clear()
+      batches.clear()
     }
-  }, [opened, shown, id, node, linkTerminal])
+  }, [opened, shown, id, node, linkTerminal, batches])
 
   return (
     <View testID="terminal" className="flex-1 bg-background" style={{ paddingBottom: insets.bottom }}>
       <Stack.Screen
         options={{
-          title: info ? terminalLabel(info) : TITLE,
+          title: status?.title ?? status?.cwd ?? (info ? terminalLabel(info) : TITLE),
           headerRight: ({ tintColor }) => (
             <HeaderAction
               testID="terminal-end"
@@ -95,14 +115,43 @@ function TerminalScreen({ node, id }: { node: NodeId; id: number }) {
           ref={screen}
           fontSize={fontSize}
           dark={dark}
+          mirrorRows={MIRROR_ROWS}
           onReady={async () => setOpened((count) => count + 1)}
-          onInput={async (data, binary) => void link.current?.input(binary ? binaryBytes(data) : data)}
+          onInput={async (data, binary) => link.current?.input(binary ? binaryBytes(data) : data) ?? null}
           onResize={async (size) => resizeTerminal(id, size, node)}
-          onDrawn={async (write) => {
-            drawn.current.get(write)?.()
-            drawn.current.delete(write)
-          }}
+          onDrawn={async (write) => batches.drawn(write)}
           onFontSize={async (size) => setFontSize(size)}
+          onPaste={async () => {
+            const still = current()
+            const text = await getStringAsync().catch(() => "")
+            if (still()) screen.current?.paste(text)
+          }}
+          onTitle={async (title) => updateStatus(id, node, { title: title || null })}
+          onCwd={async (cwd) => updateStatus(id, node, { cwd })}
+          onProgress={async (progress) => updateStatus(id, node, { progress })}
+          onNotify={async ({ title, body }) => signals.notice([title, body].filter(Boolean).join(": "))}
+          onBell={async () => signals.notice(BELL_NOTICE)}
+          onClipboard={async (text, source) => signals.clipboard(text, source)}
+          onOpenUrl={async (url) => {
+            if (!isWebLink(url)) return
+            const still = current()
+            Alert.alert(OPEN_LINK_ASK, url, [
+              { text: CANCEL_LINK, style: "cancel" },
+              {
+                text: OPEN_LINK,
+                onPress: () => {
+                  if (still()) void Linking.openURL(url).catch(() => nativeNotifier.error(LINK_FAILED))
+                },
+              },
+            ])
+          }}
+          onOpenFile={async (file) => {
+            const still = current()
+            const target = await resolveClickedFile(id, node, file)
+            if (!still()) return
+            if (typeof target === "string") nativeNotifier.message(target)
+            else router.push(fileHref(targetPlace(projects, node, target)))
+          }}
           dom={DOM_STYLE}
         />
       </KeyboardAvoidingView>
@@ -112,5 +161,5 @@ function TerminalScreen({ node, id }: { node: NodeId; id: number }) {
 
 export default function TerminalRoute() {
   const params = useLocalSearchParams<{ node: string; id: string }>()
-  return <ServerScreen>{() => <TerminalScreen node={nodeIdSchema.parse(params.node)} id={Number(params.id)} />}</ServerScreen>
+  return <ServerScreen>{(connection) => <TerminalScreen server={connection.id} node={nodeIdSchema.parse(params.node)} id={Number(params.id)} />}</ServerScreen>
 }

@@ -4,76 +4,108 @@ import { DomPage } from "~/dom/page"
 
 import "@xterm/xterm/css/xterm.css"
 
-import { FitAddon } from "@xterm/addon-fit"
-import { Unicode11Addon } from "@xterm/addon-unicode11"
-import { Terminal as XTerm } from "@xterm/xterm"
 import { useDOMImperativeHandle, type DOMImperativeFactory, type DOMProps } from "expo/dom"
+import { KeyboardIcon, KeyboardOffIcon } from "lucide-react"
 import { useEffect, useRef, useState, type Ref } from "react"
 
 import { fromBase64 } from "@/lib/base64"
 import type { TerminalSize } from "@/terminal/api"
-import { KEY_ROW, extraKeyBytes, withControl, type ExtraKey } from "#web/terminal/extra-keys"
-import { measuredSize, renderService } from "#web/terminal/measure"
-import { attachTouch, scrollsBack, turnWheel } from "#web/terminal/touch"
+import type { FileRef } from "@/terminal/file-links"
+import type { Progress } from "@/terminal/signals"
+import { PASTE } from "#web/terminal/clipboard"
+import { APP_KEY_ROW, HIDE_KEYBOARD, SHOW_KEYBOARD, type Latch } from "#web/terminal/extra-keys"
+import type { TerminalNotification } from "#web/terminal/osc"
+import { openTerminalSession, type TerminalSession } from "#web/terminal/session"
+import { marksOf } from "~/terminal/output-batch"
 
 const FONT_FAMILY = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", "Droid Sans Mono", monospace'
-const SCROLLBACK_LINES = 5000
-/** Emoji take two cells, as they do in the shell's own idea of widths. */
-const UNICODE_VERSION = "11"
-const CONTROL = "Control"
+const KEY_CLASS = "min-h-11 min-w-11 shrink-0 px-3 font-mono text-xs hover:bg-accent aria-pressed:bg-accent aria-pressed:text-accent-foreground"
+const SCROLL_KEPT = { preventScroll: true }
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+}
 
 export interface TerminalHandle extends DOMImperativeFactory {
-  /** Draws output number `write` of the stream, base64 encoded, and calls `onDrawn(write)` once drawn.
-   * The bridge types arguments only as JSON, so they are checked. */
-  write: (write: unknown, output: unknown) => void
-  /** Clears the screen and its scrollback, before a new stream replays the terminal. */
+  /** Draws output number `write` of the stream, base64 encoded, acting on each of `marks` at its
+   * byte, and calls `onDrawn(write)` once drawn. The bridge types arguments only as JSON, so they
+   * are checked. */
+  write: (write: unknown, output: unknown, marks: unknown) => void
+  /** Clears the screen and its scrollback, before a new stream replays the terminal, and keeps
+   * the replay's side effects quiet until its live mark. */
   reset: () => void
+  /** The link's smoothed round trip in milliseconds, or null before it measured one. */
+  setRtt: (srtt: unknown) => void
+  /** Pastes `text` as the keyboard would, bracketed when the program asked for it. */
+  paste: (text: unknown) => void
 }
 
 /**
- * The xterm screen of one server terminal, drawn with xterm's DOM renderer. The app streams output
- * into it through its handle and sends on what is typed, so the socket stays on the native side,
- * where it carries the server's origin.
+ * The app streams output into the screen and sends on what is typed, so the socket stays on the
+ * native side, where it carries the server's origin.
  */
 export default function TerminalDom({
   ref,
   fontSize,
   dark,
-  onReady,
-  onInput,
-  onResize,
-  onDrawn,
-  onFontSize,
+  mirrorRows,
+  ...props
 }: {
   ref: Ref<TerminalHandle>
   fontSize: number
   dark: boolean
+  /** Mirrors the shown rows as transparent text, which is how a test reads them. xterm's screen
+   * reader mode would too, but then ignores a keyboard app's input events. */
+  mirrorRows: boolean
   /** The screen is open and takes output: from the start of the stream after a reload. */
   onReady: () => Promise<void>
-  /** Typed text, or with `binary` one byte per character as xterm reports mouse events. */
-  onInput: (data: string, binary: boolean) => Promise<void>
+  /** Typed text, or with `binary` one byte per character. Return the link's input sequence for local echo. */
+  onInput: (data: string, binary: boolean) => Promise<number | null | void>
   onResize: (size: TerminalSize) => Promise<void>
   onDrawn: (write: number) => Promise<void>
   /** A pinch settled on a new font size. */
   onFontSize: (size: number) => Promise<void>
+  /** The Paste key: the app reads its clipboard and hands the text to `paste`. */
+  onPaste: () => Promise<void>
+  onTitle?: (title: string) => Promise<void>
+  onCwd?: (path: string) => Promise<void>
+  onNotify?: (notification: TerminalNotification) => Promise<void>
+  onBell?: () => Promise<void>
+  onProgress?: (progress: Progress | null) => Promise<void>
+  onClipboard?: (text: string, source: "osc" | "selection") => Promise<void>
+  onOpenUrl?: (url: string) => Promise<void>
+  onOpenFile?: (file: FileRef) => Promise<void>
   dom?: DOMProps
 }) {
   const host = useRef<HTMLDivElement>(null)
-  const terminal = useRef<XTerm | null>(null)
-  const control = useRef(false)
-  const showFontSize = useRef<(size: number) => void>(() => undefined)
+  const mirror = useRef<HTMLDivElement>(null)
+  const terminal = useRef<TerminalSession | null>(null)
+  const rtt = useRef<number | null>(null)
   const latestFontSize = useRef(fontSize)
-  const callbacks = useRef({ onReady, onInput, onResize, onDrawn, onFontSize })
-  callbacks.current = { onReady, onInput, onResize, onDrawn, onFontSize }
-  const [controlHeld, setControlHeld] = useState(false)
+  const callbacks = useRef(props)
+  callbacks.current = props
+  const [held, setHeld] = useState<Record<Latch, boolean>>({ Control: false, Alt: false })
+  const [typing, setTyping] = useState(false)
+  const hold = (latch: Latch, down: boolean) => setHeld((latches) => (latches[latch] === down ? latches : { ...latches, [latch]: down }))
 
   useDOMImperativeHandle(
     ref,
     () => ({
-      write: (write, output) => {
-        if (typeof write === "number" && typeof output === "string") terminal.current?.write(fromBase64(output), () => void callbacks.current.onDrawn(write))
+      write: (write, output, marks) => {
+        if (!isCount(write) || typeof output !== "string") return
+        const bytes = fromBase64(output)
+        terminal.current?.write(bytes, () => void callbacks.current.onDrawn(write), marksOf(marks, bytes.length))
       },
-      reset: () => void terminal.current?.reset(),
+      reset: () => {
+        rtt.current = null
+        terminal.current?.reset()
+      },
+      setRtt: (srtt) => {
+        if (srtt === null || (typeof srtt === "number" && Number.isFinite(srtt) && srtt >= 0)) rtt.current = srtt
+      },
+      paste: (text) => {
+        if (typeof text === "string" && text !== "") terminal.current?.xterm.paste(text)
+      },
     }),
     []
   )
@@ -81,97 +113,96 @@ export default function TerminalDom({
   useEffect(() => {
     const element = host.current
     if (element === null) return
-    const xterm = new XTerm({ fontFamily: FONT_FAMILY, fontSize: latestFontSize.current, scrollback: SCROLLBACK_LINES, allowProposedApi: true })
-    xterm.loadAddon(new Unicode11Addon())
-    xterm.unicode.activeVersion = UNICODE_VERSION
-    const fit = new FitAddon()
-    xterm.loadAddon(fit)
-    xterm.open(element)
-    xterm.textarea?.setAttribute("autocomplete", "off")
-    const typed = xterm.onData((data) => {
-      void callbacks.current.onInput(control.current ? withControl(data) : data, false)
-      control.current = false
-      setControlHeld(false)
+    const session = openTerminalSession(element, { fontSize: latestFontSize.current, fontFamily: FONT_FAMILY, keyboardAppKeys: true }, {
+      input: (data, binary) => callbacks.current.onInput(data, binary),
+      rtt: () => rtt.current,
+      resize: (size) => void callbacks.current.onResize(size),
+      fontSizeSettled: (size) => void callbacks.current.onFontSize(size),
+      controlHeld: (down) => hold("Control", down),
+      altHeld: (down) => hold("Alt", down),
+      title: (title) => void callbacks.current.onTitle?.(title),
+      cwd: (path) => void callbacks.current.onCwd?.(path),
+      notify: (notification) => void callbacks.current.onNotify?.(notification),
+      bell: () => void callbacks.current.onBell?.(),
+      progress: (progress) => void callbacks.current.onProgress?.(progress),
+      clipboard: (text, source) => void callbacks.current.onClipboard?.(text, source),
+      openUrl: (url) => void callbacks.current.onOpenUrl?.(url),
+      openFile: (file) => void callbacks.current.onOpenFile?.(file),
     })
-    const binary = xterm.onBinary((data) => void callbacks.current.onInput(data, true))
-    let size = ""
-    const refit = () => {
-      if (element.clientWidth === 0 || element.clientHeight === 0) return
-      fit.fit()
-      const next = measuredSize(xterm)
-      const key = JSON.stringify(next)
-      if (key === size) return
-      size = key
-      void callbacks.current.onResize(next)
-    }
-    const remeasured = renderService(xterm).onDimensionsChange(refit)
-    const observer = new ResizeObserver(refit)
-    observer.observe(element)
-    refit()
-    showFontSize.current = (next) => {
-      if (xterm.options.fontSize === next) return
-      xterm.options.fontSize = next
-      refit()
-    }
-    const touches = attachTouch(element, {
-      cellHeight: () => renderService(xterm).dimensions?.css.cell.height ?? 0,
-      fontSize: () => xterm.options.fontSize ?? latestFontSize.current,
-      scroll: (lines, at) => {
-        if (scrollsBack(xterm.buffer.active.type, xterm.modes.mouseTrackingMode)) xterm.scrollLines(lines)
-        else turnWheel(xterm.element, lines, at)
-      },
-      resize: (next) => showFontSize.current(next),
-      resized: (next) => void callbacks.current.onFontSize(next),
-    })
-    terminal.current = xterm
+    terminal.current = session
+    const typed = () => setTyping(element.contains(document.activeElement))
+    element.addEventListener("focusin", typed)
+    element.addEventListener("focusout", typed)
     void callbacks.current.onReady()
     return () => {
+      element.removeEventListener("focusin", typed)
+      element.removeEventListener("focusout", typed)
       terminal.current = null
-      showFontSize.current = () => undefined
-      touches.dispose()
-      observer.disconnect()
-      remeasured.dispose()
-      typed.dispose()
-      binary.dispose()
-      xterm.dispose()
+      session.dispose()
     }
   }, [])
 
   useEffect(() => {
+    const xterm = terminal.current?.xterm
+    const rows = mirror.current
+    if (!mirrorRows || !xterm || !rows) return
+    const copy = () => {
+      const buffer = xterm.buffer.active
+      rows.replaceChildren(
+        ...Array.from({ length: xterm.rows }, (_, y) => {
+          const row = document.createElement("div")
+          row.textContent = buffer.getLine(buffer.viewportY + y)?.translateToString(true) ?? ""
+          return row
+        })
+      )
+    }
+    copy()
+    const rendered = xterm.onRender(copy)
+    return () => {
+      rendered.dispose()
+      rows.replaceChildren()
+    }
+  }, [mirrorRows])
+
+  useEffect(() => {
     latestFontSize.current = fontSize
-    showFontSize.current(fontSize)
+    terminal.current?.setFontSize(fontSize)
   }, [fontSize])
 
-  function press(key: ExtraKey | typeof CONTROL) {
-    const xterm = terminal.current
-    if (xterm === null) return
-    if (key === CONTROL) {
-      control.current = !control.current
-      setControlHeld(control.current)
-    } else {
-      xterm.input(extraKeyBytes(key, { applicationCursor: xterm.modes.applicationCursorKeysMode, control: control.current }), true)
-    }
-  }
-
+  const field = () => terminal.current?.xterm.textarea
   return (
     <DomPage dark={dark}>
       <div className="relative min-h-0 flex-1 touch-none overflow-hidden bg-black" data-testid="terminal-screen">
         <div ref={host} className="absolute inset-1" />
+        <div ref={mirror} className="pointer-events-none absolute inset-1 overflow-hidden whitespace-pre text-transparent select-none" />
       </div>
       <div role="group" aria-label="Terminal keys" className="flex shrink-0 overflow-x-auto border-t bg-background">
-        {KEY_ROW.map(({ key, label, name }) => (
+        {APP_KEY_ROW.map(({ key, label, name }) => (
           <button
             key={key}
             type="button"
             aria-label={name}
-            aria-pressed={key === CONTROL ? controlHeld : undefined}
-            className="min-h-11 min-w-11 shrink-0 px-3 font-mono text-xs hover:bg-accent aria-pressed:bg-accent aria-pressed:text-accent-foreground"
+            aria-pressed={key === "Control" || key === "Alt" ? held[key] : undefined}
+            className={KEY_CLASS}
             onPointerDown={(event) => event.preventDefault()}
-            onClick={() => press(key)}
+            onClick={() => terminal.current?.press(key)}
           >
             {label}
           </button>
         ))}
+        <button type="button" className={KEY_CLASS} onPointerDown={(event) => event.preventDefault()} onClick={() => void callbacks.current.onPaste()}>
+          {PASTE}
+        </button>
+        <button
+          type="button"
+          aria-label={typing ? HIDE_KEYBOARD : SHOW_KEYBOARD}
+          data-testid="terminal-keyboard"
+          className="sticky right-0 ml-auto flex min-h-11 min-w-11 shrink-0 items-center justify-center bg-background px-3 hover:bg-accent [&_svg]:size-4"
+          onPointerDown={(event) => event.preventDefault()}
+          onClick={() => (typing ? field()?.blur() : field()?.focus(SCROLL_KEPT))}
+        >
+          {typing ? <KeyboardOffIcon /> : <KeyboardIcon />}
+        </button>
       </div>
     </DomPage>
   )

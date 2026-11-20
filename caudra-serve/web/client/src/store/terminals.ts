@@ -10,7 +10,7 @@ import { scopeHolds } from "@/store/projects"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { terminalsApi, type TerminalInfo, type TerminalSize } from "@/terminal/api"
 import type { FileRef } from "@/terminal/file-links"
-import { refusedText, type OpenNotice } from "@/terminal/open"
+import { refusedText, type OpenNotice, type OpenTarget } from "@/terminal/open"
 import {
   openTerminalSocket,
   SYNC_MODE,
@@ -67,15 +67,16 @@ export interface TerminalsState {
    * that runs them for this server. */
   terminals: TerminalInfo[]
   terminalError: string | null
-  /** Lists the terminals of the linked machines; the event stream tells
-   * the server's own. */
-  refreshTerminals: () => Promise<void>
+  /** Lists one machine on request. Without a node, refreshes linked machines
+   * only, since the event stream tells the server's own. */
+  refreshTerminals: (node?: NodeId) => Promise<void>
   /** Shows the terminals the event stream told `node` runs. */
   hearTerminals: (node: NodeId, terminals: TerminalInfo[]) => void
   /** Starts a terminal in `cwd` on `node`, the server's own unless given,
    * running the server's Caudra on session `resume` when there is one, and
-   * shows it in a tab, in pane `group` when given. */
-  openTerminal: (cwd: string, resume?: string, node?: NodeId, group?: GroupId) => Promise<void>
+   * shows it in a tab, in pane `group` when given. Answers the terminal, or
+   * why it did not start. */
+  openTerminal: (cwd: string, resume?: string, node?: NodeId, group?: GroupId) => Promise<TerminalInfo | string>
   closeTerminal: (id: number, node?: NodeId) => Promise<void>
   /** Opens the session in Caudra's terminal UI in a new terminal, once the
    * chat here let go of it, in the pane its chat tab was in. */
@@ -87,6 +88,10 @@ export interface TerminalsState {
   /** Opens `file`, which `node`'s terminal `id` printed, beside the
    * terminal, or answers why it does not open. */
   openClickedFile: (id: number, node: NodeId, file: FileRef) => Promise<string | null>
+  /** Finds `file`, which `node`'s terminal `id` printed, as the server
+   * resolves it from where the terminal said it is, or answers why it does
+   * not open. */
+  resolveClickedFile: (id: number, node: NodeId, file: FileRef) => Promise<OpenTarget | string>
   /** Keyed by [`terminalKey`]; a terminal nothing was said of has none. */
   terminalStatus: Record<string, TerminalStatus>
   updateTerminalStatus: (id: number, node: NodeId, change: Partial<TerminalStatus>) => void
@@ -248,7 +253,11 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
 
     /** Lists the terminals of every linked machine that runs them. One that
      * does not answer keeps what it listed before. */
-    async function refreshTerminals() {
+    async function refreshTerminals(node?: NodeId) {
+      if (node !== undefined) {
+        hearTerminals(node, await api(node).list())
+        return
+      }
       const nodes = linkedMachines(get()).filter(servesTerminals).map((node) => node.id)
       const lists = await Promise.allSettled(nodes.map((node) => api(node).list()))
       const answered = nodes.filter((_, index) => lists[index]!.status === "fulfilled")
@@ -276,8 +285,10 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
           const terminal = await api(node).open(cwd, resume)
           set({ terminals: [...get().terminals, terminal], terminalError: null })
           get().openCenterTab(terminalTab(terminal.id, node), { group, focus: true })
+          return terminal
         } catch (error) {
           set({ terminalError: message(error) })
+          return message(error)
         }
       },
       closeTerminal: async (id, node = SELF_NODE) => {
@@ -327,15 +338,19 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
         })
       },
       openClickedFile: async (id, node, file) => {
+        const target = await get().resolveClickedFile(id, node, file)
+        if (typeof target === "string") return target
+        get().openFromTerminal(tabId(terminalTab(id, node)), node, target)
+        return null
+      },
+      resolveClickedFile: async (id, node, file) => {
         let notice: OpenNotice
         try {
           notice = await api(node).resolveFile(id, file, get().terminalStatus[terminalKey(id, node)]?.cwd ?? null)
         } catch (error) {
           return message(error)
         }
-        if ("openRefused" in notice) return refusedText(notice.openRefused)
-        get().openFromTerminal(tabId(terminalTab(id, node)), node, notice.open)
-        return null
+        return "openRefused" in notice ? refusedText(notice.openRefused) : notice.open
       },
       terminalStatus: {},
       updateTerminalStatus: (id, node, change) => {

@@ -1,6 +1,6 @@
 appId: ${APP_ID}
 ---
-# Runs in the chat controls.yaml left idle: starts two children, guides the first from its conversation, and checks
+# Runs in the chat terminal.yaml left idle: starts two children, guides the first from its conversation, and checks
 # that the guidance reached the first child alone. Each child streams its wait line, then holds its request until
 # release.js frees both.
 - tapOn:

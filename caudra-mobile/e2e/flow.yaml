@@ -6,6 +6,7 @@ appId: ${APP_ID}
 - runFlow: controls.yaml
 - runFlow: plan-ready.yaml
 - runFlow: btw.yaml
+- runFlow: terminal.yaml
 - runFlow: children.yaml
 - runFlow: permission.yaml
 - runFlow: permission-lines.yaml

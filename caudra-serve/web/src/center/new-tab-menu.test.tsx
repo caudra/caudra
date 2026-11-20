@@ -90,7 +90,7 @@ async function nowhere() {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const openTerminal = mock(async (_cwd: string, _command?: string, _node?: NodeId) => undefined)
+  const openTerminal = mock(async (_cwd: string, _command?: string, _node?: NodeId) => "")
   store.setState({ connection: "online", openTerminal, nodeListing: { kind: "listed", nodes: [NO_TERMINALS_NODE] } })
   await store.getState().refreshProjects()
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
