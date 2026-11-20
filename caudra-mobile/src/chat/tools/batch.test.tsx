@@ -1,7 +1,8 @@
 import { expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
 
-import type { BatchEntry, CodeCall, ToolOutput } from "@/acp/structured"
+import { subagentReport } from "@/acp/meta"
+import { structuredEventNotificationSchema, type BatchEntry, type CodeCall, type ToolOutput } from "@/acp/structured"
 import { EMPTY_THREAD } from "@/btw/reducer"
 import { delegationKey, reduceChildren } from "@/chat/children/session"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
@@ -138,6 +139,40 @@ test("a batch in the main chat shows each child, its live tail and its subagent,
   await expectRunning(await renderChat(store))
   await advance(store, SETTLED)
   expectSettled()
+})
+
+test("a live batch keeps both conversation links inside its open row when the second child finishes first", async () => {
+  const id = "fixture-3-0"
+  const labels = ["Find the batched callers", "Map the batched callees"]
+  const store = openStore(sessionWith(), [])
+  const open = await renderChat(store)
+  const receive = async (...events: ChatEvent[]) => act(async () => {
+    const session = reduce(store.getState().sessions[SESSION], events)
+    store.setState({ sessions: { [SESSION]: reduceChildren(session, events, null, true) } })
+  })
+  const batchProgress = (index: number, entry: BatchEntry): ChatEvent => ({
+    type: "structured", notification: structuredEventNotificationSchema.parse({ sessionId: SESSION, runId: 1, event: { type: "batch_progress", id, index, entry } }),
+  })
+  const spawned = (description: string, index: number): ChatEvent => ({
+    type: "subagent", report: subagentReport({ sessionId: SESSION, description, subagentId: `child-${index}`, parentSessionId: SESSION, childSessionId: `${SESSION}/child-${index}`, parentToolCallId: `${id}:${index}` })!,
+  })
+  const card = { collapsed: false, compact: false, write: false, row: false, live: null, label: "Batch", family: "batch", verbs: { plain: "Batch", present: "Batching", past: "Batched" }, window: false }
+  await receive(structured({ type: "tool_pending", id, name: "batch" }))
+  await receive({ type: "update", update: { sessionUpdate: "tool_call", toolCallId: id, title: "Batch", _meta: { caudra: { toolName: "batch", structuredOnly: true, stage: "drafting", card } } } })
+  const tasks = labels.map((summary): BatchEntry => ({ tool: "task", effect: "orchestrator", summary, status: "Running", provenance: "early" }))
+  await receive(batchProgress(0, tasks[0]), batchProgress(1, tasks[1]))
+  await receive({ type: "update", update: { sessionUpdate: "tool_call_update", toolCallId: id, status: "in_progress", title: "3 tools", _meta: { caudra: { toolName: "batch", stage: null, card } } } }, batchProgress(2, SHELL))
+  await receive(...labels.map(spawned))
+  await receive({ type: "subagent", report: subagentReport({ sessionId: SESSION, subagentId: "child-1", status: "completed" })! }, batchProgress(1, { ...tasks[1], provenance: "adopted", status: "Success" }))
+
+  expect(rowFold()).toBeExpanded()
+  const nested = within(screen.getByTestId("nested-calls"))
+  for (const [index, label] of labels.entries()) {
+    const link = nested.getByRole("button", { name: conversationLabel(label) })
+    expect(link).toBeVisible()
+    await fireEvent.press(link)
+    expect(open).toHaveBeenLastCalledWith({ kind: "child", subagentId: `child-${index}` })
+  }
 })
 
 test("a failed child the reader closed stays closed as the batch moves on", async () => {

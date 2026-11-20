@@ -10,6 +10,7 @@ appId: ${APP_ID}
 - runFlow: terminal.yaml
 - runFlow: full-screen.yaml
 - runFlow: children.yaml
+- runFlow: batch.yaml
 - runFlow: permission.yaml
 - runFlow: permission-lines.yaml
 - runFlow: push-tap.yaml
