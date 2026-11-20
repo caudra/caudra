@@ -1,8 +1,9 @@
 //! Credits the commits and linked worktrees a session's shell commands make to that session. From
 //! git 2.54 the commands get a hook through `GIT_CONFIG_*`, which runs beside the repository's own
-//! hooks. Older git ignores such a hook, so Caudra reads the worktree's HEAD reflog and the
-//! repository's linked worktrees around each command instead, which misses what a command does in
-//! other repositories.
+//! hooks. Older git ignores such a hook, so Caudra reads the worktree's HEAD reflog around each
+//! command instead, and the repository's linked worktrees around a command that names
+//! `worktree add`. That misses what a command does in other repositories, and worktrees a script
+//! adds without those words.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -14,12 +15,13 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use caudra_storage::StateDir;
-use caudra_storage::checkout::{self, RepositoryKey};
+use caudra_storage::checkout::{self, CheckoutMember, RepositoryKey};
 use caudra_storage::id::SessionId;
 use caudra_storage::origin_spool::{OriginSpool, SpoolEvent};
 
 const SESSION_VARIABLE: &str = "CAUDRA_SESSION_ID";
 const SPOOL_VARIABLE: &str = "CAUDRA_COMMIT_SPOOL";
+const CWD_VARIABLE: &str = "CAUDRA_ORIGIN_CWD";
 const CONFIG_COUNT_VARIABLE: &str = "GIT_CONFIG_COUNT";
 const CONFIG_KEY_PREFIX: &str = "GIT_CONFIG_KEY_";
 const CONFIG_VALUE_PREFIX: &str = "GIT_CONFIG_VALUE_";
@@ -29,6 +31,8 @@ const HOOK_EVENTS: [&str; 4] = ["post-commit", "post-merge", "post-rewrite", "po
 const CONFIG_HOOKS_SINCE: (u32, u32) = (2, 54);
 const GIT: &str = "git";
 const VERSION_PREFIX: &str = "git version ";
+const WORKTREE_WORD: &str = "worktree";
+const ADD_WORD: &str = "add";
 const HEAD_LOG: &str = "logs/HEAD";
 const AMEND: &str = "commit (amend)";
 const MERGE_ACTION: &str = "commit (merge)";
@@ -88,16 +92,23 @@ fn git_version(output: &str) -> Option<(u32, u32)> {
 pub struct OriginCapture {
     spool: OriginSpool,
     session: SessionId,
+    /// Where the session works, which the worktrees it adds are credited as added in.
+    cwd: PathBuf,
     capture: Capture,
 }
 
 impl OriginCapture {
     /// `None` without git, or when the spool cannot be set up, which only costs attribution.
-    pub fn new(state: &StateDir, session: SessionId) -> Option<Self> {
-        Self::with_capture(state, session, capture()?)
+    pub fn new(state: &StateDir, session: SessionId, cwd: PathBuf) -> Option<Self> {
+        Self::with_capture(state, session, cwd, capture()?)
     }
 
-    fn with_capture(state: &StateDir, session: SessionId, capture: Capture) -> Option<Self> {
+    fn with_capture(
+        state: &StateDir,
+        session: SessionId,
+        cwd: PathBuf,
+        capture: Capture,
+    ) -> Option<Self> {
         let spool = OriginSpool::new(state);
         if let Err(error) = spool.install() {
             tracing::warn!(%error, "origin capture unavailable: cannot set up the spool");
@@ -106,6 +117,7 @@ impl OriginCapture {
         Some(Self {
             spool,
             session,
+            cwd,
             capture,
         })
     }
@@ -138,11 +150,13 @@ impl OriginCapture {
             SPOOL_VARIABLE.to_owned(),
             self.spool.pending().into_os_string(),
         ));
+        overlay.push((CWD_VARIABLE.to_owned(), self.cwd.clone().into_os_string()));
     }
 
-    /// Notes where `workdir`'s HEAD reflog ends, so [`ReflogWatch::finish`] can read what a
-    /// command added. `None` where hooks catch commits or `workdir` is no git worktree.
-    pub fn watch(&self, workdir: &Path) -> Option<ReflogWatch> {
+    /// Notes where `workdir`'s HEAD reflog ends, and the repository's linked worktrees when
+    /// `command` adds one, so [`ReflogWatch::finish`] can read what the command added. `None`
+    /// where hooks catch commits or `workdir` is no git worktree.
+    pub fn watch(&self, workdir: &Path, command: &str) -> Option<ReflogWatch> {
         if self.capture != Capture::Reflog {
             return None;
         }
@@ -152,14 +166,20 @@ impl OriginCapture {
         let log = lines.next()?.join(HEAD_LOG);
         let repository = lines.next()?.canonicalize().ok()?;
         let start = log.metadata().map_or(0, |metadata| metadata.len());
-        let checkouts = checkout::discover(workdir).map(|found| {
-            let linked = linked_roots(&found.repository);
-            (found.repository, linked)
-        });
+        let checkouts = adds_worktree(command)
+            .then(|| checkout::discover(workdir))
+            .flatten()
+            .map(|found| {
+                let linked = linked_members(&found.repository)
+                    .map(|member| member.root)
+                    .collect();
+                (found.repository, linked)
+            });
         Some(ReflogWatch {
             started: unix_seconds(),
             spool: self.spool.clone(),
             session: self.session,
+            cwd: self.cwd.clone(),
             workdir: workdir.to_owned(),
             repository,
             log,
@@ -167,6 +187,14 @@ impl OriginCapture {
             checkouts,
         })
     }
+}
+
+/// Whether `command` names `worktree add`, as `git -C <dir> worktree add <path>` does.
+fn adds_worktree(command: &str) -> bool {
+    command
+        .split_whitespace()
+        .skip_while(|word| *word != WORKTREE_WORD)
+        .any(|word| word == ADD_WORD)
 }
 
 /// The index the next `GIT_CONFIG_*` entry takes, `None` when the overlay's count is no number.
@@ -181,13 +209,11 @@ fn config_count(overlay: &[(String, OsString)]) -> Option<usize> {
     }
 }
 
-/// The roots of the linked worktrees git records for `repository` that still exist.
-fn linked_roots(repository: &RepositoryKey) -> HashSet<PathBuf> {
+/// The linked worktrees git records for `repository` that still exist.
+fn linked_members(repository: &RepositoryKey) -> impl Iterator<Item = CheckoutMember> {
     checkout::members(repository)
         .into_iter()
         .filter(|member| member.admin.is_some() && !member.prunable)
-        .map(|member| member.root)
-        .collect()
 }
 
 fn unix_seconds() -> u64 {
@@ -217,11 +243,12 @@ pub struct ReflogWatch {
     started: u64,
     spool: OriginSpool,
     session: SessionId,
+    cwd: PathBuf,
     workdir: PathBuf,
     repository: PathBuf,
     log: PathBuf,
     start: u64,
-    /// The repository's linked worktrees before the command.
+    /// The repository's linked worktrees before a command that adds one.
     checkouts: Option<(RepositoryKey, HashSet<PathBuf>)>,
 }
 
@@ -241,19 +268,26 @@ impl ReflogWatch {
         }
     }
 
+    /// The linked worktrees git added while the command ran, each at the time git wrote it.
     fn worktrees_added(&self) -> Vec<SpoolEvent> {
         let Some((repository, before)) = &self.checkouts else {
             return Vec::new();
         };
-        let created = unix_seconds();
-        linked_roots(repository)
-            .into_iter()
-            .filter(|root| !before.contains(root))
-            .map(|root| SpoolEvent::WorktreeAdded {
-                session: self.session,
-                repository: self.repository.clone(),
-                root,
-                created,
+        linked_members(repository)
+            .filter(|member| !before.contains(&member.root))
+            .filter_map(|member| {
+                let created = member
+                    .added(repository)?
+                    .duration_since(UNIX_EPOCH)
+                    .ok()?
+                    .as_secs();
+                (created + CLOCK_SLACK_SECONDS >= self.started).then(|| SpoolEvent::WorktreeAdded {
+                    session: self.session,
+                    repository: self.repository.clone(),
+                    root: member.root,
+                    created,
+                    added_in: Some(self.cwd.clone()),
+                })
             })
             .collect()
     }
@@ -432,6 +466,9 @@ mod tests {
     const MAIN_DIR: &str = "main";
     const EARLIER_DIR: &str = "earlier";
     const ADDED_DIR: &str = "added";
+    const BY_HAND_DIR: &str = "by-hand";
+    const SESSION_CWD: &str = "/session/cwd";
+    const UNRELATED_COMMAND: &str = "cargo test";
 
     #[test_case("git version 2.43.0\n", Some((2, 43)) ; "linux")]
     #[test_case("git version 2.39.3 (Apple Git-145)", Some((2, 39)) ; "apple")]
@@ -443,7 +480,13 @@ mod tests {
 
     fn capture_in(state: &TempDir, capture: Capture) -> OriginCapture {
         let state = StateDir::from_path(state.path().to_path_buf());
-        OriginCapture::with_capture(&state, SessionId::generate(), capture).unwrap()
+        OriginCapture::with_capture(
+            &state,
+            SessionId::generate(),
+            PathBuf::from(SESSION_CWD),
+            capture,
+        )
+        .unwrap()
     }
 
     fn value<'a>(overlay: &'a [(String, OsString)], name: &str) -> Option<&'a str> {
@@ -474,6 +517,17 @@ mod tests {
         assert_eq!(value(&overlay, "GIT_CONFIG_KEY_0"), Some("user.name"));
         assert_eq!(value(&overlay, "GIT_CONFIG_KEY_1"), Some(HOOK_COMMAND_KEY));
         assert_eq!(value(&overlay, "GIT_CONFIG_VALUE_5"), Some("post-checkout"));
+        assert_eq!(value(&overlay, CWD_VARIABLE), Some(SESSION_CWD));
+    }
+
+    #[test_case("git worktree add ../x", true ; "plain")]
+    #[test_case("git -C /r worktree add -b b ../x", true ; "with_options")]
+    #[test_case("cd /r && git worktree add ../x && cd ../x", true ; "in_a_chain")]
+    #[test_case("git worktree list", false ; "list")]
+    #[test_case("git add worktree.txt", false ; "add_before_worktree")]
+    #[test_case(UNRELATED_COMMAND, false ; "unrelated")]
+    fn a_command_adds_a_worktree_when_it_names_worktree_add(command: &str, expected: bool) {
+        assert_eq!(adds_worktree(command), expected);
     }
 
     #[test]
@@ -533,7 +587,7 @@ mod tests {
         run(workdir, &["commit", "-q", "--allow-empty", "-m", "onto"]);
         run(workdir, &["checkout", "-q", "topic"]);
         let capture = capture_in(&state, Capture::Reflog);
-        let watch = capture.watch(workdir).unwrap();
+        let watch = capture.watch(workdir, UNRELATED_COMMAND).unwrap();
 
         run(workdir, &["commit", "-q", "--allow-empty", "-m", "made"]);
         let made = head(workdir);
@@ -583,43 +637,80 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_reflog_capture_credits_only_worktrees_the_command_added() {
-        let state = TempDir::new().unwrap();
-        let repo = TempDir::new().unwrap();
-        let workdir = repo.path().join(MAIN_DIR);
-        let earlier = repo.path().join(EARLIER_DIR);
-        let added = repo.path().join(ADDED_DIR);
-        fs::create_dir(&workdir).unwrap();
-        run(&workdir, &["init", "-q", "-b", "main"]);
-        run(&workdir, &["commit", "-q", "--allow-empty", "-m", "base"]);
-        run(
-            &workdir,
-            &["worktree", "add", "-q", earlier.to_str().unwrap()],
-        );
-        let capture = capture_in(&state, Capture::Reflog);
-        let watch = capture.watch(&workdir).unwrap();
-
-        run(
-            &workdir,
-            &["worktree", "add", "-q", added.to_str().unwrap()],
-        );
-        watch.finish();
-
-        let roots: Vec<PathBuf> = capture
+    fn worktree_events(capture: &OriginCapture) -> Vec<SpoolEvent> {
+        capture
             .spool
             .waiting()
             .unwrap()
             .into_iter()
             .flat_map(|file| file.events)
-            .filter_map(|event| match event {
-                SpoolEvent::WorktreeAdded { session, root, .. } if session == capture.session => {
-                    Some(root)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(roots, [added.canonicalize().unwrap()], "{WRONG_WORKTREES}");
+            .filter(|event| matches!(event, SpoolEvent::WorktreeAdded { .. }))
+            .collect()
+    }
+
+    fn add_worktree(workdir: &Path, root: &Path) {
+        run(workdir, &["worktree", "add", "-q", root.to_str().unwrap()]);
+    }
+
+    /// A command that names `worktree add` is credited with the worktrees git added while it
+    /// ran, at the time git wrote each, as added where the session works.
+    #[test]
+    fn the_reflog_capture_credits_only_worktrees_the_command_added() {
+        let state = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let workdir = repo.path().join(MAIN_DIR);
+        let added = repo.path().join(ADDED_DIR);
+        fs::create_dir(&workdir).unwrap();
+        run(&workdir, &["init", "-q", "-b", "main"]);
+        run(&workdir, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        add_worktree(&workdir, &repo.path().join(EARLIER_DIR));
+        let capture = capture_in(&state, Capture::Reflog);
+        let command = format!("git worktree add -q {}", added.display());
+        let watch = capture.watch(&workdir, &command).unwrap();
+
+        add_worktree(&workdir, &added);
+        watch.finish();
+
+        let root = added.canonicalize().unwrap();
+        let repository = checkout::discover(&workdir).unwrap().repository;
+        let written = checkout::members(&repository)
+            .into_iter()
+            .find(|member| member.root == root)
+            .and_then(|member| member.added(&repository))
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(
+            worktree_events(&capture),
+            [SpoolEvent::WorktreeAdded {
+                session: capture.session,
+                repository: repository.as_path().to_path_buf(),
+                root,
+                created: written,
+                added_in: Some(PathBuf::from(SESSION_CWD)),
+            }],
+            "{WRONG_WORKTREES}"
+        );
+    }
+
+    /// A worktree someone else adds while a session's unrelated command runs is not the
+    /// session's.
+    #[test]
+    fn a_worktree_added_beside_an_unrelated_command_is_not_credited() {
+        let state = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        let workdir = repo.path().join(MAIN_DIR);
+        fs::create_dir(&workdir).unwrap();
+        run(&workdir, &["init", "-q", "-b", "main"]);
+        run(&workdir, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let capture = capture_in(&state, Capture::Reflog);
+        let watch = capture.watch(&workdir, UNRELATED_COMMAND).unwrap();
+
+        add_worktree(&workdir, &repo.path().join(BY_HAND_DIR));
+        watch.finish();
+
+        assert_eq!(worktree_events(&capture), [], "{WRONG_WORKTREES}");
     }
 
     #[test]
@@ -629,7 +720,7 @@ mod tests {
 
         assert!(
             capture_in(&state, Capture::Reflog)
-                .watch(plain.path())
+                .watch(plain.path(), UNRELATED_COMMAND)
                 .is_none()
         );
     }
