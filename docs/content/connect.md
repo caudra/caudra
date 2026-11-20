@@ -289,7 +289,7 @@ docker build -f caudra-relay/Dockerfile -t caudra-relay .
 Then run it, with the token in `CAUDRA_RELAY_CLOUDFLARE_TOKEN` in your shell:
 
 ```bash
-docker run --detach --restart unless-stopped --publish 443:443 \
+docker run --detach --restart unless-stopped --publish 443:443 --publish 443:443/udp \
   --volume /srv/caudra-relay:/data \
   --env CAUDRA_RELAY_HOST=relay.example.net \
   --env CAUDRA_RELAY_DEVICE_ZONE=d.example.net \
@@ -301,7 +301,7 @@ docker run --detach --restart unless-stopped --publish 443:443 \
   caudra-relay
 ```
 
-The container runs as UID 10001, which must own `/srv/caudra-relay`. The relay counts its quotas by client address, and each server counts sign-ins by the address the relay reports. Put nothing in front of the relay that replaces client addresses with its own.
+The container runs as UID 10001, which must own `/srv/caudra-relay`. Browsers reach servers over HTTP/3 on UDP port 443, so the host's firewall must allow UDP 443 as well as TCP 443. The relay counts its quotas by client address, and each server counts sign-ins by the address the relay reports. Put nothing in front of the relay that replaces client addresses with its own.
 
 Each flag also reads the variable beside it:
 
@@ -376,7 +376,7 @@ With a bare pin, the issuer serves one relay with no location label. With `--rel
 
 `caudra-relay dns plan` prints the changes that would bring the whole zone to what the relay needs, and a digest of those changes, and changes nothing. Review the changes, then pass the digest to `caudra-relay dns apply --plan <digest>`. Apply plans again, and refuses and prints the new plan if the zone changed since. Otherwise it makes the changes, lists the zone again, and fails unless the zone matches. Run both from your own machine. The relay and the issuer never need these credentials. Before planning, the command checks that every record the DNS host lists lies in `--zone`, and stops otherwise, so a Cloudflare zone id for another domain changes nothing. At Cloudflare, give the token DNS Edit on the zone and SSL and Certificates Read, so that the plan can warn while Universal SSL is on. Cloudflare then serves CAA records for its own certificate authorities beside yours.
 
-The command owns every record in the zone. It writes the A, AAAA, and CAA records above, the domain's CAA records included, at a TTL of 300 seconds or the DNS host's minimum. The zone takes no mail. The domain and the device names get a null MX record, the domain gets `v=spf1 -all`, `_dmarc` rejects all mail, and `*._domainkey` holds an empty DKIM key. The device names get no wildcard TXT record, because it would answer for a server's `_acme-challenge` name until the challenge record spreads, and resolvers would keep that answer past the issuer's deadline. The DMARC record already covers mail from device names.
+The command owns every record in the zone. It writes the A, AAAA, and CAA records above, the domain's CAA records included, at a TTL of 300 seconds or the DNS host's minimum. Beside the A and AAAA records of `*.d.example.net`, or `*.<location>.d.example.net` with locations, it writes the HTTPS record `1 . alpn="h3,h2"`, so a browser can use HTTP/3 on its first visit to a server's address. The relay's name and the domain get no HTTPS record. The zone takes no mail. The domain and the device names get a null MX record, the domain gets `v=spf1 -all`, `_dmarc` rejects all mail, and `*._domainkey` holds an empty DKIM key. The device names get no wildcard TXT record, because it would answer for a server's `_acme-challenge` name until the challenge record spreads, and resolvers would keep that answer past the issuer's deadline. The DMARC record already covers mail from device names.
 
 The command deletes every other record, except NS and SOA records and the issuer's `_acme-challenge` records. It also leaves every CNAME from `*.<name>.d.example.net` or a bare server name to `_relay.d.example.net` alone, even one without a challenge record beside it, because the issuer may be about to create that record. Only the issuer removes these CNAMEs. It changes a record in place when one of the same name and type exists, so that no name stops resolving. A name that holds a CNAME, or Porkbun's ALIAS, can hold no other record, so the command changes that record's type in place instead. Apply changes records in place first, then creates records, then deletes them. It stops at the first change that fails, prints which changes it made and which it did not, and exits with an error, so it never deletes a record before the records that replace it exist. Plan lines start with `+` for a record to create, `~` for one to change, and `-` for one to delete:
 

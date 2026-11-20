@@ -26,6 +26,14 @@
 //! `*.<location>.<device zone>` answers, and a device's alias points at
 //! `_relay.<location>.<device zone>`. The relay host keeps only its CAA, and no CAA sits at a
 //! location's names, so a CA climbs to the relay host's and the device zone's.
+//!
+//! Beside the device addresses' A and AAAA wildcards sits an HTTPS record (RFC 9460),
+//! `1 . alpn="h3,h2"`, so a browser's first visit to a device address can use HTTP/3 rather
+//! than wait for `Alt-Svc`. A label below a device name falls to that wildcard, and so does the
+//! challenge alias's target `_relay.<location>.<device zone>`, so the label keeps its HTTPS
+//! answer while the alias exists. It carries no `ipv4hint` or `ipv6hint`: the wildcard's A and
+//! AAAA already answer, and hints would repeat the addresses and could drift from them. The
+//! relay hosts and the apex get no HTTPS record, since only device addresses serve browsers.
 
 use std::{
     fmt,
@@ -35,7 +43,7 @@ use std::{
 use ring::digest::{SHA256, digest as sha256};
 
 use super::{
-    ALIAS, CNAME, NS, NULL_MX, Record, RecordData, SOA, TXT, ZoneApi, ZoneRecord,
+    ALIAS, CNAME, NS, NULL_MX, Record, RecordData, SOA, SvcParams, TXT, ZoneApi, ZoneRecord,
     challenges::ChallengeAlias,
 };
 use crate::issuer::DnsError;
@@ -62,6 +70,12 @@ const CAA_FLAGS: u8 = 0;
 const EXCLUSIVE_TYPES: [&str; 2] = [CNAME, ALIAS];
 /// How much of the plan's SHA-256 its digest shows.
 const PLAN_DIGEST_BYTES: usize = 16;
+/// ServiceMode, which a priority of 0 would not be.
+const HTTPS_PRIORITY: u16 = 1;
+/// The owner name itself, so the record's own A and AAAA answers give the addresses.
+const HTTPS_TARGET: &str = ".";
+/// HTTP/3 first, then HTTP/2 over TLS.
+const DEVICE_ALPN: [&str; 2] = ["h3", "h2"];
 
 /// Where one relay listens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +161,16 @@ impl ZoneSpec {
             )
         };
         let txt = |name: &str, text: &str| record(name, RecordData::Txt(text.to_owned()));
+        let https = |name: &str| {
+            record(
+                name,
+                RecordData::Https {
+                    priority: HTTPS_PRIORITY,
+                    target: HTTPS_TARGET.to_owned(),
+                    params: SvcParams::default().with_alpn(&DEVICE_ALPN),
+                },
+            )
+        };
         let zone = self.zone.as_str();
         let device_caa = format!(
             "letsencrypt.org; accounturi={}; validationmethods=dns-01",
@@ -173,6 +197,7 @@ impl ZoneSpec {
         for (relay_host, devices, relay) in &relays {
             records.extend(addresses(relay_host, relay));
             records.extend(addresses(devices, relay));
+            records.push(https(devices));
         }
         records.push(caa(&self.device_zone, CAA_ISSUE, &device_caa));
         records.push(caa(&self.device_zone, CAA_ISSUE_WILD, &device_caa));
@@ -325,6 +350,7 @@ mod tests {
         slice,
     };
 
+    use serde_json::Value;
     use test_case::test_case;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -333,11 +359,12 @@ mod tests {
 
     use super::{
         CAA_ISSUE, CAA_ISSUE_WILD, CAA_NO_CA, Change, DMARC, Location, NO_DKIM, NO_MAIL_SPF,
-        RELAY_CAA, RelayAddresses, Relays, ZoneSpec, diff, digest, is_lets_encrypt_account, plan,
+        RELAY_CAA, RelayAddresses, Relays, WILDCARD, ZoneSpec, diff, digest,
+        is_lets_encrypt_account, plan,
     };
     use crate::dns::{
-        ALIAS, CNAME, ChallengeAlias, CloudflareDns, MX, NS, PorkbunDns, RELAY_ALIAS_LABEL, Record,
-        RecordData, TXT, ZoneApi, ZoneRecord,
+        A, AAAA, ALIAS, CNAME, ChallengeAlias, CloudflareDns, HTTPS, MX, NS, PorkbunDns,
+        RELAY_ALIAS_LABEL, Record, RecordData, TXT, ZoneApi, ZoneRecord, at_or_below,
         fake::{FAKE_MIN_TTL, FakeZone},
     };
 
@@ -376,6 +403,9 @@ mod tests {
     const EU_ALIAS_TARGET: &str = "_relay.eu.d.caudra.net";
     const PSL_PULL: &str = "https://github.com/publicsuffix/list/pull/1";
     const PSL_NAME: &str = "_psl.d.caudra.net";
+    const H3_RECORD: &str = r#"1 . alpn="h3,h2""#;
+    const DEVICE_NAME: &str = "quiet-otter-7f3k";
+    const DEVICE_LABEL: &str = "secret-label";
 
     fn spec(apex_redirect: bool) -> ZoneSpec {
         ZoneSpec {
@@ -449,6 +479,10 @@ mod tests {
         )
     }
 
+    fn https(name: &str) -> Record {
+        record(name, RecordData::parse(HTTPS, H3_RECORD, None))
+    }
+
     fn listed(records: &[Record]) -> Vec<ZoneRecord> {
         records
             .iter()
@@ -489,6 +523,7 @@ mod tests {
                 aaaa(RELAY_HOST),
                 a(DEVICES),
                 aaaa(DEVICES),
+                https(DEVICES),
                 caa(DEVICE_ZONE, CAA_ISSUE, DEVICE_CAA),
                 caa(DEVICE_ZONE, CAA_ISSUE_WILD, DEVICE_CAA),
                 caa(RELAY_HOST, CAA_ISSUE, RELAY_CAA),
@@ -525,10 +560,12 @@ mod tests {
                 aaaa("eu.relay.caudra.net", IPV6),
                 a("*.eu.d.caudra.net", IPV4),
                 aaaa("*.eu.d.caudra.net", IPV6),
+                https("*.eu.d.caudra.net"),
                 a("us.relay.caudra.net", US_IPV4),
                 aaaa("us.relay.caudra.net", US_IPV6),
                 a("*.us.d.caudra.net", US_IPV4),
                 aaaa("*.us.d.caudra.net", US_IPV6),
+                https("*.us.d.caudra.net"),
                 caa(DEVICE_ZONE, CAA_ISSUE, DEVICE_CAA),
                 caa(DEVICE_ZONE, CAA_ISSUE_WILD, DEVICE_CAA),
                 caa(RELAY_HOST, CAA_ISSUE, RELAY_CAA),
@@ -688,6 +725,138 @@ mod tests {
     }
 
     #[test]
+    fn only_device_addresses_advertise_http3() {
+        let advertised: Vec<String> = regional_spec()
+            .records(TTL)
+            .into_iter()
+            .filter(|record| record.data.kind() == HTTPS)
+            .map(|record| record.name)
+            .collect();
+        assert_eq!(advertised, ["*.eu.d.caudra.net", "*.us.d.caudra.net"]);
+    }
+
+    /// Answers a query from `records` as an authoritative server does: from the name's own node
+    /// when it exists, even empty, else from the wildcard at its closest encloser (RFC 4592),
+    /// following a CNAME there.
+    fn resolve(records: &[Record], name: &str, kind: &str) -> Vec<RecordData> {
+        let exists = |node: &str| records.iter().any(|record| at_or_below(&record.name, node));
+        let mut encloser = name;
+        let owner = loop {
+            if exists(encloser) {
+                break match encloser == name {
+                    true => name.to_owned(),
+                    false => format!("{WILDCARD}.{encloser}"),
+                };
+            }
+            match encloser.split_once('.') {
+                Some((_, parent)) => encloser = parent,
+                None => return Vec::new(),
+            }
+        };
+        let at_owner = || records.iter().filter(|record| record.name == owner);
+        let alias = at_owner().find_map(|record| match &record.data {
+            RecordData::Cname(target) => Some(target.clone()),
+            _ => None,
+        });
+        match alias {
+            Some(target) => resolve(records, &target, kind),
+            None => at_owner()
+                .filter(|record| record.data.kind() == kind)
+                .map(|record| record.data.clone())
+                .collect(),
+        }
+    }
+
+    /// The plan's records, and while `challenged` the issuer's challenge record for the device
+    /// name and its alias.
+    fn served(location: &str, challenged: bool) -> Vec<Record> {
+        let mut records = regional_spec().records(TTL);
+        if challenged {
+            let device = format!("{DEVICE_NAME}.{location}.{DEVICE_ZONE}");
+            records.push(record(
+                &format!("{WILDCARD}.{device}"),
+                RecordData::Cname(format!("{RELAY_ALIAS_LABEL}.{location}.{DEVICE_ZONE}")),
+            ));
+            records.push(txt(&format!("_acme-challenge.{device}"), CHALLENGE_VALUE));
+        }
+        records
+    }
+
+    #[test_case(EU, IPV4, IPV6, false ; "eu")]
+    #[test_case(EU, IPV4, IPV6, true ; "eu_during_a_challenge")]
+    #[test_case(US, US_IPV4, US_IPV6, false ; "us")]
+    #[test_case(US, US_IPV4, US_IPV6, true ; "us_during_a_challenge")]
+    fn a_device_address_resolves_with_http3(
+        location: &str,
+        ipv4: Ipv4Addr,
+        ipv6: Ipv6Addr,
+        challenged: bool,
+    ) {
+        let records = served(location, challenged);
+        let address = format!("{DEVICE_LABEL}.{DEVICE_NAME}.{location}.{DEVICE_ZONE}");
+        assert_eq!(
+            resolve(&records, &address, HTTPS),
+            [RecordData::parse(HTTPS, H3_RECORD, None)]
+        );
+        assert_eq!(resolve(&records, &address, A), [RecordData::A(ipv4)]);
+        assert_eq!(resolve(&records, &address, AAAA), [RecordData::Aaaa(ipv6)]);
+        let spec = regional_spec();
+        let desired = spec.records(TTL);
+        assert_eq!(
+            diff(&desired, &listed(&records), &spec.aliases()),
+            Vec::new()
+        );
+    }
+
+    #[test_case("1 . alpn=h3,h2 mandatory=port,alpn port=443", false ; "mandatory_in_another_order")]
+    #[test_case("1 . alpn=h2,h3 mandatory=alpn,port port=443", true ; "alpn_in_another_order")]
+    fn https_params_compare_by_meaning(listed_content: &str, changed: bool) {
+        let wanted = record(
+            DEVICES,
+            RecordData::parse(HTTPS, "1 . alpn=h3,h2 mandatory=alpn,port port=443", None),
+        );
+        let live = record(DEVICES, RecordData::parse(HTTPS, listed_content, None));
+        let changes = diff(slice::from_ref(&wanted), &listed(&[live]), &aliases());
+        assert_eq!(!changes.is_empty(), changed);
+    }
+
+    #[test_case("1 . alpn=h3,h2" ; "unquoted")]
+    #[test_case("1  .  alpn=h3,h2" ; "extra_spaces")]
+    fn an_https_record_listed_in_another_form_needs_no_change(content: &str) {
+        let desired = spec(false).records(TTL);
+        let live: Vec<Record> = desired
+            .iter()
+            .map(|wanted| match wanted.data.kind() {
+                HTTPS => record(&wanted.name, RecordData::parse(HTTPS, content, None)),
+                _ => wanted.clone(),
+            })
+            .collect();
+        assert_eq!(diff(&desired, &listed(&live), &aliases()), Vec::new());
+    }
+
+    #[test]
+    fn https_records_print_as_plan_lines() {
+        let older = record(DEVICES, RecordData::parse(HTTPS, "1 . alpn=h2", None));
+        let stray = https(RELAY_HOST);
+        let lines: Vec<String> = diff(
+            &[https(DEVICES), https("*.eu.d.caudra.net")],
+            &listed(&[older, stray]),
+            &aliases(),
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(
+            lines,
+            [
+                r#"~ HTTPS *.d.caudra.net 1 . alpn="h2" (ttl 300) -> 1 . alpn="h3,h2" (ttl 300)"#,
+                r#"+ HTTPS *.eu.d.caudra.net 1 . alpn="h3,h2" (ttl 300)"#,
+                r#"- HTTPS relay.caudra.net 1 . alpn="h3,h2" (ttl 300)"#,
+            ]
+        );
+    }
+
+    #[test]
     fn a_ttl_or_a_proxy_flag_alone_is_a_change() {
         let wanted = record(RELAY_HOST, RecordData::A(IPV4));
         let proxied = record(
@@ -819,7 +988,7 @@ mod tests {
         assert_ne!(digest(&planned), digest(&planned[1..]));
     }
 
-    fn porkbun_listing(records: &[serde_json::Value]) -> ResponseTemplate {
+    fn porkbun_listing(records: &[Value]) -> ResponseTemplate {
         ResponseTemplate::new(OK).set_body_json(serde_json::json!({
             "status": "SUCCESS", "records": records
         }))
@@ -883,7 +1052,7 @@ mod tests {
         assert_eq!(plan(&zone, &desired, &aliases()).await.unwrap(), Vec::new());
     }
 
-    fn cloudflare_listing(records: &[serde_json::Value]) -> ResponseTemplate {
+    fn cloudflare_listing(records: &[Value]) -> ResponseTemplate {
         ResponseTemplate::new(OK).set_body_json(serde_json::json!({
             "success": true, "errors": [], "result": records,
             "result_info": { "page": 1, "total_pages": 1 }
