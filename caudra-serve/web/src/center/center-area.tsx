@@ -1,4 +1,4 @@
-import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef } from "react"
+import { Activity, Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef } from "react"
 import { createPortal } from "react-dom"
 import { useRouter } from "@tanstack/react-router"
 import { useShallow } from "zustand/react/shallow"
@@ -121,10 +121,12 @@ function BrowserContent({ id, tab }: { id: TabId; tab: BrowserTab }) {
 /** A tab's content. A browser page streams only while its pane shows it,
  * except a new one, which stays until the page it asked for exists. A file's
  * editor stays, so its undo history does, as a merge editor's does, and a diff
- * loads when shown. */
+ * loads when shown. A hidden board, graph or commit keeps its state but runs no
+ * effects, so it neither polls nor follows the store until shown again. */
 function TabContent({ id }: { id: TabId }) {
   const tab = useApp((state) => state.center.tabs[id])
   const { shown, focused } = useTabShown(id)
+  const activity = shown ? "visible" : "hidden"
   const launched = useApp((state) => state.launchedSession)
   const offered = useApp((state) => state.cardLaunches[id]?.text)
   if (tab === undefined) return null
@@ -175,21 +177,27 @@ function TabContent({ id }: { id: TabId }) {
       ) : null
     case "graph":
       return (
-        <Suspense fallback={<p className={LOADING}>Loading graph…</p>}>
-          <GraphTab id={id} tab={tab} />
-        </Suspense>
+        <Activity mode={activity}>
+          <Suspense fallback={<p className={LOADING}>Loading graph…</p>}>
+            <GraphTab id={id} tab={tab} />
+          </Suspense>
+        </Activity>
       )
     case "board":
       return (
-        <Suspense fallback={<p className={LOADING}>Loading board…</p>}>
-          <BoardTab id={id} tab={tab} />
-        </Suspense>
+        <Activity mode={activity}>
+          <Suspense fallback={<p className={LOADING}>Loading board…</p>}>
+            <BoardTab id={id} tab={tab} />
+          </Suspense>
+        </Activity>
       )
     case "commit":
       return (
-        <Suspense fallback={<p className={LOADING}>Loading commit…</p>}>
-          <CommitTab id={id} tab={tab} shown={shown} focused={focused} />
-        </Suspense>
+        <Activity mode={activity}>
+          <Suspense fallback={<p className={LOADING}>Loading commit…</p>}>
+            <CommitTab id={id} tab={tab} shown={shown} focused={focused} />
+          </Suspense>
+        </Activity>
       )
     case "merge":
       return (
