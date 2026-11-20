@@ -1,20 +1,21 @@
 import { useMemo, useState } from "react"
-import { ScrollView, Text, View } from "react-native"
+import { Text, View } from "react-native"
 
 import type { PermissionOption } from "@agentclientprotocol/sdk"
 import type { Clipped } from "@/chat/budget"
-import type { DiffLine } from "@/chat/diff"
-import { cutNote, permissionReview, type Answer, type PermissionAction, type PermissionAsk } from "@/headless/asks"
+import { cutNote, FINAL_LINE_BREAK, linesNote, permissionReview, WORKDIR, type Answer, type PermissionAction, type PermissionAsk } from "@/headless/asks"
 import { Buttons, ErrorText, SheetButton } from "~/asks/controls"
 import { icons } from "~/ui/icons"
 
-const WORKDIR = "Working directory"
 const WHOLE_FILE = "Whole file"
 const OTHER_INPUT = "Other input"
+const SCOPES = "Scopes"
 const THIS_CALL_ONLY = "This decision applies to this call only."
 const REVIEW_ON_COMPUTER = "Review on the computer to allow this call."
 const REMEMBER = "Remember a decision"
-const BLOCK = "max-h-72 rounded-md bg-muted"
+const BLOCK = "rounded-md bg-muted"
+/** Commands and paths read left to right whatever script they hold, so no reordering hides an argument. */
+const LEFT_TO_RIGHT = { writingDirection: "ltr", textAlign: "left" } as const
 const DIFF_STYLES = {
   same: "text-muted-foreground",
   added: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
@@ -27,23 +28,36 @@ function CutNote({ clipped }: { clipped: Clipped<unknown> }) {
   return <Text testID="permission-cut" className="text-xs text-muted-foreground">{cutNote(clipped.hidden, clipped.uncounted)}</Text>
 }
 
-/** Text that wraps and keeps its line breaks, scrolling down inside the sheet, never sideways. */
-function Block({ clipped, testID }: { clipped: Clipped<string>; testID: string }) {
+function LinesNote({ lineCount }: { lineCount: number }) {
+  const note = linesNote(lineCount)
+  return note && <Text testID="permission-lines" className="text-xs text-muted-foreground">{note}</Text>
+}
+
+function Workdir({ workdir }: { workdir: string }) {
+  return <Text selectable className="text-sm text-muted-foreground">{WORKDIR}: <Text style={LEFT_TO_RIGHT} className="font-mono text-foreground">{workdir}</Text></Text>
+}
+
+/** Text that wraps and keeps its line breaks, every line in the sheet's own scroll above its
+ * buttons, so none can be allowed unseen. */
+function Block({ clipped, testID, lineCount }: { clipped: Clipped<string>; testID: string; lineCount?: number }) {
   return (
     <>
-      <ScrollView nestedScrollEnabled className={BLOCK} contentContainerClassName="p-2">
-        <Text testID={testID} selectable className="font-mono text-xs text-foreground">{clipped.shown}</Text>
-      </ScrollView>
+      {lineCount !== undefined && <LinesNote lineCount={lineCount} />}
+      <View className={`${BLOCK} p-2`}>
+        <Text testID={testID} selectable style={LEFT_TO_RIGHT} className="font-mono text-xs text-foreground">{clipped.shown}</Text>
+      </View>
       <CutNote clipped={clipped} />
     </>
   )
 }
 
-function DiffBlock({ lines }: { lines: Clipped<DiffLine[]> }) {
+function DiffBlock({ action }: { action: Extract<PermissionAction, { kind: "diff" }> }) {
+  const { lines, lineCount, finalLineBreak } = action
   return (
     <>
-      <ScrollView nestedScrollEnabled className={BLOCK} contentContainerClassName="py-2">
-        <Text testID="permission-diff" selectable className="font-mono text-xs">
+      <LinesNote lineCount={lineCount} />
+      <View className={`${BLOCK} py-2`}>
+        <Text testID="permission-diff" selectable style={LEFT_TO_RIGHT} className="font-mono text-xs">
           {lines.shown.map((line, index) => (
             <Text key={index} className={DIFF_STYLES[line.kind]}>
               {index > 0 ? "\n" : ""}
@@ -51,7 +65,8 @@ function DiffBlock({ lines }: { lines: Clipped<DiffLine[]> }) {
             </Text>
           ))}
         </Text>
-      </ScrollView>
+        {finalLineBreak && <Text testID="permission-final-line-break" className={`font-mono text-xs ${DIFF_STYLES[finalLineBreak]}`}>{FINAL_LINE_BREAK[finalLineBreak]}</Text>}
+      </View>
       <CutNote clipped={lines} />
     </>
   )
@@ -61,18 +76,18 @@ function Action({ action }: { action: PermissionAction }) {
   if (action.kind === "command") {
     return (
       <>
-        <Block clipped={action.command} testID="permission-command" />
-        {action.workdir !== null && <Text selectable className="text-sm text-muted-foreground">{WORKDIR}: <Text className="font-mono text-foreground">{action.workdir}</Text></Text>}
+        <Block clipped={action.command} lineCount={action.lineCount} testID="permission-command" />
+        {action.workdir !== null && <Workdir workdir={action.workdir} />}
       </>
     )
   }
   return (
     <View className="gap-1">
       <Text selectable className="font-mono text-sm text-foreground">
-        {action.path}
+        <Text style={LEFT_TO_RIGHT}>{action.path}</Text>
         {action.wholeFile && <Text className="font-sans text-muted-foreground">{`  ${WHOLE_FILE}`}</Text>}
       </Text>
-      <DiffBlock lines={action.lines} />
+      <DiffBlock action={action} />
     </View>
   )
 }
@@ -82,7 +97,7 @@ function Action({ action }: { action: PermissionAction }) {
  * a call shown whole may be allowed, and a lasting grant waits for a second press. */
 export function PermissionCard({ ask, answer, asker }: { ask: PermissionAsk; answer: Answer; asker: string }) {
   const [confirm, setConfirm] = useState<{ ask: PermissionAsk; option: PermissionOption } | null>(null)
-  const { faithful, title, targets, action, input, notes } = useMemo(() => permissionReview(ask), [ask])
+  const { faithful, title, targets, action, input, notes, scopes } = useMemo(() => permissionReview(ask), [ask])
   const once = ask.options.find((option) => option.kind === "allow_once")
   const deny = ask.options.find((option) => option.kind === "reject_once")
   const select = (option: PermissionOption) => answer(ask.requestId, { outcome: { outcome: "selected", optionId: option.optionId } })
@@ -97,10 +112,18 @@ export function PermissionCard({ ask, answer, asker }: { ask: PermissionAsk; ans
         <Block clipped={input} testID="permission-input" />
       </>}
       {notes && <Block clipped={notes} testID="permission-notes" />}
-      {targets.map(({ heading, target }, index) => (
+      {scopes.length > 0 && <Text className="text-sm text-muted-foreground">{SCOPES}</Text>}
+      {scopes.map(({ scope, lineCount, workdir }, index) => (
         <View key={index} className="gap-1">
-          <Text selectable className="text-sm text-muted-foreground">{heading}</Text>
-          <Block clipped={target} testID="permission-target" />
+          <Block clipped={scope} lineCount={lineCount} testID="permission-scope" />
+          {workdir !== null && <Workdir workdir={workdir} />}
+        </View>
+      ))}
+      {targets.map(({ heading, target, lineCount, details }, index) => (
+        <View key={index} className="gap-1">
+          <Text className="text-sm text-muted-foreground">{heading}</Text>
+          <Block clipped={target} lineCount={lineCount} testID="permission-target" />
+          {details.map((detail) => <Text key={detail} selectable style={LEFT_TO_RIGHT} className="text-sm text-muted-foreground">{detail}</Text>)}
         </View>
       ))}
       <Text testID="permission-lifetime" className="text-sm text-muted-foreground">{faithful ? THIS_CALL_ONLY : REVIEW_ON_COMPUTER}</Text>

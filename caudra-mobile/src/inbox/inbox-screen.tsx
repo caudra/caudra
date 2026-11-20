@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { router } from "expo-router"
+import { router, useIsFocused } from "expo-router"
 import { Pressable, ScrollView, Switch, Text, TextInput, View } from "react-native"
 
 import type { CommissionAction, CommissionView, Decision, HeldReview, InboxItem, PausedWork, WorkAction } from "@/inbox/api"
@@ -27,6 +27,7 @@ import {
 import { failureText, useApp } from "@/store"
 import { WATCH } from "@/watch/presentation"
 import { watchHref } from "~/navigation/routes"
+import { useForeground } from "~/terminal/use-foreground"
 
 export const READING_INBOX = "Reading the inbox…"
 export const GUIDANCE_SENT = "Guidance sent."
@@ -177,8 +178,14 @@ export function Inbox() {
   const refresh = useApp((state) => state.refresh)
   const [busy, setBusy] = useState(false)
   const [said, setSaid] = useState<{ text: string; failed: boolean } | null>(null)
-  useEffect(() => followInbox(), [followInbox])
-  useEffect(() => void refreshInbox(), [refreshInbox])
+  const focused = useIsFocused()
+  const foreground = useForeground()
+  const shown = focused && foreground
+  useEffect(() => {
+    if (!shown) return
+    void refreshInbox()
+    return followInbox()
+  }, [shown, followInbox, refreshInbox])
   const run = (work: () => Promise<string>) => {
     setBusy(true)
     setSaid(null)

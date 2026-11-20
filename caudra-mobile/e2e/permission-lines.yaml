@@ -13,7 +13,7 @@ appId: ${APP_ID}
       id: permission-command
       text: "${TWO_LINE_FIRST}.${TWO_LINE_SECOND}.*"
     timeout: 30000
-# The scope notes and one target per line push the buttons below the fold.
+# The command, its line count and one target per line push the buttons below the fold.
 - scrollUntilVisible:
     element:
       id: permission-allow_once

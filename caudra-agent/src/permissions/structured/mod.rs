@@ -9,7 +9,7 @@ use caudra_storage::permission_state::{
 };
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Value, json};
+use serde_json::{Number, Value, json};
 use thiserror::Error;
 
 use super::CONFINED_READ_ATTRIBUTE;
@@ -116,6 +116,8 @@ pub const COMMAND_OBSERVATION_ATTRIBUTE: &str = "command_observation";
 pub const COMMAND_OBSERVATION_BINDING_ATTRIBUTE: &str = "command_observation_binding";
 pub(super) const POSSIBLE_WORKDIRS_ATTRIBUTE: &str = "possible_workdirs";
 const PREPARED_COMMAND_BINDING_DOMAIN: &str = "caudra.prepared-command.v1";
+/// JavaScript's `Number.MAX_SAFE_INTEGER`, past which the phone reads an integer as a neighbour.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionRisk {
@@ -421,7 +423,8 @@ impl StructuredPermissionDecision {
     }
 }
 static UNSAFE_PREVIEW: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").expect("Unicode display categories")
+    Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]")
+        .expect("Unicode display categories")
 });
 
 pub fn safe_preview_text(text: &str) -> bool {
@@ -432,9 +435,21 @@ fn safe_multiline_text(text: &str) -> bool {
     text.split(['\n', '\t']).all(safe_preview_text)
 }
 
+/// Whether a JavaScript client reads `number` as the same value: an integer past
+/// `Number.MAX_SAFE_INTEGER` would show, and be approved, as a neighbour.
+fn safe_preview_number(number: &Number) -> bool {
+    number.is_f64()
+        || number
+            .as_i64()
+            .map(i64::unsigned_abs)
+            .or_else(|| number.as_u64())
+            .is_some_and(|magnitude| magnitude <= MAX_SAFE_INTEGER)
+}
+
 fn safe_preview_value(value: &Value, safe_string: fn(&str) -> bool) -> bool {
     match value {
         Value::String(s) => safe_string(s),
+        Value::Number(number) => safe_preview_number(number),
         Value::Object(fields) => fields
             .iter()
             .all(|(key, v)| safe_preview_text(key) && safe_preview_value(v, safe_string)),
@@ -702,7 +717,7 @@ mod preview_tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{PermissionRequest, PermissionResourceKind};
+    use super::{MAX_SAFE_INTEGER, PermissionRequest, PermissionResourceKind};
 
     const CALL: &str = "call";
     const SHELL: &str = "bash";
@@ -767,6 +782,45 @@ mod preview_tests {
     ) {
         let request = shell_request(json!({"command": COMMAND}), scope, kind, target);
         assert_previews(&request, sheet, notification);
+    }
+
+    #[test_case('\u{034f}'; "combining_grapheme_joiner")]
+    #[test_case('\u{115f}'; "hangul_choseong_filler")]
+    #[test_case('\u{1160}'; "hangul_jungseong_filler")]
+    #[test_case('\u{3164}'; "hangul_filler")]
+    #[test_case('\u{ffa0}'; "halfwidth_hangul_filler")]
+    #[test_case('\u{180b}'; "mongolian_variation_selector")]
+    #[test_case('\u{180f}'; "mongolian_variation_selector_four")]
+    #[test_case('\u{fe00}'; "variation_selector")]
+    #[test_case('\u{fe0f}'; "last_variation_selector")]
+    #[test_case('\u{e0100}'; "variation_selector_supplement")]
+    #[test_case('\u{e01ef}'; "last_variation_selector_supplement")]
+    fn invisible_characters_force_review(invisible: char) {
+        let command = format!("pw{invisible}d");
+        let request = shell_request(
+            json!({"command": command}),
+            COMMAND,
+            PermissionResourceKind::Command,
+            COMMAND,
+        );
+        assert_previews(&request, false, false);
+    }
+
+    #[test_case(json!(MAX_SAFE_INTEGER), true; "largest_safe_integer")]
+    #[test_case(json!(-(MAX_SAFE_INTEGER as i64)), true; "smallest_safe_integer")]
+    #[test_case(json!(MAX_SAFE_INTEGER + 1), false; "integer_past_safe")]
+    #[test_case(json!(-(MAX_SAFE_INTEGER as i64) - 1), false; "negative_integer_past_safe")]
+    #[test_case(json!(u64::MAX), false; "largest_unsigned_integer")]
+    #[test_case(json!([MAX_SAFE_INTEGER + 1]), false; "nested_integer_past_safe")]
+    #[test_case(json!(1.5), true; "fraction")]
+    fn integers_a_phone_cannot_read_exactly_force_review(timeout: Value, shown: bool) {
+        let request = shell_request(
+            json!({"command": COMMAND, "timeoutSec": timeout}),
+            COMMAND,
+            PermissionResourceKind::Command,
+            COMMAND,
+        );
+        assert_previews(&request, shown, shown);
     }
 
     #[test]

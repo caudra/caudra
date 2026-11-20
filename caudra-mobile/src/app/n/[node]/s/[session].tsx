@@ -59,7 +59,7 @@ function Conversation({ session, sheet, setSheet }: { session: ChatSession; shee
               <MessageList sessionId={session.id} running={running} />
               <ActivityLine session={session} />
             </AttentionSeat>
-            <PlanReady sessionId={session.id} onRefine={() => messageBox.current?.focus()} />
+            <PlanReady sessionId={session.id} ready={ready} onRefine={() => messageBox.current?.focus()} />
             <Composer ref={messageBox} session={session} ready={ready} />
             <BtwSheet sessionId={session.id} ready={ready} />
             <PlanChoiceSheet sessionId={session.id} />

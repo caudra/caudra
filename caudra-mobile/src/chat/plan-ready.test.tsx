@@ -13,6 +13,7 @@ import { openStore, SESSION, sessionWith } from "~/test/chat-session"
 const PLAN_WAITS: PaneState = { blocked: "plan" }
 const WARNING = "The plan's images stayed behind."
 const REFUSED = "The session is gone."
+const CHOICES = ["plan-implement", "plan-clear-implement", "plan-refine"]
 
 afterEach(() => {
   jest.restoreAllMocks()
@@ -23,7 +24,7 @@ function told(store: AppStore, state: PaneState) {
 }
 
 /** The card of a session that offers `features`, while `state` is what the session tells. */
-async function shown(features: string[], state: PaneState = PLAN_WAITS, implementPlan: AppState["implementPlan"] = async () => null) {
+async function shown(features: string[], state: PaneState = PLAN_WAITS, implementPlan: AppState["implementPlan"] = async () => null, ready = true) {
   const store = openStore(sessionWith(), features)
   const implement = jest.fn(implementPlan)
   const onRefine = jest.fn()
@@ -31,7 +32,7 @@ async function shown(features: string[], state: PaneState = PLAN_WAITS, implemen
   told(store, state)
   await render(
     <StoreContext value={store}>
-      <PlanReady sessionId={SESSION} onRefine={onRefine} />
+      <PlanReady sessionId={SESSION} ready={ready} onRefine={onRefine} />
     </StoreContext>
   )
   return { store, implement, onRefine }
@@ -60,6 +61,20 @@ test.each([
   await shown(features, state)
 
   expect(screen.queryByTestId("plan-ready")).toBeNull()
+})
+
+test("a session not ready here shows the choices but takes none", async () => {
+  const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {})
+  const { implement, onRefine } = await shown([IMPLEMENT_PLAN_FEATURE], PLAN_WAITS, undefined, false)
+
+  for (const testID of CHOICES) {
+    expect(screen.getByTestId(testID)).toBeDisabled()
+    await fireEvent.press(screen.getByTestId(testID))
+  }
+
+  expect(implement).not.toHaveBeenCalled()
+  expect(onRefine).not.toHaveBeenCalled()
+  expect(alert).not.toHaveBeenCalled()
 })
 
 test("Implement plan implements it in the same context, holds the choices meanwhile, and tells a warning", async () => {

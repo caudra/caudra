@@ -27,10 +27,11 @@ function PlanChoice({ label, hint, primary, disabled, onPress, testID }: { label
   )
 }
 
-/** Offers what to do with the plan the session finished in Plan, while it waits on nothing else.
- * Refine hides it until the plan stops waiting, and calls `onRefine` to leave the person in the
+/** Offers what to do with the plan the session finished in Plan, while it waits on nothing else,
+ * and takes a choice only while the session is `ready`: writable from here and loaded. Refine
+ * hides it until the plan stops waiting, and calls `onRefine` to leave the person in the
  * message box. */
-export function PlanReady({ sessionId, onRefine }: { sessionId: string; onRefine: () => void }) {
+export function PlanReady({ sessionId, ready, onRefine }: { sessionId: string; ready: boolean; onRefine: () => void }) {
   const waiting = useApp((state) => sessionAttention(state, sessionId) === "plan")
   const offered = useApp((state) => sessionFeatures(state, sessionId).includes(IMPLEMENT_PLAN_FEATURE))
   const implementPlan = useApp((state) => state.implementPlan)
@@ -79,7 +80,7 @@ export function PlanReady({ sessionId, onRefine }: { sessionId: string; onRefine
         </Text>
       </View>
       {choices.map(({ label, hint, choose, testID }, index) => (
-        <PlanChoice key={label} label={label} hint={hint} primary={index === 0} disabled={implementing} onPress={choose} testID={testID} />
+        <PlanChoice key={label} label={label} hint={hint} primary={index === 0} disabled={!ready || implementing} onPress={choose} testID={testID} />
       ))}
     </View>
   )

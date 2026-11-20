@@ -5,7 +5,7 @@ import { Text, TextInput, View } from "react-native"
 import { BTW_TASKS_FEATURE } from "@/acp/controls"
 import { btwCommands, btwLine, sideCommandRefusal } from "@/btw/commands"
 import { btwRunning, BTW_STILL_ANSWERING, EMPTY_THREAD, UNSEEN_QUESTION, type BtwExchange } from "@/btw/reducer"
-import { ANSWERING, ASK, NEW_THREAD, SIDE_DESCRIPTION, SIDE_PLACEHOLDER, SIDE_QUESTION } from "@/btw/words"
+import { aboutTask, ANSWERING, ASK, askedFrom, NEW_THREAD, SIDE_DESCRIPTION, SIDE_PLACEHOLDER, SIDE_QUESTION } from "@/btw/words"
 import { ConversationRunning } from "@/chat/streaming"
 import { deriveRows } from "@/chat/timeline"
 import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
@@ -26,8 +26,8 @@ const Exchange = memo(function Exchange({ exchange, newThread }: { exchange: Btw
     <View className="gap-2">
       {newThread && <Text className="text-center text-xs text-muted-foreground">{NEW_THREAD}</Text>}
       <Text className="max-w-[90%] self-end rounded-lg bg-muted px-3 py-2 text-foreground">{exchange.question ?? UNSEEN_QUESTION}</Text>
-      {exchange.from && <Text className="self-end text-xs text-muted-foreground">Asked from {exchange.from}</Text>}
-      {exchange.taskId && <Text className="self-end text-xs text-muted-foreground">About task {exchange.taskId}</Text>}
+      {exchange.from && <Text className="self-end text-xs text-muted-foreground">{askedFrom(exchange.from)}</Text>}
+      {exchange.taskId && <Text className="self-end text-xs text-muted-foreground">{aboutTask(exchange.taskId)}</Text>}
       <TranscriptContext value={source}>
         <ConversationRunning value={pending}>
           {rows.map((row) => <TimelineItem key={row.key} row={row} />)}

@@ -16,7 +16,7 @@ import {
   TIP_NEXT,
   TIP_PUT_ASIDE,
 } from "@/chat/ask-words"
-import { clipLines, clipText, type Clipped } from "@/chat/budget"
+import { breaksUpTo, clipLines, clipText, type Clipped } from "@/chat/budget"
 import { askingChild } from "@/chat/children/session"
 import { lineDiff, type DiffLine } from "@/chat/diff"
 import { isDeferred, type QuestionAsk } from "@/chat/question"
@@ -28,31 +28,123 @@ export type Answer = (requestId: RequestId, answer: AskAnswer) => void
 export type PermissionAsk = Extract<Ask, { kind: "permission" }>
 
 export const UNTITLED_ASK = "Allow this tool call?"
+export const WORKDIR = "Working directory"
+export const POSSIBLE_WORKDIRS = "Possible working directories"
+export const UNKNOWN_WORKDIR = "Working directory unknown"
+export const FINAL_LINE_BREAK = { added: "Adds a line break at the end.", removed: "Removes the line break at the end." } as const
 const REJECTS: ReadonlySet<PermissionOptionKind> = new Set(["reject_once", "reject_always"])
-const UNSAFE_PREVIEW = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
-const UNSAFE_BLOCK = /[\0-\x08\x0b-\x1f\x7f-\x9f\p{Cf}\p{Zl}\p{Zp}]/u
-const ACCESS = new Set(["read", "list", "write", "execute", "search", "connect"])
-const TARGET_KIND = new Set(["file", "directory", "url", "command", "query"])
+const UNSAFE_PREVIEW = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u
+const UNSAFE_BLOCK = /[\0-\x08\x0b-\x1f\x7f-\x9f\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u
+const BLANK_LINE = /^[\s\u2800]*$/u
+/** About two screens of the sheet's small monospace text. A command longer than this is more
+ * than a person reads whole on a phone, so the computer reviews it. */
+const MAX_SHEET_LINES = 60
+/** Blank lines in a row past which a command could push the rest of it out of view. A script
+ * separates its steps with one or two, never more. */
+const MAX_BLANK_RUN = 3
+const ACCESS_VERBS = new Map([["read", "Read"], ["list", "List"], ["write", "Write"], ["execute", "Run"], ["search", "Search"], ["connect", "Connect to"]])
+const KIND_NOUNS = new Map([["file", "file"], ["directory", "folder"], ["url", "web address"], ["command", "command"], ["query", "query"]])
+const WORKDIR_ATTRIBUTE = "workdir"
+const POSSIBLE_WORKDIRS_ATTRIBUTE = "possible_workdirs"
+/** Attributes the server derives from the command or path the sheet shows, for its own
+ * matching, so they add nothing a person approves. */
+const DERIVED_ATTRIBUTES = new Set(["normalized_command", "confined_read", "opacity", "display_path"])
+/** How `permission_scope_summary` in caudra-acp starts its note, and how
+ * `shell_permission_scope` in caudra-agent frames a shell scope's working directory. */
+const SCOPES_HEADING = "Permission scopes:\n"
+const SCOPE_WORKDIR = " # caudra-workdir["
+const SCOPE_FRAME = " # caudra-frame["
+const FRAME_LENGTH = /^(\d+)\]$/
 
 export function safePreview(value: unknown): boolean {
   if (typeof value === "string") return !UNSAFE_PREVIEW.test(value)
+  if (typeof value === "number") return !Number.isInteger(value) || Number.isSafeInteger(value)
   return !value || typeof value !== "object" || Object.entries(value).every(([key, item]) => safePreview(key) && safePreview(item))
 }
 
-/** One target the call reaches: how and what kind, with its attributes, then
- * the target itself, which a command may spread over lines. */
+/** One target the call reaches: how and what kind, then the target itself,
+ * which a command may spread over lines, and what else a person needs to
+ * know about it, such as where it runs. */
 export interface PermissionTarget {
   heading: string
   target: Clipped<string>
+  lineCount: number
+  details: string[]
 }
 
-function targetOf(value: unknown): PermissionTarget | null {
+/** A scope the server named that no target shows: the scope, and the working
+ * directory a shell scope runs in. */
+export interface PermissionScope {
+  scope: Clipped<string>
+  lineCount: number
+  workdir: string | null
+}
+
+interface ReadTarget {
+  shown: PermissionTarget
+  value: string
+  workdir: string | null
+}
+
+/** How many lines a sheet says a block spans, where it spans more than one. */
+export function linesNote(lineCount: number): string | null {
+  return lineCount > 1 ? `${lineCount} lines` : null
+}
+
+function lineCountOf(clipped: Clipped<string>): number {
+  return clipped.shown.split("\n").length + clipped.hidden
+}
+
+/** The working directories a `possible_workdirs` attribute names, empty where
+ * the server could not tell, or null where it does not read as the server writes it. */
+function possibleWorkdirs(value: string): string[] | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(value)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+  const { kind, symbolic_paths: paths, ...extra } = parsed as Record<string, unknown>
+  if (Object.keys(extra).length > 0) return null
+  if (kind === "unknown") return paths === undefined ? [] : null
+  const named = kind === "known" && Array.isArray(paths) && paths.length > 0 && paths.every((path) => typeof path === "string" && path.trim() !== "" && safePreview(path))
+  return named ? (paths as string[]) : null
+}
+
+/** The lines a target's attributes add to the sheet: its working directory
+ * first, then any it does not derive from what the sheet shows, or null for
+ * one the sheet cannot word. */
+function detailsOf(attributes: Record<string, string>): string[] | null {
+  const workdir = attributes[WORKDIR_ATTRIBUTE]
+  const details = workdir === undefined ? [] : [`${WORKDIR}: ${workdir}`]
+  for (const [key, value] of Object.entries(attributes)) {
+    if (key === WORKDIR_ATTRIBUTE || DERIVED_ATTRIBUTES.has(key)) continue
+    if (key !== POSSIBLE_WORKDIRS_ATTRIBUTE) {
+      details.push(`${key}: ${value}`)
+      continue
+    }
+    const possible = possibleWorkdirs(value)
+    if (possible === null) return null
+    if (possible.length === 0) details.push(UNKNOWN_WORKDIR)
+    else if (possible.length > 1 || possible[0] !== workdir) details.push(`${POSSIBLE_WORKDIRS}: ${possible.join(", ")}`)
+  }
+  return details
+}
+
+function targetOf(value: unknown): ReadTarget | null {
   if (!value || typeof value !== "object") return null
-  const { target, ...row } = value as Record<string, unknown>
-  if (!safePreview(row) || typeof row.access !== "string" || !ACCESS.has(row.access) || typeof row.kind !== "string" || !TARGET_KIND.has(row.kind)) return null
-  if (typeof target !== "string" || !target.trim() || !(row.kind === "command" ? safeBlock(target) : safePreview(target))) return null
-  if (row.attributes != null && (typeof row.attributes !== "object" || Array.isArray(row.attributes) || !Object.values(row.attributes).every((a) => typeof a === "string"))) return null
-  return { heading: `${row.access} ${row.kind}${row.attributes ? ` ${JSON.stringify(row.attributes)}` : ""}`, target: clipText(target, 1) }
+  const { target, access, kind, attributes, ...extra } = value as Record<string, unknown>
+  const verb = typeof access === "string" ? ACCESS_VERBS.get(access) : undefined
+  const noun = typeof kind === "string" ? KIND_NOUNS.get(kind) : undefined
+  if (Object.keys(extra).length > 0 || verb === undefined || noun === undefined) return null
+  if (typeof target !== "string" || !target.trim() || !(kind === "command" ? safeBlock(target) : safePreview(target))) return null
+  if (attributes != null && (typeof attributes !== "object" || Array.isArray(attributes) || !Object.values(attributes).every((a) => typeof a === "string") || !safePreview(attributes))) return null
+  const named = (attributes ?? {}) as Record<string, string>
+  const details = detailsOf(named)
+  if (details === null) return null
+  const clipped = clipText(target, 1)
+  return { shown: { heading: `${verb} ${noun}`, target: clipped, lineCount: lineCountOf(clipped), details }, value: target, workdir: named[WORKDIR_ATTRIBUTE] ?? null }
 }
 
 /** Whether `text` reads as it is in a block that keeps its line breaks and tabs. */
@@ -60,29 +152,60 @@ function safeBlock(text: string): boolean {
   return !UNSAFE_BLOCK.test(text)
 }
 
+/** Whether a sheet shows `text` in full view: few enough lines, and no run of
+ * blank lines long enough to push the rest of it out of sight. */
+function readable(text: string): boolean {
+  if (breaksUpTo(text, MAX_SHEET_LINES) >= MAX_SHEET_LINES) return false
+  let blank = 0
+  for (const line of text.split("\n")) {
+    blank = BLANK_LINE.test(line) ? blank + 1 : 0
+    if (blank > MAX_BLANK_RUN) return false
+  }
+  return true
+}
+
 function uncut(clipped: { hidden: number; uncounted: boolean } | null): boolean {
   return clipped === null || (clipped.hidden === 0 && !clipped.uncounted)
 }
 
 /** What the call would do, in the form a small screen shows best: a shell
- * command with its working directory, or the change a file tool would make. */
+ * command with its working directory, or the change a file tool would make,
+ * with whether it adds or removes the line break at its end, which no line shows. */
 export type PermissionAction =
-  | { kind: "command"; command: Clipped<string>; workdir: string | null }
-  | { kind: "diff"; path: string; wholeFile: boolean; lines: Clipped<DiffLine[]> }
+  | { kind: "command"; command: Clipped<string>; lineCount: number; workdir: string | null }
+  | { kind: "diff"; path: string; wholeFile: boolean; lines: Clipped<DiffLine[]>; lineCount: number; finalLineBreak: keyof typeof FINAL_LINE_BREAK | null }
 
-/** The action `input` names, and the keys of `input` it shows. */
-function actionOf(input: Record<string, unknown>): { action: PermissionAction; shown: string[] } | null {
+function finalLineBreak(oldText: string | null, newText: string): keyof typeof FINAL_LINE_BREAK | null {
+  if (!oldText || !newText || oldText.endsWith("\n") === newText.endsWith("\n")) return null
+  return newText.endsWith("\n") ? "added" : "removed"
+}
+
+/** The action `input` names, the keys of `input` it shows, and whether a sheet shows it in full view. */
+function actionOf(input: Record<string, unknown>): { action: PermissionAction; shown: string[]; readable: boolean } | null {
   const command = commandOf(input)
   const workdir = typeof input.workdir === "string" && safePreview(input.workdir) ? input.workdir : null
   if (command !== null && safeBlock(command) && (input.workdir === undefined || workdir !== null)) {
-    return { action: { kind: "command", command: clipText(command, 1), workdir }, shown: workdir === null ? ["command"] : ["command", "workdir"] }
+    const clipped = clipText(command, 1)
+    return {
+      action: { kind: "command", command: clipped, lineCount: lineCountOf(clipped), workdir },
+      shown: workdir === null ? ["command"] : ["command", "workdir"],
+      readable: readable(command),
+    }
   }
   const diff = inputDiff(input)
   if (diff === null || !safePreview(diff.path) || !safeBlock(diff.newText) || !safeBlock(diff.oldText ?? "")) return null
   const lines = clipLines(lineDiff(diff.oldText ?? "", diff.newText), 1)
   return {
-    action: { kind: "diff", path: diff.path, wholeFile: diff.oldText === null, lines },
+    action: {
+      kind: "diff",
+      path: diff.path,
+      wholeFile: diff.oldText === null,
+      lines,
+      lineCount: lines.shown.length + lines.hidden,
+      finalLineBreak: finalLineBreak(diff.oldText, diff.newText),
+    },
     shown: [typeof input.filePath === "string" ? "filePath" : "path", ...(diff.oldText === null ? ["content"] : ["oldString", "newString"])],
+    readable: true,
   }
 }
 
@@ -93,6 +216,45 @@ function notesOf(content: PermissionAsk["toolCall"]["content"]): string | null {
   return texts.every((text) => text !== null) ? texts.join("\n\n") : null
 }
 
+/** The scopes the server's note lists, where the note is that list and nothing else. */
+function scopeList(notes: string): string[] | null {
+  if (!notes.startsWith(SCOPES_HEADING)) return null
+  const listed = notes.slice(SCOPES_HEADING.length)
+  let scopes: unknown
+  try {
+    scopes = JSON.parse(listed)
+  } catch {
+    return null
+  }
+  return Array.isArray(scopes) && scopes.every((scope) => typeof scope === "string") && JSON.stringify(scopes, null, 2) === listed ? scopes : null
+}
+
+function utf8Length(text: string): number {
+  let bytes = 0
+  for (const char of text) {
+    const code = char.codePointAt(0)!
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4
+  }
+  return bytes
+}
+
+/** The command and working directory of a shell scope, which counts its
+ * working directory in UTF-8 bytes, or the scope itself for any other. */
+function scopeParts(scope: string): { command: string; workdir: string | null } {
+  const frame = scope.lastIndexOf(SCOPE_FRAME)
+  const length = frame === -1 ? null : FRAME_LENGTH.exec(scope.slice(frame + SCOPE_FRAME.length))
+  if (length === null) return { command: scope, workdir: null }
+  const bytes = Number(length[1])
+  const payload = scope.slice(0, frame)
+  const marker = `${SCOPE_WORKDIR}${length[1]}]=`
+  for (let at = payload.lastIndexOf(marker); at !== -1; at = at === 0 ? -1 : payload.lastIndexOf(marker, at - 1)) {
+    const size = utf8Length(payload.slice(at + marker.length))
+    if (size === bytes) return { command: payload.slice(0, at), workdir: payload.slice(at + marker.length) }
+    if (size > bytes) break
+  }
+  return { command: scope, workdir: null }
+}
+
 /** What a sheet that cut a block short says about the rest. */
 export function cutNote(hidden: number, uncounted: boolean): string {
   if (uncounted) return hidden > 0 ? `And more than ${hidden} lines.` : "And more lines."
@@ -100,13 +262,15 @@ export function cutNote(hidden: number, uncounted: boolean): string {
 }
 
 /** Everything a permission sheet without the web's views must show before
- * offering a grant, and whether it shows all of it: what the call does, the
- * rest of its input, the targets it reaches, and the server's notes. */
+ * offering a grant, and whether it shows all of it in full view: what the
+ * call does, the rest of its input, the targets it reaches, and the server's
+ * notes. A note that only lists scopes shows as the scopes no target shows. */
 export function permissionReview({ toolCall, replaced, options }: PermissionAsk) {
   const meta = toolCall._meta?.caudra
   const rows = meta && typeof meta === "object" && "permissionTargets" in meta ? meta.permissionTargets : null
   const read = Array.isArray(rows) ? rows.map(targetOf) : []
-  const targets = read.every((target): target is PermissionTarget => target !== null) ? read : []
+  const reached = read.every((target): target is ReadTarget => target !== null) ? read : []
+  const targets = reached.map(({ shown }) => shown)
   const tool = meta && typeof meta === "object" && "permissionTool" in meta ? meta.permissionTool : null
   const title = typeof tool === "string" && tool.trim() && safePreview(tool) && toolCall.title && safePreview(toolCall.title) ? `${tool}: ${toolCall.title}` : ""
   const raw = toolCall.rawInput
@@ -117,17 +281,28 @@ export function permissionReview({ toolCall, replaced, options }: PermissionAsk)
   const input = rest && restShown && Object.keys(rest).length > 0 ? clipText(JSON.stringify(rest, null, 2), 1) : null
   const action = found?.action ?? null
   const notes = notesOf(toolCall.content)
-  const clippedNotes = notes ? clipText(notes, 1) : null
+  const listed = notes === null ? null : scopeList(notes)
+  const unshown = (listed ?? [])
+    .map(scopeParts)
+    .filter(({ command, workdir }) => !reached.some((target) => target.value === command && target.workdir === workdir))
+  const scopes: PermissionScope[] = unshown.map(({ command, workdir }) => {
+    const scope = clipText(command, 1)
+    return { scope, lineCount: lineCountOf(scope), workdir }
+  })
+  const clippedNotes = notes && listed === null ? clipText(notes, 1) : null
   const complete =
     restShown &&
     (action !== null || input !== null) &&
     notes !== null &&
-    targets.every(({ target }) => uncut(target)) &&
+    reached.every(({ shown, value }) => uncut(shown.target) && readable(value)) &&
+    unshown.every(({ command, workdir }) => safeBlock(command) && readable(command) && (workdir === null || safePreview(workdir))) &&
+    scopes.every(({ scope }) => uncut(scope)) &&
     uncut(input) &&
     uncut(clippedNotes) &&
+    found?.readable !== false &&
     uncut(action?.kind === "command" ? action.command : (action?.lines ?? null))
   const faithful = !replaced && !!title && targets.length > 0 && complete && options.every((o) => safePreview(o.name))
-  return { faithful, title, targets, action, input, notes: clippedNotes }
+  return { faithful, title, targets, action, input, notes: clippedNotes, scopes }
 }
 
 export function rejects(kind: PermissionOptionKind): boolean {

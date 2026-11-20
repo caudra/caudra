@@ -4,7 +4,7 @@ import { toast } from "sonner"
 
 import { BTW_TASKS_FEATURE } from "@/acp/controls"
 import { btwCommands, btwLine, sideCommandRefusal } from "@/btw/commands"
-import { ANSWERING, ASK, NEW_THREAD, SIDE_DESCRIPTION, SIDE_PLACEHOLDER, SIDE_QUESTION } from "@/btw/words"
+import { aboutTask, ANSWERING, ASK, askedFrom, NEW_THREAD, SIDE_DESCRIPTION, SIDE_PLACEHOLDER, SIDE_QUESTION } from "@/btw/words"
 import {
   BTW_STILL_ANSWERING,
   btwRunning,
@@ -55,7 +55,7 @@ function Exchange({ exchange, newThread }: { exchange: BtwExchange; newThread: b
       </p>
       {exchange.from !== undefined && (
         <p className="ml-auto text-xs text-muted-foreground" data-testid="btw-from">
-          Asked from {exchange.from}
+          {askedFrom(exchange.from)}
         </p>
       )}
       {exchange.clarifying && (
@@ -65,7 +65,7 @@ function Exchange({ exchange, newThread }: { exchange: BtwExchange; newThread: b
       )}
       {exchange.taskId !== undefined && (
         <p className="ml-auto text-xs text-muted-foreground" data-testid="btw-task">
-          About task {exchange.taskId}
+          {aboutTask(exchange.taskId)}
         </p>
       )}
       <TranscriptContext value={source}>
