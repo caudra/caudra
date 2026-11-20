@@ -59,7 +59,7 @@ If the secure connection fails after you turn on Connect, allow a few minutes fo
 - **Subagents.** Tap a subagent's row in the chat, or **Open conversation** in **Tasks**, to read its conversation. While it runs, **Send guidance** queues a message for that subagent alone, and **Replace…** stops its turn and starts a new one with your message. The conversation lists guidance that waits and says when the subagent takes it. **Stop subagent** ends it, and **Main** returns to the session.
 - **Composer.** Type `/` for commands or `@` to mention a file or session. Attach a file, choose a photo, or take one with the camera.
 - **Session controls.** A row of buttons above the message box shows the model, effort, Plan or Build, and the permission mode. Each opens a sheet of choices, and a choice applies to the next prompt. While a turn runs, the model or effort sheet stays open after a choice, and **Switch now** moves the running turn to it from its next request, where the session supports it. The **Goal** button sets, replaces, or clears the session's goal and shows its status. The **Autopilot** button turns autopilot on or off. The row shows only the controls the session offers, and a held or closed chat keeps only its usage. Scroll it sideways when it holds more buttons than fit.
-- **Changes, Terminal.** The chat's header opens the files each turn changed, as diffs, and a terminal in the session's directory. A file in a tool card or in **Changes** opens in an editor.
+- **Changes, Terminal.** The chat's header opens the files each turn changed, as diffs, and a [terminal](#terminals) in the session's directory. A file in a tool card or in **Changes** opens in an editor.
 
 ### Review a turn
 
@@ -81,6 +81,20 @@ A session that a TUI on the computer holds open takes no prompts on the phone. A
 The TUI saves the session and closes its tab, and the chat opens on the phone with everything the TUI saved. When the TUI keeps the session, for example because its workbench has unsaved edits, the note shows the reason and the session stays in the TUI. When the server cannot ask the holder, as on Windows or with an older Caudra, the note says so and offers no move. Close the session there, then tap **Open here**. [Move a session to the server](/docs/serve/#take-over-a-session) describes the move in full.
 
 Sessions of a TUI [linked](/docs/serve/#link-a-tui) to the server need no move. The phone opens them through the TUI and steers them there. A session that the server closed to remove its worktree shows **Reopen**, which opens it from where the server moved it.
+
+### Terminals
+
+Open **Terminals** in **Settings** to see the server's shells. If you have linked machines, choose one under **Machine**. Each row shows a shell's directory and whether it still runs. **Open** shows the terminal. **End** removes it, and asks first while the shell still runs. **New shell** starts a shell in a project or worktree directory you choose.
+
+The terminal's header shows the program's title, or its directory when the program sets no title. **End** in the header stops the shell. Pinch to change the text size.
+
+Below the screen, a row of keys adds what a phone keyboard lacks: **Esc**, **Ctrl**, **Alt**, **Tab**, the arrows, **Home**, **End**, **PgUp**, **PgDn**, and **Paste**. **Ctrl** and **Alt** apply to the next key you type. The button at the end of the row shows or hides the keyboard.
+
+Selecting text copies it, and **Paste** types the phone's clipboard into the shell. When a program in the terminal tries to copy text, the app asks first. It asks once for each terminal and keeps your answer until the app quits.
+
+Tapping a web link asks before the app opens it in the browser. A file path opens the file in the app. While the terminal is on screen, a bell or a program's notification shows as a short notice, at most once every 5 seconds.
+
+The shell keeps running when you leave the terminal or put the app in the background. When you come back, the app replays the screen but does not repeat clipboard writes, bells, or notifications.
 
 ### Usage
 
