@@ -50,7 +50,7 @@ test("a held frame shows only once the screen drew down to the low watermark, an
   const [, atLow] = run(belowHigh, [drawn(DRAWN_TO_LOW - FRAME_BYTES)])
 
   expect(held.held).not.toBeNull()
-  expect(kinds(overtaking)).toEqual(["close"])
+  expect(kinds(overtaking)).toEqual(["close", "behind"])
   expect(belowHigh.held).toBeNull()
   expect(belowHigh.cursor).toBe(FRAMES_PAST_HIGH * FRAME_BYTES)
   expect(kinds(atLow)).toEqual(["connect"])

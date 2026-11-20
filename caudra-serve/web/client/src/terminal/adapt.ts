@@ -33,7 +33,9 @@ export type AdaptEvent =
   | { kind: "rtt"; srtt: number; now: number }
   /** The undrawn output crossed the low watermark upward. */
   | { kind: "backlog"; now: number }
-  /** The server closed the socket because the page read too slowly. */
+  /** The socket closed because the page read too slowly: the server
+   * closed it, or the page did once its screen fell past the high
+   * watermark. */
   | { kind: "behind" }
 
 export function startAdapt(setting: ModeSetting): Adapt {

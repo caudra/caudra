@@ -82,6 +82,8 @@ export type FlowEffect =
   | { kind: "reset" }
   /** Stop reading the socket; the ring keeps the output for the reconnect. */
   | { kind: "close" }
+  /** The screen fell so far behind the output that the page closed the socket. */
+  | { kind: "behind" }
   | { kind: "connect" }
   | { kind: "backoff" }
   | { kind: "ended" }
@@ -143,7 +145,7 @@ function output(flow: Flow, body: Uint8Array): [Flow, FlowEffect[]] {
   if (flow.held === null) {
     return [{ ...flow, held: body }, []]
   }
-  return drained({ ...flow, held: null, socket: "drain" }, [{ kind: "close" }])
+  return drained({ ...flow, held: null, socket: "drain" }, [{ kind: "close" }, { kind: "behind" }])
 }
 
 function control(flow: Flow, cursor: number, truncated: boolean): [Flow, FlowEffect[]] {

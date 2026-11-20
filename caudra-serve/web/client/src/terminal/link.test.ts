@@ -1000,3 +1000,19 @@ test("an adaptive link switches to sync once its backlog built past the low wate
   expect(afterOne).toBe(1)
   expect(opened.map((socket) => socket.mode)).toEqual([RAW_MODE, SYNC_MODE])
 })
+
+test.each([
+  ["an adaptive link whose screen fell past the high watermark reconnects in sync", "adaptive", [RAW_MODE, SYNC_MODE]],
+  ["a raw link whose screen fell past the high watermark reconnects raw", "raw", [RAW_MODE, RAW_MODE]],
+] as const)("%s once the screen drew down to the low watermark", async (_, setting, modes) => {
+  const { opened, settled, draw } = rig(undefined, true, undefined, false, setting)
+  await settled()
+  flood(opened[0]!, FRAMES_PAST_HIGH + 2)
+  const whileBehind = opened.length
+
+  await draw(FRAMES_TO_LOW)
+
+  expect(whileBehind).toBe(1)
+  expect(opened[0]!.closed).toBe(true)
+  expect(opened.map((socket) => socket.mode)).toEqual([...modes])
+})

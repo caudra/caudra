@@ -488,6 +488,9 @@ export class TerminalLink {
         socket?.close()
         break
       }
+      case "behind":
+        this.retune({ kind: "behind" })
+        break
       case "connect":
         void this.connect()
         break
