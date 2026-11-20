@@ -9,7 +9,7 @@ import { aboutTask, ANSWERING, ASK, askedFrom, NEW_THREAD, SIDE_DESCRIPTION, SID
 import { ConversationRunning } from "@/chat/streaming"
 import { TranscriptContext, useAsideTranscript, useRows } from "@/chat/transcript"
 import { sessionFeatures, useApp } from "@/store"
-import { BottomSheet, Buttons, SheetButton } from "~/asks/controls"
+import { BottomSheet, Buttons, SheetButton, SheetTitle } from "~/asks/controls"
 import { TimelineItem } from "~/chat/rows"
 import { RowScopeContext } from "~/chat/sheets"
 import { nativeNotifier } from "~/servers/notifier"
@@ -74,8 +74,16 @@ function OpenThread({ sessionId, ready }: { sessionId: string; ready: boolean })
   }
 
   return (
-    <BottomSheet visible onClose={close} testID="btw-sheet">
-      <Text accessibilityRole="header" className="text-base font-semibold text-foreground">{SIDE_QUESTION}</Text>
+    <BottomSheet visible onClose={close} testID="btw-sheet" header={<SheetTitle>{SIDE_QUESTION}</SheetTitle>} footer={<>
+      <TextInput testID="btw-input" multiline value={draft} onChangeText={setDraft} accessibilityLabel={SIDE_QUESTION} placeholder={SIDE_PLACEHOLDER}
+        placeholderTextColorClassName="accent-muted-foreground" className="min-h-11 max-h-40 rounded-md border border-border px-3 py-2 text-base text-foreground" />
+      {running && !!draft.trim() && <Text className="text-sm text-muted-foreground">{BTW_STILL_ANSWERING}</Text>}
+      <Buttons>
+        {newThreads && <SheetButton label={NEW_THREAD} disabled={!canReset} onPress={reset} />}
+        {newThreads && <SheetButton label={FORGET} disabled={!canReset} onPress={() => { reset(); close() }} />}
+        <SheetButton label={ASK} tone="primary" disabled={!ready || running || !draft.trim()} onPress={ask} />
+      </Buttons>
+    </>}>
       <Text className="text-sm text-muted-foreground">{SIDE_DESCRIPTION}</Text>
       <RowScopeContext value={null}>
         {thread.exchanges.map((exchange, index) => {
@@ -85,14 +93,6 @@ function OpenThread({ sessionId, ready }: { sessionId: string; ready: boolean })
             pending={exchange.outcome === "pending"} newThread={newThread} />
         })}
       </RowScopeContext>
-      <TextInput testID="btw-input" multiline value={draft} onChangeText={setDraft} accessibilityLabel={SIDE_QUESTION} placeholder={SIDE_PLACEHOLDER}
-        placeholderTextColorClassName="accent-muted-foreground" className="min-h-11 max-h-40 rounded-md border border-border px-3 py-2 text-base text-foreground" />
-      {running && !!draft.trim() && <Text className="text-sm text-muted-foreground">{BTW_STILL_ANSWERING}</Text>}
-      <Buttons>
-        {newThreads && <SheetButton label={NEW_THREAD} disabled={!canReset} onPress={reset} />}
-        {newThreads && <SheetButton label={FORGET} disabled={!canReset} onPress={() => { reset(); close() }} />}
-        <SheetButton label={ASK} tone="primary" disabled={!ready || running || !draft.trim()} onPress={ask} />
-      </Buttons>
     </BottomSheet>
   )
 }

@@ -154,6 +154,7 @@ export const icons = {
   board: KanbanIcon,
   approve: CheckIcon,
   deny: XIcon,
+  close: XIcon,
   question: MessageCircleQuestionIcon,
   subagent: BotIcon,
   shell: SquareTerminalIcon,

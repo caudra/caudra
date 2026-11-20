@@ -41,7 +41,7 @@ import {
   type TaskList,
 } from "@/orchestration/model"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
-import { BottomSheet, Buttons, ErrorText, OptionRow, SaidLine, SheetButton } from "~/asks/controls"
+import { BottomSheet, Buttons, ErrorText, OptionRow, SaidLine, SheetButton, SheetTitle } from "~/asks/controls"
 import type { ChatSheet } from "~/chat/sheets"
 import { workflowArgs } from "~/chat/workflow-args"
 import { RemoteCommissions } from "~/inbox/remote-commissions"
@@ -336,11 +336,7 @@ export function BackgroundSheet({ sessionId, open, onClose }: { sessionId: strin
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
   return (
-    <BottomSheet testID="background-sheet" visible onClose={onClose}>
-      <View className="flex-row items-center gap-2">
-        <Icon icon={icons.background} size="sm" className="text-muted-foreground" />
-        <Text accessibilityRole="header" className="text-base font-semibold text-foreground">{TASKS_LABEL}</Text>
-      </View>
+    <BottomSheet testID="background-sheet" visible onClose={onClose} header={<SheetTitle icon={icons.background}>{TASKS_LABEL}</SheetTitle>}>
       {features.includes(LIST_FEATURE) && <Tasks sessionId={sessionId} ready={ready} open={open} />}
       <RemoteCommissions sessionId={sessionId} onClose={onClose} />
       {features.includes(WORKFLOW_FEATURE) && <Workflows sessionId={sessionId} ready={ready} />}

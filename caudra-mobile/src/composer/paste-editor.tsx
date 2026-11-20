@@ -4,7 +4,7 @@ import { Text, TextInput } from "react-native"
 import { draftRefusal, EMPTY_DRAFT, type Draft } from "@/composer/draft"
 import { linesLabel, type ChipRange, type Paste } from "@/composer/pastes"
 import { StoreContext } from "@/store"
-import { BottomSheet, Buttons, SheetButton } from "~/asks/controls"
+import { BottomSheet, Buttons, SheetButton, SheetTitle } from "~/asks/controls"
 import { replaceChip, savePaste } from "~/composer/paste-edits"
 import { nativeNotifier } from "~/servers/notifier"
 
@@ -47,20 +47,8 @@ export function PasteEditor({ target: { sessionId, chip }, paste, onClose }: { t
   }
 
   return (
-    <BottomSheet visible onClose={close} testID="paste-editor">
-      <Text className="text-base font-medium text-foreground">{PASTE_TITLE}</Text>
-      <Text className="text-xs text-muted-foreground">{linesLabel(text)}</Text>
-      <TextInput
-        testID="paste-text"
-        accessibilityLabel={PASTE_TITLE}
-        multiline
-        autoCorrect={false}
-        autoCapitalize="none"
-        value={text}
-        onChangeText={setText}
-        className={`min-h-40 rounded-md border border-border px-3 py-2 font-mono text-sm text-foreground ${MAX_EDITOR_HEIGHT_CLASS}`}
-      />
-      {discarding ? (
+    <BottomSheet visible onClose={close} testID="paste-editor" header={<SheetTitle>{PASTE_TITLE}</SheetTitle>}
+      footer={discarding ? (
         <>
           <Text accessibilityRole="alert" className="text-sm text-foreground">{DISCARD_QUESTION}</Text>
           <Buttons>
@@ -75,7 +63,18 @@ export function PasteEditor({ target: { sessionId, chip }, paste, onClose }: { t
           <SheetButton testID="paste-insert" label={INSERT_LABEL} onPress={() => apply((draft) => replaceChip(draft, chip, text))} />
           <SheetButton testID="paste-remove" label={REMOVE_LABEL} tone="destructive" onPress={() => apply((draft) => replaceChip(draft, chip, ""))} />
         </Buttons>
-      )}
+      )}>
+      <Text className="text-xs text-muted-foreground">{linesLabel(text)}</Text>
+      <TextInput
+        testID="paste-text"
+        accessibilityLabel={PASTE_TITLE}
+        multiline
+        autoCorrect={false}
+        autoCapitalize="none"
+        value={text}
+        onChangeText={setText}
+        className={`min-h-40 rounded-md border border-border px-3 py-2 font-mono text-sm text-foreground ${MAX_EDITOR_HEIGHT_CLASS}`}
+      />
     </BottomSheet>
   )
 }

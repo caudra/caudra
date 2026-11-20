@@ -1,7 +1,7 @@
 import { Text, View } from "react-native"
 
 import { panelTitle, TODO_STATUS_LABELS, type Todo, type TodoStatus } from "@/chat/todos/model"
-import { BottomSheet } from "~/asks/controls"
+import { BottomSheet, SheetTitle } from "~/asks/controls"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
 
@@ -15,8 +15,7 @@ const TEXT_CLASSES: Record<TodoStatus, string> = {
 /** The todo list of the session, or of its child `task`, each step beside its status. */
 export function TodoSheet({ items, task, onClose }: { items: readonly Todo[]; task: string | null; onClose: () => void }) {
   return (
-    <BottomSheet testID="todo-sheet" visible onClose={onClose}>
-      <Text accessibilityRole="header" className="text-base font-semibold text-foreground">{panelTitle(items, task)}</Text>
+    <BottomSheet testID="todo-sheet" visible onClose={onClose} header={<SheetTitle>{panelTitle(items, task)}</SheetTitle>}>
       <View testID="todo-list" className="gap-2">
         {items.map((todo, index) => (
           <View key={index} accessible accessibilityLabel={`${TODO_STATUS_LABELS[todo.status]}: ${todo.content}`} className="flex-row items-start gap-2">

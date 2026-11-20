@@ -1,11 +1,10 @@
 import { useContext, useEffect, useReducer } from "react"
-import { Text, View } from "react-native"
+import { Text } from "react-native"
 
 import { useControl } from "@/headless/use-control"
 import { deviceTimeZone, MUTE, NO_SETTING, SESSION_MUTED, SESSION_SNOOZED, SESSION_UNMUTED, silenceLabel, silenced, snoozePresets, UNMUTE, type SessionNotifications } from "@/push/policy"
 import { StoreContext, useApp, type NotificationsProblem } from "@/store"
-import { BottomSheet, Buttons, SaidLine, SheetButton } from "~/asks/controls"
-import { Icon } from "~/ui/icon"
+import { BottomSheet, Buttons, SaidLine, SheetButton, SheetTitle } from "~/asks/controls"
 import { icons } from "~/ui/icons"
 
 export const SESSION_NOTIFICATIONS = "Notifications"
@@ -65,22 +64,20 @@ export function SessionNotificationsSheet({ sessionId, onClose }: { sessionId: s
     })
 
   return (
-    <BottomSheet testID="notifications-sheet" visible onClose={onClose}>
-      <View className="flex-row items-center gap-2">
-        <Icon icon={off ? icons.mute : icons.notifications} size="sm" className="text-muted-foreground" />
-        <Text accessibilityRole="header" className="text-base font-semibold text-foreground">{SESSION_NOTIFICATIONS}</Text>
-      </View>
+    <BottomSheet testID="notifications-sheet" visible onClose={onClose} header={<SheetTitle icon={off ? icons.mute : icons.notifications}>{SESSION_NOTIFICATIONS}</SheetTitle>}
+      footer={(known || problem === "failed") && <Buttons>
+        {known && !setting?.muted && <SheetButton testID="notifications-mute" icon={icons.mute} label={MUTE} disabled={pending} onPress={() => keep({ muted: true, snoozedUntil: null }, SESSION_MUTED)} />}
+        {known && off && <SheetButton testID="notifications-unmute" icon={icons.notifications} label={UNMUTE} tone="primary" disabled={pending} onPress={() => keep(NO_SETTING, SESSION_UNMUTED)} />}
+        {problem === "failed" && <SheetButton testID="notifications-retry" label={TRY_AGAIN} onPress={refresh} />}
+      </Buttons>}>
       <Text testID="notifications-state" className="text-sm text-foreground">{known ? (shown ?? ALERTS_ON) : settingsUnknown(problem)}</Text>
       {known && (
         <Buttons>
           {snoozePresets(new Date()).map(({ label, until }) => (
             <SheetButton key={label} icon={icons.snooze} label={label} disabled={pending} onPress={() => keep({ muted: false, snoozedUntil: until }, SESSION_SNOOZED)} />
           ))}
-          {!setting?.muted && <SheetButton testID="notifications-mute" icon={icons.mute} label={MUTE} disabled={pending} onPress={() => keep({ muted: true, snoozedUntil: null }, SESSION_MUTED)} />}
-          {off && <SheetButton testID="notifications-unmute" icon={icons.notifications} label={UNMUTE} tone="primary" disabled={pending} onPress={() => keep(NO_SETTING, SESSION_UNMUTED)} />}
         </Buttons>
       )}
-      {problem === "failed" && <SheetButton testID="notifications-retry" label={TRY_AGAIN} onPress={refresh} />}
       <Text className="text-xs text-muted-foreground">{STILL_LISTED}</Text>
       <SaidLine said={said} />
     </BottomSheet>
