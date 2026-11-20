@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import tailwindcss from "@tailwindcss/vite"
-import react from "@vitejs/plugin-react"
+import babel from "@rolldown/plugin-babel"
+import react, { reactCompilerPreset } from "@vitejs/plugin-react"
 import { build, defineConfig, type Plugin } from "vite"
 
 const DEBUG_SERVER = "http://127.0.0.1:22838"
@@ -94,7 +95,7 @@ function workspaceVersion(): string {
 
 export default defineConfig({
   define: { __CAUDRA_VERSION__: JSON.stringify(workspaceVersion()) },
-  plugins: [react(), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(),
+  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(),
     standalone("CaudraDomFrame", "src/browser/dom-frame/replayer.ts", "dom-frame/replayer.js"),
     standalone("CaudraNotifications", "src/push/sw.ts", "sw.js"), {
     name: "root-service-worker",

@@ -72,7 +72,7 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
   const step = (target: string | null | undefined) => target ? () => replace(id, { ...tab, id: target }) : undefined
   const newer = step(neighbours?.newer)
   const older = step(neighbours?.older)
-  const pager = useSwipePager({ previous: !!newer, next: !!older, onTurn: to => (to === "previous" ? newer : older)?.() })
+  const { surface, track, peeking } = useSwipePager({ previous: !!newer, next: !!older, onTurn: to => (to === "previous" ? newer : older)?.() })
   const onKey = useEffectEvent((event: KeyboardEvent) => {
     if (event.target !== document.body && !(event.target instanceof Node && scroller?.contains(event.target))) return
     dispatchKey(event, [
@@ -92,8 +92,8 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
   if (detail?.kind !== "ready") return detail?.kind === "error" ? <p role="alert" className="wb-error">{detail.error}</p> : <p className="wb-empty">Loading commit…</p>
   const commands = fileCommands(openInTab, worktreeRef, { key: commit, revision: detail.value.id }, present)
   const toggle = (path: string) => setClosed(previous => toggled(previous, path))
-  return <div {...pager.surface} data-testid="commit-pager" className="relative flex min-h-0 min-w-0 flex-1 touch-pan-y touch-pinch-zoom overflow-hidden">
-    <div ref={pager.track} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+  return <div {...surface} data-testid="commit-pager" className="relative flex min-h-0 min-w-0 flex-1 touch-pan-y touch-pinch-zoom overflow-hidden">
+    <div ref={track} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <div ref={setScroller} className="min-h-0 flex-1 touch-pan-y touch-pinch-zoom overflow-auto overscroll-contain">
         <CommitHeader detail={detail.value} client={client} sessions={commitSessions(detail.value.refs, branchSessions)} newer={newer} older={older} openParent={parent => openInTab.commit(worktreeRef, parent)} showInGraph={() => openInTab.graph(worktreeRef, detail.value.id)}
           cards={<CommitCards client={client} tree={worktree} commit={detail.value.id} />} />
@@ -103,8 +103,8 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
         {files.length === 0 && <p className="wb-empty">No files changed.</p>}
         {detail.value.truncated && <p role="note" className="px-3 py-2 text-xs text-muted-foreground">{shownNote(detail.value)}</p>}
       </div>
-      {pager.peeking && neighbours?.newer && <CommitPeek client={client} id={neighbours.newer} className="right-full border-r" />}
-      {pager.peeking && neighbours?.older && <CommitPeek client={client} id={neighbours.older} className="left-full border-l" />}
+      {peeking && neighbours?.newer && <CommitPeek client={client} id={neighbours.newer} className="right-full border-r" />}
+      {peeking && neighbours?.older && <CommitPeek client={client} id={neighbours.older} className="left-full border-l" />}
     </div>
   </div>
 }

@@ -66,8 +66,6 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
   const working = useWorking(board)
   const phone = usePhoneLayout()
   const { setPanel } = usePanel()
-  const showPanel = useRef(setPanel)
-  useEffect(() => { showPanel.current = setPanel })
   const [filter, setFilter] = useState<BoardFilter>(NO_FILTER)
   const [opened, setOpened] = useState<string | null>(null)
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
@@ -88,7 +86,7 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
       startSession: card => {
         setOpened(null)
         launchFromCard({ worktree: worktreeRefOf(worktree), card: card.id }, worktree.root, launchDraft([card], board.lanes))
-        if (phone) showPanel.current("chat")
+        if (phone) setPanel("chat")
       },
       copyCard: card => copy(cardMarkdown(card, board.lanes), COPIED_CARD, true, COPY_SOURCE),
       moveCard: (card, lane, place) => void change(() => api.moveCard(card, lane, place), movedCard(board, card, lane, place)),
@@ -110,7 +108,7 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
         run: async () => { apply(await api.deleteLane(lane.id)) },
       }),
     }
-  }, [board, api, apply, change, launchFromCard, phone, worktree])
+  }, [board, api, apply, change, launchFromCard, phone, setPanel, worktree])
   const shownCards = useMemo(() => new Map(board?.lanes.map(lane => [lane.id, board.cards.filter(item => item.lane === lane.id && shows(filter, item, working))])), [board, filter, working])
   const startDrag = useCallback((event: DragEvent, item: Dragged) => {
     dragged.current = item
