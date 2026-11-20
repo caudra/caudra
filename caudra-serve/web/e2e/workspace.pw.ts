@@ -2,10 +2,11 @@ import { test, expect } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { readFile, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 
 import { SIDEBAR_RAIL_PX } from "../src/lib/layout"
 import { TAB_SWITCHER } from "../src/lib/menu-labels"
+import { notARepository } from "../client/src/workbench/model"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 import { appAction } from "./menus"
 import { chooseTheme, hideSidebarSheet, openSettings } from "./settings"
@@ -75,16 +76,14 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
     await expect(page.getByRole("dialog", { name: "Sidebar" })).toBeVisible()
     await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, "phone-sidebar.png"), animations: "disabled" })
     await page.keyboard.press("Escape")
-    await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Files", exact: true }).click()
   } else {
     await page.getByRole("button", { name: "Open right panel" }).click()
   }
   const tabs = page.getByRole("navigation", { name: phone ? "Workspace" : "Right panel", exact: true })
-  for (const label of ["Files", "Changes"]) {
-    await tabs.getByRole("button", { name: label, exact: true }).click()
-    await expect(page.getByTestId("workbench-unavailable")).toContainText("This session runs outside a Git worktree")
-    await expect(page.getByTestId("workbench-unavailable").getByTestId("worktree-choice")).toBeVisible()
-  }
+  await tabs.getByRole("button", { name: "Files", exact: true }).click()
+  await expect(page.getByTestId("workbench-files").getByRole("treeitem", { name: "fixture.txt", exact: true })).toBeVisible()
+  await tabs.getByRole("button", { name: "Changes", exact: true }).click()
+  await expect(page.getByTestId("changes-outside-git")).toHaveText(notARepository(basename(runtime.project)))
   if (phone) {
     await expect(tabs.getByRole("button", { name: "Changes", exact: true })).toHaveAttribute("aria-current", "page")
     await expect(page.getByRole("heading", { name: "Changes", exact: true }), "the bottom bar names the panel, so it needs no heading").toHaveCount(0)

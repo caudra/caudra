@@ -388,9 +388,10 @@ test("a JSON tree copies its value on plain HTTP", async ({ page }, info) => {
   if (await toggle.getAttribute("aria-expanded") === "false") await toggle.click()
   await row.getByTestId("json-tree").getByRole("button", { name: "Copy", exact: true }).click()
   await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Value copied" })).toBeVisible()
-  const prompt = page.getByTestId("prompt")
-  await prompt.press("ControlOrMeta+V")
-  await expect(prompt).toHaveValue(JSON.stringify(fixture("mcp").output.Mcp.structured, null, 2))
+  await page.setContent("<textarea></textarea>")
+  const pasted = page.getByRole("textbox")
+  await pasted.press("ControlOrMeta+V")
+  await expect(pasted).toHaveValue(JSON.stringify(fixture("mcp").output.Mcp.structured, null, 2))
 })
 
 /** Rows under other rows draw no box, open from the keyboard, and stay a finger's size under a finger. */
@@ -575,25 +576,27 @@ test("a file being written keeps its end in view until the reader scrolls back, 
   await page.getByTestId("stop").click()
 })
 
-/** Selects the conversation from the first text node holding `from` to the end of the one holding
- * `to`, presses the copy keys, and returns what the copy event carried once the page filled it. */
-async function copied(page: Page, from: { text: string; at?: number }, to: { text: string; at?: number }) {
+type CopyPoint = { row: string; text: string; at?: number }
+
+/** Selects between two points in the fixture replies and reads the resulting copy event. */
+async function copied(page: Page, from: CopyPoint, to: CopyPoint) {
   await page.evaluate(({ from, to }) => {
     ;(document.activeElement as HTMLElement | null)?.blur()
-    const point = (text: string, at: number | undefined, end: boolean): [Node, number] => {
-      const walker = document.createTreeWalker(document.querySelector('[data-testid="message-list"]')!, NodeFilter.SHOW_TEXT)
+    const point = ({ row, text, at }: CopyPoint, end: boolean): [Node, number] => {
+      const walker = document.createTreeWalker(document.querySelector(`[data-row-key="agent:${row}"]`)!, NodeFilter.SHOW_TEXT)
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
         const index = node.textContent!.indexOf(text)
         if (index >= 0) return [node, index + (at ?? (end ? text.length : 0))]
       }
-      throw new Error(`No text node holds ${text}`)
+      throw new Error(`No text node in ${row} holds ${text}`)
     }
     const range = document.createRange()
-    range.setStart(...point(from.text, from.at, false))
-    range.setEnd(...point(to.text, to.at, true))
+    range.setStart(...point(from, false))
+    range.setEnd(...point(to, true))
     document.getSelection()!.removeAllRanges()
     document.getSelection()!.addRange(range)
     const seen = window as unknown as { copiedEvent?: { text: string; prevented: boolean } }
+    delete seen.copiedEvent
     document.addEventListener("copy", (event) => {
       seen.copiedEvent = { text: event.clipboardData!.getData("text/plain"), prevented: event.defaultPrevented }
     }, { once: true })
@@ -608,9 +611,11 @@ test("copying the conversation gives its Markdown, a section a row across rows",
   await reply(page, "copy-second", COPY_SECOND)
   await expect(page.locator('[data-row-key="agent:copy-second"]')).toContainText("ls -la")
 
-  expect(await copied(page, { text: "Read " }, { text: " first." })).toEqual({ text: COPY_FIRST, prevented: true })
-  expect(await copied(page, { text: "carefully" }, { text: " first.", at: 4 })).toEqual({ text: "**carefully** fir", prevented: true })
-  expect(await copied(page, { text: "Read " }, { text: "then." })).toEqual({ text: `## Assistant\n\n${COPY_FIRST}\n\n---\n\n## Assistant\n\n${COPY_SECOND}`, prevented: true })
-  expect(await copied(page, { text: "-la" }, { text: "-la" })).toMatchObject({ prevented: false })
+  const first = (text: string, at?: number) => ({ row: "copy-first", text, at })
+  const second = (text: string) => ({ row: "copy-second", text })
+  expect(await copied(page, first("Read "), first(" first."))).toEqual({ text: COPY_FIRST, prevented: true })
+  expect(await copied(page, first("carefully"), first(" first.", 4))).toEqual({ text: "**carefully** fir", prevented: true })
+  expect(await copied(page, first("Read "), second("then."))).toEqual({ text: `## Assistant\n\n${COPY_FIRST}\n\n---\n\n## Assistant\n\n${COPY_SECOND}`, prevented: true })
+  expect(await copied(page, second("-la"), second("-la"))).toMatchObject({ prevented: false })
   await page.getByTestId("stop").click()
 })
