@@ -13,7 +13,7 @@ use arc_swap::ArcSwap;
 use caudra_providers::WorkflowEventOrigin;
 use caudra_workflow::{RunStatus, WorkflowError, WorkflowRequest, WorkflowResponse, WorkflowState};
 use caudra_workspace::WorkspaceSession;
-use futures_lite::future::Boxed;
+use futures_lite::future::{self, Boxed};
 use workcell_js_runtime::PhaseSink;
 
 const INVALID_RECEIPT_RESPONSE: &str = "invalid workflow receipt response";
@@ -84,6 +84,8 @@ impl Drop for WorkflowTransition {
 #[derive(Clone)]
 pub struct WorkflowHandle {
     requests: RequestSender,
+    /// Disconnects once the runtime's task is gone, which leaves its queued requests unanswered.
+    runtime_alive: flume::Receiver<()>,
     published: Published,
     pub(super) background: Arc<OnceLock<BackgroundTasks>>,
     pub(super) health: Arc<ArcSwap<RuntimeHealth>>,
@@ -91,9 +93,14 @@ pub struct WorkflowHandle {
 }
 
 impl WorkflowHandle {
-    pub(super) fn new(requests: RequestSender, published: Published) -> Self {
+    pub(super) fn new(
+        requests: RequestSender,
+        runtime_alive: flume::Receiver<()>,
+        published: Published,
+    ) -> Self {
         Self {
             requests,
+            runtime_alive,
             published,
             background: Arc::new(OnceLock::new()),
             health: Arc::new(ArcSwap::from_pointee(RuntimeHealth::Current)),
@@ -107,7 +114,9 @@ impl WorkflowHandle {
         answer: impl Fn(WorkflowRequest) -> Result<WorkflowResponse, WorkflowError> + Send + 'static,
     ) -> Self {
         let (requests, inbox) = flume::unbounded::<(RuntimeRequest, Reply)>();
+        let (alive, runtime_alive) = flume::bounded(0);
         smol::spawn(async move {
+            let _alive = alive;
             while let Ok((request, reply)) = inbox.recv_async().await {
                 let result = match request {
                     RuntimeRequest::Workflow(request, ..) => answer(request),
@@ -117,7 +126,11 @@ impl WorkflowHandle {
             }
         })
         .detach();
-        Self::new(requests, Published::new(WorkflowState::default()))
+        Self::new(
+            requests,
+            runtime_alive,
+            Published::new(WorkflowState::default()),
+        )
     }
 
     /// A handle whose runtime died without closing, so it answers every request
@@ -125,7 +138,12 @@ impl WorkflowHandle {
     #[cfg(test)]
     pub(crate) fn disconnected() -> Self {
         let (requests, _) = flume::unbounded::<(RuntimeRequest, Reply)>();
-        Self::new(requests, Published::new(WorkflowState::default()))
+        let (_, runtime_alive) = flume::bounded(0);
+        Self::new(
+            requests,
+            runtime_alive,
+            Published::new(WorkflowState::default()),
+        )
     }
 
     /// `Unavailable` once the runtime has shut down or died.
@@ -206,10 +224,14 @@ impl WorkflowHandle {
             .send_async((request, reply))
             .await
             .map_err(|_| WorkflowError::Unavailable)?;
-        answer
-            .recv_async()
+        let answered = async { answer.recv_async().await.ok() };
+        let abandoned = async {
+            let _ = self.runtime_alive.recv_async().await;
+            answer.try_recv().ok()
+        };
+        future::or(answered, abandoned)
             .await
-            .map_err(|_| WorkflowError::Unavailable)?
+            .ok_or(WorkflowError::Unavailable)?
     }
 
     /// Whether the runtime shut down, which interrupted every run it still had.
@@ -290,7 +312,12 @@ mod tests {
     #[test]
     fn read_only_health_distinguishes_closed_and_disconnected() {
         let (requests, received) = flume::unbounded();
-        let handle = WorkflowHandle::new(requests, Published::new(WorkflowState::default()));
+        let (_alive, runtime_alive) = flume::bounded(0);
+        let handle = WorkflowHandle::new(
+            requests,
+            runtime_alive,
+            Published::new(WorkflowState::default()),
+        );
         assert_eq!(handle.reminder_snapshot().health, RuntimeHealth::Current);
         handle.health.store(Arc::new(RuntimeHealth::Stopping));
         assert_eq!(handle.reminder_snapshot().health, RuntimeHealth::Stopping);
@@ -308,7 +335,12 @@ mod tests {
     fn cancelling_suspend_releases_only_its_own_reservation() {
         smol::block_on(async {
             let (requests, received) = flume::unbounded();
-            let handle = WorkflowHandle::new(requests, Published::new(WorkflowState::default()));
+            let (_alive, runtime_alive) = flume::bounded(0);
+            let handle = WorkflowHandle::new(
+                requests,
+                runtime_alive,
+                Published::new(WorkflowState::default()),
+            );
             let mut suspend = Box::pin(handle.suspend());
             assert!(
                 futures_lite::future::poll_once(&mut suspend)
