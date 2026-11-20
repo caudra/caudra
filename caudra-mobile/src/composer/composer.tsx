@@ -71,6 +71,10 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
   const selected = useRef<TextRange>(undefined)
   const lost = useRef("")
   const draft = useApp((state) => state.drafts[session.id] ?? EMPTY_DRAFT)
+  /** The rendered draft a tap already sent or opened as a side question. A second tap before the
+   * screen catches up finds it here and does nothing, rather than sending the prompt again, or the
+   * attachments a side question left behind. */
+  const actedOn = useRef<typeof draft | null>(null)
   const editedPaste = editing?.sessionId === session.id && holdsChip(draft, editing.chip) ? draft.pastes?.find((paste) => paste.id === editing.chip.id) : undefined
   const setDraft = useApp((state) => state.setDraft)
   const submitDraft = useApp((state) => state.submitDraft)
@@ -94,6 +98,7 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
       state.setBtwOpen(session.id)
       return nativeNotifier.error(BTW_STILL_ANSWERING)
     }
+    actedOn.current = draft
     setDraft(session.id, { ...draft, text: "", pastes: [] })
     setCursor(null)
     setSelection(undefined)
@@ -128,16 +133,13 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
     }
   }
 
-  /** Sends the draft the store holds now, not the one this render shows: a
-   * second tap that arrives before the screen catches up with a send finds
-   * it empty, where the rendered one would send the prompt again. */
   function send(action: SendAction) {
-    const current = store.getState().drafts[session.id] ?? EMPTY_DRAFT
-    if (!hasPrompt(current)) return
+    if (!hasPrompt(draft) || actedOn.current === draft) return
     if (aside) return ready && openAside(aside)
-    const refusal = sendRefusal(store.getState(), session.id, current)
+    const refusal = sendRefusal(store.getState(), session.id, draft)
     if (refusal) return nativeNotifier.error(refusal)
-    if (!submitDraft(session.id, current, SEND_DELIVERY[action])) nativeNotifier.error(store.getState().outboxError ?? unsentText(running, current.text))
+    if (submitDraft(session.id, draft, SEND_DELIVERY[action])) actedOn.current = draft
+    else nativeNotifier.error(store.getState().outboxError ?? unsentText(running, draft.text))
   }
 
   return (

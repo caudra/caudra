@@ -14,6 +14,7 @@ import {
 } from "@/acp/controls"
 import { Composer } from "#web/composer/composer"
 import { BTW_ASK } from "@/acp/btw"
+import { textAttachment } from "@/composer/draft"
 import { EDIT_GONE, EDIT_SEND } from "@/composer/lanes"
 import { StoreContext, type AppStore } from "@/store"
 import { listing, opened, REVISION, SESSION, until, type OwnerAgent } from "#web/test/owner-agent"
@@ -22,6 +23,9 @@ const PROMPT = "session/prompt"
 const QUEUE_EDIT = "_caudra/queue/edit"
 const QUEUE_COMMAND = "/queue"
 const QUEUED_TEXT = "then rename baz"
+const CATCH_UP = "/catchup tool output"
+const ATTACHED = "attached notes"
+const STASHED = "half-written note"
 const TAKEN_OVER_ID = 9
 const roots: Root[] = []
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -93,9 +97,13 @@ test("Ctrl+Shift+Enter with no run going sends the prompt in a session without l
   expect(agent.requests(PROMPT)).toHaveLength(1)
 })
 
-test("a second Enter before the page redraws after a send sends nothing more", async () => {
-  const [container, agent, store] = await composer([CANCEL_FEATURE])
-  type(store, QUEUED_TEXT)
+test.each([
+  ["a prompt", QUEUED_TEXT, 1, 0],
+  ["a side question with an attachment", CATCH_UP, 0, 1],
+])("a second Enter before the page redraws after %s sends nothing more", async (_, text, prompts, asides) => {
+  const [container, agent, store] = await composer([CANCEL_FEATURE, BTW_CATCHUP_FEATURE])
+  agent.answers[BTW_ASK] = { asideId: "aside", runId: 1 }
+  act(() => store.getState().setDraft(SESSION, { text, attachments: [textAttachment(ATTACHED)] }))
   const input = container.querySelector("textarea")!
 
   const press = () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
@@ -103,11 +111,10 @@ test("a second Enter before the page redraws after a send sends nothing more", a
     press()
     press()
   })
-  await until(() => agent.requests(PROMPT).length === 1)
+  await until(() => agent.requests(PROMPT).length + agent.requests(BTW_ASK).length > 0)
   await act(async () => undefined)
 
-  expect(agent.requests(PROMPT)).toHaveLength(1)
-  expect(store.getState().drafts[SESSION]?.text ?? "").toBe("")
+  expect([agent.requests(PROMPT).length, agent.requests(BTW_ASK).length]).toEqual([prompts, asides])
 })
 
 test("after /queue, a queue that empties and fills again leaves the message box focused", async () => {
@@ -139,4 +146,23 @@ test("an edit whose prompt moved on to replace the run says so, and Save becomes
 
   expect(shown).toEqual([EDIT_GONE, EDIT_SEND])
   expect(agent.requests(QUEUE_EDIT)).toEqual([])
+})
+
+test("a second press on Send for an edit whose prompt moved on leaves the draft it brought back unsent", async () => {
+  const [container, agent, store] = await composer([QUEUE_LANES_FEATURE], listingOf(REVISION, [entry(1)]))
+  agent.answers[QUEUE_GET] = { prompt: [{ type: "text", text: QUEUED_TEXT }] }
+  type(store, STASHED)
+  await act(() => store.getState().editQueued(SESSION, 1))
+  await changed(agent, listingOf(REVISION + 1, [{ ...entry(1, "interrupt"), id: TAKEN_OVER_ID }]))
+  const save = container.querySelector<HTMLButtonElement>('[data-testid="queue-edit-save"]')!
+
+  act(() => {
+    save.click()
+    save.click()
+  })
+  await until(() => agent.requests(PROMPT).length === 1)
+  await act(async () => undefined)
+
+  expect(agent.requests(PROMPT)).toHaveLength(1)
+  expect(store.getState().drafts[SESSION]?.text).toBe(STASHED)
 })

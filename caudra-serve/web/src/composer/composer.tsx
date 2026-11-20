@@ -300,41 +300,46 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     }
   }
 
-  /** Sends the draft the store holds now, not the one this render shows: a second press that
-   * arrives before the page redraws after a send finds it empty, where the rendered one would send
-   * the prompt again. */
+  /** The rendered draft a press already sent or acted on. A second press before the page redraws
+   * finds it here and does nothing, rather than sending the prompt again, or the draft a send
+   * brought back or left behind. */
+  const actedOn = useRef<typeof draft | null>(null)
+
   function submit(action: SendAction = "next") {
-    if (!sendable || reading > 0) return
+    if (!sendable || reading > 0 || actedOn.current === draft) return
     if (queueEdit && !editGone) {
       if (ready) void save()
       return
     }
-    const sent = current()
-    if (ready && sent.text.trim() === QUEUE_COMMAND) {
-      if (tray.current?.focus()) setDraft(session.id, { ...sent, text: "" })
-      else toast(NOTHING_QUEUED)
+    if (ready && draft.text.trim() === QUEUE_COMMAND) {
+      if (tray.current?.focus()) {
+        actedOn.current = draft
+        setDraft(session.id, { ...draft, text: "" })
+      } else toast(NOTHING_QUEUED)
       return
     }
     if (action === "replace" && !lanes && defers) return
-    const aside = ready ? sidePrompt(sideFeatures, expandedText(sent).text) : null
+    const aside = ready ? sidePrompt(sideFeatures, expandedText(draft).text) : null
     if (aside) {
-      setDraft(session.id, { ...sent, text: "" })
+      actedOn.current = draft
+      setDraft(session.id, { ...draft, text: "" })
       setCursor(0)
       openSidePrompt({ setBtwOpen, askBtw }, session.id, aside)
       return
     }
-    const refusal = sendRefusal(store.getState(), session.id, sent)
+    const refusal = sendRefusal(store.getState(), session.id, draft)
     if (refusal) {
       toast.error(refusal)
       return
     }
-    if (submitDraft(session.id, sent, SEND_DELIVERY[action])) {
+    if (submitDraft(session.id, draft, SEND_DELIVERY[action])) {
+      actedOn.current = draft
       if (queueEdit) cancelQueueEdit(session.id)
       setDismissed(true)
       setHistoryIndex(-1)
       setCursor(0)
       moveKeyboardTo(input.current)
-    } else if (hasPrompt(sent)) toast.error(unsentText(running, sent.text))
+    } else if (hasPrompt(draft)) toast.error(unsentText(running, draft.text))
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
