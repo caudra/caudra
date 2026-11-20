@@ -670,22 +670,11 @@ test("input the server did not acknowledge goes again on the next socket, which 
   expect(inputsOn(next)).toEqual([MORE])
 })
 
-test("input returns its number, and an echo ack reaches the screen once the output before it drew", async () => {
-  const draws: (() => void)[] = []
-  const echoed: number[] = []
-  const { link, opened, settled } = rig(undefined, false, { write: (_, drawn) => draws.push(drawn), echoed: (seq) => echoed.push(seq) })
+test("input returns its number", async () => {
+  const { link, settled } = rig()
   await settled()
-  opened[0]!.events.frame(control(REPLAY_ALL, false))
 
-  const numbers = [link.input(TYPED), link.input(MORE)]
-  opened[0]!.events.frame(output(TYPED))
-  opened[0]!.events.frame(notice({ echoAck: FIRST_INPUT }))
-  const beforeDrawn = [...echoed]
-  for (const drawn of draws) drawn()
-
-  expect(numbers).toEqual([FIRST_INPUT, FIRST_INPUT + 1])
-  expect(beforeDrawn).toEqual([])
-  expect(echoed).toEqual([FIRST_INPUT])
+  expect([link.input(TYPED), link.input(MORE)]).toEqual([FIRST_INPUT, FIRST_INPUT + 1])
 })
 
 /** A screen that takes marks, logging its output and marks in the order the link handed them. */
@@ -696,7 +685,6 @@ function markingScreen() {
       handed.push(decoder.decode(bytes))
       drawn()
     },
-    echoed: () => handed.push("echoed outside the output"),
     mark: (mark, drawn) => {
       handed.push(mark)
       drawn()
@@ -913,21 +901,16 @@ test.each([
   expect(shown).toEqual([])
 })
 
-test("an echo ack on a sync socket reaches the screen once the frame before it drew", async () => {
-  const draws: (() => void)[] = []
-  const echoed: number[] = []
-  const screen = { write: (_: Uint8Array, drawn: () => void) => draws.push(drawn), echoed: (seq: number) => echoed.push(seq) }
+test("an echo ack on a sync socket reaches the screen as a mark after the frame before it", async () => {
+  const { screen, handed } = markingScreen()
   const { link, opened, settled } = rig(undefined, false, screen, false, "sync")
   await settled()
 
   link.input(TYPED)
   opened[0]!.events.frame(screenFrame(TYPED))
   opened[0]!.events.frame(notice({ echoAck: FIRST_INPUT }))
-  const beforeDrawn = [...echoed]
-  for (const drawn of draws) drawn()
 
-  expect(beforeDrawn).toEqual([])
-  expect(echoed).toEqual([FIRST_INPUT])
+  expect(handed).toEqual([TYPED, { kind: "live" }, { kind: "echoed", seq: FIRST_INPUT }])
 })
 
 test("a switch to sync closes the socket and connects one that asks for sync from what the screen shows", async () => {

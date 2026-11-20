@@ -61,9 +61,6 @@ export interface Screen {
   /** Draws `output` after what it was handed before, then calls `drawn`,
    * which may come later. */
   write: (output: Uint8Array, drawn: () => void) => void
-  /** It drew all the output the shell sent for input up to `seq`. A screen
-   * without `mark` hears it once an empty write after that output drew. */
-  echoed?: (seq: number) => void
   /** Acts on `mark` once it drew the output handed before it, then calls
    * `drawn`, which may come later. */
   mark?: (mark: ScreenMark, drawn: () => void) => void
@@ -114,7 +111,6 @@ type Control =
 
 const decoder = new TextDecoder()
 const encoder = new TextEncoder()
-const NOTHING = new Uint8Array(0)
 
 export function terminalSocketUrl(server: ServerAddress, id: number, node?: NodeId): string {
   const scheme = server.protocol === "https:" ? "wss:" : "ws:"
@@ -416,15 +412,7 @@ export class TerminalLink {
       case "echoAck": {
         const { seq } = control
         if (this.flow.replay === null && this.flow.held === null) {
-          const measured = () => this.deps.metrics?.echoed(seq, this.deps.now())
-          if (this.screen.mark) {
-            this.screen.mark({ kind: "echoed", seq }, measured)
-          } else {
-            this.screen.write(NOTHING, () => {
-              this.screen.echoed?.(seq)
-              measured()
-            })
-          }
+          this.screen.mark?.({ kind: "echoed", seq }, () => this.deps.metrics?.echoed(seq, this.deps.now()))
         }
         break
       }
