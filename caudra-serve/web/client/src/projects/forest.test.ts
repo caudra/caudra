@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import type { Project, Worktree } from "@/projects/api"
-import { subtree, worktreeForest, type WorktreeNode } from "@/projects/forest"
+import { subtree, worktreeForest, worktreeOutline, type WorktreeNode } from "@/projects/forest"
 
 const MAIN = "/work/app"
 const ELSEWHERE = "/work/notes"
@@ -48,6 +48,11 @@ test.each<[string, Worktree[], Shape[]]>([
 
 test("a project outside git has no worktrees to nest", () => {
   expect(worktreeForest({ id: "notes", root: ELSEWHERE, name: "notes", worktrees: null, sessions: [] })).toEqual([])
+})
+
+test("an outline lists the main checkout, then each linked worktree followed by the ones under it", () => {
+  const outline = worktreeOutline(project(linked("b", inside("a")), linked("a"), linked("c")))
+  expect(outline.map(({ worktree, depth }) => [worktree.id, depth])).toEqual([["app", 0], ["a", 0], ["b", 1], ["c", 0]])
 })
 
 test("a subtree lists a worktree, then everything under it", () => {

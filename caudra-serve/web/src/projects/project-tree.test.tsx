@@ -24,7 +24,7 @@ import {
   type WorktreeOrigin,
 } from "@/projects/api"
 import { OPEN_BOARD, ProjectTree } from "#web/projects/project-tree"
-import { MADE_BY } from "#web/sessions/origin-chip"
+import { MADE_BY } from "@/projects/forest"
 import { ATTENTION_LABELS } from "@/sessions/organization"
 import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES, WORKTREE_REMOVAL_EFFECT, type RemovalState } from "#web/projects/remove-project"
 import { appRouter, type AppRouter } from "#web/router"

@@ -3,6 +3,7 @@ import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-nati
 import { router } from "expo-router"
 import { useShallow } from "zustand/react/shallow"
 
+import { UNTITLED } from "@/center/model"
 import { modelGroups } from "@/composer/catalog"
 import { EMPTY_DRAFT, hasPrompt, type Draft } from "@/composer/draft"
 import { expandedText } from "@/composer/pastes"
@@ -11,7 +12,9 @@ import { SELF_NODE, type NodeId } from "@/lib/node"
 import { linkedPlace } from "@/navigation/prompt-link"
 import type { NodeInstance } from "@/nodes/api"
 import { soleInstance } from "@/nodes/routing"
-import { NO_PROJECTS, type Project } from "@/projects/api"
+import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
+import { MADE_BY, makerOf, worktreeOutline } from "@/projects/forest"
+import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
 import { placeOptions } from "@/sessions/place"
 import { START_FAILED, startModels, startSession } from "@/sessions/start"
 import { newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
@@ -34,6 +37,9 @@ const MESSAGE = "Message"
 const DETACHED = "Detached HEAD"
 const MAIN_CHECKOUT = "Main checkout"
 const ROOT = "root:"
+const PART_SEPARATOR = ", "
+/** A worktree's indent by how many linked worktrees it sits under, the deepest lining up with the last. */
+const INDENTS = ["", "ml-4", "ml-8", "ml-12"]
 export const PROJECT_QUEUE = "Project queue"
 export const HANDOFF_NOTE = "It waits unsent in the new chat's composer, where you can edit it."
 export const CHECKOUT_GONE = "This checkout is no longer on that machine."
@@ -62,7 +68,7 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   )
 }
 
-function Choice({ id, label, detail, selected, disabled = false, onPress }: { id: string; label: string; detail?: string; selected: boolean; disabled?: boolean; onPress: () => void }) {
+function Choice({ id, label, detail, selected, disabled = false, onPress, children }: { id: string; label: string; detail?: string; selected: boolean; disabled?: boolean; onPress: () => void; children?: ReactNode }) {
   return (
     <Pressable
       testID={id}
@@ -80,7 +86,20 @@ function Choice({ id, label, detail, selected, disabled = false, onPress }: { id
           {detail}
         </Text>
       )}
+      {children}
     </Pressable>
+  )
+}
+
+/** The session that added `worktree`, and what it does now. */
+function Maker({ worktree }: { worktree: Worktree }) {
+  const maker = makerOf(worktree)
+  const pill = useApp((state) => (maker === undefined ? null : sessionAttention(state, maker.id)))
+  if (maker === undefined) return null
+  return (
+    <Text testID={`worktree-maker-${worktree.id}`} numberOfLines={1} className="text-xs text-muted-foreground">
+      {[`${MADE_BY} ${maker.title || UNTITLED}`, pill && ATTENTION_LABELS[pill]].filter(Boolean).join(PART_SEPARATOR)}
+    </Text>
   )
 }
 
@@ -327,17 +346,20 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
           )}
         </Section>
       )}
-      {worktrees.length > 1 && (
+      {worktrees.length > 1 && place?.project !== undefined && (
         <Section title={WORKTREE}>
-          {worktrees.map((tree) => (
-            <Choice
-              key={tree.id}
-              id={`worktree-${tree.id}`}
-              label={tree.branch ?? DETACHED}
-              detail={tree.main ? MAIN_CHECKOUT : tree.root}
-              selected={tree.id === worktree?.id}
-              onPress={() => setWorktree(tree.id)}
-            />
+          {worktreeOutline(place.project).map(({ worktree: tree, depth }) => (
+            <View key={tree.id} className={INDENTS[Math.min(depth, INDENTS.length - 1)]}>
+              <Choice
+                id={`worktree-${tree.id}`}
+                label={tree.branch ?? DETACHED}
+                detail={tree.main ? MAIN_CHECKOUT : tree.root}
+                selected={tree.id === worktree?.id}
+                onPress={() => setWorktree(tree.id)}
+              >
+                <Maker worktree={tree} />
+              </Choice>
+            </View>
           ))}
         </Section>
       )}

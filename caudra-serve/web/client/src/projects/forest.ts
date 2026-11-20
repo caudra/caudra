@@ -2,6 +2,9 @@ import type { OpenTarget } from "@/chat/machine/messages"
 import { within } from "@/lib/paths"
 import type { Project, Worktree } from "@/projects/api"
 
+/** What a worktree's maker chip says before the session's title. */
+export const MADE_BY = "Made by"
+
 /** A linked worktree and the ones sessions working in it added. */
 export interface WorktreeNode {
   worktree: Worktree
@@ -57,6 +60,14 @@ export function makerOf(worktree: Worktree): OpenTarget | undefined {
   const { origin } = worktree
   if (!origin) return undefined
   return { id: origin.session, title: origin.title, cwd: origin.cwd, ...(worktree.node ? { node: worktree.node, instance: worktree.instance } : {}) }
+}
+
+/** Every checkout of `project`, the main one first, then each linked
+ * worktree followed by the ones under it. */
+export function worktreeOutline(project: Project): Pick<WorktreeNode, "worktree" | "depth">[] {
+  const main = (project.worktrees ?? []).filter((worktree) => worktree.main).map((worktree) => ({ worktree, depth: 0 }))
+  const outline = ({ worktree, depth, children }: WorktreeNode): Pick<WorktreeNode, "worktree" | "depth">[] => [{ worktree, depth }, ...children.flatMap(outline)]
+  return [...main, ...worktreeForest(project).flatMap(outline)]
 }
 
 /** `node` and every worktree under it, parents first. */

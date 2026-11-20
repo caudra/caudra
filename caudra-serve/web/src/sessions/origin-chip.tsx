@@ -11,7 +11,6 @@ import { Glyph } from "#web/sessions/session-row"
 export type OriginTarget = OpenTarget
 
 export const MADE_IN = "Made in"
-export const MADE_BY = "Made by"
 const UNTITLED = "Untitled session"
 const PART_SEPARATOR = ", "
 
