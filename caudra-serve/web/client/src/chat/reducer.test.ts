@@ -228,6 +228,13 @@ test("what a batch's child prints shows on the batch until the child settles, an
   expect((settled.entities[`tool:${BATCH}`] as ToolItem).call.childTails).toEqual({})
 })
 
+test("what a call run by a batch's snippet prints shows on the batch, and never as a row of its own", () => {
+  const deep = `${BATCH_CHILD}:1`
+  const running = reduce(emptySession(SESSION, DIR), [batchStarted, printed(deep), plainOutput(deep)])
+  expect(Object.keys(running.entities)).toEqual([`tool:${BATCH}`])
+  expect((running.entities[`tool:${BATCH}`] as ToolItem).call.childTails).toEqual({ [deep]: PRINTED })
+})
+
 test("an update for a call whose id only holds a colon still draws that call", () => {
   const session = reduce(emptySession(SESSION, DIR), [batchStarted, printed(COLON_CALL)])
   expect((session.entities[`tool:${COLON_CALL}`] as ToolItem).call.tail).toBe(PRINTED)

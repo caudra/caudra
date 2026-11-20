@@ -1,6 +1,5 @@
 import { useMemo } from "react"
 
-import type { DeferredOutput, StructuredTool, ToolOutput } from "@/acp/structured"
 import { isOpen } from "@/chat/calls"
 import { CodeBlock } from "#web/chat/code-block"
 import { DeferredBody } from "#web/chat/deferred-output"
@@ -11,7 +10,8 @@ import { LiveOutput, NotApplied } from "#web/chat/tools/bodies/kit"
 import { OutputBody } from "#web/chat/tools/bodies/output"
 import { CallDecisionContext } from "#web/chat/tools/decisions"
 import { shownCommand, type Tier } from "@/chat/tools/model"
-import { toolEntry, type ToolEntry } from "@/chat/tools/registry"
+import { shownOf } from "@/chat/tools/output"
+import { toolEntry } from "@/chat/tools/registry"
 import { LiveWindow } from "#web/chat/tools/window"
 import type { ToolItem } from "@/chat/types"
 
@@ -19,31 +19,6 @@ const COMMAND_LANGUAGE = "shellscript"
 /** The language a drafted script is written in, by tool. Anything else, an image prompt, is text. */
 const SCRIPT_LANGUAGES: Readonly<Record<string, string>> = { python_execution: "python" }
 const PLAIN = "text"
-const RUNNING = { status: "running" } as const
-
-/** What a call's body shows: its output, else what the server previews of it
- * while the model writes it, in the shape its output will take, so the
- * preview becomes the result in place. */
-type Shown =
-  | { kind: "deferred"; deferred: DeferredOutput }
-  | { kind: "output"; output: ToolOutput; proposed: boolean }
-  | { kind: "markdown"; text: string }
-  | { kind: "script"; text: string }
-  | null
-
-function shownOf(structured: StructuredTool | undefined, drafts: ToolEntry["drafts"]): Shown {
-  const output = structured?.output
-  if (output) return "deferred" in output ? { kind: "deferred", deferred: output } : { kind: "output", output, proposed: false }
-  const preview = structured?.preview
-  if (!preview) return null
-  if ("deferred" in preview) return { kind: "deferred", deferred: preview }
-  if (preview.patch?.length) return { kind: "output", output: { Patch: { files: preview.patch } }, proposed: true }
-  if (preview.todos) return { kind: "output", output: { TodoList: preview.todos }, proposed: true }
-  if (preview.roster) return { kind: "output", output: { Batch: { entries: preview.roster, text: "" } }, proposed: true }
-  if (!preview.body || drafts === "command") return null
-  if (drafts === "snippet") return { kind: "output", output: { Code: { code: preview.body, outcome: RUNNING } }, proposed: true }
-  return structured.card?.live === "markdown" ? { kind: "markdown", text: preview.body } : { kind: "script", text: preview.body }
-}
 
 /** What a call shows under its header: the command it runs, then its output
  * or the preview of it, in a window that follows what it prints while it

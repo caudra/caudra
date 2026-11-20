@@ -4,11 +4,10 @@ import { Text, TextInput, View } from "react-native"
 
 import { BTW_TASKS_FEATURE } from "@/acp/controls"
 import { btwCommands, btwLine, sideCommandRefusal } from "@/btw/commands"
-import { btwRunning, BTW_STILL_ANSWERING, EMPTY_THREAD, UNSEEN_QUESTION, type BtwExchange } from "@/btw/reducer"
+import { btwRunning, BTW_STILL_ANSWERING, EMPTY_THREAD, UNSEEN_QUESTION } from "@/btw/reducer"
 import { aboutTask, ANSWERING, ASK, askedFrom, NEW_THREAD, SIDE_DESCRIPTION, SIDE_PLACEHOLDER, SIDE_QUESTION } from "@/btw/words"
 import { ConversationRunning } from "@/chat/streaming"
-import { deriveRows } from "@/chat/timeline"
-import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
+import { TranscriptContext, useAsideTranscript, useRows } from "@/chat/transcript"
 import { sessionFeatures, useApp } from "@/store"
 import { BottomSheet, Buttons, SheetButton } from "~/asks/controls"
 import { TimelineItem } from "~/chat/rows"
@@ -18,16 +17,18 @@ import { nativeNotifier } from "~/servers/notifier"
 const NO_COMMANDS: AvailableCommand[] = []
 const FORGET = "Forget"
 
-const Exchange = memo(function Exchange({ exchange, newThread }: { exchange: BtwExchange; newThread: boolean }) {
-  const source = useMemo(() => fixedTranscript(exchange.answer), [exchange.answer])
-  const rows = useMemo(() => deriveRows(null, exchange.answer).rows, [exchange.answer])
-  const pending = exchange.outcome === "pending"
+/** One side question and its answer, which its rows read from the store as it grows. */
+const Exchange = memo(function Exchange({ sessionId, exchangeKey, question, from, taskId, pending, newThread }: {
+  sessionId: string; exchangeKey: string; question: string | null; from?: string; taskId?: string; pending: boolean; newThread: boolean
+}) {
+  const source = useAsideTranscript(sessionId, exchangeKey)
+  const rows = useRows(source)
   return (
     <View className="gap-2">
       {newThread && <Text className="text-center text-xs text-muted-foreground">{NEW_THREAD}</Text>}
-      <Text className="max-w-[90%] self-end rounded-lg bg-muted px-3 py-2 text-foreground">{exchange.question ?? UNSEEN_QUESTION}</Text>
-      {exchange.from && <Text className="self-end text-xs text-muted-foreground">{askedFrom(exchange.from)}</Text>}
-      {exchange.taskId && <Text className="self-end text-xs text-muted-foreground">{aboutTask(exchange.taskId)}</Text>}
+      <Text className="max-w-[90%] self-end rounded-lg bg-muted px-3 py-2 text-foreground">{question ?? UNSEEN_QUESTION}</Text>
+      {from && <Text className="self-end text-xs text-muted-foreground">{askedFrom(from)}</Text>}
+      {taskId && <Text className="self-end text-xs text-muted-foreground">{aboutTask(taskId)}</Text>}
       <TranscriptContext value={source}>
         <ConversationRunning value={pending}>
           {rows.map((row) => <TimelineItem key={row.key} row={row} />)}
@@ -79,7 +80,9 @@ function OpenThread({ sessionId, ready }: { sessionId: string; ready: boolean })
       <RowScopeContext value={null}>
         {thread.exchanges.map((exchange, index) => {
           const before = thread.exchanges[index - 1]?.threadId
-          return <Exchange key={exchange.key} exchange={exchange} newThread={before !== undefined && exchange.threadId !== undefined && before !== exchange.threadId} />
+          const newThread = before !== undefined && exchange.threadId !== undefined && before !== exchange.threadId
+          return <Exchange key={exchange.key} sessionId={sessionId} exchangeKey={exchange.key} question={exchange.question} from={exchange.from} taskId={exchange.taskId}
+            pending={exchange.outcome === "pending"} newThread={newThread} />
         })}
       </RowScopeContext>
       <TextInput testID="btw-input" multiline value={draft} onChangeText={setDraft} accessibilityLabel={SIDE_QUESTION} placeholder={SIDE_PLACEHOLDER}

@@ -45,7 +45,7 @@ import {
 } from "@/orchestration/model"
 import { controlsOf, returnedOf, sessionFeatures, shownTaskQueue, StoreContext, taskWaiting, useApp, type AppState } from "@/store"
 import { Buttons, ErrorText, SheetButton } from "~/asks/controls"
-import { MessageList } from "~/chat/message-list"
+import { CallList, MessageList } from "~/chat/message-list"
 import { RowScopeContext, type RowScope } from "~/chat/sheets"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
@@ -53,6 +53,7 @@ import { icons } from "~/ui/icons"
 export const GUIDE_UNSUPPORTED = "Update the server to guide or replace subagent turns."
 const FILL = { flex: 1 }
 const NO_WAITING: readonly string[] = []
+const NO_CALLS: readonly string[] = []
 
 /** The guidance `subagentId` has waiting: its task's list where the session keeps one, else what the session said it queued. */
 function waitingOf(state: AppState, sessionId: string, subagent: Subagent | undefined): readonly string[] {
@@ -206,10 +207,11 @@ function useListedTask(sessionId: string, initial: Task | undefined): Task | und
   return initial && task
 }
 
-/** The conversation of the child `subagentId` over the whole screen, with
- * what it said last, the guidance waiting for it, and while it runs a way to
- * guide, replace or stop it. A child the session drew no row for, as one in
- * the background, stands on its listed `task`. Back closes it. */
+/** The conversation of the child `subagentId` over the whole screen, or the
+ * calls its parent's transcript holds of a child with no conversation of its
+ * own, with what it said last, the guidance waiting for it, and while it runs
+ * a way to guide, replace or stop it. A child the session drew no row for,
+ * as one in the background, stands on its listed `task`. Back closes it. */
 export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { sessionId: string; subagentId: string; task?: Task; ready: boolean; onClose: () => void }) {
   const store = useContext(StoreContext)!
   const insets = useSafeAreaInsets()
@@ -228,8 +230,12 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
     () => ({ subscribe: store.subscribe, get: () => store.getState().sessions[sessionId]?.childConversations[subagentId]?.shown ?? EMPTY_TRANSCRIPT }),
     [store, sessionId, subagentId]
   )
+  const projected = useApp((state) => state.sessions[sessionId]?.children[subagentId] ?? NO_CALLS)
+  const conversationEmpty = useApp((state) => !state.sessions[sessionId]?.childConversations[subagentId]?.shown.turns.order.length)
+  const projectedOnly = conversationEmpty && projected.length > 0
   const childSessionId = subagent?.childSessionId ?? `${sessionId}/${subagentId}`
-  const scope = useMemo<RowScope>(() => ({ sessionId, callSessionId: childSessionId, nested: true }), [sessionId, childSessionId])
+  const callSessionId = projectedOnly ? sessionId : childSessionId
+  const scope = useMemo<RowScope>(() => ({ sessionId, callSessionId, nested: true }), [sessionId, callSessionId])
   useEffect(() => {
     store.getState().openChild(sessionId, subagentId)
     return () => store.getState().openChild(sessionId, null)
@@ -255,7 +261,7 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
             </Buttons>
           )}
           <RowScopeContext value={scope}>
-            <MessageList sessionId={sessionId} running={working} source={source} />
+            {projectedOnly ? <CallList sessionId={sessionId} keys={projected} /> : <MessageList sessionId={sessionId} running={working} source={source} />}
           </RowScopeContext>
           {ending && !working && (
             <ScrollView className="max-h-40 grow-0 rounded-md bg-muted p-2">

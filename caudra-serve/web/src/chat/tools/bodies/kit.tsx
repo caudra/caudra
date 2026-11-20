@@ -1,29 +1,27 @@
 import { ChevronRightIcon } from "lucide-react"
 import { createContext, useContext, useState, type ReactNode } from "react"
 
-import type { ToolOutput } from "@/acp/structured"
+import type { Runner } from "@/chat/tools/nested"
+import { moreEntries, PAGE_ENTRIES } from "@/chat/tools/output"
 import { BoundedText } from "#web/chat/show-more"
 import { keepFoldInSight, measureHeader, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
 import { Nest } from "#web/chat/tools/nesting"
 import { Button } from "#web/components/ui/button"
 
-type Keys<T> = T extends unknown ? keyof T : never
-export type OutputKind = Keys<ToolOutput>
-export type OutputOf<K extends OutputKind> = K extends unknown ? Extract<ToolOutput, Record<K, unknown>>[K] : never
+export type { OutputKind, OutputOf } from "@/chat/tools/output"
 
 /** What every body is drawn with: its output's value, how deep it sits under
- * other calls, the key its nested rows keep their pins under, and the input of
- * the call that made it, where one is known. */
+ * other calls, the key its nested rows keep their pins under, the call that
+ * made it as the runner of calls of its own, where it sits inside another
+ * one, and the input of that call, where one is known. */
 export interface BodyProps<V> {
   value: V
   depth: number
   scope: string
+  runner?: Runner
   input?: unknown
 }
 
-/** Past this many calls inside calls, a body names the depth instead of drawing it. */
-export const MAX_NESTING = 8
-export const PAGE_ENTRIES = 50
 const TEXT_STYLE = "tool-text"
 const KIB = 1024
 const MIB = KIB * KIB
@@ -44,10 +42,6 @@ export function byteSize(bytes: number): string {
   if (bytes < KIB) return `${bytes} bytes`
   if (bytes < MIB) return `${Math.ceil(bytes / KIB).toLocaleString()} KiB`
   return `${(bytes / MIB).toFixed(1)} MiB`
-}
-
-export function kindOf(output: ToolOutput): OutputKind {
-  return Object.keys(output)[0] as OutputKind
 }
 
 export function Text({ text }: { text: string }) {
@@ -104,7 +98,7 @@ export function Entries<T>({
       {List === undefined ? shown : <List className={className}>{shown}</List>}
       {entries.length > limit && (
         <Button size="sm" variant="outline" className="self-start" onClick={() => setLimit(limit + PAGE_ENTRIES)}>
-          Show more · {entries.length - limit} remaining
+          {moreEntries(entries.length - limit)}
         </Button>
       )}
     </>
