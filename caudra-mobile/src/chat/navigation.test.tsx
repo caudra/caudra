@@ -5,6 +5,7 @@ import { FlatList, View, type ScrollViewInstance, type ViewProps } from "react-n
 import { JUMP_TO_LATEST, LIST_TOP_PX } from "@/chat/follow"
 import { CLOSE_FIND, CONVERSATION_TURNS, FIND, NEXT_MATCH, PREVIOUS_MATCH, turnLabel } from "@/chat/navigation"
 import { reduce } from "@/chat/reducer"
+import type { ChatEvent } from "@/chat/types"
 import { StoreContext } from "@/store"
 import { MessageList } from "~/chat/message-list"
 import { COLLAPSE, GO_TO_HEADER } from "~/chat/pinned-fold"
@@ -71,11 +72,23 @@ test("find holds its row when earlier text starts to match, including after new 
   const earlier = { ...prompts[1], text: "Now a needle" }
   const shown = store.getState().sessions[SESSION]
   await act(() => store.setState({ sessions: { [SESSION]: { ...shown, entities: { ...shown.entities, [earlier.key]: earlier } } } }))
-  expect(screen.getByText("2/2")).toBeVisible()
+  expect(screen.getByText("3/3")).toBeVisible()
+  expect(screen.getByTestId(`timeline-${prompts[2].key}`)).toBeSelected()
   await act(() => store.setState({ sessions: { [SESSION]: sessionWith([prompts[0], earlier, prompts[2], promptItem("4", "More")]) } }))
   expect(screen.getByText("3/3")).toBeVisible()
   expect(screen.getByTestId(`timeline-${prompts[2].key}`)).toBeSelected()
   expect(go).not.toHaveBeenCalled()
+})
+
+test("find counts a match streamed into a reply it already shows", async () => {
+  jest.spyOn(FlatList.prototype, "scrollToIndex").mockImplementation(() => {})
+  const chunk = (text: string): ChatEvent => ({ type: "update", update: { sessionUpdate: "agent_message_chunk", messageId: "reply", content: { type: "text", text } } })
+  const store = await chat(reduce(sessionWith(prompts), [chunk("Still looking")]), jest.fn())
+  await fireEvent.changeText(screen.getByPlaceholderText(FIND), "needle")
+  expect(screen.getByText("1/2")).toBeVisible()
+  const shown = store.getState().sessions[SESSION]
+  await act(() => store.setState({ sessions: { [SESSION]: reduce(shown, [chunk(" for the needle")]) } }))
+  expect(screen.getByText("1/3")).toBeVisible()
 })
 
 test("rows arriving while following do not show the jump pill", async () => {

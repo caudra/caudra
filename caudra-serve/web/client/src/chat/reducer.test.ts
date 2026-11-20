@@ -245,6 +245,22 @@ test("what a call run by a batch's snippet prints shows on the batch, and never 
   expect((running.entities[`tool:${BATCH}`] as ToolItem).call.childTails).toEqual({ [deep]: PRINTED })
 })
 
+test("a call a batch's snippet makes shows on the batch while the snippet runs, and a settled one never runs again", () => {
+  const progress = (event: object): ChatEvent => ({ type: "structured", notification: { sessionId: SESSION, runId: 1, event: event as never } })
+  const snippet = { tool: "code", effect: "isolated", summary: "Run the tests", status: "Running" } as const
+  const hosted = { server: "caudra", tool: "shell", title: "cargo test", input: {}, hosted: { tool: "shell", effect: "mutating" } } as const
+  const running = reduce(emptySession(SESSION, DIR), [
+    batchStarted,
+    progress({ type: "batch_progress", id: BATCH, index: 0, entry: snippet }),
+    progress({ type: "code_progress", id: BATCH_CHILD, index: 0, call: { ...hosted, status: "success" } }),
+    progress({ type: "code_progress", id: BATCH_CHILD, index: 0, call: { ...hosted, status: "running" } }),
+  ])
+  expect(Object.keys(running.entities)).toEqual([`tool:${BATCH}`])
+  expect((running.entities[`tool:${BATCH}`] as ToolItem).call.structured?.output).toMatchObject({
+    Batch: { entries: [{ ...snippet, output: { Code: { calls: [{ title: hosted.title, status: "success" }] } } }] },
+  })
+})
+
 test("an update for a call whose id only holds a colon still draws that call", () => {
   const session = reduce(emptySession(SESSION, DIR), [batchStarted, printed(COLON_CALL)])
   expect((session.entities[`tool:${COLON_CALL}`] as ToolItem).call.tail).toBe(PRINTED)

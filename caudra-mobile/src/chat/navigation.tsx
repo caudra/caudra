@@ -3,16 +3,23 @@ import { Pressable, Text, TextInput, View } from "react-native"
 
 import { CLOSE_FIND, CONVERSATION_TURNS, FIND, matchCount, matchingRows, NEXT_MATCH, PREVIOUS_MATCH, turnLabel, turnStops } from "@/chat/navigation"
 import type { TimelineRow } from "@/chat/timeline"
-import type { TranscriptSource } from "@/chat/transcript"
+import { usePicked, type TranscriptSource } from "@/chat/transcript"
+import type { Transcript } from "@/chat/types"
 import { BottomSheet, SheetTitle } from "~/asks/controls"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
 
 type NavigationProps = { rows: readonly TimelineRow[]; transcript: TranscriptSource; go: (index: number) => void }
 
+const entitiesOf = (transcript: Transcript) => transcript.entities
+
+/** The find bar, open only while the reader finds, reads the transcript's
+ * text as it streams, so a match growing inside a row counts without the list
+ * drawing again. */
 export function FindBar({ rows, transcript, go, selected, select, close }: NavigationProps & { selected: string | null; select: (key: string | null) => void; close: () => void }) {
   const [query, setQuery] = useState("")
-  const matches = useMemo(() => matchingRows(rows, transcript.get().entities, query), [rows, query, transcript])
+  const entities = usePicked(transcript, entitiesOf)
+  const matches = useMemo(() => matchingRows(rows, entities, query), [rows, entities, query])
   const current = Math.max(0, matches.findIndex((index) => rows[index].key === selected))
   const index = matches[current]
   const key = rows[index]?.key ?? null

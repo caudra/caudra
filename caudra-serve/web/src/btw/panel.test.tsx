@@ -215,6 +215,42 @@ test("a running side batch shows its child before the answer ends", () => {
   expect(panel.querySelector(child)?.getAttribute("data-status")).toBe("running")
 })
 
+test("a running side batch shows a call its snippet makes before the snippet ends", () => {
+  const store = answering(mock(async () => undefined))
+  const origin = { sessionId: SESSION, asideId: ANSWERED.asideId }
+  const receive = store.getState().receiveBtw
+  const id = "aside-batch"
+  const event = (event: object) => receive(SESSION, { type: "update", update: { ...origin, type: "event", notification: { sessionId: SESSION, runId: null, event: event as never } } })
+  receive(SESSION, { type: "update", update: { ...origin, type: "session", update: {
+    sessionUpdate: "tool_call", toolCallId: id, title: "Run a snippet", status: "in_progress", _meta: { caudra: { toolName: "batch" } }
+  } } })
+  event({ type: "batch_progress", id, index: 0, entry: { tool: "code", effect: "mutating", summary: "Run the tests", status: "Running" } })
+  const panel = render(store)
+  const call = '[data-testid="nested-call"][data-tool="shell"]'
+  expect(panel.querySelector(call)).toBeNull()
+  act(() => event({ type: "code_progress", id: `${id}:0`, index: 0, call: {
+    server: "caudra", tool: "shell", title: "cargo test", input: {}, status: "running", hosted: { tool: "shell", effect: "mutating" }
+  } }))
+  expect(panel.querySelector(call)?.getAttribute("data-status")).toBe("running")
+})
+
+test.each([true, false])("a side answer shows decision chips only where the session shows decisions: %p", (showDecisions) => {
+  const store = answering(mock(async () => undefined))
+  act(() => store.getState().patchControls(SESSION, { showDecisions }))
+  const origin = { sessionId: SESSION, asideId: ANSWERED.asideId }
+  const toolCallId = "aside-shell"
+  const receive = store.getState().receiveBtw
+  receive(SESSION, { type: "update", update: { ...origin, type: "session", update: {
+    sessionUpdate: "tool_call", toolCallId, title: "cargo test", status: "in_progress", _meta: { caudra: { toolName: "shell" } }
+  } } })
+  receive(SESSION, { type: "update", update: { ...origin, type: "event", notification: { sessionId: SESSION, runId: null, event: {
+    type: "decision", feature: "shell_effect", anchor: { tool: toolCallId }, mode: "enforce", outcome: "acted", summary: "Shell can write", details: []
+  } } } })
+  const panel = render(store)
+  expect(panel.querySelector('[data-testid="tool-card"]')).not.toBeNull()
+  expect(panel.querySelector(".decision-chips") !== null).toBe(showDecisions)
+})
+
 test("the palette completes new, catch-up and custom commands, and Escape dismisses it before the panel", () => {
   const [store, input] = idle(mock(async () => undefined))
   act(() => {

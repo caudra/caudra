@@ -7,13 +7,14 @@ import { OutputBody } from "#web/chat/tools/bodies/output"
 import { CallDecisionContext } from "#web/chat/tools/decisions"
 import { emptySession, reduce } from "@/chat/reducer"
 import { fixedTranscript, ServicesContext, TranscriptContext } from "@/chat/transcript"
-import type { ChatEvent, ChatSession, Subagent } from "@/chat/types"
+import type { ChatEvent, ChatSession, Decision, Subagent } from "@/chat/types"
 import { createAppStore, StoreContext } from "@/store"
 
 const SESSION = "parent"
 const BATCH = "batch-call"
 const SNIPPET_SHELL_TAIL = "snippet shell output"
 const SIBLING_TAIL = "sibling shell output"
+const NESTED_CHIP = "may write"
 const CHILD: Subagent = { id: "trace-the-callers", label: "Trace the callers", state: "working", tokens: null, activity: null, error: null, childSessionId: `${SESSION}/trace-the-callers` }
 const HOSTED_SHELL: CodeCall = { server: "caudra", tool: "shell", title: "cargo test", input: {}, status: "running", hosted: { tool: "shell", effect: "mutating" } }
 const HOSTED_TASK: CodeCall = { server: "caudra", tool: "task", title: CHILD.label, input: {}, status: "running", hosted: { tool: "task", effect: "orchestrator" } }
@@ -39,7 +40,7 @@ function running(): ChatSession {
   return { ...reduced, subagents: [CHILD], delegations: { [`${BATCH}:0:0`]: CHILD.id } }
 }
 
-function rendered(session: ChatSession): HTMLElement {
+function rendered(session: ChatSession, decisions?: readonly Decision[]): HTMLElement {
   const store = createAppStore({
     fetch: () => new Promise(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -55,7 +56,7 @@ function rendered(session: ChatSession): HTMLElement {
       <ParentContext value={{ sessionId: SESSION, subscribe: () => () => undefined, get: () => session }}>
         <ServicesContext value={{ sessionId: SESSION }}>
           <TranscriptContext value={fixedTranscript(session)}>
-            <CallDecisionContext value={{ id: BATCH }}>
+            <CallDecisionContext value={{ id: BATCH, decisions }}>
               <OutputBody output={OUTPUT} scope="nested-runner" />
             </CallDecisionContext>
           </TranscriptContext>
@@ -74,6 +75,15 @@ test("a shell a batch's snippet runs shows what it printed, never what the batch
 
   expect(rowOf(host, HOSTED_SHELL.title!).querySelector(".tool-tail")!.textContent).toBe(SNIPPET_SHELL_TAIL)
   expect(rowOf(host, SIBLING.summary).querySelector(".tool-tail")!.textContent).toBe(SIBLING_TAIL)
+})
+
+test("a decision about a shell a batch's snippet ran shows on that shell alone", () => {
+  const decision: Decision = { subject: `${BATCH}:0:1`, feature: "shell", label: "shell_effect", chip: NESTED_CHIP, state: "settled", tone: "loud", mode: "enforce", outcome: "acted", summary: "Shell can write", details: [] }
+  const host = rendered(running(), [decision])
+
+  expect(rowOf(host, HOSTED_SHELL.title!).querySelector(".decision-chips")?.textContent).toContain(NESTED_CHIP)
+  for (const other of [SNIPPET.summary, SIBLING.summary]) expect(rowOf(host, other).querySelector(".tool-header")!.querySelector(".decision-chips")).toBeNull()
+  expect(host.querySelectorAll(".decision-chips")).toHaveLength(1)
 })
 
 test("a task a batch's snippet runs draws the card of the child it started", () => {
