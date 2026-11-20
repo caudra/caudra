@@ -32,7 +32,15 @@ export function Fold({ line, open, toggle, children }: { line: ReactNode; open: 
   const pin = useFoldHeader(line, open ? toggle : null)
   return (
     <View ref={pin.frame} onLayout={pin.onLayout} className="gap-1">
-      <Pressable ref={pin.header} onLayout={pin.onLayout} disabled={toggle === null} accessibilityState={{ expanded: open }} onPress={toggle ?? undefined} className="min-h-8 flex-row items-center gap-2">
+      <Pressable
+        ref={pin.header}
+        onLayout={pin.onLayout}
+        testID="fold"
+        disabled={toggle === null}
+        accessibilityState={toggle === null ? undefined : { expanded: open }}
+        onPress={toggle ?? undefined}
+        className="min-h-8 flex-row items-center gap-2"
+      >
         <Text className="w-3 text-xs text-muted-foreground">{toggle === null ? "" : open ? OPEN_MARK : CLOSED_MARK}</Text>
         {line}
       </Pressable>

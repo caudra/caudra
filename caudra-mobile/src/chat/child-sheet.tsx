@@ -51,6 +51,7 @@ import { controlsOf, returnedOf, sessionFeatures, shownTaskQueue, StoreContext, 
 import { Buttons, ErrorText, SheetButton } from "~/asks/controls"
 import { ChildFacts, ChildStrip } from "~/chat/child-details"
 import { CallList, MessageList } from "~/chat/message-list"
+import { RowServices } from "~/chat/services"
 import { RowScopeContext, type RowScope } from "~/chat/sheets"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
@@ -279,7 +280,9 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
             </Buttons>
           )}
           <RowScopeContext value={scope}>
-            {projectedOnly ? <CallList sessionId={sessionId} keys={projected} /> : <MessageList sessionId={sessionId} running={working} source={source} />}
+            <RowServices rootSessionId={sessionId} sessionId={callSessionId}>
+              {projectedOnly ? <CallList sessionId={sessionId} keys={projected} /> : <MessageList sessionId={sessionId} running={working} source={source} />}
+            </RowServices>
           </RowScopeContext>
           {ending && !working && (
             <ScrollView className="max-h-40 grow-0 rounded-md bg-muted p-2">

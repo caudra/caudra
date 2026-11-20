@@ -1,18 +1,23 @@
-import { useMemo, useState, type ComponentType } from "react"
-import { Pressable, Text, View } from "react-native"
+import { useMemo, type ComponentType } from "react"
+import { Text, View } from "react-native"
 
 import type { ToolOutput } from "@/acp/structured"
 import { isOpen } from "@/chat/calls"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { copyValue } from "@/chat/tools/model"
 import { batchCalls, nestedHeader, nestedOpened, parsedOutput, PRINTED, RETURNED, SNIPPET_LANGUAGE, snippetCalls, snippetEnding, snippetSource, type NestedCall, type Runner } from "@/chat/tools/nested"
-import { kindOf, MAX_NESTING, moreEntries, PAGE_ENTRIES, TOO_DEEP, type OutputKind, type OutputOf } from "@/chat/tools/output"
+import { kindOf, MAX_NESTING, TOO_DEEP, type OutputKind, type OutputOf } from "@/chat/tools/output"
+import { useOpen } from "@/chat/tools/pins"
 import { toolEntry } from "@/chat/tools/registry"
 import { outputText } from "@/chat/tools/text"
 import { mediaKey, outputMedia } from "@/media/model"
+import { useFoldKey } from "~/chat/services"
 import { Delegated } from "~/chat/tools/delegated"
-import { Caption, LiveTail, TextBlock, type BodyProps } from "~/chat/tools/kit"
+import { EditBody } from "~/chat/tools/edit"
+import { Caption, Entries, LiveTail, NotApplied, TextBlock, type BodyProps } from "~/chat/tools/kit"
 import { Fold, ToolLine } from "~/chat/tools/line"
+import { ShellBody } from "~/chat/tools/shell"
+import { MarkdownBody, SkillBody, TodoBody } from "~/chat/tools/text"
 import { CodeBlock } from "~/markdown/code-block"
 import { toolIcons } from "~/ui/icons"
 
@@ -22,17 +27,18 @@ type Body<K extends OutputKind> = ComponentType<BodyProps<OutputOf<K>>>
 const BODIES: { [K in OutputKind]?: Body<K> } = {
   Batch: BatchBody,
   Code: CodeBody,
+  Diff: EditBody,
+  WriteCode: EditBody,
+  Patch: EditBody,
+  Shell: ShellBody,
+  Markdown: MarkdownBody,
+  Skill: SkillBody,
+  TodoList: TodoBody,
 }
 
 /** Outputs whose media shows under the row of the call the conversation
  * shows, so their body only names it, never spells out its bytes. */
 const MEDIA: ReadonlySet<OutputKind> = new Set(["Image", "SavedImage", "HtmlRender"])
-
-/** Whether the app draws `output` as more than its text. */
-export function drawsOutput(output: ToolOutput): boolean {
-  const kind = kindOf(output)
-  return MEDIA.has(kind) || Object.hasOwn(BODIES, kind)
-}
 
 /** What a value no body is known for reads as: its text, else its JSON. */
 function fallbackText(value: unknown): string {
@@ -53,19 +59,27 @@ export function OutputView({ output, depth, runner, input }: { output: ToolOutpu
 }
 
 /** One call inside another, drawn by the same header as a call of the turn's
- * own. It opens on its own once it fails, until the reader opens or closes it.
- * While it runs, the last lines it printed show under its body, and a child
- * it delegated to opens from under it. */
-function NestedRow({ call, depth }: { call: NestedCall; depth: number }) {
+ * own, its change landed or not as this call ended, whatever became of the
+ * call around it. It opens on its own once it fails, until the reader opens
+ * or closes it, which it keeps under its full id past its parent's row. While
+ * it runs, the last lines it printed show under its body, and a child it
+ * delegated to opens from under it. */
+function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; scope: string }) {
   const output = useMemo(() => parsedOutput(call.output), [call.output])
-  const [chosen, setChosen] = useState<boolean | null>(null)
-  const open = chosen ?? nestedOpened(call, output)
+  const [open, setOpen] = useOpen(useFoldKey(call.ranBy?.id ?? scope), nestedOpened(call, output))
+  const ended = !isOpen(call.execution) && call.execution !== "unknown"
   return (
     <View testID="nested-call" className="gap-1">
-      <Fold line={<ToolLine parts={nestedHeader(call, output)} icon={toolIcons[toolEntry(null, call.tool).icon]} />} open={open} toggle={() => setChosen(!open)}>
+      <Fold line={<ToolLine parts={nestedHeader(call, output)} icon={toolIcons[toolEntry(null, call.tool).icon]} />} open={open} toggle={() => setOpen(!open)}>
         <View className="ml-5 gap-1">
           {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
-          {output ? <OutputView output={output} depth={depth + 1} runner={call.ranBy} input={call.input} /> : call.output !== undefined && <TextBlock text={fallbackText(call.output)} />}
+          {output ? (
+            <NotApplied value={ended && call.execution !== "succeeded"}>
+              <OutputView output={output} depth={depth + 1} runner={call.ranBy} input={call.input} />
+            </NotApplied>
+          ) : (
+            call.output !== undefined && <TextBlock text={fallbackText(call.output)} />
+          )}
           {call.error && <Text selectable className="text-sm text-destructive">{call.error}</Text>}
           {call.ranBy && isOpen(call.execution) && <LiveTail id={call.ranBy.key} child={call.ranBy.id} />}
         </View>
@@ -75,19 +89,11 @@ function NestedRow({ call, depth }: { call: NestedCall; depth: number }) {
   )
 }
 
-/** Calls inside a call, a page at a time, each a row of its own. */
-function NestedCalls({ calls, depth }: { calls: readonly NestedCall[]; depth: number }) {
-  const [limit, setLimit] = useState(PAGE_ENTRIES)
+/** Calls inside the call `scope` names, a page at a time, each a row of its own. */
+function NestedCalls({ calls, depth, scope }: { calls: readonly NestedCall[]; depth: number; scope: string }) {
   return (
     <View testID="nested-calls" className="gap-1">
-      {calls.slice(0, limit).map((call, index) => (
-        <NestedRow key={index} call={call} depth={depth} />
-      ))}
-      {calls.length > limit && (
-        <Pressable accessibilityRole="button" onPress={() => setLimit(limit + PAGE_ENTRIES)} className="min-h-11 justify-center">
-          <Text className="text-sm text-primary">{moreEntries(calls.length - limit)}</Text>
-        </Pressable>
-      )}
+      <Entries entries={calls}>{(call, index) => <NestedRow key={index} call={call} depth={depth} scope={`${scope}/${index}`} />}</Entries>
     </View>
   )
 }
@@ -97,7 +103,7 @@ function NestedCalls({ calls, depth }: { calls: readonly NestedCall[]; depth: nu
 function BatchBody({ value, depth, runner }: BodyProps<OutputOf<"Batch">>) {
   const calls = useMemo(() => batchCalls(value.entries, runner), [value.entries, runner])
   if (calls.length === 0) return value.text ? <TextBlock text={value.text} /> : null
-  return <NestedCalls calls={calls} depth={depth} />
+  return <NestedCalls calls={calls} depth={depth} scope={runner?.id ?? ""} />
 }
 
 /** A snippet: its source, the host calls it made as rows of their own, what
@@ -109,7 +115,7 @@ function CodeBody({ value, depth, runner, input }: BodyProps<OutputOf<"Code">>) 
   return (
     <>
       {source !== "" && <CodeBlock text={source} language={SNIPPET_LANGUAGE} />}
-      {calls.length > 0 && <NestedCalls calls={calls} depth={depth} />}
+      {calls.length > 0 && <NestedCalls calls={calls} depth={depth} scope={runner?.id ?? ""} />}
       {value.stdout && (
         <>
           <Caption>{PRINTED}</Caption>

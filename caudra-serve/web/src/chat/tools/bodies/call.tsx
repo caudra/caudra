@@ -10,15 +10,10 @@ import { LiveOutput, NotApplied } from "#web/chat/tools/bodies/kit"
 import { OutputBody } from "#web/chat/tools/bodies/output"
 import { CallDecisionContext } from "#web/chat/tools/decisions"
 import { shownCommand, type Tier } from "@/chat/tools/model"
-import { shownOf } from "@/chat/tools/output"
+import { COMMAND_LANGUAGE, PLAIN, SCRIPT_LANGUAGES, shownOf } from "@/chat/tools/output"
 import { toolEntry } from "@/chat/tools/registry"
 import { LiveWindow } from "#web/chat/tools/window"
 import type { ToolItem } from "@/chat/types"
-
-const COMMAND_LANGUAGE = "shellscript"
-/** The language a drafted script is written in, by tool. Anything else, an image prompt, is text. */
-const SCRIPT_LANGUAGES: Readonly<Record<string, string>> = { python_execution: "python" }
-const PLAIN = "text"
 
 /** What a call shows under its header: the command it runs, then its output
  * or the preview of it, in a window that follows what it prints while it

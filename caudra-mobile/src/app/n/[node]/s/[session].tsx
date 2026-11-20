@@ -23,6 +23,7 @@ import { MediaScopeContext, type MediaScope } from "~/chat/media"
 import { MessageList } from "~/chat/message-list"
 import { PlanReady } from "~/chat/plan-ready"
 import { useSavedTranscript } from "~/chat/saved-transcript"
+import { RowServices } from "~/chat/services"
 import { OpenSheet, RowScopeContext, type ChatSheet, type RowScope } from "~/chat/sheets"
 import { Composer } from "~/composer/composer"
 import { PlanChoiceSheet } from "~/composer/plan-choice"
@@ -71,7 +72,9 @@ function Conversation({
         <RowScopeContext value={scope}>
           <View className="flex-1 bg-background" style={{ paddingBottom: insets.bottom }}>
             <AttentionSeat sessionId={session.id} asks={session.asks} writable={writable}>
-              <MessageList key={session.id} sessionId={session.id} running={running} closeFind={closeFind} />
+              <RowServices rootSessionId={session.id} sessionId={session.id}>
+                <MessageList key={session.id} sessionId={session.id} running={running} closeFind={closeFind} />
+              </RowServices>
               <ActivityLine session={session} />
             </AttentionSeat>
             <PlanReady sessionId={session.id} ready={ready} onRefine={() => messageBox.current?.focus()} />

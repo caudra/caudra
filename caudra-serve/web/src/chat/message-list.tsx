@@ -14,7 +14,7 @@ import { CLOSE_FIND, CONVERSATION_TURNS, FIND, matchCount, matchingRows, NEXT_MA
 import type { TimelineRow } from "@/chat/timeline"
 import { copyAsMarkdown, MESSAGE_LIST } from "#web/chat/selection-markdown"
 import { TimelineItem } from "#web/chat/timeline-row"
-import { openRow } from "#web/chat/tools/pins"
+import { openRow } from "@/chat/tools/pins"
 import { TranscriptContext, usePicked, useRows, useTranscript, type TranscriptSource } from "@/chat/transcript"
 import { lastPrompt } from "@/chat/turns"
 import { Button } from "#web/components/ui/button"

@@ -23,8 +23,6 @@ export interface BodyProps<V> {
 }
 
 const TEXT_STYLE = "tool-text"
-const KIB = 1024
-const MIB = KIB * KIB
 
 /** Set around a call's output while it is still being written, which the server is not asked to
  * diff yet. */
@@ -37,12 +35,6 @@ export const NotApplied = createContext(false)
 /** Whether the header over a body already says how its command exited, as
  * every header does but the one over an output loaded later. */
 export const ExitInHeader = createContext(true)
-
-export function byteSize(bytes: number): string {
-  if (bytes < KIB) return `${bytes} bytes`
-  if (bytes < MIB) return `${Math.ceil(bytes / KIB).toLocaleString()} KiB`
-  return `${(bytes / MIB).toFixed(1)} MiB`
-}
 
 export function Text({ text }: { text: string }) {
   return <BoundedText text={text} className={TEXT_STYLE} live={useContext(LiveOutput)} />
