@@ -1,8 +1,14 @@
 import { expect, jest, test } from "@jest/globals"
-import { render, screen } from "@testing-library/react-native"
+import { fireEvent, render, screen } from "@testing-library/react-native"
 import { createStore } from "zustand/vanilla"
 
 import { SELF_NODE } from "@/lib/node"
+import type { Send } from "@/lib/api"
+import { EMPTY_TRANSCRIPT } from "@/chat/reducer"
+import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
+import type { ToolItem } from "@/chat/types"
+import { ToolRow } from "~/chat/rows"
+import { openDocument } from "~/chat/open-document"
 import type { MediaItem } from "@/media/model"
 import { MediaScopeContext, MediaView, NOT_REACHED, type MediaScope } from "~/chat/media"
 import type { MediaAccess, ReadImage } from "~/servers/connection"
@@ -13,7 +19,10 @@ const IMAGE: MediaItem = { kind: "image", title: "screenshot.png", source: { typ
 const SCOPE: MediaScope = { session: "session", node: SELF_NODE }
 
 const mockMedia = createStore<MediaAccess | null>(() => null)
-jest.mock("~/servers/provider", () => ({ useServers: () => ({ active: { media: mockMedia } }) }))
+const mockRequest = jest.fn<Send>(async () => new Response("document"))
+const mockServer = { id: "server", media: mockMedia, request: mockRequest }
+jest.mock("~/servers/provider", () => ({ useServers: () => ({ active: mockServer }) }))
+jest.mock("~/chat/open-document", () => ({ openDocument: jest.fn(async () => {}) }))
 
 function shown() {
   return render(
@@ -41,4 +50,21 @@ test("an image is read through the connection and shown from memory, so the imag
   const { source } = (await screen.findByTestId("chat-image")).props as { source: { uri: string; headers?: unknown } }
   expect(source).toEqual({ uri: IMAGE_URI })
   expect(read.mock.calls.map(([path]) => new URL(path, PAIRED).origin)).toEqual([PAIRED])
+})
+
+test("a tool with document metadata but no output opens its stored PDF only on tap", async () => {
+  const hash = "b".repeat(64)
+  const item: ToolItem = { type: "tool", key: "tool:1", id: "1", early: null, call: {
+    title: "Read", toolName: "file_read", kind: "read", execution: "succeeded", provenance: "ordinary", wire: { status: "completed", stage: null },
+    rawInput: {}, rawOutput: null, subagentId: null, content: [], structured: { documents: [{ filename: "report.pdf", url: "https://external.test/report.pdf", page_count: 2, stored: { sha256: hash, bytes: 8 } }] },
+  } }
+  mockMedia.setState({ origin: PAIRED, read: async () => IMAGE_URI }, true)
+  await render(<MediaScopeContext value={SCOPE}><TranscriptContext value={fixedTranscript({ ...EMPTY_TRANSCRIPT, entities: { [item.key]: item } })}>
+    <ToolRow id={item.key} />
+  </TranscriptContext></MediaScopeContext>)
+  expect(screen.getByText("PDF · 2 pages")).toBeDefined()
+  expect(mockRequest).not.toHaveBeenCalled()
+  await fireEvent.press(screen.getByText("report.pdf"))
+  expect(mockRequest).toHaveBeenCalledWith(`/api/n/self/media/${hash}?in_session=session`, { signal: expect.anything() })
+  expect(openDocument).toHaveBeenCalledWith(mockServer.id, expect.anything(), expect.objectContaining({ title: "report.pdf" }), expect.anything())
 })

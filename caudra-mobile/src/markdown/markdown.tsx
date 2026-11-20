@@ -1,7 +1,14 @@
-import { memo, useMemo, type ReactNode } from "react"
+import { createContext, memo, useContext, useMemo, useState, type ReactNode } from "react"
 import { Linking, Pressable, ScrollView, Text, View } from "react-native"
 
-import { markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
+import { linkable, markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
+import { markdownImagePath, previewKind } from "@/media/model"
+import { errorMessage } from "@/lib/error-message"
+import { StoreContext } from "@/store"
+import { MediaScopeContext, MediaView } from "~/chat/media"
+import { BottomSheet, SheetTitle } from "~/asks/controls"
+import { openSessionFile } from "~/workbench/open-file"
+import { nativeNotifier } from "~/servers/notifier"
 import { useClippedText } from "@/headless/clipped"
 import { CodeBlock } from "~/markdown/code-block"
 import { parseMarkdown, type Block, type Emphasis, type Inline, type ListItem } from "~/markdown/model"
@@ -13,7 +20,30 @@ const TASK_OPEN = "☐"
 const HEADING_CLASSES = ["text-2xl", "text-xl", "text-lg", "text-base", "text-base", "text-base"]
 const STYLE_CLASSES: Record<Emphasis, string> = { strong: "font-semibold", emphasis: "italic", delete: "line-through" }
 
-function InlineNode({ node }: { node: Inline }): ReactNode {
+const SelectFootnote = createContext<(number: number | null) => void>(() => {})
+
+function LinkText({ open, children }: { open?: () => Promise<unknown>; children: ReactNode }) {
+  if (!open) return children
+  return <Text accessibilityRole="link" className="text-primary underline" onPress={() => void open().catch(error => nativeNotifier.error(errorMessage(error)))}>{children}</Text>
+}
+
+function FileLink({ node }: { node: Extract<Inline, { type: "file" }> }) {
+  const scope = useContext(MediaScopeContext)
+  const store = useContext(StoreContext)
+  const select = useContext(SelectFootnote)
+  const open = store && scope ? () => {
+    select(null)
+    return openSessionFile(store, scope.session, node.path, node.line)
+  } : undefined
+  return <LinkText open={open}><Inlines nodes={node.children} linked /></LinkText>
+}
+
+function FootnoteRef({ number }: { number: number }) {
+  const select = useContext(SelectFootnote)
+  return <Text accessibilityRole="link" accessibilityLabel={`Footnote ${number}`} className="text-xs text-primary underline" onPress={() => select(number)}>{`[${number}]`}</Text>
+}
+
+function InlineNode({ node, linked }: { node: Inline; linked?: boolean }): ReactNode {
   switch (node.type) {
     case "text":
       return node.text
@@ -28,31 +58,61 @@ function InlineNode({ node }: { node: Inline }): ReactNode {
     case "styled":
       return (
         <Text className={STYLE_CLASSES[node.style]}>
-          <Inlines nodes={node.children} />
+          <Inlines nodes={node.children} linked={linked} />
         </Text>
       )
     case "link": {
       const { href } = node
-      if (href === null) return <Inlines nodes={node.children} />
-      return (
-        <Text className="text-primary underline" onPress={() => void Linking.openURL(href)}>
-          <Inlines nodes={node.children} />
-        </Text>
-      )
+      return <LinkText open={href ? () => Linking.openURL(href) : undefined}><Inlines nodes={node.children} linked={!!href} /></LinkText>
+    }
+    case "file": return <FileLink node={node} />
+    case "footnote": return <FootnoteRef number={node.number} />
+    case "image": {
+      const href = linkable(node.src)
+      return href ? <LinkText open={linked ? undefined : () => Linking.openURL(href)}>{`Remote image: ${node.alt || href}`}</LinkText> : node.alt
     }
   }
 }
 
-function Inlines({ nodes }: { nodes: Inline[] }) {
-  return nodes.map((node, index) => <InlineNode key={index} node={node} />)
+function Inlines({ nodes, linked }: { nodes: Inline[]; linked?: boolean }) {
+  return nodes.map((node, index) => <InlineNode key={index} node={node} linked={linked} />)
+}
+
+type Run = Inline[] | { path: string; title: string }
+
+/** Native text cannot size a thumbnail. Lift images out of text, including emphasis around them. */
+function runs(nodes: Inline[], cwd: string | null): Run[] {
+  const result: Run[] = []
+  const add = (node: Inline) => {
+    const last = result.at(-1)
+    if (Array.isArray(last)) last.push(node)
+    else result.push([node])
+  }
+  for (const node of nodes) {
+    if (node.type === "image") {
+      const path = markdownImagePath(node.src, cwd)
+      if (path && previewKind({ filename: path }) === "image") {
+        result.push({ path, title: node.alt || path.split("/").at(-1)! })
+        continue
+      }
+    } else if ("children" in node) {
+      for (const child of runs(node.children, cwd)) {
+        if (Array.isArray(child)) add({ ...node, children: child })
+        else result.push(child)
+      }
+      continue
+    }
+    add(node)
+  }
+  return result
 }
 
 function Paragraph({ nodes, className = "text-base" }: { nodes: Inline[]; className?: string }) {
-  return (
-    <Text selectable className={`text-foreground ${className}`}>
-      <Inlines nodes={nodes} />
-    </Text>
-  )
+  const scope = useContext(MediaScopeContext)
+  const flow = scope ? runs(nodes, scope.cwd ?? null) : [nodes]
+  return flow.map((run, index) => Array.isArray(run) ? (
+    <Text key={index} selectable className={`text-foreground ${className}`}><Inlines nodes={run} /></Text>
+  ) : <MediaView key={`${index}:${run.path}`} item={{ kind: "image", title: run.title, source: { type: "file", path: run.path } }} />)
 }
 
 function ItemMark({ ordered, number, checked }: { ordered: boolean; number: number; checked: boolean | null }) {
@@ -113,6 +173,8 @@ function BlockNode({ block }: { block: Block }) {
       return <Table header={block.header} rows={block.rows} />
     case "rule":
       return <View className="h-px bg-border" />
+    case "definition":
+      return <View className="flex-row gap-2 border-t border-border pt-1"><Text className="text-sm text-muted-foreground">{block.number}.</Text><View className="min-w-0 flex-1"><Blocks blocks={block.children} /></View></View>
   }
 }
 
@@ -123,7 +185,14 @@ function Blocks({ blocks }: { blocks: Block[] }) {
 /** One part of a message, parsed again only when its own text changes. */
 const Part = memo(function Part({ text }: { text: string }) {
   const parsed = useMemo(() => parseMarkdown(text), [text])
-  return <Blocks blocks={parsed} />
+  const [number, setNumber] = useState<number | null>(null)
+  const note = number === null ? null : parsed.find(block => block.type === "definition" && block.number === number)
+  return <SelectFootnote value={setNumber}>
+    <Blocks blocks={parsed} />
+    {note?.type === "definition" && <BottomSheet visible testID="footnote" header={<SheetTitle>Footnote {number}</SheetTitle>} onClose={() => setNumber(null)}>
+      <Blocks blocks={note.children} />
+    </BottomSheet>}
+  </SelectFootnote>
 })
 
 /** Agent-written Markdown, a page at a time. While it streams, text that a
