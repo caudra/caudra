@@ -13,6 +13,15 @@ appId: ${APP_ID}
 - extendedWaitUntil:
     visible: "Conversation of ${CHILD_B_LABEL}"
     timeout: 30000
+# A running delegation times itself in its header.
+- extendedWaitUntil:
+    visible:
+      id: tool-clock-running
+      childOf:
+        id: tool-row
+        containsDescendants:
+          - "Conversation of ${CHILD_B_LABEL}"
+    timeout: 10000
 - tapOn: "Conversation of ${CHILD_B_LABEL}"
 - extendedWaitUntil:
     visible: ${CHILD_B_WAIT}
@@ -23,6 +32,8 @@ appId: ${APP_ID}
 - extendedWaitUntil:
     visible: ${CHILD_A_WAIT}
     timeout: 30000
+# The sheet's facts name the child's model.
+- assertVisible: "scripted/scripted"
 - assertNotVisible: ${CHILD_B_STARTED}
 - tapOn:
     id: guide-input

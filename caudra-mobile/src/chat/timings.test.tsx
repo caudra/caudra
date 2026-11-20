@@ -85,7 +85,7 @@ test("a running command's line counts up from its start", async () => {
   jest.useFakeTimers()
   await renderRow(shell({ startedAt: Date.now() }), "tool")
   await advance(STEP_MS)
-  expect(screen.getByTestId("tool-clock")).toHaveTextContent(formatElapsed(STEP_MS), { exact: true })
+  expect(screen.getByTestId("tool-clock-running")).toHaveTextContent(formatElapsed(STEP_MS), { exact: true })
 })
 
 test("a finished command's line says how long it took", async () => {

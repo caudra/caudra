@@ -2,9 +2,9 @@ import { spawn, type ChildProcess } from "node:child_process"
 import { createWriteStream, type WriteStream } from "node:fs"
 import { appendFile, chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 
-import { BATCH_CHILD_A_LABEL, BATCH_CHILD_B_DONE, BATCH_CHILD_B_LABEL, BATCH_CHILDREN_PROMPT, BATCH_CHILDREN_REPLY, BTW_ANSWER, BTW_QUESTION, CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_DONE, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_GUIDE, CHILD_GUIDED_REPLY, CHILDREN_PROMPT, CHILDREN_REPLY, HANDOFF_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, PLAN_READY_DONE, PLAN_READY_PROMPT, PLAN_READY_REPLY, RESUME_DONE, RESUME_PROMPT, RESUME_STATUS, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY, TWO_LINE_FIRST, TWO_LINE_PROMPT, TWO_LINE_REPLY, TWO_LINE_SECOND, UPGRADE_PROMPT, UPGRADE_REPLY } from "../../caudra-serve/web/e2e/model"
+import { BATCH_CHILD_A_LABEL, BATCH_CHILD_B_DONE, BATCH_CHILD_B_LABEL, BATCH_CHILDREN_PROMPT, BATCH_CHILDREN_REPLY, BTW_ANSWER, BTW_QUESTION, CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_DONE, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_GUIDE, CHILD_GUIDED_REPLY, CHILDREN_PROMPT, CHILDREN_REPLY, DECISION_PROMPT, DECISION_REPLY, DIFF_AFTER, DIFF_BEFORE, DIFF_PROMPT, DIFF_REPLY, HANDOFF_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, PLAN_READY_DONE, PLAN_READY_PROMPT, PHONE_MARKDOWN_PROMPT, PLAN_READY_REPLY, QUEUE_HOLD_DONE, QUEUE_HOLD_PROMPT, QUEUE_HOLD_STATUS, QUEUE_PROMPT, QUEUE_REPLY, RESUME_DONE, RESUME_PROMPT, RESUME_STATUS, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY, TWO_LINE_FIRST, TWO_LINE_PROMPT, TWO_LINE_REPLY, TWO_LINE_SECOND, UPGRADE_PROMPT, UPGRADE_REPLY, W8B_REPLY } from "../../caudra-serve/web/e2e/model"
 import { liveCard, textBounds, type LiveCard } from "./live-card"
 import { systemBars } from "./system-bars"
 import { CLIENT_CAPABILITIES } from "../../caudra-serve/web/client/src/acp/wire"
@@ -34,6 +34,14 @@ const LOGCAT_FILE = "logcat.txt"
 const FIXTURE_HEAD = "c0ffee0000000000000000000000000000000007"
 const SHARE_TEXT = "https://example.test/shared-from-another-app"
 const LINK_PROMPT = "Summarize the fixture file"
+/** What queue-edit.yaml queues first. It names no scripted prompt, so only the edit that adds one gets its reply. */
+const QUEUE_DRAFT = "Wait in the queue until the phone edits this."
+/** The worktree image the markdown reply shows, and the picture the runner puts there. */
+const CHART_FILE = "assets/session chart.png"
+const CHART_SOURCE = join(MOBILE, "assets/icon.png")
+/** The scripted model's decision endpoint in providers.toml, which decisions.yaml's new session screens with. */
+const DECISIONS_ENDPOINT = "fixture"
+const DECISIONS_OFF = "off"
 /** "1" when the image must promote the live card to a status bar chip, "0" when it must not; unset only reports it. */
 const PROMOTED = process.env.MOBILE_LIVE_PROMOTED
 const LIVE_WAIT_MS = 60_000
@@ -505,9 +513,9 @@ try {
   await copyFile(process.env.CAUDRA_BIN ?? resolve(MOBILE, "../target/debug/caudra"), BINARY)
   await writeFile(join(PROJECT, "fixture.txt"), "Hello from the local fixture.\n")
   const receiptHead = await prepareReceipt()
-  await writeFile(join(config, "caudra.toml"), `version = 7\n[experimental]\nserve = true\npush = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n`)
+  await writeFile(join(config, "caudra.toml"), `version = 7\n[experimental]\nserve = true\npush = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[decisions.features]\ncontent_screening = "shadow"\nskill_suggestions = "shadow"\n`)
   await writeFile(join(config, "permissions.toml"), `version = 2\n[file_write]\nask = true\n`)
-  await writeFile(join(config, "providers.toml"), `version = 1\n[scripted]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:${model.port}/v1"\napi_key = "local-test-only"\ndiscover_models = false\n[[scripted.models]]\nid = "scripted"\ncontext_window = 128000\nmax_output_tokens = 4096\nsupports_thinking = true\n`)
+  await writeFile(join(config, "providers.toml"), `version = 1\n[scripted]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:${model.port}/v1"\napi_key = "local-test-only"\ndiscover_models = false\n[[scripted.models]]\nid = "scripted"\ncontext_window = 128000\nmax_output_tokens = 4096\nsupports_thinking = true\n[decisions.${DECISIONS_ENDPOINT}]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:${model.port}/v1"\n`)
   const server = child(BINARY, ["serve", "--port", "0", "--no-plugins"])
   server.stderr!.on("data", (chunk) => { void appendFile(join(ROOT, "server.log"), chunk) })
   const origin = await ready(server)
@@ -535,6 +543,8 @@ try {
     PERMISSION_PROMPT: NODE_PROMPT, PERMISSION_REPLY: NODE_REPLY, TWO_LINE_PROMPT, TWO_LINE_FIRST, TWO_LINE_SECOND, TWO_LINE_REPLY, PLAN_READY_PROMPT, PLAN_READY_REPLY, PLAN_READY_DONE,
     CHILDREN_PROMPT, CHILDREN_REPLY, CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_B_DONE, CHILD_GUIDE, CHILD_GUIDED_REPLY, GUIDANCE_SENT,
     BATCH_CHILDREN_PROMPT, BATCH_CHILDREN_REPLY, BATCH_CHILD_A_LABEL, BATCH_CHILD_B_LABEL, BATCH_CHILD_B_DONE,
+    QUEUE_HOLD_PROMPT, QUEUE_HOLD_STATUS, QUEUE_HOLD_DONE, QUEUE_DRAFT, QUEUE_PROMPT, QUEUE_REPLY, DIFF_PROMPT, DIFF_BEFORE, DIFF_AFTER, DIFF_REPLY,
+    DECISION_PROMPT, DECISION_REPLY, MARKDOWN_PROMPT: PHONE_MARKDOWN_PROMPT, MARKDOWN_REPLY: W8B_REPLY,
     HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, RESUME_PROMPT, RESUME_STATUS, RESUME_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HANDOFF_DONE, UPGRADE_PROMPT, UPGRADE_REPLY, UNREACHABLE_NOTE: CONNECTION_NOTES.unreachable, LIVE_FIRST, LIVE_DONE, NEW_SESSION_PROMPT: SMOKE_PROMPT, NEW_SESSION_REPLY: SMOKE_REPLY, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
     SHARE_TEXT, LINK_PROMPT, PROMPT_LINK: `${SCHEME}://new?prompt=${encodeURIComponent(LINK_PROMPT)}`,
   }
@@ -581,6 +591,16 @@ try {
     // The last live flow leaves a chat open, with its composer focused, so Back would only close the keyboard.
     await openApp("/")
     await maestro("new-session")
+    await mkdir(join(PROJECT, dirname(CHART_FILE)))
+    await copyFile(CHART_SOURCE, join(PROJECT, CHART_FILE))
+    await maestro("markdown")
+    // The active decision endpoint applies to sessions started after it changes, so decisions.yaml starts one.
+    await run(BINARY, ["decisions", "use", DECISIONS_ENDPOINT])
+    try {
+      await maestro("decisions")
+    } finally {
+      await run(BINARY, ["decisions", "use", DECISIONS_OFF])
+    }
     // Maestro cannot send a share, so another app's share comes from adb before the flow that answers it.
     await run(ADB, ["-s", SERIAL, "shell", "am", "start", "-a", "android.intent.action.SEND", "-t", "text/plain", "--es", "android.intent.extra.TEXT", SHARE_TEXT, APP])
     await maestro("share")

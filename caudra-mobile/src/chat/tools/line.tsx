@@ -66,7 +66,7 @@ const CLOCK_CLASSES = "text-xs text-muted-foreground"
 /** How long a call has run while it runs, or took once it ended, where its tool is timed. */
 function LineClock({ clock }: { clock: HeaderClock }) {
   if (clock === null || clock === BLANK_CLOCK) return null
-  if ("since" in clock) return <Clock since={clock.since} testID="tool-clock" className={CLOCK_CLASSES} />
+  if ("since" in clock) return <Clock since={clock.since} testID="tool-clock-running" className={CLOCK_CLASSES} />
   return <Text testID="tool-clock" className={CLOCK_CLASSES}>{formatElapsed(clock.ms)}</Text>
 }
 

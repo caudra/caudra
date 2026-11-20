@@ -1,0 +1,14 @@
+appId: ${APP_ID}
+---
+# Leaves a chat for the session list. A back press right after a sheet or dialog closes can reach the closing window
+# instead of the chat, so it presses again while the list is not showing.
+- repeat:
+    times: 3
+    while:
+      notVisible:
+        id: sessions
+    commands:
+      - back
+      - waitForAnimationToEnd
+- assertVisible:
+    id: sessions

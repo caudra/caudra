@@ -4,6 +4,8 @@ appId: ${APP_ID}
 - runFlow: receipt.yaml
 - runFlow: chat.yaml
 - runFlow: copy.yaml
+- runFlow: row-actions.yaml
+- runFlow: queue-edit.yaml
 - runFlow: controls.yaml
 - runFlow: plan-ready.yaml
 - runFlow: btw.yaml
@@ -13,6 +15,7 @@ appId: ${APP_ID}
 - runFlow: batch.yaml
 - runFlow: permission.yaml
 - runFlow: permission-lines.yaml
+- runFlow: diff.yaml
 - runFlow: push-tap.yaml
 - back
 - runFlow: archive-undo.yaml
