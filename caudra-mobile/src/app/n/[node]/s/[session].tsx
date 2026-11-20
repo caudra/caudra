@@ -73,7 +73,7 @@ function Conversation({
           <View className="flex-1 bg-background" style={{ paddingBottom: insets.bottom }}>
             <AttentionSeat sessionId={session.id} asks={session.asks} writable={writable}>
               <RowServices rootSessionId={session.id} sessionId={session.id}>
-                <MessageList key={session.id} sessionId={session.id} running={running} closeFind={closeFind} />
+                <MessageList key={session.id} sessionId={session.id} running={running} closeFind={closeFind} footers />
               </RowServices>
               <ActivityLine session={session} />
             </AttentionSeat>

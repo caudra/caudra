@@ -1,11 +1,27 @@
 import { FORK_FEATURE, RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
 import { REVERT_AT_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE, type RevertAnchor } from "@/acp/controls"
+import { cut } from "@/chat/budget"
 import { isOpen } from "@/chat/calls"
-import type { MessageItem, ToolItem } from "@/chat/types"
+import type { CountFact } from "@/chat/count-facts"
+import { turnFacts } from "@/chat/turn/facts"
+import type { MessageItem, ToolItem, Transcript } from "@/chat/types"
 import { UNDO_REVERT_LABEL } from "@/controls/model"
-import { MESSAGE_ID_PATTERN } from "@/lib/typeid"
+import { MESSAGE_ID_PATTERN, messageCreatedAt } from "@/lib/typeid"
 import { chatOpenFor, type AppState } from "@/store"
 
+const PROMPT_EXCERPT_CHARS = 60
+const ROW_TIME = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
+
+export const DETAILS_TITLE = "Row actions"
+/** What the actions of a prompt and a reply name their row by. */
+export const ROW_LABELS = { prompt: "prompt", reply: "response" } as const
+export const COPY_LABELS = { copy: "Copy", copyCommand: "Copy command", copyInput: "Copy input", copyOutput: "Copy output" } as const
+export const OPEN_SUBAGENT = "Open subagent"
+export const OPEN_FULL_OUTPUT = "Open full output"
+export const NESTED_NOTE = "Fork and revert work from the main chat."
+export const SENT_LABEL = "Sent"
+export const CREATED_LABEL = "Created"
+export const detailsLabel = (row: string) => `Actions for ${row}`
 export const PROMPT_ACTION_LABELS = {
   edit: "Edit",
   retry: "Retry",
@@ -43,6 +59,20 @@ export function revertText(before: boolean, canUndo: boolean): string {
 export function idle(state: AppState, sessionId: string): boolean {
   const session = state.sessions[sessionId]
   return chatOpenFor(state, sessionId) && session?.readiness === "ready" && session.turn === null && session.asks.length === 0
+}
+
+/** What a prompt's actions name it by: its first words on one line. */
+export function promptLabel(text: string): string {
+  return `prompt · ${cut(text.replace(/\s+/g, " ").trim(), PROMPT_EXCERPT_CHARS)}`
+}
+
+/** When a row was written, as a fact of its own: when a prompt was sent, else when its message was created, where either is known. */
+export function rowTime(transcript: Pick<Transcript, "turns" | "entities">, item: RowItem): CountFact | null {
+  const at = rowAnchor(item)
+  const created = at && "messageId" in at ? messageCreatedAt(at.messageId) : null
+  const sent = item.key.startsWith("user:") ? (created ?? turnFacts(transcript, item.key)?.sentAt) : null
+  const time = sent ?? created
+  return time == null ? null : { label: sent != null ? SENT_LABEL : CREATED_LABEL, value: ROW_TIME.format(time) }
 }
 
 /** Where a fork, revert or rewind at `item` lands, where it can land there. */

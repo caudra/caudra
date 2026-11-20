@@ -26,13 +26,15 @@ export function RowServices({ rootSessionId, sessionId, children }: { rootSessio
   const outputPage = useApp((state) => state.outputPage)
   const editDiff = useApp((state) => state.editDiff)
   const cwd = useApp((state) => state.sessions[sessionId]?.cwd ?? null)
+  const showDecisions = useApp((state) => state.sessionControls[rootSessionId]?.showDecisions ?? true)
   const services = useMemo<ChatServices>(
     () => ({
       sessionId,
+      showDecisions,
       outputPage: (id, handle, offset) => outputPage(sessionId, id, handle, offset),
       editDiff: (request: EditRequest) => editDiff(rootSessionId, request),
     }),
-    [rootSessionId, sessionId, outputPage, editDiff]
+    [rootSessionId, sessionId, outputPage, editDiff, showDecisions]
   )
   return (
     <ServicesContext value={services}>

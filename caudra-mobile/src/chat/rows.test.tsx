@@ -4,8 +4,10 @@ import { setStringAsync } from "expo-clipboard"
 
 import { subagentReport } from "@/acp/meta"
 import { delegationKey, reduceChildren } from "@/chat/children/session"
+import { childUsage } from "@/chat/children/facts"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { conversationLabel } from "@/chat/children/words"
+import { formatElapsed } from "@/chat/clock"
 import { EMPTY_TRANSCRIPT, reduce } from "@/chat/reducer"
 import type { TimelineRow } from "@/chat/timeline"
 import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
@@ -57,9 +59,9 @@ function row(kind: TimelineRow["kind"], id: string): TimelineRow {
   return { kind, id, key: id, turn: "turn-0", size: kind, footer: null } as TimelineRow
 }
 
-async function renderRow(shown: TimelineRow, scope: RowScope = ROOT) {
+async function renderRow(shown: TimelineRow, scope: RowScope = ROOT, child: Subagent = CHILD) {
   const delegations = { [CALL]: CHILD.id, [delegationKey(SESSION, CHILD_SESSION, CALL)]: GRANDCHILD.id }
-  const store = openStore(sessionWith([PROMPT], { subagents: [CHILD, GRANDCHILD], delegations }), [])
+  const store = openStore(sessionWith([PROMPT], { subagents: [child, GRANDCHILD], delegations }), [])
   const entities = { [PROMPT.key]: PROMPT, [REPLY.key]: REPLY, [DELEGATION.key]: DELEGATION, [SPAWNED.key]: SPAWNED }
   const open = jest.fn()
   await render(
@@ -76,17 +78,6 @@ async function renderRow(shown: TimelineRow, scope: RowScope = ROOT) {
   return open
 }
 
-test("a long press on a prompt opens its actions", async () => {
-  const open = await renderRow(row("prompt", PROMPT.key))
-  await fireEvent(screen.getByTestId("user-message"), "longPress")
-  expect(open).toHaveBeenCalledWith({ kind: "prompt", key: PROMPT.key })
-})
-
-test("a child's prompts take no actions", async () => {
-  await renderRow(row("prompt", PROMPT.key), { ...ROOT, nested: true })
-  expect(screen.getByTestId("user-message")).toBeDisabled()
-})
-
 test.each([["Copy", REPLY.text], ["Copy as Markdown", `${REPLY.text}\n\`\`\``]])("a reply's %s copies the full row and closes the sheet", async (label, expected) => {
   const notice = jest.spyOn(nativeNotifier, "message").mockImplementation(() => {})
   await renderRow(row("reply", REPLY.key))
@@ -101,6 +92,13 @@ test("a delegating call opens the conversation of the child it started", async (
   const open = await renderRow(row("tool", DELEGATION.key))
   await fireEvent.press(screen.getByRole("button", { name: conversationLabel(CHILD.label) }))
   expect(open).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD.id })
+})
+
+test("a delegating call says what its child used and how long it ran", async () => {
+  const done: Subagent = { ...CHILD, state: "completed", tokens: 12_400, durationMs: 42_000 }
+  await renderRow(row("tool", DELEGATION.key), ROOT, done)
+  expect(screen.getByText(childUsage(done, undefined)[0]!)).toBeOnTheScreen()
+  expect(screen.getByText(formatElapsed(done.durationMs!))).toBeOnTheScreen()
 })
 
 test("a delegating call in a child's conversation opens the child that call started, never the root's", async () => {

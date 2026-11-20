@@ -62,8 +62,8 @@ export const WORKFLOW_INPUT = "Input"
 const WORKFLOW_INPUT_HINT = "Optional. Text, or a JSON object of arguments."
 
 /** The child whose conversation an agent task opens: its row, else the task
- * itself where the session reads task transcripts. */
-function conversationOf(task: Task, subagents: readonly Subagent[], transcripts: boolean): string | null {
+ * itself where the session reads task transcripts. A shell task opens none. */
+export function conversationOf(task: Pick<Task, "kind" | "task_id" | "invocation_id">, subagents: readonly Subagent[], transcripts: boolean): string | null {
   if (task.kind !== AGENT_KIND) return null
   return taskAgent(task, subagents)?.id ?? (transcripts ? task.task_id : null)
 }

@@ -3,14 +3,12 @@ import { memo, useContext } from "react"
 
 import { TranscriptContext, useTranscript } from "@/chat/transcript"
 import { CountDetails } from "#web/chat/count-details"
-import { sameFacts, TURN_DETAILS, turnDetails, turnFacts, turnReply, turnSummary, type TurnFacts } from "@/chat/turn/facts"
+import { COPY_RESPONSE, sameFacts, TURN_DETAILS, turnDetails, turnFacts, turnReply, turnSummary, type TurnFacts } from "@/chat/turn/facts"
 import { Button } from "#web/components/ui/button"
 import { copy } from "#web/lib/clipboard"
 import "#web/chat/turn/turn.css"
 
 const TURN_USAGE = "turn-usage"
-export const COPY_PROMPT = "Copy prompt"
-export const COPY_RESPONSE = "Copy response"
 
 function Facts({ facts }: { facts: TurnFacts }) {
   const summary = turnSummary(facts)

@@ -8,6 +8,7 @@ import type { TimelineRow } from "@/chat/timeline"
 import { TranscriptContext, useRows, useSessionTranscript, type TranscriptSource } from "@/chat/transcript"
 import { TimelineItem, ToolRow } from "~/chat/rows"
 import { useListFollow } from "~/chat/list-follow"
+import { TurnFooter } from "~/chat/turn-footer"
 import { FindBar, TurnPicker } from "~/chat/navigation"
 import { FoldViewport, PinnedBar, usePinnedFold } from "~/chat/pinned-fold"
 
@@ -28,8 +29,9 @@ function renderCall({ item }: { item: string }) {
 }
 
 /** The conversation of `sessionId`, or `source` where given, which stays at
- * its end while it grows unless the reader scrolled away from it. */
-export const MessageList = memo(function MessageList({ sessionId, running, source, closeFind }: { sessionId: string; running: boolean; source?: TranscriptSource; closeFind?: () => void }) {
+ * its end while it grows unless the reader scrolled away from it. With
+ * `footers`, each turn ends with what it took and cost. */
+export const MessageList = memo(function MessageList({ sessionId, running, source, closeFind, footers = false }: { sessionId: string; running: boolean; source?: TranscriptSource; closeFind?: () => void; footers?: boolean }) {
   const own = useSessionTranscript(sessionId)
   const transcript = source ?? own
   const rows = useRows(transcript)
@@ -42,8 +44,9 @@ export const MessageList = memo(function MessageList({ sessionId, running, sourc
   const renderRow = useCallback(({ item }: { item: TimelineRow }) => (
     <View testID={`timeline-${item.key}`} accessibilityState={{ selected: item.key === active }} className={`px-4 py-1.5 ${item.key === active ? "bg-accent border-l-2 border-primary" : ""}`}>
       <TimelineItem row={item} />
+      {footers && item.footer !== null && <TurnFooter messageId={item.footer} />}
     </View>
-  ), [active])
+  ), [active, footers])
   const unseen = unseenLabel(follow.state)
   function showPinnedHeader() {
     const origin = contentTop()

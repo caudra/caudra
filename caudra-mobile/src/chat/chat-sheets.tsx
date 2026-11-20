@@ -1,8 +1,10 @@
+import { ROW_LABELS } from "@/chat/row-actions"
 import { todosOf } from "@/chat/todos/model"
+import { TranscriptContext, useSessionTranscript } from "@/chat/transcript"
 import { chatOpenFor, useApp } from "@/store"
 import { BackgroundSheet } from "~/chat/background-sheet"
 import { ChildSheet } from "~/chat/child-sheet"
-import { PromptSheet } from "~/chat/prompt-sheet"
+import { RowSheet } from "~/chat/row-sheet"
 import { SessionNotificationsSheet } from "~/push/session-notifications"
 import { SessionControlsSheet } from "~/chat/session-controls"
 import type { ChatSheet } from "~/chat/sheets"
@@ -24,6 +26,7 @@ export function ChatSheets({
 }) {
   const session = useApp((state) => state.sessions[sessionId])
   const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
+  const transcript = useSessionTranscript(sessionId)
   switch (sheet?.kind) {
     case "controls":
       return <SessionControlsSheet sessionId={sessionId} open={open} onClose={close} onFullScreen={onFullScreen} />
@@ -36,7 +39,7 @@ export function ChatSheets({
     case "child":
       return <ChildSheet key={sheet.subagentId} sessionId={sessionId} subagentId={sheet.subagentId} task={sheet.task} ready={ready} onClose={close} />
     case "prompt":
-      return <PromptSheet sessionId={sessionId} promptKey={sheet.key} onClose={close} />
+      return <TranscriptContext value={transcript}><RowSheet target={{ kind: "item", key: sheet.key }} label={ROW_LABELS.prompt} onClose={close} /></TranscriptContext>
     default:
       return null
   }

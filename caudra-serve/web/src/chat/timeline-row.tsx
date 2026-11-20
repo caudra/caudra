@@ -10,14 +10,15 @@ import { observationParts } from "@/chat/observation"
 import { VendorCard } from "#web/chat/children/vendor/card"
 import { projected } from "@/chat/children/vendor/ids"
 import { toolKey } from "@/chat/draft"
-import { CITE_PROMPT, CITE_REPLY } from "#web/chat/cite-source"
+import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-words"
 import type { TimelineRow } from "@/chat/timeline"
 import { Markdown } from "#web/chat/markdown"
 import { reviewParts } from "@/chat/review"
 import { ReviewCard } from "#web/chat/review-card"
-import { messageDetails } from "#web/chat/message-details"
+import { messageDetails } from "@/chat/message-details"
 import { useRowDetailsKey } from "#web/chat/row-details"
 import { ChatRowMenu } from "#web/chat/row-menu"
+import { ROW_LABELS } from "@/chat/row-actions"
 import { COPY_SKIP } from "#web/chat/selection-markdown"
 import { Thinking } from "#web/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
@@ -89,7 +90,7 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
       data-cite={prompt ? CITE_PROMPT : CITE_REPLY}
       {...detailsKey.row}
     >
-      <ChatRowMenu rowKey={id} {...details} label={prompt ? "prompt" : "response"} placement="gutter" {...detailsKey.control} />
+      <ChatRowMenu rowKey={id} {...details} label={prompt ? ROW_LABELS.prompt : ROW_LABELS.reply} placement="gutter" {...detailsKey.control} />
       {prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
       <MessageText id={id} />
       {media?.map((item) => <MediaRow key={mediaKey(item)} item={item} />)}

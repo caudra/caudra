@@ -37,6 +37,14 @@ test("each batch entry runs under the batch's row and its own child id, with the
   expect(batchCalls([SHELL], undefined)[0]).not.toHaveProperty("ranBy")
 })
 
+test("each host call of a snippet carries the decisions about its own full id, and none where none are given", () => {
+  const about = (subject: string) => ({ subject }) as Decision
+  const runner = { key: `tool:${BATCH}`, id: `${BATCH}:0` }
+  const calls = snippetCalls([HOST, HOST], runner, [about(`${BATCH}:0:1`), about(`${BATCH}:1`), about(BATCH)])
+  expect(calls.map((call) => call.decisions?.map((decision) => decision.subject))).toEqual([[], [`${BATCH}:0:1`]])
+  expect(snippetCalls([HOST], runner)[0]).not.toHaveProperty("decisions")
+})
+
 test.each<[BatchEntry["status"], string]>([
   ["Success", ABANDONED_FINISHED],
   ["Error", PROVENANCE_LABELS.abandoned],
