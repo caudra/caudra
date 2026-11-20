@@ -158,22 +158,28 @@ const frames = (scroller: Locator, count: number) => scroller.evaluate((_, count
 }), count)
 
 /** The scroller's position and where each line in view starts, by its text, which the fixture
- * keeps unique. */
-const probe = (scroller: Locator) => scroller.evaluate(element => {
-  const view = element.getBoundingClientRect()
-  const lines: Record<string, number> = {}
-  const repeated = new Set<string>()
-  for (const line of element.querySelectorAll<HTMLElement>(".cm-content > .cm-line")) {
-    const top = line.getBoundingClientRect().top
-    const text = line.textContent!
-    if (top < view.top || top >= view.bottom || !text) continue
-    if (text in lines) repeated.add(text)
-    lines[text] = top
-  }
-  for (const text of repeated) delete lines[text]
-  const { scrollTop, scrollHeight, clientHeight } = element
-  return { scrollTop, scrollHeight, clientHeight, bar: (element as HTMLElement).offsetWidth - element.clientWidth, max: scrollHeight - clientHeight, top: view.top, bottom: view.bottom, lines }
-})
+ * keeps unique. It reads them as the next frame paints, from a ResizeObserver made after the
+ * page's own: the page puts what it shows back from its observers, so a read between a change
+ * and the next frame sees a layout no frame paints. */
+const probe = (scroller: Locator) => scroller.evaluate(element => new Promise<{ scrollTop: number; scrollHeight: number; clientHeight: number; bar: number; max: number; top: number; bottom: number; lines: Record<string, number> }>(resolve => {
+  const observer = new ResizeObserver(() => {
+    observer.disconnect()
+    const view = element.getBoundingClientRect()
+    const lines: Record<string, number> = {}
+    const repeated = new Set<string>()
+    for (const line of element.querySelectorAll<HTMLElement>(".cm-content > .cm-line")) {
+      const top = line.getBoundingClientRect().top
+      const text = line.textContent!
+      if (top < view.top || top >= view.bottom || !text) continue
+      if (text in lines) repeated.add(text)
+      lines[text] = top
+    }
+    for (const text of repeated) delete lines[text]
+    const { scrollTop, scrollHeight, clientHeight } = element
+    resolve({ scrollTop, scrollHeight, clientHeight, bar: (element as HTMLElement).offsetWidth - element.clientWidth, max: scrollHeight - clientHeight, top: view.top, bottom: view.bottom, lines })
+  })
+  observer.observe(element)
+}))
 
 type Probe = Awaited<ReturnType<typeof probe>>
 
@@ -182,14 +188,25 @@ const reference = ({ lines, top, bottom }: Probe, delta: number) => Object.entri
   .filter(([, at]) => at - delta >= top + FIRST_ROW && at - delta < bottom - LAST_ROW)
   .sort(([, a], [, b]) => Math.abs(a - (top + bottom) / 2) - Math.abs(b - (top + bottom) / 2))[0]?.[0]
 
+/** Where the line nearest the scroller's middle draws over the coming frames, each read as its
+ * frame paints, as `probe` reads; the scroller's own position, while no line shows. */
 const restless = (scroller: Locator) => scroller.evaluate((element, frames) => new Promise<number[]>(resolve => {
-  const seen = [element.scrollTop]
-  const tick = () => {
-    seen.push(element.scrollTop)
-    if (seen.length > frames) resolve([...new Set(seen)])
-    else requestAnimationFrame(tick)
-  }
-  requestAnimationFrame(tick)
+  const seen: number[] = []
+  let line: Element | undefined
+  const observer = new ResizeObserver(() => {
+    const view = element.getBoundingClientRect()
+    const middle = (view.top + view.bottom) / 2
+    line ??= [...element.querySelectorAll(".cm-content > .cm-line")]
+      .filter(each => { const { top } = each.getBoundingClientRect(); return top >= view.top && top < view.bottom })
+      .sort((a, b) => Math.abs(a.getBoundingClientRect().top - middle) - Math.abs(b.getBoundingClientRect().top - middle))[0]
+    seen.push(line ? Math.round(line.getBoundingClientRect().top - view.top) : element.scrollTop)
+    observer.unobserve(element)
+    if (seen.length > frames) {
+      observer.disconnect()
+      resolve([...new Set(seen)])
+    } else requestAnimationFrame(() => observer.observe(element))
+  })
+  observer.observe(element)
 }), QUIET_FRAMES)
 
 /** What the sections' heights and the frames tell about the run, for reading a failure. */
@@ -264,7 +281,7 @@ async function dragCase(page: Page, scroller: Locator, name: string, direction: 
   await settle(scroller)
   const end = (await probe(scroller)).scrollTop
   const positions = await restless(scroller)
-  if (positions.length > 1) failures.push(`${name}: kept scrolling after the drag: ${positions.join(", ")}`)
+  if (positions.length > 1) failures.push(`${name}: kept moving after the drag: ${positions.join(", ")}`)
   console.log(`${name}: the thumb moved scrollTop ${origin.toFixed(0)} -> ${end.toFixed(0)}, scrollHeight over the drag ${[...new Set(heights)].join(", ")}`)
   return failures
 }
@@ -279,7 +296,6 @@ for (const { wrap, input, direction } of CASES) {
   const name = `${input} ${direction}, wrap ${wrap ? "on" : "off"}`
   test(`a commit's page holds still under a ${name} while its diffs load`, async ({ page }, info) => {
     test.skip(info.project.name !== "desktop", "The wheel and thumb cases need a desktop pane")
-    test.fixme(direction === "up", "A diff that draws above the view changes its section's height by tens of pixels, which the browser's scroll anchoring does not make up for")
     test.setTimeout(CASE_TIMEOUT)
     const errors: string[] = []
     page.on("pageerror", error => errors.push(error.message))

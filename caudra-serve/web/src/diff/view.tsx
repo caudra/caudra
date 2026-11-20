@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { use, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { ChevronDownIcon, ChevronUpIcon, InfoIcon, LoaderCircleIcon, SearchIcon } from "lucide-react"
 import { Compartment, EditorState, Text } from "@codemirror/state"
@@ -20,7 +20,7 @@ import { setWordWrap, wordWrap, wrapSlot } from "#web/workbench/word-wrap"
 import { useWordWrap } from "#web/workbench/word-wrap-setting"
 import { WrapButton } from "#web/workbench/wrap-button"
 import { clearSpacers, spacers } from "./align"
-import { ScrollAnchor } from "./anchor"
+import { PageHeld, ScrollAnchor } from "./anchor"
 import { lineActions, metrics, oldNumbers, paintSide, paintUnified, painted, type Handlers, type LineWidgetSpec } from "./editor"
 import { FindBar, useDiffFind } from "./find-bar"
 import { deletedFind, deletedFindRows, findMarks, setFindMarks } from "./find-highlights"
@@ -283,7 +283,8 @@ export default function DiffView(props: DiffViewProps) {
     return () => { created.old?.destroy(); created.new?.destroy(); views.current = { old: null, new: null } }
   }, [path, mode, editable])
 
-  useEffect(() => anchor.current.attach(body.current!), [fit])
+  const holder = use(PageHeld)
+  useEffect(() => holder ? anchor.current.holdBy(holder) : anchor.current.attach(body.current!), [fit, holder])
 
   useEffect(() => {
     if (!minimapShown || !main.current || !body.current) return

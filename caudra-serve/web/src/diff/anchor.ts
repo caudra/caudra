@@ -1,4 +1,5 @@
 import type { Extension, Transaction } from "@codemirror/state"
+import { createContext } from "react"
 import { EditorView, type ViewUpdate } from "@codemirror/view"
 
 import { align, setsSpacers, textTop } from "./align"
@@ -12,6 +13,12 @@ const LINE = ".cm-line"
 const SCROLL_TARGET = (EditorView.scrollIntoView(0).value as object).constructor
 
 type Views = Record<Side, EditorView | null>
+
+/** A page that holds what it shows still itself, told each time a diff on it measures. */
+export type PageHolder = { restore(): void }
+/** Set where the page around a diff holds what it shows, so the diff only lines up its sides. */
+export const PageHeld = createContext<PageHolder | null>(null)
+
 /** A new-side line and how far below the scroller's top it draws. */
 type Anchor = { pos: number; offset: number }
 
@@ -26,7 +33,7 @@ const visibleTop = (scroller: HTMLElement) => scroller === document.documentElem
 
 /** Where line `pos` draws on screen, or where CodeMirror's heights put it while it draws a gap
  * there. */
-function drawnTop(view: EditorView, pos: number) {
+export function drawnTop(view: EditorView, pos: number) {
   if (pos >= view.viewport.from && pos <= view.viewport.to) {
     const { node } = view.domAtPos(pos)
     const line = (node instanceof Element ? node : node.parentElement)?.closest(LINE)
@@ -48,6 +55,7 @@ export class ScrollAnchor {
   /** Set while the pointer holds the scroller's scrollbar, whose thumb alone then places it. */
   private dragging = false
   private anchor: Anchor | null = null
+  private holder: PageHolder | null = null
   /** Set while CodeMirror scrolls to a target of its own, until the scroll it makes. */
   private released = false
   private queued = false
@@ -100,6 +108,13 @@ export class ScrollAnchor {
       this.host = null
       this.anchor = null
     }
+  }
+
+  /** Leaves holding the page to `holder` until the returned function runs, telling it whenever
+   * the diff measures. */
+  holdBy(holder: PageHolder) {
+    this.holder = holder
+    return () => { this.holder = null }
   }
 
   /** Pads the sides of a wrapped split diff so its paired lines start level. */
@@ -164,7 +179,8 @@ export class ScrollAnchor {
       this.queued = false
       if (this.unaligned) this.align()
       this.unaligned = false
-      this.restore()
+      if (this.holder) this.holder.restore()
+      else this.restore()
     })
   }
 
