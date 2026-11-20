@@ -7,6 +7,8 @@ import { pasteLabel } from "@/composer/pastes"
 import { SELF_NODE, nodeIdSchema } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
+import { MADE_BY } from "@/projects/forest"
+import { ATTENTION_LABELS } from "@/sessions/organization"
 import { NO_NEW_SESSIONS, StoreContext, type AppState } from "@/store"
 import { queueHref } from "~/navigation/routes"
 import { NewSession, type NewSessionStart } from "~/sessions/new-session"
@@ -146,4 +148,19 @@ test("the chosen checkout's project queue is a tap away", async () => {
   await fireEvent.press(screen.getByTestId("open-queue"))
 
   expect(router.push).toHaveBeenCalledWith(queueHref({ node: SELF_NODE, worktree: FEATURE.id }))
+})
+
+test("a worktree a session added follows the worktree the session works in, naming the session and what it does now", async () => {
+  const maker = { session: "s-maker", title: "Split the signup", cwd: FEATURE.root }
+  const SPLIT: Worktree = { id: "split", root: "/work/app-split", branch: "split", main: false, sessions: [], origin: maker }
+  const LATER: Worktree = { id: "later", root: "/work/app-later", branch: "later", main: false, sessions: [] }
+  await renderNewSession({
+    projectTree: [{ ...APP, worktrees: [MAIN, SPLIT, LATER, FEATURE] }],
+    statuses: { [maker.session]: { session: maker.session, state: "working", subagents: [], more: 0, holder: "server" } },
+  })
+
+  const ids = screen.getAllByRole("radio").map((choice) => choice.props.testID)
+  expect(ids.filter((id: string) => id.startsWith("worktree-"))).toEqual(["worktree-main", "worktree-later", "worktree-feature", "worktree-split"])
+  expect(screen.getByTestId("worktree-maker-split")).toHaveTextContent(`${MADE_BY} ${maker.title}, ${ATTENTION_LABELS.working}`)
+  expect(screen.queryByTestId("worktree-maker-feature")).toBeNull()
 })

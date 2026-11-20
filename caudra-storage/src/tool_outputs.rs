@@ -1409,6 +1409,7 @@ mod tests {
                  DELETE FROM work_groups WHERE internal = 1; \
                  ALTER TABLE work_groups DROP COLUMN internal; \
                  ALTER TABLE group_work DROP COLUMN hop; ALTER TABLE group_work DROP COLUMN chain_id; \
+                 DROP TABLE worktree_origins; \
                  DROP TABLE agent_sessions; DROP TABLE spend_owed; DROP TABLE mail_owed; \
                  DROP TABLE mail_held; \
                  DROP TABLE mail_journal; DROP TABLE mail_outcomes; \

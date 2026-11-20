@@ -1,5 +1,6 @@
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { groupHolds, groupProject, PLACE_SEPARATOR, placeLabel, projectGroup, worktreeGroup, worktreeName, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { worktreeForest, type WorktreeNode } from "@/projects/forest"
 import type { ListedSession } from "@/sessions/api"
 import { byWorkingOrder, needsUser, ROLL_UP, sessionAttention, type Attention } from "@/sessions/organization"
 import { projectsOf, remoteMachines, type AppState } from "@/store"
@@ -106,29 +107,56 @@ export interface HomePlace {
   worktree: Worktree | null
   /** When a session there last changed, in Unix seconds. */
   updated: number
+  /** How many linked worktrees it sits under, as a session working in each added the next. */
+  depth: number
+}
+
+/** A place and the places under it, with when a session in any of them last changed. */
+interface PlaceTree {
+  place: HomePlace
+  children: PlaceTree[]
+  updated: number
 }
 
 function lastActive(owner: { sessions: Project["sessions"] }): number {
   return Math.max(0, ...owner.sessions.map((session) => session.updated_at))
 }
 
-/** The checkouts in the picked row's scope, the most recently worked in first. */
+const at = (row: SessionGroup) => `${nodeOf(row)}/${row.instance ?? ""}/${row.root}`
+
+function worktreePlace(project: Project, worktree: Worktree): HomePlace {
+  const row = worktreeGroup(worktree)
+  return { key: at(row), label: `${project.name}${PLACE_SEPARATOR}${worktreeName(worktree)}`, group: row, project, worktree, updated: lastActive(worktree), depth: 0 }
+}
+
+function placeTree(project: Project, node: WorktreeNode): PlaceTree {
+  const place = worktreePlace(project, node.worktree)
+  const children = node.children.map((child) => placeTree(project, child))
+  return { place, children, updated: Math.max(place.updated, ...children.map((child) => child.updated)) }
+}
+
+/** `trees`, the most recently worked in first, each followed by the places under it. */
+function flatten(trees: PlaceTree[], depth: number): HomePlace[] {
+  return trees.sort((a, b) => b.updated - a.updated).flatMap((tree) => [{ ...tree.place, depth }, ...flatten(tree.children, depth + 1)])
+}
+
+/** The checkouts in the picked row's scope, the most recently worked in
+ * first, each followed by the linked worktrees sessions working in it added. */
 export function homePlaces(state: HomeState): HomePlace[] {
   const { group } = state
   const projects = homeProjects(state).filter((project) => group === null || (nodeOf(project) === nodeOf(group) && groupProject(group, [project]) !== undefined))
-  const places = projects.flatMap((project): HomePlace[] => {
-    const at = (row: SessionGroup) => `${nodeOf(row)}/${row.instance ?? ""}/${row.root}`
+  const alone = (place: HomePlace): PlaceTree => ({ place, children: [], updated: place.updated })
+  const trees = projects.flatMap((project): PlaceTree[] => {
     if (project.worktrees === null) {
       const row = projectGroup(project)
-      return [{ key: at(row), label: project.name, group: row, project, worktree: null, updated: lastActive(project) }]
+      return [alone({ key: at(row), label: project.name, group: row, project, worktree: null, updated: lastActive(project), depth: 0 })]
     }
-    return project.worktrees.map((worktree) => {
-      const row = worktreeGroup(worktree)
-      return { key: at(row), label: `${project.name}${PLACE_SEPARATOR}${worktreeName(worktree)}`, group: row, project, worktree, updated: lastActive(worktree) }
-    })
+    const main = project.worktrees.filter((worktree) => worktree.main).map((worktree) => alone(worktreePlace(project, worktree)))
+    return [...main, ...worktreeForest(project).map((node) => placeTree(project, node))]
   })
+  const places = flatten(trees, 0)
   const picked = group === null ? undefined : places.find((place) => place.worktree !== null && place.group.sessions === group.sessions)
-  return (picked === undefined ? places : [picked]).sort((a, b) => b.updated - a.updated)
+  return picked === undefined ? places : [{ ...picked, depth: 0 }]
 }
 
 /** What Home calls the picked row, or null while none is picked. */

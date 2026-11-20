@@ -14,6 +14,7 @@ use std::fmt;
 use std::fs;
 use std::iter;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +110,16 @@ impl CheckoutMember {
             Some(name) => common.join(WORKTREES_DIR).join(name),
             None => common.to_path_buf(),
         }
+    }
+
+    /// When git added this linked worktree: when it wrote the admin
+    /// directory's `commondir`, which nothing but `git worktree add` writes.
+    /// `None` for the main checkout.
+    pub fn added(&self, repository: &RepositoryKey) -> Option<SystemTime> {
+        self.admin.as_ref()?;
+        fs::metadata(self.git_dir(repository).join(COMMONDIR_FILE))
+            .and_then(|metadata| metadata.modified())
+            .ok()
     }
 }
 

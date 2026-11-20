@@ -1,4 +1,4 @@
-import { HighlightStyle, LanguageSupport, LRLanguage, type Language } from "@codemirror/language"
+import { HighlightStyle, LanguageSupport, LRLanguage } from "@codemirror/language"
 import { tags } from "@lezer/highlight"
 
 import { DARK_SYNTAX, declarationTag, LIGHT_SYNTAX, parameterTag, scriptTags, type Palette } from "@/highlight/syntax"
@@ -33,14 +33,14 @@ const DARK_STYLE = style(DARK_SYNTAX)
 
 export const diffHighlight = (dark: boolean) => dark ? DARK_STYLE : LIGHT_STYLE
 
-const tagged = new WeakMap<Language, LRLanguage>()
+const tagged = new WeakMap<LanguageSupport, LanguageSupport>()
 
 /** `support` with script parameters and declarations tagged for `diffHighlight`, leaving the
- * shared language the file editor uses untouched. */
+ * shared language the file editor uses untouched. The same `support` gives the same result. */
 export function diffLanguage(support: LanguageSupport): LanguageSupport {
   const { language } = support
   if (!(language instanceof LRLanguage)) return support
-  let configured = tagged.get(language)
-  if (!configured) tagged.set(language, configured = language.configure({ props: [scriptTags] }))
-  return new LanguageSupport(configured, support.support)
+  let configured = tagged.get(support)
+  if (!configured) tagged.set(support, configured = new LanguageSupport(language.configure({ props: [scriptTags] }), support.support))
+  return configured
 }

@@ -729,6 +729,25 @@ test("the list names a session by its first prompt, keeps its title, and pages w
   expect(agent.requests("session/list")).toEqual([{}, { cursor: "1" }])
 })
 
+test("listing the same sessions again keeps the list and its rows, and a new row keeps the others", async () => {
+  const agent = new ScriptedAgent()
+  agent.listed = [[{ sessionId: SESSION, cwd: DIR }]]
+  const fetch = (async (path: string) => (path === HELD_PATH ? Response.json([]) : Response.json({ ticket: "ticket" }))) as typeof globalThis.fetch
+  const { store } = start(agent, { fetch })
+  await store.getState().refreshSessions()
+  const first = store.getState().listed
+  const known = store.getState().known
+
+  await store.getState().refreshSessions()
+  expect(first).toHaveLength(1)
+  expect(store.getState().listed).toBe(first)
+  expect(store.getState().known).toBe(known)
+
+  agent.listed = [[{ sessionId: HELD_SESSION, cwd: DIR }, { sessionId: SESSION, cwd: DIR }]]
+  await store.getState().refreshSessions()
+  expect(store.getState().listed![1]).toBe(first![0])
+})
+
 test("a linked process's list comes through its socket and places each session there", async () => {
   const own = new ScriptedAgent()
   const linked = new ScriptedAgent()

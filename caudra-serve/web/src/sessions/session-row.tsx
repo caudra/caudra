@@ -26,6 +26,7 @@ import {
   type RefObject,
 } from "react"
 import { toast } from "sonner"
+import { useShallow } from "zustand/react/shallow"
 
 import { endDrag, startSessionDrag } from "#web/center/dnd"
 import { modelsOf } from "@/chat/machine/selectors"
@@ -68,6 +69,8 @@ const SessionMenu = lazy(() => import("#web/sessions/session-actions"))
 export const ROW_CARD_DELAY_MS = 600
 export const PIN_DRAG_TYPE = "application/x-caudra-session"
 const MIDDLE_BUTTON = 1
+const NO_PINS: ListedSession[] = []
+const sortedPins = new WeakMap<ListedSession[], ListedSession[]>()
 export const ARCHIVE = "Archive"
 export const SESSION_ARCHIVED = "Session archived"
 export const ARCHIVE_KEY = "e"
@@ -228,18 +231,40 @@ export function useRevealedWhileActive(element: RefObject<HTMLElement | null>, a
   }, [active, element])
 }
 
+/** The pinned rows of `listed` in their order, sorted once per list. */
+function pinsOf(listed: ListedSession[] | null): ListedSession[] {
+  if (listed === null) return NO_PINS
+  let pins = sortedPins.get(listed)
+  if (pins === undefined) {
+    pins = listed.filter((row) => row.pinned).sort(pinOrder)
+    sortedPins.set(listed, pins)
+  }
+  return pins
+}
+
+/** Where `session` sits among the pins, and the pins a move up or down puts it before, as
+ * values that change only when the move does, so a new list leaves the row alone. */
+function pinPlace(state: AppState, session: ListedSession) {
+  const pins = session.pinned ? pinsOf(state.listed) : NO_PINS
+  const index = pins.findIndex((row) => row.id === session.id)
+  return {
+    first: index <= 0,
+    last: index === pins.length - 1,
+    up: index > 0 ? pins[index - 1]!.id : undefined,
+    down: index >= 0 && index < pins.length - 1 ? (pins[index + 2]?.id ?? null) : undefined,
+  }
+}
+
 /** Moves pinned `session` a place up or down among the pins, and whether it is the first or the last. */
 export function usePinMove(session: ListedSession) {
   const reorder = useApp((state) => state.reorderPin)
-  const listed = useApp((state) => state.listed)
-  const pins = session.pinned ? (listed ?? []).filter((row) => row.pinned).sort(pinOrder) : []
-  const index = pins.findIndex((row) => row.id === session.id)
+  const { first, last, up, down } = useApp(useShallow((state) => pinPlace(state, session)))
   const move = (direction: -1 | 1) => {
-    const target = index + direction
-    if (target < 0 || target >= pins.length) return
-    void reorder(session.id, pins[direction < 0 ? target : target + 1]?.id ?? null).catch(actionFailed)
+    const before = direction < 0 ? up : down
+    if (before === undefined) return
+    void reorder(session.id, before).catch(actionFailed)
   }
-  return { move, first: index <= 0, last: index === pins.length - 1 }
+  return { move, first, last }
 }
 
 /** What the sidebar calls `session`, as {@link sessionLabel} names it. */

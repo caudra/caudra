@@ -416,9 +416,10 @@ impl SessionRuntimes {
 
     /// Stops everything the session runs, in one order: the automation runtime, so no firing
     /// starts during the teardown and no run it interrupts reaches it; its events task, after it
-    /// took what was queued; then `interrupt`, the front end's own; the background tasks; and
-    /// the workflow runtime. The automation handles keep the final mirror for the save that
-    /// follows. The background tasks' failure to stop is the error.
+    /// took what was queued; then `interrupt`, the front end's own, once the background tasks
+    /// know a shutdown cuts it off; the background tasks; and the workflow runtime. The
+    /// automation handles keep the final mirror for the save that follows. The background tasks'
+    /// failure to stop is the error.
     pub async fn shutdown(&self, interrupt: impl FnOnce()) -> Result<(), String> {
         self.stop_automations().await;
         let Owned {
@@ -428,6 +429,9 @@ impl SessionRuntimes {
         } = std::mem::take(&mut *self.owned());
         self.0.subscribers.close();
         self.0.starts.close();
+        if let Some(background) = &background {
+            background.begin_shutdown();
+        }
         interrupt();
         let stopped = match &background {
             Some(background) => background.shutdown().await,
@@ -850,6 +854,7 @@ await message("late");"#;
         "two front ends arming one automation must make one arming, which both see";
     const NOTHING_AFTER_SHUTDOWN: &str =
         "a save that lands after the shutdown began must arm nothing and fire nothing";
+    const INTERRUPTED_FIRST: &str = "a run the front end cancels at shutdown must already see the shutdown, or it ends cancelled";
 
     async fn completed(events: &Receiver<AutomationEvent>, name: &str) {
         until_event(events, |event| {
@@ -1144,6 +1149,33 @@ await message("late");"#;
                 (vec![GREETER.to_owned()], true),
                 "{CONTROLS_KEPT}"
             );
+        });
+    }
+
+    #[test]
+    fn shutdown_marks_the_background_interrupted_before_the_front_end_cancels() {
+        smol::block_on(async {
+            let fixture = AutomationFixture::default();
+            let session_id = fixture.session_id();
+            let background = BackgroundTasks::spawn(fixture.state_dir().clone(), session_id)
+                .await
+                .unwrap();
+            let work =
+                SessionRuntimes::new(session_id, PlanEntry::Keep, SaveResponder::Subscribers);
+            work.start(WorkStart {
+                workflow: None,
+                background: Some(background.clone()),
+                automations: None,
+            })
+            .await
+            .unwrap();
+
+            let mut interrupting = false;
+            work.shutdown(|| interrupting = background.interrupting())
+                .await
+                .unwrap();
+
+            assert!(interrupting, "{INTERRUPTED_FIRST}");
         });
     }
 

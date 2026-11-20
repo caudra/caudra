@@ -42,7 +42,7 @@ afterEach(() => {
   mock.restore()
 })
 
-async function mountHome(nodes: LinkedNode[] = []): Promise<AppStore> {
+async function mountHome(nodes: LinkedNode[] = [], projects: Project[] = [APP]): Promise<AppStore> {
   spyOn(globalThis, "fetch").mockImplementation((async (path: RequestInfo | URL) =>
     String(path).includes("/overview") ? Response.json({ commits: [COMMIT], cards: [CARD] }) : Response.json([])) as unknown as typeof globalThis.fetch)
   const store = createAppStore({
@@ -54,7 +54,7 @@ async function mountHome(nodes: LinkedNode[] = []): Promise<AppStore> {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  store.setState({ nodeListing: { kind: "listed", nodes }, projectTree: [APP], refreshProjects: async () => undefined })
+  store.setState({ nodeListing: { kind: "listed", nodes }, projectTree: projects, refreshProjects: async () => undefined })
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
   const container = document.createElement("div")
@@ -115,4 +115,21 @@ test("machines show only once another machine is paired", async () => {
   const section = document.querySelector('[data-testid="home-machines"]')!
   expect(section.getAttribute("aria-label")).toBe(MACHINES)
   expect(section.querySelector('[data-testid="home-machine"]')!.textContent).toContain(REMOTE.label)
+})
+
+test("a worktree a session added indents under the checkout the session works in, and its chip opens the session", async () => {
+  const maker = { session: "s1", title: "Fix the login", cwd: MAIN.root }
+  const linked = (id: string, cwd: string): Worktree => ({ id, root: `/work/app-${id}`, branch: id, main: false, sessions: [], origin: { ...maker, cwd } })
+  const store = await mountHome([], [{ ...APP, worktrees: [MAIN, linked("split", MAIN.root), linked("fix", "/work/app-split")] }])
+  const open = mock((_session: OpenTarget, _placement?: unknown) => undefined)
+  act(() => store.setState({ open }))
+  const places = [...document.querySelectorAll<HTMLElement>('[data-testid="home-place"]')]
+
+  expect(places.map((place) => [place.dataset.root, place.dataset.depth, place.querySelector('[data-testid="home-place-origin"]') !== null])).toEqual([
+    [MAIN.root, "0", false],
+    ["/work/app-split", "0", true],
+    ["/work/app-fix", "1", true],
+  ])
+  act(() => places[2]!.querySelector<HTMLElement>('[data-testid="home-place-origin"]')!.click())
+  expect(open.mock.calls).toEqual([[{ id: maker.session, title: maker.title, cwd: "/work/app-split" }, "tab"]])
 })

@@ -401,6 +401,24 @@ test("a session dropped on the folded pinned section's heading moves to the end 
   expect(shelf.open).toBe(true)
 })
 
+test.each<[string, string, string | null]>([
+  ["ArrowUp", "middle", "first"],
+  ["ArrowDown", "first", "last"],
+  ["ArrowDown", "middle", null],
+])("Alt+Shift+%s moves pin %s before %p", async (key, moved, before) => {
+  const pins = ["first", "middle", "last"].map((id, order) => ({ ...listedIn(id, APP), pinned: true, pinOrder: order }))
+  const { store } = sessionsStore(heldAnswer, async () => onePage(pins))
+  await store.getState().refreshSessions()
+  const reorderPin = mock(async (_id: string, _before: string | null) => undefined)
+  store.setState({ reorderPin })
+  const container = mount(store, <SessionList />)
+  const row = container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${moved}"]`)!
+
+  act(() => void row.dispatchEvent(new KeyboardEvent("keydown", { key, altKey: true, shiftKey: true, bubbles: true })))
+
+  expect(reorderPin.mock.calls).toEqual([[moved, before]])
+})
+
 test("Show more folds away with the recent section", async () => {
   const { answer } = groupedUnderApp(PAST_A_PAGE)
   const { store } = sessionsStore(answer, async () => onePage([]))

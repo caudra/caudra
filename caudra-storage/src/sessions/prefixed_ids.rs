@@ -1268,6 +1268,7 @@ mod tests {
         connection.execute_batch(&full_schema()).unwrap();
         connection
             .execute_batch(concat!(
+                worktree_origins_downgrade!(),
                 messaging_downgrade!(),
                 sessions_listing_downgrade!(),
                 prefixed_ids_downgrade!()

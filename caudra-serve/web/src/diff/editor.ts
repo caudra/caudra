@@ -5,6 +5,7 @@ import { highlightTree, type Highlighter } from "@lezer/highlight"
 
 import { visibleColumns, wrapIndent, wrapIndentClass } from "#web/workbench/word-wrap"
 import type { DiffModel, HunkRef, LineKind, Lines, MoveLink, Side, SideLayout, UnifiedLayout } from "./model"
+import { SEPARATOR_REM } from "./sizes"
 
 /** Block widgets that share a line stack in this order: the previous change's gap, the next
  * hunk's header, then that hunk's deleted lines or opening gap. */
@@ -13,8 +14,6 @@ const HEADER_SIDE = -2
 export const DELETED_SIDE = -1
 /** Past the last line a widget sits below it, keeping the same order. */
 const END_SIDE = 4
-/** A hunk header's or fold's height in rem, which both draw and tell CodeMirror. */
-const SEPARATOR_REM = 2
 const ROOT_FONT_PX = 16
 /** Text whose width, over its length, is one character's in the editor's font. */
 const WIDTH_SAMPLE = "0123456789abcdefghijklmnopqrstuvwxyz"

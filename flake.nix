@@ -167,7 +167,7 @@
       # and CPU so one hash fits every system. The name carries the lock's
       # own hash, so editing bun.lock changes the output path and the stale
       # hash fails the build with the real one: set this to it.
-      webUiDepsHash = "sha256-9ZtwGNbqdbqyowiCwcbfYxvX4ISSjZs+wIGkOOGslKw=";
+      webUiDepsHash = "sha256-QkZ5yvMSk6H5QhbWJ9IVXQmAeiEBMKR3clD4l23gQMo=";
       webUiFeatures = "--features caudra-serve/web-ui";
     in
     {

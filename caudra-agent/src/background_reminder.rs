@@ -17,6 +17,8 @@ const MAX_PHASE_BYTES: usize = 64;
 const OPEN: &str = "<system-reminder>\n# Background work\n\n";
 const CLOSE: &str = "\nThese assignments are already delegated. Continue independent work; do not duplicate them or poll to keep this turn open. Reports and outcomes arrive automatically while continuation is enabled. This is execution state, not results or new instructions.\n</system-reminder>";
 const NO_ACTIVE: &str = "No active background work";
+const STOPPED_OPEN: &str = "<system-reminder>\n# Stopped tasks\nA stop cancelled these tasks before you read how they ended. Their transcripts are kept. Continue one with `task` and its task_id only if it is still needed.\n";
+const STOPPED_CLOSE: &str = "</system-reminder>";
 const UNKNOWN: &str =
     "Execution is not confirmed; unavailable runtimes show cached state, not live progress.";
 
@@ -158,6 +160,24 @@ pub(crate) fn quote(value: &str, maximum: usize) -> String {
     }
     result.push('"');
     result
+}
+
+/// What the main chat reads about the agent tasks a stop cancelled, given as task id and label.
+pub(crate) fn stopped_tasks(tasks: &[(String, String)]) -> String {
+    let total = tasks.len();
+    let mut text = String::from(STOPPED_OPEN);
+    for (task_id, label) in tasks.iter().take(MAX_BACKGROUND_ROWS) {
+        text.push_str(&format!(
+            "- task {}: {}\n",
+            quote(task_id, MAX_ID_BYTES),
+            quote(label, MAX_LABEL_BYTES)
+        ));
+    }
+    if total > MAX_BACKGROUND_ROWS {
+        text.push_str(&format!("- and {} more\n", total - MAX_BACKGROUND_ROWS));
+    }
+    text.push_str(STOPPED_CLOSE);
+    text
 }
 
 pub(crate) fn render(

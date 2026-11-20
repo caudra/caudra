@@ -28,8 +28,8 @@ use caudra_files::scm::repo::{
     ScmError, Stash, Template, TemplatePaths, Upstream,
 };
 use caudra_storage::commit_origins::CommitOrigin;
-use caudra_storage::commit_spool::CommitSpool;
 use caudra_storage::id::SessionId;
+use caudra_storage::origin_spool::OriginSpool;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use caudra_terminal_host::bounded_process::{
     Finished, ProcessError, ProcessGroups, run_apart, run_detached,
@@ -591,7 +591,7 @@ fn read_origins(
         return Ok(BTreeMap::new());
     }
     let database = SessionDatabase::open_state(&node.state_dir)?;
-    if let Err(error) = database.ingest_commit_spool(&CommitSpool::new(&node.state_dir)) {
+    if let Err(error) = database.ingest_origin_spool(&OriginSpool::new(&node.state_dir)) {
         warn!(%error, "could not store the commits waiting in the commit spool");
     }
     let visible = node.host.session_visibility().snapshot(&node.state_dir)?;

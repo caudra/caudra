@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, io, mem};
 
 use axum::extract::{self, Query, State};
@@ -37,11 +37,13 @@ use caudra_files::scm::remote::NamedWebRemote;
 use caudra_files::scm::repo::Repo;
 use caudra_storage::checkout::{self, CheckoutMember, RepositoryKey};
 use caudra_storage::id::{SessionId, SessionRef};
+use caudra_storage::origin_spool::OriginSpool;
 use caudra_storage::paths::home;
 use caudra_storage::sessions::{
     SessionDatabase, SessionError, SessionLease, SessionLocation, StoredCwd,
 };
 use caudra_storage::state::{SCOPE_GLOBAL, StateKey, StateStore};
+use caudra_storage::worktree_origins::WorktreeOrigin as StoredWorktreeOrigin;
 use caudra_storage::worktrees::{self as recorded, LeasedMove};
 use caudra_storage::{StateClass, StateDir, StorageError, now_epoch};
 use caudra_terminal_host::bounded_process::{ProcessGroups, run_detached};
@@ -62,7 +64,7 @@ use crate::removals::{
     Holders, HostClaim, IdleClose, Removals, Unsettled, Working, inside, judged,
 };
 use crate::roots::Roots;
-use crate::sessions::HostSessions;
+use crate::sessions::{HostSessions, SessionVisibility};
 use crate::terminal::{TerminalId, Terminals, Unclaimed};
 use crate::workbench::intel::Intel;
 use crate::workbench::{CaudraDirs, RemoteRef};
@@ -157,6 +159,9 @@ const STILL_STOPPING: &str = "still stopping";
 /// Follows the name of a session a removal is refused for that the server
 /// still has open, doing what it could not say in time.
 const STILL_OPEN: &str = "still open";
+/// Seconds the time git added a worktree may trail the time its session's
+/// hook read, which has whole seconds only.
+const ORIGIN_SLACK_SECONDS: u64 = 1;
 
 #[derive(Debug, Error)]
 pub(crate) enum ProjectError {
@@ -573,6 +578,27 @@ pub(crate) struct Worktree {
     pub remote: Option<RemoteRef>,
     /// Every remote with a code host page, the one `remote` describes first.
     pub remotes: Vec<NamedRemoteRef>,
+    /// The session whose shell added the linked worktree, while the session
+    /// list shows it.
+    pub origin: Option<WorktreeOrigin>,
+}
+
+/// The session that added a linked worktree, as a chat tab opens it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct WorktreeOrigin {
+    pub session: SessionId,
+    pub title: String,
+    pub cwd: String,
+}
+
+impl From<StoredWorktreeOrigin> for WorktreeOrigin {
+    fn from(origin: StoredWorktreeOrigin) -> Self {
+        Self {
+            session: origin.session,
+            title: origin.title,
+            cwd: origin.cwd,
+        }
+    }
 }
 
 /// A remote with a code host page, as its fetch URL is configured.
@@ -1120,6 +1146,9 @@ type CodeHost = (Option<RemoteRef>, Vec<NamedRemoteRef>);
 /// git's lockfile renames change on every write.
 type Written = (Option<SystemTime>, u64, u64);
 
+/// The sessions that added linked worktrees, by repository and root.
+type WorktreeOrigins = HashMap<RepositoryKey, HashMap<PathBuf, StoredWorktreeOrigin>>;
+
 /// A checkout's [`CodeHost`], with how its `HEAD` and its repository's
 /// `config` stood when it was read.
 type ReadCodeHost = ([Option<Written>; 2], CodeHost);
@@ -1406,6 +1435,9 @@ impl Projects {
         )?;
         let open = self.host.open_sessions().unwrap_or_default();
         let (sessions, archived) = self.read(&self.storage, |database| {
+            if let Err(error) = database.ingest_origin_spool(&OriginSpool::new(&self.storage)) {
+                tracing::warn!(%error, "could not store the origins waiting in the spool");
+            }
             let archived = if removed.is_empty() {
                 HashMap::new()
             } else {
@@ -1462,10 +1494,11 @@ impl Projects {
             }
         }
         self.watch_checkouts(found.values().filter_map(|found| found.repository.as_ref()));
+        let origins = self.worktree_origins(&found, &visible);
         let mut hosts = CodeHosts::after(mem::take(&mut *self.code_hosts()));
         let listed: Vec<Project> = found
             .into_iter()
-            .map(|(root, found)| project(root, found, &mut hosts))
+            .map(|(root, found)| project(root, found, &mut hosts, &origins))
             .collect();
         *self.code_hosts() = hosts.read;
         Ok(match &self.roots {
@@ -1477,13 +1510,49 @@ impl Projects {
         })
     }
 
+    /// The sessions the session list shows that added linked worktrees of
+    /// the repositories in `found`, by repository and root. A failed read
+    /// only costs the origins.
+    fn worktree_origins(
+        &self,
+        found: &BTreeMap<PathBuf, Found>,
+        visible: &SessionVisibility,
+    ) -> WorktreeOrigins {
+        let repositories: HashSet<&RepositoryKey> = found
+            .values()
+            .filter_map(|found| found.repository.as_ref())
+            .collect();
+        let read = self.read(&self.storage, |database| {
+            repositories
+                .into_iter()
+                .map(|repository| {
+                    let origins = database
+                        .worktree_origins(repository.as_path())?
+                        .into_iter()
+                        .filter(|(_, origin)| visible.contains(origin.session))
+                        .collect();
+                    Ok((repository.clone(), origins))
+                })
+                .collect()
+        });
+        read.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read which sessions added worktrees");
+            HashMap::new()
+        })
+    }
+
     /// Watches where git records the checkouts of `repositories`, and only
     /// there, so a worktree added, removed or switched outside the server
     /// tells the projects changed, as the server's own changes do. A watch
     /// placed afresh missed what git wrote before it, so it tells them
-    /// changed too, and the next listing reads them again.
+    /// changed too, and the next listing reads them again. The origin spool
+    /// is watched beside them, since a session's hook credits a worktree
+    /// after git has recorded it.
     fn watch_checkouts<'a>(&self, repositories: impl Iterator<Item = &'a RepositoryKey>) {
-        let dirs: HashSet<PathBuf> = repositories.flat_map(checkout::record_dirs).collect();
+        let mut dirs: HashSet<PathBuf> = repositories.flat_map(checkout::record_dirs).collect();
+        if !dirs.is_empty() {
+            dirs.insert(OriginSpool::new(&self.storage).pending());
+        }
         if dirs.is_empty() && self.checkouts.get().is_none() {
             return;
         }
@@ -1530,9 +1599,12 @@ impl Projects {
 
     fn watch(&self) -> Option<Mutex<DirWatch>> {
         let changes = self.changes.clone();
+        let spool = OriginSpool::new(&self.storage);
         let watch = DirWatch::start(move |heard| {
             let relist = match heard {
-                Heard::Changed(path) => checkout::records_change(path),
+                Heard::Changed(path) => {
+                    checkout::records_change(path) || spool.worktree_arrived(path)
+                }
                 Heard::Lost => true,
             };
             if relist {
@@ -1784,6 +1856,7 @@ impl Projects {
                 branch: created.branch,
                 main: false,
                 sessions: Vec::new(),
+                origin: None,
             },
             reused: false,
         })
@@ -2543,10 +2616,16 @@ fn locate(path: &Path) -> Option<(PathBuf, Option<RepositoryKey>)> {
     }
 }
 
-fn project(root: PathBuf, found: Found, hosts: &mut CodeHosts) -> Project {
+fn project(
+    root: PathBuf,
+    found: Found,
+    hosts: &mut CodeHosts,
+    origins: &WorktreeOrigins,
+) -> Project {
     let (worktrees, sessions) = match &found.repository {
         Some(repository) => {
-            let (worktrees, elsewhere) = checkouts(repository, found.sessions, hosts);
+            let (worktrees, elsewhere) =
+                checkouts(repository, found.sessions, hosts, origins.get(repository));
             (Some(worktrees), elsewhere)
         }
         None => (
@@ -2570,11 +2649,13 @@ fn project(root: PathBuf, found: Found, hosts: &mut CodeHosts) -> Project {
 
 /// The live checkouts of `repository`, each with the sessions it holds
 /// innermost, so a worktree nested in the main checkout keeps its own, and
-/// the sessions none holds.
+/// the sessions none holds. A linked worktree names the session that added
+/// it, unless git added it again since.
 fn checkouts(
     repository: &RepositoryKey,
     sessions: Vec<(SessionLocation, PathBuf)>,
     hosts: &mut CodeHosts,
+    origins: Option<&HashMap<PathBuf, StoredWorktreeOrigin>>,
 ) -> (Vec<Worktree>, Vec<ProjectSession>) {
     let members: Vec<CheckoutMember> = checkout::members(repository)
         .into_iter()
@@ -2584,6 +2665,11 @@ fn checkouts(
         .iter()
         .map(|member| {
             let (remote, remotes) = hosts.read(repository, member);
+            let origin = origins
+                .and_then(|origins| origins.get(&member.root))
+                .filter(|origin| added_by(repository, member, origin))
+                .cloned()
+                .map(WorktreeOrigin::from);
             Worktree {
                 id: path_id(&member.root),
                 root: member.root.clone(),
@@ -2592,6 +2678,7 @@ fn checkouts(
                 sessions: Vec::new(),
                 remote,
                 remotes,
+                origin,
             }
         })
         .collect();
@@ -2603,6 +2690,20 @@ fn checkouts(
         }
     }
     (worktrees, elsewhere)
+}
+
+/// Whether git added `member` no later than `origin` says its session did,
+/// so a worktree added again at the same root by someone else names nobody.
+fn added_by(
+    repository: &RepositoryKey,
+    member: &CheckoutMember,
+    origin: &StoredWorktreeOrigin,
+) -> bool {
+    member.added(repository).is_some_and(|added| {
+        added
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|added| added.as_secs() <= origin.created_at + ORIGIN_SLACK_SECONDS)
+    })
 }
 
 /// The folder name a clone of `url` takes: its last segment, without `.git`.
@@ -2846,6 +2947,7 @@ mod tests {
     use caudra_files::fs::watch::Reach;
     use caudra_files::scm::ops::INVALID_URL;
     use caudra_storage::id::{SessionId, SessionRef};
+    use caudra_storage::origin_spool::{OriginSpool, SpoolEvent};
     use caudra_storage::sessions::{
         OpenSession, Session, SessionDatabase, SessionError, SessionLease, TitleSource,
     };
@@ -2868,8 +2970,8 @@ mod tests {
         HeldState, LISTING_MOVES_THEM, MAX_FOLDERS, NAMED, NO_UPSTREAM, NOT_A_DIRECTORY, NOT_EMPTY,
         NamedRemoteRef, PROJECT_PATH, PROJECT_WORKTREES_PATH, PROJECTS_PATH, Project, ProjectError,
         Projects, SESSION_PATH, STILL_OPEN, STILL_STOPPING, Step, Subject, TRACKS_ANOTHER,
-        UPSTREAM_OPTION, WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, clone_into, expand_home,
-        path_id, repository_name, worktree_status,
+        UPSTREAM_OPTION, WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, WorktreeOrigin, clone_into,
+        expand_home, path_id, repository_name, worktree_status,
     };
     use crate::auth::LOCALHOST;
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
@@ -2933,6 +3035,13 @@ mod tests {
     const SWITCH_TOLD_WITHIN: Duration = Duration::from_secs(10);
     const SWITCH_NEVER_TOLD: &str =
         "a branch switched outside the server never told the projects changed";
+    const CREDIT_NEVER_TOLD: &str =
+        "a session crediting a worktree never told the projects changed";
+    const UNCREDITED: &str =
+        "a worktree a shown session added must name it, and one a hidden session added nobody";
+    const STALE_CREDIT: &str = "a worktree git added after its session's credit must name nobody";
+    /// Seconds before git added a worktree that a stale credit says it was.
+    const ADDED_AGAIN_AFTER: u64 = 60;
     const STATUS: &str = "status";
     const MAIN: &str = "main";
     const STATE: &str = "state";
@@ -4660,6 +4769,96 @@ mod tests {
             .map(|worktree| worktree.branch)
             .collect();
         assert_eq!(branches, [Some(MAIN.into()), Some(OTHER_BRANCH.into())]);
+    }
+
+    /// Leaves in the spool what a session's hook writes once `git worktree
+    /// add` filled `linked`, as `created` says.
+    fn credit(state_dir: &StateDir, session: SessionId, main: &Path, linked: &Path, created: u64) {
+        OriginSpool::new(state_dir)
+            .write(&[SpoolEvent::WorktreeAdded {
+                session,
+                repository: main.join(GIT_DIR),
+                root: linked.to_path_buf(),
+                created,
+            }])
+            .unwrap();
+    }
+
+    fn origins(projects: &Projects) -> Vec<Option<WorktreeOrigin>> {
+        let mut listed = projects.list().unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        listed
+            .remove(0)
+            .worktrees
+            .unwrap()
+            .into_iter()
+            .map(|worktree| worktree.origin)
+            .collect()
+    }
+
+    #[test_case(true ; "shown")]
+    #[test_case(false ; "hidden")]
+    fn a_worktree_a_session_added_names_it_while_the_session_list_shows_it(shown: bool) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        let maker = fixture.session_in(&main);
+        let (host, _detaches) = Echo::new();
+        host.show_only(shown.then_some(maker));
+        let projects = Projects::new(fixture.state_dir.clone(), Backend::git(None), host);
+        projects.add(&main).unwrap();
+
+        credit(&fixture.state_dir, maker, &main, &linked, now_epoch());
+
+        let named = shown.then(|| WorktreeOrigin {
+            session: maker,
+            title: TITLE.to_owned(),
+            cwd: main.to_string_lossy().into_owned(),
+        });
+        assert_eq!(origins(&projects), [None, named], "{UNCREDITED}");
+    }
+
+    #[test]
+    fn a_worktree_git_added_again_after_its_session_did_names_nobody() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        let maker = fixture.session_in(&main);
+        fixture.projects.add(&main).unwrap();
+
+        credit(
+            &fixture.state_dir,
+            maker,
+            &main,
+            &linked,
+            now_epoch() - ADDED_AGAIN_AFTER,
+        );
+
+        assert_eq!(origins(&fixture.projects), [None, None], "{STALE_CREDIT}");
+    }
+
+    #[test]
+    fn a_session_crediting_a_worktree_tells_the_projects_changed() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        let maker = fixture.session_in(&main);
+        fs::create_dir_all(OriginSpool::new(&fixture.state_dir).pending()).unwrap();
+        fixture.projects.add(&main).unwrap();
+        fixture.projects.list().unwrap();
+        let mut changes = fixture.projects.changes().subscribe();
+        changes.borrow_and_update();
+
+        credit(&fixture.state_dir, maker, &main, &linked, now_epoch());
+
+        let runtime = Builder::new_current_thread().enable_time().build().unwrap();
+        runtime
+            .block_on(async { time::timeout(SWITCH_TOLD_WITHIN, changes.changed()).await })
+            .expect(CREDIT_NEVER_TOLD)
+            .unwrap();
     }
 
     #[test]

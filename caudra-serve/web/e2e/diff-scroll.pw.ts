@@ -4,8 +4,18 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 import { startSession } from "./actions"
+import { grabThumb, thumbStep } from "./thumb"
 
 const FILE = "scroll.ts"
+/** A file whose few changes sit far apart, so its diff is mostly folds of unchanged lines. */
+const FOLDS_FILE = "folds.ts"
+const FOLDS_LINES = 1500
+const FOLD_EVERY = 130
+/** A file that only gains lines. */
+const ADDED_FILE = "added.ts"
+const ADDED_BASE = 30
+const ADDED_AT = 10
+const ADDED_LINES = 212
 const LINE_COUNT = 600
 const LONG_EVERY = 9
 const LONG_WORDS = 50
@@ -15,6 +25,12 @@ const MOVES = new Map([[6, 25], [30, 3]])
 const WHEEL = 400
 const MAX_STEPS = 60
 const STEPS_DOWN = 6
+/** Pixels the thumb moves per step of a drag, and how many steps' worth one step may move before
+ * it counts as a jump. */
+const DRAG_STEP = 2
+const MAX_DRAG_STEPS = 400
+const DRAG_FRAMES = 2
+const JUMP = 2
 /** Room below a reference line, so the whole of it is still in view after the wheel. */
 const LAST_ROW = 40
 /** Frames the scroller must hold still to count as settled, frames to wait at most, and frames
@@ -31,6 +47,11 @@ const exec = promisify(execFile)
 
 const long = (label: string) => `export const ${label} = "${"word ".repeat(LONG_WORDS)}${label}"`
 const SOURCE = Array.from({ length: LINE_COUNT }, (_, index) => index % LONG_EVERY === 4 ? long(`long${index}`) : `export const value${index} = ${index}`)
+const FOLDS_SOURCE = Array.from({ length: FOLDS_LINES }, (_, index) => index % LONG_EVERY === 4 ? long(`far${index}`) : `export const far${index} = ${index}`)
+const ADDED_SOURCE = Array.from({ length: ADDED_BASE }, (_, index) => `export const kept${index} = ${index}`)
+const ADDED_EDITED = [...ADDED_SOURCE.slice(0, ADDED_AT), ...Array.from({ length: ADDED_LINES }, (_, index) => index % LONG_EVERY === 4 ? long(`gained${index}`) : `export const gained${index} = ${index}`), ...ADDED_SOURCE.slice(ADDED_AT)]
+const FOLDS_EDITED = FOLDS_SOURCE.flatMap((line, index) => index % FOLD_EVERY !== FOLD_EVERY - 1 ? [line]
+  : index % (2 * FOLD_EVERY) === FOLD_EVERY - 1 ? [`export const far${index}_changed = ${index}`, `export const far${index}_added = ${index}`] : [])
 
 type Edit = { at: number; removed: number; added: string[] }
 
@@ -73,13 +94,17 @@ async function openSession(page: Page, name: string) {
   const git = (...args: string[]) => exec("git", args, { cwd: root, env: runtime.env })
   await mkdir(root, { recursive: true })
   await writeFile(join(root, FILE), `${SOURCE.join("\n")}\n`)
+  await writeFile(join(root, FOLDS_FILE), `${FOLDS_SOURCE.join("\n")}\n`)
+  await writeFile(join(root, ADDED_FILE), `${ADDED_SOURCE.join("\n")}\n`)
   await git("init", "-q", "-b", name)
   await git("config", "user.name", "Diff scroll test")
   await git("config", "user.email", "diff-scroll@example.invalid")
   await git("config", "commit.gpgsign", "false")
-  await git("add", FILE)
+  await git("add", FILE, FOLDS_FILE, ADDED_FILE)
   await git("commit", "-q", "-m", "test: diff scroll fixture")
   await writeFile(join(root, FILE), `${edited().join("\n")}\n`)
+  await writeFile(join(root, FOLDS_FILE), `${FOLDS_EDITED.join("\n")}\n`)
+  await writeFile(join(root, ADDED_FILE), `${ADDED_EDITED.join("\n")}\n`)
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await startSession(page, root)
@@ -122,7 +147,8 @@ const probe = (body: Locator) => body.evaluate((element, tolerance) => {
       if (unchanged(line) && pair !== undefined && Math.abs(pair - top) > tolerance) misaligned.push(`${line.textContent!.slice(0, 32)} old ${pair.toFixed(1)} new ${top.toFixed(1)}`)
     }
   }
-  return { scrollTop: element.scrollTop, max: element.scrollHeight - element.clientHeight, top: view.top, bottom: view.bottom, lines, misaligned }
+  const { scrollTop, scrollHeight, clientHeight } = element
+  return { scrollTop, scrollHeight, clientHeight, bar: (element as HTMLElement).offsetWidth - element.clientWidth, max: scrollHeight - clientHeight, top: view.top, bottom: view.bottom, lines, misaligned }
 }, TOLERANCE)
 
 type Probe = Awaited<ReturnType<typeof probe>>
@@ -145,6 +171,12 @@ const toBottom = (body: Locator) => body.evaluate((element, most) => new Promise
   tick()
 }), MAX_FRAMES)
 
+const frames = (body: Locator, count: number) => body.evaluate((_, count) => new Promise<void>(resolve => {
+  let left = count
+  const tick = () => (--left <= 0 ? resolve() : requestAnimationFrame(tick))
+  requestAnimationFrame(tick)
+}), count)
+
 /** Whether the scroller moves at all over `frames` frames with no input. */
 const restless = (body: Locator) => body.evaluate((element, frames) => new Promise<number[]>(resolve => {
   const seen = [element.scrollTop]
@@ -164,8 +196,26 @@ const POINTERS: Record<"unified" | "split", [Pointer, Focus][]> = {
   unified: [["gutter", "unfocused"], ["new text", "focused"]],
   split: [["gutter", "unfocused"], ["old text", "unfocused"], ["new text", "focused"]],
 }
-const CASES = (["unified", "split"] as const).flatMap(layout => [false, true].flatMap(wrap =>
-  POINTERS[layout].map(([pointer, focus]) => ({ layout, wrap, pointer, focus }))))
+const LAYOUTS = (["unified", "split"] as const).flatMap(layout => [false, true].map(wrap => ({ layout, wrap })))
+const FILES = [FILE, FOLDS_FILE, ADDED_FILE]
+/** The other files need only one pointer: what they test is their folds, or lines only added. */
+const CASES = FILES.flatMap(file => LAYOUTS.flatMap(({ layout, wrap }) =>
+  POINTERS[layout].slice(0, file === FILE ? undefined : 1).map(([pointer, focus]) => ({ file, layout, wrap, pointer, focus }))))
+const DRAGS = FILES.flatMap(file => LAYOUTS.flatMap(shape => (["down", "up"] as const).map(direction => ({ file, ...shape, direction }))))
+
+async function openDiff(page: Page, session: string, file: string, layout: "unified" | "split", wrap: boolean) {
+  await page.evaluate(([splitKey, split, wrapKey, wrapped]) => {
+    localStorage.setItem(splitKey, split)
+    localStorage.setItem(wrapKey, wrapped)
+  }, [SPLIT_KEY, layout, WRAP_KEY, wrap ? "on" : "off"])
+  await page.goto(`${session}?diff=${file}`)
+  const diff = page.getByRole("region", { name: `Diff for ${file}`, exact: true }).filter({ visible: true })
+  await expect(diff).toHaveAttribute("data-layout", layout)
+  const body = diff.locator(".dv-body")
+  await expect(body.locator(".cm-editor")).toHaveCount(layout === "split" ? 2 : 1)
+  await expect(body.locator(".cm-line").first()).toBeVisible()
+  return body
+}
 
 async function pointAt(body: Locator, pointer: Pointer) {
   const editors = body.locator(".cm-editor")
@@ -179,18 +229,9 @@ async function pointAt(body: Locator, pointer: Pointer) {
 /** Steps through the diff by wheel from its bottom, up to its top and back down a little, and
  * reports each step where the line in the middle moved by other than the wheel, the split sides
  * stood out of line, or the scroller kept moving after the wheel stopped. */
-async function scrollCase(page: Page, session: string, { layout, wrap, pointer, focus }: typeof CASES[number]) {
-  const name = `${layout}, wrap ${wrap ? "on" : "off"}, pointer over ${pointer}, ${focus === "focused" ? `${layout === "split" ? "old" : "new"} side focused` : focus}`
-  await page.evaluate(([splitKey, split, wrapKey, wrapped]) => {
-    localStorage.setItem(splitKey, split)
-    localStorage.setItem(wrapKey, wrapped)
-  }, [SPLIT_KEY, layout, WRAP_KEY, wrap ? "on" : "off"])
-  await page.goto(`${session}?diff=${FILE}`)
-  const diff = page.getByRole("region", { name: `Diff for ${FILE}`, exact: true }).filter({ visible: true })
-  await expect(diff).toHaveAttribute("data-layout", layout)
-  const body = diff.locator(".dv-body")
-  await expect(body.locator(".cm-editor")).toHaveCount(layout === "split" ? 2 : 1)
-  await expect(body.locator(".cm-line").first()).toBeVisible()
+async function scrollCase(page: Page, session: string, { file, layout, wrap, pointer, focus }: typeof CASES[number]) {
+  const name = `${file}, ${layout}, wrap ${wrap ? "on" : "off"}, pointer over ${pointer}, ${focus === "focused" ? `${layout === "split" ? "old" : "new"} side focused` : focus}`
+  const body = await openDiff(page, session, file, layout, wrap)
   if (focus === "focused") await body.locator(".cm-content").first().evaluate(content => content.focus({ preventScroll: true }))
   await toBottom(body)
   await settle(body)
@@ -220,6 +261,8 @@ async function scrollCase(page: Page, session: string, { layout, wrap, pointer, 
   return failures
 }
 
+test.use({ launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] } })
+
 test("a diff scrolls by exactly the wheel, with its split sides level, wherever the pointer and focus are", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "Split and the pointer cases need a desktop pane")
   test.setTimeout(CASES.length * 60_000)
@@ -229,6 +272,56 @@ test("a diff scrolls by exactly the wheel, with its split sides level, wherever 
   const session = await openSession(page, `diff-scroll-${info.project.name}`)
   const failures: string[] = []
   for (const shape of CASES) failures.push(...await scrollCase(page, session, shape))
+  expect(failures).toEqual([])
+  expect(errors).toEqual([])
+})
+
+/** Drags the diff's thumb from one end and reports each step where the line in the middle moved
+ * against the drag or by far more than the thumb moved it, or the split sides stood out of line. */
+async function dragCase(page: Page, session: string, { file, layout, wrap, direction }: typeof DRAGS[number]) {
+  const name = `${file}, ${layout}, wrap ${wrap ? "on" : "off"}, drag ${direction}`
+  const body = await openDiff(page, session, file, layout, wrap)
+  if (direction === "up") await toBottom(body)
+  await settle(body)
+  const thumb = await grabThumb(page, body)
+  const sign = direction === "down" ? 1 : -1
+  const failures: string[] = []
+  for (let index = 1; index <= MAX_DRAG_STEPS; index++) {
+    const before = await probe(body)
+    if (direction === "down" ? before.scrollTop >= before.max - 1 : before.scrollTop <= 0) break
+    const expected = thumbStep(DRAG_STEP, before)
+    const [text] = reference(before, sign * expected) ?? []
+    await thumb.move(sign * index * DRAG_STEP)
+    await frames(body, DRAG_FRAMES)
+    const after = await probe(body)
+    const at = `${name}, step ${index} (scrollTop ${before.scrollTop.toFixed(1)} -> ${after.scrollTop.toFixed(1)})`
+    if (index === 1 && after.scrollTop === before.scrollTop) {
+      failures.push(`${name}: the drag did not move the scroller from ${before.scrollTop}`)
+      break
+    }
+    if (after.misaligned.length) failures.push(`${at}: ${after.misaligned.length} lines misaligned, as ${after.misaligned[0]}`)
+    if (text === undefined) continue
+    const moved = text in after.lines ? sign * (before.lines[text] - after.lines[text]) : null
+    if (moved === null) failures.push(`${at}: "${text.slice(0, 32)}" left the view for a step of ${expected.toFixed(0)}`)
+    else if (moved < -TOLERANCE) failures.push(`${at}: "${text.slice(0, 32)}" moved ${moved.toFixed(1)} against the drag`)
+    else if (moved > JUMP * expected) failures.push(`${at}: "${text.slice(0, 32)}" jumped ${moved.toFixed(1)} for a step of ${expected.toFixed(0)}`)
+  }
+  await thumb.release()
+  await settle(body)
+  const positions = await restless(body)
+  if (positions.length > 1) failures.push(`${name}: kept scrolling after the drag: ${positions.join(", ")}`)
+  return failures
+}
+
+test("a diff follows its thumb, with its split sides level, through changes and folds", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "Split and the thumb need a desktop pane")
+  test.setTimeout(DRAGS.length * 60_000)
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  page.on("console", message => { if (message.type() === "error" && !message.text().startsWith(RESOURCE_ERROR)) errors.push(message.text()) })
+  const session = await openSession(page, `diff-drag-${info.project.name}`)
+  const failures: string[] = []
+  for (const shape of DRAGS) failures.push(...await dragCase(page, session, shape))
   expect(failures).toEqual([])
   expect(errors).toEqual([])
 })

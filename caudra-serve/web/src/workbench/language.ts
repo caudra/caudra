@@ -46,9 +46,16 @@ export async function languageList(): Promise<LanguageDescription[]> {
   return [...languages, ...LOCAL_LANGUAGES].sort((a, b) => a.name.localeCompare(b.name))
 }
 
+/** `@codemirror/language-data`'s languages, once a lookup imported them. */
+let imported: readonly LanguageDescription[] | null = null
+
 /** The language `path` suggests by its file name or extension; none when unknown. */
 export async function describe(path: string): Promise<LanguageDescription | null> {
-  const { languages } = await import("@codemirror/language-data")
+  imported ??= (await import("@codemirror/language-data")).languages
+  return describeIn(imported, path)
+}
+
+function describeIn(languages: readonly LanguageDescription[], path: string): LanguageDescription | null {
   const name = path.split("/").at(-1) ?? path
   const alias = EXTENSION_LANGUAGES[name.split(".").at(-1)?.toLowerCase() ?? ""]
   const known = [...languages, ...LOCAL_LANGUAGES]
@@ -61,6 +68,14 @@ export async function describe(path: string): Promise<LanguageDescription | null
 export async function language(path: string): Promise<LanguageSupport | null> {
   const description = await describe(path)
   return description ? await description.load() : null
+}
+
+/** The syntax support `language(path)` already loaded: null when `path` has no
+ * language, undefined until its language is loaded. */
+export function loadedLanguage(path: string): LanguageSupport | null | undefined {
+  if (imported === null) return undefined
+  const description = describeIn(imported, path)
+  return description && description.support
 }
 
 /** The language named `name` or one of its aliases; none when unknown. */

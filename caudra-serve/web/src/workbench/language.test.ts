@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { detect, extensionFor, language, named } from "#web/workbench/language"
+import { detect, extensionFor, language, loadedLanguage, named } from "#web/workbench/language"
 
 test.each([
   ["Cargo.toml", "toml"],
@@ -18,6 +18,14 @@ test.each([
   ["file.unknownextension", null],
 ])("%p loads the %p syntax", async (path, name) => {
   expect((await language(path))?.language.name ?? null).toBe(name)
+})
+
+test.each([
+  ["tools/build.py", "setup.py", "python"],
+  ["notes.unknownextension", "file.unknownextension", null],
+])("once %p loaded, %p reads the %p syntax without waiting", async (loaded, path, name) => {
+  await language(loaded)
+  expect(loadedLanguage(path)?.language.name ?? null).toBe(name)
 })
 
 test.each([

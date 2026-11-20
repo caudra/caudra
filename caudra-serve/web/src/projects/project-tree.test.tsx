@@ -21,8 +21,11 @@ import {
   worktreePath,
   type Project,
   type Worktree,
+  type WorktreeOrigin,
 } from "@/projects/api"
 import { OPEN_BOARD, ProjectTree } from "#web/projects/project-tree"
+import { MADE_BY } from "@/projects/forest"
+import { ATTENTION_LABELS } from "@/sessions/organization"
 import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES, WORKTREE_REMOVAL_EFFECT, type RemovalState } from "#web/projects/remove-project"
 import { appRouter, type AppRouter } from "#web/router"
 import type { ListedSession } from "@/sessions/api"
@@ -124,6 +127,7 @@ afterEach(() => {
     act(() => root.unmount())
   }
   document.body.replaceChildren()
+  localStorage.clear()
 })
 
 interface Asked {
@@ -787,4 +791,82 @@ test("a project marks what the sessions of all its checkouts do, a worktree what
   expect([...container.querySelectorAll(WORKTREE_ROW)].map(marked)).toEqual([
     { testid: "activity", attention: "approval", count: "1", subagents: String(SUBAGENTS), said: `Approval, ${subagentsLabel(SUBAGENTS)}` },
   ])
+})
+
+const MAKER = "maker"
+const MAKER_TITLE = "Split the signup"
+const NESTED = "/work/app.worktrees/signup"
+const NESTED_BRANCH = "feature/signup"
+const FROM_MAIN = "/work/app.worktrees/fix"
+const FROM_MAIN_BRANCH = "fix/typo"
+const NESTED_SESSION = "nested"
+const ORIGIN = '[data-testid="worktree-origin"]'
+const FOLD = '[data-testid="fold-worktrees"]'
+const UNDER = '[data-testid="worktrees-under"]'
+
+const madeIn = (cwd: string): WorktreeOrigin => ({ session: MAKER, title: MAKER_TITLE, cwd })
+const NESTING: Project = {
+  ...APP,
+  worktrees: [
+    ...APP.worktrees!,
+    { ...worktree("signup", NESTED, NESTED_BRANCH, false), origin: madeIn(`${LINKED}/src`) },
+    { ...worktree("fix", FROM_MAIN, FROM_MAIN_BRANCH, false), origin: madeIn(MAIN) },
+  ],
+}
+const rowOf = (container: HTMLElement, root: string) => container.querySelector(`${WORKTREE_ROW} button[title="${root}"]`)!.closest("li")!
+/** Each row of `list` and the rows under it, by branch. */
+const nested = (list: Element | null): unknown[] =>
+  [...(list?.children ?? [])].map((row) => [row.querySelector("button")!.textContent, nested(row.querySelector(`:scope > ${UNDER}`))])
+
+test("a worktree a session added sits under the linked worktree the session works in, or at the top from the main checkout, and names the session", async () => {
+  const { container } = await shown([NESTING])
+
+  expect(nested(container.querySelector('[data-testid="worktrees"]'))).toEqual([
+    [BRANCH, [[NESTED_BRANCH, []]]],
+    [FROM_MAIN_BRANCH, []],
+  ])
+  expect([LINKED, NESTED, FROM_MAIN].map((root) => rowOf(container, root).querySelector<HTMLElement>(`:scope > div ${ORIGIN}`)?.title ?? null)).toEqual([
+    null,
+    `${MADE_BY} ${MAKER_TITLE}`,
+    `${MADE_BY} ${MAKER_TITLE}`,
+  ])
+})
+
+test("a worktree's maker chip says what the session does now and opens it", async () => {
+  const { store, container } = await shown([NESTING])
+  const open = mock((_target: unknown, _placement?: unknown) => undefined)
+  act(() =>
+    store.setState({
+      open,
+      statuses: { [MAKER]: { session: MAKER, state: "working", holder: "server", subagents: [], more: 0 } as SessionStatus },
+    })
+  )
+  const chip = rowOf(container, NESTED).querySelector<HTMLElement>(ORIGIN)!
+
+  expect([chip.dataset.attention, chip.title]).toEqual(["working", `${MADE_BY} ${MAKER_TITLE}, ${ATTENTION_LABELS.working}`])
+  act(() => chip.click())
+  expect(open.mock.calls).toEqual([[{ id: MAKER, title: MAKER_TITLE, cwd: `${LINKED}/src` }, "tab"]])
+  expect(store.getState().group).toBeNull()
+})
+
+test("a folded worktree hides the worktrees under it, marks what they do too, stays folded, and shows them once one is picked", async () => {
+  const { store, container } = await shown([NESTING])
+  act(() =>
+    store.setState({
+      known: { [NESTED_SESSION]: { id: NESTED_SESSION, cwd: NESTED, title: null, name: NESTED_SESSION } },
+      statuses: { [NESTED_SESSION]: { session: NESTED_SESSION, state: "working", holder: "server", subagents: [], more: 0 } as SessionStatus },
+    })
+  )
+  const linked = () => rowOf(container, LINKED)
+  const mark = () => linked().querySelector<HTMLElement>(`:scope > div ${ACTIVITY}`)?.dataset.attention ?? null
+  expect(mark()).toBeNull()
+
+  click(container, FOLD)
+  expect([linked().querySelector(UNDER), mark()]).toEqual([null, "working"])
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  const remounted = mount(store)
+  expect(rowOf(remounted, LINKED).querySelector(UNDER)).toBeNull()
+
+  act(() => store.getState().pickProject(worktreeGroup(NESTING.worktrees![2]!)))
+  expect(rowOf(remounted, LINKED).querySelector(`${UNDER} button[title="${NESTED}"]`)).not.toBeNull()
 })

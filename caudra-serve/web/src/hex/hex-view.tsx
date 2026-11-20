@@ -191,7 +191,7 @@ export function HexView({ source, jumpTo, label = HEX_LABEL, className = "" }: H
     <div ref={grid} role="grid" aria-label={label} aria-rowcount={rowCount} aria-colcount={columns * 2} aria-multiselectable aria-readonly
       aria-activedescendant={rows.some(row => row.index === Math.floor(cursor / columns)) && source.size ? `${id}-byte-${cursor}` : undefined}
       tabIndex={0} onKeyDown={keyDown} onPointerCancel={() => { drag.current = null }} onBlur={() => { drag.current = null }}
-      className="relative min-h-32 flex-1 select-none overflow-auto overscroll-contain font-mono text-xs tabular-nums outline-none focus-visible:ring-1 focus-visible:ring-ring">
+      className="relative min-h-32 flex-1 select-none overflow-auto overscroll-x-contain font-mono text-xs tabular-nums outline-none focus-visible:ring-1 focus-visible:ring-ring">
       {!source.size ? <p className="p-4 text-muted-foreground">{EMPTY_FILE}</p> : <div style={{ height: virtualizer.getTotalSize(), minWidth: "max-content" }}>
         {rows.map(row => {
           const offset = row.index * columns

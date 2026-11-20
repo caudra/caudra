@@ -4,12 +4,16 @@ import { ChevronLeftIcon, ChevronRightIcon, CopyIcon, FileIcon, GitCompareIcon, 
 
 import { CommitCards } from "#web/board/named-cards"
 import type { TabId, WorktreeTab } from "@/center/model"
-import { NearRoot, useNear } from "#web/chat/near"
+import { NearRoot, useNear, useNearOf } from "#web/chat/near"
+import { useMountTurn } from "#web/diff/mount-queue"
+import { DiffPending } from "#web/diff/pending"
+import { diffHeight } from "#web/diff/sizes"
 import { FileTypeIcon } from "#web/components/file-icon"
 import { Button } from "#web/components/ui/button"
 import { copy } from "#web/lib/clipboard"
 import { dispatchKey, keyContext, shellContext } from "#web/lib/keybindings"
 import { useSwipePager } from "#web/lib/swipe-pager"
+import { language } from "#web/workbench/language"
 import { useApp } from "@/store"
 import { DiffBody, useFileDiff } from "../../diff-body"
 import type { HostedWorkbench } from "../../editors"
@@ -32,8 +36,8 @@ import { commitSessions, type BranchSession } from "../graph/sessions"
 import { FileStats, Linked, OriginRow, Parents, SessionsRow } from "../graph-tab/detail"
 import { useCommitNeighbours } from "./history"
 
-const LINE_PX = 20
-const MAX_PLACEHOLDER_LINES = 30
+/** How far outside the view a file's diff and syntax start loading, ahead of `NEAR_MARGIN`, where it draws. */
+const READ_MARGIN = "1500px"
 /** Lines of context a diff shows around its changes. */
 const CONTEXT_LINES = 6
 const NEWER_KEY = "arrowleft"
@@ -68,7 +72,7 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
   const step = (target: string | null | undefined) => target ? () => replace(id, { ...tab, id: target }) : undefined
   const newer = step(neighbours?.newer)
   const older = step(neighbours?.older)
-  const pager = useSwipePager({ previous: !!newer, next: !!older, onTurn: to => (to === "previous" ? newer : older)?.() })
+  const { surface, track, peeking } = useSwipePager({ previous: !!newer, next: !!older, onTurn: to => (to === "previous" ? newer : older)?.() })
   const onKey = useEffectEvent((event: KeyboardEvent) => {
     if (event.target !== document.body && !(event.target instanceof Node && scroller?.contains(event.target))) return
     dispatchKey(event, [
@@ -88,8 +92,8 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
   if (detail?.kind !== "ready") return detail?.kind === "error" ? <p role="alert" className="wb-error">{detail.error}</p> : <p className="wb-empty">Loading commit…</p>
   const commands = fileCommands(openInTab, worktreeRef, { key: commit, revision: detail.value.id }, present)
   const toggle = (path: string) => setClosed(previous => toggled(previous, path))
-  return <div {...pager.surface} data-testid="commit-pager" className="relative flex min-h-0 min-w-0 flex-1 touch-pan-y touch-pinch-zoom overflow-hidden">
-    <div ref={pager.track} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+  return <div {...surface} data-testid="commit-pager" className="relative flex min-h-0 min-w-0 flex-1 touch-pan-y touch-pinch-zoom overflow-hidden">
+    <div ref={track} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <div ref={setScroller} className="min-h-0 flex-1 touch-pan-y touch-pinch-zoom overflow-auto overscroll-contain">
         <CommitHeader detail={detail.value} client={client} sessions={commitSessions(detail.value.refs, branchSessions)} newer={newer} older={older} openParent={parent => openInTab.commit(worktreeRef, parent)} showInGraph={() => openInTab.graph(worktreeRef, detail.value.id)}
           cards={<CommitCards client={client} tree={worktree} commit={detail.value.id} />} />
@@ -99,8 +103,8 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
         {files.length === 0 && <p className="wb-empty">No files changed.</p>}
         {detail.value.truncated && <p role="note" className="px-3 py-2 text-xs text-muted-foreground">{shownNote(detail.value)}</p>}
       </div>
-      {pager.peeking && neighbours?.newer && <CommitPeek client={client} id={neighbours.newer} className="right-full border-r" />}
-      {pager.peeking && neighbours?.older && <CommitPeek client={client} id={neighbours.older} className="left-full border-l" />}
+      {peeking && neighbours?.newer && <CommitPeek client={client} id={neighbours.newer} className="right-full border-r" />}
+      {peeking && neighbours?.older && <CommitPeek client={client} id={neighbours.older} className="left-full border-l" />}
     </div>
   </div>
 }
@@ -173,25 +177,29 @@ function CommitHeader({ detail, client, sessions, newer, older, openParent, show
 
 type FileSectionProps = { file: CommitFile; client: Client; commands: FileCommands; open: boolean; toggle: () => void }
 
-/** The height a file's diff holds before it renders. */
-function placeholderHeight(file: CommitFile): number {
-  const lines = (file.stats?.additions ?? 0) + (file.stats?.deletions ?? 0) + CONTEXT_LINES
-  return Math.min(lines, MAX_PLACEHOLDER_LINES) * LINE_PX
-}
+/** The height a file's diff holds until it draws: its changed lines and their context. */
+const placeholderHeight = (file: CommitFile) => diffHeight((file.stats?.additions ?? 0) + (file.stats?.deletions ?? 0) + 2 * CONTEXT_LINES)
 
-/** A changed file under a header that folds it away. Its diff is read and
- * drawn once it nears the view, and stays drawn. */
+/** A changed file under a header that folds it away. Its diff is read once
+ * it nears the view and drawn once nearer, in its turn among the files
+ * that came near together, and stays drawn. */
 function FileSection({ file, client, commands, open, toggle }: FileSectionProps) {
-  const { ref, near } = useNear<HTMLElement>()
+  const { ref, element, near: approaching } = useNear<HTMLElement>(READ_MARGIN)
+  const near = useNearOf(element)
+  const [approached, setApproached] = useState(false)
   const [seen, setSeen] = useState(false)
+  if (approaching && !approached) setApproached(true)
   if (near && !seen) setSeen(true)
-  const shown = seen && open
+  const read = approached && open
   const query: DiffQuery = { path: file.path, from: file.from, target: "commit", revision: commands.revision }
-  const diff = useFileDiff(client, shown ? query : null)
+  const diff = useFileDiff(client, read ? query : null)
+  useEffect(() => { if (read) void language(file.path) }, [read, file.path])
+  const drawn = useMountTurn(element, seen && open && diff.kind !== "loading")
+  const reserve = placeholderHeight(file)
   return <section ref={ref} aria-label={changeTitle(file)} className="border-b">
     <FileRow file={file} open={open} toggle={toggle} commands={commands} />
-    {open && <div className="flex flex-col" style={shown ? undefined : { minHeight: placeholderHeight(file) }}>
-      {shown && <DiffBody path={file.path} diff={diff} origin={{ client, query }} fit />}
+    {open && <div className="flex flex-col" style={drawn ? undefined : { minHeight: reserve }}>
+      {drawn ? <DiffBody path={file.path} diff={diff} origin={{ client, query }} fit reserve={reserve} /> : seen && <DiffPending reserve={reserve} />}
     </div>}
   </section>
 }

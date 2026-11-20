@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test"
-import { act } from "react"
+import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { openRow, useOpen } from "#web/chat/tools/pins"
+import { openRow, useEver, useOpen } from "#web/chat/tools/pins"
 
 const OPENED = "opened"
 const SHUT = "shut"
@@ -15,8 +15,8 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-function Row({ id }: { id: string }) {
-  const [open, setOpen] = useOpen(id, false)
+function Row({ id, auto = false, folded = false }: { id: string; auto?: boolean; folded?: boolean }) {
+  const [open, setOpen] = useOpen(id, auto, folded)
   return (
     <button type="button" data-row={id} onClick={() => setOpen(!open)}>
       {open ? OPENED : SHUT}
@@ -50,4 +50,38 @@ test("a row the reader shuts after it was opened from outside stays shut", () =>
   act(() => document.querySelector<HTMLElement>('[data-row="pins:shut"]')!.click())
 
   expect(text("pins:shut")).toBe(SHUT)
+})
+
+function draw(row: ReactNode): () => string | null {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  act(() => root.render(row))
+  return () => container.textContent
+}
+
+test("a row opened because it ran stays open once it settles, and when drawn again, until its work folds", () => {
+  const text = draw(<Row id="pins:ran" auto />)
+  expect(text()).toBe(OPENED)
+
+  expect(draw(<Row id="pins:ran" />)()).toBe(OPENED)
+  expect(draw(<Row id="pins:ran" folded />)()).toBe(SHUT)
+})
+
+test("a row the reader opened stays open when its work folds", () => {
+  shown("pins:chosen")
+  act(() => document.querySelector<HTMLElement>('[data-row="pins:chosen"]')!.click())
+
+  expect(draw(<Row id="pins:chosen" folded />)()).toBe(OPENED)
+})
+
+function Ever({ id, now }: { id: string; now: boolean }) {
+  return useEver(id, now) ? OPENED : SHUT
+}
+
+test("a condition that held at a draw is remembered when the row is drawn again", () => {
+  expect(draw(<Ever id="pins:never" now={false} />)()).toBe(SHUT)
+  expect(draw(<Ever id="pins:ever" now />)()).toBe(OPENED)
+  expect(draw(<Ever id="pins:ever" now={false} />)()).toBe(OPENED)
 })
