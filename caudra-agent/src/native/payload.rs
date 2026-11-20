@@ -152,6 +152,7 @@ wire_unit_enum!(WireDecisionFeature from DecisionFeature {
     CompactionRetention,
     OutputPointers,
     SourceCodeContext,
+    CodeSuggestions,
 });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

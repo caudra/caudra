@@ -30,7 +30,7 @@ use super::module::{
     AbsentModule, CallFailure, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
     ToolCallPlan,
 };
-use super::names::{HELP, renamed};
+use super::names::{HELP, MESSAGING_MODULE, renamed};
 use super::output::{
     CALL_SOURCE, CodeCall, CodeCallStatus, CodeOutcome, CodeOutput, CodeProgressEvent,
     HostedResult, written_call,
@@ -247,11 +247,20 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
         }
         None => Arc::new(AbsentModule::new(&MCP_DOC, NO_MCP)),
     };
+    let mut modules = builtin_modules(ctx);
+    let after_messaging = modules
+        .iter()
+        .position(|module| module.doc().namespace == MESSAGING_MODULE)
+        .map_or(0, |index| index + 1);
+    modules.insert(after_messaging, mcp);
+    Some(modules)
+}
+
+pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
     let mut modules: Vec<Arc<dyn HostModule>> = vec![
         Arc::new(HistoryModule::for_session(ctx)),
         Arc::new(BoardModule::for_session(ctx)),
         Arc::new(MessagingModule::for_session(ctx)),
-        mcp,
         Arc::new(DecisionsModule::new(ctx.permissions.decisions())),
         Arc::new(ToolModule::image(ctx)),
         Arc::new(ToolModule::render(ctx)),
@@ -263,7 +272,7 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
     if ctx.config.builtin_skills.pstack {
         modules.push(Arc::new(PstackModule::for_session(ctx)));
     }
-    Some(modules)
+    modules
 }
 
 /// Where a run of a stored conversation is kept; `None` for an ephemeral or unsaved one.

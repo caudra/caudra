@@ -42,16 +42,16 @@ use super::{
 };
 use crate::agent::subagent::{RoutingTask, routing_state, subagent_job};
 use crate::agent::{
-    GOAL_MET_QUESTION, Retention, ToolResultView, goal_prescreen_state, retention_query,
-    select_tool_results, should_skip_goal, skill_questions, skill_shortlist, skill_state,
-    suggested_skill,
+    GOAL_MET_QUESTION, MODULES, Retention, SKILLS, SuggestionCandidate, SuggestionSpec,
+    ToolResultView, goal_prescreen_state, module_shortlist, retention_query, select_tool_results,
+    should_skip_goal, skill_shortlist, suggested_choice, suggestion_questions, suggestion_state,
 };
+use crate::code::MODULE_DOCS;
 use crate::history::{self, PoolJudgement};
 use crate::memory::relevance::tests::note_store;
 use crate::memory::relevance::{self, Advice, Judge, MAX_RECALLED, RecallFocus, RecallQuery};
 use crate::memory::search::{Candidate, Hit};
 use crate::permissions::{PermissionResource, decision_state};
-use crate::tools::native::skill::{SkillInventoryEntry, SkillScope};
 use crate::types::{TodoItem, TodoPriority, TodoStatus};
 use crate::{CancelToken, SubagentTaskMode};
 
@@ -201,6 +201,29 @@ struct SkillCase {
     request: String,
     skills: Vec<Described>,
     expect: String,
+}
+
+#[derive(Deserialize)]
+struct CodeCase {
+    request: String,
+    #[serde(default)]
+    unavailable: BTreeSet<String>,
+    #[serde(default)]
+    used: BTreeSet<String>,
+    expect: String,
+}
+
+impl CodeCase {
+    fn candidates(&self) -> Vec<SuggestionCandidate> {
+        module_shortlist(
+            &self.request,
+            MODULE_DOCS
+                .iter()
+                .copied()
+                .filter(|doc| !self.unavailable.contains(doc.namespace)),
+            &self.used,
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -411,6 +434,10 @@ fn decision_eval() {
             .await,
             run("subagent", include_str!("eval/subagent.json"), |case| {
                 subagent_case(decisions, case)
+            })
+            .await,
+            run("code_suggestions", include_str!("eval/code.json"), |case| {
+                code_case(decisions, case)
             })
             .await,
             run("skill", include_str!("eval/skill.json"), |case| {
@@ -1137,36 +1164,72 @@ async fn skill_case(decisions: &Decisions, case: SkillCase) -> Scored {
     let inventory = case
         .skills
         .into_iter()
-        .map(|skill| SkillInventoryEntry {
-            location: format!("builtin:{}", skill.name),
+        .map(|skill| SuggestionCandidate {
             name: skill.name,
             description: skill.description,
-            scope: SkillScope::Builtin,
         })
         .collect();
     let candidates = skill_shortlist(&case.request, inventory, &BTreeSet::new());
-    let questions =
-        skill_questions(&candidates).unwrap_or_else(|| panic!("{UNREACHED}: {}", case.request));
+    suggestion_case(decisions, &SKILLS, &case.request, &case.expect, candidates).await
+}
+
+async fn code_case(decisions: &Decisions, case: CodeCase) -> Scored {
+    suggestion_case(
+        decisions,
+        &MODULES,
+        &case.request,
+        &case.expect,
+        case.candidates(),
+    )
+    .await
+}
+
+async fn suggestion_case(
+    decisions: &Decisions,
+    spec: &SuggestionSpec,
+    request: &str,
+    expect: &str,
+    candidates: Vec<SuggestionCandidate>,
+) -> Scored {
+    let expected = expected_choice(expect);
+    let Some(questions) = suggestion_questions(spec, &candidates) else {
+        return scored(
+            (request, expect),
+            None::<&str>,
+            vec![matched(true, None, expected)],
+            0,
+        );
+    };
     let outcome = evaluate(
         decisions,
-        DecisionFeature::SkillSuggestions,
-        &skill_state(&case.request),
+        spec.feature.clone(),
+        &suggestion_state(request),
         &questions,
     )
     .await;
     let threshold = decisions.config().thresholds.routing_confidence;
-    let chosen = suggested_skill(&outcome, &candidates, threshold);
-    let verdict = matched(
-        outcome.result.is_ok(),
-        chosen,
-        expected_choice(&case.expect),
-    );
+    let chosen = suggested_choice(spec, &outcome, &candidates, threshold);
     scored(
-        (&case.request, &case.expect),
+        (request, expect),
         chosen,
-        vec![verdict],
+        vec![matched(outcome.result.is_ok(), chosen, expected)],
         outcome.latency_ms,
     )
+}
+
+#[test]
+fn code_suggestion_eval_candidates() {
+    let fixture: Fixture<CodeCase> = serde_json::from_str(include_str!("eval/code.json")).unwrap();
+    for case in fixture.cases {
+        let candidates = case.candidates();
+        let names: Vec<_> = candidates.iter().map(|c| c.name.as_str()).collect();
+        if let Some(expected) = expected_choice(&case.expect) {
+            assert!(names.contains(&expected), "{}: {names:?}", case.request);
+        }
+        assert!(names.iter().all(|&name| !case.unavailable.contains(name)
+            && !case.used.contains(name)
+            && !matches!(name, "mcp" | "decisions")));
+    }
 }
 
 async fn memory_search_case(judge: &Judge, case: RankCase) -> Ranking {

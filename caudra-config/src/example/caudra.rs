@@ -270,7 +270,7 @@ fn decision_features() -> Vec<Entry> {
             Entry::new(
                 feature.name,
                 STRING,
-                ConfigValue::Str(FeatureMode::default().as_str()),
+                ConfigValue::Str(feature.default.as_str()),
                 format!("{} Modes: {}.", feature.description, modes.join(", ")),
             )
         })
@@ -378,7 +378,7 @@ mod tests {
             .into_config(false)
             .unwrap();
         assert!(config.decisions.endpoint.is_none());
-        assert!(!config.decisions.features.any_enabled());
+        assert_eq!(config.decisions.features, Default::default());
     }
 
     #[test]

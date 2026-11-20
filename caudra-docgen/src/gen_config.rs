@@ -8,7 +8,7 @@ use caudra_agent::prompt::{
     CATALOG_SLOT, CHANGES_SLOT, CONFIGURATION_CHANGED_PROMPT, MCP_SERVERS_PROMPT,
 };
 use caudra_config::config_file::{CONFIG_FORMAT, CONFIG_VERSION};
-use caudra_config::decisions::{DecisionFeatures, DecisionThresholds, FeatureMode};
+use caudra_config::decisions::{DecisionFeatures, DecisionThresholds};
 use caudra_config::example::Entry;
 use caudra_config::files::{self, CONFIG_FILES, Scope};
 use caudra_config::images::ImagesConfig;
@@ -937,7 +937,7 @@ fn write_decisions_section(out: &mut String) {
          `advise` adds caution or suggestions. `enforce` applies only the feature-specific behavior \
          listed below, never permission grants or relaxed executor restrictions. \
          Unsupported modes are configuration errors. YOLO bypasses permission advice, Auto screening, \
-         and permission-related shell-effect checks. Content screening, tool search, skill \
+         and permission-related shell-effect checks. Content screening, tool search, skill and code module \
          selection, goal prescreening, subagent routing, the question-tool nudge, and the \
          reranking features still follow their feature settings in YOLO. Deterministic denies and \
          hard restrictions still apply.\n\n\
@@ -957,7 +957,7 @@ fn write_decisions_section(out: &mut String) {
             out,
             "| `{}` | `{}` | {} | {} |",
             feature.name,
-            FeatureMode::default().as_str(),
+            feature.default.as_str(),
             modes.join(", "),
             feature.description,
         )

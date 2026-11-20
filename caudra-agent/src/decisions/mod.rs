@@ -102,6 +102,7 @@ pub enum DecisionFeature {
     ShellEffect,
     ContentScreening,
     SkillSuggestions,
+    CodeSuggestions,
     GoalPrescreen,
     SubagentRouting,
     QuestionToolNudge,
@@ -117,12 +118,13 @@ pub enum DecisionFeature {
 
 impl DecisionFeature {
     /// Configured features in `[decisions.features]` order, then the script callers.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::PermissionAdvice,
         Self::AutoScreening,
         Self::ShellEffect,
         Self::ContentScreening,
         Self::SkillSuggestions,
+        Self::CodeSuggestions,
         Self::GoalPrescreen,
         Self::SubagentRouting,
         Self::QuestionToolNudge,
@@ -149,6 +151,7 @@ impl DecisionFeature {
             Self::ShellEffect => "shell_effect",
             Self::ContentScreening => "content",
             Self::SkillSuggestions => "skill_suggestions",
+            Self::CodeSuggestions => "code_suggestions",
             Self::GoalPrescreen => "goal",
             Self::SubagentRouting => "subagent_routing",
             Self::QuestionToolNudge => "question_tool_nudge",
@@ -174,6 +177,7 @@ impl DecisionFeature {
             Self::ShellEffect => Some("shell_effect"),
             Self::ContentScreening => Some("content_screening"),
             Self::SkillSuggestions => Some("skill_suggestions"),
+            Self::CodeSuggestions => Some("code_suggestions"),
             Self::GoalPrescreen => Some("goal_prescreen"),
             Self::SubagentRouting => Some("subagent_routing"),
             Self::QuestionToolNudge => Some("question_tool_nudge"),
@@ -215,6 +219,7 @@ impl DecisionFeature {
             Self::ShellEffect => &features.shell_effect,
             Self::ContentScreening => &features.content_screening,
             Self::SkillSuggestions => &features.skill_suggestions,
+            Self::CodeSuggestions => &features.code_suggestions,
             Self::GoalPrescreen => &features.goal_prescreen,
             Self::SubagentRouting => &features.subagent_routing,
             Self::QuestionToolNudge => &features.question_tool_nudge,
@@ -246,6 +251,7 @@ impl DecisionFeature {
             | Self::ShellEffect
             | Self::ContentScreening
             | Self::SkillSuggestions
+            | Self::CodeSuggestions
             | Self::GoalPrescreen
             | Self::SubagentRouting
             | Self::QuestionToolNudge
@@ -280,6 +286,7 @@ impl DecisionFeature {
             | Self::ShellEffect
             | Self::ContentScreening
             | Self::SkillSuggestions
+            | Self::CodeSuggestions
             | Self::GoalPrescreen
             | Self::SubagentRouting
             | Self::QuestionToolNudge

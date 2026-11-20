@@ -852,7 +852,7 @@ Auto is not a security boundary. An engine miss can let an eligible call run. En
 
 The decision engine sends its requests to the active decision endpoint, a `[decisions.<name>]` table in the global `providers.toml`. Add one with `/login` or `caudra auth login --decision`, which offer TypeSafe Jev, OpenAI Luna, Google Gemini Decision, and a custom endpoint. Switch with `/decisions model`, `/decisions next`, or `caudra decisions use <name|off>`. With no active endpoint, `[decisions]` settings have no effect, and existing decision logs stay untouched. An active endpoint enables nothing by itself either. Each feature still needs a mode, and Auto still has to be selected. See [Decision endpoints](/docs/providers/#decision-endpoints) for the fields, the presets, and how keys are found.
 
-Decision features are opt-in and configured in the `[decisions]` table of the global `caudra.toml`. A project may disable a feature or logging and shorten retention, but cannot change thresholds or enable a feature. Projects cannot add or select an endpoint, because endpoints live only in the global `providers.toml`. See the [configuration reference](/docs/configuration/#decisions) for fields, defaults, and supported modes.
+Decision features need an active endpoint. Configure them in the `[decisions]` table of the global `caudra.toml`. A project may disable a feature or logging and shorten retention, but cannot change thresholds or enable a feature. Projects cannot add or select an endpoint, because endpoints live only in the global `providers.toml`. See the [configuration reference](/docs/configuration/#decisions) for fields, defaults, and supported modes.
 
 Configuring an endpoint, by hand or through login, is the consent to send decision context to it. HTTPS needs no other opt-in, and neither does plain HTTP to numeric loopback. Plain HTTP to any other host needs `allow_http = true` on the endpoint. Use it only when you control the transport protection, such as an encrypted tunnel. Private and CGNAT addresses do not prove that a tunnel exists. Workcell transport rules remain unchanged. Every protocol sends text only.
 
@@ -870,7 +870,9 @@ permission_advice = "shadow"
 auto_screening = "shadow"
 ```
 
-Every feature defaults to `off`. `permission_advice = "shadow"` evaluates predictions without changing a prompt. Retaining them requires `log = true`. `"advise"` can add warnings to an already visible prompt without delaying the user's answer. `auto_screening = "shadow"` leaves Auto's deterministic baseline unchanged. `"enforce"` can turn an eligible Auto call into a prompt, and only `"enforce"` lets Auto run a line that cannot be checked command by command.
+With an active endpoint, `code_suggestions` defaults to `advise`. At the start of a request, it can remind the agent of an available `code` module and show one call, such as `messaging.send`. It does not run the call. Set `code_suggestions = "shadow"` to see matches without reminders, or `"off"` to skip the check.
+
+Other features default to `off`. `permission_advice = "shadow"` evaluates predictions without changing a prompt. Retaining them requires `log = true`. `"advise"` can add warnings to an already visible prompt without delaying the user's answer. `auto_screening = "shadow"` leaves Auto's deterministic baseline unchanged. `"enforce"` can turn an eligible Auto call into a prompt, and only `"enforce"` lets Auto run a line that cannot be checked command by command.
 
 A refused answer fails the whole evaluation. Caudra does not apply partial answers, and enforced Auto screening follows the ordinary prompt path on failure.
 
@@ -897,7 +899,7 @@ When a decision feature changes what happens, the transcript says so in a line t
 
 A decision about a tool call goes on that call's card. While the engine works, the card's header shows a chip such as `◆ reranking…`, and once it answers, the chip says what it did, such as `◆ reranked`. A chip that warns, such as `◆ asked you` from Auto screening, `◆ may write` from shell-effect checks, `◆ flagged` from content screening, or any chip for a failed call, is drawn in the warning colour, so it stands out on a folded card. Two chips on one card are joined with `·`, and three or more become one chip such as `◆ 3 decisions`. Click the chips to see each decision's line under the card's header, with every candidate or value, its score, and what became of it, and click them again to fold it. Opening the card alone leaves them folded. A decision about a call in a `batch` shows its chip on the call's row, and clicking that chip shows its line under the row, whether or not the call is open. When the call's card is not in the transcript, the decision gets a row of its own instead.
 
-A decision about a turn, such as a memory recall, a skill suggestion, or a compaction, is a chip at the right edge of the row that started it: your message, the todo card that started a step, a goal check, or a compaction notice. Click the chip to see what it was based on.
+A decision about a turn, such as memory recall, a skill or `code` module suggestion, or compaction, is a chip at the right edge of the row that started it: your message, the todo card that started a step, a goal check, or a compaction notice. Click the chip to see what it was based on.
 
 The [web UI](/docs/serve/#chat) shows the same chips with the same words. Resting the mouse on them opens the decisions in a popover, and clicking them keeps it open. On a phone, tapping them opens a sheet from the bottom. Neither changes whether the card is folded. Each scored candidate has a bar, dimmed when the candidate fell short. On a phone, or anywhere the pointer is a finger, the chips are always counted, such as `◆ 1 decision`. A folded group of tool cards shows only how many warnings its cards hold.
 
@@ -919,7 +921,7 @@ An explicit `/yolo` choice is stored with the root conversation. A user-created 
 
 YOLO approves each call once and stores no rule, so turning it off brings back the prompts your rules do not cover. In plan mode it also skips the prompts for commands plan mode cannot prove read-only, for `messaging.send` and `messaging.publish`, and for `execution_environment`. Plan mode still refuses what it always refuses, such as file writes outside the plan.
 
-YOLO bypasses decision-engine permission advice, Auto screening, and permission-related shell-effect checks, including in plan mode. Shell duration, content screening, tool search, skill selection, goal prescreening, subagent routing, the question-tool nudge, and the [reranking features](/docs/configuration/#reranking) still follow their feature settings. An unreachable engine can still show its chip as offline. Deterministic denies and hard capability restrictions still apply.
+YOLO bypasses decision-engine permission advice, Auto screening, and permission-related shell-effect checks, including in plan mode. Shell duration, content screening, tool search, skill and `code` module suggestions, goal prescreening, subagent routing, the question-tool nudge, and the [reranking features](/docs/configuration/#reranking) still follow their feature settings. An unreachable engine can still show its chip as offline. Deterministic denies and hard capability restrictions still apply.
 
 ## Autopilot
 
