@@ -22,6 +22,7 @@ use axum::{
 use caudra_connect::{
     ConnectError,
     api::{PATH_HEALTH, RenewalWindow},
+    client_hello::ClientHello,
     label::Label,
     wire::StreamOpen,
 };
@@ -53,7 +54,7 @@ use crate::{
     network_cap::{ACCESS_DENIED_ALERT, NetworkCap},
     registry::{MirrorChanges, Pruned, Registry, RegistryError, RelayCertificate},
     secret::{Secret, SecretError},
-    sni::{ClientHello, read_client_hello},
+    sni::read_client_hello,
     splice::{Traffic, splice},
     throttle::{ClientKey, RateLimit, Slot, Slots},
     tls::{

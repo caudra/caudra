@@ -371,6 +371,8 @@ async-trait = "0.1"
 tokio = { version = "1.52.3", features = ["fs", "io-util", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7"
 tokio-tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
+quinn-proto = { version = "0.11.19", default-features = false }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }

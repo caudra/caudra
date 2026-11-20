@@ -2,29 +2,16 @@
 
 use std::io;
 
-use caudra_connect::wire::MAX_CLIENT_HELLO;
+use caudra_connect::{
+    client_hello::{ClientHello, parse_handshake},
+    wire::MAX_CLIENT_HELLO,
+};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 const RECORD_HEADER: usize = 5;
 const CONTENT_HANDSHAKE: u8 = 22;
 const TLS_MAJOR_VERSION: u8 = 3;
 const MAX_RECORD: usize = 1 << 14;
-const HANDSHAKE_HEADER: usize = 4;
-const HANDSHAKE_CLIENT_HELLO: u8 = 1;
-const RANDOM_BYTES: usize = 32;
-const EXTENSION_SERVER_NAME: u16 = 0;
-const NAME_TYPE_HOST: u8 = 0;
-const MAX_HOSTNAME: usize = 253;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClientHello {
-    /// More bytes are needed.
-    Incomplete,
-    /// The lowercased host name the client asked for.
-    ServerName(String),
-    NoServerName,
-    Invalid,
-}
 
 /// Reads a ClientHello record by record, exactly as far as it goes and at most
 /// [`MAX_CLIENT_HELLO`] bytes. Returns the bytes read, for the router to replay, and what they
@@ -70,103 +57,7 @@ impl Handshake {
     /// Adds a record's body and parses the hello once its handshake message is whole.
     fn push(&mut self, body: &[u8]) -> ClientHello {
         self.0.extend_from_slice(body);
-        parse_handshake(&self.0).unwrap_or(ClientHello::Incomplete)
-    }
-}
-
-fn parse_handshake(handshake: &[u8]) -> Option<ClientHello> {
-    let header = handshake.get(..HANDSHAKE_HEADER)?;
-    if header[0] != HANDSHAKE_CLIENT_HELLO {
-        return Some(ClientHello::Invalid);
-    }
-    let length =
-        usize::from(header[1]) << 16 | usize::from(header[2]) << 8 | usize::from(header[3]);
-    if HANDSHAKE_HEADER + length > MAX_CLIENT_HELLO {
-        return Some(ClientHello::Invalid);
-    }
-    let body = handshake.get(HANDSHAKE_HEADER..HANDSHAKE_HEADER + length)?;
-    Some(client_hello(body).unwrap_or(ClientHello::Invalid))
-}
-
-fn client_hello(body: &[u8]) -> Option<ClientHello> {
-    let mut hello = Reader(body);
-    hello.take(2)?;
-    hello.take(RANDOM_BYTES)?;
-    hello.vec8()?;
-    hello.vec16()?;
-    hello.vec8()?;
-    if hello.is_empty() {
-        return Some(ClientHello::NoServerName);
-    }
-    let mut extensions = Reader(hello.vec16()?);
-    if !hello.is_empty() {
-        return None;
-    }
-    while !extensions.is_empty() {
-        let kind = extensions.u16()?;
-        let data = extensions.vec16()?;
-        if kind == EXTENSION_SERVER_NAME {
-            return host_name(data).map(ClientHello::ServerName);
-        }
-    }
-    Some(ClientHello::NoServerName)
-}
-
-fn host_name(extension: &[u8]) -> Option<String> {
-    let mut extension = Reader(extension);
-    let mut names = Reader(extension.vec16()?);
-    if !extension.is_empty() {
-        return None;
-    }
-    while !names.is_empty() {
-        let kind = names.u8()?;
-        let name = names.vec16()?;
-        if kind == NAME_TYPE_HOST {
-            return valid_host(name);
-        }
-    }
-    None
-}
-
-fn valid_host(name: &[u8]) -> Option<String> {
-    let valid = !name.is_empty()
-        && name.len() <= MAX_HOSTNAME
-        && name
-            .iter()
-            .all(|&byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.');
-    valid.then(|| String::from_utf8_lossy(name).to_ascii_lowercase())
-}
-
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
-        let (taken, rest) = self.0.split_at_checked(count)?;
-        self.0 = rest;
-        Some(taken)
-    }
-
-    fn u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Option<u16> {
-        let bytes = self.take(2)?;
-        Some(u16::from_be_bytes([bytes[0], bytes[1]]))
-    }
-
-    fn vec8(&mut self) -> Option<&'a [u8]> {
-        let length = self.u8()?;
-        self.take(usize::from(length))
-    }
-
-    fn vec16(&mut self) -> Option<&'a [u8]> {
-        let length = self.u16()?;
-        self.take(usize::from(length))
+        parse_handshake(&self.0)
     }
 }
 
@@ -181,9 +72,11 @@ mod tests {
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
+    use caudra_connect::client_hello::valid_host;
+
     use super::{
         CONTENT_HANDSHAKE, ClientHello, Handshake, MAX_RECORD, RECORD_HEADER, TLS_MAJOR_VERSION,
-        read_client_hello, record_length, valid_host,
+        read_client_hello, record_length,
     };
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
