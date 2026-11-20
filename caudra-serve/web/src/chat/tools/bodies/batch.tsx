@@ -9,7 +9,7 @@ import { CallDecisionContext } from "#web/chat/tools/decisions"
 export function BatchBody({ value, depth, scope, runner }: BodyProps<OutputOf<"Batch">>) {
   const item = useContext(CallDecisionContext)
   const id = item?.id
-  const decisions = depth === 0 ? item?.decisions : undefined
+  const decisions = item?.decisions
   const calls = useMemo(() => batchCalls(value.entries, runner ?? rowRunner(id), decisions), [value.entries, decisions, runner, id])
   return <NestedCalls calls={calls} depth={depth} scope={scope} />
 }

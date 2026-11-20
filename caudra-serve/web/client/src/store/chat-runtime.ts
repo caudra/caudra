@@ -258,8 +258,8 @@ export function createChatRuntime(
       structured: (notification) => dispatch({ type: "ReceivedStructured", ...over, notification }),
       backgroundTask: (report) => dispatch({ type: "ReceivedTask", ...over, report }),
       btwStarted: (started) => get().receiveBtw(started.sessionId, { type: "started", started }),
-      btwUpdate: (update) => get().receiveBtw(update.sessionId, { type: "update", update }),
-      btwEnded: (ended) => get().receiveBtw(ended.sessionId, { type: "ended", ended }),
+      btwUpdate: (update) => get().receiveBtw(update.sessionId, { type: "update", update, receivedAt: Date.now() }),
+      btwEnded: (ended) => get().receiveBtw(ended.sessionId, { type: "ended", ended, receivedAt: Date.now() }),
       update: ({ sessionId, update, _meta }) => {
         dispatch({ type: "ReceivedUpdate", ...over, sessionId, update, meta: _meta })
         const commission = update.sessionUpdate === "user_message_chunk" ? peerCommission(update._meta) : null

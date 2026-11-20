@@ -102,9 +102,11 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const commands = useMemo(() => btwCommands(features, listed), [features, listed])
   const newThreads = commands.some((command) => command.name === "new")
   const outputPage = useApp((state) => state.outputPage)
+  const showDecisions = useApp((state) => state.sessionControls[sessionId]?.showDecisions ?? true)
   const services = useMemo<ChatServices>(() => ({
+    showDecisions,
     outputPage: (id, handle, offset) => outputPage(sessionId, id, handle, offset)
-  }), [outputPage, sessionId])
+  }), [outputPage, sessionId, showDecisions])
   const receiveBtw = useApp((state) => state.receiveBtw)
   const ready = useApp(
     (state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready"

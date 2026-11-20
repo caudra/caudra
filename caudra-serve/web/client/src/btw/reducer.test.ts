@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import { itemsOf } from "@/chat/reducer"
 import type { StructuredEvent } from "@/acp/structured"
+import type { ToolItem } from "@/chat/types"
 
 import {
   btwEndedSchema,
@@ -37,6 +38,8 @@ const NOT_YET =
 function run(actions: BtwAction[], thread: BtwThread = EMPTY_THREAD): BtwThread {
   return actions.reduce(reduceBtw, thread)
 }
+
+type Heard = Extract<BtwAction, { type: "update" }>
 
 const asked: BtwAction[] = [
   { type: "asked", key: KEY, question: QUESTION },
@@ -98,6 +101,30 @@ describe("side question thread", () => {
     ])
     expect(items[0]).toBe(itemsOf(batch.exchanges[1].answer)[0])
     expect(after.exchanges[0]).toBe(settled.exchanges[0])
+  })
+
+  test("a live answer times its call and the decision about it from when each arrived, and a replay times neither", () => {
+    const origin = { ...STARTED, asideId: ASIDE_ID }
+    const tool = "read"
+    const anchor = { tool }
+    const session = (update: SessionUpdate): Heard => ({ type: "update", update: { ...origin, type: "session", update } })
+    const notice = (event: StructuredEvent): Heard => ({ type: "update", update: btwUpdateSchema.parse({
+      ...origin, type: "event", notification: { sessionId: origin.sessionId, runId: origin.runId, event }
+    }) })
+    const timed: [Heard, number][] = [
+      [session({ sessionUpdate: "tool_call", toolCallId: tool, title: tool, status: "in_progress" }), 100],
+      [notice({ type: "decision_pending", feature: "recall", anchor }), 100],
+      [notice({ type: "decision_settled", feature: "recall", anchor, chip: "checked" }), 400],
+      [session({ sessionUpdate: "tool_call_update", toolCallId: tool, status: "completed" }), 600]
+    ]
+    const live = timed.reduce((thread, [action, now]) => reduceBtw(thread, { ...action, receivedAt: now }), run(asked))
+    expect(itemsOf(live.exchanges[0].answer)).toMatchObject([
+      { type: "tool", call: { startedAt: 100 }, decisions: [{ subject: tool, state: "quiet", took: 300 }] }
+    ])
+    const [replayed] = itemsOf(run([...asked, ...timed.map(([action]) => action)]).exchanges[0].answer) as ToolItem[]
+    const decision = replayed.decisions?.[0]
+    expect(decision).toMatchObject({ subject: tool, state: "quiet" })
+    expect([replayed.call.startedAt, decision?.state === "quiet" ? decision.took : null]).toEqual([undefined, undefined])
   })
 
   test("an answer with nothing streamed shows the answer", () => {

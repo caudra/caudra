@@ -17,8 +17,10 @@ function Returned({ text }: { text: string }) {
 /** A snippet: its source, the host calls it made as rows of their own, what
  * it printed, what it returned, and how it ended where it did not end well. */
 export function CodeBody({ value, depth, scope, runner, input }: BodyProps<OutputOf<"Code">>) {
-  const id = useContext(CallDecisionContext)?.id
-  const calls = useMemo(() => snippetCalls(value.calls, runner ?? rowRunner(id)), [value.calls, runner, id])
+  const item = useContext(CallDecisionContext)
+  const id = item?.id
+  const decisions = item?.decisions
+  const calls = useMemo(() => snippetCalls(value.calls, runner ?? rowRunner(id), decisions), [value.calls, runner, id, decisions])
   const prints = useMemo(() => printedPieces(value.stdout ?? ""), [value.stdout])
   const source = value.code || snippetSource(input)
   const outcome = snippetEnding(value.outcome)
