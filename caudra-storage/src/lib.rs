@@ -22,7 +22,6 @@ pub mod checkout;
 #[path = "sessions/commission_spans.rs"]
 pub mod commission_spans;
 pub mod commit_origins;
-pub mod commit_spool;
 pub mod decision_log;
 pub mod decisions;
 pub mod deferred;
@@ -50,6 +49,7 @@ pub mod memory_journal;
 pub mod memory_nudges;
 pub mod messages;
 pub mod model;
+pub mod origin_spool;
 pub mod paths;
 pub mod permission_config_trust;
 pub mod permission_patterns;
@@ -93,6 +93,7 @@ pub mod workflow_scratch;
 pub mod workflow_source;
 pub mod workflow_trust;
 pub mod workspace_binding;
+pub mod worktree_origins;
 pub mod worktrees;
 
 pub use words::{

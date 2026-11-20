@@ -16,8 +16,8 @@ use caudra_storage::board::{
     Board, BoardCard, BoardError, BoardLane, CardEdit, CardRef, CardSession, LaneEdit, LinkKind,
     NewCard, Placement, RefKind,
 };
-use caudra_storage::commit_spool::CommitSpool;
 use caudra_storage::id::{Card, CardId, Id, IdKind, Lane, LaneId, SessionId};
+use caudra_storage::origin_spool::OriginSpool;
 use caudra_storage::sessions::SessionDatabase;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -412,7 +412,7 @@ struct Scope {
     database: SessionDatabase,
     repository: PathBuf,
     visible: SessionVisibility,
-    spool: CommitSpool,
+    spool: OriginSpool,
 }
 
 impl Scope {
@@ -427,7 +427,7 @@ impl Scope {
                 .session_visibility()
                 .snapshot(&node.state_dir)
                 .map_err(internal)?,
-            spool: CommitSpool::new(&node.state_dir),
+            spool: OriginSpool::new(&node.state_dir),
         })
     }
 
@@ -444,7 +444,7 @@ impl Scope {
     /// they count as made. The board only reads them, so a spool that
     /// cannot be read leaves them for later.
     fn ingest_commits(&self) {
-        if let Err(error) = self.database.ingest_commit_spool(&self.spool) {
+        if let Err(error) = self.database.ingest_origin_spool(&self.spool) {
             tracing::warn!(%error, "could not store the commits waiting in the commit spool");
         }
     }

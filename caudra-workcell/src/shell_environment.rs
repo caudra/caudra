@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use caudra_agent::commit_capture::CommitCapture;
+use caudra_agent::origin_capture::OriginCapture;
 use caudra_agent::secrets::SessionSecrets;
 use caudra_agent::shell_environment::local_shell_overlay;
 use caudra_config::sandbox::SandboxName;
@@ -28,7 +28,7 @@ pub(crate) const BUILT_IN_ONLY: &str =
 pub(crate) fn local_shell_environment(
     config: &ShellEnvConfig,
     secrets: Option<&SessionSecrets>,
-    capture: Option<&CommitCapture>,
+    capture: Option<&OriginCapture>,
 ) -> ShellEnvironment {
     let mut overlay = local_shell_overlay(config, secrets);
     if let Some(capture) = capture {

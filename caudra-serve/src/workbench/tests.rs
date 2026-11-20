@@ -25,8 +25,8 @@ use caudra_files::scm::repo::{
     BaseState, BranchState, BranchStates, Commit, Divergence, GraphPage, HistoryCommit,
     HistoryPage, LineStats, Ref, RefKind, RefTarget, Refs, SEPARATE_REPOSITORY, Stash, Upstream,
 };
-use caudra_storage::commit_spool::{CommitSpool, SpoolEvent};
 use caudra_storage::id::SessionId;
+use caudra_storage::origin_spool::{OriginSpool, SpoolEvent};
 use caudra_storage::sessions::{Session, SessionDatabase, SessionLease};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
@@ -1362,7 +1362,7 @@ fn spool_made(fixture: &Fixture, commit: &str) -> Session<TranscriptMessage, Val
         .unwrap()
         .save(&session, None)
         .unwrap();
-    CommitSpool::new(&fixture.server.state_dir)
+    OriginSpool::new(&fixture.server.state_dir)
         .write(&[SpoolEvent::Made {
             session: session.id,
             repository: fixture.root.path().join(GIT_DIR),
