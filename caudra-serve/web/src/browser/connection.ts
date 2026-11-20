@@ -1,11 +1,15 @@
 import { errorMessage } from "@/lib/error-message"
 import type { Viewer, ViewerEvents } from "./client"
 import type { ClientMessage } from "@/browser/schema"
+import { INVALID_MESSAGE_CLOSE, NEWER_PROTOCOL_CLOSE } from "@/transport/socket"
 
 const INITIAL_RETRY_MS = 500
 const MAX_RETRY_MS = 15_000
 const STABLE_CONNECTION_MS = 10_000
 const CONNECT_TIMEOUT_MS = 20_000
+/** Closes no retry mends: the server's for a protocol or policy breach, and
+ * the page's own for a message or protocol it cannot read. */
+const FATAL_CLOSES: ReadonlySet<number> = new Set([1002, 1007, 1008, INVALID_MESSAGE_CLOSE, NEWER_PROTOCOL_CLOSE])
 export type ConnectionState = "connecting" | "live" | "reconnecting" | "failed"
 type Timer = ReturnType<typeof setTimeout>
 type Clock = {
@@ -49,7 +53,7 @@ export function connectViewer(
       ready = false
       viewer?.close()
       viewer = undefined
-      const fatal = code === 1002 || code === 1007 || code === 1008
+      const fatal = FATAL_CLOSES.has(code)
       events.state(fatal ? "failed" : "reconnecting", reason || "Browser connection interrupted")
       if (!fatal) timer = clock.set(start, retryDelay(attempt++))
     }

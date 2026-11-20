@@ -99,6 +99,9 @@ const REFUSED_BEFORE_ORDERING: &str = "the test CA refused the order before crea
 const NO_LOCATION: &str = "";
 const FLAGS_RECORDED_FIELD: &str = "flags_recorded";
 const NOT_REMOTE: &str = "only the relay of a remote issuer dials it as a location's relay";
+/// How many ports a relay on one port tries before it gives up, as another
+/// socket may hold the UDP port of its TCP one.
+const ONE_PORT_ATTEMPTS: usize = 16;
 /// How long a test waits for the relay to count the connections it closed.
 #[cfg(test)]
 const CONNECTIONS_ENDED_WAIT: Duration = Duration::from_secs(10);
@@ -684,6 +687,20 @@ enum Upstream {
     },
 }
 
+/// A TCP listener and a UDP socket on one port of 127.0.0.1.
+async fn bind_one_port() -> io::Result<(TcpListener, UdpSocket)> {
+    for _ in 0..ONE_PORT_ATTEMPTS {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).await {
+            Ok(socket) => return Ok((listener, socket)),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::ErrorKind::AddrInUse.into())
+}
+
 /// A relay serving [`TEST_RELAY_HOST`] and devices under [`TEST_DEVICE_ZONE`] on 127.0.0.1,
 /// or a [`RegionalIssuer`]'s relay for a location, with its registry in a temporary directory.
 /// Clients reach both names at [`TestRelay::addr`] and trust [`TestRelay::root_pem`].
@@ -720,6 +737,25 @@ impl TestRelay {
 
     pub async fn start() -> Result<Self, RelayError> {
         Self::start_with(Limits::default()).await
+    }
+
+    /// [`TestRelay::start`], taking client QUIC and QUIC tunnels on the port of its TLS
+    /// listener, as a browser reaches a host at one port over TCP and QUIC alike.
+    pub async fn start_on_one_port() -> Result<Self, RelayError> {
+        let dns = Arc::new(FakeDns::default());
+        let issuer = Arc::new(LocalIssuer::new(dns.clone()).map_err(IssueError::from)?);
+        let config = RelayConfig::new(TEST_RELAY_HOST, TEST_DEVICE_ZONE);
+        let (listener, socket) = bind_one_port().await?;
+        Self::launch_relay_on(
+            config,
+            issuer,
+            dns,
+            Upstream::Local,
+            false,
+            TempDir::new()?,
+            (listener, socket),
+        )
+        .await
     }
 
     pub async fn start_with(limits: Limits) -> Result<Self, RelayError> {
@@ -787,6 +823,30 @@ impl TestRelay {
         unreachable_ca: bool,
         db: TempDir,
     ) -> Result<Self, RelayError> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        Self::launch_relay_on(
+            config,
+            issuer,
+            dns,
+            upstream,
+            unreachable_ca,
+            db,
+            (listener, socket),
+        )
+        .await
+    }
+
+    /// [`TestRelay::launch_relay`], listening on `listener` and `socket`.
+    async fn launch_relay_on(
+        config: RelayConfig,
+        issuer: Arc<LocalIssuer>,
+        dns: Arc<FakeDns>,
+        upstream: Upstream,
+        unreachable_ca: bool,
+        db: TempDir,
+        (listener, socket): (TcpListener, UdpSocket),
+    ) -> Result<Self, RelayError> {
         let registry = Registry::open(&db.path().join(DB_FILE))?;
         let deferred = match unreachable_ca {
             true => {
@@ -832,9 +892,7 @@ impl TestRelay {
                 (relay, Arc::clone(&split.authority))
             }
         };
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let udp_addr = socket.local_addr()?;
         let relay_url = Url::parse(&format!("https://{}:{}", config.relay_host, addr.port()))
             .map_err(io::Error::other)?;

@@ -33,7 +33,7 @@ use crate::acp_socket::{SOCKET_LIMITS, close_with_reason};
 use crate::auth::Auth;
 use crate::lifetime::{Hold, Lifetime};
 use crate::node::{AcpClient, Caller, Node};
-use crate::websocket;
+use crate::websocket::{self, Upgrade};
 
 /// What starts every header only the hub sets on a request for a node, and
 /// so strips from what a browser sent.
@@ -196,7 +196,7 @@ async fn exchange(
             .as_bytes()
             .eq_ignore_ascii_case(websocket::WEBSOCKET.as_bytes())
     });
-    let browser = request.extensions_mut().remove::<OnUpgrade>();
+    let browser = websocket::upgrade_of(&mut request);
     let response = match send(channel, request).await {
         Ok(response) => response,
         Err(error) => {
@@ -205,9 +205,7 @@ async fn exchange(
         }
     };
     let mut response = response.map(Body::new);
-    if response.status() == StatusCode::SWITCHING_PROTOCOLS
-        && let Some(browser) = browser
-    {
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         let node = hyper::upgrade::on(&mut response);
         if over_http2 {
             websocket::as_opened(&mut response);
@@ -229,29 +227,28 @@ async fn send(channel: Channel, request: Request) -> hyper::Result<http::Respons
 }
 
 async fn relay_upgraded(
-    browser: OnUpgrade,
+    browser: Upgrade,
     node: OnUpgrade,
     websocket: bool,
     link: HubLink,
     _held: Option<Hold>,
 ) {
-    let (browser, node) = match tokio::try_join!(browser, node) {
-        Ok(upgraded) => upgraded,
-        Err(error) => {
+    let (mut browser, node) = match tokio::join!(browser.opened(), node) {
+        (Ok(browser), Ok(node)) => (browser, node),
+        (Err(error), _) => {
+            tracing::debug!(%error, "a browser's socket to a node did not finish upgrading");
+            return;
+        }
+        (_, Err(error)) => {
             tracing::debug!(%error, "a socket to a node did not finish upgrading");
             return;
         }
     };
     if websocket {
-        relay_websocket(TokioIo::new(browser), TokioIo::new(node), move |code| {
-            link.ended(code)
-        })
-        .await;
+        relay_websocket(browser, TokioIo::new(node), move |code| link.ended(code)).await;
         return;
     }
-    if let Err(error) =
-        copy_bidirectional(&mut TokioIo::new(browser), &mut TokioIo::new(node)).await
-    {
+    if let Err(error) = copy_bidirectional(&mut browser, &mut TokioIo::new(node)).await {
         tracing::debug!(%error, "a socket to a node ended with an error");
     }
 }

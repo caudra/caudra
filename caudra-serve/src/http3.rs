@@ -7,6 +7,9 @@
 mod frames;
 #[cfg(test)]
 mod serve_tests;
+mod sockets;
+#[cfg(test)]
+pub(crate) mod test_client;
 #[cfg(test)]
 pub(crate) mod udp_gate;
 
@@ -22,11 +25,15 @@ use axum::body::Body;
 use caudra_connect::quic::QUIC_IDLE_TIMEOUT;
 use caudra_connect::wire::MAX_INNER_PACKET;
 use futures_util::future::{BoxFuture, Fuse, FutureExt};
-use h3::error::{Code, StreamError};
+use h3::error::{Code, ConnectionError, LocalError, StreamError};
+use h3::ext::Protocol as Http3Protocol;
+use h3::proto::frame::Frame as Http3Frame;
+use h3::quic::ConnectionErrorIncoming;
 use h3::server::{RequestResolver, RequestStream};
 use http::header::{CONNECTION, CONTENT_LENGTH, TE, TRANSFER_ENCODING, UPGRADE};
 use http::{HeaderMap, HeaderName, Method, Request, Response, StatusCode, Version};
 use hyper::body::{Body as HttpBody, Buf, Bytes, Frame, SizeHint};
+use hyper::ext::Protocol;
 use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
 use quinn::{Connection, IdleTimeout, MtuDiscoveryConfig, TransportConfig, VarInt};
@@ -36,7 +43,9 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use self::frames::{Bounded, BoundedConnection};
+use self::sockets::{Sessions, request_socket};
 use crate::lifetime::Lifetime;
+use crate::websocket::{H3Upgrade, WEBSOCKET};
 use crate::{
     CONNECT_HEADER_TIMEOUT, DRAIN_BUDGET, Ingress, Local, MAX_H2_HEADER_LIST_BYTES, MAX_H2_STREAMS,
     Peer, Tailnet, WithPeer, ending, wound_down,
@@ -45,8 +54,15 @@ use crate::{
 /// The ALPN protocol of HTTP/3.
 pub(crate) const H3_ALPN: &[u8] = b"h3";
 /// The streams a client opens one way: its control stream, the two QPACK
-/// streams, and room for streams it sends to be ignored.
+/// streams, and room for streams it sends to be ignored, such as the
+/// WebTransport ones this server drops.
 const PEER_UNI_STREAMS: u32 = 8;
+/// A connection carries one WebTransport session, whose first stream is a
+/// socket. Browsers open a connection of its own for each session anyway.
+const WEBTRANSPORT_SESSIONS: u64 = 1;
+/// WebTransport needs QUIC datagrams negotiated (RFC 9297 section 2.1.1).
+/// This server reads none, so it holds one packet of them.
+const DATAGRAM_BUFFER: usize = MAX_INNER_PACKET;
 /// H3_NO_ERROR, which closes a connection that wound down (RFC 9114 section 8.1).
 const H3_NO_ERROR: VarInt = VarInt::from_u32(0x100);
 /// The packets a connection starts with: the smallest UDP payload QUIC
@@ -75,8 +91,12 @@ const CONNECTION_FIELDS: [HeaderName; 5] = [
 ];
 /// The one value of `te` an HTTP/3 request may carry.
 const TE_TRAILERS: &str = "trailers";
+/// What the server logs of a request it cannot read the head of.
+const NO_VALID_HEAD: &str = "an HTTP/3 request had no valid head";
 
 type ServerConnection = h3::server::Connection<BoundedConnection, Bytes>;
+type ServerStream = RequestStream<Bounded<h3_quinn::BidiStream<Bytes>>, Bytes>;
+type SendStream = RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 type ReceiveStream = RequestStream<Bounded<h3_quinn::RecvStream>, Bytes>;
 type Bridge = WithPeer<TowerToHyperService<Router>>;
 
@@ -91,6 +111,12 @@ enum Malformed {
     ContentLength,
     #[error("an HTTP/3 request body does not match its content-length of {declared} bytes")]
     BodyLength { declared: u64 },
+    #[error("a WebTransport opening names its WebSocket subprotocols more than once")]
+    ProtocolsTwice,
+    #[error("a WebTransport opening names WebSocket subprotocols that are not a field value")]
+    ProtocolsValue,
+    #[error("a WebTransport opening's target is not a URI once its subprotocols leave it")]
+    Target,
 }
 
 #[derive(Debug, Error)]
@@ -118,7 +144,7 @@ pub(crate) fn transport() -> TransportConfig {
         .max_idle_timeout(IdleTimeout::try_from(QUIC_IDLE_TIMEOUT).ok())
         .initial_mtu(INITIAL_MTU)
         .mtu_discovery_config(Some(discovery))
-        .datagram_receive_buffer_size(None);
+        .datagram_receive_buffer_size(Some(DATAGRAM_BUFFER));
     config
 }
 
@@ -126,7 +152,8 @@ pub(crate) fn transport() -> TransportConfig {
 /// ingress until it ends, it reaches `lifetime`, or a stop, then sends
 /// GOAWAY and lets it wind down within the drain budget, as
 /// [`crate::serve_connection`] does. A client that keeps the server from
-/// opening its streams for `setup_within` is let go.
+/// opening its streams for `setup_within` is let go, and so is a
+/// WebTransport session that opens no socket within as long.
 pub(crate) async fn serve_http3(
     connection: Connection,
     peer: SocketAddr,
@@ -146,7 +173,12 @@ pub(crate) async fn serve_http3(
         lifetime: lifetime.clone(),
     });
     let mut builder = h3::server::builder();
-    builder.max_field_section_size(u64::from(MAX_H2_HEADER_LIST_BYTES));
+    builder
+        .max_field_section_size(u64::from(MAX_H2_HEADER_LIST_BYTES))
+        .enable_extended_connect(true)
+        .enable_webtransport(true)
+        .enable_datagram(true)
+        .max_webtransport_sessions(WEBTRANSPORT_SESSIONS);
     let built = builder.build(BoundedConnection::new(
         connection.clone(),
         u64::from(MAX_H2_HEADER_LIST_BYTES),
@@ -166,22 +198,24 @@ pub(crate) async fn serve_http3(
         () = ending(&lifetime, &stop) => None,
     };
     if let Some(server) = server {
-        drive(server, &connection, bridge, &lifetime, &stop).await;
+        let sessions = Arc::new(Sessions::new(WEBTRANSPORT_SESSIONS as usize, setup_within));
+        drive(server, &connection, bridge, sessions, &lifetime, &stop).await;
     }
     connection.close(H3_NO_ERROR, &[]);
 }
 
 /// Dispatches requests until the connection ends, the lifetime, or a stop.
-/// Then it sends GOAWAY, dispatches no more, and lets the requests it took
-/// finish until the drain budget, which starts before GOAWAY goes out.
-/// A client's GOAWAY starts the drain budget once its requests finished.
-/// A response that finished may still be on its way, and closing a QUIC
-/// connection drops what the client has not acknowledged, so once the last
-/// one finished it waits, within the same budget, for the client to close.
+/// Then it sends GOAWAY, dispatches no more, refuses the WebTransport
+/// session `sessions` holds while it waits for its socket, and lets the
+/// requests it took finish until the drain budget, which starts before
+/// GOAWAY goes out. A client's GOAWAY starts the drain budget once its
+/// requests finished. A session's socket holds the connection as an
+/// HTTP/2 one's sockets do.
 async fn drive(
     mut server: ServerConnection,
     connection: &Connection,
     bridge: Arc<Bridge>,
+    sessions: Arc<Sessions>,
     lifetime: &Lifetime,
     stop: &CancellationToken,
 ) {
@@ -193,17 +227,24 @@ async fn drive(
         tokio::select! {
             accepted = server.accept(), if !draining => match accepted {
                 Ok(Some(resolver)) => {
-                    requests.spawn(serve_request(resolver, Arc::clone(&bridge)));
+                    // WebTransport streams one way, which no socket reads.
+                    server.inner.accepted_streams_mut().wt_uni_streams.clear();
+                    requests.spawn(serve_request(
+                        resolver,
+                        Arc::clone(&bridge),
+                        Arc::clone(&sessions),
+                    ));
                 }
                 Ok(None) => {
                     draining = true;
+                    sessions.close();
                     dropped = time::sleep(DRAIN_BUDGET).boxed().fuse();
                     if requests.is_empty() {
                         break;
                     }
                 }
                 Err(error) => {
-                    tracing::debug!(%error, "an HTTP/3 connection ended");
+                    tracing::debug!(code = connection_error_code(&error), "an HTTP/3 connection ended");
                     return;
                 }
             },
@@ -214,6 +255,7 @@ async fn drive(
             }
             () = &mut ending, if !draining => {
                 draining = true;
+                sessions.close();
                 dropped = wound_down(lifetime, stop).boxed().fuse();
                 let goaway = tokio::select! {
                     sent = server.shutdown(GOAWAY_PAST_ACCEPTED) => sent,
@@ -223,7 +265,10 @@ async fn drive(
                     }
                 };
                 if let Err(error) = goaway {
-                    tracing::debug!(%error, "an HTTP/3 connection ended before GOAWAY");
+                    tracing::debug!(
+                        code = connection_error_code(&error),
+                        "an HTTP/3 connection ended before GOAWAY"
+                    );
                     return;
                 }
                 if requests.is_empty() {
@@ -236,42 +281,114 @@ async fn drive(
             }
         }
     }
+    closed_by_client(connection, dropped).await;
+}
+
+/// Waits, until `dropped`, for the client to close a connection that has
+/// nothing left to answer. A response that finished may still be on its
+/// way, and closing a QUIC connection drops what the client has not
+/// acknowledged.
+async fn closed_by_client(connection: &Connection, dropped: Fuse<BoxFuture<'_, ()>>) {
     tokio::select! {
         _ = connection.closed() => {}
-        () = &mut dropped => {
+        () = dropped => {
             tracing::debug!("closed an HTTP/3 connection its client kept open past the drain budget");
         }
     }
 }
 
-async fn serve_request(resolver: RequestResolver<BoundedConnection, Bytes>, bridge: Arc<Bridge>) {
-    let (request, stream) =
-        match time::timeout(CONNECT_HEADER_TIMEOUT, resolver.resolve_request()).await {
-            Ok(Ok(resolved)) => resolved,
-            Ok(Err(error)) => {
-                tracing::debug!(%error, "an HTTP/3 request had no valid head");
-                return;
+/// Reads how a stream starts: a request is answered, and a stream of a
+/// WebTransport session goes to the session in `sessions`.
+async fn serve_request(
+    mut resolver: RequestResolver<BoundedConnection, Bytes>,
+    bridge: Arc<Bridge>,
+    sessions: Arc<Sessions>,
+) {
+    let sessions = &sessions;
+    let head = async move {
+        match poll_fn(|cx| resolver.frame_stream.poll_next(cx)).await {
+            Ok(Some(Http3Frame::WebTransportStream(id))) => {
+                sessions.deliver(id, resolver.frame_stream.into_inner());
+                Ok(None)
             }
-            Err(_) => {
-                tracing::debug!("an HTTP/3 request timed out in its head");
-                return;
-            }
-        };
-    if let Err(error) = answer(request, stream, &bridge).await {
-        tracing::debug!(%error, "an HTTP/3 request ended early");
+            frame => resolver.accept_with_frame(frame)?.resolve().await.map(Some),
+        }
+    };
+    match time::timeout(CONNECT_HEADER_TIMEOUT, head).await {
+        Ok(Ok(Some((request, stream)))) => dispatch(request, stream, &bridge, sessions).await,
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => {
+            tracing::debug!(code = error_code(&error), "{NO_VALID_HEAD}");
+        }
+        Err(_) => tracing::debug!("an HTTP/3 request timed out in its head"),
     }
 }
 
-/// Answers one request through the router. Extended `CONNECT` is refused
-/// with 501, so a browser opens its sockets over HTTP/1.1 or HTTP/2, and a
-/// malformed request with 400.
+/// The code of a stream error, without the reason h3 gives, which can quote
+/// what the client sent, such as a ticket in a path or a subprotocol.
+fn error_code(error: &StreamError) -> Option<u64> {
+    match error {
+        StreamError::StreamError { code, .. } | StreamError::RemoteTerminate { code } => {
+            Some(u64::from(*code))
+        }
+        StreamError::ConnectionError(error) => connection_error_code(error),
+        _ => None,
+    }
+}
+
+/// The code of a connection error, without the reason h3 or the QUIC layer
+/// gives, which can quote what the client sent.
+fn connection_error_code(error: &ConnectionError) -> Option<u64> {
+    match error {
+        ConnectionError::Local {
+            error: LocalError::Application { code, .. },
+        } => Some(u64::from(*code)),
+        ConnectionError::Remote(
+            ConnectionErrorIncoming::ApplicationClose { error_code }
+            | ConnectionErrorIncoming::ConnectionClosed { error_code },
+        ) => Some(*error_code),
+        _ => None,
+    }
+}
+
+/// Answers a request, or opens the WebTransport session it asks for. A
+/// `:protocol` names what an extended `CONNECT` opens, so any other request
+/// that carries one is malformed (RFC 9220 section 3, RFC 8441 section 4).
+async fn dispatch(
+    request: Request<()>,
+    mut stream: ServerStream,
+    bridge: &Bridge,
+    sessions: &Sessions,
+) {
+    if request.method() != Method::CONNECT && request.extensions().get::<Http3Protocol>().is_some()
+    {
+        tracing::debug!("refused a :protocol on a request other than CONNECT");
+        stream.stop_stream(Code::H3_MESSAGE_ERROR);
+        stream.stop_sending(Code::H3_MESSAGE_ERROR);
+        return;
+    }
+    let answered = if sockets::is_webtransport(&request) {
+        sockets::open_session(request, stream, bridge, sessions).await
+    } else {
+        answer(request, stream, bridge).await
+    };
+    if let Err(error) = answered {
+        tracing::debug!(code = error_code(&error), "an HTTP/3 request ended early");
+    }
+}
+
+/// Answers one request through the router: a malformed one with 400, a
+/// `CONNECT` other than a WebSocket opening (RFC 9220) with 501. A
+/// WebSocket opening the route answered with success hands the route the
+/// request stream as its socket.
 async fn answer(
     request: Request<()>,
-    stream: RequestStream<Bounded<h3_quinn::BidiStream<Bytes>>, Bytes>,
+    stream: ServerStream,
     bridge: &Bridge,
 ) -> Result<(), StreamError> {
     let (mut send, receive) = stream.split();
-    if request.method() == Method::CONNECT {
+    let websocket = request.extensions().get::<Http3Protocol>() == Some(&Http3Protocol::WEBSOCKET);
+    if request.method() == Method::CONNECT && !websocket {
         return refuse(&mut send, StatusCode::NOT_IMPLEMENTED).await;
     }
     let declared = match declared_length(request.headers()) {
@@ -283,15 +400,40 @@ async fn answer(
     };
     let (mut parts, ()) = request.into_parts();
     parts.version = Version::HTTP_3;
-    let body = RequestBody {
-        receive,
-        length: BodyLength::new(declared),
-        data_ended: false,
-        ended: false,
-    };
-    let Ok(response) = bridge
-        .call(Request::from_parts(parts, Body::new(body)))
-        .await;
+    if !websocket {
+        let body = RequestBody {
+            receive,
+            length: BodyLength::new(declared),
+            data_ended: false,
+            ended: false,
+        };
+        let response = call(bridge, Request::from_parts(parts, Body::new(body))).await;
+        return respond(&mut send, response).await;
+    }
+    let (upgrade, socket) = H3Upgrade::new();
+    parts.extensions.insert(Protocol::from_static(WEBSOCKET));
+    parts.extensions.insert(upgrade);
+    let response = call(bridge, Request::from_parts(parts, Body::empty())).await;
+    if !response.status().is_success() {
+        return respond(&mut send, response).await;
+    }
+    let (mut parts, _) = response.into_parts();
+    strip_connection_fields(&mut parts.headers);
+    send.send_response(Response::from_parts(parts, ())).await?;
+    let _ = socket.send(Box::new(request_socket(send, receive)));
+    Ok(())
+}
+
+async fn call(bridge: &Bridge, request: Request<Body>) -> Response<Body> {
+    let Ok(response) = bridge.call(request).await;
+    response
+}
+
+/// Sends `response` whole on a request stream, and ends it.
+async fn respond<S: h3::quic::SendStream<Bytes>>(
+    send: &mut RequestStream<S, Bytes>,
+    response: Response<Body>,
+) -> Result<(), StreamError> {
     let (mut parts, mut body) = response.into_parts();
     strip_connection_fields(&mut parts.headers);
     send.send_response(Response::from_parts(parts, ())).await?;
@@ -484,18 +626,30 @@ impl HttpBody for RequestBody {
 
 #[cfg(test)]
 mod tests {
+    use h3::error::ConnectionError;
+    use h3::quic::ConnectionErrorIncoming;
     use http::header::{CONTENT_LENGTH, HeaderValue, TE};
     use http::{HeaderMap, HeaderName};
     use test_case::test_case;
 
     use super::{
-        BodyLength, Malformed, TE_TRAILERS, connectionless, declared_length,
+        BodyLength, Malformed, TE_TRAILERS, connection_error_code, connectionless, declared_length,
         strip_connection_fields,
     };
 
     const FIELD_VALUE: &str = "close";
     const TRAILER: &str = "x-checksum";
     const DECLARED: u64 = 10;
+    const ERROR_CODE: u64 = 0x10c;
+    const TICKET: &str = "caudra.ticket.SENTINEL";
+
+    #[test_case(ConnectionError::Remote(ConnectionErrorIncoming::ApplicationClose { error_code: ERROR_CODE }), Some(ERROR_CODE) ; "application_close")]
+    #[test_case(ConnectionError::Remote(ConnectionErrorIncoming::ConnectionClosed { error_code: ERROR_CODE }), Some(ERROR_CODE) ; "connection_closed")]
+    #[test_case(ConnectionError::Remote(ConnectionErrorIncoming::InternalError(TICKET.to_owned())), None ; "internal_error")]
+    #[test_case(ConnectionError::Timeout, None ; "timeout")]
+    fn a_connection_error_is_logged_by_its_code_alone(error: ConnectionError, code: Option<u64>) {
+        assert_eq!(connection_error_code(&error), code);
+    }
 
     fn headers(fields: &[(&str, &str)]) -> HeaderMap {
         fields

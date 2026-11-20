@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, load_global_config};
 use caudra_relay::testing::TestRelay;
+use futures_util::{SinkExt, StreamExt};
 use h3::client::{RequestStream, SendRequest};
 use h3::error::{ConnectionError, StreamError};
 use h3_quinn::{BidiStream, OpenStreams};
@@ -21,26 +22,40 @@ use quinn::{
     Endpoint, TransportErrorCode,
 };
 use rustls::ClientConfig;
+use serde_json::Value;
 use test_case::test_case;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinHandle;
 use tokio::time;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
 
 use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH};
 use super::quic::{ALT_SVC_H3, Http3State, TunnelTransport};
-use super::relay_tests::{LocalRelay, https_url, polled};
+use super::relay_tests::{
+    DEVTOOLS_SOCKET, ECHOES, FOREIGN_SITE, FRAME, LINK_SOCKET, LocalRelay, NO_PROTOCOL,
+    TERMINAL_SOCKET, TICKET_FIELD, VIEWER_PROTOCOL, VIEWER_SOCKET, WORKBENCH_PROTOCOL,
+    WORKBENCH_SOCKET, WRONG_TICKET, https_url, polled,
+};
 use super::{ConnectState, ConnectStatus};
+use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
 use crate::devices::DEVICES_PATH;
 use crate::events::EVENTS_PATH;
 use crate::http3::H3_ALPN;
+use crate::http3::test_client::{self, Opened, Requests};
 use crate::http3::udp_gate::{Gate, UdpGate};
 use crate::routes::{INFO_PATH, NO_REFERRER};
-use crate::test_server::{PAGE_PATH, Reply, TestServer};
+use crate::terminal::TERMINAL_PROTOCOL;
+use crate::test_server::{PAGE_PATH, Reply, TestServer, own_acp_path};
 
 const WAIT: Duration = Duration::from_secs(20);
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const NEVER_CARRIED: &str = "connect never came online over the expected tunnel";
 const BEARER: &str = "Bearer ";
 const EVENT_STREAM: &str = "text/event-stream";
+const NONCE_ATTRIBUTE: &str = "nonce=\"";
+#[cfg(feature = "web-ui")]
+const WEBTRANSPORT_OFFERED: &str = "<meta name=\"caudra-http3\" content=\"on\"";
 /// The first wait before QUIC is tried again, short for a test.
 const QUIC_RETRY_FIRST: Duration = Duration::from_secs(1);
 const NEVER_UPGRADED: &str = "the tunnel never moved to QUIC";
@@ -167,6 +182,15 @@ fn alt_svc(headers: &HeaderMap) -> Option<&str> {
     headers.get(ALT_SVC).and_then(|value| value.to_str().ok())
 }
 
+/// `page` without its nonces, which differ from response to response.
+fn without_nonces(page: &str) -> String {
+    let mut parts = page.split(NONCE_ATTRIBUTE);
+    let first = parts.next().unwrap_or_default();
+    parts.fold(first.to_owned(), |kept, part| {
+        kept + part.split_once('"').map_or(part, |(_, rest)| rest)
+    })
+}
+
 #[test_case(false, TunnelTransport::Quic ; "quic_tunnel")]
 #[test_case(true, TunnelTransport::WebSocket ; "websocket_tunnel")]
 fn a_browser_reaches_the_server_over_http3_through_either_tunnel(
@@ -192,9 +216,14 @@ fn a_browser_reaches_the_server_over_http3_through_either_tunnel(
     assert_eq!(alt_svc(&tcp.headers), Some(ALT_SVC_H3));
     let direct = hub.send(Method::GET, PAGE_PATH, |request| request);
     assert_eq!(alt_svc(&direct.headers), None);
+    #[cfg(feature = "web-ui")]
+    {
+        assert!(tcp.body.contains(WEBTRANSPORT_OFFERED));
+        assert!(!direct.body.contains(WEBTRANSPORT_OFFERED));
+    }
     assert_eq!(page.status, StatusCode::OK, "{}", page.body);
     assert_eq!(page.headers[REFERRER_POLICY], NO_REFERRER);
-    assert_eq!(page.body, tcp.body);
+    assert_eq!(without_nonces(&page.body), without_nonces(&tcp.body));
 }
 
 #[test_case(true ; "relay_without_udp")]
@@ -219,6 +248,8 @@ fn no_http3_is_advertised_while_it_is_off(relay_without_udp: bool) {
 
     assert_eq!(tcp.status, StatusCode::OK, "{}", tcp.body);
     assert_eq!(alt_svc(&tcp.headers), None);
+    #[cfg(feature = "web-ui")]
+    assert!(!tcp.body.contains(WEBTRANSPORT_OFFERED));
 }
 
 #[test]
@@ -467,4 +498,161 @@ fn a_change_over_http3_that_stops_connect_is_saved(method: Method, path: &str, f
     } else {
         assert!(status.device_id.is_some());
     }
+}
+
+/// What a page offers to open a socket with `ticket`.
+fn offered(protocol: &str, ticket: &str) -> String {
+    format!("{protocol}, {TICKET_PROTOCOL_PREFIX}{ticket}")
+}
+
+async fn acp_echoes<S: AsyncRead + AsyncWrite + Unpin>(mut socket: WebSocketStream<S>) {
+    socket.send(Message::text(FRAME)).await.unwrap();
+    for _ in 0..ECHOES {
+        let echoed = time::timeout(WAIT, socket.next()).await.unwrap();
+        assert_eq!(echoed.unwrap().unwrap(), Message::text(FRAME));
+    }
+}
+
+/// A page's socket over HTTP/3 needs a fresh ticket as one over HTTP/2 does,
+/// and carries the same frames.
+#[test_case(false ; "rfc_9220")]
+#[test_case(true ; "webtransport")]
+fn an_acp_socket_opens_over_http3_with_a_fresh_ticket(webtransport: bool) {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = carried(&relay, &hub, TunnelTransport::Quic, Http3State::On)
+        .host
+        .unwrap();
+    let token = hub.device_token();
+
+    relay.block_on(async {
+        let (_endpoint, connection) = quic_connect(relay.relay(), &host).await.unwrap();
+        let mut requests = test_client::requests(connection.clone()).await;
+        let ticket = fresh_ticket(&mut requests, &host, &token).await;
+
+        let (response, opened) = test_client::open(
+            &mut requests,
+            &https_url(&host, &own_acp_path()),
+            &https_url(&host, ""),
+            &offered(ACP_PROTOCOL, &ticket),
+            webtransport,
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        opened_echoes(&connection, opened, webtransport).await;
+    });
+}
+
+/// A ticket the hub mints over HTTP/3 for the device holding `token`.
+async fn fresh_ticket(requests: &mut Requests, host: &str, token: &str) -> String {
+    let mut ticket = requests
+        .send_request(
+            Request::post(https_url(host, TICKET_PATH))
+                .header(ORIGIN, https_url(host, ""))
+                .header(AUTHORIZATION, format!("{BEARER}{token}"))
+                .body(())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    ticket.finish().await.unwrap();
+    assert_eq!(
+        ticket.recv_response().await.unwrap().status(),
+        StatusCode::OK
+    );
+    let mut body = Vec::new();
+    while let Some(mut chunk) = ticket.recv_data().await.unwrap() {
+        body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    let ticket: Value = serde_json::from_slice(&body).unwrap();
+    ticket[TICKET_FIELD].as_str().unwrap().to_owned()
+}
+
+async fn opened_echoes(connection: &Connection, opened: Opened, webtransport: bool) {
+    if webtransport {
+        acp_echoes(test_client::webtransport_socket(connection, &opened).await).await;
+    } else {
+        acp_echoes(test_client::request_socket(opened).await).await;
+    }
+}
+
+/// An opening from another site is refused before it spends its ticket, so
+/// the page's own opening with the same ticket still opens.
+#[test_case(false ; "rfc_9220")]
+#[test_case(true ; "webtransport")]
+fn an_http3_opening_from_another_site_keeps_its_ticket(webtransport: bool) {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = carried(&relay, &hub, TunnelTransport::Quic, Http3State::On)
+        .host
+        .unwrap();
+    let token = hub.device_token();
+
+    relay.block_on(async {
+        let (_endpoint, connection) = quic_connect(relay.relay(), &host).await.unwrap();
+        let mut requests = test_client::requests(connection.clone()).await;
+        let ticket = fresh_ticket(&mut requests, &host, &token).await;
+        let path = https_url(&host, &own_acp_path());
+        let protocols = offered(ACP_PROTOCOL, &ticket);
+
+        let (foreign, _) =
+            test_client::open(&mut requests, &path, FOREIGN_SITE, &protocols, webtransport).await;
+        let (own, opened) = test_client::open(
+            &mut requests,
+            &path,
+            &https_url(&host, ""),
+            &protocols,
+            webtransport,
+        )
+        .await;
+
+        assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+        assert_eq!(own.status(), StatusCode::OK);
+        opened_echoes(&connection, opened, webtransport).await;
+    });
+}
+
+/// Every socket route takes an HTTP/3 opening through the same checks as
+/// one over HTTP/2: a ticket that is not fresh is refused, and the link,
+/// which takes none, opens.
+#[test_case(&own_acp_path(), ACP_PROTOCOL, StatusCode::UNAUTHORIZED, false ; "acp_rfc_9220")]
+#[test_case(&own_acp_path(), ACP_PROTOCOL, StatusCode::UNAUTHORIZED, true ; "acp_webtransport")]
+#[test_case(TERMINAL_SOCKET, TERMINAL_PROTOCOL, StatusCode::UNAUTHORIZED, false ; "terminal_rfc_9220")]
+#[test_case(TERMINAL_SOCKET, TERMINAL_PROTOCOL, StatusCode::UNAUTHORIZED, true ; "terminal_webtransport")]
+#[test_case(LINK_SOCKET, NO_PROTOCOL, StatusCode::OK, false ; "link_rfc_9220")]
+#[test_case(LINK_SOCKET, NO_PROTOCOL, StatusCode::OK, true ; "link_webtransport")]
+#[test_case(WORKBENCH_SOCKET, WORKBENCH_PROTOCOL, StatusCode::UNAUTHORIZED, false ; "workbench_rfc_9220")]
+#[test_case(WORKBENCH_SOCKET, WORKBENCH_PROTOCOL, StatusCode::UNAUTHORIZED, true ; "workbench_webtransport")]
+#[test_case(VIEWER_SOCKET, VIEWER_PROTOCOL, StatusCode::UNAUTHORIZED, false ; "browser_viewer_rfc_9220")]
+#[test_case(VIEWER_SOCKET, VIEWER_PROTOCOL, StatusCode::UNAUTHORIZED, true ; "browser_viewer_webtransport")]
+#[test_case(DEVTOOLS_SOCKET, NO_PROTOCOL, StatusCode::UNAUTHORIZED, false ; "browser_devtools_rfc_9220")]
+#[test_case(DEVTOOLS_SOCKET, NO_PROTOCOL, StatusCode::UNAUTHORIZED, true ; "browser_devtools_webtransport")]
+fn every_socket_route_takes_an_http3_opening(
+    path: &str,
+    protocol: &str,
+    expected: StatusCode,
+    webtransport: bool,
+) {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = carried(&relay, &hub, TunnelTransport::Quic, Http3State::On)
+        .host
+        .unwrap();
+
+    let status = relay.block_on(async {
+        let (_endpoint, connection) = quic_connect(relay.relay(), &host).await.unwrap();
+        let mut requests = test_client::requests(connection).await;
+        let (response, _opened) = test_client::open(
+            &mut requests,
+            &https_url(&host, path),
+            &https_url(&host, ""),
+            &offered(protocol, WRONG_TICKET),
+            webtransport,
+        )
+        .await;
+        response.status()
+    });
+
+    assert_eq!(status, expected);
 }

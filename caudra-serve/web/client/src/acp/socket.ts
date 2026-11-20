@@ -3,6 +3,7 @@ import type { AnyMessage, Stream } from "@agentclientprotocol/sdk"
 import { ACP_PATH, ACP_PROTOCOL, TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import type { NodeId } from "@/lib/node"
 import { instancePath } from "@/nodes/routing"
+import { openSocket } from "@/transport/socket"
 
 /** The code a socket closes with when the server had a frame too large to
  * send it. */
@@ -29,9 +30,11 @@ export function socketUrl(server: ServerAddress, node: NodeId, instance?: string
   return instancePath(`${scheme}//${server.host}${ACP_PATH}?node=${node}`, instance)
 }
 
-/** Opens the socket with a one-time ticket, which never enters the URL. */
+/** Opens the socket with a one-time ticket, offered as a subprotocol. A
+ * WebTransport opening carries its subprotocols in its URL's query, which
+ * the server never logs. */
 export function openAcpSocket(url: string, ticket: string): Promise<AcpSocket> {
-  const socket = new WebSocket(url, [ACP_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
+  const socket = openSocket(url, [ACP_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
   const closed = new Promise<number>((resolve) =>
     socket.addEventListener("close", (event) => resolve(event.code))
   )

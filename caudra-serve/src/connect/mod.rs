@@ -61,6 +61,8 @@ use url::{ParseError as UrlError, Url};
 use crate::link::LinkHub;
 use certificate::{CertificateManager, Certificates, Next};
 use limits::SignInLimits;
+#[cfg(feature = "web-ui")]
+pub(crate) use quic::OffersHttp3;
 use quic::{Http3State, TunnelTransport};
 use store::{PendingRegistration, RetiringDevice, Store, StoredDevice};
 use transparency::{CRT_SH, TransparencyStatus};

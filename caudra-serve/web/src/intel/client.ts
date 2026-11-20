@@ -1,5 +1,6 @@
 import type { workbenchClient } from "@/workbench/client"
 import { ticketSchema } from "@/workbench/schema"
+import { INVALID_MESSAGE_CLOSE, openSocket } from "@/transport/socket"
 import { enabledSchema, eventSchema, fileInfoSchema, replySchema, type IntelEvent } from "@/intel/schema"
 
 export async function fileInfo(client: ReturnType<typeof workbenchClient>, path: string, signal?: AbortSignal) {
@@ -20,10 +21,10 @@ export function intelClient(client: ReturnType<typeof workbenchClient>) {
       const { ticket } = ticketSchema.parse(await (await client.send(client.url("intel/ticket"), { method: "POST" })).json())
       const url = new URL(client.url("intel/connect"), globalThis.location.origin)
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:"
-      const socket = new WebSocket(url, ["caudra.workbench", `caudra.ticket.${ticket}`])
+      const socket = openSocket(url, ["caudra.workbench", `caudra.ticket.${ticket}`])
       socket.addEventListener("message", event => {
         const parsed = (() => { try { return eventSchema.safeParse(JSON.parse(String(event.data))) } catch { return null } })()
-        if (!parsed?.success) { socket.close(1007, "Invalid intelligence event"); return }
+        if (!parsed?.success) { socket.close(INVALID_MESSAGE_CLOSE, "Invalid intelligence event"); return }
         receive(parsed.data)
       })
       return socket

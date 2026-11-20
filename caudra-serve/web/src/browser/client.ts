@@ -7,11 +7,10 @@ import {
   type RegionHeader, type ServerMessage, type ViewerKind,
 } from "@/browser/schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
+import { INVALID_MESSAGE_CLOSE, NEWER_PROTOCOL_CLOSE, openSocket } from "@/transport/socket"
 
 export const VIEWER_PROTOCOL = "caudra.browser"
 const HEADER_LENGTH_BYTES = 4
-const INVALID_FRAME = 1007
-const PROTOCOL_ERROR = 1002
 const BAD_MESSAGE = "The server sent an invalid browser message"
 const NEWER_SERVER = "The server speaks a newer browser protocol; reload the page"
 
@@ -94,25 +93,25 @@ export function browserClient(
     async connect(kind: ViewerKind, events: ViewerEvents): Promise<Viewer> {
       const { ticket } = ticketReplySchema.parse(await (await post(`${prefix}ticket`, { kind })).json())
       const url = `${socketScheme(location)}://${location.host}${prefix}viewer/${kind}`
-      const socket = new WebSocket(url, [VIEWER_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
+      const socket = openSocket(url, [VIEWER_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
       socket.binaryType = "arraybuffer"
       socket.addEventListener("message", event => {
         if (event.data instanceof ArrayBuffer) {
           if (kind === "dom") {
             const region = decodeRegion(new Uint8Array(event.data))
             if (region) events.region?.(region)
-            else socket.close(INVALID_FRAME, BAD_MESSAGE)
+            else socket.close(INVALID_MESSAGE_CLOSE, BAD_MESSAGE)
             return
           }
           const frame = decodeFrame(new Uint8Array(event.data))
           if (frame) events.frame(frame)
-          else socket.close(INVALID_FRAME, BAD_MESSAGE)
+          else socket.close(INVALID_MESSAGE_CLOSE, BAD_MESSAGE)
           return
         }
         const message = parseMessage(String(event.data))
-        if (!message) return socket.close(INVALID_FRAME, BAD_MESSAGE)
+        if (!message) return socket.close(INVALID_MESSAGE_CLOSE, BAD_MESSAGE)
         if (message.type === "hello" && (message.protocol !== STREAM_PROTOCOL_VERSION || message.frameFormat !== FRAME_FORMAT_VERSION)) {
-          return socket.close(PROTOCOL_ERROR, NEWER_SERVER)
+          return socket.close(NEWER_PROTOCOL_CLOSE, NEWER_SERVER)
         }
         events.message(message)
       })

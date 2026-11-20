@@ -3,9 +3,9 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
-use axum::Router;
 use axum::body::Bytes;
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Router};
 use flate2::read::GzDecoder;
 use http::header::{
     ACCEPT_ENCODING, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
@@ -15,6 +15,7 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use include_dir::{Dir, File, include_dir};
 
 use crate::auth::{random_token, request_host};
+use crate::connect::OffersHttp3;
 use crate::routes::ONLY_OWN_RESOURCES;
 use crate::stamp::STAMP_FILE;
 
@@ -27,6 +28,10 @@ const NONCE_PLACEHOLDER: &str = "__CAUDRA_STYLE_NONCE__";
 /// What `web/index.html` holds where the embedded build's stamp goes, which
 /// the page compares with the one the server reports to notice a rebuild.
 const BUILD_PLACEHOLDER: &str = "__CAUDRA_WEB_UI_BUILD__";
+/// What `web/index.html` holds where [`HTTP3_OFFERED`] goes when the page
+/// may open its sockets over WebTransport.
+const HTTP3_PLACEHOLDER: &str = "__CAUDRA_HTTP3__";
+const HTTP3_OFFERED: &str = "on";
 const INDEX: &str = "index.html";
 /// Vite names every file here after a hash of its contents.
 const HASHED_DIR: &str = "assets/";
@@ -91,7 +96,13 @@ pub(crate) fn pages<S: Clone + Send + Sync + 'static>(router: Router<S>) -> Rout
     router.fallback(serve)
 }
 
-async fn serve(method: Method, uri: Uri, headers: HeaderMap) -> Response {
+async fn serve(
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    offers: Option<Extension<OffersHttp3>>,
+) -> Response {
+    let http3 = offers.is_some();
     let path = uri.path();
     if is_server_route(path) {
         return StatusCode::NOT_FOUND.into_response();
@@ -106,7 +117,7 @@ async fn serve(method: Method, uri: Uri, headers: HeaderMap) -> Response {
         .map(Path::new)
         .contains(&Path::new(relative))
     {
-        return index(&uri, &headers);
+        return index(&uri, &headers, http3);
     }
     asset(
         WEB_UI.get_file(relative),
@@ -119,7 +130,7 @@ async fn serve(method: Method, uri: Uri, headers: HeaderMap) -> Response {
         if relative.starts_with(HASHED_DIR) {
             StatusCode::NOT_FOUND.into_response()
         } else {
-            index(&uri, &headers)
+            index(&uri, &headers, http3)
         }
     })
 }
@@ -258,7 +269,7 @@ fn inflated_length(gzip: &[u8]) -> u32 {
 /// element while a sheet is open, and the page hands the nonce from its
 /// `csp-nonce` meta tag to it, so only those styles pass, never inline ones an
 /// attacker could inject without the nonce.
-fn index(uri: &Uri, headers: &HeaderMap) -> Response {
+fn index(uri: &Uri, headers: &HeaderMap, http3: bool) -> Response {
     let nonce = match random_token() {
         Ok(nonce) => nonce,
         Err(error) => {
@@ -269,7 +280,7 @@ fn index(uri: &Uri, headers: &HeaderMap) -> Response {
     let host = request_host(uri, headers);
     let mut response = (
         [(CONTENT_TYPE, HTML), (CACHE_CONTROL, REVALIDATE)],
-        page(&nonce),
+        page(&nonce, http3),
     )
         .into_response();
     if let Ok(policy) = HeaderValue::from_str(&page_policy(host, &nonce)) {
@@ -280,10 +291,11 @@ fn index(uri: &Uri, headers: &HeaderMap) -> Response {
     response
 }
 
-fn page(nonce: &str) -> String {
+fn page(nonce: &str, http3: bool) -> String {
     INDEX_PAGE
         .replace(NONCE_PLACEHOLDER, nonce)
         .replace(BUILD_PLACEHOLDER, web_ui_build().unwrap_or_default())
+        .replace(HTTP3_PLACEHOLDER, if http3 { HTTP3_OFFERED } else { "" })
 }
 
 /// The stamp of the embedded web UI, which names the sources and version it
@@ -314,6 +326,7 @@ mod tests {
     use std::io::Read;
     use std::path::Path;
 
+    use axum::Extension;
     use axum::body::to_bytes;
     use flate2::read::GzDecoder;
     use http::header::{
@@ -326,10 +339,12 @@ mod tests {
     use tokio::runtime::Builder;
 
     use super::{
-        BUILD_PLACEHOLDER, ENCODING_VARY, GZIP, GZIP_SUFFIX, HASHED, HASHED_DIR, HTML, INDEX,
-        INDEX_PAGE, INFLATIONS, JAVASCRIPT, NONCE_PLACEHOLDER, READS, REVALIDATE, WEB_MANIFEST,
-        WEB_UI, accepts_gzip, asset, page, page_policy, serve, web_ui_build,
+        BUILD_PLACEHOLDER, ENCODING_VARY, GZIP, GZIP_SUFFIX, HASHED, HASHED_DIR, HTML,
+        HTTP3_OFFERED, HTTP3_PLACEHOLDER, INDEX, INDEX_PAGE, INFLATIONS, JAVASCRIPT,
+        NONCE_PLACEHOLDER, READS, REVALIDATE, WEB_MANIFEST, WEB_UI, accepts_gzip, asset, page,
+        page_policy, serve, web_ui_build,
     };
+    use crate::connect::OffersHttp3;
     use crate::stamp::STAMP_FILE;
     use crate::test_server::{PAGE_PATH, TestServer};
 
@@ -341,6 +356,7 @@ mod tests {
     const NONCE_ATTRIBUTE: &str = "nonce=\"";
     const NONCE_SOURCE: &str = "'nonce-";
     const BUILD_META: &str = "<meta name=\"caudra-web-ui\" content=\"";
+    const HTTP3_META: &str = "<meta name=\"caudra-http3\" content=\"";
     const TEST_NONCE: &str = "test-nonce";
     const MIN_GZIP_BYTES: usize = 1024;
     const SOURCE_DIST: &str = match option_env!("CAUDRA_WEB_UI_DIST") {
@@ -423,7 +439,12 @@ mod tests {
     fn service_worker_is_revalidated_javascript(path: &str) {
         let runtime = Builder::new_current_thread().build().unwrap();
         let (parts, body) = runtime
-            .block_on(serve(Method::GET, path.parse().unwrap(), HeaderMap::new()))
+            .block_on(serve(
+                Method::GET,
+                path.parse().unwrap(),
+                HeaderMap::new(),
+                None,
+            ))
             .into_parts();
         let bytes = runtime.block_on(to_bytes(body, usize::MAX)).unwrap();
         assert_eq!(parts.status, StatusCode::OK);
@@ -446,7 +467,7 @@ mod tests {
         }
         let runtime = Builder::new_current_thread().build().unwrap();
         let (parts, body) = runtime
-            .block_on(serve(Method::GET, path.parse().unwrap(), headers))
+            .block_on(serve(Method::GET, path.parse().unwrap(), headers, None))
             .into_parts();
         let bytes = runtime.block_on(to_bytes(body, usize::MAX)).unwrap();
         assert_eq!(parts.status, StatusCode::OK);
@@ -671,7 +692,7 @@ mod tests {
 
         let nonce = nonce(&reply.body);
         assert_eq!(reply.status, StatusCode::OK);
-        assert_eq!(reply.body, page(nonce));
+        assert_eq!(reply.body, page(nonce, false));
         assert_eq!(reply.headers[CACHE_CONTROL], REVALIDATE);
         assert_eq!(
             reply.headers[CONTENT_SECURITY_POLICY],
@@ -689,13 +710,13 @@ mod tests {
         let runtime = Builder::new_current_thread().build().unwrap();
 
         let (parts, body) = runtime
-            .block_on(serve(Method::GET, Uri::from_static(path), headers))
+            .block_on(serve(Method::GET, Uri::from_static(path), headers, None))
             .into_parts();
         let body = runtime.block_on(to_bytes(body, usize::MAX)).unwrap();
 
         let served = str::from_utf8(&body).unwrap();
         assert!(!served.contains(NONCE_PLACEHOLDER));
-        assert_eq!(served, page(nonce(served)));
+        assert_eq!(served, page(nonce(served), false));
         assert_eq!(
             parts.headers[CONTENT_SECURITY_POLICY],
             page_policy(Some(TEST_HOST), nonce(served)).as_str()
@@ -710,7 +731,7 @@ mod tests {
 
         assert!(WEB_UI.get_file(STAMP_FILE).is_some());
         assert_eq!(reply.headers[CONTENT_TYPE], HTML);
-        assert_eq!(page(nonce(&reply.body)), reply.body);
+        assert_eq!(page(nonce(&reply.body), false), reply.body);
     }
 
     #[test]
@@ -729,6 +750,26 @@ mod tests {
                 .unwrap()
                 .trim()
         );
+    }
+
+    #[test_case(true, HTTP3_OFFERED ; "offered")]
+    #[test_case(false, "" ; "not_offered")]
+    fn the_page_says_whether_it_may_open_sockets_over_webtransport(offered: bool, content: &str) {
+        let runtime = Builder::new_current_thread().build().unwrap();
+
+        let response = runtime.block_on(serve(
+            Method::GET,
+            Uri::from_static(PAGE_PATH),
+            HeaderMap::new(),
+            offered.then_some(Extension(OffersHttp3)),
+        ));
+        let body = runtime
+            .block_on(to_bytes(response.into_body(), usize::MAX))
+            .unwrap();
+
+        let served = str::from_utf8(&body).unwrap();
+        assert_eq!(INDEX_PAGE.matches(HTTP3_PLACEHOLDER).count(), 1);
+        assert!(served.contains(&format!("{HTTP3_META}{content}\"")));
     }
 
     #[test]

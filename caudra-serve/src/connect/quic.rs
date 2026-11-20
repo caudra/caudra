@@ -12,7 +12,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
-use axum::middleware::map_response;
+use axum::extract::Request;
+use axum::middleware::{map_request, map_response};
 use axum::response::Response;
 use caudra_connect::quic::{Route, RoutedCidGenerator};
 use caudra_connect::virtual_socket::{DatagramSink, VirtualFeed, virtual_socket};
@@ -45,6 +46,11 @@ const NO_ERROR: u32 = 0;
 /// address is always `https://` at its host alone, so browsers reach it
 /// at port 443 over TCP and UDP alike.
 pub(super) const ALT_SVC_H3: &str = "h3=\":443\"; ma=86400";
+
+/// Marks a request on a connect connection while the server takes HTTP/3
+/// there, so the page it loads opens its sockets over WebTransport.
+#[derive(Clone)]
+pub(crate) struct OffersHttp3;
 
 /// What carries the tunnel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,20 +307,29 @@ fn server_config(certificates: Arc<Certificates>) -> Result<ServerConfig, Connec
     Ok(config)
 }
 
-/// Answers HTTP/3 on TCP connect responses with where to find it, while
+/// Answers HTTP/3 on TCP connect responses with where to find it, and tells
+/// the pages it serves they may open their sockets over WebTransport, while
 /// `advertised` holds.
 fn advertising(router: Router, advertised: Arc<AtomicBool>) -> Router {
-    router.layer(map_response(move |mut response: Response| {
-        let advertised = advertised.load(Ordering::Relaxed);
-        async move {
-            if advertised {
+    let offered = Arc::clone(&advertised);
+    router
+        .layer(map_response(move |mut response: Response| {
+            let advertised = advertised.load(Ordering::Relaxed);
+            async move {
+                if advertised {
+                    response
+                        .headers_mut()
+                        .insert(ALT_SVC, HeaderValue::from_static(ALT_SVC_H3));
+                }
                 response
-                    .headers_mut()
-                    .insert(ALT_SVC, HeaderValue::from_static(ALT_SVC_H3));
             }
-            response
-        }
-    }))
+        }))
+        .layer(map_request(move |mut request: Request| {
+            if offered.load(Ordering::Relaxed) {
+                request.extensions_mut().insert(OffersHttp3);
+            }
+            async move { request }
+        }))
 }
 
 async fn deliver(mut packets: PacketReceiver, feed: VirtualFeed) {

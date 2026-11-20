@@ -493,6 +493,16 @@ impl<S: quic::SendStream<B>, B: Buf> quic::SendStream<B> for Bounded<S> {
     }
 }
 
+impl<S: quic::SendStreamUnframed<B>, B: Buf> quic::SendStreamUnframed<B> for Bounded<S> {
+    fn poll_send<D: Buf>(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut D,
+    ) -> Poll<Result<usize, StreamErrorIncoming>> {
+        self.inner.poll_send(cx, buf)
+    }
+}
+
 impl<S, B> quic::BidiStream<B> for Bounded<S>
 where
     S: quic::BidiStream<B> + quic::RecvStream<Buf = Bytes>,

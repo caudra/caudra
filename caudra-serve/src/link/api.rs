@@ -15,7 +15,7 @@ use axum::{Extension, Json, Router};
 use caudra_link::control::{Policy, ProcessKind};
 use caudra_link::transport::WebSocketTransport;
 use caudra_link::{LinkError, Session};
-use http::{StatusCode, Version};
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use url::{Url, form_urlencoded};
 
@@ -294,7 +294,7 @@ fn upgrade_websocket(links: Arc<LinkHub>, mut request: Request) -> Response {
     let lifetime = request
         .extensions_mut()
         .remove::<Lifetime>()
-        .filter(|_| request.version() == Version::HTTP_2);
+        .filter(|_| websocket::carries_sockets(request.version()));
     let (response, upgrading) = opening.accept(&mut request, None);
     tokio::spawn(async move {
         let session = match upgrading.opened().await {

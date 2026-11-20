@@ -4,6 +4,7 @@ import { WorkbenchError, type workbenchClient } from "@/workbench/client"
 import { readDrafts, writeDrafts } from "./drafts"
 import { errorMessage } from "@/lib/error-message"
 import { within } from "@/lib/paths"
+import type { Socket } from "@/transport/socket"
 import { dirty, receiveSnapshot, savedDocument, saveFailure, snapshot, type Document } from "@/workbench/model"
 import type { GitStatus, Tree, WorkbenchEvent } from "@/workbench/schema"
 
@@ -173,7 +174,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     ready.current = false
     for (const [path, document] of Object.entries(docs.current)) if (!document.snapshot) void read(path)
     let disposed = false
-    let socket: WebSocket | undefined
+    let socket: Socket | undefined
     let retry: ReturnType<typeof setTimeout> | undefined
     let coalesce: ReturnType<typeof setTimeout> | undefined
     let delay = RECONNECT_DELAY

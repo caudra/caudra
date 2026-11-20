@@ -59,7 +59,7 @@ use crate::pairing::{self, DEVICE_INVITATION_PATH, DEVICE_INVITATIONS_PATH};
 use crate::placeholder::pages;
 use crate::push::{self, Live, PushOff, WebPush};
 use crate::remote_media;
-use crate::websocket;
+use crate::websocket::{self, H3Upgrade};
 use crate::{Ingress, Peer, console};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
@@ -311,6 +311,9 @@ async fn addressed(
         extensions.insert(lifetime);
     }
     if let Some(upgrade) = parts.extensions.remove::<OnUpgrade>() {
+        extensions.insert(upgrade);
+    }
+    if let Some(upgrade) = parts.extensions.remove::<H3Upgrade>() {
         extensions.insert(upgrade);
     }
     if let Some(protocol) = parts.extensions.remove::<Protocol>() {

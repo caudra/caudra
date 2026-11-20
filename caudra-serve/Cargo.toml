@@ -34,7 +34,7 @@ flume = { workspace = true }
 futures-lite = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 getrandom = { workspace = true }
-h3 = { workspace = true }
+h3 = { workspace = true, features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 h3-quinn = { workspace = true }
 hmac = { workspace = true }
 http = { workspace = true }

@@ -17,6 +17,7 @@ import { BUILD_META, pageBuild } from "@/lib/version"
 import { images } from "#web/media/image-store"
 import { beforeSignOut, subscription } from "#web/push/browser"
 import { createAppStore, StoreContext } from "@/store"
+import { HTTP3_META, HTTP3_OFFERED, offerWebTransport } from "@/transport/socket"
 import { migrateStoredIds } from "#web/store/stored-ids"
 
 if (import.meta.env.DEV) {
@@ -41,6 +42,10 @@ recoverStaleBuild({
   reload: () => location.reload(),
   pageBuild: bundleBuild,
 })
+
+if ("WebTransport" in window && document.querySelector<HTMLMetaElement>(`meta[name="${HTTP3_META}"]`)?.content === HTTP3_OFFERED) {
+  offerWebTransport((url) => new WebTransport(url))
+}
 
 function later(run: () => void, ms: number): () => void {
   const timer = setTimeout(run, ms)

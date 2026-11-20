@@ -68,7 +68,7 @@ const RELAY_THREADS: usize = 2;
 const HOST_PLACEHOLDER: &str = "{host}";
 const OWN_ORIGIN: &str = "https://{host}";
 const PLAIN_ORIGIN: &str = "http://{host}";
-const FOREIGN_SITE: &str = "https://elsewhere.example";
+pub(crate) const FOREIGN_SITE: &str = "https://elsewhere.example";
 const LAN_HOST: &str = "192.168.1.2:8080";
 const LOOPBACK_HOST: &str = "127.0.0.1";
 const LOCALHOST: &str = "localhost";
@@ -90,22 +90,29 @@ const OTHER_NETWORK: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 const REQUESTS: usize = 3;
 const BEARER: &str = "Bearer ";
 const JSON: &str = "application/json";
-const TICKET_FIELD: &str = "ticket";
+pub(crate) const TICKET_FIELD: &str = "ticket";
 pub(crate) const WEBSOCKET_VERSION: &str = "13";
 const OLDER_WEBSOCKET_VERSION: &str = "8";
+/// What a `CONNECT` no route takes gets: the page's fallback serves only
+/// reads.
+#[cfg(feature = "web-ui")]
+const UNROUTED_CONNECT: StatusCode = StatusCode::METHOD_NOT_ALLOWED;
+#[cfg(not(feature = "web-ui"))]
+const UNROUTED_CONNECT: StatusCode = StatusCode::NOT_FOUND;
 const WEBSOCKET_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
-const FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
-const ECHOES: usize = 2;
+pub(crate) const FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+pub(crate) const ECHOES: usize = 2;
 pub(crate) const WRONG_TICKET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-const LINK_SOCKET: &str = "/api/link";
-const TERMINAL_SOCKET: &str = "/api/n/self/terminals/1/connect";
-const WORKBENCH_SOCKET: &str = "/api/n/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/watch/connect";
-const WORKBENCH_PROTOCOL: &str = "caudra.workbench";
-const VIEWER_PROTOCOL: &str = "caudra.browser";
-const VIEWER_SOCKET: &str = "/api/n/self/browser/project/viewer/screencast";
-const DEVTOOLS_SOCKET: &str =
+pub(crate) const LINK_SOCKET: &str = "/api/link";
+pub(crate) const TERMINAL_SOCKET: &str = "/api/n/self/terminals/1/connect";
+pub(crate) const WORKBENCH_SOCKET: &str =
+    "/api/n/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/watch/connect";
+pub(crate) const WORKBENCH_PROTOCOL: &str = "caudra.workbench";
+pub(crate) const VIEWER_PROTOCOL: &str = "caudra.browser";
+pub(crate) const VIEWER_SOCKET: &str = "/api/n/self/browser/project/viewer/screencast";
+pub(crate) const DEVTOOLS_SOCKET: &str =
     "/api/n/self/browser/project/devtools/tab/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-const NO_PROTOCOL: &str = "";
+pub(crate) const NO_PROTOCOL: &str = "";
 
 #[test_case((); "two_local_relays")]
 fn moving_location_revokes_the_old_device_and_auto_keeps_the_new_one(_: ()) {
@@ -1027,7 +1034,7 @@ fn every_socket_route_takes_an_http2_opening(path: &str, protocol: &str, expecte
 
 /// A `CONNECT` without `:protocol` names an authority and no path, so no
 /// route takes it.
-#[test_case(None, WEBSOCKET_VERSION, StatusCode::NOT_FOUND ; "connect_without_a_protocol")]
+#[test_case(None, WEBSOCKET_VERSION, UNROUTED_CONNECT ; "connect_without_a_protocol")]
 #[test_case(Some(WEBSOCKET), OLDER_WEBSOCKET_VERSION, StatusCode::UPGRADE_REQUIRED ; "older_version")]
 fn http2_openings_the_server_does_not_speak_are_refused(
     protocol: Option<&'static str>,

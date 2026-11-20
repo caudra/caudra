@@ -9,6 +9,7 @@ import {
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { downloadTicketSchema } from "@/media/schema"
 import { instancePath } from "@/nodes/routing"
+import { INVALID_MESSAGE_CLOSE, openSocket, type Socket } from "@/transport/socket"
 
 const PROTOCOL = "caudra.workbench"
 const BAD_FRAME = "The server sent an invalid workbench event"
@@ -190,11 +191,11 @@ export function workbenchClient(id: string, options: Options) {
       const { ticket } = ticketSchema.parse(await (await post(`${kind}/ticket`)).json())
       const url = new URL(path(`${kind}/connect`, { include_ignored }), origin)
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:"
-      const socket = new WebSocket(url, [PROTOCOL, `caudra.ticket.${ticket}`])
+      const socket = openSocket(url, [PROTOCOL, `caudra.ticket.${ticket}`])
       socket.addEventListener("message", event => {
         let parsed: WorkbenchEvent
         try { parsed = eventSchema.parse(JSON.parse(String(event.data))) }
-        catch { socket.close(1007, BAD_FRAME); return }
+        catch { socket.close(INVALID_MESSAGE_CLOSE, BAD_FRAME); return }
         onEvent(parsed)
       })
       return socket
@@ -202,6 +203,6 @@ export function workbenchClient(id: string, options: Options) {
   }
 }
 
-export function sendSearch(socket: WebSocket, input: SearchInput) {
+export function sendSearch(socket: Socket, input: SearchInput) {
   socket.send(JSON.stringify(input))
 }
