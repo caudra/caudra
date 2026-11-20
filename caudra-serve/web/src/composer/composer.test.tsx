@@ -93,6 +93,23 @@ test("Ctrl+Shift+Enter with no run going sends the prompt in a session without l
   expect(agent.requests(PROMPT)).toHaveLength(1)
 })
 
+test("a second Enter before the page redraws after a send sends nothing more", async () => {
+  const [container, agent, store] = await composer([CANCEL_FEATURE])
+  type(store, QUEUED_TEXT)
+  const input = container.querySelector("textarea")!
+
+  const press = () => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
+  act(() => {
+    press()
+    press()
+  })
+  await until(() => agent.requests(PROMPT).length === 1)
+  await act(async () => undefined)
+
+  expect(agent.requests(PROMPT)).toHaveLength(1)
+  expect(store.getState().drafts[SESSION]?.text ?? "").toBe("")
+})
+
 test("after /queue, a queue that empties and fills again leaves the message box focused", async () => {
   const [container, agent, store] = await composer([QUEUE_LANES_FEATURE], listingOf(REVISION, [entry(1)]))
   const input = container.querySelector("textarea")!
