@@ -1,5 +1,5 @@
 {
-  "baseline": {"right": 9, "wrong": 0, "undecided": 1, "p50_ms": 0, "p95_ms": 0},
+  "baseline": {"right": 12, "wrong": 0, "undecided": 1, "p50_ms": 0, "p95_ms": 0},
   "baseline_note": "Acceptance target, not a measured live baseline.",
   "cases": [
     {"request": "message @lead that the build is green", "expect": "messaging"},
@@ -11,6 +11,9 @@
     {"request": "should the HTML page mention the board?", "expect": "none"},
     {"request": "generate an image of a red fox", "unavailable": ["image"], "expect": "none"},
     {"request": "what's on the board", "used": ["board"], "expect": "none"},
-    {"request": "fix the typo in README", "expect": "none"}
+    {"request": "fix the typo in README", "expect": "none"},
+    {"request": "fix the failing test in src/lib.rs", "expect": "none"},
+    {"request": "refactor this function and run clippy", "expect": "none"},
+    {"request": "list the files in the repo", "expect": "none"}
   ]
 }

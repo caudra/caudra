@@ -41,6 +41,7 @@ For good answers:\n\
 Examples: `await decisions.decide({ body: b }, [{ type: \"score\", name: \"severity\", instructions: \"How severe is the bug `body` reports?\", levels: [\"cosmetic\", { label: \"blocking\", description: \"no workaround\" }] }])`, `await decisions.rerank(\"issues reporting a crash at startup\", titles, { top_k: 10 })`.";
 
 pub static DOC: ModuleDoc = ModuleDoc {
+    cues: &[],
     namespace: DECISIONS_MODULE,
     summary: "`decisions`: judge or sort what a snippet gathered with the session's decision engine, when one is set up: `decisions.decide`, `decisions.rerank`.",
     page: GUIDANCE,

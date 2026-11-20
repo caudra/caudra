@@ -4301,6 +4301,11 @@ mod tests {
     use crate::task_guidance::GuidanceEnd;
     #[cfg(unix)]
     use crate::tools::WORKFLOW_TOOL_NAME;
+    #[cfg(unix)]
+    use crate::{
+        template::Vars,
+        tools::{DescriptionContext, native::peers::TOOL_NAMES as PEER_TOOL_NAMES},
+    };
 
     use crate::tools::native::code::CODE_FIELD;
     use crate::tools::registry::BoxFuture;
@@ -15065,10 +15070,21 @@ mod tests {
                     .any(|tool| tool["name"] == name)
             };
             assert!(offered(CODE_TOOL_NAME), "{HANDED_PEER_TOOLS}");
-            assert!(
-                !offered(crate::tools::native::peers::LIST_NAME),
-                "{HANDED_PEER_TOOLS}"
+            let definitions = session.registry.definitions_split(
+                &Vars::new(),
+                &DescriptionContext {
+                    filter: &ToolFilter::All,
+                    audience: ToolAudience::MAIN,
+                    workflows_available: false,
+                },
+                false,
             );
+            for &name in PEER_TOOL_NAMES {
+                assert!(
+                    definitions.hosted.iter().any(|hosted| hosted == name) && !offered(name),
+                    "{HANDED_PEER_TOOLS}: {name}"
+                );
+            }
             assert_eq!(listed, 1, "{OWN_PEER}");
         });
     }

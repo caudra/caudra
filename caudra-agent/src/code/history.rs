@@ -116,6 +116,15 @@ pub const UNSAVED: &str = "history is unavailable: this session is not saved";
 /// Raised when a run held to its project asks for another project's history.
 pub const PROJECT_ONLY: &str = "this run reaches only the current project's history: use { scope: \"project\" } or { scope: \"session\" }";
 pub static DOC: ModuleDoc = ModuleDoc {
+    cues: &[
+        "earlier",
+        "past",
+        "previous",
+        "conversation",
+        "conversations",
+        "yesterday",
+        "transcript",
+    ],
     namespace: HISTORY_MODULE,
     summary: "`history`: full-text search over the conversations stored on this machine, compacted parts and subagents included: `history.search`, `history.read`, `history.sessions`.",
     page: "history: the conversations stored on this machine, compacted parts and subagents included, searched by word with BM25 ranking.\n\

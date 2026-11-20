@@ -32,6 +32,8 @@ pub type CallRun = Box<
 /// for every session, and the pages answer `help()` on demand.
 pub struct ModuleDoc {
     pub namespace: &'static str,
+    /// Request words that suggest this namespace. A multi-word cue needs every word.
+    pub cues: &'static [&'static str],
     /// One line, always loaded, so it must be the same for every session.
     pub summary: &'static str,
     /// What `help("<namespace>")` returns before the member signatures.
@@ -237,6 +239,9 @@ pub trait HostModule: Send + Sync {
     /// `None` when it can. The gateway throws it for every call, before `prepare`.
     fn unavailable(&self) -> Option<String> {
         None
+    }
+    fn member_available(&self, _name: &str) -> bool {
+        true
     }
     /// What `help(topic)` returns for a topic the static pages do not cover, such as an MCP
     /// server's namespace.

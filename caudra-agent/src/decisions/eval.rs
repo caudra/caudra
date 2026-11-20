@@ -220,7 +220,8 @@ impl CodeCase {
             MODULE_DOCS
                 .iter()
                 .copied()
-                .filter(|doc| !self.unavailable.contains(doc.namespace)),
+                .filter(|doc| !self.unavailable.contains(doc.namespace))
+                .map(|doc| (doc, doc.members)),
             &self.used,
         )
     }
@@ -1167,6 +1168,7 @@ async fn skill_case(decisions: &Decisions, case: SkillCase) -> Scored {
         .map(|skill| SuggestionCandidate {
             name: skill.name,
             description: skill.description,
+            example: None,
         })
         .collect();
     let candidates = skill_shortlist(&case.request, inventory, &BTreeSet::new());
@@ -1208,7 +1210,7 @@ async fn suggestion_case(
     )
     .await;
     let threshold = decisions.config().thresholds.routing_confidence;
-    let chosen = suggested_choice(spec, &outcome, &candidates, threshold);
+    let chosen = suggested_choice(spec, &outcome, &candidates, threshold).map(|c| c.name.as_str());
     scored(
         (request, expect),
         chosen,

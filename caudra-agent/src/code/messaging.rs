@@ -175,6 +175,15 @@ const METHODS: &[Method] = &[
 ];
 
 pub static DOC: ModuleDoc = ModuleDoc {
+    cues: &[
+        "message",
+        "tell",
+        "ask",
+        "notify",
+        "peer",
+        "agent",
+        "report work",
+    ],
     namespace: MESSAGING_MODULE,
     summary: "`messaging`: message other agents with `messaging.sessions`, `.send`, `.publish` and `.read`; ask for work and act on it with `.commission`, `.commissions` and the `*_commission` calls; report assigned work with `.work` and the `*_work` calls.",
     page: "messaging: this session's peers, as the peer tools reach them. Needs agent messaging and a live local main session. Each call asks and is refused exactly as its peer tool is: every call that sends, reports, or changes a commission or work asks permission and is refused in read-only mode. A profile or `disabled_tools` that turns off one peer tool turns off only the calls it backs. Answers are the objects the peer tools return.\n\
@@ -459,6 +468,12 @@ impl HostModule for MessagingModule {
         self.unavailable.clone()
     }
 
+    fn member_available(&self, name: &str) -> bool {
+        METHODS
+            .iter()
+            .any(|m| m.member == name && !self.disabled.contains(&m.tool))
+    }
+
     fn prepare(&self, _ctx: &ToolContext, call: ScriptCall) -> Prepared {
         match METHODS.iter().find(|method| method.member == call.name) {
             Some(method) if self.disabled.contains(&method.tool) => {
@@ -681,6 +696,8 @@ mod tests {
             ctx.tool_filter = ToolFilter::All.excluding(&[LIST_NAME]);
             let module = MessagingModule::for_session(&ctx);
             assert_eq!(module.unavailable(), None);
+            assert!(!module.member_available(SESSIONS));
+            assert!(module.member_available(SEND));
             let gateway = Gateway::new(ctx, vec![Arc::new(module)]);
             let error = invoke(&gateway, SESSIONS, Vec::new()).await.unwrap_err();
             assert_eq!(

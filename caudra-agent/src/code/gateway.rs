@@ -2171,6 +2171,7 @@ mod tests {
     }
 
     static FAKE_DOC: ModuleDoc = ModuleDoc {
+        cues: &[],
         namespace: FAKE_MODULE,
         summary: "",
         page: "",

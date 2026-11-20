@@ -73,6 +73,7 @@ const ARGV: &[Param] = &[Param::rest(
     "The arguments upstream's command line takes.",
 )];
 pub static DOC: ModuleDoc = ModuleDoc {
+    cues: &[],
     namespace: NAME,
     summary: "`pstack`: Rust ports of the scripts pstack's skills run; `pstack.log`, `pstack.check_plan`, `pstack.worktree_audit`, `pstack.watch_pr`, `pstack.orch`, `pstack.statechart`.",
     page: "pstack: the scripts pstack's skills run, ported to Rust. Each call takes the arguments upstream's command line takes, as strings, and returns `{\"code\", \"stdout\", \"stderr\"}`: a nonzero `code` is the script's own verdict, not an error. `log`, the `orch` commands that change the store, and `statechart`'s `from-spec` and `from-chart` write files, so plan mode refuses them; `orch`'s help and read-only commands, and `statechart`'s `compare` and help, run there. Commands a script runs get the environment shell commands get.\n\
