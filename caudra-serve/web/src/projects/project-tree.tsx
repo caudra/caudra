@@ -37,7 +37,7 @@ import { FolderPicker } from "#web/projects/folder-picker"
 import { RemoveProjectDialog, RemoveWorktreeDialog } from "#web/projects/remove-project"
 import { usePlacesActivity, useProjectActivity } from "#web/projects/use-place-activity"
 import { MADE_BY, OriginChip } from "#web/sessions/origin-chip"
-import { subtree, worktreeForest, type WorktreeNode } from "@/projects/forest"
+import { makerOf, subtree, worktreeForest, type WorktreeNode } from "@/projects/forest"
 import { useLeaveSession } from "#web/router"
 import { ActivityMark } from "#web/sessions/activity-mark"
 import { Note } from "#web/sessions/session-list"
@@ -302,7 +302,6 @@ function WorktreeRow({ node, reachable }: { node: WorktreeNode; reachable: boole
   const newChat = () => void chatIn(worktreeGroup(worktree))
   const name = worktreeName(worktree)
   const foldLabel = `${folded ? SHOW : HIDE} ${WORKTREES_UNDER} ${name}`
-  const origin = worktree.origin
   return (
     <SidebarMenuSubItem data-testid="worktree" data-worktree-id={worktree.id}>
       <RowMenu
@@ -323,15 +322,7 @@ function WorktreeRow({ node, reachable }: { node: WorktreeNode; reachable: boole
             <ActivityMark activity={activity} prefix={folded ? `${WITH_WORKTREES_UNDER}: ` : ""} />
           </button>
         </SidebarMenuSubButton>
-        {origin && (
-          <OriginChip
-            origin={{ id: origin.session, title: origin.title, cwd: origin.cwd, ...(worktree.node ? { node: worktree.node, instance: worktree.instance } : {}) }}
-            made={MADE_BY}
-            live
-            testId="worktree-origin"
-            className="mx-1"
-          />
-        )}
+        <OriginChip origin={makerOf(worktree)} made={MADE_BY} live testId="worktree-origin" className="mx-1" />
         {children.length > 0 && (
           <Button
             size="icon"

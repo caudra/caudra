@@ -1,3 +1,4 @@
+import type { OpenTarget } from "@/chat/machine/messages"
 import { within } from "@/lib/paths"
 import type { Project, Worktree } from "@/projects/api"
 
@@ -49,6 +50,13 @@ export function worktreeForest(project: Project): WorktreeNode[] {
     children: (under.get(worktree.id) ?? []).map((child) => grow(child, depth + 1)),
   })
   return (under.get(undefined) ?? []).map((worktree) => grow(worktree, 0))
+}
+
+/** The session that added `worktree`, as a chat tab opens it on the worktree's machine. */
+export function makerOf(worktree: Worktree): OpenTarget | undefined {
+  const { origin } = worktree
+  if (!origin) return undefined
+  return { id: origin.session, title: origin.title, cwd: origin.cwd, ...(worktree.node ? { node: worktree.node, instance: worktree.instance } : {}) }
 }
 
 /** `node` and every worktree under it, parents first. */
