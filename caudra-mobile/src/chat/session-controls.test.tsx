@@ -6,6 +6,7 @@ import { FORK_FEATURE, RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
 import { AUTOMATION_FEATURE, REVERT_AT_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE } from "@/acp/controls"
 import { panelTitle } from "@/chat/todos/model"
 import { UNDO_REVERT_LABEL } from "@/controls/model"
+import { FULL_SCREEN } from "@/navigation/full-screen"
 import { LIST_FEATURE, TASKS_LABEL } from "@/orchestration/model"
 import type { ListedSession } from "@/sessions/api"
 import { SAVE_LABEL, SESSION_RENAMED, SESSION_TITLE_LABEL } from "@/sessions/rename"
@@ -25,11 +26,14 @@ const SECTIONS = ["open-todos", "open-background", "controls-prompts", "undo-rev
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 afterEach(() => { jest.clearAllMocks() })
 
+const onClose = jest.fn()
+const onFullScreen = jest.fn()
+
 async function renderSheet(store: AppStore) {
   const open = jest.fn()
   await render(
     <StoreContext value={store}>
-      <SessionControlsSheet sessionId={SESSION} open={open} onClose={() => undefined} />
+      <SessionControlsSheet sessionId={SESSION} open={open} onClose={onClose} onFullScreen={onFullScreen} />
     </StoreContext>
   )
   return open
@@ -64,6 +68,14 @@ test("Save renames the session", async () => {
   await fireEvent.changeText(screen.getByLabelText(SESSION_TITLE_LABEL), NEW_TITLE)
   await fireEvent.press(screen.getByRole("button", { name: SAVE_LABEL }))
   expect(changeSession).toHaveBeenCalledWith(LISTED, { title: NEW_TITLE }, SESSION_RENAMED)
+})
+
+test("Full screen closes the sheet and puts the chat in full screen", async () => {
+  const open = await renderSheet(openStore(sessionWith(), []))
+  await fireEvent.press(screen.getByRole("button", { name: FULL_SCREEN }))
+  expect(onClose).toHaveBeenCalledTimes(1)
+  expect(onFullScreen).toHaveBeenCalledTimes(1)
+  expect(open).not.toHaveBeenCalled()
 })
 
 test("without a pending revert there is nothing to undo", async () => {

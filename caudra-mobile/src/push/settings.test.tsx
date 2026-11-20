@@ -1,5 +1,6 @@
 import { beforeEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
+import * as SecureStore from "expo-secure-store"
 import { createStore } from "zustand/vanilla"
 
 import type { TokenStorage } from "@/store"
@@ -8,6 +9,7 @@ import { PUSH_PATH, TEST_PUSH_PATH } from "~/push/registration"
 import SettingsScreen from "~/app/settings"
 import { createPushManager, PushProvider } from "~/push/provider"
 import type { Registry, RegistryState } from "~/servers/registry"
+import { CHOICES_KEY } from "~/ui/full-screen"
 import { applePush } from "../../modules/push"
 
 const SERVER = "server-1"
@@ -24,6 +26,7 @@ jest.mock("../../modules/push", () => ({
     takeOpenedNotification: () => null,
   },
 }))
+jest.mock("expo-secure-store", () => ({ getItem: () => null, setItemAsync: jest.fn(async () => {}) }))
 const mockStore = createStore(() => ({ connection: "online", notifications: null, refreshNotifications: async () => undefined }))
 jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: mockRegistry, connectionFor: () => ({store: mockStore}), signOut: jest.fn() }) }))
 
@@ -92,4 +95,12 @@ test("a server test records push service acceptance", async () => {
   await fireEvent.press(screen.getByTestId(`push-test-${SERVER}`))
   expect(send).toHaveBeenCalledWith(TEST_PUSH_PATH, expect.objectContaining({ method: "POST" }))
   expect(await screen.findByText("Push service accepted the test: Yes")).toBeTruthy()
+})
+
+test("the full screen switches keep a choice for terminals and one for chats on the device", async () => {
+  await renderSettings()
+  await fireEvent(screen.getByTestId("full-screen-terminals"), "valueChange", true)
+  expect(screen.getByTestId("full-screen-terminals")).toHaveProp("value", true)
+  expect(screen.getByTestId("full-screen-chats")).toHaveProp("value", false)
+  expect(jest.mocked(SecureStore.setItemAsync).mock.calls).toEqual([[CHOICES_KEY, JSON.stringify({ terminal: true, chat: false })]])
 })

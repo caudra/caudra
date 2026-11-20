@@ -46,9 +46,11 @@ import ListTodoIcon from "lucide-react-native/icons/list-todo"
 import ListTreeIcon from "lucide-react-native/icons/list-tree"
 import LoaderCircleIcon from "lucide-react-native/icons/loader-circle"
 import LocateIcon from "lucide-react-native/icons/locate"
+import MaximizeIcon from "lucide-react-native/icons/maximize"
 import MessageCircleQuestionIcon from "lucide-react-native/icons/message-circle-question-mark"
 import MessageSquareIcon from "lucide-react-native/icons/message-square"
 import MessageSquarePlusIcon from "lucide-react-native/icons/message-square-plus"
+import MinimizeIcon from "lucide-react-native/icons/minimize"
 import MonitorIcon from "lucide-react-native/icons/monitor"
 import MonitorSmartphoneIcon from "lucide-react-native/icons/monitor-smartphone"
 import MoonIcon from "lucide-react-native/icons/moon"
@@ -107,6 +109,8 @@ export const icons = {
   unfollow: PinOffIcon,
   controls: SlidersHorizontalIcon,
   menu: EllipsisVerticalIcon,
+  fullScreen: MaximizeIcon,
+  exitFullScreen: MinimizeIcon,
   background: ListTreeIcon,
   todos: ListChecksIcon,
   edit: PencilIcon,

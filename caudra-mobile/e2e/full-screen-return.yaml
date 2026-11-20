@@ -1,0 +1,27 @@
+appId: ${APP_ID}
+---
+# Back still takes the chat out of full screen after the shade opened over it and the app came back from the
+# background. Then the chat goes back to full screen, and Exit full screen turns the choice off for the flows after.
+- back
+- extendedWaitUntil:
+    visible:
+      id: chat-controls
+    timeout: 10000
+- assertNotVisible:
+    id: full-screen-exit
+- tapOn:
+    id: chat-controls
+- tapOn:
+    id: chat-full-screen
+- extendedWaitUntil:
+    visible:
+      id: full-screen-exit
+    timeout: 10000
+- tapOn:
+    id: full-screen-exit
+- extendedWaitUntil:
+    visible:
+      id: chat-controls
+    timeout: 10000
+- assertVisible:
+    id: prompt

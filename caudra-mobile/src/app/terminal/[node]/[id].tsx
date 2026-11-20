@@ -9,6 +9,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context"
 
 import { toBase64 } from "@/lib/base64"
 import { nodeIdSchema, nodeOf, type NodeId } from "@/lib/node"
+import { FULL_SCREEN } from "@/navigation/full-screen"
 import { projectsOf, terminalKey, useApp } from "@/store"
 import { terminalLabel } from "@/terminal/api"
 import type { TerminalLink } from "@/terminal/link"
@@ -24,6 +25,8 @@ import { OutputBatches, type Schedule } from "~/terminal/output-batch"
 import { CANCEL_LINK, isWebLink, OPEN_LINK, OPEN_LINK_ASK, targetPlace } from "~/terminal/targets"
 import { useForeground } from "~/terminal/use-foreground"
 import { BELL_NOTICE, useTerminalSignals } from "~/terminal/use-signals"
+import { FullScreenExit, fullScreenPadding, useFullScreen } from "~/ui/full-screen"
+import { icons } from "~/ui/icons"
 import { HeaderAction } from "~/workbench/header-action"
 
 const TITLE = "Terminal"
@@ -31,6 +34,7 @@ const END = "End"
 const EXITED = "The shell exited."
 const FILL = { flex: 1 }
 const DOM_STYLE = { style: FILL }
+const FULL_SCREEN_KIND = "terminal"
 const LINK_FAILED = "Could not open the link."
 const RELEASE_VARIANT = "prod"
 /** Test builds let Maestro read the screen's rows. */
@@ -59,6 +63,7 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
   const dark = useDark()
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
+  const fullScreen = useFullScreen(FULL_SCREEN_KIND)
   const linkTerminal = useApp((state) => state.linkTerminal)
   const resizeTerminal = useApp((state) => state.resizeTerminal)
   const closeTerminal = useApp((state) => state.closeTerminal)
@@ -91,17 +96,21 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
   }, [opened, shown, id, node, linkTerminal, batches])
 
   return (
-    <View testID="terminal" className="flex-1 bg-background" style={{ paddingBottom: insets.bottom }}>
+    <View testID="terminal" className="flex-1 bg-background" style={[{ paddingBottom: insets.bottom }, fullScreenPadding(fullScreen.full, insets)]}>
       <Stack.Screen
         options={{
           title: status?.title ?? status?.cwd ?? (info ? terminalLabel(info) : TITLE),
+          headerShown: !fullScreen.full,
           headerRight: ({ tintColor }) => (
-            <HeaderAction
-              testID="terminal-end"
-              label={END}
-              tint={tintColor}
-              onPress={() => void closeTerminal(id, node).then(() => router.back())}
-            />
+            <View className="flex-row">
+              <HeaderAction testID="terminal-full-screen" label={FULL_SCREEN} icon={icons.fullScreen} tint={tintColor} onPress={fullScreen.enter} />
+              <HeaderAction
+                testID="terminal-end"
+                label={END}
+                tint={tintColor}
+                onPress={() => void closeTerminal(id, node).then(() => router.back())}
+              />
+            </View>
           ),
         }}
       />
@@ -155,6 +164,7 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
           dom={DOM_STYLE}
         />
       </KeyboardAvoidingView>
+      {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} />}
     </View>
   )
 }

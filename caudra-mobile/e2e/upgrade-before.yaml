@@ -11,6 +11,7 @@ appId: ${APP_ID}
     visible:
       id: prompt
     timeout: 30000
+- runFlow: full-screen-leave.yaml
 - tapOn:
     id: chat-follow
 - extendedWaitUntil:

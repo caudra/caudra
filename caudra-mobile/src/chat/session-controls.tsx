@@ -10,6 +10,7 @@ import { panelTitle, todosOf } from "@/chat/todos/model"
 import type { ChatSession, MessageItem } from "@/chat/types"
 import { SESSION_CONTROLS, UNDO_REVERT_LABEL } from "@/controls/model"
 import { useControl } from "@/headless/use-control"
+import { FULL_SCREEN } from "@/navigation/full-screen"
 import { LIST_FEATURE, TASKS_LABEL } from "@/orchestration/model"
 import { sessionLabel, type ListedSession } from "@/sessions/api"
 import { RENAME_SESSION, SAVE_LABEL, SESSION_RENAMED, SESSION_TITLE_LABEL } from "@/sessions/rename"
@@ -38,12 +39,13 @@ function prompts(session: ChatSession, features: readonly string[]): MessageItem
     .slice(0, LISTED_PROMPTS)
 }
 
-function SheetRow({ icon, label, onPress, testID }: { icon: LucideIcon; label: string; onPress: () => void; testID: string }) {
+/** A row that opens another sheet, marked with a forward chevron, or that acts at once when not `opens`. */
+function SheetRow({ icon, label, onPress, testID, opens = true }: { icon: LucideIcon; label: string; onPress: () => void; testID: string; opens?: boolean }) {
   return (
     <Pressable testID={testID} accessibilityRole="button" accessibilityLabel={label} onPress={onPress} className="min-h-11 flex-row items-center gap-3 rounded-md px-1 active:bg-accent">
       <Icon icon={icon} size="sm" className="text-muted-foreground" />
       <Text numberOfLines={2} className="min-w-0 flex-1 text-sm text-foreground">{label}</Text>
-      <Icon icon={icons.forward} size="sm" className="text-muted-foreground" />
+      {opens && <Icon icon={icons.forward} size="sm" className="text-muted-foreground" />}
     </Pressable>
   )
 }
@@ -82,10 +84,20 @@ function Rename({ listed }: { listed: ListedSession }) {
 }
 
 /** The session's own controls on a phone: its name, its notifications, its
- * todo list, its background work, its latest prompts to edit, retry, fork or
- * revert to, and the undo of a revert. Each but the notifications shows only
- * where the session offers it. */
-export function SessionControlsSheet({ sessionId, open, onClose }: { sessionId: string; open: (sheet: ChatSheet) => void; onClose: () => void }) {
+ * todo list, its background work, full screen, its latest prompts to edit,
+ * retry, fork or revert to, and the undo of a revert. Each but the
+ * notifications and full screen shows only where the session offers it. */
+export function SessionControlsSheet({
+  sessionId,
+  open,
+  onClose,
+  onFullScreen,
+}: {
+  sessionId: string
+  open: (sheet: ChatSheet) => void
+  onClose: () => void
+  onFullScreen: () => void
+}) {
   const store = useContext(StoreContext)!
   const session = useApp((state) => state.sessions[sessionId])
   const features = useApp((state) => sessionFeatures(state, sessionId))
@@ -110,6 +122,16 @@ export function SessionControlsSheet({ sessionId, open, onClose }: { sessionId: 
       <SheetRow testID="open-notifications" icon={silence === null ? icons.notifications : icons.mute} label={silence === null ? SESSION_NOTIFICATIONS : `${SESSION_NOTIFICATIONS}: ${silence}`} onPress={() => open({ kind: "notifications" })} />
       {todos.length > 0 && <SheetRow testID="open-todos" icon={icons.todos} label={panelTitle(todos, null)} onPress={() => open({ kind: "todos" })} />}
       {hasTasks && <SheetRow testID="open-background" icon={icons.background} label={TASKS_LABEL} onPress={() => open({ kind: "background" })} />}
+      <SheetRow
+        testID="chat-full-screen"
+        icon={icons.fullScreen}
+        label={FULL_SCREEN}
+        opens={false}
+        onPress={() => {
+          onClose()
+          onFullScreen()
+        }}
+      />
       {listed.length > 0 && (
         <View testID="controls-prompts" className="gap-1">
           <Text className="text-sm font-medium text-foreground">{PROMPTS_LABEL}</Text>

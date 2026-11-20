@@ -1,8 +1,6 @@
 import { useSyncExternalStore } from "react"
 import { toast } from "sonner"
 
-export const FULL_SCREEN = "Full screen"
-export const EXIT_FULL_SCREEN = "Exit full screen"
 const FULL_SCREEN_FAILED = "The browser kept the page out of full screen"
 
 function subscribe(onChange: () => void) {

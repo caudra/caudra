@@ -11,5 +11,6 @@ appId: ${APP_ID}
     visible:
       id: held-prompts
     timeout: 30000
+- runFlow: full-screen-leave.yaml
 - assertVisible: ${UPGRADE_PROMPT}
 - assertVisible: "Unpin"

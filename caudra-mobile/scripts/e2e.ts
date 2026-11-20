@@ -6,6 +6,7 @@ import { join, resolve } from "node:path"
 
 import { BTW_ANSWER, BTW_QUESTION, CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_DONE, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_GUIDE, CHILD_GUIDED_REPLY, CHILDREN_PROMPT, CHILDREN_REPLY, HANDOFF_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, PLAN_READY_DONE, PLAN_READY_PROMPT, PLAN_READY_REPLY, RESUME_DONE, RESUME_PROMPT, RESUME_STATUS, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY, TWO_LINE_FIRST, TWO_LINE_PROMPT, TWO_LINE_REPLY, TWO_LINE_SECOND, UPGRADE_PROMPT, UPGRADE_REPLY } from "../../caudra-serve/web/e2e/model"
 import { liveCard, textBounds, type LiveCard } from "./live-card"
+import { systemBars } from "./system-bars"
 import { CLIENT_CAPABILITIES } from "../../caudra-serve/web/client/src/acp/wire"
 import { NOTES } from "../../caudra-serve/web/client/src/receipt/review"
 import { GUIDANCE_SENT } from "../../caudra-serve/web/client/src/orchestration/model"
@@ -39,6 +40,8 @@ const LIVE_WAIT_MS = 60_000
 const POLL_MS = 500
 const AM_KILL_WAIT_MS = 5_000
 const RESUME_WAIT_MS = 10_000
+const BARS_WAIT_MS = 10_000
+const LAUNCHER = "android.intent.category.LAUNCHER"
 /** How long pairing may take to hand the server the app's push subscription. */
 const PUSH_WAIT_MS = 60_000
 const PROGRESS_STYLE = "ProgressStyle"
@@ -341,6 +344,34 @@ async function swipeCard() {
   await run(ADB, ["-s", SERIAL, "shell", "cmd", "statusbar", "collapse"])
 }
 
+async function bars() {
+  return systemBars(await run(ADB, ["-s", SERIAL, "shell", "dumpsys", "window", "displays"]))
+}
+
+async function barsShown(shown: boolean, when: string) {
+  await until(`the system bars ${shown ? "shown" : "hidden"} ${when}`, async () => {
+    const now = await bars()
+    return now?.status === shown && now.navigation === shown
+  }, BARS_WAIT_MS)
+}
+
+/**
+ * Checks that a chat in full screen hides the system bars again after the shade opens over it, and after the app goes
+ * to the background and comes back. Maestro cannot read the bars, so `dumpsys window` does.
+ */
+async function fullScreenBars() {
+  await barsShown(false, "in full screen")
+  await run(ADB, ["-s", SERIAL, "shell", "cmd", "statusbar", "expand-notifications"])
+  await until("the shade to show the status bar", async () => (await bars())?.status === true, BARS_WAIT_MS)
+  await run(ADB, ["-s", SERIAL, "shell", "cmd", "statusbar", "collapse"])
+  await barsShown(false, "once the shade closes")
+  await run(ADB, ["-s", SERIAL, "shell", "input", "keyevent", "KEYCODE_HOME"])
+  await barsShown(true, "on the home screen")
+  await run(ADB, ["-s", SERIAL, "shell", "monkey", "-p", APP, "-c", LAUNCHER, "1"])
+  await until("the app's activity to resume", resumed, RESUME_WAIT_MS)
+  await barsShown(false, "once the app comes back")
+}
+
 /**
  * Streams the app's log, across every restart of its process, into the run's artifacts until `cleanup` stops it.
  * Reads from now on, so it holds this run's lines alone.
@@ -528,6 +559,10 @@ try {
       await openApp("/")
     }
     await maestro("flow")
+    await maestro("full-screen-enter")
+    await fullScreenBars()
+    await maestro("full-screen-return")
+    await barsShown(true, "once full screen ends")
     await maestro("process-death-start")
     await killApp()
     await launch("/")

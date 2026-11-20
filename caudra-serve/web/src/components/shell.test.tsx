@@ -3,8 +3,8 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { AppMenu, NEW_SESSION, SEARCH_EVERYTHING, ShellContext, type Shell } from "#web/components/shell"
-import { EXIT_FULL_SCREEN, FULL_SCREEN } from "#web/hooks/use-fullscreen"
 import { APP_MENU } from "#web/lib/menu-labels"
+import { EXIT_FULL_SCREEN, FULL_SCREEN } from "@/navigation/full-screen"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 declare global {
