@@ -25,6 +25,9 @@ const MOUSE_REPORT_BYTES = 12
 /** The Paste item, named with the key beside it. */
 const PASTE_ITEM = `${PASTE} ${pasteKeys(false)}`
 const COPIED = "copied by a program"
+const COPIED_LIVE = "copied after the reload"
+const KEPT = "copied by the person"
+const DONE = "replayed"
 const COLOURED = "truecolour"
 const RED = [255, 0, 0]
 const BLUE = [0, 0, 255]
@@ -88,6 +91,31 @@ test("a program names its tab, reports progress, copies, and rings a hidden tab"
   await page.getByTestId("close-terminal").click()
   await expect(tab).toHaveCount(0)
   expect(errors).toEqual([])
+})
+
+test("a reload shows the terminal again without copying what it copied before", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", "one viewport covers the replay")
+  await context.grantPermissions(["clipboard-read", "clipboard-write"])
+  await signIn(page)
+  await openTerminal(page)
+  const clipboard = () => page.evaluate(() => navigator.clipboard.readText())
+  const copy = (text: string) => run(page, `printf '\\033]52;c;%s\\007' "$(printf '${text}' | base64)"; echo ${DONE}`)
+  await copy(COPIED)
+  await expect.poll(clipboard).toBe(COPIED)
+  await page.evaluate((text) => navigator.clipboard.writeText(text), KEPT)
+
+  await page.reload()
+  await page.getByTestId("terminal-tab").click()
+  await expect(page.locator(".xterm-rows")).toContainText(DONE)
+  const afterReplay = await clipboard()
+  await page.locator(".xterm-helper-textarea").focus()
+  await copy(COPIED_LIVE)
+
+  expect(afterReplay).toBe(KEPT)
+  await expect.poll(clipboard).toBe(COPIED_LIVE)
+  // The copy's notice can cover the tab's close button.
+  await page.getByTestId("close-terminal").dispatchEvent("click")
+  await expect(page.getByTestId("terminal-tab")).toHaveCount(0)
 })
 
 test("Ctrl+V pastes, a selection copies, and the right-click menu copies and pastes", async ({ page, context }, info) => {
