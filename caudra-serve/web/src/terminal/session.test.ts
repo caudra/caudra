@@ -83,28 +83,39 @@ test("the keyboard field asks for no suggestions or corrections", () => {
 })
 
 const KEYBOARD_APP_KEY = 229
+const SHIFT_KEY = 16
 const KEY_DOWN = "keydown"
+const SHIFT_DOWN = "shift"
 const FIELD_TIMER = "timer"
 const DELETE_STEP = "delete"
 
-/** Plays what a keyboard app does: keydown 229, xterm's field timer running, and text or a delete
- * landing in the field with its input event. */
-async function typeAsKeyboardApp(field: HTMLTextAreaElement, steps: string[]) {
+type KeyboardAppStep = string | { select: number }
+
+/** Plays what a keyboard app does: keydown 229, xterm's field timer running, a selection of the
+ * field's last characters, and text or a delete landing in the field with its input events. */
+async function typeAsKeyboardApp(field: HTMLTextAreaElement, steps: KeyboardAppStep[]) {
   for (const step of [...steps, FIELD_TIMER]) {
-    if (step === KEY_DOWN) field.dispatchEvent(new KeyboardEvent("keydown", { keyCode: KEYBOARD_APP_KEY, bubbles: true }))
-    else if (step === FIELD_TIMER) await new Promise((resolve) => setTimeout(resolve, 0))
+    if (typeof step === "object") field.setSelectionRange(field.value.length - step.select, field.value.length)
+    else if (step === KEY_DOWN || step === SHIFT_DOWN) {
+      field.dispatchEvent(new KeyboardEvent("keydown", { keyCode: step === KEY_DOWN ? KEYBOARD_APP_KEY : SHIFT_KEY, bubbles: true }))
+    } else if (step === FIELD_TIMER) await new Promise((resolve) => setTimeout(resolve, 0))
     else {
       const deleting = step === DELETE_STEP
-      field.value = deleting ? field.value.slice(0, -1) : field.value + step
-      field.dispatchEvent(new InputEvent("input", { inputType: deleting ? "deleteContentBackward" : "insertText", data: deleting ? null : step, bubbles: true, composed: true }))
+      const init = { inputType: deleting ? "deleteContentBackward" : "insertText", data: deleting ? null : step, bubbles: true, composed: true }
+      field.dispatchEvent(new InputEvent("beforeinput", init))
+      const start = field.selectionStart === field.selectionEnd && deleting ? field.selectionStart - 1 : field.selectionStart
+      field.value = field.value.slice(0, start) + (deleting ? "" : step) + field.value.slice(field.selectionEnd)
+      field.dispatchEvent(new InputEvent("input", init))
     }
   }
 }
 
-test.each([
+test.each<[string, KeyboardAppStep[], string[]]>([
   ["a key whose text lands after xterm reads the field is typed", [KEY_DOWN, FIELD_TIMER, "a"], ["a"]],
   ["keys faster than the field are typed once each", [KEY_DOWN, KEY_DOWN, KEY_DOWN, "a", "b", "c"], ["a", "b", "c"]],
   ["a delete from a keyboard app erases one character", [KEY_DOWN, "a", KEY_DOWN, FIELD_TIMER, DELETE_STEP], ["a", "\x7f"]],
+  ["a key typed with Shift held is typed", [KEY_DOWN, "a", SHIFT_DOWN, KEY_DOWN, "B"], ["a", "B"]],
+  ["a suggestion that replaces letters erases each one it selected", [KEY_DOWN, "recieve", { select: 4 }, KEY_DOWN, DELETE_STEP, KEY_DOWN, "eive "], ["recieve", "\x7f\x7f\x7f\x7f", "eive "]],
 ])("%s", async (_, steps, typed) => {
   const input = mock<TerminalSessionHost["input"]>(() => null)
   const session = open({ input }, { keyboardAppKeys: true })

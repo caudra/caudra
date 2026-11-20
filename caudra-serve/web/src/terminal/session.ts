@@ -37,6 +37,7 @@ const NOTHING = new Uint8Array(0)
 /** The key code of a key a keyboard app types into the field, as Android's do for every key. */
 const IME_KEY_CODE = 229
 const DELETE_BACKWARD = "deleteContentBackward"
+const INSERT_TEXT = "insertText"
 const DELETE = "\x7f"
 const PRIVATE_STATUS = { prefix: "?", final: "n" }
 const SCHEME_QUERY = 996
@@ -170,12 +171,15 @@ function registerFiles(xterm: XTerm, openFile: (file: FileRef) => void) {
 }
 
 /** A keyboard app's key reaches the field as keydown 229 before its text does. xterm reads the
- * field on a timer that can run before the text lands, then ignores the text's own input event, so
- * the key is lost, and keys that come faster than the field send its text again. Outside a
- * composition the 229 never reaches xterm, which then types each input event's text once. */
+ * field on a timer that can run before the text lands, and ignores the text's own input event after
+ * any other keydown, such as Shift's, so the key is lost, and keys that come faster than the field
+ * send its text again. Outside a composition the 229 never reaches xterm, and each input event's
+ * text is typed here once. A suggestion that replaces letters selects them and deletes once, so a
+ * delete erases every character it selected. */
 function typeKeyboardAppKeys(element: HTMLElement, xterm: XTerm): () => void {
   let composing = false
   let skipped = 0
+  let erasing = 1
   const keydown = (event: KeyboardEvent) => {
     if (event.keyCode !== IME_KEY_CODE || event.isComposing || composing) {
       skipped = 0
@@ -184,10 +188,18 @@ function typeKeyboardAppKeys(element: HTMLElement, xterm: XTerm): () => void {
     skipped++
     event.stopPropagation()
   }
+  const beforeInput = (event: Event) => {
+    const field = event.target as HTMLTextAreaElement
+    erasing = Math.max(1, Array.from(field.value.slice(field.selectionStart, field.selectionEnd)).length)
+  }
   const input = (event: Event) => {
     if (skipped === 0) return
     skipped--
-    if ((event as InputEvent).inputType === DELETE_BACKWARD) xterm.input(DELETE, true)
+    const { inputType, data } = event as InputEvent
+    if (inputType === DELETE_BACKWARD) xterm.input(DELETE.repeat(erasing), true)
+    else if (inputType === INSERT_TEXT && data) xterm.input(data, true)
+    else return
+    event.stopPropagation()
   }
   const started = () => {
     composing = true
@@ -195,7 +207,7 @@ function typeKeyboardAppKeys(element: HTMLElement, xterm: XTerm): () => void {
   const ended = () => {
     composing = false
   }
-  const listeners = [["keydown", keydown], ["input", input], ["compositionstart", started], ["compositionend", ended]] as const
+  const listeners = [["keydown", keydown], ["beforeinput", beforeInput], ["input", input], ["compositionstart", started], ["compositionend", ended]] as const
   for (const [type, listener] of listeners) element.addEventListener(type, listener as EventListener, true)
   return () => {
     for (const [type, listener] of listeners) element.removeEventListener(type, listener as EventListener, true)
