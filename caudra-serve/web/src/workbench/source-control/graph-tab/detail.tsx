@@ -16,7 +16,7 @@ import { Action, Chevron, ChevronSpace, FileName, Indent, StatusLetter } from ".
 import { changesetFiles, type Changeset, type FileCommands } from "../graph/actions"
 import { relativeTime } from "../graph/format"
 import { paint } from "../graph/lanes"
-import { OriginChip, type OriginTarget } from "../graph/origin"
+import { OriginChip, type OriginTarget } from "#web/sessions/origin-chip"
 import { SessionLines } from "../graph/session-marks"
 import type { BranchSession } from "../graph/sessions"
 import { Badge, ChangedCounts, CommitFileMenu, OpenFileAction, shownNote } from "../graph/row"

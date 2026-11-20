@@ -28,7 +28,7 @@ import { commitMessage, type CommitActions, type FileCommands, type RefActions }
 import { commitCount, isMerged, labelTitle, refLabels, relativeTime, requestName, requestTitle, type Label, type Ref, type RefStates } from "./format"
 import { paint, ROW_HEIGHT, type GraphPath, type RowGraph } from "./lanes"
 import type { GraphRequest } from "./requests"
-import { OriginChip } from "./origin"
+import { OriginChip } from "#web/sessions/origin-chip"
 import { markCount, SessionLines, SessionMarks } from "./session-marks"
 import { commitSessions } from "./sessions"
 import type { GraphItem } from "./use-graph"

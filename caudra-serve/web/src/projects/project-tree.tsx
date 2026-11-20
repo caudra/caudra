@@ -1,4 +1,4 @@
-import { FolderIcon, GitBranchIcon, GitBranchPlusIcon, MessageSquarePlusIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react"
+import { ChevronRightIcon, FolderIcon, GitBranchIcon, GitBranchPlusIcon, MessageSquarePlusIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react"
 import { cn } from "cn"
 import { Fragment, useContext, useState, type ComponentProps, type FormEvent, type ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
@@ -35,7 +35,9 @@ import { NO_PROJECTS, PLACE_SEPARATOR, projectGroup, worktreeGroup, worktreeName
 import { JumpLink, PickedContext, useFollowLayout, type Jump } from "#web/projects/jump"
 import { FolderPicker } from "#web/projects/folder-picker"
 import { RemoveProjectDialog, RemoveWorktreeDialog } from "#web/projects/remove-project"
-import { usePlaceActivity, useProjectActivity } from "#web/projects/use-place-activity"
+import { usePlacesActivity, useProjectActivity } from "#web/projects/use-place-activity"
+import { MADE_BY, OriginChip } from "#web/sessions/origin-chip"
+import { subtree, worktreeForest, type WorktreeNode } from "@/projects/forest"
 import { useLeaveSession } from "#web/router"
 import { ActivityMark } from "#web/sessions/activity-mark"
 import { Note } from "#web/sessions/session-list"
@@ -68,6 +70,15 @@ const CANCEL = "Cancel"
 const DISMISS = "Dismiss"
 const COPY_PATH = "Copy path"
 const PATH = "Path"
+const SHOW = "Show"
+const HIDE = "Hide"
+const WORKTREES_UNDER = "worktrees under"
+const WITH_WORKTREES_UNDER = "With the worktrees under it"
+/** Where this browser remembers a worktree row whose worktrees it hides. */
+const FOLDED_KEY = "caudra-sidebar-folded-"
+const FOLDED = "folded"
+/** How deep worktrees under worktrees indent before they line up, as the sidebar is narrow. */
+const MAX_INDENT_DEPTH = 3
 
 /** Shows a row's actions once a pointer or the keyboard reaches the row; a small screen always shows them. */
 const ON_ROW = "md:opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
@@ -104,10 +115,6 @@ function useOpenBoard(): (tree: Worktree) => void {
     picked()
     setOpenMobile(false)
   }
-}
-
-function RowActivity({ row }: { row: { root: string; node?: NodeId } }) {
-  return <ActivityMark activity={usePlaceActivity(row)} />
 }
 
 function RowAction({
@@ -257,13 +264,45 @@ function InlineForm({
   )
 }
 
-function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: boolean }) {
+/** Whether the worktrees under `node` are hidden, which this browser
+ * remembers for its row, and a way to hide or show them. Picking a row
+ * among them shows them. */
+function useFolded(node: WorktreeNode): [boolean, (folded: boolean) => void] {
+  const key = `${FOLDED_KEY}${scopeKey(worktreeGroup(node.worktree))}`
+  const [folded, setFolded] = useState(() => localStorage.getItem(key) !== null)
+  const pickedBelow = useApp((state) => {
+    const group = state.group === null ? null : scopeKey(state.group)
+    return subtree(node).some((tree, index) => index > 0 && scopeKey(worktreeGroup(tree)) === group) ? group : null
+  })
+  const [revealed, setRevealed] = useState<string | null>(null)
+  if (pickedBelow !== revealed) {
+    setRevealed(pickedBelow)
+    if (pickedBelow !== null) setFolded(false)
+  }
+  const fold = (next: boolean) => {
+    setFolded(next)
+    if (next) localStorage.setItem(key, FOLDED)
+    else localStorage.removeItem(key)
+  }
+  return [folded, fold]
+}
+
+/** A linked worktree, the session that added it, and the worktrees sessions
+ * working in it added under it. A folded row tells what its whole subtree does. */
+function WorktreeRow({ node, reachable }: { node: WorktreeNode; reachable: boolean }) {
+  const { worktree, children } = node
   const picked = usePicked(worktreeGroup(worktree))
   const pick = usePick()
   const chatIn = useApp((state) => state.chatIn)
   const openBoard = useOpenBoard()
   const [removing, setRemoving] = useState(false)
+  const [folded, fold] = useFolded(node)
+  const shown = folded ? subtree(node) : [worktree]
+  const activity = usePlacesActivity(nodeOf(worktree), shown.map((tree) => tree.root))
   const newChat = () => void chatIn(worktreeGroup(worktree))
+  const name = worktreeName(worktree)
+  const foldLabel = `${folded ? SHOW : HIDE} ${WORKTREES_UNDER} ${name}`
+  const origin = worktree.origin
   return (
     <SidebarMenuSubItem data-testid="worktree" data-worktree-id={worktree.id}>
       <RowMenu
@@ -280,24 +319,54 @@ function WorktreeRow({ worktree, reachable }: { worktree: Worktree; reachable: b
         <SidebarMenuSubButton asChild isActive={picked} className="min-w-0 flex-1">
           <button type="button" onClick={() => pick(worktreeGroup(worktree))} title={worktree.root}>
             <GitBranchIcon />
-            <span className="truncate">{worktreeName(worktree)}</span>
-            <RowActivity row={worktree} />
+            <span className="truncate">{name}</span>
+            <ActivityMark activity={activity} prefix={folded ? `${WITH_WORKTREES_UNDER}: ` : ""} />
           </button>
         </SidebarMenuSubButton>
+        {origin && (
+          <OriginChip
+            origin={{ id: origin.session, title: origin.title, cwd: origin.cwd, ...(worktree.node ? { node: worktree.node, instance: worktree.instance } : {}) }}
+            made={MADE_BY}
+            live
+            testId="worktree-origin"
+            className="mx-1"
+          />
+        )}
+        {children.length > 0 && (
+          <Button
+            size="icon"
+            variant="ghost"
+            className="size-6 shrink-0"
+            aria-expanded={!folded}
+            aria-label={foldLabel}
+            title={foldLabel}
+            data-testid="fold-worktrees"
+            onClick={() => fold(!folded)}
+          >
+            <ChevronRightIcon className={cn("transition-transform", !folded && "rotate-90")} />
+          </Button>
+        )}
         <RowAction
-          label={`${REMOVE} ${worktreeName(worktree)}`}
+          label={`${REMOVE} ${name}`}
           testId="remove-worktree"
           disabled={!reachable}
           onClick={() => setRemoving(true)}
         >
           <Trash2Icon />
         </RowAction>
-        <RowAction label={`${NEW_CHAT} in ${worktreeName(worktree)}`} testId="worktree-new-chat" disabled={!reachable} onClick={newChat}>
+        <RowAction label={`${NEW_CHAT} in ${name}`} testId="worktree-new-chat" disabled={!reachable} onClick={newChat}>
           <MessageSquarePlusIcon />
         </RowAction>
       </RowMenu>
       {removing && reachable && <RemoveWorktreeDialog worktree={worktree} close={() => setRemoving(false)} />}
       <Refusal row={refusalRow(worktree.id, nodeOf(worktree), worktree.instance)} at={{ node: nodeOf(worktree), root: worktree.root, worktree: worktreeRefOf(worktree) }} />
+      {children.length > 0 && !folded && (
+        <SidebarMenuSub data-testid="worktrees-under" className={cn(node.depth + 1 >= MAX_INDENT_DEPTH && "mx-0 translate-x-0 border-l-0 px-0")}>
+          {children.map((child) => (
+            <WorktreeRow key={child.worktree.id} node={child} reachable={reachable} />
+          ))}
+        </SidebarMenuSub>
+      )}
     </SidebarMenuSubItem>
   )
 }
@@ -312,7 +381,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
   const openBoard = useOpenBoard()
   const [creating, setCreating] = useState(false)
   const [removing, setRemoving] = useState(false)
-  const linked = project.worktrees?.filter((worktree) => !worktree.main) ?? []
+  const linked = worktreeForest(project)
   const main = project.worktrees?.find(worktree => worktree.main)
   const activity = useProjectActivity(project)
   const forming = creating && reachable
@@ -364,8 +433,8 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
       {removing && reachable && <RemoveProjectDialog project={project} close={() => setRemoving(false)} />}
       {(linked.length > 0 || forming) && (
         <SidebarMenuSub data-testid="worktrees">
-          {linked.map((worktree) => (
-            <WorktreeRow key={worktree.id} worktree={worktree} reachable={reachable} />
+          {linked.map((node) => (
+            <WorktreeRow key={node.worktree.id} node={node} reachable={reachable} />
           ))}
           {forming && (
             <SidebarMenuSubItem>

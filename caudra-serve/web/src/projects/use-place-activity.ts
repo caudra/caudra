@@ -25,7 +25,16 @@ function useActivityWhere(node: NodeId, holds: (cwd: string, projects: Project[]
 /** What the sessions placed at `place` itself do, among the sessions a list
  * showed. A main checkout leaves out the linked worktrees, which are places of their own. */
 export function usePlaceActivity(place: { root: string; node?: NodeId }): Activity {
-  return useActivityWhere(nodeOf(place), (cwd, projects) => placeOf(cwd, projects)?.root === place.root)
+  return usePlacesActivity(nodeOf(place), [place.root])
+}
+
+/** What the sessions on `node` placed at any of `roots` do together, as
+ * {@link usePlaceActivity} places them. */
+export function usePlacesActivity(node: NodeId, roots: string[]): Activity {
+  return useActivityWhere(node, (cwd, projects) => {
+    const root = placeOf(cwd, projects)?.root
+    return root !== undefined && roots.includes(root)
+  })
 }
 
 /** What the sessions of `project` do, in each of its checkouts too, as its row lists them. */

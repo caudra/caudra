@@ -73,6 +73,15 @@ export interface Worktree {
   instance?: string
   /** A project outside git, which the workbench browses without source control. */
   folder?: true
+  /** The session whose shell added a linked worktree, while the session list shows it. */
+  origin?: WorktreeOrigin | null
+}
+
+/** The session that added a linked worktree, as a chat tab opens it. */
+export interface WorktreeOrigin {
+  session: string
+  title: string
+  cwd: string
 }
 
 /** A directory sessions work in or a user added, a git repository once
