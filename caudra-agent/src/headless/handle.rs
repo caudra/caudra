@@ -51,7 +51,9 @@ use crate::agent::task_runner::WorkflowHostContext;
 use crate::agent::{GoalStatus, holds_message};
 use crate::automation::handle::AutomationHandle;
 use crate::autopilot::AutopilotHandle;
-use crate::background::{BackgroundTasks, GuidanceAttachments, SessionWork, guidance_queued};
+use crate::background::{
+    BackgroundTasks, CANCELLED_STATE, GuidanceAttachments, SessionWork, guidance_queued,
+};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::context::ContextStore;
 use crate::learning::LearnerHandle;
@@ -2323,8 +2325,11 @@ impl InteractiveHandle {
                 && attachments.is_empty()
                 && let Some(tasks) = &self.background
                 && let Some(host) = &self.shares.task_host
-                && tasks.can_resume_failed(card)
+                && tasks.can_continue(card)
             {
+                if card.state == CANCELLED_STATE {
+                    tasks.rearm();
+                }
                 return Guided::Answered(Ok(self.continue_task(
                     tasks,
                     host,
@@ -2448,7 +2453,7 @@ impl InteractiveHandle {
                 ctx.opts = options;
                 ctx.jobs = Some(tasks.main_scope());
                 tasks
-                    .resume_failed(&ctx, &expected, request_id, prompt)
+                    .continue_settled(&ctx, &expected, request_id, prompt)
                     .await
             };
             let _ = sender.send(continued.await);

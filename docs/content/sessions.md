@@ -139,7 +139,9 @@ Subagents and workflow agents can own asynchronous shell jobs, even when their p
 
 Stopping all session tasks and workflows cancels owned work and suppresses automatic continuation, including late reports and completion notices. A new user turn re-enables continuation. See [Stop and replace](/docs/queue/#stop-and-replace) for TUI controls.
 
-Switching TUI tabs leaves the owning session open. Quitting Caudra stops a session's turn, children, and shell commands, marks them interrupted, and then saves and releases the session. Background work belongs to the session, so it stops when Caudra exits rather than running on as a daemon. See [Resuming after a restart](#resuming-after-a-restart) for what happens when the session opens again.
+When a stop cancels agent tasks the main chat started, the main agent's next turn starts with a "Stopped tasks" reminder that lists them by task ID. Caudra does not restart them. The agent continues one with `task` only if it still needs the result, and you can continue one from its [task chat](/docs/commands/#tasks). The agent reads the list once. Closing the session before the next turn drops it.
+
+Switching TUI tabs leaves the owning session open. Quitting Caudra stops a session's turn, children, and shell commands, marks them interrupted, and then saves and releases the session. A subagent's transcript then ends with `[Interrupted: Caudra shut down]` rather than `[Cancelled by user]`, so the resumed subagent does not take the shutdown for your cancel. Background work belongs to the session, so it stops when Caudra exits rather than running on as a daemon. See [Resuming after a restart](#resuming-after-a-restart) for what happens when the session opens again.
 
 ## Resuming after a restart
 
