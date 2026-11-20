@@ -167,6 +167,20 @@ test("after a reset, the replay copies, rings and notifies nothing until its liv
   expect(clipboard.mock.calls).toEqual([["new", "osc"]])
 })
 
+const DEVICE_ATTRIBUTES = "\x1b[c"
+
+test("a replay answers none of its queries, and the live output after it does", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input })
+  session.reset()
+  await draw(session, DEVICE_ATTRIBUTES)
+  const replayed = input.mock.calls.length
+  await new Promise<void>((done) => session.mark({ kind: "live" }, done))
+  await draw(session, DEVICE_ATTRIBUTES)
+  expect(replayed).toBe(0)
+  expect(input).toHaveBeenCalledTimes(1)
+})
+
 test("a live mark on its own lets the output after it ring", async () => {
   const bell = mock()
   const session = open({ bell })

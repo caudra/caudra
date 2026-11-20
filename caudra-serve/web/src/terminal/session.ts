@@ -2,7 +2,7 @@ import { FitAddon } from "@xterm/addon-fit"
 import { ImageAddon } from "@xterm/addon-image"
 import { Unicode11Addon } from "@xterm/addon-unicode11"
 import { WebglAddon } from "@xterm/addon-webgl"
-import { Terminal as XTerm, type ILink } from "@xterm/xterm"
+import { Terminal as XTerm, type IDisposable, type IFunctionIdentifier, type ILink } from "@xterm/xterm"
 import { getNonce } from "get-nonce"
 
 import type { TerminalSize } from "@/terminal/api"
@@ -38,6 +38,20 @@ const NOTHING = new Uint8Array(0)
 const IME_KEY_CODE = 229
 const DELETE_BACKWARD = "deleteContentBackward"
 const DELETE = "\x7f"
+const QUERY_CSIS: IFunctionIdentifier[] = [
+  { final: "c" },
+  { prefix: ">", final: "c" },
+  { prefix: "=", final: "c" },
+  { final: "n" },
+  { prefix: "?", final: "n" },
+  { intermediates: "$", final: "p" },
+  { prefix: "?", intermediates: "$", final: "p" },
+  { prefix: ">", final: "q" },
+]
+const SETTING_QUERY: IFunctionIdentifier = { intermediates: "$", final: "q" }
+/** The palette, foreground, background and cursor colours. */
+const COLOUR_OSCS = [4, 10, 11, 12]
+const QUERY_MARK = "?"
 
 interface SessionOptions {
   fontSize: number
@@ -169,6 +183,18 @@ function typeKeyboardAppKeys(element: HTMLElement, xterm: XTerm): () => void {
   }
 }
 
+/** Leaves unanswered, while `replaying`, the queries xterm answers: device attributes, status and
+ * mode reports, the program's version, colours and settings. A replay's queries were answered long
+ * ago, and an answer now would reach whatever reads the terminal then. */
+function quietQueries(xterm: XTerm, replaying: () => boolean): IDisposable[] {
+  const { parser } = xterm
+  return [
+    ...QUERY_CSIS.map((query) => parser.registerCsiHandler(query, replaying)),
+    parser.registerDcsHandler(SETTING_QUERY, replaying),
+    ...COLOUR_OSCS.map((osc) => parser.registerOscHandler(osc, (data) => data.includes(QUERY_MARK) && replaying())),
+  ]
+}
+
 export function openTerminalSession(element: HTMLElement, options: SessionOptions, host: TerminalSessionHost) {
   const fontFamily = options.fontFamily ?? FONT_FAMILY
   const xterm = new XTerm({
@@ -246,6 +272,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
   })
   // Off from a reset until the replay that follows it ends, so a replay fires no side effect again.
   let live = true
+  const queries = quietQueries(xterm, () => !live)
   const prompts = new PromptMarks()
   const osc = attachOsc(xterm, {
     ...host,
@@ -356,6 +383,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       resized.dispose()
       remeasured.dispose()
       overlay.dispose()
+      for (const query of queries) query.dispose()
       osc.dispose()
       xterm.dispose()
     },
