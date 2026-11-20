@@ -1,6 +1,6 @@
 import { useCallback, useContext, useLayoutEffect, useRef, useState, type KeyboardEvent, type TouchEvent, type UIEvent, type WheelEvent } from "react"
 
-import { AT_END_PX, SCROLL_INPUT_MS } from "#web/chat/follow"
+import { AT_END_PX, SCROLL_INPUT_MS } from "@/chat/follow"
 import { FollowOutput } from "#web/chat/follow-output"
 
 /** Keys that scroll a focused window toward what it showed earlier, which stop it following. */

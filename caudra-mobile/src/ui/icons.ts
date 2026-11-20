@@ -13,8 +13,10 @@ import BracesIcon from "lucide-react-native/icons/braces"
 import BrainIcon from "lucide-react-native/icons/brain"
 import CameraIcon from "lucide-react-native/icons/camera"
 import CheckIcon from "lucide-react-native/icons/check"
+import ChevronDownIcon from "lucide-react-native/icons/chevron-down"
 import ChevronLeftIcon from "lucide-react-native/icons/chevron-left"
 import ChevronRightIcon from "lucide-react-native/icons/chevron-right"
+import ChevronUpIcon from "lucide-react-native/icons/chevron-up"
 import CircleAlertIcon from "lucide-react-native/icons/circle-alert"
 import CircleIcon from "lucide-react-native/icons/circle"
 import ClipboardListIcon from "lucide-react-native/icons/clipboard-list"
@@ -132,6 +134,8 @@ export const icons = {
   snooze: AlarmClockIcon,
   quietHours: MoonIcon,
   previous: ChevronLeftIcon,
+  up: ChevronUpIcon,
+  down: ChevronDownIcon,
   forward: ChevronRightIcon,
   note: NotebookPenIcon,
   permission: HandIcon,

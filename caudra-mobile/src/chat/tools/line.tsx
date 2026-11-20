@@ -4,6 +4,7 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native"
 
 import { rowName, type HeaderParts } from "@/chat/tools/model"
 import type { Execution } from "@/chat/types"
+import { useFoldHeader } from "~/chat/pinned-fold"
 import { MONO } from "~/markdown/fonts"
 import { Icon } from "~/ui/icon"
 
@@ -28,9 +29,10 @@ export const TONE_CLASSES: Record<NonNullable<HeaderParts["tone"]>, string> = {
 
 /** A line that opens to more on a tap. */
 export function Fold({ line, open, toggle, children }: { line: ReactNode; open: boolean; toggle: (() => void) | null; children?: ReactNode }) {
+  const pin = useFoldHeader(line, open ? toggle : null)
   return (
-    <View className="gap-1">
-      <Pressable disabled={toggle === null} onPress={toggle ?? undefined} className="min-h-8 flex-row items-center gap-2">
+    <View ref={pin.frame} onLayout={pin.onLayout} className="gap-1">
+      <Pressable ref={pin.header} onLayout={pin.onLayout} disabled={toggle === null} accessibilityState={{ expanded: open }} onPress={toggle ?? undefined} className="min-h-8 flex-row items-center gap-2">
         <Text className="w-3 text-xs text-muted-foreground">{toggle === null ? "" : open ? OPEN_MARK : CLOSED_MARK}</Text>
         {line}
       </Pressable>

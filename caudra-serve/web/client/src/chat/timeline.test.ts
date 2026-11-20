@@ -4,6 +4,7 @@ import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import { vendorCardKey } from "@/chat/children/vendor/ids"
 import { placeVendorCards } from "@/chat/children/vendor/links"
 import { emptySession, reduce, sessionBefore } from "@/chat/reducer"
+import { matchingRows, turnStops } from "@/chat/navigation"
 import { deriveRows, promptMessageId, rowDeriver, rowText, type DerivedRows } from "@/chat/timeline"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 
@@ -38,6 +39,18 @@ function twoTurns(): ChatSession {
     prompt("u2"), reply("a3", "Again."), call("r3"), call("r4"), reply("a4", "Still looking.")
   )
 }
+
+test("find counts matching rows in reading order, including the titles inside a group", () => {
+  const shown = twoTurns()
+  const { rows } = deriveRows(null, shown)
+  expect(matchingRows(rows, shown.entities, "  LoOKING  ")).toEqual([1, 7])
+  expect(matchingRows(rows, shown.entities, "file_read")).toEqual([2, 6])
+  expect(matchingRows(rows, shown.entities, "   ")).toEqual([])
+})
+
+test("turn stops name each prompt and its list index", () => {
+  expect(turnStops(deriveRows(null, twoTurns()).rows)).toEqual([{ index: 0, id: "user:u1" }, { index: 4, id: "user:u2" }])
+})
 
 test("rows keep the order their items arrived in, and calls that collapse share one row", () => {
   const derived = deriveRows(null, twoTurns())

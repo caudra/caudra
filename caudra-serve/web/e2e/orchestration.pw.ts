@@ -58,7 +58,7 @@ import {
   OPEN_CONVERSATION,
   STOP_CHILD,
 } from "../client/src/chat/children/words"
-import { JUMP_TO_LATEST } from "../src/chat/follow"
+import { JUMP_TO_LATEST } from "../client/src/chat/follow"
 import { SESSION_MENU } from "../src/lib/menu-labels"
 import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDE_FIELD, IN_BACKGROUND_FACT, REPLACE, REPLACE_CURRENT } from "../client/src/orchestration/model"
 import { startSession } from "./actions"

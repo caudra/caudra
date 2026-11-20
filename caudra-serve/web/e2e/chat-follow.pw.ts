@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 import { lastLogged, loggedSince, startSession } from "./actions"
 import { finger } from "./finger"
 import { HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, QUEUE_PROMPT, QUEUE_REPLY, STEER_PROMPT, STEER_REPLY } from "./model"
-import { LIST_TOP_PX } from "../src/chat/follow"
+import { LIST_TOP_PX } from "../client/src/chat/follow"
 import { backToLatest, revealEarlier, shoot } from "./timeline"
 
 const CODE_LINES = 2100
