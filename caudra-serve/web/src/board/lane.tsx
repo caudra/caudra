@@ -1,14 +1,15 @@
-import { useState, type DragEvent, type KeyboardEvent } from "react"
+import { memo, useState, type DragEvent, type KeyboardEvent } from "react"
 import { cn } from "cn"
-import { ArchiveIcon, CheckIcon, EllipsisIcon, MessagesSquareIcon, PlusIcon } from "lucide-react"
+import { ArchiveIcon, CheckIcon, MessagesSquareIcon, PlusIcon } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
 import {
-  DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuPortal, DropdownMenuSeparator,
-  DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger,
+  DropdownMenuCheckboxItem, DropdownMenuItem, DropdownMenuPortal, DropdownMenuSeparator,
+  DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger,
 } from "#web/components/ui/dropdown-menu"
 import { Input } from "#web/components/ui/input"
 import type { BoardCard, BoardLane, Place } from "@/board/api"
+import { ActionsMenu } from "./actions-menu"
 import { dropPlace, labelTone, stepPlace } from "./model"
 
 export const CARD_DRAG_TYPE = "application/x-caudra-board-card"
@@ -56,7 +57,8 @@ export function dropIndex(elements: Element[], position: number, axis: "x" | "y"
   return found < 0 ? elements.length : found
 }
 
-export function LaneColumn({ lane, lanes, cards, actions, dragged, startDrag, working }: LaneProps) {
+/** A lane and its cards. It renders again only when what it shows changes, not with the board. */
+export const LaneColumn = memo(function LaneColumn({ lane, lanes, cards, actions, dragged, startDrag, working }: LaneProps) {
   const [renaming, setRenaming] = useState(false)
   const [dropAt, setDropAt] = useState<number | null>(null)
   const ids = lanes.map(item => item.id)
@@ -101,38 +103,35 @@ export function LaneColumn({ lane, lanes, cards, actions, dragged, startDrag, wo
       {lane.done && <CheckIcon role="img" aria-label="Done lane" className="size-3.5 shrink-0 text-muted-foreground" />}
       <span className="shrink-0 text-xs tabular-nums text-muted-foreground" aria-label={`${cards.length} cards`}>{cards.length}</span>
       <span className="flex-1" />
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button variant="ghost" size="icon-xs" aria-label={`Lane actions for ${lane.name}`} className={MENU_BUTTON}><EllipsisIcon /></Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-52">
-          <DropdownMenuItem onSelect={() => setRenaming(true)}>Rename</DropdownMenuItem>
-          <DropdownMenuCheckboxItem checked={lane.done} onCheckedChange={done => actions.setLaneDone(lane.id, done)}>Done lane</DropdownMenuCheckboxItem>
-          <DropdownMenuSeparator />
-          <DropdownMenuItem disabled={left === null} onSelect={() => { if (left) actions.moveLane(lane.id, left) }}>Move left</DropdownMenuItem>
-          <DropdownMenuItem disabled={right === null} onSelect={() => { if (right) actions.moveLane(lane.id, right) }}>Move right</DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => actions.addLane({ after: lane.id })}>Add lane to the right…</DropdownMenuItem>
-          <DropdownMenuSeparator />
-          <DropdownMenuItem variant="destructive" disabled={lanes.length === 1} onSelect={() => actions.deleteLane(lane)}>Delete lane…</DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <ActionsMenu label={`Lane actions for ${lane.name}`} className={MENU_BUTTON} contentClassName="w-52">
+        <DropdownMenuItem onSelect={() => setRenaming(true)}>Rename</DropdownMenuItem>
+        <DropdownMenuCheckboxItem checked={lane.done} onCheckedChange={done => actions.setLaneDone(lane.id, done)}>Done lane</DropdownMenuCheckboxItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem disabled={left === null} onSelect={() => { if (left) actions.moveLane(lane.id, left) }}>Move left</DropdownMenuItem>
+        <DropdownMenuItem disabled={right === null} onSelect={() => { if (right) actions.moveLane(lane.id, right) }}>Move right</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => actions.addLane({ after: lane.id })}>Add lane to the right…</DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem variant="destructive" disabled={lanes.length === 1} onSelect={() => actions.deleteLane(lane)}>Delete lane…</DropdownMenuItem>
+      </ActionsMenu>
     </header>
     <ul aria-label={`${lane.name} cards`} className="flex min-h-12 flex-1 flex-col gap-1.5 overflow-y-auto p-2"
       onDragOver={over} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropAt(null) }} onDrop={drop}>
-      {cards.map((card, index) => <CardItem key={card.id} card={card} lane={lane} lanes={lanes} up={stepPlace(cardIds, card.id, -1)} down={stepPlace(cardIds, card.id, 1)}
+      {cards.map((card, index) => <CardItem key={card.id} card={card} lane={lane} lanes={lanes} previous={cardIds[index - 1] ?? null} next={cardIds[index + 1] ?? null}
         actions={actions} startDrag={startDrag} dropBefore={dropAt === index} working={card.sessions.some(link => working(link.session))} />)}
       {dropAt === cards.length && <li aria-hidden className="h-0.5 shrink-0 rounded bg-primary" />}
     </ul>
     <AddCard lane={lane} create={title => actions.createCard(lane.id, title)} />
   </section>
-}
+})
 
 type CardProps = {
   card: BoardCard
   lane: BoardLane
   lanes: BoardLane[]
-  up: Place | null
-  down: Place | null
+  /** The card above, which Move up puts it before. */
+  previous: string | null
+  /** The card below, which Move down puts it after. */
+  next: string | null
   actions: BoardActions
   startDrag: (event: DragEvent, item: Dragged) => void
   dropBefore: boolean
@@ -140,7 +139,7 @@ type CardProps = {
   working: boolean
 }
 
-function CardItem({ card, lane, lanes, up, down, actions, startDrag, dropBefore, working }: CardProps) {
+const CardItem = memo(function CardItem({ card, lane, lanes, previous, next, actions, startDrag, dropBefore, working }: CardProps) {
   const archived = card.archivedAt !== null
   return <>
     {dropBefore && <li aria-hidden className="h-0.5 shrink-0 rounded bg-primary" />}
@@ -157,32 +156,27 @@ function CardItem({ card, lane, lanes, up, down, actions, startDrag, dropBefore,
           {archived && <span className="inline-flex items-center gap-0.5 text-xs text-muted-foreground"><ArchiveIcon aria-hidden className="size-3" />Archived</span>}
         </span>}
       </button>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button variant="ghost" size="icon-xs" aria-label={`Card actions for ${card.title}`} className={cn("absolute top-1.5 right-1.5", MENU_BUTTON)}><EllipsisIcon /></Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-48">
-          <DropdownMenuItem onSelect={() => actions.openCard(card.id)}>Open</DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => actions.startSession(card)}>Start session</DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => actions.copyCard(card)}>Copy as Markdown</DropdownMenuItem>
-          <DropdownMenuSub>
-            <DropdownMenuSubTrigger>Move to lane</DropdownMenuSubTrigger>
-            <DropdownMenuPortal>
-              <DropdownMenuSubContent>
-                {lanes.map(other => <DropdownMenuItem key={other.id} disabled={other.id === lane.id} onSelect={() => actions.moveCard(card.id, other.id, {})}>{other.name}</DropdownMenuItem>)}
-              </DropdownMenuSubContent>
-            </DropdownMenuPortal>
-          </DropdownMenuSub>
-          <DropdownMenuItem disabled={up === null} onSelect={() => { if (up) actions.moveCard(card.id, lane.id, up) }}>Move up</DropdownMenuItem>
-          <DropdownMenuItem disabled={down === null} onSelect={() => { if (down) actions.moveCard(card.id, lane.id, down) }}>Move down</DropdownMenuItem>
-          <DropdownMenuSeparator />
-          <DropdownMenuItem onSelect={() => actions.archiveCard(card, !archived)}>{archived ? "Unarchive" : "Archive"}</DropdownMenuItem>
-          <DropdownMenuItem variant="destructive" onSelect={() => actions.deleteCard(card)}>Delete…</DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <ActionsMenu label={`Card actions for ${card.title}`} className={cn("absolute top-1.5 right-1.5", MENU_BUTTON)} contentClassName="w-48">
+        <DropdownMenuItem onSelect={() => actions.openCard(card.id)}>Open</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => actions.startSession(card)}>Start session</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => actions.copyCard(card)}>Copy as Markdown</DropdownMenuItem>
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger>Move to lane</DropdownMenuSubTrigger>
+          <DropdownMenuPortal>
+            <DropdownMenuSubContent>
+              {lanes.map(other => <DropdownMenuItem key={other.id} disabled={other.id === lane.id} onSelect={() => actions.moveCard(card.id, other.id, {})}>{other.name}</DropdownMenuItem>)}
+            </DropdownMenuSubContent>
+          </DropdownMenuPortal>
+        </DropdownMenuSub>
+        <DropdownMenuItem disabled={previous === null} onSelect={() => { if (previous) actions.moveCard(card.id, lane.id, { before: previous }) }}>Move up</DropdownMenuItem>
+        <DropdownMenuItem disabled={next === null} onSelect={() => { if (next) actions.moveCard(card.id, lane.id, { after: next }) }}>Move down</DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={() => actions.archiveCard(card, !archived)}>{archived ? "Unarchive" : "Archive"}</DropdownMenuItem>
+        <DropdownMenuItem variant="destructive" onSelect={() => actions.deleteCard(card)}>Delete…</DropdownMenuItem>
+      </ActionsMenu>
     </li>
   </>
-}
+})
 
 export function LabelChip({ label, className }: { label: string; className?: string }) {
   return <span className={cn("inline-flex max-w-full items-center truncate rounded-full border px-1.5 text-xs leading-5", labelTone(label), className)}>{label}</span>

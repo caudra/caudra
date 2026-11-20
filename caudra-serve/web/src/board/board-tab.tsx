@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
 import { useShallow } from "zustand/react/shallow"
 import { ActivityIcon, ArchiveIcon, FileDownIcon, FolderGitIcon, ListFilterIcon, MessagesSquareIcon, PlusIcon, TagIcon } from "lucide-react"
 
@@ -25,7 +25,7 @@ import { HostedTab } from "#web/workbench/hosted-tab"
 import { errorMessage } from "@/lib/error-message"
 import { useOpenInTab } from "#web/workbench/open"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
-import { boardApi, type Board, type BoardApi, type BoardCard, type BoardLane } from "@/board/api"
+import { boardApi, type Board, type BoardApi, type BoardLane } from "@/board/api"
 import { CardDialog } from "./card-dialog"
 import { CARD_DRAG_TYPE, dropIndex, LANE_DRAG_TYPE, LaneColumn, type BoardActions, type Dragged } from "./lane"
 import { boardMarkdown, cardMarkdown, COPIED_BOARD, COPIED_CARD, COPY_SOURCE } from "./markdown"
@@ -66,6 +66,8 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
   const working = useWorking(board)
   const phone = usePhoneLayout()
   const { setPanel } = usePanel()
+  const showPanel = useRef(setPanel)
+  useEffect(() => { showPanel.current = setPanel })
   const [filter, setFilter] = useState<BoardFilter>(NO_FILTER)
   const [opened, setOpened] = useState<string | null>(null)
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
@@ -78,43 +80,48 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
     setOpened(requested)
     tookCard(id)
   }, [requested, loaded, tookCard, id])
-  if (board === null) return <p className="wb-empty">{error ?? "Loading board…"}</p>
-
-  const laneIds = board.lanes.map(lane => lane.id)
-  const held = (lane: string) => board.cards.filter(card => card.lane === lane).length
-  const startSession = (card: BoardCard) => {
-    setOpened(null)
-    launchFromCard({ worktree: worktreeRefOf(worktree), card: card.id }, worktree.root, launchDraft([card], board.lanes))
-    if (phone) setPanel("chat")
-  }
-  const actions: BoardActions = {
-    openCard: setOpened,
-    startSession,
-    copyCard: card => copy(cardMarkdown(card, board.lanes), COPIED_CARD, true, COPY_SOURCE),
-    moveCard: (card, lane, place) => void change(() => api.moveCard(card, lane, place), movedCard(board, card, lane, place)),
-    archiveCard: (card, archived) => void change(() => api.updateCard(card.id, card.revision, { archived })),
-    deleteCard: card => setDialog({
-      title: "Delete card?", description: `Delete “${card.title}” from the board. This cannot be undone.`, action: "Delete Card", destructive: true,
-      run: async () => { apply(await api.deleteCard(card.id)) },
-    }),
-    createCard: (lane, title) => change(() => api.createCard({ title, lane })),
-    renameLane: (lane, name) => void change(() => api.updateLane(lane, { name })),
-    setLaneDone: (lane, done) => void change(() => api.updateLane(lane, { done })),
-    moveLane: (lane, place) => void change(() => api.moveLane(lane, place), movedLane(board, lane, place)),
-    addLane: place => setDialog({
-      title: "Add lane", description: "Cards move through lanes from left to right.", action: "Add Lane", initial: "", label: "Lane name",
-      run: async name => { apply(await api.createLane(name, place)) },
-    }),
-    deleteLane: lane => held(lane.id) > 0 ? setDeleting(lane) : setDialog({
-      title: `Delete lane ${lane.name}?`, description: "The lane holds no cards.", action: "Delete Lane", destructive: true,
-      run: async () => { apply(await api.deleteLane(lane.id)) },
-    }),
-  }
-  const startDrag = (event: DragEvent, item: Dragged) => {
+  const actions = useMemo<BoardActions | null>(() => {
+    if (board === null) return null
+    const held = (lane: string) => board.cards.some(card => card.lane === lane)
+    return {
+      openCard: setOpened,
+      startSession: card => {
+        setOpened(null)
+        launchFromCard({ worktree: worktreeRefOf(worktree), card: card.id }, worktree.root, launchDraft([card], board.lanes))
+        if (phone) showPanel.current("chat")
+      },
+      copyCard: card => copy(cardMarkdown(card, board.lanes), COPIED_CARD, true, COPY_SOURCE),
+      moveCard: (card, lane, place) => void change(() => api.moveCard(card, lane, place), movedCard(board, card, lane, place)),
+      archiveCard: (card, archived) => void change(() => api.updateCard(card.id, card.revision, { archived })),
+      deleteCard: card => setDialog({
+        title: "Delete card?", description: `Delete “${card.title}” from the board. This cannot be undone.`, action: "Delete Card", destructive: true,
+        run: async () => { apply(await api.deleteCard(card.id)) },
+      }),
+      createCard: (lane, title) => change(() => api.createCard({ title, lane })),
+      renameLane: (lane, name) => void change(() => api.updateLane(lane, { name })),
+      setLaneDone: (lane, done) => void change(() => api.updateLane(lane, { done })),
+      moveLane: (lane, place) => void change(() => api.moveLane(lane, place), movedLane(board, lane, place)),
+      addLane: place => setDialog({
+        title: "Add lane", description: "Cards move through lanes from left to right.", action: "Add Lane", initial: "", label: "Lane name",
+        run: async name => { apply(await api.createLane(name, place)) },
+      }),
+      deleteLane: lane => held(lane.id) ? setDeleting(lane) : setDialog({
+        title: `Delete lane ${lane.name}?`, description: "The lane holds no cards.", action: "Delete Lane", destructive: true,
+        run: async () => { apply(await api.deleteLane(lane.id)) },
+      }),
+    }
+  }, [board, api, apply, change, launchFromCard, phone, worktree])
+  const shownCards = useMemo(() => new Map(board?.lanes.map(lane => [lane.id, board.cards.filter(item => item.lane === lane.id && shows(filter, item, working))])), [board, filter, working])
+  const startDrag = useCallback((event: DragEvent, item: Dragged) => {
     dragged.current = item
     event.dataTransfer.setData(item.kind === "card" ? CARD_DRAG_TYPE : LANE_DRAG_TYPE, item.id)
     event.dataTransfer.effectAllowed = "move"
-  }
+  }, [])
+  const draggedNow = useCallback(() => dragged.current, [])
+  if (board === null || actions === null) return <p className="wb-empty">{error ?? "Loading board…"}</p>
+
+  const laneIds = board.lanes.map(lane => lane.id)
+  const held = (lane: string) => board.cards.filter(card => card.lane === lane).length
   const laneIndex = (event: DragEvent<HTMLDivElement>) =>
     dropIndex([...event.currentTarget.querySelectorAll(":scope > [data-lane-id]")], event.clientX, "x")
   const overLanes = (event: DragEvent<HTMLDivElement>) => {
@@ -140,14 +147,14 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
       onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setLaneDropAt(null) }}>
       {board.lanes.map((lane, index) => <Fragment key={lane.id}>
         {laneDropAt === index && <div aria-hidden className="w-0.5 shrink-0 self-stretch rounded bg-primary" />}
-        <LaneColumn lane={lane} lanes={board.lanes} cards={board.cards.filter(item => item.lane === lane.id && shows(filter, item, working))}
-          actions={actions} dragged={() => dragged.current} startDrag={startDrag} working={working} />
+        <LaneColumn lane={lane} lanes={board.lanes} cards={shownCards.get(lane.id)!}
+          actions={actions} dragged={draggedNow} startDrag={startDrag} working={working} />
       </Fragment>)}
       {laneDropAt === board.lanes.length && <div aria-hidden className="w-0.5 shrink-0 self-stretch rounded bg-primary" />}
       <Button variant="outline" className="shrink-0" onClick={() => actions.addLane({})}><PlusIcon />Add lane</Button>
     </div>
     {card && <CardDialog key={card.id} card={card} board={board} api={api} client={client} tree={worktree} apply={apply}
-      remove={removed => { setOpened(null); actions.deleteCard(removed) }} start={startSession} close={() => setOpened(null)} />}
+      remove={removed => { setOpened(null); actions.deleteCard(removed) }} start={actions.startSession} close={() => setOpened(null)} />}
     {dialog && <WorkbenchDialog key={dialog.title} action={dialog} close={() => setDialog(current => current === dialog ? null : current)} />}
     {deleting && <DeleteLaneDialog key={deleting.id} lane={deleting} lanes={board.lanes} cards={held(deleting.id)} api={api} apply={apply} close={() => setDeleting(null)} />}
   </div>
