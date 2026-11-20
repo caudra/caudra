@@ -8,8 +8,8 @@ use caudra_config::ToolKey;
 use caudra_storage::{
     StateDir,
     board::{Board, BoardCard, BoardError, BoardLane, CardEdit, LinkKind, NewCard, Placement},
-    commit_spool::CommitSpool,
     id::{Card, CardId, LaneId, SessionId},
+    origin_spool::OriginSpool,
     sessions::{SessionDatabase, private_sessions},
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -316,7 +316,7 @@ fn hidden_sessions(
 /// Stores the commits sessions made since the spool was last read. Reading
 /// the board goes on without them when the spool cannot be read.
 fn ingest_commits(database: &SessionDatabase, state: &StateDir) {
-    if let Err(error) = database.ingest_commit_spool(&CommitSpool::new(state)) {
+    if let Err(error) = database.ingest_origin_spool(&OriginSpool::new(state)) {
         warn!(%error, "could not store the commits waiting in the commit spool");
     }
 }
@@ -652,8 +652,8 @@ mod tests {
     use caudra_storage::{
         StateDir,
         board::{CardRef, LinkKind, NewCard, RefKind},
-        commit_spool::{CommitSpool, SpoolEvent},
         id::{CardId, SessionId, SessionRef},
+        origin_spool::{OriginSpool, SpoolEvent},
         sessions::{SessionDatabase, SessionLease},
     };
     use serde_json::{Map, Value, json};
@@ -952,7 +952,7 @@ mod tests {
                 },
             )
             .unwrap();
-        CommitSpool::new(&fixture.state_dir())
+        OriginSpool::new(&fixture.state_dir())
             .write(&[SpoolEvent::Made {
                 session,
                 repository: fixture.project.path().to_owned(),

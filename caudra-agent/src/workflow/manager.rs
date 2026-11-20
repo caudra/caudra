@@ -130,7 +130,8 @@ impl WorkflowRuntime {
         }
         let published = Published::new(WorkflowState { runs });
         let (requests, inbox) = flume::unbounded();
-        let mut handle = WorkflowHandle::new(requests, published.clone());
+        let (alive, runtime_alive) = flume::bounded(0);
+        let mut handle = WorkflowHandle::new(requests, runtime_alive, published.clone());
         handle.keep_record = deps.keep_record;
         #[cfg(test)]
         let test_store = store.clone();
@@ -166,7 +167,10 @@ impl WorkflowRuntime {
         };
         Ok(Self {
             handle,
-            task: smol::spawn(manager.serve(inbox)),
+            task: smol::spawn(async move {
+                let _alive = alive;
+                manager.serve(inbox).await;
+            }),
             root: root_trigger,
             subagent_cancels,
             #[cfg(test)]
@@ -3519,6 +3523,27 @@ return result;
             assert!(cloned_before_binding.request(request).await.is_ok());
             runtime.shutdown().await;
             background.shutdown().await.unwrap();
+        });
+    }
+
+    /// A request still queued when the runtime is dropped unclosed answers `Unavailable`
+    /// instead of waiting for good.
+    #[test]
+    fn a_request_queued_behind_an_abandoned_runtime_is_unavailable() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            let runtime = fixture.spawn().await;
+            let handle = runtime.handle();
+            let (entered_tx, entered) = flume::bounded(1);
+            let (_release, release_rx) = flume::bounded(1);
+            let mut parked = Box::pin(handle.park(entered_tx, release_rx));
+            assert!(futures_lite::future::poll_once(&mut parked).await.is_none());
+            entered.recv_async().await.unwrap();
+            let mut queued = Box::pin(handle.request(WorkflowRequest::Status { run_id: None }));
+            assert!(futures_lite::future::poll_once(&mut queued).await.is_none());
+            drop(runtime);
+            assert_eq!(queued.await, Err(WorkflowError::Unavailable));
+            assert_eq!(parked.await, Err(WorkflowError::Unavailable));
         });
     }
 

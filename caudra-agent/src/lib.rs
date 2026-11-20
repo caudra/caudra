@@ -21,6 +21,7 @@ pub mod mcp;
 mod media;
 pub use media::load_stored_media;
 pub mod memory;
+pub mod origin_capture;
 pub mod peers;
 pub use mcp::config::{McpConfigError, McpConfigErrors, McpServerInfo, McpServerStatus};
 pub use mcp::elicitation::ElicitAction;
@@ -33,7 +34,6 @@ pub use mcp::protocol::PromptRole;
 pub use mcp::{
     McpCommand, McpHandle, McpPromptArg, McpPromptInfo, McpSession, McpSnapshot, McpSnapshotReader,
 };
-pub mod commit_capture;
 pub mod commits;
 pub use commits::CommitRef;
 pub mod mentions;

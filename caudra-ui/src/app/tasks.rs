@@ -6,7 +6,7 @@
 //! Both `caudra.task.list()` and the `TaskStatusChanged` autocmd serialize the
 //! types below, so the two can never spell a status differently.
 
-use caudra_agent::background::{SessionWork, ShellSnapshot, TaskSnapshot};
+use caudra_agent::background::{SessionWork, ShellSnapshot, TaskSnapshot, continuable_state};
 use caudra_agent::session::control::{
     ContinuationOutcome, ControlError, ControlReply, QueuedMessage, SessionCommand,
     TASK_UNAVAILABLE, TaskFuture, TaskGuideReceipt, TaskGuideState, TaskOperation, TaskTarget,
@@ -341,7 +341,7 @@ impl App {
                 && task.kind == JobKind::Agent
                 && task.owner == JobOwner::Main
                 && task.background
-                && (task.state == "failed" || task.active())
+                && (continuable_state(&task.state) || task.active())
         })
     }
 

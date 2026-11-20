@@ -61,7 +61,7 @@ use crate::{
         subagent::{TaskIdentity, TurnSettings},
         task_runner::{PreparedTask, TaskOutcome, TaskRequest},
     },
-    background_reminder::{RuntimeHealth, RuntimeSnapshot},
+    background_reminder::{RuntimeHealth, RuntimeSnapshot, stopped_tasks},
     code,
     restart::{self, DanglingCall, InterruptedJob, RestoredWork, StopCause},
     task_guidance::{GuidanceEnd, TaskGuidance},
@@ -99,9 +99,9 @@ const TRANSITION_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const TRANSITION_BUSY: &str = "Wait for background tasks to settle before changing the workspace";
 const FOREIGN_SESSION: &str = "task context belongs to a different session";
 const SELECTED_HISTORY_MISSING: &str = "selected task history version is unavailable";
-const FAILED_TASK_REQUIRED: &str =
-    "only a failed managed agent task owned by this session can be continued";
-const TASK_SETTLING: &str = "task failure is still settling; try again after settlement";
+const SETTLED_TASK_REQUIRED: &str =
+    "only a failed or cancelled agent task the main chat started in this session can be continued";
+const TASK_SETTLING: &str = "the task is still settling; try again once it has";
 const EMPTY_CONTINUATION: &str = "a task continuation requires a non-empty follow-up";
 const RETRY_MISMATCH: &str = "task retry differs from the admitted request";
 const INTERRUPTED: &str = "Execution interrupted by session shutdown or crash; effects may require reconciliation before explicit resume.";
@@ -116,6 +116,8 @@ const RESTART_CONTINUATION_FIELD: &str = "restart_continuation";
 const RESTARTS_FIELD: &str = "restarts";
 const RUNNING_STATE: &str = "running";
 const INTERRUPTED_STATE: &str = "interrupted";
+const FAILED_STATE: &str = "failed";
+pub(crate) const CANCELLED_STATE: &str = "cancelled";
 const INTERRUPTED_TASK_REQUIRED: &str =
     "only an interrupted managed agent task owned by this session can be resumed";
 /// How often a running task's transcript is looked at, and the longest a
@@ -337,6 +339,9 @@ struct State {
     /// Set as a shutdown begins: work it cuts off ends interrupted, to resume
     /// once the session reopens, rather than cancelled.
     interrupting: bool,
+    /// The labels of the agent tasks a stop cancelled before the main chat read how they
+    /// ended, by task id, which the main chat's next claim lists for it.
+    stopped: BTreeMap<String, String>,
     failure: Option<String>,
     /// How many failures were recorded, so a stop tells one it met from the one it found.
     failures: u64,
@@ -921,6 +926,7 @@ impl BackgroundTasks {
                 transition: None,
                 shutdown: false,
                 interrupting: false,
+                stopped: BTreeMap::new(),
                 failure: None,
                 failures: 0,
                 terminals: HashMap::new(),
@@ -1922,7 +1928,45 @@ impl BackgroundTasks {
                 }
             }
         }
-        self.join_jobs_inner().await
+        let joined = self.join_jobs_inner().await;
+        self.note_stopped();
+        joined
+    }
+
+    /// Remembers the agent tasks of the stopped generation that ended cancelled before the
+    /// main chat read how they ended, for the next claim to tell it. A shutdown remembers
+    /// none: its tasks end interrupted and resume when the session reopens.
+    fn note_stopped(&self) {
+        let mut state = self.lock();
+        if state.shutdown {
+            return;
+        }
+        let cut_off = state
+            .records
+            .values()
+            .chain(state.recent.iter())
+            .filter(|record| {
+                record.owner == JobOwner::Main
+                    && record.kind() == JobKind::Agent
+                    && record.state == CANCELLED_STATE
+                    && record.generation == state.generation
+                    && !record
+                        .events
+                        .iter()
+                        .any(|event| event.terminal && event.accepted)
+                    && latest_record(&state, &record.task_id)
+                        .is_some_and(|latest| latest.invocation_id == record.invocation_id)
+            })
+            .map(|record| {
+                let label = record
+                    .request
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&record.task_id);
+                (record.task_id.clone(), label.to_owned())
+            })
+            .collect::<Vec<_>>();
+        state.stopped.extend(cut_off);
     }
 
     /// Runs `save` until it succeeds or fails for good, waiting out a busy
@@ -2479,15 +2523,18 @@ impl BackgroundTasks {
         work
     }
 
+    /// Marks whatever stops from now on as cut off by a shutdown, so a run cancelled before
+    /// [`Self::shutdown`] cancels it still ends interrupted rather than cancelled.
+    pub fn begin_shutdown(&self) {
+        self.lock().interrupting = true;
+    }
+
     /// Stops every job as interrupted rather than cancelled. Running work is cut
     /// off before admission closes, so nothing it does next meets a closed
     /// runtime and records that as its outcome.
     pub async fn shutdown(&self) -> Result<(), String> {
-        let cancels = {
-            let mut state = self.lock();
-            state.interrupting = true;
-            std::mem::take(&mut state.cancels)
-        };
+        self.begin_shutdown();
+        let cancels = std::mem::take(&mut self.lock().cancels);
         drop(cancels);
         {
             let mut state = self.lock();
@@ -2816,22 +2863,17 @@ impl BackgroundTasks {
         Ok(queued)
     }
 
-    /// The failed agent task `task_id` the main chat started in the
-    /// background, as the session holds it in memory, which a user's next
+    /// The failed or cancelled agent task `task_id` the main chat started in
+    /// the background, as the session holds it in memory, which a user's next
     /// message continues.
     pub fn continuable(&self, task_id: &str) -> Option<TaskCard> {
         let state = self.lock();
-        state
-            .records
-            .values()
-            .chain(&state.recent)
-            .filter(|record| record.task_id == task_id)
-            .max_by_key(|record| record.sequence)
+        latest_record(&state, task_id)
             .filter(|record| {
                 record.kind() == JobKind::Agent
                     && record.owner == JobOwner::Main
                     && record.background
-                    && record.state == "failed"
+                    && continuable_state(&record.state)
             })
             .map(TaskStatus::from)
     }
@@ -2856,6 +2898,10 @@ impl BackgroundTasks {
         {
             return Ok(Vec::new());
         }
+        let stopped = match owner {
+            JobOwner::Main => take_stopped(&mut state),
+            JobOwner::Child { .. } => None,
+        };
         let mut messages = Vec::new();
         let mut bytes = DELIVERY_CUE.len();
         let mut events = state
@@ -2900,6 +2946,9 @@ impl BackgroundTasks {
         }
         if reports {
             messages.insert(0, Message::observation(DELIVERY_CUE.into()));
+        }
+        if let Some(stopped) = stopped {
+            messages.insert(0, Message::observation(stopped));
         }
         Ok(messages)
     }
@@ -3114,33 +3163,37 @@ impl BackgroundTasks {
         self.execute_admitted(ctx, request, background, None).await
     }
 
-    pub fn can_resume_failed(&self, expected: &TaskCard) -> bool {
+    /// Whether a user's message can continue `expected`. A failed task continues only in the
+    /// generation it failed in. A cancelled one continues across the stop that cancelled it,
+    /// whose admission the caller reopens with [`Self::rearm`], since the message is the user
+    /// turn the stop waits for.
+    pub fn can_continue(&self, expected: &TaskCard) -> bool {
         let state = self.lock();
-        expected.kind == JobKind::Agent
+        let admits = match expected.state.as_str() {
+            FAILED_STATE => {
+                expected.generation == state.generation
+                    && state.open
+                    && !state.closed_owners.contains(&JobOwner::Main)
+            }
+            CANCELLED_STATE => true,
+            _ => false,
+        };
+        admits
+            && expected.kind == JobKind::Agent
             && expected.owner == JobOwner::Main
-            && expected.state == "failed"
-            && expected.generation == state.generation
-            && state.open
             && !state.shutdown
             && state.failure.is_none()
             && state.pending_stops == 0
             && state.transition.is_none()
-            && !state.closed_owners.contains(&JobOwner::Main)
-            && state
-                .records
-                .values()
-                .chain(&state.recent)
-                .filter(|record| record.task_id == expected.task_id)
-                .max_by_key(|record| record.sequence)
-                .is_some_and(|record| {
-                    record.invocation_id == expected.invocation_id
-                        && record.kind() == JobKind::Agent
-                        && record.owner == JobOwner::Main
-                        && (record.state == "failed" || record.active())
-                })
+            && latest_record(&state, &expected.task_id).is_some_and(|record| {
+                record.invocation_id == expected.invocation_id
+                    && record.kind() == JobKind::Agent
+                    && record.owner == JobOwner::Main
+                    && (record.state == expected.state || record.active())
+            })
     }
 
-    pub async fn resume_failed(
+    pub async fn continue_settled(
         &self,
         ctx: &ToolContext,
         expected: &TaskCard,
@@ -3312,15 +3365,16 @@ impl BackgroundTasks {
             Some(Continuation::Human(expected)) => {
                 if expected.kind != JobKind::Agent
                     || expected.owner != JobOwner::Main
-                    || expected.state != "failed"
+                    || !continuable_state(&expected.state)
                 {
-                    return Err(FAILED_TASK_REQUIRED.into());
+                    return Err(SETTLED_TASK_REQUIRED.into());
                 }
-                if expected.generation != admission.scope.generation()
-                    || ctx
-                        .jobs
-                        .as_ref()
-                        .is_some_and(|jobs| jobs.generation() != expected.generation)
+                if expected.state == FAILED_STATE
+                    && (expected.generation != admission.scope.generation()
+                        || ctx
+                            .jobs
+                            .as_ref()
+                            .is_some_and(|jobs| jobs.generation() != expected.generation))
                 {
                     return Err(STALE_INVOCATION.into());
                 }
@@ -3364,14 +3418,14 @@ impl BackgroundTasks {
                 .wait_delivery(ctx, &record.invocation_id, &record.task_id)
                 .await;
         }
-        let failed_checkpoint = match continuation {
+        let settled_checkpoint = match continuation {
             Some(continuation) => {
                 let (task_id, invocation_id, state, refused) = match continuation {
                     Continuation::Human(expected) => (
                         &expected.task_id,
                         &expected.invocation_id,
-                        "failed",
-                        FAILED_TASK_REQUIRED,
+                        expected.state.as_str(),
+                        SETTLED_TASK_REQUIRED,
                     ),
                     Continuation::Restart(job) => (
                         &job.task_id,
@@ -3513,13 +3567,13 @@ impl BackgroundTasks {
         let mut continuation_transcript = None;
         if request.task.is_continuation() {
             let snapshot = owned.subagent_history.snapshot();
-            let selected = if failed_checkpoint.is_some() {
+            let selected = if settled_checkpoint.is_some() {
                 None
             } else {
                 owned.subagent_history.selected_version(&task_id)
             };
             let existing = snapshot.records().get(&task_id);
-            let prior = match failed_checkpoint {
+            let prior = match settled_checkpoint {
                 Some(prior) => Some(prior),
                 None => {
                     self.prior_record(&task_id, selected.as_deref(), &admission)
@@ -4543,6 +4597,33 @@ fn mark_shutdown_interrupted(record: &mut TaskRecord, outcome: &mut Value) {
     }
 }
 
+/// What the main chat reads about the tasks a stop cancelled that are still cancelled, which
+/// it reads once.
+fn take_stopped(state: &mut State) -> Option<String> {
+    let stopped = std::mem::take(&mut state.stopped)
+        .into_iter()
+        .filter(|(task_id, _)| {
+            latest_record(state, task_id).is_some_and(|record| record.state == CANCELLED_STATE)
+        })
+        .collect::<Vec<_>>();
+    (!stopped.is_empty()).then(|| stopped_tasks(&stopped))
+}
+
+/// The newest record of `task_id`, settled or not.
+fn latest_record<'a>(state: &'a State, task_id: &str) -> Option<&'a TaskRecord> {
+    state
+        .records
+        .values()
+        .chain(&state.recent)
+        .filter(|record| record.task_id == task_id)
+        .max_by_key(|record| record.sequence)
+}
+
+/// Whether a task that settled in `state` can be continued by a user's message.
+pub fn continuable_state(state: &str) -> bool {
+    matches!(state, FAILED_STATE | CANCELLED_STATE)
+}
+
 fn eligible(record: &TaskRecord, generation: u64) -> bool {
     record.background && record.receipt_accepted && record.generation == generation
 }
@@ -4639,7 +4720,7 @@ mod tests {
         sessions::{RuntimeRetry, SessionDatabase, SessionError},
         tool_outputs::ToolOutputStore,
     };
-    use futures_lite::future::poll_once;
+    use futures_lite::future::{self, poll_once};
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -4647,9 +4728,9 @@ mod tests {
     use super::transcript::{self, Pending};
     use super::{
         ADMISSION_CANCELLED, Admission, BackgroundTasks, CLOSED, EMPTY_CONTINUATION,
-        FAILED_TASK_REQUIRED, FOREIGN_SESSION, INTERRUPTED_STATE, MAX_HISTORY_PAGE,
-        MAX_INVOCATIONS, MAX_REPORT_BYTES, MAX_REPORTS, MAX_RESULT_BYTES, RESTART_PENDING_FIELD,
-        RETRY_MISMATCH, RUNNING_STATE, SELECTED_HISTORY_MISSING, STALE_INVOCATION, StopCause,
+        FOREIGN_SESSION, INTERRUPTED_STATE, MAX_HISTORY_PAGE, MAX_INVOCATIONS, MAX_REPORT_BYTES,
+        MAX_REPORTS, MAX_RESULT_BYTES, RESTART_PENDING_FIELD, RETRY_MISMATCH, RUNNING_STATE,
+        SELECTED_HISTORY_MISSING, SETTLED_TASK_REQUIRED, STALE_INVOCATION, StopCause,
         TASK_DURATION_FIELD, TASK_OUTPUT_LABEL, TASK_SETTLING, TRANSCRIPT_UNAVAILABLE, TRANSITION,
         TaskDelivery, TaskReporter, TaskStatus, Terminal, TranscriptSave, close_checkpoint_calls,
         deliverable, forget_checkpoint, ran_on,
@@ -4664,7 +4745,7 @@ mod tests {
         EventSender, GuidanceOrigin, History, QueueItemId, StoredSession, SubagentHistoryError,
         SubagentHistoryStore, SubagentTaskMode, SubagentTaskSpec, TaskProvenance, ToolOutput,
         agent::{
-            compact_with_session,
+            CANCEL_MARKER, SHUTDOWN_MARKER, compact_with_session,
             subagent::{BUILD_FROM_READ_ONLY, TaskIdentity},
             task_runner::{TaskOutcome, TaskRequest},
         },
@@ -7375,10 +7456,10 @@ mod tests {
             let failed = fixture.tasks.status(&fixture.task_id()).unwrap();
             let previous = fixture.tasks.record(&failed.invocation_id).unwrap();
             assert!(!previous.receipt_accepted);
-            assert!(fixture.tasks.can_resume_failed(&failed));
+            assert!(fixture.tasks.can_continue(&failed));
             let resumed = fixture
                 .tasks
-                .resume_failed(
+                .continue_settled(
                     &fixture.ctx,
                     &failed,
                     NEXT_CALL.into(),
@@ -7390,7 +7471,7 @@ mod tests {
             assert_ne!(resumed.invocation_id, failed.invocation_id);
             assert_eq!(resumed.call_id, NEXT_CALL);
             assert_eq!(resumed.root_call_id, NEXT_CALL);
-            assert!(!fixture.tasks.can_resume_failed(&failed));
+            assert!(!fixture.tasks.can_continue(&failed));
             let current = fixture.tasks.record(&resumed.invocation_id).unwrap();
             assert_eq!(
                 saved_transcript(&fixture, &current.invocation_id),
@@ -7410,7 +7491,7 @@ mod tests {
             assert_eq!(text.matches(SECOND_PROMPT).count(), 1);
             let retry = fixture
                 .tasks
-                .resume_failed(
+                .continue_settled(
                     &fixture.ctx,
                     &failed,
                     NEXT_CALL.into(),
@@ -7422,7 +7503,7 @@ mod tests {
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(
+                    .continue_settled(
                         &fixture.ctx,
                         &failed,
                         NEXT_CALL.into(),
@@ -7435,7 +7516,7 @@ mod tests {
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(
+                    .continue_settled(
                         &fixture.ctx,
                         &failed,
                         REWOUND_CALL.into(),
@@ -7459,7 +7540,7 @@ mod tests {
             fixture.tasks.finalize_messages(&delivered).await.unwrap();
             let retry = fixture
                 .tasks
-                .resume_failed(
+                .continue_settled(
                     &fixture.ctx,
                     &failed,
                     NEXT_CALL.into(),
@@ -7479,7 +7560,7 @@ mod tests {
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(
+                    .continue_settled(
                         &fixture.ctx,
                         &failed,
                         NEXT_CALL.into(),
@@ -7513,7 +7594,7 @@ mod tests {
             let original = fixture.tasks.record(&first.invocation_id).unwrap();
             let second = fixture
                 .tasks
-                .resume_failed(&fixture.ctx, &first, NEXT_CALL.into(), SECOND_PROMPT.into())
+                .continue_settled(&fixture.ctx, &first, NEXT_CALL.into(), SECOND_PROMPT.into())
                 .await
                 .unwrap();
             fixture.started.recv_async().await.unwrap();
@@ -7551,7 +7632,7 @@ mod tests {
             fixture.ctx.jobs = Some(fixture.tasks.main_scope());
             let resumed = fixture
                 .tasks
-                .resume_failed(
+                .continue_settled(
                     &fixture.ctx,
                     &expected,
                     REWOUND_CALL.into(),
@@ -7600,11 +7681,11 @@ mod tests {
             let fixture = Fixture::failed().await;
             let mut failed = fixture.tasks.status(&fixture.task_id()).unwrap();
             failed.state = state.into();
-            assert!(!fixture.tasks.can_resume_failed(&failed));
+            assert!(!fixture.tasks.can_continue(&failed));
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(
+                    .continue_settled(
                         &fixture.ctx,
                         &failed,
                         NEXT_CALL.into(),
@@ -7612,17 +7693,17 @@ mod tests {
                     )
                     .await
                     .unwrap_err(),
-                FAILED_TASK_REQUIRED
+                SETTLED_TASK_REQUIRED
             );
             failed.state = FAILED.into();
             failed.owner = JobOwner::Child {
                 invocation_id: INVOCATION.into(),
             };
-            assert!(!fixture.tasks.can_resume_failed(&failed));
+            assert!(!fixture.tasks.can_continue(&failed));
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(
+                    .continue_settled(
                         &fixture.ctx,
                         &failed,
                         NEXT_CALL.into(),
@@ -7630,15 +7711,15 @@ mod tests {
                     )
                     .await
                     .unwrap_err(),
-                FAILED_TASK_REQUIRED
+                SETTLED_TASK_REQUIRED
             );
             failed.owner = JobOwner::Main;
             failed.kind = JobKind::Shell;
-            assert!(!fixture.tasks.can_resume_failed(&failed));
+            assert!(!fixture.tasks.can_continue(&failed));
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(
+                    .continue_settled(
                         &fixture.ctx,
                         &failed,
                         NEXT_CALL.into(),
@@ -7646,7 +7727,7 @@ mod tests {
                     )
                     .await
                     .unwrap_err(),
-                FAILED_TASK_REQUIRED
+                SETTLED_TASK_REQUIRED
             );
             assert!(fixture.started.is_empty());
             fixture.tasks.shutdown().await.unwrap();
@@ -7661,11 +7742,11 @@ mod tests {
             fixture.launch().await;
             let mut expected = fixture.tasks.status(&fixture.task_id()).unwrap();
             expected.state = FAILED.into();
-            assert!(fixture.tasks.can_resume_failed(&expected));
+            assert!(fixture.tasks.can_continue(&expected));
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(
+                    .continue_settled(
                         &fixture.ctx,
                         &expected,
                         NEXT_CALL.into(),
@@ -7680,7 +7761,7 @@ mod tests {
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(
+                    .continue_settled(
                         &fixture.ctx,
                         &expected,
                         NEXT_CALL.into(),
@@ -7688,7 +7769,7 @@ mod tests {
                     )
                     .await
                     .unwrap_err(),
-                FAILED_TASK_REQUIRED
+                SETTLED_TASK_REQUIRED
             );
             fixture.tasks.shutdown().await.unwrap();
         });
@@ -7704,7 +7785,7 @@ mod tests {
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(&fixture.ctx, &stale, NEXT_CALL.into(), SECOND_PROMPT.into(),)
+                    .continue_settled(&fixture.ctx, &stale, NEXT_CALL.into(), SECOND_PROMPT.into(),)
                     .await
                     .unwrap_err(),
                 STALE_INVOCATION
@@ -7713,7 +7794,7 @@ mod tests {
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(
+                    .continue_settled(
                         &fixture.ctx,
                         &failed,
                         NEXT_CALL.into(),
@@ -7727,7 +7808,7 @@ mod tests {
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(&fixture.ctx, &failed, NEXT_CALL.into(), String::new(),)
+                    .continue_settled(&fixture.ctx, &failed, NEXT_CALL.into(), String::new(),)
                     .await
                     .unwrap_err(),
                 EMPTY_CONTINUATION
@@ -7736,7 +7817,7 @@ mod tests {
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(
+                    .continue_settled(
                         &fixture.ctx,
                         &failed,
                         NEXT_CALL.into(),
@@ -7753,7 +7834,7 @@ mod tests {
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(
+                    .continue_settled(
                         &fixture.ctx,
                         &failed,
                         NEXT_CALL.into(),
@@ -7771,11 +7852,11 @@ mod tests {
             assert_eq!(fixture.ctx.subagent_history.active_count(), 0);
             assert!(fixture.started.is_empty());
             fixture.tasks.stop().await.unwrap();
-            assert!(!fixture.tasks.can_resume_failed(&failed));
+            assert!(!fixture.tasks.can_continue(&failed));
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(
+                    .continue_settled(
                         &fixture.ctx,
                         &failed,
                         NEXT_CALL.into(),
@@ -7789,7 +7870,7 @@ mod tests {
             assert_eq!(
                 fixture
                     .tasks
-                    .resume_failed(
+                    .continue_settled(
                         &fixture.ctx,
                         &failed,
                         NEXT_CALL.into(),
@@ -7800,6 +7881,163 @@ mod tests {
                 STALE_INVOCATION
             );
             fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_cancelled_task_continues_once_its_stop_reopens_admission() {
+        smol::block_on(async {
+            let mut fixture = Fixture::new().await;
+            fixture.ctx.session_id = Some(fixture.session.id.into());
+            fixture.launch().await;
+            fixture.tasks.stop().await.unwrap();
+            let cancelled = fixture.tasks.status(&fixture.task_id()).unwrap();
+            assert_eq!(cancelled.state, CANCELLED);
+            assert!(fixture.tasks.can_continue(&cancelled));
+            assert_eq!(
+                fixture
+                    .tasks
+                    .continue_settled(
+                        &fixture.ctx,
+                        &cancelled,
+                        NEXT_CALL.into(),
+                        SECOND_PROMPT.into(),
+                    )
+                    .await
+                    .unwrap_err(),
+                CLOSED
+            );
+            fixture.tasks.rearm();
+            let resumed = fixture
+                .tasks
+                .continue_settled(
+                    &fixture.ctx,
+                    &cancelled,
+                    NEXT_CALL.into(),
+                    SECOND_PROMPT.into(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resumed.task_id, cancelled.task_id);
+            assert_ne!(resumed.invocation_id, cancelled.invocation_id);
+            let observed = fixture.started.recv_async().await.unwrap();
+            let text = serde_json::to_string(&observed).unwrap();
+            assert_eq!(text.matches(PROMPT).count(), 1);
+            assert_eq!(text.matches(SECOND_PROMPT).count(), 1);
+            assert!(!fixture.tasks.can_continue(&cancelled));
+            assert_eq!(
+                fixture
+                    .tasks
+                    .continue_settled(
+                        &fixture.ctx,
+                        &cancelled,
+                        REWOUND_CALL.into(),
+                        REWOUND_PROMPT.into(),
+                    )
+                    .await
+                    .unwrap_err(),
+                STALE_INVOCATION
+            );
+            fixture.responses.send(final_response()).unwrap();
+            fixture.settled().await;
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_cancelled_task_is_not_continued_once_a_shutdown_begins() {
+        smol::block_on(async {
+            let mut fixture = Fixture::new().await;
+            fixture.ctx.session_id = Some(fixture.session.id.into());
+            fixture.launch().await;
+            fixture.tasks.stop().await.unwrap();
+            let cancelled = fixture.tasks.status(&fixture.task_id()).unwrap();
+            fixture.tasks.shutdown().await.unwrap();
+            fixture.tasks.rearm();
+            assert!(!fixture.tasks.can_continue(&cancelled));
+            assert_eq!(
+                fixture
+                    .tasks
+                    .continue_settled(
+                        &fixture.ctx,
+                        &cancelled,
+                        NEXT_CALL.into(),
+                        SECOND_PROMPT.into(),
+                    )
+                    .await
+                    .unwrap_err(),
+                CLOSED
+            );
+            assert!(fixture.started.is_empty());
+        });
+    }
+
+    #[test_case(true, SHUTDOWN_MARKER; "a_shutdown_saves_the_shutdown_marker")]
+    #[test_case(false, CANCEL_MARKER; "a_stop_saves_the_cancel_marker")]
+    fn a_cut_off_task_saves_the_marker_of_its_cause(shutdown: bool, marker: &str) {
+        smol::block_on(async {
+            let mut fixture = Fixture::new().await;
+            fixture.ctx.session_id = Some(fixture.session.id.into());
+            fixture.launch().await;
+            let invocation = fixture
+                .tasks
+                .status(&fixture.task_id())
+                .unwrap()
+                .invocation_id;
+            if shutdown {
+                fixture.tasks.shutdown().await.unwrap();
+            } else {
+                fixture.tasks.stop().await.unwrap();
+            }
+            let transcript =
+                serde_json::from_value::<Vec<Message>>(saved_transcript(&fixture, &invocation))
+                    .unwrap();
+            assert_eq!(
+                transcript.last().and_then(Message::first_text_content),
+                Some(marker)
+            );
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_stop_tells_the_main_chat_once_which_agent_tasks_it_cancelled() {
+        smol::block_on(async {
+            let mut fixture = Fixture::new().await;
+            fixture.ctx.session_id = Some(fixture.session.id.into());
+            fixture.launch().await;
+            let mut foreground = request(SECOND_TASK);
+            foreground.label = SECOND_TASK.into();
+            let (ran, stopped) = future::zip(
+                fixture.tasks.execute(&fixture.ctx, foreground, false),
+                async {
+                    fixture.started.recv_async().await.unwrap();
+                    fixture.tasks.stop().await
+                },
+            )
+            .await;
+            stopped.unwrap();
+            drop(ran);
+            assert!(fixture.tasks.claim_messages().unwrap().is_empty());
+            fixture.tasks.rearm();
+            let claimed = fixture.tasks.claim_messages().unwrap();
+            assert_eq!(claimed.len(), 1);
+            let note = claimed[0].first_text_content().unwrap();
+            assert!(note.contains(TASK_ID), "{note}");
+            assert!(note.contains(SECOND_TASK_ID), "{note}");
+            assert!(fixture.tasks.claim_messages().unwrap().is_empty());
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_shutdown_leaves_no_stopped_tasks_to_tell() {
+        smol::block_on(async {
+            let mut fixture = Fixture::new().await;
+            fixture.ctx.session_id = Some(fixture.session.id.into());
+            fixture.launch().await;
+            fixture.tasks.shutdown().await.unwrap();
+            assert!(fixture.tasks.lock().stopped.is_empty());
         });
     }
 
@@ -7819,7 +8057,7 @@ mod tests {
             let expected = failed.clone();
             let caller = smol::spawn(async move {
                 tasks
-                    .resume_failed(&ctx, &expected, NEXT_CALL.into(), SECOND_PROMPT.into())
+                    .continue_settled(&ctx, &expected, NEXT_CALL.into(), SECOND_PROMPT.into())
                     .await
             });
             committed_rx.recv_async().await.unwrap();
@@ -7853,7 +8091,7 @@ mod tests {
                 fixture.started.recv_async().await.unwrap();
                 let retry = fixture
                     .tasks
-                    .resume_failed(
+                    .continue_settled(
                         &fixture.ctx,
                         &failed,
                         NEXT_CALL.into(),
