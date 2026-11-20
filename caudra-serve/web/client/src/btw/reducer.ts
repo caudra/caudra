@@ -169,10 +169,15 @@ export function reduceBtw(thread: BtwThread, action: BtwAction): BtwThread {
       }))
     case "update": {
       const notice = action.update
-      if (notice.type !== "session") return thread
+      let event: ChatEvent
+      switch (notice.type) {
+        case "session": event = { type: "update", update: notice.update }; break
+        case "event": event = { type: "structured", notification: notice.notification }; break
+        default: return thread
+      }
       return withAside(thread, notice, (exchange) => ({
         ...exchange,
-        answer: reduce(exchange.answer, [{ type: "update", update: notice.update }])
+        answer: reduce(exchange.answer, [event])
       }))
     }
     case "ended":

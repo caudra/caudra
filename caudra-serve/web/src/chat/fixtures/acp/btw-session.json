@@ -81,6 +81,57 @@
       "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
       "label": "Firefox on macOS"
     },
+    "type": "event",
+    "notification": {
+      "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
+      "runId": 17,
+      "eventId": "aside-event",
+      "event": {
+        "type": "shellOutput",
+        "toolCallId": "toolu_01",
+        "tail": "const MAX_BACKOFF: Duration = Duration::from_secs(30);\n",
+        "bytes": 55
+      }
+    }
+  },
+  {
+    "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
+    "asideId": "17",
+    "runId": 17,
+    "threadId": 3,
+    "controller": {
+      "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
+      "label": "Firefox on macOS"
+    },
+    "type": "session",
+    "update": {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "toolu_01",
+      "content": [
+        {
+          "type": "content",
+          "content": {
+            "type": "text",
+            "text": "```\nconst MAX_BACKOFF: Duration = Duration::from_secs(30);\n\n```"
+          }
+        }
+      ],
+      "_meta": {
+        "caudra": {
+          "toolName": "file_read"
+        }
+      }
+    }
+  },
+  {
+    "sessionId": "ses_0vkjvr2phecyyz4a0pmkzqbyq8",
+    "asideId": "17",
+    "runId": 17,
+    "threadId": 3,
+    "controller": {
+      "id": "ctl_01j3st3cp3fn78z6gb3gpkwktg",
+      "label": "Firefox on macOS"
+    },
     "type": "session",
     "update": {
       "sessionUpdate": "tool_call_update",

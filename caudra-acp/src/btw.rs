@@ -52,8 +52,8 @@ pub(crate) const CATCH_UP_FOCUS_TOO_LARGE: &str = "the catch-up's focus is over 
 pub(crate) const CATCH_UP_ABOUT_A_FORM: &str = "a catch-up cannot be about a question form";
 const MAX_QUESTION_BYTES: usize = 64 * 1024;
 /// The `type` of a `_caudra/btw/update` that carries one of the run's `session/update`s.
-#[cfg(test)]
-pub(crate) const SESSION_STEP: &str = "session";
+const SESSION_STEP: &str = "session";
+const EVENT_STEP: &str = "event";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,14 +258,6 @@ pub(crate) fn published(sid: &SessionId, event: &AsideEvent) -> (&'static str, V
     (method, params)
 }
 
-/// A step of a side question's answer as the session's own turn tells it: one of its
-/// `session/update`s, `_meta.caudra` included.
-#[derive(Serialize)]
-#[serde(tag = "type", rename = "session")]
-struct SessionStep<'a> {
-    update: &'a SessionUpdate,
-}
-
 /// What the pump lends a side question's run for one of its steps.
 pub(crate) struct AsideProjection<'a> {
     pub(crate) sid: &'a SessionId,
@@ -333,6 +325,19 @@ impl AsideStream {
                     .1
             }
         };
+        let notification = match &*event {
+            AgentEvent::BatchProgress(_)
+            | AgentEvent::CodeProgress(_)
+            | AgentEvent::Decision(_)
+            | AgentEvent::DecisionPending(_)
+            | AgentEvent::DecisionSettled(_)
+            | AgentEvent::ToolAnnotation { .. }
+            | AgentEvent::ToolOutput { .. } => {
+                run.cards
+                    .event_notice(&event, projection.outbound, projection.sid, Some(aside_id))
+            }
+            _ => None,
+        };
         let updates = run.updates(projection, &event);
         let origin = Origin {
             run_id: aside_id,
@@ -342,13 +347,20 @@ impl AsideStream {
             clarifying,
         };
         let aside = aside_id.to_string();
-        updates
-            .iter()
-            .map(|update| {
-                let mut params = notice(projection.sid, &aside, &origin);
-                extend(&mut params, &SessionStep { update });
-                params
-            })
+        let step = |kind: &str, field: &str, value| {
+            let mut params = notice(projection.sid, &aside, &origin);
+            params["type"] = kind.into();
+            params[field] = value;
+            params
+        };
+        notification
+            .into_iter()
+            .map(|event| step(EVENT_STEP, "notification", event))
+            .chain(
+                updates
+                    .iter()
+                    .map(|update| step(SESSION_STEP, "update", json!(update))),
+            )
             .collect()
     }
 }
@@ -367,7 +379,7 @@ impl AsideRun {
     fn updates(&mut self, projection: &AsideProjection, event: &AgentEvent) -> Vec<SessionUpdate> {
         let fields = self
             .cards
-            .call_fields(event, projection.registry, projection.outbound);
+            .fields(event, projection.registry, projection.outbound);
         match event {
             AgentEvent::MessageStarted {
                 id,
@@ -525,18 +537,21 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use caudra_agent::agent::aside::{AsideDelta, AsideEnd, AsideOutcome, AsideToolStatus};
+    use caudra_agent::code::output::CodeProgressEvent;
+    use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome};
     use caudra_agent::session::SessionEvents;
     use caudra_agent::session::control::UnsupportedControl;
     use caudra_agent::tools::ToolEffect;
     use caudra_agent::types::{HOST_EVENT_RUN_ID, ToolAccounting, ToolDoneEvent, ToolStartEvent};
-    use caudra_agent::{Envelope, ToolOutput};
+    use caudra_agent::{BatchProgressEvent, Envelope, ToolOutput};
+    use caudra_config::decisions::FeatureMode;
     use flume::Receiver;
     use test_case::test_case;
 
     use super::*;
     use crate::outbound::Frame;
     use crate::session::EventPump;
-    use crate::structured::OutputRequest;
+    use crate::structured::{OutputRequest, Stream};
     use crate::test_support::{
         CUSTOM_ARGS, CUSTOM_COMMAND_NAME, CUSTOM_RENDERED, FIXTURE_MESSAGE_ID, PROMPT_ID,
         THOUGHT_CHUNK, TestServer, chat_fixture, custom_command, no_server, settled,
@@ -880,30 +895,79 @@ mod tests {
         }))
     }
 
-    /// A short answer: a thought, a `file_read` of `read`, printed live when `live`, and the
-    /// reply in a message of its own.
-    fn answer(read: &str, live: bool) -> Vec<AgentEvent> {
-        let printed = live.then(|| AgentEvent::ToolOutput {
-            id: TOOL_CALL_ID.into(),
-            content: READ.into(),
-        });
-        [
+    /// A thought, a `file_read` with live output, and the reply in a message of its own.
+    fn answer(read: &str) -> Vec<AgentEvent> {
+        vec![
             message(FIXTURE_MESSAGE_ID),
             AgentEvent::ThinkingDelta {
                 text: THOUGHT.into(),
             },
             read_start(),
-        ]
-        .into_iter()
-        .chain(printed)
-        .chain([
+            AgentEvent::ToolOutput {
+                id: TOOL_CALL_ID.into(),
+                content: READ.into(),
+            },
             read_done(read),
             message(REPLY_MESSAGE_ID),
             AgentEvent::TextDelta {
                 text: ANSWER.into(),
             },
-        ])
-        .collect()
+        ]
+    }
+
+    #[test_case(AgentEvent::BatchProgress(Box::new(BatchProgressEvent {
+        id: TOOL_CALL_ID.into(), index: 0, entry: serde_json::from_value(json!({
+            "tool": TOOL, "summary": SUMMARY, "effect": "read_only", "status": "Running"
+        })).unwrap(),
+    })); "batch_progress")]
+    #[test_case(AgentEvent::CodeProgress(Box::new(CodeProgressEvent {
+        id: TOOL_CALL_ID.into(), index: 0, call: serde_json::from_value(json!({
+            "server": "files", "tool": TOOL, "input": {}, "status": "running"
+        })).unwrap(),
+    })); "code_progress")]
+    #[test_case(AgentEvent::from(DecisionNote::new(
+        DecisionFeature::ShellEffect, FeatureMode::Enforce, NoteOutcome::Acted,
+        SUMMARY, Vec::new(), NoteAnchor::Tool(TOOL_CALL_ID.into()),
+    )); "tool_decision")]
+    #[test_case(AgentEvent::ToolOutput { id: TOOL_CALL_ID.into(), content: READ.into() }; "tool_output")]
+    #[test_case(AgentEvent::ToolAnnotation { id: TOOL_CALL_ID.into(), annotation: SUMMARY.into() }; "tool_annotation")]
+    fn an_aside_wraps_the_main_tool_notice_without_publishing_it_to_chat(event: AgentEvent) {
+        let (outbound, frames) = Outbound::channel();
+        outbound.structured(true);
+        let projection = AsideProjection {
+            sid: &SessionId::new(SID),
+            registry: &ToolRegistry::default(),
+            cwd: Path::new(FIXTURE_CWD),
+            home: None,
+            outbound: &outbound,
+        };
+        Stream::new(projection.cwd).observe(
+            &event,
+            projection.registry,
+            &outbound,
+            projection.sid,
+            Some(RUN_ID),
+        );
+        let main = frames.try_recv().unwrap().message();
+        assert_eq!(main["method"], structured::EVENT_METHOD);
+        let has_session_update = matches!(event, AgentEvent::ToolOutput { .. });
+        AsideStream::default().observe(&projection, aside_step(event));
+        let side = frames.try_recv().unwrap().message();
+        assert_eq!(side["method"], BTW_UPDATE);
+        let params = &side["params"];
+        assert_eq!(params["asideId"], RUN_ID.to_string());
+        assert_eq!(params["type"], EVENT_STEP);
+        let notice = &params["notification"];
+        assert!(notice["eventId"].is_string());
+        assert_eq!(notice["sessionId"], SID);
+        assert_eq!(notice["runId"], RUN_ID);
+        assert_eq!(notice["event"], main["params"]["event"]);
+        if has_session_update {
+            let update = frames.try_recv().unwrap().message();
+            assert_eq!(update["method"], BTW_UPDATE);
+            assert_eq!(update["params"]["type"], SESSION_STEP);
+        }
+        assert!(frames.is_empty());
     }
 
     /// Every frame `frames` reads up to the end of the side question.
@@ -951,7 +1015,7 @@ mod tests {
             publisher
                 .send(shared(started, Some(asker())).envelope())
                 .unwrap();
-            for event in answer(&read, true) {
+            for event in answer(&read) {
                 publisher.send(aside_envelope(aside_step(event))).unwrap();
             }
             publisher
@@ -1136,9 +1200,15 @@ mod tests {
         };
         let mut stream = AsideStream::default();
         stream.heard(&asked, projection.cwd);
-        let steps: Vec<Value> = answer(READ, false)
+        let steps: Vec<Value> = answer(READ)
             .into_iter()
             .flat_map(|event| stream.updates(&projection, aside_step(event)))
+            .map(|mut step| {
+                if let Some(id) = step.pointer_mut("/notification/eventId") {
+                    *id = "aside-event".into();
+                }
+                step
+            })
             .collect();
 
         chat_fixture("btw-ask", &json!(ask(QUESTION, None, None)));

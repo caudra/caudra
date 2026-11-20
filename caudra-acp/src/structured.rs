@@ -853,15 +853,17 @@ impl Stream {
         self.fields(event, registry, outbound)
     }
 
-    /// What [`Self::observe`] reads of `event` for its call's update, sending no notice: a
-    /// side question's events never reach the session's chat.
-    pub(crate) fn call_fields(
-        &mut self,
+    pub(crate) fn event_notice(
+        &self,
         event: &AgentEvent,
-        registry: &ToolRegistry,
         outbound: &Outbound,
-    ) -> Value {
-        self.fields(event, registry, outbound)
+        session: &SessionId,
+        run: Option<u64>,
+    ) -> Option<Value> {
+        let notice = self::event(event)?;
+        let id = CallId::generate().to_string();
+        let notice = self.payload(&id, &notice, outbound);
+        Some(json!({ "sessionId": session, "runId": run, "eventId": id, "event": notice }))
     }
 
     fn notices(
@@ -883,13 +885,8 @@ impl Stream {
                 false,
             );
         }
-        if let Some(notice) = self::event(event) {
-            let id = CallId::generate().to_string();
-            let notice = self.payload(&id, &notice, outbound);
-            send(
-                json!({ "sessionId": session, "runId": run, "eventId": id, "event": notice }),
-                run_scoped(event),
-            );
+        if let Some(params) = self.event_notice(event, outbound, session, run) {
+            send(params, run_scoped(event));
         }
         if subagent.is_none()
             && let Some(notice) = self.notices.observe(event)
@@ -902,7 +899,7 @@ impl Stream {
         }
     }
 
-    fn fields(
+    pub(crate) fn fields(
         &mut self,
         event: &AgentEvent,
         registry: &ToolRegistry,
