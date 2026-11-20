@@ -18,9 +18,9 @@ appId: ${APP_ID}
     visible:
       id: tool-clock-running
       childOf:
-        id: tool-row
+        id: fold
         containsDescendants:
-          - "Conversation of ${CHILD_B_LABEL}"
+          - "Delegating ${CHILD_B_LABEL}"
     timeout: 10000
 - tapOn: "Conversation of ${CHILD_B_LABEL}"
 - extendedWaitUntil:
