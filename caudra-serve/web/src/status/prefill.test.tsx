@@ -17,7 +17,7 @@ import { LIST_FEATURE } from "@/orchestration/model"
 import { appRouter } from "#web/router"
 import { AWAITING_APPROVAL } from "@/status/activity"
 import * as prefillModule from "#web/status/prefill"
-import { prefillText } from "#web/status/prefill-words"
+import { prefillText } from "@/status/prefill-words"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
 
 const SESSION = "s1"

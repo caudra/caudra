@@ -4,11 +4,15 @@ import { KeyboardAvoidingView } from "react-native-keyboard-controller"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { useShallow } from "zustand/react/shallow"
 
+import { backgroundAnswerText, offersBackground } from "@/chat/children/background"
 import { earlierThan } from "@/chat/children/reconcile"
 import { listedChild } from "@/chat/children/session"
 import { childAsking, childEnding, childStanding } from "@/chat/children/standing"
 import {
   BACK_TO_MAIN,
+  BACKGROUND_CHILD,
+  BACKGROUND_FAILED,
+  BACKGROUNDING_CHILD,
   GUIDANCE_QUEUED,
   LOAD_EARLIER,
   LOADING_EARLIER,
@@ -45,6 +49,7 @@ import {
 } from "@/orchestration/model"
 import { controlsOf, returnedOf, sessionFeatures, shownTaskQueue, StoreContext, taskWaiting, useApp, type AppState } from "@/store"
 import { Buttons, ErrorText, SheetButton } from "~/asks/controls"
+import { ChildFacts, ChildStrip } from "~/chat/child-details"
 import { CallList, MessageList } from "~/chat/message-list"
 import { RowScopeContext, type RowScope } from "~/chat/sheets"
 import { IconButton } from "~/ui/icon-button"
@@ -89,13 +94,14 @@ function UnreadGuidance({ sessionId, subagentId }: { sessionId: string; subagent
 function ChildGuide({ sessionId, subagent, ready, waiting }: { sessionId: string; subagent: Subagent; ready: boolean; waiting: number }) {
   const store = useContext(StoreContext)!
   const supported = useApp((state) => sessionFeatures(state, sessionId).includes(GUIDE_FEATURE))
+  const canBackground = useApp((state) => offersBackground(state, sessionId, subagent.id))
   const returned = useApp((state) => returnedOf(state, sessionId, subagent.id))
   const ended = useApp((state) => controlsOf(state, sessionId).endedTasks[subagent.id] === true)
   const [text, setText] = useState("")
   const [restored, setRestored] = useState(false)
   const [guide, dispatch] = useReducer(guideTransition, { kind: "editing" })
   const [delivery, setDelivery] = useState<Delivery | null>(null)
-  const [stopError, setStopError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
   const submitting = useRef(false)
   const stopping = subagent.stopping === true
   const target: GuideTarget = { task_id: subagent.id, kind: "agent", state: stopping ? "cancelling" : "running" }
@@ -136,8 +142,18 @@ function ChildGuide({ sessionId, subagent, ready, waiting }: { sessionId: string
   }
 
   function stop() {
-    setStopError(null)
-    store.getState().stopChild(sessionId, subagent.id, "subagent").catch((failure: unknown) => setStopError(errorMessage(failure)))
+    setActionError(null)
+    store.getState().stopChild(sessionId, subagent.id, "subagent").catch((failure: unknown) => setActionError(errorMessage(failure)))
+  }
+
+  async function background() {
+    setActionError(null)
+    try {
+      const answer = await store.getState().backgroundChild(sessionId, subagent.id)
+      if (answer !== null) setActionError(backgroundAnswerText(answer))
+    } catch (failure) {
+      setActionError(failure instanceof Error ? failure.message : BACKGROUND_FAILED)
+    }
   }
 
   return (
@@ -173,12 +189,13 @@ function ChildGuide({ sessionId, subagent, ready, waiting }: { sessionId: string
         <Buttons>
           <SheetButton testID="guide-send" tone="primary" icon={icons.guide} label={busy ? SENDING_GUIDANCE : SEND_GUIDANCE} disabled={unavailable || busy || !text.trim()} onPress={() => submit(false)} />
           <SheetButton testID="guide-replace" label={REPLACE} disabled={unavailable || busy || !text.trim()} onPress={() => submit(true)} />
+          {canBackground && <SheetButton label={subagent.backgrounding ? BACKGROUNDING_CHILD : BACKGROUND_CHILD} disabled={subagent.backgrounding} onPress={() => void background()} />}
           <SheetButton testID="child-stop" icon={icons.stop} label={stopping ? STOPPING_CHILD : STOP_CHILD} disabled={!ready || stopping} onPress={stop} />
         </Buttons>
       )}
       {restored && <Text accessibilityLiveRegion="polite" testID="guidance-returned" className="text-sm text-foreground">{GUIDANCE_RETURNED_TEXT}</Text>}
       {guide.kind === "editing" && <ErrorText text={guide.error} />}
-      <ErrorText text={stopError} />
+      <ErrorText text={actionError} />
       {guide.kind === "sent" && (
         <Text testID="guide-status" accessibilityLiveRegion="polite" className="text-sm text-foreground">
           {guide.guidance === "queued" ? DELIVERY_TEXT[delivery ?? "sent"] : REPLACEMENT_ACCEPTED}
@@ -253,6 +270,7 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
             <View className="min-w-0 flex-1">
               <Text accessibilityRole="header" numberOfLines={1} className="text-base font-semibold text-foreground">{label}</Text>
               <Text testID="child-state" className={`text-xs ${standing.tone === "failed" ? "text-destructive" : "text-muted-foreground"}`}>{standing.word}</Text>
+              {subagent && <ChildFacts sessionId={sessionId} subagent={subagent} />}
             </View>
           </View>
           {earlier !== null && (
@@ -279,6 +297,7 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
             </View>
           )}
           <UnreadGuidance sessionId={sessionId} subagentId={subagentId} />
+          <ChildStrip key={subagentId} sessionId={sessionId} subagentId={subagentId} label={label} working={working} />
           {subagent && working && <ChildGuide sessionId={sessionId} subagent={subagent} ready={ready} waiting={waiting.length} />}
         </View>
       </KeyboardAvoidingView>

@@ -9,15 +9,15 @@ import { activityOf } from "@/status/activity"
 const TICK_MS = 1000
 const CLOCK_SEPARATOR = "· "
 
-function Elapsed({ since }: { since: number }) {
+export function Elapsed({ since, prefix, testID }: { since: number; prefix?: string; testID: string }) {
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), TICK_MS)
     return () => clearInterval(timer)
   }, [])
   return (
-    <Text testID="activity-clock" className="text-xs text-muted-foreground">
-      {CLOCK_SEPARATOR}
+    <Text testID={testID} className="text-xs text-muted-foreground">
+      {prefix}
       {formatElapsed(Math.max(0, now - since))}
     </Text>
   )
@@ -37,7 +37,7 @@ export function ActivityLine({ session }: { session: ChatSession }) {
       <Text testID="activity-text" numberOfLines={1} className="min-w-0 shrink text-xs text-muted-foreground">
         {activity.text}
       </Text>
-      {startedAt !== null && <Elapsed since={startedAt} />}
+      {startedAt !== null && <Elapsed since={startedAt} prefix={CLOCK_SEPARATOR} testID="activity-clock" />}
     </View>
   )
 }

@@ -13,18 +13,19 @@ type IconButtonProps = Pick<IconProps, "icon" | "size" | "testID"> & {
   hint?: string
   onPress: () => void
   disabled?: boolean
+  selected?: boolean
   chipLabel?: string
   chevron?: boolean
 }
 
-export function IconButton({ icon, size, label, hint, onPress, disabled = false, chipLabel, chevron, testID }: IconButtonProps) {
+export function IconButton({ icon, size, label, hint, onPress, disabled = false, selected, chipLabel, chevron, testID }: IconButtonProps) {
   return (
     <Pressable
       testID={testID}
       accessibilityRole="button"
       accessibilityLabel={label}
       accessibilityHint={hint}
-      accessibilityState={{ disabled }}
+      accessibilityState={{ disabled, selected }}
       disabled={disabled}
       onPress={onPress}
       className={`${BUTTON} ${chipLabel ? CHIP : ""} ${disabled ? "opacity-50" : "active:bg-accent"}`}
