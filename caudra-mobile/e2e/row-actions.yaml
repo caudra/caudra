@@ -6,15 +6,27 @@ appId: ${APP_ID}
 - extendedWaitUntil:
     notVisible: "Copied"
     timeout: 10000
-# The notice is a short toast: waiting for the screen to settle can outlast it.
-- tapOn:
-    id: copy-response
-    below: ${CHAT_REPLY}
-    retryTapIfNoChange: false
-    waitToSettleTimeoutMs: 500
-- extendedWaitUntil:
-    visible: "Copied"
-    timeout: 10000
+# The notice is a short toast that a loaded host can miss even without waiting for the screen to settle, so a missed
+# notice copies again, once the clipboard preview of the try before closed.
+- retry:
+    maxRetries: 2
+    commands:
+      - runFlow:
+          when:
+            visible:
+              text: ${CHAT_REPLY}
+              index: 1
+          commands:
+            - tapOn:
+                point: "50%,30%"
+      - tapOn:
+          id: copy-response
+          below: ${CHAT_REPLY}
+          retryTapIfNoChange: false
+          waitToSettleTimeoutMs: 500
+      - extendedWaitUntil:
+          visible: "Copied"
+          timeout: 5000
 # Android's clipboard preview, which shows the copied reply, takes the next gesture to close itself. A tap on the chat's
 # empty top closes it first.
 - runFlow:
