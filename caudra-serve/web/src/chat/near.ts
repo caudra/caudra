@@ -37,19 +37,24 @@ export function useFoldOutOfSight<T extends Element = HTMLElement>(folded: boole
   return { ref, folded: folded && !held }
 }
 
-/** Whether the element `ref` holds is within `NEAR_MARGIN` of the part of its scroller in view. */
-export function useNear<T extends Element = HTMLDivElement>() {
-  const root = useContext(NearRoot)
+/** Whether the element `ref` holds is within `margin` of the part of its scroller in view. */
+export function useNear<T extends Element = HTMLDivElement>(margin = NEAR_MARGIN) {
   const [element, ref] = useState<T | null>(null)
+  return { ref, element, near: useNearOf(element, margin) }
+}
+
+/** Whether `element` is within `margin` of the part of its scroller in view. */
+export function useNearOf(element: Element | null, margin = NEAR_MARGIN): boolean {
+  const root = useContext(NearRoot)
   const [near, setNear] = useState(false)
   useEffect(() => {
     if (!element) return
     const observer = new IntersectionObserver(([entry]) => setNear(entry.isIntersecting), {
       root: root ?? scrollerOf(element),
-      rootMargin: NEAR_MARGIN
+      rootMargin: margin
     })
     observer.observe(element)
     return () => observer.disconnect()
-  }, [element, root])
-  return { ref, near }
+  }, [element, root, margin])
+  return near
 }

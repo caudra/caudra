@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type
 import { createPortal } from "react-dom"
 import { ChevronDownIcon, ChevronUpIcon, InfoIcon, LoaderCircleIcon, SearchIcon } from "lucide-react"
 import { Compartment, EditorState, Text } from "@codemirror/state"
-import { EditorView, drawSelection, keymap, lineNumbers } from "@codemirror/view"
+import { EditorView, ViewPlugin, drawSelection, keymap, lineNumbers } from "@codemirror/view"
 import { syntaxHighlighting, type LanguageSupport } from "@codemirror/language"
 import { getNonce } from "get-nonce"
 
@@ -10,7 +10,7 @@ import { Button } from "#web/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
 import { cn } from "#web/lib/utils"
 import { editing, reading } from "#web/workbench/editing"
-import { language } from "#web/workbench/language"
+import { language, loadedLanguage } from "#web/workbench/language"
 import { MinimapButton } from "#web/workbench/minimap-button"
 import { minimapHighlight } from "#web/workbench/minimap-frame"
 import { useMinimap } from "#web/workbench/minimap-setting"
@@ -27,6 +27,7 @@ import { deletedFind, deletedFindRows, findMarks, setFindMarks } from "./find-hi
 import { diffHighlight, diffLanguage } from "./highlight"
 import { HUNK_KEYS, hunkAt } from "./hunk"
 import { DiffMinimap, minimapFeed, type OldDoc } from "./minimap"
+import { LINE_HEIGHT } from "./sizes"
 import { DELETED_OCCURRENCE, deletedOccurrences } from "./occurrences"
 import { EVEN_SHARE, keepSidesShare, sidesShare, WHOLE } from "./split-setting"
 import { diffModel, engineNote, fallbackStructure, fileLine, lineCount, splitAlignment, splitLayout, unifiedLayout, withoutFinalBreak, type Alignment, type DiffStructure, type Excerpt, type HunkRef, type MoveLink, type Side, type SideLayout } from "./model"
@@ -65,6 +66,8 @@ export type DiffViewProps = {
   split?: boolean
   /** As tall as its rows rather than scrolling on its own. */
   fit?: boolean
+  /** The height, as CSS, a fit diff holds until CodeMirror has measured its line height. */
+  reserve?: string
   /** Without the bar of stats and change navigation. */
   compact?: boolean
   /** Makes the new side editable. */
@@ -88,6 +91,13 @@ const numbered = (side: Side, excerpt: () => Excerpt | undefined) =>
 const shownText = (text: string, editable: boolean) => editable ? text : withoutFinalBreak(text)
 
 const darkClass = () => document.documentElement.classList.contains("dark")
+/** Calls `measured` once the editor knows its line height. Until then, which can be long after
+ * it reports itself in view and measured, it sizes every line it has not drawn by a guess. */
+const linesMeasured = (measured: () => void) => ViewPlugin.define(view => {
+  const guess = view.defaultLineHeight
+  return { update: update => { if (update.view.defaultLineHeight !== guess) measured() } }
+})
+
 function subscribeTheme(listener: () => void) {
   const observer = new MutationObserver(listener)
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
@@ -96,7 +106,7 @@ function subscribeTheme(listener: () => void) {
 
 const theme = EditorView.theme({
   "&": { backgroundColor: "var(--background)", color: "var(--foreground)" },
-  ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: "1.6" },
+  ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: String(LINE_HEIGHT) },
   ".cm-content": { caretColor: "var(--foreground)", color: "var(--dv-text)" },
   ".cm-gutters": { backgroundColor: "var(--background)", color: "var(--dv-number)", border: "none", borderRight: "2px solid var(--background)" },
   ".cm-cursor, .cm-cursor-secondary": { borderLeftColor: "var(--foreground)" },
@@ -153,11 +163,14 @@ export default function DiffView(props: DiffViewProps) {
   const [expanded, setExpanded] = useState(NO_FOLDS)
   const find = useDiffFind(withoutFinalBreak(old), shownText(next, editable), model, mode)
   const revealed = useRef<number | null>(null)
-  const [support, setSupport] = useState<LanguageSupport | null>(null)
+  const [syntax, setSyntax] = useState<{ path: string; support: LanguageSupport | null } | null>(null)
+  const loaded = syntax?.path === path ? syntax.support : loadedLanguage(path)
+  const support = loaded ? diffLanguage(loaded) : null
   const dark = useSyncExternalStore(subscribeTheme, darkClass)
   const highlighter = diffHighlight(dark)
   const [slots, setSlots] = useState<ReadonlyMap<number, HTMLElement>>(new Map())
   const [change, setChange] = useState(-1)
+  const [sized, setSized] = useState(false)
   const [wrap] = useWordWrap()
   const [showMinimap] = useMinimap()
   const minimapShown = showMinimap && !fit
@@ -188,7 +201,7 @@ export default function DiffView(props: DiffViewProps) {
   }
   const anchor = useRef<ScrollAnchor>(null!)
   anchor.current ??= new ScrollAnchor(() => views.current, () => shown.current.alignment)
-  const handlers = useRef<Handlers & { go: typeof go; hunkKey: typeof hunkKey; minimap: () => void }>(null!)
+  const handlers = useRef<Handlers & { go: typeof go; hunkKey: typeof hunkKey; minimap: () => void; sized: () => void }>(null!)
   handlers.current ??= {
     expand: key => setExpanded(current => new Set(current).add(key)),
     reveal: target => reveal(target),
@@ -202,6 +215,7 @@ export default function DiffView(props: DiffViewProps) {
     go: step => go(step),
     hunkKey: (action, view) => hunkKey(action, view),
     minimap: () => map.current?.changed(),
+    sized: () => setSized(true),
     lineSlot: key => lineSlots.current.get(key)!,
     lineGap: key => {
       const gap = document.createElement("div")
@@ -229,9 +243,9 @@ export default function DiffView(props: DiffViewProps) {
   }, [placement])
 
   useEffect(() => {
-    setSupport(null)
+    if (loadedLanguage(path) !== undefined) return
     let disposed = false
-    void language(path).then(loaded => { if (!disposed) setSupport(loaded && diffLanguage(loaded)) })
+    void language(path).then(loaded => { if (!disposed) setSyntax({ path, support: loaded }) })
     return () => { disposed = true }
   }, [path])
 
@@ -244,6 +258,7 @@ export default function DiffView(props: DiffViewProps) {
       ]),
       hunkKeySlot.of([]), wrapSlot.of(wordWrap(wrap)), spacers, anchor.current.extension,
       lineActionSlot.of([]), minimapFeed(() => handlers.current.minimap()),
+      linesMeasured(() => handlers.current.sized()),
     ]
     const created = {
       old: mode === "split" && oldHost.current ? new EditorView({ parent: oldHost.current, state: EditorState.create({
@@ -384,7 +399,7 @@ export default function DiffView(props: DiffViewProps) {
       </ResizablePanelGroup>
       : <div ref={newHost} className="dv-side" />}
   </div>
-  return <div role="region" aria-label={`Diff for ${path}`} data-layout={mode} onKeyDownCapture={compact ? undefined : find.keyDown} className={cn("dv flex min-w-0 flex-col", !fit && "min-h-0 flex-1")}>
+  return <div role="region" aria-label={`Diff for ${path}`} data-layout={mode} onKeyDownCapture={compact ? undefined : find.keyDown} className={cn("dv flex min-w-0 flex-col", !fit && "min-h-0 flex-1")} style={sized ? undefined : { minHeight: props.reserve }}>
     {!compact && <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b px-2 text-xs text-muted-foreground">
       {structure.badge && <span className="rounded border px-1.5 py-0.5">{structure.badge}</span>}
       <span className="font-mono"><span className="dv-stat-added">+{structure.stat.added}</span> <span className="dv-stat-removed">-{structure.stat.removed}</span></span>
