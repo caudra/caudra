@@ -365,7 +365,7 @@ async function staysDismissed(how: string) {
   await killApp()
   const since = await deviceTime()
   await release()
-  await until(`the card dismissed by ${how} to refuse its next push`, async () => (await run(ADB, ["-s", SERIAL, "logcat", "-d", "-T", `'${since}'`, "-s", "CaudraLive:I"])).includes(DISMISSED))
+  await until(`the card dismissed by ${how} to refuse its next push`, async () => (await run(ADB, ["-s", SERIAL, "logcat", "-d", "-T", since, "-s", "CaudraLive:I"])).includes(DISMISSED))
   if (await card()) throw new Error(`A card dismissed by ${how} came back after process death`)
 }
 
