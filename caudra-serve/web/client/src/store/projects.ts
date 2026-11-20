@@ -2,6 +2,7 @@ import type { StateCreator } from "zustand/vanilla"
 
 import { scopeKey } from "@/center/model"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { shared } from "@/lib/share"
 import { instanceKey, selectTarget } from "@/nodes/routing"
 import { blockersOf, covers, goneTabs, groupHolds, groupProject, ownedBy, placed, projectGroup, projectsApi, worktreeGroup, type Blocker, type CloneRequest, type Folders, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { linkedMachines, remoteMachines, type AppState } from "@/store"
@@ -107,10 +108,14 @@ export function createProjectsSlice(
     /** Shows what `node` lists now, closing the tabs of what it no longer
      * lists. A linked process that went away keeps its tabs, as it may come
      * back. */
-    function showListed(node: NodeId, tree: Project[]) {
+    function showListed(node: NodeId, reply: Project[]) {
       const instances = linkedMachines(get()).find((machine) => machine.id === node)?.instances ?? []
-      const before = projectsOf(get(), node)?.filter((project) => node === SELF_NODE || instances.some(({ instance }) => instance === project.instance))
-      set(node === SELF_NODE ? { projectTree: tree, projectsError: null } : { nodeProjects: { ...get().nodeProjects, [node]: tree } })
+      const previous = projectsOf(get(), node)
+      const before = previous?.filter((project) => node === SELF_NODE || instances.some(({ instance }) => instance === project.instance))
+      const tree = shared(previous, reply)
+      if (node === SELF_NODE) {
+        if (tree !== previous || get().projectsError !== null) set({ projectTree: tree, projectsError: null })
+      } else if (tree !== previous) set({ nodeProjects: { ...get().nodeProjects, [node]: tree } })
       if (before !== undefined) get().reconcileCenterTabs(goneTabs(node, before, tree, cwdOf), [])
       const listed = new Set(tree.flatMap((project) => [projectGroup(project), ...(project.worktrees ?? []).map(worktreeGroup)]).map(scopeKey))
       get().dropScopes((scope) => nodeOf(scope) === node && (node === SELF_NODE || instances.some(({ instance }) => instance === scope.instance)) && !listed.has(scopeKey(scope)))
