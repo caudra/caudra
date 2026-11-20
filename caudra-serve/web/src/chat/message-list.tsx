@@ -3,14 +3,15 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 
 import { CITE_CONVERSATION } from "#web/chat/cite-source"
 import { useDensity } from "#web/chat/density"
-import { AT_END_PX, follow, FOLLOWING, JUMP_TO_LATEST, LIST_TOP_PX, SCROLL_INPUT_MS, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "#web/chat/follow"
+import { AT_END_PX, follow, FOLLOWING, JUMP_TO_LATEST, LIST_TOP_PX, SCROLL_INPUT_MS, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "@/chat/follow"
 import { FollowOutput } from "#web/chat/follow-output"
 import { inCapturedWindow } from "#web/chat/following-window"
 import { NearRoot } from "#web/chat/near"
 import { itemsOf } from "@/chat/reducer"
 import { lastRowOf } from "@/chat/reveal"
 import { ConversationRunning } from "@/chat/streaming"
-import { rowText, type TimelineRow } from "@/chat/timeline"
+import { CLOSE_FIND, CONVERSATION_TURNS, FIND, matchCount, matchingRows, NEXT_MATCH, PREVIOUS_MATCH, turnLabel, turnStops } from "@/chat/navigation"
+import type { TimelineRow } from "@/chat/timeline"
 import { copyAsMarkdown, MESSAGE_LIST } from "#web/chat/selection-markdown"
 import { TimelineItem } from "#web/chat/timeline-row"
 import { openRow } from "#web/chat/tools/pins"
@@ -94,7 +95,7 @@ function TurnJump({ id, index, go }: { id: string; index: number; go: () => void
   return (
     <button
       title={title}
-      aria-label={`Go to turn ${index + 1}`}
+      aria-label={turnLabel(index)}
       className="min-h-6 text-[10px] text-muted-foreground hover:bg-accent pointer-coarse:min-h-11 pointer-coarse:bg-background/80 pointer-coarse:bg-clip-content pointer-coarse:pl-5"
       onClick={go}
     >
@@ -164,13 +165,8 @@ export const MessageList = memo(function MessageList({
       else endIntent.current = { top: node.scrollTop, distance, until: performance.now() + SCROLL_INPUT_MS, scrollbar }
     }
   }
-  const search = useMemo(() => {
-    const wanted = query.trim().toLocaleLowerCase()
-    if (!wanted) return []
-    const { entities } = transcript.get()
-    return rows.flatMap((row, index) => (rowText(row, entities).toLocaleLowerCase().includes(wanted) ? [index] : []))
-  }, [query, rows, transcript])
-  const turns = useMemo(() => rows.flatMap((row, index) => (row.kind === "prompt" ? [{ index, id: row.id }] : [])), [rows])
+  const search = useMemo(() => matchingRows(rows, transcript.get().entities, query), [query, rows, transcript])
+  const turns = useMemo(() => turnStops(rows), [rows])
   const anchorIndex = useMemo(() => {
     if (state.anchor === null) return -1
     const index = rows.findIndex((row) => row.key === state.anchor)
@@ -292,7 +288,7 @@ export const MessageList = memo(function MessageList({
           {
             id: "find",
             keys: "mod+f",
-            label: "Find in conversation",
+            label: FIND,
             when: (context) =>
               !context.terminal && !context.dialog && !!root.current?.getClientRects().length,
             run: () => {
@@ -384,13 +380,13 @@ export const MessageList = memo(function MessageList({
           <div
             className="timeline-find flex items-center gap-1 border-b px-3 py-1"
             role="search"
-            aria-label="Find in conversation"
+            aria-label={FIND}
           >
             <Input
               ref={findInput}
               value={query}
-              aria-label="Find in conversation"
-              placeholder="Find in conversation"
+              aria-label={FIND}
+              placeholder={FIND}
               onChange={(event) => {
                 setQuery(event.target.value)
                 setHit(0)
@@ -404,12 +400,12 @@ export const MessageList = memo(function MessageList({
               }}
             />
             <span className="shrink-0 text-xs text-muted-foreground">
-              {search.length ? `${hit + 1}/${search.length}` : "0 matches"}
+              {matchCount(hit, search.length)}
             </span>
             <Button
               size="sm"
               variant="ghost"
-              aria-label="Previous match"
+              aria-label={PREVIOUS_MATCH}
               data-keeps-keyboard
               onClick={() => moveHit(hit - 1)}
             >
@@ -418,7 +414,7 @@ export const MessageList = memo(function MessageList({
             <Button
               size="sm"
               variant="ghost"
-              aria-label="Next match"
+              aria-label={NEXT_MATCH}
               data-keeps-keyboard
               onClick={() => moveHit(hit + 1)}
             >
@@ -427,7 +423,7 @@ export const MessageList = memo(function MessageList({
             <Button
               size="sm"
               variant="ghost"
-              aria-label="Close find"
+              aria-label={CLOSE_FIND}
               onClick={() => setFinding(false)}
             >
               ×
@@ -457,7 +453,7 @@ export const MessageList = memo(function MessageList({
         />
         {turns.length > 1 && (
           <nav
-            aria-label="Conversation turns"
+            aria-label={CONVERSATION_TURNS}
             className="absolute top-3 right-0 hidden max-h-48 w-6 flex-col gap-1 overflow-y-auto bg-background/80 lg:flex pointer-coarse:max-h-80 pointer-coarse:w-11 pointer-coarse:gap-0 pointer-coarse:bg-transparent"
           >
             {turns.map((turn, index) => (
