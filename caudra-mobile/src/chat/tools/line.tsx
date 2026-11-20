@@ -30,7 +30,13 @@ export const TONE_CLASSES: Record<NonNullable<HeaderParts["tone"]>, string> = {
 export function Fold({ line, open, toggle, children }: { line: ReactNode; open: boolean; toggle: (() => void) | null; children?: ReactNode }) {
   return (
     <View className="gap-1">
-      <Pressable disabled={toggle === null} onPress={toggle ?? undefined} className="min-h-8 flex-row items-center gap-2">
+      <Pressable
+        testID="fold"
+        disabled={toggle === null}
+        accessibilityState={toggle === null ? undefined : { expanded: open }}
+        onPress={toggle ?? undefined}
+        className="min-h-8 flex-row items-center gap-2"
+      >
         <Text className="w-3 text-xs text-muted-foreground">{toggle === null ? "" : open ? OPEN_MARK : CLOSED_MARK}</Text>
         {line}
       </Pressable>

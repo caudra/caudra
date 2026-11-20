@@ -12,18 +12,23 @@ const TEXT_CLASSES: Record<TodoStatus, string> = {
   cancelled: "text-muted-foreground line-through",
 }
 
+/** One step beside its status. */
+export function TodoRow({ todo }: { todo: Todo }) {
+  return (
+    <View accessible accessibilityLabel={`${TODO_STATUS_LABELS[todo.status]}: ${todo.content}`} className="flex-row items-start gap-2">
+      <Icon icon={icons.todo[todo.status]} size="sm" className={todo.status === "in_progress" ? "text-primary" : "text-muted-foreground"} />
+      <Text className={`min-w-0 flex-1 text-sm ${TEXT_CLASSES[todo.status]}`}>{todo.content}</Text>
+    </View>
+  )
+}
+
 /** The todo list of the session, or of its child `task`, each step beside its status. */
 export function TodoSheet({ items, task, onClose }: { items: readonly Todo[]; task: string | null; onClose: () => void }) {
   return (
     <BottomSheet testID="todo-sheet" visible onClose={onClose} header={<SheetTitle>{panelTitle(items, task)}</SheetTitle>}>
       <View testID="todo-list" className="gap-2">
         {items.map((todo, index) => (
-          <View key={index} accessible accessibilityLabel={`${TODO_STATUS_LABELS[todo.status]}: ${todo.content}`} className="flex-row items-start gap-2">
-            <Icon icon={icons.todo[todo.status]} size="sm" className={todo.status === "in_progress" ? "text-primary" : "text-muted-foreground"} />
-            <Text className={`min-w-0 flex-1 text-sm ${TEXT_CLASSES[todo.status]}`}>
-              {todo.content}
-            </Text>
-          </View>
+          <TodoRow key={index} todo={todo} />
         ))}
       </View>
     </BottomSheet>

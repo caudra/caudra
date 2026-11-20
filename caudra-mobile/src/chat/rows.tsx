@@ -10,8 +10,9 @@ import { formatElapsed } from "@/chat/clock"
 import { observationParts } from "@/chat/observation"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
 import { useStreaming } from "@/chat/streaming"
-import type { TimelineRow } from "@/chat/timeline"
-import { headerOf, STATE_LABELS } from "@/chat/tools/model"
+import type { GroupRow, TimelineRow } from "@/chat/timeline"
+import { headerOf, STATE_LABELS, tierOf } from "@/chat/tools/model"
+import { useOpen } from "@/chat/tools/pins"
 import { toolEntry } from "@/chat/tools/registry"
 import { workSummary } from "@/chat/tools/summary"
 import { TranscriptContext, useItem, useMessageText, useShownItem, useTools, useTranscript } from "@/chat/transcript"
@@ -20,9 +21,12 @@ import { mediaKey, outputMedia, type MediaItem } from "@/media/model"
 import { Markdown } from "~/markdown/markdown"
 import { MediaView } from "~/chat/media"
 import { PROMPT_ACTIONS } from "~/chat/prompt-sheet"
+import { useFoldKey } from "~/chat/services"
 import { OpenSheet, RowScopeContext } from "~/chat/sheets"
 import { ToolBody } from "~/chat/tools/body"
+import { DeferredBody } from "~/chat/tools/deferred"
 import { Delegated } from "~/chat/tools/delegated"
+import { BodyButton } from "~/chat/tools/kit"
 import { Fold, ToolLine } from "~/chat/tools/line"
 import { BottomSheet, SheetButton, SheetTitle } from "~/asks/controls"
 import { COPY, copyText } from "~/ui/clipboard"
@@ -40,6 +44,8 @@ const ASK_CLOSED = "Closed"
 const COMPACTING = "Compacting context…"
 const COMPACTED = "Context compacted"
 const BACKGROUND_TASK = "Background task"
+export const EVENT_DETAILS = "Additional event details"
+export const LOAD_DETAILS = "Load details"
 const TIME_SEPARATOR = " · "
 const NO_MEDIA: MediaItem[] = []
 const REPLY_ACTIONS = "Reply actions"
@@ -136,9 +142,13 @@ function settledMedia(call: ToolCallState): MediaItem[] {
   return output === undefined || "deferred" in output ? NO_MEDIA : outputMedia(output)
 }
 
+/** A call in its tier: a line that opens on request, or open from the time
+ * the web draws it as a card or a window, as a write or a running shell, and
+ * open from then on. The reader's choice outlives the row, which the list
+ * draws again as it scrolls back. */
 export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   const item = useShownItem(id)
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useOpen(useFoldKey(id), item?.type === "tool" && tierOf(item.call) !== "row")
   if (item?.type !== "tool") return null
   const parts = headerOf(item.call)
   const icon = toolIcons[toolEntry(item.call.structured?.card?.family, item.call.toolName).icon]
@@ -154,11 +164,17 @@ export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   )
 })
 
-/** A run of reads and searches as one line that opens to each call. */
-const WorkGroupRow = memo(function WorkGroupRow({ ids }: { ids: readonly string[] }) {
+/** A run of reads, searches and commands as one line that opens to each
+ * call, open while any of them or its turn runs, as the web's is. A run of
+ * one is its call alone. */
+const WorkGroupRow = memo(function WorkGroupRow({ row }: { row: GroupRow }) {
+  const { ids } = row
+  const foldKey = useFoldKey(row.key)
   const tools = useTools(ids)
-  const [open, setOpen] = useState(false)
   const summary = workSummary(tools)
+  const running = useTranscript((transcript) => transcript.turns.byId[row.turn]?.state === "running")
+  const [open, setOpen] = useOpen(foldKey, summary.open > 0 || running)
+  if (ids.length === 1) return <ToolRow id={ids[0]} />
   const line = (
     <View className="min-w-0 flex-1 flex-row items-center gap-2">
       {summary.open > 0 && <ActivityIndicator size="small" />}
@@ -236,6 +252,20 @@ function StatusLine({ label, state, icon, onPress, testID }: { label: string; st
   )
 }
 
+/** A standalone event too large to send, its details loaded from the
+ * session it belongs to once the reader asks for them. */
+function DeferredEventRow({ item }: { item: Extract<ChatItem, { type: "deferred-event" }> }) {
+  const [expanded, setExpanded] = useState(false)
+  const { event, eventId } = item.notification
+  if (!("deferred" in event)) return null
+  return (
+    <View testID="deferred-event" className="gap-1">
+      <Text className="text-xs text-muted-foreground">{EVENT_DETAILS}</Text>
+      {expanded ? <DeferredBody id={eventId ?? ""} deferred={event} /> : <BodyButton label={LOAD_DETAILS} onPress={() => setExpanded(true)} />}
+    </View>
+  )
+}
+
 const EventRow = memo(function EventRow({ id }: { id: string }) {
   const item = useItem(id)
   const open = useContext(OpenSheet)
@@ -256,6 +286,8 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
           onPress={() => open({ kind: "child", subagentId: item.subagent.id })}
         />
       )
+    case "deferred-event":
+      return <DeferredEventRow item={item} />
     case "task":
       return (
         <StatusLine
@@ -274,7 +306,7 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
 export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineRow }) {
   switch (row.kind) {
     case "work-group":
-      return <WorkGroupRow ids={row.ids} />
+      return <WorkGroupRow row={row} />
     case "prompt":
     case "reply":
       return <MessageRow id={row.id} prompt={row.kind === "prompt"} />

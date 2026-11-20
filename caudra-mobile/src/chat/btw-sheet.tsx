@@ -11,6 +11,7 @@ import { TranscriptContext, useAsideTranscript, useRows } from "@/chat/transcrip
 import { sessionFeatures, useApp } from "@/store"
 import { BottomSheet, Buttons, SheetButton, SheetTitle } from "~/asks/controls"
 import { TimelineItem } from "~/chat/rows"
+import { FoldScope, RowServices } from "~/chat/services"
 import { RowScopeContext } from "~/chat/sheets"
 import { nativeNotifier } from "~/servers/notifier"
 
@@ -86,12 +87,16 @@ function OpenThread({ sessionId, ready }: { sessionId: string; ready: boolean })
     </>}>
       <Text className="text-sm text-muted-foreground">{SIDE_DESCRIPTION}</Text>
       <RowScopeContext value={null}>
-        {thread.exchanges.map((exchange, index) => {
-          const before = thread.exchanges[index - 1]?.threadId
-          const newThread = before !== undefined && exchange.threadId !== undefined && before !== exchange.threadId
-          return <Exchange key={exchange.key} sessionId={sessionId} exchangeKey={exchange.key} question={exchange.question} from={exchange.from} taskId={exchange.taskId}
-            pending={exchange.outcome === "pending"} newThread={newThread} />
-        })}
+        <RowServices rootSessionId={sessionId} sessionId={sessionId}>
+          {thread.exchanges.map((exchange, index) => {
+            const before = thread.exchanges[index - 1]?.threadId
+            const newThread = before !== undefined && exchange.threadId !== undefined && before !== exchange.threadId
+            return <FoldScope key={exchange.key} value={`${sessionId}:btw:${exchange.key}`}>
+              <Exchange sessionId={sessionId} exchangeKey={exchange.key} question={exchange.question} from={exchange.from} taskId={exchange.taskId}
+                pending={exchange.outcome === "pending"} newThread={newThread} />
+            </FoldScope>
+          })}
+        </RowServices>
       </RowScopeContext>
     </BottomSheet>
   )

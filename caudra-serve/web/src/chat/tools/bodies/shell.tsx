@@ -1,46 +1,12 @@
 import { useContext, useState } from "react"
 
 import { CountDetails } from "#web/chat/count-details"
-import type { CountFact } from "@/chat/count-facts"
-import { byteSize, Caption, ExitInHeader, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
+import { Caption, ExitInHeader, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { exitLabel } from "@/chat/tools/model"
+import { cutLine, filteredLine, OUTPUT_LIMIT, OUTPUT_REDUCTION, reductionFacts, SESSION_WORKDIR, SHOW_FILTERED, SHOW_RAW, STDERR } from "@/chat/tools/shell"
 import { Button } from "#web/components/ui/button"
 
 type Shell = OutputOf<"Shell">
-
-/** How a shell call run in the session's own directory names it. */
-const SESSION_WORKDIR = "."
-export const STDERR = "stderr"
-export const SHOW_RAW = "Show raw"
-export const SHOW_FILTERED = "Show filtered"
-const PERCENT = 100
-export const OUTPUT_LIMIT = "Stopped after printing more than the output limit."
-const UTF8 = new TextEncoder()
-
-/** What says a stream was cut, and how much of it is shown, when it was. The
- * server keeps only the end of a stream, so nothing more can be read. */
-export function cutLine(stream: string, text: string, printed: number, cut: boolean): string | null {
-  return cut ? `${stream} cut · showing the last ${byteSize(UTF8.encode(text).length)} of ${byteSize(printed)}` : null
-}
-
-export const OUTPUT_REDUCTION = "Command output, in bytes. Billed tokens are under the turn."
-export const REDUCTION_LABELS = { printed: "Printed", read: "Model read", filters: "Filters" }
-
-/** What the token economy says of a reduced output: that it was filtered, and
- * how much smaller it got, rounded down so only an emptied output reads 100%. */
-export function filteredLine(filter: NonNullable<Shell["filter"]>): string {
-  const saved = filter.unfiltered_utf8_bytes === 0 ? 0 : Math.floor(PERCENT * (1 - filter.filtered_utf8_bytes / filter.unfiltered_utf8_bytes))
-  return `Filtered · ${saved}% smaller`
-}
-
-/** The exact sizes behind a reduced output, and the filters that reduced it. */
-export function reductionFacts(filter: NonNullable<Shell["filter"]>): CountFact[] {
-  return [
-    { label: REDUCTION_LABELS.printed, value: filter.unfiltered_utf8_bytes.toLocaleString() },
-    { label: REDUCTION_LABELS.read, value: filter.filtered_utf8_bytes.toLocaleString() },
-    ...(filter.stages.length > 0 ? [{ label: REDUCTION_LABELS.filters, value: filter.stages.join(", ") }] : []),
-  ]
-}
 
 /** A command's result: where it ran when that is not the session's directory,
  * how it exited, and what it printed, stdout and stderr apart. Output the

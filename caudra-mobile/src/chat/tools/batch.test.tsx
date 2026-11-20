@@ -107,17 +107,15 @@ async function renderSaved(item: ToolItem) {
       </TranscriptContext>
     </StoreContext>
   )
-  await openRow()
 }
 
-async function openRow() {
-  await fireEvent.press(within(screen.getByTestId("tool-row")).getByLabelText(/^(Batch|Running code)/))
-}
+/** The fold of the one call row on screen. */
+const rowFold = () => within(screen.getByTestId("tool-row")).getAllByTestId("fold")[0]
 
 const failedChild = () => screen.getByLabelText(new RegExp(`${READ.summary}, ${STATE_LABELS.failed}$`))
 
 async function expectRunning(open: jest.Mock | null) {
-  await openRow()
+  expect(rowFold()).toBeExpanded()
   expect(screen.getAllByTestId("tool-row")).toHaveLength(1)
   expect(screen.getAllByTestId("nested-call")).toHaveLength(3)
   expect(screen.getByTestId("live-tail")).toHaveTextContent(PRINTED.trim())
@@ -145,7 +143,6 @@ test("a batch in the main chat shows each child, its live tail and its subagent,
 test("a failed child the reader closed stays closed as the batch moves on", async () => {
   const store = storeAfter(SETTLING)
   await renderChat(store)
-  await openRow()
   await fireEvent.press(failedChild())
   expect(screen.queryByText(MISSING)).toBeNull()
   await advance(store, SETTLED)
@@ -189,7 +186,6 @@ test("a batch in a side answer shows its children, with no way into a subagent t
 test("a shell a batch's snippet runs prints under its own row, never as a row of its own", async () => {
   const snippet: BatchEntry = { tool: "code", effect: "mutating", summary: "Run the tests", status: "Running", output: { Code: { code: "await shell('cargo test')", outcome: { status: "running" }, calls: [HOSTED_SHELL] } } }
   await renderChat(storeAfter([started(BATCH, "batch"), progress(0, snippet), printed(`${BATCH}:0:0`)]))
-  await openRow()
   expect(screen.getAllByTestId("tool-row")).toHaveLength(1)
   expect(screen.getAllByTestId("nested-call")).toHaveLength(2)
   expect(screen.getByTestId("live-tail")).toHaveTextContent(PRINTED.trim())
@@ -198,7 +194,8 @@ test("a shell a batch's snippet runs prints under its own row, never as a row of
 test("a snippet's host calls show as they run, each with what it prints", async () => {
   const store = storeAfter([started(SNIPPET, "code"), structured({ type: "code_progress", id: SNIPPET, index: 0, call: HOSTED_SHELL }), printed(`${SNIPPET}:0`)])
   await renderChat(store)
-  await openRow()
+  expect(rowFold()).toBeCollapsed()
+  await fireEvent.press(rowFold())
   expect(screen.getAllByTestId("tool-row")).toHaveLength(1)
   expect(screen.getAllByTestId("nested-call")).toHaveLength(1)
   expect(screen.getByTestId("live-tail")).toHaveTextContent(PRINTED.trim())

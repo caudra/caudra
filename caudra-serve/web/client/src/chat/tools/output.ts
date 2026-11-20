@@ -10,9 +10,22 @@ export const MAX_NESTING = 8
 export const TOO_DEEP = "Calls nested deeper than this are not shown."
 export const PAGE_ENTRIES = 50
 const RUNNING = { status: "running" } as const
+const KIB = 1024
+const MIB = KIB * KIB
+export const COMMAND_LANGUAGE = "shellscript"
+/** The language a drafted script is written in, by tool. Anything else, an image prompt, is text. */
+export const SCRIPT_LANGUAGES: Readonly<Record<string, string>> = { python_execution: "python" }
+/** The language of text that is no code. */
+export const PLAIN = "text"
 
 export function kindOf(output: ToolOutput): OutputKind {
   return Object.keys(output)[0] as OutputKind
+}
+
+export function byteSize(bytes: number): string {
+  if (bytes < KIB) return `${bytes} bytes`
+  if (bytes < MIB) return `${Math.ceil(bytes / KIB).toLocaleString()} KiB`
+  return `${(bytes / MIB).toFixed(1)} MiB`
 }
 
 /** The offer of the `remaining` entries a list holds past those it shows. */
