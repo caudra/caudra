@@ -38,6 +38,8 @@ appId: ${APP_ID}
     visible:
       id: row-more
     timeout: 10000
+# The row covers its More until the slide ends.
+- waitForAnimationToEnd
 - tapOn:
     text: More
     childOf:

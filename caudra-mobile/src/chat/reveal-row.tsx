@@ -33,17 +33,21 @@ export function RevealRow({ label, onMore, children }: { label: string; onMore: 
   const reader = useScreenReader()
   const offset = useRef(new Animated.Value(0)).current
   const [open, setOpen] = useState(false)
+  const [moved, setMoved] = useState(false)
   const resting = useRef(open)
   const responder = useMemo(() => {
     const rest = (next: boolean) => {
       resting.current = next
       setOpen(next)
-      Animated.spring(offset, { toValue: next ? -REVEAL_PX : 0, useNativeDriver: false }).start()
+      Animated.spring(offset, { toValue: next ? -REVEAL_PX : 0, useNativeDriver: false }).start(({ finished }) => {
+        if (finished && !resting.current) setMoved(false)
+      })
     }
     return {
       rest,
       handlers: PanResponder.create({
         onMoveShouldSetPanResponder: (_, { dx, dy }) => Math.abs(dx) > SWIPE_SLOP && Math.abs(dx) > 2 * Math.abs(dy),
+        onPanResponderGrant: () => setMoved(true),
         onPanResponderMove: (_, { dx }) => offset.setValue(revealOffset(dx, resting.current)),
         onPanResponderRelease: (_, { dx }) => rest(revealedAfter(dx, resting.current)),
         onPanResponderTerminate: () => rest(resting.current),
@@ -62,15 +66,17 @@ export function RevealRow({ label, onMore, children }: { label: string; onMore: 
   }
   return (
     <View className="overflow-hidden">
-      <View collapsable={false} className="absolute inset-y-0 right-0 justify-center pl-2" style={{ width: REVEAL_PX }} importantForAccessibility={open ? "auto" : "no-hide-descendants"}>
-        <MoreButton
-          label={label}
-          onPress={() => {
-            responder.rest(false)
-            onMore()
-          }}
-        />
-      </View>
+      {moved && (
+        <View collapsable={false} className="absolute inset-y-0 right-0 justify-center pl-2" style={{ width: REVEAL_PX }} importantForAccessibility={open ? "auto" : "no-hide-descendants"}>
+          <MoreButton
+            label={label}
+            onPress={() => {
+              responder.rest(false)
+              onMore()
+            }}
+          />
+        </View>
+      )}
       <Animated.View testID="row-reveal" className="bg-background" style={{ transform: [{ translateX: offset }] }} {...responder.handlers}>
         {children}
       </Animated.View>
