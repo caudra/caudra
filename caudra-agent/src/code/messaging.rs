@@ -179,6 +179,7 @@ pub static DOC: ModuleDoc = ModuleDoc {
     summary: "`messaging`: message other agents with `messaging.sessions`, `.send`, `.publish` and `.read`; ask for work and act on it with `.commission`, `.commissions` and the `*_commission` calls; report assigned work with `.work` and the `*_work` calls.",
     page: "messaging: this session's peers, as the peer tools reach them. Needs agent messaging and a live local main session. Each call asks and is refused exactly as its peer tool is: every call that sends, reports, or changes a commission or work asks permission and is refused in read-only mode. A profile or `disabled_tools` that turns off one peer tool turns off only the calls it backs. Answers are the objects the peer tools return.\n\
 Rules:\n\
+- Flagged answers carry a `caution` field. A withheld answer is only the notice text.\n\
 - `send` is for requests and replies to one session, `publish` for events others may act on. Never send a reply that only acknowledges, and answer a topic or broadcast message only when action is needed.\n\
 - Never poll: replies, commission outcomes and subscribed topics arrive as messages. Never retry an unknown outcome as a new message.\n\
 - A `queued` or `held` receipt is not delivery to a model, and not completion.\n\
@@ -483,6 +484,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
+    use caudra_config::decisions::FeatureMode;
     use caudra_config::{Feature, FeatureFlags, PermissionsConfig, ToolKey};
     use caudra_storage::id::{CommissionId, SessionId};
     use futures_lite::future;
@@ -491,8 +493,11 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::tool_dispatch::{CONTENT_CAUTION, Screened};
     use crate::code::gateway::Gateway;
     use crate::code::runner::{ScriptErrorKind, ScriptHost, ScriptInvocation, ScriptReply};
+    use crate::decisions::{Flag, Withholding};
+    use crate::peers::screening_testing::{CLEAN, FLAGGED, Reply, screening};
     use crate::peers::{PeerHost, PeerSession};
     use crate::permissions::{PermissionAnswer, PermissionManager, PermissionMode};
     use crate::tools::test_support::{stub_ctx, stub_ctx_asking};
@@ -750,6 +755,58 @@ mod tests {
             let text = value.to_string();
             assert!(!text.contains(&route), "{text}");
             assert_no_internal_fields(&text);
+        });
+    }
+
+    #[test_case(FeatureMode::Enforce, FLAGGED, Screened::Withheld; "withheld_returns_only_the_notice")]
+    #[test_case(FeatureMode::Advise, FLAGGED, Screened::Cautioned; "flagged_keeps_the_object_with_a_caution")]
+    #[test_case(FeatureMode::Enforce, CLEAN, Screened::Quiet; "clean_object_is_unchanged")]
+    #[test_case(FeatureMode::Off, FLAGGED, Screened::Quiet; "unscreened_object_is_unchanged")]
+    fn a_snippet_receives_the_screened_commission(
+        mode: FeatureMode,
+        reply: Reply,
+        screened: Screened,
+    ) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let (ctx, permissions, _) =
+                fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let module = MessagingModule::for_session(&ctx);
+            let gateway = Gateway::new(ctx, vec![Arc::new(module)]);
+            let request = fixture
+                .requester
+                .request_commission(ASSIGNEE_TARGET, TEXT, KEY, None)
+                .await
+                .unwrap();
+            fixture
+                .assignee
+                .decline_commission(request.commission.id, REASON)
+                .await
+                .unwrap();
+            let mut expected = invoke(&gateway, COMMISSIONS, Vec::new()).await.unwrap();
+            assert_eq!(expected["commissions"][0]["reason"], REASON);
+
+            let (decisions, _) = screening(fixture.directory.path(), Some(mode), reply);
+            match screened {
+                Screened::Withheld => {
+                    let flagged = Withholding::Flagged(vec![Flag {
+                        chunk: 1,
+                        chunks: 1,
+                        injection: 1.0,
+                        addressed: 1.0,
+                    }]);
+                    expected = flagged
+                        .notice(COMMISSION_NAME, &decisions.config().thresholds)
+                        .into();
+                }
+                Screened::Cautioned => expected["caution"] = CONTENT_CAUTION.into(),
+                Screened::Quiet => {}
+            }
+            permissions.set_decisions(Some(decisions));
+            assert_eq!(
+                invoke(&gateway, COMMISSIONS, Vec::new()).await.unwrap(),
+                expected
+            );
         });
     }
 

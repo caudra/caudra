@@ -45,7 +45,7 @@ use super::runner::{
 use super::tool_module::{ToolModule, output_value};
 use super::types::{Fallback, Param, Type};
 use crate::agent::change_recording::{self, Recording};
-use crate::agent::tool_dispatch::{self, Emit, error_type};
+use crate::agent::tool_dispatch::{self, CONTENT_CAUTION, Emit, Screened, error_type};
 use crate::cancel::{CancelToken, CancelTrigger};
 use crate::mcp::code::module::{DOC as MCP_DOC, McpModule};
 use crate::mcp::output::{McpBlock, McpInteraction, McpOutput};
@@ -64,6 +64,7 @@ pub const MAX_CALL_DISPLAY_BYTES: usize = 64 * 1024;
 pub const DECISIONS_ROW: &str = "decisions";
 
 const EXCERPT_MARKER: &str = "\n[cut: the rest of this result was not kept]";
+const CAUTION_FIELD: &str = "caution";
 const BLOCKED_IN_PLAN: &str = "plan mode allows only calls that change nothing, such as the MCP tools a recognised server marks read-only";
 const UNFINISHED: &str = "did not finish: the run stopped first";
 const UNKNOWN_NAME: &str = "Cannot find name '";
@@ -740,7 +741,7 @@ impl Gateway {
         let id = child.tool_use_id.clone().unwrap_or_default();
         let gateway = self.clone();
         let mut on_start = move |start: &ToolStartEvent| gateway.started(index, start);
-        let done = tool_dispatch::run(
+        let (done, screened) = tool_dispatch::run_screened(
             &child.registry,
             child.mcp.as_ref(),
             id,
@@ -755,10 +756,19 @@ impl Gateway {
             (true, outcome) => Some(outcome.map_or(ToolFailure::Other, failure_of)),
         };
         let text = done.composed_model_output();
-        let value = hosted
-            .take()
-            .or_else(|| output_value(&done.output))
-            .unwrap_or_else(|| Value::String(text.clone()));
+        let offered = hosted.take();
+        let structured = || offered.or_else(|| output_value(&done.output));
+        let value = match screened {
+            Screened::Withheld => Value::String(text.clone()),
+            Screened::Cautioned => match structured() {
+                Some(Value::Object(mut fields)) => {
+                    fields.insert(CAUTION_FIELD.into(), CONTENT_CAUTION.into());
+                    Value::Object(fields)
+                }
+                _ => Value::String(text.clone()),
+            },
+            Screened::Quiet => structured().unwrap_or_else(|| Value::String(text.clone())),
+        };
         let result = Some(Box::new(HostedResult {
             source: done.accounting.source.as_deref().map(str::to_owned),
             output: Some(done.output),
