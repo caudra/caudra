@@ -3,10 +3,10 @@ import type { ContentBlock } from "@agentclientprotocol/sdk"
 import { modeInForce, omittedCount, peerCommission } from "@/acp/meta"
 import { attribution, type Attribution, type StructuredEvent, type StructuredNotification } from "@/acp/structured"
 import { executionOf, isOpen } from "@/chat/calls"
-import { childCallId, splitChildId } from "@/chat/child-calls"
+import { childCallId } from "@/chat/child-calls"
 import { vendorCardKey } from "@/chat/children/vendor/ids"
 import { recordDecision, type DecisionEvent } from "@/chat/decisions"
-import { applyTool, callFields, defined, draftOf, markOpen, mint, notice, put, settled, tool, type Draft } from "@/chat/draft"
+import { applyTool, callFields, defined, draftOf, markOpen, mint, nestedChild, notice, put, settled, tool, type Draft } from "@/chat/draft"
 import { NO_PREFILL, prefillAfter } from "@/chat/prefill"
 import { isDeferred } from "@/chat/question"
 import { addUsage, lastKey, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, turnsWithout, turnUsage, type UsageTotals } from "@/chat/turns"
@@ -233,7 +233,7 @@ function placeDecision(draft: Draft, event: DecisionEvent) {
   const waits = draft.session.decisionWaits
   let host: ChatItem | undefined
   if ("tool" in anchor) {
-    const root = splitChildId(anchor.tool)?.root
+    const root = nestedChild(draft.entities, anchor.tool)?.root
     host = (root && tool(draft, root)) || tool(draft, anchor.tool)
     if (!host && event.type !== "decision") return
   } else {

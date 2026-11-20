@@ -197,6 +197,24 @@ test("session updates render thinking and a file card that pages with the parent
   expect(tool.textContent).toContain("paged answer")
 })
 
+test("a running side batch shows its child before the answer ends", () => {
+  const store = answering(mock(async () => undefined))
+  const origin = { sessionId: SESSION, asideId: ANSWERED.asideId }
+  const receive = store.getState().receiveBtw
+  const id = "aside-batch"
+  receive(SESSION, { type: "update", update: { ...origin, type: "session", update: {
+    sessionUpdate: "tool_call", toolCallId: id, title: "Read files", status: "in_progress", _meta: { caudra: { toolName: "batch" } }
+  } } })
+  const panel = render(store)
+  const child = '[data-testid="nested-call"][data-tool="file_read"]'
+  expect(panel.querySelector(child)).toBeNull()
+  act(() => receive(SESSION, { type: "update", update: { ...origin, type: "event", notification: {
+    sessionId: SESSION, runId: null, event: { type: "batch_progress", id, index: 0,
+      entry: { tool: "file_read", effect: "read_only", summary: "src/retry.rs", status: "Running" } }
+  } } }))
+  expect(panel.querySelector(child)?.getAttribute("data-status")).toBe("running")
+})
+
 test("the palette completes new, catch-up and custom commands, and Escape dismisses it before the panel", () => {
   const [store, input] = idle(mock(async () => undefined))
   act(() => {

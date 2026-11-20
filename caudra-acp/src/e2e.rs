@@ -1398,9 +1398,7 @@ mod tests {
         viewing_images, writing_files,
     };
     use crate::asks::CLIENT_PLAN_CHOICE;
-    use crate::btw::{
-        BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, SESSION_STEP, STILL_ANSWERING,
-    };
+    use crate::btw::{BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, STILL_ANSWERING};
     use crate::changes::{
         DIFF, MAX_DIFF_BYTES, SESSION_CHANGES, SESSION_CHANGES_DIFF, TOO_LARGE, UNKNOWN_TURN,
     };
@@ -1501,6 +1499,7 @@ mod tests {
     const REWOUND_LINKED_PDF: [&str; 3] = ["text", "resource_link", "resource"];
     const USER_TITLE: &str = "Renaming foo across the tree";
     const BTW_QUESTION: &str = "why bar and not baz?";
+    const TEXT_STEP: &str = "text";
     const BTW_FOLLOW_UP: &str = "and qux?";
     const BTW_ANSWER: &str = "Bar was the name the issue asked for.";
     const DEVICE: &str = "Pixel 8";
@@ -3148,7 +3147,7 @@ mod tests {
             let texts: Vec<&Value> = streamed
                 .iter()
                 .filter(|frame| {
-                    frame["method"] == BTW_UPDATE && frame["params"]["type"] != SESSION_STEP
+                    frame["method"] == BTW_UPDATE && frame["params"]["type"] == TEXT_STEP
                 })
                 .map(|frame| &frame["params"]["text"])
                 .collect();
@@ -3354,7 +3353,7 @@ mod tests {
             let texts: Vec<&Value> = streamed
                 .iter()
                 .filter(|frame| {
-                    frame["method"] == BTW_UPDATE && frame["params"]["type"] != SESSION_STEP
+                    frame["method"] == BTW_UPDATE && frame["params"]["type"] == TEXT_STEP
                 })
                 .map(|frame| &frame["params"]["text"])
                 .collect();
