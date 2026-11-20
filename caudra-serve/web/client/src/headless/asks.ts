@@ -21,6 +21,7 @@ import { askingChild } from "@/chat/children/session"
 import { lineDiff, type DiffLine } from "@/chat/diff"
 import { isDeferred, type QuestionAsk } from "@/chat/question"
 import { commandOf, inputDiff } from "@/chat/tools/model"
+import { ownTool } from "@/chat/tools/registry"
 import type { Ask, RequestId } from "@/chat/types"
 import { useApp } from "@/store"
 
@@ -55,6 +56,14 @@ const SCOPES_HEADING = "Permission scopes:\n"
 const SCOPE_WORKDIR = " # caudra-workdir["
 const SCOPE_FRAME = " # caudra-frame["
 const FRAME_LENGTH = /^(\d+)\]$/
+/** The questions the TUI's permission prompt asks about Caudra's own tools, by the targets they reach. */
+export const SHELL_QUESTION = "Allow shell command?"
+export const SHELL_BATCH_QUESTION = "Allow shell commands?"
+export const EDIT_QUESTION = "Allow editing a file?"
+const KIND_QUESTIONS = new Map([["url", "Allow fetching a web page?"], ["query", "Allow a web search?"]])
+const ACCESS_QUESTIONS = new Map([["write", EDIT_QUESTION], ["list", "Allow listing a folder?"], ["search", "Allow searching files?"]])
+const READ_QUESTION = "Allow reading a file?"
+const FILE_KINDS = new Set(["file", "directory"])
 
 export function safePreview(value: unknown): boolean {
   if (typeof value === "string") return !UNSAFE_PREVIEW.test(value)
@@ -80,8 +89,12 @@ export interface PermissionScope {
   workdir: string | null
 }
 
+/** A target as the server sent it, its `shown.details` without its working directory,
+ * which the sheet may show once for every command. */
 interface ReadTarget {
   shown: PermissionTarget
+  access: string
+  kind: string
   value: string
   workdir: string | null
 }
@@ -112,12 +125,16 @@ function possibleWorkdirs(value: string): string[] | null {
   return named ? (paths as string[]) : null
 }
 
-/** The lines a target's attributes add to the sheet: its working directory
- * first, then any it does not derive from what the sheet shows, or null for
+function workdirLine(workdir: string): string {
+  return `${WORKDIR}: ${workdir}`
+}
+
+/** The lines a target's attributes other than its working directory add to
+ * the sheet: those it does not derive from what the sheet shows, or null for
  * one the sheet cannot word. */
 function detailsOf(attributes: Record<string, string>): string[] | null {
   const workdir = attributes[WORKDIR_ATTRIBUTE]
-  const details = workdir === undefined ? [] : [`${WORKDIR}: ${workdir}`]
+  const details: string[] = []
   for (const [key, value] of Object.entries(attributes)) {
     if (key === WORKDIR_ATTRIBUTE || DERIVED_ATTRIBUTES.has(key)) continue
     if (key !== POSSIBLE_WORKDIRS_ATTRIBUTE) {
@@ -144,7 +161,38 @@ function targetOf(value: unknown): ReadTarget | null {
   const details = detailsOf(named)
   if (details === null) return null
   const clipped = clipText(target, 1)
-  return { shown: { heading: `${verb} ${noun}`, target: clipped, lineCount: lineCountOf(clipped), details }, value: target, workdir: named[WORKDIR_ATTRIBUTE] ?? null }
+  const shown = { heading: `${verb} ${noun}`, target: clipped, lineCount: lineCountOf(clipped), details }
+  return { shown, access: access as string, kind: kind as string, value: target, workdir: named[WORKDIR_ATTRIBUTE] ?? null }
+}
+
+/** A target as the sheet shows it, with its working directory unless the action shows it. */
+function shownTarget({ shown, workdir }: ReadTarget, shared: string | null): PermissionTarget {
+  return workdir === null || workdir === shared ? shown : { ...shown, details: [workdirLine(workdir), ...shown.details] }
+}
+
+/** The working directory of every command the sheet shows, its action's and
+ * each target's and scope's, where they all name the same one, which the sheet
+ * then shows once under the action. */
+function sharedWorkdir(action: PermissionAction | null, targets: readonly ReadTarget[], scopes: readonly { workdir: string | null }[]): string | null {
+  if (action?.kind !== "command") return null
+  const shared = action.workdir ?? targets.find(({ workdir }) => workdir !== null)?.workdir ?? null
+  const sharing = targets.every(({ kind, workdir }) => workdir === shared || (workdir === null && kind !== "command")) && scopes.every(({ workdir }) => workdir === null || workdir === shared)
+  return sharing ? shared : null
+}
+
+/** Whether `target` runs the command the action shows, where the action
+ * shows, and says nothing more. */
+function repeatsAction({ shown, access, kind, value, workdir }: ReadTarget, command: string | null, actionWorkdir: string | null): boolean {
+  return kind === "command" && access === "execute" && value === command && workdir === actionWorkdir && shown.details.length === 0
+}
+
+/** How the TUI's permission prompt asks about a call of Caudra's own tools,
+ * by the targets it reaches, or null where it asks by the tool's name. */
+function question(reached: readonly ReadTarget[], shownCommands: number): string | null {
+  if (reached.some(({ kind }) => kind === "command")) return shownCommands > 1 ? SHELL_BATCH_QUESTION : SHELL_QUESTION
+  const first = reached[0]
+  if (first === undefined) return null
+  return KIND_QUESTIONS.get(first.kind) ?? ACCESS_QUESTIONS.get(first.access) ?? (FILE_KINDS.has(first.kind) ? READ_QUESTION : null)
 }
 
 /** Whether `text` reads as it is in a block that keeps its line breaks and tabs. */
@@ -180,8 +228,9 @@ function finalLineBreak(oldText: string | null, newText: string): keyof typeof F
   return newText.endsWith("\n") ? "added" : "removed"
 }
 
-/** The action `input` names, the keys of `input` it shows, and whether a sheet shows it in full view. */
-function actionOf(input: Record<string, unknown>): { action: PermissionAction; shown: string[]; readable: boolean } | null {
+/** The action `input` names, the keys of `input` it shows, whether a sheet
+ * shows it in full view, and the command it runs, whole. */
+function actionOf(input: Record<string, unknown>): { action: PermissionAction; shown: string[]; readable: boolean; command: string | null } | null {
   const command = commandOf(input)
   const workdir = typeof input.workdir === "string" && safePreview(input.workdir) ? input.workdir : null
   if (command !== null && safeBlock(command) && (input.workdir === undefined || workdir !== null)) {
@@ -190,6 +239,7 @@ function actionOf(input: Record<string, unknown>): { action: PermissionAction; s
       action: { kind: "command", command: clipped, lineCount: lineCountOf(clipped), workdir },
       shown: workdir === null ? ["command"] : ["command", "workdir"],
       readable: readable(command),
+      command,
     }
   }
   const diff = inputDiff(input)
@@ -206,6 +256,7 @@ function actionOf(input: Record<string, unknown>): { action: PermissionAction; s
     },
     shown: [typeof input.filePath === "string" ? "filePath" : "path", ...(diff.oldText === null ? ["content"] : ["oldString", "newString"])],
     readable: true,
+    command: null,
   }
 }
 
@@ -264,15 +315,19 @@ export function cutNote(hidden: number, uncounted: boolean): string {
 /** Everything a permission sheet without the web's views must show before
  * offering a grant, and whether it shows all of it in full view: what the
  * call does, the rest of its input, the targets it reaches, and the server's
- * notes. A note that only lists scopes shows as the scopes no target shows. */
+ * notes. A note that only lists scopes shows as the scopes no target shows.
+ * A working directory every command shares shows once, under the action, and
+ * a target that repeats the action word for word does not show again.
+ * Whether the sheet may allow the call is decided on every target and scope
+ * as the server sent them. */
 export function permissionReview({ toolCall, replaced, options }: PermissionAsk) {
   const meta = toolCall._meta?.caudra
   const rows = meta && typeof meta === "object" && "permissionTargets" in meta ? meta.permissionTargets : null
   const read = Array.isArray(rows) ? rows.map(targetOf) : []
   const reached = read.every((target): target is ReadTarget => target !== null) ? read : []
-  const targets = reached.map(({ shown }) => shown)
-  const tool = meta && typeof meta === "object" && "permissionTool" in meta ? meta.permissionTool : null
-  const title = typeof tool === "string" && tool.trim() && safePreview(tool) && toolCall.title && safePreview(toolCall.title) ? `${tool}: ${toolCall.title}` : ""
+  const permissionTool = meta && typeof meta === "object" && "permissionTool" in meta ? meta.permissionTool : null
+  const tool = typeof permissionTool === "string" && permissionTool.trim() && safePreview(permissionTool) ? permissionTool : null
+  const serverTitle = toolCall.title && safePreview(toolCall.title) ? toolCall.title : null
   const raw = toolCall.rawInput
   const object = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null
   const found = object && actionOf(object)
@@ -301,8 +356,25 @@ export function permissionReview({ toolCall, replaced, options }: PermissionAsk)
     uncut(clippedNotes) &&
     found?.readable !== false &&
     uncut(action?.kind === "command" ? action.command : (action?.lines ?? null))
-  const faithful = !replaced && !!title && targets.length > 0 && complete && options.every((o) => safePreview(o.name))
-  return { faithful, title, targets, action, input, notes: clippedNotes, scopes }
+  const faithful = !replaced && tool !== null && serverTitle !== null && reached.length > 0 && complete && options.every((o) => safePreview(o.name))
+  const shared = sharedWorkdir(action, reached, unshown)
+  const shownAction = action?.kind === "command" && shared !== null ? { ...action, workdir: shared } : action
+  const actionWorkdir = shownAction?.kind === "command" ? shownAction.workdir : null
+  const shownTargets = reached.filter((target) => !repeatsAction(target, found?.command ?? null, actionWorkdir))
+  const targets = shownTargets.map((target) => shownTarget(target, shared))
+  const shownCommands = shownTargets.filter(({ kind }) => kind === "command").length
+  const title = titleOf(tool, serverTitle, question(reached, shownCommands))
+  const shownScopes = scopes.map((scope) => (scope.workdir !== null && scope.workdir === shared ? { ...scope, workdir: null } : scope))
+  return { faithful, title, targets, action: shownAction, input, notes: clippedNotes, scopes: shownScopes }
+}
+
+/** A title a person reads at a glance, as the TUI's permission prompt words
+ * it for Caudra's own tools. Any other tool keeps its name, with the server's
+ * title for the call. */
+function titleOf(tool: string | null, serverTitle: string | null, asked: string | null): string {
+  if (tool === null) return serverTitle ?? UNTITLED_ASK
+  if (ownTool(tool)) return asked ?? `Allow ${tool}?`
+  return serverTitle === null ? `Allow ${tool}?` : `${tool}: ${serverTitle}`
 }
 
 export function rejects(kind: PermissionOptionKind): boolean {

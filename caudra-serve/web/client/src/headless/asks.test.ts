@@ -1,10 +1,23 @@
 import { expect, test } from "bun:test"
 
 import { SHOWN_LINES } from "@/chat/budget"
-import { cutNote, linesNote, permissionReview, POSSIBLE_WORKDIRS, UNKNOWN_WORKDIR, WORKDIR, type PermissionAsk } from "@/headless/asks"
+import {
+  cutNote,
+  EDIT_QUESTION,
+  linesNote,
+  permissionReview,
+  POSSIBLE_WORKDIRS,
+  SHELL_BATCH_QUESTION,
+  SHELL_QUESTION,
+  UNKNOWN_WORKDIR,
+  WORKDIR,
+  type PermissionAsk,
+} from "@/headless/asks"
 
 const SCOPES = 'Permission scopes:\n[\n  "pwd"\n]'
 const HEREDOC = "cat <<'EOF' > notes.txt\n\tfirst\nEOF"
+const TWO_LINES = "echo first\necho second"
+const OTHER_WORKDIR = "/repo/sub"
 const OPTIONS = [
   { kind: "allow_once", optionId: "once", name: "Allow once" },
   { kind: "reject_once", optionId: "deny", name: "Reject once" },
@@ -71,15 +84,84 @@ test.each([
   expect(permissionReview(ask(rawInput)).faithful).toBe(false)
 })
 
-function withTargets(permissionTargets: unknown[]): PermissionAsk {
-  const base = ask({ command: "pwd" })
-  return { ...base, toolCall: { ...base.toolCall, _meta: { caudra: { permissionTool: "shell", permissionTargets } } } }
+function withTargets(permissionTargets: unknown[], rawInput: unknown = { command: "pwd" }, permissionTool = "shell"): PermissionAsk {
+  const base = ask(rawInput)
+  return { ...base, toolCall: { ...base.toolCall, _meta: { caudra: { permissionTool, permissionTargets } } } }
 }
 
 test("a command target over several lines shows whole in its own block", () => {
-  const review = permissionReview(withTargets([{ access: "execute", kind: "command", target: HEREDOC, attributes: { workdir: "/repo" } }]))
+  const review = permissionReview(withTargets([{ access: "execute", kind: "command", target: HEREDOC, attributes: { workdir: "/repo" } }], { command: "pwd", workdir: OTHER_WORKDIR }))
   expect(review.targets).toEqual([{ heading: "Run command", target: { shown: HEREDOC, hidden: 0, uncounted: false }, lineCount: 3, details: [`${WORKDIR}: /repo`] }])
   expect(review.faithful).toBe(true)
+})
+
+function run(target: string, attributes: Record<string, string> = { workdir: "/repo" }) {
+  return { access: "execute", kind: "command", target, attributes }
+}
+
+test("a two-line command shows its working directory once and each line as a target, not the whole command again", () => {
+  const review = permissionReview(withTargets([run("echo first"), run("echo second"), run(TWO_LINES, { workdir: "/repo", opacity: "unparsed" })], { command: TWO_LINES }))
+  expect(review.title).toBe(SHELL_BATCH_QUESTION)
+  expect(review.action?.kind === "command" && review.action.workdir).toBe("/repo")
+  expect(review.targets.map(({ target, details }) => [target.shown, details])).toEqual([["echo first", []], ["echo second", []]])
+  expect(review.faithful).toBe(true)
+})
+
+test("a call whose only target repeats its command shows no target and can still be allowed", () => {
+  const review = permissionReview(withTargets([run("pwd")], { command: "pwd", workdir: "/repo" }))
+  expect(review.title).toBe(SHELL_QUESTION)
+  expect(review.targets).toEqual([])
+  expect(review.faithful).toBe(true)
+})
+
+test.each([
+  ["a command one character longer", run(`${TWO_LINES} `), `${TWO_LINES} `, []],
+  ["a command in another case", run(TWO_LINES.toUpperCase()), TWO_LINES.toUpperCase(), []],
+  ["another working directory", run(TWO_LINES, { workdir: OTHER_WORKDIR }), TWO_LINES, [`${WORKDIR}: ${OTHER_WORKDIR}`]],
+  ["an attribute the action does not show", run(TWO_LINES, { workdir: "/repo", shell: "zsh" }), TWO_LINES, ["shell: zsh"]],
+  ["another access", { access: "read", kind: "command", target: TWO_LINES, attributes: { workdir: "/repo" } }, TWO_LINES, []],
+])("a target that repeats the command but with %s still shows", (_, differing, shown, details) => {
+  const review = permissionReview(withTargets([run("echo first"), differing], { command: TWO_LINES }))
+  expect(review.targets.find(({ target }) => target.shown === shown)?.details).toEqual(details)
+  expect(review.faithful).toBe(true)
+})
+
+test.each([
+  ["a target", [run("echo first"), run("echo second", { workdir: OTHER_WORKDIR })], [], ["/repo", OTHER_WORKDIR]],
+  ["a scope", [run("echo first"), run("echo second")], [shellScope("ls", OTHER_WORKDIR)], ["/repo", "/repo"]],
+])("where %s runs in another working directory, every command keeps its own", (_, targets, scopes, workdirs) => {
+  const review = permissionReview(shellAsk(TWO_LINES, targets, scopes))
+  expect(review.action?.kind === "command" && review.action.workdir).toBeNull()
+  expect(review.targets.map(({ details }) => details)).toEqual(workdirs.map((workdir) => [`${WORKDIR}: ${workdir}`]))
+  expect(review.faithful).toBe(true)
+})
+
+test("an action in one working directory keeps the target in another", () => {
+  const review = permissionReview(withTargets([run("pwd")], { command: "pwd", workdir: OTHER_WORKDIR }))
+  expect(review.action?.kind === "command" && review.action.workdir).toBe(OTHER_WORKDIR)
+  expect(review.targets.map(({ details }) => details)).toEqual([[`${WORKDIR}: /repo`]])
+})
+
+test("a target that repeats the command is still read, and one the sheet cannot word stops it allowing the call", () => {
+  const review = permissionReview(withTargets([run("echo first"), run(TWO_LINES, { workdir: "/repo", possible_workdirs: "/repo" })], { command: TWO_LINES }))
+  expect(review.faithful).toBe(false)
+})
+
+test.each([
+  ["a shell command", "shell", [run("ls")], SHELL_QUESTION],
+  ["an edit", "file_edit", [{ access: "write", kind: "file", target: "/repo/a.ts" }], EDIT_QUESTION],
+  ["a fetch", "webfetch", [{ access: "read", kind: "url", target: "https://example.test" }], "Allow fetching a web page?"],
+  ["a read", "file_read", [{ access: "read", kind: "file", target: "/repo/a.ts" }], "Allow reading a file?"],
+  ["a tool Caudra does not know", "deploy", [{ access: "write", kind: "file", target: "/repo/a.ts" }], "deploy: Run it"],
+])("%s is titled %p", (_, tool, targets, title) => {
+  expect(permissionReview(withTargets(targets, { command: "pwd" }, tool)).title).toBe(title)
+})
+
+test("a call without a tool name keeps the server's title and cannot be allowed", () => {
+  const base = ask({ command: "pwd" })
+  const review = permissionReview({ ...base, toolCall: { ...base.toolCall, _meta: { caudra: { permissionTargets: [run("ls")] } } } })
+  expect(review.title).toBe("Run it")
+  expect(review.faithful).toBe(false)
 })
 
 test("a command target past a page is cut and cannot be allowed", () => {
@@ -196,7 +278,7 @@ test.each([
   ["facts derived from the command", { normalized_command: "/usr/bin/pwd", confined_read: "true", opacity: "unparsed", display_path: "a" }, []],
   ["an attribute it has no words for", { shell: "zsh" }, ["shell: zsh"]],
 ])("a target with %s shows it in words", (_, attributes, details) => {
-  const review = permissionReview(withTargets([{ access: "execute", kind: "command", target: "pwd", attributes }]))
+  const review = permissionReview(withTargets([{ access: "execute", kind: "command", target: "pwd", attributes }], { command: "pwd", workdir: OTHER_WORKDIR }))
   expect(review.targets.map((target) => target.details)).toEqual([details])
   expect(review.faithful).toBe(true)
 })
@@ -217,6 +299,8 @@ test("a scope a target shows adds nothing to the sheet", () => {
   const review = permissionReview(shellAsk(command, [{ access: "execute", kind: "command", target: command, attributes: { workdir: "/tmp/é" } }], [shellScope(command, "/tmp/é")]))
   expect(review.notes).toBeNull()
   expect(review.scopes).toEqual([])
+  expect(review.targets).toEqual([])
+  expect(review.action?.kind === "command" && review.action.workdir).toBe("/tmp/é")
   expect(review.faithful).toBe(true)
 })
 

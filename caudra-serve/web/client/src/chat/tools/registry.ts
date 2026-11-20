@@ -83,6 +83,11 @@ export function toolEntry(family: string | null | undefined, toolName: string | 
   )
 }
 
+/** Whether `toolName` is one of Caudra's own tools, which has a row of its own. */
+export function ownTool(toolName: string): boolean {
+  return Object.hasOwn(ENTRIES, toolName)
+}
+
 /** Whether a call's `command` argument is a command it runs: a shell's, or one
  * of a tool without a row of its own. A known tool's `command` names an
  * action, as memory's `write` does. */

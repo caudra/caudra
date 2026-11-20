@@ -2,7 +2,7 @@ import { expect, jest, test } from "@jest/globals"
 import { fireEvent, render, screen } from "@testing-library/react-native"
 
 import { SHOWN_LINES } from "@/chat/budget"
-import { cutNote, FINAL_LINE_BREAK, linesNote, WORKDIR, type PermissionAsk } from "@/headless/asks"
+import { cutNote, FINAL_LINE_BREAK, linesNote, SHELL_BATCH_QUESTION, SHELL_QUESTION, WORKDIR, type PermissionAsk } from "@/headless/asks"
 import { PermissionCard } from "~/asks/permission"
 
 const SCOPES = 'Permission scopes:\n[\n  "pwd # caudra-workdir[5]=/repo # caudra-frame[5]"\n]'
@@ -52,11 +52,13 @@ test("a lasting grant needs confirmation for the same live call", async () => {
   expect(answer).toHaveBeenCalledWith(13, { outcome: { outcome: "selected", optionId: "conversation" } })
 })
 
-test("a shell command shows with its working directory, and a scope its target shows adds nothing", async () => {
+test("a shell command shows with its working directory, and a target or scope that repeats it adds nothing", async () => {
   const answer = await show(ask)
+  expect(screen.getByText(SHELL_QUESTION)).toBeTruthy()
   expect(screen.getByTestId("permission-command").props.children).toBe("pwd")
   expect(screen.getByText("/repo")).toBeTruthy()
-  expect(screen.getAllByText(`${WORKDIR}: /repo`)).toHaveLength(2)
+  expect(screen.getAllByText(`${WORKDIR}: /repo`)).toHaveLength(1)
+  expect(screen.queryByTestId("permission-target")).toBeNull()
   expect(screen.queryByTestId("permission-notes")).toBeNull()
   expect(screen.queryByTestId("permission-scope")).toBeNull()
   expect(screen.queryByTestId("permission-lines")).toBeNull()
@@ -100,8 +102,8 @@ test("a long diff is capped with a note and can only be denied", async () => {
   expect(answer).toHaveBeenCalledWith(12, { outcome: { outcome: "cancelled" } })
 })
 
-function withTargets(permissionTargets: unknown[]): PermissionAsk {
-  return { ...ask, toolCall: { ...ask.toolCall, _meta: { caudra: { permissionTool: "shell", permissionTargets } } } }
+function withTargets(permissionTargets: unknown[], rawInput = ask.toolCall.rawInput): PermissionAsk {
+  return { ...ask, toolCall: { ...ask.toolCall, rawInput, _meta: { caudra: { permissionTool: "shell", permissionTargets } } } }
 }
 
 function targetBlocks(): string[] {
@@ -116,9 +118,25 @@ test("each target shows in a block of its own, a command over several lines whol
   expect(targetBlocks()).toEqual([HEREDOC, "/repo/notes.txt"])
   expect(screen.getByText("Run command")).toBeTruthy()
   expect(screen.getByTestId("permission-scope").props.children).toBe("pwd")
-  expect(screen.getAllByText(`${WORKDIR}: /repo`)).toHaveLength(3)
+  expect(screen.getAllByText(`${WORKDIR}: /repo`)).toHaveLength(1)
   expect(screen.getByText(linesNote(3)!)).toBeTruthy()
   expect(screen.getByText("Write file")).toBeTruthy()
+  expect(screen.getByText("Allow once")).toBeTruthy()
+})
+
+test("a two-line command shows its working directory once and one target per line", async () => {
+  const lines = TWO_LINES.split("\n")
+  await show(withTargets([...lines, TWO_LINES].map((target) => ({ access: "execute", kind: "command", target, attributes: { workdir: "/repo" } })), { command: TWO_LINES }))
+  expect(screen.getByText(SHELL_BATCH_QUESTION)).toBeTruthy()
+  expect(targetBlocks()).toEqual(lines)
+  expect(screen.getAllByText(`${WORKDIR}: /repo`)).toHaveLength(1)
+  expect(screen.getByText("Allow once")).toBeTruthy()
+})
+
+test("a target in another working directory keeps its own", async () => {
+  await show(withTargets([{ access: "execute", kind: "command", target: "pwd", attributes: { workdir: "/repo/sub" } }]))
+  expect(targetBlocks()).toEqual(["pwd"])
+  expect(screen.getByText(`${WORKDIR}: /repo/sub`)).toBeTruthy()
   expect(screen.getByText("Allow once")).toBeTruthy()
 })
 
