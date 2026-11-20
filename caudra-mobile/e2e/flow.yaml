@@ -2,9 +2,13 @@ appId: ${APP_ID}
 ---
 - runFlow: receipt.yaml
 - runFlow: chat.yaml
+- runFlow: copy.yaml
 - runFlow: controls.yaml
+- runFlow: plan-ready.yaml
+- runFlow: btw.yaml
 - runFlow: children.yaml
 - runFlow: permission.yaml
+- runFlow: permission-lines.yaml
 - runFlow: push-tap.yaml
 - back
 - runFlow: archive-undo.yaml

@@ -5,25 +5,10 @@ import { ServicesContext, type ChatServices } from "@/chat/transcript"
 import type { CommissionView } from "@/inbox/api"
 import { cancellable, COMMISSION_DECIDED, guidable } from "@/inbox/model"
 import { failureText, useApp } from "@/store"
-import { unavailableText, type Availability, type Watch } from "@/watch/machine"
+import type { Watch } from "@/watch/machine"
+import { availabilityText } from "@/watch/presentation"
 import { AskReason, type Asked } from "#web/inbox/inbox-panel"
 import { CommissionGuide } from "./commission-guide"
-
-export const READING = "Reading the commission from the hub…"
-export const CONNECTING = "Connecting to the session…"
-
-function availabilityText(availability: Availability): string | null {
-  switch (availability.kind) {
-    case "reading":
-      return READING
-    case "connecting":
-      return CONNECTING
-    case "live":
-      return null
-    case "unavailable":
-      return unavailableText(availability.reason)
-  }
-}
 
 /** What the hub refused, and why the view shows no work while it shows none. */
 export function WatchStatus({ watch }: { watch: Watch }) {

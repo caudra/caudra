@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { router, useIsFocused } from "expo-router"
 import { Pressable, ScrollView, Switch, Text, TextInput, View } from "react-native"
 
 import type { CommissionAction, CommissionView, Decision, HeldReview, InboxItem, PausedWork, WorkAction } from "@/inbox/api"
@@ -24,9 +25,11 @@ import {
   WORK_REVIEWED,
 } from "@/inbox/model"
 import { failureText, useApp } from "@/store"
+import { WATCH } from "@/watch/presentation"
+import { watchHref } from "~/navigation/routes"
+import { useForeground } from "~/terminal/use-foreground"
 
 export const READING_INBOX = "Reading the inbox…"
-export const WATCH_ON_WEB = "Watch its live view in the web app."
 export const GUIDANCE_SENT = "Guidance sent."
 const REASON_PLACEHOLDER = "Why (its requester reads this)"
 const GUIDE_PLACEHOLDER = "Guidance for the assignee"
@@ -45,7 +48,7 @@ function Action({ label, testID, onPress, disabled = false, primary = false }: {
 }
 
 /** One commission: who asked whom and what, where it stands, and what the owner may do with it here. */
-function CommissionRow({ commission, busy, run, dismissible = false }: { commission: CommissionView; busy: boolean; run: (work: () => Promise<string>) => void; dismissible?: boolean }) {
+export function CommissionRow({ commission, busy, run, dismissible = false, watching = false }: { commission: CommissionView; busy: boolean; run: (work: () => Promise<string>) => void; dismissible?: boolean; watching?: boolean }) {
   const decideCommission = useApp((state) => state.decideCommission)
   const dismissCommission = useApp((state) => state.dismissCommission)
   const guideCommission = useApp((state) => state.guideCommission)
@@ -77,8 +80,8 @@ function CommissionRow({ commission, busy, run, dismissible = false }: { commiss
       <Text className="text-sm text-muted-foreground">{STATE_LABELS[commission.state]}</Text>
       {commission.text && <Text numberOfLines={3} className="text-foreground">{commission.text}</Text>}
       {note && <Text className="text-sm text-muted-foreground">{note}</Text>}
-      {watchable(commission) && <Text className="text-sm text-muted-foreground">{WATCH_ON_WEB}</Text>}
       <View className="flex-row flex-wrap gap-2">
+        {!watching && watchable(commission) && <Action testID="watch-commission" label={WATCH} onPress={() => router.push(watchHref(commission.id))} />}
         {awaitsApproval(commission) && <Action testID="approve-commission" label="Approve" primary disabled={busy} onPress={() => decide("approve")} />}
         {awaitsApproval(commission) && <Action testID="reject-commission" label="Reject" disabled={busy} onPress={() => setAsking({ action: "reject", reason: "" })} />}
         {cancellable(commission) && <Action testID="cancel-commission" label="Cancel" disabled={busy} onPress={() => setAsking({ action: "cancel", reason: "" })} />}
@@ -171,11 +174,18 @@ export function Inbox() {
   const moreInbox = useApp((state) => state.moreInbox)
   const commissions = useApp((state) => state.commissionListing)
   const refreshCommissions = useApp((state) => state.refreshCommissions)
+  const moreCommissions = useApp((state) => state.moreCommissions)
   const refresh = useApp((state) => state.refresh)
   const [busy, setBusy] = useState(false)
   const [said, setSaid] = useState<{ text: string; failed: boolean } | null>(null)
-  useEffect(() => followInbox(), [followInbox])
-  useEffect(() => void refreshInbox(), [refreshInbox])
+  const focused = useIsFocused()
+  const foreground = useForeground()
+  const shown = focused && foreground
+  useEffect(() => {
+    if (!shown) return
+    void refreshInbox()
+    return followInbox()
+  }, [shown, followInbox, refreshInbox])
   const run = (work: () => Promise<string>) => {
     setBusy(true)
     setSaid(null)
@@ -213,6 +223,7 @@ export function Inbox() {
           {commissions === null && <Action testID="show-commissions" label={SHOW_COMMISSIONS} onPress={() => void refreshCommissions()} />}
           {commissions?.items.length === 0 && <Text className="text-muted-foreground">{NO_COMMISSIONS}</Text>}
           {commissions?.items.map((commission) => <CommissionRow key={commission.id} commission={commission} busy={busy} run={run} />)}
+          {commissions?.next != null && <Action testID="commissions-more" label="Show more" onPress={() => void moreCommissions()} />}
         </View>
       )}
     </ScrollView>

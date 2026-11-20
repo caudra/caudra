@@ -8,6 +8,7 @@ import type { peerCommissionSchema } from "@/acp/structured"
 import { assigneeOn, latestNote, STATE_LABELS, UNTRUSTED } from "@/inbox/model"
 import { useApp } from "@/store"
 import { placeOf } from "@/watch/machine"
+import { WATCH } from "@/watch/presentation"
 
 const InlineWork = lazy(() => import("./inline-work"))
 
@@ -47,7 +48,7 @@ export function CommissionCard({ id, saw, notes = [] }: { id: string; saw?: Peer
       {live && (
         <>
           <Button size="sm" variant="outline" className="self-start" onClick={() => watchCommission(id)} data-testid="watch-commission">
-            Watch
+            {WATCH}
           </Button>
           <Details title={LIVE_WORK}>
             <Suspense>

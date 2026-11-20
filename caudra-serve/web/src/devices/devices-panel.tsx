@@ -25,7 +25,8 @@ import {
 } from "#web/components/ui/sheet"
 import { HelpButton } from "#web/docs/help-button"
 import { ConnectSection } from "#web/connect/connect-section"
-import type { Device, NotSaved } from "@/devices/api"
+import type { Device } from "@/devices/api"
+import { formatTime, lastUsed, NOT_SAVED, pushText, UNSAVED_SIGN_OUTS } from "@/devices/text"
 import { PairDeviceDialog } from "#web/devices/pair-device-dialog"
 import { useApp } from "@/store"
 
@@ -39,32 +40,8 @@ export interface PanelSheet {
 export const DEVICES_DETAIL =
   "Each browser stays signed in until it goes unused for 30 days, 90 days pass since it signed in, or it is signed out here. Sign in another with Pair a device, or with a link caudra serve pair prints."
 export const NO_DEVICES = "No browser is signed in."
-export const UNSAVED_SIGN_OUTS: Record<NotSaved, string> = {
-  file_removed:
-    "Caudra couldn't save a sign-out below, so it removed its list of signed-in browsers instead: a restart of the server would sign every browser out. Check that the state directory is writable, then retry.",
-  file_kept:
-    "Caudra couldn't save a sign-out below, so a restart of the server would sign that browser back in. Check that the state directory is writable, then retry.",
-}
-export const NOT_SAVED = "Signed out, not saved"
 export const SIGN_OUT_ALL_DETAIL =
   "Every browser, this one too, signs in again with a fresh link, and their chats and terminals close here. Sessions keep running on the server."
-const HOUR_MS = 60 * 60 * 1000
-export const RECENT = "in the last hour"
-const TIME_FORMAT: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" }
-
-/** An ISO time, or UTC milliseconds. */
-export function formatTime(time: string | number): string {
-  return new Date(time).toLocaleString(undefined, TIME_FORMAT)
-}
-
-/** The server keeps a device's last use to the hour. */
-export function lastUsed(iso: string, now: number): string {
-  return now - Date.parse(iso) < HOUR_MS ? RECENT : formatTime(iso)
-}
-
-export function pushText(service: string): string {
-  return `Notifications through ${service}`
-}
 
 function DeviceRow({ device }: { device: Device }) {
   const signOut = useApp((state) => state.signOutDevice)

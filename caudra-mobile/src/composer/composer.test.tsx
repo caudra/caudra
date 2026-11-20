@@ -1,5 +1,5 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
-import { fireEvent, render, screen } from "@testing-library/react-native"
+import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { getDocumentAsync } from "expo-document-picker"
 import { launchCameraAsync, launchImageLibraryAsync, requestCameraPermissionsAsync } from "expo-image-picker"
 
@@ -111,6 +111,20 @@ test("a prompt sent before the chat connects waits with Edit and Cancel, and Edi
   expect(screen.queryByTestId("held-prompts")).toBeNull()
   expect(screen.getByTestId("prompt")).toHaveProp("value", PROMPT)
   expect(store.getState().outbox).toEqual([])
+})
+
+test("a second tap on Send before the screen catches up sends nothing more", async () => {
+  const store = quietStore()
+  store.getState().openSaved({ ...emptySession(SESSION, "/repo"), readiness: "ready" })
+  await renderComposer(store.getState().sessions[SESSION]!, store)
+
+  await fireEvent.changeText(screen.getByTestId("prompt"), PROMPT)
+  const send = screen.getByTestId("send")
+  await act(() => {
+    fireEvent.press(send)
+    fireEvent.press(send)
+  })
+  expect(store.getState().outbox.map((entry) => entry.text)).toEqual([PROMPT])
 })
 
 test("a prompt that may have gone out offers Resend and Cancel, and Resend lets it wait to go out", async () => {

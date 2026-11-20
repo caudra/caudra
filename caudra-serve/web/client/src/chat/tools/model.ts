@@ -172,6 +172,16 @@ export function commandOf(rawInput: unknown): string | null {
   return typeof input?.command === "string" ? input.command : null
 }
 
+/** The file a file tool would write and what it would put there, from its
+ * input: an edit's replaced and replacing text, or a whole new file. */
+export function inputDiff(rawInput: unknown): { path: string; oldText: string | null; newText: string } | null {
+  const input = inputOf(rawInput)
+  const path = input?.filePath ?? input?.path
+  if (typeof path !== "string") return null
+  if (typeof input?.oldString === "string" && typeof input.newString === "string") return { path, oldText: input.oldString, newText: input.newString }
+  return typeof input?.content === "string" ? { path, oldText: null, newText: input.content } : null
+}
+
 function argumentTarget(rawInput: unknown): string | null {
   const input = inputOf(rawInput)
   const named = TARGET_ARGUMENTS.map((key) => input?.[key]).find((value) => typeof value === "string" && value !== "")

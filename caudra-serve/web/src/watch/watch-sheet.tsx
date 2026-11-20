@@ -6,12 +6,10 @@ import { useWatchedTranscript } from "@/chat/transcript"
 import type { CommissionNote } from "@/inbox/api"
 import { remoteTitle, STATE_LABELS } from "@/inbox/model"
 import { useApp } from "@/store"
-import { formatTime } from "#web/devices/devices-panel"
+import { SHOW_COMMISSION, SHOW_WHOLE, WATCH_DETAIL } from "@/watch/presentation"
+import { formatTime } from "@/devices/text"
 import { WatchedSession, WatchStatus, WatchSteering } from "./watch-parts"
 
-export const WATCH_DETAIL = "Read-only. Closing this view leaves the work running."
-export const SHOW_WHOLE = "Show whole conversation"
-export const SHOW_COMMISSION = "Show only this commission"
 const NOTE_LABELS: Record<CommissionNote["kind"], string> = {
   progress: "Progress",
   question: "Question",

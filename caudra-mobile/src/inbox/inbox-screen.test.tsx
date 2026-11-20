@@ -1,11 +1,14 @@
-import { expect, test } from "@jest/globals"
+import { beforeEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
+import { router, useIsFocused } from "expo-router"
 
 import { commissionPath, COMMISSIONS_PATH, INBOX_EVENTS_PATH, INBOX_PATH, itemPath, REVISION_CONFLICT, workPath, type CommissionView, type HeldReview, type InboxItem } from "@/inbox/api"
 import { COMMISSION_DECIDED, COMMISSION_DISMISSED, HELD_DECIDED, WORK_REVIEWED } from "@/inbox/model"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import type { PageLocation } from "@/store/connect"
-import { GUIDANCE_SENT, Inbox, WATCH_ON_WEB } from "~/inbox/inbox-screen"
+import { GUIDANCE_SENT, Inbox } from "~/inbox/inbox-screen"
+import { watchHref } from "~/navigation/routes"
+import { useForeground } from "~/terminal/use-foreground"
 
 const PAGE: PageLocation = { protocol: "https:", host: "caudra.test", assign: () => undefined }
 const SENT = Date.UTC(2026, 10, 18, 9)
@@ -20,6 +23,7 @@ const GUIDANCE = "Leave the lockfile alone"
 const CONFLICT = 409
 const UNLISTED_FAILURES = 2
 const CONFLICT_DETAIL = "The commission changed since it was read; show it again and retry"
+const BEFORE = "page-2"
 
 const HELD: InboxItem = {
   kind: "held", row: ROW, agent: "agt_held", alias: "deployer",
@@ -39,20 +43,33 @@ const REVIEW: HeldReview = { revision: REVIEW_REVISION, token: TOKEN, text: HELD
 
 type Asked = { method: string; path: string; body?: unknown }
 
+jest.mock("expo-router", () => ({ router: { push: jest.fn() }, useIsFocused: jest.fn() }))
+jest.mock("~/terminal/use-foreground", () => ({ useForeground: jest.fn() }))
+
+beforeEach(() => {
+  jest.mocked(useIsFocused).mockReturnValue(true)
+  jest.mocked(useForeground).mockReturnValue(true)
+})
+
 /** A hub holding `items`, answering a commission POST with `posted` when given, recording each request. */
 function hub(items: InboxItem[], posted?: () => Response, more = { commission: 0, commission_failed: 0, work_review: 0 }) {
   const asked: Asked[] = []
+  const streams: AbortSignal[] = []
   const store: AppStore = createAppStore({
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input)
       const method = init?.method ?? "GET"
       asked.push({ method, path, ...(init?.body ? { body: JSON.parse(String(init.body)) } : {}) })
       if (path === INBOX_PATH) return Response.json({ items, next: null, more })
-      if (path === INBOX_EVENTS_PATH) return new Promise<Response>(() => undefined)
+      if (path === INBOX_EVENTS_PATH) {
+        streams.push(init!.signal!)
+        return new Promise<Response>(() => undefined)
+      }
       if (path === itemPath(ROW, "review")) return Response.json(REVIEW)
       if (path === itemPath(ROW, "decision")) return Response.json({ result: "queued" })
       if (path === workPath(WORK_NAME)) return Response.json({ state: "pending" })
-      if (path === COMMISSIONS_PATH) return Response.json({ items: [RUNNING], next: null })
+      if (path === COMMISSIONS_PATH) return Response.json({ items: [RUNNING], next: BEFORE })
+      if (path === `${COMMISSIONS_PATH}?before=${BEFORE}`) return Response.json({ items: [ASKED], next: null })
       if (path.endsWith("/guide")) return posted?.() ?? Response.json({ commission: RUNNING, note: { seq: 1, kind: "guidance", author: null, body: GUIDANCE, created_ms: SENT } })
       if (method === "POST") return posted?.() ?? Response.json(ASKED)
       return Response.json(RUNNING)
@@ -65,16 +82,17 @@ function hub(items: InboxItem[], posted?: () => Response, more = { commission: 0
     setTimeout: () => () => undefined,
     page: PAGE,
   })
-  return { store, asked }
+  return { store, asked, streams }
 }
 
 async function shown(store: AppStore) {
-  await render(
-    <StoreContext value={store}>
-      <Inbox />
-    </StoreContext>
-  )
+  const view = () => <StoreContext value={store}><Inbox /></StoreContext>
+  const { rerender } = await render(view())
   await act(async () => undefined)
+  return async () => {
+    await rerender(view())
+    await act(async () => undefined)
+  }
 }
 
 async function press(testID: string) {
@@ -140,12 +158,14 @@ test.each(["retry", "cancel"] as const)("paused work is sent %s at the revision 
   expect(screen.getByTestId("inbox-said")).toHaveTextContent(WORK_REVIEWED[action])
 })
 
-test("a running commission takes guidance here and says its live view is on the web", async () => {
+test("a running commission opens Watch and takes guidance here", async () => {
   const { store, asked } = hub([])
   await shown(store)
   await press("show-commissions")
 
-  expect(screen.getByText(WATCH_ON_WEB)).toBeOnTheScreen()
+  expect(screen.queryByText(/in the web app/)).toBeNull()
+  await press("watch-commission")
+  expect(router.push).toHaveBeenCalledWith(watchHref(RUNNING.id))
   await type("guide-text", GUIDANCE)
   await act(async () => fireEvent(screen.getByTestId("guide-interrupt"), "valueChange", true))
   await press("send-guidance")
@@ -163,4 +183,30 @@ test("guidance the hub refuses as stale shows its words plainly", async () => {
   await press("send-guidance")
 
   expect(screen.getByTestId("inbox-said")).toHaveTextContent(CONFLICT_DETAIL)
+})
+
+test("Show more appends the next commission page and stops at the last page", async () => {
+  const { store } = hub([])
+  await shown(store)
+  await press("show-commissions")
+  expect(screen.queryByTestId(`commission-${ASKED.id}`)).toBeNull()
+  await press("commissions-more")
+  expect(screen.getByTestId(`commission-${RUNNING.id}`)).toBeOnTheScreen()
+  expect(screen.getByTestId(`commission-${ASKED.id}`)).toBeOnTheScreen()
+  expect(screen.queryByTestId("commissions-more")).toBeNull()
+})
+
+test.each([["blur", useIsFocused], ["background", useForeground]] as const)("the inbox closes its events stream on %s and opens it again, reading the inbox, when shown", async (_, visibility) => {
+  const { store, asked, streams } = hub([AWAITING])
+  const redraw = await shown(store)
+  expect(streams.map((stream) => stream.aborted)).toEqual([false])
+
+  jest.mocked(visibility).mockReturnValue(false)
+  await redraw()
+  expect(streams.map((stream) => stream.aborted)).toEqual([true])
+
+  jest.mocked(visibility).mockReturnValue(true)
+  await redraw()
+  expect(streams.map((stream) => stream.aborted)).toEqual([true, false])
+  expect(asked.filter(({ path }) => path === INBOX_PATH)).toHaveLength(2)
 })

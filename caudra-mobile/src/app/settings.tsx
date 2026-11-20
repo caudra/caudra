@@ -7,6 +7,7 @@ import { useStore } from "zustand"
 import { errorMessage } from "@/lib/error-message"
 import { collectDiagnostics } from "~/diagnostics/collect"
 import { diagnosticsReport } from "~/diagnostics/report"
+import { ARCHIVED_ROUTE, DEVICES_ROUTE } from "~/navigation/routes"
 import { NotificationPolicySettings } from "~/push/policy-settings"
 import { usePush } from "~/push/provider"
 import type { PushStatus } from "~/push/registration"
@@ -62,13 +63,15 @@ const DELIVERY_WINDOW = "Test history starts over when the server restarts."
 const EXPORT_DIAGNOSTICS = "Export diagnostics"
 const EXPORT_DETAIL = "Builds a report of versions, connection, and push state for you to share. It leaves out prompts, titles, server names, addresses, paths, and tokens. The app uploads nothing itself."
 const DIAGNOSTICS_TITLE = "Caudra diagnostics"
+const DEVICES = "Devices"
+const ARCHIVED_SESSIONS = "Archived sessions"
 
 function serviceText(name: string, embedded: boolean): string {
   return `Push service: ${name}${embedded ? BUILT_IN_SERVICE : ""}`
 }
 
 function ServerSettings({ server }: { server: ServerRecord }) {
-  const { signOut, connectionFor } = useServers()
+  const { signOut, connectionFor, active } = useServers()
   const connection = connectionFor(server.id)
   const reached = useReached(connection)
   const manager = usePush()
@@ -135,6 +138,10 @@ function ServerSettings({ server }: { server: ServerRecord }) {
         {error && <Text className="text-destructive">{error}</Text>}
       </>}
       {SUPPORTED && connection && <NotificationPolicySettings store={connection.store} />}
+      {active?.id === server.id && <Pressable testID={`settings-devices-${server.id}`} accessibilityRole="button" className="min-h-11 flex-row items-center gap-2 rounded-md border border-border px-4" onPress={() => router.push(DEVICES_ROUTE)}>
+        <Icon icon={icons.devices} size="sm" className="text-foreground" />
+        <Text className="text-foreground">{DEVICES}</Text>
+      </Pressable>}
       <Pressable testID={`settings-sign-out-${server.id}`} onPress={() => confirmSignOut(server.name, () => signOut(server.id))}>
         <Text className="text-destructive">{SIGN_OUT}</Text>
       </Pressable>
@@ -228,6 +235,10 @@ export default function SettingsScreen() {
       {activeId && <Pressable accessibilityRole="button" className="min-h-11 flex-row items-center gap-2 rounded-md border border-border px-4" onPress={() => router.push("/usage")}>
         <Icon icon={icons.usage} size="sm" className="text-foreground" />
         <Text className="text-foreground">Usage</Text>
+      </Pressable>}
+      {activeId && <Pressable testID="settings-archived" accessibilityRole="button" className="min-h-11 flex-row items-center gap-2 rounded-md border border-border px-4" onPress={() => router.push(ARCHIVED_ROUTE)}>
+        <Icon icon={icons.archive} size="sm" className="text-foreground" />
+        <Text className="text-foreground">{ARCHIVED_SESSIONS}</Text>
       </Pressable>}
       <View className="gap-3">
         <View className="flex-row items-center gap-2">

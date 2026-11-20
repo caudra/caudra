@@ -9,7 +9,7 @@ use caudra_storage::permission_state::{
 };
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Value, json};
+use serde_json::{Number, Value, json};
 use thiserror::Error;
 
 use super::CONFINED_READ_ATTRIBUTE;
@@ -116,6 +116,8 @@ pub const COMMAND_OBSERVATION_ATTRIBUTE: &str = "command_observation";
 pub const COMMAND_OBSERVATION_BINDING_ATTRIBUTE: &str = "command_observation_binding";
 pub(super) const POSSIBLE_WORKDIRS_ATTRIBUTE: &str = "possible_workdirs";
 const PREPARED_COMMAND_BINDING_DOMAIN: &str = "caudra.prepared-command.v1";
+/// JavaScript's `Number.MAX_SAFE_INTEGER`, past which the phone reads an integer as a neighbour.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionRisk {
@@ -421,34 +423,66 @@ impl StructuredPermissionDecision {
     }
 }
 static UNSAFE_PREVIEW: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").expect("Unicode display categories")
+    Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]")
+        .expect("Unicode display categories")
 });
 
 pub fn safe_preview_text(text: &str) -> bool {
     !UNSAFE_PREVIEW.is_match(text)
 }
 
-fn safe_preview_value(value: &Value) -> bool {
+fn safe_multiline_text(text: &str) -> bool {
+    text.split(['\n', '\t']).all(safe_preview_text)
+}
+
+/// Whether a JavaScript client reads `number` as the same value: an integer past
+/// `Number.MAX_SAFE_INTEGER` would show, and be approved, as a neighbour.
+fn safe_preview_number(number: &Number) -> bool {
+    number.is_f64()
+        || number
+            .as_i64()
+            .map(i64::unsigned_abs)
+            .or_else(|| number.as_u64())
+            .is_some_and(|magnitude| magnitude <= MAX_SAFE_INTEGER)
+}
+
+fn safe_preview_value(value: &Value, safe_string: fn(&str) -> bool) -> bool {
     match value {
-        Value::String(s) => safe_preview_text(s),
+        Value::String(s) => safe_string(s),
+        Value::Number(number) => safe_preview_number(number),
         Value::Object(fields) => fields
             .iter()
-            .all(|(key, v)| safe_preview_text(key) && safe_preview_value(v)),
-        Value::Array(items) => items.iter().all(safe_preview_value),
+            .all(|(key, v)| safe_preview_text(key) && safe_preview_value(v, safe_string)),
+        Value::Array(items) => items.iter().all(|v| safe_preview_value(v, safe_string)),
         _ => true,
     }
 }
 
 impl PermissionRequest {
+    /// The targets the phone's in-app approval sheet may approve. The sheet shows the input, the
+    /// scopes and each command in a block of its own, so those may hold line breaks and tabs;
+    /// everything else stays one line.
+    pub fn sheet_targets(&self) -> Option<Vec<Value>> {
+        self.preview_targets(safe_multiline_text)
+    }
+
+    /// The targets a push notification may offer Allow once for. Its preview is one line, where a
+    /// line break could hide part of a command, so no text may hold one.
+    pub fn notification_targets(&self) -> Option<Vec<Value>> {
+        self.preview_targets(safe_preview_text)
+    }
+
     /// The exact targets and access modes a small text surface can represent. Unknown resource
     /// kinds need their own rendering, notably the authority and host of remote resources.
-    pub fn mobile_targets(&self) -> Option<Vec<Value>> {
+    /// `safe_block` checks the text the surface shows as a block: input string values, scopes
+    /// and command targets.
+    fn preview_targets(&self, safe_block: fn(&str) -> bool) -> Option<Vec<Value>> {
         if self.resources.is_empty()
             || !self.input.is_object()
-            || !safe_preview_value(&self.input)
+            || !safe_preview_value(&self.input, safe_block)
             || !safe_preview_text(&self.tool.to_string())
             || !safe_preview_text(&self.presentation.action)
-            || self.scopes.iter().any(|s| !safe_preview_text(s))
+            || self.scopes.iter().any(|s| !safe_block(s))
             || self.mcp.is_some()
             || !self.presentation.advisories.is_empty()
         {
@@ -456,10 +490,11 @@ impl PermissionRequest {
         }
         self.resources.iter().map(|resource| {
             let access = resource.access.as_ref()?;
-            if resource.value.trim().is_empty() || !safe_preview_text(&resource.value) || !matches!(resource.kind, PermissionResourceKind::File | PermissionResourceKind::Directory | PermissionResourceKind::Url | PermissionResourceKind::Query | PermissionResourceKind::Command) { return None; }
+            let safe_target = if matches!(resource.kind, PermissionResourceKind::Command) { safe_block } else { safe_preview_text };
+            if resource.value.trim().is_empty() || !safe_target(&resource.value) || !matches!(resource.kind, PermissionResourceKind::File | PermissionResourceKind::Directory | PermissionResourceKind::Url | PermissionResourceKind::Query | PermissionResourceKind::Command) { return None; }
             let public = json!(resource);
             let attributes = public.get("attributes");
-            if attributes.is_some_and(|a| !safe_preview_value(a)) { return None; }
+            if attributes.is_some_and(|a| !safe_preview_value(a, safe_preview_text)) { return None; }
             Some(json!({"access": access, "kind": kind_noun(&resource.kind), "target": resource.value, "attributes": attributes}))
         }).collect()
     }
@@ -673,3 +708,132 @@ where
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod preview_tests {
+    use std::path::Path;
+
+    use caudra_config::ToolKey;
+    use serde_json::{Value, json};
+    use test_case::test_case;
+
+    use super::{MAX_SAFE_INTEGER, PermissionRequest, PermissionResourceKind};
+
+    const CALL: &str = "call";
+    const SHELL: &str = "bash";
+    const PROJECT: &str = "/repo";
+    const COMMAND: &str = "pwd";
+    const MULTI_LINE_COMMAND: &str = "cd src\npwd";
+    const WORKDIR: &str = "workdir";
+
+    fn shell_request(
+        input: Value,
+        scope: &str,
+        kind: PermissionResourceKind,
+        target: &str,
+    ) -> PermissionRequest {
+        let mut request = PermissionRequest::from_legacy(
+            CALL.into(),
+            ToolKey::native(SHELL),
+            vec![scope.into()],
+            input,
+            Path::new(PROJECT),
+            false,
+        );
+        request.resources[0].kind = kind;
+        request.resources[0].value = target.into();
+        request
+    }
+
+    fn assert_previews(request: &PermissionRequest, sheet: bool, notification: bool) {
+        assert_eq!(request.sheet_targets().is_some(), sheet);
+        assert_eq!(request.notification_targets().is_some(), notification);
+    }
+
+    #[test_case(json!({"command": COMMAND}), true, true; "single_line_command")]
+    #[test_case(json!({"command": MULTI_LINE_COMMAND}), true, false; "multi_line_command")]
+    #[test_case(json!({"command": "printf 'a\tb'"}), true, false; "tab_in_command")]
+    #[test_case(json!({"command": "pw\rd"}), false, false; "carriage_return_in_command")]
+    #[test_case(json!({"command": "pw\u{200b}d"}), false, false; "format_character_in_command")]
+    #[test_case(json!({"comm\nand": COMMAND}), false, false; "line_break_in_key")]
+    fn only_the_sheet_shows_line_breaks_and_tabs_in_input_values(
+        input: Value,
+        sheet: bool,
+        notification: bool,
+    ) {
+        let request = shell_request(input, COMMAND, PermissionResourceKind::Command, COMMAND);
+        assert_previews(&request, sheet, notification);
+    }
+
+    #[test_case(COMMAND, PermissionResourceKind::Command, MULTI_LINE_COMMAND, true, false; "multi_line_command_target")]
+    #[test_case(COMMAND, PermissionResourceKind::Command, "printf 'a\tb'", true, false; "tab_in_command_target")]
+    #[test_case(COMMAND, PermissionResourceKind::Command, "pw\rd", false, false; "carriage_return_in_command_target")]
+    #[test_case(COMMAND, PermissionResourceKind::Command, "pw\u{200b}d", false, false; "format_character_in_command_target")]
+    #[test_case(COMMAND, PermissionResourceKind::File, "src/main.rs", true, true; "single_line_file_target")]
+    #[test_case(COMMAND, PermissionResourceKind::File, "src\nmain.rs", false, false; "multi_line_file_target")]
+    #[test_case(MULTI_LINE_COMMAND, PermissionResourceKind::Command, COMMAND, true, false; "multi_line_scope")]
+    #[test_case("pw\rd", PermissionResourceKind::Command, COMMAND, false, false; "carriage_return_in_scope")]
+    fn only_the_sheet_shows_line_breaks_and_tabs_in_commands_and_scopes(
+        scope: &str,
+        kind: PermissionResourceKind,
+        target: &str,
+        sheet: bool,
+        notification: bool,
+    ) {
+        let request = shell_request(json!({"command": COMMAND}), scope, kind, target);
+        assert_previews(&request, sheet, notification);
+    }
+
+    #[test_case('\u{034f}'; "combining_grapheme_joiner")]
+    #[test_case('\u{115f}'; "hangul_choseong_filler")]
+    #[test_case('\u{1160}'; "hangul_jungseong_filler")]
+    #[test_case('\u{3164}'; "hangul_filler")]
+    #[test_case('\u{ffa0}'; "halfwidth_hangul_filler")]
+    #[test_case('\u{180b}'; "mongolian_variation_selector")]
+    #[test_case('\u{180f}'; "mongolian_variation_selector_four")]
+    #[test_case('\u{fe00}'; "variation_selector")]
+    #[test_case('\u{fe0f}'; "last_variation_selector")]
+    #[test_case('\u{e0100}'; "variation_selector_supplement")]
+    #[test_case('\u{e01ef}'; "last_variation_selector_supplement")]
+    fn invisible_characters_force_review(invisible: char) {
+        let command = format!("pw{invisible}d");
+        let request = shell_request(
+            json!({"command": command}),
+            COMMAND,
+            PermissionResourceKind::Command,
+            COMMAND,
+        );
+        assert_previews(&request, false, false);
+    }
+
+    #[test_case(json!(MAX_SAFE_INTEGER), true; "largest_safe_integer")]
+    #[test_case(json!(-(MAX_SAFE_INTEGER as i64)), true; "smallest_safe_integer")]
+    #[test_case(json!(MAX_SAFE_INTEGER + 1), false; "integer_past_safe")]
+    #[test_case(json!(-(MAX_SAFE_INTEGER as i64) - 1), false; "negative_integer_past_safe")]
+    #[test_case(json!(u64::MAX), false; "largest_unsigned_integer")]
+    #[test_case(json!([MAX_SAFE_INTEGER + 1]), false; "nested_integer_past_safe")]
+    #[test_case(json!(1.5), true; "fraction")]
+    fn integers_a_phone_cannot_read_exactly_force_review(timeout: Value, shown: bool) {
+        let request = shell_request(
+            json!({"command": COMMAND, "timeoutSec": timeout}),
+            COMMAND,
+            PermissionResourceKind::Command,
+            COMMAND,
+        );
+        assert_previews(&request, shown, shown);
+    }
+
+    #[test]
+    fn command_attributes_stay_one_line() {
+        let mut request = shell_request(
+            json!({"command": COMMAND}),
+            COMMAND,
+            PermissionResourceKind::Command,
+            COMMAND,
+        );
+        request.resources[0]
+            .attributes
+            .insert(WORKDIR.into(), "/repo\nsrc".into());
+        assert_previews(&request, false, false);
+    }
+}

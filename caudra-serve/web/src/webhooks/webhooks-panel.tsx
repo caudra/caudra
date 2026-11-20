@@ -37,7 +37,8 @@ import {
   SheetHeader,
   SheetTitle,
 } from "#web/components/ui/sheet"
-import { formatTime, type PanelSheet } from "#web/devices/devices-panel"
+import type { PanelSheet } from "#web/devices/devices-panel"
+import { formatTime } from "@/devices/text"
 import { HelpButton } from "#web/docs/help-button"
 import { useCopied } from "#web/hooks/use-copied"
 import { failureText, useApp, webhooksOn } from "@/store"

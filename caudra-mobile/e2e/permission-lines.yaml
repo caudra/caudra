@@ -1,0 +1,28 @@
+appId: ${APP_ID}
+---
+# A shell command on two lines: the sheet shows it whole, so it offers Allow once, and the allowed call finishes the turn.
+- tapOn:
+    id: prompt
+- setClipboard: ${TWO_LINE_PROMPT}
+- pasteText
+- hideKeyboard
+- waitForAnimationToEnd
+- runFlow: send.yaml
+- extendedWaitUntil:
+    visible:
+      id: permission-command
+      text: "${TWO_LINE_FIRST}.${TWO_LINE_SECOND}.*"
+    timeout: 30000
+# The command, its line count and one target per line push the buttons below the fold.
+- scrollUntilVisible:
+    element:
+      id: permission-allow_once
+    direction: DOWN
+    timeout: 20000
+- tapOn:
+    id: permission-allow_once
+- extendedWaitUntil:
+    visible: ${TWO_LINE_REPLY}
+    timeout: 30000
+- assertNotVisible:
+    id: permission-allow_once

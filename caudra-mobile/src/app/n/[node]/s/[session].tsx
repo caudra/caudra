@@ -1,5 +1,5 @@
-import { useCallback, useMemo, useState } from "react"
-import { Text, View } from "react-native"
+import { useCallback, useMemo, useRef, useState } from "react"
+import { Text, View, type TextInputInstance } from "react-native"
 import { Stack, useFocusEffect, useLocalSearchParams } from "expo-router"
 import { useHeaderHeight } from "expo-router/react-navigation"
 import { KeyboardAvoidingView } from "react-native-keyboard-controller"
@@ -15,10 +15,12 @@ import { sessionLabel } from "@/sessions/api"
 import { sessionWritable, StoreContext, useApp, type AppState } from "@/store"
 import { AttentionSeat } from "~/asks/attention"
 import { ActivityLine } from "~/chat/activity"
+import { BtwSheet } from "~/chat/btw-sheet"
 import { ChatSheets } from "~/chat/chat-sheets"
 import { LoadFailure } from "~/chat/load-failure"
 import { MediaScopeContext, type MediaScope } from "~/chat/media"
 import { MessageList } from "~/chat/message-list"
+import { PlanReady } from "~/chat/plan-ready"
 import { useSavedTranscript } from "~/chat/saved-transcript"
 import { OpenSheet, RowScopeContext, type ChatSheet, type RowScope } from "~/chat/sheets"
 import { Composer } from "~/composer/composer"
@@ -44,6 +46,7 @@ function Conversation({ session, sheet, setSheet }: { session: ChatSession; shee
   const ready = writable && session.readiness === READY
   const running = session.turn !== null
   const insets = useSafeAreaInsets()
+  const messageBox = useRef<TextInputInstance>(null)
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
   const media = useMemo<MediaScope>(() => ({ session: session.id, node: session.node, instance: session.instance }), [session.id, session.node, session.instance])
   const scope = useMemo<RowScope>(() => ({ sessionId: session.id, callSessionId: session.id, nested: false }), [session.id])
@@ -56,7 +59,9 @@ function Conversation({ session, sheet, setSheet }: { session: ChatSession; shee
               <MessageList sessionId={session.id} running={running} />
               <ActivityLine session={session} />
             </AttentionSeat>
-            <Composer session={session} ready={ready} />
+            <PlanReady sessionId={session.id} ready={ready} onRefine={() => messageBox.current?.focus()} />
+            <Composer ref={messageBox} session={session} ready={ready} />
+            <BtwSheet sessionId={session.id} ready={ready} />
             <PlanChoiceSheet sessionId={session.id} />
           </View>
           <ChatSheets sessionId={session.id} sheet={sheet} open={setSheet} close={() => setSheet(null)} />

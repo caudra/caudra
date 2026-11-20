@@ -1,6 +1,6 @@
 import type { SessionConfigOption } from "@agentclientprotocol/sdk"
 
-import { awaitsAck, type ActiveGoal, type GoalState, type GoalVerdict, type WorkflowRun } from "@/acp/controls"
+import { awaitsAck, type ActiveGoal, type GoalState, type GoalVerdict, type WorkflowEntry, type WorkflowRun } from "@/acp/controls"
 import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { RestoreMode } from "@/store/controls"
@@ -35,6 +35,13 @@ export const PAUSE_ALL_LABEL = "Pause all"
 export const RESUME_ALL_LABEL = "Resume all"
 export const AUTOMATIONS_PAUSED_TEXT = "Automations paused."
 export const AUTOMATIONS_RESUMED_TEXT = "Automations resumed."
+export const WORKFLOW_STARTED_TEXT = "Workflow started."
+const NOT_TRUSTED = " (not trusted)"
+
+/** A workflow in the catalog, marked where its project has not trusted it. */
+export function workflowEntryLabel(entry: WorkflowEntry): string {
+  return entry.trusted ? entry.name : `${entry.name}${NOT_TRUSTED}`
+}
 
 /** The session's select options a person picks from, in the pickers' order. */
 export function pickerOptions(options: SessionConfigOption[]): SelectOption[] {

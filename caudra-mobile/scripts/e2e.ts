@@ -1,9 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process"
+import { createWriteStream, type WriteStream } from "node:fs"
 import { appendFile, chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
-import { CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_DONE, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_GUIDE, CHILD_GUIDED_REPLY, CHILDREN_PROMPT, CHILDREN_REPLY, HANDOFF_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, RESUME_DONE, RESUME_PROMPT, RESUME_STATUS, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY, UPGRADE_PROMPT, UPGRADE_REPLY } from "../../caudra-serve/web/e2e/model"
+import { BTW_ANSWER, BTW_QUESTION, CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_DONE, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_GUIDE, CHILD_GUIDED_REPLY, CHILDREN_PROMPT, CHILDREN_REPLY, HANDOFF_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, LIVE_AGAIN_PROMPT, LIVE_DONE, LIVE_FIRST, LIVE_PROMPT, NODE_PROMPT, NODE_REPLY, PLAN_READY_DONE, PLAN_READY_PROMPT, PLAN_READY_REPLY, RESUME_DONE, RESUME_PROMPT, RESUME_STATUS, scriptedModel, SMOKE_PROMPT, SMOKE_REPLY, TWO_LINE_FIRST, TWO_LINE_PROMPT, TWO_LINE_REPLY, TWO_LINE_SECOND, UPGRADE_PROMPT, UPGRADE_REPLY } from "../../caudra-serve/web/e2e/model"
 import { liveCard, textBounds, type LiveCard } from "./live-card"
 import { CLIENT_CAPABILITIES } from "../../caudra-serve/web/client/src/acp/wire"
 import { NOTES } from "../../caudra-serve/web/client/src/receipt/review"
@@ -27,6 +28,8 @@ const MAESTRO = process.env.MAESTRO_BIN ?? join(homedir(), ".maestro/bin/maestro
 const BINARY = join(ROOT, "caudra")
 const PROJECT = join(ROOT, "project")
 const RECEIPT_FILE = "receipt.txt"
+/** The app's log for the whole run, beside the server's in the artifacts. */
+const LOGCAT_FILE = "logcat.txt"
 const FIXTURE_HEAD = "c0ffee0000000000000000000000000000000007"
 const SHARE_TEXT = "https://example.test/shared-from-another-app"
 const LINK_PROMPT = "Summarize the fixture file"
@@ -77,6 +80,7 @@ const env = {
 }
 const children = new Set<ChildProcess>()
 const reversed: string[] = []
+let logcat: { process: ChildProcess; file: WriteStream } | undefined
 const model = scriptedModel((entry) => { void appendFile(join(ROOT, "model.jsonl"), JSON.stringify(entry) + "\n") })
 
 function child(command: string, args: string[], options: { inherit?: boolean; cwd?: string } = {}) {
@@ -192,7 +196,16 @@ async function seed(origin: string): Promise<{ session: string; token: string }>
   }
 }
 
+/** Ends the app's log stream and waits until its file holds every line it read. */
+async function stopLogcat() {
+  if (!logcat || logcat.file.closed) return
+  const closed = new Promise((resolve) => logcat!.file.once("close", resolve))
+  logcat.process.kill("SIGTERM")
+  await closed
+}
+
 async function cleanup() {
+  await stopLogcat()
   await Promise.all([...children].map(async (running) => {
     if (running.exitCode !== null || running.signalCode !== null) return
     const exited = new Promise<void>((resolve) => running.once("exit", () => resolve()))
@@ -328,13 +341,31 @@ async function swipeCard() {
   await run(ADB, ["-s", SERIAL, "shell", "cmd", "statusbar", "collapse"])
 }
 
+/**
+ * Streams the app's log, across every restart of its process, into the run's artifacts until `cleanup` stops it.
+ * Reads from now on, so it holds this run's lines alone.
+ */
+async function streamLogcat() {
+  const uid = new RegExp(`^package:${APP.replaceAll(".", "\\.")} uid:(\\d+)$`, "m").exec(await run(ADB, ["-s", SERIAL, "shell", "pm", "list", "packages", "-U", APP]))?.[1]
+  if (!uid) throw new Error(`${APP} is not installed on ${SERIAL}`)
+  const reader = child(ADB, ["-s", SERIAL, "logcat", "-v", "threadtime", "-T", "1", "--uid", uid])
+  const file = createWriteStream(join(ROOT, LOGCAT_FILE))
+  reader.stdout!.pipe(file)
+  logcat = { process: reader, file }
+}
+
+/** The device's clock now, as `logcat -T` reads a time. */
+async function deviceTime(): Promise<string> {
+  return (await run(ADB, ["-s", SERIAL, "shell", "date", "+'%m-%d %H:%M:%S.000'"])).trim()
+}
+
 /** Kills the app, lets the turn go on, and checks that the dismissed card stays gone after process death. */
 async function staysDismissed(how: string) {
   if (await card()) throw new Error(`${how} left the live card`)
   await killApp()
-  await run(ADB, ["-s", SERIAL, "logcat", "-c"])
+  const since = await deviceTime()
   await release()
-  await until(`the card dismissed by ${how} to refuse its next push`, async () => (await run(ADB, ["-s", SERIAL, "logcat", "-d", "-s", "CaudraLive:I"])).includes(DISMISSED))
+  await until(`the card dismissed by ${how} to refuse its next push`, async () => (await run(ADB, ["-s", SERIAL, "logcat", "-d", "-T", since, "-s", "CaudraLive:I"])).includes(DISMISSED))
   if (await card()) throw new Error(`A card dismissed by ${how} came back after process death`)
 }
 
@@ -455,6 +486,7 @@ try {
   reversed.push(port)
   if (PREVIOUS_APK) await install(PREVIOUS_APK)
   else if (APK) await install(APK)
+  await streamLogcat()
   if (APP.endsWith(".debug")) {
     const mappings = await run(ADB, ["-s", SERIAL, "reverse", "--list"])
     if (!mappings.includes(`${METRO_PORT} ${METRO_PORT}`)) {
@@ -468,7 +500,8 @@ try {
     RECEIPT_CHECKS: `${NOTES.checks}: ${NOTES.stale} · ${NOTES.edits}`, RECEIPT_HEAD: `PR head: ${receiptHead}`,
     RECEIPT_FILE_LABEL: `${RECEIPT_FILE} · unstaged`, HUNK_LABEL: `${NOTES.fix} for ${RECEIPT_FILE} at line 1`,
     CHAT_PROMPT: IMAGE_PROMPT, CHAT_REPLY: IMAGE_REPLY,
-    PERMISSION_PROMPT: NODE_PROMPT, PERMISSION_REPLY: NODE_REPLY,
+    BTW_QUESTION, BTW_ANSWER,
+    PERMISSION_PROMPT: NODE_PROMPT, PERMISSION_REPLY: NODE_REPLY, TWO_LINE_PROMPT, TWO_LINE_FIRST, TWO_LINE_SECOND, TWO_LINE_REPLY, PLAN_READY_PROMPT, PLAN_READY_REPLY, PLAN_READY_DONE,
     CHILDREN_PROMPT, CHILDREN_REPLY, CHILD_A_LABEL, CHILD_A_STARTED, CHILD_A_WAIT, CHILD_B_LABEL, CHILD_B_STARTED, CHILD_B_WAIT, CHILD_B_DONE, CHILD_GUIDE, CHILD_GUIDED_REPLY, GUIDANCE_SENT,
     HOLD_PROMPT, HOLD_STATUS, HOLD_DONE, RESUME_PROMPT, RESUME_STATUS, RESUME_DONE, HANDOFF_PROMPT, HANDOFF_STATUS, HANDOFF_DONE, UPGRADE_PROMPT, UPGRADE_REPLY, UNREACHABLE_NOTE: CONNECTION_NOTES.unreachable, LIVE_FIRST, LIVE_DONE, NEW_SESSION_PROMPT: SMOKE_PROMPT, NEW_SESSION_REPLY: SMOKE_REPLY, MODEL_ORIGIN: `http://127.0.0.1:${model.port}`,
     SHARE_TEXT, LINK_PROMPT, PROMPT_LINK: `${SCHEME}://new?prompt=${encodeURIComponent(LINK_PROMPT)}`,

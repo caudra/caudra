@@ -4,6 +4,7 @@ import { Pressable, Text, TextInput, View } from "react-native"
 
 import { AUTOMATION_FEATURE, REVERT_AT_FEATURE, UNREVERT_FEATURE, WORKFLOW_FEATURE } from "@/acp/controls"
 import { brief } from "@/chat/budget"
+import { itemsOf } from "@/chat/reducer"
 import { offersActions } from "@/chat/row-actions"
 import { panelTitle, todosOf } from "@/chat/todos/model"
 import type { ChatSession, MessageItem } from "@/chat/types"
@@ -13,6 +14,7 @@ import { LIST_FEATURE, TASKS_LABEL } from "@/orchestration/model"
 import { sessionLabel, type ListedSession } from "@/sessions/api"
 import { RENAME_SESSION, SAVE_LABEL, SESSION_RENAMED, SESSION_TITLE_LABEL } from "@/sessions/rename"
 import { chatOpenFor, controlsOf, sessionFeatures, StoreContext, useApp } from "@/store"
+import { requestedIn } from "@/watch/requested"
 import { BottomSheet, Buttons, SaidLine, SheetButton } from "~/asks/controls"
 import type { ChatSheet } from "~/chat/sheets"
 import { SESSION_NOTIFICATIONS, useSilence } from "~/push/session-notifications"
@@ -97,6 +99,7 @@ export function SessionControlsSheet({ sessionId, open, onClose }: { sessionId: 
   const todos = todosOf(session, null)
   const listed = prompts(session, features)
   const undo = has(UNREVERT_FEATURE) && (!has(REVERT_AT_FEATURE) || pendingRevert)
+  const hasTasks = BACKGROUND_FEATURES.some(has) || requestedIn(itemsOf(session)).ids.length > 0
   return (
     <BottomSheet testID="controls-sheet" visible onClose={onClose}>
       <View className="flex-row items-center gap-2">
@@ -106,7 +109,7 @@ export function SessionControlsSheet({ sessionId, open, onClose }: { sessionId: 
       {listing !== undefined && <Rename key={listing.id} listed={listing} />}
       <SheetRow testID="open-notifications" icon={silence === null ? icons.notifications : icons.mute} label={silence === null ? SESSION_NOTIFICATIONS : `${SESSION_NOTIFICATIONS}: ${silence}`} onPress={() => open({ kind: "notifications" })} />
       {todos.length > 0 && <SheetRow testID="open-todos" icon={icons.todos} label={panelTitle(todos, null)} onPress={() => open({ kind: "todos" })} />}
-      {BACKGROUND_FEATURES.some(has) && <SheetRow testID="open-background" icon={icons.background} label={TASKS_LABEL} onPress={() => open({ kind: "background" })} />}
+      {hasTasks && <SheetRow testID="open-background" icon={icons.background} label={TASKS_LABEL} onPress={() => open({ kind: "background" })} />}
       {listed.length > 0 && (
         <View testID="controls-prompts" className="gap-1">
           <Text className="text-sm font-medium text-foreground">{PROMPTS_LABEL}</Text>

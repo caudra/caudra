@@ -1,10 +1,37 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
 
+import { BTW_FEATURE } from "@/acp/btw"
 import { BTW_CATCHUP_FEATURE, BTW_NEW_THREAD_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
+import type { BtwState } from "@/store/btw"
 
+const SIDE_PROMPT = /^\/(btw|catchup)(?:\s+([\s\S]*))?$/
+const BTW_COMMAND: AvailableCommand = {
+  name: "btw", description: "Ask a side question that never enters the conversation", input: { hint: "question" }
+}
 const NEW_COMMAND: AvailableCommand = { name: "new", description: "Start a new side conversation" }
 export const CATCHUP_COMMAND: AvailableCommand = {
   name: "catchup", description: "Catch up on this session in a side question", input: { hint: "focus" }
+}
+
+export function composerCommands(features: readonly string[], listed: AvailableCommand[]): AvailableCommand[] {
+  const extra = [
+    ...(features.includes(BTW_FEATURE) ? [BTW_COMMAND] : []),
+    ...(features.includes(BTW_CATCHUP_FEATURE) ? [CATCHUP_COMMAND] : [])
+  ]
+  return [...listed, ...extra.filter(({ name }) => !listed.some((command) => command.name === name))]
+}
+
+export function sidePrompt(features: readonly string[], text: string) {
+  const match = SIDE_PROMPT.exec(text.trim())
+  if (!match) return null
+  const catchUp = match[1] === "catchup"
+  return features.includes(catchUp ? BTW_CATCHUP_FEATURE : BTW_FEATURE) ? { catchUp, text: match[2]?.trim() ?? "" } : null
+}
+
+export function openSidePrompt({ setBtwOpen, askBtw }: Pick<BtwState, "setBtwOpen" | "askBtw">, sessionId: string, prompt: { catchUp: boolean; text: string }) {
+  setBtwOpen(sessionId)
+  if (prompt.catchUp) void askBtw(sessionId, "", undefined, undefined, { catchUp: prompt.text })
+  else if (prompt.text) void askBtw(sessionId, prompt.text)
 }
 
 export function btwCommands(features: readonly string[], listed: AvailableCommand[]): AvailableCommand[] {

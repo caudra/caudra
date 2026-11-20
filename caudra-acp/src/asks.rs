@@ -712,7 +712,7 @@ fn permission_request(
         tool_call.fields.kind = card.fields.kind;
         tool_call.meta.clone_from(&card.meta);
     }
-    if let Some(targets) = request.mobile_targets()
+    if let Some(targets) = request.sheet_targets()
         && let Some(fields) = tool_call
             .meta
             .get_or_insert_with(Default::default)

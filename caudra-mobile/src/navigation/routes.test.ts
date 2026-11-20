@@ -3,10 +3,15 @@ import { expect, test } from "bun:test"
 import { nodeIdSchema } from "@/lib/node"
 import { pushTarget } from "@/push/route"
 import type { HandoffSource } from "@/dispatch/handoff"
-import { chatHref, handoffHref, handoffOf, INBOX_ROUTE, pushHref, queueHref, queuePlaceOf, SETTINGS_ROUTE } from "~/navigation/routes"
+import { chatHref, handoffHref, handoffOf, INBOX_ROUTE, pushHref, queueHref, queuePlaceOf, SETTINGS_ROUTE, watchHref } from "~/navigation/routes"
 
 const NODE = nodeIdSchema.parse("n".repeat(43))
 const SESSION = "ses_1"
+
+test("Watch names the hub commission, not its current session or machine", () => {
+  const id = "com_01"
+  expect(watchHref(id)).toEqual({ pathname: "/watch/[id]", params: { id } })
+})
 
 test.each([
   ["a review push", "/inbox", INBOX_ROUTE],

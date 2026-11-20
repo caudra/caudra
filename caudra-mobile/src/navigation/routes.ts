@@ -8,11 +8,14 @@ export const HOME_ROUTE = "/"
 export const INBOX_ROUTE = "/inbox"
 export const PAIR_ROUTE = "/pair"
 export const SETTINGS_ROUTE = "/settings"
+export const DEVICES_ROUTE = "/devices"
+export const ARCHIVED_ROUTE = "/archived"
 export const NEW_SESSION_ROUTE = "/new" as const
 const CHAT_ROUTE = "/n/[node]/s/[session]" as const
 const FILE_ROUTE = "/files/[node]/[worktree]" as const
 const CHANGES_ROUTE = "/changes/[node]/[session]" as const
 const TERMINAL_ROUTE = "/terminal/[node]/[id]" as const
+const WATCH_ROUTE = "/watch/[id]" as const
 const QUEUE_ROUTE = "/queue/[node]/[worktree]" as const
 
 export interface FilePlace {
@@ -26,6 +29,10 @@ export interface FilePlace {
 
 export function chatHref(node: NodeId, session: string) {
   return { pathname: CHAT_ROUTE, params: { node, session } }
+}
+
+export function watchHref(id: string) {
+  return { pathname: WATCH_ROUTE, params: { id } }
 }
 
 /** The new session screen, carrying the draft `handOff` kept under `share`. */

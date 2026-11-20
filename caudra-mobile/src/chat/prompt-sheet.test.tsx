@@ -1,8 +1,10 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
 import { fireEvent, render, screen } from "@testing-library/react-native"
+import { setStringAsync } from "expo-clipboard"
 
 import { FORK_FEATURE, RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
 import { restoreText, REVERT_AT_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE } from "@/acp/controls"
+import { reduce } from "@/chat/reducer"
 import { EDIT_PROMPT, PROMPT_ACTION_LABELS, REVERT_LABEL } from "@/chat/row-actions"
 import { RESTORE_MODES } from "@/controls/model"
 import { StoreContext, type AppState, type AppStore } from "@/store"
@@ -16,6 +18,8 @@ const FIRST = promptItem(FIRST_ID, "Find the failing test")
 const LAST = promptItem(LAST_ID, "Fix it")
 const ALL_FEATURES = [REWIND_FEATURE, RETRY_FEATURE, FORK_FEATURE, REVERT_FEATURE, REVERT_AT_FEATURE, UNREVERT_FEATURE]
 const UNDONE = "Revert undone."
+const PREFIX = "Read this log:\n"
+const SENT = `${PREFIX}line one\n  line two`
 
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 afterEach(() => { jest.restoreAllMocks() })
@@ -41,9 +45,18 @@ test.each([
   expect(shownActions()).toEqual(expected)
 })
 
-test("a session that lists none of the prompt features offers no action", async () => {
-  await renderSheet(openStore(sessionWith([FIRST, LAST]), []), LAST.key)
+test("a prompt without session controls still copies pasted ranges as sent", async () => {
+  const session = reduce(sessionWith(), [{ type: "update", update: {
+    sessionUpdate: "user_message_chunk", messageId: LAST_ID,
+    content: { type: "text", text: SENT, _meta: { caudra: { pasteRanges: [{ start: PREFIX.length, end: SENT.length }] } } },
+  } }])
+  const notice = jest.spyOn(nativeNotifier, "message").mockImplementation(() => {})
+  const close = await renderSheet(openStore(session, []), LAST.key)
   expect(shownActions()).toEqual([])
+  await fireEvent.press(screen.getByRole("button", { name: "Copy" }))
+  expect(setStringAsync).toHaveBeenCalledWith(SENT)
+  expect(notice).toHaveBeenCalledWith("Copied")
+  expect(close).toHaveBeenCalled()
 })
 
 test("a running session offers only the fork", async () => {

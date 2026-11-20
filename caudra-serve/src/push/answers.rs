@@ -32,7 +32,7 @@ pub(super) enum Choice {
 }
 
 fn permission(request: &PermissionRequest) -> (String, String, bool) {
-    let Some(targets) = request.mobile_targets() else {
+    let Some(targets) = request.notification_targets() else {
         return (REVIEW.into(), String::new(), false);
     };
     let command = request
@@ -329,7 +329,16 @@ mod tests {
     #[test_case('\u{2068}')]
     #[test_case('\u{2069}')]
     #[test_case('\u{feff}')]
+    #[test_case('\u{034f}')]
+    #[test_case('\u{115f}')]
+    #[test_case('\u{3164}')]
+    #[test_case('\u{ffa0}')]
+    #[test_case('\u{180b}')]
+    #[test_case('\u{fe0f}')]
+    #[test_case('\u{e0100}')]
     #[test_case('\0')]
+    #[test_case('\n')]
+    #[test_case('\t')]
     fn control_in_operation_forces_review(control: char) {
         let mut request = shell_request();
         request.input = json!({"command":format!("pw{control}d")});

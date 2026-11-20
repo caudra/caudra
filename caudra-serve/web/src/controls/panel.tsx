@@ -59,7 +59,9 @@ import {
   mergedRuns,
   runActions,
   UNDO_REVERT_LABEL,
+  WORKFLOW_STARTED_TEXT,
   WORKFLOWS_LABEL,
+  workflowEntryLabel,
 } from "@/controls/model"
 import { setAtText } from "#web/controls/model"
 import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE } from "#web/controls/parts"
@@ -72,8 +74,6 @@ import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { useClickOutside } from "#web/hooks/use-click-outside"
 import { hideKeyboard } from "#web/lib/soft-keyboard"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
-
-export const WORKFLOW_STARTED_TEXT = "Workflow started."
 
 type Act = (request: () => Promise<string | null>) => void
 
@@ -377,8 +377,7 @@ function WorkflowControls({ sessionId, ready }: { sessionId: string; ready: bool
         <select className={SELECT_STYLE} aria-label="Workflow" value={name} onChange={(event) => setChosen(event.target.value)}>
           {catalog.map((entry) => (
             <option key={entry.name} value={entry.name} title={entry.description}>
-              {entry.name}
-              {entry.trusted ? "" : " (not trusted)"}
+              {workflowEntryLabel(entry)}
             </option>
           ))}
         </select>

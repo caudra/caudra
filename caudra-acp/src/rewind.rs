@@ -10,6 +10,7 @@ use caudra_storage::id::MessageId;
 use caudra_storage::media::MediaStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tracing::info;
 
 use crate::anchor::{At, fork_anchor};
 use crate::dispatch::ext_response;
@@ -18,6 +19,7 @@ use crate::errors::{
 };
 use crate::locked;
 use crate::outbound::{Caller, Outbound, PendingState};
+use crate::prompt_queue::{OUTCOME_REFUSED, OUTCOME_SUBMITTED};
 use crate::server::Server;
 use crate::session::{SessionState, Submission, mentions_in};
 use crate::translate::prompt_blocks;
@@ -142,6 +144,15 @@ impl Server {
                 )
             });
         if let Err(error) = started {
+            info!(
+                source = SESSION_RETRY,
+                session_id = %request.session_id,
+                connection = ?caller.connection,
+                request_id = ?caller.request,
+                outcome = OUTCOME_REFUSED,
+                error = %error.message,
+                "a retry was refused"
+            );
             self.respond(caller, Err(error));
         }
     }
@@ -183,9 +194,22 @@ impl SessionState {
         }
         self.outbound
             .turn_started(&self.id(), None, &directive.identity.id);
+        let message_id = rerun.message_id();
+        info!(
+            source = SESSION_RETRY,
+            session_id = %self.owner.session(),
+            %message_id,
+            client_message_id = directive.message.is_some(),
+            prompt_id = %directive.identity.id,
+            connection = ?caller.connection,
+            request_id = ?caller.request,
+            edited = edited.is_some(),
+            outcome = OUTCOME_SUBMITTED,
+            "a retry runs the session's last prompt again"
+        );
         let controller = pending.turns.controller(caller.connection, &self.outbound);
         pending.turns.wait_for_rewind(Prompt::new(
-            rerun.message_id(),
+            message_id,
             caller.clone(),
             directive,
             controller,
