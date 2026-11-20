@@ -1,7 +1,7 @@
 import { useMemo } from "react"
 
 import { activeTab, isWorktreeTab, worktreeKey, worktreeRef, type WorktreeRef } from "@/center/model"
-import { nodeOf, type NodeId } from "@/lib/node"
+import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { Worktree } from "@/projects/api"
 import { usePanel } from "#web/router"
 import { isLocalNode, projectsOf, sessionNode, useApp, type AppState } from "@/store"
@@ -12,13 +12,15 @@ import { boardWorktree, browsable, noWorktreeReason, selectedWorktree } from "@/
 import type { CaudraKind } from "@/workbench/schema"
 
 /** The session's directory, else the picked row's while `sessionId` is null,
- * and the projects of its process. */
+ * and the projects of its process. A process of this machine that has not
+ * listed its projects shares the server's. */
 function usePlace(sessionId: string | null) {
   const node = useApp(state => sessionId ? sessionNode(state, sessionId) : nodeOf(state.group))
-  const projects = useApp(state => projectsOf(state, node))
+  const shared = useApp(state => projectsOf(state, node) === null && isLocalNode(state, node))
+  const projects = useApp(state => projectsOf(state, shared ? SELF_NODE : node))
   const instance = useApp(state => sessionId ? state.sessions[sessionId]?.instance : state.group?.instance)
   const cwd = useApp(state => sessionId ? state.sessions[sessionId]?.cwd ?? null : state.group?.root ?? null)
-  return { projects: projects?.filter(project => project.instance === instance) ?? null, cwd }
+  return { projects: shared ? projects : projects?.filter(project => project.instance === instance) ?? null, cwd }
 }
 
 /** The open session's worktree. Once the session is placed outside every
