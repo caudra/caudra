@@ -198,7 +198,7 @@ impl Screen {
             let (rows, columns) = (self.emulator.rows(), self.emulator.columns());
             self.emulator = Emulator::new(rows, columns, history_limit(rows));
             self.parser = Parser::new();
-            self.scan = Scan::default();
+            self.scan = self.scan.recovered();
             self.history = Some(0);
             self.restarts += 1;
         }
@@ -513,6 +513,7 @@ impl Syncing {
                 }
                 let mut mirror = Mirror::of(screen);
                 let mut start = FULL_START.to_vec();
+                start.extend_from_slice(screen.scan.scheme_mode());
                 if current.alternate() {
                     start.extend_from_slice(ALTERNATE_ON);
                     start.extend_from_slice(CLEAR);
@@ -677,6 +678,7 @@ impl Emulator {
 mod tests {
     use test_case::test_case;
 
+    use super::pass::{SCHEME_REPORTS_OFF, SCHEME_REPORTS_ON};
     use super::*;
 
     const ROWS: u16 = 4;
@@ -689,6 +691,7 @@ mod tests {
     const ORDERED: &[u8] = b"a\x1b]0;title\x1b\\b\x1b[6nc\x07\x07";
     const DRAWN: &[u8] = b"abc";
     const DEVICE_ATTRIBUTES: &[u8] = b"\x1b[c";
+    const SCHEME_QUERY: &[u8] = b"\x1b[?996n";
     const SKIPPED_MARKER: &str = "[5 lines skipped]";
     const NEW_ROWS: u16 = 6;
     const NEW_COLUMNS: u16 = 30;
@@ -933,6 +936,24 @@ mod tests {
         assert_eq!(count(&frame.body, DEVICE_ATTRIBUTES), 0);
         assert_eq!(count(&frame.body, PROMPT_START), 0);
         assert!(page.shown.alternate());
+    }
+
+    #[test_case(SCHEME_REPORTS_ON, SCHEME_REPORTS_ON ; "enabled")]
+    #[test_case(SCHEME_REPORTS_OFF, SCHEME_REPORTS_OFF ; "disabled")]
+    #[test_case(b"\x1bc", SCHEME_REPORTS_OFF ; "reset")]
+    fn full_frames_restore_scheme_reports_without_replaying_queries(change: &[u8], mode: &[u8]) {
+        let mut screen = screen_of(&[SCHEME_REPORTS_ON, SCHEME_QUERY, change].concat());
+        let mut syncing = Syncing::default();
+        let first = syncing.render(&screen);
+        screen.resize(NEW_ROWS, NEW_COLUMNS, Pixels::default());
+        let resized = syncing.render(&screen);
+        for frame in [first, resized] {
+            assert_eq!(count(&frame, mode), 1);
+            assert_eq!(count(&frame, SCHEME_QUERY), 0);
+        }
+        let live = [SCHEME_REPORTS_OFF, SCHEME_QUERY, SCHEME_REPORTS_ON].concat();
+        screen.feed(&live);
+        assert!(syncing.render(&screen).starts_with(&live));
     }
 
     #[test]

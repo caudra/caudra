@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 
 import { tabId } from "@/center/model"
+import { useResolvedTheme } from "#web/components/theme"
 import { TerminalItems } from "#web/center/tab-menu"
 import {
   ContextMenu,
@@ -105,6 +106,12 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
   const setFontSize = useApp((state) => state.setTerminalFontSize)
   const latestSetting = useRef(predictSetting)
   const latestFontSize = useRef(fontSize)
+  const appearance = useResolvedTheme()
+  const latestAppearance = useRef(appearance)
+  useEffect(() => {
+    latestAppearance.current = appearance
+    terminal.current?.setAppearance(appearance)
+  }, [appearance])
   useEffect(() => {
     const element = host.current
     if (element === null) {
@@ -129,6 +136,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
     const session = openTerminalSession(element, {
       fontSize: latestFontSize.current,
       predict: latestSetting.current,
+      appearance: latestAppearance.current,
       keyboardAppKeys: KEYBOARD_APP_SYSTEM.test(navigator.userAgent),
     }, {
       input: (data, binary) => linked.current?.input(binary ? Uint8Array.from(data, (char) => char.charCodeAt(0)) : data),
@@ -246,7 +254,7 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
       <ContextMenu onOpenChange={(open) => open && setSelected(terminal.current?.xterm.hasSelection() ?? false)}>
         <ContextMenuTrigger asChild>
           <div
-            className="relative min-h-0 min-w-0 flex-1 touch-none overflow-hidden bg-black"
+            className="relative min-h-0 min-w-0 flex-1 touch-none overflow-hidden bg-background dark:bg-black"
             data-testid="terminal-screen"
             data-keyboard-surface
             onContextMenu={(event) => {

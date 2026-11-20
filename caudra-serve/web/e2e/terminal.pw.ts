@@ -40,6 +40,7 @@ const WHEEL_READ = "wheel"
 const WHEEL_REPORT_BYTES = 6
 const PINCH_FROM_PX = 80
 const PINCH_TO_PX = 200
+const ASK_SCHEME = String.raw`printf '\033[?996n'; read -rs -d n r; printf '%q\n' "$r"`
 
 async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -118,6 +119,25 @@ test("a reload shows the terminal again without copying what it copied before", 
   await expect(page.getByTestId("terminal-tab")).toHaveCount(0)
 })
 
+test("an open terminal answers with the page theme after a system change", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "one viewport covers scheme reports")
+  await page.emulateMedia({ colorScheme: "light" })
+  await signIn(page)
+  await openTerminal(page)
+  try {
+    const rows = page.locator(".xterm-rows")
+    await run(page, ASK_SCHEME)
+    await expect(rows).toContainText("[?997;2")
+    await page.emulateMedia({ colorScheme: "dark" })
+    await expect(page.locator("html")).toHaveClass(/\bdark\b/)
+    await run(page, ASK_SCHEME)
+    await expect(rows).toContainText("[?997;1")
+  } finally {
+    await page.getByTestId("close-terminal").dispatchEvent("click")
+    await expect(page.getByTestId("terminal-tab")).toHaveCount(0)
+  }
+})
+
 test("Ctrl+V pastes, a selection copies, and the right-click menu copies and pastes", async ({ page, context }, info) => {
   test.skip(info.project.name !== "desktop", "one viewport covers the clipboard")
   await context.grantPermissions(["clipboard-read", "clipboard-write"])
@@ -171,6 +191,7 @@ test("Ctrl+V pastes, a selection copies, and the right-click menu copies and pas
 
 test("the DOM renderer draws 24-bit colours within the page's policy", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "one viewport covers the renderer")
+  await page.emulateMedia({ colorScheme: "dark" })
   await page.addInitScript(() => {
     const violations: string[] = []
     ;(window as unknown as { violations: string[] }).violations = violations
@@ -183,14 +204,21 @@ test("the DOM renderer draws 24-bit colours within the page's policy", async ({ 
   await signIn(page)
   await openTerminal(page)
 
-  await run(page, `printf '\\033[38;2;${RED.join(";")};48;2;${BLUE.join(";")}m${COLOURED}\\033[m\\n'`)
-  const cell = page.locator(".xterm-rows span", { hasText: new RegExp(`^${COLOURED}$`) })
-  await expect(cell).toHaveCSS("color", `rgb(${RED.join(", ")})`)
-  await expect(cell).toHaveCSS("background-color", `rgb(${BLUE.join(", ")})`)
-  expect(await page.evaluate(() => (window as unknown as { violations: string[] }).violations)).toEqual([])
-
-  await page.getByTestId("close-terminal").click()
-  await expect(page.getByTestId("terminal-tab")).toHaveCount(0)
+  try {
+    await run(page, `printf '\\033[38;2;${RED.join(";")};48;2;${BLUE.join(";")}m${COLOURED}\\033[m\\n'`)
+    const cell = page.locator(".xterm-rows span", { hasText: new RegExp(`^${COLOURED}$`) })
+    const foreground = `rgb(${RED.join(", ")})`
+    const background = `rgb(${BLUE.join(", ")})`
+    await expect(cell).toHaveCSS("color", foreground)
+    await expect(cell).toHaveCSS("background-color", background)
+    await page.emulateMedia({ colorScheme: "light" })
+    await expect(cell).not.toHaveCSS("color", foreground)
+    await expect(cell).toHaveCSS("background-color", background)
+    expect(await page.evaluate(() => (window as unknown as { violations: string[] }).violations)).toEqual([])
+  } finally {
+    await page.getByTestId("close-terminal").dispatchEvent("click")
+    await expect(page.getByTestId("terminal-tab")).toHaveCount(0)
+  }
 })
 
 test("a finger scrolls the scrollback or turns a program's wheel, and a pinch sizes the text", async ({ page }, info) => {

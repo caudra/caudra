@@ -13,6 +13,7 @@ use std::time::Instant;
 use alacritty_terminal::vte::{Params, Perform};
 
 use crate::terminal::RING_BYTES;
+use crate::terminal::boundary::SCHEME_REPORT_MODE;
 
 pub(super) const BEL: u8 = 0x07;
 const OSC_START: &[u8] = b"\x1b]";
@@ -59,6 +60,8 @@ const SIZE_QUERIES: [u16; 4] = [14, 16, 18, 19];
 const SET_MODE: char = 'h';
 const RESET_MODE: char = 'l';
 const SYNC_UPDATE_MODE: u16 = 2026;
+pub(super) const SCHEME_REPORTS_ON: &[u8] = b"\x1b[?2031h";
+pub(super) const SCHEME_REPORTS_OFF: &[u8] = b"\x1b[?2031l";
 /// The DEC private modes that switch between the primary and the alternate
 /// screen.
 const ALTERNATE_MODES: [u16; 3] = [47, 1047, 1049];
@@ -244,9 +247,32 @@ pub(super) struct Scan {
     dcs: Option<Item>,
     /// When the shell opened a synchronized update it has not closed.
     pub updating: Option<Instant>,
+    scheme_reports: bool,
     /// [`Self::found`] asks where the cursor is, so the page needs the
     /// cursor where it was at the query.
     pub at_cursor: bool,
+}
+
+impl Scan {
+    pub(super) fn recovered(&self) -> Self {
+        Self {
+            scheme_reports: self.scheme_reports,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn scheme_mode(&self) -> &'static [u8] {
+        if self.scheme_reports {
+            SCHEME_REPORTS_ON
+        } else {
+            SCHEME_REPORTS_OFF
+        }
+    }
+
+    fn set_scheme_reports(&mut self, enabled: bool) {
+        self.scheme_reports = enabled;
+        self.found = Some(Item::new(Kind::Other, self.scheme_mode().to_vec()));
+    }
 }
 
 fn first(params: &Params) -> Option<u16> {
@@ -399,6 +425,9 @@ impl Perform for Scan {
                 };
             }
             self.recount |= sets(&ALTERNATE_MODES);
+            if params.iter().any(|param| param == [SCHEME_REPORT_MODE]) {
+                self.set_scheme_reports(action == SET_MODE);
+            }
             return;
         }
         if SCROLLING_ACTIONS.contains(&action) {
@@ -415,7 +444,12 @@ impl Perform for Scan {
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
-        self.recount |= !ignore && intermediates.is_empty() && byte == RESET_ACTION;
+        if !ignore && intermediates.is_empty() && byte == RESET_ACTION {
+            self.recount = true;
+            if self.scheme_reports {
+                self.set_scheme_reports(false);
+            }
+        }
     }
 
     /// Keeps only queries and sixel: any other device control string would
@@ -491,6 +525,8 @@ mod tests {
     const TITLE: &[u8] = b"\x1b]0;one\x07";
     const OTHER_TITLE: &[u8] = b"\x1b]2;two\x1b\\";
     const DEVICE_ATTRIBUTES: &[u8] = b"\x1b[c";
+    const SCHEME_QUERY: &[u8] = b"\x1b[?996n";
+    const BEGIN_UPDATE: &[u8] = b"\x1b[?2026h";
     const NOTIFICATION: &[u8] = b"\x1b]9;done\x07";
     const SIXEL: &[u8] = b"\x1bPq#0;2;0;0;0#0~~@@vv\x1b\\";
     const INLINE_IMAGE: &[u8] =
@@ -527,6 +563,9 @@ mod tests {
     #[test_case(b"\x1b]4;1;#ff0000\x07", Some(item(Kind::Other, b"\x1b]4;1;#ff0000\x07")) ; "colour_set")]
     #[test_case(b"\x1b]8;;https://example.com\x07", None ; "hyperlink_the_emulator_keeps")]
     #[test_case(DEVICE_ATTRIBUTES, Some(item(Kind::Query, DEVICE_ATTRIBUTES)) ; "device_attributes")]
+    #[test_case(SCHEME_QUERY, Some(item(Kind::Query, SCHEME_QUERY)) ; "scheme_query")]
+    #[test_case(b"\x1b[?1;2031h", Some(item(Kind::Other, SCHEME_REPORTS_ON)) ; "only_scheme_reports_pass")]
+    #[test_case(b"\x1b[?2031;1l", Some(item(Kind::Other, SCHEME_REPORTS_OFF)) ; "scheme_reports_disabled")]
     #[test_case(b"\x1b[>c", Some(item(Kind::Query, b"\x1b[>c")) ; "secondary_device_attributes")]
     #[test_case(b"\x1b[6n", Some(item(Kind::Query, b"\x1b[6n")) ; "cursor_report")]
     #[test_case(b"\x1b[>q", Some(item(Kind::Query, b"\x1b[>q")) ; "xtversion")]
@@ -571,12 +610,26 @@ mod tests {
         );
     }
 
+    #[test_case(SCHEME_REPORTS_ON ; "subscribed")]
+    #[test_case(SCHEME_REPORTS_OFF ; "unsubscribed")]
+    fn recovery_keeps_the_subscription_but_discards_unfinished_work(mode: &[u8]) {
+        let mut parser: Parser = Parser::new();
+        let mut scan = Scan::default();
+        parser.advance(&mut scan, mode);
+        parser.advance(&mut scan, BEGIN_UPDATE);
+
+        let recovered = scan.recovered();
+        assert_eq!(recovered.scheme_mode(), mode);
+        assert!(recovered.updating.is_none());
+        assert!(recovered.found.is_none());
+    }
+
     #[test]
     fn synchronized_update_opens_and_closes() {
         let mut parser: Parser = Parser::new();
         let mut scan = Scan::default();
 
-        parser.advance(&mut scan, b"\x1b[?2026h");
+        parser.advance(&mut scan, BEGIN_UPDATE);
         let opened = scan.updating;
         parser.advance(&mut scan, b"\x1b[?2026l");
 

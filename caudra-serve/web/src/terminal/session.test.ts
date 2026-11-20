@@ -7,6 +7,16 @@ import { openTerminalSession, type TerminalSession, type TerminalSessionHost } f
 const OPTIONS = { fontSize: DEFAULT_FONT_SIZE, predict: "always" } as const
 const encoder = new TextEncoder()
 const sessions: TerminalSession[] = []
+const SCHEME_QUERY = "\x1b[?996n"
+const DARK_REPORT = "\x1b[?997;1n"
+const LIGHT_REPORT = "\x1b[?997;2n"
+const REPORTS_ON = "\x1b[?1;2031h"
+const REPORTS_OFF = "\x1b[?2031;1l"
+const COLOUR_QUERIES = "\x1b]10;?\x07\x1b]11;?\x07"
+const WHITE = "ffff/ffff/ffff"
+const INK = "0a0a/0a0a/0a0a"
+const BLACK = "0000/0000/0000"
+const RIS = "\x1bc"
 
 function open(overrides: Partial<TerminalSessionHost>, options: Partial<Parameters<typeof openTerminalSession>[1]> = {}) {
   const element = document.body.appendChild(document.createElement("div"))
@@ -189,6 +199,90 @@ test("a live mark on its own lets the output after it ring", async () => {
   await new Promise<void>((done) => session.mark({ kind: "live" }, done))
   await draw(session, BELL)
   expect(bell).toHaveBeenCalledTimes(1)
+})
+
+test("the scheme answer bypasses a held modifier and follows the current appearance", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input }, { appearance: "light" })
+  session.press("Alt")
+  await draw(session, SCHEME_QUERY)
+  session.setAppearance("dark")
+  await draw(session, SCHEME_QUERY)
+  session.xterm.input("a", true)
+  expect(input.mock.calls).toEqual([[LIGHT_REPORT, false], [DARK_REPORT, false], ["\x1ba", false]])
+})
+
+test.each([
+  ["private cursor position", "\x1b[?6n", ["\x1b[?1;1R"]],
+  ["cursor position", "\x1b[6n", ["\x1b[1;1R"]],
+  ["scheme query with an extra parameter", "\x1b[?996;1n", []],
+] satisfies [string, string, string[]][])("a live %s request falls through to xterm", async (_, query, expected) => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  await draw(open({ input }), query)
+  expect(input.mock.calls.map(([reply]) => reply)).toEqual(expected)
+})
+
+test("a replay reports the current appearance once it goes live, then only subscribed changes", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input })
+  session.reset()
+  await draw(session, REPORTS_ON + SCHEME_QUERY)
+  session.setAppearance("light")
+  expect(session.xterm.modes.applicationCursorKeysMode).toBe(true)
+  expect(input).not.toHaveBeenCalled()
+  await new Promise<void>((done) => session.mark({ kind: "live" }, done))
+  expect(input.mock.calls).toEqual([[LIGHT_REPORT, false]])
+  session.setAppearance("dark")
+  session.setAppearance("dark")
+  await draw(session, REPORTS_OFF)
+  session.setAppearance("light")
+  expect(session.xterm.modes.applicationCursorKeysMode).toBe(false)
+  expect(input.mock.calls).toEqual([[LIGHT_REPORT, false], [DARK_REPORT, false]])
+})
+
+test("a live RIS stops appearance reports", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input })
+  await draw(session, REPORTS_ON)
+  session.setAppearance("light")
+  await draw(session, RIS)
+  session.setAppearance("dark")
+  expect(input.mock.calls).toEqual([[LIGHT_REPORT, false]])
+})
+
+test("a reset forgets subscriptions from writes already queued", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input })
+  session.write(encoder.encode(REPORTS_ON), () => undefined)
+  session.reset()
+  await new Promise<void>((done) => session.mark({ kind: "live" }, done))
+  session.setAppearance("light")
+  expect(input).not.toHaveBeenCalled()
+})
+
+test("foreground and background queries read the applied theme and return to xterm defaults", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input })
+  expect(session.xterm.options.theme).toEqual({})
+  session.setAppearance("light")
+  await draw(session, COLOUR_QUERIES)
+  session.setAppearance("dark")
+  await draw(session, COLOUR_QUERIES)
+  expect(session.xterm.options.theme).toEqual({})
+  expect(input.mock.calls.map(([reply]) => reply)).toEqual([
+    `\x1b]10;rgb:${INK}\x1b\\`, `\x1b]11;rgb:${WHITE}\x1b\\`,
+    `\x1b]10;rgb:${WHITE}\x1b\\`, `\x1b]11;rgb:${BLACK}\x1b\\`,
+  ])
+})
+
+test.each([
+  ["light", 4.5, "dark", 1],
+  ["dark", 1, "light", 4.5],
+] as const)("%s terminals apply the contrast ratio at startup and on switch", (appearance, initial, next, switched) => {
+  const session = open({}, { appearance })
+  expect(session.xterm.options.minimumContrastRatio).toBe(initial)
+  session.setAppearance(next)
+  expect(session.xterm.options.minimumContrastRatio).toBe(switched)
 })
 
 test("a live mark written before a reset does not end the next replay", async () => {

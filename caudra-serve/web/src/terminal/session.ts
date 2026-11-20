@@ -38,12 +38,30 @@ const NOTHING = new Uint8Array(0)
 const IME_KEY_CODE = 229
 const DELETE_BACKWARD = "deleteContentBackward"
 const DELETE = "\x7f"
+const PRIVATE_STATUS = { prefix: "?", final: "n" }
+const SCHEME_QUERY = 996
+const SCHEME_MODE = 2031
+const SCHEME_REPORT = { dark: "\x1b[?997;1n", light: "\x1b[?997;2n" } as const
+const MINIMUM_CONTRAST = { dark: 1, light: 4.5 }
+const LIGHT_INK = "#0a0a0a"
+const LIGHT_PAPER = "#ffffff"
+const THEMES = {
+  dark: {},
+  light: {
+    background: LIGHT_PAPER, foreground: LIGHT_INK, cursor: LIGHT_INK, cursorAccent: LIGHT_PAPER,
+    selectionBackground: "#c3dafa", selectionForeground: LIGHT_INK,
+    black: LIGHT_INK, red: "#982020", green: "#245d30", yellow: "#735000",
+    blue: "#174994", magenta: "#752a79", cyan: "#0b595e", white: "#595959",
+    brightBlack: "#484848", brightRed: "#b82f32", brightGreen: "#327640", brightYellow: "#866009",
+    brightBlue: "#2466ba", brightMagenta: "#964098", brightCyan: "#147178", brightWhite: "#737373",
+  },
+}
 const QUERY_CSIS: IFunctionIdentifier[] = [
   { final: "c" },
   { prefix: ">", final: "c" },
   { prefix: "=", final: "c" },
   { final: "n" },
-  { prefix: "?", final: "n" },
+  PRIVATE_STATUS,
   { intermediates: "$", final: "p" },
   { prefix: "?", intermediates: "$", final: "p" },
   { prefix: ">", final: "q" },
@@ -54,6 +72,7 @@ const COLOUR_OSCS = [4, 10, 11, 12]
 const QUERY_MARK = "?"
 
 interface SessionOptions {
+  appearance?: keyof typeof THEMES
   fontSize: number
   fontFamily?: string
   predict?: PredictSetting
@@ -197,7 +216,10 @@ function quietQueries(xterm: XTerm, replaying: () => boolean): IDisposable[] {
 
 export function openTerminalSession(element: HTMLElement, options: SessionOptions, host: TerminalSessionHost) {
   const fontFamily = options.fontFamily ?? FONT_FAMILY
+  let appearance = options.appearance ?? "dark"
   const xterm = new XTerm({
+    theme: THEMES[appearance],
+    minimumContrastRatio: MINIMUM_CONTRAST[appearance],
     cursorBlink: !matchMedia(REDUCED_MOTION).matches,
     fontFamily,
     fontSize: options.fontSize,
@@ -272,7 +294,25 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
   })
   // Off from a reset until the replay that follows it ends, so a replay fires no side effect again.
   let live = true
-  const queries = quietQueries(xterm, () => !live)
+  let reportsChanges = false
+  const report = () => void host.input(SCHEME_REPORT[appearance], false)
+  const handlers = [
+    xterm.parser.registerCsiHandler(PRIVATE_STATUS, (params) => {
+      if (params.length !== 1 || params[0] !== SCHEME_QUERY) return false
+      report()
+      return true
+    }),
+    ...["h", "l"].map((final) => xterm.parser.registerCsiHandler({ prefix: "?", final }, (params) => {
+      if (params.includes(SCHEME_MODE)) reportsChanges = final === "h"
+      return false
+    })),
+    xterm.parser.registerEscHandler({ final: "c" }, () => {
+      reportsChanges = false
+      return false
+    }),
+    // xterm tries the newest handler first, so replay swallows even the scheme query.
+    ...quietQueries(xterm, () => !live),
+  ]
   const prompts = new PromptMarks()
   const osc = attachOsc(xterm, {
     ...host,
@@ -325,7 +365,10 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
   const stopTyping = options.keyboardAppKeys ? typeKeyboardAppKeys(element, xterm) : () => undefined
   const act = (mark: ScreenMark) => {
     if (mark.kind === "echoed") predict({ kind: "echoed", seq: mark.seq, grid })
-    else live = true
+    else {
+      live = true
+      if (reportsChanges) report()
+    }
   }
   /** Draws `bytes`, acting on each of `marks` once the bytes before it drew, then calls `done`.
    * Marks come in order, and those of a write before a reset do nothing. */
@@ -355,10 +398,18 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       setAlt(false)
       xterm.write(NOTHING, () => {
         prompts.dispose()
+        reportsChanges = false
         xterm.reset()
       })
     },
     setFontSize,
+    setAppearance: (next: keyof typeof THEMES) => {
+      if (next === appearance) return
+      appearance = next
+      xterm.options.theme = THEMES[next]
+      xterm.options.minimumContrastRatio = MINIMUM_CONTRAST[next]
+      if (live && reportsChanges) report()
+    },
     setPrediction: (setting: PredictSetting) => predict({ kind: "setting", setting }),
     jumpPrompt: (direction: -1 | 1) => {
       const line = prompts.next(xterm.buffer.active.viewportY, direction)
@@ -383,7 +434,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
       resized.dispose()
       remeasured.dispose()
       overlay.dispose()
-      for (const query of queries) query.dispose()
+      for (const handler of handlers) handler.dispose()
       osc.dispose()
       xterm.dispose()
     },

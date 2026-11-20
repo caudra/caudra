@@ -97,6 +97,8 @@ Open **Terminals** in **Settings** to see the server's shells. If you have linke
 
 The terminal's header shows the program's title, or its directory when the program sets no title. **End** in the header stops the shell. Pinch to change the text size.
 
+The terminal follows the phone theme. Programs can ask whether it is dark or light and request updates when it changes.
+
 Below the screen, a row of keys adds what a phone keyboard lacks: **Esc**, **Ctrl**, **Alt**, **Tab**, the arrows, **Home**, **End**, **PgUp**, **PgDn**, and **Paste**. **Ctrl** and **Alt** apply to the next key you type. The button at the end of the row shows or hides the keyboard.
 
 Selecting text copies it, and **Paste** types the phone's clipboard into the shell. When a program in the terminal tries to copy text, the app asks first. It asks once for each terminal and keeps your answer until the app quits.

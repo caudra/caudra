@@ -48,10 +48,11 @@ pub(super) const CHECKPOINT_BYTES: u64 = 4 * 1024;
 const ALTERNATE_MODES: [u16; 3] = [47, 1047, 1049];
 const CURSOR_KEYS: u16 = 1;
 const CURSOR_SHOWN: u16 = 25;
+pub(super) const SCHEME_REPORT_MODE: u16 = 2031;
 /// The other DEC private modes xterm keeps for a page: cursor keys, the
 /// cursor shown, mouse reports and their encodings, focus reports,
-/// alternate scroll, and bracketed paste.
-const KEPT_MODES: [u16; 11] = [
+/// alternate scroll, bracketed paste and colour scheme reports.
+const KEPT_MODES: [u16; 12] = [
     CURSOR_KEYS,
     CURSOR_SHOWN,
     1000,
@@ -63,6 +64,7 @@ const KEPT_MODES: [u16; 11] = [
     1007,
     1015,
     2004,
+    SCHEME_REPORT_MODE,
 ];
 
 /// The modes a program set that a reset xterm lacks.
@@ -493,6 +495,9 @@ mod tests {
     #[test_case(b"\x1b[?25l\x1b[?1h\x1b=\x1b[!p", b"" ; "soft_reset")]
     #[test_case(b"\x1b[?1049h\x1b[?2004h\x1bc", b"" ; "full_reset")]
     #[test_case(b"\x1b[?25l", b"\x1b[?25l" ; "hidden_cursor")]
+    #[test_case(b"\x1b[?2031;1h", b"\x1b[?1h\x1b[?2031h" ; "scheme_reports_in_mode_list")]
+    #[test_case(b"\x1b[?2031h\x1b[?2031l", b"" ; "scheme_reports_disabled")]
+    #[test_case(b"\x1b[?2031h\x1bc", b"" ; "scheme_reports_reset")]
     #[test_case(b"\x1b[?1000:1h", b"" ; "subparams")]
     #[test_case(b"\x1b[>1u\x1b[?1004h", b"\x1b[?1004h" ; "kitty_keyboard_ignored")]
     fn restore_gives_a_reset_xterm_the_modes_set(output: &[u8], restore: &[u8]) {

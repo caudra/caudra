@@ -82,6 +82,12 @@ export default function TerminalDom({
   const terminal = useRef<TerminalSession | null>(null)
   const rtt = useRef<number | null>(null)
   const latestFontSize = useRef(fontSize)
+  const appearance = dark ? "dark" : "light"
+  const latestAppearance = useRef<typeof appearance>(appearance)
+  useEffect(() => {
+    latestAppearance.current = appearance
+    terminal.current?.setAppearance(appearance)
+  }, [appearance])
   const callbacks = useRef(props)
   callbacks.current = props
   const [held, setHeld] = useState<Record<Latch, boolean>>({ Control: false, Alt: false })
@@ -113,7 +119,7 @@ export default function TerminalDom({
   useEffect(() => {
     const element = host.current
     if (element === null) return
-    const session = openTerminalSession(element, { fontSize: latestFontSize.current, fontFamily: FONT_FAMILY, keyboardAppKeys: true }, {
+    const session = openTerminalSession(element, { fontSize: latestFontSize.current, fontFamily: FONT_FAMILY, keyboardAppKeys: true, appearance: latestAppearance.current }, {
       input: (data, binary) => callbacks.current.onInput(data, binary),
       rtt: () => rtt.current,
       resize: (size) => void callbacks.current.onResize(size),
@@ -172,7 +178,7 @@ export default function TerminalDom({
   const field = () => terminal.current?.xterm.textarea
   return (
     <DomPage dark={dark}>
-      <div className="relative min-h-0 flex-1 touch-none overflow-hidden bg-black" data-testid="terminal-screen">
+      <div className="relative min-h-0 flex-1 touch-none overflow-hidden bg-background dark:bg-black" data-testid="terminal-screen">
         <div ref={host} className="absolute inset-1" />
         <div ref={mirror} className="pointer-events-none absolute inset-1 overflow-hidden whitespace-pre text-transparent select-none" />
       </div>
