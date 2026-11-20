@@ -7,6 +7,7 @@ import { nodeIdSchema, nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { InstanceTarget } from "@/nodes/routing"
 import { offerUndo, type Notifier } from "@/lib/notifier"
 import { within } from "@/lib/paths"
+import { shared, sharedBy } from "@/lib/share"
 import { groupHolds, groupsHolding, projectGroup, worktreeGroup, type SessionGroup } from "@/projects/api"
 import {
   sessionsApi,
@@ -129,6 +130,8 @@ export interface SessionsState {
   searchSessions: (words: string) => Promise<void>
   clearSearch: () => void
 }
+
+const rowId = (row: ListedSession) => row.id
 
 function byId(rows: ListedSession[]): Record<string, ListedSession> {
   return Object.fromEntries(rows.map((row) => [row.id, row]))
@@ -294,10 +297,21 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       })
     }
 
+    /** Shows `fields`, keeping every row, and every list, that a reply left unchanged, and asks
+     * again for the sessions no list held when they were asked for, as the list may now. */
     function showList(fields: Partial<SessionsState>) {
       revision++
+      const state = get()
+      const unlearned = [...asked].filter((id) => !Object.hasOwn(state.known, id))
       asked.clear()
-      set(fields.listed ? { ...fields, known: { ...get().known, ...byId(fields.listed) } } : fields)
+      const kept: Partial<SessionsState> = { ...fields }
+      if (fields.listed) kept.listed = sharedBy(state.listed, fields.listed, rowId)
+      if (fields.archived) kept.archived = sharedBy(state.archived, fields.archived, rowId)
+      if (fields.held) kept.held = shared(state.held, fields.held)
+      if (kept.listed) kept.known = shared(state.known, { ...state.known, ...byId(kept.listed) })
+      set(kept)
+      const missing = unlearned.filter((id) => !Object.hasOwn(get().known, id))
+      if (missing.length > 0) void learnSessions(missing)
     }
 
     /** The ids asked about since the last list, so one that no list holds

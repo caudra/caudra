@@ -294,6 +294,20 @@ function listed() {
   return page
 }
 
+test("hearing the same projects again keeps them, and a new checkout keeps the unchanged ones", () => {
+  const page = listed()
+  const first = page.getState().projectTree!
+
+  page.getState().hearProjects(SELF_NODE, structuredClone([REPOSITORY]))
+  expect(page.getState().projectTree).toBe(first)
+
+  const added = { id: "docs", root: "/work-docs", branch: "docs", main: false, sessions: [] }
+  page.getState().hearProjects(SELF_NODE, [{ ...structuredClone(REPOSITORY), worktrees: [...structuredClone(REPOSITORY.worktrees!), added] }])
+  const [kept] = page.getState().projectTree!
+  expect(kept).not.toBe(first[0])
+  expect(kept!.worktrees![0]).toBe(first[0]!.worktrees![0])
+})
+
 test("revealing a tab the shown layout holds focuses it there", () => {
   const page = listed()
   page.getState().pickProject(APP)

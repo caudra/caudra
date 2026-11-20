@@ -4336,6 +4336,12 @@ mod tests {
 
     const FAILED_TASK_ID: &str = "failed-task";
 
+    const CANCELLED_STATE: &str = "cancelled";
+
+    const CANCELLED_TASK_ID: &str = "cancelled-task";
+
+    const NOT_REARMED: &str = "continuing a task a stop cancelled must reopen task admission";
+
     const NO_CONTINUED_ADMISSION: &str = "the session never announced the continued task";
 
     const MCP_SERVER: &str = "control-server";
@@ -5700,6 +5706,36 @@ mod tests {
             assert_eq!(continued.task_id, failed.task_id);
             assert_eq!(continued.call_id, call_id);
             assert_ne!(continued.invocation_id, failed.invocation_id);
+            tasks.stop().await.unwrap();
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn a_users_message_continues_a_task_a_stop_cancelled_and_reopens_admission() {
+        smol::block_on(async {
+            let mut session = WorkflowSession::new(false);
+            session.tab.task_host = true;
+            let handle = session.spawn_session(false, None, true).await;
+            let tasks = handle.background.as_ref().unwrap();
+            let (_responses, _starts, task_id) = background_child(tasks, CANCELLED_TASK_ID).await;
+            tasks.stop().await.unwrap();
+            let cancelled = tasks.resident_status(&task_id).unwrap();
+            assert_eq!(cancelled.state, CANCELLED_STATE);
+            let stopped_generation = tasks.generation();
+
+            let receipt = request_guide(&handle, &task_id, false)
+                .try_recv()
+                .expect(GUIDE_NOT_ANSWERED_AT_ONCE)
+                .unwrap();
+
+            let TaskGuideState::Continuing { outcome, .. } = receipt.state else {
+                panic!("expected a continuation, got {:?}", receipt.state);
+            };
+            assert!(tasks.generation() > stopped_generation, "{NOT_REARMED}");
+            let continued = outcome.recv().await.unwrap().unwrap();
+            assert_eq!(continued.task_id, task_id);
+            assert_ne!(continued.invocation_id, cancelled.invocation_id);
             tasks.stop().await.unwrap();
             shutdown_interactive(handle).await;
         });

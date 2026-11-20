@@ -60,6 +60,8 @@ Inside Orca, Orca creates the worktree and lists it in its sidebar. Orca needs a
 
 The new pane runs the same Caudra executable. If an upgrade replaced it while Caudra was running, the pane runs the replacement at that path. If neither file remains, the pane runs `caudra` from `PATH`.
 
+An agent can also run `git worktree add` in its shell. Caudra records which session added the worktree, and the [web UI](/docs/serve/#projects-and-worktrees) lists the worktree under the checkout where that session works.
+
 ## Closing a worktree
 
 Closing is the reverse of creating a worktree. The commits and uncommitted changes of the worktree come back to the main checkout, its sessions move there, and the worktree is removed. The first choice in the removal confirmation is **Bring the work back to**, followed by the main checkout's path. It says what that choice brings back.

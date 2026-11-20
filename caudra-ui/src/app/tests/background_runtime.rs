@@ -5056,7 +5056,7 @@ fn a_tab_runtime_withdraws_into_unsent() {
 
 #[test_case(false; "succeeded")]
 #[test_case(true; "cancelled")]
-fn nonfailed_background_task_does_not_keep_a_continuation_composer(cancelled: bool) {
+fn only_a_cancelled_finished_task_keeps_a_continuation_composer(cancelled: bool) {
     smol::block_on(bounded(async {
         let mut fixture = Fixture::after_final().await;
         let background = fixture.runtime_tasks();
@@ -5087,8 +5087,15 @@ fn nonfailed_background_task_does_not_keep_a_continuation_composer(cancelled: bo
         })
         .await;
         let _ = fixture.app.reconcile_tasks();
-        assert!(!fixture.app.composer_is_visible());
-        assert!(!fixture.app.composer_is_interactive());
+        assert_eq!(
+            fixture
+                .app
+                .task_continuation_target(&task.task_id)
+                .is_some(),
+            cancelled
+        );
+        assert_eq!(fixture.app.composer_is_visible(), cancelled);
+        assert_eq!(fixture.app.composer_is_interactive(), cancelled);
         fixture.close().await;
     }));
 }

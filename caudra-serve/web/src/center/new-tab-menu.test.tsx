@@ -5,7 +5,9 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { CenterArea } from "#web/center/center-area"
 import { activeTab, HOME_TAB } from "@/center/model"
-import { NEW_BROWSER_TAB_IN, NEW_TERMINAL_IN } from "#web/center/new-tab-items"
+import { ADDS_PROJECT, NEW_BROWSER_TAB, NEW_BROWSER_TAB_IN, NEW_TERMINAL_IN } from "#web/center/new-tab-items"
+import type { ChatSession } from "@/chat/types"
+import { emptySession } from "@/chat/reducer"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { EVENTS_PATH } from "@/events/stream"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
@@ -37,6 +39,8 @@ const APP: Project = {
 }
 const NOT_GIT: Project = { id: "notes", root: NOTES, name: "notes", worktrees: null, sessions: [] }
 const REMOTE: Project = { id: "build", root: REMOTE_ROOT, name: "build", worktrees: null, sessions: [] }
+const LOCAL_NODE = nodeIdSchema.parse("l".repeat(43))
+const SESSION = "ses_01m7xcgkxdexaadrxdjna40jna"
 const NO_TERMINALS_NODE: LinkedNode = {
   id: NODE,
   label: "build box",
@@ -56,6 +60,7 @@ const NO_TERMINALS_NODE: LinkedNode = {
   last_seen: SEEN,
   revoked_at: null,
 }
+const TERMINAL_OF_THIS_MACHINE: LinkedNode = { ...NO_TERMINALS_NODE, id: LOCAL_NODE, label: "terminal", kind: "local" }
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -73,7 +78,13 @@ afterEach(() => {
 
 /** An online page with no session open nor project picked, listing the
  * server's projects and a linked machine's that runs no terminals. */
-async function nowhere() {
+function nowhere() {
+  return menuAt("/")
+}
+
+/** The `+` menu of a page at `path`, which lists the nodes `nodes` and holds
+ * `sessions`, open. */
+async function menuAt(path: string, nodes: LinkedNode[] = [NO_TERMINALS_NODE], sessions: Record<string, ChatSession> = {}) {
   const remotePath = instancePath(projectsPath(NODE), INSTANCE)
   globalThis.fetch = (() => new Promise<Response>(() => undefined)) as unknown as typeof globalThis.fetch
   const store: AppStore = createAppStore({
@@ -91,9 +102,9 @@ async function nowhere() {
     setTimeout: () => () => undefined,
   })
   const openTerminal = mock(async (_cwd: string, _command?: string, _node?: NodeId) => "")
-  store.setState({ connection: "online", openTerminal, nodeListing: { kind: "listed", nodes: [NO_TERMINALS_NODE] } })
+  store.setState({ connection: "online", openTerminal, nodeListing: { kind: "listed", nodes }, sessions })
   await store.getState().refreshProjects()
-  const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
+  const router = appRouter(createMemoryHistory({ initialEntries: [path] }))
   await router.load()
   const container = document.createElement("div")
   document.body.append(container)
@@ -188,4 +199,21 @@ test("a new browser tab opens for the project chosen, on its machine", async () 
 
   const tabs = Object.values(store.getState().center.tabs)
   expect(tabs).toContainEqual(expect.objectContaining({ kind: "browser-new", node: NODE, project: REMOTE.id }))
+})
+
+test.each<[string, NodeId, string, NodeId, string]>([
+  ["a terminal of this machine opens the server's project", LOCAL_NODE, LINKED, SELF_NODE, APP.id],
+  ["a linked machine opens its own project", NODE, REMOTE_ROOT, NODE, REMOTE.id],
+])("a new browser tab of a session held by %s, without adding it first", async (_, holder, cwd, node, project) => {
+  const { store } = await menuAt(`/sessions/${SESSION}`, [NO_TERMINALS_NODE, TERMINAL_OF_THIS_MACHINE], {
+    [SESSION]: emptySession(SESSION, cwd, holder),
+  })
+
+  const item = document.querySelector<HTMLElement>('[data-testid="new-browser-tab"]')!
+  expect(item.textContent).toBe(NEW_BROWSER_TAB)
+  expect(document.body.textContent).not.toContain(ADDS_PROJECT)
+  await act(async () => item.click())
+
+  const tabs = Object.values(store.getState().center.tabs)
+  expect(tabs).toContainEqual(expect.objectContaining({ kind: "browser-new", node, project }))
 })

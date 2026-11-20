@@ -4,7 +4,8 @@ import type { workbenchClient } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
 import type { GitGraph, GraphQuery } from "@/workbench/schema"
 import { rowGraph, type GraphRow, type RowGraph } from "./lanes"
-import { originTarget, type OriginTarget } from "./origin"
+import { originTarget } from "./origin"
+import type { OriginTarget } from "#web/sessions/origin-chip"
 
 export const PAGE = 100
 /** Rows a virtualized graph renders past each edge of its viewport. */

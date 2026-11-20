@@ -15,9 +15,11 @@ import { useNow } from "#web/hooks/use-now"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { PLACE_SEPARATOR, placeLabel } from "@/projects/api"
+import { MADE_BY, makerOf } from "@/projects/forest"
 import { usePick } from "#web/projects/project-tree"
 import { usePlaceActivity } from "#web/projects/use-place-activity"
 import { ActivityMark } from "#web/sessions/activity-mark"
+import { OriginChip } from "#web/sessions/origin-chip"
 import type { ListedSession } from "@/sessions/api"
 import { activity, age } from "@/sessions/organization"
 import { useSessionLabel } from "#web/sessions/session-row"
@@ -41,6 +43,8 @@ export const MACHINES = "Machines"
 const LOADING = "Loading…"
 const OPEN_BOARD = "Open board"
 const OPEN_TERMINAL = "Open terminal"
+/** A place's indent by how many linked worktrees it sits under, the deepest lining up with the last. */
+const INDENTS = ["", "pl-4", "pl-8", "pl-12"]
 
 function MachineBadge({ node }: { node: NodeId }) {
   const label = useApp((state) => (node === SELF_NODE ? null : nodeLabel(state, node)))
@@ -54,9 +58,9 @@ function MachineBadge({ node }: { node: NodeId }) {
 }
 
 /** A row that opens what it names, with what it says below its name. */
-function Row({ title, details, badge, mark, onOpen, actions, testId, ...data }: { title: string; details: (string | null)[]; badge?: ReactNode; mark?: ReactNode; onOpen: () => void; actions?: ReactNode; testId: string } & Record<`data-${string}`, string>) {
+function Row({ title, details, badge, mark, onOpen, actions, testId, indent = "", ...data }: { title: string; details: (string | null)[]; badge?: ReactNode; mark?: ReactNode; onOpen: () => void; actions?: ReactNode; testId: string; indent?: string } & Record<`data-${string}`, string>) {
   return (
-    <li className="flex min-w-0 items-center gap-1 pr-1" data-testid={testId} {...data}>
+    <li className={cn("flex min-w-0 items-center gap-1 pr-1", indent)} data-testid={testId} {...data}>
       <button type="button" className="grid min-w-0 flex-1 gap-0.5 rounded-md px-3 py-2 text-left hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" onClick={onOpen}>
         <span className="flex min-w-0 items-center gap-2">
           <span className="truncate text-sm font-medium">{title}</span>
@@ -140,6 +144,8 @@ function PlaceItem({ place, group }: { place: HomePlace; group: string | undefin
     <Row
       testId="home-place"
       data-root={root}
+      data-depth={String(place.depth)}
+      indent={INDENTS[Math.min(place.depth, INDENTS.length - 1)]}
       title={place.label}
       details={[root]}
       badge={<MachineBadge node={node} />}
@@ -147,6 +153,7 @@ function PlaceItem({ place, group }: { place: HomePlace; group: string | undefin
       onOpen={() => pick(place.group)}
       actions={
         <>
+          {place.worktree !== null && <OriginChip origin={makerOf(place.worktree)} made={MADE_BY} live testId="home-place-origin" className="mx-1" />}
           <RowAction label={`${NEW_SESSION} in ${place.label}`} testId="home-place-new-session" disabled={!reachable} onClick={() => opens({ kind: "chat-new", nonce: randomId(), node, ...(instance === undefined ? {} : { instance }), cwd: root })}>
             <MessageSquarePlusIcon />
           </RowAction>

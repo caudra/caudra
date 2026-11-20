@@ -44,6 +44,9 @@ function drawnTop(view: EditorView, pos: number) {
  * estimated until the next measure. */
 export class ScrollAnchor {
   private scroller: HTMLElement | null = null
+  private host: HTMLElement | null = null
+  /** Set while the pointer holds the scroller's scrollbar, whose thumb alone then places it. */
+  private dragging = false
   private anchor: Anchor | null = null
   /** Set while CodeMirror scrolls to a target of its own, until the scroll it makes. */
   private released = false
@@ -60,18 +63,41 @@ export class ScrollAnchor {
 
   /** Follows the scroller around `host` until the returned function runs. Listening on the
    * document while capturing runs before CodeMirror's own listener on the scroller, which
-   * measures at once. */
+   * measures at once. While the pointer holds the scrollbar, nothing moves the scroller but the
+   * thumb, which would undo any correction at its next move: the browser's own anchoring stops
+   * too, and content that changes height above the view moves it once. */
   attach(host: HTMLElement) {
     const scroller = scrollParent(host)
     const scrolled = (event: Event) => {
       if (event.target === scroller || (event.target === document && scroller === document.documentElement)) this.capture()
     }
+    const pressed = (event: PointerEvent) => {
+      if (event.target !== scroller || event.offsetX < scroller.clientWidth) return
+      this.dragging = true
+      this.anchor = null
+      scroller.style.overflowAnchor = "none"
+    }
+    const released = () => {
+      if (!this.dragging) return
+      this.dragging = false
+      scroller.style.overflowAnchor = ""
+      this.capture()
+    }
     this.scroller = scroller
+    this.host = host
     document.addEventListener("scroll", scrolled, { capture: true, passive: true })
+    document.addEventListener("pointerdown", pressed, { capture: true, passive: true })
+    window.addEventListener("pointerup", released, { passive: true })
+    window.addEventListener("pointercancel", released, { passive: true })
     this.capture()
     return () => {
       document.removeEventListener("scroll", scrolled, { capture: true })
+      document.removeEventListener("pointerdown", pressed, { capture: true })
+      window.removeEventListener("pointerup", released)
+      window.removeEventListener("pointercancel", released)
+      released()
       this.scroller = null
+      this.host = null
       this.anchor = null
     }
   }
@@ -84,13 +110,16 @@ export class ScrollAnchor {
   }
 
   /** Notes the first new-side line starting in view that both sides have measured, or failing
-   * one, the lowest line starting in view, which is the nearest to them. */
+   * one, the lowest line starting in view, which is the nearest to them. Only the diff at the
+   * scroller's visible top notes one, so of the diffs a page stacks one corrects it at most. */
   private capture() {
     this.released = false
     this.anchor = null
     const view = this.views().new
-    if (!view || !this.scroller) return
+    if (!view || !this.scroller || !this.host || this.dragging) return
     const top = visibleTop(this.scroller)
+    const host = this.host.getBoundingClientRect()
+    if (host.top > top || host.bottom <= top) return
     const bottom = top + this.scroller.clientHeight
     const measured = this.measuredFrom(view)
     for (const line of view.contentDOM.querySelectorAll(`:scope > ${LINE}`)) {

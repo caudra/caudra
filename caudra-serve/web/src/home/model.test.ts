@@ -104,3 +104,31 @@ test("checkouts list the most recently worked in first, and a picked project lis
   expect(homePlaces(homeState()).map((place) => place.label)).toEqual(["app · feature", "notes", "app · main"])
   expect(homePlaces(homeState({ group: projectGroup(APP) })).map((place) => place.label)).toEqual(["app · feature", "app · main"])
 })
+
+test("a worktree a session added follows the checkout the session works in, which lists as recently as anything under it", () => {
+  const madeIn = (cwd: string) => ({ session: "maker", title: "Maker", cwd })
+  const linked = (id: string, updated: number, origin: string): Worktree => ({
+    id,
+    root: `/work/app-${id}`,
+    branch: id,
+    main: false,
+    sessions: [{ id: `in-${id}`, title: id, cwd: `/work/app-${id}`, updated_at: updated }],
+    origin: madeIn(origin),
+  })
+  const nesting: Project = {
+    ...APP,
+    worktrees: [MAIN, FEATURE, linked("split", 50, FEATURE.root), linked("fix", 400, "/work/app-split/src"), linked("typo", 150, MAIN.root)],
+  }
+
+  const places = homePlaces(homeState({ projectTree: [nesting, NOTES] }))
+
+  expect(places.map((place) => [place.label, place.depth])).toEqual([
+    ["app · feature", 0],
+    ["app · split", 1],
+    ["app · fix", 2],
+    ["notes", 0],
+    ["app · typo", 0],
+    ["app · main", 0],
+  ])
+  expect(homePlaces(homeState({ projectTree: [nesting], group: worktreeGroup(nesting.worktrees![3]!) })).map((place) => [place.label, place.depth])).toEqual([["app · fix", 0]])
+})

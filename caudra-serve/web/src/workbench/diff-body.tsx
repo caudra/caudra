@@ -43,16 +43,17 @@ export type DiffEdit = Required<Pick<DiffViewProps, "next" | "structure" | "onCh
 /** Where a diff was read from, which a binary file's previews read its sides from too. */
 export type DiffOrigin = { client: Client; query: DiffQuery }
 
-type DiffBodyProps = { path: string; diff: DiffState; origin?: DiffOrigin; split?: boolean; fit?: boolean; edit?: DiffEdit; actions?: Pick<DiffViewProps, "hunkActions" | "onHunkKey"> }
+type DiffBodyProps = { path: string; diff: DiffState; origin?: DiffOrigin; split?: boolean; fit?: boolean; reserve?: string; edit?: DiffEdit; actions?: Pick<DiffViewProps, "hunkActions" | "onHunkKey"> }
 
 /** A file's change as its diff shows it. With `fit`, it is as tall as its
- * lines rather than scrolling on its own. With `edit`, its new side is a draft. */
-export function DiffBody({ path, diff, origin, split = false, fit = false, edit, actions }: DiffBodyProps) {
-  return diff.kind === "loading" ? <DiffPending />
+ * lines rather than scrolling on its own, and holds `reserve` until it draws
+ * them. With `edit`, its new side is a draft. */
+export function DiffBody({ path, diff, origin, split = false, fit = false, reserve, edit, actions }: DiffBodyProps) {
+  return diff.kind === "loading" ? <DiffPending reserve={reserve} />
     : diff.kind === "error" ? <p role="alert" className="wb-error">{diff.error}</p>
     : diff.value.binary ? diff.value.sides && origin ? <WorkbenchBinaryDiff origin={origin} sides={diff.value.sides} /> : <p className="wb-empty">{BINARY_CHANGED}</p>
     : !edit && diff.value.old === diff.value.new ? <p className="wb-empty">No changes in this file.</p>
-    : <Suspense fallback={<DiffPending />}><DiffView path={path} old={diff.value.old} next={diff.value.new} structure={diff.value.structure} split={split} fit={fit} {...edit} {...actions} /></Suspense>
+    : <Suspense fallback={<DiffPending reserve={reserve} />}><DiffView path={path} old={diff.value.old} next={diff.value.new} structure={diff.value.structure} split={split} fit={fit} reserve={reserve} {...edit} {...actions} /></Suspense>
 }
 
 function WorkbenchBinaryDiff({ origin: { client, query }, sides }: { origin: DiffOrigin; sides: BinarySides }) {

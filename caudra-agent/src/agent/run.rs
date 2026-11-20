@@ -1219,7 +1219,8 @@ impl<'h> Agent<'h> {
                 let shutdown = self
                     .background
                     .as_ref()
-                    .is_some_and(BackgroundTasks::interrupting);
+                    .is_some_and(BackgroundTasks::interrupting)
+                    || self.jobs.as_ref().is_some_and(JobScope::interrupting);
                 let (history, rollback_len) = (&mut *self.history, self.rollback_len);
                 let (closed, marker) = if shutdown {
                     (
@@ -12687,6 +12688,55 @@ mod tests {
                 matches!(&partial.content[0], ContentBlock::Text { text } if *text == expected),
                 "kept text must carry the truncation note so the model never resumes it"
             );
+        });
+    }
+
+    /// A task runs with only its job scope, never the session's background, and still has to
+    /// tell a shutdown from the user's cancel, or its resume reads a cancel it never got.
+    #[test_case(true, SHUTDOWN_MARKER; "a_shutdown_ends_on_the_shutdown_marker")]
+    #[test_case(false, CANCEL_MARKER; "a_cancel_ends_on_the_cancel_marker")]
+    fn a_task_cancelled_by_a_shutdown_ends_interrupted(shutting_down: bool, marker: &str) {
+        const PARTIAL: &str = "partial answer";
+        const OWNER_CALL: &str = "call_owner";
+        const TASK: &str = "tsk_cut-off";
+        smol::block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = StateDir::from_path(temp.path().to_owned());
+            let mut session =
+                StoredSession::new(DECLARING_SESSION_MODEL, temp.path().to_str().unwrap());
+            session.save(&dir).unwrap();
+            let _lease = SessionLease::acquire(&dir, session.id).unwrap();
+            let tasks = BackgroundTasks::spawn(dir, session.id).await.unwrap();
+            if shutting_down {
+                tasks.begin_shutdown();
+            }
+            let (trigger, cancel) = CancelToken::new();
+            let provider = StubStreamProvider {
+                delta: Some(PARTIAL),
+                cancel_after_delta: Mutex::new(Some(trigger)),
+                ..Default::default()
+            };
+            let mut history = History::new(Vec::new());
+            let (agent, event_rx) = make_agent_configured(provider, &mut history, |params| {
+                params.jobs = Some(tasks.child_scope(OWNER_CALL).for_task(TASK));
+            });
+            let mut agent = agent.with_cancel(cancel);
+
+            assert_eq!(
+                agent.run(default_input()).await.unwrap(),
+                DoneReason::Cancelled
+            );
+            drop(agent);
+
+            assert_eq!(
+                history.as_slice().last().unwrap().first_text_content(),
+                Some(marker)
+            );
+            assert!(has_event(&drain_events(&event_rx), |event| matches!(
+                event,
+                AgentEvent::Injected { text, .. } if text == marker
+            )));
+            tasks.shutdown().await.unwrap();
         });
     }
 

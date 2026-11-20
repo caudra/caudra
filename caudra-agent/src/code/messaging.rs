@@ -281,6 +281,13 @@ mod tests {
     const NO_PROMPT: &str = "the call must ask before it sends";
     const INTERNAL_FIELDS: [&str; 3] = ["requester_route", "mail_row", "work"];
 
+    /// Fails when `text`, a JSON answer, has a key the requester keeps to itself.
+    fn assert_no_internal_fields(text: &str) {
+        for field in INTERNAL_FIELDS {
+            assert!(!text.contains(&format!("\"{field}\":")), "{field}: {text}");
+        }
+    }
+
     struct Fixture {
         directory: TempDir,
         requester: PeerSession,
@@ -411,9 +418,7 @@ mod tests {
             assert_eq!(value.pointer(pointer), Some(&expected), "{value}");
             let text = value.to_string();
             assert!(!text.contains(&route), "{text}");
-            for field in INTERNAL_FIELDS {
-                assert!(!text.contains(field), "{field}: {text}");
-            }
+            assert_no_internal_fields(&text);
         });
     }
 
@@ -434,9 +439,7 @@ mod tests {
             let route = fixture.requester_route(id).await;
             let text = value.to_string();
             assert!(!text.contains(&route), "{text}");
-            for field in INTERNAL_FIELDS {
-                assert!(!text.contains(field), "{field}: {text}");
-            }
+            assert_no_internal_fields(&text);
         });
     }
 

@@ -6,15 +6,12 @@
 //! commit it replaced, so an amend or a rebase never takes credit from it.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
-use crate::StorageError;
 use crate::auth::now_millis;
-use crate::commit_spool::{CommitSpool, SpoolEvent};
 use crate::id::SessionId;
 use crate::sessions::{SessionDatabase, SessionError, id_from_row, to_i64};
 
@@ -88,50 +85,6 @@ impl SessionDatabase {
         Ok(())
     }
 
-    /// Stores every event waiting in `spool` in one transaction, every commit
-    /// made before any rewrite, then removes the files it read. An event
-    /// whose repository is gone or whose session is no longer stored is
-    /// dropped.
-    pub fn ingest_commit_spool(&self, spool: &CommitSpool) -> Result<(), SessionError> {
-        let files = spool.waiting().map_err(StorageError::from)?;
-        if files.is_empty() {
-            return Ok(());
-        }
-        let events: Vec<&SpoolEvent> = files.iter().flat_map(|file| &file.events).collect();
-        let keys = repository_keys(&events);
-        let key = |repository: &Path| keys.get(repository).map(String::as_str);
-        let recorded_at = recorded_now()?;
-        let transaction =
-            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
-        for event in &events {
-            if let SpoolEvent::Made {
-                session,
-                repository,
-                commit,
-            } = event
-                && let Some(repository) = key(repository)
-            {
-                insert(&transaction, repository, commit, *session, recorded_at)?;
-            }
-        }
-        carry(
-            &transaction,
-            events.iter().filter_map(|event| match event {
-                SpoolEvent::Rewritten {
-                    repository,
-                    old,
-                    new,
-                    ..
-                } => Some((key(repository)?, old.as_str(), new.as_str())),
-                SpoolEvent::Made { .. } => None,
-            }),
-            recorded_at,
-        )?;
-        transaction.commit()?;
-        CommitSpool::remove(&files).map_err(StorageError::from)?;
-        Ok(())
-    }
-
     /// The origins of those of `commits` a session made, keyed by commit id.
     pub fn commit_origins(
         &self,
@@ -161,11 +114,11 @@ impl SessionDatabase {
     }
 }
 
-fn recorded_now() -> Result<i64, SessionError> {
+pub(crate) fn recorded_now() -> Result<i64, SessionError> {
     to_i64(now_millis(), RECORDED_AT_FIELD)
 }
 
-fn insert(
+pub(crate) fn insert(
     connection: &Connection,
     repository: &str,
     commit: &str,
@@ -185,7 +138,7 @@ fn insert(
 /// made the old one, replacing the session the new commit was recorded for.
 /// Several old commits squashed into one new commit give it the first origin
 /// among them, and a new commit none of whose old commits has one keeps none.
-fn carry<'a>(
+pub(crate) fn carry<'a>(
     connection: &Connection,
     rewrites: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
     recorded_at: i64,
@@ -206,26 +159,9 @@ fn carry<'a>(
     Ok(())
 }
 
-/// The canonical key of each repository `events` name that still exists.
-fn repository_keys<'a>(events: &[&'a SpoolEvent]) -> HashMap<&'a Path, String> {
-    events
-        .iter()
-        .map(|event| match event {
-            SpoolEvent::Made { repository, .. } | SpoolEvent::Rewritten { repository, .. } => {
-                repository.as_path()
-            }
-        })
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .filter_map(|repository| {
-            let canonical = fs::canonicalize(repository).ok()?;
-            Some((repository, canonical.to_string_lossy().into_owned()))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
 
     use serde_json::json;
@@ -234,6 +170,7 @@ mod tests {
 
     use super::*;
     use crate::StateDir;
+    use crate::origin_spool::{OriginSpool, SpoolEvent};
     use crate::sessions::Session;
 
     const MODEL: &str = "test/model";
@@ -289,8 +226,8 @@ mod tests {
             .unwrap();
     }
 
-    fn spool(temp: &TempDir) -> CommitSpool {
-        CommitSpool::new(&StateDir::from_path(temp.path().to_path_buf()))
+    fn spool(temp: &TempDir) -> OriginSpool {
+        OriginSpool::new(&StateDir::from_path(temp.path().to_path_buf()))
     }
 
     fn made(session: SessionId, repository: &Path, commit: &str) -> SpoolEvent {
@@ -469,7 +406,7 @@ mod tests {
             ])
             .unwrap();
 
-        database.ingest_commit_spool(&spool).unwrap();
+        database.ingest_origin_spool(&spool).unwrap();
 
         for commit in [COMMIT, REWRITTEN, REWRITTEN_AGAIN] {
             assert_eq!(
@@ -500,7 +437,7 @@ mod tests {
         let spool = spool(&temp);
         spool.write(&[made(maker, &named, COMMIT)]).unwrap();
 
-        database.ingest_commit_spool(&spool).unwrap();
+        database.ingest_origin_spool(&spool).unwrap();
 
         assert_eq!(origin_in(&database, &key, COMMIT), None, "{DROPPED}");
         assert!(spool.waiting().unwrap().is_empty(), "{SPOOL_EMPTIED}");

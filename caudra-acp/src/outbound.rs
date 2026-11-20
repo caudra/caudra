@@ -568,7 +568,7 @@ impl Audience {
         let busy = self.turn.is_some()
             || self.running.is_some()
             || activity.running()
-            || self.shells.iter().any(|shell| shell.task.is_none());
+            || !self.shells.is_empty();
         activity.tell(
             session_state(waiting, busy, self.ready_plan.is_some()),
             &self.shells,
@@ -1165,7 +1165,7 @@ impl Outbound {
         audience.set_todos(todos.as_deref());
     }
 
-    /// The session runs `shells`. Only those no background task runs keep it
+    /// The session runs `shells`, background jobs included, which keep it
     /// working.
     pub(crate) fn shells_running(&self, shells: Vec<PaneShell>) {
         let mut audience = locked(&self.0);
@@ -4129,14 +4129,28 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_a_background_task_runs_is_told_but_keeps_the_session_idle() {
-        let (_, session, _frames) = opened();
+    fn a_session_works_while_its_background_shells_run_after_its_turn() {
+        let (opener, session, _frames) = opened();
         let told = watched(&session);
 
+        session.turn_started(&sid(), Some(opener), PROMPT_ID);
         session.shells_running(vec![background_shell()]);
+        session.turn_ended(&Ok(StopReason::EndTurn));
+        session.shells_running(Vec::new());
 
-        assert_eq!(states(&told), [PaneState::Idle, PaneState::Idle]);
-        assert_eq!(told_shells(&told), [Vec::new(), vec![background_shell()]]);
+        assert_eq!(
+            states(&told),
+            [
+                PaneState::Idle,
+                PaneState::Working,
+                PaneState::Working,
+                PaneState::Idle,
+            ]
+        );
+        assert_eq!(
+            told_shells(&told),
+            [Vec::new(), Vec::new(), vec![background_shell()], Vec::new()]
+        );
     }
 
     #[test]

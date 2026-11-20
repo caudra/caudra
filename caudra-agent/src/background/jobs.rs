@@ -247,6 +247,11 @@ impl JobScope {
         &self.tasks.0.dir
     }
 
+    /// Whether a shutdown is cutting this scope's work off.
+    pub fn interrupting(&self) -> bool {
+        self.tasks.interrupting()
+    }
+
     pub fn revision(&self) -> u64 {
         self.tasks
             .lock()
