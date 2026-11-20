@@ -39,8 +39,9 @@ pub(super) const LIVE_KIND: &str = "live";
 /// Short against the card's lease: a snapshot the device missed for two
 /// minutes is better replaced than shown late.
 pub(super) const LIVE_TTL: Duration = Duration::from_secs(120);
-/// How long a session's title is reused, so one generated during the first
-/// turn still reaches the card.
+/// How long a session's title is reused before it is read again for a rename.
+/// A session without one yet is read at every push, so a title generated
+/// during the first turn reaches the next card or alert.
 const TITLE_FRESH: Duration = Duration::from_secs(30);
 const MAX_LIVE_TITLE_CHARS: usize = 120;
 /// What a live payload is held to, well inside the push limit, by leaving
@@ -218,7 +219,7 @@ pub(crate) struct LiveNotifier {
     devices: Arc<Devices>,
 }
 
-type TitleCache = HashMap<(String, SessionId), (SessionName, Instant)>;
+type TitleCache = HashMap<(String, SessionId), (String, Instant)>;
 
 impl LiveNotifier {
     pub(crate) fn new(live: Arc<Live>, push: Arc<WebPush>, devices: Arc<Devices>) -> Self {
@@ -304,7 +305,9 @@ impl LiveNotifier {
 }
 
 impl Live {
-    /// The title for a card or alert, read again once it is [`TITLE_FRESH`] old.
+    /// The name for a card or alert. A title is read again once it is
+    /// [`TITLE_FRESH`] old; anything less, such as the first prompt before the
+    /// title is generated or a read that failed, is read again every time.
     pub(crate) async fn title(&self, node: &str, session: SessionId) -> SessionName {
         let key = (node.to_owned(), session);
         if let Some((title, _)) = self
@@ -312,12 +315,14 @@ impl Live {
             .get(&key)
             .filter(|(_, read)| read.elapsed() < TITLE_FRESH)
         {
-            return title.clone();
+            return SessionName::Title(title.clone());
         }
         let read = session_title(&self.state_dir, self.links.as_deref(), node, session).await;
         let mut titles = self.titles();
         titles.retain(|_, (_, at)| at.elapsed() < TITLE_FRESH);
-        titles.insert(key, (read.clone(), Instant::now()));
+        if let SessionName::Title(title) = &read {
+            titles.insert(key, (title.clone(), Instant::now()));
+        }
         read
     }
 
@@ -429,8 +434,8 @@ mod tests {
     use caudra_link::control::ProcessKind;
     use caudra_link::todos::{MAX_LIVE_TODOS, MAX_TODO_CHARS, TodoState, TodoSummary};
     use caudra_storage::StateDir;
-    use caudra_storage::id::SessionId;
-    use caudra_storage::sessions::SessionName;
+    use caudra_storage::id::{ItemId, SessionId};
+    use caudra_storage::sessions::{Session, SessionDatabase, SessionName};
     use caudra_terminal_host::status::{BlockKind, PaneState};
     use jiff::Timestamp;
     use serde_json::{Value, json};
@@ -445,6 +450,7 @@ mod tests {
     use crate::push::follows::{Due, FollowKey, Observed, Phase, Snapshot, Timing};
     use crate::push::triggers::UNTITLED;
     use crate::push::{TOPIC_BYTES, Topic, Urgency};
+    use crate::sessions::tests::Message;
 
     const NODE: &str = "self";
     const TITLE: &str = "Fix the flaky test";
@@ -460,6 +466,8 @@ mod tests {
     const TERMINAL_NODE: &str = "terminal-node";
     const TERMINAL_INSTANCE: &str = "terminal";
     const TERMINAL_PID: u32 = 42;
+    const PROMPT: &str = "Why does the test fail?";
+    const MODEL: &str = "anthropic/claude-test";
 
     fn due(phase: Phase, state: PaneState, todos: Option<TodoSummary>) -> Due {
         Due {
@@ -515,6 +523,52 @@ mod tests {
         let observed = live.observe(&[in_terminal(session, offline)], SELF_NODE, session);
 
         assert_eq!(observed, expected);
+    }
+
+    fn saved(state: &StateDir, session: &Session<Message, Value, Value>) {
+        SessionDatabase::open_state(state)
+            .unwrap()
+            .save(session, None)
+            .unwrap();
+    }
+
+    fn prompt(text: &str) -> Message {
+        serde_json::from_value(json!({
+            "id": ItemId::generate().to_string(),
+            "type": "user",
+            "text": text,
+            "origin": "turn",
+        }))
+        .unwrap()
+    }
+
+    /// A card pushed as a turn starts reads the session before its title is
+    /// generated; the alert as the turn ends, seconds later, reads it again.
+    #[test_case(&[], SessionName::Untitled ; "untitled")]
+    #[test_case(&[PROMPT], SessionName::Prompt(PROMPT.into()) ; "named_by_its_first_prompt")]
+    #[tokio::test]
+    async fn a_title_saved_after_a_push_names_the_next_one(prompts: &[&str], before: SessionName) {
+        let temp = tempdir().unwrap();
+        let state = StateDir::from_path(temp.path().to_owned());
+        let mut session =
+            Session::<Message, Value, Value>::new(MODEL, &temp.path().to_string_lossy());
+        session.replace_messages(prompts.iter().map(|text| prompt(text)).collect());
+        saved(&state, &session);
+        let live = Live::new(
+            StatusFeed::default(),
+            None,
+            state.clone(),
+            Timing::STANDARD,
+            Timestamp::now,
+        );
+        let first = live.title(SELF_NODE, session.id).await;
+
+        session.set_title(TITLE.to_owned());
+        saved(&state, &session);
+        let next = live.title(SELF_NODE, session.id).await;
+
+        assert_eq!(first, before);
+        assert_eq!(next, SessionName::Title(TITLE.into()));
     }
 
     fn list(states: &[TodoState], text: &str) -> TodoSummary {
