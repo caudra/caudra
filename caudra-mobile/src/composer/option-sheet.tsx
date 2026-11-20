@@ -1,5 +1,5 @@
 import { useContext, useEffect, useState } from "react"
-import { Text, TextInput, View } from "react-native"
+import { SectionList, Text, TextInput, View } from "react-native"
 
 import { LIVE_SWITCH_FEATURE } from "@/acp/controls"
 import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION } from "@/acp/wire"
@@ -7,7 +7,7 @@ import { modelGroups } from "@/composer/catalog"
 import { CHOOSE_MODEL, modelDetail, NO_MATCHING_MODELS, pendingMode, pendingModeText, SEARCH_MODELS, SETTINGS_NOTE, SWITCH_NOW, SWITCHED_TEXT, type SelectOption } from "@/controls/model"
 import { useControl } from "@/headless/use-control"
 import { modelsOf, sessionFeatures, sessionNode, sessionWritable, StoreContext, useApp, type AppState } from "@/store"
-import { BottomSheet, OptionRow, SaidLine, SheetButton } from "~/asks/controls"
+import { OptionRow, SaidLine, SheetButton, SheetFooter, SheetFrame, SheetTitle } from "~/asks/controls"
 
 type Choice = { value: string; name: string; detail?: string }
 type ChoiceGroup = { heading: string | null; choices: Choice[] }
@@ -96,10 +96,8 @@ export function OptionSheet({ sessionId, option, ready, onClose }: { sessionId: 
   }
 
   return (
-    <BottomSheet testID={`sheet-${option.id}`} visible onClose={onClose}>
-      <Text accessibilityRole="header" className="text-base font-semibold text-foreground">{model ? CHOOSE_MODEL : option.name}</Text>
-      <Text className="text-xs text-muted-foreground">{live ? LIVE_NOTE : SETTINGS_NOTE}</Text>
-      {waiting && <Text testID="mode-waiting" className="text-xs text-muted-foreground">{pendingModeText(waiting)}</Text>}
+    <SheetFrame testID={`sheet-${option.id}`} visible onClose={onClose} header={<>
+      <SheetTitle>{model ? CHOOSE_MODEL : option.name}</SheetTitle>
       {catalog && (
         <TextInput
           placeholderTextColorClassName="accent-muted-foreground"
@@ -110,27 +108,23 @@ export function OptionSheet({ sessionId, option, ready, onClose }: { sessionId: 
           className="min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground"
         />
       )}
-      <View testID="option-choices" accessibilityRole="radiogroup" accessibilityLabel={model ? CHOOSE_MODEL : option.name} className="gap-1">
-        {groups.map((group, index) => (
-          <View key={group.heading ?? index} className="gap-1">
-            {group.heading && <Text accessibilityRole="header" className="text-xs font-medium text-muted-foreground">{group.heading}</Text>}
-            {group.choices.map((choice) => (
-              <OptionRow
-                key={choice.value}
-                label={choice.name}
-                description={choice.detail}
-                picked={choice.value === selected}
-                many={false}
-                disabled={disabled}
-                onPress={() => pick(choice.value)}
-              />
-            ))}
-          </View>
-        ))}
-      </View>
-      {catalog && groups.length === 0 && <Text className="text-sm text-muted-foreground">{NO_MATCHING_MODELS}</Text>}
-      {live && <SheetButton testID="switch-now" label={SWITCH_NOW} disabled={disabled} onPress={switchNow} />}
-      <SaidLine said={said} />
-    </BottomSheet>
+    </>}>
+      <SectionList testID="option-choices" accessibilityRole="radiogroup" accessibilityLabel={model ? CHOOSE_MODEL : option.name}
+        className="shrink" contentContainerClassName="px-4 py-2" keyboardShouldPersistTaps="handled" stickySectionHeadersEnabled
+        sections={groups.map((group, index) => ({ key: String(index), heading: group.heading, data: group.choices }))}
+        keyExtractor={(choice) => choice.value}
+        ListHeaderComponent={<View className="gap-1 pb-2">
+          <Text className="text-xs text-muted-foreground">{live ? LIVE_NOTE : SETTINGS_NOTE}</Text>
+          {waiting && <Text testID="mode-waiting" className="text-xs text-muted-foreground">{pendingModeText(waiting)}</Text>}
+        </View>}
+        renderSectionHeader={({ section }) => section.heading ? <Text accessibilityRole="header" className="bg-background py-1 text-xs font-medium text-muted-foreground">{section.heading}</Text> : null}
+        renderItem={({ item }) => <OptionRow label={item.name} description={item.detail} picked={item.value === selected} many={false} disabled={disabled} onPress={() => pick(item.value)} />}
+        ListEmptyComponent={catalog ? <Text className="text-sm text-muted-foreground">{NO_MATCHING_MODELS}</Text> : undefined}
+      />
+      {(live || said) && <SheetFooter>
+        {live && <SheetButton testID="switch-now" label={SWITCH_NOW} disabled={disabled} onPress={switchNow} />}
+        <SaidLine said={said} />
+      </SheetFooter>}
+    </SheetFrame>
   )
 }

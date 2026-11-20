@@ -6,7 +6,10 @@ appId: ${APP_ID}
     visible:
       id: reply-sheet
     timeout: 10000
-- tapOn: "Copy"
+# The notice is a short toast: waiting for the closing sheet to settle can outlast it.
+- tapOn:
+    text: "Copy"
+    waitToSettleTimeoutMs: 500
 - extendedWaitUntil:
     visible: "Copied"
     timeout: 10000

@@ -6,7 +6,7 @@ import { brief } from "@/chat/budget"
 import { byField, draftsOf, fieldsOf, submission, withDraft, type Draft, type Drafts, type Field } from "@/chat/form"
 import type { Ask } from "@/chat/types"
 import type { Answer } from "@/headless/asks"
-import { Buttons, ErrorText, OptionRow, SheetButton } from "~/asks/controls"
+import { SheetContent, Buttons, ErrorText, OptionRow, SheetButton } from "~/asks/controls"
 
 const INPUT_CLASS = "min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground"
 const REQUIRED_MARK = " *"
@@ -65,7 +65,13 @@ export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
     else answer(ask.requestId, { action: "accept", content: checked.content })
   }
   return (
-    <>
+    <SheetContent footer={
+      <Buttons>
+        {!ask.replaced && <SheetButton label={SUBMIT} tone="primary" onPress={submit} />}
+        <SheetButton label={SKIP} onPress={() => answer(ask.requestId, { action: "decline" })} />
+        <SheetButton label={DISMISS} onPress={() => answer(ask.requestId, { action: "cancel" })} />
+      </Buttons>
+    }>
       <Text selectable className="text-base font-semibold text-foreground">
         {ask.message}
       </Text>
@@ -80,11 +86,6 @@ export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
           <ErrorText text={errors[field.name]} />
         </View>
       ))}
-      <Buttons>
-        {!ask.replaced && <SheetButton label={SUBMIT} tone="primary" onPress={submit} />}
-        <SheetButton label={SKIP} onPress={() => answer(ask.requestId, { action: "decline" })} />
-        <SheetButton label={DISMISS} onPress={() => answer(ask.requestId, { action: "cancel" })} />
-      </Buttons>
-    </>
+    </SheetContent>
   )
 }

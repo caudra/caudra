@@ -10,7 +10,7 @@ import { ConversationRunning } from "@/chat/streaming"
 import { deriveRows } from "@/chat/timeline"
 import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
 import { sessionFeatures, useApp } from "@/store"
-import { BottomSheet, Buttons, SheetButton } from "~/asks/controls"
+import { BottomSheet, Buttons, SheetButton, SheetTitle } from "~/asks/controls"
 import { TimelineItem } from "~/chat/rows"
 import { RowScopeContext } from "~/chat/sheets"
 import { nativeNotifier } from "~/servers/notifier"
@@ -73,15 +73,7 @@ function OpenThread({ sessionId, ready }: { sessionId: string; ready: boolean })
   }
 
   return (
-    <BottomSheet visible onClose={close} testID="btw-sheet">
-      <Text accessibilityRole="header" className="text-base font-semibold text-foreground">{SIDE_QUESTION}</Text>
-      <Text className="text-sm text-muted-foreground">{SIDE_DESCRIPTION}</Text>
-      <RowScopeContext value={null}>
-        {thread.exchanges.map((exchange, index) => {
-          const before = thread.exchanges[index - 1]?.threadId
-          return <Exchange key={exchange.key} exchange={exchange} newThread={before !== undefined && exchange.threadId !== undefined && before !== exchange.threadId} />
-        })}
-      </RowScopeContext>
+    <BottomSheet visible onClose={close} testID="btw-sheet" header={<SheetTitle>{SIDE_QUESTION}</SheetTitle>} footer={<>
       <TextInput testID="btw-input" multiline value={draft} onChangeText={setDraft} accessibilityLabel={SIDE_QUESTION} placeholder={SIDE_PLACEHOLDER}
         placeholderTextColorClassName="accent-muted-foreground" className="min-h-11 max-h-40 rounded-md border border-border px-3 py-2 text-base text-foreground" />
       {running && !!draft.trim() && <Text className="text-sm text-muted-foreground">{BTW_STILL_ANSWERING}</Text>}
@@ -90,6 +82,14 @@ function OpenThread({ sessionId, ready }: { sessionId: string; ready: boolean })
         {newThreads && <SheetButton label={FORGET} disabled={!canReset} onPress={() => { reset(); close() }} />}
         <SheetButton label={ASK} tone="primary" disabled={!ready || running || !draft.trim()} onPress={ask} />
       </Buttons>
+    </>}>
+      <Text className="text-sm text-muted-foreground">{SIDE_DESCRIPTION}</Text>
+      <RowScopeContext value={null}>
+        {thread.exchanges.map((exchange, index) => {
+          const before = thread.exchanges[index - 1]?.threadId
+          return <Exchange key={exchange.key} exchange={exchange} newThread={before !== undefined && exchange.threadId !== undefined && before !== exchange.threadId} />
+        })}
+      </RowScopeContext>
     </BottomSheet>
   )
 }

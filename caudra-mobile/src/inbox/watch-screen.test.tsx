@@ -75,6 +75,9 @@ test("Watch replays the commission, switches to the whole conversation, and swit
   await fireEvent.press(screen.getByRole("button", { name: "Commission details" }))
   expect(screen.getByTestId("cancel-commission")).toBeOnTheScreen()
   expect(screen.getByTestId("guide-text")).toBeOnTheScreen()
+  await fireEvent.press(screen.getByTestId("cancel-commission"))
+  expect(screen.getByTestId("sheet-footer")).toContainElement(screen.getByTestId("commission-reason"))
+  expect(screen.getByTestId("sheet-footer")).toContainElement(screen.getByTestId("confirm-commission"))
 })
 
 test.each([["blur", useIsFocused], ["background", useForeground]] as const)("Watch releases the observer on %s and subscribes again when shown", async (_, visibility) => {

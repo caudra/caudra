@@ -25,10 +25,9 @@ import { CANCEL_LABEL, RESTORE_MODES } from "@/controls/model"
 import { useControl } from "@/headless/use-control"
 import { controlsOf, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { RestoreMode } from "@/store/controls"
-import { BottomSheet, Buttons, OptionRow, SaidLine, SheetButton } from "~/asks/controls"
+import { BottomSheet, Buttons, OptionRow, SaidLine, SheetButton, SheetTitle } from "~/asks/controls"
 import { nativeNotifier } from "~/servers/notifier"
 import { COPY, copyText } from "~/ui/clipboard"
-import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
 
 export const PROMPT_ACTIONS = "Prompt actions"
@@ -111,11 +110,12 @@ export function PromptSheet({ sessionId, promptKey, onClose }: { sessionId: stri
   const press: Record<MenuAction, () => void> = { edit: () => setStep("edit"), retry, forkBefore: fork, revert: () => setStep("revert"), undo }
 
   return (
-    <BottomSheet testID="prompt-sheet" visible onClose={onClose}>
-      <View className="flex-row items-center gap-2">
-        <Icon icon={icons.edit} size="sm" className="text-muted-foreground" />
-        <Text accessibilityRole="header" className="text-base font-semibold text-foreground">{PROMPT_ACTIONS}</Text>
-      </View>
+    <BottomSheet testID="prompt-sheet" visible onClose={onClose} header={<SheetTitle icon={icons.edit}>{PROMPT_ACTIONS}</SheetTitle>}
+      footer={step !== "menu" && <Buttons>
+        <SheetButton label={CANCEL_LABEL} disabled={busy} onPress={() => setStep("menu")} />
+        {step === "edit" ? <SheetButton testID="prompt-edit-submit" label={EDIT_PROMPT} tone="primary" disabled={busy || !ready} onPress={edit} />
+          : <SheetButton testID="prompt-revert-submit" label={REVERT_LABEL} tone="primary" disabled={busy || !ready} onPress={revert} />}
+      </Buttons>}>
       <Text numberOfLines={3} className="text-sm text-muted-foreground">{brief(item.text)}</Text>
       {step === "menu" && (
         <View className="gap-2">
@@ -128,10 +128,6 @@ export function PromptSheet({ sessionId, promptKey, onClose }: { sessionId: stri
         <View testID="prompt-edit-confirm" className="gap-2">
           <Text className="text-base font-medium text-foreground">{EDIT_PROMPT_TITLE}</Text>
           <Text className="text-sm text-muted-foreground">{EDIT_PROMPT_TEXT}</Text>
-          <Buttons>
-            <SheetButton label={CANCEL_LABEL} disabled={busy} onPress={() => setStep("menu")} />
-            <SheetButton testID="prompt-edit-submit" label={EDIT_PROMPT} tone="primary" disabled={busy || !ready} onPress={edit} />
-          </Buttons>
         </View>
       )}
       {step === "revert" && (
@@ -143,10 +139,6 @@ export function PromptSheet({ sessionId, promptKey, onClose }: { sessionId: stri
               <OptionRow key={choice} label={RESTORE_MODES[choice]} picked={choice === mode} many={false} onPress={() => setMode(choice)} />
             ))}
           </View>
-          <Buttons>
-            <SheetButton label={CANCEL_LABEL} disabled={busy} onPress={() => setStep("menu")} />
-            <SheetButton testID="prompt-revert-submit" label={REVERT_LABEL} tone="primary" disabled={busy || !ready} onPress={revert} />
-          </Buttons>
         </View>
       )}
       <SaidLine said={said} />

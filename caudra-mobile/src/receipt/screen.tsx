@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react"
-import { Pressable, ScrollView, Text } from "react-native"
+import { Pressable, Text, View } from "react-native"
 import { router, useFocusEffect } from "expo-router"
 import { draftRefusal, EMPTY_DRAFT } from "@/composer/draft"
 import type { NodeId } from "@/lib/node"
@@ -11,7 +11,8 @@ import { selectedWorktree } from "@/workbench/model"
 import { chatHref } from "~/navigation/routes"
 import type { ServerConnection } from "~/servers/connection"
 import { nativeNotifier } from "~/servers/notifier"
-import { CheckoutReceipt } from "./checkout"
+import { SectionScroll } from "~/ui/section-scroll"
+import { useCheckoutSections } from "./checkout"
 import { TurnFiles } from "./files"
 
 export function ReceiptScreen({ connection, node, sessionId }: { connection: Pick<ServerConnection, "request" | "store" | "show" | "leave">; node: NodeId; sessionId: string }) {
@@ -47,13 +48,16 @@ export function ReceiptScreen({ connection, node, sessionId }: { connection: Pic
 
   const turn = session && finishedTurn(session)
   const key = `${turn?.messageId ?? turn?.id}:${refresh}`
-  return <ScrollView className="flex-1 bg-background" contentContainerClassName="gap-2 p-4 pb-12" testID="receipt-screen">
-    <Text accessibilityRole="header" className="text-lg font-medium text-foreground">{turn?.state === "failed" || turn?.state === "cancelled" ? NOTES.partial : NOTES.final}</Text>
-    {turn && <Text selectable className="text-xs text-muted-foreground">Turn {turn.messageId ?? turn.id} · {turn.state}</Text>}
-    <Text selectable className="text-foreground">{replyText(session, turn)}</Text>
-    <Text accessibilityRole="header" className="text-lg font-medium text-foreground">{NOTES.files}</Text>
-    {connected && turn?.messageId ? <TurnFiles key={key} session={sessionId} message={turn.messageId} draft={draft} /> : <Text className="text-muted-foreground">{NOTES.unknown}</Text>}
-    {tree && !tree.folder ? <CheckoutReceipt key={`${tree.id}:${key}`} connection={connection} node={node} session={sessionId} tree={tree} draft={draft} /> : <Text className="text-muted-foreground">{discovery?.error ?? (discovery?.value ? NOTES.noCheckout : NOTES.loadingProjects)}</Text>}
-    <Pressable accessibilityRole="button" className="min-h-11 justify-center" onPress={() => setRefresh(value => value + 1)}><Text className="text-foreground">{NOTES.refresh}</Text></Pressable>
-  </ScrollView>
+  const checkout = useCheckoutSections({ connection, tree: tree && !tree.folder ? tree : null, node, session: sessionId, revision: key, draft })
+  return <View testID="receipt-screen" className="flex-1 bg-background">
+    <View className="flex-row items-center justify-end gap-2 border-b border-border px-4">
+      {turn && <Text selectable className="flex-1 text-xs text-muted-foreground">Turn {turn.messageId ?? turn.id} · {turn.state}</Text>}
+      <Pressable accessibilityRole="button" className="min-h-11 justify-center" onPress={() => setRefresh(value => value + 1)}><Text className="text-foreground">{NOTES.refresh}</Text></Pressable>
+    </View>
+    <SectionScroll sections={[
+      { key: "reply", title: turn?.state === "failed" || turn?.state === "cancelled" ? NOTES.partial : NOTES.final, body: <Text selectable className="text-foreground">{replyText(session, turn)}</Text> },
+      { key: "files", title: NOTES.files, body: connected && turn?.messageId ? <TurnFiles key={key} session={sessionId} message={turn.messageId} draft={draft} /> : <Text className="text-muted-foreground">{NOTES.unknown}</Text> },
+      ...checkout,
+    ]} after={!checkout.length && <Text className="text-muted-foreground">{discovery?.error ?? (discovery?.value ? NOTES.noCheckout : NOTES.loadingProjects)}</Text>} />
+  </View>
 }

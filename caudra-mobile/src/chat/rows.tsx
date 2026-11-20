@@ -26,7 +26,7 @@ import { MediaView } from "~/chat/media"
 import { toolBodyText } from "@/chat/tools/text"
 import { PROMPT_ACTIONS } from "~/chat/prompt-sheet"
 import { OpenSheet, RowScopeContext } from "~/chat/sheets"
-import { BottomSheet, SheetButton } from "~/asks/controls"
+import { BottomSheet, SheetButton, SheetTitle } from "~/asks/controls"
 import { COPY, copyText } from "~/ui/clipboard"
 import { Icon } from "~/ui/icon"
 import { icons, toolIcons } from "~/ui/icons"
@@ -93,11 +93,10 @@ function ReplyRow({ id, children }: { id: string; children: ReactNode }) {
   return <>
     <Pressable testID="agent-message" accessible={false} accessibilityHint={REPLY_ACTIONS} onLongPress={open} className="gap-2">{children}</Pressable>
     {reply !== null && (
-      <BottomSheet visible testID="reply-sheet" onClose={close}>
-        <Text accessibilityRole="header" className="text-base font-semibold text-foreground">{REPLY_ACTIONS}</Text>
+      <BottomSheet visible testID="reply-sheet" onClose={close} header={<SheetTitle>{REPLY_ACTIONS}</SheetTitle>} footer={<>
         <SheetButton icon={icons.copy} label={COPY} onPress={() => copy(reply)} />
         <SheetButton icon={icons.copy} label={COPY_MARKDOWN} onPress={() => copy(closeOpenBlocks(reply))} />
-      </BottomSheet>
+      </>} />
     )}
   </>
 }
