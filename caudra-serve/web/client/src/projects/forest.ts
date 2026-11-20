@@ -23,14 +23,14 @@ function holder(project: Project, cwd: string): Worktree | undefined {
 }
 
 /** The linked worktrees of `project`, each under the linked worktree where
- * the session that added it works, in listing order. One added from the main
+ * the session that added it worked then, in listing order. One added from the main
  * checkout, from elsewhere, or by nobody known sits at the top, and so does
  * the first one listed of any that would sit under each other. */
 export function worktreeForest(project: Project): WorktreeNode[] {
   const linked = project.worktrees?.filter((worktree) => !worktree.main) ?? []
   const parents = new Map<string, string>()
   for (const worktree of linked) {
-    const parent = worktree.origin ? holder(project, worktree.origin.cwd) : undefined
+    const parent = worktree.origin ? holder(project, worktree.origin.added_in) : undefined
     if (parent !== undefined && !parent.main && parent.id !== worktree.id) parents.set(worktree.id, parent.id)
   }
   for (const worktree of linked) {

@@ -82,6 +82,8 @@ export interface WorktreeOrigin {
   session: string
   title: string
   cwd: string
+  /** Where the session worked when it added the worktree. */
+  added_in: string
 }
 
 /** A directory sessions work in or a user added, a git repository once

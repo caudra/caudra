@@ -6,13 +6,13 @@ import { subtree, worktreeForest, worktreeOutline, type WorktreeNode } from "@/p
 const MAIN = "/work/app"
 const ELSEWHERE = "/work/notes"
 
-const linked = (id: string, madeIn?: string): Worktree => ({
+const linked = (id: string, madeIn?: string, worksIn = madeIn): Worktree => ({
   id,
   root: `/work/app.worktrees/${id}`,
   branch: id,
   main: false,
   sessions: [],
-  origin: madeIn === undefined ? null : { session: `s-${id}`, title: id, cwd: madeIn },
+  origin: madeIn === undefined ? null : { session: `s-${id}`, title: id, cwd: worksIn ?? madeIn, added_in: madeIn },
 })
 const inside = (id: string) => `/work/app.worktrees/${id}/src`
 const project = (...worktrees: Worktree[]): Project => ({
@@ -35,6 +35,7 @@ test.each<[string, Worktree[], Shape[]]>([
     [linked("a"), linked("b", inside("a")), linked("c", inside("b")), linked("d", inside("a"))],
     [["a", 0, [["b", 1, [["c", 2, []]]], ["d", 1, []]]]],
   ],
+  ["made in a linked worktree its maker has since left", [linked("a"), linked("c"), linked("b", inside("a"), inside("c"))], [["a", 0, [["b", 1, []]]], ["c", 0, []]]],
   ["listed before the worktree it was made in", [linked("b", inside("a")), linked("a")], [["a", 0, [["b", 1, []]]]]],
   ["made in each other", [linked("a", inside("b")), linked("b", inside("a"))], [["a", 0, [["b", 1, []]]]]],
   [
