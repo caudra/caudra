@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
+import { useShallow } from "zustand/react/shallow"
 import { ActivityIcon, ArchiveIcon, FileDownIcon, FolderGitIcon, ListFilterIcon, MessagesSquareIcon, PlusIcon, TagIcon } from "lucide-react"
 
 import { UNTITLED } from "#web/browser/target"
@@ -33,6 +34,7 @@ import { launchDraft } from "@/board/launch"
 import { useBoard } from "./use-board"
 
 const MARKDOWN_TYPE = "text/markdown;charset=utf-8"
+const NO_SESSIONS: string[] = []
 
 type BoardTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "board" }> }
 
@@ -41,13 +43,18 @@ export default function BoardTab({ id, tab }: BoardTabProps) {
   return <HostedTab id={id} tab={tab}>{hosted => <BoardView id={id} hosted={hosted} />}</HostedTab>
 }
 
-/** Whether the session `status` tells of works or waits on the reader now. */
-function useWorking(): (session: string) => boolean {
-  const statuses = useApp(state => state.statuses)
-  return session => {
-    const activity = activityOf(statuses[session])
+/** Whether a session linked to a card of `board` works or waits on the reader now. Only a
+ * change among the linked sessions renders the board again. */
+function useWorking(board: Board | null): (session: string) => boolean {
+  const linked = useMemo(() => board === null ? NO_SESSIONS : [...new Set(board.cards.flatMap(card => card.sessions.map(link => link.session)))], [board])
+  const busy = useApp(useShallow(state => linked.filter(session => {
+    const activity = activityOf(state.statuses[session])
     return activity === "working" || activity === "waiting"
-  }
+  })))
+  return useMemo(() => {
+    const ids = new Set(busy)
+    return session => ids.has(session)
+  }, [busy])
 }
 
 function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: HostedWorkbench }) {
@@ -56,7 +63,7 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
   const requested = useApp(state => state.boardCardRequests[id])
   const tookCard = useApp(state => state.tookBoardCard)
   const launchFromCard = useApp(state => state.launchFromCard)
-  const working = useWorking()
+  const working = useWorking(board)
   const phone = usePhoneLayout()
   const { setPanel } = usePanel()
   const [filter, setFilter] = useState<BoardFilter>(NO_FILTER)

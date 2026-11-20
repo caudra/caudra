@@ -7,6 +7,7 @@ import { projectsOf, useApp } from "@/store"
 import { SESSIONS_SETTLE_MS } from "@/store/sessions"
 import { boardKey } from "@/store/status"
 import { errorMessage } from "@/lib/error-message"
+import { shared } from "@/lib/share"
 import { selectedWorktree } from "@/workbench/model"
 import type { Board, BoardApi, NamedCards } from "@/board/api"
 import { readAgain } from "./model"
@@ -41,30 +42,45 @@ export function useSettledSessions(node: NodeId): number {
 function useClockedRead<T extends Clocked>(read: () => Promise<T>, node: NodeId) {
   const [value, setValue] = useState<T | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [reading, setReading] = useState(0)
-  const [failures, setFailures] = useState(0)
+  const shown = useRef<T | null>(null)
+  const reading = useRef(0)
+  const failures = useRef(0)
   const live = useApp(state => state.statusLive)
   const sessions = useSettledSessions(node)
   const told = useApp(state => value === null ? undefined : state.boardClocks[boardKey(node, value.repository)])
-  const apply = useCallback((next: T) => setValue(current => newer(current, next)), [])
+  const toldNow = useRef(told)
+  const shownError = useRef<string | null>(null)
+  const apply = useCallback((next: T) => {
+    const kept = shared(shown.current, newer(shown.current, next))
+    if (kept === shown.current) return
+    shown.current = kept
+    setValue(kept)
+  }, [])
+  const showError = useCallback((message: string | null) => {
+    if (message === shownError.current) return
+    shownError.current = message
+    setError(message)
+  }, [])
   const load = useCallback(async () => {
-    setReading(count => count + 1)
+    reading.current++
     try {
       apply(await read())
-      setError(null)
-      setFailures(0)
+      showError(null)
+      failures.current = 0
     } catch (failure) {
-      setError(errorMessage(failure))
-      setFailures(count => count + 1)
+      showError(errorMessage(failure))
+      failures.current++
     } finally {
-      setReading(count => count - 1)
+      reading.current--
     }
-  }, [read, apply])
+    if (readAgain(toldNow.current, shown.current?.clock, reading.current > 0, failures.current)) void load()
+  }, [read, apply, showError])
   useEffect(() => { void load() }, [load, live, sessions])
-  useEffect(() => setFailures(0), [told])
   useEffect(() => {
-    if (readAgain(told, value?.clock, reading > 0, failures)) void load()
-  }, [load, told, value?.clock, reading, failures])
+    toldNow.current = told
+    failures.current = 0
+    if (readAgain(told, shown.current?.clock, reading.current > 0, failures.current)) void load()
+  }, [load, told])
   return { value, error, apply, load }
 }
 
