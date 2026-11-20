@@ -1,16 +1,17 @@
 import type { PlanEntry } from "@agentclientprotocol/sdk"
 import { afterEach, expect, jest, test } from "@jest/globals"
-import { fireEvent, render, screen } from "@testing-library/react-native"
+import { act, fireEvent, render, screen } from "@testing-library/react-native"
 
 import { FORK_FEATURE, RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
-import { AUTOMATION_FEATURE, REVERT_AT_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE } from "@/acp/controls"
+import { AUTOMATION_FEATURE, NO_RUNTIME, RETRY_NOW_FEATURE, REVERT_AT_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE } from "@/acp/controls"
 import { panelTitle } from "@/chat/todos/model"
-import { UNDO_REVERT_LABEL } from "@/controls/model"
+import { RETRY_NOW_LABEL, RETRYING_NOW_TEXT, retryWaitText, UNDO_REVERT_LABEL } from "@/controls/model"
 import { FULL_SCREEN } from "@/navigation/full-screen"
 import { LIST_FEATURE, TASKS_LABEL } from "@/orchestration/model"
 import type { ListedSession } from "@/sessions/api"
 import { SAVE_LABEL, SESSION_RENAMED, SESSION_TITLE_LABEL } from "@/sessions/rename"
 import { StoreContext, type AppState, type AppStore } from "@/store"
+import { ActivityLine } from "~/chat/activity"
 import { SessionControlsSheet } from "~/chat/session-controls"
 import { openStore, promptItem, SESSION, sessionWith } from "~/test/chat-session"
 
@@ -19,6 +20,7 @@ const LAST = promptItem("msg_01h455vb4pex5vsknk084sn02r", "Fix it")
 const TODOS: PlanEntry[] = [{ content: "Read the log", status: "completed", priority: "medium" }, { content: "Patch the parser", status: "in_progress", priority: "medium" }]
 const LISTED: ListedSession = { id: SESSION, cwd: "/repo", title: "Flaky test", name: "Flaky test" }
 const NEW_TITLE = "Parser fix"
+const RETRY = { attempt: 2, delayMs: 1200, message: "rate limited" }
 const UNDONE = "Revert undone."
 const UNDO_FEATURES = [REVERT_FEATURE, REVERT_AT_FEATURE, UNREVERT_FEATURE]
 const SECTIONS = ["open-todos", "open-background", "controls-prompts", "undo-revert"]
@@ -42,6 +44,28 @@ async function renderSheet(store: AppStore) {
 test("a session that lists no controls and keeps no todos shows none of them", async () => {
   await renderSheet(openStore(sessionWith([FIRST, LAST]), []))
   for (const section of SECTIONS) expect(screen.queryByTestId(section)).toBeNull()
+})
+
+test.each(["Controls", "activity"])("%s offers Retry now only during a supported provider wait", async (surface) => {
+  const session = sessionWith()
+  const store = openStore(session, [], { runtime: { ...NO_RUNTIME, retry: RETRY } })
+  const retryNow = jest.fn<AppState["retryNow"]>(async () => {})
+  store.setState({ retryNow })
+  if (surface === "Controls") await renderSheet(store)
+  else await render(<StoreContext value={store}><ActivityLine session={session} /></StoreContext>)
+  const button = () => screen.queryByRole("button", { name: RETRY_NOW_LABEL })
+  expect(button()).toBeNull()
+  await act(() => store.getState().patchControls(SESSION, { features: [RETRY_NOW_FEATURE] }))
+  expect(screen.getByText(retryWaitText(RETRY))).toBeOnTheScreen()
+  await act(() => store.setState({ chatConnection: "reconnecting" }))
+  expect(button()).toBeDisabled()
+  await act(() => store.setState({ chatConnection: "open" }))
+  const retry = button()!
+  await act(() => { fireEvent.press(retry); fireEvent.press(retry) })
+  expect(retryNow.mock.calls).toEqual([[SESSION]])
+  expect(screen.getByText(RETRYING_NOW_TEXT)).toBeOnTheScreen()
+  await act(() => store.getState().patchControls(SESSION, { runtime: NO_RUNTIME }))
+  expect(button()).toBeNull()
 })
 
 test("each control opens its own sheet, and the prompts list latest first", async () => {

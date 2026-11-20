@@ -9,13 +9,14 @@ import { BTW_STILL_ANSWERING, btwRunning, EMPTY_THREAD } from "@/btw/reducer"
 import { ASK } from "@/btw/words"
 import type { ChatSession } from "@/chat/types"
 import { draftRefusal, EMPTY_DRAFT, hasPrompt, type Draft } from "@/composer/draft"
-import { promptDefers } from "@/composer/lanes"
+import { EDIT_CANCEL, EDIT_GONE, EDIT_SAVE, EDIT_SEND, EDITING_QUEUED, editedEntry, promptDefers } from "@/composer/lanes"
 import { chipRanges, editChipLabel, expandedText, linesLabel, type ChipRange, type TextRange } from "@/composer/pastes"
 import { MENU_LABELS, NEXT_LABEL, SEND_DELIVERY, SEND_LABEL, SEND_TIPS, type SendAction } from "@/composer/send-keys"
 import { completeDraft, type Suggestion } from "@/composer/suggestions"
 import { featureNotice } from "@/connection/compatibility"
 import { lockedText, unsentText } from "@/headless/composer"
 import { useSuggestions } from "@/headless/use-suggestions"
+import { errorMessage } from "@/lib/error-message"
 import type { ListedSession } from "@/sessions/api"
 import { controlsOf, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
 import { InterruptedBanner } from "~/chat/interrupted-banner"
@@ -67,6 +68,7 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
   const [cursor, setCursor] = useState<number | null>(null)
   const [selection, setSelection] = useState<{ start: number; end: number }>()
   const [reading, setReading] = useState(false)
+  const [saving, setSaving] = useState(false)
   const [editing, setEditing] = useState<PasteTarget | null>(null)
   const selected = useRef<TextRange>(undefined)
   const lost = useRef("")
@@ -81,6 +83,11 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
   const stop = useApp((state) => state.stop)
   const running = session.turn !== null
   const defers = useApp((state) => promptDefers(running, controlsOf(state, session.id).queue))
+  const queueEdit = useApp((state) => controlsOf(state, session.id).queueEdit)
+  const editGone = useApp((state) => {
+    const { queue, queueEdit } = controlsOf(state, session.id)
+    return queueEdit !== null && !(queue && editedEntry(queue.items, queueEdit))
+  })
   const locked = lockedText(session.readiness)
   const later = useApp((state) => sendsLater(state, session.id))
   const features = useApp((state) => sessionFeatures(state, session.id))
@@ -110,7 +117,7 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
     const next = completeDraft(draft, trigger, item, session.cwd)
     if (!next.draft) return nativeNotifier.error(next.error)
     const prompt = trigger.kind === "command" ? sidePrompt(features, expandedText(next.draft).text) : null
-    if (prompt && ready) return openAside(prompt)
+    if (prompt && ready && !queueEdit) return openAside(prompt)
     setDraft(session.id, next.draft)
     setCursor(null)
     setSelection({ start: next.cursor, end: next.cursor })
@@ -133,13 +140,29 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
     }
   }
 
+  async function save() {
+    actedOn.current = draft
+    setSaving(true)
+    try {
+      if (!await store.getState().saveQueueEdit(session.id)) actedOn.current = null
+    } catch (error) {
+      actedOn.current = null
+      nativeNotifier.error(errorMessage(error))
+    } finally {
+      setSaving(false)
+    }
+  }
+
   function send(action: SendAction) {
-    if (!hasPrompt(draft) || actedOn.current === draft) return
-    if (aside) return ready && openAside(aside)
+    if (!sendable || saving || actedOn.current === draft) return
+    if (queueEdit && !editGone) return ready && void save()
+    if (!queueEdit && aside) return ready && openAside(aside)
     const refusal = sendRefusal(store.getState(), session.id, draft)
     if (refusal) return nativeNotifier.error(refusal)
-    if (submitDraft(session.id, draft, SEND_DELIVERY[action])) actedOn.current = draft
-    else nativeNotifier.error(store.getState().outboxError ?? unsentText(running, draft.text))
+    if (submitDraft(session.id, draft, SEND_DELIVERY[action])) {
+      actedOn.current = draft
+      if (queueEdit) store.getState().cancelQueueEdit(session.id)
+    } else nativeNotifier.error(store.getState().outboxError ?? unsentText(running, draft.text))
   }
 
   return (
@@ -148,11 +171,12 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
       {session.readiness === "closed" && session.closedFor !== null && <ClosedNote sessionId={session.id} worktree={session.closedFor} />}
       {session.interrupted !== null && <InterruptedBanner interrupted={session.interrupted} />}
       <HeldPrompts sessionId={session.id} />
-      <PromptQueue sessionId={session.id} />
+      <PromptQueue sessionId={session.id} busy={saving || reading} />
+      {queueEdit && <Text accessibilityLiveRegion="polite" className="text-xs text-muted-foreground">{editGone ? EDIT_GONE : EDITING_QUEUED}</Text>}
       {draft.attachments.length > 0 && (
         <ScrollView horizontal keyboardShouldPersistTaps="handled" className="grow-0">
           {draft.attachments.map((item) => (
-            <Pressable key={item.id} accessibilityRole="button" accessibilityLabel={`Remove ${item.name}`} disabled={locked !== null}
+            <Pressable key={item.id} accessibilityRole="button" accessibilityLabel={`Remove ${item.name}`} disabled={locked !== null || saving}
               onPress={() => setDraft(session.id, { ...draft, attachments: draft.attachments.filter((other) => other.id !== item.id) })}
               className="mr-2 min-h-11 max-w-64 justify-center rounded-md bg-muted px-3">
               <Text numberOfLines={1} className="text-sm text-foreground">{item.name} ×</Text>
@@ -160,7 +184,7 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
           ))}
         </ScrollView>
       )}
-      {trigger && (
+      {trigger && !saving && (
         <SuggestionList items={suggestions()} choose={choose} empty={filesError ?? (trigger.kind === "command" ? "No matching commands." : "No matching files or sessions.")} />
       )}
       <ComposerToolbar session={session} ready={ready} settings={locked === null} />
@@ -171,7 +195,7 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
         testID="prompt"
         accessibilityLabel="Message"
         multiline
-        editable={locked === null}
+        editable={locked === null && !saving}
         value={draft.text}
         onChangeText={(text) => {
           const change = textChange(draft, text, selected.current, lost.current)
@@ -189,26 +213,24 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
         placeholder={locked ?? (defers ? DEFER_PLACEHOLDER : PROMPT_PLACEHOLDER)}
         className={`min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground ${MAX_INPUT_LINES_CLASS}`}
       />
-      <PasteChips draft={draft} disabled={locked !== null} open={(chip) => setEditing({ sessionId: session.id, chip })} />
+      <PasteChips draft={draft} disabled={locked !== null || saving} open={(chip) => setEditing({ sessionId: session.id, chip })} />
       {editing && editedPaste && <PasteEditor key={`${editing.sessionId}:${editing.chip.start}:${editing.chip.id}`} target={editing} paste={editedPaste} onClose={() => setEditing(null)} />}
       <View className="flex-row flex-wrap items-center gap-1">
         {locked === null && PICK_SOURCES.map((source) => (
-          <IconButton key={source} icon={SOURCE_ICONS[source]} label={source} disabled={reading} onPress={() => void attach(source)} />
+          <IconButton key={source} icon={SOURCE_ICONS[source]} label={source} disabled={reading || saving} onPress={() => void attach(source)} />
         ))}
         <View className="flex-1" />
         {running && locked === null && <IconButton testID="stop" icon={icons.stop} label={STOP_LABEL} onPress={() => stop(session.id)} disabled={!ready} />}
-        {defers && !aside && locked === null && (
-          <ComposerButton testID="guide" icon={icons.guide} label={MENU_LABELS.guide} hint={SEND_TIPS.guide} onPress={() => send("guide")} disabled={!ready || !sendable} tone="outline" />
-        )}
-        <ComposerButton
-          testID="send"
-          icon={aside ? icons.question : defers ? icons.next : icons.send}
-          label={aside ? ASK : defers ? NEXT_LABEL : SEND_LABEL}
-          hint={!aside && defers ? SEND_TIPS.next : undefined}
-          onPress={() => send("next")}
-          disabled={!sendable}
-          tone="primary"
-        />
+        {queueEdit ? <>
+          <ComposerButton testID="queue-edit-cancel" icon={icons.deny} label={EDIT_CANCEL} disabled={saving || reading} tone="outline" onPress={() => store.getState().cancelQueueEdit(session.id)} />
+          <ComposerButton testID="queue-edit-save" icon={editGone ? icons.send : icons.check} label={editGone ? EDIT_SEND : EDIT_SAVE} disabled={!ready || !sendable || saving} tone="primary" onPress={() => send("next")} />
+        </> : <>
+          {defers && !aside && locked === null && (
+            <ComposerButton testID="guide" icon={icons.guide} label={MENU_LABELS.guide} hint={SEND_TIPS.guide} onPress={() => send("guide")} disabled={!ready || !sendable} tone="outline" />
+          )}
+          <ComposerButton testID="send" icon={aside ? icons.question : defers ? icons.next : icons.send} label={aside ? ASK : defers ? NEXT_LABEL : SEND_LABEL}
+            hint={!aside && defers ? SEND_TIPS.next : undefined} onPress={() => send("next")} disabled={!sendable} tone="primary" />
+        </>}
       </View>
     </View>
   )

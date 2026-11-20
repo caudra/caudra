@@ -1,4 +1,5 @@
 import type { Admission, OwnerQueue, OwnerQueueItem, QueueAttachments, QueueDelivery, QueueLane } from "@/acp/controls"
+import { controllerLabel, QUEUE_CONTENT_FEATURE, QUEUE_PLACE_FEATURE, QUEUE_REPLACE_FEATURE, QUEUE_SEND_FEATURE } from "@/acp/controls"
 
 /** The tray's sections, in the order turns claim their entries. */
 export const SECTIONS = ["replacing", "guide", "next", "held"] as const
@@ -36,6 +37,7 @@ export const DELIVERY_TIPS: Record<QueueDelivery, string> = {
 export const MODE_NAMES = { build: "Build", plan: "Plan" } as const
 
 export const EDITING_TEXT = "Being edited in the TUI"
+export const COMPACT_TEXT = "Waits here. No prompt moves past it."
 export const WAITS_FOR_WORK_TEXT = "Waits for the work to end"
 /** The takeover's label on a Plan prompt that waits for work: on an idle session no run is there to replace. */
 export const STOP_WORK_LABEL = "Stop work and run"
@@ -45,7 +47,9 @@ export const COLLAPSE_LABEL = "Collapse the queue"
 export const DISMISS_LABEL = "Dismiss"
 export const TOGETHER_LABEL = "Together"
 export const NOTHING_QUEUED = "Nothing waits in the queue."
-export const EDITING_QUEUED = "Editing a queued prompt. Save puts it back in its place, Esc cancels."
+const EDITING_HINT = "Editing a queued prompt. Save puts it back in its place"
+export const EDITING_QUEUED = `${EDITING_HINT}.`
+export const EDITING_QUEUED_WITH_KEY = `${EDITING_HINT}, Esc cancels.`
 export const EDIT_GONE = "This prompt started before you saved, so the edit cannot change it. Send it as a new prompt, or cancel."
 export const EDIT_SAVE = "Save"
 export const EDIT_CANCEL = "Cancel"
@@ -81,6 +85,17 @@ export function waitsForWork(item: OwnerQueueItem, mode: QueueMode): boolean {
   return item.mode === "plan" && mode.selected === "plan" && mode.inForce !== null && mode.inForce !== "plan" && DRAGGABLE.has(item.lane)
 }
 
+export function rowMeta(item: OwnerQueueItem, mode: QueueMode): string[] {
+  if (item.lane === "compact") return [COMPACT_TEXT]
+  if (item.editing) return [EDITING_TEXT]
+  return [
+    controllerLabel(item.controller),
+    item.mode ? MODE_NAMES[item.mode] : null,
+    waitsForWork(item, mode) ? WAITS_FOR_WORK_TEXT : null,
+    attachmentText(item.attachments),
+  ].filter((part): part is string => part !== null)
+}
+
 /** The label of `action` in `item`'s menu. */
 export function actionLabel(action: QueueAction, item: OwnerQueueItem, mode: QueueMode): string {
   return action === "replace" && waitsForWork(item, mode) ? STOP_WORK_LABEL : ACTION_LABELS[action]
@@ -98,6 +113,13 @@ export interface QueueAbilities {
   send: boolean
   replace: boolean
   content: boolean
+}
+
+export function queueAbilities(features: readonly string[]): QueueAbilities {
+  return {
+    place: features.includes(QUEUE_PLACE_FEATURE), send: features.includes(QUEUE_SEND_FEATURE),
+    replace: features.includes(QUEUE_REPLACE_FEATURE), content: features.includes(QUEUE_CONTENT_FEATURE),
+  }
 }
 
 /** A tray row: an owner queue entry, or task guidance, which stays where it

@@ -561,7 +561,8 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
           if (!entry) return false
           const { outcome } = await sendChange(sessionId, listed.revision, { kind: "edit", id: entry.id, prompt, ...(replaceAttachments && { replaceAttachments }) })
           if (outcome.status === "applied") {
-            finishEdit(sessionId, edit.stash)
+            const current = controlsOf(get(), sessionId).queueEdit
+            if (current?.id === edit.id) finishEdit(sessionId, current.stash)
             return true
           }
           if (outcome.status !== "stale" || retried) {

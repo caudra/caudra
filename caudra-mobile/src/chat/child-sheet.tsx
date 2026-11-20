@@ -24,7 +24,7 @@ import {
 import { EMPTY_TRANSCRIPT } from "@/chat/reducer"
 import type { TranscriptSource } from "@/chat/transcript"
 import type { Subagent } from "@/chat/types"
-import { EMPTY_DRAFT, joinedDrafts } from "@/composer/draft"
+import { joinedDrafts } from "@/composer/draft"
 import { GUIDANCE_RETURNED_TEXT, GUIDANCE_TRAY_LABEL, RETURNED_SEPARATOR } from "@/composer/task-lanes"
 import { errorMessage } from "@/lib/error-message"
 import {
@@ -75,9 +75,9 @@ function UnreadGuidance({ sessionId, subagentId }: { sessionId: string; subagent
   const returned = useApp((state) => returnedOf(state, sessionId, subagentId))
   if (!returned?.length) return null
   const move = () => {
-    const { takeReturnedGuidance, setDraft, drafts } = store.getState()
+    const { takeReturnedGuidance, updateOutsideDraft } = store.getState()
     const text = takeReturnedGuidance(sessionId, subagentId)
-    if (text !== null) setDraft(sessionId, joinedDrafts(drafts[sessionId] ?? EMPTY_DRAFT, { text, attachments: [] }))
+    if (text !== null) updateOutsideDraft(sessionId, (draft) => joinedDrafts(draft, { text, attachments: [] }))
   }
   return (
     <View testID="unread-guidance" accessibilityRole="alert" className="gap-1 rounded-md border border-border p-3">

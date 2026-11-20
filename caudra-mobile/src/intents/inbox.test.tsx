@@ -17,6 +17,7 @@ import { intents, type SharedContent } from "../../modules/intents"
 const SERVER = "server-a"
 const LINK = "https://example.test/article"
 const EARLIER = "Look at this"
+const QUEUED = "Review the tests"
 const SESSION: ListedSession = { id: "s1", cwd: "/work/app", title: "Fix the build", name: "Fix the build", updatedAt: "2026-03-01T00:00:00Z" }
 const NOTHING_SHARED: SharedContent | null = null
 const SHARE_ID = "5f0c6a1e-8a51-4c3e-9d0b-2f6b1c7e4a90"
@@ -70,6 +71,18 @@ test("shared text for a new session goes to the new session screen", async () =>
   const [href] = jest.mocked(router.navigate).mock.calls[0]! as [{ pathname: string; params: { share: string } }]
   expect(href.pathname).toBe("/new")
   expect(handedOff(href.params.share)).toEqual({ text: `An article\n${LINK}`, attachments: [] })
+})
+
+test("sharing during a queue edit leaves the edit alone and Cancel restores both the earlier text and the share", async () => {
+  const store = await renderInbox(shared({ text: LINK }))
+  const { setDraft, editQueued, patchControls, cancelQueueEdit } = store.getState()
+  setDraft(SESSION.id, { text: EARLIER, attachments: [] })
+  patchControls(SESSION.id, { queue: { revision: 1, delivery: "separate", items: [{ id: 1, summary: QUEUED, lane: "queue", editing: false, controller: null, messageId: null }] } })
+  await editQueued(SESSION.id, 1)
+  await fireEvent.press(await screen.findByTestId(`share-session-${SESSION.id}`))
+  expect(store.getState().drafts[SESSION.id].text).toBe(QUEUED)
+  cancelQueueEdit(SESSION.id)
+  expect(store.getState().drafts[SESSION.id].text).toBe(`${EARLIER}\n${LINK}`)
 })
 
 test("files the phone left out say why before anything is picked", async () => {
