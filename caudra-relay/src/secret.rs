@@ -81,6 +81,15 @@ impl Secret {
         Ok(secret)
     }
 
+    /// A key of its own for `purpose`, so no two uses of this key ever sign the same input.
+    pub fn derive(&self, purpose: &[u8]) -> Self {
+        let mut bytes = [0; SECRET_BYTES];
+        for (byte, tag) in bytes.iter_mut().zip(self.sign(purpose).as_ref()) {
+            *byte = *tag;
+        }
+        Self::from_bytes(&bytes)
+    }
+
     pub fn sign(&self, data: &[u8]) -> hmac::Tag {
         hmac::sign(&self.0, data)
     }

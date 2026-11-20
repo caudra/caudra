@@ -63,7 +63,7 @@ impl DatagramStats {
 }
 
 /// Sends client packets to the tunnel's peer without waiting. Cloning it is cheap.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct PacketSender {
     packets: mpsc::Sender<Bytes>,
     stats: Arc<DatagramStats>,
@@ -81,6 +81,11 @@ impl PacketSender {
             }
             Err(TrySendError::Closed(_)) => Err(ConnectError::Closed),
         }
+    }
+
+    /// Whether the tunnel is gone, so every later send fails.
+    pub fn is_closed(&self) -> bool {
+        self.packets.is_closed()
     }
 }
 

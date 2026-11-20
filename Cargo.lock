@@ -1648,6 +1648,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "instant-acme",
+ "quinn",
  "rcgen",
  "reqwest",
  "ring",

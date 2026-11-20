@@ -54,6 +54,19 @@ impl TokenBucket {
         }
     }
 
+    /// Takes `bytes` only if the debt stays within the limit [`TokenBucket::take`] keeps, for a
+    /// datagram that is dropped rather than delayed. Streams that hold the bucket in debt thus
+    /// leave datagrams their share instead of starving them.
+    pub fn try_take(&self, bytes: usize) -> bool {
+        let mut bucket = self.bucket(Instant::now());
+        let bytes = bytes as f64;
+        let fits = bucket.tokens - bytes >= -self.rate * MAX_DEBT_SECS;
+        if fits {
+            bucket.tokens -= bytes;
+        }
+        fits
+    }
+
     /// Takes `bytes` if the debt stays within its limit and answers how long to wait it off,
     /// or answers how long until `bytes` fits. A take larger than the limit fits once the bucket
     /// owes nothing.
@@ -168,11 +181,15 @@ async fn pump(
 
 #[cfg(test)]
 mod tests {
-    use std::{io, sync::atomic::Ordering, time::Duration};
+    use std::{
+        io,
+        sync::{Arc, atomic::Ordering},
+        time::Duration,
+    };
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, duplex},
-        time::Instant,
+        time::{Instant, advance},
     };
 
     use super::{TokenBucket, Traffic, splice};
@@ -182,6 +199,10 @@ mod tests {
     const PIPE: usize = 64 * 1024;
     const REQUEST: &[u8] = b"client bytes";
     const ANSWER: &[u8] = b"device answer";
+    const DATAGRAM: usize = 100;
+    const STREAM_CHUNK: usize = 400;
+    const TICK: Duration = Duration::from_millis(100);
+    const TICKS: usize = 100;
 
     #[tokio::test(start_paused = true)]
     async fn bucket_passes_a_burst_then_throttles() {
@@ -191,6 +212,40 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::ZERO);
         bucket.take(RATE as usize / 2).await;
         assert_eq!(started.elapsed(), Duration::from_millis(500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_datagram_goes_into_debt_up_to_the_limit_streams_keep() {
+        let bucket = TokenBucket::new(RATE);
+        assert_eq!(
+            bucket.reserve(RATE as f64, Instant::now()),
+            Ok(Duration::ZERO)
+        );
+
+        assert!(bucket.try_take(RATE as usize - DATAGRAM));
+        assert!(!bucket.try_take(2 * DATAGRAM));
+        assert!(bucket.try_take(DATAGRAM));
+        assert!(!bucket.try_take(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn datagrams_keep_a_share_while_a_stream_saturates_the_bucket() {
+        let bucket = Arc::new(TokenBucket::new(RATE));
+        let stream = Arc::clone(&bucket);
+        let saturating = tokio::spawn(async move {
+            loop {
+                stream.take(STREAM_CHUNK).await;
+            }
+        });
+        let mut delivered = 0;
+
+        for _ in 0..TICKS {
+            advance(TICK).await;
+            delivered += usize::from(bucket.try_take(DATAGRAM));
+        }
+
+        saturating.abort();
+        assert!(delivered >= TICKS / 4, "{delivered} of {TICKS}");
     }
 
     #[test]

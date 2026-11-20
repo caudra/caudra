@@ -21,10 +21,14 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use caudra_connect::{
-    ConnectError, DeviceKey, Tunnel, api::RenewalWindow, client::tunnel_request,
-    wire::websocket_config,
+    ConnectError, DeviceKey, Tunnel,
+    api::RenewalWindow,
+    client::tunnel_request,
+    quic_tunnel::{TunnelSide, transport_config},
+    wire::{QUIC_ALPN, websocket_config},
 };
 use color_eyre::eyre::Result as EyreResult;
+use quinn::{ClientConfig as QuinnClientConfig, Endpoint, crypto::rustls::QuicClientConfig};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType, IsCa, KeyPair,
     KeyUsagePurpose, SerialNumber, date_time_ymd,
@@ -33,11 +37,12 @@ use ring::rand::{SecureRandom, SystemRandom};
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, CertificateSigningRequestDer, ServerName, pem::PemObject},
+    version::TLS13,
 };
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::{Notify, watch},
     task::JoinHandle,
 };
@@ -61,8 +66,16 @@ use crate::{
     unix_now,
 };
 #[cfg(test)]
+use std::fmt;
+
+#[cfg(test)]
+use caudra_connect::quic::Route as QuicRoute;
+#[cfg(test)]
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+#[cfg(test)]
 use crate::{
-    metrics::Outcome,
+    metrics::{DatagramDrop, Outcome, Transport},
     relay::{SyncError, sync_mirror},
 };
 
@@ -89,6 +102,22 @@ const NOT_REMOTE: &str = "only the relay of a remote issuer dials it as a locati
 /// How long a test waits for the relay to count the connections it closed.
 #[cfg(test)]
 const CONNECTIONS_ENDED_WAIT: Duration = Duration::from_secs(10);
+
+/// Resolves once `done`, or fails the test with `never`.
+#[cfg(test)]
+async fn until(done: impl Fn() -> bool, never: fmt::Arguments<'_>) {
+    let reached = async {
+        while !done() {
+            tokio::task::yield_now().await;
+        }
+    };
+    if tokio::time::timeout(CONNECTIONS_ENDED_WAIT, reached)
+        .await
+        .is_err()
+    {
+        panic!("{never}");
+    }
+}
 
 /// An rcgen CA that signs CSRs at once, after a DNS-01 round trip through its [`DnsProvider`],
 /// unless a test holds its orders.
@@ -303,6 +332,15 @@ impl Revoker for LocalIssuer {
 }
 
 /// The authority `config` asks for, with work cheap enough that tests solve it at once.
+fn test_roots(root_pem: &str) -> Result<RootCertStore, rustls::Error> {
+    let mut roots = RootCertStore::empty();
+    roots.add(
+        CertificateDer::from_pem_slice(root_pem.as_bytes())
+            .map_err(|_| rustls::Error::General("test root is not PEM".into()))?,
+    )?;
+    Ok(roots)
+}
+
 fn test_authority(config: &RelayConfig) -> AuthorityConfig {
     AuthorityConfig {
         work_bits: TEST_WORK_BITS,
@@ -651,6 +689,7 @@ enum Upstream {
 /// Clients reach both names at [`TestRelay::addr`] and trust [`TestRelay::root_pem`].
 pub struct TestRelay {
     addr: SocketAddr,
+    udp_addr: SocketAddr,
     relay_url: Url,
     config: RelayConfig,
     issuer: Arc<LocalIssuer>,
@@ -795,25 +834,24 @@ impl TestRelay {
         };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let udp_addr = socket.local_addr()?;
         let relay_url = Url::parse(&format!("https://{}:{}", config.relay_host, addr.port()))
             .map_err(io::Error::other)?;
         let mut listening = relay.listening();
         let shared = relay.shared();
         let stop = CancellationToken::new();
-        let serving = tokio::spawn(relay.serve(vec![listener], stop.clone().cancelled_owned()));
+        let serving =
+            tokio::spawn(relay.serve(vec![listener], vec![socket], stop.clone().cancelled_owned()));
         let _ = listening.wait_for(|listening| *listening).await;
         let _ = shared.ready.subscribe().wait_for(|ready| *ready).await;
-        let mut roots = RootCertStore::empty();
-        roots.add(
-            CertificateDer::from_pem_slice(issuer.root_pem().as_bytes())
-                .map_err(|_| rustls::Error::General("test root is not PEM".into()))?,
-        )?;
         let client_config = ClientConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
+            .with_root_certificates(test_roots(issuer.root_pem())?)
             .with_no_client_auth();
         Ok(Self {
             addr,
+            udp_addr,
             relay_url,
             config,
             issuer,
@@ -833,6 +871,11 @@ impl TestRelay {
     /// Where the relay listens for every name it serves.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Where the relay takes client QUIC and QUIC device tunnels for every name it serves.
+    pub fn udp_addr(&self) -> SocketAddr {
+        self.udp_addr
     }
 
     /// `https://<relay host>:<port>`, which [`TestRelay::http_client`] resolves to the relay.
@@ -869,6 +912,30 @@ impl TestRelay {
         let request = tunnel_request(&self.relay_url)?;
         let (socket, _) = client_async_with_config(request, tls, Some(websocket_config())).await?;
         let tunnel = Tunnel::handshake(socket, key, &self.config.relay_host).await?;
+        self.shared.tunnels.online_soon(&tunnel.ready().name).await;
+        Ok(tunnel)
+    }
+
+    /// Opens a device tunnel over QUIC that trusts the test root, and returns once the relay
+    /// routes the device's host to it.
+    pub async fn quic_tunnel(&self, key: &DeviceKey) -> caudra_connect::Result<Tunnel> {
+        let roots = test_roots(self.root_pem()).map_err(io::Error::other)?;
+        let mut tls = ClientConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&TLS13])
+            .map_err(io::Error::other)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+        let crypto = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
+        let mut config = QuinnClientConfig::new(Arc::new(crypto));
+        config.transport_config(Arc::new(transport_config(TunnelSide::Device)));
+        let endpoint = Endpoint::client((Ipv4Addr::LOCALHOST, 0).into())?;
+        let connection = endpoint
+            .connect_with(config, self.udp_addr, &self.config.relay_host)
+            .map_err(io::Error::other)?
+            .await
+            .map_err(io::Error::other)?;
+        let tunnel = Tunnel::handshake_quic(connection, key, &self.config.relay_host).await?;
         self.shared.tunnels.online_soon(&tunnel.ready().name).await;
         Ok(tunnel)
     }
@@ -939,18 +1006,111 @@ impl TestRelay {
             .await
     }
 
-    /// Resolves once `count` client connections ended with `outcome`. The relay counts a
-    /// connection after closing it, so a client sees the close first.
+    /// Resolves once `count` client connections over TCP ended with `outcome`. The relay
+    /// counts a connection after closing it, so a client sees the close first.
     #[cfg(test)]
     pub(crate) async fn connections_ended(&self, outcome: Outcome, count: u64) {
-        let counted = async {
-            while self.shared.metrics.connections(outcome) < count {
-                tokio::task::yield_now().await;
-            }
-        };
-        tokio::time::timeout(CONNECTIONS_ENDED_WAIT, counted)
-            .await
-            .unwrap_or_else(|_| panic!("the relay never counted {count} {outcome:?} connections"));
+        self.counted(Transport::Tcp, outcome, count).await;
+    }
+
+    /// Resolves once `count` client QUIC handshakes or flows ended with `outcome`.
+    #[cfg(test)]
+    pub(crate) async fn flows_ended(&self, outcome: Outcome, count: u64) {
+        self.counted(Transport::Quic, outcome, count).await;
+    }
+
+    #[cfg(test)]
+    async fn counted(&self, transport: Transport, outcome: Outcome, count: u64) {
+        until(
+            || self.shared.metrics.connections(transport, outcome) >= count,
+            format_args!("the relay never counted {count} {outcome:?} {transport:?} connections"),
+        )
+        .await;
+    }
+
+    /// Resolves once the relay dropped `count` client or device datagrams for `reason`.
+    #[cfg(test)]
+    pub(crate) async fn datagrams_dropped(&self, reason: DatagramDrop, count: u64) {
+        until(
+            || self.shared.metrics.datagrams_dropped(reason) >= count,
+            format_args!("the relay never dropped {count} datagrams as {reason:?}"),
+        )
+        .await;
+    }
+
+    /// Resolves once `count` client QUIC handshakes read or wait for admission, and migrations
+    /// wait for theirs.
+    #[cfg(test)]
+    pub(crate) async fn handshakes_waiting(&self, count: usize) {
+        until(
+            || self.shared.udp.waiting() == count,
+            format_args!("never {count} QUIC handshakes waiting"),
+        )
+        .await;
+    }
+
+    /// Resolves once `count` client QUIC admissions ask the client network cap.
+    #[cfg(test)]
+    pub(crate) async fn admissions_running(&self, count: usize) {
+        until(
+            || self.shared.udp.admitting() == count,
+            format_args!("never {count} QUIC admissions running"),
+        )
+        .await;
+    }
+
+    /// Holds every later client QUIC admission until [`TestRelay::admit_one`] lets it through.
+    #[cfg(test)]
+    pub(crate) fn hold_admissions(&self) {
+        self.shared
+            .udp
+            .admission_turns
+            .forget_permits(Semaphore::MAX_PERMITS);
+    }
+
+    /// Resolves once `device` recorded the client network around `ip`.
+    #[cfg(test)]
+    pub(crate) async fn client_network_recorded(&self, device: &str, ip: Ipv4Addr) {
+        until(
+            || {
+                self.shared
+                    .network_cap
+                    .remembers(device, ip.into(), unix_now())
+            },
+            format_args!("{device} never recorded the network of {ip}"),
+        )
+        .await;
+    }
+
+    /// Keeps every client QUIC admission permit taken until the guard drops.
+    #[cfg(test)]
+    pub(crate) fn occupy_admissions(&self) -> Option<OwnedSemaphorePermit> {
+        self.shared.udp.occupy_admissions()
+    }
+
+    /// Lets the longest held client QUIC admission through.
+    #[cfg(test)]
+    pub(crate) fn admit_one(&self) {
+        self.shared.udp.admission_turns.add_permits(1);
+    }
+
+    /// Forgets the client QUIC handshakes and migrations that would have expired `after` the
+    /// oldest handshake started.
+    #[cfg(test)]
+    pub(crate) fn sweep_handshakes(&self, after: Duration) {
+        self.shared.udp.sweep_after_start(&self.shared, after);
+    }
+
+    /// The route of the relay's own QUIC endpoint.
+    #[cfg(test)]
+    pub(crate) fn relay_quic_route(&self) -> QuicRoute {
+        self.shared.udp.relay_route().clone()
+    }
+
+    /// Ends every client QUIC flow as though it idled out.
+    #[cfg(test)]
+    pub(crate) fn expire_flows(&self) {
+        self.shared.udp.expire(&self.shared);
     }
 
     /// How many syncs the authority answered for another device zone.

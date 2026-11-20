@@ -28,6 +28,7 @@ humantime = { workspace = true }
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
 instant-acme = { workspace = true, features = ["time"] }
+quinn = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }

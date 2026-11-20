@@ -4,6 +4,7 @@
 //! relay sends itself: Version Negotiation and a refusing server Initial.
 
 use std::{
+    mem,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -36,6 +37,9 @@ use crate::{
 /// random bytes. The relay reads the route from the destination connection ID of a packet.
 pub const CONNECTION_ID_LEN: usize = 16;
 pub const ROUTE_LEN: usize = 8;
+/// How long a client QUIC connection to a device may stay silent before the device's endpoint
+/// closes it. The relay keeps a client's flow longer, so it never forgets a live connection.
+pub const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The only QUIC version the relay reads Initials of and offers in Version Negotiation.
 pub const QUIC_V1: u32 = 0x0000_0001;
 /// QUIC packets one client may send before its ClientHello is whole, counting every coalesced
@@ -70,7 +74,8 @@ const INITIAL: u8 = 0;
 const RETRY: u8 = 3;
 const VERSION_NEGOTIATION: u32 = 0;
 const VERSION_BYTES: usize = 4;
-const MAX_CID_LEN: usize = 20;
+/// The longest connection ID QUIC v1 allows (RFC 9000, section 17.2).
+pub const MAX_CID_LEN: usize = 20;
 const MIN_CLIENT_DCID: usize = 8;
 const MAX_PN_LEN: usize = 4;
 const MAX_SAMPLE: usize = 16;
@@ -89,8 +94,9 @@ const FRAME_ACK_ECN: u8 = 0x03;
 const FRAME_CRYPTO: u8 = 0x06;
 const FRAME_CONNECTION_CLOSE: u8 = 0x1c;
 const ECN_COUNTS: usize = 3;
-/// CRYPTO_ERROR for the TLS `access_denied` alert (49), as RFC 9001 section 4.8 maps alerts.
-const ACCESS_DENIED: u8 = 0x31;
+/// The TLS `access_denied` alert (49) a refusal closes a client handshake with, as a QUIC
+/// CRYPTO_ERROR (RFC 9001 section 4.8).
+pub const ACCESS_DENIED: u8 = 0x31;
 const CRYPTO_ERROR_BASE: u16 = 0x100;
 const REFUSAL_REASON: &[u8] = b"access denied";
 /// Frame type 0x1c, a two-byte error code, frame type zero, then the reason's length and bytes.
@@ -422,7 +428,7 @@ impl InitialAssembler {
     /// contradicts earlier data, makes the hello [`ClientHello::Invalid`]. A final answer
     /// stays, but unless it is [`ClientHello::Invalid`], later datagrams are still read within
     /// the same budget, so Initials that arrive while the relay admits the client reach
-    /// [`into_datagrams`](Self::into_datagrams) too. A datagram that breaks the protocol never
+    /// [`take_datagrams`](Self::take_datagrams) too. A datagram that breaks the protocol never
     /// does.
     pub fn push(&mut self, datagram: &[u8]) -> ClientHello {
         if self.outcome != ClientHello::Invalid && is_client_datagram(datagram) {
@@ -445,8 +451,8 @@ impl InitialAssembler {
     /// order, for the relay to replay to the device that admits it. No other datagram carries
     /// anything the device lacks: QUIC never reuses a packet number, so the rest are network
     /// duplicates, byte for byte, and the device's endpoint takes no 0-RTT.
-    pub fn into_datagrams(self) -> Vec<Bytes> {
-        self.datagrams
+    pub fn take_datagrams(&mut self) -> Vec<Bytes> {
+        mem::take(&mut self.datagrams)
     }
 
     /// Reads the coalesced packets of a datagram until the budget runs out or a packet is
@@ -1210,7 +1216,7 @@ mod tests {
             assembler.push(&second),
             ClientHello::ServerName(HOST.into())
         );
-        assert_eq!(assembler.into_datagrams(), [first, second]);
+        assert_eq!(assembler.take_datagrams(), [first, second]);
     }
 
     #[test]
@@ -1224,7 +1230,7 @@ mod tests {
                 if dcid == pending.original_dcid() && scid != pending.client_scid()
         ));
         assert_eq!(pending.push(&other_client), ClientHello::Incomplete);
-        assert_eq!(pending.into_datagrams(), [first]);
+        assert_eq!(pending.take_datagrams(), [first]);
         let (fresh, _) = InitialAssembler::start(&other_client).unwrap();
         assert_eq!(fresh.client_scid(), OTHER_SCID);
     }
@@ -1240,9 +1246,9 @@ mod tests {
         assert_ne!(dcid, pending.original_dcid());
         assert_eq!(routed, None);
         assert_eq!(pending.push(&other), ClientHello::Incomplete);
-        let (fresh, answer) = InitialAssembler::start(&other).unwrap();
+        let (mut fresh, answer) = InitialAssembler::start(&other).unwrap();
         assert_eq!(answer, ClientHello::ServerName(HOST.into()));
-        assert_eq!(fresh.into_datagrams(), [other]);
+        assert_eq!(fresh.take_datagrams(), [other]);
     }
 
     #[test]
@@ -1270,7 +1276,7 @@ mod tests {
         }
         let within_budget = &later[..later.len() - 1];
         assert_eq!(
-            assembler.into_datagrams(),
+            assembler.take_datagrams(),
             [&datagrams[..], within_budget].concat()
         );
     }
@@ -1311,7 +1317,7 @@ mod tests {
             assembler.push(&past_the_hello),
             ClientHello::ServerName(HOST.into())
         );
-        assert_eq!(assembler.into_datagrams(), datagrams);
+        assert_eq!(assembler.take_datagrams(), datagrams);
     }
 
     #[test]
@@ -1325,7 +1331,7 @@ mod tests {
             assembler.push(datagram);
         }
         let unique: Vec<Vec<u8>> = datagrams.iter().step_by(2).cloned().collect();
-        assert_eq!(assembler.into_datagrams(), unique);
+        assert_eq!(assembler.take_datagrams(), unique);
     }
 
     #[test]

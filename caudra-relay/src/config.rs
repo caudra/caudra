@@ -29,6 +29,10 @@ const DEFAULT_BANDWIDTH_PER_DEVICE: u64 = 2 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const DEFAULT_CLIENT_NETWORKS_REVIEW_AT: u32 = 32;
 const DEFAULT_CLIENT_NETWORKS_PER_DEVICE_PER_DAY: u32 = 32;
+const DEFAULT_MAX_FLOWS: usize = 16 * 1024;
+const DEFAULT_FLOWS_PER_DEVICE: usize = 256;
+const DEFAULT_FLOWS_PER_CLIENT: usize = 16;
+const DEFAULT_INITIALS_PER_IP_PER_MINUTE: u32 = 120;
 const MAX_DNS_NAME: usize = 253;
 const APEX_PAIR_REQUIRED: &str = "--apex-host and --apex-redirect must be set together";
 const APEX_HOST_INVALID: &str = "--apex-host must be a DNS name that is neither the relay host nor the device zone, nor below either";
@@ -86,6 +90,15 @@ pub struct Limits {
     /// Client networks, each an IPv4 address or IPv6 /48, active for one device within the last
     /// 24 hours. Clients from networks beyond it are refused.
     pub client_networks_per_device_per_day: u32,
+    /// Client QUIC flows open at once, each a device and a client address.
+    pub max_flows: usize,
+    /// Client QUIC flows one device may hold open at once.
+    pub flows_per_device: usize,
+    /// Client QUIC flows one IPv4 address or IPv6 /64 may hold open at once, to any device.
+    pub flows_per_client: usize,
+    /// QUIC handshakes and migrations one IPv4 address or IPv6 /64 may start per minute,
+    /// counted before the relay reads their server name.
+    pub initials_per_ip_per_minute: u32,
 }
 
 impl Limits {
@@ -118,6 +131,10 @@ impl Default for Limits {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             client_networks_review_at: DEFAULT_CLIENT_NETWORKS_REVIEW_AT,
             client_networks_per_device_per_day: DEFAULT_CLIENT_NETWORKS_PER_DEVICE_PER_DAY,
+            max_flows: DEFAULT_MAX_FLOWS,
+            flows_per_device: DEFAULT_FLOWS_PER_DEVICE,
+            flows_per_client: DEFAULT_FLOWS_PER_CLIENT,
+            initials_per_ip_per_minute: DEFAULT_INITIALS_PER_IP_PER_MINUTE,
         }
     }
 }
@@ -131,9 +148,13 @@ pub struct RelayConfig {
     apex: Option<(String, HeaderValue)>,
     /// The address the apex host's `/.well-known/security.txt` names.
     security_contact: Option<String>,
-    /// Keys the hashes of the client networks the relay records. Without one, each start makes
-    /// a key of its own.
+    /// Keys the hashes of the client networks the relay records, and through a key derived from
+    /// it the devices' QUIC routes. Without one, each start makes a key of its own, so routes
+    /// change across restarts.
     pub client_network_key: Option<Secret>,
+    /// Whether the relay takes client QUIC on its UDP port and names each device's route in
+    /// its tunnel's `Ready`.
+    pub udp: bool,
     pub limits: Limits,
     /// How long a shutdown waits for open streams, at most [`MAX_DRAIN`].
     pub drain: Duration,
@@ -149,6 +170,7 @@ impl RelayConfig {
             apex: None,
             security_contact: None,
             client_network_key: None,
+            udp: true,
             limits: Limits::default(),
             drain: DEFAULT_DRAIN,
             inactive_after: DEFAULT_INACTIVE_AFTER,

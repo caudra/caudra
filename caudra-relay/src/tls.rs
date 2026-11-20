@@ -6,6 +6,11 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
 };
 
+use caudra_connect::{
+    quic_tunnel::{TunnelSide, transport_config},
+    wire::QUIC_ALPN,
+};
+use quinn::{ServerConfig as QuinnServerConfig, crypto::rustls::QuicServerConfig};
 use rcgen::{CertificateParams, CustomExtension, DistinguishedName, KeyPair};
 use ring::digest::SHA256_OUTPUT_LEN;
 use rustls::{
@@ -14,6 +19,7 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
+    version::TLS13,
 };
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
@@ -155,6 +161,20 @@ pub fn server_config(slot: Arc<CertificateSlot>) -> Result<ServerConfig, rustls:
         .with_no_client_auth()
         .with_cert_resolver(slot);
     config.alpn_protocols = vec![ALPN_ACME_TLS.to_vec(), ALPN_HTTP1.to_vec()];
+    Ok(config)
+}
+
+/// The relay endpoint's QUIC: TLS 1.3 with the relay's certificates, for device tunnels only.
+pub fn quic_server_config(slot: Arc<CertificateSlot>) -> Result<QuinnServerConfig, rustls::Error> {
+    let mut config = ServerConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&TLS13])?
+        .with_no_client_auth()
+        .with_cert_resolver(slot);
+    config.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+    let crypto = QuicServerConfig::try_from(config)
+        .map_err(|_| rustls::Error::General("no QUIC initial cipher suite".into()))?;
+    let mut config = QuinnServerConfig::with_crypto(Arc::new(crypto));
+    config.transport_config(Arc::new(transport_config(TunnelSide::Relay)));
     Ok(config)
 }
 
@@ -342,7 +362,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let mut listening = relay.listening();
         let stop = CancellationToken::new();
-        let serving = tokio::spawn(relay.serve(vec![listener], stop.clone().cancelled_owned()));
+        let serving =
+            tokio::spawn(relay.serve(vec![listener], Vec::new(), stop.clone().cancelled_owned()));
         listening.wait_for(|listening| *listening).await.unwrap();
         let mut client = ClientConfig::builder_with_provider(crypto_provider())
             .with_safe_default_protocol_versions()

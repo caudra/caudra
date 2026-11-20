@@ -14,6 +14,7 @@ pub mod signing;
 mod stream;
 #[cfg(debug_assertions)]
 pub mod testing;
+pub mod virtual_socket;
 pub mod wire;
 pub mod work;
 

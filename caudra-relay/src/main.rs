@@ -22,12 +22,15 @@ use caudra_relay::{
     dns::{ChallengeDns, ZoneAccess},
     revoke,
 };
-use clap::{Args, Parser, Subcommand, builder::RangedU64ValueParser};
+use clap::{ArgAction, Args, Parser, Subcommand, builder::RangedU64ValueParser};
 use color_eyre::eyre::{Result, WrapErr, bail};
 use socket2::{Domain, Protocol, Socket, Type};
 #[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::{net::TcpListener, signal::ctrl_c};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    signal::ctrl_c,
+};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use url::Url;
@@ -237,9 +240,14 @@ struct RelayArgs {
     /// API addresses records by.
     #[arg(long, env = "CAUDRA_RELAY_DNS_ZONE", default_value = DEFAULT_DNS_ZONE)]
     dns_zone: String,
-    /// Addresses the TLS router listens on.
+    /// Addresses the TLS router listens on, and with --udp the UDP ports for client QUIC and
+    /// QUIC device tunnels.
     #[arg(long, default_values = ["0.0.0.0:443", "[::]:443"])]
     listen: Vec<SocketAddr>,
+    /// Whether to take client QUIC (HTTP/3) and QUIC device tunnels on UDP beside each TCP
+    /// listener.
+    #[arg(long, env = "CAUDRA_RELAY_UDP", default_value_t = true, action = ArgAction::Set)]
+    udp: bool,
     /// Address of the Prometheus `/metrics` and `/healthz` listener.
     #[arg(long, default_value = "127.0.0.1:9090")]
     metrics: SocketAddr,
@@ -336,6 +344,38 @@ struct RelayArgs {
         value_parser = clap::value_parser!(u32).range(1..),
     )]
     client_networks_per_device: u32,
+    /// Client QUIC flows open at once, each a device and a client address.
+    #[arg(
+        long,
+        env = "CAUDRA_RELAY_MAX_FLOWS",
+        default_value_t = Limits::default().max_flows,
+        value_parser = at_least_one(),
+    )]
+    max_flows: usize,
+    /// Client QUIC flows one device may hold open at once.
+    #[arg(
+        long,
+        env = "CAUDRA_RELAY_FLOWS_PER_DEVICE",
+        default_value_t = Limits::default().flows_per_device,
+        value_parser = at_least_one(),
+    )]
+    flows_per_device: usize,
+    /// Client QUIC flows open at once per IPv4 address or IPv6 /64, to any device.
+    #[arg(
+        long,
+        env = "CAUDRA_RELAY_FLOWS_PER_IP",
+        default_value_t = Limits::default().flows_per_client,
+        value_parser = at_least_one(),
+    )]
+    flows_per_ip: usize,
+    /// QUIC handshakes and migrations one IPv4 address or IPv6 /64 may start per minute.
+    #[arg(
+        long,
+        env = "CAUDRA_RELAY_QUIC_INITIALS_PER_IP",
+        default_value_t = Limits::default().initials_per_ip_per_minute,
+        value_parser = clap::value_parser!(u32).range(1..),
+    )]
+    quic_initials_per_ip: u32,
 }
 
 #[derive(Args)]
@@ -539,6 +579,10 @@ impl RelayArgs {
                     .min(self.client_networks_per_device)
             }),
             client_networks_per_device_per_day: self.client_networks_per_device,
+            max_flows: self.max_flows,
+            flows_per_device: self.flows_per_device,
+            flows_per_client: self.flows_per_ip,
+            initials_per_ip_per_minute: self.quic_initials_per_ip,
         }
     }
 
@@ -613,6 +657,7 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
     config.set_security_contact(args.apex_security_contact.as_deref())?;
     let mode = args.mode()?;
     config.limits = args.limits();
+    config.udp = args.udp;
     config.client_network_key = Some(load_key(&beside(
         args.identity.as_deref().unwrap_or(&args.db),
         CLIENT_NETWORK_KEY_FILE,
@@ -684,8 +729,18 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
         .iter()
         .map(|&address| bind(address).wrap_err_with(|| format!("listening on {address}")))
         .collect::<Result<Vec<_>>>()?;
-    info!(listen = ?args.listen, metrics = %args.metrics, "relay listening");
-    relay.serve(listeners, shutdown).await;
+    let sockets = match args.udp {
+        true => args
+            .listen
+            .iter()
+            .map(|&address| {
+                bind_udp(address).wrap_err_with(|| format!("listening on UDP {address}"))
+            })
+            .collect::<Result<Vec<_>>>()?,
+        false => Vec::new(),
+    };
+    info!(listen = ?args.listen, udp = args.udp, metrics = %args.metrics, "relay listening");
+    relay.serve(listeners, sockets, shutdown).await;
     Ok(())
 }
 
@@ -844,6 +899,21 @@ fn bind(address: SocketAddr) -> io::Result<TcpListener> {
     socket.bind(&address.into())?;
     socket.listen(LISTEN_BACKLOG)?;
     TcpListener::from_std(socket.into())
+}
+
+/// A UDP socket per address, IPv6 ones taking only IPv6 as the TCP listeners do.
+fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    if address.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    UdpSocket::from_std(socket.into())
 }
 
 #[cfg(unix)]
