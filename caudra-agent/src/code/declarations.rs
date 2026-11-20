@@ -88,8 +88,17 @@ const stored = await messaging.read({ topic: "ci.*", limit: 5 });
 const asked = await messaging.commission("@reviewer", "review PR 42", { key: "pr-42", deadline: "2026-12-01T00:00:00Z" });
 const mine = await messaging.commissions();
 await messaging.show_commission(asked.commission.id);
+await messaging.accept_commission(asked.commission.id);
+await messaging.report_commission(asked.commission.id, "halfway", { kind: "question" });
+await messaging.complete_commission(asked.commission.id, "merged", { evidence: ["a1b2c3d"] });
+await messaging.guide_commission(asked.commission.id, "check the docs too", { interrupt: true });
+await messaging.decline_commission(asked.commission.id, "busy");
+await messaging.fail_commission(asked.commission.id, "no access");
 await messaging.cancel_commission(asked.commission.id, "not needed");
-console.log(peers.sessions, stored, mine.commissions);
+const held = await messaging.work();
+await messaging.complete_work("ci.failures/812", { summary: "fixed" });
+await Promise.all([messaging.retry_work("ci/1", "flaky"), messaging.fail_work("ci/2", "gone")]);
+console.log(peers.sessions, stored, mine.commissions, held.work);
 const found = await mcp.search("issues", { server: "github", limit: 3 });
 const servers = await mcp.servers();
 const resources = await mcp.resources("github");
@@ -252,6 +261,8 @@ return issues.total_count;
     #[test_case("await messaging.send('@reviewer');", ARGUMENT_COUNT ; "messaging_send_needs_text")]
     #[test_case("await messaging.cancel_commission('id');", ARGUMENT_COUNT ; "messaging_cancel_needs_a_reason")]
     #[test_case("await messaging.read({ limit: '5' });", ASSIGNABILITY ; "messaging_read_limit_is_a_number")]
+    #[test_case("await messaging.report_commission('id', 'note', { kind: 'done' });", ASSIGNABILITY ; "messaging_report_kind_is_one_of_the_kinds")]
+    #[test_case("await messaging.retry_work('work');", ARGUMENT_COUNT ; "messaging_retry_work_needs_a_reason")]
     fn a_wrong_call_is_a_type_error(snippet: &str, code: u32) {
         let codes: Vec<u32> = check(snippet)
             .iter()
