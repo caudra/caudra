@@ -20,6 +20,7 @@ const LISTINGS: Record<string, Tree> = {
   "": { entries: [entry("src", "directory"), entry("README.md", "file")], truncated: false },
   src: { entries: [entry("src/app", "directory"), entry("src/lib", "directory")], truncated: false },
   "src/app": { entries: [entry("src/app/view.ts", "file"), entry(TARGET, "file")], truncated: false },
+  "src/lib": { entries: [], truncated: false },
 }
 const VIEWPORT_PX = 600
 const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight")!
@@ -46,7 +47,7 @@ function Files({ client = {} }: { client?: Partial<HostedWorkbench["client"]> })
     return tab?.kind === "file" && worktreeKey(tab) === worktreeKey(WORKTREE) ? tab.path : null
   })
   const loadChildren = async (path: string) => { await Promise.resolve(); setChildren(previous => ({ ...previous, [path]: LISTINGS[path]! })) }
-  const workbench = { children, expanded, setExpanded, loadChildren, includeIgnored: false, setIncludeIgnored: () => undefined, status: null, documents: {} }
+  const workbench = { children, expanded, setExpanded, loadChildren, settle: async () => undefined, includeIgnored: false, setIncludeIgnored: () => undefined, status: null, documents: {} }
   return <FileTree hosted={{ worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench} current={current} shown />
 }
 
@@ -227,4 +228,71 @@ test("files held over a closed folder open it after a moment", async () => {
   expect(item("src")!.getAttribute("aria-expanded")).toBe("false")
   await act(async () => jest.advanceTimersByTime(EXPAND_ON_HOVER_MS))
   expect(item("src")!.getAttribute("aria-expanded")).toBe("true")
+})
+
+const click = (name: string, keys: MouseEventInit = {}) => act(async () => { item(name)!.dispatchEvent(new MouseEvent("click", { bubbles: true, ...keys })) })
+const press = (name: string, key: string, keys: KeyboardEventInit = {}) => act(async () => { item(name)!.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key, ...keys })) })
+const selectedNames = () => [...document.querySelectorAll('[role="treeitem"][aria-selected="true"]')].map(element => element.textContent)
+const dialog = () => document.querySelector<HTMLElement>('[role="dialog"], [role="alertdialog"]')
+
+test("Ctrl and Shift clicks pick rows without opening them", async () => {
+  const { store } = await mountInApp(<Files />)
+  await click("src")
+  await click("README.md", { ctrlKey: true })
+  expect(selectedNames()).toEqual(["src", "README.md"])
+
+  await click("app", { metaKey: true })
+  await click("app", { ctrlKey: true })
+  expect(item("app")!.getAttribute("aria-expanded")).toBe("false")
+  await click("lib", { shiftKey: true })
+  expect(selectedNames()).toEqual(["app", "lib"])
+  await click("README.md", { ctrlKey: true, shiftKey: true })
+  expect(selectedNames()).toEqual(["app", "lib", "README.md"])
+  expect(Object.values(store.getState().center.tabs).some(tab => tab.kind === "file")).toBe(false)
+
+  await click("lib")
+  expect(selectedNames()).toEqual(["lib"])
+})
+
+test("the menu of a picked row acts on every picked row, deleting the deepest first", async () => {
+  const deleted: string[] = []
+  await mountInApp(<Files client={{ delete: async (path: string) => { deleted.push(path) } }} />)
+  await click("src")
+  await click("lib", { ctrlKey: true })
+  await rightClick(item("lib")!)
+
+  expect(menu()!.textContent).toContain("2 items selected")
+  expect(["Copy paths", "Delete…"].every(label => menuItem(label))).toBe(true)
+  expect(menuItem("Rename…")).toBeUndefined()
+  await act(async () => menuItem("Delete…")!.click())
+  expect(dialog()!.textContent).toContain("2 items will be deleted permanently")
+  await act(async () => [...dialog()!.querySelectorAll("button")].find(button => button.textContent === "Delete")!.click())
+
+  expect(deleted).toEqual(["src/lib", "src"])
+})
+
+test("the menu of a row outside the picked ones acts on that row alone", async () => {
+  await mountInApp(<Files />)
+  await click("src")
+  await click("lib", { ctrlKey: true })
+  await rightClick(item("README.md")!)
+  expect(menuItem("Rename…")).toBeDefined()
+})
+
+test("the keyboard extends, picks all, narrows and deletes the picked rows", async () => {
+  await mountInApp(<Files />)
+  await click("src")
+  await press("src", "ArrowDown", { shiftKey: true })
+  await press("app", "ArrowDown", { shiftKey: true })
+  expect(selectedNames()).toEqual(["src", "app", "lib"])
+
+  await press("lib", "Escape")
+  expect(selectedNames()).toEqual(["lib"])
+  await press("lib", "ArrowUp")
+  expect(selectedNames()).toEqual(["app"])
+  await press("app", "a", { ctrlKey: true })
+  expect(selectedNames()).toEqual(["src", "app", "lib", "README.md"])
+
+  await press("app", "Delete")
+  expect(dialog()!.textContent).toContain("4 items will be deleted permanently")
 })

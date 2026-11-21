@@ -3,6 +3,7 @@ import { toast } from "sonner"
 import { chatTabId, worktreeRef, type DiffTarget, type TabId, type WorktreeRef } from "@/center/model"
 import type { Attachment } from "@/composer/draft"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { counted } from "#web/lib/clipboard"
 import { usePanel } from "#web/router"
 import { useApp } from "@/store"
 import type { DiffOptions, OpenFileOptions, Placing } from "@/store/center"
@@ -63,9 +64,10 @@ export function useAddToChat() {
   const { sessionId, setPanel } = usePanel()
   const addAttachments = useApp(state => state.addAttachments)
   const focusTab = useApp(state => state.focusCenterTab)
-  return (attachment: Attachment) => {
-    if (!sessionId || !addAttachments(sessionId, [attachment])) return false
-    toast.success(`Added ${attachment.name} to the chat`, { action: { label: "Open chat", onClick: () => { focusTab(chatTabId(sessionId)); if (phone) setPanel("chat") } } })
+  return (...attachments: Attachment[]) => {
+    if (!sessionId || !addAttachments(sessionId, attachments)) return false
+    const added = attachments.length === 1 ? attachments[0]!.name : counted(attachments.length, "file", "files")
+    toast.success(`Added ${added} to the chat`, { action: { label: "Open chat", onClick: () => { focusTab(chatTabId(sessionId)); if (phone) setPanel("chat") } } })
     return true
   }
 }
