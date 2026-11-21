@@ -12,6 +12,7 @@ import { CITE_KEYS, selectedContext } from "#web/chat/cite-source"
 import { hasTodos, TOGGLE_TODOS } from "@/chat/todos/model"
 import { showTodoSheet, todoSource, useTodoPanel } from "#web/chat/todos/panel-setting"
 import { useDocumentTitle } from "#web/components/document-title"
+import { Notice } from "#web/components/surfaces/notice"
 import { settingsActions } from "#web/components/settings-menu"
 import { NEW_SESSION, ShellContext, type Shell } from "#web/components/shell"
 import {
@@ -77,20 +78,75 @@ const IssuesDialog = lazy(() => import("#web/integrations/issues/dialog"))
 const NEW_TAB_LABEL = `${NEW_PICKER_TITLE}…`
 /** Bindings the palette leaves out: itself, and the other keys of one action. */
 const PALETTE_SKIPS = new Set(["palette", "new-tab-alt", "new-tab-app"])
-/** What the keyboard does in a text field, on a focused sidebar row, or on a question, beside the shell's keys. */
-const FIELD_KEYS = [
-  ["Delete the word before the cursor", DELETE_WORD_KEY],
-  ["Move between sessions", "↑ / ↓ / home / end"],
-  ["Rename focused session", RENAME_KEY.toLowerCase()],
-  ["Archive focused session", ARCHIVE_KEY],
-  ["Select sessions to archive together", "shift or mod click"],
-  ["Reorder focused pin", "alt+shift+↑ / ↓"],
-  ["Ask a side question about the shown question", ASK_KEYS.about.label.toLowerCase()],
-  ["Answer a question later, or show the next deferred one", ASK_KEYS.later.label.toLowerCase()],
-  ["Write a note on the focused question", ASK_KEYS.note.label.toLowerCase()],
-  ["Stop the agent that asked the focused question", ASK_KEYS.stop.label.toLowerCase()],
-  ["Dismiss the focused question, or put deferred ones aside", ASK_KEYS.dismiss.label.toLowerCase()],
+/** What the keyboard does on a focused sidebar row, on a question, or in a text field, beside the shell's keys. */
+const FIELD_KEYS: [string, [string, string][]][] = [
+  ["Sidebar", [
+    ["Move between sessions", "↑ / ↓ / home / end"],
+    ["Rename focused session", RENAME_KEY.toLowerCase()],
+    ["Archive focused session", ARCHIVE_KEY],
+    ["Select sessions to archive together", "shift or mod click"],
+    ["Reorder focused pin", "alt+shift+↑ / ↓"],
+  ]],
+  ["Questions", [
+    ["Ask a side question about the shown question", ASK_KEYS.about.label.toLowerCase()],
+    ["Answer a question later, or show the next deferred one", ASK_KEYS.later.label.toLowerCase()],
+    ["Write a note on the focused question", ASK_KEYS.note.label.toLowerCase()],
+    ["Stop the agent that asked the focused question", ASK_KEYS.stop.label.toLowerCase()],
+    ["Dismiss the focused question, or put deferred ones aside", ASK_KEYS.dismiss.label.toLowerCase()],
+  ]],
+  ["Text fields", [["Delete the word before the cursor", DELETE_WORD_KEY]]],
 ]
+const MOD = /\bmod\b/g
+const SESSION_BINDINGS = new Set(["next-session", "previous-session", "next-needing"])
+const EDITING_BINDINGS = new Set(["word-wrap", "todos", "cite"])
+export const SHORTCUTS_DETAIL = "Search shortcuts also work while typing."
+export const SHORTCUT_CAVEATS =
+  "Text fields, editors and terminals keep their own Undo. Outside a Mac, a browser tab closes on Ctrl+W before the page sees it, so Ctrl+W deletes words only in the installed app."
+
+function sectionOf(binding: Keybinding, tabs: ReadonlySet<string>): string {
+  if (!binding.run) return "Reserved"
+  if (tabs.has(binding.id)) return "Tabs"
+  if (SESSION_BINDINGS.has(binding.id)) return "Sessions"
+  if (EDITING_BINDINGS.has(binding.id)) return "Chat and editor"
+  return "General"
+}
+
+function bySection(bindings: Keybinding[], tabs: ReadonlySet<string>): [string, Keybinding[]][] {
+  const sections = new Map<string, Keybinding[]>()
+  for (const binding of bindings) {
+    const title = sectionOf(binding, tabs)
+    sections.set(title, [...(sections.get(title) ?? []), binding])
+  }
+  return [...sections]
+}
+
+/** A key combination such as `mod+shift+f`, one key cap per key, with Mod spelled as this platform does. */
+function Kbd({ keys }: { keys: string }) {
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform)
+  return (
+    <kbd className="inline-flex flex-wrap items-center justify-end gap-0.5 font-mono text-xs">
+      {keys.replace(MOD, mac ? "⌘" : "ctrl").split("+").map((key, index) => (
+        <span key={index} className="rounded border border-b-2 bg-muted px-1.5 py-0.5">{key}</span>
+      ))}
+    </kbd>
+  )
+}
+
+function KeySection({ title, rows }: { title: string; rows: [string, string][] }) {
+  return (
+    <section aria-label={title} className="flex flex-col gap-2">
+      <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{title}</h3>
+      <dl className="flex flex-col gap-1.5 text-sm">
+        {rows.map(([label, keys]) => (
+          <div key={label} className="flex items-center justify-between gap-4">
+            <dt>{label}</dt>
+            <dd className="shrink-0"><Kbd keys={keys} /></dd>
+          </div>
+        ))}
+      </dl>
+    </section>
+  )
+}
 
 /** Owns the page's keys and the dialogs they open, and lets `children` open the same ones. */
 export function Shortcuts({ children }: { children: ReactNode }) {
@@ -147,6 +203,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const addContext = useApp((state) => state.addContext)
   const organized = useOrganized()
   const tabBindings = useTabBindings()
+  const tabIds = new Set(tabBindings.map((binding) => binding.id))
   const chatActions = useChatActions(online)
   const [wordWrap, setWordWrap] = useWordWrap()
   const [todoPanel, setTodoPanel] = useTodoPanel()
@@ -381,38 +438,14 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         >
           <DialogHeader>
             <DialogTitle>Keyboard shortcuts</DialogTitle>
-            <DialogDescription>
-              Search shortcuts also work while typing. Text fields, editors and terminals keep their
-              own Undo. Mod is Command on Mac, Ctrl elsewhere. Outside a Mac, a browser tab closes on Ctrl+W
-              before the page sees the key, so it deletes words only where Caudra is installed as an app.
-            </DialogDescription>
+            <DialogDescription>{SHORTCUTS_DETAIL}</DialogDescription>
           </DialogHeader>
-          <DialogBody>
-            <dl className="space-y-3 text-sm">
-              {bindings.map((binding) => (
-                <div key={binding.id} className="flex items-center justify-between gap-4">
-                  <dt>
-                    {binding.label}
-                    {!binding.run && (
-                      <span className="ml-2 text-xs text-muted-foreground">Reserved</span>
-                    )}
-                  </dt>
-                  <dd>
-                    <kbd className="rounded border bg-muted px-2 py-1 font-mono text-xs">
-                      {binding.keys}
-                    </kbd>
-                  </dd>
-                </div>
-              ))}
-              {FIELD_KEYS.map(([label, keys]) => (
-                <div key={label} className="flex items-center justify-between gap-4">
-                  <dt>{label}</dt>
-                  <dd>
-                    <kbd className="rounded border bg-muted px-2 py-1 font-mono text-xs">{keys}</kbd>
-                  </dd>
-                </div>
-              ))}
-            </dl>
+          <DialogBody className="flex flex-col gap-5">
+            {bySection(bindings, tabIds).map(([title, shown]) => (
+              <KeySection key={title} title={title} rows={shown.map((binding) => [binding.label, binding.keys])} />
+            ))}
+            {FIELD_KEYS.map(([title, rows]) => <KeySection key={title} title={title} rows={rows} />)}
+            <Notice tone="info">{SHORTCUT_CAVEATS}</Notice>
           </DialogBody>
         </DialogContent>
       </Dialog>

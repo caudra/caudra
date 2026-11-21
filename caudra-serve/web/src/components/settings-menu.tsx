@@ -1,5 +1,5 @@
-import { useRef } from "react"
-import { GaugeIcon, InboxIcon, KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, ScrollTextIcon, SettingsIcon, WebhookIcon } from "lucide-react"
+import { useRef, useState } from "react"
+import { ChevronLeftIcon, ChevronRightIcon, GaugeIcon, InboxIcon, KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PaletteIcon, PlugIcon, ScrollTextIcon, SettingsIcon, WebhookIcon } from "lucide-react"
 
 import { EFFECTS, setEffects, useEffects, type Effects } from "#web/components/effects"
 import { useShell, type Shell } from "#web/components/shell"
@@ -14,6 +14,9 @@ import {
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuShortcut,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "#web/components/ui/dropdown-menu"
 import { useSidebar } from "#web/components/ui/sidebar"
@@ -27,7 +30,39 @@ import { NotificationSetting } from "#web/push/settings-item"
 import { useApp, webhooksOn } from "@/store"
 
 export const SETTINGS = "Settings"
+export const APPEARANCE = "Appearance"
 const RELEASE_NOTES = "Release notes"
+
+function choiceLabel<Value extends string>(choices: readonly (readonly [Value, string])[], value: Value): string {
+  return choices.find(([choice]) => choice === value)?.[1] ?? value
+}
+
+/** The theme and effects to pick from, in the Appearance submenu, or in place of the menu on a phone. */
+function AppearanceChoices() {
+  const theme = useTheme()
+  const effects = useEffects()
+  return (
+    <>
+      <DropdownMenuLabel>Theme</DropdownMenuLabel>
+      <DropdownMenuRadioGroup aria-label="Theme" value={theme} onValueChange={(value) => setTheme(value as Theme)}>
+        {THEMES.map(([value, label]) => (
+          <DropdownMenuRadioItem key={value} value={value}>
+            {label}
+          </DropdownMenuRadioItem>
+        ))}
+      </DropdownMenuRadioGroup>
+      <DropdownMenuSeparator />
+      <DropdownMenuLabel>Effects</DropdownMenuLabel>
+      <DropdownMenuRadioGroup aria-label="Effects" value={effects} onValueChange={(value) => setEffects(value as Effects)}>
+        {EFFECTS.map(([value, label]) => (
+          <DropdownMenuRadioItem key={value} value={value}>
+            {label}
+          </DropdownMenuRadioItem>
+        ))}
+      </DropdownMenuRadioGroup>
+    </>
+  )
+}
 
 /** What the settings menu does, for the palette. A server out of reach lists no devices or nodes,
  * and one without messaging no webhooks. */
@@ -62,15 +97,15 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
     docs.open(releaseNotesPlace(versionNumber))
     if (isMobile) setOpenMobile(false)
   }
-  const theme = useTheme()
-  const effects = useEffects()
+  const themeHint = <span className="flex-1 pl-3 text-right text-xs text-muted-foreground">{choiceLabel(THEMES, useTheme())}</span>
   const opening = useRef(false)
+  const [appearance, setAppearance] = useState(false)
   const opens = (dialog: () => void) => () => {
     opening.current = true
     dialog()
   }
   return (
-    <DropdownMenu>
+    <DropdownMenu onOpenChange={(open) => { if (!open) setAppearance(false) }}>
       {iconOnly ? (
         <Tooltip>
           <TooltipTrigger asChild>
@@ -105,66 +140,81 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
           opening.current = false
         }}
       >
-        <DropdownMenuLabel>Theme</DropdownMenuLabel>
-        <DropdownMenuRadioGroup aria-label="Theme" value={theme} onValueChange={(value) => setTheme(value as Theme)}>
-          {THEMES.map(([value, label]) => (
-            <DropdownMenuRadioItem key={value} value={value}>
-              {label}
-            </DropdownMenuRadioItem>
-          ))}
-        </DropdownMenuRadioGroup>
-        <DropdownMenuSeparator />
-        <DropdownMenuLabel>Effects</DropdownMenuLabel>
-        <DropdownMenuRadioGroup aria-label="Effects" value={effects} onValueChange={(value) => setEffects(value as Effects)}>
-          {EFFECTS.map(([value, label]) => (
-            <DropdownMenuRadioItem key={value} value={value}>
-              {label}
-            </DropdownMenuRadioItem>
-          ))}
-        </DropdownMenuRadioGroup>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={opens(openHelp)}>
-          <KeyboardIcon />
-          Keyboard shortcuts
-          <DropdownMenuShortcut>{SHELL_KEYS.help}</DropdownMenuShortcut>
-        </DropdownMenuItem>
-        <NotificationSetting online={online} />
-        <DropdownMenuItem disabled={!online} onSelect={opens(openDevices)} data-testid="open-devices">
-          <MonitorSmartphoneIcon />
-          Devices…
-        </DropdownMenuItem>
-        <DropdownMenuItem disabled={!online} onSelect={opens(openAccounts)} data-testid="open-accounts">
-          <GaugeIcon />
-          Accounts…
-        </DropdownMenuItem>
-        <DropdownMenuItem disabled={!online} onSelect={opens(openNodes)} data-testid="open-nodes">
-          <NetworkIcon />
-          Nodes…
-        </DropdownMenuItem>
-        <DropdownMenuItem disabled={!online} onSelect={opens(openIntegrations)} data-testid="open-integrations">
-          <PlugIcon />
-          Integrations…
-        </DropdownMenuItem>
-        <DropdownMenuItem disabled={!online} onSelect={opens(openInbox)} data-testid="open-inbox">
-          <InboxIcon />
-          Inbox…
-        </DropdownMenuItem>
-        {webhooks && (
-          <DropdownMenuItem disabled={!online} onSelect={opens(openWebhooks)} data-testid="open-webhooks">
-            <WebhookIcon />
-            Webhooks…
-          </DropdownMenuItem>
+        {appearance ? (
+          <>
+            <DropdownMenuItem onSelect={(event) => { event.preventDefault(); setAppearance(false) }} data-testid="appearance-back">
+              <ChevronLeftIcon />
+              {APPEARANCE}
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <AppearanceChoices />
+          </>
+        ) : (
+          <>
+            <DropdownMenuItem disabled={!online} onSelect={opens(openDevices)} data-testid="open-devices">
+              <MonitorSmartphoneIcon />
+              Devices…
+            </DropdownMenuItem>
+            <DropdownMenuItem disabled={!online} onSelect={opens(openInbox)} data-testid="open-inbox">
+              <InboxIcon />
+              Inbox…
+            </DropdownMenuItem>
+            <DropdownMenuItem disabled={!online} onSelect={opens(openNodes)} data-testid="open-nodes">
+              <NetworkIcon />
+              Nodes…
+            </DropdownMenuItem>
+            <DropdownMenuItem disabled={!online} onSelect={opens(openIntegrations)} data-testid="open-integrations">
+              <PlugIcon />
+              Integrations…
+            </DropdownMenuItem>
+            <DropdownMenuItem disabled={!online} onSelect={opens(openAccounts)} data-testid="open-accounts">
+              <GaugeIcon />
+              Accounts…
+            </DropdownMenuItem>
+            {webhooks && (
+              <DropdownMenuItem disabled={!online} onSelect={opens(openWebhooks)} data-testid="open-webhooks">
+                <WebhookIcon />
+                Webhooks…
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuSeparator />
+            {isMobile ? (
+              <DropdownMenuItem onSelect={(event) => { event.preventDefault(); setAppearance(true) }} data-testid="appearance">
+                <PaletteIcon />
+                {APPEARANCE}
+                {themeHint}
+                <ChevronRightIcon />
+              </DropdownMenuItem>
+            ) : (
+              <DropdownMenuSub>
+                <DropdownMenuSubTrigger data-testid="appearance">
+                  <PaletteIcon />
+                  {APPEARANCE}
+                  {themeHint}
+                </DropdownMenuSubTrigger>
+                <DropdownMenuSubContent className="min-w-44">
+                  <AppearanceChoices />
+                </DropdownMenuSubContent>
+              </DropdownMenuSub>
+            )}
+            <NotificationSetting online={online} />
+            <DropdownMenuItem onSelect={opens(openHelp)}>
+              <KeyboardIcon />
+              Keyboard shortcuts
+              <DropdownMenuShortcut>{SHELL_KEYS.help}</DropdownMenuShortcut>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              className="text-xs text-muted-foreground"
+              title={RELEASE_NOTES}
+              onSelect={openReleaseNotes}
+              data-testid="server-version"
+            >
+              <ScrollTextIcon />
+              {version}
+            </DropdownMenuItem>
+          </>
         )}
-        <DropdownMenuSeparator />
-        <DropdownMenuItem
-          className="text-xs text-muted-foreground"
-          title={RELEASE_NOTES}
-          onSelect={openReleaseNotes}
-          data-testid="server-version"
-        >
-          <ScrollTextIcon />
-          {version}
-        </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   )

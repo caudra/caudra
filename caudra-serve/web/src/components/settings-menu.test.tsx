@@ -4,7 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { EFFECTS_KEY, REDUCED_EFFECTS, setEffects, useAppliedEffects } from "#web/components/effects"
-import { SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
+import { APPEARANCE, SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
 import type { Shell } from "#web/components/shell"
 import { Shortcuts } from "#web/components/shortcuts"
 import { setTheme, THEME_KEY, useAppliedTheme } from "#web/components/theme"
@@ -113,6 +113,12 @@ async function select(item: HTMLElement) {
   })
 }
 
+/** Opens the settings menu, then its Appearance submenu. */
+async function openAppearance() {
+  await openMenu()
+  await select(menuItem(APPEARANCE))
+}
+
 const sheet = (title: string) =>
   [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].find(
     (dialog) => dialog.querySelector("h2")?.textContent === title
@@ -147,27 +153,27 @@ test.each(["online", "unreachable"] as const)(
 
 test("picking a theme saves it and shows the page in it", async () => {
   await mount("online")
-  await openMenu()
+  await openAppearance()
   expect(menuItem("System").getAttribute("aria-checked")).toBe("true")
 
   await select(menuItem(DARK))
 
   expect(localStorage.getItem(THEME_KEY)).toBe("dark")
   expect(document.documentElement.classList.contains(DARK_CLASS)).toBe(true)
-  await openMenu()
+  await openAppearance()
   expect(menuItem(DARK).getAttribute("aria-checked")).toBe("true")
 })
 
 test("picking effects saves them, and Full keeps blurs and animations on a browser without a GPU", async () => {
   await mount("online")
-  await openMenu()
+  await openAppearance()
   expect(menuItem("Auto").getAttribute("aria-checked")).toBe("true")
 
   await select(menuItem("Reduced"))
   expect(localStorage.getItem(EFFECTS_KEY)).toBe("reduced")
   expect(document.documentElement.hasAttribute(REDUCED_EFFECTS)).toBe(true)
 
-  await openMenu()
+  await openAppearance()
   await select(menuItem("Full"))
   expect(localStorage.getItem(EFFECTS_KEY)).toBe("full")
   expect(document.documentElement.hasAttribute(REDUCED_EFFECTS)).toBe(false)
@@ -200,6 +206,15 @@ test.each([
   await openMenu()
 
   expect(document.querySelector('[data-testid="open-webhooks"]') !== null).toBe(offered)
+})
+
+test("the menu leads with where to go, then Appearance, which names the current theme", async () => {
+  await mount("online", null, NO_TOKENS)
+  await openMenu()
+
+  const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] > [role="menuitem"]')].map((item) => item.textContent)
+  expect(items.slice(0, 7)).toEqual([`${DEVICES}…`, `${INBOX}…`, `${NODES}…`, `${INTEGRATIONS}…`, `${ACCOUNTS}…`, `${WEBHOOKS}…`, `${APPEARANCE}System`])
+  expect(document.querySelector('[role="menuitemradio"]')).toBeNull()
 })
 
 test("a server out of reach greys out Devices and Nodes, in the menu and the palette", async () => {

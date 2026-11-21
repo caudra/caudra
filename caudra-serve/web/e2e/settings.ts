@@ -22,6 +22,7 @@ export async function hideSidebarSheet(page: Page) {
 
 export async function chooseTheme(page: Page, theme: "Light" | "Dark" | "System") {
   await openSettings(page)
+  await page.getByRole("menuitem", { name: /^Appearance/ }).click()
   await page.getByRole("menuitemradio", { name: theme, exact: true }).click()
   await expect(page.getByRole("menu", { name: SETTINGS, exact: true })).not.toBeVisible()
   await hideSidebarSheet(page)
