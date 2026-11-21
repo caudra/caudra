@@ -93,6 +93,18 @@ test("a folder listed again draws again only the rows whose entry changed", asyn
   drawn.mockRestore()
 })
 
+test("opening a folder draws again only the rows it adds or moves", async () => {
+  await mountInApp(<Files />)
+  await act(async () => item("src")!.click())
+  await act(async () => item("README.md")!.click())
+  const drawn = jest.spyOn(icons, "FileTypeIcon")
+
+  await act(async () => { item("app")!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })) })
+
+  expect(drawn.mock.calls.map(([props]) => props.path).toSorted()).toEqual(["README.md", "src/app", "src/app/main.ts", "src/app/view.ts", "src/lib"])
+  drawn.mockRestore()
+})
+
 const menu = () => document.querySelector<HTMLElement>('[role="menu"]')
 const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(element => element.textContent === label)
 const ROW_ITEMS = ["New file…", "New folder…", "Copy path", "Download", "Rename…", "Delete…"]

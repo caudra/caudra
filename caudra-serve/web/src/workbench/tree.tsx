@@ -237,6 +237,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     },
     keep: row => { if (row.kind !== "directory") open(row.path, true) },
     focusRow,
+    rowCount: () => rows.length,
     selectAll: () => setSelection(previous => ({ paths: new Set(keys), anchor: previous.anchor })),
     narrow: row => {
       if (selection.paths.size < 2) return false
@@ -273,7 +274,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
         className={cn(HOLD_FOR_MENU, "select-none")} style={{ height, position: "relative" }}>
         {virtualItems.map(item => {
           const row = rows[item.index]!
-          return <FileRow key={row.path} row={row} index={item.index} count={rows.length} top={item.start} height={rowHeight} status={decoration.get(row.path)}
+          return <FileRow key={row.path} row={row} index={item.index} top={item.start} height={rowHeight} status={decoration.get(row.path)}
             tabbable={item.index === activeIndex} current={row.path === current} selected={selection.paths.has(row.path)} menuOpen={menu === row.path} actions={actions}
             drop={dropShown(dropping.target, row.path)} />
         })}
@@ -305,6 +306,9 @@ type RowActions = {
   /** A double click: keeps the row's file open. */
   keep: (row: TreeRow) => void
   focusRow: (index: number, how?: Pick) => void
+  /** How many rows the tree lists, which a row reads only when a key moves the focus, so a folder
+   * opening or closing draws again only the rows it moves. */
+  rowCount: () => number
   selectAll: () => void
   /** Picks the row alone when more rows are picked, answering whether it did. */
   narrow: (row: TreeRow) => boolean
@@ -318,7 +322,6 @@ type RowActions = {
 type FileRowProps = {
   row: TreeRow
   index: number
-  count: number
   top: number
   height: number
   status: Status | undefined
@@ -336,8 +339,8 @@ const sameRow = (before: FileRowProps, after: FileRowProps) => (Object.keys(afte
   .every(key => key === "row" ? shared(before.row, after.row) === before.row : Object.is(before[key], after[key]))
 
 /** A file or folder of the tree. Its menus mount only once one opens, so a tree in view costs no Radix menus. */
-const FileRow = memo(function FileRow({ row, index, count, top, height, status, tabbable, current, selected, menuOpen, actions, drop }: FileRowProps) {
-  const { choose, keep, focusRow, selectAll, narrow, remove, toggle, setMenu } = actions
+const FileRow = memo(function FileRow({ row, index, top, height, status, tabbable, current, selected, menuOpen, actions, drop }: FileRowProps) {
+  const { choose, keep, focusRow, rowCount, selectAll, narrow, remove, toggle, setMenu } = actions
   return <LazyContextMenu content={<ContextMenuContent className="w-52"><MenuItems row={row} kind="context" actions={actions} /></ContextMenuContent>}>
     <div role="none" data-tree-row data-path={row.path} data-folder={row.kind === "directory" || undefined} data-collapsed={(row.kind === "directory" && !row.expanded) || undefined} data-drop={drop}
       className={cn(ROW, "absolute left-0 w-full", selected ? "bg-primary/10" : current && "bg-accent/50", "data-[drop=inside]:bg-primary/5 data-[drop=target]:bg-primary/10 data-[drop=target]:ring-1 data-[drop=target]:ring-primary data-[drop=target]:ring-inset")} style={{ top, height }}>
@@ -348,7 +351,7 @@ const FileRow = memo(function FileRow({ row, index, count, top, height, status, 
         onClick={event => choose(row, pickOf(event))}
         onDoubleClick={event => { if (pickOf(event) === "only") keep(row) }}
         onKeyDown={event => {
-          const move = treeMove(event.key, index, count)
+          const move = treeMove(event.key, index, rowCount())
           const how = pickOf(event)
           if (move !== null) { event.preventDefault(); focusRow(move, how === "toggle" ? undefined : how) }
           else if (event.key === "ArrowRight" && row.kind === "directory") { event.preventDefault(); if (row.expanded) focusRow(index + 1, "only"); else toggle(row) }
