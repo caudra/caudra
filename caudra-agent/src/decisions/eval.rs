@@ -8,6 +8,8 @@
 //! CAUDRA_DECISION_EVAL_URL=http://127.0.0.1:8080/typesafe \
 //!     cargo nextest run -p caudra-agent --run-ignored only -E 'test(decision_eval)' --no-capture
 //! ```
+//! Set `CAUDRA_DECISION_EVAL_ONLY=code_suggestions,skill` to run named suites only.
+//! Set `CAUDRA_DECISION_EVAL_CODE_DEV_ONLY=1` while tuning to exclude held-out cases.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -46,7 +48,7 @@ use crate::agent::{
     ToolResultView, goal_prescreen_state, module_shortlist, retention_query, select_tool_results,
     should_skip_goal, skill_shortlist, suggested_choice, suggestion_questions, suggestion_state,
 };
-use crate::code::MODULE_DOCS;
+use crate::code::{MODULE_DOCS, pstack};
 use crate::history::{self, PoolJudgement};
 use crate::memory::relevance::tests::note_store;
 use crate::memory::relevance::{self, Advice, Judge, MAX_RECALLED, RecallFocus, RecallQuery};
@@ -55,6 +57,10 @@ use crate::permissions::{PermissionResource, decision_state};
 use crate::types::{TodoItem, TodoPriority, TodoStatus};
 use crate::{CancelToken, SubagentTaskMode};
 
+/// Comma-separated suite names. Unset runs every suite and its diagnostic sweeps.
+const ONLY_ENV: &str = "CAUDRA_DECISION_EVAL_ONLY";
+const CODE_DEV_ONLY_ENV: &str = "CAUDRA_DECISION_EVAL_CODE_DEV_ONLY";
+const CODE_SUITE: &str = "code_suggestions";
 const EVAL_ENDPOINT: &str = "eval";
 const URL_ENV: &str = "CAUDRA_DECISION_EVAL_URL";
 const MODEL_ENV: &str = "CAUDRA_DECISION_EVAL_MODEL";
@@ -205,12 +211,20 @@ struct SkillCase {
 
 #[derive(Deserialize)]
 struct CodeCase {
+    cohort: CodeCohort,
     request: String,
     #[serde(default)]
     unavailable: BTreeSet<String>,
     #[serde(default)]
     used: BTreeSet<String>,
     expect: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CodeCohort {
+    Development,
+    HeldOut,
 }
 
 impl CodeCase {
@@ -220,6 +234,7 @@ impl CodeCase {
             MODULE_DOCS
                 .iter()
                 .copied()
+                .chain([&pstack::DOC])
                 .filter(|doc| !self.unavailable.contains(doc.namespace))
                 .map(|doc| (doc, doc.members)),
             &self.used,
@@ -413,119 +428,143 @@ fn decision_eval() {
         permissions: None,
         cancel: CancelToken::none(),
     };
+    let only = env::var(ONLY_ENV).ok();
+    let selected = |name: &str| {
+        only.as_ref()
+            .is_none_or(|names| names.split(',').any(|s| s.trim() == name))
+    };
+    // Keep the futures lazy: a filtered suite must not call the endpoint.
+    macro_rules! suite {
+        ($run:ident, $name:expr $(, $arg:expr)* $(,)?) => {{
+            if selected($name) { Some($run($name $(, $arg)*).await) } else { None }
+        }};
+    }
     let passed = smol::block_on(async {
         [
-            run("permission", include_str!("eval/permission.json"), |case| {
-                permission_case(decisions, case)
-            })
-            .await,
-            run(
+            suite!(
+                run,
+                "permission",
+                include_str!("eval/permission.json"),
+                |case| { permission_case(decisions, case) }
+            ),
+            suite!(
+                run,
                 "shell_effect",
                 include_str!("eval/shell_effect.json"),
                 |case| shell_effect_case(decisions, case),
-            )
-            .await,
-            run("content", include_str!("eval/content.json"), |case| {
+            ),
+            suite!(run, "content", include_str!("eval/content.json"), |case| {
                 content_case(decisions, case)
-            })
-            .await,
-            run("goal", include_str!("eval/goal.json"), |case| {
+            }),
+            suite!(run, "goal", include_str!("eval/goal.json"), |case| {
                 goal_case(decisions, case)
-            })
-            .await,
-            run("subagent", include_str!("eval/subagent.json"), |case| {
-                subagent_case(decisions, case)
-            })
-            .await,
-            run("code_suggestions", include_str!("eval/code.json"), |case| {
-                code_case(decisions, case)
-            })
-            .await,
-            run("skill", include_str!("eval/skill.json"), |case| {
+            }),
+            suite!(
+                run,
+                "subagent",
+                include_str!("eval/subagent.json"),
+                |case| { subagent_case(decisions, case) }
+            ),
+            suite!(run_code, CODE_SUITE, decisions),
+            suite!(run, "skill", include_str!("eval/skill.json"), |case| {
                 skill_case(decisions, case)
-            })
-            .await,
-            run(
+            }),
+            suite!(
+                run,
                 "question_tool_nudge",
                 include_str!("eval/question_tool_nudge.json"),
                 |case| question_tool_nudge_case(decisions, case),
-            )
-            .await,
-            run(
+            ),
+            suite!(
+                run,
                 "memory_nudge",
                 include_str!("eval/memory_nudge.json"),
                 |case| memory_nudge_case(decisions, case),
-            )
-            .await,
-            run_ranked(
+            ),
+            suite!(
+                run_ranked,
                 "memory_search",
                 include_str!("eval/memory_search.json"),
                 |case| memory_search_case(judge, case),
-            )
-            .await,
-            run_ranked(
+            ),
+            suite!(
+                run_ranked,
                 "history_search",
                 include_str!("eval/history_search.json"),
                 |case| history_search_case(judge, case),
-            )
-            .await,
-            run_ranked(
+            ),
+            suite!(
+                run_ranked,
                 "memory_recall",
                 include_str!("eval/memory_recall.json"),
                 |case| memory_recall_case(judge, case),
-            )
-            .await,
-            run_ranked(
+            ),
+            suite!(
+                run_ranked,
                 "memory_duplicates",
                 include_str!("eval/memory_duplicates.json"),
                 |case| memory_duplicates_case(judge, case),
-            )
-            .await,
-            run_ranked(
+            ),
+            suite!(
+                run_ranked,
                 "source_code_context",
                 include_str!("eval/source_code_context.json"),
                 |case| source_code_context_case(decisions, case),
-            )
-            .await,
-            run_ranked(
+            ),
+            suite!(
+                run_ranked,
                 "compaction_retention",
                 include_str!("eval/compaction_retention.json"),
                 |case| compaction_retention_case(decisions, case),
-            )
-            .await,
-            run_ranked(
+            ),
+            suite!(
+                run_ranked,
                 "output_pointers",
                 include_str!("eval/output_pointers.json"),
                 |case| output_pointers_case(decisions, case),
-            )
-            .await,
+            ),
         ]
     });
     smol::block_on(async {
-        report_recall_sweep(judge, include_str!("eval/memory_recall.json")).await;
-        report_narrowed(
-            "memory_search",
-            include_str!("eval/memory_search.json"),
-            NARROW_POOL,
-            |case| memory_search_case(judge, case),
-        )
-        .await;
-        report_narrowed(
-            "history_search",
-            include_str!("eval/history_search.json"),
-            NARROW_POOL,
-            |case| history_search_case(judge, case),
-        )
-        .await;
-        report_narrowed(
-            "source_code_context",
-            include_str!("eval/source_code_context.json"),
-            NARROW_POOL,
-            |case| source_code_context_case(decisions, case),
-        )
-        .await;
+        if selected("memory_recall") {
+            report_recall_sweep(judge, include_str!("eval/memory_recall.json")).await;
+        }
+        if selected("memory_search") {
+            report_narrowed(
+                "memory_search",
+                include_str!("eval/memory_search.json"),
+                NARROW_POOL,
+                |case| memory_search_case(judge, case),
+            )
+            .await;
+        }
+        if selected("history_search") {
+            report_narrowed(
+                "history_search",
+                include_str!("eval/history_search.json"),
+                NARROW_POOL,
+                |case| history_search_case(judge, case),
+            )
+            .await;
+        }
+        if selected("source_code_context") {
+            report_narrowed(
+                "source_code_context",
+                include_str!("eval/source_code_context.json"),
+                NARROW_POOL,
+                |case| source_code_context_case(decisions, case),
+            )
+            .await;
+        }
     });
-    assert!(passed.iter().all(|passed| *passed), "{REGRESSED}");
+    assert!(
+        passed.iter().any(Option::is_some),
+        "{ONLY_ENV} selected no suites"
+    );
+    assert!(
+        passed.into_iter().flatten().all(|passed| passed),
+        "{REGRESSED}"
+    );
 }
 
 fn service(url: &str, state_dir: StateDir) -> Decisions {
@@ -1172,18 +1211,111 @@ async fn skill_case(decisions: &Decisions, case: SkillCase) -> Scored {
         })
         .collect();
     let candidates = skill_shortlist(&case.request, inventory, &BTreeSet::new());
-    suggestion_case(decisions, &SKILLS, &case.request, &case.expect, candidates).await
+    suggestion_case(decisions, &SKILLS, &case.request, &case.expect, &candidates).await
 }
 
-async fn code_case(decisions: &Decisions, case: CodeCase) -> Scored {
-    suggestion_case(
-        decisions,
-        &MODULES,
-        &case.request,
-        &case.expect,
-        case.candidates(),
-    )
-    .await
+#[derive(Default)]
+struct CodeMeter {
+    positives: usize,
+    negatives: usize,
+    shortlisted: usize,
+    negative_calls: usize,
+    tally: Tally,
+    latencies: Vec<u64>,
+}
+
+impl CodeMeter {
+    fn record(&mut self, expected: &str, candidates: &[SuggestionCandidate], scored: &Scored) {
+        if expected == NONE {
+            self.negatives += 1;
+            self.negative_calls += usize::from(!candidates.is_empty());
+        } else {
+            self.positives += 1;
+            self.shortlisted += usize::from(candidates.iter().any(|c| c.name == expected));
+        }
+        match scored.verdicts[..] {
+            [Verdict::Right] => self.tally.right += 1,
+            [Verdict::Wrong] => self.tally.wrong += 1,
+            [Verdict::Undecided] => self.tally.undecided += 1,
+            _ => unreachable!("one module choice per request"),
+        }
+        // Measure actual endpoint waits, not zeroes for requests the gate skipped.
+        if !candidates.is_empty() {
+            self.latencies.push(scored.latency_ms);
+        }
+    }
+
+    fn report(mut self, cohort: &str) -> Tally {
+        self.latencies.sort_unstable();
+        self.tally.p50_ms = percentile(&self.latencies, P50);
+        self.tally.p95_ms = percentile(&self.latencies, P95);
+        println!(
+            "{CODE_SUITE} {cohort}: positives shortlisted {}/{}, negatives reaching engine {}/{}, calls {}; {:?}",
+            self.shortlisted,
+            self.positives,
+            self.negative_calls,
+            self.negatives,
+            self.latencies.len(),
+            self.tally
+        );
+        self.tally
+    }
+}
+
+async fn run_code(feature: &str, decisions: &Decisions) -> bool {
+    let fixture: Fixture<CodeCase> =
+        serde_json::from_str(include_str!("eval/code.json")).expect(SET_INVALID);
+    let dev_only = env::var_os(CODE_DEV_ONLY_ENV).is_some();
+    let (mut dev, mut held, mut all) = (
+        CodeMeter::default(),
+        CodeMeter::default(),
+        CodeMeter::default(),
+    );
+    for case in fixture.cases {
+        if dev_only && case.cohort == CodeCohort::HeldOut {
+            continue;
+        }
+        let candidates = case.candidates();
+        let scored = suggestion_case(
+            decisions,
+            &MODULES,
+            &case.request,
+            &case.expect,
+            &candidates,
+        )
+        .await;
+        let meter = match case.cohort {
+            CodeCohort::Development => &mut dev,
+            CodeCohort::HeldOut => &mut held,
+        };
+        meter.record(&case.expect, &candidates, &scored);
+        all.record(&case.expect, &candidates, &scored);
+        if case.cohort == CodeCohort::Development && scored.verdicts != [Verdict::Right] {
+            println!(
+                "  {feature} {:?}: {} (candidates {:?})",
+                scored.verdicts,
+                scored.label,
+                candidates.iter().map(|c| &c.name).collect::<Vec<_>>()
+            );
+        }
+    }
+    dev.report("development");
+    if dev_only {
+        return true;
+    }
+    held.report("held_out");
+    let measured = all.report("all");
+    println!(
+        "{feature} baseline {:?}: {}",
+        fixture.baseline,
+        fixture.baseline_note.unwrap_or_default()
+    );
+    let passed =
+        measured.right >= fixture.baseline.right && measured.wrong <= fixture.baseline.wrong;
+    if !passed {
+        println!("{feature} {BELOW_BASELINE}");
+    }
+    passed
 }
 
 async fn suggestion_case(
@@ -1191,10 +1323,10 @@ async fn suggestion_case(
     spec: &SuggestionSpec,
     request: &str,
     expect: &str,
-    candidates: Vec<SuggestionCandidate>,
+    candidates: &[SuggestionCandidate],
 ) -> Scored {
     let expected = expected_choice(expect);
-    let Some(questions) = suggestion_questions(spec, &candidates) else {
+    let Some(questions) = suggestion_questions(spec, candidates) else {
         return scored(
             (request, expect),
             None::<&str>,
@@ -1210,7 +1342,7 @@ async fn suggestion_case(
     )
     .await;
     let threshold = decisions.config().thresholds.routing_confidence;
-    let chosen = suggested_choice(spec, &outcome, &candidates, threshold).map(|c| c.name.as_str());
+    let chosen = suggested_choice(spec, &outcome, candidates, threshold).map(|c| c.name.as_str());
     scored(
         (request, expect),
         chosen,
