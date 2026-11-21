@@ -28,3 +28,9 @@ const read = () => now
 export function useNow(): number {
   return useSyncExternalStore(subscribe, read, read)
 }
+
+/** What `view` makes of the time, read again each minute, so a caller draws again only when that changes. */
+export function useClock<T>(view: (now: number) => T): T {
+  const viewed = () => view(now)
+  return useSyncExternalStore(subscribe, viewed, viewed)
+}

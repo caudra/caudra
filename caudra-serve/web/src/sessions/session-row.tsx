@@ -37,7 +37,7 @@ import { useHoverCard } from "#web/hooks/use-hover-cards"
 import { SidebarMenuButton, SidebarMenuItem, useSidebar } from "#web/components/ui/sidebar"
 import type { ModelCatalog } from "@/composer/catalog"
 import { useCoarsePointer, useTouchTargets } from "#web/hooks/use-mobile"
-import { useNow } from "#web/hooks/use-now"
+import { useClock } from "#web/hooks/use-now"
 import { HOLD_FOR_MENU, useLongPress } from "#web/lib/long-press"
 import { nodeOf } from "@/lib/node"
 import { scrollerOf } from "#web/lib/scroller"
@@ -275,7 +275,7 @@ export function useSessionLabel(session: ListedSession): string {
 }
 
 export const SessionRow = memo(function SessionRow({ session }: { session: ListedSession }) {
-  const now = useNow()
+  const updated = useClock((now) => session.updatedAt && age(session.updatedAt, now))
   const open = useApp((state) => state.open)
   const active = useApp((state) => state.activeSessionId === session.id)
   const held = useApp((state) => !state.statusLive && Object.hasOwn(state.held, session.id))
@@ -336,7 +336,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
     ? STOPPING
     : pill
       ? ATTENTION_LABELS[pill]
-      : session.updatedAt && age(session.updatedAt, now)
+      : updated
   const content = (
     <SidebarMenuButton
       ref={button}
