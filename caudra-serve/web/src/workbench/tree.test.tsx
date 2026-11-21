@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, expect, jest, test } from "bun:test"
 import { act, useState } from "react"
 
 import { activeTab, worktreeKey } from "@/center/model"
+import * as icons from "#web/components/file-icon"
 import { LONG_PRESS_MS } from "#web/lib/long-press"
 import { SELF_NODE } from "@/lib/node"
 import { useApp } from "@/store"
@@ -31,9 +32,13 @@ afterEach(() => {
 })
 afterAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", clientHeight) })
 
+/** Lists a folder again, as the watch does once something in it changed. */
+let relist = (_path: string, _tree: Tree) => undefined as void
+
 /** The Files tree over a worktree whose folders list only once read, as the workbench reads them. */
 function Files({ client = {} }: { client?: Partial<HostedWorkbench["client"]> }) {
   const [children, setChildren] = useState<Record<string, Tree>>({ "": LISTINGS[""]! })
+  relist = (path, tree) => setChildren(previous => ({ ...previous, [path]: tree }))
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const current = useApp(state => {
     const tab = state.center.tabs[activeTab(state.center)]
@@ -74,6 +79,15 @@ test("switching to another file's tab opens the folders above it and selects it,
   expect(main.getAttribute("aria-current")).toBe("true")
   expect(main.tabIndex).toBe(0)
   expect(document.activeElement).toBe(focused)
+})
+
+test("a folder listed again draws again only the rows whose entry changed", async () => {
+  await mountInApp(<Files />)
+  const drawn = jest.spyOn(icons, "FileTypeIcon")
+  const [folder, file] = LISTINGS[""]!.entries
+  await act(async () => relist("", { entries: [{ ...folder }, { ...file, bytes: file.bytes + 1 }], truncated: false }))
+  expect(drawn.mock.calls.map(([props]) => props.path)).toEqual([file.path])
+  drawn.mockRestore()
 })
 
 const menu = () => document.querySelector<HTMLElement>('[role="menu"]')

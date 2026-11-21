@@ -10,8 +10,10 @@ import { FileTypeIcon } from "#web/components/file-icon"
 import { ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator } from "#web/components/ui/context-menu"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
+import { useStableHandlers } from "#web/hooks/use-stable-handlers"
 import { errorMessage } from "@/lib/error-message"
 import { HOLD_FOR_MENU } from "#web/lib/long-press"
+import { shared } from "@/lib/share"
 import { undoToast } from "#web/lib/toast"
 import { within } from "@/lib/paths"
 import { usePanel } from "#web/router"
@@ -154,14 +156,14 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
       {drafts && <Note className={MENU_NOTE}>Save or close unsaved tabs before renaming or deleting.</Note>}
     </>
   }
-  const actions: RowActions = {
+  const actions = useStableHandlers<RowActions>({
     choose: row => { setActive(row.path); if (row.kind === "directory") toggle(row); else open(row.path) },
     keep: row => { if (row.kind !== "directory") open(row.path, true) },
     focusRow,
     toggle,
     setMenu,
     menuItems,
-  }
+  })
   const newEntry = <DropdownMenu>
     <DropdownMenuTrigger asChild><Action label="New file or folder"><PlusIcon /></Action></DropdownMenuTrigger>
     <DropdownMenuContent align="end" className="w-52">{menuItems(null, "dropdown")}</DropdownMenuContent>
@@ -222,6 +224,10 @@ type FileRowProps = {
   actions: RowActions
 }
 
+/** Whether a row would draw the same: a folder listing read again makes new rows of the same files. */
+const sameRow = (before: FileRowProps, after: FileRowProps) => (Object.keys(after) as (keyof FileRowProps)[])
+  .every(key => key === "row" ? shared(before.row, after.row) === before.row : Object.is(before[key], after[key]))
+
 /** A file or folder of the tree. Its menus mount only once one opens, so a tree in view costs no Radix menus. */
 const FileRow = memo(function FileRow({ row, index, count, top, height, status, tabbable, current, menuOpen, actions }: FileRowProps) {
   const { choose, keep, focusRow, toggle, setMenu } = actions
@@ -252,7 +258,7 @@ const FileRow = memo(function FileRow({ row, index, count, top, height, status, 
       </span>
     </div>
   </LazyContextMenu>
-})
+}, sameRow)
 
 function MenuItems({ row, kind, actions }: { row: TreeRow; kind: MenuKind; actions: RowActions }) {
   return actions.menuItems(row, kind)
