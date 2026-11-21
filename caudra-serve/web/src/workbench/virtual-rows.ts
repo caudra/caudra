@@ -1,4 +1,4 @@
-import type { RefObject } from "react"
+import { useCallback, type RefObject } from "react"
 import { useVirtualizer, type VirtualItem, type Virtualizer } from "@tanstack/react-virtual"
 
 export type VirtualRows = { virtualizer: Virtualizer<HTMLDivElement, Element>; shown: VirtualItem[]; height: number }
@@ -9,6 +9,7 @@ export type VirtualRows = { virtualizer: Virtualizer<HTMLDivElement, Element>; s
  * cannot see change, so its answers are read here, outside the compiled
  * view, and handed on as plain values. */
 export function useVirtualRows(scroll: RefObject<HTMLDivElement | null>, keys: readonly string[], size: number, overscan: number, margin = 0): VirtualRows {
-  const virtualizer = useVirtualizer({ count: keys.length, getScrollElement: () => scroll.current, estimateSize: () => size, overscan, scrollMargin: margin, getItemKey: index => keys[index]! })
+  const getItemKey = useCallback((index: number) => keys[index]!, [keys])
+  const virtualizer = useVirtualizer({ count: keys.length, getScrollElement: () => scroll.current, estimateSize: () => size, overscan, scrollMargin: margin, getItemKey })
   return { virtualizer, shown: virtualizer.getVirtualItems(), height: virtualizer.getTotalSize() }
 }

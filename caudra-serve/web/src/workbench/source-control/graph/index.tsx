@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react"
-import { useVirtualizer } from "@tanstack/react-virtual"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ArrowDownIcon, ArrowUpIcon, GitGraphIcon, ListFilterIcon, LocateFixedIcon, RefreshCwIcon } from "lucide-react"
 
 import { CommitCardLine } from "#web/board/named-cards"
@@ -10,6 +9,7 @@ import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
 import { errorMessage } from "@/lib/error-message"
 import { useOpenInTab } from "../../open"
+import { useVirtualRows } from "../../virtual-rows"
 import type { GitRefs, RangeFiles } from "@/workbench/schema"
 import { useShownCommit, worktreeRefOf } from "../../use-worktree"
 import { FileViewAction, GRAPH_VIEW, useFileView, viewLabel } from "../file-view"
@@ -63,13 +63,12 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
       }
     }
   }
-  const [details, setDetails] = useState<Record<string, Detail>>({})
+  const [details, loadDetail] = useChangesetDetails(client)
   const [closed, setClosed] = useState<Record<string, ReadonlySet<string>>>({})
   const [tree, setTree] = useFileView(GRAPH_VIEW)
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
   const { cards, list } = useHoverCards()
   const card = useShownCard(cards)
-  const requested = useRef(new Set<string>())
   const scroll = useRef<HTMLDivElement>(null)
   const actions = remoteActions(client, git.run, syncState(refs))
   const requests = useGraphRequests(worktree, workbench.batch.moved)
@@ -77,15 +76,6 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
   const states = useMemo(() => refStates(refs, requests, sessions), [refs, requests, sessions])
   const busy = !!git.running
 
-  const loadDetail = (changeset: Changeset) => {
-    const { key } = changeset
-    if (requested.current.has(key)) return
-    requested.current.add(key)
-    changesetFiles(client, changeset).then(detail => setDetails(previous => ({ ...previous, [key]: detail })), error => {
-      requested.current.delete(key)
-      setDetails(previous => ({ ...previous, [key]: { error: errorMessage(error) } }))
-    })
-  }
   const toggleChangeset = (changeset: Changeset) => {
     loadDetail(changeset)
     setExpanded(previous => toggled(previous, changeset.key))
@@ -116,8 +106,8 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
 
   const present = useInWorktree(workbench, useMemo(() => lines.flatMap(line => line.kind === "change" && line.row.kind === "file" ? [line.row.path] : []), [lines]))
 
-  const virtualizer = useVirtualizer({ count: lines.length, getScrollElement: () => scroll.current, estimateSize: () => ROW_HEIGHT, overscan: OVERSCAN, getItemKey: index => lines[index]!.key })
-  const rendered = virtualizer.getVirtualItems()
+  const keys = useMemo(() => lines.map(line => line.key), [lines])
+  const { virtualizer, shown: rendered, height } = useVirtualRows(scroll, keys, ROW_HEIGHT, OVERSCAN)
   const last = rendered.at(-1)?.index ?? -1
   const { more } = graph
   useEffect(() => { if (open && last >= 0 && last >= lines.length - rendered.length * 2) more() }, [open, last, lines.length, rendered.length, more])
@@ -167,7 +157,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
       {graph.error && <p role="alert" className="wb-error">{graph.error}</p>}
       {graph.loading && graph.items.length === 0 && <p className="wb-empty">Loading history…</p>}
       {!graph.loading && !graph.error && graph.items.length === 0 && <p className="wb-empty">No commits yet.</p>}
-      <div role="tree" aria-label="Commit graph" className="relative" style={{ height: virtualizer.getTotalSize() }}>
+      <div role="tree" aria-label="Commit graph" className="relative" style={{ height }}>
         {rendered.map(virtual => {
           const line = lines[virtual.index]!
           return <div key={line.key} className="absolute left-0 w-full" style={{ top: virtual.start, height: ROW_HEIGHT }}>
@@ -189,6 +179,22 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
     </div>
     {dialog && <WorkbenchDialog key={dialog.title} action={dialog} close={() => setDialog(current => current === dialog ? null : current)} />}
   </Section>
+}
+
+/** The files of each changeset `load` was asked for, each read once unless the read failed. */
+function useChangesetDetails(client: HostedWorkbench["client"]) {
+  const [details, setDetails] = useState<Record<string, Detail>>({})
+  const requested = useRef(new Set<string>())
+  const load = useCallback((changeset: Changeset) => {
+    const { key } = changeset
+    if (requested.current.has(key)) return
+    requested.current.add(key)
+    changesetFiles(client, changeset).then(detail => setDetails(previous => ({ ...previous, [key]: detail })), error => {
+      requested.current.delete(key)
+      setDetails(previous => ({ ...previous, [key]: { error: errorMessage(error) } }))
+    })
+  }, [client])
+  return [details, load] as const
 }
 
 function detailOf(detail: Detail | undefined): RangeFiles | undefined {
