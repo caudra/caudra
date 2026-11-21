@@ -64,11 +64,11 @@ export function Lanes({ width, paths, cx, circles }: { width: number; paths: Gra
 
 const REF_ICON = { head: GitBranchIcon, branch: GitBranchIcon, remote: CloudIcon, tag: TagIcon }
 
-export function Badge({ reference, color, className, title = reference.name, muted, children }: { reference: Ref; color: string; className?: string; title?: string; muted?: boolean; children?: ReactNode }) {
+export function Badge({ reference, color, className, title, muted, children }: { reference: Ref; color: string; className?: string; title?: string; muted?: boolean; children?: ReactNode }) {
   const Icon = REF_ICON[reference.kind]
   const head = reference.kind === "head"
   return <span className={cn("flex h-4 min-w-0 shrink items-center gap-0.5 rounded-full border px-1.5 text-[11px] leading-none", head && "font-semibold", muted && "opacity-60", className)}
-    style={head ? { backgroundColor: color, borderColor: color, color: "var(--background)" } : { borderColor: color }} title={title}>
+    style={head ? { backgroundColor: color, borderColor: color, color: "var(--background)" } : { borderColor: color }} title={title ?? reference.name}>
     <Icon className="size-3 shrink-0" style={head ? undefined : { color }} /><span className="truncate">{reference.name}</span>{children}
   </span>
 }
