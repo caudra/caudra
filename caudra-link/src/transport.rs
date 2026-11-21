@@ -5,7 +5,8 @@ use futures::{
     io::{AsyncRead, AsyncWrite},
 };
 use rustls::{
-    ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureScheme,
+    ClientConfig, ConfigBuilder, DigitallySignedStruct, Error as TlsError, RootCertStore,
+    SignatureScheme, WantsVerifier,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{ring::default_provider, verify_tls12_signature, verify_tls13_signature},
     pki_types::{CertificateDer, ServerName, UnixTime},
@@ -239,19 +240,13 @@ impl WebSocketTransport {
             return Err(LinkError::Invitation);
         }
         let connector = if address.scheme() == "wss" {
-            let builder = ClientConfig::builder_with_provider(Arc::new(default_provider()))
-                .with_safe_default_protocol_versions()
-                .map_err(|_| LinkError::Authentication)?;
             let config = if *kind == AddressKind::Connect {
-                builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(NoiseAuthenticated))
-                    .with_no_client_auth()
+                connect_tls()?
             } else {
                 if NATIVE_ROOTS.is_empty() {
                     return Err(LinkError::Closed(CloseCode::LinkLost));
                 }
-                builder
+                tls_builder()?
                     .with_root_certificates(Arc::clone(&NATIVE_ROOTS))
                     .with_no_client_auth()
             };
@@ -304,13 +299,16 @@ impl WebSocketTransport {
     where
         S: TokioRead + TokioWrite + Unpin + Send + 'static,
     {
-        let socket =
-            WebSocketStream::from_raw_socket(upgraded, Role::Server, Some(websocket_config()))
-                .await;
-        Ok(records(WebSocketIo {
-            socket,
-            read: Bytes::new(),
-        }))
+        Ok(over(upgraded, Role::Server).await)
+    }
+
+    /// The dialing side of a WebSocket whose opening another protocol made,
+    /// such as an HTTP/3 extended `CONNECT` (RFC 9220).
+    pub async fn opened<S>(&self, opened: S) -> Frames
+    where
+        S: TokioRead + TokioWrite + Unpin + Send + 'static,
+    {
+        over(opened, Role::Client).await
     }
 
     pub fn from_socket<S>(&self, socket: WebSocketStream<S>) -> Result<Frames>
@@ -336,6 +334,32 @@ impl WebSocketTransport {
     pub fn config() -> WebSocketConfig {
         websocket_config()
     }
+}
+
+async fn over<S>(io: S, role: Role) -> Frames
+where
+    S: TokioRead + TokioWrite + Unpin + Send + 'static,
+{
+    let socket = WebSocketStream::from_raw_socket(io, role, Some(websocket_config())).await;
+    records(WebSocketIo {
+        socket,
+        read: Bytes::new(),
+    })
+}
+
+fn tls_builder() -> Result<ConfigBuilder<ClientConfig, WantsVerifier>> {
+    ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| LinkError::Authentication)
+}
+
+/// The TLS a connect address is dialed with, over TCP or QUIC: it takes any
+/// certificate, since the Noise handshake inside authenticates the hub.
+pub fn connect_tls() -> Result<ClientConfig> {
+    Ok(tls_builder()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoiseAuthenticated))
+        .with_no_client_auth())
 }
 
 /// Where a test made `address`'s host reach, in place of resolving it.
@@ -458,10 +482,11 @@ impl<S: TokioRead + TokioWrite + Unpin> AsyncWrite for WebSocketIo<S> {
             .map_err(io::Error::other)
     }
 
+    /// Sends the close frame, then ends the stream beneath, which a stream
+    /// over QUIC needs to deliver what it holds rather than reset.
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.socket)
-            .poll_close(cx)
-            .map_err(io::Error::other)
+        ready!(Pin::new(&mut self.socket).poll_close(cx)).map_err(io::Error::other)?;
+        Pin::new(self.socket.get_mut()).poll_shutdown(cx)
     }
 }
 

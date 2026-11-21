@@ -22,7 +22,7 @@ use caudra_link::control::{Counter, Hello, Message, ProcessKind};
 #[cfg(unix)]
 use caudra_link::control::{LOCAL_CONTROL_SERVICE, Policy};
 use caudra_link::identity::random_id;
-use caudra_link::transport::WebSocketTransport;
+use caudra_link::transport::Frames;
 use caudra_link::{
     AddressKind, CloseCode, HANDSHAKE_DEADLINE, HubAddress, HubPin, HubPins, HubTrust, Invitation,
     Link, LinkError, LinkOptions, NodeIdentity, Session,
@@ -30,9 +30,9 @@ use caudra_link::{
 use caudra_storage::private_file::PrivateFileError;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
-use tokio::time;
+use quinn::Endpoint;
+use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
-use url::Url;
 
 #[cfg(unix)]
 use super::channels::serve_control;
@@ -40,11 +40,16 @@ use super::channels::{Served, serve_link};
 use super::controls::{LinkActivity, LinkPhase};
 use super::mail::NodeMail;
 use super::policy::LiveNodePolicy;
+use super::quic::{self, Cycle, Dialed, LinkTransport, Raced, Races};
 use super::{blocking, now_ms};
 use crate::print_line;
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// A handshake over QUIC gets this part of what a try's connect deadline
+/// has left once QUIC opened, however late, so a dial over TCP after it
+/// stalls still fits in the rest.
+const QUIC_HANDSHAKE_SHARE: u32 = 2;
 const LAST_RETRY: Duration = Duration::from_secs(30);
 /// How often a linked node reads its pins, so a `caudra link remove` ends
 /// the link soon after.
@@ -62,6 +67,10 @@ const DIALING_AGAIN: &str = "dialing it again";
 pub struct LinkStore {
     identity: NodeIdentity,
     pins: Arc<Pins>,
+    races: Races,
+    /// How long one try at a connect address gets, from its dial to its
+    /// proven handshake.
+    connect_deadline: Duration,
 }
 
 /// The hubs a node trusts. Every call reads or writes their file, so async
@@ -108,7 +117,31 @@ impl LinkStore {
                 #[cfg(test)]
                 stall: OnceLock::new(),
             }),
+            races: Races::default(),
+            connect_deadline: HANDSHAKE_DEADLINE,
         })
+    }
+
+    /// The store with QUIC dialing alone for `head_start` before TCP joins.
+    #[cfg(test)]
+    pub(super) fn with_quic_head_start(self, head_start: Duration) -> Self {
+        Self {
+            races: Races::with_head_start(head_start),
+            ..self
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_connect_deadline(self, connect_deadline: Duration) -> Self {
+        Self {
+            connect_deadline,
+            ..self
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn races(&self) -> &Races {
+        &self.races
     }
 
     pub(crate) fn identity(&self) -> &NodeIdentity {
@@ -219,19 +252,37 @@ pub(crate) enum HubEnd {
 }
 
 /// Pairs with the hub `invitation` names over its WebSocket, and answers
-/// the pin saved, labelled `label`. The link the handshake opened ends
-/// here: the node links again with the pin.
+/// the pin saved, labelled `label`. A connect address that no HTTP proxy
+/// carries gets the tries [`in_turn`] makes, one after another, so a node
+/// that pairs once, as `caudra link pair` does with a store of its own,
+/// still gives each transport a whole try; the address's shared cycle of
+/// tries alone is left as it was. Any other address gets one try. Over
+/// open UDP, an offline hub fails all three tries within about a round
+/// trip each. Behind silently dropped UDP, it takes the raced try's
+/// refusal grace, about 1.5 s, the whole connect deadline of the try QUIC
+/// has alone, 10 s, and a round trip for the try TCP has alone, and still
+/// answers the relay's refusal: a refusal over TCP leaves the other tries,
+/// as QUIC may need longer than the grace to open. A hub that neither
+/// transport completes a handshake with takes up to three connect
+/// deadlines. The link the handshake opened ends here: the node links
+/// again with the pin.
 pub(crate) async fn pair(
     store: &LinkStore,
     invitation: &Invitation,
     label: &str,
 ) -> Result<HubPin, LinkError> {
-    let frames = WebSocketTransport
-        .dial_address(invitation.dial_address(), invitation.kind())
-        .await?;
-    let session = Session::pair(frames, &store.identity, invitation, store, now_ms()).await?;
-    let id = session.peer_identity().fingerprint().to_string();
-    drop(session);
+    let address = HubAddress {
+        url: invitation.dial_address().to_string(),
+        kind: invitation.kind().clone(),
+    };
+    let pairing = |frames| Session::pair(frames, &store.identity, invitation, store, now_ms());
+    let races = quic::races(invitation.dial_address(), invitation.kind());
+    let linked = in_turn(races, |cycle| linked(store, &address, cycle, &pairing)).await?;
+    let id = linked.session.peer_identity().fingerprint().to_string();
+    linked.session.close().await;
+    if let Some(endpoint) = linked.endpoint {
+        quic::wind_down(endpoint).await;
+    }
     let mut pin = store
         .load_pin(&id)
         .await?
@@ -254,9 +305,19 @@ pub(crate) struct Dialer {
     pub stop: CancellationToken,
 }
 
+/// A link a handshake proved, what carries it if to a connect address, and
+/// the endpoint of the QUIC connection that carries it.
+struct Linked<S = Session> {
+    session: S,
+    transport: Option<LinkTransport>,
+    endpoint: Option<Endpoint>,
+}
+
 /// One try at linking, and what it came to.
 pub(super) enum Tried {
-    Linked(Box<Session>),
+    /// Linked, over a network transport unless through this machine's
+    /// socket.
+    Linked(Box<Session>, Option<LinkTransport>),
     /// The hub's pin went, no longer allows a link, or the hub said it
     /// revoked the node.
     Ended(HubEnd),
@@ -291,8 +352,8 @@ impl Dialer {
             };
             match tried {
                 Tried::Ended(end) => return Ok(end),
-                Tried::Linked(session) => {
-                    self.activity.phase(&hub, LinkPhase::Connected);
+                Tried::Linked(session, transport) => {
+                    self.activity.connected(&hub, transport);
                     backoff = Backoff::default();
                     told = None;
                     epoch += 1;
@@ -550,7 +611,14 @@ pub(super) async fn dial(store: &Arc<LinkStore>, hub: &Hub) -> Result<Tried, Lin
                 Ok(frames) => Session::local(frames, &store.identity, true).await,
                 Err(error) => return unreachable(error),
             };
-            handshaken(session, hub)
+            handshaken(
+                session.map(|session| Linked {
+                    session,
+                    transport: None,
+                    endpoint: None,
+                }),
+                hub,
+            )
         }
     }
 }
@@ -569,22 +637,10 @@ pub(super) async fn dial_paired(store: &Arc<LinkStore>, id: &str) -> Result<Trie
     }
     let mut result = Err(LinkError::Closed(CloseCode::LinkLost));
     for address in dial_order(&pin) {
-        let connect = async {
-            let url = Url::parse(&address.url).map_err(|_| LinkError::Invitation)?;
-            WebSocketTransport.dial_address(&url, &address.kind).await
-        };
-        let deadline = if address.kind == AddressKind::Connect {
-            HANDSHAKE_DEADLINE
-        } else {
-            DIRECT_CONNECT_TIMEOUT
-        };
-        let dialed = time::timeout(deadline, connect)
-            .await
-            .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)));
-        result = match dialed {
-            Ok(frames) => Session::reconnect(frames, &store.identity, &**store, id, now_ms()).await,
-            Err(error) => Err(error),
-        };
+        result = linked(store, &address, Cycle::Shared, |frames| {
+            Session::reconnect(frames, &store.identity, &**store, id, now_ms())
+        })
+        .await;
         match &result {
             Ok(_) => {
                 let mut current = match store.load_pin(id).await {
@@ -601,12 +657,7 @@ pub(super) async fn dial_paired(store: &Arc<LinkStore>, id: &str) -> Result<Trie
                 }
                 break;
             }
-            Err(error)
-                if error.is_storage_refusal()
-                    || matches!(error, LinkError::Closed(CloseCode::Revoked)) =>
-            {
-                break;
-            }
+            Err(error) if ends_the_dial(error) => break,
             Err(_) => {}
         }
     }
@@ -622,10 +673,182 @@ pub(super) async fn dial_paired(store: &Arc<LinkStore>, id: &str) -> Result<Trie
     }
 }
 
+/// Whether `error` ends a dial rather than leaving the next address or
+/// transport to try: the node's own storage refused, or the hub said it
+/// revoked the node.
+fn ends_the_dial(error: &LinkError) -> bool {
+    error.is_storage_refusal() || matches!(error, LinkError::Closed(CloseCode::Revoked))
+}
+
+/// Whether `error` ends a pairing rather than leaving it another try: it
+/// ends any dial, or the invitation or the hub's proof decided it. A hub
+/// that refused an invitation it never issued, or one already used or
+/// expired, only ends the socket, which says no more than a lost link.
+fn ends_the_pairing(error: &LinkError) -> bool {
+    ends_the_dial(error)
+        || matches!(
+            error,
+            LinkError::Invitation
+                | LinkError::Authentication
+                | LinkError::Closed(CloseCode::PolicyDenied)
+        )
+}
+
+/// What ends a try in `cycle` at once, with no TCP redial after a handshake
+/// over QUIC: [`ends_the_pairing`] in a pairing's, [`ends_the_dial`] in the
+/// address's own.
+fn ends_a_try_in(cycle: Cycle) -> fn(&LinkError) -> bool {
+    match cycle {
+        Cycle::Shared => ends_the_dial,
+        Cycle::Pairing(_) => ends_the_pairing,
+    }
+}
+
+/// What `attempt` links in the [`Cycle`] of a pairing, tried one after
+/// another, never alongside, so an invitation is never redeemed twice at
+/// once: raced, then QUIC alone, then TCP alone, as [`quic::alone_after`]
+/// says, each within its own connect deadline, until one links or fails as
+/// [`ends_the_pairing`] says. An address whose transports do not `race`
+/// gets the first try only. When all fail, the most telling of their
+/// errors.
+async fn in_turn<T, F>(races: bool, mut attempt: impl FnMut(Cycle) -> F) -> Result<T, LinkError>
+where
+    F: Future<Output = Result<T, LinkError>>,
+{
+    let (mut alone, mut failed) = (None, None);
+    loop {
+        let error = match attempt(Cycle::Pairing(alone)).await {
+            Err(error) if !ends_the_pairing(&error) => error,
+            ended => return ended,
+        };
+        tracing::debug!(%error, ?alone, "a pairing try failed");
+        let error = match failed {
+            Some(earlier) => quic::telling(earlier, error),
+            None => error,
+        };
+        alone = quic::alone_after(alone);
+        if !races || alone.is_none() {
+            return Err(error);
+        }
+        failed = Some(error);
+    }
+}
+
+/// A link to `address` that `handshake` proves, and what carries it there
+/// if a connect address, within the store's connect deadline, the try
+/// taking its turn in `cycle`. A direct
+/// address has no race or second try to add up, so its dial timeout and the
+/// handshake's own deadline bound it. A handshake over QUIC that fails
+/// other than as [`ends_a_try_in`] `cycle` says runs again over TCP, never
+/// alongside, as does one that outlasts its share of the deadline. Once
+/// the one over TCP proves the link, TCP stays ahead of QUIC at the address
+/// for a spell. A handshake over QUIC in a try that dialed QUIC alone, or
+/// in which TCP failed in the race, gets all the deadline has left, and is
+/// the try's last chance.
+async fn linked<F>(
+    store: &LinkStore,
+    address: &HubAddress,
+    cycle: Cycle,
+    handshake: impl Fn(Frames) -> F,
+) -> Result<Linked, LinkError>
+where
+    F: Future<Output = Result<Session, LinkError>>,
+{
+    linked_through(
+        store,
+        address,
+        handshake,
+        ends_a_try_in(cycle),
+        |until| store.races.dial(address, cycle, until),
+        || Races::dial_tcp(address),
+    )
+    .await
+}
+
+/// [`linked`], with `ends` telling what ends the try at once, `dial`
+/// dialing the address within the deadline it gets, and `redial_tcp`
+/// dialing it over TCP once a handshake over QUIC failed.
+async fn linked_through<S, F, D, R>(
+    store: &LinkStore,
+    address: &HubAddress,
+    handshake: impl Fn(Frames) -> F,
+    ends: fn(&LinkError) -> bool,
+    dial: impl FnOnce(Instant) -> D,
+    redial_tcp: impl FnOnce() -> R,
+) -> Result<Linked<S>, LinkError>
+where
+    F: Future<Output = Result<S, LinkError>>,
+    D: Future<Output = Result<Raced<Dialed>, LinkError>>,
+    R: Future<Output = Result<Frames, LinkError>>,
+{
+    let connect = address.kind == AddressKind::Connect;
+    let until = Instant::now() + store.connect_deadline;
+    let linking = async {
+        let dialing = dial(until);
+        let Raced { dialed, quic_whole } = if connect {
+            dialing.await?
+        } else {
+            time::timeout(DIRECT_CONNECT_TIMEOUT, dialing)
+                .await
+                .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)))?
+        };
+        if dialed.transport != Some(LinkTransport::Quic) {
+            let session = handshake(dialed.frames).await?;
+            if let Some(transport) = dialed.transport {
+                store.races.remember(&address.url, transport);
+            }
+            return Ok(Linked {
+                session,
+                transport: dialed.transport,
+                endpoint: dialed.endpoint,
+            });
+        }
+        let remaining = until.saturating_duration_since(Instant::now());
+        let share = if quic_whole {
+            remaining
+        } else {
+            remaining / QUIC_HANDSHAKE_SHARE
+        };
+        let over_quic = time::timeout(share, handshake(dialed.frames))
+            .await
+            .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)));
+        let failed = match over_quic {
+            Err(error) if !quic_whole && !ends(&error) => error,
+            over_quic => {
+                let session = over_quic?;
+                store.races.remember(&address.url, LinkTransport::Quic);
+                return Ok(Linked {
+                    session,
+                    transport: dialed.transport,
+                    endpoint: dialed.endpoint,
+                });
+            }
+        };
+        tracing::debug!(url = address.url, error = %failed, "a handshake over QUIC failed, dialing over TCP");
+        drop(dialed.endpoint);
+        let over_tcp = async { handshake(redial_tcp().await?).await };
+        let session = over_tcp
+            .await
+            .map_err(|over_tcp| quic::telling(failed, over_tcp))?;
+        store.races.fell_back_to_tcp(&address.url);
+        Ok(Linked {
+            session,
+            transport: Some(LinkTransport::Tcp),
+            endpoint: None,
+        })
+    };
+    if !connect {
+        return linking.await;
+    }
+    time::timeout_at(until, linking)
+        .await
+        .unwrap_or(Err(LinkError::Closed(CloseCode::LinkLost)))
+}
+
 /// What a handshake with `hub` came to.
-fn handshaken(session: Result<Session, LinkError>, hub: &Hub) -> Result<Tried, LinkError> {
-    match session {
-        Ok(session) => Ok(Tried::Linked(Box::new(session))),
+fn handshaken(linked: Result<Linked, LinkError>, hub: &Hub) -> Result<Tried, LinkError> {
+    match linked {
+        Ok(linked) => Ok(Tried::Linked(Box::new(linked.session), linked.transport)),
         Err(error) if error.is_storage_refusal() => Err(error),
         Err(error) => {
             tracing::debug!(%hub, %error, "a hub dropped the handshake");
@@ -775,11 +998,56 @@ pub(crate) mod socket {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backoff, FIRST_RETRY, LAST_RETRY, dial_order};
-    use caudra_link::{AddressKind, HubAddress, HubPin, NodeIdentity, TrustState};
+    use std::cell::RefCell;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::{
+        Backoff, FIRST_RETRY, LAST_RETRY, LinkStore, dial_order, ends_a_try_in, ends_the_dial,
+        in_turn, linked_through,
+    };
+    use crate::link::quic::{Cycle, Dialed, Lead, LinkTransport, QuicHandshake, Raced};
+    use crate::test_server::private_dir;
+    use caudra_link::transport::{Frames, memory_pair};
+    use caudra_link::{
+        AddressKind, CloseCode, HubAddress, HubPin, LinkError, NodeIdentity, TrustState,
+    };
+    use futures_util::future::{self, BoxFuture};
+    use futures_util::{FutureExt, SinkExt, StreamExt};
+    use hyper::body::Bytes;
+    use quinn::Endpoint;
     use test_case::test_case;
+    use tokio::time;
 
     const TRIES: usize = 12;
+    const CONNECT_DEADLINE: Duration = Duration::from_secs(5);
+    /// When in a try of [`CONNECT_DEADLINE`] QUIC opens: past what half the
+    /// whole deadline would leave a handshake over it.
+    const LATE_OPENING: Duration = Duration::from_secs(3);
+    /// How long a handshake that proves a link takes: short of the half of
+    /// what [`LATE_OPENING`] left that a stalled handshake over QUIC leaves.
+    const PROVING: Duration = Duration::from_millis(900);
+    /// How long a slow dial over TCP takes: with [`PROVING`], past half of
+    /// [`CONNECT_DEADLINE`] and within all of it.
+    const DIALING_TCP: Duration = Duration::from_secs(2);
+    /// When in a try QUIC opens, once TCP joined the race.
+    const OPENING_QUIC: Duration = Duration::from_secs(1);
+    /// How long a slow handshake over QUIC that proves a link takes: past
+    /// half of what [`OPENING_QUIC`] left of [`CONNECT_DEADLINE`], within
+    /// all of it.
+    const PROVING_SLOWLY: Duration = Duration::from_secs(3);
+    /// How long a quick dial over TCP takes once it joined the race: it
+    /// opens before [`OPENING_QUIC_SECOND`].
+    const OPENING_TCP_FIRST: Duration = Duration::from_millis(50);
+    const OPENING_QUIC_SECOND: Duration = Duration::from_millis(500);
+    /// When QUIC opens: past the grace a refusal of TCP leaves a QUIC dial
+    /// short of its QUIC handshake.
+    const OPENING_QUIC_PAST_GRACE: Duration = Duration::from_secs(2);
+    const UNAVAILABLE: u16 = 503;
+    const OVER_TCP: &[u8] = b"tcp";
+    const OVER_QUIC: &[u8] = b"quic";
     const DIRECT: &str = "ws://192.168.1.2/api/link";
     const TAILNET: &str = "ws://100.64.0.1/api/link";
     const CONNECT: &str = "wss://hub.example/api/link";
@@ -840,6 +1108,448 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected
         );
+    }
+
+    #[derive(Clone, Copy)]
+    enum Handshake {
+        Stalls,
+        Fails,
+        Proves,
+        ProvesSlowly,
+    }
+
+    fn handshake(outcome: Handshake) -> BoxFuture<'static, Result<(), LinkError>> {
+        match outcome {
+            Handshake::Stalls => future::pending().boxed(),
+            Handshake::Fails => future::ready(Err(LinkError::Authentication)).boxed(),
+            Handshake::Proves => time::sleep(PROVING).map(Ok).boxed(),
+            Handshake::ProvesSlowly => time::sleep(PROVING_SLOWLY).map(Ok).boxed(),
+        }
+    }
+
+    /// How a dial over one transport goes.
+    #[derive(Clone, Copy)]
+    enum Dial {
+        /// Opens after the time it holds, into a handshake that goes as the
+        /// [`Handshake`] says.
+        Opens(Duration, Handshake),
+        /// Fails at once.
+        Down,
+        /// Is refused at once, as by a hub path that answers 503.
+        Refused,
+        /// Never opens, as with its packets silently dropped.
+        Stalls,
+    }
+
+    impl Dial {
+        fn handshake(self) -> Handshake {
+            match self {
+                Self::Opens(_, handshake) => handshake,
+                Self::Down | Self::Refused | Self::Stalls => Handshake::Stalls,
+            }
+        }
+    }
+
+    /// How a connect address answers each try, and what reached it.
+    struct Answering {
+        tcp: Dial,
+        quic: Dial,
+        tcp_dials: AtomicUsize,
+        quic_dials: AtomicUsize,
+        /// Handshakes that proved a link: pairings the hub finished.
+        proofs: AtomicUsize,
+    }
+
+    impl Answering {
+        fn new(tcp: Dial, quic: Dial) -> Self {
+            Self {
+                tcp,
+                quic,
+                tcp_dials: AtomicUsize::new(0),
+                quic_dials: AtomicUsize::new(0),
+                proofs: AtomicUsize::new(0),
+            }
+        }
+
+        /// How many dials over TCP and over QUIC started.
+        fn dials(&self) -> (usize, usize) {
+            (
+                self.tcp_dials.load(Ordering::SeqCst),
+                self.quic_dials.load(Ordering::SeqCst),
+            )
+        }
+
+        async fn dial_tcp(&self) -> Result<Dialed, LinkError> {
+            dialed(self.tcp, LinkTransport::Tcp, &self.tcp_dials).await
+        }
+
+        async fn dial_quic(&self) -> Result<Dialed, LinkError> {
+            dialed(self.quic, LinkTransport::Quic, &self.quic_dials).await
+        }
+    }
+
+    /// What a dial over `transport` that goes as `dial` says opens, counted
+    /// in `dials`, as frames [`tagged`] with the transport.
+    async fn dialed(
+        dial: Dial,
+        transport: LinkTransport,
+        dials: &AtomicUsize,
+    ) -> Result<Dialed, LinkError> {
+        dials.fetch_add(1, Ordering::SeqCst);
+        match dial {
+            Dial::Opens(after, _) => time::sleep(after).await,
+            Dial::Down => return Err(LinkError::Closed(CloseCode::LinkLost)),
+            Dial::Refused => {
+                return Err(LinkError::Refused {
+                    status: UNAVAILABLE,
+                    said: String::new(),
+                });
+            }
+            Dial::Stalls => future::pending::<()>().await,
+        }
+        let tag = match transport {
+            LinkTransport::Tcp => OVER_TCP,
+            LinkTransport::Quic => OVER_QUIC,
+        };
+        Ok(Dialed {
+            frames: tagged(tag).await,
+            transport: Some(transport),
+            endpoint: None,
+        })
+    }
+
+    fn connecting(state: &Path) -> (LinkStore, HubAddress) {
+        let store = LinkStore::open(state)
+            .unwrap()
+            .with_connect_deadline(CONNECT_DEADLINE);
+        let address = HubAddress {
+            url: CONNECT.into(),
+            kind: AddressKind::Connect,
+        };
+        (store, address)
+    }
+
+    /// QUIC opens late in a try, and its handshake gets half of what the
+    /// deadline has left, so a handshake over TCP after it stalls or fails
+    /// still links in the same try. Only a link over TCP keeps TCP ahead
+    /// of QUIC, and drops the endpoint of the QUIC connection that failed.
+    #[test_case(Handshake::Stalls, Handshake::Proves, true, Some(Lead::TcpAhead) ; "quic_stalls_tcp_links")]
+    #[test_case(Handshake::Fails, Handshake::Proves, true, Some(Lead::TcpAhead) ; "quic_fails_tcp_links")]
+    #[test_case(Handshake::Stalls, Handshake::Fails, false, None ; "both_stall_or_fail")]
+    #[test_case(Handshake::Fails, Handshake::Fails, false, None ; "both_fail")]
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_over_quic_that_opened_late_leaves_tcp_its_share_of_the_try(
+        over_quic: Handshake,
+        over_tcp: Handshake,
+        links: bool,
+        lead: Option<Lead>,
+    ) {
+        let state = private_dir();
+        let (store, address) = connecting(state.path());
+        let endpoint = Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let handshakes = AtomicUsize::new(0);
+
+        let linked = linked_through(
+            &store,
+            &address,
+            |_| match handshakes.fetch_add(1, Ordering::SeqCst) {
+                0 => handshake(over_quic),
+                _ => handshake(over_tcp),
+            },
+            ends_the_dial,
+            |_| async {
+                time::sleep(LATE_OPENING).await;
+                Ok(Raced {
+                    dialed: Dialed {
+                        frames: memory_pair().0,
+                        transport: Some(LinkTransport::Quic),
+                        endpoint: Some(endpoint),
+                    },
+                    quic_whole: false,
+                })
+            },
+            || future::ready(Ok(memory_pair().0)),
+        )
+        .await;
+
+        let carried = linked.map(|linked| (linked.transport, linked.endpoint.is_some()));
+        assert_eq!(
+            carried.ok(),
+            links.then_some((Some(LinkTransport::Tcp), false))
+        );
+        assert_eq!(store.races().lead(CONNECT), lead);
+    }
+
+    /// A handshake over QUIC with the whole try is the try's last chance:
+    /// one that fails ends the try with its error, and never dials TCP.
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_over_quic_with_the_whole_try_never_falls_back_to_tcp() {
+        let state = private_dir();
+        let (store, address) = connecting(state.path());
+        let redials = AtomicUsize::new(0);
+
+        let linked = linked_through(
+            &store,
+            &address,
+            |_| handshake(Handshake::Fails),
+            ends_the_dial,
+            |_| {
+                future::ready(Ok(Raced {
+                    dialed: Dialed {
+                        frames: memory_pair().0,
+                        transport: Some(LinkTransport::Quic),
+                        endpoint: None,
+                    },
+                    quic_whole: true,
+                }))
+            },
+            || {
+                redials.fetch_add(1, Ordering::SeqCst);
+                future::ready(Ok(memory_pair().0))
+            },
+        )
+        .await;
+
+        assert!(matches!(linked.err(), Some(LinkError::Authentication)));
+        assert_eq!(redials.load(Ordering::SeqCst), 0);
+    }
+
+    /// Frames whose first record is `tag`.
+    async fn tagged(tag: &'static [u8]) -> Frames {
+        let (frames, mut peer) = memory_pair();
+        peer.send(Bytes::from_static(tag)).await.unwrap();
+        frames
+    }
+
+    /// A handshake that goes as `over_tcp` says over frames [`tagged`]
+    /// [`OVER_TCP`], and as `over_quic` says over any other.
+    async fn proving(
+        mut frames: Frames,
+        over_tcp: Handshake,
+        over_quic: Handshake,
+    ) -> Result<(), LinkError> {
+        match frames.next().await {
+            Some(Ok(tag)) if tag == OVER_TCP => handshake(over_tcp).await,
+            _ => handshake(over_quic).await,
+        }
+    }
+
+    /// One try at `address` in `cycle`, which `hub` answers: what carried
+    /// the link, if one was proven.
+    async fn tried(
+        store: &LinkStore,
+        address: &HubAddress,
+        cycle: Cycle,
+        hub: &Answering,
+    ) -> Result<Option<LinkTransport>, LinkError> {
+        let linked = linked_through(
+            store,
+            address,
+            |frames| async move {
+                let proved = proving(frames, hub.tcp.handshake(), hub.quic.handshake()).await;
+                if proved.is_ok() {
+                    hub.proofs.fetch_add(1, Ordering::SeqCst);
+                }
+                proved
+            },
+            ends_a_try_in(cycle),
+            |until| {
+                store.races().race_for(
+                    CONNECT,
+                    cycle,
+                    hub.dial_tcp(),
+                    hub.dial_quic(),
+                    QuicHandshake::default(),
+                    until,
+                )
+            },
+            || async { Ok(hub.dial_tcp().await?.frames) },
+        )
+        .await?;
+        Ok(linked.transport)
+    }
+
+    /// [`tried`], noting in `tries` how many dials over TCP and over QUIC
+    /// the try started.
+    async fn counted(
+        store: &LinkStore,
+        address: &HubAddress,
+        cycle: Cycle,
+        hub: &Answering,
+        tries: &RefCell<Vec<(usize, usize)>>,
+    ) -> Result<Option<LinkTransport>, LinkError> {
+        let before = hub.dials();
+        let linked = tried(store, address, cycle, hub).await;
+        let after = hub.dials();
+        tries
+            .borrow_mut()
+            .push((after.0 - before.0, after.1 - before.1));
+        linked
+    }
+
+    /// A raced try that proves no link leaves the next try to QUIC alone
+    /// and the one after to TCP alone, each with the whole deadline, so a
+    /// transport that would link does within three tries, whatever the
+    /// other stalls, refuses or takes. TCP that failed in the race leaves
+    /// the handshake over QUIC the whole first try. A link ends the tries
+    /// alone.
+    #[test_case(Dial::Opens(DIALING_TCP, Handshake::Proves), Dial::Opens(Duration::ZERO, Handshake::Stalls), &[None, None, Some(LinkTransport::Tcp)] ; "slow_tcp_and_stalled_quic")]
+    #[test_case(Dial::Opens(OPENING_TCP_FIRST, Handshake::Stalls), Dial::Opens(OPENING_QUIC_SECOND, Handshake::Proves), &[None, Some(LinkTransport::Quic)] ; "tcp_opens_first_then_stalls")]
+    #[test_case(Dial::Refused, Dial::Opens(OPENING_QUIC_PAST_GRACE, Handshake::Proves), &[None, Some(LinkTransport::Quic)] ; "tcp_refused_quic_opens_past_the_grace")]
+    #[test_case(Dial::Stalls, Dial::Opens(OPENING_QUIC, Handshake::ProvesSlowly), &[None, Some(LinkTransport::Quic)] ; "slow_quic_and_stalled_tcp")]
+    #[test_case(Dial::Down, Dial::Opens(OPENING_QUIC, Handshake::ProvesSlowly), &[Some(LinkTransport::Quic)] ; "slow_quic_and_tcp_down")]
+    #[tokio::test(start_paused = true)]
+    async fn each_transport_gets_a_whole_try_within_three(
+        tcp: Dial,
+        quic: Dial,
+        carried: &[Option<LinkTransport>],
+    ) {
+        let state = private_dir();
+        let (store, address) = connecting(state.path());
+        let hub = Answering::new(tcp, quic);
+        let mut tries = Vec::new();
+
+        for _ in carried {
+            let linked = tried(&store, &address, Cycle::Shared, &hub).await;
+            tries.push(linked.ok().flatten());
+        }
+
+        let proven = carried
+            .last()
+            .copied()
+            .flatten()
+            .map(|transport| match transport {
+                LinkTransport::Quic => Lead::Quic,
+                LinkTransport::Tcp => Lead::Tcp,
+            });
+        assert_eq!(tries, carried);
+        assert_eq!(store.races().lead(CONNECT), proven);
+    }
+
+    /// A node that pairs once with a store of its own, as `caudra link
+    /// pair` does, gives each transport a whole try in that one pairing: a
+    /// handshake over QUIC that stalls leaves a slow TCP too little in the
+    /// raced try, and QUIC's try alone, but the pairing links over TCP in
+    /// the try TCP has alone, which the hub finishes once.
+    #[tokio::test(start_paused = true)]
+    async fn one_pairing_links_over_slow_tcp_past_a_stalled_quic() {
+        let state = private_dir();
+        let (store, address) = connecting(state.path());
+        let hub = Answering::new(
+            Dial::Opens(DIALING_TCP, Handshake::Proves),
+            Dial::Opens(Duration::ZERO, Handshake::Stalls),
+        );
+
+        let paired = in_turn(true, |cycle| tried(&store, &address, cycle, &hub)).await;
+
+        assert_eq!(paired.ok(), Some(Some(LinkTransport::Tcp)));
+        assert_eq!(hub.proofs.load(Ordering::SeqCst), 1);
+        assert_eq!(store.races().lead(CONNECT), Some(Lead::Tcp));
+    }
+
+    /// A pairing that links nothing neither reads nor advances the shared
+    /// cycle of tries alone: the pairing races and then gives QUIC and TCP
+    /// each a try alone, and the reconnect and the pairing after it go on
+    /// from where the shared cycle was.
+    #[test_case(false, &[(1, 1), (0, 1), (1, 0), (1, 1), (1, 1), (0, 1), (1, 0)], None ; "fresh")]
+    #[test_case(true, &[(1, 1), (1, 1), (0, 1), (1, 0), (0, 1), (1, 1), (0, 1), (1, 0)], Some(Lead::Alone(LinkTransport::Quic)) ; "after_a_failed_reconnect")]
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_pairing_leaves_the_shared_cycle_as_it_was(
+        reconnect_failed_first: bool,
+        dials: &[(usize, usize)],
+        lead: Option<Lead>,
+    ) {
+        let state = private_dir();
+        let (store, address) = connecting(state.path());
+        let hub = Answering::new(Dial::Refused, Dial::Down);
+        let tries = RefCell::new(Vec::new());
+        if reconnect_failed_first {
+            let _ = counted(&store, &address, Cycle::Shared, &hub, &tries).await;
+        }
+
+        let paired = in_turn(true, |cycle| counted(&store, &address, cycle, &hub, &tries)).await;
+        let after_pairing = store.races().lead(CONNECT);
+        let reconnected = counted(&store, &address, Cycle::Shared, &hub, &tries).await;
+        let paired_again =
+            in_turn(true, |cycle| counted(&store, &address, cycle, &hub, &tries)).await;
+
+        assert!(paired.is_err() && reconnected.is_err() && paired_again.is_err());
+        assert_eq!(after_pairing, lead);
+        assert_eq!(tries.into_inner(), dials);
+    }
+
+    /// A pairing the hub's proof turns down ends with that try, over
+    /// whichever transport opened first: no TCP dials again after a
+    /// handshake over QUIC, and no other transport gets a try alone.
+    #[test_case(Dial::Opens(OPENING_TCP_FIRST, Handshake::Fails), Dial::Opens(OPENING_QUIC_SECOND, Handshake::Stalls), (1, 1) ; "over_tcp")]
+    #[test_case(Dial::Opens(DIALING_TCP, Handshake::Proves), Dial::Opens(Duration::ZERO, Handshake::Fails), (0, 1) ; "over_quic")]
+    #[tokio::test(start_paused = true)]
+    async fn a_pairing_turned_down_ends_after_one_try(
+        tcp: Dial,
+        quic: Dial,
+        dials: (usize, usize),
+    ) {
+        let state = private_dir();
+        let (store, address) = connecting(state.path());
+        let hub = Answering::new(tcp, quic);
+        let tries = RefCell::new(Vec::new());
+
+        let paired = in_turn(true, |cycle| counted(&store, &address, cycle, &hub, &tries)).await;
+
+        assert!(
+            matches!(paired, Err(LinkError::Authentication)),
+            "{paired:?}"
+        );
+        assert_eq!(tries.into_inner(), [dials]);
+    }
+
+    /// A pairing over an address whose transports do not race, as one an
+    /// HTTP proxy carries, makes one try.
+    #[tokio::test(start_paused = true)]
+    async fn a_pairing_that_does_not_race_makes_one_try() {
+        let state = private_dir();
+        let (store, address) = connecting(state.path());
+        let hub = Answering::new(Dial::Refused, Dial::Down);
+        let tries = RefCell::new(Vec::new());
+
+        let paired = in_turn(false, |cycle| {
+            counted(&store, &address, cycle, &hub, &tries)
+        })
+        .await;
+
+        assert!(
+            matches!(paired, Err(LinkError::Refused { .. })),
+            "{paired:?}"
+        );
+        assert_eq!(tries.into_inner(), [(1, 1)]);
+    }
+
+    /// A pairing with an offline hub fails its three tries at once, with
+    /// the hub path's refusal even when the last try only lost its link.
+    #[test_case(Dial::Refused ; "both_refuse")]
+    #[test_case(Dial::Down ; "tcp_down")]
+    #[tokio::test(start_paused = true)]
+    async fn a_pairing_with_an_offline_hub_ends_in_three_quick_tries_with_the_refusal(tcp: Dial) {
+        let state = private_dir();
+        let (store, address) = connecting(state.path());
+        let hub = Answering::new(tcp, Dial::Refused);
+        let tries = RefCell::new(Vec::new());
+        let started = time::Instant::now();
+
+        let paired = in_turn(true, |cycle| counted(&store, &address, cycle, &hub, &tries)).await;
+
+        assert!(
+            matches!(
+                paired,
+                Err(LinkError::Refused {
+                    status: UNAVAILABLE,
+                    ..
+                })
+            ),
+            "{paired:?}"
+        );
+        assert_eq!(tries.into_inner(), [(1, 1), (0, 1), (1, 0)]);
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[test]

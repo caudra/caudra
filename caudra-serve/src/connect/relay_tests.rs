@@ -47,7 +47,7 @@ use super::limits::PER_NETWORK;
 use super::store::{CONNECT_DIRECTORY, LABEL_FILE, private_state};
 use super::{
     CONNECT_PATH, CONNECT_ROTATE_PATH, Connect, ConnectState, ConnectStatus, HTTPS_SCHEME,
-    RelayNetwork,
+    Http3State, RelayNetwork,
 };
 use crate::Access;
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
@@ -81,6 +81,7 @@ const NONCE_FIELD: &str = "nonce";
 const CHALLENGE_NONCE: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
 const NEVER_ONLINE: &str = "connect never came online";
 const NEVER_CERTIFIED: &str = "connect never got its certificate";
+const NEVER_HTTP3: &str = "connect never served HTTP/3";
 const H2: &[u8] = b"h2";
 const HTTP_1_1: &[u8] = b"http/1.1";
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -307,6 +308,14 @@ impl LocalRelay {
     pub(crate) fn online(&self, hub: &TestServer) -> String {
         let status = self.until(hub, NEVER_ONLINE, |status| {
             status.state == ConnectState::Online
+        });
+        status.host.unwrap()
+    }
+
+    /// [`Self::online`], once the server also takes QUIC.
+    pub(crate) fn online_over_http3(&self, hub: &TestServer) -> String {
+        let status = self.until(hub, NEVER_HTTP3, |status| {
+            status.state == ConnectState::Online && status.http3 == Some(Http3State::On)
         });
         status.host.unwrap()
     }

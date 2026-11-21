@@ -55,7 +55,7 @@ const NEVER_FOLLOWED: &str = "the node never linked through the rotated address"
 
 type Linking = JoinHandle<Result<HubEnd, LinkError>>;
 
-fn node_runtime() -> Runtime {
+pub(super) fn node_runtime() -> Runtime {
     Builder::new_multi_thread()
         .worker_threads(NODE_THREADS)
         .enable_all()
@@ -64,7 +64,7 @@ fn node_runtime() -> Runtime {
 }
 
 /// What a fresh invitation offers, the connect link among them.
-fn invitations(rig: &Rig) -> Vec<Invitation> {
+pub(super) fn invitations(rig: &Rig) -> Vec<Invitation> {
     let reply = rig.send(Method::POST, INVITATIONS_PATH, None);
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     let invitation: Value = serde_json::from_str(&reply.body).unwrap();
@@ -74,6 +74,14 @@ fn invitations(rig: &Rig) -> Vec<Invitation> {
         .iter()
         .map(|url| Invitation::parse(url.as_str().unwrap()).unwrap())
         .collect()
+}
+
+/// The connect link a fresh invitation offers.
+pub(super) fn connect_invitation(rig: &Rig) -> Invitation {
+    invitations(rig)
+        .into_iter()
+        .find(|invitation| *invitation.kind() == AddressKind::Connect)
+        .expect(NO_CONNECT_INVITATION)
 }
 
 fn connect_link(host: &str) -> String {
@@ -126,10 +134,7 @@ fn a_node_pairs_through_the_relay_before_the_hub_is_certified() {
     let rig = Rig::around(TestServer::start_with_access(relay.access()));
     let host = relay.online(&rig.hub);
     resolve(&host, relay.addr());
-    let invitation = invitations(&rig)
-        .into_iter()
-        .find(|invitation| *invitation.kind() == AddressKind::Connect)
-        .expect(NO_CONNECT_INVITATION);
+    let invitation = connect_invitation(&rig);
     let (node, state, stop) = (node_runtime(), private_dir(), CancellationToken::new());
 
     let (pin, dialer, linking) = pair_and_link(&node, state.path(), &invitation, &stop);
@@ -195,10 +200,7 @@ fn a_node_paired_through_the_relay_follows_a_rotated_address() {
     let rig = Rig::around(TestServer::start_with_access(relay.access()));
     let old = relay.online(&rig.hub);
     resolve(&old, relay.addr());
-    let invitation = invitations(&rig)
-        .into_iter()
-        .find(|invitation| *invitation.kind() == AddressKind::Connect)
-        .expect(NO_CONNECT_INVITATION);
+    let invitation = connect_invitation(&rig);
     let (node, state, stop) = (node_runtime(), private_dir(), CancellationToken::new());
     let (pin, dialer, linking) = pair_and_link(&node, state.path(), &invitation, &stop);
     let id = node_id(dialer.store.identity().public());

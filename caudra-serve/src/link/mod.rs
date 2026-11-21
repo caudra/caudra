@@ -17,6 +17,7 @@ mod mail;
 mod mail_client;
 mod moves;
 mod policy;
+mod quic;
 mod registry;
 mod relay;
 mod routing;
@@ -100,6 +101,7 @@ pub(crate) use policy::PAUSED;
 pub(crate) use policy::POLICY_CHANGED;
 pub(crate) use policy::{ChannelPolicy, PolicyAdmission, spawn_blocking};
 pub use policy::{LiveNodePolicy, PolicySnapshot};
+pub use quic::LinkTransport;
 use registry::{DEFAULT_SCOPES, NodeRecord, NodeRegistry, node_id};
 pub(crate) use routing::{RoutingRefusal, Selection};
 

@@ -16,7 +16,8 @@ pub use caudra_terminal_host::todos;
 pub use channel::Channel;
 pub use error::{CloseCode, LinkError, Result};
 pub use handshake::{
-    Acceptor, HANDSHAKE_DEADLINE, HubAuthenticator, MAX_HANDSHAKES, MAX_LINKS, Mode, Session,
+    Acceptor, CLOSE_DEADLINE, HANDSHAKE_DEADLINE, HubAuthenticator, MAX_HANDSHAKES, MAX_LINKS,
+    Mode, Session,
 };
 pub use identity::{NodeIdentity, PublicIdentity, PublicKey};
 pub use invitation::Invitation;

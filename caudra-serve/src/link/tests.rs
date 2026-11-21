@@ -1082,16 +1082,26 @@ fn paired_node_terminal_streams_over_its_ticketed_socket() {
 /// it within [`WAIT`].
 #[cfg(unix)]
 async fn echoes<S: AsyncRead + AsyncWrite + Unpin>(socket: &mut WebSocketStream<S>) -> bool {
-    let typed = format!("{TYPED}{ENTER}").into_bytes();
     let hello = terminal_hello(PAGE_ID, FIRST_INPUT, 0, RAW_MODE);
     socket.send(Message::binary(hello)).await.unwrap();
+    echoed(socket, TYPED).await
+}
+
+/// Types `text` into a terminal's socket that said its hello, and answers
+/// whether the terminal echoed it within [`WAIT`].
+#[cfg(unix)]
+async fn echoed<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    text: &str,
+) -> bool {
+    let typed = format!("{text}{ENTER}").into_bytes();
     socket
         .send(Message::binary([&[OUTPUT_TAG], &typed[..]].concat()))
         .await
         .unwrap();
     let mut output = Vec::new();
     time::timeout(WAIT, async {
-        while !String::from_utf8_lossy(&output).contains(TYPED) {
+        while !String::from_utf8_lossy(&output).contains(text) {
             match socket.next().await {
                 Some(Ok(Message::Binary(frame))) if frame[0] == OUTPUT_TAG => {
                     output.extend_from_slice(&frame[1..]);
@@ -2020,6 +2030,7 @@ mod mail_link;
 #[cfg(unix)]
 mod moves;
 mod native;
+mod quic;
 mod relay;
 mod stalled_disk;
 

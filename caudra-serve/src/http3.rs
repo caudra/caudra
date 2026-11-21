@@ -4,6 +4,7 @@
 //! trailers streamed. A connection drains as an HTTP/2 one does, with
 //! GOAWAY once its lifetime ends or a stop comes.
 
+mod acked;
 mod frames;
 #[cfg(test)]
 mod serve_tests;
@@ -42,6 +43,7 @@ use tokio::task::JoinSet;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) use self::frames::ClientConnection;
 use self::frames::{Bounded, BoundedConnection};
 use self::sockets::{Sessions, request_socket};
 use crate::lifetime::Lifetime;
@@ -64,7 +66,7 @@ const WEBTRANSPORT_SESSIONS: u64 = 1;
 /// This server reads none, so it holds one packet of them.
 const DATAGRAM_BUFFER: usize = MAX_INNER_PACKET;
 /// H3_NO_ERROR, which closes a connection that wound down (RFC 9114 section 8.1).
-const H3_NO_ERROR: VarInt = VarInt::from_u32(0x100);
+pub(crate) const H3_NO_ERROR: VarInt = VarInt::from_u32(0x100);
 /// The packets a connection starts with: the smallest UDP payload QUIC
 /// allows a path (RFC 9000 section 14), which path MTU discovery grows up
 /// to [`MAX_INNER_PACKET`].
@@ -132,19 +134,37 @@ enum BodyError {
 /// stream and on the connection, and an idle timeout that finds a peer that
 /// is gone, within what the relay keeps its flow for.
 pub(crate) fn transport() -> TransportConfig {
+    let mut config = bounded_transport();
+    config
+        .max_concurrent_bidi_streams(VarInt::from_u32(MAX_H2_STREAMS))
+        .datagram_receive_buffer_size(Some(DATAGRAM_BUFFER));
+    config
+}
+
+/// The transport of a client's HTTP/3 connection to a hub, bounded as the
+/// hub's are. The hub may open no bidirectional stream (RFC 9114 section
+/// 6.1), and the client takes no datagrams.
+pub(crate) fn client_transport() -> TransportConfig {
+    let mut config = bounded_transport();
+    config
+        .max_concurrent_bidi_streams(VarInt::from_u32(0))
+        .datagram_receive_buffer_size(None);
+    config
+}
+
+/// What both ends of an HTTP/3 connection to a hub bound alike.
+fn bounded_transport() -> TransportConfig {
     let mut config = TransportConfig::default();
     let mut discovery = MtuDiscoveryConfig::default();
     discovery.upper_bound(LARGEST_PACKET);
     config
-        .max_concurrent_bidi_streams(VarInt::from_u32(MAX_H2_STREAMS))
         .max_concurrent_uni_streams(VarInt::from_u32(PEER_UNI_STREAMS))
         .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
         .receive_window(VarInt::from_u32(CONNECTION_WINDOW))
         .send_window(SEND_WINDOW)
         .max_idle_timeout(IdleTimeout::try_from(QUIC_IDLE_TIMEOUT).ok())
         .initial_mtu(INITIAL_MTU)
-        .mtu_discovery_config(Some(discovery))
-        .datagram_receive_buffer_size(Some(DATAGRAM_BUFFER));
+        .mtu_discovery_config(Some(discovery));
     config
 }
 

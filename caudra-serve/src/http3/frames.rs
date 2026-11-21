@@ -7,14 +7,22 @@
 //! exactly, which h3 would wait on past the frame's end, or at a stream that
 //! ends inside a frame, which h3 reads as a clean end. They also drop empty
 //! DATA frames from a request's body, which h3 reads as the body's end.
+//! A client's connection reads the server's control stream and the
+//! responses on its request streams the same way, and tells what the
+//! server's SETTINGS say of extended CONNECT once they arrive whole.
 
 use std::mem;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 
+use futures_util::future::BoxFuture;
 use h3::error::Code;
 use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf};
 use hyper::body::{Buf, Bytes};
 use thiserror::Error;
+use tokio::sync::oneshot;
+
+use super::acked::AckedBidi;
 
 /// The frame type whose payload h3 streams rather than buffers.
 const DATA_FRAME: u64 = 0x0;
@@ -31,6 +39,16 @@ const WEBTRANSPORT_STREAM_FRAME: u64 = 0x41;
 /// The one unidirectional stream that carries frames.
 const CONTROL_STREAM: u64 = 0x0;
 const LONGEST_VARINT: usize = 8;
+/// SETTINGS_ENABLE_CONNECT_PROTOCOL, and the value that enables extended
+/// CONNECT (RFC 8441 section 3, RFC 9220 section 3).
+const ENABLE_CONNECT_PROTOCOL: u64 = 0x8;
+const ENABLED: u64 = 1;
+
+/// Where a client's connection tells whether the server's SETTINGS enable
+/// extended CONNECT, taken by the stream that reads them.
+type Heard = Arc<Mutex<Option<oneshot::Sender<bool>>>>;
+type Bidi =
+    BoxFuture<'static, Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError>>;
 
 /// Why a stream's frames stop reaching h3.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -43,7 +61,7 @@ pub(super) enum FrameRefused {
         "an HTTP/3 frame of type {frame_type:#x} does not hold exactly the integers it carries"
     )]
     Malformed { frame_type: u64 },
-    #[error("a client sent an HTTP/3 PUSH_PROMISE frame")]
+    #[error("an HTTP/3 PUSH_PROMISE frame arrived unasked")]
     PushPromise,
     #[error("an HTTP/3 stream ended inside a frame")]
     Truncated,
@@ -131,6 +149,8 @@ enum State {
         left: u64,
         integer: Varint,
         read: u64,
+        /// Whether these are the control stream's SETTINGS, kept as read.
+        settings: bool,
     },
     Payload(u64),
     /// Past anything that needs checking.
@@ -201,35 +221,62 @@ struct Scan {
     request: Option<Message>,
     /// The frame header read so far, while it may be an empty DATA frame.
     held: Vec<u8>,
+    /// The identifiers and values of a control stream's first SETTINGS
+    /// frame read so far, and whether all of it was.
+    settings: Vec<u64>,
+    settings_whole: bool,
 }
 
 impl Scan {
-    fn request() -> Self {
+    fn new(state: State, request: Option<Message>) -> Self {
         Self {
-            state: State::frame(),
-            request: Some(Message::Head),
+            state,
+            request,
             held: Vec::new(),
+            settings: Vec::new(),
+            settings_whole: false,
         }
+    }
+
+    fn request() -> Self {
+        Self::new(State::frame(), Some(Message::Head))
     }
 
     fn unidirectional() -> Self {
-        Self {
-            state: State::StreamType(Varint::default()),
-            request: None,
-            held: Vec::new(),
-        }
+        Self::new(State::StreamType(Varint::default()), None)
     }
 
     fn through() -> Self {
-        Self {
-            state: State::Through,
-            request: None,
-            held: Vec::new(),
-        }
+        Self::new(State::Through, None)
     }
 
     fn in_body(&self) -> bool {
         self.request == Some(Message::Body)
+    }
+
+    /// Whether this is a control stream, the one unidirectional stream it
+    /// reads frames of, whose end ends the connection (RFC 9114 section
+    /// 6.2.1). h3 reads an error before it knows a stream's type as the
+    /// stream's end, so ending only the stream would leave the connection
+    /// without its control stream.
+    fn critical(&self) -> bool {
+        self.request.is_none() && self.state != State::Through
+    }
+
+    /// Whether a SETTINGS frame of this control stream is read now.
+    fn reads_settings(&self, frame_type: u64) -> bool {
+        frame_type == SETTINGS_FRAME && self.request.is_none() && !self.settings_whole
+    }
+
+    /// Whether the control stream's SETTINGS enable extended CONNECT, once
+    /// all of them were read.
+    fn extended_connect(&self) -> Option<bool> {
+        self.settings_whole.then(|| {
+            self.settings
+                .as_chunks::<2>()
+                .0
+                .contains(&[ENABLE_CONNECT_PROTOCOL, ENABLED])
+        })
     }
 
     /// What of `chunk` h3 may read now: all of it but a frame header still
@@ -362,17 +409,22 @@ impl Scan {
                 if length > limit {
                     return Err(FrameRefused::TooLong { length, limit });
                 }
+                let settings = self.reads_settings(frame_type);
                 self.state = match (Integers::of(frame_type), length) {
                     (Some(integers), 0) if !integers.fill(0) => {
                         return Err(FrameRefused::Malformed { frame_type });
                     }
-                    (_, 0) => State::frame(),
+                    (_, 0) => {
+                        self.settings_whole |= settings;
+                        State::frame()
+                    }
                     (Some(integers), _) => State::Integers {
                         frame_type,
                         integers,
                         left: length,
                         integer: Varint::default(),
                         read: 0,
+                        settings,
                     },
                     (None, _) => State::Payload(length),
                 };
@@ -384,11 +436,15 @@ impl Scan {
                 left,
                 integer,
                 read,
+                settings,
             } => {
                 *left -= 1;
-                if integer.push(byte).is_some() {
+                if let Some(value) = integer.push(byte) {
                     *read += 1;
                     *integer = Varint::default();
+                    if *settings {
+                        self.settings.push(value);
+                    }
                 }
                 if *left == 0 {
                     if integer.started() || !integers.fill(*read) {
@@ -396,6 +452,7 @@ impl Scan {
                             frame_type: *frame_type,
                         });
                     }
+                    self.settings_whole |= *settings;
                     self.state = State::frame();
                 }
                 Ok((1, Header::Unchanged))
@@ -405,20 +462,51 @@ impl Scan {
 }
 
 /// A stream whose frames reach h3 only once checked.
-pub(super) struct Bounded<S> {
+pub(crate) struct Bounded<S> {
     inner: S,
     scan: Scan,
     limit: u64,
     /// Closes the connection at a frame that breaks the protocol.
     closer: h3_quinn::OpenStreams,
     finished: bool,
+    /// Where a client's server-opened stream tells what SETTINGS it read.
+    heard: Option<Heard>,
+}
+
+impl<S> Bounded<S> {
+    fn new(inner: S, scan: Scan, limit: u64, closer: h3_quinn::OpenStreams) -> Self {
+        Self {
+            inner,
+            scan,
+            limit,
+            closer,
+            finished: false,
+            heard: None,
+        }
+    }
+
+    /// Tells what the SETTINGS read say of extended CONNECT, once whole.
+    fn tell_settings(&mut self) {
+        if self.heard.is_none() {
+            return;
+        }
+        if let Some(enabled) = self.scan.extended_connect()
+            && let Some(heard) = self.heard.take()
+            && let Some(tell) = heard.lock().unwrap_or_else(PoisonError::into_inner).take()
+        {
+            let _ = tell.send(enabled);
+        }
+    }
 }
 
 impl<S: quic::RecvStream<Buf = Bytes>> Bounded<S> {
     fn refuse(&mut self, refused: FrameRefused) -> StreamErrorIncoming {
         match refused {
-            FrameRefused::TooLong { .. } => self.inner.stop_sending(u64::from(refused.code())),
-            FrameRefused::Malformed { .. }
+            FrameRefused::TooLong { .. } if !self.scan.critical() => {
+                self.inner.stop_sending(u64::from(refused.code()));
+            }
+            FrameRefused::TooLong { .. }
+            | FrameRefused::Malformed { .. }
             | FrameRefused::PushPromise
             | FrameRefused::Truncated => {
                 quic::OpenStreams::<Bytes>::close(
@@ -454,7 +542,9 @@ impl<S: quic::RecvStream<Buf = Bytes>> quic::RecvStream for Bounded<S> {
                 }
                 Err(error) => return Poll::Ready(Err(error)),
             };
-            match self.scan.filter(chunk, self.limit) {
+            let filtered = self.scan.filter(chunk, self.limit);
+            self.tell_settings();
+            match filtered {
                 Ok(Some(forwarded)) => return Poll::Ready(Ok(Some(forwarded))),
                 Ok(None) => {}
                 Err(refused) => return Poll::Ready(Err(self.refuse(refused))),
@@ -522,6 +612,7 @@ where
                 limit: self.limit,
                 closer: self.closer,
                 finished: self.finished,
+                heard: self.heard,
             },
         )
     }
@@ -543,13 +634,12 @@ impl BoundedConnection {
     }
 
     fn bounded<S>(&self, inner: S, scan: Scan) -> Bounded<S> {
-        Bounded {
+        Bounded::new(
             inner,
             scan,
-            limit: self.limit,
-            closer: quic::Connection::<Bytes>::opener(&self.inner),
-            finished: false,
-        }
+            self.limit,
+            quic::Connection::<Bytes>::opener(&self.inner),
+        )
     }
 }
 
@@ -623,13 +713,175 @@ impl<B: Buf> quic::OpenStreams<B> for BoundedOpener {
     ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
         let limit = self.limit;
         let closer = self.inner.clone();
-        quic::OpenStreams::<B>::poll_open_bidi(&mut self.inner, cx).map_ok(|inner| Bounded {
-            inner,
-            scan: Scan::through(),
+        quic::OpenStreams::<B>::poll_open_bidi(&mut self.inner, cx)
+            .map_ok(|inner| Bounded::new(inner, Scan::through(), limit, closer))
+    }
+
+    fn poll_open_send(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
+        quic::OpenStreams::<B>::poll_open_send(&mut self.inner, cx)
+    }
+
+    fn close(&mut self, code: Code, reason: &[u8]) {
+        quic::OpenStreams::<B>::close(&mut self.inner, code, reason);
+    }
+}
+
+/// An HTTP/3 client's QUIC connection, whose server's control stream and
+/// responses are checked against `limit`. Its request streams finish only
+/// once the server acknowledged all they carried.
+pub(crate) struct ClientConnection {
+    inner: h3_quinn::Connection,
+    opener: ClientOpener,
+    accepting: Option<Bidi>,
+    heard: Heard,
+}
+
+impl ClientConnection {
+    /// The connection over `connection`, and what tells whether the
+    /// server's SETTINGS enable extended CONNECT once they arrive whole.
+    pub(crate) fn new(
+        connection: quinn::Connection,
+        limit: u64,
+    ) -> (Self, oneshot::Receiver<bool>) {
+        let (tell, heard) = oneshot::channel();
+        let inner = h3_quinn::Connection::new(connection.clone());
+        let opener = ClientOpener {
+            connection,
+            inner: quic::Connection::<Bytes>::opener(&inner),
+            opening: None,
             limit,
-            closer,
-            finished: false,
+        };
+        let client = Self {
+            inner,
+            opener,
+            accepting: None,
+            heard: Arc::new(Mutex::new(Some(tell))),
+        };
+        (client, heard)
+    }
+}
+
+impl<B: Buf> quic::Connection<B> for ClientConnection {
+    type RecvStream = Bounded<h3_quinn::RecvStream>;
+    type OpenStreams = ClientOpener;
+
+    fn poll_accept_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
+        quic::Connection::<B>::poll_accept_recv(&mut self.inner, cx).map_ok(|stream| Bounded {
+            heard: Some(Arc::clone(&self.heard)),
+            ..Bounded::new(
+                stream,
+                Scan::unidirectional(),
+                self.opener.limit,
+                self.opener.inner.clone(),
+            )
         })
+    }
+
+    /// A server opens no bidirectional streams (RFC 9114 section 6.1), and
+    /// the client's transport lets it open none, so this ends only with the
+    /// connection.
+    fn poll_accept_bidi(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::BidiStream, ConnectionErrorIncoming>> {
+        let connection = &self.opener.connection;
+        let accepting = self.accepting.get_or_insert_with(|| {
+            let connection = connection.clone();
+            Box::pin(async move { connection.accept_bi().await })
+        });
+        let accepted = ready!(accepting.as_mut().poll(cx));
+        self.accepting = None;
+        let (send, receive) =
+            accepted.map_err(|error| ConnectionErrorIncoming::Undefined(Arc::new(error)))?;
+        let stream = AckedBidi::new(send, receive)
+            .map_err(|error| ConnectionErrorIncoming::InternalError(error.to_string()))?;
+        Poll::Ready(Ok(Bounded::new(
+            stream,
+            Scan::through(),
+            self.opener.limit,
+            self.opener.inner.clone(),
+        )))
+    }
+
+    fn opener(&self) -> Self::OpenStreams {
+        self.opener.clone()
+    }
+}
+
+impl<B: Buf> quic::OpenStreams<B> for ClientConnection {
+    type BidiStream = Bounded<AckedBidi<B>>;
+    type SendStream = h3_quinn::SendStream<B>;
+
+    fn poll_open_bidi(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
+        quic::OpenStreams::<B>::poll_open_bidi(&mut self.opener, cx)
+    }
+
+    fn poll_open_send(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
+        quic::OpenStreams::<B>::poll_open_send(&mut self.opener, cx)
+    }
+
+    fn close(&mut self, code: Code, reason: &[u8]) {
+        quic::OpenStreams::<B>::close(&mut self.opener, code, reason);
+    }
+}
+
+/// Opens streams on a [`ClientConnection`]: request streams whose responses
+/// are read as a request's frames are.
+pub(crate) struct ClientOpener {
+    connection: quinn::Connection,
+    inner: h3_quinn::OpenStreams,
+    opening: Option<Bidi>,
+    limit: u64,
+}
+
+impl Clone for ClientOpener {
+    fn clone(&self) -> Self {
+        Self {
+            connection: self.connection.clone(),
+            inner: self.inner.clone(),
+            opening: None,
+            limit: self.limit,
+        }
+    }
+}
+
+impl<B: Buf> quic::OpenStreams<B> for ClientOpener {
+    type BidiStream = Bounded<AckedBidi<B>>;
+    type SendStream = h3_quinn::SendStream<B>;
+
+    fn poll_open_bidi(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
+        let connection = &self.connection;
+        let opening = self.opening.get_or_insert_with(|| {
+            let connection = connection.clone();
+            Box::pin(async move { connection.open_bi().await })
+        });
+        let opened = ready!(opening.as_mut().poll(cx));
+        self.opening = None;
+        let (send, receive) =
+            opened.map_err(|error| StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: ConnectionErrorIncoming::Undefined(Arc::new(error)),
+            })?;
+        Poll::Ready(Ok(Bounded::new(
+            AckedBidi::new(send, receive)?,
+            Scan::request(),
+            self.limit,
+            self.inner.clone(),
+        )))
     }
 
     fn poll_open_send(

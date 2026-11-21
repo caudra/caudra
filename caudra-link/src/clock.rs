@@ -5,7 +5,7 @@ use std::{sync::Mutex, time::Instant};
 use crate::{
     CloseCode, LinkError, Result,
     control::{Control, Heartbeat, PING_INTERVAL},
-    handshake::HANDSHAKE_DEADLINE,
+    handshake::{CLOSE_DEADLINE, HANDSHAKE_DEADLINE},
 };
 
 pub(crate) trait Clock: Send + Sync {
@@ -66,5 +66,11 @@ impl Liveness {
         self.clock
             .until(self.clock.now() + HANDSHAKE_DEADLINE)
             .await;
+    }
+
+    /// Resolves once a link closing now has had [`CLOSE_DEADLINE`] to close
+    /// its transport.
+    pub(crate) async fn closing_deadline(&self) {
+        self.clock.until(self.clock.now() + CLOSE_DEADLINE).await;
     }
 }

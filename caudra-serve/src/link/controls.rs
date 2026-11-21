@@ -15,6 +15,7 @@ use super::dial::{Dialer, Hub, HubEnd};
 use super::directory::{merge, read_directory};
 use super::headless::{NodeError, chosen, hub_lines, pair_pin};
 use super::policy::PolicySnapshot;
+use super::quic::LinkTransport;
 use super::registry::node_id;
 
 #[cfg(unix)]
@@ -40,6 +41,8 @@ pub struct LinkedHubStatus {
     pub label: String,
     pub phase: LinkPhase,
     pub clients: usize,
+    /// What carries the link while it is connected over the network.
+    pub transport: Option<LinkTransport>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +79,20 @@ fn hub_id(hub: &Hub) -> String {
 
 impl LinkActivity {
     pub(super) fn phase(&self, hub: &Hub, phase: LinkPhase) {
+        self.note(hub, phase, None);
+    }
+
+    /// Notes `hub` as connected, over `transport` unless through this
+    /// machine's socket.
+    pub(super) fn connected(&self, hub: &Hub, transport: Option<LinkTransport>) {
+        self.note(hub, LinkPhase::Connected, transport);
+    }
+
+    pub(super) fn hubs(&self) -> Vec<LinkedHubStatus> {
+        self.statuses.borrow().clone()
+    }
+
+    fn note(&self, hub: &Hub, phase: LinkPhase, transport: Option<LinkTransport>) {
         let id = hub_id(hub);
         let label = match hub {
             Hub::Paired { label, .. } => label.clone(),
@@ -84,16 +101,18 @@ impl LinkActivity {
         };
         self.statuses.send_if_modified(|hubs| {
             if let Some(status) = hubs.iter_mut().find(|hub| hub.id == id) {
-                if status.phase == phase {
+                if status.phase == phase && status.transport == transport {
                     return false;
                 }
                 status.phase = phase;
+                status.transport = transport;
             } else {
                 hubs.push(LinkedHubStatus {
                     id,
                     label,
                     phase,
                     clients: 0,
+                    transport,
                 });
             }
             true
@@ -187,10 +206,11 @@ impl LinkedControl {
 
     pub fn status(&self) -> ProcessLinkStatus {
         let policy = self.dialer.policy.snapshot();
-        let mut hubs = self.dialer.activity.statuses.borrow().clone();
+        let mut hubs = self.dialer.activity.hubs();
         if !policy.enabled {
             for hub in &mut hubs {
                 hub.phase = LinkPhase::Disabled;
+                hub.transport = None;
             }
         }
         ProcessLinkStatus {

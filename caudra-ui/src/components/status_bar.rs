@@ -3419,6 +3419,7 @@ mod tests {
                 label: LINK_HUB.into(),
                 phase: HubPhase::Connected,
                 clients: LINK_CLIENTS,
+                transport: None,
             }],
             roots: Vec::new(),
             services: Vec::new(),

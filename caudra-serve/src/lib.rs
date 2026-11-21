@@ -157,8 +157,8 @@ pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeReco
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 pub use interfaces::{PairChoice, find_interface};
 pub use link::{
-    HeadlessNode, LinkPhase, LinkStore, LinkWatch, LinkedControl, LinkedHubStatus, LinkedProcess,
-    LiveNodePolicy, MAIL_OFF, MailHubError, MailLink, NO_HUB_LINE, NO_NODES_LINE,
+    HeadlessNode, LinkPhase, LinkStore, LinkTransport, LinkWatch, LinkedControl, LinkedHubStatus,
+    LinkedProcess, LiveNodePolicy, MAIL_OFF, MailHubError, MailLink, NO_HUB_LINE, NO_NODES_LINE,
     NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE, NODE_READY_LINE, NOT_A_SUBSCRIBE_TOKEN,
     NOT_THE_HUB, NodeError, NodeLabel, NodeParts, NodePolicy, PolicySnapshot, ProcessLinkStatus,
     SHELL_HISTORY_LINE, change_mail_token, create_mail_subscription, create_mail_token, grant_tui,

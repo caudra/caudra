@@ -19,6 +19,8 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use url::{Url, form_urlencoded};
 
+#[cfg(test)]
+use super::registry::node_id;
 use super::{LinkHub, NodeKind};
 use crate::Peer;
 use crate::auth::Principal;
@@ -317,9 +319,42 @@ async fn accept_websocket(links: &LinkHub, socket: Socket) -> Result<Session, Li
 }
 
 async fn serve_session(links: Arc<LinkHub>, session: Result<Session, LinkError>) {
+    #[cfg(test)]
+    if let Ok(session) = &session {
+        accepted::note(node_id(session.peer_identity()));
+    }
     match session {
         Ok(session) => links.serve(session).await,
         Err(error) => tracing::info!(%error, code = ?error.close_code(), "refused a link"),
+    }
+}
+
+/// The nodes whose handshakes the hubs of this process completed.
+#[cfg(test)]
+pub(crate) mod accepted {
+    use std::sync::{Condvar, Mutex, PoisonError};
+    use std::time::Duration;
+
+    static ACCEPTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static NOTED: Condvar = Condvar::new();
+
+    pub(super) fn note(node: String) {
+        ACCEPTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(node);
+        NOTED.notify_all();
+    }
+
+    /// Whether a hub completed a handshake of node `id`, waiting `within`.
+    pub(crate) fn within(id: &str, within: Duration) -> bool {
+        let accepted = ACCEPTED.lock().unwrap_or_else(PoisonError::into_inner);
+        let (accepted, _) = NOTED
+            .wait_timeout_while(accepted, within, |accepted| {
+                !accepted.iter().any(|node| node == id)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        accepted.iter().any(|node| node == id)
     }
 }
 
