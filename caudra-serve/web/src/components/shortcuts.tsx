@@ -129,7 +129,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       openInbox: () => setSheet("inbox"),
       openIssues: () => setSheet("issues"),
     }),
-    []
+    [store, router]
   )
   const { panel, setPanel } = usePanel()
   const docs = useDocsNavigation()
