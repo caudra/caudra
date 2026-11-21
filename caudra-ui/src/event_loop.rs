@@ -1880,6 +1880,7 @@ impl SpawnCtx {
                 app.state.system_prompt_profile.as_ref(),
                 Arc::clone(app.command_palette.custom_commands()),
             )),
+            peer_host: self.peer_host.clone(),
             ..TabParams::default()
         }
     }
