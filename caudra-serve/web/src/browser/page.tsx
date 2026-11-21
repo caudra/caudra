@@ -97,6 +97,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
         }
       }
     })
+  const [shot, setShot] = useState<ReceivedShot | null>(null)
   const browser = useBrowserPage(
     project,
     node,
@@ -107,8 +108,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       if (outcome && "error" in outcome) toast.error(outcome.error)
       else if (outcome) added(outcome.added, target)
     },
-    (message) => {
-      const shown = browser.current
+    (message, shown) => {
       if (!target || !shown) return
       const received = receiveScreenshot(message, shown.url, shown.title)
       if ("error" in received) toast.error(received.error)
@@ -116,7 +116,6 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     },
     (page) => bindTab(id, { kind: "browser", node, project, page })
   )
-  const [shot, setShot] = useState<ReceivedShot | null>(null)
   const [url, setUrl] = useState("")
   const [ports, setPorts] = useState<ListeningPort[] | null>(null)
   const [portsLoading, setPortsLoading] = useState(false)
@@ -181,9 +180,8 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       setDevtools({ tab: current.id, url: await browser.client.devtools(current.id) })
     } catch (error) {
       browser.setError(errorMessage(error))
-    } finally {
-      setDevtoolsLoading(false)
     }
+    setDevtoolsLoading(false)
   }
   const findPorts = async () => {
     if (portsLoading) return
@@ -192,9 +190,8 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       setPorts(await browser.client.ports())
     } catch (error) {
       browser.setError(errorMessage(error))
-    } finally {
-      setPortsLoading(false)
     }
+    setPortsLoading(false)
   }
   const consoleProps = current && {
     lines: browser.consoleLines,
@@ -690,9 +687,8 @@ function InstallBrowser({ browser }: { browser: BrowserSession }) {
             browser.refresh()
           } catch (error) {
             browser.setError(errorMessage(error))
-          } finally {
-            setSubmitting(false)
           }
+          setSubmitting(false)
         }}
       >
         {busy ? "Installing browser…" : "Download browser"}

@@ -44,7 +44,7 @@ export function useBrowserPage(
   node: NodeId,
   page: string | null,
   onGrab: (payload: unknown, error: string | null) => void,
-  onScreenshot: (message: ScreenshotMessage) => void,
+  onScreenshot: (message: ScreenshotMessage, shown: Tab | null) => void,
   onCreated: (page: string) => void
 ) {
   const client = useMemo(() => browserFor(project, node), [project, node])
@@ -223,7 +223,7 @@ export function useBrowserPage(
             break
           case "screenshot":
             setShooting(false)
-            shot(message)
+            shot(message, currentRef.current)
             break
           case "selection":
             setSelection(message.text)
