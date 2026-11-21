@@ -21,7 +21,7 @@ import {
   type InboxPage,
   type Unlisted,
 } from "@/inbox/api"
-import { InboxList } from "#web/inbox/inbox-panel"
+import { InboxList, NEEDS_APPROVAL } from "#web/inbox/inbox-panel"
 import { COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, MESSAGING_OFF, NO_PAUSED_WORK, SECTIONS, WEBHOOK_LABEL, WORK_REVIEWED } from "@/inbox/model"
 import { GUIDANCE_QUEUED } from "#web/watch/commission-guide"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
@@ -169,6 +169,24 @@ function byTestId(id: string): HTMLElement | null {
   return document.querySelector(`[data-testid="${id}"]`)
 }
 
+/** Opens the card's menu, and answers the labels of its items. */
+async function openMenu(card: Element): Promise<(string | null)[]> {
+  const trigger = card.querySelector<HTMLElement>('[aria-label^="Actions for"]')!
+  await act(async () => void trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  return [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent)
+}
+
+async function choose(card: Element, testId: string) {
+  await openMenu(card)
+  await click(byTestId(testId))
+}
+
+/** Opens the commission's review from its card. */
+async function review(card: Element) {
+  await click(card.querySelector('[data-testid="review-commission"]'))
+  expect(byTestId("commission-review")).not.toBeNull()
+}
+
 const NOTHING_MORE: Unlisted = { commission: 0, commission_failed: 0, work_review: 0 }
 const page = (items: InboxItem[], next: number | null = null, more: Unlisted = NOTHING_MORE): InboxPage => ({ items, next, more })
 
@@ -206,7 +224,7 @@ test("items show under their kind's heading with sender, recipient, and why they
   const [approval, held, problem] = [...document.querySelectorAll(ITEM)]
   expect(approval.querySelector('[data-testid="inbox-recipient"]')?.textContent).toBe("@deployer")
   expect(approval.querySelector('[data-testid="inbox-reason"]')?.textContent).toBe("Waits for a permission")
-  expect(held.querySelector('[data-testid="inbox-sender"]')?.textContent).toBe(`From nightly-ci${WEBHOOK_LABEL}${MACHINE}`)
+  expect(held.querySelector('[data-testid="inbox-sender"]')?.textContent).toBe(`From nightly-ci · ${WEBHOOK_LABEL} · ${MACHINE}`)
   expect(held.textContent).toContain(TEXT)
   expect(held.querySelector('[data-testid="review-held"]')).not.toBeNull()
   expect(problem.querySelector('[data-testid="inbox-reason"]')?.textContent).toBe(PROBLEM.reason!)
@@ -280,7 +298,7 @@ test.each([
   expect(inboxEvents(text)).toEqual({ count, rest })
 })
 
-test("a commission awaiting approval shows who asked whom and what, and approving it sends the revision read", async () => {
+test("a commission awaiting approval shows who asked whom and what, and approving it from its review sends the revision read", async () => {
   const pages: Record<string, InboxPage> = { [INBOX_PATH]: page([AWAITING, HELD]) }
   const hub = fakeHub(pages)
   const store = hubStore(hub.fetch)
@@ -288,15 +306,19 @@ test("a commission awaiting approval shows who asked whom and what, and approvin
   await act(() => store.getState().refreshInbox())
   const card = document.querySelector(COMMISSION_ITEM)!
   expect(card.querySelector('[data-testid="commission-parties"]')?.textContent).toBe("@planner → @builder")
+  expect(card.textContent).toContain(NEEDS_APPROVAL)
   expect(card.textContent).toContain(REQUEST)
   expect(card.querySelector('[data-testid="commission-deadline"]')).not.toBeNull()
   pages[INBOX_PATH] = page([HELD])
+  await review(card)
+  expect(byTestId("commission-text")?.textContent).toBe(REQUEST)
 
-  await click(card.querySelector('[data-testid="approve-commission"]'))
+  await click(byTestId("approve-commission"))
 
   expect(hub.asked).toContainEqual({ method: "POST", path: commissionPath(COMMISSION_ID, "approve"), body: { revision: COMMISSION_REVISION } })
   expect(hub.asked.filter((asked) => asked.path === INBOX_PATH)).toHaveLength(2)
   expect(document.querySelector(COMMISSION_ITEM)).toBeNull()
+  expect(byTestId("commission-review")).toBeNull()
   expect(byTestId("commission-said")?.textContent).toBe(COMMISSION_DECIDED.approve)
 })
 
@@ -309,10 +331,9 @@ test("a failed commission waits under its heading with how many more do, until t
   const failed = document.querySelector('[data-testid="inbox-section"][data-kind="commission_failed"]')!
   expect(failed.querySelector('[data-testid="commission-note"]')?.textContent).toBe(REJECTION)
   expect(failed.querySelector('[data-testid="inbox-unlisted"]')?.textContent).toBe(`${UNLISTED_FAILURES} more`)
-  expect(document.querySelector('[data-testid="inbox-section"][data-kind="commission"] [data-testid="dismiss-commission"]')).toBeNull()
   pages[INBOX_PATH] = page([AWAITING])
 
-  await click(failed.querySelector('[data-testid="dismiss-commission"]'))
+  await choose(failed, "dismiss-commission")
 
   expect(hub.asked).toContainEqual({ method: "POST", path: commissionPath(COMMISSION_ID, "dismiss") })
   expect(document.querySelector('[data-kind="commission_failed"]')).toBeNull()
@@ -325,7 +346,9 @@ test("rejecting a commission asks why and sends the reason", async () => {
   const store = hubStore(hub.fetch)
   mount(store, <InboxList />)
   await act(() => store.getState().refreshInbox())
-  await click(document.querySelector('[data-testid="reject-commission"]'))
+  await review(document.querySelector(COMMISSION_ITEM)!)
+  await click(byTestId("reject-commission"))
+  expect(byTestId("commission-review")).toBeNull()
   const reason = byTestId("commission-reason") as HTMLTextAreaElement
   expect((byTestId("confirm-commission") as HTMLButtonElement).disabled).toBe(true)
 
@@ -344,8 +367,9 @@ test("a decision on a commission that changed meanwhile says so", async () => {
   const store = hubStore(hub.fetch)
   mount(store, <InboxList />)
   await act(() => store.getState().refreshInbox())
+  await review(document.querySelector(COMMISSION_ITEM)!)
 
-  await click(document.querySelector('[data-testid="approve-commission"]'))
+  await click(byTestId("approve-commission"))
 
   expect(byTestId("commission-said")?.textContent).toBe(CHANGED_TEXT)
 })
@@ -361,9 +385,9 @@ test("the commissions filter lists every commission and cancels a running one, r
   expect(document.querySelector(ITEM)).toBeNull()
   const card = document.querySelector(COMMISSION_ITEM)!
   expect(card.getAttribute("data-state")).toBe("in_progress")
-  expect(card.querySelector('[data-testid="approve-commission"]')).toBeNull()
+  expect(card.querySelector('[data-testid="review-commission"]')).toBeNull()
   expect(store.getState().commissionListing?.items).toEqual([RUNNING])
-  await click(card.querySelector('[data-testid="cancel-commission"]'))
+  await choose(card, "cancel-commission")
   const reason = byTestId("commission-reason") as HTMLTextAreaElement
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(reason, REJECTION)
@@ -381,7 +405,7 @@ const GUIDANCE = "Leave the lockfile alone"
 const CONFLICT_DETAIL = "The commission changed since it was read; show it again and retry"
 
 async function guideFrom(card: Element, text: string) {
-  await click(card.querySelector('[data-testid="guide-commission"]'))
+  await choose(card, "guide-commission")
   const field = card.querySelector<HTMLTextAreaElement>('[data-testid="guide-text"]')!
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text)
@@ -424,13 +448,15 @@ test("guidance at a stale revision shows the hub's words and reads the commissio
   expect(store.getState().commissionViews[WATCHED.id]?.revision).toBe(COMMISSION_REVISION + 1)
 })
 
-test("a commission awaiting approval offers neither Watch nor Guide", async () => {
+test("a commission awaiting approval offers Review and only Cancel in its menu", async () => {
   const store = hubStore(fakeHub({ [INBOX_PATH]: page([AWAITING]) }).fetch)
   mount(store, <InboxList />)
   await act(() => store.getState().refreshInbox())
+  const card = document.querySelector(COMMISSION_ITEM)!
 
+  expect(card.querySelector('[data-testid="review-commission"]')).not.toBeNull()
   expect(byTestId("watch-commission")).toBeNull()
-  expect(byTestId("guide-commission")).toBeNull()
+  expect(await openMenu(card)).toEqual(["Cancel…"])
 })
 
 test.each(["retry", "cancel"] as const)("paused group work shows its group and why, and %s sends the revision read", async (action) => {
@@ -445,7 +471,8 @@ test.each(["retry", "cancel"] as const)("paused group work shows its group and w
   expect(card.textContent).toContain(TEXT)
   pages[INBOX_PATH] = page([HELD])
 
-  await click(card.querySelector(`[data-testid="${action}-work"]`))
+  if (action === "retry") await click(card.querySelector('[data-testid="retry-work"]'))
+  else await choose(card, "cancel-work")
 
   expect(hub.asked).toContainEqual({ method: "POST", path: workPath(WORK_NAME), body: { action, revision: WORK_REVISION } })
   expect(hub.asked.filter((asked) => asked.path === INBOX_PATH)).toHaveLength(2)
