@@ -8,21 +8,26 @@
 //! ends inside a frame, which h3 reads as a clean end. They also drop empty
 //! DATA frames from a request's body, which h3 reads as the body's end.
 //! A client's connection reads the server's control stream and the
-//! responses on its request streams the same way, and tells what the
-//! server's SETTINGS say of extended CONNECT once they arrive whole.
+//! responses on its request streams the same way, past any informational
+//! response to the final one's body, and tells what the server's SETTINGS
+//! say of extended CONNECT once they arrive whole, and when its GOAWAY
+//! came.
 
 use std::mem;
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 
+use bytes::{Buf, Bytes};
 use futures_util::future::BoxFuture;
 use h3::error::Code;
 use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf};
-use hyper::body::{Buf, Bytes};
 use thiserror::Error;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
-use super::acked::AckedBidi;
+use crate::acked::AckedBidi;
 
 /// The frame type whose payload h3 streams rather than buffers.
 const DATA_FRAME: u64 = 0x0;
@@ -43,6 +48,41 @@ const LONGEST_VARINT: usize = 8;
 /// CONNECT (RFC 8441 section 3, RFC 9220 section 3).
 const ENABLE_CONNECT_PROTOCOL: u64 = 0x8;
 const ENABLED: u64 = 1;
+/// The most of a response's field section read to find its `:status`.
+const STATUS_PEEK: usize = 16;
+/// The QPACK static table's entries for `:status` (RFC 9204 appendix A),
+/// and of those, the informational ones: 103 and 100.
+const STATUS_ENTRIES: [RangeInclusive<u64>; 2] = [24..=28, 63..=71];
+const INFORMATIONAL_ENTRIES: [u64; 2] = [24, 63];
+/// The patterns that start a QPACK field line (RFC 9204 section 4.5):
+/// an indexed one, and its static-table bit; one with a name reference,
+/// and its static-table bit; one with a literal name, and its Huffman bit.
+const INDEXED_LINE: u8 = 0x80;
+const INDEXED_STATIC: u8 = 0x40;
+const NAME_REFERENCE_MASK: u8 = 0xc0;
+const NAME_REFERENCE_LINE: u8 = 0x40;
+const NAME_REFERENCE_STATIC: u8 = 0x10;
+const LITERAL_NAME_MASK: u8 = 0xe0;
+const LITERAL_NAME_LINE: u8 = 0x20;
+const LITERAL_NAME_HUFFMAN: u8 = 0x08;
+const HUFFMAN_CODED: u8 = 0x80;
+const STATUS: &[u8] = b":status";
+/// [`STATUS`] Huffman-coded (RFC 7541 appendix B).
+const HUFFMAN_STATUS: &[u8] = &[0xb8, 0x84, 0x8d, 0x36, 0xa3];
+/// The 5-bit Huffman code of `1` (RFC 7541 appendix B), which starts every
+/// informational status.
+const HUFFMAN_ONE: u8 = 0b00001;
+const INFORMATIONAL_DIGIT: u8 = b'1';
+const CONTINUED: u8 = 0x80;
+const CONTINUATION_BITS: u8 = 0x7f;
+/// The most bytes past its prefix a QPACK integer of 64 bits takes.
+const MAX_CONTINUATIONS: usize = 9;
+
+tokio::task_local! {
+    /// Set once the request stream of the opening a task sends opened,
+    /// from which its headers may have gone out.
+    pub(crate) static STREAM_OPENED: Arc<AtomicBool>;
+}
 
 /// Where a client's connection tells whether the server's SETTINGS enable
 /// extended CONNECT, taken by the stream that reads them.
@@ -52,7 +92,7 @@ type Bidi =
 
 /// Why a stream's frames stop reaching h3.
 #[derive(Debug, Error, PartialEq, Eq)]
-pub(super) enum FrameRefused {
+pub(crate) enum FrameRefused {
     #[error(
         "an HTTP/3 frame of {length} bytes is longer than the {limit} bytes this server buffers"
     )]
@@ -153,6 +193,11 @@ enum State {
         settings: bool,
     },
     Payload(u64),
+    /// A response's HEADERS payload, whose start is read for its status.
+    Status {
+        left: u64,
+        section: Vec<u8>,
+    },
     /// Past anything that needs checking.
     Through,
 }
@@ -219,12 +264,17 @@ struct Scan {
     state: State,
     /// Where a request stream is, whose body drops its empty DATA frames.
     request: Option<Message>,
+    /// Whether the stream carries responses, whose informational HEADERS
+    /// leave it before the final ones.
+    responses: bool,
     /// The frame header read so far, while it may be an empty DATA frame.
     held: Vec<u8>,
     /// The identifiers and values of a control stream's first SETTINGS
     /// frame read so far, and whether all of it was.
     settings: Vec<u64>,
     settings_whole: bool,
+    /// Whether a control stream carried a GOAWAY.
+    goaway: bool,
 }
 
 impl Scan {
@@ -232,14 +282,29 @@ impl Scan {
         Self {
             state,
             request,
+            responses: false,
             held: Vec::new(),
             settings: Vec::new(),
             settings_whole: false,
+            goaway: false,
         }
     }
 
     fn request() -> Self {
         Self::new(State::frame(), Some(Message::Head))
+    }
+
+    fn response() -> Self {
+        Self {
+            responses: true,
+            ..Self::request()
+        }
+    }
+
+    /// Whether the next HEADERS is read for its status: a response's,
+    /// before its final one.
+    fn peeks_status(&self) -> bool {
+        self.responses && self.request == Some(Message::Head)
     }
 
     fn unidirectional() -> Self {
@@ -320,7 +385,10 @@ impl Scan {
         let between = match &self.state {
             State::Through | State::StreamType(_) => true,
             State::FrameType(frame_type) => !frame_type.started(),
-            State::FrameLength { .. } | State::Integers { .. } | State::Payload(_) => false,
+            State::FrameLength { .. }
+            | State::Integers { .. }
+            | State::Payload(_)
+            | State::Status { .. } => false,
         };
         if between {
             Ok(())
@@ -367,7 +435,7 @@ impl Scan {
                         },
                     ));
                 };
-                if frame_type == HEADERS_FRAME {
+                if frame_type == HEADERS_FRAME && !self.peeks_status() {
                     self.request = self.request.map(|message| match message {
                         Message::Head => Message::Body,
                         Message::Body | Message::Trailers => Message::Trailers,
@@ -410,14 +478,22 @@ impl Scan {
                     return Err(FrameRefused::TooLong { length, limit });
                 }
                 let settings = self.reads_settings(frame_type);
+                let status = frame_type == HEADERS_FRAME && self.peeks_status();
                 self.state = match (Integers::of(frame_type), length) {
                     (Some(integers), 0) if !integers.fill(0) => {
                         return Err(FrameRefused::Malformed { frame_type });
                     }
                     (_, 0) => {
                         self.settings_whole |= settings;
+                        if status {
+                            self.request = Some(Message::Body);
+                        }
                         State::frame()
                     }
+                    (None, _) if status => State::Status {
+                        left: length,
+                        section: Vec::new(),
+                    },
                     (Some(integers), _) => State::Integers {
                         frame_type,
                         integers,
@@ -453,7 +529,23 @@ impl Scan {
                         });
                     }
                     self.settings_whole |= *settings;
+                    self.goaway |= *frame_type == GOAWAY_FRAME && self.request.is_none();
                     self.state = State::frame();
+                }
+                Ok((1, Header::Unchanged))
+            }
+            State::Status { left, section } => {
+                *left -= 1;
+                section.push(byte);
+                let informational = informational(section);
+                if informational.is_some() || *left == 0 || section.len() == STATUS_PEEK {
+                    if informational != Some(true) {
+                        self.request = Some(Message::Body);
+                    }
+                    self.state = match *left {
+                        0 => State::frame(),
+                        left => State::Payload(left),
+                    };
                 }
                 Ok((1, Header::Unchanged))
             }
@@ -461,8 +553,82 @@ impl Scan {
     }
 }
 
+/// Whether a response's field section, from its start, gives an
+/// informational status, or `None` while it needs more. A response's first
+/// field line is its `:status` (RFC 9114 section 4.3), and, as the client
+/// allows no dynamic table, it is indexed, names a static entry, or names
+/// `:status` literally (RFC 9204 section 4.5).
+fn informational(section: &[u8]) -> Option<bool> {
+    let (insert_count, prefix) = prefixed(section, 8)?;
+    if insert_count != 0 {
+        return Some(false);
+    }
+    let (_, base) = prefixed(&section[prefix..], 7)?;
+    let line = &section[prefix + base..];
+    let &first = line.first()?;
+    if first & INDEXED_LINE != 0 {
+        let (index, _) = prefixed(line, 6)?;
+        return Some(first & INDEXED_STATIC != 0 && INFORMATIONAL_ENTRIES.contains(&index));
+    }
+    let value = if first & NAME_REFERENCE_MASK == NAME_REFERENCE_LINE {
+        let (index, name) = prefixed(line, 4)?;
+        if first & NAME_REFERENCE_STATIC == 0
+            || !STATUS_ENTRIES
+                .iter()
+                .any(|entries| entries.contains(&index))
+        {
+            return Some(false);
+        }
+        &line[name..]
+    } else if first & LITERAL_NAME_MASK == LITERAL_NAME_LINE {
+        let (length, at) = prefixed(line, 3)?;
+        let status = if first & LITERAL_NAME_HUFFMAN != 0 {
+            HUFFMAN_STATUS
+        } else {
+            STATUS
+        };
+        let name = &line[at..];
+        let read = name.len().min(status.len());
+        if length != status.len() as u64 || name[..read] != status[..read] {
+            return Some(false);
+        }
+        name.get(status.len()..)?
+    } else {
+        return Some(false);
+    };
+    let &coding = value.first()?;
+    let (length, at) = prefixed(value, 7)?;
+    if length == 0 {
+        return Some(false);
+    }
+    let &digit = value.get(at)?;
+    Some(if coding & HUFFMAN_CODED != 0 {
+        digit >> 3 == HUFFMAN_ONE
+    } else {
+        digit == INFORMATIONAL_DIGIT
+    })
+}
+
+/// A QPACK integer with a `bits`-bit prefix at the start of `bytes`, and
+/// the bytes it took, or `None` while it needs more (RFC 7541 section 5.1).
+fn prefixed(bytes: &[u8], bits: u32) -> Option<(u64, usize)> {
+    let most = u64::from(u8::MAX >> (u8::BITS - bits));
+    let first = u64::from(*bytes.first()?) & most;
+    if first < most {
+        return Some((first, 1));
+    }
+    let mut value = most;
+    for (at, &byte) in bytes.iter().enumerate().skip(1).take(MAX_CONTINUATIONS) {
+        value = value.saturating_add(u64::from(byte & CONTINUATION_BITS) << (7 * (at - 1)));
+        if byte & CONTINUED == 0 {
+            return Some((value, at + 1));
+        }
+    }
+    None
+}
+
 /// A stream whose frames reach h3 only once checked.
-pub(crate) struct Bounded<S> {
+pub struct Bounded<S> {
     inner: S,
     scan: Scan,
     limit: u64,
@@ -471,6 +637,8 @@ pub(crate) struct Bounded<S> {
     finished: bool,
     /// Where a client's server-opened stream tells what SETTINGS it read.
     heard: Option<Heard>,
+    /// Cancelled once a client's server-opened stream read a GOAWAY.
+    draining: Option<CancellationToken>,
 }
 
 impl<S> Bounded<S> {
@@ -482,11 +650,18 @@ impl<S> Bounded<S> {
             closer,
             finished: false,
             heard: None,
+            draining: None,
         }
     }
 
-    /// Tells what the SETTINGS read say of extended CONNECT, once whole.
-    fn tell_settings(&mut self) {
+    /// Tells what the SETTINGS read say of extended CONNECT, once whole,
+    /// and that a GOAWAY came.
+    fn tell(&mut self) {
+        if self.scan.goaway
+            && let Some(draining) = &self.draining
+        {
+            draining.cancel();
+        }
         if self.heard.is_none() {
             return;
         }
@@ -543,7 +718,7 @@ impl<S: quic::RecvStream<Buf = Bytes>> quic::RecvStream for Bounded<S> {
                 Err(error) => return Poll::Ready(Err(error)),
             };
             let filtered = self.scan.filter(chunk, self.limit);
-            self.tell_settings();
+            self.tell();
             match filtered {
                 Ok(Some(forwarded)) => return Poll::Ready(Ok(Some(forwarded))),
                 Ok(None) => {}
@@ -613,6 +788,7 @@ where
                 closer: self.closer,
                 finished: self.finished,
                 heard: self.heard,
+                draining: self.draining,
             },
         )
     }
@@ -620,13 +796,13 @@ where
 
 /// An HTTP/3 server's QUIC connection, whose request and control streams
 /// are checked against `limit`.
-pub(super) struct BoundedConnection {
+pub struct BoundedConnection {
     inner: h3_quinn::Connection,
     limit: u64,
 }
 
 impl BoundedConnection {
-    pub(super) fn new(connection: quinn::Connection, limit: u64) -> Self {
+    pub fn new(connection: quinn::Connection, limit: u64) -> Self {
         Self {
             inner: h3_quinn::Connection::new(connection),
             limit,
@@ -698,7 +874,7 @@ impl<B: Buf> quic::OpenStreams<B> for BoundedConnection {
 /// Opens streams on a [`BoundedConnection`]. A bidirectional stream the
 /// server opens carries no requests, so its frames pass unread.
 #[derive(Clone)]
-pub(super) struct BoundedOpener {
+pub struct BoundedOpener {
     inner: h3_quinn::OpenStreams,
     limit: u64,
 }
@@ -732,20 +908,23 @@ impl<B: Buf> quic::OpenStreams<B> for BoundedOpener {
 /// An HTTP/3 client's QUIC connection, whose server's control stream and
 /// responses are checked against `limit`. Its request streams finish only
 /// once the server acknowledged all they carried.
-pub(crate) struct ClientConnection {
+pub struct ClientConnection {
     inner: h3_quinn::Connection,
     opener: ClientOpener,
     accepting: Option<Bidi>,
     heard: Heard,
+    draining: CancellationToken,
 }
 
 impl ClientConnection {
+    /// Cancelled once the server's GOAWAY came.
+    pub fn draining(&self) -> CancellationToken {
+        self.draining.clone()
+    }
+
     /// The connection over `connection`, and what tells whether the
     /// server's SETTINGS enable extended CONNECT once they arrive whole.
-    pub(crate) fn new(
-        connection: quinn::Connection,
-        limit: u64,
-    ) -> (Self, oneshot::Receiver<bool>) {
+    pub fn new(connection: quinn::Connection, limit: u64) -> (Self, oneshot::Receiver<bool>) {
         let (tell, heard) = oneshot::channel();
         let inner = h3_quinn::Connection::new(connection.clone());
         let opener = ClientOpener {
@@ -759,6 +938,7 @@ impl ClientConnection {
             opener,
             accepting: None,
             heard: Arc::new(Mutex::new(Some(tell))),
+            draining: CancellationToken::new(),
         };
         (client, heard)
     }
@@ -774,6 +954,7 @@ impl<B: Buf> quic::Connection<B> for ClientConnection {
     ) -> Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
         quic::Connection::<B>::poll_accept_recv(&mut self.inner, cx).map_ok(|stream| Bounded {
             heard: Some(Arc::clone(&self.heard)),
+            draining: Some(self.draining.clone()),
             ..Bounded::new(
                 stream,
                 Scan::unidirectional(),
@@ -838,8 +1019,9 @@ impl<B: Buf> quic::OpenStreams<B> for ClientConnection {
 }
 
 /// Opens streams on a [`ClientConnection`]: request streams whose responses
-/// are read as a request's frames are.
-pub(crate) struct ClientOpener {
+/// are read as a request's frames are, each told to the task that opened
+/// it through [`STREAM_OPENED`].
+pub struct ClientOpener {
     connection: quinn::Connection,
     inner: h3_quinn::OpenStreams,
     opening: Option<Bidi>,
@@ -876,9 +1058,10 @@ impl<B: Buf> quic::OpenStreams<B> for ClientOpener {
             opened.map_err(|error| StreamErrorIncoming::ConnectionErrorIncoming {
                 connection_error: ConnectionErrorIncoming::Undefined(Arc::new(error)),
             })?;
+        let _ = STREAM_OPENED.try_with(|opened| opened.store(true, Ordering::Release));
         Poll::Ready(Ok(Bounded::new(
             AckedBidi::new(send, receive)?,
-            Scan::request(),
+            Scan::response(),
             self.limit,
             self.inner.clone(),
         )))
@@ -898,10 +1081,10 @@ impl<B: Buf> quic::OpenStreams<B> for ClientOpener {
 
 #[cfg(test)]
 mod tests {
-    use hyper::body::Bytes;
+    use bytes::Bytes;
     use test_case::test_case;
 
-    use super::{FrameRefused, GOAWAY_FRAME, Scan, State};
+    use super::{FrameRefused, GOAWAY_FRAME, Scan, State, informational};
 
     const LIMIT: u64 = 64;
     const HEADERS: u8 = 0x1;
@@ -923,6 +1106,22 @@ mod tests {
     /// The first byte of an eight-byte varint.
     const EIGHT_BYTE_START: u8 = 0xc0;
     const CHUNKS: [usize; 3] = [1, 3, 1024];
+    /// A field section's prefix without the dynamic table.
+    const SECTION_PREFIX: [u8; 2] = [0x00, 0x00];
+    /// `:status` 103 and 200 as indexed static field lines.
+    const EARLY_HINTS: [u8; 3] = [0x00, 0x00, 0xc0 | 24];
+    const OK: [u8; 3] = [0x00, 0x00, 0xc0 | 25];
+    /// A literal field line naming static entry 24, `:status`.
+    const STATUS_NAME: [u8; 2] = [0x5f, 24 - 15];
+    /// The values `101` and `200` Huffman-coded, with their length.
+    const HUFFMAN_101: [u8; 3] = [0x82, 0x08, 0x03];
+    const HUFFMAN_200: [u8; 3] = [0x82, 0x10, 0x01];
+    /// Literal field lines naming `:status`, and another name, as they are.
+    /// Their name's length, 7, fills its 3-bit prefix, so a zero follows.
+    const LITERAL_STATUS: [u8; 9] = [0x20 | 7, 0, b':', b's', b't', b'a', b't', b'u', b's'];
+    const LITERAL_OTHER: [u8; 9] = [0x20 | 7, 0, b'x', b'-', b'o', b't', b'h', b'e', b'r'];
+    /// A literal field line naming `:status` Huffman-coded.
+    const HUFFMAN_STATUS: [u8; 6] = [0x28 | 5, 0xb8, 0x84, 0x8d, 0x36, 0xa3];
 
     /// What h3 reads of `stream` passed in `chunk`-byte pieces.
     fn passed(mut scan: Scan, stream: &[u8], chunk: usize) -> Result<Vec<u8>, FrameRefused> {
@@ -1077,6 +1276,50 @@ mod tests {
         );
     }
 
+    /// A response's informational HEADERS leave it before its final ones,
+    /// so the empty DATA frames of the body after them never reach h3.
+    #[test_case(&EARLY_HINTS ; "indexed")]
+    #[test_case(&[SECTION_PREFIX.as_slice(), &STATUS_NAME, &[0x03], b"101"].concat() ; "literal")]
+    #[test_case(&[SECTION_PREFIX.as_slice(), &STATUS_NAME, &HUFFMAN_101].concat() ; "huffman")]
+    #[test_case(&[SECTION_PREFIX.as_slice(), &LITERAL_STATUS, &[0x03], b"103"].concat() ; "literal_name")]
+    #[test_case(&[SECTION_PREFIX.as_slice(), &HUFFMAN_STATUS, &HUFFMAN_101].concat() ; "huffman_name")]
+    fn a_response_body_starts_after_its_final_headers(informational: &[u8]) {
+        let early = frame(HEADERS, informational);
+        let last = frame(HEADERS, &OK);
+        let message = frame(DATA, b"message");
+        let stream = [
+            early.clone(),
+            last.clone(),
+            frame(DATA, &[]),
+            message.clone(),
+        ]
+        .concat();
+
+        for chunk in CHUNKS {
+            assert_eq!(
+                passed(Scan::response(), &stream, chunk).unwrap(),
+                [early.clone(), last.clone(), message.clone()].concat()
+            );
+        }
+    }
+
+    #[test_case(&OK, Some(false) ; "indexed_ok")]
+    #[test_case(&EARLY_HINTS, Some(true) ; "indexed_early_hints")]
+    #[test_case(&[SECTION_PREFIX.as_slice(), &[0xc0 | 0x3f, 0x00]].concat(), Some(true) ; "indexed_continue")]
+    #[test_case(&[SECTION_PREFIX.as_slice(), &STATUS_NAME, &[0x03], b"200"].concat(), Some(false) ; "literal_ok")]
+    #[test_case(&[SECTION_PREFIX.as_slice(), &STATUS_NAME, &HUFFMAN_200].concat(), Some(false) ; "huffman_ok")]
+    #[test_case(&[SECTION_PREFIX.as_slice(), &LITERAL_STATUS, &[0x03], b"200"].concat(), Some(false) ; "literal_name_ok")]
+    #[test_case(&[SECTION_PREFIX.as_slice(), &HUFFMAN_STATUS, &HUFFMAN_200].concat(), Some(false) ; "huffman_name_ok")]
+    #[test_case(&[SECTION_PREFIX.as_slice(), &LITERAL_OTHER, &[0x03], b"103"].concat(), Some(false) ; "another_literal_name")]
+    #[test_case(&[SECTION_PREFIX.as_slice(), &LITERAL_STATUS[..4]].concat(), None ; "literal_name_to_come")]
+    #[test_case(&[SECTION_PREFIX.as_slice(), &[0xd1]].concat(), Some(false) ; "another_field")]
+    #[test_case(&[0x01, 0x00, 0xd8], Some(false) ; "dynamic_table")]
+    #[test_case(&[SECTION_PREFIX.as_slice(), &STATUS_NAME].concat(), None ; "value_to_come")]
+    #[test_case(&SECTION_PREFIX, None ; "line_to_come")]
+    fn the_status_is_read_from_the_first_field_line(section: &[u8], expected: Option<bool>) {
+        assert_eq!(informational(section), expected);
+    }
+
     #[test_case(Scan::request, &[frame(DATA, &[]), frame(HEADERS, &[0; 4])].concat() ; "before_headers")]
     #[test_case(Scan::request, &[frame(HEADERS, &[0; 4]), frame(HEADERS, &[0; 4]), frame(DATA, &[])].concat() ; "after_trailers")]
     #[test_case(Scan::unidirectional, &[CONTROL_STREAM, DATA, 0x00] ; "control_stream")]
@@ -1107,6 +1350,15 @@ mod tests {
     #[test_case(Scan::request(), &[TWO_BYTE_START, WEBTRANSPORT_STREAM, 0x00, DATA, 0x05, 0x01] ; "webtransport_stream")]
     fn a_stream_past_what_needs_checking_ends_anywhere(scan: Scan, stream: &[u8]) {
         assert_eq!(passed(scan, stream, 1).unwrap(), stream);
+    }
+
+    #[test_case(&[CONTROL_STREAM, GOAWAY, 0x01, 0x04], true ; "goaway")]
+    #[test_case(&[CONTROL_STREAM, GOAWAY, 0x01], false ; "goaway_to_come")]
+    #[test_case(&[CONTROL_STREAM, MAX_PUSH_ID, 0x01, 0x04], false ; "another_frame")]
+    fn a_control_stream_tells_its_goaway(stream: &[u8], goaway: bool) {
+        let mut scan = Scan::unidirectional();
+        scan.filter(Bytes::copy_from_slice(stream), LIMIT).unwrap();
+        assert_eq!(scan.goaway, goaway);
     }
 
     #[test]

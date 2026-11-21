@@ -53,7 +53,7 @@ Make targets build with `--features caudra-serve/web-ui`, so they need bun on `P
 
 Dev and test builds share one profile, so never add settings under `[profile.test]`: any difference compiles every crate twice. Workspace crates build incrementally with line tables in split debuginfo; dependencies are optimized and cached by `sccache`. Compiling Make targets trim incremental caches to `INCREMENTAL_CACHE_SIZE` (default 25G per target dir; `make incremental-sweep`). For a debugger, set `CARGO_PROFILE_DEV_DEBUG=2`; to debug into a dep, set `[profile.dev.package.<name>] debug = true`.
 
-Every member depends on the hakari-managed `workspace-hack` so `-p` and `--workspace` builds resolve the same dependency features. After changing dependencies, run `cargo hakari generate` and `cargo hakari manage-deps`; a new member gets its line from `manage-deps`.
+Every member depends on the hakari-managed `workspace-hack` so `-p` and `--workspace` builds resolve the same dependency features. After changing dependencies, run `cargo hakari generate` and `cargo hakari manage-deps`; a new member gets its line from `manage-deps`. The exceptions are `caudra-h3` and `caudra-mobile-transport`, which `.config/hakari.toml` leaves out so the mobile Rust library never pulls in aws-lc-rs, crossterm, image, or hyper. They must declare every feature they use, and `make standalone-check` checks each alone in CI and fails if the Android dependency tree holds any of them.
 
 Make uses `sccache` when it is installed (`scripts/cargo-cache.mk`); `SCCACHE=` opts out. Never share `CARGO_TARGET_DIR` between worktrees.
 
@@ -75,6 +75,8 @@ Rust workspace, key crates in root dir:
 - caudra-agent: An async agent loop that runs on smol
 - caudra-storage: Persistent state across runs (e.g. sessions, auth)
 - caudra-config: User config
+- caudra-h3: The HTTP/3 pieces serve and its clients share: frame-checked h3-quinn streams (`Bounded`), request streams that finish once acknowledged, the connect-host QUIC transport, and the RFC 9220 WebSocket client (Happy Eyeballs `connect`, a `Session` many sockets share, whose `send` returns a `Sent` once the request stream opened and `Sent::answer` reads the answer, `open_websocket` for a connection of its own). Outside workspace-hack
+- caudra-mobile-transport: WebSockets over HTTP/3 for the mobile app through UniFFI (`QuicSocket`, `SocketListener`, `network_changed`): one endpoint and one pooled connection per host, which concurrent first opens share one dial for, with fallback to a platform WebSocket only while the opening never went out (the request stream did not open, or the open timed out before it did). Outside workspace-hack
 - caudra-proxy: Explicit outbound proxy selection (`ProxyEnv`, `ProxyRoute`) and the `user_agent()` string for Caudra's own HTTP clients
 - caudra-lua: Lua plugin system (API mirrored from neovim for plugin compatibility). `lua/caudra/` holds the embedded `require("caudra.*")` modules, `example/view_image.lua` is the example the plugin docs show, and `tests/lua/` holds the Lua specs
 - caudra-acp: ACP ndjson stdio server

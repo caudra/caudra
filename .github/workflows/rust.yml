@@ -247,6 +247,7 @@ jobs:
       - run: cargo machete
       - run: make hakari
       - run: make features-lint
+      - run: make standalone-check
 
   workcell-native:
     name: Workcell native features

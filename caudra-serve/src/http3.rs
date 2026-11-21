@@ -4,8 +4,8 @@
 //! trailers streamed. A connection drains as an HTTP/2 one does, with
 //! GOAWAY once its lifetime ends or a stop comes.
 
-mod acked;
-mod frames;
+#[cfg(test)]
+pub(crate) mod native_socket_tests;
 #[cfg(test)]
 mod serve_tests;
 mod sockets;
@@ -24,7 +24,10 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use caudra_connect::quic::QUIC_IDLE_TIMEOUT;
-use caudra_connect::wire::MAX_INNER_PACKET;
+use caudra_connect::wire::{HANDSHAKE_DEADLINE, MAX_INNER_PACKET};
+use caudra_h3::{
+    ANSWER_WITHIN, Bounded, BoundedConnection, IDLE_TIMEOUT, LARGEST_PACKET, bounded_transport,
+};
 use futures_util::future::{BoxFuture, Fuse, FutureExt};
 use h3::error::{Code, ConnectionError, LocalError, StreamError};
 use h3::ext::Protocol as Http3Protocol;
@@ -37,14 +40,14 @@ use hyper::body::{Body as HttpBody, Buf, Bytes, Frame, SizeHint};
 use hyper::ext::Protocol;
 use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
-use quinn::{Connection, IdleTimeout, MtuDiscoveryConfig, TransportConfig, VarInt};
+use quinn::{Connection, TransportConfig, VarInt};
 use thiserror::Error;
 use tokio::task::JoinSet;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) use self::frames::ClientConnection;
-use self::frames::{Bounded, BoundedConnection};
+pub(crate) use caudra_h3::{H3_ALPN, H3_NO_ERROR};
+
 use self::sockets::{Sessions, request_socket};
 use crate::lifetime::Lifetime;
 use crate::websocket::{H3Upgrade, WEBSOCKET};
@@ -53,32 +56,18 @@ use crate::{
     Peer, Tailnet, WithPeer, ending, wound_down,
 };
 
-/// The ALPN protocol of HTTP/3.
-pub(crate) const H3_ALPN: &[u8] = b"h3";
-/// The streams a client opens one way: its control stream, the two QPACK
-/// streams, and room for streams it sends to be ignored, such as the
-/// WebTransport ones this server drops.
-const PEER_UNI_STREAMS: u32 = 8;
 /// A connection carries one WebTransport session, whose first stream is a
 /// socket. Browsers open a connection of its own for each session anyway.
 const WEBTRANSPORT_SESSIONS: u64 = 1;
 /// WebTransport needs QUIC datagrams negotiated (RFC 9297 section 2.1.1).
 /// This server reads none, so it holds one packet of them.
 const DATAGRAM_BUFFER: usize = MAX_INNER_PACKET;
-/// H3_NO_ERROR, which closes a connection that wound down (RFC 9114 section 8.1).
-pub(crate) const H3_NO_ERROR: VarInt = VarInt::from_u32(0x100);
-/// The packets a connection starts with: the smallest UDP payload QUIC
-/// allows a path (RFC 9000 section 14), which path MTU discovery grows up
-/// to [`MAX_INNER_PACKET`].
-const INITIAL_MTU: u16 = 1200;
-const _: () = assert!(MAX_INNER_PACKET <= u16::MAX as usize);
-const LARGEST_PACKET: u16 = MAX_INNER_PACKET as u16;
-/// What a client may send ahead of what the server read, on one request
-/// stream and on the whole connection, and what the server sends ahead of
-/// what the client acknowledged, as the tunnel's HTTP/2 connections allow.
-const STREAM_WINDOW: u32 = 1024 * 1024;
-const CONNECTION_WINDOW: u32 = 1024 * 1024;
-const SEND_WINDOW: u64 = 1024 * 1024;
+/// The connect transport caudra-h3 bounds is what the relay carries.
+const _: () = assert!(
+    LARGEST_PACKET as usize == MAX_INNER_PACKET
+        && IDLE_TIMEOUT.as_nanos() == QUIC_IDLE_TIMEOUT.as_nanos()
+        && ANSWER_WITHIN.as_nanos() == HANDSHAKE_DEADLINE.as_nanos()
+);
 /// GOAWAY names the request stream after the last one accepted, so the
 /// client sends every later request again on another connection.
 const GOAWAY_PAST_ACCEPTED: usize = 1;
@@ -138,33 +127,6 @@ pub(crate) fn transport() -> TransportConfig {
     config
         .max_concurrent_bidi_streams(VarInt::from_u32(MAX_H2_STREAMS))
         .datagram_receive_buffer_size(Some(DATAGRAM_BUFFER));
-    config
-}
-
-/// The transport of a client's HTTP/3 connection to a hub, bounded as the
-/// hub's are. The hub may open no bidirectional stream (RFC 9114 section
-/// 6.1), and the client takes no datagrams.
-pub(crate) fn client_transport() -> TransportConfig {
-    let mut config = bounded_transport();
-    config
-        .max_concurrent_bidi_streams(VarInt::from_u32(0))
-        .datagram_receive_buffer_size(None);
-    config
-}
-
-/// What both ends of an HTTP/3 connection to a hub bound alike.
-fn bounded_transport() -> TransportConfig {
-    let mut config = TransportConfig::default();
-    let mut discovery = MtuDiscoveryConfig::default();
-    discovery.upper_bound(LARGEST_PACKET);
-    config
-        .max_concurrent_uni_streams(VarInt::from_u32(PEER_UNI_STREAMS))
-        .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
-        .receive_window(VarInt::from_u32(CONNECTION_WINDOW))
-        .send_window(SEND_WINDOW)
-        .max_idle_timeout(IdleTimeout::try_from(QUIC_IDLE_TIMEOUT).ok())
-        .initial_mtu(INITIAL_MTU)
-        .mtu_discovery_config(Some(discovery));
     config
 }
 

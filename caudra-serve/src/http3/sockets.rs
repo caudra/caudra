@@ -13,6 +13,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
+use caudra_h3::Bounded;
 use h3::ConnectionState;
 use h3::error::StreamError;
 use h3::stream::BufRecvStream;
@@ -27,7 +28,6 @@ use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 use url::form_urlencoded;
 
-use super::frames::Bounded;
 use super::{
     Bridge, Http3Protocol, Malformed, Protocol, ReceiveStream, SendStream, ServerStream, call,
     declared_length, refuse, respond, strip_connection_fields,

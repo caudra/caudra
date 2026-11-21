@@ -1,0 +1,37 @@
+[package]
+name = "caudra-mobile-transport"
+description = "WebSockets over HTTP/3 for the Caudra mobile app, exposed to Kotlin and Swift with UniFFI"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+caudra-h3 = { workspace = true }
+futures-util = { workspace = true, features = ["sink"] }
+http = { workspace = true }
+quinn = { workspace = true }
+rustls = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros"] }
+tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true }
+uniffi = { workspace = true }
+url = { workspace = true }
+webpki-roots = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+h3 = { workspace = true }
+h3-quinn = { workspace = true }
+rcgen = { workspace = true }
+test-case = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

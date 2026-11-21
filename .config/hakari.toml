@@ -29,3 +29,8 @@ platforms = [
 # exact-versions = true
 
 workspace-hack-line-style = "workspace-dotted"
+
+# The mobile app's Rust library cross-compiles for Android and iOS with only the features it needs:
+# the workspace-hack would bring host-only crates such as aws-lc-rs and crossterm along.
+[final-excludes]
+workspace-members = ["caudra-h3", "caudra-mobile-transport"]

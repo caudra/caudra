@@ -3,13 +3,13 @@
 //! TCP when a handshake fails over QUIC, the deadline of a try, and a link
 //! that outlives a move of the node's address.
 
-#[cfg(unix)]
-use std::net::UdpSocket;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+#[cfg(unix)]
+use caudra_h3::client_socket;
 use caudra_link::testing::resolve;
 use caudra_link::{AddressKind, CloseCode, Invitation, LinkError};
 use http::{Method, StatusCode};
@@ -335,7 +335,7 @@ fn a_terminal_over_a_quic_link_outlives_a_move_of_the_node() {
         "{NEVER_ECHOED}"
     );
 
-    let moved = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let moved = client_socket().unwrap();
     let moved_to = moved.local_addr().unwrap();
     {
         let _entered = linked.node.runtime.enter();

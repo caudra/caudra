@@ -7,9 +7,9 @@ use std::error::Error as StdError;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
+use bytes::{Buf, Bytes};
 use futures_util::future::BoxFuture;
 use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf};
-use hyper::body::{Buf, Bytes};
 use quinn::{Chunk, ReadError, RecvStream, SendStream, StoppedError, VarInt};
 use thiserror::Error;
 use tokio_util::sync::ReusableBoxFuture;
@@ -31,7 +31,7 @@ fn unknown(error: impl StdError + Send + Sync + 'static) -> StreamErrorIncoming 
 }
 
 /// Both halves of a request stream.
-pub(crate) struct AckedBidi<B: Buf> {
+pub struct AckedBidi<B: Buf> {
     send: AckedSend<B>,
     receive: ChunkedRecv,
 }
@@ -57,7 +57,7 @@ impl<B: Buf> AckedBidi<B> {
 }
 
 /// A send half whose finish lasts until the peer acknowledged every byte.
-pub(crate) struct AckedSend<B: Buf> {
+pub struct AckedSend<B: Buf> {
     stream: SendStream,
     id: StreamId,
     writing: Option<WriteBuf<B>>,
@@ -112,7 +112,7 @@ impl<B: Buf> quic::SendStream<B> for AckedSend<B> {
 }
 
 /// A receive half that hands on the chunks quinn read.
-pub(crate) struct ChunkedRecv {
+pub struct ChunkedRecv {
     /// The stream, while no read holds it.
     stream: Option<RecvStream>,
     reading: Option<Reading>,

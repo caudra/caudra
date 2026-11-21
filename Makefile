@@ -31,8 +31,12 @@ endif
 export WORKCELL_JS_GUEST_WASM := $(CURDIR)/target/js-guest/js-guest.wasm
 export WORKCELL_TYPESCRIPT_JS_GZ := $(CURDIR)/target/js-guest/typescript.js.gz
 JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
+# What the mobile transport must never pull into an Android build: the workspace-hack's
+# desktop crates.
+ANDROID_TARGET := aarch64-linux-android
+ANDROID_FORBIDDEN := aws-lc-sys|aws-lc-rs|crossterm|image|hyper
 
-.PHONY: help hooks js-guest incremental-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help hooks js-guest incremental-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -61,6 +65,7 @@ help:
 		'  make formats-lint   Check every versioned const is listed in scripts/persisted-formats.toml' \
 		'  make formats-check  Check a patch keeps the persisted formats of its vX.Y.0' \
 		'  make features-lint  Check no dev-dependency turns on features of a workspace crate' \
+		'  make standalone-check  Check the crates outside workspace-hack build on the features they declare' \
 		'  make gen-docs       Regenerate canonical documentation' \
 		'  make gen-docs-check Check generated documentation' \
 		'  make sync-pstack    Refresh the bundled pstack (ARGS="--source <cursor/plugins checkout>")' \
@@ -193,6 +198,12 @@ formats-check:
 features-lint:
 	$(PYTHON) scripts/feature-parity.py
 
+standalone-check: incremental-sweep
+	$(CARGO) check -p caudra-h3 --lib --tests
+	$(CARGO) check -p caudra-mobile-transport --lib --tests
+	$(CARGO) tree -p caudra-mobile-transport --target $(ANDROID_TARGET) -e normal,build --prefix none \
+		| { ! grep -E '^($(ANDROID_FORBIDDEN)) '; }
+
 gen-docs: js-guest incremental-sweep
 	$(CARGO) run -p caudra-docgen
 
@@ -297,4 +308,4 @@ mobile-e2e-release:
 mobile-android-install:
 	$(ANDROID_HOME)/platform-tools/adb install -r $(MOBILE_DEBUG_APK)
 
-ci: fmt-check lint-all pylint formats-lint distribution-tests workcell-check-native test-all workcell-doc-test gen-docs-check machete hakari features-lint
+ci: fmt-check lint-all pylint formats-lint distribution-tests workcell-check-native test-all workcell-doc-test gen-docs-check machete hakari features-lint standalone-check

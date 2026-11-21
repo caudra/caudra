@@ -18,6 +18,7 @@ caudra-connect = { workspace = true }
 caudra-diff = { workspace = true }
 caudra-docs = { workspace = true }
 caudra-files = { workspace = true }
+caudra-h3 = { workspace = true }
 caudra-integrations = { workspace = true }
 caudra-link = { workspace = true }
 caudra-providers = { workspace = true }
@@ -84,6 +85,7 @@ flate2 = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+caudra-mobile-transport = { workspace = true }
 caudra-relay = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }

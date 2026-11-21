@@ -2,12 +2,14 @@
 //! server's endpoint behind its tunnel, over either kind of tunnel.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, load_global_config};
+use caudra_mobile_transport::{Dialer, QuicSocket, SocketEvent};
 use caudra_relay::testing::TestRelay;
 use futures_util::{SinkExt, StreamExt};
 use h3::client::{RequestStream, SendRequest};
@@ -21,10 +23,14 @@ use quinn::{
     ClientConfig as QuinnClientConfig, Connection, ConnectionError as QuicConnectionError,
     Endpoint, TransportErrorCode,
 };
-use rustls::ClientConfig;
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
+use rustls::{ClientConfig, RootCertStore};
 use serde_json::Value;
 use test_case::test_case;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time;
 use tokio_tungstenite::WebSocketStream;
@@ -42,6 +48,7 @@ use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
 use crate::devices::DEVICES_PATH;
 use crate::events::EVENTS_PATH;
 use crate::http3::H3_ALPN;
+use crate::http3::native_socket_tests::{Listener, next};
 use crate::http3::test_client::{self, Opened, Requests};
 use crate::http3::udp_gate::{Gate, UdpGate};
 use crate::routes::{INFO_PATH, NO_REFERRER};
@@ -655,4 +662,59 @@ fn every_socket_route_takes_an_http3_opening(
     });
 
     assert_eq!(status, expected);
+}
+
+/// The app's native socket opens a hub's ACP over HTTP/3 through the relay,
+/// trusting the hub's certificate as it trusts a public one, and carries
+/// the same frames.
+#[test]
+fn a_native_socket_reaches_acp_through_the_relay() {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+    let host = carried(&relay, &hub, TunnelTransport::Quic, Http3State::On)
+        .host
+        .unwrap();
+    let token = hub.device_token();
+
+    relay.block_on(async {
+        let (_endpoint, connection) = quic_connect(relay.relay(), &host).await.unwrap();
+        let ticket =
+            fresh_ticket(&mut test_client::requests(connection).await, &host, &token).await;
+        let mut roots = RootCertStore::empty();
+        for root in CertificateDer::pem_slice_iter(relay.relay().root_pem().as_bytes()) {
+            roots.add(root.unwrap()).unwrap();
+        }
+        let dialer = Dialer::trusting(roots, Handle::current())
+            .unwrap()
+            .reaching(vec![relay.relay().udp_addr()]);
+        let (tell, mut told) = mpsc::unbounded_channel();
+
+        let socket = QuicSocket::open_with(
+            &dialer,
+            &format!("wss://{host}{}", own_acp_path()),
+            vec![
+                ACP_PROTOCOL.to_owned(),
+                format!("{TICKET_PROTOCOL_PREFIX}{ticket}"),
+            ],
+            &HashMap::new(),
+            Box::new(Listener(tell)),
+        )
+        .unwrap();
+        assert_eq!(
+            next(&mut told).await,
+            SocketEvent::Opened {
+                protocol: ACP_PROTOCOL.to_owned()
+            }
+        );
+        socket.send_text(FRAME.to_owned()).unwrap();
+
+        for _ in 0..ECHOES {
+            assert_eq!(
+                next(&mut told).await,
+                SocketEvent::Text {
+                    text: FRAME.to_owned()
+                }
+            );
+        }
+    });
 }

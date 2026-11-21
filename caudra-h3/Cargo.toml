@@ -1,0 +1,28 @@
+[package]
+name = "caudra-h3"
+description = "HTTP/3 streams Caudra's server and clients share, and the client side of a WebSocket over HTTP/3"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+futures-util = { workspace = true }
+h3 = { workspace = true, features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+h3-quinn = { workspace = true }
+http = { workspace = true }
+quinn = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros"] }
+tokio-util = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+test-case = { workspace = true }

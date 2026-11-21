@@ -1,0 +1,616 @@
+//! Sockets against an HTTP/3 server scripted per path: openings nobody
+//! answers, that the socket closes first, whose server certificate fails,
+//! that wait for a request stream, and that the server answers with
+//! informational, refused, withheld, or unacceptable answers, or follows
+//! with its GOAWAY.
+
+use std::collections::HashMap;
+use std::future;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use caudra_h3::{ATTEMPT_STAGGER, Unanswered};
+use futures_util::FutureExt;
+use h3::server::RequestStream;
+use http::header::{SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_PROTOCOL};
+use http::{Response, StatusCode};
+use quinn::crypto::rustls::QuicServerConfig;
+use quinn::{Endpoint, ServerConfig, TransportConfig, VarInt};
+use rcgen::generate_simple_self_signed;
+use rustls::crypto::ring::default_provider;
+use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls::{RootCertStore, ServerConfig as TlsServerConfig};
+use test_case::test_case;
+use tokio::net::UdpSocket;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::time::{self, Instant};
+
+use crate::pool::{Origin, retired};
+use crate::socket::{ABNORMAL_CLOSURE, Failure, TIMED_OUT};
+use crate::{
+    Dialer, MAX_QUEUED_MESSAGES, QuicSocket, SocketError, SocketEvent, SocketListener, Timing,
+    Unreached, public_roots,
+};
+
+const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const SERVER_NAME: &str = "localhost";
+const SECURE_PORT: u16 = 443;
+const OTHER_NAME: &str = "elsewhere.test";
+const OPENED_PATH: &str = "/opened";
+const INFORMATIONAL_PATH: &str = "/informational";
+const INFORMATIONAL_MESSAGE_PATH: &str = "/informational-message";
+const GOAWAY_PATH: &str = "/goaway";
+const WITHHELD_PATH: &str = "/withheld";
+const SILENT_PATH: &str = "/silent";
+const TWO_PROTOCOLS_PATH: &str = "/two-protocols";
+const NOT_OFFERED_PATH: &str = "/not-offered";
+const EXTENSION_PATH: &str = "/extension";
+const PROTOCOL: &str = "caudra.echo";
+const OTHER_PROTOCOL: &str = "caudra.other";
+const EXTENSION: &str = "permessage-deflate";
+const MESSAGE: &str = "hi";
+/// [`MESSAGE`] as the unmasked text frame a server sends.
+const MESSAGE_FRAME: &[u8] = &[0x81, 0x02, b'h', b'i'];
+/// How long a test waits on loopback QUIC before it fails.
+const WAIT: Duration = Duration::from_secs(20);
+/// A stage that never runs out within a test.
+const UNREACHED: Duration = Duration::from_secs(3600);
+/// A stage short enough to run out within a test.
+const SHORT: Duration = Duration::from_millis(300);
+/// Addresses that fail at once, as QUIC dials no port 0, between one that
+/// never answers and the server's: more staggers' worth than [`WAIT`]
+/// holds, were each dialed only after a stagger.
+const FAILING_ADDRESSES: u128 = WAIT.as_millis() / ATTEMPT_STAGGER.as_millis() + 1;
+/// The requests a server takes at once, for one socket to hold them all.
+const ONE_STREAM: u32 = 1;
+/// What a server that sends its GOAWAY still takes: the request it
+/// answered.
+const ANSWERED_REQUESTS: usize = 1;
+const NO_SOCKET: &str = "no UDP socket";
+
+/// Whom a test's dialer trusts.
+#[derive(Debug)]
+enum Trust {
+    TheServer,
+    Public,
+}
+
+struct Heard(UnboundedSender<SocketEvent>);
+
+impl SocketListener for Heard {
+    fn on_event(&self, event: SocketEvent) {
+        let _ = self.0.send(event);
+    }
+}
+
+fn lost() -> SocketEvent {
+    SocketEvent::Closed {
+        code: ABNORMAL_CLOSURE,
+        reason: String::new(),
+        clean: false,
+    }
+}
+
+fn timing(open_within: Duration, answer_within: Duration) -> Timing {
+    Timing {
+        open_within,
+        answer_within,
+        ..Timing::default()
+    }
+}
+
+fn opened(
+    dialer: &Dialer,
+    host: &str,
+    path: &str,
+) -> (Arc<QuicSocket>, UnboundedReceiver<SocketEvent>) {
+    let (tell, heard) = mpsc::unbounded_channel();
+    let socket = QuicSocket::open_with(
+        dialer,
+        &format!("wss://{host}{path}"),
+        vec![PROTOCOL.to_owned()],
+        &HashMap::new(),
+        Box::new(Heard(tell)),
+    )
+    .unwrap();
+    (socket, heard)
+}
+
+/// The next thing a socket told, which must come within [`WAIT`].
+async fn next(heard: &mut UnboundedReceiver<SocketEvent>) -> Option<SocketEvent> {
+    time::timeout(WAIT, heard.recv()).await.unwrap()
+}
+
+/// A UDP socket that takes datagrams and never reads them, and a dialer
+/// timed by `timing` that reaches it.
+async fn silent(timing: Timing) -> (UdpSocket, Dialer) {
+    let silent = UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).await.unwrap();
+    let dialer = Dialer::trusting(RootCertStore::empty(), Handle::current())
+        .unwrap()
+        .reaching(vec![silent.local_addr().unwrap()])
+        .timed(timing);
+    (silent, dialer)
+}
+
+/// Answers the opening at `path` as the path's name says, and keeps its
+/// stream open.
+async fn answer(path: &str, stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>) {
+    let answer = |status: StatusCode, fields: &[(&str, &str)]| {
+        let mut response = Response::builder().status(status);
+        for &(name, value) in fields {
+            response = response.header(name, value);
+        }
+        response.body(()).unwrap()
+    };
+    let protocol = (SEC_WEBSOCKET_PROTOCOL.as_str(), PROTOCOL);
+    let responses = match path {
+        OPENED_PATH | GOAWAY_PATH => vec![answer(StatusCode::OK, &[protocol])],
+        INFORMATIONAL_PATH | INFORMATIONAL_MESSAGE_PATH => vec![
+            answer(StatusCode::EARLY_HINTS, &[]),
+            answer(StatusCode::OK, &[protocol]),
+        ],
+        WITHHELD_PATH => vec![answer(StatusCode::UNAUTHORIZED, &[])],
+        TWO_PROTOCOLS_PATH => vec![answer(
+            StatusCode::OK,
+            &[protocol, (SEC_WEBSOCKET_PROTOCOL.as_str(), OTHER_PROTOCOL)],
+        )],
+        NOT_OFFERED_PATH => vec![answer(
+            StatusCode::OK,
+            &[(SEC_WEBSOCKET_PROTOCOL.as_str(), OTHER_PROTOCOL)],
+        )],
+        EXTENSION_PATH => vec![answer(
+            StatusCode::OK,
+            &[protocol, (SEC_WEBSOCKET_EXTENSIONS.as_str(), EXTENSION)],
+        )],
+        _ => Vec::new(),
+    };
+    for response in responses {
+        stream.send_response(response).await.unwrap();
+    }
+    if path == INFORMATIONAL_MESSAGE_PATH {
+        stream.send_data(Bytes::new()).await.unwrap();
+        stream
+            .send_data(Bytes::from_static(MESSAGE_FRAME))
+            .await
+            .unwrap();
+    }
+}
+
+/// An HTTP/3 server for [`SERVER_NAME`], the root that trusts it, and how
+/// many connections it took.
+struct Server {
+    endpoint: Endpoint,
+    roots: RootCertStore,
+    connections: Arc<AtomicUsize>,
+}
+
+impl Server {
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::Acquire)
+    }
+}
+
+/// A [`Server`] that answers each opening as [`answer`] does, whose
+/// SETTINGS enable extended CONNECT if `extended`, and that sends its
+/// GOAWAY once it answered one at [`GOAWAY_PATH`].
+fn server(extended: bool) -> Server {
+    server_with(extended, TransportConfig::default())
+}
+
+/// A [`server`] bounded by `transport`.
+fn server_with(extended: bool, transport: TransportConfig) -> Server {
+    let certificate = generate_simple_self_signed(vec![SERVER_NAME.to_owned()]).unwrap();
+    let mut tls = TlsServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    tls.alpn_protocols = vec![caudra_h3::H3_ALPN.to_vec()];
+    let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+    config.transport_config(Arc::new(transport));
+    let endpoint = Endpoint::server(config, SocketAddr::new(LOOPBACK, 0)).unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let accepting = endpoint.clone();
+    let counted = Arc::clone(&connections);
+    tokio::spawn(async move {
+        while let Some(incoming) = accepting.accept().await {
+            let counted = Arc::clone(&counted);
+            tokio::spawn(async move {
+                let Ok(connection) = incoming.await else {
+                    return;
+                };
+                counted.fetch_add(1, Ordering::AcqRel);
+                let Ok(mut server) = h3::server::builder()
+                    .enable_extended_connect(extended)
+                    .build::<_, Bytes>(h3_quinn::Connection::new(connection))
+                    .await
+                else {
+                    return;
+                };
+                let mut held = Vec::new();
+                while let Ok(Some(resolver)) = server.accept().await {
+                    let Ok((request, mut stream)) = resolver.resolve_request().await else {
+                        continue;
+                    };
+                    let path = request.uri().path().to_owned();
+                    answer(&path, &mut stream).await;
+                    held.push(stream);
+                    if path == GOAWAY_PATH {
+                        let _ = server.shutdown(ANSWERED_REQUESTS).await;
+                    }
+                }
+                let _kept = (server, held);
+                future::pending::<()>().await;
+            });
+        }
+    });
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.cert.der().clone()).unwrap();
+    Server {
+        endpoint,
+        roots,
+        connections,
+    }
+}
+
+fn dialer(server: &Server, timing: Timing) -> Dialer {
+    dialer_trusting(server, server.roots.clone(), timing)
+}
+
+fn dialer_trusting(server: &Server, roots: RootCertStore, timing: Timing) -> Dialer {
+    Dialer::trusting(roots, Handle::current())
+        .unwrap()
+        .reaching(vec![server.endpoint.local_addr().unwrap()])
+        .timed(timing)
+}
+
+/// A dialer's timing for sockets that open, with all the time they need.
+fn generous() -> Timing {
+    timing(UNREACHED, UNREACHED)
+}
+
+fn opened_with(protocol: &str) -> Option<SocketEvent> {
+    Some(SocketEvent::Opened {
+        protocol: protocol.to_owned(),
+    })
+}
+
+/// With no session started within the opening time, the opening never
+/// went out, so a platform WebSocket may carry the socket.
+#[tokio::test]
+async fn an_opening_nobody_answers_is_unanswered_once_its_time_is_up() {
+    let (_silent, dialer) = silent(timing(SHORT, UNREACHED)).await;
+    let started = Instant::now();
+
+    let (_socket, mut heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert_eq!(
+        next(&mut heard).await,
+        Some(SocketEvent::Unanswered {
+            unreached: Unreached::TimedOut,
+            reason: TIMED_OUT.to_owned()
+        })
+    );
+    assert!(started.elapsed() >= SHORT);
+    assert_eq!(next(&mut heard).await, None);
+}
+
+#[tokio::test]
+async fn a_socket_closed_while_it_opens_ends_unclean() {
+    let (_silent, dialer) = silent(timing(UNREACHED, UNREACHED)).await;
+    let (socket, mut heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    socket.close_with(None, String::new()).unwrap();
+
+    assert_eq!(next(&mut heard).await, Some(lost()));
+    assert_eq!(next(&mut heard).await, None);
+}
+
+/// The server that trusted root and name reach opens the socket; a
+/// certificate the socket cannot trust, by either, fails it before the
+/// opening went out, so a platform WebSocket, with the platform's trust,
+/// may still carry it.
+#[test_case(Trust::TheServer, SERVER_NAME, None ; "trusted")]
+#[test_case(Trust::TheServer, OTHER_NAME, Some(Unreached::Certificate) ; "another_name")]
+#[test_case(Trust::Public, SERVER_NAME, Some(Unreached::Certificate) ; "untrusted_issuer")]
+#[tokio::test]
+async fn only_a_certificate_the_socket_trusts_opens_it(
+    trust: Trust,
+    host: &str,
+    unreached: Option<Unreached>,
+) {
+    let server = server(true);
+    let roots = match trust {
+        Trust::TheServer => server.roots.clone(),
+        Trust::Public => public_roots(),
+    };
+    let dialer = dialer_trusting(&server, roots, generous());
+
+    let (_socket, mut heard) = opened(&dialer, host, OPENED_PATH);
+
+    match (next(&mut heard).await, unreached) {
+        (Some(SocketEvent::Opened { protocol }), None) => assert_eq!(protocol, PROTOCOL),
+        (Some(SocketEvent::Unanswered { unreached, .. }), Some(expected)) => {
+            assert_eq!(unreached, expected);
+        }
+        (event, _) => panic!("{event:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_server_without_extended_connect_leaves_the_socket_unanswered() {
+    let server = server(false);
+    let dialer = dialer(&server, generous());
+
+    let (_socket, mut heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert!(matches!(
+        next(&mut heard).await,
+        Some(SocketEvent::Unanswered {
+            unreached: Unreached::NoExtendedConnect,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn an_informational_answer_waits_for_the_final_one() {
+    let server = server(true);
+    let dialer = dialer(&server, generous());
+
+    let (_socket, mut heard) = opened(&dialer, SERVER_NAME, INFORMATIONAL_PATH);
+
+    assert_eq!(next(&mut heard).await, opened_with(PROTOCOL));
+}
+
+/// The socket's messages start after the final answer, so an empty DATA
+/// frame then is no end of them.
+#[tokio::test]
+async fn a_message_after_an_informational_answer_and_an_empty_data_frame_arrives() {
+    let server = server(true);
+    let dialer = dialer(&server, generous());
+
+    let (_socket, mut heard) = opened(&dialer, SERVER_NAME, INFORMATIONAL_MESSAGE_PATH);
+
+    assert_eq!(next(&mut heard).await, opened_with(PROTOCOL));
+    assert_eq!(
+        next(&mut heard).await,
+        Some(SocketEvent::Text {
+            text: MESSAGE.to_owned()
+        })
+    );
+}
+
+/// Once the opening went out it may have spent its ticket, so whatever
+/// the server does next fails the socket as a WebSocket fails, decided on
+/// the answer's fields: a refusal whose body never comes, no answer within
+/// the answer time, or an answer the socket cannot take.
+#[test_case(WITHHELD_PATH, UNREACHED ; "refused_with_the_body_withheld")]
+#[test_case(SILENT_PATH, SHORT ; "never_answered")]
+#[test_case(TWO_PROTOCOLS_PATH, UNREACHED ; "two_protocols")]
+#[test_case(NOT_OFFERED_PATH, UNREACHED ; "protocol_not_offered")]
+#[test_case(EXTENSION_PATH, UNREACHED ; "an_extension")]
+#[tokio::test]
+async fn an_opening_that_went_out_and_failed_closes_unclean(path: &str, answer_within: Duration) {
+    let server = server(true);
+    let dialer = dialer(&server, timing(UNREACHED, answer_within));
+
+    let (_socket, mut heard) = opened(&dialer, SERVER_NAME, path);
+
+    assert_eq!(next(&mut heard).await, Some(lost()));
+    assert_eq!(next(&mut heard).await, None);
+}
+
+/// The opening time runs only until the opening went out: one sent on a
+/// connection already there waits the whole answer time, however short
+/// the opening time, then closes unclean. The connection that left it
+/// unanswered takes no later socket.
+#[tokio::test]
+async fn an_opening_sent_and_never_answered_closes_once_the_answer_time_is_up() {
+    let server = server(true);
+    let dialer = dialer(&server, generous());
+    let (_first, mut first_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+    assert_eq!(next(&mut first_heard).await, opened_with(PROTOCOL));
+    let answer_within = SHORT * 3;
+    let hurried = dialer.clone().timed(timing(SHORT, answer_within));
+    let sent = Instant::now();
+
+    let (_silent, mut silent_heard) = opened(&hurried, SERVER_NAME, SILENT_PATH);
+
+    assert_eq!(next(&mut silent_heard).await, Some(lost()));
+    assert!(sent.elapsed() >= answer_within);
+    let (_next, mut next_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+    assert_eq!(next(&mut next_heard).await, opened_with(PROTOCOL));
+    assert_eq!(server.connections(), 2);
+}
+
+/// A connection out of request streams sends nothing, so an opening that
+/// waits on one past the opening time never went out.
+#[tokio::test]
+async fn an_opening_without_a_request_stream_in_time_is_unanswered() {
+    let mut transport = TransportConfig::default();
+    transport.max_concurrent_bidi_streams(VarInt::from_u32(ONE_STREAM));
+    let server = server_with(true, transport);
+    let dialer = dialer(&server, generous());
+    let (_holding, mut holding_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+    assert_eq!(next(&mut holding_heard).await, opened_with(PROTOCOL));
+    let waiting = Instant::now();
+
+    let (_waiting, mut waiting_heard) = opened(
+        &dialer.clone().timed(timing(SHORT, UNREACHED)),
+        SERVER_NAME,
+        OPENED_PATH,
+    );
+
+    assert_eq!(
+        next(&mut waiting_heard).await,
+        Some(SocketEvent::Unanswered {
+            unreached: Unreached::TimedOut,
+            reason: TIMED_OUT.to_owned()
+        })
+    );
+    assert!(waiting.elapsed() >= SHORT);
+}
+
+/// A connection whose server sent its GOAWAY takes no later socket, which
+/// opens on a new one.
+#[tokio::test]
+async fn a_socket_after_the_servers_goaway_opens_on_a_new_connection() {
+    let server = server(true);
+    let dialer = dialer(&server, generous());
+    let (_first, mut first_heard) = opened(&dialer, SERVER_NAME, GOAWAY_PATH);
+    assert_eq!(next(&mut first_heard).await, opened_with(PROTOCOL));
+    let draining = dialer.shared(SERVER_NAME, SECURE_PORT).unwrap();
+    time::timeout(WAIT, draining.session().draining())
+        .await
+        .unwrap();
+
+    let (_second, mut second_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert_eq!(next(&mut second_heard).await, opened_with(PROTOCOL));
+    assert_eq!(server.connections(), 2);
+}
+
+/// An address that fails starts the next at once, rather than after the
+/// stagger, so a run of them holds up the dial by no more than one.
+#[tokio::test]
+async fn a_dial_past_addresses_that_fail_reaches_the_server_without_a_stagger_each() {
+    let server = server(true);
+    let silent = UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).await.unwrap();
+    let unreachable = SocketAddr::new(LOOPBACK, 0);
+    let mut addresses = vec![silent.local_addr().unwrap()];
+    addresses.extend((0..FAILING_ADDRESSES).map(|_| unreachable));
+    addresses.push(server.endpoint.local_addr().unwrap());
+    let dialer = Dialer::trusting(server.roots.clone(), Handle::current())
+        .unwrap()
+        .reaching(addresses)
+        .timed(generous());
+
+    let (_socket, mut heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert_eq!(next(&mut heard).await, opened_with(PROTOCOL));
+}
+
+/// A socket may take a session that lingered unused just as its tending
+/// found it so, and the network may change before the tending acts on it:
+/// the session, no longer shared, still carries that socket until it ends.
+#[tokio::test]
+async fn a_session_taken_as_it_was_found_unused_outlives_a_network_change() {
+    let server = server(true);
+    let dialer = dialer(&server, generous());
+    drop(dialer.lease(SERVER_NAME, SECURE_PORT).await.unwrap());
+    let pooled = dialer.shared(SERVER_NAME, SECURE_PORT).unwrap();
+    let pool = Arc::downgrade(dialer.pool());
+
+    let lease = dialer.lease(SERVER_NAME, SECURE_PORT).await.unwrap();
+    dialer.network_changed().unwrap();
+
+    assert!(!retired(&pool, &pooled));
+    assert!(pooled.session().is_open());
+    drop(lease);
+    assert!(retired(&pool, &pooled));
+}
+
+/// A dial that fails just as the network changes under it gives way to a
+/// new one, whose outcome is the socket's.
+#[tokio::test]
+async fn a_dial_that_failed_as_the_network_changed_gives_way_to_a_new_one() {
+    let dialer = Dialer::trusting(RootCertStore::empty(), Handle::current()).unwrap();
+    let pool = Arc::clone(dialer.pool());
+    let mut dials = 0;
+
+    let leased = dialer
+        .leased(&Origin::new(SERVER_NAME, SECURE_PORT), |_| {
+            dials += 1;
+            if dials > 1 {
+                return future::ready(Err(Failure::Answered)).boxed();
+            }
+            let pool = Arc::clone(&pool);
+            async move {
+                pool.moved(|| Ok(())).unwrap();
+                Err(Failure::unresolved(io::Error::other(NO_SOCKET)))
+            }
+            .boxed()
+        })
+        .await;
+
+    assert_eq!(leased.err(), Some(Failure::Answered));
+    assert_eq!(dials, 2);
+}
+
+/// A dial whose session was draining by the time it ended gives way to one
+/// more, and a second like it leaves the socket unanswered.
+#[tokio::test]
+async fn a_socket_redials_once_past_a_session_that_drained_as_it_was_dialed() {
+    let server = server(true);
+    let dialer = dialer(&server, generous());
+    let lease = dialer.lease(SERVER_NAME, SECURE_PORT).await.unwrap();
+    lease.session().close();
+    let drained = dialer.shared(SERVER_NAME, SECURE_PORT).unwrap();
+    let mut dials = 0;
+
+    let leased = dialer
+        .leased(&Origin::new(SERVER_NAME, SECURE_PORT), |_| {
+            dials += 1;
+            let dialed = match dials {
+                1 | 2 => Ok(Arc::clone(&drained)),
+                _ => Err(Failure::Answered),
+            };
+            future::ready(dialed).boxed()
+        })
+        .await;
+
+    assert_eq!(leased.err(), Some(Failure::from(Unanswered::Draining)));
+    assert_eq!(dials, 2);
+}
+
+/// Without a new UDP socket the network change fails and leaves the
+/// connections as they were, for later sockets to share.
+#[tokio::test]
+async fn a_network_change_without_a_new_socket_leaves_the_connections() {
+    let server = server(true);
+    let dialer = dialer(&server, generous());
+    let (_first, mut first_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+    assert_eq!(next(&mut first_heard).await, opened_with(PROTOCOL));
+
+    let changed = dialer.network_changed_to(|| Err(io::Error::other(NO_SOCKET)));
+
+    assert_eq!(
+        changed,
+        Err(SocketError::Unavailable {
+            reason: NO_SOCKET.to_owned()
+        })
+    );
+    let (_second, mut second_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+    assert_eq!(next(&mut second_heard).await, opened_with(PROTOCOL));
+    assert_eq!(server.connections(), 1);
+}
+
+/// A socket holds at most [`MAX_QUEUED_MESSAGES`] messages it has not
+/// sent, however small.
+#[tokio::test]
+async fn a_socket_refuses_messages_past_how_many_it_holds() {
+    let (_silent, dialer) = silent(timing(UNREACHED, UNREACHED)).await;
+    let (socket, _heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    for _ in 0..MAX_QUEUED_MESSAGES {
+        socket.send_text(String::new()).unwrap();
+    }
+
+    assert_eq!(
+        socket.send_binary(Vec::new()),
+        Err(SocketError::Backlogged {
+            buffered: 0,
+            messages: MAX_QUEUED_MESSAGES
+        })
+    );
+}

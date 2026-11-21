@@ -223,7 +223,7 @@ pub(crate) const MAX_H2_STREAMS: u32 = 128;
 /// The decoded headers of one HTTP/2 request. Requests carry a bearer token
 /// and no cookie, so this is far above what a browser sends, and far below
 /// hyper's default of 16 MiB.
-pub(crate) const MAX_H2_HEADER_LIST_BYTES: u32 = 64 * 1024;
+pub(crate) const MAX_H2_HEADER_LIST_BYTES: u32 = caudra_h3::MAX_FIELD_SECTION as u32;
 /// hyper's own defaults against streams opened and reset in a flood (CVE-2023-44487)
 /// and against a peer that makes the server reset streams, set here so they
 /// stay on.

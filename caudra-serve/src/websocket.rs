@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter, on};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+pub(crate) use caudra_h3::WEBSOCKET_VERSION;
 use http::header::{
     CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
     SEC_WEBSOCKET_VERSION, UPGRADE,
@@ -34,7 +35,6 @@ use crate::link::PROTOCOL_HEADER;
 
 pub(crate) const WEBSOCKET: &str = "websocket";
 pub(crate) const CONNECTION_UPGRADE: &str = "upgrade";
-pub(crate) const WEBSOCKET_VERSION: &str = "13";
 const TOKEN_SEPARATOR: char = ',';
 const NOT_A_WEBSOCKET: &str = "This route takes only a WebSocket upgrade\n";
 const BAD_KEY: &str = "Send one Sec-WebSocket-Key: 16 random bytes in base64\n";

@@ -7,35 +7,29 @@
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::future;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::{Pin, pin};
+use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use caudra_h3::{
+    Carried, H3_ALPN, MAX_FIELD_SECTION, OpenError, client_endpoint, client_transport, connect,
+    open_websocket, websocket_opening,
+};
 use caudra_link::transport::{Frames, WebSocketTransport, connect_tls};
 use caudra_link::{AddressKind, CloseCode, HubAddress, LinkError};
 use caudra_proxy::ProxyRoute;
-use h3::client::RequestStream;
-use h3::ext::Protocol;
-use h3::quic::{RecvStream, SendStream};
-use http::header::SEC_WEBSOCKET_VERSION;
-use http::{Method, Request, Uri};
-use hyper::body::{Buf, Bytes};
+use http::Uri;
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{ClientConfig, Connection, Endpoint};
-use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use quinn::{ClientConfig, Endpoint};
 #[cfg(not(test))]
 use tokio::net::lookup_host;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::MAX_H2_HEADER_LIST_BYTES;
 use crate::connect::route_intercept;
-use crate::http3::{ClientConnection, H3_ALPN, H3_NO_ERROR, client_transport};
-use crate::websocket::WEBSOCKET_VERSION;
 
 /// How long QUIC dials alone before TCP joins the race.
 const HEAD_START: Duration = Duration::from_millis(250);
@@ -52,22 +46,10 @@ const QUIC_BROKEN_FOR: Duration = Duration::from_secs(5 * 60);
 const QUIC_BROKEN_AT_MOST: Duration = Duration::from_secs(6 * 60 * 60);
 const SECURE_WEBSOCKET: &str = "wss";
 const HTTPS: &str = "https";
-/// What a socket holds between its stream and its link.
-const SOCKET_BUFFER: usize = 64 * 1024;
-/// The most of a refusal's body kept to tell.
-const MAX_REFUSAL: usize = 16 * 1024;
-/// The longest frame other than DATA, and the largest field section, a
-/// node reads from a hub: what the hub reads from its clients.
-const MAX_FIELD_SECTION: u64 = MAX_H2_HEADER_LIST_BYTES as u64;
-/// How long the other direction of a socket gets to end once one did, and
-/// the hub to acknowledge the last bytes sent, before its connection closes.
-const CLOSE_WITHIN: Duration = Duration::from_secs(1);
-const CLOSED: &[u8] = b"";
 /// How long a node that is about to drop its runtime waits for its QUIC
-/// connections to close: the [`CLOSE_WITHIN`] each direction of a socket
-/// gets, and the drain of the close.
+/// connections to close: the [`caudra_h3::CLOSE_WITHIN`] each direction of
+/// a socket gets, and the drain of the close.
 const WIND_DOWN_WITHIN: Duration = Duration::from_secs(3);
-const NO_EXTENDED_CONNECT: &str = "the hub's HTTP/3 SETTINGS do not enable extended CONNECT";
 
 /// The client configuration every QUIC dial shares, so a later one resumes
 /// the TLS session of an earlier one. Never with 0-RTT.
@@ -539,68 +521,23 @@ async fn open(url: &Url, handshake: &QuicHandshake) -> Result<(Carried, Endpoint
     }
     let host = url.host_str().ok_or(LinkError::Invitation)?;
     let config = CLIENT.clone().ok_or(LinkError::Authentication)?;
-    let (endpoint, connection) = connect(config, &resolve(url, host).await?, host).await?;
+    let opening = websocket_opening(url)
+        .and_then(|opening| opening.body(()).ok())
+        .ok_or(LinkError::Invitation)?;
+    let addresses = resolve(url, host).await?;
+    let endpoint = client_endpoint().map_err(lost)?;
+    let connection = connect(&endpoint, config, &addresses, host)
+        .await
+        .map_err(lost)?;
     handshake.complete();
-    let closing = Closing(connection.clone());
-    let (client, heard) = ClientConnection::new(connection, MAX_FIELD_SECTION);
-    let (mut driver, mut requests) = h3::client::builder()
-        .max_field_section_size(MAX_FIELD_SECTION)
-        .enable_extended_connect(true)
-        .build(client)
-        .await
-        .map_err(lost)?;
-    tokio::spawn(async move { driver.wait_idle().await });
-    if !heard.await.unwrap_or(false) {
-        return Err(lost(NO_EXTENDED_CONNECT));
+    match open_websocket(connection, opening, MAX_FIELD_SECTION).await {
+        Ok(opened) => Ok((opened.socket, endpoint)),
+        Err(OpenError::Refused { status, refusal }) => Err(LinkError::Refused {
+            status,
+            said: refusal.said().await,
+        }),
+        Err(error) => Err(lost(error)),
     }
-    let mut opening = requests
-        .send_request(websocket_opening(url)?)
-        .await
-        .map_err(lost)?;
-    let response = opening.recv_response().await.map_err(lost)?;
-    if !response.status().is_success() {
-        return Err(LinkError::Refused {
-            status: response.status().as_u16(),
-            said: refusal(&mut opening).await,
-        });
-    }
-    let (send, receive) = opening.split();
-    Ok((carried(send, receive, requests, closing), endpoint))
-}
-
-/// A QUIC connection to the first of `addresses` that takes one, tried in
-/// the order the TCP dial tries them, and the endpoint it sends from.
-async fn connect(
-    config: ClientConfig,
-    addresses: &[SocketAddr],
-    host: &str,
-) -> Result<(Endpoint, Connection), LinkError> {
-    let mut failed = LinkError::Closed(CloseCode::LinkLost);
-    for &at in addresses {
-        match connect_to(config.clone(), at, host).await {
-            Ok(connected) => return Ok(connected),
-            Err(error) => failed = error,
-        }
-    }
-    Err(failed)
-}
-
-async fn connect_to(
-    config: ClientConfig,
-    at: SocketAddr,
-    host: &str,
-) -> Result<(Endpoint, Connection), LinkError> {
-    let unspecified = match at {
-        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
-    };
-    let endpoint = Endpoint::client(SocketAddr::new(unspecified, 0)).map_err(lost)?;
-    let connection = endpoint
-        .connect_with(config, at, host)
-        .map_err(lost)?
-        .await
-        .map_err(lost)?;
-    Ok((endpoint, connection))
 }
 
 fn lost(error: impl Display) -> LinkError {
@@ -618,173 +555,6 @@ async fn resolve(url: &Url, host: &str) -> Result<Vec<SocketAddr>, LinkError> {
 #[cfg(test)]
 async fn resolve(_url: &Url, host: &str) -> Result<Vec<SocketAddr>, LinkError> {
     Ok(testing::resolved(host))
-}
-
-fn websocket_opening(url: &Url) -> Result<Request<()>, LinkError> {
-    let mut target = url.clone();
-    target
-        .set_scheme(HTTPS)
-        .map_err(|()| LinkError::Invitation)?;
-    Request::builder()
-        .method(Method::CONNECT)
-        .uri(target.as_str())
-        .header(SEC_WEBSOCKET_VERSION, WEBSOCKET_VERSION)
-        .extension(Protocol::WEBSOCKET)
-        .body(())
-        .map_err(|_| LinkError::Invitation)
-}
-
-/// What the hub said as it refused an opening, as much as is kept of it.
-async fn refusal<S: RecvStream>(opening: &mut RequestStream<S, Bytes>) -> String {
-    let mut said = Vec::new();
-    while said.len() < MAX_REFUSAL
-        && let Ok(Some(mut chunk)) = opening.recv_data().await
-    {
-        said.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
-    }
-    said.truncate(MAX_REFUSAL);
-    String::from_utf8_lossy(&said).trim().to_owned()
-}
-
-/// Closes a connection once dropped, which the h3 driver otherwise keeps
-/// open until it idles out.
-struct Closing(Connection);
-
-impl Drop for Closing {
-    fn drop(&mut self) {
-        self.0.close(H3_NO_ERROR, CLOSED);
-    }
-}
-
-/// A link's socket over a request stream. Dropping it once shut down still
-/// sends what it holds and ends the stream, within [`CLOSE_WITHIN`].
-/// Dropping it otherwise ends at once whichever direction is held up, so
-/// its connection closes however stalled the hub is.
-struct Carried {
-    socket: DuplexStream,
-    shut_down: bool,
-    /// Cancelled once the socket is dropped.
-    gone: CancellationToken,
-    /// Cancelled once the socket is dropped without being shut down.
-    abandoned: CancellationToken,
-}
-
-impl Drop for Carried {
-    fn drop(&mut self) {
-        if !self.shut_down {
-            self.abandoned.cancel();
-        }
-        self.gone.cancel();
-    }
-}
-
-impl AsyncRead for Carried {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().socket).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for Carried {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().socket).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().socket).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let carried = self.get_mut();
-        ready!(Pin::new(&mut carried.socket).poll_shutdown(cx))?;
-        carried.shut_down = true;
-        Poll::Ready(Ok(()))
-    }
-}
-
-/// An opened request stream as a socket's bytes: what the link writes
-/// leaves as DATA frames, and the DATA the hub sends arrives. Once either
-/// side ends, the other gets [`CLOSE_WITHIN`] to end too, and the hub as
-/// long to acknowledge the last bytes, before the connection closes. A drop
-/// of the socket ends what comes from the hub at once, and what goes to it
-/// too unless the socket was shut down first.
-fn carried<S, R>(
-    mut send: RequestStream<S, Bytes>,
-    mut receive: RequestStream<R, Bytes>,
-    requests: impl Send + 'static,
-    closing: Closing,
-) -> Carried
-where
-    S: SendStream<Bytes> + Send + 'static,
-    R: RecvStream + Send + 'static,
-{
-    let (socket, carried) = io::duplex(SOCKET_BUFFER);
-    let (mut from_link, mut to_link) = io::split(carried);
-    let (gone, abandoned) = (CancellationToken::new(), CancellationToken::new());
-    let to_hub = {
-        let abandoned = abandoned.clone();
-        async move {
-            let mut buffer = vec![0; SOCKET_BUFFER];
-            while let Ok(read @ 1..) = from_link.read(&mut buffer).await {
-                let sent = tokio::select! {
-                    biased;
-                    () = abandoned.cancelled() => return,
-                    sent = send.send_data(Bytes::copy_from_slice(&buffer[..read])) => sent,
-                };
-                if sent.is_err() {
-                    return;
-                }
-            }
-            tokio::select! {
-                biased;
-                () = abandoned.cancelled() => {}
-                _ = time::timeout(CLOSE_WITHIN, send.finish()) => {}
-            }
-        }
-    };
-    let from_hub = {
-        let gone = gone.clone();
-        async move {
-            loop {
-                let chunk = tokio::select! {
-                    chunk = receive.recv_data() => chunk,
-                    () = gone.cancelled() => return,
-                };
-                let Ok(Some(mut chunk)) = chunk else {
-                    break;
-                };
-                if to_link.write_all_buf(&mut chunk).await.is_err() {
-                    return;
-                }
-            }
-            let _ = to_link.shutdown().await;
-        }
-    };
-    tokio::spawn(async move {
-        let (mut to_hub, mut from_hub) = (pin!(to_hub), pin!(from_hub));
-        tokio::select! {
-            () = &mut to_hub => {
-                let _ = time::timeout(CLOSE_WITHIN, from_hub).await;
-            }
-            () = &mut from_hub => {
-                let _ = time::timeout(CLOSE_WITHIN, to_hub).await;
-            }
-        }
-        drop((requests, closing));
-    });
-    Carried {
-        socket,
-        shut_down: false,
-        gone,
-        abandoned,
-    }
 }
 
 /// Where tests make names reach over UDP, and QUIC hubs they script byte
@@ -929,6 +699,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use caudra_h3::{CLOSE_WITHIN, Carried, SOCKET_BUFFER};
     use caudra_link::transport::WebSocketTransport;
     use caudra_link::{AddressKind, CloseCode, LinkError};
     use caudra_proxy::ProxyEnv;
@@ -937,6 +708,7 @@ mod tests {
     use quinn::{ApplicationClose, ConnectionError, Endpoint, RecvStream, VarInt};
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UdpSocket;
     use tokio::runtime::Builder;
     use tokio::sync::oneshot;
     use tokio::time::{self, Instant};
@@ -947,9 +719,9 @@ mod tests {
         scripted_hub,
     };
     use super::{
-        CLOSE_WITHIN, Carried, Cycle, HEAD_START, Lead, Leg, LinkTransport, MAX_FIELD_SECTION,
-        QUIC_BROKEN_AT_MOST, QUIC_BROKEN_FOR, QuicHandshake, REFUSAL_GRACE, Races, SOCKET_BUFFER,
-        completed, open, race, races_by, wind_down,
+        Cycle, HEAD_START, Lead, Leg, LinkTransport, MAX_FIELD_SECTION, QUIC_BROKEN_AT_MOST,
+        QUIC_BROKEN_FOR, QuicHandshake, REFUSAL_GRACE, Races, completed, open, race, races_by,
+        wind_down,
     };
     use crate::http3::H3_NO_ERROR;
 
@@ -1752,6 +1524,30 @@ mod tests {
         let hub = scripted_hub(host, WINDOW);
         let unreachable = SocketAddr::new(LOOPBACK, 0);
         resolve_udp_to(host, &[unreachable, hub.local_addr().unwrap()]);
+        let script = async {
+            let (connection, control) = accepted(&hub, CONNECT_SETTINGS).await;
+            let streams = answered(&connection, SWITCHED).await;
+            (connection, control, streams)
+        };
+
+        let (opened, _hub_side) = time::timeout(WAIT, async { tokio::join!(opened(host), script) })
+            .await
+            .unwrap();
+
+        assert!(opened.is_ok());
+    }
+
+    /// A name whose first address takes datagrams and never answers is
+    /// dialed at its next address too, well before the first gives up.
+    #[tokio::test]
+    async fn a_dial_races_the_next_address_past_one_that_never_answers() {
+        let host = "silent-first.test";
+        let hub = scripted_hub(host, WINDOW);
+        let silent = UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).await.unwrap();
+        resolve_udp_to(
+            host,
+            &[silent.local_addr().unwrap(), hub.local_addr().unwrap()],
+        );
         let script = async {
             let (connection, control) = accepted(&hub, CONNECT_SETTINGS).await;
             let streams = answered(&connection, SWITCHED).await;
