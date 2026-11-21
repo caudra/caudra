@@ -52,8 +52,8 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
   const tier = ranAsWindow ? "card" : live
   const density = useDensity(sessionId)
   const folds = ((ranAsWindow && live === "row") || foldsWithWork(call)) && !standsOut(call)
-  const away = useFoldOutOfSight(useTranscript((state) => folds && foldsAway(state.turns, state.turns.owner[item.key], density)))
-  const [open, setOpen] = useOpen(`${sessionId}:${item.key}`, tier !== "row", away.folded)
+  const { ref: awayRef, folded } = useFoldOutOfSight(useTranscript((state) => folds && foldsAway(state.turns, state.turns.owner[item.key], density)))
+  const [open, setOpen] = useOpen(`${sessionId}:${item.key}`, tier !== "row", folded)
   const last = useTranscript((state) => endsTimeline(state, item.key))
   const held = useHeldHeight(isOpen(call.execution) || last, call.attempt)
   const entry = toolEntry(call.structured?.card?.family, call.toolName)
@@ -63,7 +63,7 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
   const detailsKey = useRowDetailsKey(details, true)
   return (
     <section
-      ref={away.ref}
+      ref={awayRef}
       className={`tool ${STICKY_SCOPE}`}
       data-tier={tier}
       data-frame={frameOf(tier, depth)}

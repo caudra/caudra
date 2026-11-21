@@ -58,7 +58,7 @@ function DialogContent({
 }: ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean
 }) {
-  const escape = useEscapeFallback(onEscapeKeyDown)
+  const { close, onEscapeKeyDown: escapeKeyDown, onKeyDown: escapeKey } = useEscapeFallback(onEscapeKeyDown)
   return (
     <DialogPortal>
       <DialogOverlay />
@@ -73,14 +73,14 @@ function DialogContent({
           onOpenAutoFocus?.(event)
           keepKeyboardDown(event)
         }}
-        onEscapeKeyDown={escape.onEscapeKeyDown}
+        onEscapeKeyDown={escapeKeyDown}
         onKeyDown={(event) => {
           onKeyDown?.(event)
-          escape.onKeyDown(event)
+          escapeKey(event)
         }}
       >
         {children}
-        <DialogPrimitive.Close ref={escape.close} hidden tabIndex={-1} />
+        <DialogPrimitive.Close ref={close} hidden tabIndex={-1} />
         {showCloseButton && (
           <DialogPrimitive.Close data-slot="dialog-close" asChild>
             <Button

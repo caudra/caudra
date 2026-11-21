@@ -141,7 +141,7 @@ function Sidebar({
 }) {
   const { isMobile, state, openMobile, setOpenMobile } = useSidebar()
   const returnFocus = useFocusReturn(isMobile && openMobile)
-  const drag = useDragToDismiss<HTMLDivElement>({ axis: "x", direction: side === "left" ? -1 : 1, onDismiss: () => setOpenMobile(false) })
+  const { target: dragTarget, surface: dragSurface } = useDragToDismiss<HTMLDivElement>({ axis: "x", direction: side === "left" ? -1 : 1, onDismiss: () => setOpenMobile(false) })
 
   if (collapsible === "none") {
     return (
@@ -162,7 +162,7 @@ function Sidebar({
     return (
       <Sheet open={openMobile} onOpenChange={setOpenMobile} {...props}>
         <SheetContent
-          ref={drag.target}
+          ref={dragTarget}
           dir={dir}
           data-sidebar="sidebar"
           data-slot="sidebar"
@@ -180,7 +180,7 @@ function Sidebar({
             <SheetTitle>Sidebar</SheetTitle>
             <SheetDescription>Displays the mobile sidebar.</SheetDescription>
           </SheetHeader>
-          <div {...drag.surface} data-testid="sidebar-sheet" className="flex min-h-0 w-full flex-1 touch-pan-y touch-pinch-zoom flex-col [&_[data-slot=sidebar-content]]:touch-pan-y [&_[data-slot=sidebar-content]]:touch-pinch-zoom">{children}</div>
+          <div {...dragSurface} data-testid="sidebar-sheet" className="flex min-h-0 w-full flex-1 touch-pan-y touch-pinch-zoom flex-col [&_[data-slot=sidebar-content]]:touch-pan-y [&_[data-slot=sidebar-content]]:touch-pinch-zoom">{children}</div>
         </SheetContent>
       </Sheet>
     )

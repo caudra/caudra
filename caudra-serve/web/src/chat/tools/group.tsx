@@ -28,14 +28,14 @@ export const WorkGroup = memo(function WorkGroup({ row }: { row: GroupRow }) {
   const summary = useMemo(() => workSummary(tools), [tools])
   const density = useDensity(sessionId)
   const running = useTranscript((transcript) => transcript.turns.byId[row.turn]?.state === "running")
-  const away = useFoldOutOfSight(useTranscript((transcript) => foldsAway(transcript.turns, row.turn, density)))
-  const [open, setOpen] = useOpen(`${sessionId}:${row.key}`, density === "expanded" || summary.open > 0 || running, away.folded)
+  const { ref: awayRef, folded } = useFoldOutOfSight(useTranscript((transcript) => foldsAway(transcript.turns, row.turn, density)))
+  const [open, setOpen] = useOpen(`${sessionId}:${row.key}`, density === "expanded" || summary.open > 0 || running, folded)
   const single = row.ids.length === 1
   const childServices = useMemo(() => single || open ? services : { ...services, showDecisions: false }, [single, open, services])
   const shown = single || open ? row.ids : tools.flatMap((tool) => (standsOut(tool.call) ? [tool.key] : []))
   const tone = summary.failed > 0 ? "failed" : summary.problems > 0 ? "warning" : undefined
   return (
-    <section ref={away.ref} className={single ? "work-group" : `work-group ${STICKY_SCOPE}`} data-testid="work-group" data-open={single || open} data-single={single || undefined}>
+    <section ref={awayRef} className={single ? "work-group" : `work-group ${STICKY_SCOPE}`} data-testid="work-group" data-open={single || open} data-single={single || undefined}>
       {!single && (
         <div ref={measureHeader} className={`tool-header ${STICKY_HEADER}`} data-tone={tone}>
           <button

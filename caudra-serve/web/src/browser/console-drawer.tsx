@@ -63,11 +63,11 @@ export function ConsoleButton({ lines, id, open, setOpen }: Pick<Props, "lines">
 
 /** The console's messages on a phone, as a bottom sheet. */
 export function ConsoleSheet({ open, setOpen, ...props }: Props & Omit<Toggle, "id">) {
-  const drag = useDragToDismiss<HTMLDivElement>({ axis: "y", direction: 1, onDismiss: () => setOpen(false) })
+  const { target: dragTarget, surface: dragSurface } = useDragToDismiss<HTMLDivElement>({ axis: "y", direction: 1, onDismiss: () => setOpen(false) })
   return (
     <Sheet open={open} onOpenChange={setOpen}>
-      <SheetContent ref={drag.target} side="bottom" className="browser-console-sheet">
-        <div {...drag.surface} className="browser-console-grab" data-testid="console-sheet-header">
+      <SheetContent ref={dragTarget} side="bottom" className="browser-console-sheet">
+        <div {...dragSurface} className="browser-console-grab" data-testid="console-sheet-header">
           <span className="browser-console-handle" aria-hidden />
           <SheetTitle className="px-3">Console</SheetTitle>
           <SheetDescription className="px-3">{SCOPE_NOTE}</SheetDescription>

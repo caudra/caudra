@@ -58,7 +58,7 @@ function SheetContent({
   side?: "top" | "right" | "bottom" | "left"
   showCloseButton?: boolean
 }) {
-  const escape = useEscapeFallback(onEscapeKeyDown)
+  const { close, onEscapeKeyDown: escapeKeyDown, onKeyDown: escapeKey } = useEscapeFallback(onEscapeKeyDown)
   return (
     <SheetPortal>
       <SheetOverlay />
@@ -74,14 +74,14 @@ function SheetContent({
           onOpenAutoFocus?.(event)
           keepKeyboardDown(event)
         }}
-        onEscapeKeyDown={escape.onEscapeKeyDown}
+        onEscapeKeyDown={escapeKeyDown}
         onKeyDown={(event) => {
           onKeyDown?.(event)
-          escape.onKeyDown(event)
+          escapeKey(event)
         }}
       >
         {children}
-        <SheetPrimitive.Close ref={escape.close} hidden tabIndex={-1} />
+        <SheetPrimitive.Close ref={close} hidden tabIndex={-1} />
         {showCloseButton && (
           <SheetPrimitive.Close data-slot="sheet-close" asChild>
             <Button
