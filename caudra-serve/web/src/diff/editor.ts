@@ -2,7 +2,7 @@ import { RangeSet, StateEffect, StateField, type Range, type Text } from "@codem
 import { Decoration, EditorView, GutterMarker, ViewPlugin, WidgetType, gutter, gutterLineClass, gutterWidgetClass, lineNumberWidgetMarker, type DecorationSet } from "@codemirror/view"
 import { highlightTree, type Highlighter } from "@lezer/highlight"
 
-import { visibleColumns, wrapIndent, wrapIndentClass, wrappedRows } from "#web/workbench/word-wrap"
+import { wrapIndent, wrapIndentClass, wrappedRows } from "#web/workbench/word-wrap"
 import type { LazySyntax } from "./lazy-syntax"
 import type { DiffModel, HunkRef, LineKind, Lines, MoveLink, Side, SideLayout, UnifiedLayout } from "./model"
 import { SEPARATOR_REM } from "./sizes"
@@ -292,9 +292,11 @@ class DeletedWidget extends WidgetType {
   readonly actions: boolean
   /** How tall its lines draw, without the line widgets between them. */
   readonly linesHeight: number
+  readonly wrap: Wrapping | null
   constructor(lines: DeletedLine[], start: number, key: string, handlers: Handlers, widgets: LineWidgetSpec[], actions: boolean, { lineHeight, wrap }: Metrics) {
     super()
     this.lines = lines
+    this.wrap = wrap
     this.old = { start, end: start + lines.length }
     this.key = key
     this.handlers = handlers
@@ -310,12 +312,13 @@ class DeletedWidget extends WidgetType {
   get buttons() { return new NumberMarker(this.rows(false, this.actions), this.handlers) }
   row(index: number) { return `${this.key}:${index}` }
   ignoreEvent(event: Event) { return !(this.actions && event.type === "mousemove") }
-  toDOM(view: EditorView) {
+  toDOM() {
     const block = element("div", "dv-deleted")
-    const columns = visibleColumns(view)
+    const { wrap } = this
     this.lines.forEach(({ number, text, kind, marks, tokens: syntax, link }, index) => {
       const tokens = syntax()
-      const row = element("div", `dv-deleted-line dv-line-${kind} ${wrapIndentClass(wrapIndent(text, view.state.tabSize, columns))}`.trimEnd())
+      const hang = wrap ? wrapIndentClass(wrapIndent(text, wrap.tabSize, wrap.columns)) : ""
+      const row = element("div", `dv-deleted-line dv-line-${kind} ${hang}`.trimEnd())
       row.dataset.oldLine = String(number)
       row.dataset.row = this.row(index)
       let at = 0

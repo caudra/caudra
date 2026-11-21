@@ -8,6 +8,8 @@ import { getIndentUnit, indentString } from "@codemirror/language"
 import { WorkbenchError, type workbenchClient } from "@/workbench/client"
 import { language } from "#web/workbench/language"
 import { OCCURRENCE_CLASS } from "#web/workbench/occurrences"
+import { wrapIndentClass } from "#web/workbench/word-wrap"
+import { WORD_WRAP_KEY } from "#web/workbench/word-wrap-setting"
 import type { FileDiff } from "@/workbench/schema"
 import { EDIT, FOLDS, MOVES, type Fixture } from "./fixtures"
 import { painted } from "./editor"
@@ -28,6 +30,9 @@ const SEE_THROUGH = /transparent|none/
 const KEPT_SHARE = 30
 const WIDGET_TEXT = "Review this line"
 const REPLY_TEXT = "Half-typed reply"
+const WIDE_CONTENT_PX = 800
+const HANG_PREFIX = "cm-wrap-indent-"
+const CALL_HANG = wrapIndentClass(4)
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -214,6 +219,23 @@ test.each<[string, boolean]>([
   const marks = [...container.querySelectorAll(".dv-mark-changed")]
   expect(marks.map(mark => mark.textContent)).toEqual(['b", 2, false', 'a", 1, true'])
   for (const mark of marks) expect(mark.querySelectorAll("span").length).toBeGreaterThanOrEqual(3)
+})
+
+test.each<[string, string[]]>([
+  ["on", [CALL_HANG]],
+  ["off", []],
+])("a removed line in the unified view hangs its wrapped rows under its indent only while lines wrap: %s", async (setting, hangs) => {
+  const clientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth")!
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => WIDE_CONTENT_PX })
+  localStorage.setItem(WORD_WRAP_KEY, setting)
+  try {
+    const { container } = await view(CALL)
+    const removed = [...container.querySelectorAll("[data-old-line]")]
+    expect(removed.flatMap(line => [...line.classList].filter(name => name.startsWith(HANG_PREFIX)))).toEqual(hangs)
+  } finally {
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", clientWidth)
+    localStorage.removeItem(WORD_WRAP_KEY)
+  }
 })
 
 const MOD = /Mac/.test(navigator.platform) ? { metaKey: true } : { ctrlKey: true }
