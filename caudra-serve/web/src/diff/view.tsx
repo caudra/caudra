@@ -26,6 +26,7 @@ import { FindBar, useDiffFind } from "./find-bar"
 import { deletedFind, deletedFindRows, findMarks, setFindMarks } from "./find-highlights"
 import { diffHighlight, diffLanguage } from "./highlight"
 import { HUNK_KEYS, hunkAt } from "./hunk"
+import { LazySyntax } from "./lazy-syntax"
 import { DiffMinimap, minimapFeed, type OldDoc } from "./minimap"
 import { LINE_HEIGHT } from "./sizes"
 import { DELETED_OCCURRENCE, deletedOccurrences } from "./occurrences"
@@ -340,7 +341,7 @@ export default function DiffView(props: DiffViewProps) {
     return () => observer.disconnect()
   }, [wrap, path, mode, editable])
 
-  const oldTree = useMemo(() => mode === "unified" && support ? support.language.parser.parse(old) : null, [mode, support, old])
+  const oldSyntax = useMemo(() => mode === "unified" && support ? new LazySyntax(support.language.parser, old) : null, [mode, support, old])
   const version = useRef(0)
   useEffect(() => {
     const { old: before, new: after } = views.current
@@ -363,10 +364,10 @@ export default function DiffView(props: DiffViewProps) {
     shown.current.alignment = null
     const layout = unifiedLayout(model, open)
     shown.current.deleted = layout.deleted
-    const text = { doc: Text.of(old.split(LINE_BREAK)), tree: oldTree, highlighter, version: ++version.current, fileLine: (line: number) => fileLine(props.excerpt, "old", line) }
+    const text = { doc: Text.of(old.split(LINE_BREAK)), syntax: oldSyntax, highlighter, version: ++version.current, fileLine: (line: number) => fileLine(props.excerpt, "old", line) }
     shown.current.old = text
     after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current, metrics(after, wrap), widgetLines, commentActions) })
-  }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt, widgetLines, commentActions, wrap, resized])
+  }, [model, expanded, mode, old, oldSyntax, highlighter, actions, path, editable, props.excerpt, widgetLines, commentActions, wrap, resized])
 
   useEffect(() => {
     const deleted = mode === "unified" && find.result.matches.some(match => match.side === "old")

@@ -5,6 +5,7 @@ import { Decoration, EditorView, GutterMarker, WidgetType, gutter, keymap, type 
 
 import { renderOldLines } from "#web/diff/editor"
 import { HUNK_KEYS } from "#web/diff/hunk"
+import { LazySyntax } from "#web/diff/lazy-syntax"
 import { diffModel, type DiffModel, type DiffStructure, type HunkRef } from "#web/diff/model"
 import { gutterButtons } from "./gutter-buttons"
 import { minimapHighlight } from "./minimap-frame"
@@ -187,7 +188,8 @@ class ChangePeek extends WidgetType {
     const old = EditorState.create({ doc: this.source.old, extensions: EditorState.lineSeparator.of(view.state.lineBreak) })
     const content = document.createElement("div")
     content.className = "cm-change-old"
-    renderOldLines(content, { doc: old.doc, tree: view.state.facet(language)?.parser.parse(old.doc.toString()) ?? null,
+    const parser = view.state.facet(language)?.parser
+    renderOldLines(content, { doc: old.doc, syntax: parser ? new LazySyntax(parser, old.doc.toString()) : null,
       highlighter: view.state.facet(minimapHighlight) ?? defaultHighlightStyle, version: 0, fileLine: line => line }, this.model, this.hunk.ref.old)
     group.append(content)
     group.onkeydown = event => {

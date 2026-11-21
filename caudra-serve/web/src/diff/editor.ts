@@ -1,9 +1,9 @@
 import { RangeSet, StateEffect, StateField, type Range, type Text } from "@codemirror/state"
 import { Decoration, EditorView, GutterMarker, ViewPlugin, WidgetType, gutter, gutterLineClass, gutterWidgetClass, lineNumberWidgetMarker, type DecorationSet } from "@codemirror/view"
-import type { Tree } from "@lezer/common"
 import { highlightTree, type Highlighter } from "@lezer/highlight"
 
 import { visibleColumns, wrapIndent, wrapIndentClass, wrappedRows } from "#web/workbench/word-wrap"
+import type { LazySyntax } from "./lazy-syntax"
 import type { DiffModel, HunkRef, LineKind, Lines, MoveLink, Side, SideLayout, UnifiedLayout } from "./model"
 import { SEPARATOR_REM } from "./sizes"
 
@@ -261,7 +261,8 @@ class HeaderWidget extends SeparatorWidget {
 }
 
 type Style = { from: number; to: number; className: string }
-type DeletedLine = { number: number; text: string; kind: LineKind; marks: Style[]; tokens: Style[]; link?: MoveLink }
+/** `tokens` reads the line's syntax when it is drawn, so a diff parses its old text only as far as the deleted lines in view. */
+type DeletedLine = { number: number; text: string; kind: LineKind; marks: Style[]; tokens: () => Style[]; link?: MoveLink }
 
 /** `text` from `from` to `to` into `parent`, its syntax tokens as spans. */
 function fill(parent: HTMLElement, text: string, from: number, to: number, tokens: readonly Style[]) {
@@ -312,7 +313,8 @@ class DeletedWidget extends WidgetType {
   toDOM(view: EditorView) {
     const block = element("div", "dv-deleted")
     const columns = visibleColumns(view)
-    this.lines.forEach(({ number, text, kind, marks, tokens, link }, index) => {
+    this.lines.forEach(({ number, text, kind, marks, tokens: syntax, link }, index) => {
+      const tokens = syntax()
       const row = element("div", `dv-deleted-line dv-line-${kind} ${wrapIndentClass(wrapIndent(text, view.state.tabSize, columns))}`.trimEnd())
       row.dataset.oldLine = String(number)
       row.dataset.row = this.row(index)
@@ -456,7 +458,7 @@ export function paintSide(input: SideInput, handlers: Handlers) {
 }
 
 /** The old text's lines and their syntax, for deleted lines drawn in the unified view. */
-export type OldText = { doc: Text; tree: Tree | null; highlighter: Highlighter; version: number; fileLine: (line: number) => number }
+export type OldText = { doc: Text; syntax: LazySyntax | null; highlighter: Highlighter; version: number; fileLine: (line: number) => number }
 
 function oldLines(old: OldText, model: DiffModel, lines: Lines): DeletedLine[] {
   const links = new Map(model.links.old.map(link => [link.line, link]))
@@ -465,8 +467,11 @@ function oldLines(old: OldText, model: DiffModel, lines: Lines): DeletedLine[] {
   return Array.from({ length: Math.min(lines.end, old.doc.lines + 1) - lines.start }, (_, offset) => {
     const number = lines.start + offset
     const line = old.doc.line(number)
-    const tokens: Style[] = []
-    if (old.tree) highlightTree(old.tree, old.highlighter, (from, to, className) => tokens.push({ from: from - line.from, to: to - line.from, className }), line.from, line.to)
+    const tokens = () => {
+      const found: Style[] = []
+      if (old.syntax) highlightTree(old.syntax.upTo(line.to), old.highlighter, (from, to, className) => found.push({ from: from - line.from, to: to - line.from, className }), line.from, line.to)
+      return found
+    }
     return { number: old.fileLine(number), text: line.text, kind: model.kinds.old.get(number) ?? "removed", marks: marks.get(number) ?? [], tokens, link: links.get(number) }
   })
 }
@@ -474,7 +479,7 @@ function oldLines(old: OldText, model: DiffModel, lines: Lines): DeletedLine[] {
 export function renderOldLines(parent: HTMLElement, old: OldText, model: DiffModel, lines: Lines) {
   for (const line of oldLines(old, model, lines)) {
     const row = element("div", "cm-change-old-line")
-    fill(row, line.text, 0, line.text.length, line.tokens)
+    fill(row, line.text, 0, line.text.length, line.tokens())
     parent.append(row)
   }
 }

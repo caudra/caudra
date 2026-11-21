@@ -47,7 +47,7 @@ async function drawn(fixture: Fixture, split: boolean) {
   const container = await mount(<DiffView path={PATH} old={fixture.old} next={fixture.next} structure={fixture.structure} split={split} />)
   const views = { old: editorOf(container, `Before ${PATH}`), new: editorOf(container, `After ${PATH}`) }
   const model = diffModel(fixture.structure, { old: fixture.old, new: fixture.next })
-  const old = split ? null : { doc: Text.of(fixture.old.replace(/\n$/, "").split("\n")), tree: null }
+  const old = split ? null : { doc: Text.of(fixture.old.replace(/\n$/, "").split("\n")), syntax: null }
   const describe = ({ kind, column, line }: Stroke) => [kind, column, line ? line.doc.line(line.number).text : null]
   return strokes({ views, model, old }, NO_OFFSETS, 0, Number.POSITIVE_INFINITY).toSorted((a, b) => a.column - b.column || a.top - b.top).map(describe)
 }

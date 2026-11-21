@@ -6,6 +6,7 @@ import type { Tree } from "@lezer/common"
 import { minimapHighlight, MinimapFrame, paintLine, palette, rowTop, type Canvas, type Palette, type Surface } from "#web/workbench/minimap-frame"
 import { CHAR_WIDTH, MAX_COLUMNS, MIN_EDITOR_WIDTH, pixelViewport, ROW_HEIGHT, type Layout } from "#web/workbench/minimap-layout"
 import { deletedLines, isSeparator } from "./editor"
+import type { LazySyntax } from "./lazy-syntax"
 import type { DiffModel, LineKind, Side } from "./model"
 
 const TEXT_ALPHA = 0.6
@@ -19,7 +20,7 @@ type Colors = { foreground: string; bands: Partial<Record<LineKind, string>> }
 type Data = Colors & { lineHeight: number; tabSize: number; syntax: Palette | null; strokes: Stroke[] }
 
 /** The old text the unified view draws its deleted lines from. */
-export type OldDoc = { doc: Text; tree: Tree | null }
+export type OldDoc = { doc: Text; syntax: LazySyntax | null }
 /** The diff a minimap draws: the old view only when split, and the old text only when unified. */
 export type DiffSource = { views: Record<Side, EditorView | null>; model: DiffModel; old: OldDoc | null }
 
@@ -61,7 +62,7 @@ export function strokes({ views, model, old }: DiffSource, offsets: Record<Side,
         } else if (deleted && old) {
           const height = part.height / (deleted.end - deleted.start)
           for (let number = deleted.start; number < deleted.end; number++) {
-            drawn.push({ top: top + (number - deleted.start) * height, height, column, columns, kind: model.kinds.old.get(number) ?? "removed", line: { doc: old.doc, number, tree: old.tree } })
+            drawn.push({ top: top + (number - deleted.start) * height, height, column, columns, kind: model.kinds.old.get(number) ?? "removed", line: { doc: old.doc, number, tree: old.syntax?.upTo(old.doc.line(number).to) ?? null } })
           }
         } else if (isSeparator(part.widget)) drawn.push({ top, height: part.height, column, columns, kind: "separator", line: null })
       }
