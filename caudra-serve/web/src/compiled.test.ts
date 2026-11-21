@@ -14,6 +14,7 @@ const HOT = [
   "center/tab-group.tsx",
   "chat/markdown.tsx",
   "components/shortcuts.tsx",
+  "components/workspace.tsx",
   "composer/composer.tsx",
   "sessions/session-list.tsx",
   "sessions/session-row.tsx",
