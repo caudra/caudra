@@ -3,11 +3,12 @@ import { useVirtualizer, type VirtualItem, type Virtualizer } from "@tanstack/re
 
 export type VirtualRows = { virtualizer: Virtualizer<HTMLDivElement, Element>; shown: VirtualItem[]; height: number }
 
-/** The rows in sight of a list of fixed-height rows named by `keys`. The
+/** The rows in sight of a list of fixed-height rows named by `keys`, which
+ * starts `margin` pixels into the scrolled content. The
  * virtualizer answers from state it keeps to itself, which the compiler
  * cannot see change, so its answers are read here, outside the compiled
  * view, and handed on as plain values. */
-export function useVirtualRows(scroll: RefObject<HTMLDivElement | null>, keys: readonly string[], size: number, overscan: number): VirtualRows {
-  const virtualizer = useVirtualizer({ count: keys.length, getScrollElement: () => scroll.current, estimateSize: () => size, overscan, getItemKey: index => keys[index]! })
+export function useVirtualRows(scroll: RefObject<HTMLDivElement | null>, keys: readonly string[], size: number, overscan: number, margin = 0): VirtualRows {
+  const virtualizer = useVirtualizer({ count: keys.length, getScrollElement: () => scroll.current, estimateSize: () => size, overscan, scrollMargin: margin, getItemKey: index => keys[index]! })
   return { virtualizer, shown: virtualizer.getVirtualItems(), height: virtualizer.getTotalSize() }
 }

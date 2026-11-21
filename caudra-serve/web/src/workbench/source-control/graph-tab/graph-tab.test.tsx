@@ -65,6 +65,8 @@ const STORED_SPLIT = `react-resizable-panels:${GRAPH_SPLIT}-horizontal`
 const SAVED_COMMITS_SIZE = 70
 const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight")!
 const mounted: Root[] = []
+/** Far more changed files than the details pane shows at once. */
+const MANY_FILES = 1000
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -207,6 +209,17 @@ test("capped details give the total, say which files they show, and mark their l
   expect(pane.textContent).toContain("2 of 5 files changed")
   expect(pane.querySelector('[role="note"]')!.textContent).toBe(shownNote(capped))
   expect(pane.querySelector(`[title="${SHOWN_ONLY}"]`)!.textContent).toBe("+4")
+})
+
+test("a commit with many files draws only the rows in sight of its details", async () => {
+  const { client } = await mount()
+  const files = Array.from({ length: MANY_FILES }, (_, index) => ({ path: `src/f${index}.ts`, status: "M" as const, stats: { additions: 1, deletions: 0 } }))
+  client.commitDetail.mockImplementation(async () => ({ ...detailOf(C2), files, total: MANY_FILES }))
+  await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
+
+  const drawn = details()!.querySelectorAll('[aria-label="Changed files"] [role="listitem"]').length
+  expect(drawn).toBeGreaterThan(0)
+  expect(drawn).toBeLessThan(MANY_FILES / 10)
 })
 
 test("a shallow history ends in a notice, and its edge commit's parent reads as not cloned", async () => {
