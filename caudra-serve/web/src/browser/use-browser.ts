@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState
@@ -82,13 +83,15 @@ export function useBrowserPage(
   const askedForPage = useRef(false)
   const keepGrabbing = useRef(false)
   const tabsRef = useRef(tabs)
-  tabsRef.current = tabs
   const current = tabs.find((tab) => tab.id === page) ?? null
   const tabKey = page ? tabKeyOf(project, page) : null
   const fallback = tabKey ? fallbacks[tabKey] : undefined
   const kind: ViewerKind = fallback ? "screencast" : preferredKind
   const currentRef = useRef(current)
-  currentRef.current = current
+  useLayoutEffect(() => {
+    tabsRef.current = tabs
+    currentRef.current = current
+  })
 
   const rawSend = useCallback((message: ClientMessage) => viewer.current?.send(message), [])
   const failDom = useCallback(
