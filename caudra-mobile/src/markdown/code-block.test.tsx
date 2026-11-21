@@ -10,6 +10,7 @@ import { nativeNotifier } from "~/servers/notifier"
 
 const SCRIPT = `const answer = "yes"\nanswer.length`
 const DIFF = `@@ -1 +1 @@\n-old\n+new`
+const SHELL = `python3 - <<'PY'\nimport os\nPY`
 
 afterEach(() => { jest.restoreAllMocks() })
 
@@ -30,6 +31,15 @@ test("a diff block colours its lines at once", async () => {
   await render(<CodeBlock text={DIFF} language="diff" />)
   expect(colour("-old")).toBe(LIGHT_SYNTAX.red)
   expect(colour("+new")).toBe(LIGHT_SYNTAX.green)
+})
+
+test("a shell command colours its words and the heredoc body in the language it feeds", async () => {
+  await render(<CodeBlock text={SHELL} language="shellscript" />)
+  expect(await screen.findByText("python3")).toBeTruthy()
+  expect(colour("python3")).toBe(LIGHT_SYNTAX.entity)
+  expect(colour("<<'PY'")).toBe(LIGHT_SYNTAX.keyword)
+  expect(colour("import")).toBe(LIGHT_SYNTAX.keyword)
+  expect(colour("PY")).toBe(LIGHT_SYNTAX.keyword)
 })
 
 test("a fence copies only its code, not the surrounding prose or a sibling block", async () => {
