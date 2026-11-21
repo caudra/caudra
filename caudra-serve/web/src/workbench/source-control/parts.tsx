@@ -1,4 +1,5 @@
-import type { ComponentProps, ReactNode } from "react"
+import { useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react"
+import { flushSync } from "react-dom"
 import { cn } from "cn"
 import { ChevronDownIcon, ChevronRightIcon } from "lucide-react"
 
@@ -23,6 +24,9 @@ const CHEVRON_PX = 16
 const ROW_HEIGHT = 24
 /** Rows where `index.css` makes every button at least 44px tall. */
 const TOUCH_ROW_HEIGHT = 44
+/** What first reached an `Action`: a mouse, or the keyboard focusing its wrapper or its button. */
+type Armed = "pointer" | "wrapper" | "button"
+
 const TREE_MOVES = new Map<string, number | "first" | "last">([["ArrowDown", 1], ["ArrowUp", -1], ["Home", "first"], ["End", "last"]])
 
 const STATUS_TONE: Record<Status, string> = {
@@ -34,16 +38,30 @@ const STATUS_TONE: Record<Status, string> = {
   "!": "text-destructive",
 }
 
-/** An icon button named `label`, whose tooltip says why when `reason` disables it. */
 /** An icon button named `label`, its tooltip `reason` when that turns it off,
- * else `label` over any `detail`. */
+ * else `label` over any `detail`. Until a mouse reaches it or the keyboard
+ * focuses it, it renders without the tooltip's machinery, which a list of a
+ * few hundred rows would otherwise mount, and every Activity that hides or
+ * shows them renders again. */
 export function Action({ label, reason, detail, children, className, disabled, ...props }: { label: string; reason?: string | null; detail?: string | null } & ComponentProps<"button">) {
-  return <Tooltip>
-    <TooltipTrigger asChild>
-      <span className="inline-flex" tabIndex={reason ? 0 : undefined}>
-        <Button variant="ghost" size="icon-xs" aria-label={label} disabled={disabled || !!reason} className={cn("rounded-sm", className)} {...props}>{children}</Button>
-      </span>
-    </TooltipTrigger>
+  const [armed, setArmed] = useState<Armed | null>(null)
+  const pressed = useRef(false)
+  const wrapper = useRef<HTMLSpanElement>(null)
+  const button = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => {
+    if (armed === "wrapper") wrapper.current?.focus()
+    if (armed === "button") button.current?.focus()
+  }, [armed])
+  const trigger = <span ref={wrapper} className="inline-flex" tabIndex={reason ? 0 : undefined}
+    onPointerEnter={armed ? undefined : event => { if (event.pointerType !== "touch") flushSync(() => setArmed("pointer")) }}
+    onPointerDown={armed ? undefined : () => { pressed.current = true }}
+    onBlur={armed ? undefined : () => { pressed.current = false }}
+    onFocus={armed ? undefined : event => { if (!pressed.current) flushSync(() => setArmed(event.target === event.currentTarget ? "wrapper" : "button")) }}>
+    <Button ref={button} variant="ghost" size="icon-xs" aria-label={label} disabled={disabled || !!reason} className={cn("rounded-sm", className)} {...props}>{children}</Button>
+  </span>
+  if (!armed) return trigger
+  return <Tooltip defaultOpen>
+    <TooltipTrigger asChild>{trigger}</TooltipTrigger>
     <TooltipContent>{reason ?? (detail ? <>{label}<br /><span className="opacity-70">{detail}</span></> : label)}</TooltipContent>
   </Tooltip>
 }
