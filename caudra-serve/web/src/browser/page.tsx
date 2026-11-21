@@ -30,7 +30,7 @@ import { receiveGrab, selectionContext } from "./grab"
 import { BrowserMenu, type MenuAction } from "./menu"
 import { installing } from "./model"
 import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
-import type { Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "@/browser/schema"
+import type { BrowserStatus, Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "@/browser/schema"
 import { receiveScreenshot, type ReceivedShot } from "./screenshot"
 import { useSendTarget } from "./send-to"
 import { BrowserSplit } from "./split"
@@ -98,7 +98,37 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       }
     })
   const [shot, setShot] = useState<ReceivedShot | null>(null)
-  const browser = useBrowserPage(
+  const {
+    current,
+    send,
+    status,
+    area: areaSelect,
+    chooseView,
+    clearConsole,
+    client,
+    connection,
+    consoleLines,
+    cursor,
+    dismissPicker,
+    dom,
+    downloads,
+    error: failure,
+    fallback,
+    grab,
+    kind,
+    picker,
+    rawSend,
+    refresh,
+    screenshot,
+    selectArea,
+    selecting,
+    selection,
+    setError,
+    setGrab,
+    shooting,
+    subscribe,
+    visible
+  } = useBrowserPage(
     project,
     node,
     tab.kind === "browser" ? tab.page : null,
@@ -124,30 +154,29 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const [consoleOpen, setConsoleOpen] = useState(false)
   const consoleId = useId()
   const phone = usePhoneLayout()
-  const { current, send, status } = browser
-  const live = browser.connection === "live" && browser.visible
+  const live = connection === "live" && visible
   const devtoolsOpen = !!devtools && devtools.tab === current?.id && live
   const controlled = current?.owner === "agent"
-  const away = !browser.visible ? "paused" : browser.connection === "live" ? null : browser.connection
+  const away = !visible ? "paused" : connection === "live" ? null : connection
   const offline = away && OFFLINE[away]
   const tabBlocked = offline ?? (current ? null : OPENING)
   const inputBlocked = tabBlocked ?? (controlled ? AGENT_TAB : null)
   const grabBlocked = target
-    ? browser.kind === "dom"
+    ? kind === "dom"
       ? tabBlocked
       : inputBlocked
     : NO_SESSION
   const shotBlocked = target
-    ? (tabBlocked ?? (browser.shooting ? SHOOTING : null))
+    ? (tabBlocked ?? (shooting ? SHOOTING : null))
     : NO_SESSION
-  const grabbing = browser.grab.on
-  const picking = grabbing || browser.selecting
+  const grabbing = grab.on
+  const picking = grabbing || selecting
   const cancelPicking = useEffectEvent((event: KeyboardEvent) => {
     if (event.key !== "Escape") return
     event.preventDefault()
     event.stopPropagation()
-    browser.setGrab(false)
-    browser.selectArea(false)
+    setGrab(false)
+    selectArea(false)
   })
   useEffect(() => {
     if (!picking) return
@@ -164,9 +193,9 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   }, [current?.url, current?.id])
   useEffect(() => {
     setDevtools(null)
-  }, [current?.id, browser.visible])
+  }, [current?.id, visible])
   const claim = (owner: "release" | "takeControl") => {
-    browser.setError(null)
+    setError(null)
     send({ type: owner })
   }
   const openDevtools = async () => {
@@ -177,9 +206,9 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     if (!current || devtoolsLoading) return
     setDevtoolsLoading(true)
     try {
-      setDevtools({ tab: current.id, url: await browser.client.devtools(current.id) })
+      setDevtools({ tab: current.id, url: await client.devtools(current.id) })
     } catch (error) {
-      browser.setError(errorMessage(error))
+      setError(errorMessage(error))
     }
     setDevtoolsLoading(false)
   }
@@ -187,15 +216,15 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     if (portsLoading) return
     setPortsLoading(true)
     try {
-      setPorts(await browser.client.ports())
+      setPorts(await client.ports())
     } catch (error) {
-      browser.setError(errorMessage(error))
+      setError(errorMessage(error))
     }
     setPortsLoading(false)
   }
   const consoleProps = current && {
-    lines: browser.consoleLines,
-    clear: browser.clearConsole,
+    lines: consoleLines,
+    clear: clearConsole,
     cite: (line: ConsoleLine) => cite(consoleContext(line, current.url)),
     citeBlocked: target ? null : NO_SESSION
   }
@@ -218,19 +247,233 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       run: () => void openDevtools()
     }
   ]
+  /** The page once a browser can run, built outside the status checks below, where the compiler
+   * would memoize it as one piece, so each control draws again only when its own values change. */
+  const browsing = (
+    <>
+      <div className="browser-toolbar">
+        <form
+          className="browser-address"
+          onSubmit={(event) => {
+            event.preventDefault()
+            const address = url.trim()
+            if (!address) return
+            const target = /^[a-z][a-z\d+.-]*:/i.test(address) ? address : `http://${address}`
+            send({ type: "navigate", url: target })
+          }}
+        >
+          <Control
+            type="button"
+            aria-label="Back"
+            unavailable={inputBlocked ?? (current?.canBack ? null : NO_BACK)}
+            onClick={() => send({ type: "back" })}
+          >
+            <ArrowLeftIcon />
+          </Control>
+          <Control
+            type="button"
+            aria-label="Forward"
+            unavailable={inputBlocked ?? (current?.canForward ? null : NO_FORWARD)}
+            onClick={() => send({ type: "forward" })}
+          >
+            <ArrowRightIcon />
+          </Control>
+          <Control
+            type="button"
+            aria-label={current?.loading ? "Stop loading" : "Reload page"}
+            unavailable={inputBlocked}
+            onClick={() => send({ type: current?.loading ? "stop" : "reload" })}
+          >
+            {current?.loading ? <SquareIcon /> : <RotateCwIcon />}
+          </Control>
+          <input
+            aria-label="Browser address"
+            placeholder="Enter a URL"
+            value={url}
+            onChange={(event) => setUrl(event.target.value)}
+            disabled={!!inputBlocked}
+            title={inputBlocked ?? undefined}
+            autoCapitalize="off"
+            autoCorrect="off" autoComplete="off"
+            spellCheck={false}
+            inputMode="url"
+            enterKeyHint="go"
+          />
+        </form>
+        <div className="browser-tools">
+          <span role="status" className="browser-connection">
+            {away && CONNECTION[away]}
+          </span>
+          {current && (
+            <span
+              className="browser-owner"
+              data-owner={current.owner}
+              data-testid="browser-owner"
+              title={OWNERS[current.owner].title}
+            >
+              {OWNERS[current.owner].chip}
+            </span>
+          )}
+          {controlled && (
+            <Control unavailable={offline} onClick={() => claim("takeControl")}>
+              Take over
+            </Control>
+          )}
+          <Control
+            aria-label="Grab"
+            title="Grab an element"
+            unavailable={grabBlocked}
+            aria-pressed={grabbing}
+            onClick={() => setGrab(!grabbing)}
+          >
+            <CrosshairIcon />
+            <span className="browser-label">Grab</span>
+          </Control>
+          {shotBlocked ? (
+            <Control aria-label="Screenshot" unavailable={shotBlocked}>
+              {shooting ? (
+                <LoaderCircleIcon className="animate-spin motion-reduce:animate-none" />
+              ) : (
+                <CameraIcon />
+              )}
+              <span className="browser-label">Screenshot</span>
+            </Control>
+          ) : (
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger
+                className="browser-button"
+                aria-label="Screenshot"
+                title="Screenshot"
+                aria-pressed={selecting}
+              >
+                <CameraIcon />
+                <span className="browser-label">Screenshot</span>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  align="end"
+                  className="z-50 min-w-40 rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg"
+                >
+                  {SHOTS.map(({ label, area }) => (
+                    <DropdownMenu.Item
+                      key={label}
+                      className={MENU_ITEM}
+                      onSelect={() => (area ? screenshot(area) : selectArea(true))}
+                    >
+                      {label}
+                    </DropdownMenu.Item>
+                  ))}
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          )}
+          {current && (
+            <ConsoleButton
+              lines={consoleLines}
+              id={consoleId}
+              open={consoleOpen}
+              setOpen={setConsoleOpen}
+            />
+          )}
+          <BrowserMenu
+            id={id}
+            tab={tab}
+            sendTarget={sendTarget}
+            view={kind}
+            chooseView={chooseView}
+            actions={menuActions}
+          />
+        </div>
+      </div>
+      {fallback && (
+        <p className="browser-dom-notice" role="status">
+          {fallbackText[fallback]} Showing the screencast until you choose DOM view in
+          the browser menu.
+        </p>
+      )}
+      <BrowserSplit
+        page={
+          <div className="browser-viewport">
+            {current && live ? (
+              <BrowserView
+                key={`${current.id}:${connection}:${kind}`}
+                kind={kind}
+                subscribe={subscribe}
+                send={send}
+                ack={rawSend}
+                enabled={!controlled}
+                cursor={cursor?.tab === current.id ? cursor : null}
+                selection={selection}
+                dom={dom}
+                grab={grab}
+                area={areaSelect}
+                quote={quote}
+              />
+            ) : (
+              <div className="browser-empty">
+                <GlobeIcon />
+                <p>{live ? "Opening the tab…" : "Connecting to the project's browser…"}</p>
+              </div>
+            )}
+            {picking && (
+              <p className="browser-stage-hint" role="status">
+                {grabbing ? GRABBING : SELECTING}
+              </p>
+            )}
+          </div>
+        }
+        console={
+          consoleProps && consoleOpen && !phone && <ConsolePanel id={consoleId} {...consoleProps} />
+        }
+        devtools={
+          devtools &&
+          devtoolsOpen && (
+            <iframe
+              className="browser-devtools"
+              title="Browser DevTools"
+              src={devtools.url}
+              sandbox="allow-scripts allow-popups allow-modals allow-downloads"
+            />
+          )
+        }
+      />
+      {consoleProps && phone && (
+        <ConsoleSheet open={consoleOpen} setOpen={setConsoleOpen} {...consoleProps} />
+      )}
+      {!!downloads.length && (
+        <details className="browser-downloads">
+          <summary>Downloads ({downloads.length})</summary>
+          <ul>
+            {downloads.map((item) => (
+              <li key={item.guid}>
+                <span className="truncate" title={item.name}>
+                  {item.name}
+                </span>
+                <span>
+                  {item.state === "inProgress"
+                    ? `${Math.round((item.bytes ?? 0) / 1024)} KB`
+                    : item.state}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </>
+  )
   return (
     <section className="browser-panel" aria-label="Built-in browser">
       {status?.unsandboxed && <UnsandboxedNotice cause={status.unsandboxed} />}
-      {browser.error && (
+      {failure && (
         <div className="browser-error">
-          <p role="alert">{browser.error}</p>
-          <button className="browser-button" onClick={browser.refresh}>
+          <p role="alert">{failure}</p>
+          <button className="browser-button" onClick={refresh}>
             Retry
           </button>
           <button
             className="browser-button"
             aria-label="Dismiss browser error"
-            onClick={() => browser.setError(null)}
+            onClick={() => setError(null)}
           >
             <XIcon />
           </button>
@@ -243,218 +486,9 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       ) : status.refused ? (
         <SandboxRefused reason={status.refused} />
       ) : !status.executable ? (
-        <InstallBrowser browser={browser} />
+        <InstallBrowser status={status} client={client} refresh={refresh} setError={setError} />
       ) : (
-        <>
-          <div className="browser-toolbar">
-            <form
-              className="browser-address"
-              onSubmit={(event) => {
-                event.preventDefault()
-                const address = url.trim()
-                if (!address) return
-                const target = /^[a-z][a-z\d+.-]*:/i.test(address) ? address : `http://${address}`
-                send({ type: "navigate", url: target })
-              }}
-            >
-              <Control
-                type="button"
-                aria-label="Back"
-                unavailable={inputBlocked ?? (current?.canBack ? null : NO_BACK)}
-                onClick={() => send({ type: "back" })}
-              >
-                <ArrowLeftIcon />
-              </Control>
-              <Control
-                type="button"
-                aria-label="Forward"
-                unavailable={inputBlocked ?? (current?.canForward ? null : NO_FORWARD)}
-                onClick={() => send({ type: "forward" })}
-              >
-                <ArrowRightIcon />
-              </Control>
-              <Control
-                type="button"
-                aria-label={current?.loading ? "Stop loading" : "Reload page"}
-                unavailable={inputBlocked}
-                onClick={() => send({ type: current?.loading ? "stop" : "reload" })}
-              >
-                {current?.loading ? <SquareIcon /> : <RotateCwIcon />}
-              </Control>
-              <input
-                aria-label="Browser address"
-                placeholder="Enter a URL"
-                value={url}
-                onChange={(event) => setUrl(event.target.value)}
-                disabled={!!inputBlocked}
-                title={inputBlocked ?? undefined}
-                autoCapitalize="off"
-                autoCorrect="off" autoComplete="off"
-                spellCheck={false}
-                inputMode="url"
-                enterKeyHint="go"
-              />
-            </form>
-            <div className="browser-tools">
-              <span role="status" className="browser-connection">
-                {away && CONNECTION[away]}
-              </span>
-              {current && (
-                <span
-                  className="browser-owner"
-                  data-owner={current.owner}
-                  data-testid="browser-owner"
-                  title={OWNERS[current.owner].title}
-                >
-                  {OWNERS[current.owner].chip}
-                </span>
-              )}
-              {controlled && (
-                <Control unavailable={offline} onClick={() => claim("takeControl")}>
-                  Take over
-                </Control>
-              )}
-              <Control
-                aria-label="Grab"
-                title="Grab an element"
-                unavailable={grabBlocked}
-                aria-pressed={grabbing}
-                onClick={() => browser.setGrab(!grabbing)}
-              >
-                <CrosshairIcon />
-                <span className="browser-label">Grab</span>
-              </Control>
-              {shotBlocked ? (
-                <Control aria-label="Screenshot" unavailable={shotBlocked}>
-                  {browser.shooting ? (
-                    <LoaderCircleIcon className="animate-spin motion-reduce:animate-none" />
-                  ) : (
-                    <CameraIcon />
-                  )}
-                  <span className="browser-label">Screenshot</span>
-                </Control>
-              ) : (
-                <DropdownMenu.Root>
-                  <DropdownMenu.Trigger
-                    className="browser-button"
-                    aria-label="Screenshot"
-                    title="Screenshot"
-                    aria-pressed={browser.selecting}
-                  >
-                    <CameraIcon />
-                    <span className="browser-label">Screenshot</span>
-                  </DropdownMenu.Trigger>
-                  <DropdownMenu.Portal>
-                    <DropdownMenu.Content
-                      align="end"
-                      className="z-50 min-w-40 rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg"
-                    >
-                      {SHOTS.map(({ label, area }) => (
-                        <DropdownMenu.Item
-                          key={label}
-                          className={MENU_ITEM}
-                          onSelect={() => (area ? browser.screenshot(area) : browser.selectArea(true))}
-                        >
-                          {label}
-                        </DropdownMenu.Item>
-                      ))}
-                    </DropdownMenu.Content>
-                  </DropdownMenu.Portal>
-                </DropdownMenu.Root>
-              )}
-              {current && (
-                <ConsoleButton
-                  lines={browser.consoleLines}
-                  id={consoleId}
-                  open={consoleOpen}
-                  setOpen={setConsoleOpen}
-                />
-              )}
-              <BrowserMenu
-                id={id}
-                tab={tab}
-                sendTarget={sendTarget}
-                view={browser.kind}
-                chooseView={browser.chooseView}
-                actions={menuActions}
-              />
-            </div>
-          </div>
-          {browser.fallback && (
-            <p className="browser-dom-notice" role="status">
-              {fallbackText[browser.fallback]} Showing the screencast until you choose DOM view in
-              the browser menu.
-            </p>
-          )}
-          <BrowserSplit
-            page={
-              <div className="browser-viewport">
-                {current && live ? (
-                  <BrowserView
-                    key={`${current.id}:${browser.connection}:${browser.kind}`}
-                    kind={browser.kind}
-                    subscribe={browser.subscribe}
-                    send={send}
-                    ack={browser.rawSend}
-                    enabled={!controlled}
-                    cursor={browser.cursor?.tab === current.id ? browser.cursor : null}
-                    selection={browser.selection}
-                    dom={browser.dom}
-                    grab={browser.grab}
-                    area={browser.area}
-                    quote={quote}
-                  />
-                ) : (
-                  <div className="browser-empty">
-                    <GlobeIcon />
-                    <p>{live ? "Opening the tab…" : "Connecting to the project's browser…"}</p>
-                  </div>
-                )}
-                {picking && (
-                  <p className="browser-stage-hint" role="status">
-                    {grabbing ? GRABBING : SELECTING}
-                  </p>
-                )}
-              </div>
-            }
-            console={
-              consoleProps && consoleOpen && !phone && <ConsolePanel id={consoleId} {...consoleProps} />
-            }
-            devtools={
-              devtools &&
-              devtoolsOpen && (
-                <iframe
-                  className="browser-devtools"
-                  title="Browser DevTools"
-                  src={devtools.url}
-                  sandbox="allow-scripts allow-popups allow-modals allow-downloads"
-                />
-              )
-            }
-          />
-          {consoleProps && phone && (
-            <ConsoleSheet open={consoleOpen} setOpen={setConsoleOpen} {...consoleProps} />
-          )}
-          {!!browser.downloads.length && (
-            <details className="browser-downloads">
-              <summary>Downloads ({browser.downloads.length})</summary>
-              <ul>
-                {browser.downloads.map((item) => (
-                  <li key={item.guid}>
-                    <span className="truncate" title={item.name}>
-                      {item.name}
-                    </span>
-                    <span>
-                      {item.state === "inProgress"
-                        ? `${Math.round((item.bytes ?? 0) / 1024)} KB`
-                        : item.state}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-        </>
+        browsing
       )}
       {ports && (
         <Dialog
@@ -497,14 +531,14 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
         <PageDialog
           key={`${current.id}:${current.dialog.kind}:${current.dialog.message}`}
           tab={current}
-          browser={browser}
+          send={send}
         />
       )}
-      {browser.picker && browser.picker.tab === current?.id && (
+      {picker && picker.tab === current?.id && (
         <Dialog
           open
           onOpenChange={(open) => {
-            if (!open) browser.dismissPicker()
+            if (!open) dismissPicker()
           }}
         >
           <DialogContent className="browser-dialog">
@@ -513,7 +547,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
               <DialogDescription>Options from the browser page.</DialogDescription>
             </DialogHeader>
             <DialogBody>
-              {browser.picker.picker.options.map((option, index) => (
+              {picker.picker.options.map((option, index) => (
                 <Control
                   key={index}
                   className="browser-port"
@@ -521,7 +555,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
                   unavailable={controlled ? AGENT_PICKER : null}
                   onClick={() => {
                     send({ type: "pick", index })
-                    browser.dismissPicker()
+                    dismissPicker()
                   }}
                 >
                   {option.group ? `${option.group}: ` : ""}
@@ -556,7 +590,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   )
 }
 
-function PageDialog({ tab, browser }: { tab: Tab; browser: BrowserSession }) {
+function PageDialog({ tab, send }: { tab: Tab; send: BrowserSession["send"] }) {
   const dialog = tab.dialog!
   const [text, setText] = useState(dialog.defaultPrompt)
   const controlled = tab.owner === "agent"
@@ -564,7 +598,7 @@ function PageDialog({ tab, browser }: { tab: Tab; browser: BrowserSession }) {
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !controlled) browser.send({ type: "dialog", accept: false })
+        if (!open && !controlled) send({ type: "dialog", accept: false })
       }}
     >
       <DialogContent showCloseButton={false}>
@@ -596,7 +630,7 @@ function PageDialog({ tab, browser }: { tab: Tab; browser: BrowserSession }) {
           {controlled ? (
             <button
               className="browser-button border"
-              onClick={() => browser.send({ type: "takeControl" })}
+              onClick={() => send({ type: "takeControl" })}
             >
               Take over to answer
             </button>
@@ -605,14 +639,14 @@ function PageDialog({ tab, browser }: { tab: Tab; browser: BrowserSession }) {
               {dialog.kind !== "alert" && (
                 <button
                   className="browser-button border"
-                  onClick={() => browser.send({ type: "dialog", accept: false })}
+                  onClick={() => send({ type: "dialog", accept: false })}
                 >
                   Cancel
                 </button>
               )}
               <button
                 className="browser-button border"
-                onClick={() => browser.send({ type: "dialog", accept: true, text })}
+                onClick={() => send({ type: "dialog", accept: true, text })}
               >
                 {dialog.kind === "beforeunload" ? "Leave page" : "OK"}
               </button>
@@ -641,17 +675,22 @@ function progressText(progress: InstallProgress) {
   }
 }
 
-function InstallBrowser({ browser }: { browser: BrowserSession }) {
+function InstallBrowser({
+  status,
+  client,
+  refresh,
+  setError
+}: Pick<BrowserSession, "client" | "refresh" | "setError"> & { status: BrowserStatus }) {
   const [flavor, setFlavor] = useState<Flavor>("headlessShell")
   const [submitting, setSubmitting] = useState(false)
-  const progress = browser.status!.install
+  const progress = status.install
   const busy = submitting || installing(progress)
   const progressMessage = progressText(progress)
   return (
     <div className="browser-install">
       <GlobeIcon className="size-8 text-muted-foreground" />
       <h2>No browser found</h2>
-      <p>{browser.status!.missing}</p>
+      <p>{status.missing}</p>
       <p>
         Use an installed Chrome or Chromium, or download Chrome for Testing to the server. The
         download is 100 to 200 MB, depending on platform and version.
@@ -683,10 +722,10 @@ function InstallBrowser({ browser }: { browser: BrowserSession }) {
         onClick={async () => {
           setSubmitting(true)
           try {
-            await browser.client.install(flavor)
-            browser.refresh()
+            await client.install(flavor)
+            refresh()
           } catch (error) {
-            browser.setError(errorMessage(error))
+            setError(errorMessage(error))
           }
           setSubmitting(false)
         }}
