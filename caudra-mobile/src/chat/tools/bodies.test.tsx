@@ -1,34 +1,51 @@
 import { beforeEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
+import { setStringAsync } from "expo-clipboard"
 import { router } from "expo-router"
 import { View } from "react-native"
 
 import type { ChangeView } from "@/acp/changes"
 import type { ToolOutput } from "@/acp/structured"
+import { WORKFLOW_FEATURE } from "@/acp/controls"
 import { EMPTY_THREAD } from "@/btw/reducer"
+import { SUMMARY_CHARS } from "@/chat/budget"
 import { LOAD_FULL } from "@/chat/deferred-output"
 import { reduceChildren } from "@/chat/children/session"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
-import { conversationLabel } from "@/chat/children/words"
+import { conversationLabel, OPEN_CONVERSATION } from "@/chat/children/words"
+import { FORMAT_FAILED, MORE_ROWS, ROW_BUDGET, showWhole } from "@/chat/json-tree-rows"
 import { emptySession, reduce } from "@/chat/reducer"
 import { TODO_STATUS_LABELS, TODO_TOOL } from "@/chat/todos/model"
+import { AGENTS, ARGUMENTS, commandLine, INDEX_TRUNCATED, memorySearch, NOT_PICKED, noteTitle, PARSE_ERROR, phaseLine, PICKED, rangeLine, taskIds, workflowUsage } from "@/chat/tools/bodies"
 import { MAX_DIFF_CHARS, NOT_APPLIED, PROPOSED } from "@/chat/tools/edit"
-import { moreEntries } from "@/chat/tools/output"
+import { moreEntries, PAGE_ENTRIES } from "@/chat/tools/output"
+import { graphRowDetail, GREP_LINES } from "@/chat/tools/search"
 import { SHOW_RAW, STDERR } from "@/chat/tools/shell"
 import type { ChatEvent, ChatSession, Subagent } from "@/chat/types"
 import { moreLabel } from "@/headless/clipped"
+import { STATE_LABELS } from "@/inbox/model"
 import { SELF_NODE } from "@/lib/node"
+import { LIST_FEATURE, stopTaskText } from "@/orchestration/model"
 import { StoreContext, useApp, type AppState, type AppStore } from "@/store"
+import { WATCH } from "@/watch/presentation"
 import { BtwSheet } from "~/chat/btw-sheet"
 import { ChildSheet } from "~/chat/child-sheet"
 import { MediaScopeContext } from "~/chat/media"
 import { MessageList } from "~/chat/message-list"
 import { RowServices } from "~/chat/services"
-import { OpenSheet, RowScopeContext, type RowScope } from "~/chat/sheets"
+import { OpenSheet, RowScopeContext, type ChatSheet, type RowScope } from "~/chat/sheets"
 import { EVENT_DETAILS, LOAD_DETAILS } from "~/chat/rows"
 import { CARD_BUDGET, FILE_PAGE, OPEN_FULL } from "~/chat/tools/edit"
-import { changesHref } from "~/navigation/routes"
+import { JsonBlock } from "~/chat/tools/kit"
+import { OutputView } from "~/chat/tools/output"
+import { OPEN_IN_TASKS } from "~/chat/tools/task"
+import { COPY_CODE } from "~/markdown/code-block"
+import { changesHref, watchHref } from "~/navigation/routes"
+import { nativeNotifier } from "~/servers/notifier"
 import { openStore, SESSION, sessionWith } from "~/test/chat-session"
+import { RUNNING, WORKER } from "~/test/commission"
+import { COPY } from "~/ui/clipboard"
+import { openSessionFile } from "~/workbench/open-file"
 
 const ROOT: RowScope = { sessionId: SESSION, callSessionId: SESSION, nested: false }
 const CHILD: Subagent = { id: "child-1", label: "Fix the parser", state: "working", tokens: null, activity: null, error: null }
@@ -62,6 +79,17 @@ const CUT = 10
 const HANDLE = "large"
 const EVENT_ID = "event-1"
 const PREVIEW_LOADED = "Preview loaded."
+const QUESTION_HEADER = "Live check"
+const PICKED_LABEL = "merge into main"
+const OTHER_LABEL = "open a pull request"
+const ASKED = { questions: [{ question: "Where should it land?", header: QUESTION_HEADER, options: [{ label: PICKED_LABEL, description: "" }, { label: OTHER_LABEL, description: "" }] }] }
+const FENCED_PATCH = ["```diff", "--- a/src/lib.rs", "+++ b/src/lib.rs", "@@ -1 +1 @@", "-fn b() {}", "+fn bb() {}", "```"].join("\n")
+const FENCE = /```/
+const READ_START = 12
+const READ_LINES = ["let a = 1", "let b = 2"]
+const READ_TOTAL = 88
+const SEARCHED = { entries: [{ path: EDIT_PATH, groups: [{ lines: [{ line_nr: 3, text: "follow the Follow button", is_match: true }, { line_nr: 4, text: "follow nothing", is_match: false }] }] }] }
+const MCP_ANSWER = { blocks: [{ kind: "text", text: JSON.stringify({ issue: 42 }) }] }
 const SHELL: Extract<ToolOutput, { Shell: unknown }>["Shell"] = {
   model_text: FILTERED, relative_workdir: ".", timeout_ms: 1000, duration_ms: 10, exit_code: 0, signal: null, timed_out: false, output_limit_exceeded: false,
   final_sequence: 1, stdout_utf8_bytes: RAW_OUT.length, stderr_utf8_bytes: WARNING.length, stdout: RAW_OUT, stderr: WARNING,
@@ -72,6 +100,7 @@ const SHELL: Extract<ToolOutput, { Shell: unknown }>["Shell"] = {
 jest.mock("@legendapp/list/react-native", () => ({ LegendList: require("react-native").FlatList }))
 jest.mock("react-native-safe-area-context", () => require("react-native-safe-area-context/jest/mock").default)
 jest.mock("expo-router", () => ({ router: { push: jest.fn() } }))
+jest.mock("~/workbench/open-file", () => ({ openSessionFile: jest.fn(async () => {}) }))
 
 /** A call id of each test's own, as rows keep whether they are open by id past the test that drew them. */
 let call = ""
@@ -86,17 +115,17 @@ const started = (toolName: string, card: object, fields: object = {}) => update(
 const ended = (output: object, status = "completed") => update("tool_call_update", { status, _meta: { caudra: { output } } })
 const printed = (tail: string): ChatEvent => ({ type: "structured", notification: { sessionId: SESSION, runId: 1, event: { type: "shellOutput", toolCallId: call, tail, bytes: tail.length } } as never })
 
-function storeWith(session: ChatSession): AppStore {
-  const store = openStore(session, [])
+function storeWith(session: ChatSession, features: readonly string[] = []): AppStore {
+  const store = openStore(session, features)
   store.setState({ openChild: jest.fn<AppState["openChild"]>(), editDiff: jest.fn<AppState["editDiff"]>(async () => null) })
   return store
 }
 
-async function renderMain(store: AppStore) {
+async function renderMain(store: AppStore, open: (sheet: ChatSheet) => void = jest.fn()) {
   await render(
     <StoreContext value={store}>
       <MediaScopeContext value={{ session: SESSION, node: SELF_NODE }}>
-        <OpenSheet value={jest.fn()}>
+        <OpenSheet value={open}>
           <RowScopeContext value={ROOT}>
             <RowServices rootSessionId={SESSION} sessionId={SESSION}>
               <MessageList sessionId={SESSION} running={false} />
@@ -125,6 +154,9 @@ const nestedFold = () => within(screen.getByTestId("nested-call")).getAllByTestI
 function textOf(node: ReturnType<typeof screen.getByTestId>): string {
   return node.children.map((child) => (typeof child === "string" ? child : textOf(child))).join("")
 }
+
+/** The line of a fold titled `title`, whatever mark beside it says whether it is open. */
+const foldTitled = (title: string) => screen.getByRole("button", { name: new RegExp(`${title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`) })
 
 /** The side sheet while the store says it is open. */
 function SideSheet() {
@@ -430,4 +462,339 @@ test("an event too large to send loads its details from the session it belongs t
   await fireEvent.press(screen.getByRole("button", { name: LOAD_DETAILS }))
   expect(await screen.findByTestId("deferred-preview")).toBeOnTheScreen()
   expect(outputPage).toHaveBeenCalledWith(SESSION, EVENT_ID, HANDLE, 0)
+})
+
+/** Opens the row's body where it starts folded. */
+async function openRow() {
+  if (!rowFold().props.accessibilityState?.expanded) await fireEvent.press(rowFold())
+}
+
+const answered = () => [started("question", CARD, { rawInput: ASKED }), ended({ Answers: [{ header: QUESTION_HEADER, labels: [PICKED_LABEL] }] })]
+
+test.each<[string, (events: readonly ChatEvent[]) => Promise<unknown>]>([
+  ["the chat", (events) => renderAfter(events)],
+  ["a subagent's conversation", async (events) => {
+    await render(<StoreContext value={storeWith(inChild(events))}><ChildSheet sessionId={SESSION} subagentId={CHILD.id} ready onClose={jest.fn()} /></StoreContext>)
+  }],
+  ["a side answer", async (events) => {
+    const store = storeWith(sessionWith())
+    store.setState({ btwOpen: SESSION, btwThreads: { [SESSION]: { ...EMPTY_THREAD, exchanges: [{ key: "aside-1", question: "Did it ask?", asideId: "aside-1", answer: reduce(emptySession(SESSION, null), events), outcome: "answered" }] } } })
+    await render(<StoreContext value={store}><BtwSheet sessionId={SESSION} ready /></StoreContext>)
+  }],
+])("answers in %s show the question and its options with the pick marked, never the JSON", async (_, shown) => {
+  await shown(answered())
+  await openRow()
+  expect(screen.getByTestId("answered-question")).toHaveTextContent(new RegExp(`^${QUESTION_HEADER}`))
+  expect(screen.getByLabelText(`${PICKED}: ${PICKED_LABEL}`)).toBeOnTheScreen()
+  expect(screen.getByLabelText(`${NOT_PICKED}: ${OTHER_LABEL}`)).toBeOnTheScreen()
+  expect(screen.queryByText(/"Answers"|"labels"/)).toBeNull()
+})
+
+test("a call an agent answered with fenced text and no structured output shows a code block, without the fences", async () => {
+  await renderAfter([update("tool_call", { title: "Edit", status: "completed", content: [{ type: "content", content: { type: "text", text: FENCED_PATCH } }] })])
+  await openRow()
+  expect(screen.getByText("+fn bb() {}")).toBeOnTheScreen()
+  expect(screen.getByRole("button", { name: COPY_CODE })).toBeOnTheScreen()
+  expect(screen.queryByText(FENCE)).toBeNull()
+})
+
+test("a diff an agent sent as plain content shows as an edit card's lines, removed beside added", async () => {
+  await renderAfter([update("tool_call", { title: "Edit", status: "completed", content: [{ type: "diff", path: EDIT_PATH, oldText: BEFORE, newText: AFTER }] })])
+  await openRow()
+  const diff = screen.getByTestId("content-diff")
+  expect(diff).toHaveTextContent(new RegExp(`^${EDIT_PATH}`))
+  expect(within(diff).getByTestId("diff-context")).toHaveTextContent("fn a() {}")
+  expect(within(diff).getByTestId("diff-removed")).toHaveTextContent("-fn b() {}")
+  expect(within(diff).getByTestId("diff-added")).toHaveTextContent("+fn bb() {}")
+})
+
+test("a read names the range it covers and numbers its lines from where it starts", async () => {
+  await renderAfter([started("file_read", CARD), ended({ ReadCode: { path: EDIT_PATH, start_line: READ_START, lines: READ_LINES, total_lines: READ_TOTAL, instructions: null } })])
+  await openRow()
+  expect(screen.getByText(rangeLine(READ_START, READ_LINES.length, READ_TOTAL))).toBeOnTheScreen()
+  expect(screen.getByTestId("code-line-numbers")).toHaveTextContent(new RegExp(`^${READ_START}\\s+${READ_START + 1}$`))
+  expect(screen.getByText(READ_LINES.join("\n"))).toBeOnTheScreen()
+})
+
+test("a search counts its matches and marks what a case-blind pattern found on matching lines only", async () => {
+  await renderAfter([started("file_grep", CARD, { rawInput: { pattern: "(?i)FOLLOW" } }), ended({ GrepResult: SEARCHED })])
+  await openRow()
+  expect(screen.getByTestId("search-counts")).toHaveTextContent("1 match in 1 file")
+  expect(within(screen.getByTestId("grep-hit")).getAllByTestId("grep-mark").map(textOf)).toEqual(["follow", "Follow"])
+  expect(within(screen.getByTestId("grep-context")).queryByTestId("grep-mark")).toBeNull()
+})
+
+test("an MCP answer shows its arguments and the JSON it answered with pretty printed", async () => {
+  await renderAfter([started("mcp_tool", CARD, { rawInput: { query: "open issues" } }), ended({ Mcp: MCP_ANSWER })])
+  await openRow()
+  expect(screen.getByText(ARGUMENTS)).toBeOnTheScreen()
+  expect(within(screen.getByTestId("mcp-text")).getByText(/"issue": 42/)).toBeOnTheScreen()
+})
+
+const INDEX_PATH = "/repo/src"
+const DIRECTORY_INDEX = { path: INDEX_PATH, relative_path: "src", truncated: true, kind: "directory", total_count: 2, listing: "", entries: [{ name: "parse", kind: "directory" }, { name: "main.rs", kind: "file" }] }
+const OUTLINE_LINE = "fn main()"
+const OUTLINE_START = 5
+const FILE_INDEX = {
+  path: EDIT_PATH, relative_path: EDIT_PATH, truncated: false, kind: "file", language: "rust", skeleton: "", source_line_count: 9, parse_error: true,
+  lines: [{ output_line: 1, text: OUTLINE_LINE, semantic: "Item", body: null, source_range: { start_line: OUTLINE_START, end_line: 9 } }],
+}
+
+test("a directory index lists its entries, directories marked, and says it was cut short", async () => {
+  await renderAfter([started("file_index", CARD), ended({ Index: DIRECTORY_INDEX })])
+  await openRow()
+  expect(screen.getByText(INDEX_PATH)).toBeOnTheScreen()
+  expect(within(screen.getByTestId("index-entries")).getByText("parse/")).toBeOnTheScreen()
+  expect(within(screen.getByTestId("index-entries")).getByText("main.rs")).toBeOnTheScreen()
+  expect(screen.getByText(INDEX_TRUNCATED)).toBeOnTheScreen()
+})
+
+test("a file index opens each outline line where its source starts and says what it could not parse", async () => {
+  const store = await renderAfter([started("file_index", CARD), ended({ Index: FILE_INDEX })])
+  await openRow()
+  expect(screen.getByText(PARSE_ERROR)).toBeOnTheScreen()
+  await fireEvent.press(screen.getByRole("link", { name: OUTLINE_LINE }))
+  expect(openSessionFile).toHaveBeenCalledWith(store, SESSION, EDIT_PATH, OUTLINE_START)
+})
+
+const GRAPH_ROW = { name: "parse", kind: "function", path: EDIT_PATH, line_start: 3, line_end: 9, inbound: 2, outbound: 1, test_scope: false }
+
+test("a source graph lists each symbol, opening where it is defined, and numbers the source it read", async () => {
+  const graph = { headline: "1 symbol", footer: "Counts are floors.", rows: [GRAPH_ROW], source: { path: EDIT_PATH, kind: "function", line_start: GRAPH_ROW.line_start, lines: ["fn parse() {}"] } }
+  const store = await renderAfter([started("source_code_refs", CARD), ended({ SourceCodeGraph: graph })])
+  await openRow()
+  const row = screen.getByTestId("graph-row")
+  expect(within(row).getByText(graphRowDetail(GRAPH_ROW))).toBeOnTheScreen()
+  expect(screen.getByTestId("code-line-numbers")).toHaveTextContent(String(GRAPH_ROW.line_start))
+  expect(screen.getByText(graph.footer)).toBeOnTheScreen()
+  await fireEvent.press(within(row).getByRole("link", { name: GRAPH_ROW.name }))
+  expect(openSessionFile).toHaveBeenCalledWith(store, SESSION, EDIT_PATH, GRAPH_ROW.line_start)
+})
+
+const TASK = {
+  kind: "agent", owner: null, task_id: CHILD.id, invocation_id: "inv-1", call_id: "call-a", root_call_id: "root-1", label: "Fix the lexer", state: "running", background: false, mode: "foreground",
+  generation: 1, created_at: 1, updated_at: 2, result_preview: "Lexed **all** tokens", result_truncated: false, reports_truncated: false,
+}
+
+test("a task a tool listed opens in Tasks and in its conversation, and stops through the session while it runs", async () => {
+  const store = storeWith(reduce(sessionWith([], { subagents: [CHILD] }), [started("task_list", CARD), ended({ Tasks: [TASK] })]), [LIST_FEATURE])
+  const stopChild = jest.fn<AppState["stopChild"]>(async () => {})
+  store.setState({ stopChild })
+  const open = jest.fn()
+  await renderMain(store, open)
+  await openRow()
+  const card = screen.getByTestId("task-card")
+  expect(within(card).getByText(taskIds(TASK))).toBeOnTheScreen()
+  expect(within(card).getByText("all")).toBeOnTheScreen()
+  await fireEvent.press(within(card).getByRole("button", { name: OPEN_IN_TASKS }))
+  expect(open).toHaveBeenCalledWith({ kind: "background" })
+  await fireEvent.press(within(card).getByRole("button", { name: OPEN_CONVERSATION }))
+  expect(open).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD.id })
+  await fireEvent.press(within(card).getByRole("button", { name: stopTaskText(TASK, false) }))
+  expect(stopChild).toHaveBeenCalledWith(SESSION, CHILD.id, "subagent")
+})
+
+test("a finished shell task offers no stop, no conversation, and no task list the session does not list", async () => {
+  await renderAfter([started("task_list", CARD), ended({ Tasks: [{ ...TASK, kind: "shell", task_id: "shell-1", state: "completed" }] })])
+  await openRow()
+  const card = screen.getByTestId("task-card")
+  expect(within(card).queryByRole("button")).toBeNull()
+})
+
+const WORKFLOW = {
+  run_id: "run-1", display_name: "Release", workflow_name: "release", status: "active", phase: "Build", phases: ["Plan", "Build"], phase_history: [{ title: "Plan", started_at: 1 }],
+  agent_budget: 4, usage: { agents_admitted: 1, tokens_used: 1200 }, roster: [{ agent: "builder" }], logs: [{ at: 1, message: "Started the build" }], created_at: 1, updated_at: 2,
+}
+
+test("a workflow run shows what it spent, its phases, its log, its agents a tap away, and opens in Tasks", async () => {
+  const store = storeWith(reduce(sessionWith(), [started("workflow", CARD), ended({ WorkflowRun: WORKFLOW })]), [WORKFLOW_FEATURE])
+  const open = jest.fn()
+  await renderMain(store, open)
+  await openRow()
+  expect(screen.getByText(workflowUsage(WORKFLOW as never))).toBeOnTheScreen()
+  for (const phase of WORKFLOW.phases) expect(screen.getByText(phaseLine(WORKFLOW as never, phase))).toBeOnTheScreen()
+  expect(screen.getByText("Started the build")).toBeOnTheScreen()
+  expect(screen.queryByTestId("json-block")).toBeNull()
+  await fireEvent.press(foldTitled(AGENTS))
+  expect(within(screen.getByTestId("json-block")).getByText(/"agent": "builder"/)).toBeOnTheScreen()
+  await fireEvent.press(screen.getByRole("button", { name: OPEN_IN_TASKS }))
+  expect(open).toHaveBeenCalledWith({ kind: "background" })
+})
+
+const SAW = { id: RUNNING.id, assignee: "@builder", state: "in_progress", approval: "none", result: null, reason: null, progress: "Running tests", revision: 3, live: { session: WORKER, node: "hub", attempt: 1 } }
+
+test("a commission a tool saw shows who works on it, its state and latest word, and opens Watch while it is live", async () => {
+  const store = storeWith(reduce(sessionWith(), [started("commission", CARD), ended({ Peers: { kind: "commission", commission: SAW, receipt: null, notes: [{ seq: 1, kind: "note", body: "Halfway", created_ms: 1 }] } })]))
+  const showCommission = jest.fn<AppState["showCommission"]>(() => () => undefined)
+  store.setState({ showCommission })
+  await renderMain(store)
+  await openRow()
+  const card = screen.getByTestId("commission-card")
+  expect(showCommission).toHaveBeenCalledWith(SAW.id)
+  expect(within(card).getByText(SAW.assignee)).toBeOnTheScreen()
+  expect(within(card).getByText(STATE_LABELS.in_progress)).toBeOnTheScreen()
+  expect(within(card).getByText("Halfway")).toBeOnTheScreen()
+  await fireEvent.press(within(card).getByRole("button", { name: WATCH }))
+  expect(router.push).toHaveBeenCalledWith(watchHref(SAW.id))
+})
+
+test("the hub's copy of a commission stands in for the one the tool saw, and work no machine started offers no Watch", async () => {
+  const store = storeWith(reduce(sessionWith(), [started("commission", CARD), ended({ Peers: { kind: "commissions", commissions: [SAW] } })]))
+  store.setState({ showCommission: () => () => undefined, commissionViews: { [SAW.id]: { ...RUNNING, state: "completed", result: "Shipped", live: undefined } } })
+  await renderMain(store)
+  await openRow()
+  const card = screen.getByTestId("commission-card")
+  expect(within(card).getByText(STATE_LABELS.completed)).toBeOnTheScreen()
+  expect(within(card).getByText("Shipped")).toBeOnTheScreen()
+  expect(within(card).queryByRole("button", { name: WATCH })).toBeNull()
+})
+
+const NOTE_ENTRY = { name: "build.md", tokens: 12, tags: ["build"], origin: { kind: "file", path: "/memory/build.md" }, body: "Run **make check**" }
+
+test.each<[string, object, (store: AppStore) => Promise<void>]>([
+  ["lines by id beside their text", { kind: "lines", heading: "Recent", lines: [{ id: 7, count: 1, text: "Prefer bun" }] }, async () => {
+    expect(screen.getByText("Recent")).toBeOnTheScreen()
+    expect(screen.getByText("7")).toBeOnTheScreen()
+    expect(screen.getByText("Prefer bun")).toBeOnTheScreen()
+  }],
+  ["each note whole a tap away", { kind: "notes", notes: [NOTE_ENTRY] }, async () => {
+    expect(screen.queryByText("make check")).toBeNull()
+    await fireEvent.press(foldTitled(noteTitle(NOTE_ENTRY)))
+    expect(screen.getByText("make check")).toBeOnTheScreen()
+  }],
+  ["each search hit opening its file", { kind: "hits", query: "bun", hits: [{ seq: 1, name: NOTE_ENTRY.name, heading: "Tools", line: "use bun", path: NOTE_ENTRY.origin.path }] }, async (store) => {
+    expect(screen.getByText(memorySearch("bun"))).toBeOnTheScreen()
+    expect(screen.getByText("use bun")).toBeOnTheScreen()
+    await fireEvent.press(screen.getByRole("link", { name: NOTE_ENTRY.name }))
+    expect(openSessionFile).toHaveBeenCalledWith(store, SESSION, NOTE_ENTRY.origin.path, undefined)
+  }],
+  ["its notes by tag a tap away", { kind: "index", groups: [{ tag: "build", notes: [{ name: NOTE_ENTRY.name, tokens: NOTE_ENTRY.tokens, origin: NOTE_ENTRY.origin }] }] }, async () => {
+    await fireEvent.press(foldTitled("build"))
+    expect(screen.getByText(noteTitle(NOTE_ENTRY))).toBeOnTheScreen()
+  }],
+])("memory shows %s", async (_, memory, check) => {
+  const store = await renderAfter([started("memory", CARD), ended({ Memory: { notices: ["Saved."], ...memory } })])
+  await openRow()
+  expect(screen.getByText("Saved.")).toBeOnTheScreen()
+  await check(store)
+})
+
+test("a note the reader opened stays open once its call is closed and opened again", async () => {
+  await renderAfter([started("memory", CARD), ended({ Memory: { kind: "notes", notes: [NOTE_ENTRY] } })])
+  await openRow()
+  await fireEvent.press(foldTitled(noteTitle(NOTE_ENTRY)))
+  await fireEvent.press(rowFold())
+  await fireEvent.press(rowFold())
+  expect(foldTitled(noteTitle(NOTE_ENTRY))).toBeExpanded()
+})
+
+test("an environment shows its headline, its facts beside their labels, and each command it looked for", async () => {
+  const command = { id: "git", available: true, version: "2.47" }
+  await renderAfter([started("execution_environment", CARD), ended({ Environment: { headline: "Linux workstation", summary: "x86_64", facts: [{ label: "Shell", value: "bash" }], commands: [command] } })])
+  await openRow()
+  expect(screen.getByText("Linux workstation")).toBeOnTheScreen()
+  expect(screen.getByText("Shell")).toBeOnTheScreen()
+  expect(screen.getByText("bash")).toBeOnTheScreen()
+  expect(screen.getByText(commandLine(command))).toBeOnTheScreen()
+})
+
+test("instructions show each file by its path, its text a tap away", async () => {
+  await renderAfter([started("instructions", CARD), ended({ Instructions: { blocks: [{ path: "AGENTS.md", content: "Use **tabs**" }] } })])
+  await openRow()
+  expect(screen.queryByText("tabs")).toBeNull()
+  await fireEvent.press(foldTitled("AGENTS.md"))
+  expect(screen.getByText("tabs")).toBeOnTheScreen()
+})
+
+test.each<[string, unknown, string]>([
+  ["its text", { text: "plain words" }, "plain words"],
+  ["its JSON", { count: 3 }, '"count": 3'],
+])("an output of a kind the app does not know shows %s", async (_, value, shown) => {
+  await render(<OutputView output={{ Mystery: value } as never} depth={0} />)
+  expect(screen.getByText(shown)).toBeOnTheScreen()
+})
+
+test.each<[string, unknown, string]>([
+  ["null as null", null, "null"],
+  ["a string quoted", "hello", '"hello"'],
+  ["a number as written", 42, "42"],
+])("a JSON value shows %s", async (_, value, shown) => {
+  await render(<JsonBlock value={value} />)
+  expect(within(screen.getByTestId("json-row")).getByText(shown)).toBeOnTheScreen()
+})
+
+test("a large JSON value starts as its root, opens a page of entries, and copies the whole of it formatted", async () => {
+  const value = Array.from({ length: 1000 }, (_, index) => index)
+  await render(<JsonBlock value={value} />)
+  expect(screen.getAllByTestId("json-row")).toHaveLength(1)
+  await fireEvent.press(screen.getByRole("button", { expanded: false }))
+  expect(screen.getAllByTestId("json-row")).toHaveLength(1 + PAGE_ENTRIES)
+  await fireEvent.press(screen.getByRole("button", { name: moreEntries(value.length - PAGE_ENTRIES) }))
+  expect(screen.getAllByTestId("json-row")).toHaveLength(1 + 2 * PAGE_ENTRIES)
+  await fireEvent.press(screen.getByRole("button", { name: COPY }))
+  expect(setStringAsync).toHaveBeenCalledWith(JSON.stringify(value, null, 2))
+})
+
+test("JSON nested past any depth opens within the row budget, and a copy of a value no text can hold says so", async () => {
+  const deep: unknown[] = []
+  let level = deep
+  for (let depth = 0; depth < 10_000; depth++) level.push((level = []))
+  deep.push(deep)
+  const said = jest.spyOn(nativeNotifier, "error").mockImplementation(() => {})
+  await render(<JsonBlock value={deep} />)
+  await fireEvent.press(screen.getByRole("button", { expanded: false }))
+  expect(screen.getAllByTestId("json-row").length).toBeLessThanOrEqual(ROW_BUDGET)
+  expect(screen.getByRole("button", { name: MORE_ROWS })).toBeOnTheScreen()
+  await fireEvent.press(screen.getByRole("button", { name: COPY }))
+  expect(said).toHaveBeenCalledWith(FORMAT_FAILED)
+  expect(setStringAsync).not.toHaveBeenCalled()
+  said.mockRestore()
+})
+
+test("JSON past the row budget offers more rows, and a long string shows whole on request", async () => {
+  const long = "x".repeat(SUMMARY_CHARS + 1)
+  const value = Object.fromEntries(Array.from({ length: 5 }, (_, outer) => [`k${outer}`, Object.fromEntries(Array.from({ length: PAGE_ENTRIES }, (_, inner) => [`v${inner}`, inner === 0 ? long : inner]))]))
+  await render(<JsonBlock value={value} />)
+  await fireEvent.press(screen.getAllByRole("button", { expanded: false })[0]!)
+  const rows = screen.getAllByTestId("json-row").length
+  expect(rows).toBeLessThanOrEqual(ROW_BUDGET)
+  await fireEvent.press(screen.getByRole("button", { name: MORE_ROWS }))
+  expect(screen.getAllByTestId("json-row").length).toBeGreaterThan(rows)
+  await fireEvent.press(screen.getAllByRole("button", { name: showWhole(long.length) })[0]!)
+  expect(screen.getByText(JSON.stringify(long))).toBeOnTheScreen()
+})
+
+test("a search shows one budget of lines across all its files and the rest a page at a time", async () => {
+  const lines = (count: number) => Array.from({ length: count }, (_, index) => ({ line_nr: index + 1, text: `hit ${index}`, is_match: true }))
+  const extra = 30
+  const grep = { entries: [{ path: FIRST_PATH, groups: [{ lines: lines(GREP_LINES) }] }, { path: EDIT_PATH, groups: [{ lines: lines(extra) }] }] }
+  await renderAfter([started("file_grep", CARD, { rawInput: { pattern: "hit" } }), ended({ GrepResult: grep })])
+  await openRow()
+  expect(screen.getAllByTestId("grep-hit")).toHaveLength(GREP_LINES)
+  expect(screen.getAllByTestId("grep-file")).toHaveLength(1)
+  await fireEvent.press(screen.getByRole("button", { name: moreEntries(extra) }))
+  expect(screen.getAllByTestId("grep-hit")).toHaveLength(GREP_LINES + extra)
+  expect(screen.getAllByTestId("grep-file")).toHaveLength(2)
+})
+
+test("a call that sent only empty text falls back to its raw output once it ends", async () => {
+  await renderAfter([update("tool_call", { title: "Run", status: "completed", content: [{ type: "content", content: { type: "text", text: "" } }], rawOutput: RAW_OUT })])
+  await openRow()
+  expect(screen.getByText(RAW_OUT)).toBeOnTheScreen()
+})
+
+test("an answered option a screen reader reads says what it means, and a long question shows a page at a time", async () => {
+  const question = Array.from({ length: 1000 }, (_, line) => `Where now ${line}?`).join("\n")
+  const asked = { questions: [{ question, header: QUESTION_HEADER, options: [{ label: PICKED_LABEL, description: "ship it now" }] }] }
+  await renderAfter([started("question", CARD, { rawInput: asked }), ended({ Answers: [{ header: QUESTION_HEADER, labels: [PICKED_LABEL] }] })])
+  await openRow()
+  expect(screen.getByLabelText(`${PICKED}: ${PICKED_LABEL}, ship it now`)).toBeOnTheScreen()
+  expect(screen.queryByText(question)).toBeNull()
+  expect(within(screen.getByTestId("answered-question")).getByRole("button", { name: /^Show more/ })).toBeOnTheScreen()
+})
+
+test("an image too large to send shows its preview once it loads, as the row of one sent whole does", async () => {
+  const text = JSON.stringify({ Image: { source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" }, text: "chart" } })
+  await loadFull(text, [started("view_image", CARD), ended(deferred(text))])
+  expect(await screen.findByTestId("chat-image")).toBeOnTheScreen()
 })

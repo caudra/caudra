@@ -6,7 +6,7 @@ import { createStore } from "zustand/vanilla"
 
 import type { NodeId } from "@/lib/node"
 import { SESSION_FIELD, sourceUrl, type MediaWorktree } from "@/media/source"
-import type { MediaItem, MediaSource } from "@/media/model"
+import { mediaKey, type MediaItem, type MediaSource } from "@/media/model"
 import { errorMessage } from "@/lib/error-message"
 import { nativeNotifier } from "~/servers/notifier"
 import { openDocument } from "~/chat/open-document"
@@ -165,4 +165,8 @@ export function MediaView({ item }: { item: MediaItem }) {
   const { source } = item
   if (source.type === "base64") return <ChatImage uri={`data:${source.media_type};base64,${source.data}`} title={item.title} />
   return <ServerImage source={source} title={item.title} />
+}
+
+export function MediaList({ items }: { items: readonly MediaItem[] }) {
+  return items.map((item) => <MediaView key={mediaKey(item)} item={item} />)
 }

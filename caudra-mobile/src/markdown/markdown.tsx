@@ -22,19 +22,26 @@ const STYLE_CLASSES: Record<Emphasis, string> = { strong: "font-semibold", empha
 
 const SelectFootnote = createContext<(number: number | null) => void>(() => {})
 
-function LinkText({ open, children }: { open?: () => Promise<unknown>; children: ReactNode }) {
+/** Text that does what `open` does on a tap, and says why where that fails, or plain text without `open`. */
+export function LinkText({ open, children }: { open?: () => Promise<unknown>; children: ReactNode }) {
   if (!open) return children
   return <Text accessibilityRole="link" className="text-primary underline" onPress={() => void open().catch(error => nativeNotifier.error(errorMessage(error)))}>{children}</Text>
 }
 
-function FileLink({ node }: { node: Extract<Inline, { type: "file" }> }) {
+/** What opens a file the chat's session named in the editor, or nothing where no session is known. */
+export function useFileOpener(): ((path: string, line?: number) => Promise<void>) | undefined {
   const scope = useContext(MediaScopeContext)
   const store = useContext(StoreContext)
+  return store && scope ? (path, line) => openSessionFile(store, scope.session, path, line) : undefined
+}
+
+function FileLink({ node }: { node: Extract<Inline, { type: "file" }> }) {
+  const openFile = useFileOpener()
   const select = useContext(SelectFootnote)
-  const open = store && scope ? () => {
+  const open = openFile && (() => {
     select(null)
-    return openSessionFile(store, scope.session, node.path, node.line)
-  } : undefined
+    return openFile(node.path, node.line)
+  })
   return <LinkText open={open}><Inlines nodes={node.children} linked /></LinkText>
 }
 

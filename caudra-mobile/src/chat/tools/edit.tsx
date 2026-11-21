@@ -2,7 +2,8 @@ import { router } from "expo-router"
 import { useContext, useMemo, useRef, useState } from "react"
 import { ScrollView, Text, View } from "react-native"
 
-import { clipLines, type Budget, type Counted } from "@/chat/budget"
+import { brief, clipLines, type Budget, type Counted } from "@/chat/budget"
+import { lineDiff, type Listing } from "@/chat/diff"
 import {
   diffLines,
   fileEdits,
@@ -43,6 +44,7 @@ const LINE_COLOURS: Record<LineKind, string> = {
   hunk: "text-muted-foreground",
 }
 const LINE_MARKS: Record<LineKind, string> = { added: "+", removed: "-", context: " ", hunk: "@@" }
+const COMPARED_KINDS = { same: "context", added: "added", removed: "removed" } as const satisfies Record<string, LineKind>
 /** How many files a card shows before the reader asks for more. */
 export const FILE_PAGE = 10
 /** What a card shows of its changes at first, shared out among the files it
@@ -59,6 +61,21 @@ function measured(listing: Counted<DiffLine>): Counted<Measured> {
     lines: {
       *[Symbol.iterator]() {
         for (const line of listing.lines) yield { ...line, whole: line.text.length }
+      },
+    },
+  }
+}
+
+/** The lines of a comparison as a patch draws them, each led by its mark, read as they are read. */
+function comparedLines(listing: Listing): Counted<DiffLine> {
+  return {
+    ...listing,
+    lines: {
+      *[Symbol.iterator]() {
+        for (const line of listing.lines) {
+          const kind = COMPARED_KINDS[line.kind]
+          yield { kind, line: null, text: `${LINE_MARKS[kind]}${line.text}` }
+        }
       },
     },
   }
@@ -150,6 +167,18 @@ function FileChange({ edit, summary, budget }: { edit: FileEdit; summary?: strin
       ) : (
         <Text testID="diff-loading" className="text-xs text-muted-foreground">{NOTES.loadingDiff}</Text>
       )}
+    </View>
+  )
+}
+
+/** A change an agent sent as plain ACP content, with no structured output:
+ * the file's old and new text compared line by line, drawn as an edit card draws a patch. */
+export function ContentDiff({ path, oldText, newText }: { path: string; oldText?: string | null; newText: string }) {
+  const listing = useMemo(() => comparedLines(lineDiff(oldText ?? "", newText)), [oldText, newText])
+  return (
+    <View testID="content-diff" className="gap-1">
+      <Text selectable style={MONO} className="text-xs text-foreground">{brief(path)}</Text>
+      <DiffLines listing={listing} numbered={false} budget={CARD_BUDGET} />
     </View>
   )
 }

@@ -1,18 +1,19 @@
+import type { ToolCallContent } from "@agentclientprotocol/sdk"
 import { useMemo } from "react"
 import { Text, View } from "react-native"
 
 import { isOpen } from "@/chat/calls"
-import { copyValue, shownCommand } from "@/chat/tools/model"
+import { shownCommand } from "@/chat/tools/model"
 import { rowRunner, type Runner } from "@/chat/tools/nested"
 import { COMMAND_LANGUAGE, PLAIN, SCRIPT_LANGUAGES, shownOf, type Shown } from "@/chat/tools/output"
 import { toolEntry } from "@/chat/tools/registry"
-import { contentText } from "@/chat/tools/text"
 import { useLiveTail } from "@/chat/transcript"
 import type { ToolItem } from "@/chat/types"
 import { CallDecisions } from "~/chat/decisions"
 import { DeferredBody, type Loaded } from "~/chat/tools/deferred"
-import { LiveOutput, NotApplied, TextBlock } from "~/chat/tools/kit"
-import { OutputView } from "~/chat/tools/output"
+import { ContentDiff } from "~/chat/tools/edit"
+import { BodyFold, LiveOutput, NotApplied, TextBlock } from "~/chat/tools/kit"
+import { FallbackBody, OutputView } from "~/chat/tools/output"
 import { CodeBlock } from "~/markdown/code-block"
 import { Markdown } from "~/markdown/markdown"
 
@@ -57,24 +58,44 @@ function ShownBody({ shown, item, runner }: { shown: NonNullable<Shown>; item: T
   }
 }
 
+type Drawn = Extract<ToolCallContent, { type: "diff" | "content" }>
+
+/** Whether the app draws `part`: a diff, or text that says anything. */
+function drawn(part: ToolCallContent): part is Drawn {
+  return part.type === "diff" || (part.type === "content" && part.content.type === "text" && part.content.text !== "")
+}
+
+/** A call's plain ACP content, which an agent without structured output
+ * sends instead: a diff as an edit card draws one, and text as markdown,
+ * where the server fences text that was not written as markdown. */
+function ContentPart({ content }: { content: Drawn }) {
+  if (content.type === "diff") return <ContentDiff path={content.path} oldText={content.oldText} newText={content.newText} />
+  return content.content.type === "text" && <Markdown text={content.content.text} />
+}
+
 /** What an opened call shows: the command it runs, then the body the app
  * draws for its output or for the preview of it while the model writes it,
- * else what the agent sent of it, and under all of it what it prints while
- * it runs. */
+ * else what the agent sent of it, else, once it ended with nothing else, its
+ * raw output, and under all of it what it prints while it runs. */
 export function ToolBody({ item }: { item: ToolItem }) {
   const { call } = item
   const { structured, toolName } = call
   const shown = useMemo(() => shownOf(structured, toolEntry(structured?.card?.family, toolName).drafts), [structured, toolName])
   const runner = useMemo(() => rowRunner(item.id), [item.id])
   const command = shownCommand(call)
-  const sent = shown === null ? (contentText(call.content) ?? (isOpen(call.execution) ? null : copyValue(call.rawOutput) || null)) : null
+  const sent = useMemo(() => (shown === null ? call.content.filter(drawn) : []), [shown, call.content])
+  const raw = shown === null && sent.length === 0 && !isOpen(call.execution) && call.rawOutput != null && call.rawOutput !== ""
   return (
-    <View className="ml-5 gap-1">
-      {command !== null && <CodeBlock text={command} language={COMMAND_LANGUAGE} />}
-      <CallDecisions value={item.decisions}>
-        {shown !== null ? <ShownBody shown={shown} item={item} runner={runner} /> : sent !== null && <TextBlock text={sent} />}
-      </CallDecisions>
-      <Printed id={item.key} empty={shown === null && sent === null} />
-    </View>
+    <BodyFold value={item.id}>
+      <View className="ml-5 gap-1">
+        {command !== null && <CodeBlock text={command} language={COMMAND_LANGUAGE} />}
+        <CallDecisions value={item.decisions}>
+          {shown !== null && <ShownBody shown={shown} item={item} runner={runner} />}
+          {sent.map((content, index) => <ContentPart key={index} content={content} />)}
+          {raw && <FallbackBody value={call.rawOutput} />}
+        </CallDecisions>
+        <Printed id={item.key} empty={shown === null && sent.length === 0 && !raw} />
+      </View>
+    </BodyFold>
   )
 }
