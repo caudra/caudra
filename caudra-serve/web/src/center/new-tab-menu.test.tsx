@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { CenterArea } from "#web/center/center-area"
 import { activeTab, HOME_TAB } from "@/center/model"
-import { ADDS_PROJECT, NEW_BROWSER_TAB, NEW_BROWSER_TAB_IN, NEW_TERMINAL_IN } from "#web/center/new-tab-items"
+import { ADDS_PROJECT, NEW_BROWSER_TAB, NEW_BROWSER_TAB_IN, NEW_TERMINAL_IN, useNewTabItems } from "#web/center/new-tab-items"
 import type { ChatSession } from "@/chat/types"
 import { emptySession } from "@/chat/reducer"
 import { TooltipProvider } from "#web/components/ui/tooltip"
@@ -17,6 +17,7 @@ import { projectsPath, type Project } from "@/projects/api"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { NO_TERMINALS_REFUSAL } from "@/store/terminals"
+import { drawnWith } from "#web/test/drawn"
 
 const MAIN = "/work/app"
 const LINKED = "/work/app.worktrees/login"
@@ -134,6 +135,40 @@ async function openSubmenu(testId: string): Promise<HTMLElement[]> {
   await act(async () => document.querySelector<HTMLElement>(`[data-testid="${testId}"]`)!.click())
   return [...document.querySelectorAll<HTMLElement>(OPEN_IN)]
 }
+
+test("a listing that moves no more than a session's time leaves the New menu as it was", async () => {
+  const store: AppStore = createAppStore({
+    fetch: () => new Promise<Response>(() => undefined),
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  const listing = (updatedAt: number): Project => ({ ...NOT_GIT, sessions: [{ id: SESSION, title: "Write the notes", cwd: NOTES, updated_at: updatedAt }] })
+  store.setState({ connection: "online" })
+  store.getState().hearProjects(SELF_NODE, [APP, listing(1)])
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
+  await router.load()
+  function Probe() {
+    useNewTabItems("main")
+    return null
+  }
+  const container = document.createElement("div")
+  const root = createRoot(container)
+  mounted.push(root)
+  await act(async () => root.render(
+    <RouterContextProvider router={router}>
+      <StoreContext.Provider value={store}><Probe /></StoreContext.Provider>
+    </RouterContextProvider>
+  ))
+  const before = drawnWith(container, Probe)
+
+  await act(async () => store.getState().hearProjects(SELF_NODE, [APP, listing(2)]))
+
+  expect(drawnWith(container, Probe)).toBe(before)
+})
 
 test("with nowhere to open in, the menu offers to pick the place", async () => {
   await nowhere()
