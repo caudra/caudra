@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import { itemsOf } from "@/chat/reducer"
+import type { StructuredEvent } from "@/acp/structured"
+import type { ToolItem } from "@/chat/types"
 
 import {
   btwEndedSchema,
@@ -37,12 +39,17 @@ function run(actions: BtwAction[], thread: BtwThread = EMPTY_THREAD): BtwThread 
   return actions.reduce(reduceBtw, thread)
 }
 
+type Heard = Extract<BtwAction, { type: "update" }>
+
 const asked: BtwAction[] = [
   { type: "asked", key: KEY, question: QUESTION },
   { type: "accepted", key: KEY, asideId: ASIDE_ID }
 ]
 const STEPS = btwUpdateSchema.array().parse(fixture("btw-session.json"))
-const [THOUGHT, , DONE, REPLY] = STEPS.flatMap((step) => step.type === "session" ? [step.update] : [])
+const sessionUpdates = STEPS.flatMap((step) => step.type === "session" ? [step.update] : [])
+const THOUGHT = sessionUpdates.find((update) => update.sessionUpdate === "agent_thought_chunk")!
+const DONE = sessionUpdates.find((update) => update.sessionUpdate === "tool_call_update" && update.status === "completed")!
+const REPLY = sessionUpdates.find((update) => update.sessionUpdate === "agent_message_chunk")!
 const textOf = (update: SessionUpdate) => {
   const content = "content" in update && !Array.isArray(update.content) ? update.content : null
   return content?.type === "text" ? content.text : null
@@ -69,6 +76,55 @@ describe("side question thread", () => {
       { type: "tool", call: { execution: "unknown" } },
       { type: "message", role: "agent", text: ANSWERED.answer }
     ])
+  })
+
+  test("a running answer updates its batch and code calls without replacing settled rows", () => {
+    const settled = run([...asked, ...updates, { type: "ended", ended: ANSWERED }])
+    const origin = { ...STARTED, asideId: "next" }
+    const start = (tool: string): BtwAction => ({ type: "update", update: { ...origin, type: "session", update: {
+      sessionUpdate: "tool_call", toolCallId: tool, title: tool, status: "in_progress", _meta: { caudra: { toolName: tool } }
+    } } })
+    const notice = (event: StructuredEvent): BtwAction => ({ type: "update", update: btwUpdateSchema.parse({
+      ...origin, type: "event", notification: { sessionId: origin.sessionId, runId: origin.runId, event }
+    }) })
+    const entry = { tool: "code", effect: "isolated", summary: "Read files", status: "Running" } as const
+    const batch = run([start("batch"), notice({ type: "batch_progress", id: "batch", index: 0, entry }),
+      notice({ type: "decision", feature: "shell_effect", anchor: { tool: "batch:0:1" }, mode: "enforce", outcome: "acted", summary: "Read only", details: [] }),
+      { type: "update", update: { ...origin, type: "session", update: { sessionUpdate: "tool_call_update", toolCallId: "batch", status: "completed" } } }
+    ], settled)
+    const call = { server: "files", tool: "read", input: {}, status: "running" } as const
+    const after = run([start("code"), notice({ type: "code_progress", id: "code", index: 0, call })], batch)
+    const items = itemsOf(after.exchanges[1].answer)
+    expect(items).toMatchObject([
+      { type: "tool", call: { structured: { output: { Batch: { entries: [entry] } } } }, decisions: [{ subject: "batch:0:1", state: "settled" }] },
+      { type: "tool", call: { execution: "running", structured: { output: { Code: { calls: [call] } } } } }
+    ])
+    expect(items[0]).toBe(itemsOf(batch.exchanges[1].answer)[0])
+    expect(after.exchanges[0]).toBe(settled.exchanges[0])
+  })
+
+  test("a live answer times its call and the decision about it from when each arrived, and a replay times neither", () => {
+    const origin = { ...STARTED, asideId: ASIDE_ID }
+    const tool = "read"
+    const anchor = { tool }
+    const session = (update: SessionUpdate): Heard => ({ type: "update", update: { ...origin, type: "session", update } })
+    const notice = (event: StructuredEvent): Heard => ({ type: "update", update: btwUpdateSchema.parse({
+      ...origin, type: "event", notification: { sessionId: origin.sessionId, runId: origin.runId, event }
+    }) })
+    const timed: [Heard, number][] = [
+      [session({ sessionUpdate: "tool_call", toolCallId: tool, title: tool, status: "in_progress" }), 100],
+      [notice({ type: "decision_pending", feature: "recall", anchor }), 100],
+      [notice({ type: "decision_settled", feature: "recall", anchor, chip: "checked" }), 400],
+      [session({ sessionUpdate: "tool_call_update", toolCallId: tool, status: "completed" }), 600]
+    ]
+    const live = timed.reduce((thread, [action, now]) => reduceBtw(thread, { ...action, receivedAt: now }), run(asked))
+    expect(itemsOf(live.exchanges[0].answer)).toMatchObject([
+      { type: "tool", call: { startedAt: 100 }, decisions: [{ subject: tool, state: "quiet", took: 300 }] }
+    ])
+    const [replayed] = itemsOf(run([...asked, ...timed.map(([action]) => action)]).exchanges[0].answer) as ToolItem[]
+    const decision = replayed.decisions?.[0]
+    expect(decision).toMatchObject({ subject: tool, state: "quiet" })
+    expect([replayed.call.startedAt, decision?.state === "quiet" ? decision.took : null]).toEqual([undefined, undefined])
   })
 
   test("an answer with nothing streamed shows the answer", () => {

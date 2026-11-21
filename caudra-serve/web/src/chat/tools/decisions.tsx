@@ -2,7 +2,7 @@ import { createContext, Fragment, useContext, useEffect, useRef, useState, type 
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "#web/chat/clock-leaf"
-import { decisionChips, type DecisionChip } from "@/chat/decisions"
+import { DECISION_DETAILS, decisionChips, decisionHeadline, DECISIONS_TITLE, decisionsLabel, decisionTone, screeningTag, SHADOW_TAG, warningChips, type DecisionChip } from "@/chat/decisions"
 import { scoreLine } from "@/chat/tools/decision-answers"
 import { Meter } from "#web/chat/tools/bodies/decision-answer"
 import { ServicesContext } from "@/chat/transcript"
@@ -32,16 +32,16 @@ function DetailLine({ text }: { text: string }) {
 }
 
 function DecisionDetail({ decision }: { decision: Decision }) {
-  const tone = decision.state === "settled" ? decision.tone : decision.state
-  const headline = decision.state === "settled" ? decision.summary : decision.state === "quiet" ? [decision.cause, decision.chip].filter(Boolean).join(" · ") : `${decision.chip}…`
+  const tone = decisionTone(decision)
+  const headline = decisionHeadline(decision)
   const details = decision.state === "pending" ? [] : decision.details
   return (
     <li className="decision-detail" data-tone={tone}>
       <div className="decision-detail-head">
         {decision.state === "pending" ? <span className="tool-spinner" /> : <span className="decision-dot" aria-hidden />}
         <span className="decision-detail-label">{decision.label}</span>
-        {decision.state === "settled" && decision.outcome === "shadow" && <span className="decision-tag">shadow</span>}
-        {decision.state === "settled" && decision.screening && <span className="decision-tag" data-tone="loud">screening {decision.screening.replaceAll("_", " ")}</span>}
+        {decision.state === "settled" && decision.outcome === "shadow" && <span className="decision-tag">{SHADOW_TAG}</span>}
+        {decision.state === "settled" && decision.screening && <span className="decision-tag" data-tone="loud">{screeningTag(decision.screening)}</span>}
         <span className="decision-detail-time">
           {decision.state === "pending" ? decision.since !== null && <Clock since={decision.since} /> : decision.took !== undefined && formatElapsed(decision.took)}
         </span>
@@ -53,7 +53,7 @@ function DecisionDetail({ decision }: { decision: Decision }) {
 }
 
 function DecisionDetails({ decisions }: { decisions: readonly Decision[] }) {
-  return <ul aria-label="Decision details" className="decision-details">{decisions.map((decision, index) => <DecisionDetail key={index} decision={decision} />)}</ul>
+  return <ul aria-label={DECISION_DETAILS} className="decision-details">{decisions.map((decision, index) => <DecisionDetail key={index} decision={decision} />)}</ul>
 }
 
 function Chip({ chip }: { chip: DecisionChip }) {
@@ -111,15 +111,15 @@ function DecisionButton({ decisions, warnings }: { decisions: readonly Decision[
   const coarse = useCoarsePointer()
   const hover = useHoverOpen()
   const counted = phone || coarse
-  const chips: DecisionChip[] = warnings ? [{ words: `${decisions.length} warning${decisions.length === 1 ? "" : "s"}`, tone: "loud" }] : decisionChips(decisions, counted)
-  const label = `${decisions.length} decision${decisions.length === 1 ? "" : "s"}: ${decisions.map(d => d.chip).join(", ")}`
+  const chips = warnings ? warningChips(decisions.length) : decisionChips(decisions, counted)
+  const label = decisionsLabel(decisions)
   const chipsShown = chips.map((chip, i) => <Fragment key={i}>{i > 0 && " · "}<Chip chip={chip} /></Fragment>)
   const details = <DecisionDetails decisions={decisions} />
   return <>
     {counted ? (
       <Sheet>
         <SheetTrigger asChild><button type="button" className="decision-chips" aria-label={label}>{chipsShown}</button></SheetTrigger>
-        <SheetContent side="bottom" aria-describedby={undefined} className="max-h-[80dvh] overflow-y-auto p-4"><SheetTitle>Decisions</SheetTitle>{details}</SheetContent>
+        <SheetContent side="bottom" aria-describedby={undefined} className="max-h-[80dvh] overflow-y-auto p-4"><SheetTitle>{DECISIONS_TITLE}</SheetTitle>{details}</SheetContent>
       </Sheet>
     ) : (
       <Popover open={hover.open} onOpenChange={hover.onOpenChange}>
@@ -128,7 +128,7 @@ function DecisionButton({ decisions, warnings }: { decisions: readonly Decision[
         </PopoverTrigger>
         <PopoverContent
           align="end"
-          aria-label="Decisions"
+          aria-label={DECISIONS_TITLE}
           className="w-96 max-w-[calc(100vw-2rem)] overflow-y-auto"
           onOpenAutoFocus={event => { if (hover.hovering.current) event.preventDefault() }}
           {...hover.hover}

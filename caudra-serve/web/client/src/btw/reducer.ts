@@ -34,8 +34,8 @@ export type BtwAction =
   | { type: "accepted"; key: string; asideId: string; runId?: number }
   | { type: "refused"; key: string; error: string }
   | { type: "started"; started: BtwStarted }
-  | { type: "update"; update: BtwUpdate }
-  | { type: "ended"; ended: BtwEnded }
+  | { type: "update"; update: BtwUpdate; receivedAt?: number }
+  | { type: "ended"; ended: BtwEnded; receivedAt?: number }
   | { type: "new-thread" }
 
 /** A question that started before this tab heard of it. */
@@ -101,7 +101,7 @@ function startAnswer(id: string): ChatSession {
   return reduce(emptySession(id, null), [{ type: "turn-started", promptId: null }])
 }
 
-function finish(exchange: BtwExchange, { outcome, error, answer }: Pick<BtwEnded, "outcome" | "error" | "answer">): BtwExchange {
+function finish(exchange: BtwExchange, { outcome, error, answer }: Pick<BtwEnded, "outcome" | "error" | "answer">, now: number | null = null): BtwExchange {
   const events: ChatEvent[] = []
   if (answer && !Object.values(exchange.answer.entities).some((item) => item.type === "message" && item.role === "agent" && item.text)) {
     events.push({ type: "update", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: answer } } })
@@ -109,7 +109,7 @@ function finish(exchange: BtwExchange, { outcome, error, answer }: Pick<BtwEnded
   events.push({ type: "turn-ended", promptId: null,
     stopReason: outcome === "answered" ? "end_turn" : outcome === "cancelled" ? "cancelled" : null,
     error: outcome === "failed" ? error ?? SIDE_FAILED : null })
-  return { ...exchange, answer: reduce(exchange.answer, events), outcome, error }
+  return { ...exchange, answer: reduce(exchange.answer, events, now), outcome, error }
 }
 
 export function reduceBtw(thread: BtwThread, action: BtwAction): BtwThread {
@@ -169,14 +169,19 @@ export function reduceBtw(thread: BtwThread, action: BtwAction): BtwThread {
       }))
     case "update": {
       const notice = action.update
-      if (notice.type !== "session") return thread
+      let event: ChatEvent
+      switch (notice.type) {
+        case "session": event = { type: "update", update: notice.update }; break
+        case "event": event = { type: "structured", notification: notice.notification }; break
+        default: return thread
+      }
       return withAside(thread, notice, (exchange) => ({
         ...exchange,
-        answer: reduce(exchange.answer, [{ type: "update", update: notice.update }])
+        answer: reduce(exchange.answer, [event], action.receivedAt ?? null)
       }))
     }
     case "ended":
-      return withAside(thread, action.ended, (exchange) => finish(exchange, action.ended))
+      return withAside(thread, action.ended, (exchange) => finish(exchange, action.ended, action.receivedAt ?? null))
     case "new-thread":
       return { exchanges: [], fresh: true }
   }

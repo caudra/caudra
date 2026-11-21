@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test"
 
-import { worktreeFile } from "./place"
+import type { ToolOutput } from "@/acp/structured"
+
+import { outputFile, worktreeFile } from "./place"
 
 const ROOT = "/home/me/project"
 
@@ -33,4 +35,15 @@ test.each<[string, string, string | null, string | null]>([
 
 test("a root given with a trailing slash still holds its files", () => {
   expect(worktreeFile(`${ROOT}/a.txt`, null, `${ROOT}/`)).toBe("a.txt")
+})
+
+test.each<[string, ToolOutput, ReturnType<typeof outputFile>]>([
+  ["a read, at its first line", { ReadCode: { path: "src/a.ts", start_line: 12, lines: [], total_lines: 40, instructions: null } }, { path: "src/a.ts", line: 12 }],
+  ["a write", { WriteCode: { path: "src/b.ts", byte_count: 3, lines: [] } }, { path: "src/b.ts" }],
+  ["an edit", { Diff: { path: "src/c.ts", before: "a", after: "b", summary: "" } }, { path: "src/c.ts" }],
+  ["a patch of one file", { Patch: { files: [{ path: "src/d.ts", patch: "", additions: 1, deletions: 0 }] } }, { path: "src/d.ts" }],
+  ["a patch of two files", { Patch: { files: [{ path: "src/d.ts", patch: "", additions: 1, deletions: 0 }, { path: "src/e.ts", patch: "", additions: 1, deletions: 0 }] } }, null],
+  ["a command", { Shell: { stdout: "", stderr: "", exit_code: 0 } } as unknown as ToolOutput, null],
+])("%s names its file", (_, output, expected) => {
+  expect(outputFile(output)).toEqual(expected)
 })

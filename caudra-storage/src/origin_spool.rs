@@ -6,7 +6,7 @@
 //! A file is written under a name starting with a dot and renamed when complete, so a reader never
 //! sees half of one. Each line is one event, its fields separated by tabs:
 //! `made <session> <repository> <commit>`, `rewritten <session> <repository> <new> <old>`, or
-//! `worktree <session> <repository> <root> <unix seconds>`.
+//! `worktree <session> <repository> <root> <unix seconds> [<directory the session worked in>]`.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -39,8 +39,9 @@ const RECORDER_MODE: u32 = 0o700;
 /// A new commit with the author, author time and subject of one a branch already reaches is a
 /// copy, such as a cherry-pick, and is spooled as a rewrite of it. Only a checkout passes three
 /// arguments, and one from no commit into a git directory of its own is `git worktree add`
-/// filling a new linked worktree, which is spooled with its root. A clone or a submodule's
-/// checkout has no git directory apart from the common one.
+/// filling a new linked worktree, which is spooled with its root and, when the environment names
+/// it, the directory the session worked in. A clone or a submodule's checkout has no git directory
+/// apart from the common one.
 const RECORDER_SCRIPT: &str = r#"#!/bin/sh
 pending=${CAUDRA_COMMIT_SPOOL-}
 session=${CAUDRA_SESSION_ID-}
@@ -56,6 +57,7 @@ if [ $# -eq 3 ]; then
   [ "$own" != "$repository" ] || exit 0
   root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
   created=$(date +%s)
+  added_in=${CAUDRA_ORIGIN_CWD-}
 else
   head=$(git rev-parse -q --verify HEAD 2>/dev/null) || exit 0
   case ${1-} in
@@ -75,7 +77,11 @@ fi
 partial=$(mktemp "$pending/.XXXXXXXX" 2>/dev/null) || exit 0
 case $#:${1-} in
 3:*)
-  printf 'worktree\t%s\t%s\t%s\t%s\n' "$session" "$repository" "$root" "$created"
+  if [ -n "$added_in" ]; then
+    printf 'worktree\t%s\t%s\t%s\t%s\t%s\n' "$session" "$repository" "$root" "$created" "$added_in"
+  else
+    printf 'worktree\t%s\t%s\t%s\t%s\n' "$session" "$repository" "$root" "$created"
+  fi
   ;;
 1:amend|1:rebase)
   while read -r old new _; do
@@ -110,12 +116,14 @@ pub enum SpoolEvent {
         old: String,
         new: String,
     },
-    /// `session` added the linked worktree at `root`, at `created` in Unix seconds.
+    /// `session` added the linked worktree at `root`, at `created` in Unix seconds, while it
+    /// worked in `added_in` when the recorder knew where.
     WorktreeAdded {
         session: SessionId,
         repository: PathBuf,
         root: PathBuf,
         created: u64,
+        added_in: Option<PathBuf>,
     },
 }
 
@@ -159,6 +167,7 @@ impl SpoolEvent {
                 repository,
                 root,
                 created,
+                added_in,
             } => [
                 WORKTREE,
                 &session.to_string(),
@@ -166,6 +175,9 @@ impl SpoolEvent {
                 &root.to_string_lossy(),
                 &created.to_string(),
             ]
+            .into_iter()
+            .chain(added_in.as_deref().map(Path::to_string_lossy).as_deref())
+            .collect::<Vec<_>>()
             .join(FIELD_SEPARATOR),
         }
     }
@@ -182,15 +194,19 @@ impl SpoolEvent {
             return None;
         }
         if kind == WORKTREE {
-            let [root, created] = rest else {
-                return None;
+            let (root, created, added_in) = match rest {
+                [root, created] => (root, created, None),
+                [root, created, added_in] => (root, created, Some(PathBuf::from(added_in))),
+                _ => return None,
             };
             let root = PathBuf::from(root);
-            return root.is_absolute().then_some(Self::WorktreeAdded {
+            let absolute = root.is_absolute() && added_in.as_deref().is_none_or(Path::is_absolute);
+            return absolute.then_some(Self::WorktreeAdded {
                 session,
                 repository,
                 root,
                 created: created.parse().ok()?,
+                added_in,
             });
         }
         if !rest.iter().all(|commit| is_object_id(commit)) {
@@ -378,10 +394,18 @@ impl SessionDatabase {
                     session,
                     root,
                     created,
+                    added_in,
                     ..
                 } => {
                     let root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-                    worktree_origins::record(&transaction, repository, &root, *session, *created)?;
+                    worktree_origins::record(
+                        &transaction,
+                        repository,
+                        &root,
+                        *session,
+                        *created,
+                        added_in.as_deref(),
+                    )?;
                 }
                 SpoolEvent::Rewritten { .. } => {}
             }
@@ -444,6 +468,7 @@ mod tests {
     const REPOSITORY: &str = "/project/.git";
     const WORKTREE_ROOT: &str = "/project.worktrees/login";
     const CREATED: u64 = 1_795_188_198;
+    const ADDED_IN: &str = "/project/app";
     const ROUND_TRIP: &str = "events must read back as they were written";
     const PRIVATE: &str = "the spool must be private to its user";
     const RECORDED_WORKTREE: &str = "a new linked worktree must be spooled with its root";
@@ -479,6 +504,14 @@ mod tests {
                 repository: PathBuf::from(REPOSITORY),
                 root: PathBuf::from(WORKTREE_ROOT),
                 created: CREATED,
+                added_in: Some(PathBuf::from(ADDED_IN)),
+            },
+            SpoolEvent::WorktreeAdded {
+                session,
+                repository: PathBuf::from(REPOSITORY),
+                root: PathBuf::from(WORKTREE_ROOT),
+                created: CREATED,
+                added_in: None,
             },
         ];
 
@@ -505,6 +538,7 @@ mod tests {
     #[test_case("worktree\tSESSION\t/project/.git\trelative/login\t1795188198" ; "relative_worktree_root")]
     #[test_case("worktree\tSESSION\t/project/.git\t/project.worktrees/login\tsoon" ; "worktree_time_not_a_number")]
     #[test_case("worktree\tSESSION\t/project/.git\t/project.worktrees/login" ; "worktree_without_time")]
+    #[test_case("worktree\tSESSION\t/project/.git\t/project.worktrees/login\t1795188198\trelative/app" ; "relative_added_in")]
     fn a_malformed_line_is_skipped(line: &str) {
         let line = line.replace("SESSION", &SessionId::generate().to_string());
 
@@ -534,29 +568,41 @@ mod tests {
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 
-    /// Runs the recorder as git runs a `post-checkout` hook in `workdir`.
-    fn checkout_hook(spool: &OriginSpool, session: SessionId, workdir: &Path, args: [&str; 3]) {
-        let status = Command::new(spool.recorder())
+    /// Runs the recorder as git runs a `post-checkout` hook in `workdir`, for a session working
+    /// in `added_in` when the environment names it.
+    fn checkout_hook(
+        spool: &OriginSpool,
+        session: SessionId,
+        workdir: &Path,
+        args: [&str; 3],
+        added_in: Option<&str>,
+    ) {
+        let mut command = Command::new(spool.recorder());
+        command
             .args(args)
             .current_dir(workdir)
             .env("CAUDRA_COMMIT_SPOOL", spool.pending())
             .env("CAUDRA_SESSION_ID", session.to_string())
+            .env_remove("CAUDRA_ORIGIN_CWD")
             .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .status()
-            .unwrap();
-        assert!(status.success());
+            .env_remove("GIT_WORK_TREE");
+        if let Some(added_in) = added_in {
+            command.env("CAUDRA_ORIGIN_CWD", added_in);
+        }
+        assert!(command.status().unwrap().success());
     }
 
     #[cfg(unix)]
-    #[test_case(true, ZERO_ID, "1", true ; "worktree_add")]
-    #[test_case(false, ZERO_ID, "1", false ; "clone_into_main_checkout")]
-    #[test_case(true, "HEAD", "1", false ; "branch_checkout_in_linked_worktree")]
-    #[test_case(true, ZERO_ID, "0", false ; "file_checkout")]
+    #[test_case(true, ZERO_ID, "1", Some(ADDED_IN), true ; "worktree_add")]
+    #[test_case(true, ZERO_ID, "1", None, true ; "worktree_add_without_session_directory")]
+    #[test_case(false, ZERO_ID, "1", Some(ADDED_IN), false ; "clone_into_main_checkout")]
+    #[test_case(true, "HEAD", "1", Some(ADDED_IN), false ; "branch_checkout_in_linked_worktree")]
+    #[test_case(true, ZERO_ID, "0", Some(ADDED_IN), false ; "file_checkout")]
     fn the_recorder_spools_only_new_linked_worktrees(
         linked: bool,
         old: &str,
         flag: &str,
+        session_directory: Option<&str>,
         recorded: bool,
     ) {
         let (_temp, spool) = spool();
@@ -577,7 +623,13 @@ mod tests {
             .unwrap()
             .as_secs();
 
-        checkout_hook(&spool, session, workdir, [old, &head, flag]);
+        checkout_hook(
+            &spool,
+            session,
+            workdir,
+            [old, &head, flag],
+            session_directory,
+        );
 
         let events: Vec<SpoolEvent> = spool
             .waiting()
@@ -595,6 +647,7 @@ mod tests {
                 repository,
                 root,
                 created,
+                added_in,
             },
         ] = events.as_slice()
         else {
@@ -612,6 +665,11 @@ mod tests {
             "{RECORDED_WORKTREE}"
         );
         assert!(*created >= before, "{RECORDED_WORKTREE}");
+        assert_eq!(
+            added_in.as_deref(),
+            session_directory.map(Path::new),
+            "{RECORDED_WORKTREE}"
+        );
     }
 
     #[test]
@@ -628,6 +686,7 @@ mod tests {
             repository: PathBuf::from(REPOSITORY),
             root: PathBuf::from(WORKTREE_ROOT),
             created: CREATED,
+            added_in: None,
         };
         spool.write(std::slice::from_ref(&made)).unwrap();
         spool.write(&[made, added.clone()]).unwrap();

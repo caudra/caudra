@@ -1,8 +1,22 @@
 import type { CSSProperties } from "react"
 
-import { percent, RELEVANT_AT, type DecisionAnswer, type Verdict, type VerdictOption } from "@/chat/tools/decision-answers"
-
-const KIND_TAGS: Record<Verdict["kind"], string> = { predicate: "Predicate", choice: "Choice", score: "Score" }
+import {
+  ANSWER_LEADS,
+  confidenceWords,
+  KIND_TAGS,
+  keptWords,
+  modelWords,
+  notKeptWords,
+  optionLabel,
+  percent,
+  RELEVANT_AT,
+  runnerUpWords,
+  scaleOf,
+  thresholdWords,
+  topWords,
+  type DecisionAnswer,
+  type Verdict,
+} from "@/chat/tools/decision-answers"
 
 /** A probability as a thin bar, bright for what won or was kept. */
 export function Meter({ value, bright }: { value: number; bright: boolean }) {
@@ -14,35 +28,34 @@ function Lead({ label, text }: { label: string; text: string }) {
 }
 
 function VerdictView({ verdict }: { verdict: Verdict }) {
-  const { name, kind, instructions, options, winner, runnerUp, score, confidence } = verdict
-  const labelOf = (option: VerdictOption) => (kind === "score" ? `${options.indexOf(option)} ${option.label}` : option.label)
-  const last = Math.max(1, options.length - 1)
+  const { name, kind, instructions, options, winner, runnerUp, confidence } = verdict
+  const scale = scaleOf(verdict)
   return (
     <section className="decision-verdict" data-uncertain={runnerUp ? true : undefined}>
       <header>
         <strong>{name}</strong>
         <span className="decision-tag">{KIND_TAGS[kind]}</span>
-        {winner && <span className="decision-winner">{labelOf(winner)} {percent(winner.probability)}</span>}
+        {winner && <span className="decision-winner">{optionLabel(verdict, winner)} {percent(winner.probability)}</span>}
       </header>
       {instructions && <p className="decision-muted">{instructions}</p>}
-      {runnerUp && <p className="decision-warning">uncertain, runner-up {labelOf(runnerUp)} {percent(runnerUp.probability)}</p>}
-      {score !== null && (
+      {runnerUp && <p className="decision-warning">{runnerUpWords(verdict)}</p>}
+      {scale && (
         <p className="decision-scale-row">
-          <span className="decision-muted">score {score.toFixed(2)} on 0–{last}</span>
-          <span className="decision-scale" style={{ "--value": Math.min(1, Math.max(0, score / last)) } as CSSProperties} aria-hidden />
+          <span className="decision-muted">{scale.words}</span>
+          <span className="decision-scale" style={{ "--value": scale.fill } as CSSProperties} aria-hidden />
         </p>
       )}
       <ul className="decision-options">
         {options.map((option, index) => (
           <li key={index} data-won={option.won || undefined}>
-            <span className="decision-option-label">{labelOf(option)}</span>
+            <span className="decision-option-label">{optionLabel(verdict, option)}</span>
             <Meter value={option.probability} bright={option.won} />
             <span className="decision-percent">{percent(option.probability)}</span>
             {option.description && <span className="decision-option-description">{option.description}</span>}
           </li>
         ))}
       </ul>
-      {confidence !== null && <p className="decision-muted">confidence {confidence.toFixed(4)}</p>}
+      {confidence !== null && <p className="decision-muted">{confidenceWords(confidence)}</p>}
     </section>
   )
 }
@@ -53,9 +66,9 @@ export function DecisionAnswerBody({ answer }: { answer: DecisionAnswer }) {
   if (answer.helper === "decide") {
     return (
       <div className="decision-answer" data-helper="decide">
-        {answer.judged && <Lead label="Judged" text={answer.judged} />}
+        {answer.judged && <Lead label={ANSWER_LEADS.judged} text={answer.judged} />}
         {answer.verdicts.map((verdict, index) => <VerdictView key={index} verdict={verdict} />)}
-        {answer.model && <p className="decision-muted">model {answer.model}</p>}
+        {answer.model && <p className="decision-muted">{modelWords(answer.model)}</p>}
       </div>
     )
   }
@@ -63,11 +76,11 @@ export function DecisionAnswerBody({ answer }: { answer: DecisionAnswer }) {
   const dropped = total - kept.length
   return (
     <div className="decision-answer" data-helper="rerank">
-      {query && <Lead label="Query" text={query} />}
+      {query && <Lead label={ANSWER_LEADS.query} text={query} />}
       <p>
-        Kept {kept.length} of {total}
-        {threshold !== null && <span className="decision-muted"> · threshold {threshold.toFixed(2)}</span>}
-        {topK !== null && <span className="decision-muted"> · top {topK}</span>}
+        {keptWords(kept.length, total)}
+        {threshold !== null && <span className="decision-muted"> · {thresholdWords(threshold)}</span>}
+        {topK !== null && <span className="decision-muted"> · {topWords(topK)}</span>}
       </p>
       <ol className="decision-ranked">
         {kept.map(({ label, detail, score }, index) => (
@@ -79,7 +92,7 @@ export function DecisionAnswerBody({ answer }: { answer: DecisionAnswer }) {
           </li>
         ))}
       </ol>
-      {dropped > 0 && <p className="decision-muted">{dropped} not kept</p>}
+      {dropped > 0 && <p className="decision-muted">{notKeptWords(dropped)}</p>}
     </div>
   )
 }

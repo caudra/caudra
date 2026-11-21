@@ -2,7 +2,7 @@ import { expect, type Locator, type Page, type TestInfo } from "@playwright/test
 import { join } from "node:path"
 
 import { CLOSE_CONVERSATION, OPEN_CONVERSATION } from "../client/src/chat/children/words"
-import { JUMP_TO_LATEST } from "../src/chat/follow"
+import { JUMP_TO_LATEST } from "../client/src/chat/follow"
 
 /** The label of a call's rendered HTML page, from `HtmlRender` in `src/chat/tools/bodies/registry.ts`. */
 const RENDERED_PAGE = "Rendered page"

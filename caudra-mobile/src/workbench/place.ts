@@ -1,3 +1,4 @@
+import type { ToolOutput } from "@/acp/structured"
 import { isAbsolute } from "@/lib/paths"
 
 const SEPARATOR = "/"
@@ -30,4 +31,14 @@ export function worktreeFile(path: string, cwd: string | null, root: string): st
   const fold = WINDOWS_ROOT.test(root) ? (segment: string) => segment.toLowerCase() : (segment: string) => segment
   if (base.some((segment, index) => fold(file[index]!) !== fold(segment))) return null
   return file.slice(base.length).join(SEPARATOR)
+}
+
+/** The file an output shows in full, and the line it starts at, where it shows one file: a read, a write, an edit, a patch of one file, or a file's index. */
+export function outputFile(output: ToolOutput): { path: string; line?: number } | null {
+  if ("ReadCode" in output) return { path: output.ReadCode.path, line: output.ReadCode.start_line }
+  if ("WriteCode" in output) return { path: output.WriteCode.path }
+  if ("Diff" in output) return { path: output.Diff.path }
+  if ("Patch" in output) return output.Patch.files.length === 1 ? { path: output.Patch.files[0]!.path } : null
+  if ("Index" in output) return output.Index.kind === "file" ? { path: output.Index.path } : null
+  return null
 }

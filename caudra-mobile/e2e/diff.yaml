@@ -1,0 +1,27 @@
+appId: ${APP_ID}
+---
+# Runs in the chat permission-lines.yaml left idle: the turn writes a note, then edits its second line. The edit's card
+# shows the line it removed and the one it added, and the way to the full diff.
+- tapOn:
+    id: prompt
+- setClipboard: ${DIFF_PROMPT}
+- pasteText
+- hideKeyboard
+- waitForAnimationToEnd
+- runFlow: send.yaml
+- runFlow:
+    file: allow-until.yaml
+    env:
+      UNTIL: ${DIFF_REPLY}
+- scrollUntilVisible:
+    element:
+      id: diff-removed
+    direction: UP
+- assertVisible: "-\\s?${DIFF_BEFORE}"
+- assertVisible:
+    id: diff-added
+- assertVisible: "\\+\\s?${DIFF_AFTER}"
+- scrollUntilVisible:
+    element:
+      text: "Open full"
+    direction: DOWN

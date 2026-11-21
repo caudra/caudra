@@ -3,11 +3,11 @@ import { useId, useRef, useState, type KeyboardEvent, type MouseEvent, type Reac
 
 import { EDGE_PX, FactList } from "#web/chat/count-details"
 import type { RowFacts } from "@/chat/count-facts"
+import { detailsLabel, DETAILS_TITLE } from "@/chat/row-actions"
 import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import "#web/chat/row-details.css"
 
-export const DETAILS_TITLE = "Row actions"
 const MENU_KEY = "ContextMenu"
 const SHIFTED_MENU_KEY = "F10"
 
@@ -16,7 +16,6 @@ const SHIFTED_MENU_KEY = "F10"
  * always gets the end of the line. */
 export type DetailsPlacement = "gutter" | "trailing"
 
-export const detailsLabel = (row: string) => `Actions for ${row}`
 const BROWSER_MENU_TARGET = 'a, img, input, textarea, [contenteditable]:not([contenteditable="false"]), .cm-editor, .monaco-editor'
 type Offset = { align: number; side: number }
 

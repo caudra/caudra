@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { router, useIsFocused } from "expo-router"
-import { Pressable, ScrollView, Switch, Text, TextInput, View } from "react-native"
+import { Pressable, Switch, Text, TextInput, View } from "react-native"
 
 import type { CommissionAction, CommissionView, Decision, HeldReview, InboxItem, PausedWork, WorkAction } from "@/inbox/api"
 import {
@@ -28,6 +28,7 @@ import { failureText, useApp } from "@/store"
 import { WATCH } from "@/watch/presentation"
 import { watchHref } from "~/navigation/routes"
 import { useForeground } from "~/terminal/use-foreground"
+import { SectionScroll } from "~/ui/section-scroll"
 
 export const READING_INBOX = "Reading the inbox…"
 export const GUIDANCE_SENT = "Guidance sent."
@@ -48,7 +49,7 @@ function Action({ label, testID, onPress, disabled = false, primary = false }: {
 }
 
 /** One commission: who asked whom and what, where it stands, and what the owner may do with it here. */
-export function CommissionRow({ commission, busy, run, dismissible = false, watching = false }: { commission: CommissionView; busy: boolean; run: (work: () => Promise<string>) => void; dismissible?: boolean; watching?: boolean }) {
+export function CommissionRow({ commission, busy, run, dismissible = false, renderDetails }: { commission: CommissionView; busy: boolean; run: (work: () => Promise<string>) => void; dismissible?: boolean; renderDetails?: (body: ReactNode, actions: ReactNode) => ReactNode }) {
   const decideCommission = useApp((state) => state.decideCommission)
   const dismissCommission = useApp((state) => state.dismissCommission)
   const guideCommission = useApp((state) => state.guideCommission)
@@ -74,25 +75,33 @@ export function CommissionRow({ commission, busy, run, dismissible = false, watc
       setInterrupt(false)
       return GUIDANCE_SENT
     })
-  return (
-    <View testID={`commission-${commission.id}`} className="gap-2 rounded-lg border border-border p-3">
-      <Text className="font-semibold text-foreground">{parties(commission)}</Text>
-      <Text className="text-sm text-muted-foreground">{STATE_LABELS[commission.state]}</Text>
-      {commission.text && <Text numberOfLines={3} className="text-foreground">{commission.text}</Text>}
-      {note && <Text className="text-sm text-muted-foreground">{note}</Text>}
+  const canWatch = !renderDetails && watchable(commission)
+  const canDecide = awaitsApproval(commission)
+  const canCancel = cancellable(commission)
+  const actions = canWatch || canDecide || canCancel || dismissible ? (
+    <>
       <View className="flex-row flex-wrap gap-2">
-        {!watching && watchable(commission) && <Action testID="watch-commission" label={WATCH} onPress={() => router.push(watchHref(commission.id))} />}
-        {awaitsApproval(commission) && <Action testID="approve-commission" label="Approve" primary disabled={busy} onPress={() => decide("approve")} />}
-        {awaitsApproval(commission) && <Action testID="reject-commission" label="Reject" disabled={busy} onPress={() => setAsking({ action: "reject", reason: "" })} />}
-        {cancellable(commission) && <Action testID="cancel-commission" label="Cancel" disabled={busy} onPress={() => setAsking({ action: "cancel", reason: "" })} />}
+        {canWatch && <Action testID="watch-commission" label={WATCH} onPress={() => router.push(watchHref(commission.id))} />}
+        {canDecide && <Action testID="approve-commission" label="Approve" primary disabled={busy} onPress={() => decide("approve")} />}
+        {canDecide && <Action testID="reject-commission" label="Reject" disabled={busy} onPress={() => setAsking({ action: "reject", reason: "" })} />}
+        {canCancel && <Action testID="cancel-commission" label="Cancel" disabled={busy} onPress={() => setAsking({ action: "cancel", reason: "" })} />}
         {dismissible && <Action testID="dismiss-commission" label="Dismiss" disabled={busy} onPress={dismiss} />}
       </View>
-      {asking && (
+      {asking && (asking.action === "reject" ? canDecide : canCancel) && (
         <View className="gap-2">
           <TextInput testID="commission-reason" placeholder={REASON_PLACEHOLDER} value={asking.reason} onChangeText={(reason) => setAsking({ ...asking, reason })} className="min-h-11 rounded-md border border-border px-3 text-foreground" />
           <Action testID="confirm-commission" label={asking.action === "reject" ? "Reject" : "Cancel commission"} disabled={busy || asking.reason.trim() === ""} onPress={() => decide(asking.action, asking.reason.trim())} />
         </View>
       )}
+    </>
+  ) : null
+  const body = (
+    <View testID={`commission-${commission.id}`} className="gap-2 rounded-lg border border-border p-3">
+      <Text className="font-semibold text-foreground">{parties(commission)}</Text>
+      <Text className="text-sm text-muted-foreground">{STATE_LABELS[commission.state]}</Text>
+      {commission.text && <Text numberOfLines={renderDetails ? undefined : 3} className="text-foreground">{commission.text}</Text>}
+      {note && <Text className="text-sm text-muted-foreground">{note}</Text>}
+      {!renderDetails && actions}
       {guidable(commission) && (
         <View className="gap-2">
           <TextInput testID="guide-text" placeholder={GUIDE_PLACEHOLDER} multiline value={guidance} onChangeText={setGuidance} className="min-h-16 rounded-md border border-border px-3 text-foreground" />
@@ -105,6 +114,7 @@ export function CommissionRow({ commission, busy, run, dismissible = false, watc
       )}
     </View>
   )
+  return renderDetails ? renderDetails(body, actions) : body
 }
 
 /** A message held for review: its text once read, then the owner's decision. */
@@ -199,33 +209,30 @@ export function Inbox() {
       )
       .finally(() => setBusy(false))
   }
+  const groups = listing?.kind === "listed" ? sections(listing.items, listing.more) : []
+  const more = listing?.kind === "listed" && listing.next !== null && <Action testID="inbox-more" label="Show more" onPress={() => void moreInbox()} />
   return (
-    <ScrollView className="flex-1 bg-background" contentContainerClassName="gap-4 p-4 pb-12">
+    <SectionScroll sections={listing?.kind !== "listed" ? [] : [
+      ...groups.map((section, index) => ({ key: section.kind, title: section.title, body: <>
+        {section.items.map((item) =>
+          item.commission ? <CommissionRow key={itemKey(item)} commission={item.commission} busy={busy} run={run} dismissible={item.kind === "commission_failed"} /> : <ItemRow key={itemKey(item)} item={item} busy={busy} run={run} />
+        )}
+        {section.unlisted && <Text testID={`inbox-unlisted-${section.kind}`} className="text-sm text-muted-foreground">{section.unlisted}</Text>}
+        {index === groups.length - 1 && more}
+      </> })),
+      { key: "commissions", title: COMMISSIONS, body: <>
+        {commissions === null && <Action testID="show-commissions" label={SHOW_COMMISSIONS} onPress={() => void refreshCommissions()} />}
+        {commissions?.items.length === 0 && <Text className="text-muted-foreground">{NO_COMMISSIONS}</Text>}
+        {commissions?.items.map((commission) => <CommissionRow key={commission.id} commission={commission} busy={busy} run={run} />)}
+        {commissions?.next != null && <Action testID="commissions-more" label="Show more" onPress={() => void moreCommissions()} />}
+      </> },
+    ]}>
       {error && <Text accessibilityRole="alert" className="text-destructive">{error}</Text>}
       {said && <Text testID="inbox-said" accessibilityRole={said.failed ? "alert" : undefined} className={said.failed ? "text-destructive" : "text-foreground"}>{said.text}</Text>}
       {listing === null && !error && <Text className="text-muted-foreground">{READING_INBOX}</Text>}
       {listing?.kind === "off" && <Text className="text-muted-foreground">{MESSAGING_OFF}</Text>}
       {listing?.kind === "listed" && listing.items.length === 0 && <Text className="text-muted-foreground">{EMPTY_INBOX}</Text>}
-      {listing?.kind === "listed" &&
-        sections(listing.items, listing.more).map((section) => (
-          <View key={section.kind} className="gap-2">
-            <Text accessibilityRole="header" className="text-lg font-semibold text-foreground">{section.title}</Text>
-            {section.items.map((item) =>
-              item.commission ? <CommissionRow key={itemKey(item)} commission={item.commission} busy={busy} run={run} dismissible={item.kind === "commission_failed"} /> : <ItemRow key={itemKey(item)} item={item} busy={busy} run={run} />
-            )}
-            {section.unlisted && <Text testID={`inbox-unlisted-${section.kind}`} className="text-sm text-muted-foreground">{section.unlisted}</Text>}
-          </View>
-        ))}
-      {listing?.kind === "listed" && listing.next !== null && <Action testID="inbox-more" label="Show more" onPress={() => void moreInbox()} />}
-      {listing?.kind === "listed" && (
-        <View className="gap-2">
-          <Text accessibilityRole="header" className="text-lg font-semibold text-foreground">{COMMISSIONS}</Text>
-          {commissions === null && <Action testID="show-commissions" label={SHOW_COMMISSIONS} onPress={() => void refreshCommissions()} />}
-          {commissions?.items.length === 0 && <Text className="text-muted-foreground">{NO_COMMISSIONS}</Text>}
-          {commissions?.items.map((commission) => <CommissionRow key={commission.id} commission={commission} busy={busy} run={run} />)}
-          {commissions?.next != null && <Action testID="commissions-more" label="Show more" onPress={() => void moreCommissions()} />}
-        </View>
-      )}
-    </ScrollView>
+      {!groups.length && more}
+    </SectionScroll>
   )
 }

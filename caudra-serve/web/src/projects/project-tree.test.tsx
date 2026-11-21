@@ -804,7 +804,7 @@ const ORIGIN = '[data-testid="worktree-origin"]'
 const FOLD = '[data-testid="fold-worktrees"]'
 const UNDER = '[data-testid="worktrees-under"]'
 
-const madeIn = (cwd: string): WorktreeOrigin => ({ session: MAKER, title: MAKER_TITLE, cwd })
+const madeIn = (cwd: string): WorktreeOrigin => ({ session: MAKER, title: MAKER_TITLE, cwd, added_in: cwd })
 const NESTING: Project = {
   ...APP,
   worktrees: [

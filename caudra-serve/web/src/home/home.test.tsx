@@ -118,8 +118,8 @@ test("machines show only once another machine is paired", async () => {
 })
 
 test("a worktree a session added indents under the checkout the session works in, and its chip opens the session", async () => {
-  const maker = { session: "s1", title: "Fix the login", cwd: MAIN.root }
-  const linked = (id: string, cwd: string): Worktree => ({ id, root: `/work/app-${id}`, branch: id, main: false, sessions: [], origin: { ...maker, cwd } })
+  const maker = { session: "s1", title: "Fix the login", cwd: MAIN.root, added_in: MAIN.root }
+  const linked = (id: string, cwd: string): Worktree => ({ id, root: `/work/app-${id}`, branch: id, main: false, sessions: [], origin: { ...maker, cwd, added_in: cwd } })
   const store = await mountHome([], [{ ...APP, worktrees: [MAIN, linked("split", MAIN.root), linked("fix", "/work/app-split")] }])
   const open = mock((_session: OpenTarget, _placement?: unknown) => undefined)
   act(() => store.setState({ open }))

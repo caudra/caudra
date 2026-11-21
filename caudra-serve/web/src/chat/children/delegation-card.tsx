@@ -17,9 +17,8 @@ import { toolIcons } from "#web/chat/tools/icons"
 import { toolEntry } from "@/chat/tools/registry"
 import { headerDecisions } from "@/chat/decisions"
 import { DecisionChips } from "#web/chat/tools/decisions"
-import { formatCost } from "@/chat/turn/facts"
-import { transcriptKeys, type Turns } from "@/chat/turns"
-import type { Subagent, ToolCallState, ToolItem, Transcript } from "@/chat/types"
+import { childFacts, childUsage, stepKeys } from "@/chat/children/facts"
+import type { Subagent, ToolCallState, ToolItem } from "@/chat/types"
 import { GUIDANCE_CAME_BACK } from "@/composer/task-lanes"
 import { Button } from "#web/components/ui/button"
 import { cn } from "#web/lib/utils"
@@ -29,36 +28,20 @@ import { BackgroundChild } from "./background-child"
 import { childSessionOf } from "@/chat/children/session"
 import { ParentContext, useDelegated, useParent, useStanding, useSubagent } from "./source"
 import { childEnding, type Standing } from "@/chat/children/standing"
-import { BRIEF, DELEGATED, DELEGATING, earlierSteps, ENDINGS, OPEN_CONVERSATION, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
+import { BRIEF, DELEGATED, DELEGATING, earlierSteps, ENDINGS, OPEN_CONVERSATION } from "@/chat/children/words"
 import "./children.css"
 
 /** How many of a child's latest steps its card lists; the rest it counts. */
 export const SHOWN_STEPS = 6
 /** How deep the card lists the steps of children its child started. */
 export const NESTED_DEPTH = 2
-/** How the server says a child does not think, the configured level or the one a model reports, which the card leaves unsaid. */
-const NO_THINKING = new Set(["off", "none"])
 /** Names the button that opened a child's conversation, for focus to return to. */
 export const OPENS_CHILD = "data-opens-child"
-const NO_STEPS: readonly string[] = []
 /** A link in a child's frame: a row tall under a fine pointer, a touch target under any other. */
 export const COMPACT_LINK = "pointer-fine:min-h-6"
-/** Each conversation's calls by its turns, which are new whenever an item
- * joins, so a store change elsewhere walks no transcript. */
-const stepsByTurns = new WeakMap<Turns, readonly string[]>()
 
 function sameKeys(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((key, index) => key === b[index])
-}
-
-/** The calls a child's conversation shows, as item keys in order. */
-export function stepKeys(transcript: Transcript | undefined): readonly string[] {
-  if (transcript === undefined) return NO_STEPS
-  const known = stepsByTurns.get(transcript.turns)
-  if (known !== undefined) return known
-  const keys = transcriptKeys(transcript.turns).filter((key) => transcript.entities[key]?.type === "tool")
-  stepsByTurns.set(transcript.turns, keys)
-  return keys
 }
 
 /** A line of facts about a child or a task, leaving out the ones it does not know. */
@@ -77,30 +60,13 @@ export function Facts({ facts }: { facts: readonly (string | undefined)[] }) {
 /** Who the child is: its model, its thinking where it thinks, and how many calls it made. */
 export function ChildFacts({ subagent }: { subagent: Subagent }) {
   const steps = useParent((session) => stepKeys(session?.childConversations[subagent.id]?.shown).length)
-  const calls = Math.max(subagent.toolCalls ?? 0, steps)
-  return (
-    <Facts
-      facts={[
-        subagent.model,
-        subagent.thinking === undefined || NO_THINKING.has(subagent.thinking) ? undefined : thinkingText(subagent.thinking),
-        calls === 0 ? undefined : toolCountText(calls),
-      ]}
-    />
-  )
+  return <Facts facts={childFacts(subagent, steps)} />
 }
 
 /** What the child has used: its tokens, and what they cost where priced. */
 export function ChildUsage({ subagent }: { subagent: Subagent }) {
   const totals = useParent((session) => session?.childConversations[subagent.id]?.live.totals)
-  const tokens = Math.max(subagent.tokens ?? 0, totals === undefined ? 0 : totals.inputTokens + totals.outputTokens)
-  return (
-    <Facts
-      facts={[
-        tokens === 0 ? undefined : tokensText(tokens),
-        totals !== undefined && totals.priced > 0 ? formatCost(totals.costUsd) : undefined,
-      ]}
-    />
-  )
+  return <Facts facts={childUsage(subagent, totals)} />
 }
 
 /** How long the child has run or ran. A child whose start this page never

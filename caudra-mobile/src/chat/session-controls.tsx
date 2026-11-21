@@ -16,7 +16,8 @@ import { sessionLabel, type ListedSession } from "@/sessions/api"
 import { RENAME_SESSION, SAVE_LABEL, SESSION_RENAMED, SESSION_TITLE_LABEL } from "@/sessions/rename"
 import { chatOpenFor, controlsOf, sessionFeatures, StoreContext, useApp } from "@/store"
 import { requestedIn } from "@/watch/requested"
-import { BottomSheet, Buttons, SaidLine, SheetButton } from "~/asks/controls"
+import { BottomSheet, SaidLine, SheetButton, SheetTitle } from "~/asks/controls"
+import { RetryWait } from "~/chat/activity"
 import type { ChatSheet } from "~/chat/sheets"
 import { SESSION_NOTIFICATIONS, useSilence } from "~/push/session-notifications"
 import { Icon } from "~/ui/icon"
@@ -113,12 +114,13 @@ export function SessionControlsSheet({
   const undo = has(UNREVERT_FEATURE) && (!has(REVERT_AT_FEATURE) || pendingRevert)
   const hasTasks = BACKGROUND_FEATURES.some(has) || requestedIn(itemsOf(session)).ids.length > 0
   return (
-    <BottomSheet testID="controls-sheet" visible onClose={onClose}>
-      <View className="flex-row items-center gap-2">
-        <Icon icon={icons.controls} size="sm" className="text-muted-foreground" />
-        <Text accessibilityRole="header" className="text-base font-semibold text-foreground">{SESSION_CONTROLS}</Text>
-      </View>
+    <BottomSheet testID="controls-sheet" visible onClose={onClose} header={<SheetTitle icon={icons.controls}>{SESSION_CONTROLS}</SheetTitle>}
+      footer={(undo || said) && <>
+        {undo && <SheetButton testID="undo-revert" icon={icons.retry} label={UNDO_REVERT_LABEL} disabled={!ready || pending} onPress={() => void run(() => store.getState().unrevert(sessionId))} />}
+        <SaidLine said={said} />
+      </>}>
       {listing !== undefined && <Rename key={listing.id} listed={listing} />}
+      <RetryWait sessionId={sessionId} />
       <SheetRow testID="open-notifications" icon={silence === null ? icons.notifications : icons.mute} label={silence === null ? SESSION_NOTIFICATIONS : `${SESSION_NOTIFICATIONS}: ${silence}`} onPress={() => open({ kind: "notifications" })} />
       {todos.length > 0 && <SheetRow testID="open-todos" icon={icons.todos} label={panelTitle(todos, null)} onPress={() => open({ kind: "todos" })} />}
       {hasTasks && <SheetRow testID="open-background" icon={icons.background} label={TASKS_LABEL} onPress={() => open({ kind: "background" })} />}
@@ -140,12 +142,6 @@ export function SessionControlsSheet({
           ))}
         </View>
       )}
-      {undo && (
-        <Buttons>
-          <SheetButton testID="undo-revert" icon={icons.retry} label={UNDO_REVERT_LABEL} disabled={!ready || pending} onPress={() => void run(() => store.getState().unrevert(sessionId))} />
-        </Buttons>
-      )}
-      <SaidLine said={said} />
     </BottomSheet>
   )
 }

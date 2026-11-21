@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { SCROLL_INPUT_MS } from "#web/chat/follow"
+import { SCROLL_INPUT_MS } from "@/chat/follow"
 import { FollowOutput } from "#web/chat/follow-output"
 import { inCapturedWindow } from "#web/chat/following-window"
 import { emptySession, reduce } from "@/chat/reducer"

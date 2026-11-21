@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 
 import type { OwnerQueue, OwnerQueueItem, QueueAttachments, QueueLane } from "@/acp/controls"
+import { QUEUE_CONTENT_FEATURE, QUEUE_PLACE_FEATURE, QUEUE_REPLACE_FEATURE, QUEUE_SEND_FEATURE } from "@/acp/controls"
 import {
   ACTION_LABELS,
   actionLabel,
@@ -16,6 +17,8 @@ import {
   positionText,
   promptDefers,
   queueActions,
+  queueAbilities,
+  rowMeta,
   runOf,
   stepPlace,
   stillApplies,
@@ -45,9 +48,21 @@ const PLAN_WAITS: QueueMode = { selected: "plan", inForce: "build" }
 const PLAN_IN_FORCE: QueueMode = { selected: "plan", inForce: null }
 const BACK_IN_BUILD: QueueMode = { selected: "build", inForce: null }
 
+test("each queue feature enables only its own ability", () => {
+  for (const [ability, feature] of Object.entries({ place: QUEUE_PLACE_FEATURE, send: QUEUE_SEND_FEATURE, replace: QUEUE_REPLACE_FEATURE, content: QUEUE_CONTENT_FEATURE })) {
+    expect(queueAbilities([feature])).toEqual({ ...REMOTE, [ability]: true })
+  }
+})
+
 function entry(id: number, lane: QueueLane, extra: Partial<OwnerQueueItem> = {}): OwnerQueueItem {
   return { id, messageId: `m${id}`, lane, controller: null, summary: `prompt ${id}`, editing: false, ...extra }
 }
+
+test("row details describe waiting Plan work and attachments unless the TUI is editing the prompt", () => {
+  const plan = entry(Q1, "queue", { mode: "plan", attachments: { ...NO_ATTACHMENTS, images: 1 } })
+  expect(rowMeta(plan, PLAN_WAITS)).toEqual(["TUI", "Plan", "Waits for the work to end", "1 image"])
+  expect(rowMeta({ ...plan, editing: true }, PLAN_WAITS)).toEqual(["Being edited in the TUI"])
+})
 
 /** Up next and Guide interleaved in raw order, a `/compact` between them, and a held prompt. */
 const MIXED = [

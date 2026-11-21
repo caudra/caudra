@@ -6,7 +6,7 @@ import { TranscriptContext, useRows, useWatchedTranscript } from "@/chat/transcr
 import { sessionMedia } from "@/media/model"
 import { useApp } from "@/store"
 import type { Watch } from "@/watch/machine"
-import { AT_END_PX } from "#web/chat/follow"
+import { AT_END_PX } from "@/chat/follow"
 import { TimelineItem } from "#web/chat/timeline-row"
 import { MediaProvider } from "#web/media/context"
 import { WatchedSession, WatchStatus, WatchSteering } from "./watch-parts"

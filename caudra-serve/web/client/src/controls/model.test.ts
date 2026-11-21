@@ -3,9 +3,13 @@ import { expect, test } from "bun:test"
 
 import type { WorkflowRun } from "@/acp/controls"
 
-import { mergedRuns, optionChoices, pendingMode, runActions } from "@/controls/model"
+import { mergedRuns, optionChoices, pendingMode, retryWaitText, runActions } from "@/controls/model"
 
 const RUN_ID = "run-1"
+
+test("the retry wait rounds a partial second up and explains the failed attempt", () => {
+  expect(retryWaitText({ attempt: 2, delayMs: 1200, message: "overloaded" })).toBe("Attempt 2 failed: overloaded. Trying again in 2s.")
+})
 
 test("a grouped select option lists every value", () => {
   const options = [

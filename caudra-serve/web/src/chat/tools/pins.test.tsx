@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { openRow, useEver, useOpen } from "#web/chat/tools/pins"
+import { openRow, useEver, useOpen } from "@/chat/tools/pins"
 
 const OPENED = "opened"
 const SHUT = "shut"

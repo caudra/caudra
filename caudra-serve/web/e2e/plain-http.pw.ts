@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 
 import { SAVE_BUTTON, addScreenshot, canvasClick, grabFixture, openBrowserTab, shot, showScreencast } from "./grab-page"
 import { CITE_PROMPT, CITE_QUOTE, CITE_REPLY } from "./model"
-import { CITE_LABEL, CITE_REPLY as CITE_REPLY_LABEL } from "../src/chat/cite-source"
+import { CITE_LABEL, CITE_REPLY as CITE_REPLY_LABEL } from "../client/src/chat/cite-words"
 import { startSession } from "./actions"
 
 const exec = promisify(execFile)

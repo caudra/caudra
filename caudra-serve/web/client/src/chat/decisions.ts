@@ -42,7 +42,47 @@ export function headerDecisions(item: ToolItem) {
   return item.decisions?.filter(d => d.subject === "turn" || d.subject === item.id)
 }
 
-export interface DecisionChip { words: string; tone: Tone; since?: number | null; took?: number }
+export type DecisionTone = Tone
+export interface DecisionChip { words: string; tone: DecisionTone; since?: number | null; took?: number }
+
+export const DECISIONS_TITLE = "Decisions"
+export const DECISION_DETAILS = "Decision details"
+export const SHADOW_TAG = "shadow"
+const WORD_SEPARATOR = " · "
+
+function plural(count: number, noun: string): string {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`
+}
+
+/** How a decision's detail is coloured: a settled one by its own tone, any other by its state. */
+export function decisionTone(decision: Decision): DecisionTone {
+  return decision.state === "settled" ? decision.tone : decision.state
+}
+
+/** What a decision's detail says first: its summary once settled, its cause where it went quiet, its chip while it runs. */
+export function decisionHeadline(decision: Decision): string {
+  if (decision.state === "settled") return decision.summary
+  return decision.state === "quiet" ? [decision.cause, decision.chip].filter(Boolean).join(WORD_SEPARATOR) : `${decision.chip}…`
+}
+
+export function screeningTag(screening: string): string {
+  return `screening ${screening.replaceAll("_", " ")}`
+}
+
+/** What the chips of `decisions` read as to a screen reader. */
+export function decisionsLabel(decisions: readonly Decision[]): string {
+  return `${plural(decisions.length, "decision")}: ${decisions.map(d => d.chip).join(", ")}`
+}
+
+/** The one chip a folded run of calls shows for the loud decisions inside it. */
+export function warningChips(count: number): DecisionChip[] {
+  return [{ words: plural(count, "warning"), tone: "loud" }]
+}
+
+/** The settled loud decisions of `tools`, which a folded run of them still warns of. */
+export function loudDecisions(tools: readonly Pick<ToolItem, "decisions">[]): Decision[] {
+  return tools.flatMap(tool => tool.decisions?.filter(d => d.state === "settled" && d.tone === "loud") ?? [])
+}
 
 export function decisionChips(decisions: readonly Decision[], counted: boolean): DecisionChip[] {
   const noted = decisions.filter(d => d.state !== "quiet")
@@ -54,5 +94,5 @@ export function decisionChips(decisions: readonly Decision[], counted: boolean):
   if (!counted && chips.length <= MAX_CHIPS) return chips
   const loudest = chips.reduce((a, b) => TONES.indexOf(b.tone) > TONES.indexOf(a.tone) ? b : a)
   const since = chips.reduce<number | undefined>((at, c) => c.since == null ? at : Math.min(at ?? c.since, c.since), undefined)
-  return [{ words: `${chips.length} decision${chips.length === 1 ? "" : "s"}`, tone: loudest.tone, since }]
+  return [{ words: plural(chips.length, "decision"), tone: loudest.tone, since }]
 }

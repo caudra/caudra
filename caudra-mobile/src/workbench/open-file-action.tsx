@@ -7,7 +7,7 @@ import { StoreContext } from "@/store"
 import { MediaScopeContext } from "~/chat/media"
 import { openSessionFile } from "~/workbench/open-file"
 
-const OPEN_FILE = "Open in editor"
+export const OPEN_FILE = "Open in editor"
 
 /** Opens the file a read or edit call names in the editor. */
 export function OpenFileAction({ call }: { call: Pick<ToolCallState, "kind" | "rawInput"> }) {

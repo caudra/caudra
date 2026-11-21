@@ -1,4 +1,5 @@
 import type { ChangeView } from "@/acp/changes"
+import { fileLine } from "@/chat/tools/edit"
 import { PROMPT_KEY } from "@/chat/turns"
 import type { ChatSession, Transcript } from "@/chat/types"
 import { NOTES } from "./review"
@@ -30,9 +31,7 @@ export function hunkPreviews({ structure, before, after, excerpt }: ChangeView) 
     const first = changed[0]
     if (!first) return []
     const side = first[0] === "-" ? "old" : "new"
-    const at = first[0] === "~" ? first[2] : first[1]
-    const run = excerpt?.[side].findLast(([start]) => start <= at)
-    const line = run ? run[1] + at - run[0] : at
+    const line = fileLine(excerpt, side, first[0] === "~" ? first[2] : first[1])
     const text = changed.slice(0, PREVIEW_LINES).flatMap(row => [
       ...(row[0] === "+" ? [] : [`-${(old[row[1] - 1] ?? "").slice(0, LINE_WIDTH)}`]),
       ...(row[0] === "-" ? [] : [`+${(next[(row[0] === "~" ? row[2] : row[1]) - 1] ?? "").slice(0, LINE_WIDTH)}`]),
