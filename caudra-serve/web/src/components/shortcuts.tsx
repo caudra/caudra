@@ -55,7 +55,7 @@ import { recordVisit } from "#web/palette/ranking"
 import { shownOrder, stepped } from "@/sessions/organization"
 import { RENAME_KEY } from "#web/sessions/rename-form"
 import { ARCHIVE_KEY } from "#web/sessions/session-row"
-import { useOrganized } from "@/sessions/use-organized"
+import { organizedIn, useOrganized } from "@/sessions/use-organized"
 import type { PickerKind } from "#web/workbench/picker"
 import { useIntegrations } from "#web/integrations/use-integrations"
 import { useOpenPullRequests } from "#web/integrations/change-requests/open"
@@ -91,6 +91,13 @@ const FIELD_KEYS = [
   ["Stop the agent that asked the focused question", ASK_KEYS.stop.label.toLowerCase()],
   ["Dismiss the focused question, or put deferred ones aside", ASK_KEYS.dismiss.label.toLowerCase()],
 ]
+
+/** Names the page in the browser tab's title apart from the shortcuts, so
+ * what the title reads, the sessions and the shown tab, redraws only this. */
+function PageTitle() {
+  useDocumentTitle(useOrganized().needs.length)
+  return null
+}
 
 /** Owns the page's keys and the dialogs they open, and lets `children` open the same ones. */
 export function Shortcuts({ children }: { children: ReactNode }) {
@@ -145,7 +152,6 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const open = useApp((state) => state.open)
   const seeSession = useApp((state) => state.seeSession)
   const addContext = useApp((state) => state.addContext)
-  const organized = useOrganized()
   const tabBindings = useTabBindings()
   const chatActions = useChatActions(online)
   const [wordWrap, setWordWrap] = useWordWrap()
@@ -153,7 +159,6 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const shownChild = useApp((state) => (active === null ? null : (state.openChildren[active] ?? null)))
   const todosShown = useApp((state) => active !== null && hasTodos(state.sessions[active], shownChild))
   const phone = usePhoneLayout()
-  useDocumentTitle(organized.needs.length)
   useLeaveGuard()
   useEffect(() => {
     window.addEventListener("keydown", deleteWordOnCtrlW)
@@ -170,7 +175,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     const row = stepped(rows, active, direction)
     if (row !== null) open(row)
   }
-  const next = (direction: -1 | 1) => step(shownOrder(organized), direction)
+  const next = (direction: -1 | 1) => step(shownOrder(organizedIn(store.getState())), direction)
   const shown = useApp(useShallow((state) => shownSessions(state.center)))
   useEffect(() => {
     for (const id of shown) seeSession(id)
@@ -258,7 +263,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       keys: SHELL_KEYS.nextNeeding,
       label: "Next session that needs you",
       when: (context) => shellContext(context) && context.online,
-      run: () => step(organized.needs, 1),
+      run: () => step(organizedIn(store.getState()).needs, 1),
     },
     {
       id: "undo",
@@ -371,6 +376,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         onCloseAutoFocus={returnFromSheet}
       />
       <WatchSheet />
+      <PageTitle />
       {sheet === "integrations" && <Suspense fallback={null}><IntegrationsDialog open onOpenChange={open => setSheet(open ? "integrations" : null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       {sheet === "issues" && <Suspense fallback={null}><IssuesDialog close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       {sheet === "accounts" && <Suspense fallback={null}><AccountsPanel close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
