@@ -16,6 +16,7 @@ import { GRAPH_SOURCE_KEY } from "../graph/graph-source"
 import { SHOWN_ONLY, shownNote } from "../graph/row"
 import { mountSourceControl, unmountAll } from "../testing"
 import { NOT_CLONED } from "./detail"
+import * as table from "./table"
 import GraphTab, { GRAPH_SPLIT } from "."
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -177,6 +178,21 @@ test("focusing the commits renders only the selected row again", async () => {
 
   expect(dated).toHaveBeenCalledTimes(1)
   dated.mockRestore()
+})
+
+test("selecting a commit and reading its files hands the rows the same select and activate", async () => {
+  const drawn = spyOn(table, "CommitTable")
+  await mount()
+  const before = drawn.mock.calls.at(-1)![0]
+
+  await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
+
+  expect(details()!.textContent).toContain("2 files changed")
+  const after = drawn.mock.calls.at(-1)![0]
+  expect(after.selected).not.toBe(before.selected)
+  expect(after.select).toBe(before.select)
+  expect(after.activate).toBe(before.activate)
+  drawn.mockRestore()
 })
 
 test("the details show the message, author, hash, parents and files, and a file opens its commit diff", async () => {

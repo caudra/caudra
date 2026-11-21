@@ -12,6 +12,7 @@ import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
 import { useSmallScreen } from "#web/hooks/use-mobile"
+import { useStableHandlers } from "#web/hooks/use-stable-handlers"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
@@ -136,6 +137,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
     if (commands && first) commands.openChanges(first, intent)
     else if (details.current?.isCollapsed()) details.current.expand()
   }
+  const rows = useStableHandlers({ select: (index: number | null) => select(index), activate })
   const markerLabel = (marker: GraphItem) => marker.row.kind === "incoming" ? `Incoming Changes${graph.upstream ? ` (${graph.upstream.name})` : ""}` : "Outgoing Changes"
   const position = matchPosition(matches, selected)
   const noMatch = !!search.query && matches.length === 0 && !graph.loading
@@ -180,7 +182,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
     <ResizablePanelGroup orientation={orientation} className="min-h-0 flex-1" defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
       <ResizablePanel id="commits" minSize="160px" className="flex min-h-0 min-w-0 flex-col">
         <CommitTable label="Commits" items={graph.items} graphs={graphs} graphWidth={graphWidth} columns={columns} setColumns={setColumns}
-          selected={selected} select={index => select(index)} activate={activate} search={search} matches={matchSet}
+          selected={selected} select={rows.select} activate={rows.activate} search={search} matches={matchSet}
           markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: intent => view(commit.id, intent) }, { remotes: refs?.remote_names ?? [], states })} states={states} scroll={scroll} shown={shown} height={height}
           rowId={index => `${rowPrefix}-${index}`} status={status}
           footer={graph.shallow && graph.next === null && <ShallowNotice actions={actions} busy={busy} />} />
