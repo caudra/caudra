@@ -411,14 +411,18 @@ async function staysDismissed(how: string) {
 /** The live card through process death, Unpin, a swipe, its Review action, and the end of a turn. */
 async function liveFlows(maestroArgs: string[]) {
   const flow = (name: string, prompt = LIVE_PROMPT) => run(MAESTRO, [...maestroArgs, "-e", `LIVE_PROMPT_TEXT=${prompt}`, join(MOBILE, `e2e/${name}.yaml`)], true)
-  // A swipe from the top edge sometimes opens the shade only to close it again, try after try, so a flow that
-  // starts in the shade finds it open.
+  // A swipe from the top edge sometimes opens the shade only to close it again, try after try, so the runner
+  // opens the shade for every flow that checks it.
   const shadeFlow = async (name: string) => {
     await run(ADB, ["-s", SERIAL, "shell", "cmd", "statusbar", "expand-notifications"])
     return flow(name)
   }
+  const start = async (prompt?: string) => {
+    await flow("live-start", prompt)
+    await shadeFlow("live-shade")
+  }
   try {
-    await flow("live-start")
+    await start()
     await cardAt(1)
     await killApp()
     await release()
@@ -429,7 +433,7 @@ async function liveFlows(maestroArgs: string[]) {
     await release()
     await shadeFlow("live-finished")
 
-    await flow("live-start", LIVE_AGAIN_PROMPT)
+    await start(LIVE_AGAIN_PROMPT)
     await cardAt(1)
     await killApp()
     await shadeFlow("live-swipe")
@@ -440,7 +444,7 @@ async function liveFlows(maestroArgs: string[]) {
     await release()
     await shadeFlow("live-finished")
 
-    await flow("live-start", LIVE_AGAIN_PROMPT)
+    await start(LIVE_AGAIN_PROMPT)
     await cardAt(1)
     await shadeFlow("live-review")
     passed(REVIEW_CHECK)
