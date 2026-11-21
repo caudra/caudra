@@ -175,6 +175,7 @@ async function connect(page: Page) {
   await page.getByTestId("open-integrations").click()
   const settings = page.getByRole("dialog", { name: "Integrations", exact: true })
   const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: SERVICES[KIND], exact: true }) })
+  await service.getByRole("button", { name: "Add connection", exact: true }).click()
   await service.getByLabel("Host", { exact: true }).fill(HOST!)
   try {
     await service.locator('input[type="password"]').fill(TOKEN!)

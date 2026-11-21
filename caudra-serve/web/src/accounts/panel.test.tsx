@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { ACCOUNTS_PATH, ACCOUNTS_REFRESH_PATH } from "@/accounts/api"
 import { PROVIDER } from "@/accounts/fixture"
 import AccountsPanel from "#web/accounts/panel"
-import { button, cleanup, click, mount } from "#web/integrations/testing"
+import { cleanup, click, mount } from "#web/integrations/testing"
 
 afterEach(cleanup)
 
@@ -16,7 +16,7 @@ test("Accounts shows each reading and lists again after requesting fresh reading
   const dialog = document.querySelector('[role="dialog"]')!
   for (const text of ["Anthropic", "Auto", "work", "Low", "max", "5h · 88% used", "Read 1 min ago"]) expect(dialog.textContent).toContain(text)
   expect(dialog.querySelector("progress")?.getAttribute("value")).toBe("88")
-  await click(button("Refresh"))
+  await click(dialog.querySelector<HTMLButtonElement>('button[aria-label="Refresh"]')!)
   expect(calls).toEqual([`GET ${ACCOUNTS_PATH}`, `POST ${ACCOUNTS_REFRESH_PATH}`, `GET ${ACCOUNTS_PATH}`])
   expect(dialog.textContent).toContain("This server has no provider accounts.")
 })

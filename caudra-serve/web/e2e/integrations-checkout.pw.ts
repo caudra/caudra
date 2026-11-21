@@ -64,6 +64,7 @@ async function openRequest(page: Page, runtime: Runtime, root: string, number: n
   await page.getByTestId("open-integrations").click()
   const settings = page.getByRole("dialog", { name: "Integrations", exact: true })
   const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) })
+  await service.getByRole("button", { name: "Add connection", exact: true }).click()
   await service.getByRole("radio", { name: "Token", exact: true }).check()
   await service.locator('input[type="password"]').fill(TOKEN)
   const connected = page.waitForResponse(response => new URL(response.url()).pathname === "/api/integrations/connections" && response.request().method() === "POST")

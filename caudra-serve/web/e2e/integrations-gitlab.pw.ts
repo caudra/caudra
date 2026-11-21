@@ -65,6 +65,7 @@ test("connects GitLab, reviews and merges !7, and finds repository issue #3", as
   await page.getByTestId("open-integrations").click()
   const settings = page.getByRole("dialog", { name: "Integrations", exact: true })
   const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitLab", exact: true }) })
+  await service.getByRole("button", { name: "Add connection", exact: true }).click()
   await expect(service.getByRole("radio", { name: "Use this machine's glab login", exact: true })).toBeVisible()
   await service.getByRole("radio", { name: "Token", exact: true }).check()
   await service.getByLabel("Host", { exact: true }).fill(HOST)

@@ -1,7 +1,8 @@
 import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
-import IntegrationsDialog, { ConnectForm, DISCONNECT_WARNING, SECURE_CONTEXT_REQUIRED, tokenHelpUrl } from "./settings-dialog"
-import { button, cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount } from "./testing"
+import IntegrationsDialog, { ADD_CONNECTION, CONNECTION_PILLS, ConnectForm, DISCONNECT_WARNING, NOT_CONNECTED, SECURE_CONTEXT_REQUIRED, tokenHelpUrl } from "./settings-dialog"
+import { cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount } from "./testing"
+import type { Connection } from "@/integrations/schema"
 
 const SECRET = "one-use-token"
 const secure = Object.getOwnPropertyDescriptor(window, "isSecureContext")
@@ -13,6 +14,13 @@ afterEach(() => {
 const setSecure = (value: boolean) => Object.defineProperty(window, "isSecureContext", { configurable: true, value })
 const input = (name: string) => document.querySelector<HTMLInputElement>(`input[name="${name}"]`)!
 const submit = () => act(async () => { document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })) })
+
+/** Opens the connection's menu and picks `item`. */
+async function choose(item: string) {
+  const trigger = document.querySelector<HTMLElement>(`[aria-label="Actions for ${HOST}"]`)!
+  await act(async () => void trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  await click([...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(menuItem => menuItem.textContent === item)!)
+}
 
 test("secret fields are passwords and insecure pages refuse to send them", async () => {
   setSecure(false)
@@ -114,14 +122,42 @@ test.each([null, HOST])("disconnect needs confirmation and recheck uses the save
     if (init?.method === "DELETE") return new Response(null, { status: 204 })
     return Response.json(path.endsWith("/probe") ? CONNECTION : { integrations: [descriptor], connections: [CONNECTION] })
   })
-  await click(button("Recheck"))
+  await choose("Recheck")
   expect(paths).toContain(`POST /api/integrations/connections/${CONNECTION.id}/probe`)
-  await click(button("Disconnect"))
+  await choose("Disconnect…")
   expect(paths.some(path => path.startsWith("DELETE"))).toBe(false)
   expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(DISCONNECT_WARNING)
   const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(button => button.textContent === "Disconnect")!
   await click(confirm)
   expect(paths).toContain(`DELETE /api/integrations/connections/${CONNECTION.id}`)
+})
+
+test("each service shows its connections with their state, and its form only once asked, until it connects", async () => {
+  setSecure(true)
+  const other = { ...DESCRIPTOR, id: "other", name: "Other" }
+  let connections: Connection[] = [{ ...CONNECTION, status: "unreachable", detail: "No answer." }]
+  await mount(<IntegrationsDialog open onOpenChange={() => {}} onCloseAutoFocus={() => {}} />, async (_path, init) => {
+    if (init?.method === "POST") {
+      connections = [...connections, { ...CONNECTION, id: "other-connection", integration: other.id }]
+      return Response.json(connections[1])
+    }
+    return Response.json({ integrations: [DESCRIPTOR, other], connections })
+  })
+  const [forge, rest] = [...document.querySelectorAll("section")]
+  expect(forge.textContent).toContain(CONNECTION_PILLS.unreachable.label)
+  expect(forge.textContent).toContain("No answer.")
+  expect(rest.textContent).toContain(NOT_CONNECTED)
+  expect(document.querySelector("form")).toBeNull()
+
+  await click([...rest.querySelectorAll("button")].find(button => button.textContent === ADD_CONNECTION)!)
+  expect(rest.querySelector("form")).not.toBeNull()
+  expect(forge.querySelector("form")).toBeNull()
+  input("field:token").value = SECRET
+  await submit()
+
+  expect(rest.querySelector("form")).toBeNull()
+  expect(rest.textContent).toContain(CONNECTION_PILLS.connected.label)
+  expect(rest.textContent).not.toContain(NOT_CONNECTED)
 })
 
 test("site descriptors ask for a site, email and secret token without a default host", async () => {
