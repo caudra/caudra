@@ -3,7 +3,6 @@ import {
   useEffect,
   useEffectEvent,
   useMemo,
-  useReducer,
   useRef,
   useState
 } from "react"
@@ -12,10 +11,11 @@ import { usePageVisible } from "#web/hooks/use-page-visible"
 import type { NodeId } from "@/lib/node"
 import { useApp, type BrowserFallback } from "@/store"
 import { errorMessage } from "@/lib/error-message"
+import { shared } from "@/lib/share"
 import type { AreaControl } from "./area-select"
 import type { Frame, Viewer } from "./client"
 import { connectViewer, type ConnectionState } from "./connection"
-import { EMPTY_CONSOLE, consoleLog } from "./console"
+import { EMPTY_CONSOLE, consoleLog, type ConsoleAction, type ConsoleLine } from "./console"
 import { browserFor, holdDiscovery } from "./discovery"
 import type { DomMessage } from "./dom-messages"
 import { installing, ownership, startable } from "./model"
@@ -32,6 +32,7 @@ import type { GrabControl } from "./screencast"
 
 type Download = Extract<ServerMessage, { type: "download" }>["download"]
 const MAX_DOWNLOADS = 30
+const NO_LINES: ConsoleLine[] = []
 const OWNER_BLOCKED = "Agent is using this tab. Choose Take over to interact with it."
 const tabKeyOf = (project: string, tab: string) => `${project}:${tab}`
 
@@ -69,7 +70,8 @@ export function useBrowserPage(
   const [grabbing, setGrabbing] = useState(false)
   const [selecting, setSelecting] = useState(false)
   const [shooting, setShooting] = useState(false)
-  const [consoleState, dispatchConsole] = useReducer(consoleLog, EMPTY_CONSOLE)
+  const [consoleState, setConsoleState] = useState(EMPTY_CONSOLE)
+  const dispatchConsole = (action: ConsoleAction) => setConsoleState((log) => consoleLog(log, action))
   const grabbed = useEffectEvent(onGrab)
   const shot = useEffectEvent(onScreenshot)
   const created = useEffectEvent(onCreated)
@@ -194,7 +196,7 @@ export function useBrowserPage(
               waitingForNewTab.current = null
               created(opened.id)
             }
-            setTabs(message.tabs)
+            setTabs((previous) => shared(previous, message.tabs))
             dispatchConsole({ type: "keep", tabs: message.tabs.map((tab) => tab.id) })
             reportPages(node, project, message.tabs)
             break
@@ -325,7 +327,7 @@ export function useBrowserPage(
     area: selecting
       ? ({ select: screenshot, cancel: () => setSelecting(false) } satisfies AreaControl)
       : null,
-    consoleLines: current ? (consoleState.tabs[current.id] ?? []) : [],
+    consoleLines: current ? (consoleState.tabs[current.id] ?? NO_LINES) : NO_LINES,
     clearConsole: () => {
       if (current) dispatchConsole({ type: "clear", tab: current.id })
     },
