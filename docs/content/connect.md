@@ -54,6 +54,8 @@ The QR code appears only in a terminal. Until the address has its [certificate](
 
 `caudra connect` also sets `enabled = true` under [`[connect]`](/docs/configuration/#connect) in the global `caudra.toml`, so the server connects each time it starts. When no server runs, it saves the setting and says that the next `caudra serve` connects.
 
+In the web UI, **Devices** starts with a caudra connect card. Its badge shows whether connect is off, registering, connecting, waiting for its certificate, online, failing, or suspended. While connect comes up, a row of icons marks each step: registering with the relay, opening the tunnel, getting the address, getting the certificate, and becoming reachable. The page then checks the status every 1.5 seconds instead of every 5. Once browsers can open the address, it is a link that opens in a new tab, with a button that copies it. Until then, the address is plain text with a line that says what it waits for. Errors and warnings stay on the card. **Details** opens a dialog with each step and what it waits on, the location, what carries the tunnel, when the certificate expires, the last Certificate Transparency check, and the **Disable**, **Rotate address**, and **Forget** buttons.
+
 The Enable and Disable buttons in Devices save the same setting. The tunnel uses Caudra's proxy settings, including `NO_PROXY`. It supports HTTP CONNECT through an `http://` proxy, including Basic authentication. Other proxy schemes produce a status error instead of a direct connection.
 
 Right after you turn connect off, turning it on again can fail as busy for a couple of seconds while the tunnel closes. Try again in a moment.
@@ -87,7 +89,7 @@ Hosted devices use one of two relay locations:
 
 The default, **Closest (automatic)**, measures the fastest relay from where `caudra serve` runs, through any proxy or VPN. At registration it makes three fresh connections to each relay, in parallel across locations, and compares each location's lowest round-trip time. Each location has a three-second budget. Unreachable locations are skipped. If none answers, registration retries later.
 
-Auto chooses once. The device stays on that relay across restarts and network changes. To choose a location yourself, use **Location** in the Devices panel or run:
+Auto chooses once. The device stays on that relay across restarts and network changes. To choose a location yourself, use **Location** under **Details** in the Devices panel or run:
 
 ```bash
 caudra connect --location eu
@@ -173,7 +175,7 @@ Browsers accept a certificate only if public Certificate Transparency logs signe
 - crt.sh indexes the logs and can lag behind them by weeks or miss entries. A check counts as clean only once crt.sh lists your server's current certificate. If crt.sh still does not list it a day after its start of validity, the status says that the state is unknown. That usually means crt.sh lags behind, so the server checks again at the usual interval rather than after 10 minutes. During that first day, and while the server has no certificate from the issuer, a check can be clean without it. A clean check means only that crt.sh listed no foreign certificate at that time.
 - It compares the public key of each logged certificate with every TLS key it made for its own orders. It records each key before it sends the order, so a certificate for an order whose answer never arrived still counts as its own. It reads each log entry once, and tries an entry that does not load or parse again at the next check.
 
-A logged certificate with any other key is foreign. `caudra connect status` and Devices then warn about it and show its serial number, issuer, validity, and a link to its log entry. The server also logs the warning once. The warning stays until 30 days after that certificate expires. The status lists the 100 foreign certificates that stay valid longest, and counts the others. Someone other than your server obtained that certificate, most likely whoever runs the issuer, or someone with access to its DNS or its certificate authority account. Stop opening the connect address in browsers, and reach the server in one of the ways below.
+A logged certificate with any other key is foreign. `caudra connect status` and Devices then warn about it and show its serial number, issuer, validity, and a link to its log entry. While the warning shows, Devices shows the address as plain text, without its link or copy button. The server also logs the warning once. The warning stays until 30 days after that certificate expires. The status lists the 100 foreign certificates that stay valid longest, and counts the others. Someone other than your server obtained that certificate, most likely whoever runs the issuer, or someone with access to its DNS or its certificate authority account. Stop opening the connect address in browsers, and reach the server in one of the ways below.
 
 When the log is out of reach, one of its entries does not load or parse, or the server cannot read its own certificate or its record of the keys it made, the status says that the state is unknown and when the last full check succeeded. A foreign certificate may go unseen until a check succeeds again.
 
@@ -191,7 +193,7 @@ Rotate the address when it reached someone who should not have it, such as throu
 caudra connect rotate
 ```
 
-The command shows the current address and asks for confirmation. Without a terminal, pass `--yes`. In the web UI, open Devices and choose **Rotate address** in the caudra connect section. Connect must be on, and the relay must hold the server's current label. Otherwise the command says why and changes nothing. While connect is busy with another change, such as turning off, the command says so. Try again in a moment.
+The command shows the current address and asks for confirmation. Without a terminal, pass `--yes`. In the web UI, open Devices, choose **Details** on the caudra connect card, then **Rotate address**. Connect must be on, and the relay must hold the server's current label. Otherwise the command says why and changes nothing. While connect is busy with another change, such as turning off, the command says so. Try again in a moment.
 
 The server sends the hash of the new label to the relay and keeps the current label until the relay accepts it. Once the relay accepts it, the old address stops working. The relay refuses new connections to it, and the server refuses new requests for it on connections that are already open. Sockets that are already open, such as a signed-in browser's live updates or a terminal, stay open until they close. The tunnel stays open. Bookmarks, sign-in links, and QR codes for the old address stop working. A browser that rotated through the old address and is still signed in when the relay accepts opens the new address and signs in there. Other browsers sign in again at the new address. Linked nodes keep their link and get the new address over it, including nodes that reach the server only through connect, so they need no new invitation. A node that reaches the server only through connect and was not linked during the rotation needs a new invitation.
 
