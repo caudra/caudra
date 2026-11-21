@@ -10,7 +10,7 @@ import { counted } from "#web/lib/clipboard"
 import { statsOf, type Batch, type Stats } from "./batch"
 import { cancelUpload, dismissUpload, pauseUpload, resumeUpload, retryFailed, revealUpload, startUpload, useUploadBatch, type UploadStart } from "./store"
 
-/** How long a card of an upload that went through stays once it finished. */
+/** How long a card of an upload that went through stays once it finished, while no pointer or focus is on it. */
 export const DISMISS_AFTER_MS = 5000
 const PERCENT = new Intl.NumberFormat(undefined, { style: "percent" })
 
@@ -22,18 +22,20 @@ export function uploadWithProgress(start: UploadStart) {
 
 export function UploadCard({ id, close }: { id: number; close: () => void }) {
   const batch = useUploadBatch(id)
+  const [held, setHeld] = useState(false)
   const dismiss = () => { dismissUpload(id); close() }
   const clean = batch?.phase === "finished" && !batch.cancelled && !batch.entries.some(entry => entry.state.kind === "failed")
   useEffect(() => {
-    if (!clean) return
+    if (!clean || held) return
     const timer = setTimeout(dismiss, DISMISS_AFTER_MS)
     return () => clearTimeout(timer)
-  }, [clean])
+  }, [clean, held])
   if (!batch) return null
   const stats = statsOf(batch)
   const finished = batch.phase === "finished"
   const title = titleOf(batch, stats)
-  return <section aria-label="Upload" data-testid="upload-card" className="w-(--width) rounded-lg border bg-popover p-3 text-sm text-popover-foreground shadow-lg">
+  return <section aria-label="Upload" data-testid="upload-card" onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)} onFocus={() => setHeld(true)} onBlur={() => setHeld(false)}
+    className="w-(--width) rounded-lg border bg-popover p-3 text-sm text-popover-foreground shadow-lg">
     <span className="sr-only" aria-live="polite">{title}</span>
     <header className="flex items-start gap-2">
       {finished ? clean ? <CheckIcon className="mt-0.5 size-4 shrink-0 text-(--git-added)" /> : <CircleAlertIcon className="mt-0.5 size-4 shrink-0 text-destructive" /> : <UploadIcon className="mt-0.5 size-4 shrink-0" />}
@@ -65,7 +67,7 @@ export function UploadCard({ id, close }: { id: number; close: () => void }) {
       {stats.failed.length > 0 && batch.phase !== "running" && <Button size="xs" variant="outline" onClick={() => retryFailed(id)}>Retry failed</Button>}
       {finished
         ? <>
-          {stats.filesDone > 0 && <Button size="xs" variant="outline" onClick={() => revealUpload(id)}>Show in Files</Button>}
+          {stats.filesDone > 0 && <Button size="xs" variant="outline" onClick={() => { revealUpload(id); dismiss() }}>Show in Files</Button>}
           <Button size="xs" variant="secondary" onClick={dismiss}>Dismiss</Button>
         </>
         : <>

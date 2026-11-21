@@ -39,7 +39,7 @@ export function useUploads({ client, place, settle, reveal }: FlowOptions) {
     let check: UploadCheck
     try { check = await client.uploadCheck(set.files.map(file => file.path)) }
     catch (error) { toast.error(errorMessage(error)); return }
-    const shown = folder || set.files[0]?.path || set.folders[0]!
+    const shown = set.files[0]?.path ?? set.folders[0]!
     const go = (replace: boolean) => uploadWithProgress({
       client, target: folder, place, entries: entriesOf(set, check, replace), files: set.files, settle, reveal: () => reveal(shown),
     })
