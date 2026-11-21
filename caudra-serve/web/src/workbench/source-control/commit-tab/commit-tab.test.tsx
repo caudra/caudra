@@ -51,6 +51,8 @@ const DETAIL: CommitDetail = {
 const RENAME_TITLE = "src/old.ts → src/new.ts"
 const LOADING = "Loading commit…"
 const WIDTH = 400
+const FAR_BELOW = 10_000
+const ADDED = "+3"
 const subjectOf = (id: string) => `Commit ${id.slice(0, 7)}`
 
 declare global {
@@ -78,6 +80,7 @@ beforeEach(() => {
   globalThis.IntersectionObserver = FakeObserver as unknown as typeof IntersectionObserver
 })
 afterEach(() => {
+  mock.restore()
   for (const root of mounted.splice(0)) act(() => root.unmount())
   retractWorkbench(KEY)
   getSelection()?.removeAllRanges()
@@ -87,6 +90,11 @@ afterEach(() => {
 
 const nearAll = () => act(async () => {
   for (const observer of [...FakeObserver.live]) observer.callback(observer.targets.map(target => ({ target, isIntersecting: true }) as IntersectionObserverEntry), observer as unknown as IntersectionObserver)
+})
+
+/** Lays every file section out far below the view, where only the observer can bring it near. */
+const farBelow = () => spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+  return new DOMRect(0, this.matches("section") ? FAR_BELOW : 0, WIDTH, 0)
 })
 
 function onlineStore(): AppStore {
@@ -162,6 +170,7 @@ test("the header lists the sessions at work on the commit's branches, and a clic
 })
 
 test("each file's diff is read once it nears the view, and a folded file shows none", async () => {
+  farBelow()
   const { client } = await mount()
   expect(section("a.ts").textContent).toContain("Modified")
   expect(section(RENAME_TITLE).textContent).toContain("Renamed")
@@ -175,6 +184,18 @@ test("each file's diff is read once it nears the view, and a folded file shows n
   expect(button(section("a.ts"), "a.ts").getAttribute("aria-expanded")).toBe("false")
   await act(async () => button(section("a.ts"), "a.ts").click())
   expect(section("a.ts").textContent).toContain(BINARY_CHANGED)
+})
+
+test("a file far from the view leaves its counts and buttons out of its header until it nears", async () => {
+  farBelow()
+  await mount()
+  expect(button(section("a.ts"), "Open File")).toBeUndefined()
+  expect(section("a.ts").textContent).not.toContain(ADDED)
+
+  await nearAll()
+
+  expect(button(section("a.ts"), "Open File")).toBeDefined()
+  expect(section("a.ts").textContent).toContain(ADDED)
 })
 
 test("a parent opens in a commit tab of its own", async () => {

@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useMemo, useState, type ReactNode } from "react"
+import { useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useState, type ReactNode } from "react"
 import { cn } from "cn"
 import { ChevronLeftIcon, ChevronRightIcon, CopyIcon, FileIcon, GitCompareIcon, GitGraphIcon } from "lucide-react"
 
@@ -38,8 +38,9 @@ import { FileStats, Linked, OriginRow, Parents, SessionsRow } from "../graph-tab
 import { PageHold } from "./hold"
 import { useCommitNeighbours } from "./history"
 
-/** How far outside the view a file's diff and syntax start loading, ahead of `NEAR_MARGIN`, where it draws. */
-const READ_MARGIN = "1500px"
+/** How far outside the view, in pixels, a file's diff and syntax start loading and its header
+ * draws its counts and buttons, ahead of `NEAR_MARGIN`, where its diff draws. */
+const READ_MARGIN_PX = 1500
 /** Lines of context a diff shows around its changes. */
 const CONTEXT_LINES = 6
 const NEWER_KEY = "arrowleft"
@@ -123,7 +124,7 @@ function CommitPeek({ client, id, className }: { client: Client; id: string; cla
     {detail?.kind !== "ready" ? <p className="wb-empty">Loading commit…</p> : <>
       <CommitHeader detail={detail.value} client={client} sessions={[]} newer={NOOP} older={NOOP} openParent={NOOP} showInGraph={NOOP} />
       {detail.value.files.map(file => <section key={file.path} className="border-b">
-        <FileRow file={file} open toggle={NOOP} commands={PEEK_COMMANDS} />
+        <FileRow file={file} open full toggle={NOOP} commands={PEEK_COMMANDS} />
         <div style={{ minHeight: placeholderHeight(file) }} />
       </section>)}
       {detail.value.files.length === 0 && <p className="wb-empty">No files changed.</p>}
@@ -190,11 +191,13 @@ const placeholderHeight = (file: CommitFile) => diffHeight((file.stats?.addition
  * it nears the view and drawn once nearer, in its turn among the files
  * that came near together, and stays drawn. */
 function FileSection({ file, client, commands, open, toggle }: FileSectionProps) {
-  const { ref, element, near: approaching } = useNear<HTMLElement>(READ_MARGIN)
+  const { ref, element, near: approaching } = useNear<HTMLElement>(`${READ_MARGIN_PX}px`)
   const near = useNearOf(element)
+  const root = useContext(NearRoot)
   const [approached, setApproached] = useState(false)
   const [seen, setSeen] = useState(false)
   if (approaching && !approached) setApproached(true)
+  useLayoutEffect(() => { if (element && withinView(element, root, READ_MARGIN_PX)) setApproached(true) }, [element, root])
   if (near && !seen) setSeen(true)
   const read = approached && open
   const query: DiffQuery = { path: file.path, from: file.from, target: "commit", revision: commands.revision }
@@ -203,14 +206,23 @@ function FileSection({ file, client, commands, open, toggle }: FileSectionProps)
   const drawn = useMountTurn(element, seen && open && diff.kind !== "loading")
   const reserve = placeholderHeight(file)
   return <section ref={ref} aria-label={changeTitle(file)} className="border-b">
-    <FileRow file={file} open={open} toggle={toggle} commands={commands} />
+    <FileRow file={file} open={open} toggle={toggle} commands={commands} full={approached} />
     {open && <div className="flex flex-col" style={drawn ? undefined : { minHeight: reserve }}>
       {drawn ? <DiffBody path={file.path} diff={diff} origin={{ client, query }} fit reserve={reserve} /> : seen && <DiffPending reserve={reserve} />}
     </div>}
   </section>
 }
 
-function FileRow({ file, open, toggle, commands }: { file: CommitFile; open: boolean; toggle: () => void; commands: RowCommands }) {
+/** Whether `element` lies within `margin` pixels of the part of `root`, or of the window, in view. */
+function withinView(element: Element, root: Element | null, margin: number) {
+  const box = element.getBoundingClientRect()
+  const view = root?.getBoundingClientRect() ?? { top: 0, bottom: innerHeight }
+  return box.bottom >= view.top - margin && box.top <= view.bottom + margin
+}
+
+/** A file's header. Until it is `full`, far from the view, it leaves out its counts and buttons,
+ * so a commit of many files opens without drawing them all. */
+function FileRow({ file, open, toggle, commands, full }: { file: CommitFile; open: boolean; toggle: () => void; commands: RowCommands; full: boolean }) {
   return <div className="group/row sticky top-0 z-10 flex h-8 items-center gap-1.5 border-b bg-background pr-2 pl-1 text-[13px]">
     <button aria-expanded={open} title={changeTitle(file)} onClick={toggle} className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left">
       <Chevron open={open} />
@@ -218,9 +230,11 @@ function FileRow({ file, open, toggle, commands }: { file: CommitFile; open: boo
       <span className="min-w-0 truncate font-mono text-xs">{changeTitle(file)}</span>
     </button>
     <span className="shrink-0 text-xs text-muted-foreground">{STATUS_NAMES[file.status]}</span>
-    <FileStats stats={file.stats} />
-    <StatusLetter status={file.status} />
-    <Action label="Open File" reason={commands.present(file.path) ? null : NOT_IN_WORKTREE} onClick={() => commands.openFile(file.path)}><FileIcon /></Action>
-    <Action label="Open Changes" onClick={() => commands.openChanges(file, { keep: true })}><GitCompareIcon /></Action>
+    {full && <>
+      <FileStats stats={file.stats} />
+      <StatusLetter status={file.status} />
+      <Action label="Open File" reason={commands.present(file.path) ? null : NOT_IN_WORKTREE} onClick={() => commands.openFile(file.path)}><FileIcon /></Action>
+      <Action label="Open Changes" onClick={() => commands.openChanges(file, { keep: true })}><GitCompareIcon /></Action>
+    </>}
   </div>
 }
