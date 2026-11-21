@@ -346,6 +346,8 @@ Each flag also reads the variable beside it:
 | `--issuer-cert-sha256` | `CAUDRA_RELAY_ISSUER_CERT_SHA256` | required with a separate issuer | The SHA-256 of the issuer's certificate, 64 hexadecimal characters |
 | `--identity` | `CAUDRA_RELAY_IDENTITY` | required with a separate issuer | The relay's certificate and key toward the issuer, one PEM file, created on first start |
 | `--listen` | - | `0.0.0.0:443` and `[::]:443` | An address to accept clients on. Give it once per address. On a host without IPv6, pass `--listen 0.0.0.0:443` |
+| `--udp` | `CAUDRA_RELAY_UDP` | `true` | Whether to take QUIC on UDP, for HTTP/3 clients and servers' QUIC tunnels |
+| `--udp-listen` | `CAUDRA_RELAY_UDP_LISTEN` | the `--listen` addresses | UDP addresses to take QUIC on, separated by commas. On a host with more than one public address, such as a floating IP beside its own, name each address clients reach. A UDP socket on `0.0.0.0` may answer from another address than the one the client wrote to, and QUIC clients drop those answers |
 | `--metrics` | - | `127.0.0.1:9090` | The address of Prometheus `/metrics` and `/healthz` |
 | `--drain-secs` | `CAUDRA_RELAY_DRAIN_SECS` | `80`, at most `90` | How long `SIGTERM` waits for open connections |
 

@@ -241,13 +241,19 @@ struct RelayArgs {
     #[arg(long, env = "CAUDRA_RELAY_DNS_ZONE", default_value = DEFAULT_DNS_ZONE)]
     dns_zone: String,
     /// Addresses the TLS router listens on, and with --udp the UDP ports for client QUIC and
-    /// QUIC device tunnels.
+    /// QUIC device tunnels unless --udp-listen names others.
     #[arg(long, default_values = ["0.0.0.0:443", "[::]:443"])]
     listen: Vec<SocketAddr>,
     /// Whether to take client QUIC (HTTP/3) and QUIC device tunnels on UDP beside each TCP
     /// listener.
     #[arg(long, env = "CAUDRA_RELAY_UDP", default_value_t = true, action = ArgAction::Set)]
     udp: bool,
+    /// UDP addresses to take QUIC on in place of the --listen addresses. A UDP socket on a
+    /// wildcard address answers from the address the kernel picks, which QUIC clients drop
+    /// when it is not the one they wrote to, so a host with several public addresses gives
+    /// each address clients reach.
+    #[arg(long, env = "CAUDRA_RELAY_UDP_LISTEN", value_delimiter = ',')]
+    udp_listen: Vec<SocketAddr>,
     /// Address of the Prometheus `/metrics` and `/healthz` listener.
     #[arg(long, default_value = "127.0.0.1:9090")]
     metrics: SocketAddr,
@@ -559,6 +565,14 @@ impl RelayArgs {
         }
     }
 
+    fn udp_addresses(&self) -> &[SocketAddr] {
+        match (self.udp, self.udp_listen.is_empty()) {
+            (false, _) => &[],
+            (true, true) => &self.listen,
+            (true, false) => &self.udp_listen,
+        }
+    }
+
     fn limits(&self) -> Limits {
         Limits {
             registrations_per_ip_per_day: self.registrations_per_ip,
@@ -729,17 +743,12 @@ async fn run_relay(args: RelayArgs) -> Result<()> {
         .iter()
         .map(|&address| bind(address).wrap_err_with(|| format!("listening on {address}")))
         .collect::<Result<Vec<_>>>()?;
-    let sockets = match args.udp {
-        true => args
-            .listen
-            .iter()
-            .map(|&address| {
-                bind_udp(address).wrap_err_with(|| format!("listening on UDP {address}"))
-            })
-            .collect::<Result<Vec<_>>>()?,
-        false => Vec::new(),
-    };
-    info!(listen = ?args.listen, udp = args.udp, metrics = %args.metrics, "relay listening");
+    let udp_addresses = args.udp_addresses();
+    let sockets = udp_addresses
+        .iter()
+        .map(|&address| bind_udp(address).wrap_err_with(|| format!("listening on UDP {address}")))
+        .collect::<Result<Vec<_>>>()?;
+    info!(listen = ?args.listen, udp = ?udp_addresses, metrics = %args.metrics, "relay listening");
     relay.serve(listeners, sockets, shutdown).await;
     Ok(())
 }
@@ -936,6 +945,8 @@ fn shutdown_signal() -> Result<impl Future<Output = ()>> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
     use clap::CommandFactory;
     use test_case::test_case;
 
@@ -1015,6 +1026,11 @@ mod tests {
     const ONE: &str = "1";
     const APEX_HOST: &str = "caudra.net";
     const APEX_REDIRECT: &str = "https://caudra.ai/";
+    const WILDCARD_V4: &str = "0.0.0.0:443";
+    const WILDCARD_V6: &str = "[::]:443";
+    const FLOATING_V4: &str = "192.0.2.1:443";
+    const FLOATING_V6: &str = "[2001:db8::1]:443";
+    const UDP_LISTEN: &str = "192.0.2.1:443,[2001:db8::1]:443";
 
     #[test_case(&[], true ; "neither")]
     #[test_case(&["--apex-host", APEX_HOST, "--apex-redirect", APEX_REDIRECT], true ; "both")]
@@ -1078,6 +1094,18 @@ mod tests {
             (limits.client_networks_review_at, limits.check().is_ok()),
             (review_at, accepted)
         );
+    }
+
+    #[test_case(&[], &[WILDCARD_V4, WILDCARD_V6] ; "listen_addresses_by_default")]
+    #[test_case(&["--udp-listen", UDP_LISTEN], &[FLOATING_V4, FLOATING_V6] ; "named_addresses")]
+    #[test_case(&["--udp", "false", "--udp-listen", UDP_LISTEN], &[] ; "udp_off")]
+    fn udp_binds_the_named_addresses_or_else_the_listen_ones(flags: &[&str], expected: &[&str]) {
+        let cli = parse(RELAY_REQUIRED.into_iter().chain(flags.iter().copied())).unwrap();
+        let Command::Relay(args) = cli.command else {
+            panic!("expected the relay");
+        };
+        let expected: Vec<SocketAddr> = expected.iter().map(|a| a.parse().unwrap()).collect();
+        assert_eq!(args.udp_addresses(), expected);
     }
 
     #[test_case(&[] ; "bare")]
