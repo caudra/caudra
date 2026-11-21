@@ -25,5 +25,6 @@ COPY --from=builder /out/caudra-relay /usr/local/bin/caudra-relay
 
 USER 10001:10001
 EXPOSE 443
+EXPOSE 443/udp
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/caudra-relay"]

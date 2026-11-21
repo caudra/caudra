@@ -14,12 +14,13 @@ use std::{
     mem,
     net::IpAddr,
     sync::{
-        Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::warn;
 
 use crate::{
@@ -59,6 +60,40 @@ impl DeviceNetworks {
     }
 }
 
+/// The networks each device holds a place for, recorded or not, and how many reservations
+/// hold each.
+type Reserved = Arc<Mutex<HashMap<String, HashMap<String, usize>>>>;
+
+/// A client network's place in a device's cap, held until dropped, even once the network's
+/// record ages out of the window.
+pub(crate) struct NetworkReservation {
+    _held: Held,
+}
+
+struct Held {
+    reserved: Reserved,
+    device: String,
+    mac: String,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut reserved = locked(&self.reserved);
+        let Some(networks) = reserved.get_mut(&self.device) else {
+            return;
+        };
+        if let Some(holders) = networks.get_mut(&self.mac) {
+            *holders -= 1;
+            if *holders == 0 {
+                networks.remove(&self.mac);
+            }
+        }
+        if networks.is_empty() {
+            reserved.remove(&self.device);
+        }
+    }
+}
+
 /// What memory alone says of a client network.
 enum Known {
     /// Admitted, and its activity is fresh enough as stored.
@@ -77,6 +112,10 @@ pub(crate) struct NetworkCap {
     review_at: u32,
     cap: u32,
     devices: Mutex<HashMap<String, DeviceNetworks>>,
+    reserved: Reserved,
+    /// A lock per device deciding on a new network, so a decision counts the recorded and the
+    /// reserved networks at one moment, and no other decision for the device runs meanwhile.
+    deciding: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     /// Devices capped since the last sync told the authority.
     unreported: Mutex<Vec<CappedDevice>>,
     reviews: AtomicU64,
@@ -97,6 +136,8 @@ impl NetworkCap {
             review_at,
             cap,
             devices: Mutex::default(),
+            reserved: Reserved::default(),
+            deciding: Mutex::default(),
             unreported: Mutex::default(),
             reviews: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
@@ -155,13 +196,27 @@ impl NetworkCap {
             }
             Known::Unknown => {}
         }
+        let deciding = self.deciding(device);
+        let _deciding = deciding.lock().await;
+        let counted = match registry
+            .active_client_networks(device.to_owned(), now)
+            .await
+        {
+            Ok(counted) => counted,
+            Err(error) => {
+                self.failed(device, &error);
+                return false;
+            }
+        };
+        let reserved =
+            u32::try_from(self.reserved_besides(device, &mac, &counted)).unwrap_or(u32::MAX);
         let admission = registry
             .admit_client_network(
                 self.device_zone.clone(),
                 device.to_owned(),
                 mac.clone(),
                 self.review_at,
-                self.cap,
+                self.cap.saturating_sub(reserved),
                 now,
             )
             .await;
@@ -177,8 +232,8 @@ impl NetworkCap {
                 }
                 true
             }
-            Ok(NetworkAdmission::Capped { until, counted }) => {
-                self.refused(device, until, counted, now);
+            Ok(NetworkAdmission::Capped { counted, .. }) => {
+                self.full(device, counted, now);
                 false
             }
             Err(error) => {
@@ -186,6 +241,118 @@ impl NetworkCap {
                 false
             }
         }
+    }
+
+    /// Whether `device` would take a client from `ip` at `now`, as [`NetworkCap::admit`]
+    /// decides, without recording a new network: the reservation holds its place in the cap
+    /// instead, until dropped. A client QUIC flow holds one until its address proves with a
+    /// connection ID only the device's reply carried that it receives there, then records the
+    /// network with [`NetworkCap::admit`]. A flow that never proves it that way, as a migration
+    /// alone cannot, holds its place only while it lasts, so a spoofed address never fills a
+    /// device's cap for the day. The cached answer and the hold are taken under the device's
+    /// decision lock, so no other network takes the place between them.
+    pub async fn reserve(
+        &self,
+        registry: &Registry,
+        device: &str,
+        ip: IpAddr,
+        now: u64,
+    ) -> Option<NetworkReservation> {
+        let mac = self.mac(ip);
+        let deciding = self.deciding(device);
+        let _deciding = deciding.lock().await;
+        match self.known(device, &mac, now) {
+            Known::Admitted | Known::Stale => return Some(self.hold(device, mac)),
+            Known::Capped => {
+                self.refusals.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            Known::Unknown => {}
+        }
+        let counted = match registry
+            .active_client_networks(device.to_owned(), now)
+            .await
+        {
+            Ok(counted) => counted,
+            Err(error) => {
+                self.failed(device, &error);
+                return None;
+            }
+        };
+        let total = counted.len() + self.reserved_besides(device, &mac, &counted);
+        if !counted.iter().any(|(counted, _)| *counted == mac)
+            && u32::try_from(total).unwrap_or(u32::MAX) >= self.cap
+        {
+            self.full(device, counted, now);
+            return None;
+        }
+        Some(self.hold(device, mac))
+    }
+
+    /// Holds a place in `device`'s cap for the network `mac`.
+    fn hold(&self, device: &str, mac: String) -> NetworkReservation {
+        let mut reserved = locked(&self.reserved);
+        *reserved
+            .entry(device.to_owned())
+            .or_default()
+            .entry(mac.clone())
+            .or_default() += 1;
+        NetworkReservation {
+            _held: Held {
+                reserved: Arc::clone(&self.reserved),
+                device: device.to_owned(),
+                mac,
+            },
+        }
+    }
+
+    /// Whether `device` remembers the network around `ip` as admitted at `now`.
+    #[cfg(test)]
+    pub fn remembers(&self, device: &str, ip: IpAddr, now: u64) -> bool {
+        matches!(
+            self.known(device, &self.mac(ip), now),
+            Known::Admitted | Known::Stale
+        )
+    }
+
+    /// The lock of decisions on `device`'s new networks.
+    fn deciding(&self, device: &str) -> Arc<AsyncMutex<()>> {
+        let mut deciding = locked(&self.deciding);
+        if let Some(lock) = deciding.get(device).and_then(Weak::upgrade) {
+            return lock;
+        }
+        if deciding.len() >= MAX_DEVICES {
+            deciding.retain(|_, lock| lock.strong_count() > 0);
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        deciding.insert(device.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    /// Refuses a new network of `device`, which counts the recorded networks `counted` and
+    /// those reserved. Only the recorded ones cap the device until the oldest leaves the window.
+    fn full(&self, device: &str, counted: Vec<(String, u64)>, now: u64) {
+        if u32::try_from(counted.len()).unwrap_or(u32::MAX) < self.cap {
+            self.refusals.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let oldest = counted.iter().map(|(_, last_seen)| *last_seen).min();
+        let until = oldest.unwrap_or(now).saturating_add(DAY_SECS);
+        self.refused(device, until, counted, now);
+    }
+
+    /// How many networks other than `mac` and those `counted` hold a place in `device`'s cap
+    /// without having been recorded.
+    fn reserved_besides(&self, device: &str, mac: &str, counted: &[(String, u64)]) -> usize {
+        let reserved = locked(&self.reserved);
+        reserved.get(device).map_or(0, |networks| {
+            networks
+                .keys()
+                .filter(|reserved| {
+                    *reserved != mac && !counted.iter().any(|(counted, _)| counted == *reserved)
+                })
+                .count()
+        })
     }
 
     /// Keeps an admitted network in memory, making room among the devices when needed.
@@ -378,6 +545,96 @@ mod tests {
         assert_eq!(cap.refusals(), 2);
         assert_eq!(cap.take_unreported().len(), 1);
         assert!(cap.take_unreported().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reserved_network_holds_a_place_until_dropped_and_records_nothing() {
+        let directory = TempDir::new().unwrap();
+        let registry = open(&directory);
+        let cap = cap(CAP - 1);
+
+        let held = cap.reserve(&registry, DEVICE, v4(1), NOW).await.unwrap();
+        let shared = cap.reserve(&registry, DEVICE, v4(1), NOW).await.unwrap();
+        assert!(cap.reserve(&registry, DEVICE, v4(2), NOW).await.is_none());
+        assert!(!cap.admit(&registry, DEVICE, v4(2), NOW).await);
+        assert!(
+            cap.reserve(&registry, OTHER_DEVICE, v4(2), NOW)
+                .await
+                .is_some()
+        );
+        drop((held, shared));
+
+        assert!(
+            registry
+                .active_client_networks(DEVICE.into(), NOW)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(cap.take_unreported().is_empty());
+        assert!(cap.reserve(&registry, DEVICE, v4(2), NOW).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_reservation_and_an_admission_racing_for_the_last_place_get_one_between_them() {
+        let directory = TempDir::new().unwrap();
+        let registry = open(&directory);
+        let cap = cap(CAP);
+        assert!(cap.admit(&registry, DEVICE, v4(1), NOW).await);
+
+        let (admitted, reserved) = tokio::join!(
+            cap.admit(&registry, DEVICE, v4(2), NOW),
+            cap.reserve(&registry, DEVICE, v4(3), NOW),
+        );
+
+        assert!(admitted ^ reserved.is_some());
+        assert!(cap.reserve(&registry, DEVICE, v4(4), NOW).await.is_none());
+    }
+
+    #[test_case(true ; "remembered")]
+    #[test_case(false ; "recorded_by_another_relay")]
+    #[tokio::test]
+    async fn a_live_reservation_keeps_its_place_once_its_network_s_record_ages_out(
+        remembered: bool,
+    ) {
+        let directory = TempDir::new().unwrap();
+        let registry = open(&directory);
+        let secret = Secret::random().unwrap();
+        let cap = with_secret(secret.clone(), CAP - 1, CAP - 1);
+        let recorder = match remembered {
+            true => &cap,
+            false => &with_secret(secret, CAP - 1, CAP - 1),
+        };
+        assert!(recorder.admit(&registry, DEVICE, v4(1), NOW).await);
+        let held = cap.reserve(&registry, DEVICE, v4(1), NOW).await.unwrap();
+        let aged_out = NOW + DAY_SECS + HOUR_SECS;
+
+        assert!(
+            cap.reserve(&registry, DEVICE, v4(2), aged_out)
+                .await
+                .is_none()
+        );
+        drop(held);
+        assert!(
+            cap.reserve(&registry, DEVICE, v4(2), aged_out)
+                .await
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reserved_network_is_recorded_once_admitted() {
+        let directory = TempDir::new().unwrap();
+        let registry = open(&directory);
+        let cap = cap(CAP - 1);
+
+        let held = cap.reserve(&registry, DEVICE, v4(1), NOW).await.unwrap();
+        assert!(cap.admit(&registry, DEVICE, v4(1), NOW).await);
+        drop(held);
+
+        assert!(cap.reserve(&registry, DEVICE, v4(1), NOW).await.is_some());
+        assert!(cap.reserve(&registry, DEVICE, v4(2), NOW).await.is_none());
+        assert_eq!(cap.take_unreported().len(), 1);
     }
 
     #[tokio::test]

@@ -18,6 +18,7 @@ caudra-connect = { workspace = true }
 caudra-diff = { workspace = true }
 caudra-docs = { workspace = true }
 caudra-files = { workspace = true }
+caudra-h3 = { workspace = true }
 caudra-integrations = { workspace = true }
 caudra-link = { workspace = true }
 caudra-providers = { workspace = true }
@@ -34,6 +35,8 @@ flume = { workspace = true }
 futures-lite = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 getrandom = { workspace = true }
+h3 = { workspace = true, features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+h3-quinn = { workspace = true }
 hmac = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
@@ -46,6 +49,7 @@ memchr = { workspace = true }
 piper = { workspace = true }
 portable-pty = { workspace = true }
 qrcode = { workspace = true }
+quinn = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true }
 ring = { workspace = true }
@@ -81,6 +85,7 @@ flate2 = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+caudra-mobile-transport = { workspace = true }
 caudra-relay = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }

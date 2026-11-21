@@ -15,9 +15,9 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Barrier, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
-    task::{Context, Poll, Waker},
+    task::{Context, Poll, Waker, ready},
     thread,
     time::{Duration, Instant},
 };
@@ -42,7 +42,7 @@ use crate::{
         MoveOutcome, MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind, StatusActivity,
         StatusShell, StatusSubagent, read_json, write_json,
     },
-    handshake::HANDSHAKE_DEADLINE,
+    handshake::{CLOSE_DEADLINE, HANDSHAKE_DEADLINE},
     identity::{Encoded, Locator, random_id},
     invitation::Invitations,
     testing::{awaiting_close_advisory, on_awaiting_close_advisory},
@@ -73,6 +73,8 @@ const GROUP_WRITABLE_MODE: u32 = 0o775;
 const STATE_PARENT: &str = "/home/user/.local/state";
 const PRE_PID_WIRE_VERSION: u16 = 2;
 const PRE_CHANGED_WIRE_VERSION: u16 = 3;
+/// The yamux frame header that ends a session normally: GoAway, code 0.
+const NORMAL_GO_AWAY: &[u8] = &[0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const PRE_MAIL_WIRE_VERSION: u16 = 4;
 const PRE_LOCAL_CONTROL_WIRE_VERSION: u16 = 5;
 const UNKNOWN_CHANNEL_KIND: &str = "unknown-kind";
@@ -96,6 +98,10 @@ const IDLE_STATE: &str = "idle";
 const BEFORE_THE_CLOSE_DEADLINE: Duration = HANDSHAKE_DEADLINE.checked_div(2).unwrap();
 const ENDED_UNADVISED: &str = "an unadvised end must wait for the close advisory";
 const NEVER_WOKEN: &str = "a read awaiting a close advisory outlived its link";
+const ENDED_BEFORE_THE_CLOSE_DEADLINE: &str = "a link ended before its transport closed";
+const OUTLIVED_THE_CLOSE_DEADLINE: &str = "a link outlived its close deadline";
+const NO_CLOSE_DEADLINE: &str = "a closing link set no close deadline";
+const PARKED_AFTER_THE_CLOSE: &str = "a parked channel slept through its link's close";
 
 #[derive(Deserialize)]
 struct LegacyHubPin {
@@ -1830,6 +1836,238 @@ async fn fin_and_reset_without_advisory_are_failures(transport: TransportCase) {
     })
     .await
     .unwrap();
+}
+
+/// A link closed on its own side tells its peer it ended normally, and
+/// ends its transport cleanly rather than dropping it, which a transport
+/// over QUIC would otherwise reset with what it holds.
+#[test_case(TransportCase::Memory; "memory")]
+#[cfg_attr(unix, test_case(TransportCase::Unix; "unix"))]
+#[test_case(TransportCase::WebSocket; "websocket")]
+#[tokio::test]
+async fn a_link_closed_here_tells_its_peer_and_ends_its_transport_cleanly(
+    transport: TransportCase,
+) {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        let (node, mut hub) = fixture.pair(&transport).await.unwrap();
+        let node_options = options(&node.local);
+        let (link, driver) = Link::start(node, node_options).unwrap();
+
+        link.close(CloseCode::Normal);
+        let ended = driver.await;
+
+        assert!(matches!(ended, Err(LinkError::Closed(CloseCode::Normal))));
+        let heard: Vec<Result<Bytes>> = hub.records.by_ref().collect().await;
+        let [.., Ok(last), Err(end)] = &heard[..] else {
+            panic!("{heard:?}");
+        };
+        assert_eq!(&last[..], NORMAL_GO_AWAY);
+        assert!(
+            matches!(end, LinkError::Closed(CloseCode::LinkLost)),
+            "{end:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// What became of a link's frames: whether they closed, and whether a read
+/// of them failed.
+#[derive(Default)]
+struct FramesWatch {
+    closed: AtomicBool,
+    failed: AtomicBool,
+}
+
+struct WatchedFrames {
+    inner: Frames,
+    watch: Arc<FramesWatch>,
+}
+
+impl WatchedFrames {
+    fn boxed(inner: Frames, watch: &Arc<FramesWatch>) -> Frames {
+        Box::new(Self {
+            inner,
+            watch: Arc::clone(watch),
+        })
+    }
+}
+
+impl Stream for WatchedFrames {
+    type Item = Result<Bytes>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let next = ready!(Pin::new(&mut self.inner).poll_next(cx));
+        if matches!(next, Some(Err(_))) {
+            self.watch.failed.store(true, Ordering::SeqCst);
+        }
+        Poll::Ready(next)
+    }
+}
+
+impl Sink<Bytes> for WatchedFrames {
+    type Error = LinkError;
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Pin::new(&mut self.inner).poll_ready(cx)
+    }
+    fn start_send(mut self: Pin<&mut Self>, record: Bytes) -> Result<()> {
+        Pin::new(&mut self.inner).start_send(record)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        ready!(Pin::new(&mut self.inner).poll_close(cx))?;
+        self.watch.closed.store(true, Ordering::SeqCst);
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// A running link whose control writer waits idle when it is closed here
+/// still takes the close as its own: it closes its transport, and its peer
+/// sees the link end without a failed read.
+#[test_case(TransportCase::Memory; "memory")]
+#[cfg_attr(unix, test_case(TransportCase::Unix; "unix"))]
+#[test_case(TransportCase::WebSocket; "websocket")]
+#[tokio::test]
+async fn a_running_link_closed_here_closes_its_transport(transport: TransportCase) {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        let (node, hub) = transport.pair().await.unwrap();
+        let (node_watch, hub_watch) = (Arc::default(), Arc::default());
+        let (node, hub) = fixture
+            .pair_frames((
+                WatchedFrames::boxed(node, &node_watch),
+                WatchedFrames::boxed(hub, &hub_watch),
+            ))
+            .await
+            .unwrap();
+        let mut running = running(node, hub).await;
+
+        running.node.close(CloseCode::Normal);
+        let ended = (&mut running.node_driver).await.unwrap();
+        let _ = (&mut running.hub_driver).await;
+
+        assert!(matches!(ended, Err(LinkError::Closed(CloseCode::Normal))));
+        assert!(node_watch.closed.load(Ordering::SeqCst));
+        assert!(!hub_watch.failed.load(Ordering::SeqCst));
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Clone, Copy)]
+enum Parked {
+    Reading,
+    Writing,
+}
+
+/// A channel parked on a read, or on a write its peer never reads, wakes
+/// with the close code once its link is closed here, though the link's
+/// graceful close leaves its stream asleep.
+#[test_case(Parked::Reading; "reading")]
+#[test_case(Parked::Writing; "writing")]
+#[tokio::test]
+async fn a_parked_channel_wakes_when_its_link_is_closed_here(parked: Parked) {
+    let fixture = Fixture::new();
+    let (node, hub) = fixture.pair(&TransportCase::Memory).await.unwrap();
+    let running = running(node, hub).await;
+    let (mut channel, _unread) = channel_pair(&running.node, &running.hub).await;
+    let written = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&written);
+    let waiting = tokio::spawn(async move {
+        match parked {
+            Parked::Reading => channel.read(&mut [0; 1]).await,
+            Parked::Writing => write_until_it_fails(&mut channel, &counted).await,
+        }
+    });
+    let mut seen = None;
+    while seen != Some(written.load(Ordering::SeqCst)) {
+        seen = Some(written.load(Ordering::SeqCst));
+        let message = Message::PolicyAck {
+            revision: Counter(5),
+        };
+        running.node.control().send(message.clone()).unwrap();
+        assert_eq!(running.hub.control().recv().await.unwrap(), message);
+    }
+    assert!(!waiting.is_finished());
+
+    running.node.close(CloseCode::Revoked);
+    let woken = within(BEFORE_THE_CLOSE_DEADLINE, PARKED_AFTER_THE_CLOSE, waiting).await;
+
+    assert_eq!(close_code(woken.unwrap()), Some(CloseCode::Revoked));
+}
+
+/// Writes to `channel` until a write fails, counting what it wrote in
+/// `written`.
+async fn write_until_it_fails(channel: &mut Channel, written: &AtomicUsize) -> io::Result<usize> {
+    let block = vec![0; MAX_PLAINTEXT];
+    loop {
+        channel.write_all(&block).await?;
+        written.fetch_add(block.len(), Ordering::SeqCst);
+    }
+}
+
+/// Frames whose close never finishes, as a peer that stopped reading
+/// leaves them.
+struct UnclosableFrames(Frames);
+
+impl Stream for UnclosableFrames {
+    type Item = Result<Bytes>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.0).poll_next(cx)
+    }
+}
+
+impl Sink<Bytes> for UnclosableFrames {
+    type Error = LinkError;
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Pin::new(&mut self.0).poll_ready(cx)
+    }
+    fn start_send(mut self: Pin<&mut Self>, record: Bytes) -> Result<()> {
+        Pin::new(&mut self.0).start_send(record)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+        Poll::Pending
+    }
+}
+
+/// A link closed here whose transport never finishes closing still ends,
+/// once the close deadline passes.
+#[tokio::test]
+async fn a_link_whose_transport_never_closes_ends_at_the_close_deadline() {
+    let fixture = Fixture::new();
+    let (node, hub) = memory_pair();
+    let (node, _hub) = fixture
+        .pair_frames((Box::new(UnclosableFrames(node)), hub))
+        .await
+        .unwrap();
+    let node_options = options(&node.local);
+    let clock = ManualClock::new();
+    let (link, driver) =
+        Link::start_with_clock(node, node_options, Box::new(clock.clone())).unwrap();
+    let mut driver = Box::pin(driver);
+
+    link.close(CloseCode::Normal);
+    let waited = select(
+        Box::pin(clock.wait_for_timer(CLOSE_DEADLINE)),
+        driver.as_mut(),
+    );
+    if let Either::Right(_) = within(BEFORE_THE_CLOSE_DEADLINE, NO_CLOSE_DEADLINE, waited).await {
+        panic!("{ENDED_BEFORE_THE_CLOSE_DEADLINE}");
+    }
+    clock.advance(CLOSE_DEADLINE);
+    let ended = within(
+        BEFORE_THE_CLOSE_DEADLINE,
+        OUTLIVED_THE_CLOSE_DEADLINE,
+        driver,
+    )
+    .await;
+
+    assert!(matches!(ended, Err(LinkError::Closed(CloseCode::Normal))));
 }
 
 /// Why `read` failed, as the link error it carries.

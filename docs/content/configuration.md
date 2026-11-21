@@ -973,6 +973,7 @@ services = ["workbench", "terminal"]
 |-------|------|---------|-------------|
 | `enabled` | bool | `false` | Keeps a tunnel from `caudra serve` to the relay open, so browsers and linked nodes reach the server from anywhere. `caudra connect` turns it on and `caudra connect disable` off |
 | `device_zone` | string | `d.caudra.net` | The DNS zone for a self-hosted relay's device names. Ignored when relay is unset, since hosted locations always use d.caudra.net |
+| `http3` | bool | `true` | Serves browsers over HTTP/3 when the relay accepts QUIC, and tells them so with an Alt-Svc header. Off keeps every browser on HTTP/2 and HTTP/1.1 |
 | `location` | string | `auto` | The hosted relay location. Auto measures latency from this server at registration and keeps the fastest location. Changing location gives the device a new address |
 | `relay` | string | unset | A self-hosted relay URL. Leave unset to use the hosted locations. When set, location must be auto or unset. The relay sees host names, addresses, timing, and volume, never content |
 

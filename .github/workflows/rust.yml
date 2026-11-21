@@ -247,6 +247,7 @@ jobs:
       - run: cargo machete
       - run: make hakari
       - run: make features-lint
+      - run: make standalone-check
 
   workcell-native:
     name: Workcell native features
@@ -290,12 +291,17 @@ jobs:
       - uses: ./.github/actions/js-guest
       - uses: ./.github/actions/web-ui
       - run: make check build workcell-build ARGS=--locked
-      - name: Keep the debug binary for the browser specs
-        run: strip -o "$RUNNER_TEMP/caudra" target/debug/caudra
+      - name: Keep the debug binaries for the browser specs
+        run: |
+          cargo build --locked -p caudra-relay --example e2e-relay
+          strip -o "$RUNNER_TEMP/caudra" target/debug/caudra
+          strip -o "$RUNNER_TEMP/e2e-relay" target/debug/examples/e2e-relay
       - uses: actions/upload-artifact@v7
         with:
           name: caudra-debug-linux-x64
-          path: ${{ runner.temp }}/caudra
+          path: |
+            ${{ runner.temp }}/caudra
+            ${{ runner.temp }}/e2e-relay
           if-no-files-found: error
           retention-days: 3
       - name: Check every non-test target with test hooks compiled out
@@ -330,7 +336,7 @@ jobs:
         with:
           name: caudra-debug-linux-x64
           path: ${{ runner.temp }}/bin
-      - run: chmod +x "$RUNNER_TEMP/bin/caudra"
+      - run: chmod +x "$RUNNER_TEMP/bin/caudra" "$RUNNER_TEMP/bin/e2e-relay"
       - run: bun install --frozen-lockfile
         working-directory: caudra-serve/web
       - id: playwright

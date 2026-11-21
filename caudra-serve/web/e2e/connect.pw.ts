@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { APPEAL, CAP_NOTICE, CONTACT_LABEL, FLOODED_LOG, FOREIGN_CERTIFICATE, KNOWN_NETWORKS, MORE_FOREIGN, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_URL, type ConnectStatus } from "../client/src/connect/api"
+import { APPEAL, CAP_NOTICE, CONTACT_LABEL, FLOODED_LOG, FOREIGN_CERTIFICATE, KNOWN_NETWORKS, MORE_FOREIGN, MOVED_REFUSAL, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_URL, type ConnectStatus } from "../client/src/connect/api"
 import { openSettings } from "./settings"
 
 const exec = promisify(execFile)
@@ -14,7 +14,7 @@ const DIRECT_QR = { size: 21, path: "M1 1h5v1h-5z" }
 const DIRECT = { interface: "eth0", address: "192.0.2.7:4610" }
 const CONNECT = { interface: "caudra connect", address: `${HOST}:443` }
 const WAITING = "caudra connect waits for its certificate. The other links work now."
-const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, relay: null, location: null, location_auto: true, host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null, transparency: { checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 } }
+const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, relay: null, location: null, location_auto: true, host: null, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null, tunnel_transport: null, http3: null, transparency: { checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 } }
 const CONTACT = "abuse@caudra.ai"
 const SUSPENSION_MESSAGE = "This device was reported for phishing."
 const BANNED = "This client network is banned from registering devices. Contact abuse@caudra.ai to appeal. Registration will retry later."
@@ -64,7 +64,7 @@ test("a suspension discovered by enable is not a location move", async ({ page }
   await page.route("**/api/connect", async (route) => {
     if (route.request().method() === "POST") {
       status = { ...OFF, host: HOST, suspended: { reason: "phishing", reason_label: "phishing", contact: CONTACT, message: SUSPENSION_MESSAGE, time: Date.now() } }
-      await route.fulfill({ status: 409, body: SUSPENSION_MESSAGE })
+      await route.fulfill({ status: 409, json: { error: SUSPENSION_MESSAGE, reason: "suspended" } })
       return
     }
     await route.fulfill({ json: status })
@@ -280,7 +280,7 @@ test("a stale confirmation refreshes the device and asks again", async ({ page }
       changes.push(route.request().postDataJSON())
       if (changes.length === 1) {
         status = { ...status, host: changedHost, device_id: "changed" }
-        await route.fulfill({ status: 409, body: "The connect device changed since confirmation." })
+        await route.fulfill({ status: 409, json: { error: "The connect device changed since confirmation.", reason: MOVED_REFUSAL } })
         return
       }
       status = { ...status, state: "online", move_required: false, device_location: "eu" }

@@ -1,28 +1,35 @@
 //! The tunnel to the relay: dialled again with backoff whenever it ends,
 //! and each stream it carries served through TLS by the server's router.
 
-use std::net::SocketAddr;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use caudra_connect::client::tunnel_request;
+use caudra_connect::quic_tunnel::{TunnelSide, transport_config};
 use caudra_connect::wire::{
-    HANDSHAKE_DEADLINE, MAX_STREAMS, RefuseCode, StreamOpen, websocket_config,
+    HANDSHAKE_DEADLINE, MAX_STREAMS, QUIC_ALPN, RefuseCode, StreamOpen, websocket_config,
 };
 use caudra_connect::{ConnectError, DeviceKey, Tunnel, TunnelStream};
 use caudra_proxy::ProxyRoute;
+use futures_util::FutureExt;
+use futures_util::future::{Fuse, FusedFuture};
 use http::Uri;
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use hyper_util::rt::TokioIo;
+use quinn::crypto::rustls::QuicClientConfig;
+use quinn::{ClientConfig as QuinnClientConfig, Endpoint};
 use reqwest::{Client, ClientBuilder, NoProxy, Proxy};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, lookup_host};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time;
+use tokio::time::{self, Instant};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_tungstenite::client_async_with_config;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
@@ -30,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use super::certificate::Certificates;
+use super::quic::{QuicIngress, TunnelTransport};
 use super::{
     Backoff, Connect, ConnectFailure, ConnectState, RelayNetwork, Session, TUNNEL_RETRY_FIRST,
     TUNNEL_RETRY_LAST, provider, stopped,
@@ -55,6 +63,12 @@ const UNSUPPORTED_PROXY: &str =
 const PROXY_REFUSED: &str = "the HTTP proxy refused the connect tunnel";
 const PROXY_HEADER_LIMIT: usize = 8192;
 const WRONG_READY_HOST: &str = "the tunnel host differs from the registered device host";
+const NO_QUIC_CIPHER_SUITE: &str = "the relay TLS config has no QUIC cipher suite";
+/// How long a QUIC tunnel may take to reach the relay before the WebSocket
+/// one is dialled instead, as when UDP is blocked.
+const QUIC_FALLBACK: Duration = Duration::from_secs(3);
+const QUIC_RETRY_FIRST: Duration = Duration::from_secs(30);
+const QUIC_RETRY_LAST: Duration = Duration::from_secs(10 * 60);
 
 /// Keeps the tunnel open until `stop`: online while it lasts, dialled again
 /// from half a second up to half a minute apart. The connect address stays
@@ -82,36 +96,95 @@ pub(super) async fn run(
         }
     };
     let slots = Arc::new(Semaphore::new(MAX_STREAMS));
+    let http3 = connect.config.as_ref().is_some_and(|config| config.http3);
+    let mut ingress = QuicIngress::new(
+        http3,
+        Arc::clone(&connect.certificates),
+        serving.router.clone(),
+        stop.clone(),
+        Arc::clone(&slots),
+    );
+    let router = ingress.router();
+    let dialer = Dialer {
+        relay: &session.device.relay,
+        network: &connect.network,
+        key: &session.key,
+        tls,
+        expected_host: &session.device.host,
+    };
+    let mut quic = quic_allowed(
+        dialer.relay,
+        dialer.network,
+        &caudra_config::proxy_route(dialer.relay),
+    )
+    .then(|| {
+        QuicRetry::new(
+            connect
+                .network
+                .quic_retry_first()
+                .unwrap_or(QUIC_RETRY_FIRST),
+        )
+    });
     let mut retry = Backoff::new(TUNNEL_RETRY_FIRST, TUNNEL_RETRY_LAST);
+    let mut upgraded = None;
     loop {
-        let dialled = tokio::select! {
-            () = stop.cancelled() => return Ok(()),
-            dialled = dial(
-                &session.device.relay,
-                connect.network.relay_address,
-                &session.key,
-                Arc::clone(&tls),
-                &session.device.host,
-            ) => dialled,
+        let dialled = match upgraded.take() {
+            Some(tunnel) => Ok(tunnel),
+            None => tokio::select! {
+                () = stop.cancelled() => return Ok(()),
+                dialled = dialer.dial(quic.as_mut()) => dialled,
+            },
         };
-        match dialled {
+        let failure = match dialled {
             Ok(mut tunnel) => {
                 retry.reset();
-                tracing::info!(host = %tunnel.ready().host, "connect tunnel online");
-                connect.status.send_modify(|status| status.tunnel_online());
-                if let Some(links) = &connect.links
-                    && let Err(error) = links.set_connect_address(session.link_address())
+                let online_since = Instant::now();
+                let transport = TunnelTransport::of(&tunnel);
+                let http3 = ingress.attach(&mut tunnel);
+                tracing::info!(host = %tunnel.ready().host, ?transport, ?http3, "connect tunnel online");
+                connect.came_online(session, transport, http3);
+                let mut upgrade = pin!(Fuse::terminated());
+                if transport == TunnelTransport::WebSocket
+                    && let Some(quic) = &quic
                 {
-                    tracing::warn!(%error, "the link address list has no connect address");
+                    upgrade.set(dialer.upgrade(quic.due_at()).fuse());
                 }
                 let ended = loop {
                     let accepted = tokio::select! {
-                        () = stop.cancelled() => return Ok(()),
+                        () = stop.cancelled() => {
+                            ingress.drain().await;
+                            return Ok(());
+                        }
                         accepted = tunnel.accept() => accepted,
+                        dialled = &mut upgrade => match upgraded_or_retry(dialled, quic.as_mut()) {
+                            Some(ended) => break ended,
+                            None => {
+                                if let Some(quic) = &quic {
+                                    upgrade.set(dialer.upgrade(quic.due_at()).fuse());
+                                }
+                                continue;
+                            }
+                        },
                     };
                     let (open, stream) = match accepted {
                         Ok(accepted) => accepted,
-                        Err(error) => break error,
+                        Err(error) => {
+                            let dialling = !upgrade.is_terminated()
+                                && quic.as_ref().is_some_and(QuicRetry::due);
+                            if !dialling {
+                                break Ended::Failed(error);
+                            }
+                            tracing::debug!(%error, "the WebSocket tunnel ended while QUIC dials");
+                            let dialled = tokio::select! {
+                                () = stop.cancelled() => {
+                                    ingress.drain().await;
+                                    return Ok(());
+                                }
+                                dialled = &mut upgrade => dialled,
+                            };
+                            break upgraded_or_retry(dialled, quic.as_mut())
+                                .unwrap_or(Ended::Failed(error));
+                        }
                     };
                     let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
                         tracing::debug!(client = %open.client_addr, "dropped a tunnel stream past the limit");
@@ -121,31 +194,45 @@ pub(super) async fn run(
                         open,
                         stream,
                         acceptor.clone(),
-                        serving.router.clone(),
+                        router.clone(),
                         stop.clone(),
                         slot,
                     ));
                 };
-                connect.failed(&ended.into());
+                ingress.detach();
+                match ended {
+                    Ended::Upgraded(tunnel) => {
+                        tracing::info!("connect tunnel moves to QUIC");
+                        upgraded = Some(tunnel);
+                        continue;
+                    }
+                    Ended::Failed(error) => {
+                        if transport == TunnelTransport::Quic
+                            && let Some(quic) = &mut quic
+                        {
+                            quic.ended(online_since.elapsed());
+                        }
+                        error
+                    }
+                }
             }
-            Err(error @ ConnectError::Suspended { .. }) => return Err(error.into()),
-            Err(
-                error @ ConnectError::Refused {
-                    code: RefuseCode::Revoked | RefuseCode::UnknownDevice,
-                    ..
-                },
-            ) => {
+            Err(error) => error,
+        };
+        match failure {
+            error @ ConnectError::Suspended { .. } => return Err(error.into()),
+            error @ ConnectError::Refused {
+                code: RefuseCode::Revoked | RefuseCode::UnknownDevice,
+                ..
+            } => {
                 tokio::select! {
                     () = stop.cancelled() => return Ok(()),
                     result = connect.poll_device(session) => result?,
                 }
                 connect.failed(&error.into());
             }
-            Err(error) => connect.failed(&error.into()),
+            error => connect.failed(&error.into()),
         }
-        connect
-            .status
-            .send_modify(|status| status.state = ConnectState::Connecting);
+        connect.publish_running(|status| status.state = ConnectState::Connecting);
         if stopped(retry.next(), stop).await {
             return Ok(());
         }
@@ -196,6 +283,212 @@ fn acceptor(certificates: Arc<Certificates>) -> Result<TlsAcceptor, ConnectFailu
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
+/// Dials one session's tunnel: over QUIC when it may, else over a WebSocket.
+struct Dialer<'a> {
+    relay: &'a Url,
+    network: &'a RelayNetwork,
+    key: &'a DeviceKey,
+    tls: Arc<ClientConfig>,
+    expected_host: &'a str,
+}
+
+/// How a tunnel stopped carrying the server.
+enum Ended {
+    /// A QUIC tunnel replaced the WebSocket one.
+    Upgraded(Tunnel),
+    Failed(ConnectError),
+}
+
+/// What a WebSocket tunnel ends in once its upgrade dialled: the QUIC
+/// tunnel, or the relay's refusal of the device, which a WebSocket meets
+/// too. Any other failure leaves the WebSocket carrying the server, and
+/// `None`, with QUIC tried again later.
+fn upgraded_or_retry(
+    dialled: Result<Tunnel, ConnectError>,
+    quic: Option<&mut QuicRetry>,
+) -> Option<Ended> {
+    match dialled {
+        Ok(tunnel) => Some(Ended::Upgraded(tunnel)),
+        Err(error @ (ConnectError::Suspended { .. } | ConnectError::Refused { .. })) => {
+            Some(Ended::Failed(error))
+        }
+        Err(error) => {
+            tracing::debug!(%error, "the connect tunnel stays on its WebSocket");
+            if let Some(quic) = quic {
+                quic.failed();
+            }
+            None
+        }
+    }
+}
+
+/// Whether the tunnel may run over QUIC: not when `route` sends the relay
+/// through an HTTP proxy, which carries only TCP, nor when a test forces
+/// the WebSocket.
+fn quic_allowed(relay: &Url, network: &RelayNetwork, route: &ProxyRoute) -> bool {
+    !network.forces_websocket() && matches!(tunnel_proxy(relay, route), Ok(None))
+}
+
+impl Dialer<'_> {
+    /// The QUIC tunnel when `quic` says it is due and it comes up within
+    /// [`QUIC_FALLBACK`], else the WebSocket one. A relay that refuses the
+    /// device over QUIC would refuse it over a WebSocket too.
+    async fn dial(&self, quic: Option<&mut QuicRetry>) -> Result<Tunnel, ConnectError> {
+        if let Some(quic) = quic
+            && quic.due()
+        {
+            match self.dial_quic().await {
+                Ok(tunnel) => return Ok(tunnel),
+                Err(error @ (ConnectError::Suspended { .. } | ConnectError::Refused { .. })) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "the QUIC tunnel did not come up, dialling a WebSocket");
+                    quic.failed();
+                }
+            }
+        }
+        dial(
+            self.relay,
+            self.network.relay_address,
+            self.key,
+            Arc::clone(&self.tls),
+            self.expected_host,
+        )
+        .await
+    }
+
+    /// The QUIC tunnel that replaces a WebSocket one, dialled at `at`.
+    async fn upgrade(&self, at: Instant) -> Result<Tunnel, ConnectError> {
+        time::sleep_until(at).await;
+        self.dial_quic().await
+    }
+
+    /// Opens the tunnel over QUIC to the relay's UDP port, the relay URL's,
+    /// or where the network sends it in place of its host, trying each
+    /// address the host resolves to with an equal share of what is left of
+    /// [`QUIC_FALLBACK`], handshake included.
+    async fn dial_quic(&self) -> Result<Tunnel, ConnectError> {
+        let deadline = Instant::now() + QUIC_FALLBACK;
+        let name = server_name(self.relay)?;
+        let port = self
+            .relay
+            .port_or_known_default()
+            .ok_or(ConnectError::RelayUrl(NO_PORT))?;
+        let mut crypto = ClientConfig::clone(&self.tls);
+        crypto.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+        let crypto = QuicClientConfig::try_from(crypto)
+            .map_err(|_| ConnectError::Protocol(NO_QUIC_CIPHER_SUITE))?;
+        let mut config = QuinnClientConfig::new(Arc::new(crypto));
+        config.transport_config(Arc::new(transport_config(TunnelSide::Device)));
+        let addresses: Vec<SocketAddr> = match self
+            .network
+            .relay_udp_address
+            .or(self.network.relay_address)
+        {
+            Some(address) => vec![address],
+            None => time::timeout_at(deadline, lookup_host((name.as_str(), port)))
+                .await
+                .map_err(|_| ConnectError::Timeout)??
+                .collect(),
+        };
+        let mut failure = ConnectError::RelayUrl(NO_HOST);
+        for (tried, &address) in addresses.iter().enumerate() {
+            let left = u32::try_from(addresses.len() - tried).unwrap_or(u32::MAX);
+            let share = deadline.saturating_duration_since(Instant::now()) / left;
+            let dialled = time::timeout(share, self.dial_quic_at(config.clone(), address, &name))
+                .await
+                .unwrap_or(Err(ConnectError::Timeout));
+            match dialled {
+                Ok(tunnel) => return Ok(tunnel),
+                Err(error @ (ConnectError::Suspended { .. } | ConnectError::Refused { .. })) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    tracing::debug!(%error, %address, "the relay did not take QUIC at this address");
+                    failure = error;
+                }
+            }
+        }
+        Err(failure)
+    }
+
+    async fn dial_quic_at(
+        &self,
+        config: QuinnClientConfig,
+        address: SocketAddr,
+        name: &str,
+    ) -> Result<Tunnel, ConnectError> {
+        let host = self
+            .relay
+            .host_str()
+            .ok_or(ConnectError::RelayUrl(NO_HOST))?;
+        let local = match address {
+            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        };
+        let connection = Endpoint::client(local)?
+            .connect_with(config, address, name)
+            .map_err(io::Error::other)?
+            .await?;
+        let tunnel = Tunnel::handshake_quic(connection, self.key, host).await?;
+        if tunnel.ready().host != self.expected_host {
+            return Err(ConnectError::RelayUrl(WRONG_READY_HOST));
+        }
+        Ok(tunnel)
+    }
+}
+
+/// When to try QUIC again: from `first` up to ten minutes apart, while the
+/// WebSocket tunnel carries the server, after QUIC failed to come up or
+/// went down within `first`.
+struct QuicRetry {
+    backoff: Backoff,
+    healthy_after: Duration,
+    due: Instant,
+}
+
+impl QuicRetry {
+    fn new(first: Duration) -> Self {
+        Self {
+            backoff: Backoff::new(first, QUIC_RETRY_LAST),
+            healthy_after: first,
+            due: Instant::now(),
+        }
+    }
+
+    fn due(&self) -> bool {
+        Instant::now() >= self.due
+    }
+
+    fn due_at(&self) -> Instant {
+        self.due
+    }
+
+    fn failed(&mut self) {
+        self.due = Instant::now() + self.backoff.next();
+    }
+
+    /// A QUIC tunnel that ended after `lasted`: one that stayed up a while
+    /// worked, and QUIC is due again at once, else it failed.
+    fn ended(&mut self, lasted: Duration) {
+        if lasted < self.healthy_after {
+            self.failed();
+            return;
+        }
+        self.backoff.reset();
+        self.due = Instant::now();
+    }
+}
+
+fn server_name(relay: &Url) -> Result<String, ConnectError> {
+    Ok(match relay.host().ok_or(ConnectError::RelayUrl(NO_HOST))? {
+        Host::Domain(name) => name.to_owned(),
+        Host::Ipv4(ip) => ip.to_string(),
+        Host::Ipv6(ip) => ip.to_string(),
+    })
+}
+
 /// Opens the tunnel to `relay`, at `address` in place of its host's when
 /// given, and authenticates as `key`.
 async fn dial(
@@ -225,11 +518,7 @@ async fn dial_with_route(
     route: &ProxyRoute,
 ) -> Result<Tunnel, ConnectError> {
     let host = relay.host_str().ok_or(ConnectError::RelayUrl(NO_HOST))?;
-    let name = match relay.host().ok_or(ConnectError::RelayUrl(NO_HOST))? {
-        Host::Domain(name) => name.to_owned(),
-        Host::Ipv4(ip) => ip.to_string(),
-        Host::Ipv6(ip) => ip.to_string(),
-    };
+    let name = server_name(relay)?;
     let port = relay
         .port_or_known_default()
         .ok_or(ConnectError::RelayUrl(NO_PORT))?;
@@ -432,6 +721,7 @@ mod tests {
     use std::sync::Arc;
 
     use caudra_connect::label::Label;
+    use caudra_connect::wire::RefuseCode;
     use caudra_connect::{ConnectError, DeviceKey, RelayClient};
     use caudra_proxy::ProxyEnv;
     use caudra_relay::testing::TestRelay;
@@ -441,8 +731,8 @@ mod tests {
     use url::Url;
 
     use super::{
-        PROXY_REFUSED, UNSUPPORTED_PROXY, WRONG_READY_HOST, client_tls, dial_with_route,
-        http_client, tunnel_proxy,
+        Ended, PROXY_REFUSED, QUIC_RETRY_FIRST, QuicRetry, UNSUPPORTED_PROXY, WRONG_READY_HOST,
+        client_tls, dial_with_route, http_client, quic_allowed, tunnel_proxy, upgraded_or_retry,
     };
     use crate::connect::RelayNetwork;
 
@@ -464,6 +754,43 @@ mod tests {
         })
         .route(&relay);
         assert_eq!(tunnel_proxy(&relay, &route).unwrap().is_none(), direct);
+    }
+
+    #[test_case(None, false, true ; "direct")]
+    #[test_case(Some(""), false, false ; "proxied")]
+    #[test_case(Some(".example.test"), false, true ; "bypassed")]
+    #[test_case(None, true, false ; "forced_websocket")]
+    fn quic_runs_only_where_the_relay_is_reached_direct(
+        bypass: Option<&str>,
+        tcp_only: bool,
+        allowed: bool,
+    ) {
+        let relay = Url::parse(TARGET).unwrap();
+        let route = ProxyEnv::from_lookup(|key| match (key, bypass) {
+            ("HTTPS_PROXY", Some(_)) => Some(AUTHORITY.into()),
+            ("NO_PROXY", Some(bypass)) => Some(bypass.into()),
+            _ => None,
+        })
+        .route(&relay);
+        let network = RelayNetwork {
+            tcp_only,
+            ..RelayNetwork::default()
+        };
+        assert_eq!(quic_allowed(&relay, &network, &route), allowed);
+    }
+
+    #[test_case(ConnectError::Refused { code: RefuseCode::Revoked, reason: String::new() }, true ; "refused")]
+    #[test_case(ConnectError::Timeout, false ; "timed_out")]
+    fn only_a_refusal_of_the_device_ends_the_websocket_its_upgrade_failed_on(
+        error: ConnectError,
+        ends: bool,
+    ) {
+        let mut quic = QuicRetry::new(QUIC_RETRY_FIRST);
+
+        let ended = upgraded_or_retry(Err(error), Some(&mut quic));
+
+        assert_eq!(matches!(ended, Some(Ended::Failed(_))), ends);
+        assert_eq!(quic.due(), ends);
     }
 
     #[test_case("socks5://127.0.0.1:1080" ; "socks")]
@@ -492,7 +819,7 @@ mod tests {
         let network = RelayNetwork {
             roots_pem: Some(relay.root_pem().into()),
             relay_address: Some(relay.addr()),
-            transparency: None,
+            ..RelayNetwork::default()
         };
         let key = Arc::new(DeviceKey::generate().unwrap());
         let client = RelayClient::new(

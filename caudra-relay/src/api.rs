@@ -24,7 +24,8 @@ use axum::{
     routing::{get, post, put},
 };
 use caudra_connect::{
-    ConnectError, PublicKey, RelayTunnel, RequestParts, SignedHeaders, Verifier, VerifyError,
+    ConnectError, PendingDevice, PublicKey, RelayTunnel, RequestParts, SignedHeaders, Verifier,
+    VerifyError,
     api::{
         ErrorBody, ErrorCode, PATH_DEVICES, PATH_HEALTH, PATH_REGISTER_CHALLENGE, PATH_TUNNEL,
         RegisterRequest, SuspensionReason, certificate_path, device_path, label_path,
@@ -38,7 +39,6 @@ use hyper_util::rt::TokioIo;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
     sync::OwnedSemaphorePermit,
     time::{Instant, timeout},
 };
@@ -56,6 +56,7 @@ use crate::{
     registry::{Binding, DeviceState, RegistryError, reason_label},
     relay::{Admission, AdmissionCell, Shared, SyncError, sync_mirror},
     throttle::{ClientKey, Slot},
+    tunnels::QuicRouteClaim,
 };
 
 /// Large enough for any CSR the device sends, small enough to refuse floods early.
@@ -506,12 +507,14 @@ async fn tunnel(
         .extensions()
         .get::<AdmissionCell>()
         .and_then(AdmissionCell::take);
+    let relay_host = shared.config.relay_host.clone();
     tokio::spawn(serve_tunnel(
         shared,
-        async move { upgraded.await.map(TokioIo::new) },
+        websocket_device(upgraded, relay_host),
         handshake,
         admission,
         peer,
+        TunnelKind::WebSocket,
     ));
     Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -531,7 +534,7 @@ pub(crate) struct Handshake {
 }
 
 impl Handshake {
-    fn acquire(shared: &Shared, peer: Option<SocketAddr>) -> Option<Self> {
+    pub fn acquire(shared: &Shared, peer: Option<SocketAddr>) -> Option<Self> {
         let client = match peer {
             Some(peer) => Some(
                 shared
@@ -547,9 +550,25 @@ impl Handshake {
     }
 }
 
+/// What a device tunnel runs over.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TunnelKind {
+    WebSocket,
+    Quic,
+}
+
+impl TunnelKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::WebSocket => "websocket",
+            Self::Quic => "quic",
+        }
+    }
+}
+
 /// How a device tunnel ended, for its log event.
 #[derive(Debug, Clone, Copy)]
-enum TunnelEnd {
+pub(crate) enum TunnelEnd {
     UpgradeFailed,
     HandshakeFailed,
     Version,
@@ -581,23 +600,48 @@ impl TunnelEnd {
     }
 }
 
-/// `_admission` holds the upgraded connection's place in the relay's connection caps until
-/// the tunnel closes.
-async fn serve_tunnel<I, E>(
+/// How a device's failed challenge ends its tunnel.
+pub(crate) fn handshake_end(error: ConnectError) -> TunnelEnd {
+    match error {
+        ConnectError::Version(_) => TunnelEnd::Version,
+        _ => TunnelEnd::HandshakeFailed,
+    }
+}
+
+/// Challenges a device on the WebSocket an upgrade hands over.
+async fn websocket_device(
+    upgraded: OnUpgrade,
+    relay_host: String,
+) -> Result<PendingDevice, TunnelEnd> {
+    let upgraded = upgraded.await.map_err(|_| TunnelEnd::UpgradeFailed)?;
+    let socket = WebSocketStream::from_raw_socket(
+        TokioIo::new(upgraded),
+        Role::Server,
+        Some(websocket_config()),
+    )
+    .await;
+    relay_side::accept(socket, &relay_host)
+        .await
+        .map_err(handshake_end)
+}
+
+/// `_admission` holds the connection's place in the relay's connection caps until the tunnel
+/// closes.
+pub(crate) async fn serve_tunnel(
     shared: Arc<Shared>,
-    upgrade: impl Future<Output = Result<I, E>>,
+    challenged: impl Future<Output = Result<PendingDevice, TunnelEnd>>,
     handshake: Handshake,
     _admission: Option<Admission>,
     peer: Option<SocketAddr>,
-) where
-    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+    kind: TunnelKind,
+) {
     let started = Instant::now();
     let mut device = None;
-    let end = tunnel_session(&shared, upgrade, handshake, &mut device).await;
+    let end = tunnel_session(&shared, challenged, handshake, &mut device).await;
     info!(
         peer = peer.map(|peer| peer.ip().to_string()),
         device,
+        kind = kind.label(),
         duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         outcome = end.label(),
         "tunnel closed"
@@ -606,32 +650,31 @@ async fn serve_tunnel<I, E>(
 
 /// Holds `handshake` until the device is admitted or refused, which must happen within
 /// [`TUNNEL_AUTH_DEADLINE`] of the upgrade.
-async fn tunnel_session<I, E>(
+async fn tunnel_session(
     shared: &Shared,
-    upgrade: impl Future<Output = Result<I, E>>,
+    challenged: impl Future<Output = Result<PendingDevice, TunnelEnd>>,
     handshake: Handshake,
     device_log: &mut Option<String>,
-) -> TunnelEnd
-where
-    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
+) -> TunnelEnd {
     let admitted = timeout(
         TUNNEL_AUTH_DEADLINE,
-        authenticate(shared, upgrade, device_log),
+        authenticate(shared, challenged, device_log),
     )
     .await;
     drop(handshake);
-    let (id, binding, tunnel) = match admitted {
+    let (id, binding, quic_route, mut tunnel) = match admitted {
         Ok(Ok(admitted)) => admitted,
         Ok(Err(end)) => return end,
         Err(_) => return TunnelEnd::Timeout,
     };
     shared.metrics.tunnel_admitted();
     let name = binding.name.clone();
+    let packets = tunnel.take_packets();
     let registration = shared.tunnels.insert(
         name.clone(),
         id.clone(),
         binding.label_hash.clone(),
+        quic_route,
         tunnel,
         &shared.config.limits,
     );
@@ -639,15 +682,21 @@ where
     // insert left a change this second look sees, a new label included, and one after it finds
     // this tunnel.
     let changed_meanwhile = !matches!(
-        shared.registry.mirrored(id).await,
+        shared.registry.mirrored(id.clone()).await,
         Ok(DeviceState::Bound(mirrored)) if mirrored == binding
     );
     if changed_meanwhile {
         shared.tunnels.remove(&name, registration.generation);
         return TunnelEnd::Revoked;
     }
+    let carried = async {
+        if let Some(packets) = packets {
+            shared.udp.carry(shared, &id, packets).await;
+        }
+        registration.tunnel.closed().await;
+    };
     let end = tokio::select! {
-        () = registration.tunnel.closed() => TunnelEnd::Closed,
+        () = carried => TunnelEnd::Closed,
         () = registration.kicked.cancelled() => {
             shared.metrics.tunnel_kicked();
             TunnelEnd::Kicked
@@ -659,22 +708,12 @@ where
 }
 
 /// Challenges the device, looks up its key and admits it, or ends how it failed.
-async fn authenticate<I, E>(
+async fn authenticate(
     shared: &Shared,
-    upgrade: impl Future<Output = Result<I, E>>,
+    challenged: impl Future<Output = Result<PendingDevice, TunnelEnd>>,
     device_log: &mut Option<String>,
-) -> Result<(String, Binding, RelayTunnel), TunnelEnd>
-where
-    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let upgraded = upgrade.await.map_err(|_| TunnelEnd::UpgradeFailed)?;
-    let socket =
-        WebSocketStream::from_raw_socket(upgraded, Role::Server, Some(websocket_config())).await;
-    let pending = match relay_side::accept(socket, &shared.config.relay_host).await {
-        Ok(pending) => pending,
-        Err(ConnectError::Version(_)) => return Err(TunnelEnd::Version),
-        Err(_) => return Err(TunnelEnd::HandshakeFailed),
-    };
+) -> Result<(String, Binding, Option<Arc<QuicRouteClaim>>, RelayTunnel), TunnelEnd> {
+    let pending = challenged.await?;
     *device_log = Some(pending.device().to_owned());
     let id = pending.device().to_owned();
     let binding = match shared.registry.mirrored(id.clone()).await {
@@ -695,22 +734,33 @@ where
             return Err(TunnelEnd::RegistryFailed);
         }
     };
-    let ready = Ready::new(
+    let quic_route = shared.udp.device_route(&id).and_then(|route| {
+        let claim = shared.tunnels.claim_quic_route(route, &id);
+        if claim.is_none() {
+            error!(
+                device = id,
+                "another device holds this device's QUIC route, so it gets no client QUIC"
+            );
+        }
+        claim
+    });
+    let mut ready = Ready::new(
         binding.name.clone(),
         shared.config.device_host(&binding.name),
     );
+    ready.route = quic_route.as_ref().map(|claim| claim.route().clone());
     match pending.admit(&binding.public_key, ready).await {
-        Ok(tunnel) => Ok((id, binding, tunnel)),
+        Ok(tunnel) => Ok((id, binding, quic_route, tunnel)),
         Err(_) => Err(TunnelEnd::Unauthorized),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{convert::Infallible, sync::Arc};
+    use std::{future::pending, sync::Arc};
 
     use tempfile::TempDir;
-    use tokio::{io::duplex, time::Instant};
+    use tokio::time::Instant;
 
     use super::{Handshake, TUNNEL_AUTH_DEADLINE, TunnelEnd, tunnel_session};
     use crate::{
@@ -719,7 +769,6 @@ mod tests {
     };
 
     const DB_FILE: &str = "relay.db";
-    const PIPE_BYTES: usize = 64 * 1024;
 
     #[tokio::test(start_paused = true)]
     async fn a_tunnel_that_never_authenticates_ends_at_the_auth_deadline() {
@@ -730,17 +779,10 @@ mod tests {
             .await
             .unwrap();
         let shared = relay.shared();
-        let (relay_side, _silent_device) = duplex(PIPE_BYTES);
         let handshake = Handshake::acquire(&shared, None).unwrap();
         let started = Instant::now();
 
-        let end = tunnel_session(
-            &shared,
-            async { Ok::<_, Infallible>(relay_side) },
-            handshake,
-            &mut None,
-        )
-        .await;
+        let end = tunnel_session(&shared, pending(), handshake, &mut None).await;
 
         assert!(matches!(end, TunnelEnd::Timeout));
         assert_eq!(started.elapsed(), TUNNEL_AUTH_DEADLINE);

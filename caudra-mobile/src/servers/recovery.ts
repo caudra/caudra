@@ -1,8 +1,7 @@
 import { CONNECTION_NOTES, type ConnectionFailure } from "@/connection/diagnosis"
-import type { AddressKind } from "~/servers/address"
+import { CONNECT_DOMAIN, type AddressKind } from "~/servers/address"
 
 const DIRECT_TLS = "The secure connection failed. Check the server address and its TLS settings."
-const CONNECT_DOMAIN = ".d.caudra.net"
 
 export function pairingFailureNote(failure: ConnectionFailure, origin: string): string {
   const url = new URL(origin)

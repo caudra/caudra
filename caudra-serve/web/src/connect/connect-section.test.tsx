@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { CAP_NOTICE, CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, FLOODED_LOG, FOREIGN_CERTIFICATE, LABEL_PENDING, LABEL_PENDING_STATUS, MAYBE_ROTATED_AWAY, MORE_FOREIGN, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_URL, connectApi, connectChangeSchema, connectStatusSchema, type ConnectStatus } from "@/connect/api"
+import { CAP_NOTICE, CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, FLOODED_LOG, FOREIGN_CERTIFICATE, HTTP3_STATES, LABEL_PENDING, LABEL_PENDING_STATUS, MAYBE_ROTATED_AWAY, MORE_FOREIGN, MOVED_REFUSAL, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_URL, TUNNEL_TRANSPORTS, connectApi, connectChangeSchema, connectStatusSchema, type ConnectStatus } from "@/connect/api"
 import { ConnectSection, CONNECT_UNAVAILABLE, connectLabel } from "#web/connect/connect-section"
 import { createAppStore, DEVICE_TOKEN, StoreContext } from "@/store"
 
@@ -16,7 +16,8 @@ const ROTATION_OFF = "caudra connect is off. Turn it on with caudra connect befo
 const NOW = Date.UTC(2026, 10, 15)
 const REFUSED = "The relay refused this request"
 const STALE = "The connect device changed since confirmation. Refresh its status and confirm the move again."
-const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, host: null, relay: null, location: null, location_auto: true, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null, transparency: { checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 } }
+const BUSY = "caudra connect is busy with another change. Try again in a moment."
+const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, host: null, relay: null, location: null, location_auto: true, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null, tunnel_transport: null, http3: null, transparency: { checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 } }
 const ONLINE: ConnectStatus = { ...OFF, state: "online", host: HOST, certificate_valid_until: NOW + 60_000 }
 const mounted: Root[] = []
 const CONTACT = "abuse@caudra.ai"
@@ -33,6 +34,13 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
+/** The reason the server gives with each status a refused change answers. */
+const REASON_BY_STATUS: Record<number, string> = { 409: "off", 502: "failed" }
+
+function refusal(error: string, reason: string, status = 409) {
+  return Response.json({ error, reason }, { status })
+}
+
 function server(initial = OFF, readStatus?: () => Promise<Response>) {
   const opened: string[] = []
   const asked: { path: string; method: string; token: string | null }[] = []
@@ -42,6 +50,7 @@ function server(initial = OFF, readStatus?: () => Promise<Response>) {
     refusal: false,
     staleOnce: null as ConnectStatus | null,
     suspendOnce: false,
+    busyOnce: false,
     rotated: { ...ONLINE, host: ROTATED_HOST } as ConnectStatus,
     rotationRefusal: null as string | null,
     rotationFailure: 409,
@@ -55,17 +64,21 @@ function server(initial = OFF, readStatus?: () => Promise<Response>) {
       if (method === "POST" && fake.suspendOnce) {
         fake.suspendOnce = false
         fake.status = { ...OFF, suspended: SUSPENSION }
-        return new Response(SUSPENDED_CONNECT, { status: 409 })
+        return refusal(SUSPENDED_CONNECT, "suspended")
       }
       if (method === "POST" && fake.staleOnce) {
         fake.status = fake.staleOnce
         fake.staleOnce = null
-        return new Response(STALE, { status: 409 })
+        return refusal(STALE, MOVED_REFUSAL)
       }
-      if (fake.refusal) return new Response(REFUSED, { status: 502 })
+      if (method === "POST" && fake.busyOnce) {
+        fake.busyOnce = false
+        return refusal(BUSY, "busy")
+      }
+      if (fake.refusal) return refusal(REFUSED, REASON_BY_STATUS[502], 502)
       if (path === CONNECT_ROTATE_PATH) {
         await fake.rotationGate
-        if (fake.rotationRefusal) return new Response(fake.rotationRefusal, { status: fake.rotationFailure })
+        if (fake.rotationRefusal) return refusal(fake.rotationRefusal, REASON_BY_STATUS[fake.rotationFailure], fake.rotationFailure)
         fake.status = fake.rotated
         return Response.json(fake.status)
       }
@@ -152,6 +165,16 @@ test.each([true, false])("a network cap notice is shown only before it expires: 
   expect(container.textContent?.includes(CAP_NOTICE)).toBe(future)
 })
 
+test.each<[Partial<ConnectStatus>, string | null]>([
+  [{ tunnel_transport: "quic", http3: "on" }, `Tunnel: ${TUNNEL_TRANSPORTS.quic}. HTTP/3: ${HTTP3_STATES.on}.`],
+  [{ tunnel_transport: "websocket", http3: "relay_without_udp" }, `Tunnel: ${TUNNEL_TRANSPORTS.websocket}. HTTP/3: ${HTTP3_STATES.relay_without_udp}.`],
+  [{}, null],
+])("an online tunnel says what carries it and whether HTTP/3 is on: %j", async (fields, line) => {
+  const { store } = server({ ...ONLINE, ...fields })
+  const container = await mount(store)
+  expect(container.querySelector("[data-testid=connect-transport]")?.textContent ?? null).toBe(line)
+})
+
 test("a foreign certificate shows a warning with its serial, issuer, validity, and log entry", async () => {
   const { store } = server({ ...ONLINE, transparency: { checked_at: NOW, error: null, overflow: null, foreign: [FOREIGN, { ...FOREIGN, serial: "04", link: "javascript:alert(1)" }], omitted: OMITTED_COUNT } })
   const container = await mount(store)
@@ -219,6 +242,21 @@ test("a suspension discovered during enable does not ask to move", async () => {
   await click("Enable", container)
   expect(document.querySelector('[role="alertdialog"]')).toBeNull()
   expect(store.getState().connectStatus?.suspended).toEqual(SUSPENSION)
+})
+
+test.each<[string, ConnectStatus]>([
+  ["a device that needs no move", { ...OFF, device_id: "old", device_location: "eu" }],
+  ["a device that needs a move", { ...OFF, host: HOST, device_id: "old", move_required: true }],
+])("a busy enable for %s says to try again and does not ask to move", async (_, initial) => {
+  const { store, fake, bodies } = server(initial)
+  const container = await mount(store)
+  fake.busyOnce = true
+  await click("Enable", container)
+  if (initial.move_required) await act(async () => (document.querySelector('[data-testid="confirm-move-connect"]') as HTMLElement).click())
+  expect(bodies).toHaveLength(1)
+  expect(document.querySelector('[role="alertdialog"]')).toBeNull()
+  expect(container.querySelector('[role="alert"]')?.textContent).toBe(BUSY)
+  expect(store.getState().connectBusy).toBeNull()
 })
 
 test.each(["tunnel_error", "certificate_error"] as const)("recovering %s does not hide the other error", async (first) => {

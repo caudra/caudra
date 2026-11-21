@@ -18,7 +18,7 @@ include scripts/cargo-cache.mk
 JOBSERVER ?= 1
 CARGO_TARGETS := build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix install \
 	install-fast gen-docs gen-docs-check workcell-build workcell-run workcell-release \
-	workcell-check-native workcell-doc-test
+	workcell-check-native workcell-doc-test mobile-transport-bindgen mobile-transport mobile-ios-transport
 ifeq ($(origin CARGO_MAKEFLAGS),undefined)
 ifneq ($(JOBSERVER),)
 ifneq ($(OS),Windows_NT)
@@ -31,8 +31,12 @@ endif
 export WORKCELL_JS_GUEST_WASM := $(CURDIR)/target/js-guest/js-guest.wasm
 export WORKCELL_TYPESCRIPT_JS_GZ := $(CURDIR)/target/js-guest/typescript.js.gz
 JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
+# What the mobile transport must never pull into an Android build: the workspace-hack's
+# desktop crates.
+ANDROID_TARGET := aarch64-linux-android
+ANDROID_FORBIDDEN := aws-lc-sys|aws-lc-rs|crossterm|image|hyper
 
-.PHONY: help hooks js-guest incremental-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help hooks js-guest incremental-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -61,6 +65,7 @@ help:
 		'  make formats-lint   Check every versioned const is listed in scripts/persisted-formats.toml' \
 		'  make formats-check  Check a patch keeps the persisted formats of its vX.Y.0' \
 		'  make features-lint  Check no dev-dependency turns on features of a workspace crate' \
+		'  make standalone-check  Check the crates outside workspace-hack build on the features they declare' \
 		'  make gen-docs       Regenerate canonical documentation' \
 		'  make gen-docs-check Check generated documentation' \
 		'  make sync-pstack    Refresh the bundled pstack (ARGS="--source <cursor/plugins checkout>")' \
@@ -77,10 +82,13 @@ help:
 		'  make web-dev        Serve the web UI with hot reload against a running caudra serve' \
 		'  make mobile-check   Typecheck and test the mobile app, and check the packages it shares with the web' \
 		'  make mobile-android Build the debug Android APK and check it holds no Google Play services code' \
-		'  make mobile-android-test  Run the Android push and intents modules'"'"' JVM unit tests' \
+		'  make mobile-transport  Build the QUIC socket library for MOBILE_ABIS, its Kotlin bindings, and its notices' \
+		'  make mobile-ios-transport  Build the QUIC socket library as an XCFramework with its Swift bindings (macOS)' \
+		'  make mobile-android-test  Run the Android push, intents and quic modules'"'"' JVM unit tests' \
 		'  make mobile-android-install  Install the debug APK on the device ANDROID_SERIAL names' \
 		'  make mobile-android-dev  Build the release-like dev APK, signed with the key keystore.properties names' \
 		'  make mobile-android-arm64  Build and check the release-like dev APK for an arm64 phone' \
+		'  make mobile-quic-apk-check  Check MOBILE_APK holds the QUIC socket library, JNA and their notices for each of MOBILE_ABIS' \
 		'  make mobile-page-size-check  Check the native libraries of MOBILE_APK load on 16 KB pages' \
 		'  make mobile-e2e     Run the Maestro flows against a fresh server on the device ANDROID_SERIAL names' \
 		'  make mobile-e2e-release  Install the dev APK and run the Maestro flows on it; MOBILE_PREVIOUS_APK adds the upgrade check' \
@@ -193,6 +201,13 @@ formats-check:
 features-lint:
 	$(PYTHON) scripts/feature-parity.py
 
+standalone-check: incremental-sweep
+	$(CARGO) check -p caudra-h3 --lib --tests
+	$(CARGO) check -p caudra-mobile-transport --lib --tests
+	$(CARGO) check -p caudra-mobile-transport --features bindgen --bin uniffi-bindgen
+	$(CARGO) tree -p caudra-mobile-transport --target $(ANDROID_TARGET) -e normal,build --prefix none \
+		| { ! grep -E '^($(ANDROID_FORBIDDEN)) '; }
+
 gen-docs: js-guest incremental-sweep
 	$(CARGO) run -p caudra-docgen
 
@@ -249,25 +264,77 @@ MOBILE_APK ?= $(MOBILE_DEBUG_APK)
 MOBILE_PREVIOUS_APK ?=
 MOBILE_BUILD = $(shell git rev-parse --short=9 HEAD 2>/dev/null)
 GOOGLE_PROPRIETARY_CLASSES := ^C .*[[:space:]](com\.google\.firebase|com\.google\.android\.gms)\.
+# The QUIC socket library the quic module loads, its UniFFI bindings, and its notices, all generated.
+MOBILE_TRANSPORT := caudra-mobile-transport
+MOBILE_TRANSPORT_LIB := $(subst -,_,$(MOBILE_TRANSPORT))
+MOBILE_QUIC_ANDROID := $(MOBILE_DIR)/modules/quic/android/generated
+MOBILE_QUIC_IOS := $(MOBILE_DIR)/modules/quic/ios/generated
+MOBILE_MIN_SDK := 24
+MOBILE_IOS_TARGETS := aarch64-apple-ios aarch64-apple-ios-sim
+HOST_DYLIB := $(if $(filter Darwin,$(shell uname -s)),dylib,so)
+MOBILE_TARGET_DIR := $(or $(CARGO_TARGET_DIR),target)
+MOBILE_BINDGEN := $(MOBILE_TARGET_DIR)/debug/uniffi-bindgen generate --library $(MOBILE_TARGET_DIR)/debug/lib$(MOBILE_TRANSPORT_LIB).$(HOST_DYLIB) --no-format
+comma := ,
+MOBILE_ABI_LIST = $(subst $(comma), ,$(MOBILE_ABIS))
+# The Rust target of an Android ABI.
+android_triple = $(patsubst arm64-v8a,aarch64-linux-android,$(patsubst armeabi-v7a,armv7-linux-androideabi,$(patsubst x86_64,x86_64-linux-android,$(patsubst x86,i686-linux-android,$(1)))))
+# Gradle builds the app with the NDK react-native's version catalog names, so cargo-ndk builds the library with it too.
+MOBILE_NDK_CATALOG := $(MOBILE_DIR)/node_modules/react-native/gradle/libs.versions.toml
+MOBILE_LICENSES := $(MOBILE_QUIC_ANDROID)/resources/licenses
 
-.PHONY: mobile-check mobile-android mobile-android-test mobile-android-dev mobile-android-arm64 mobile-apk-check mobile-release-permissions-check mobile-page-size-check mobile-android-install mobile-e2e mobile-e2e-release
+.PHONY: mobile-check mobile-transport mobile-transport-bindgen mobile-transport-kotlin mobile-ios-transport mobile-android mobile-android-test mobile-android-dev mobile-android-arm64 mobile-apk-check mobile-quic-apk-check mobile-release-permissions-check mobile-page-size-check mobile-android-install mobile-e2e mobile-e2e-release
 mobile-check:
 	cd $(WEB_DIR) && $(BUN) install --frozen-lockfile
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run scripts/check-shared-deps.ts && $(BUN) run typecheck && $(BUN) test && $(BUN) run test:components
 
-mobile-android:
+# UniFFI reads the interface from a host build of the library, as the Android one is stripped.
+mobile-transport-bindgen: incremental-sweep
+	$(CARGO) build -p $(MOBILE_TRANSPORT) --features bindgen --lib --bin uniffi-bindgen
+
+mobile-transport-kotlin: mobile-transport-bindgen
+	rm -rf $(MOBILE_QUIC_ANDROID)/kotlin
+	$(MOBILE_BINDGEN) --language kotlin --out-dir $(MOBILE_QUIC_ANDROID)/kotlin
+
+# One attribution bundle per ABI under licenses/<abi>/, as each ABI's library has its own dependency graph. Each
+# carries THIRD_PARTY_LICENSES, so JNA's license too.
+mobile-transport: mobile-transport-kotlin
+	rm -rf $(MOBILE_QUIC_ANDROID)/jniLibs $(MOBILE_QUIC_ANDROID)/resources
+	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile
+	@ndk=$$(sed -n 's/^ndkVersion = "\(.*\)"$$/\1/p' $(MOBILE_NDK_CATALOG)); \
+	test -n "$$ndk" || { echo "$(MOBILE_NDK_CATALOG) names no ndkVersion"; exit 1; }; \
+	test -d "$(ANDROID_HOME)/ndk/$$ndk" || { echo "NDK $$ndk is missing from $(ANDROID_HOME)/ndk; install it with sdkmanager \"ndk;$$ndk\""; exit 1; }; \
+	echo "cargo ndk with NDK $$ndk"; \
+	ANDROID_HOME=$(ANDROID_HOME) ANDROID_NDK_HOME=$(ANDROID_HOME)/ndk/$$ndk $(CARGO) ndk --platform $(MOBILE_MIN_SDK) \
+		$(foreach abi,$(MOBILE_ABI_LIST),-t $(abi)) -o $(MOBILE_QUIC_ANDROID)/jniLibs build --release -p $(MOBILE_TRANSPORT) --lib
+	$(foreach abi,$(MOBILE_ABI_LIST),$(PYTHON) scripts/build-attribution.py --manifest-path Cargo.toml --package $(MOBILE_TRANSPORT) \
+		--target $(call android_triple,$(abi)) --output-dir $(MOBILE_LICENSES)/$(abi) &&) true
+
+mobile-ios-transport: mobile-transport-bindgen
+	rm -rf $(MOBILE_QUIC_IOS)
+	$(MOBILE_BINDGEN) --language swift --out-dir $(MOBILE_QUIC_IOS)/bindings
+	mkdir -p $(MOBILE_QUIC_IOS)/headers
+	mv $(MOBILE_QUIC_IOS)/bindings/*.swift $(MOBILE_QUIC_IOS)/
+	mv $(MOBILE_QUIC_IOS)/bindings/$(MOBILE_TRANSPORT_LIB)FFI.h $(MOBILE_QUIC_IOS)/headers/
+	mv $(MOBILE_QUIC_IOS)/bindings/$(MOBILE_TRANSPORT_LIB)FFI.modulemap $(MOBILE_QUIC_IOS)/headers/module.modulemap
+	rmdir $(MOBILE_QUIC_IOS)/bindings
+	$(CARGO) build --release -p $(MOBILE_TRANSPORT) --lib $(foreach target,$(MOBILE_IOS_TARGETS),--target $(target))
+	xcodebuild -create-xcframework \
+		$(foreach target,$(MOBILE_IOS_TARGETS),-library $(MOBILE_TARGET_DIR)/$(target)/release/lib$(MOBILE_TRANSPORT_LIB).a -headers $(MOBILE_QUIC_IOS)/headers) \
+		-output $(MOBILE_QUIC_IOS)/CaudraMobileTransport.xcframework
+
+mobile-android: mobile-transport
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=debug $(BUN) x expo prebuild --platform android --no-install
 	cd $(MOBILE_DIR)/android && CAUDRA_MOBILE_BUILD=$(MOBILE_BUILD) ANDROID_HOME=$(ANDROID_HOME) ./gradlew assembleDebug -PreactNativeArchitectures=$(MOBILE_ABIS)
-	$(MAKE) mobile-apk-check
+	$(MAKE) mobile-apk-check mobile-quic-apk-check
 
-mobile-android-test:
+mobile-android-test: mobile-transport-kotlin
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=debug $(BUN) x expo prebuild --platform android --no-install
-	cd $(MOBILE_DIR)/android && ANDROID_HOME=$(ANDROID_HOME) ./gradlew :push:testDebugUnitTest :intents:testDebugUnitTest
+	cd $(MOBILE_DIR)/android && ANDROID_HOME=$(ANDROID_HOME) ./gradlew :push:testDebugUnitTest :intents:testDebugUnitTest :quic:testDebugUnitTest
 
-mobile-android-dev:
+mobile-android-dev: mobile-transport
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=dev $(BUN) x expo prebuild --platform android --no-install
 	cd $(MOBILE_DIR)/android && APP_VARIANT=dev CAUDRA_MOBILE_BUILD=$(MOBILE_BUILD) ANDROID_HOME=$(ANDROID_HOME) ./gradlew assembleRelease -PreactNativeArchitectures=$(MOBILE_ABIS)
-	$(MAKE) mobile-apk-check mobile-page-size-check mobile-release-permissions-check MOBILE_APK=$(MOBILE_DEV_APK)
+	$(MAKE) mobile-apk-check mobile-quic-apk-check mobile-page-size-check mobile-release-permissions-check MOBILE_APK=$(MOBILE_DEV_APK)
 
 mobile-android-arm64:
 	$(MAKE) mobile-android-dev MOBILE_ABIS=arm64-v8a
@@ -284,6 +351,9 @@ mobile-apk-check:
 	if [ "$$classes" -ne 0 ]; then echo "$(MOBILE_APK) holds $$classes Firebase or Google Play services classes"; exit 1; fi; \
 	echo "$(MOBILE_APK) holds no Firebase or Google Play services classes"
 
+mobile-quic-apk-check:
+	$(PYTHON) $(MOBILE_DIR)/scripts/check-quic-apk.py "$(MOBILE_APK)" $(MOBILE_ABI_LIST)
+
 mobile-page-size-check:
 	$(PYTHON) $(MOBILE_DIR)/scripts/check-android-page-size.py "$(MOBILE_APK)"
 
@@ -297,4 +367,4 @@ mobile-e2e-release:
 mobile-android-install:
 	$(ANDROID_HOME)/platform-tools/adb install -r $(MOBILE_DEBUG_APK)
 
-ci: fmt-check lint-all pylint formats-lint distribution-tests workcell-check-native test-all workcell-doc-test gen-docs-check machete hakari features-lint
+ci: fmt-check lint-all pylint formats-lint distribution-tests workcell-check-native test-all workcell-doc-test gen-docs-check machete hakari features-lint standalone-check

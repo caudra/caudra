@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { connectViewer, retryDelay } from "./connection"
 import type { Viewer, ViewerEvents } from "./client"
 import type { ClientMessage } from "@/browser/schema"
+import { INVALID_MESSAGE_CLOSE, NEWER_PROTOCOL_CLOSE } from "@/transport/socket"
 
 const HELLO = {
   type: "hello",
@@ -93,7 +94,7 @@ describe("browser viewer lifetime", () => {
     f.connection.close()
     expect(f.timers.size).toBe(0)
   })
-  test.each([1002, 1007, 1008])(
+  test.each([1002, 1007, 1008, INVALID_MESSAGE_CLOSE, NEWER_PROTOCOL_CLOSE])(
     "does not retry a fatal protocol or policy close %s",
     async (code) => {
       const f = fixture()

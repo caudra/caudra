@@ -256,6 +256,7 @@ impl ZoneApi for PorkbunDns {
 mod tests {
     use std::net::Ipv6Addr;
 
+    use serde_json::Value;
     use test_case::test_case;
     use wiremock::{
         Mock, MockBuilder, MockServer, ResponseTemplate,
@@ -264,10 +265,11 @@ mod tests {
 
     use super::{API_KEY_HEADER, PorkbunDns, SECRET_API_KEY_HEADER};
     use crate::{
-        dns::{CAA, CNAME, MX, Record, RecordData, TXT, ZoneApi, ZoneRecord},
+        dns::{CAA, CNAME, HTTPS, MX, Record, RecordData, SvcParams, TXT, ZoneApi, ZoneRecord},
         issuer::DnsError,
     };
 
+    const H3_H2: [&str; 2] = ["h3", "h2"];
     const API_KEY: &str = "pk1_key";
     const SECRET_API_KEY: &str = "sk1_secret";
     const DOMAIN: &str = "caudra.net";
@@ -345,13 +347,50 @@ mod tests {
         Record::new(WILDCARD, TTL, RecordData::Aaaa(IPV6))
     }
 
+    fn https() -> Record {
+        Record::new(
+            WILDCARD,
+            TTL,
+            RecordData::Https {
+                priority: 1,
+                target: ".".into(),
+                params: SvcParams::default().with_alpn(&H3_H2),
+            },
+        )
+    }
+
+    #[test_case(r#"1 . alpn="h3,h2""#, serde_json::json!("0") ; "quoted")]
+    #[test_case("1 . alpn=h3,h2", Value::Null ; "unquoted")]
+    #[test_case("1  .  alpn=h3,h2", serde_json::json!("") ; "extra_spaces")]
+    #[tokio::test]
+    async fn lists_https_records_as_the_plan_writes_them(content: &str, prio: Value) {
+        let server = MockServer::start().await;
+        authorized("GET", &format!("/dns/retrieve/{DOMAIN}"))
+            .respond_with(ResponseTemplate::new(SUCCESS_STATUS).set_body_json(serde_json::json!({
+                "status": "SUCCESS", "records": [
+                    { "id": RECORD_ID, "name": WILDCARD, "type": HTTPS, "content": content, "ttl": "600", "prio": prio, "notes": null },
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(
+            dns(server.uri()).list().await.unwrap(),
+            [ZoneRecord {
+                id: RECORD_ID.into(),
+                record: https(),
+            }]
+        );
+    }
+
     #[test_case(txt(), serde_json::json!({ "name": "_acme-challenge.quiet-otter-7f3k.d", "type": TXT, "content": VALUE, "ttl": TTL }) ; "txt_unquoted")]
+    #[test_case(https(), serde_json::json!({ "name": "*.d", "type": HTTPS, "content": "1 . alpn=\"h3,h2\"", "ttl": TTL }) ; "https_presentation")]
     #[test_case(null_mx(), serde_json::json!({ "name": "", "type": MX, "content": ".", "ttl": TTL, "prio": 0 }) ; "apex_mx_with_prio")]
     #[test_case(caa(), serde_json::json!({ "name": "d", "type": CAA, "content": "0 issuewild \";\"", "ttl": TTL }) ; "caa_presentation")]
     #[test_case(aaaa(), serde_json::json!({ "name": "*.d", "type": "AAAA", "content": IPV6.to_string(), "ttl": TTL }) ; "wildcard")]
     #[test_case(cname(), serde_json::json!({ "name": "quiet-otter-7f3k.d", "type": CNAME, "content": ALIAS_TARGET, "ttl": TTL }) ; "cname_target")]
     #[tokio::test]
-    async fn creates_edits_and_deletes_records(record: Record, body: serde_json::Value) {
+    async fn creates_edits_and_deletes_records(record: Record, body: Value) {
         let server = MockServer::start().await;
         authorized("POST", &format!("/dns/create/{DOMAIN}"))
             .and(body_json(&body))
@@ -415,7 +454,7 @@ mod tests {
     #[test_case(serde_json::json!("ten") ; "unreadable")]
     #[test_case(serde_json::json!("") ; "empty")]
     #[tokio::test]
-    async fn an_mx_without_a_readable_priority_is_refused(prio: serde_json::Value) {
+    async fn an_mx_without_a_readable_priority_is_refused(prio: Value) {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(SUCCESS_STATUS).set_body_json(serde_json::json!({

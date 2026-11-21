@@ -6,6 +6,7 @@ import type { SearchLink } from "#web/lib/layout"
 import type { Worktree } from "@/projects/api"
 import { sendSearch } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
+import type { Socket } from "@/transport/socket"
 import { useOpenInTab } from "./open"
 import { Replacements } from "./replace"
 import type { SearchRequest, WorkbenchEvent } from "@/workbench/schema"
@@ -46,7 +47,7 @@ function Picker({ worktree, kind, link = {}, close, busy, setBusy }: { worktree:
   const [error, setError] = useState<string | null>(null)
   const [selection, setSelection] = useState(0)
   const run = useRef(0)
-  const socket = useRef<WebSocket | null>(null)
+  const socket = useRef<Socket | null>(null)
   const results = useRef<HTMLDivElement>(null)
   const groups = useMemo(() => {
     const grouped = new Map<string, Hit[]>()
@@ -67,7 +68,7 @@ function Picker({ worktree, kind, link = {}, close, busy, setBusy }: { worktree:
     if (kind === "search" && !query) { setPhase("Type to search"); return }
     setPhase("Searching…")
     let disposed = false
-    let connection: WebSocket | undefined
+    let connection: Socket | undefined
     let frame: number | undefined
     let pending: Hit[] = []
     const flush = () => {

@@ -2,7 +2,7 @@
 //! only as a keyed hash of the network, so the relay's database holds no client address. Beside
 //! them, the devices that reached the review threshold, until the authority acknowledges each.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{DAY_SECS, FlaggedDevice, HOUR_SECS, Registry, Result, WEEK_SECS, sql_int, unix_int};
 
@@ -29,6 +29,23 @@ pub enum NetworkAdmission {
         until: u64,
         counted: Vec<(String, u64)>,
     },
+}
+
+/// The networks active for `device` since `since`, each with when it was last active.
+fn active_networks(
+    connection: &Connection,
+    device: &str,
+    since: i64,
+) -> rusqlite::Result<Vec<(String, u64)>> {
+    connection
+        .prepare(
+            "SELECT network_mac, last_seen FROM client_networks
+             WHERE device_id = ?1 AND last_seen > ?2",
+        )?
+        .query_map(params![device, since], |row| {
+            Ok((row.get(0)?, unix_int(row.get(1)?)))
+        })?
+        .collect()
 }
 
 impl Registry {
@@ -65,15 +82,7 @@ impl Registry {
                 transaction.commit()?;
                 return Ok(NetworkAdmission::Admitted { last_seen: now });
             }
-            let counted: Vec<(String, u64)> = transaction
-                .prepare(
-                    "SELECT network_mac, last_seen FROM client_networks
-                     WHERE device_id = ?1 AND last_seen > ?2",
-                )?
-                .query_map(params![device, since], |row| {
-                    Ok((row.get(0)?, unix_int(row.get(1)?)))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
+            let counted = active_networks(&transaction, &device, since)?;
             let networks = u32::try_from(counted.len()).unwrap_or(u32::MAX);
             if networks >= cap {
                 let oldest = counted.iter().map(|(_, last_seen)| *last_seen).min();
@@ -116,6 +125,18 @@ impl Registry {
             Ok(())
         })
         .await
+    }
+
+    /// The networks active for `device` in the day before `now`, each with when it was last
+    /// active, changing nothing.
+    pub async fn active_client_networks(
+        &self,
+        device: String,
+        now: u64,
+    ) -> Result<Vec<(String, u64)>> {
+        let since = sql_int(now.saturating_sub(DAY_SECS));
+        self.call(move |connection| Ok(active_networks(connection, &device, since)?))
+            .await
     }
 
     /// The flags for the authority of `device_zone` it has not acknowledged, oldest first.

@@ -23,6 +23,9 @@ use crate::{
 };
 
 pub const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+/// How long a link or session gets to send what it holds and close its
+/// transport before it is dropped.
+pub const CLOSE_DEADLINE: Duration = Duration::from_secs(2);
 pub const MAX_HANDSHAKES: usize = 8;
 pub const MAX_LINKS: usize = 32;
 const RECONNECT_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_SHA256";
@@ -109,6 +112,14 @@ impl Session {
     }
     pub fn local_identity(&self) -> &PublicIdentity {
         &self.local
+    }
+
+    /// Ends a session no link takes over: what it sent last, such as a
+    /// pairing's acknowledgement, goes out, and its transport closes, within
+    /// [`CLOSE_DEADLINE`].
+    pub async fn close(mut self) {
+        let closing = self.records.close();
+        select(Box::pin(closing), Box::pin(Timer::after(CLOSE_DEADLINE))).await;
     }
 
     pub async fn local(

@@ -9,6 +9,7 @@ use http::{
     HeaderMap, HeaderValue, Method, StatusCode,
     header::{CONTENT_TYPE, SEC_WEBSOCKET_PROTOCOL},
 };
+use quinn::Connection;
 use serde::de::DeserializeOwned;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -29,18 +30,22 @@ use crate::{
         PATH_REGISTER_CHALLENGE, PATH_TUNNEL, RegisterRequest, RegistrationChallenge,
         RegistrationWork, certificate_path, device_path, label_path,
     },
+    control::{CLOSE_DONE, Control, QuicControl},
+    datagram::{DatagramStats, Datagrams, PacketReceiver, PacketSender},
     key::{DeviceKey, decode},
     label::LabelHash,
-    mux::{self, Driver, Opened},
+    mux::{self, Driver},
+    quic_tunnel,
     signing::RequestParts,
+    stream::Opened,
     wire::{
         Auth, CHALLENGE_NONCE_BYTES, CONNECT_WIRE_VERSION, HANDSHAKE_DEADLINE, Handshake,
-        MAX_STREAMS, Ready, SUBPROTOCOL, StreamOpen, receive, send, tunnel_message,
+        MAX_STREAMS, Ready, SUBPROTOCOL, StreamOpen, tunnel_message, write_preamble,
     },
     work::{self, MAX_NONCE_CHARS, MAX_WORK_BITS},
 };
 
-pub use crate::mux::TunnelStream;
+pub use crate::stream::TunnelStream;
 
 const JSON: HeaderValue = HeaderValue::from_static("application/json");
 /// Challenges a registration solves at most: the first, and one more for a nonce that expired
@@ -264,37 +269,121 @@ pub struct Tunnel {
     ready: Ready,
     opened: mpsc::Receiver<Opened>,
     driver: Option<Driver>,
+    sender: PacketSender,
+    packets: Option<PacketReceiver>,
+    stats: Arc<DatagramStats>,
+    connection: Option<Connection>,
 }
 
 impl Tunnel {
     /// Authenticates over an upgraded WebSocket to the relay named `relay_host`.
     pub async fn handshake<S>(
-        mut socket: WebSocketStream<S>,
+        socket: WebSocketStream<S>,
         key: &DeviceKey,
         relay_host: &str,
     ) -> Result<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let mut control = Control::WebSocket(Box::pin(socket));
         let ready = timeout(
             HANDSHAKE_DEADLINE,
-            authenticate(&mut socket, key, relay_host),
+            authenticate(&mut control, key, relay_host),
         )
         .await
         .map_err(|_| ConnectError::Timeout)??;
+        Ok(Self::start(control, ready))
+    }
+
+    /// Authenticates over a QUIC connection the caller dialled to the relay named
+    /// `relay_host`, with [`crate::wire::QUIC_ALPN`] and the transport of
+    /// [`quic_tunnel::transport_config`] for [`quic_tunnel::TunnelSide::Device`]. The
+    /// handshake runs on the first bidirectional stream, which stays open as the control
+    /// stream. A failed handshake closes the connection.
+    pub async fn handshake_quic(
+        connection: Connection,
+        key: &DeviceKey,
+        relay_host: &str,
+    ) -> Result<Self> {
+        let handshake = timeout(HANDSHAKE_DEADLINE, async {
+            let (mut send, recv) = connection.open_bi().await?;
+            write_preamble(&mut send).await?;
+            let mut control = Control::Quic(QuicControl {
+                connection: connection.clone(),
+                send,
+                recv,
+            });
+            let ready = authenticate(&mut control, key, relay_host).await?;
+            Ok((control, ready))
+        })
+        .await
+        .map_err(|_| ConnectError::Timeout)
+        .and_then(|handshake| handshake);
+        match handshake {
+            Ok((control, ready)) => Ok(Self::start(control, ready)),
+            Err(error) => {
+                connection.close(CLOSE_DONE, &[]);
+                Err(error)
+            }
+        }
+    }
+
+    fn start(control: Control, ready: Ready) -> Self {
         let (sender, opened) = mpsc::channel(MAX_STREAMS);
-        Ok(Self {
+        let datagrams = Datagrams::new();
+        let (driver, connection) = match control {
+            Control::WebSocket(socket) => (
+                mux::accept_streams(socket, sender, datagrams.inbound, datagrams.outbound),
+                None,
+            ),
+            Control::Quic(control) => {
+                let connection = control.connection.clone();
+                let driver = quic_tunnel::device_driver(
+                    control,
+                    sender,
+                    datagrams.inbound,
+                    datagrams.outbound,
+                );
+                (driver, Some(connection))
+            }
+        };
+        Self {
             ready,
             opened,
-            driver: Some(mux::accept_streams(socket, sender)),
-        })
+            driver: Some(driver),
+            sender: datagrams.sender,
+            packets: Some(datagrams.receiver),
+            stats: datagrams.stats,
+            connection,
+        }
     }
 
     pub fn ready(&self) -> &Ready {
         &self.ready
     }
 
-    /// The next client connection the relay routed here, or why the tunnel ended.
+    /// Sends client packets to the relay.
+    pub fn packet_sender(&self) -> PacketSender {
+        self.sender.clone()
+    }
+
+    /// The client packets the relay forwards here; the first call takes them. Dropping the
+    /// receiver ends the tunnel, which would otherwise lose every packet.
+    pub fn take_packets(&mut self) -> Option<PacketReceiver> {
+        self.packets.take()
+    }
+
+    pub fn datagram_stats(&self) -> &DatagramStats {
+        &self.stats
+    }
+
+    /// Whether the tunnel runs over QUIC rather than a WebSocket.
+    pub fn is_quic(&self) -> bool {
+        self.connection.is_some()
+    }
+
+    /// The next client connection the relay routed here, or why the tunnel ended:
+    /// [`ConnectError::Closed`] once the relay finished the frame stream or closed the tunnel.
     pub async fn accept(&mut self) -> Result<(StreamOpen, TunnelStream)> {
         if let Some(opened) = self.opened.recv().await {
             return Ok(opened);
@@ -306,15 +395,20 @@ impl Tunnel {
     }
 }
 
-async fn authenticate<S>(
-    socket: &mut WebSocketStream<S>,
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        if let Some(connection) = &self.connection {
+            connection.close(CLOSE_DONE, &[]);
+        }
+    }
+}
+
+pub(crate) async fn authenticate(
+    control: &mut Control,
     key: &DeviceKey,
     relay_host: &str,
-) -> Result<Ready>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let Handshake::Challenge(challenge) = receive(socket).await? else {
+) -> Result<Ready> {
+    let Handshake::Challenge(challenge) = control.receive().await? else {
         return Err(ConnectError::Protocol("expected the relay's challenge"));
     };
     if challenge.relay != relay_host {
@@ -329,8 +423,8 @@ where
         device: key.device_id(),
         signature: key.sign(message.as_bytes()),
     };
-    send(socket, &Handshake::Auth(auth)).await?;
-    match receive(socket).await? {
+    control.send(&Handshake::Auth(auth)).await?;
+    match control.receive().await? {
         Handshake::Ready(ready) => Ok(ready),
         Handshake::Refused(refused) => Err(ConnectError::Refused {
             code: refused.code,
@@ -347,6 +441,7 @@ mod tests {
         sync::Arc,
     };
 
+    use bytes::Bytes;
     use http::{StatusCode, header::SEC_WEBSOCKET_PROTOCOL};
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -365,12 +460,14 @@ mod tests {
         },
         key::{DeviceKey, random_token, tests::golden_key},
         label::Label,
+        quic_tunnel::tests::{Endpoints, quic_connections, quic_tunnel},
         relay_side::{self, MAX_RELAY_STREAMS, RelayTunnel},
         signing::{RequestParts, SignedHeaders, Verifier},
-        testing::{TEST_RELAY_HOST, memory_sockets, memory_tunnel},
+        testing::{TEST_RELAY_HOST, memory_sockets, memory_tunnel, within},
         wire::{
-            CHALLENGE_NONCE_BYTES, CONNECT_WIRE_VERSION, Challenge, Handshake, Ready, RefuseCode,
-            SILENCE_TIMEOUT, SUBPROTOCOL, StreamOpen, receive, send,
+            CHALLENGE_NONCE_BYTES, CONNECT_WIRE_VERSION, Challenge, Handshake, MAX_CLIENT_PACKET,
+            Packet, Ready, RefuseCode, SILENCE_TIMEOUT, SUBPROTOCOL, StreamOpen, receive,
+            receive_framed, send,
         },
         work,
     };
@@ -387,6 +484,36 @@ mod tests {
     const ORDER_PENDING: &str = "a certificate order is already pending";
     const ORDER_PENDING_BODY: &str =
         r#"{"code":"order_pending","message":"a certificate order is already pending"}"#;
+    const SMALL_PACKET: usize = 100;
+    const PACKET_BYTE: u8 = 0xc3;
+    const OLD_WIRE_VERSION: u16 = CONNECT_WIRE_VERSION - 1;
+
+    #[derive(Debug, Clone, Copy)]
+    enum Kind {
+        WebSocket,
+        Quic,
+    }
+
+    async fn tunnel(kind: Kind) -> (Tunnel, RelayTunnel, Option<Endpoints>) {
+        let key = DeviceKey::generate().unwrap();
+        match kind {
+            Kind::WebSocket => {
+                let (tunnel, relay) = within(memory_tunnel(&key, ready())).await.unwrap();
+                (tunnel, relay, None)
+            }
+            Kind::Quic => {
+                let (tunnel, relay, endpoints) = within(quic_tunnel(&key, ready())).await;
+                (tunnel, relay, Some(endpoints))
+            }
+        }
+    }
+
+    fn packet(length: usize) -> Packet {
+        Packet {
+            client: header().client_addr,
+            payload: Bytes::from(vec![PACKET_BYTE; length]),
+        }
+    }
 
     fn ready() -> Ready {
         Ready::new(NAME.into(), HOST.into())
@@ -400,6 +527,10 @@ mod tests {
     }
 
     async fn round_trip(tunnel: &mut Tunnel, relay: &RelayTunnel) {
+        within(exchange(tunnel, relay)).await;
+    }
+
+    async fn exchange(tunnel: &mut Tunnel, relay: &RelayTunnel) {
         let mut outbound = relay.open(&header()).await.unwrap();
         outbound.write_all(CLIENT_BYTES).await.unwrap();
         let (open, mut inbound) = tunnel.accept().await.unwrap();
@@ -413,13 +544,150 @@ mod tests {
         assert_eq!(answer, SERVER_BYTES);
     }
 
+    #[test_case(Kind::WebSocket ; "websocket")]
+    #[test_case(Kind::Quic ; "quic")]
     #[tokio::test]
-    async fn tunnel_carries_stream_header_and_bytes_both_ways() {
-        let key = DeviceKey::generate().unwrap();
-        let (mut tunnel, relay) = memory_tunnel(&key, ready()).await.unwrap();
+    async fn tunnel_carries_stream_header_and_bytes_both_ways(kind: Kind) {
+        let (mut tunnel, relay, _endpoints) = tunnel(kind).await;
         assert_eq!(tunnel.ready(), &ready());
         round_trip(&mut tunnel, &relay).await;
         round_trip(&mut tunnel, &relay).await;
+    }
+
+    #[test_case(Kind::WebSocket ; "websocket")]
+    #[test_case(Kind::Quic ; "quic")]
+    #[tokio::test]
+    async fn datagram_packets_cross_the_tunnel_both_ways(kind: Kind) {
+        let (mut tunnel, mut relay, _endpoints) = tunnel(kind).await;
+        let mut to_device = tunnel.take_packets().unwrap();
+        let mut to_relay = relay.take_packets().unwrap();
+
+        relay.packet_sender().send(&packet(SMALL_PACKET)).unwrap();
+        assert_eq!(within(to_device.recv()).await, Some(packet(SMALL_PACKET)));
+        tunnel.packet_sender().send(&packet(SMALL_PACKET)).unwrap();
+        assert_eq!(within(to_relay.recv()).await, Some(packet(SMALL_PACKET)));
+        round_trip(&mut tunnel, &relay).await;
+        assert_eq!(relay.datagram_stats().spilled(), 0);
+        assert_eq!(tunnel.datagram_stats().spilled(), 0);
+    }
+
+    /// The largest client datagram crosses whole, on a QUIC tunnel by spilling to the control
+    /// stream, since no DATAGRAM frame fits it.
+    #[test_case(Kind::WebSocket, 0 ; "websocket")]
+    #[test_case(Kind::Quic, 1 ; "quic")]
+    #[tokio::test]
+    async fn the_largest_client_packet_crosses_intact(kind: Kind, spilled: u64) {
+        let (mut tunnel, mut relay, _endpoints) = tunnel(kind).await;
+        let mut to_device = tunnel.take_packets().unwrap();
+        let mut to_relay = relay.take_packets().unwrap();
+
+        relay
+            .packet_sender()
+            .send(&packet(MAX_CLIENT_PACKET))
+            .unwrap();
+        assert_eq!(
+            within(to_device.recv()).await,
+            Some(packet(MAX_CLIENT_PACKET))
+        );
+        tunnel
+            .packet_sender()
+            .send(&packet(MAX_CLIENT_PACKET))
+            .unwrap();
+        assert_eq!(
+            within(to_relay.recv()).await,
+            Some(packet(MAX_CLIENT_PACKET))
+        );
+        assert_eq!(relay.datagram_stats().spilled(), spilled);
+        assert_eq!(tunnel.datagram_stats().spilled(), spilled);
+    }
+
+    #[test_case(Kind::WebSocket ; "websocket")]
+    #[test_case(Kind::Quic ; "quic")]
+    #[tokio::test]
+    async fn tunnel_ends_when_the_relay_drops_it(kind: Kind) {
+        let (mut tunnel, relay, _endpoints) = tunnel(kind).await;
+        drop(relay);
+        assert!(within(tunnel.accept()).await.is_err());
+    }
+
+    #[test_case(Kind::WebSocket ; "websocket")]
+    #[test_case(Kind::Quic ; "quic")]
+    #[tokio::test]
+    async fn the_relay_sees_the_tunnel_end_when_the_device_drops_it(kind: Kind) {
+        let (tunnel, mut relay, _endpoints) = tunnel(kind).await;
+        let mut to_relay = relay.take_packets().unwrap();
+        drop(tunnel);
+        within(relay.closed()).await;
+        assert_eq!(within(to_relay.recv()).await, None);
+    }
+
+    #[test_case(Kind::WebSocket ; "websocket")]
+    #[test_case(Kind::Quic ; "quic")]
+    #[tokio::test]
+    async fn a_device_that_drops_its_packet_receiver_ends_an_idle_tunnel(kind: Kind) {
+        let (mut tunnel, relay, _endpoints) = tunnel(kind).await;
+        drop(tunnel.take_packets());
+        assert!(matches!(
+            within(tunnel.accept()).await,
+            Err(ConnectError::Closed)
+        ));
+        within(relay.closed()).await;
+    }
+
+    #[test_case(Kind::WebSocket ; "websocket")]
+    #[test_case(Kind::Quic ; "quic")]
+    #[tokio::test]
+    async fn a_relay_that_drops_its_packet_receiver_ends_an_idle_tunnel(kind: Kind) {
+        let (mut tunnel, mut relay, _endpoints) = tunnel(kind).await;
+        drop(relay.take_packets());
+        within(relay.closed()).await;
+        assert!(within(tunnel.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn relay_refusal_reaches_a_quic_device() {
+        let (device, relay, _endpoints) = within(quic_connections()).await;
+        let key = DeviceKey::generate().unwrap();
+        let relay = async move {
+            relay_side::accept_quic(relay, TEST_RELAY_HOST)
+                .await?
+                .refuse(RefuseCode::Revoked, REVOKED_REASON)
+                .await
+        };
+        let (device, relay) = within(async {
+            tokio::join!(Tunnel::handshake_quic(device, &key, TEST_RELAY_HOST), relay)
+        })
+        .await;
+        relay.unwrap();
+        match device {
+            Err(ConnectError::Refused { code, reason }) => {
+                assert_eq!(code, RefuseCode::Revoked);
+                assert_eq!(reason, REVOKED_REASON);
+            }
+            _ => panic!("expected a refusal"),
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_refuses_a_quic_device_of_another_wire_version() {
+        let (device, relay, _endpoints) = within(quic_connections()).await;
+        let old_device = async {
+            let (mut send, mut recv) = device.open_bi().await.unwrap();
+            send.write_u16(OLD_WIRE_VERSION).await.unwrap();
+            receive_framed(&mut recv).await
+        };
+        let (answer, relay) = within(async {
+            tokio::join!(old_device, relay_side::accept_quic(relay, TEST_RELAY_HOST))
+        })
+        .await;
+        assert!(matches!(
+            relay,
+            Err(ConnectError::Version(OLD_WIRE_VERSION))
+        ));
+        assert!(matches!(
+            answer,
+            Ok(Handshake::Refused(refused)) if refused.code == RefuseCode::Version
+        ));
     }
 
     #[tokio::test]
@@ -433,7 +701,9 @@ mod tests {
                 .admit(&registered, ready())
                 .await
         };
-        let (device, relay) = tokio::join!(Tunnel::handshake(device, &key, TEST_RELAY_HOST), relay);
+        let (device, relay) =
+            within(async { tokio::join!(Tunnel::handshake(device, &key, TEST_RELAY_HOST), relay) })
+                .await;
         assert!(matches!(
             device,
             Err(ConnectError::Refused {
@@ -454,7 +724,9 @@ mod tests {
             assert_eq!(pending.device(), device_id);
             pending.refuse(RefuseCode::Revoked, REVOKED_REASON).await
         };
-        let (device, _) = tokio::join!(Tunnel::handshake(device, &key, TEST_RELAY_HOST), relay);
+        let (device, _) =
+            within(async { tokio::join!(Tunnel::handshake(device, &key, TEST_RELAY_HOST), relay) })
+                .await;
         match device {
             Err(ConnectError::Refused { code, reason }) => {
                 assert_eq!(code, RefuseCode::Revoked);
@@ -469,18 +741,21 @@ mod tests {
         let (device, relay) = memory_sockets().await;
         let key = DeviceKey::generate().unwrap();
         let relay = relay_side::accept(relay, "relay.elsewhere.example");
-        let (device, relay) = tokio::join!(Tunnel::handshake(device, &key, TEST_RELAY_HOST), relay);
+        let (device, relay) =
+            within(async { tokio::join!(Tunnel::handshake(device, &key, TEST_RELAY_HOST), relay) })
+                .await;
         assert!(matches!(device, Err(ConnectError::Protocol(_))));
         assert!(relay.is_err());
     }
 
+    #[test_case(Kind::WebSocket ; "websocket")]
+    #[test_case(Kind::Quic ; "quic")]
     #[tokio::test]
-    async fn relay_caps_concurrent_streams_per_device() {
-        let key = DeviceKey::generate().unwrap();
-        let (mut tunnel, relay) = memory_tunnel(&key, ready()).await.unwrap();
+    async fn relay_caps_concurrent_streams_per_device(kind: Kind) {
+        let (mut tunnel, relay, _endpoints) = tunnel(kind).await;
         let mut streams = Vec::with_capacity(MAX_RELAY_STREAMS);
         for _ in 0..MAX_RELAY_STREAMS {
-            streams.push(relay.open(&header()).await.unwrap());
+            streams.push(within(relay.open(&header())).await.unwrap());
         }
         assert!(matches!(
             relay.open(&header()).await,
@@ -488,7 +763,7 @@ mod tests {
         ));
         streams.clear();
         for _ in 0..MAX_RELAY_STREAMS {
-            tunnel.accept().await.unwrap();
+            within(tunnel.accept()).await.unwrap();
         }
         round_trip(&mut tunnel, &relay).await;
     }
@@ -498,7 +773,7 @@ mod tests {
         let key = DeviceKey::generate().unwrap();
         let (mut tunnel, relay) = memory_tunnel(&key, ready()).await.unwrap();
         tokio::time::sleep(SILENCE_TIMEOUT * 3).await;
-        round_trip(&mut tunnel, &relay).await;
+        exchange(&mut tunnel, &relay).await;
     }
 
     #[tokio::test(start_paused = true)]

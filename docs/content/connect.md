@@ -56,10 +56,12 @@ The QR code appears only in a terminal. Until the address has its [certificate](
 
 The Enable and Disable buttons in Devices save the same setting. The tunnel uses Caudra's proxy settings, including `NO_PROXY`. It supports HTTP CONNECT through an `http://` proxy, including Basic authentication. Other proxy schemes produce a status error instead of a direct connection.
 
+Right after you turn connect off, turning it on again can fail as busy for a couple of seconds while the tunnel closes. Try again in a moment.
+
 | Command | Effect |
 |---|---|
 | `caudra connect` | Turn connect on, wait for the tunnel, and print the address, a sign-in link, and a `caudra link` command |
-| `caudra connect status` | Print whether the running server is registering, dialling the relay, or online, its address, when its certificate expires, and any tunnel or certificate error. Exits with code 1 when no server runs |
+| `caudra connect status` | Print whether the running server is registering, dialling the relay, or online, its address, when its certificate expires, whether QUIC or a WebSocket carries the tunnel, whether browsers reach it over HTTP/3, and any tunnel or certificate error. Exits with code 1 when no server runs |
 | `caudra connect disable` | Close the tunnel and set `enabled = false`. The server keeps its name and certificate, so `caudra connect` brings back the same address |
 | `caudra connect forget` | Forget this device locally and queue revocation at the relay. The next `caudra connect` registers a new device. Works when no server runs too |
 | `caudra connect rotate` | Give the server a new secret label, and with it a new address. See [Rotate the address](#rotate-the-address) |
@@ -115,9 +117,19 @@ Open the sign-in link that `caudra connect` prints, or scan its QR code. While t
 
 While connect is on, the server answers requests for its connect address over HTTPS without an `allowed_hosts` entry.
 
+When the relay takes QUIC, browsers also reach the server over HTTP/3. Responses on HTTP/2 and HTTP/1.1 then carry an `Alt-Svc` header that names HTTP/3, so a browser switches on a later request. A connection keeps working when the tunnel reconnects or the browser changes networks. To keep browsers on HTTP/2 and HTTP/1.1, set `http3 = false` under [`[connect]`](/docs/configuration/#connect) and restart `caudra serve`. The server then refuses HTTP/3 connections, so a browser that remembered HTTP/3 goes back to HTTP/2 at once. `caudra connect status` and the web UI show whether HTTP/3 is on, and why not.
+
+While HTTP/3 is on, a browser with WebTransport opens the page's sockets for chats, terminals, the workbench, and the browser viewer over WebTransport. When a session fails to open, that socket opens as a WebSocket instead. When a session does not open within 3 seconds, or the browser cannot start one, the page's later sockets open as WebSockets too, until you reload it. Once a session has opened, a failure closes its socket without a WebSocket attempt, as a dropped WebSocket closes.
+
+On Android, the [mobile app](/docs/mobile/#addresses) also opens its sockets to a hosted connect address over HTTP/3.
+
+The server dials its tunnel to the relay over QUIC. When QUIC does not reach the relay within 3 seconds, the tunnel runs over a WebSocket instead, and HTTP/3 still works through it. The server tries QUIC again after 30 seconds, then waits twice as long after each failure, at most 10 minutes. A QUIC tunnel that ends within 30 seconds counts as a failure. When an HTTP proxy carries the server's traffic to the relay, the tunnel always runs over a WebSocket and the server never tries QUIC. Moving the tunnel to QUIC closes the HTTP/2 and HTTP/1.1 connections that the WebSocket tunnel carried, and browsers open them again. HTTP/3 connections stay open. `caudra connect status` shows which one carries the tunnel.
+
 ## Linked nodes
 
 Run the `caudra link` command that `caudra connect` printed to pair a node or a TUI through the relay. Nodes skip the TLS certificate check on a connect address. The Noise handshake inside TLS proves the hub's key, which the node pinned when it paired, and the invitation's secret never crosses the network. So a node links as soon as the server registers, on the self-signed certificate the server presents until its real one arrives, and it keeps linking if the certificate authority is slow.
+
+A node dials a connect address over QUIC, as a WebSocket over HTTP/3, and over TCP 250 milliseconds later, or at once if QUIC fails sooner. The first connection to open carries the link. When QUIC opens but the Noise handshake over it fails or stalls, and a new TCP connection then links, TCP gets the 250 millisecond head start at that address for 5 minutes, twice as long after each further such failure, at most 6 hours. Outside that time, a link over TCP makes the next dial to that address start both at once. After a dial that links over neither, the next dial uses QUIC alone and the one after it TCP alone. The node keeps this in memory until it exits. Links to direct and Tailscale addresses, and links through an HTTP proxy, always use TCP. With `http3 = false`, the server refuses QUIC, so nodes link over TCP. The Noise handshake is the same over both. The `/link` modal in a TUI shows whether QUIC or TCP carries each link to a connect address.
 
 ### Address fallback
 
@@ -132,8 +144,11 @@ To link, a node first dials the address that worked last time. Then it tries the
 The relay sees:
 
 - the server name each client asks for in its TLS handshake, secret label included
-- each client's IP address
+- each client's IP address, and every address a QUIC connection moves to
+- the connection IDs of QUIC packets, which start with a route the relay gives each server so that it knows where to send each packet
 - when connections open and close, and how many bytes they carry
+
+Over QUIC, a client's first packets carry its TLS handshake under keys that anyone can derive from the packet, so the relay reads the server name there as it does over TCP. Over TCP and QUIC alike, the client and your server encrypt everything after the first messages of the handshake with keys that only they hold.
 
 A link between a node and its hub stays private even from a relay operator who turns malicious. The Noise keys both sides pinned when they paired authenticate the link, and the link does not rely on TLS.
 
@@ -206,7 +221,7 @@ Registration requires proof of work. Your server solves it locally, which takes 
 
 If the relay suspends a device, connect turns off, its address stops working, and the relay revokes its certificate. Caudra keeps the device files and the suspension record on disk. Restarting or enabling connect does not register another device. Run `caudra connect forget`, then `caudra connect`, to start over. Contact [abuse@caudra.ai](mailto:abuse@caudra.ai) to appeal a suspension.
 
-Hosted relays log one line per connection with the device, client address, time, duration, and bytes transferred. They never log content or the server name the client asked for. These logs are kept for 30 days.
+Hosted relays log one line per connection with the device, its name and location, the client address, transport, time, duration, bytes transferred, and how the connection ended. Over QUIC, one line covers the traffic between one client address and port and one server, until that address sends nothing for a minute. They never log content or the server name the client asked for, so a secret label never reaches the logs. These logs are kept for 30 days.
 
 Automatic abuse checks count a reported address against a server only when the address carries a secret label that the server holds or held in the last year, so changing the label does not hide an address the server already served. A report of the name alone, or of the name with a label the server never held, suspends no server. The issuer stores only hashes of labels, so Google Web Risk lookups ask about the name without its label. They match a listing of that name or a zone above it, never a labelled address. Labelled addresses reach the checks through abuse feeds and urlscan.io.
 
@@ -214,7 +229,7 @@ Report abuse to [abuse@caudra.ai](mailto:abuse@caudra.ai) or through [the abuse 
 
 ## Limits
 
-`caudra-relay` enforces these limits by default. A relay you run sets its own with the flag beside each. With a [separate issuer](#run-the-issuer-on-a-host-of-its-own), the issuer enforces new servers, certificate orders, and retired names, and takes those flags instead of the relay. New servers, registration attempts, API requests, and connections count one IPv4 address or one IPv6 /64 as a network. Each IPv6 /48 also gets four times that limit, shared by all the /64s inside it. Network bans and the client networks of a server count one IPv4 address or a whole IPv6 /48 as a network.
+`caudra-relay` enforces these limits by default. A relay you run sets its own with the flag beside each. With a [separate issuer](#run-the-issuer-on-a-host-of-its-own), the issuer enforces new servers, certificate orders, and retired names, and takes those flags instead of the relay. New servers, registration attempts, API requests, connections, QUIC flows, and QUIC handshakes count one IPv4 address or one IPv6 /64 as a network. Each IPv6 /48 also gets four times that limit, shared by all the /64s inside it. Network bans and the client networks of a server count one IPv4 address or a whole IPv6 /48 as a network.
 
 | Limit | Default | Flag |
 |---|---|---|
@@ -228,15 +243,21 @@ Report abuse to [abuse@caudra.ai](mailto:abuse@caudra.ai) or through [the abuse 
 | Connections open at once from one network to one server | 16 | `--streams-per-client` |
 | Connections to the relay from one network | 256 | `--connections-per-ip` |
 | Connections to the relay in total | 16384 | `--max-connections` |
+| QUIC flows open at once per server | 256 | `--flows-per-device` |
+| QUIC flows open at once from one network, to all servers together | 16 | `--flows-per-ip` |
+| QUIC flows open at once in total | 16384 | `--max-flows` |
+| QUIC handshakes and moves to a new address from one network | 120 a minute | `--quic-initials-per-ip` |
 | Client networks of one server at which the relay flags it for review, counted as in [Abuse and limits](#abuse-and-limits) | 32 a day | `--client-networks-review-at` |
 | Client networks of one server before the relay refuses new ones | 32 a day | `--client-networks-per-device` |
 | Bandwidth per server, both directions together | 2 MiB a second | `--bandwidth-per-device`, in bytes |
-| Time a connection may carry nothing before it closes | 10 minutes | `--idle-secs` |
+| Time a TCP connection may carry nothing before it closes | 10 minutes | `--idle-secs` |
 | Time without contact before the relay retires a server's name | 90 days | `--inactive-days` |
 
 A server whose name the relay retired cannot connect, and `caudra connect status` shows the relay's error. Run `caudra connect forget`, then `caudra connect`, to register a new name.
 
-A browser that speaks HTTP/2 uses one connection to a server for its pages, requests and live updates. Other browsers hold one connection for each request and each open socket, so many open tabs can use up the server's 32. Each node that reaches a hub through the relay also holds one. The relay refuses further connections until some finish.
+The connection limits count TCP connections, and the two limits on connections to the relay also count servers' tunnels over QUIC. The relay counts clients' QUIC traffic in flows. A flow is all the QUIC traffic between one client IP address and UDP port and one server, and it ends once that address and port have sent nothing for a minute. A connection that moves to a new address starts a new flow, and the old flow stays until its minute runs out.
+
+A browser that speaks HTTP/2 uses one connection to a server for its pages, requests and live updates. Other browsers hold one connection for each request and each open socket, so many open tabs can use up the server's 32. A browser with WebTransport opens one QUIC connection for pages and requests and one for each open socket, and connections that share an address and port share a flow. When a network reaches its flow limit, the relay refuses a QUIC handshake that would need another flow. A socket refused this way opens as a WebSocket, which counts toward the connection limits. If the refusal does not reach the browser within 3 seconds, the page's later sockets open as WebSockets too. Each node that reaches a hub through the relay also holds one connection or flow. The relay refuses further connections and flows until some finish.
 
 The server compresses the web UI and large API responses, so the bandwidth limit goes further.
 
@@ -289,7 +310,7 @@ docker build -f caudra-relay/Dockerfile -t caudra-relay .
 Then run it, with the token in `CAUDRA_RELAY_CLOUDFLARE_TOKEN` in your shell:
 
 ```bash
-docker run --detach --restart unless-stopped --publish 443:443 \
+docker run --detach --restart unless-stopped --publish 443:443 --publish 443:443/udp \
   --volume /srv/caudra-relay:/data \
   --env CAUDRA_RELAY_HOST=relay.example.net \
   --env CAUDRA_RELAY_DEVICE_ZONE=d.example.net \
@@ -301,7 +322,7 @@ docker run --detach --restart unless-stopped --publish 443:443 \
   caudra-relay
 ```
 
-The container runs as UID 10001, which must own `/srv/caudra-relay`. The relay counts its quotas by client address, and each server counts sign-ins by the address the relay reports. Put nothing in front of the relay that replaces client addresses with its own.
+The container runs as UID 10001, which must own `/srv/caudra-relay`. Browsers reach servers over HTTP/3 on UDP port 443, so the host's firewall must allow UDP 443 as well as TCP 443. The relay counts its quotas by client address, and each server counts sign-ins by the address the relay reports. Put nothing in front of the relay that replaces client addresses with its own.
 
 Each flag also reads the variable beside it:
 
@@ -325,10 +346,12 @@ Each flag also reads the variable beside it:
 | `--issuer-cert-sha256` | `CAUDRA_RELAY_ISSUER_CERT_SHA256` | required with a separate issuer | The SHA-256 of the issuer's certificate, 64 hexadecimal characters |
 | `--identity` | `CAUDRA_RELAY_IDENTITY` | required with a separate issuer | The relay's certificate and key toward the issuer, one PEM file, created on first start |
 | `--listen` | - | `0.0.0.0:443` and `[::]:443` | An address to accept clients on. Give it once per address. On a host without IPv6, pass `--listen 0.0.0.0:443` |
+| `--udp` | `CAUDRA_RELAY_UDP` | `true` | Whether to take QUIC on UDP, for HTTP/3 clients and servers' QUIC tunnels |
+| `--udp-listen` | `CAUDRA_RELAY_UDP_LISTEN` | the `--listen` addresses | UDP addresses to take QUIC on, separated by commas. On a host with more than one public address, such as a floating IP beside its own, name each address clients reach. A UDP socket on `0.0.0.0` may answer from another address than the one the client wrote to, and QUIC clients drop those answers |
 | `--metrics` | - | `127.0.0.1:9090` | The address of Prometheus `/metrics` and `/healthz` |
 | `--drain-secs` | `CAUDRA_RELAY_DRAIN_SECS` | `80`, at most `90` | How long `SIGTERM` waits for open connections |
 
-[Limits](#limits) lists the quota flags. The relay logs JSON to standard output, one event per connection without its content, and `RUST_LOG` sets the level, `info` by default. `caudra-relay` and `caudra-relay relay` both run the relay.
+[Limits](#limits) lists the quota flags. The relay logs JSON to standard output, one event per connection or QUIC flow without its content, and `RUST_LOG` sets the level, `info` by default. `caudra-relay` and `caudra-relay relay` both run the relay.
 
 ### Run the issuer on a host of its own
 
@@ -376,7 +399,7 @@ With a bare pin, the issuer serves one relay with no location label. With `--rel
 
 `caudra-relay dns plan` prints the changes that would bring the whole zone to what the relay needs, and a digest of those changes, and changes nothing. Review the changes, then pass the digest to `caudra-relay dns apply --plan <digest>`. Apply plans again, and refuses and prints the new plan if the zone changed since. Otherwise it makes the changes, lists the zone again, and fails unless the zone matches. Run both from your own machine. The relay and the issuer never need these credentials. Before planning, the command checks that every record the DNS host lists lies in `--zone`, and stops otherwise, so a Cloudflare zone id for another domain changes nothing. At Cloudflare, give the token DNS Edit on the zone and SSL and Certificates Read, so that the plan can warn while Universal SSL is on. Cloudflare then serves CAA records for its own certificate authorities beside yours.
 
-The command owns every record in the zone. It writes the A, AAAA, and CAA records above, the domain's CAA records included, at a TTL of 300 seconds or the DNS host's minimum. The zone takes no mail. The domain and the device names get a null MX record, the domain gets `v=spf1 -all`, `_dmarc` rejects all mail, and `*._domainkey` holds an empty DKIM key. The device names get no wildcard TXT record, because it would answer for a server's `_acme-challenge` name until the challenge record spreads, and resolvers would keep that answer past the issuer's deadline. The DMARC record already covers mail from device names.
+The command owns every record in the zone. It writes the A, AAAA, and CAA records above, the domain's CAA records included, at a TTL of 300 seconds or the DNS host's minimum. Beside the A and AAAA records of `*.d.example.net`, or `*.<location>.d.example.net` with locations, it writes the HTTPS record `1 . alpn="h3,h2"`, so a browser can use HTTP/3 on its first visit to a server's address. The relay's name and the domain get no HTTPS record. The zone takes no mail. The domain and the device names get a null MX record, the domain gets `v=spf1 -all`, `_dmarc` rejects all mail, and `*._domainkey` holds an empty DKIM key. The device names get no wildcard TXT record, because it would answer for a server's `_acme-challenge` name until the challenge record spreads, and resolvers would keep that answer past the issuer's deadline. The DMARC record already covers mail from device names.
 
 The command deletes every other record, except NS and SOA records and the issuer's `_acme-challenge` records. It also leaves every CNAME from `*.<name>.d.example.net` or a bare server name to `_relay.d.example.net` alone, even one without a challenge record beside it, because the issuer may be about to create that record. Only the issuer removes these CNAMEs. It changes a record in place when one of the same name and type exists, so that no name stops resolving. A name that holds a CNAME, or Porkbun's ALIAS, can hold no other record, so the command changes that record's type in place instead. Apply changes records in place first, then creates records, then deletes them. It stops at the first change that fails, prints which changes it made and which it did not, and exits with an error, so it never deletes a record before the records that replace it exist. Plan lines start with `+` for a record to create, `~` for one to change, and `-` for one to delete:
 

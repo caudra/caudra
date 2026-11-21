@@ -109,12 +109,14 @@ members = [
   "caudra-emil",
   "caudra-files",
   "caudra-grab",
+  "caudra-h3",
   "caudra-highlight",
   "caudra-integrations",
   "caudra-link",
   "caudra-lua",
   "caudra-markdown",
   "caudra-mattpocock",
+  "caudra-mobile-transport",
   "caudra-models",
   "caudra-otel",
   "caudra-providers",
@@ -199,12 +201,14 @@ caudra-lua = { path = "caudra-lua" }
 caudra-config-macro = { path = "caudra-config-macro" }
 caudra-lua-macro = { path = "caudra-lua-macro" }
 caudra-grab = { path = "caudra-grab" }
+caudra-h3 = { path = "caudra-h3" }
 caudra-highlight = { path = "caudra-highlight" }
 caudra-integrations = { path = "caudra-integrations" }
 caudra-link = { path = "caudra-link" }
 caudra-markdown = { path = "caudra-markdown" }
 caudra-emil = { path = "caudra-emil" }
 caudra-mattpocock = { path = "caudra-mattpocock" }
+caudra-mobile-transport = { path = "caudra-mobile-transport" }
 caudra-models = { path = "caudra-models" }
 caudra-otel = { path = "caudra-otel" }
 caudra-workbench = { path = "caudra-workbench" }
@@ -371,8 +375,15 @@ async-trait = "0.1"
 tokio = { version = "1.52.3", features = ["fs", "io-util", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7"
 tokio-tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
+quinn-proto = { version = "0.11.19", default-features = false }
+# A git pin: h3 0.0.8 on crates.io cannot parse `:protocol = websocket`.
+h3 = { git = "https://github.com/hyperium/h3", rev = "43745ad87e95b0c035ac9c547aad467303213425" }
+h3-quinn = { git = "https://github.com/hyperium/h3", rev = "43745ad87e95b0c035ac9c547aad467303213425" }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
+webpki-roots = "1.0.12"
+uniffi = { version = "0.32.2", default-features = false }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "x509-parser"] }
 instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls"] }

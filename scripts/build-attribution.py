@@ -2,9 +2,9 @@
 
 Both graphs use default features: the artifact for its release target, and the
 separately locked QuickJS guest for wasm32-unknown-unknown, matching
-build-js-guest.py. This inventories distributed dependency source and Rust
-standard-library/runtime notices, not system libraries or compiler build tools, and
-is not legal clearance.
+build-js-guest.py. The mobile transport embeds no guest, so it has the first only.
+This inventories distributed dependency source and Rust standard-library/runtime
+notices, not system libraries or compiler build tools, and is not legal clearance.
 """
 
 import argparse
@@ -29,6 +29,8 @@ POLICY = Path(__file__).with_name("attribution-policy.json")
 GUEST_MANIFEST = Path("workcell/crates/js-guest/Cargo.toml")
 GUEST_PACKAGE = "workcell-js-guest"
 GUEST_TARGET = "wasm32-unknown-unknown"
+# The Android app's native library, which embeds no QuickJS guest.
+MOBILE_PACKAGE = "caudra-mobile-transport"
 EXCLUDED_DIRS = {".git", "target", "__pycache__", ".venv", "node_modules"}
 BINARY_DISTRIBUTION = "binary-artifact"
 WEB_UI_FEATURE = "web-ui"
@@ -182,7 +184,10 @@ def confined_file(root, relative):
     return path
 
 
-def files(root, excluded=EXCLUDED_DIRS):
+def files(root, excluded=EXCLUDED_DIRS, linked=frozenset()):
+    """Every regular file under `root`. A symlink fails closed, unless it is a
+    link to a file at a path relative to `root` that the policy reviewed as a
+    link to a notice it supplies (`linked`), which is skipped."""
     if root.is_symlink():
         raise AttributionError(f"Refusing symlink: {root}")
     if not root.is_dir():
@@ -194,13 +199,16 @@ def files(root, excluded=EXCLUDED_DIRS):
     result = []
     for directory, dirs, names in os.walk(root, followlinks=False, onerror=unreadable):
         parent = Path(directory)
+        links = set()
         for name in dirs + names:
             path = parent / name
             if path.is_symlink():
-                raise AttributionError(f"Refusing symlink: {path}")
-        dirs[:] = sorted(d for d in dirs if d not in excluded)
+                if path.relative_to(root).as_posix() not in linked or path.is_dir():
+                    raise AttributionError(f"Refusing symlink: {path}")
+                links.add(name)
+        dirs[:] = sorted(d for d in dirs if d not in excluded and d not in links)
         for name in names:
-            if name in excluded:
+            if name in excluded or name in links:
                 continue
             path = parent / name
             if not stat.S_ISREG(path.stat().st_mode):
@@ -210,7 +218,7 @@ def files(root, excluded=EXCLUDED_DIRS):
     return sorted(result)
 
 
-def license_files(root, owned=False):
+def license_files(root, owned=False, linked=frozenset()):
     if owned:
         result = []
         for path in sorted(root.iterdir()):
@@ -221,7 +229,7 @@ def license_files(root, owned=False):
         return result
     return [
         p
-        for p in files(root)
+        for p in files(root, linked=linked)
         if any(LICENSE_NAME.search(part) for part in p.relative_to(root).parts)
     ]
 
@@ -803,8 +811,14 @@ def source_archive(root, destination):
     return inventory
 
 
-def native_notices(root):
-    for path in files(root):
+def linked_notices(package, policy):
+    """The symlinks a reviewed git source may hold, as package-relative paths of links to its reviewed notices."""
+    reviewed = policy.get("git_sources", {}).get(package["source"] or "", {})
+    return frozenset(reviewed.get("linked_notices", []))
+
+
+def native_notices(root, linked=frozenset()):
+    for path in files(root, linked=linked):
         if path.suffix.lower() not in NATIVE_SUFFIXES:
             continue
         data = regular_file(path)
@@ -885,7 +899,11 @@ def package_licenses(package, repository, policy):
     local = package["source"] is None and root.is_relative_to(repository)
     found = [
         (p, p.relative_to(root).as_posix())
-        for p in license_files(root, owned=package["source"] is None)
+        for p in license_files(
+            root,
+            owned=package["source"] is None,
+            linked=linked_notices(package, policy),
+        )
     ]
     license_file = package.get("license_file")
     if license_file:
@@ -1272,7 +1290,9 @@ def write_bundle(
                         notice_bytes(path).decode("utf-8", errors="replace")
                         for path, _ in notices
                     )
-                    for relative, text in native_notices(root):
+                    for relative, text in native_notices(
+                        root, linked_notices(package, policy)
+                    ):
                         try:
                             native_selected = validate_native_licenses(
                                 text, evidence, native_reviews.get(relative)
@@ -1585,7 +1605,9 @@ ORIGINAL INVENTORY (all file paths below are relative to the companion root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest-path", type=Path, required=True)
-    parser.add_argument("--package", choices=("caudra", "workcell-mcp"), required=True)
+    parser.add_argument(
+        "--package", choices=("caudra", "workcell-mcp", MOBILE_PACKAGE), required=True
+    )
     parser.add_argument("--target", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--layout", choices=("compact", "expanded"), default="compact")
@@ -1610,8 +1632,14 @@ def main():
                     features=args.features,
                 ),
             ),
-            ("guest", load_graph(ROOT / GUEST_MANIFEST, GUEST_PACKAGE, GUEST_TARGET)),
         ]
+        if args.package != MOBILE_PACKAGE:
+            graphs.append(
+                (
+                    "guest",
+                    load_graph(ROOT / GUEST_MANIFEST, GUEST_PACKAGE, GUEST_TARGET),
+                )
+            )
         args.output_dir.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
             prefix="attribution-", dir=args.output_dir.parent

@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex},
     task::{Context, Poll, ready},
 };
+use tokio_util::sync::WaitForCancellationFutureOwned;
 use yamux::Stream;
 
 use crate::{
@@ -130,6 +131,8 @@ pub struct Channel {
     _permit: Permit,
     control: Control,
     closed: Arc<Termination>,
+    read_woken: LinkClosing,
+    write_woken: LinkClosing,
     liveness: Arc<Liveness>,
     eof: EndOfStream,
     announced_close: bool,
@@ -139,6 +142,24 @@ enum EndOfStream {
     Reading,
     Waiting(BoxFuture<'static, ()>),
     Failed,
+}
+
+/// Wakes a task parked on a channel once its link closes: yamux leaves its
+/// streams asleep when it closes gracefully, as a link closed here does.
+type LinkClosing = Pin<Box<WaitForCancellationFutureOwned>>;
+
+/// `polled`, which wakes `cx` once the link closes if pending, and fails
+/// if the link closed meanwhile.
+fn woken_on_close<T>(
+    polled: Poll<io::Result<T>>,
+    closed: &Termination,
+    woken: &mut LinkClosing,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<T>> {
+    if polled.is_pending() && woken.as_mut().poll(cx).is_ready() {
+        closed.check_open()?;
+    }
+    polled
 }
 
 fn unspecified_reset() -> io::Error {
@@ -159,6 +180,8 @@ impl Channel {
             stream,
             _permit: permit,
             control,
+            read_woken: Box::pin(closed.closed()),
+            write_woken: Box::pin(closed.closed()),
             closed,
             liveness,
             eof: EndOfStream::Reading,
@@ -176,15 +199,12 @@ impl Channel {
             code,
         })
     }
-}
 
-impl AsyncRead for Channel {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
+    fn poll_read_open(
+        &mut self,
         cx: &mut Context<'_>,
         bytes: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        self.closed.check_open()?;
         if bytes.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -219,6 +239,19 @@ impl AsyncRead for Channel {
     }
 }
 
+impl AsyncRead for Channel {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        self.closed.check_open()?;
+        let this = &mut *self;
+        let polled = this.poll_read_open(cx, bytes);
+        woken_on_close(polled, &this.closed, &mut this.read_woken, cx)
+    }
+}
+
 impl AsyncWrite for Channel {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -226,11 +259,15 @@ impl AsyncWrite for Channel {
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.closed.check_open()?;
-        Pin::new(&mut self.stream).poll_write(cx, bytes)
+        let this = &mut *self;
+        let polled = Pin::new(&mut this.stream).poll_write(cx, bytes);
+        woken_on_close(polled, &this.closed, &mut this.write_woken, cx)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.closed.check_open()?;
-        Pin::new(&mut self.stream).poll_flush(cx)
+        let this = &mut *self;
+        let polled = Pin::new(&mut this.stream).poll_flush(cx);
+        woken_on_close(polled, &this.closed, &mut this.write_woken, cx)
     }
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.closed.check_open()?;
@@ -243,6 +280,8 @@ impl AsyncWrite for Channel {
                 .map_err(io::Error::other)?;
             self.announced_close = true;
         }
-        Pin::new(&mut self.stream).poll_close(cx)
+        let this = &mut *self;
+        let polled = Pin::new(&mut this.stream).poll_close(cx);
+        woken_on_close(polled, &this.closed, &mut this.write_woken, cx)
     }
 }

@@ -69,6 +69,7 @@ use crate::{
 };
 
 mod abuse;
+mod udp;
 
 const PING: &[u8] = b"ping through the relay";
 const UNKNOWN_HOST: &str = "example.com";

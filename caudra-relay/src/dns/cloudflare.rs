@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use url::Url;
 
-use super::{A, AAAA, CAA, CNAME, QUOTE, Record, RecordData, TXT, ZoneApi, ZoneRecord, quoted};
+use super::{
+    A, AAAA, CAA, CNAME, HTTPS, QUOTE, Record, RecordData, TXT, ZoneApi, ZoneRecord, quoted,
+};
 use crate::issuer::DnsError;
 
 const API_BASE: &str = "https://api.cloudflare.com/client/v4";
@@ -23,7 +25,9 @@ const FIRST_PAGE: u32 = 1;
 const PROXIED: &str = "proxied";
 const CAA_FLAGS: &str = "flags";
 const CAA_TAG: &str = "tag";
-const CAA_VALUE: &str = "value";
+const DATA_VALUE: &str = "value";
+const HTTPS_PRIORITY: &str = "priority";
+const HTTPS_TARGET: &str = "target";
 const UNIVERSAL_SSL_ON: &str = "Cloudflare Universal SSL is on for this zone, so Cloudflare serves CAA records for its own certificate authorities beside the listed ones, and those let more CAs issue for the device zone. Turn Universal SSL off, since no name in the zone uses the Cloudflare proxy";
 
 pub struct CloudflareDns {
@@ -40,7 +44,7 @@ struct RecordBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    data: Option<CaaData<'a>>,
+    data: Option<StructuredData<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     priority: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,11 +52,21 @@ struct RecordBody<'a> {
     ttl: u32,
 }
 
+/// The types Cloudflare takes as fields in `data` rather than as `content`.
 #[derive(Serialize)]
-struct CaaData<'a> {
-    flags: u8,
-    tag: &'a str,
-    value: &'a str,
+#[serde(untagged)]
+enum StructuredData<'a> {
+    Caa {
+        flags: u8,
+        tag: &'a str,
+        value: &'a str,
+    },
+    /// `value` holds the SvcParams in presentation format.
+    Https {
+        priority: u16,
+        target: &'a str,
+        value: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -170,10 +184,22 @@ impl<'a> RecordBody<'a> {
         let (content, data) = match &record.data {
             RecordData::Caa { flags, tag, value } => (
                 None,
-                Some(CaaData {
+                Some(StructuredData::Caa {
                     flags: *flags,
                     tag,
                     value,
+                }),
+            ),
+            RecordData::Https {
+                priority,
+                target,
+                params,
+            } => (
+                None,
+                Some(StructuredData::Https {
+                    priority: *priority,
+                    target,
+                    value: params.to_string(),
                 }),
             ),
             RecordData::Txt(text) => (Some(quoted(text)), None),
@@ -201,6 +227,11 @@ impl ListedRecord {
                 .as_ref()
                 .and_then(caa_content)
                 .unwrap_or(self.content),
+            HTTPS => self
+                .data
+                .as_ref()
+                .and_then(https_content)
+                .unwrap_or(self.content),
             _ => self.content,
         };
         let data = match self.proxied {
@@ -221,8 +252,21 @@ impl ListedRecord {
 fn caa_content(data: &Value) -> Option<String> {
     let flags = data.get(CAA_FLAGS)?.as_u64()?;
     let tag = data.get(CAA_TAG)?.as_str()?;
-    let value = data.get(CAA_VALUE)?.as_str()?;
+    let value = data.get(DATA_VALUE)?.as_str()?;
     Some(format!("{flags} {tag} {}", quoted(value)))
+}
+
+/// HTTPS presentation format from Cloudflare's structured `data`, whose `value` holds the
+/// SvcParams. A target that is not one field is quoted, so it reads as unknown rather than
+/// lending its words to the params.
+fn https_content(data: &Value) -> Option<String> {
+    let priority = data.get(HTTPS_PRIORITY)?.as_u64()?;
+    let target = data.get(HTTPS_TARGET)?.as_str()?;
+    let params = data.get(DATA_VALUE)?.as_str()?;
+    if target.is_empty() || target.contains(char::is_whitespace) {
+        return Some(format!("{priority} {} {params}", quoted(target)));
+    }
+    Some(format!("{priority} {target} {params}"))
 }
 
 /// TXT content as one string, from Cloudflare's quoted character strings.
@@ -303,6 +347,7 @@ impl ZoneApi for CloudflareDns {
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
+    use serde_json::Value;
     use test_case::test_case;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -311,10 +356,14 @@ mod tests {
 
     use super::{CloudflareDns, PER_PAGE, PROXIED, UNIVERSAL_SSL_ON};
     use crate::{
-        dns::{AAAA, CAA, CNAME, MX, Record, RecordData, TXT, ZoneApi, ZoneRecord},
+        dns::{
+            AAAA, CAA, CNAME, HTTPS, MX, Record, RecordData, SvcParams, TXT, ZoneApi, ZoneRecord,
+        },
         issuer::DnsError,
     };
 
+    const DEVICES: &str = "*.eu.d.caudra.net";
+    const H3_H2: [&str; 2] = ["h3", "h2"];
     const TOKEN: &str = "zone-token";
     const ZONE_ID: &str = "zone-id";
     const RECORD_ID: &str = "record-id";
@@ -344,7 +393,7 @@ mod tests {
         }
     }
 
-    fn ok(result: serde_json::Value) -> ResponseTemplate {
+    fn ok(result: Value) -> ResponseTemplate {
         ResponseTemplate::new(SUCCESS).set_body_json(serde_json::json!({
             "success": true, "errors": [], "result": result
         }))
@@ -385,13 +434,70 @@ mod tests {
         )
     }
 
+    fn https() -> Record {
+        Record::new(
+            DEVICES,
+            TTL,
+            RecordData::Https {
+                priority: 1,
+                target: ".".into(),
+                params: SvcParams::default().with_alpn(&H3_H2),
+            },
+        )
+    }
+
+    #[test_case(serde_json::json!({ "priority": 1, "target": ".", "value": "alpn=\"h3,h2\"" }), "" ; "data")]
+    #[test_case(serde_json::json!({ "priority": 1, "target": ".", "value": "alpn=h3,h2" }), "" ; "data_unquoted")]
+    #[test_case(Value::Null, "1 . alpn=\"h3,h2\"" ; "content_only")]
+    #[tokio::test]
+    async fn lists_https_records_as_the_plan_writes_them(data: Value, content: &str) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(records_path().as_str()))
+            .respond_with(ok(serde_json::json!([
+                { "id": RECORD_ID, "name": DEVICES, "type": HTTPS, "content": content, "ttl": TTL, "data": data },
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let listed = dns(server.uri()).list().await.unwrap();
+        assert_eq!(
+            listed,
+            [ZoneRecord {
+                id: RECORD_ID.into(),
+                record: https(),
+            }]
+        );
+    }
+
+    #[test_case(serde_json::json!({ "priority": 1, "target": ". alpn=h3,h2", "value": "" }) ; "params_in_the_target")]
+    #[test_case(serde_json::json!({ "priority": 1, "target": "", "value": "alpn=h3,h2" }) ; "empty_target")]
+    #[tokio::test]
+    async fn https_data_with_a_target_of_many_fields_reads_as_unknown(data: Value) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(records_path().as_str()))
+            .respond_with(ok(serde_json::json!([
+                { "id": RECORD_ID, "name": DEVICES, "type": HTTPS, "content": "", "ttl": TTL, "data": data },
+            ])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let listed = dns(server.uri()).list().await.unwrap();
+        assert!(matches!(
+            &listed[..],
+            [ZoneRecord { record, .. }] if matches!(record.data, RecordData::Other { .. })
+        ));
+    }
+
     #[test_case(txt(), serde_json::json!({ "type": TXT, "name": NAME, "content": format!("\"{VALUE}\""), "ttl": TTL }) ; "txt_quoted")]
+    #[test_case(https(), serde_json::json!({ "type": HTTPS, "name": DEVICES, "data": { "priority": 1, "target": ".", "value": "alpn=\"h3,h2\"" }, "ttl": TTL }) ; "https_as_data")]
     #[test_case(caa(), serde_json::json!({ "type": CAA, "name": DEVICE_ZONE, "data": { "flags": 0, "tag": ISSUE, "value": LETS_ENCRYPT }, "ttl": TTL }) ; "caa_as_data")]
     #[test_case(a(), serde_json::json!({ "type": "A", "name": RELAY_HOST, "content": IPV4.to_string(), "proxied": false, "ttl": TTL }) ; "a_dns_only")]
     #[test_case(null_mx(), serde_json::json!({ "type": MX, "name": DEVICE_ZONE, "content": ".", "priority": 0, "ttl": TTL }) ; "mx_with_priority")]
     #[test_case(cname(), serde_json::json!({ "type": CNAME, "name": DEVICE, "content": ALIAS_TARGET, "proxied": false, "ttl": TTL }) ; "cname_dns_only")]
     #[tokio::test]
-    async fn creates_updates_and_deletes_records(record: Record, body: serde_json::Value) {
+    async fn creates_updates_and_deletes_records(record: Record, body: Value) {
         let server = MockServer::start().await;
         let records = records_path();
         let one = format!("{records}/{RECORD_ID}");

@@ -33,6 +33,7 @@ const OFF: &str = "off";
 const PAUSED: &str = "paused";
 const OFFLINE: &str = "offline";
 const HUB_SEPARATOR: &str = " · ";
+const OVER: &str = " over ";
 const COLUMN_GAP: &str = "  ";
 const HUBS_SECTION: &str = "Hubs";
 const ROOTS: &str = "Roots";
@@ -86,6 +87,18 @@ pub struct LinkedHub {
     pub label: String,
     pub phase: HubPhase,
     pub clients: usize,
+    /// What carries a connected link over the network, such as QUIC.
+    pub transport: Option<&'static str>,
+}
+
+impl LinkedHub {
+    fn state(&self) -> String {
+        let phase = escape_terminal_controls(self.phase.label());
+        match self.transport {
+            Some(transport) => format!("{phase}{OVER}{transport}"),
+            None => phase,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,7 +168,7 @@ impl LinkStatus {
                     format!(
                         "{}: {}, {}",
                         escape_terminal_controls(&hub.label),
-                        escape_terminal_controls(hub.phase.label()),
+                        hub.state(),
                         client_count(hub.clients)
                     )
                 })
@@ -396,7 +409,7 @@ fn hub_lines(hubs: &[LinkedHub], theme: &Theme) -> Vec<Line<'static>> {
         };
         lines.push(Line::from(vec![
             Span::raw(format!("{COLUMN_GAP}{}", padded(&label, width))),
-            Span::styled(escape_terminal_controls(hub.phase.label()), phase_style),
+            Span::styled(hub.state(), phase_style),
             Span::styled(
                 format!("{HUB_SEPARATOR}{}", client_count(hub.clients)),
                 theme.status_dim,
@@ -497,7 +510,8 @@ pub(crate) mod tests {
     const ROOT: &str = "/home/u/project";
     const OTHER_ROOT: &str = "/srv/shared";
     const FAILED: &str = "certificate expired";
-    const CONNECTED: &str = "connected";
+    const CONNECTED: &str = "connected over QUIC";
+    const TRANSPORT: &str = "QUIC";
     const SERVICE_LIST: &str = "workbench, terminal";
     const CAP: &str = "auto";
 
@@ -509,11 +523,13 @@ pub(crate) mod tests {
                     label: HUB.to_owned(),
                     phase: HubPhase::Connected,
                     clients: 1,
+                    transport: Some(TRANSPORT),
                 },
                 LinkedHub {
                     label: OTHER_HUB.to_owned(),
                     phase: HubPhase::Failed(FAILED.to_owned()),
                     clients: 0,
+                    transport: None,
                 },
             ],
             roots: vec![PathBuf::from(ROOT), PathBuf::from(OTHER_ROOT)],
@@ -590,6 +606,7 @@ pub(crate) mod tests {
                 label: HUB.to_owned(),
                 phase: HubPhase::Connected,
                 clients,
+                transport: None,
             }],
             clients_seen: false,
             ..status()

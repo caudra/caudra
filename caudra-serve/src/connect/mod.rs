@@ -6,7 +6,10 @@
 pub(crate) mod api;
 mod certificate;
 mod command;
+#[cfg(test)]
+mod http3_tests;
 mod limits;
+mod quic;
 #[cfg(test)]
 pub(crate) mod relay_tests;
 mod store;
@@ -42,6 +45,7 @@ use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
 use http::StatusCode;
 use jiff::Timestamp;
+use quinn::crypto::rustls::NoInitialCipherSuite;
 use reqwest::Client as HttpClient;
 use rustls::crypto::CryptoProvider;
 use serde::ser::SerializeStruct;
@@ -57,6 +61,9 @@ use url::{ParseError as UrlError, Url};
 use crate::link::LinkHub;
 use certificate::{CertificateManager, Certificates, Next};
 use limits::SignInLimits;
+#[cfg(feature = "web-ui")]
+pub(crate) use quic::OffersHttp3;
+use quic::{Http3State, TunnelTransport};
 use store::{PendingRegistration, RetiringDevice, Store, StoredDevice};
 use transparency::{CRT_SH, TransparencyStatus};
 
@@ -83,6 +90,10 @@ pub const CA_FILE_VAR: &str = "CAUDRA_CONNECT_CA_FILE";
 /// resolving it, for tests against a relay of their own.
 #[cfg(debug_assertions)]
 pub const RELAY_ADDRESS_VAR: &str = "CAUDRA_CONNECT_RELAY_ADDRESS";
+/// A socket address a debug build dials the relay's QUIC tunnels at, in
+/// place of its host at the relay URL's port.
+#[cfg(debug_assertions)]
+pub const RELAY_UDP_ADDRESS_VAR: &str = "CAUDRA_CONNECT_RELAY_UDP_ADDRESS";
 const TUNNEL_RETRY_FIRST: Duration = Duration::from_millis(500);
 const TUNNEL_RETRY_LAST: Duration = Duration::from_secs(30);
 const REGISTRATION_RETRY_FIRST: Duration = Duration::from_secs(60);
@@ -188,6 +199,8 @@ pub(crate) enum ConnectFailure {
     Suspended,
     #[error("could not make the connect address: {0}")]
     Label(#[from] LabelError),
+    #[error("the TLS crypto provider has no QUIC cipher suite: {0}")]
+    Quic(#[from] NoInitialCipherSuite),
 }
 
 impl ConnectFailure {
@@ -265,7 +278,37 @@ pub(crate) enum ConnectRefusal {
     Failed(#[from] ConnectFailure),
 }
 
+/// Which refusal a connect route answered with, for a client to tell them
+/// apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RefusalReason {
+    /// The device moved since the change was confirmed.
+    Stale,
+    OwnLocation,
+    Unavailable,
+    Suspended,
+    Off,
+    NoAddress,
+    /// Another change runs.
+    Busy,
+    Failed,
+}
+
 impl ConnectRefusal {
+    fn reason(&self) -> RefusalReason {
+        match self {
+            Self::Stale => RefusalReason::Stale,
+            Self::OwnLocation => RefusalReason::OwnLocation,
+            Self::Unavailable => RefusalReason::Unavailable,
+            Self::Suspended(_) => RefusalReason::Suspended,
+            Self::Off => RefusalReason::Off,
+            Self::NoAddress => RefusalReason::NoAddress,
+            Self::Busy => RefusalReason::Busy,
+            Self::Failed(_) => RefusalReason::Failed,
+        }
+    }
+
     fn status(&self) -> StatusCode {
         match self {
             Self::Stale | Self::Suspended(_) | Self::Off | Self::NoAddress | Self::Busy => {
@@ -338,6 +381,13 @@ pub(crate) struct ConnectStatus {
     /// What the Certificate Transparency watch found for the device's names.
     #[serde(default)]
     pub transparency: TransparencyStatus,
+    /// What carries the tunnel while it is online.
+    #[serde(default)]
+    pub tunnel_transport: Option<TunnelTransport>,
+    /// Whether browsers reach the server over HTTP/3 while the tunnel is
+    /// online, or why not.
+    #[serde(default)]
+    pub http3: Option<Http3State>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -403,9 +453,16 @@ pub(crate) struct ConnectLocation {
 }
 
 impl ConnectStatus {
-    fn tunnel_online(&mut self) {
+    fn stopped(&mut self) {
+        self.state = ConnectState::Off;
+        self.label_pending = false;
+    }
+
+    fn tunnel_online(&mut self, transport: TunnelTransport, http3: Http3State) {
         self.state = ConnectState::Online;
         self.tunnel_error = None;
+        self.tunnel_transport = Some(transport);
+        self.http3 = Some(http3);
     }
 
     fn certificate_progress(&mut self, valid_until: Option<u64>, error: Option<String>) -> bool {
@@ -459,6 +516,16 @@ pub struct RelayNetwork {
     pub roots_pem: Option<String>,
     /// Where the relay's host is reached, in place of resolving it.
     pub relay_address: Option<SocketAddr>,
+    /// Where the relay takes QUIC tunnels, in place of its host at the relay
+    /// URL's port.
+    pub relay_udp_address: Option<SocketAddr>,
+    /// Dials only the WebSocket tunnel, as with an HTTP proxy.
+    #[cfg(debug_assertions)]
+    pub tcp_only: bool,
+    /// The first wait before QUIC is tried again, and how long a QUIC tunnel
+    /// must stay up to count as working, in place of a half minute.
+    #[cfg(debug_assertions)]
+    pub quic_retry_first: Option<Duration>,
     /// The Certificate Transparency search the device watches its names in,
     /// or `None` to watch none.
     pub transparency: Option<Url>,
@@ -482,19 +549,44 @@ impl RelayNetwork {
                         String::new()
                     })
                 });
-            let relay_address = env::var(RELAY_ADDRESS_VAR)
-                .ok()
-                .and_then(|address| address.parse().ok());
+            let address = |var| env::var(var).ok().and_then(|address| address.parse().ok());
             Self {
                 transparency: transparency.filter(|_| roots_pem.is_none()),
                 roots_pem,
-                relay_address,
+                relay_address: address(RELAY_ADDRESS_VAR),
+                relay_udp_address: address(RELAY_UDP_ADDRESS_VAR),
+                tcp_only: false,
+                quic_retry_first: None,
             }
         }
         #[cfg(not(debug_assertions))]
         Self {
             transparency,
             ..Self::default()
+        }
+    }
+
+    /// Whether a test forces the WebSocket tunnel.
+    fn forces_websocket(&self) -> bool {
+        #[cfg(debug_assertions)]
+        {
+            self.tcp_only
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            false
+        }
+    }
+
+    /// The first wait before QUIC is tried again that a test sets.
+    fn quic_retry_first(&self) -> Option<Duration> {
+        #[cfg(debug_assertions)]
+        {
+            self.quic_retry_first
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            None
         }
     }
 }
@@ -725,6 +817,8 @@ pub(crate) struct Connect {
     session: Mutex<Option<Arc<Session>>>,
     /// Held by enabling, disabling, and forgetting, one at a time.
     control: Arc<AsyncMutex<()>>,
+    /// Held by the one change a request runs in a task of its own.
+    detached: Arc<AsyncMutex<()>>,
     writes: Arc<Mutex<()>>,
     retirement_wake: Notify,
     sign_ins: SignInLimits,
@@ -796,6 +890,8 @@ impl Connect {
             rotation_pending: None,
             rotation_refused: None,
             transparency: TransparencyStatus::default(),
+            tunnel_transport: None,
+            http3: None,
         };
         if let Some(config) = &config {
             if let Err(error) = certificate::record_keys(&store, now()) {
@@ -882,6 +978,7 @@ impl Connect {
             running: Mutex::default(),
             session: Mutex::default(),
             control: Arc::new(AsyncMutex::new(())),
+            detached: Arc::new(AsyncMutex::new(())),
             writes: Arc::default(),
             retirement_wake: Notify::new(),
             sign_ins: SignInLimits::new(Instant::now()),
@@ -920,6 +1017,10 @@ impl Connect {
             .filter(|until| *until > milliseconds(now()));
         if !status.is_active() {
             status.rotation_pending = None;
+        }
+        if status.state != ConnectState::Online {
+            status.tunnel_transport = None;
+            status.http3 = None;
         }
         status
     }
@@ -976,12 +1077,24 @@ impl Connect {
         self.enable_at(None, self.status().device_id).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn enable_at(
         self: &Arc<Self>,
         location: Option<LocationChoice>,
         expected_device_id: Option<String>,
     ) -> Result<ConnectStatus, ConnectRefusal> {
         let answer_by = time::Instant::now() + ENABLE_WAIT;
+        self.start_at(location, expected_device_id).await?;
+        self.settled(answer_by).await
+    }
+
+    /// Saves connect as on at `location` and starts it, stopping it first
+    /// when the device moves.
+    pub(crate) async fn start_at(
+        self: &Arc<Self>,
+        location: Option<LocationChoice>,
+        expected_device_id: Option<String>,
+    ) -> Result<(), ConnectRefusal> {
         let control = Arc::clone(&self.control).lock_owned().await;
         if self.config.is_none() {
             return Err(ConnectRefusal::Unavailable);
@@ -1090,6 +1203,15 @@ impl Connect {
         }
         self.start();
         drop(control);
+        Ok(())
+    }
+
+    /// Connect's status once its tunnel is online, failed, or `answer_by`
+    /// passed.
+    pub(crate) async fn settled(
+        &self,
+        answer_by: time::Instant,
+    ) -> Result<ConnectStatus, ConnectRefusal> {
         let mut status = self.status.subscribe();
         let settled = status.wait_for(|status| {
             status.state == ConnectState::Online
@@ -1112,10 +1234,8 @@ impl Connect {
         if self.config.is_none() {
             return Err(ConnectRefusal::Unavailable);
         }
-        self.stop().await;
-        let control = Arc::clone(&self.control).lock_owned().await;
+        let control = self.stopped_under_control().await;
         let _control = self.persist_enabled(control, false).await?;
-        self.stop().await;
         Ok(self.status())
     }
 
@@ -1124,10 +1244,8 @@ impl Connect {
         if self.config.is_none() {
             return Err(ConnectRefusal::Unavailable);
         }
-        self.stop().await;
-        let control = Arc::clone(&self.control).lock_owned().await;
+        let control = self.stopped_under_control().await;
         let control = self.persist_enabled(control, false).await?;
-        self.stop().await;
         let (_control, retired) = self
             .store_work(control, |store| store.retire(now()))
             .await?;
@@ -1370,7 +1488,10 @@ impl Connect {
             })
             .await?;
         session.rotate(next);
-        let published = self.while_current(session, || self.publish_address(session));
+        let published = self.while_current(session, || {
+            self.status
+                .send_modify(|status| self.show_address(session, status));
+        });
         self.status
             .send_modify(|status| status.rotation_pending = None);
         tracing::info!(name = %session.device.name, published, "connect rotated this device's address");
@@ -1446,6 +1567,21 @@ impl Connect {
         *running = Some(Arc::new(RunningConnect { stop, finished }));
     }
 
+    /// Takes control and stops connect under it, so a change asked for
+    /// later waits for this one. The running connect is told to stop, and
+    /// connect reads as off, before control is waited for, so the running
+    /// connect lets go of control at once rather than after a relay call it
+    /// makes holding it, and a rotation that holds it publishes nothing.
+    async fn stopped_under_control(&self) -> OwnedMutexGuard<()> {
+        if let Some(running) = self.running().as_ref() {
+            running.stop.cancel();
+            self.status.send_modify(ConnectStatus::stopped);
+        }
+        let control = Arc::clone(&self.control).lock_owned().await;
+        self.stop().await;
+        control
+    }
+
     async fn stop(&self) {
         let running = self.running().clone();
         if let Some(active) = &running {
@@ -1466,10 +1602,7 @@ impl Connect {
         {
             tracing::warn!(%error, "the connect address stays in the link address list");
         }
-        self.status.send_modify(|status| {
-            status.state = ConnectState::Off;
-            status.label_pending = false;
-        });
+        self.status.send_modify(ConnectStatus::stopped);
     }
 
     async fn run(self: Arc<Self>, choice: RelayChoice, stop: CancellationToken) {
@@ -1672,18 +1805,56 @@ impl Connect {
     }
 
     /// Shows the session's address in the status and hands it to linked
-    /// nodes, or withdraws it while the relay has not accepted its label.
+    /// nodes, or withdraws it while the relay has not accepted its label,
+    /// unless connect is stopping.
     fn publish_address(&self, session: &Session) {
+        self.publish_running(|status| self.show_address(session, status));
+    }
+
+    fn show_address(&self, session: &Session, status: &mut ConnectStatus) {
         let address = session.address();
-        self.status.send_modify(|status| {
-            status.label_pending = address.is_none();
-            status.host = address;
-        });
+        status.label_pending = address.is_none();
+        status.host = address;
         if let Some(links) = &self.links
             && let Err(error) = links.set_connect_address(session.link_address())
         {
             tracing::warn!(%error, "the link address list missed a connect address change");
         }
+    }
+
+    /// Shows the tunnel online over `transport` and hands the session's
+    /// address to linked nodes, unless connect is stopping, and answers
+    /// whether it did.
+    fn came_online(
+        &self,
+        session: &Session,
+        transport: TunnelTransport,
+        http3: Http3State,
+    ) -> bool {
+        self.publish_running(|status| {
+            status.tunnel_online(transport, http3);
+            if let Some(links) = &self.links
+                && let Err(error) = links.set_connect_address(session.link_address())
+            {
+                tracing::warn!(%error, "the link address list has no connect address");
+            }
+        })
+    }
+
+    /// Changes the status, and what linked nodes are told with it, unless
+    /// the running connect was told to stop, and answers whether it did. A
+    /// stop is told under the same lock, so nothing the stopping run
+    /// publishes lands after connect reads as off.
+    fn publish_running(&self, publish: impl FnOnce(&mut ConnectStatus)) -> bool {
+        let running = self.running();
+        if running
+            .as_ref()
+            .is_some_and(|running| running.stop.is_cancelled())
+        {
+            return false;
+        }
+        self.status.send_modify(publish);
+        true
     }
 
     /// Sends `label_hash` when `device` holds another, and keeps the device
@@ -1894,7 +2065,7 @@ impl Connect {
         let session = Session::new(client, key, device, label, next);
         let address = session.address();
         let device = &session.device;
-        self.status.send_modify(|status| {
+        self.publish_running(|status| {
             status.label_pending = address.is_none();
             status.host = address;
             status.rotation_pending = rotating.then(|| {
@@ -2167,8 +2338,7 @@ impl Connect {
             }) => REGISTRATION_CLOSED.to_owned(),
             error => error.to_string(),
         };
-        self.status
-            .send_modify(|status| status.tunnel_error = Some(message));
+        self.publish_running(|status| status.tunnel_error = Some(message));
     }
 
     fn running(&self) -> MutexGuard<'_, Option<Arc<RunningConnect>>> {
@@ -2352,6 +2522,7 @@ mod tests {
         ROTATION_LIMIT, ROTATION_REFUSED, ROTATION_WAITING, RelayNetwork, RunningConnect, Serving,
         Session, Suspension, WRONG_DEVICE_HOST, adopt_location, device_fits, milliseconds, now,
         paused,
+        quic::{Http3State, TunnelTransport},
         store::{
             CONNECT_DIRECTORY, DEVICE_FILE, LABEL_FILE, NEXT_LABEL_FILE, SAVE_FAILED, Store,
             StoredDevice, private_state,
@@ -2514,14 +2685,12 @@ mod tests {
                 .unwrap();
             let mut disable = pin!(connect.disable());
             let mut forget = pin!(connect.forget());
+            let mut enable = pin!(connect.enable());
             assert!(poll!(disable.as_mut()).is_pending());
             assert!(poll!(forget.as_mut()).is_pending());
+            assert!(poll!(enable.as_mut()).is_pending());
             assert!(Arc::ptr_eq(connect.running().as_ref().unwrap(), &active));
             assert!(connect.store.suspension().is_none());
-            assert!(matches!(
-                connect.enable().await,
-                Err(ConnectRefusal::Suspended(_))
-            ));
             release.send(()).unwrap();
             change_seen.await.unwrap();
             active.finished.clone().await;
@@ -2545,7 +2714,7 @@ mod tests {
             assert!(connect.store.suspension().is_none());
             assert!(connect.running().is_none());
             pause();
-            assert!(connect.enable().await.unwrap().suspended.is_none());
+            assert!(enable.await.unwrap().suspended.is_none());
             resume();
             assert_ne!(
                 connect.store.device_key().unwrap().device_id(),
@@ -2959,6 +3128,7 @@ mod tests {
                     enabled: true,
                     relay: RelayChoice::Own(relay.clone()),
                     device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
+                    http3: true,
                 }),
                 RelayNetwork::default(),
                 state,
@@ -3399,6 +3569,97 @@ mod tests {
                 Self::Forget => connect.forget().await,
             }
         }
+    }
+
+    /// A tunnel that comes online or fails while a stop waits for its run to
+    /// end shows nothing: connect stays off with no error, and linked nodes
+    /// get no address.
+    #[test_case(Change::Disable ; "disable")]
+    #[test_case(Change::Forget ; "forget")]
+    #[tokio::test]
+    async fn a_tunnel_online_during_a_stop_publishes_nothing(change: Change) {
+        timeout(TEST_BUDGET, async {
+            let listener = TcpListener::bind(LOOPBACK).await.unwrap();
+            let labelled = LabelledConnect::new(&listener, None);
+            let connect = &labelled.connect;
+            let session = labelled.running().await;
+            labelled.links.set_connect_address(None).unwrap();
+            let (release, released) = oneshot::channel::<()>();
+            *connect.running() = Some(Arc::new(RunningConnect {
+                stop: CancellationToken::new(),
+                finished: async move {
+                    let _ = released.await;
+                }
+                .boxed()
+                .shared(),
+            }));
+            let mut changing = pin!(change.run(connect));
+            assert!(poll!(changing.as_mut()).is_pending());
+
+            let online = connect.came_online(&session, TunnelTransport::Quic, Http3State::On);
+            connect.failed(&ConnectError::RelayTooOld.into());
+
+            assert!(!online);
+            assert_eq!(connect.status().state, ConnectState::Off);
+            assert_eq!(connect.status().tunnel_error, None);
+            assert_eq!(labelled.links.connect_address(), None);
+            release.send(()).unwrap();
+            assert_eq!(changing.await.unwrap().state, ConnectState::Off);
+            assert_eq!(labelled.links.connect_address(), None);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// An enable asked for while a disable still stops connect waits for it,
+    /// so what it saves and starts is what stays.
+    #[tokio::test(start_paused = true)]
+    async fn an_enable_during_a_disable_runs_after_it() {
+        let relay = StdTcpListener::bind(LOOPBACK).unwrap();
+        let state = private_state();
+        let connect = Arc::new(Connect::new(
+            Some(ConnectConfig {
+                enabled: true,
+                relay: RelayChoice::Own(
+                    format!("http://{}", relay.local_addr().unwrap())
+                        .parse()
+                        .unwrap(),
+                ),
+                device_zone: DEFAULT_DEVICE_ZONE.into(),
+                http3: true,
+            }),
+            RelayNetwork::default(),
+            state.path(),
+            None,
+        ));
+        let control = Arc::clone(&connect.control).lock_owned().await;
+        drop(connect.persist_enabled(control, true).await.unwrap());
+        connect.serve(Router::new(), CancellationToken::new(), Handle::current());
+        let first = Arc::clone(connect.running().as_ref().unwrap());
+        let mut disable = pin!(connect.disable());
+        let mut enable = pin!(connect.enable());
+        assert!(poll!(disable.as_mut()).is_pending());
+        assert!(poll!(enable.as_mut()).is_pending());
+
+        let (disabled, enabled) = tokio::join!(disable, enable);
+
+        disabled.unwrap();
+        assert_eq!(enabled.unwrap().state, ConnectState::Registering);
+        assert!(
+            load_global_config(&state.path().join(CONFIG_FILE))
+                .unwrap()
+                .settings
+                .into_config(false)
+                .unwrap()
+                .connect
+                .enabled
+        );
+        assert!(
+            connect
+                .running()
+                .as_ref()
+                .is_some_and(|running| !Arc::ptr_eq(running, &first))
+        );
     }
 
     /// A rotation that waits its turn behind a change that stops connect refuses as connect
@@ -4316,6 +4577,7 @@ mod tests {
                         enabled: false,
                         relay: choice.clone(),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
+                        http3: true,
                     }),
                     RelayNetwork::default(),
                     state.path(),
@@ -4357,6 +4619,7 @@ mod tests {
                         enabled: false,
                         relay: RelayChoice::Hosted(choice.clone()),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
+                        http3: true,
                     }),
                     RelayNetwork::default(),
                     state.path(),
@@ -4411,6 +4674,7 @@ mod tests {
                         enabled: false,
                         relay: choice.clone(),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
+                        http3: true,
                     }),
                     RelayNetwork::default(),
                     state.path(),
@@ -4622,6 +4886,7 @@ mod tests {
             enabled: false,
             relay: RelayChoice::Hosted(LocationChoice::Eu),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
+            http3: true,
         };
         let connect = Arc::new(Connect::new(
             Some(config),
@@ -4672,6 +4937,7 @@ mod tests {
                     .unwrap(),
             ),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
+            http3: true,
         };
         let connect = Arc::new(Connect::new(
             Some(config),
@@ -4706,6 +4972,7 @@ mod tests {
             enabled: false,
             relay: RelayChoice::Hosted(LocationChoice::Auto),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
+            http3: true,
         };
         let seed = Connect::new(
             Some(config.clone()),
@@ -4861,6 +5128,7 @@ mod tests {
             enabled: true,
             relay: RelayChoice::Own(Url::parse(RELAY).unwrap()),
             device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
+            http3: true,
         };
         let connect = Connect::new(
             Some(config),
@@ -5107,9 +5375,9 @@ mod tests {
             status.certificate_progress(Some(VALID_UNTIL), None);
             assert_eq!(status.tunnel_error.as_deref(), Some(TUNNEL_ERROR));
             assert_eq!(status.certificate_error, None);
-            status.tunnel_online();
+            status.tunnel_online(TunnelTransport::Quic, Http3State::On);
         } else {
-            status.tunnel_online();
+            status.tunnel_online(TunnelTransport::Quic, Http3State::On);
             assert_eq!(status.tunnel_error, None);
             assert_eq!(status.certificate_error.as_deref(), Some(CERTIFICATE_ERROR));
             status.certificate_progress(Some(VALID_UNTIL), None);

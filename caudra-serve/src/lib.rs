@@ -22,6 +22,7 @@ mod docs;
 mod events;
 mod grouped;
 mod holder;
+mod http3;
 mod inbox;
 mod instance;
 mod integrations;
@@ -143,7 +144,7 @@ pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT, PairingId, Pairin
 pub use browser::over_socket_reach;
 pub use caudra_link::{CloseCode, LinkError};
 #[cfg(debug_assertions)]
-pub use connect::{CA_FILE_VAR, RELAY_ADDRESS_VAR};
+pub use connect::{CA_FILE_VAR, RELAY_ADDRESS_VAR, RELAY_UDP_ADDRESS_VAR};
 pub use connect::{
     CONNECT_INTERFACE, ConnectPreview, RelayNetwork, STALE_CONNECT, connect_disable,
     connect_enable, connect_forget, connect_location_change, connect_rotate,
@@ -156,8 +157,8 @@ pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeReco
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 pub use interfaces::{PairChoice, find_interface};
 pub use link::{
-    HeadlessNode, LinkPhase, LinkStore, LinkWatch, LinkedControl, LinkedHubStatus, LinkedProcess,
-    LiveNodePolicy, MAIL_OFF, MailHubError, MailLink, NO_HUB_LINE, NO_NODES_LINE,
+    HeadlessNode, LinkPhase, LinkStore, LinkTransport, LinkWatch, LinkedControl, LinkedHubStatus,
+    LinkedProcess, LiveNodePolicy, MAIL_OFF, MailHubError, MailLink, NO_HUB_LINE, NO_NODES_LINE,
     NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE, NODE_READY_LINE, NOT_A_SUBSCRIBE_TOKEN,
     NOT_THE_HUB, NodeError, NodeLabel, NodeParts, NodePolicy, PolicySnapshot, ProcessLinkStatus,
     SHELL_HISTORY_LINE, change_mail_token, create_mail_subscription, create_mail_token, grant_tui,
@@ -215,14 +216,14 @@ const THREAD_NAME: &str = "caudra-serve";
 const STOP_THREAD_NAME: &str = "caudra-serve-stop";
 const STOP_PANICKED: &str = "the sessions' stop panicked";
 const WORKER_THREADS: usize = 2;
-const CONNECT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Streams one HTTP/2 connection carries at once: a tab's sockets and the
 /// requests it sends at the same time, many times over.
-const MAX_H2_STREAMS: u32 = 128;
+pub(crate) const MAX_H2_STREAMS: u32 = 128;
 /// The decoded headers of one HTTP/2 request. Requests carry a bearer token
 /// and no cookie, so this is far above what a browser sends, and far below
 /// hyper's default of 16 MiB.
-const MAX_H2_HEADER_LIST_BYTES: u32 = 64 * 1024;
+pub(crate) const MAX_H2_HEADER_LIST_BYTES: u32 = caudra_h3::MAX_FIELD_SECTION as u32;
 /// hyper's own defaults against streams opened and reset in a flood (CVE-2023-44487)
 /// and against a peer that makes the server reset streams, set here so they
 /// stay on.
@@ -235,7 +236,7 @@ const H2_PING_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long open connections and sockets may finish once a stop is
 /// requested, or once they reach their lifetime. Whatever is still open after
 /// it is dropped, so a stop always ends.
-const DRAIN_BUDGET: Duration = Duration::from_secs(1);
+pub(crate) const DRAIN_BUDGET: Duration = Duration::from_secs(1);
 /// How long the blocking work still running on the server's runtime once it
 /// drained and its worktree changes ended may take to finish: a status poll
 /// that waits on the terminals or on the sessions, or a session listing.
@@ -1298,32 +1299,40 @@ async fn drive<C, E>(
     let mut connection = pin!(connection);
     let result = tokio::select! {
         result = connection.as_mut() => result,
-        () = async {
-            tokio::select! {
-                () = lifetime.ended() => {}
-                () = stop.cancelled() => {}
-            }
-        } => {
+        () = ending(lifetime, stop) => {
             shut_down(connection.as_mut());
-            let stopped = async {
-                stop.cancelled().await;
-                time::sleep(DRAIN_BUDGET).await;
-            };
-            let dropped = async {
-                tokio::select! {
-                    () = lifetime.drained(DRAIN_BUDGET) => {}
-                    () = stopped => {}
-                }
-                tracing::debug!("dropped a connection that did not wind down");
-            };
             tokio::select! {
                 result = connection => result,
-                () = dropped => Ok(()),
+                () = wound_down(lifetime, stop) => {
+                    tracing::debug!("dropped a connection that did not wind down");
+                    Ok(())
+                }
             }
         }
     };
     if let Err(error) = result {
         tracing::debug!(%error, "connection ended with an error");
+    }
+}
+
+/// Waits until the lifetime or a stop ends a connection.
+pub(crate) async fn ending(lifetime: &Lifetime, stop: &CancellationToken) {
+    tokio::select! {
+        () = lifetime.ended() => {}
+        () = stop.cancelled() => {}
+    }
+}
+
+/// Waits until a connection asked to wind down may be dropped: the drain
+/// budget passed and no request holds it, or the budget passed after a stop.
+pub(crate) async fn wound_down(lifetime: &Lifetime, stop: &CancellationToken) {
+    let stopped = async {
+        stop.cancelled().await;
+        time::sleep(DRAIN_BUDGET).await;
+    };
+    tokio::select! {
+        () = lifetime.drained(DRAIN_BUDGET) => {}
+        () = stopped => {}
     }
 }
 

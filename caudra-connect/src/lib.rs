@@ -1,13 +1,20 @@
 pub mod api;
 pub mod client;
+pub mod client_hello;
+mod control;
+pub mod datagram;
 pub mod key;
 pub mod label;
 pub mod location;
 mod mux;
+pub mod quic;
+pub mod quic_tunnel;
 pub mod relay_side;
 pub mod signing;
+mod stream;
 #[cfg(debug_assertions)]
 pub mod testing;
+pub mod virtual_socket;
 pub mod wire;
 pub mod work;
 
@@ -18,10 +25,13 @@ use tokio_tungstenite::tungstenite::Error as WebSocketError;
 
 use crate::{
     api::{ErrorBody, ErrorCode, SuspensionReason},
-    wire::{CONNECT_WIRE_VERSION, RefuseCode},
+    quic::QuicError,
+    wire::{CONNECT_WIRE_VERSION, FrameError, RefuseCode},
 };
 
 pub use client::{RelayClient, Tunnel, TunnelStream};
+pub use control::{CLOSE_DONE, CLOSE_PROTOCOL, CLOSE_REFUSED};
+pub use datagram::{DatagramStats, PacketReceiver, PacketSender};
 pub use key::{DeviceKey, PublicKey};
 pub use relay_side::{PendingDevice, RelayStream, RelayTunnel};
 pub use signing::{RequestParts, SignedHeaders, Verifier, VerifyError};
@@ -36,6 +46,12 @@ pub enum ConnectError {
     WebSocket(#[from] Box<WebSocketError>),
     #[error("tunnel multiplexer failed: {0}")]
     Mux(#[from] yamux::ConnectionError),
+    #[error("QUIC tunnel failed: {0}")]
+    Quic(#[from] quinn::ConnectionError),
+    #[error(transparent)]
+    Frame(#[from] FrameError),
+    #[error(transparent)]
+    QuicPacket(#[from] QuicError),
     #[error("relay request failed: {0}")]
     Http(#[from] reqwest::Error),
     #[error("relay answered {status} ({code:?}): {message}")]

@@ -4,7 +4,7 @@ use std::{
     collections::HashSet,
     future::Future,
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::{Pin, pin},
     sync::{Arc, Mutex, PoisonError, atomic::Ordering},
     task::{Context, Poll},
@@ -22,6 +22,7 @@ use axum::{
 use caudra_connect::{
     ConnectError,
     api::{PATH_HEALTH, RenewalWindow},
+    client_hello::ClientHello,
     label::Label,
     wire::StreamOpen,
 };
@@ -30,10 +31,11 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
+use quinn::ServerConfig as QuinnServerConfig;
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, watch},
     task::JoinSet,
     time::{Instant, interval, sleep, timeout},
@@ -49,18 +51,19 @@ use crate::{
     config::{LimitsError, RelayConfig},
     forward::{DeviceAuthority, IssuerLink, Unreachable},
     issuer::{IssueError, Issuer},
-    metrics::{Metrics, Outcome, write_metric},
+    metrics::{Metrics, Outcome, Transport, write_metric},
     network_cap::{ACCESS_DENIED_ALERT, NetworkCap},
     registry::{MirrorChanges, Pruned, Registry, RegistryError, RelayCertificate},
     secret::{Secret, SecretError},
-    sni::{ClientHello, read_client_hello},
+    sni::read_client_hello,
     splice::{Traffic, splice},
     throttle::{ClientKey, RateLimit, Slot, Slots},
     tls::{
         ALPN_ACME_TLS, AlpnChallenges, CertificateSlot, certificate_names_match, certified_key,
-        key_and_csr, server_config,
+        key_and_csr, quic_server_config, server_config,
     },
     tunnels::{Route, Tunnels},
+    udp::{self, Udp},
     unix_now,
 };
 
@@ -130,6 +133,8 @@ pub(crate) struct Shared {
     /// Where device requests go, and where the mirror comes from.
     pub link: IssuerLink,
     pub tunnels: Tunnels,
+    /// Client QUIC on the relay's UDP ports.
+    pub udp: Udp,
     pub metrics: Metrics,
     pub network_cap: NetworkCap,
     /// The location the authority last answered for, for connection logs.
@@ -171,6 +176,7 @@ pub struct OwnCertificate {
 pub struct Relay {
     shared: Arc<Shared>,
     acceptor: TlsAcceptor,
+    quic: QuinnServerConfig,
     api: Router,
     listening: watch::Sender<bool>,
     background: JoinSet<()>,
@@ -200,6 +206,7 @@ impl Relay {
             None => None,
         };
         let acceptor = TlsAcceptor::from(Arc::new(server_config(Arc::clone(&slot))?));
+        let quic = quic_server_config(Arc::clone(&slot))?;
         if registry.claim_mirror(config.device_zone.clone()).await? {
             info!(
                 device_zone = config.device_zone,
@@ -211,7 +218,9 @@ impl Relay {
             None => Secret::random()?,
         };
         let limits = &config.limits;
+        let udp = Udp::new(&network_key, &config.relay_host, limits);
         let shared = Arc::new(Shared {
+            udp,
             network_cap: NetworkCap::new(
                 network_key,
                 config.device_zone.clone(),
@@ -268,6 +277,7 @@ impl Relay {
             api: api::router(Arc::clone(&shared)),
             shared,
             acceptor,
+            quic,
             listening: watch::channel(false).0,
             background,
         })
@@ -321,8 +331,33 @@ impl Relay {
 
     /// Accepts at once, so a CA can validate the relay's hosts over TLS-ALPN-01 before it holds
     /// their certificates, serves until `shutdown` resolves, then stops accepting and waits up
-    /// to the configured drain for open streams and orders before closing what is left.
-    pub async fn serve(mut self, listeners: Vec<TcpListener>, shutdown: impl Future<Output = ()>) {
+    /// to the configured drain for open streams, flows and orders before closing what is left.
+    /// Client QUIC and QUIC device tunnels arrive on `sockets`, unless the config turns UDP off.
+    pub async fn serve(
+        mut self,
+        listeners: Vec<TcpListener>,
+        sockets: Vec<UdpSocket>,
+        shutdown: impl Future<Output = ()>,
+    ) {
+        let shared = &self.shared;
+        let sockets = match shared.config.udp {
+            true => sockets,
+            false => Vec::new(),
+        };
+        if !sockets.is_empty() {
+            self.background.spawn(udp::sweep(Arc::clone(shared)));
+        }
+        for socket in sockets {
+            match udp::port(shared, socket, self.quic.clone()) {
+                Ok((port, endpoint)) => {
+                    self.background
+                        .spawn(udp::receive(Arc::clone(shared), port));
+                    self.background
+                        .spawn(udp::accept_tunnels(Arc::clone(shared), endpoint));
+                }
+                Err(error) => error!(%error, "serving QUIC on a UDP socket failed"),
+            }
+        }
         let mut accepting = JoinSet::new();
         for listener in listeners {
             accepting.spawn(accept(
@@ -357,6 +392,7 @@ impl Relay {
             );
         }
         shared.closing.cancel();
+        shared.udp.close(shared);
         self.background.shutdown().await;
         info!("stopped");
     }
@@ -647,10 +683,32 @@ pub(crate) enum SyncError {
     Registry(#[from] RegistryError),
 }
 
-/// Takes one of the relay's connection permits before each accept, so a flood waits in the
-/// kernel's backlog, then refuses a client address over its own cap at once.
+/// Accepts only while one of the relay's connection permits is free, so a flood waits in the
+/// kernel's backlog, then takes a permit for the connection and refuses a client address over
+/// its own cap at once. A listener holds no permit while it waits, so idle listeners never keep
+/// one from a QUIC tunnel.
 async fn accept(shared: Arc<Shared>, listener: TcpListener, acceptor: TlsAcceptor, api: Router) {
     loop {
+        let free = tokio::select! {
+            () = shared.draining.cancelled() => return,
+            free = shared.connections.acquire() => free,
+        };
+        if free.is_err() {
+            return;
+        }
+        drop(free);
+        let accepted = tokio::select! {
+            () = shared.draining.cancelled() => return,
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, peer) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                warn!(%error, "accepting a connection failed");
+                sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
+        };
         let permit = tokio::select! {
             () = shared.draining.cancelled() => return,
             permit = Arc::clone(&shared.connections).acquire_owned() => permit,
@@ -658,33 +716,23 @@ async fn accept(shared: Arc<Shared>, listener: TcpListener, acceptor: TlsAccepto
         let Ok(permit) = permit else {
             return;
         };
-        let accepted = tokio::select! {
-            () = shared.draining.cancelled() => return,
-            accepted = listener.accept() => accepted,
+        let Some(client) = shared.clients.try_acquire(&ClientKey::new(peer.ip())) else {
+            shared
+                .metrics
+                .connection(Transport::Tcp, Outcome::Overloaded, 0, 0);
+            continue;
         };
-        match accepted {
-            Ok((stream, peer)) => {
-                let Some(client) = shared.clients.try_acquire(&ClientKey::new(peer.ip())) else {
-                    shared.metrics.connection(Outcome::Overloaded, 0, 0);
-                    continue;
-                };
-                shared.tasks.spawn(connection(
-                    Arc::clone(&shared),
-                    stream,
-                    peer,
-                    acceptor.clone(),
-                    api.clone(),
-                    Admission {
-                        _connection: permit,
-                        _client: client,
-                    },
-                ));
-            }
-            Err(error) => {
-                warn!(%error, "accepting a connection failed");
-                sleep(ACCEPT_BACKOFF).await;
-            }
-        }
+        shared.tasks.spawn(connection(
+            Arc::clone(&shared),
+            stream,
+            peer,
+            acceptor.clone(),
+            api.clone(),
+            Admission {
+                _connection: permit,
+                _client: client,
+            },
+        ));
     }
 }
 
@@ -692,6 +740,18 @@ async fn accept(shared: Arc<Shared>, listener: TcpListener, acceptor: TlsAccepto
 pub(crate) struct Admission {
     _connection: OwnedSemaphorePermit,
     _client: Slot,
+}
+
+impl Admission {
+    /// A place in the caps without waiting, for a connection the kernel already accepted.
+    pub fn try_new(shared: &Shared, client: IpAddr) -> Option<Self> {
+        let connection = Arc::clone(&shared.connections).try_acquire_owned().ok()?;
+        let client = shared.clients.try_acquire(&ClientKey::new(client))?;
+        Some(Self {
+            _connection: connection,
+            _client: client,
+        })
+    }
 }
 
 /// Hands a connection's [`Admission`] to the device tunnel it upgrades to, which outlives the
@@ -712,9 +772,9 @@ impl AdmissionCell {
 /// Fields of the one log event each connection ends with. Never the SNI, whose label would
 /// open the device to whoever reads the log.
 #[derive(Default)]
-struct ConnectionLog {
-    name: Option<String>,
-    device: Option<String>,
+pub(crate) struct ConnectionLog {
+    pub name: Option<String>,
+    pub device: Option<String>,
 }
 
 /// Holds `admission` until the connection closes, unless a device tunnel took it.
@@ -740,7 +800,9 @@ async fn connection(
     };
     let bytes_in = traffic.from_client.load(Ordering::Relaxed);
     let bytes_out = traffic.to_client.load(Ordering::Relaxed);
-    shared.metrics.connection(outcome, bytes_in, bytes_out);
+    shared
+        .metrics
+        .connection(Transport::Tcp, outcome, bytes_in, bytes_out);
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let end = outcome.label();
     match log.device {
@@ -748,6 +810,7 @@ async fn connection(
             device,
             name = log.name,
             client = %peer.ip(),
+            transport = Transport::Tcp.label(),
             location = %*shared.location.borrow(),
             started_at,
             duration_ms,
@@ -759,6 +822,7 @@ async fn connection(
         None => debug!(
             client = %peer.ip(),
             name = log.name,
+            transport = Transport::Tcp.label(),
             started_at,
             duration_ms,
             bytes_in,
@@ -790,73 +854,16 @@ async fn route(
         ClientHello::NoServerName => return Outcome::NoServerName,
         ClientHello::Incomplete | ClientHello::Invalid => return Outcome::Invalid,
     };
-    if sni == shared.config.relay_host {
-        return serve_api(shared, Replay::new(hello, stream), acceptor, api).await;
-    }
-    if let Some((host, redirect)) = shared.config.apex()
-        && sni == host
-    {
-        let redirect = redirect.clone();
-        let moved = move || {
-            let redirect = redirect.clone();
-            async move {
-                (
-                    StatusCode::MOVED_PERMANENTLY,
-                    [
-                        (LOCATION, redirect),
-                        (
-                            STRICT_TRANSPORT_SECURITY,
-                            HeaderValue::from_static(APEX_HSTS),
-                        ),
-                    ],
-                )
-            }
-        };
-        let mut apex = Router::new().fallback(moved.clone());
-        if let Some(contact) = shared.security_contact.clone() {
-            let serve_security_txt = move || {
-                let text = security_txt(&contact, SystemTime::now());
-                async move {
-                    (
-                        [
-                            (CONTENT_TYPE, HeaderValue::from_static(TEXT_PLAIN)),
-                            (
-                                STRICT_TRANSPORT_SECURITY,
-                                HeaderValue::from_static(APEX_HSTS),
-                            ),
-                        ],
-                        text,
-                    )
-                }
-            };
-            apex = apex.route(PATH_SECURITY_TXT, get(serve_security_txt).fallback(moved));
+    let route = match destination(shared, &sni, log) {
+        Ok(Destination::Relay) => {
+            return serve_api(shared, Replay::new(hello, stream), acceptor, api).await;
         }
-        return match serve_api(shared, Replay::new(hello, stream), acceptor, apex).await {
-            Outcome::Api => Outcome::Apex,
-            outcome => outcome,
-        };
-    }
-    if !*shared.ready.borrow() {
-        return Outcome::Offline;
-    }
-    let Some((label, name)) = shared.config.device_address(&sni) else {
-        return Outcome::UnknownHost;
+        Ok(Destination::Apex(redirect)) => {
+            return serve_apex(shared, Replay::new(hello, stream), acceptor, redirect).await;
+        }
+        Ok(Destination::Device(route)) => route,
+        Err(outcome) => return outcome,
     };
-    log.name = Some(name.to_owned());
-    let Some(Ok(label)) = label.map(Label::parse) else {
-        return Outcome::WrongLabel;
-    };
-    let Some(route) = shared.tunnels.route(name) else {
-        return Outcome::Offline;
-    };
-    if !route
-        .label_hash
-        .as_ref()
-        .is_some_and(|hash| hash.matches(label.as_str()))
-    {
-        return Outcome::WrongLabel;
-    }
-    log.device = Some(route.device.clone());
     if !shared
         .network_cap
         .admit(&shared.registry, &route.device, peer.ip(), unix_now())
@@ -875,6 +882,97 @@ async fn route(
         traffic,
     )
     .await
+}
+
+/// Where a client's server name leads.
+pub(crate) enum Destination {
+    Relay,
+    /// The apex host, which redirects here.
+    Apex(HeaderValue),
+    Device(Route),
+}
+
+/// Decides where `sni` leads as every transport does, up to the client network cap, noting
+/// the device in `log` once the name leads to one.
+pub(crate) fn destination(
+    shared: &Shared,
+    sni: &str,
+    log: &mut ConnectionLog,
+) -> Result<Destination, Outcome> {
+    if sni == shared.config.relay_host {
+        return Ok(Destination::Relay);
+    }
+    if let Some((host, redirect)) = shared.config.apex()
+        && sni == host
+    {
+        return Ok(Destination::Apex(redirect.clone()));
+    }
+    if !*shared.ready.borrow() {
+        return Err(Outcome::Offline);
+    }
+    let Some((label, name)) = shared.config.device_address(sni) else {
+        return Err(Outcome::UnknownHost);
+    };
+    log.name = Some(name.to_owned());
+    let Some(Ok(label)) = label.map(Label::parse) else {
+        return Err(Outcome::WrongLabel);
+    };
+    let route = shared.tunnels.route(name).ok_or(Outcome::Offline)?;
+    if !route
+        .label_hash
+        .as_ref()
+        .is_some_and(|hash| hash.matches(label.as_str()))
+    {
+        return Err(Outcome::WrongLabel);
+    }
+    log.device = Some(route.device.clone());
+    Ok(Destination::Device(route))
+}
+
+async fn serve_apex(
+    shared: &Shared,
+    stream: Replay<TcpStream>,
+    acceptor: &TlsAcceptor,
+    redirect: HeaderValue,
+) -> Outcome {
+    let moved = move || {
+        let redirect = redirect.clone();
+        async move {
+            (
+                StatusCode::MOVED_PERMANENTLY,
+                [
+                    (LOCATION, redirect),
+                    (
+                        STRICT_TRANSPORT_SECURITY,
+                        HeaderValue::from_static(APEX_HSTS),
+                    ),
+                ],
+            )
+        }
+    };
+    let mut apex = Router::new().fallback(moved.clone());
+    if let Some(contact) = shared.security_contact.clone() {
+        let serve_security_txt = move || {
+            let text = security_txt(&contact, SystemTime::now());
+            async move {
+                (
+                    [
+                        (CONTENT_TYPE, HeaderValue::from_static(TEXT_PLAIN)),
+                        (
+                            STRICT_TRANSPORT_SECURITY,
+                            HeaderValue::from_static(APEX_HSTS),
+                        ),
+                    ],
+                    text,
+                )
+            }
+        };
+        apex = apex.route(PATH_SECURITY_TXT, get(serve_security_txt).fallback(moved));
+    }
+    match serve_api(shared, stream, acceptor, apex).await {
+        Outcome::Api => Outcome::Apex,
+        outcome => outcome,
+    }
 }
 
 async fn serve_api(
@@ -1153,7 +1251,8 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let mut listening = relay.listening();
         let stop = CancellationToken::new();
-        let serving = tokio::spawn(relay.serve(vec![listener], stop.clone().cancelled_owned()));
+        let serving =
+            tokio::spawn(relay.serve(vec![listener], Vec::new(), stop.clone().cancelled_owned()));
         listening.wait_for(|listening| *listening).await.unwrap();
         if apex {
             orders.wait_for(|orders| *orders > 0).await.unwrap();

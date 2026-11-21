@@ -1,10 +1,11 @@
-//! The WebSocket opening handshake in both forms a browser sends: a `GET`
+//! The WebSocket opening handshake in every form it arrives in: a `GET`
 //! that asks HTTP/1.1 to upgrade (RFC 6455), and an extended `CONNECT` that
-//! opens the socket on one stream of an HTTP/2 connection the page shares
-//! with its other requests (RFC 8441).
+//! opens the socket on one stream of an HTTP/2 connection (RFC 8441) or an
+//! HTTP/3 one (RFC 9220), which a page shares with its other requests.
 
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use axum::body::Body;
@@ -14,15 +15,18 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter, on};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+pub(crate) use caudra_h3::WEBSOCKET_VERSION;
 use http::header::{
     CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
     SEC_WEBSOCKET_VERSION, UPGRADE,
 };
-use http::{HeaderMap, HeaderValue, Method, StatusCode, Version};
+use http::{HeaderMap, HeaderValue, Method, Request as HttpRequest, StatusCode, Version};
 use hyper::ext::Protocol;
-use hyper::upgrade::{OnUpgrade, Upgraded};
+use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
+use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
 use crate::acp_socket::single;
@@ -31,7 +35,6 @@ use crate::link::PROTOCOL_HEADER;
 
 pub(crate) const WEBSOCKET: &str = "websocket";
 pub(crate) const CONNECTION_UPGRADE: &str = "upgrade";
-const WEBSOCKET_VERSION: &str = "13";
 const TOKEN_SEPARATOR: char = ',';
 const NOT_A_WEBSOCKET: &str = "This route takes only a WebSocket upgrade\n";
 const BAD_KEY: &str = "Send one Sec-WebSocket-Key: 16 random bytes in base64\n";
@@ -128,8 +131,8 @@ fn check_version(headers: &HeaderMap) -> Result<(), Refusal> {
 impl Opening {
     /// The answer that opens the socket, with `protocol` as the subprotocol
     /// chosen when the route has one, and the socket that opens once the
-    /// answer went out. Over HTTP/2 the socket holds its connection open, as
-    /// the connection carries it.
+    /// answer went out. Over HTTP/2 and HTTP/3 the socket holds its
+    /// connection open, as the connection carries it.
     pub(crate) fn accept(
         self,
         request: &mut Request,
@@ -149,18 +152,24 @@ impl Opening {
                 .insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(protocol));
         }
         let upgrading = Upgrading {
-            upgrade: hyper::upgrade::on(&mut *request),
+            upgrade: upgrade_of(request),
             held: held(request),
         };
         (response, upgrading)
     }
 }
 
+/// Whether a connection of `version` carries its sockets as streams among
+/// its requests, rather than handing itself over to one.
+pub(crate) fn carries_sockets(version: Version) -> bool {
+    matches!(version, Version::HTTP_2 | Version::HTTP_3)
+}
+
 /// What keeps the connection of `request` open while its socket lives: an
-/// HTTP/1.1 connection hands its socket over and ends, an HTTP/2 one carries
-/// it.
+/// HTTP/1.1 connection hands its socket over and ends, an HTTP/2 or HTTP/3
+/// one carries it.
 pub(crate) fn held(request: &Request) -> Option<Hold> {
-    (request.version() == Version::HTTP_2)
+    carries_sockets(request.version())
         .then(|| {
             request
                 .extensions()
@@ -247,16 +256,72 @@ pub(crate) fn as_opened(response: &mut Response) {
     }
 }
 
+/// Bytes both ways, as a socket carries them.
+pub(crate) trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
+
+pub(crate) type Stream = Box<dyn Duplex>;
+
+/// Why a socket did not open once its answer went out.
+#[derive(Debug, Error)]
+pub(crate) enum UpgradeFailed {
+    #[error(transparent)]
+    Http(#[from] hyper::Error),
+    #[error("the HTTP/3 stream of a socket ended before it opened")]
+    Http3,
+}
+
+/// What an HTTP/3 opening carries in place of hyper's upgrade, which only
+/// hyper's own connections make: the request stream, which the connection
+/// hands over once the route answered with success.
+#[derive(Clone)]
+pub(crate) struct H3Upgrade(Arc<Mutex<Option<oneshot::Receiver<Stream>>>>);
+
+impl H3Upgrade {
+    /// The extension, and where the connection sends the stream.
+    pub(crate) fn new() -> (Self, oneshot::Sender<Stream>) {
+        let (opened, stream) = oneshot::channel();
+        (Self(Arc::new(Mutex::new(Some(stream)))), opened)
+    }
+}
+
+/// How the socket of an opening reaches the route.
+pub(crate) enum Upgrade {
+    Http(OnUpgrade),
+    Http3(Option<oneshot::Receiver<Stream>>),
+}
+
+impl Upgrade {
+    pub(crate) async fn opened(self) -> Result<Stream, UpgradeFailed> {
+        match self {
+            Self::Http(upgrade) => Ok(Box::new(TokioIo::new(upgrade.await?))),
+            Self::Http3(Some(stream)) => stream.await.map_err(|_| UpgradeFailed::Http3),
+            Self::Http3(None) => Err(UpgradeFailed::Http3),
+        }
+    }
+}
+
+/// Takes the upgrade of `request`, over whichever HTTP it came.
+pub(crate) fn upgrade_of<B>(request: &mut HttpRequest<B>) -> Upgrade {
+    match request.extensions_mut().remove::<H3Upgrade>() {
+        Some(H3Upgrade(stream)) => {
+            Upgrade::Http3(stream.lock().unwrap_or_else(PoisonError::into_inner).take())
+        }
+        None => Upgrade::Http(hyper::upgrade::on(request)),
+    }
+}
+
 /// An opening whose answer is on its way.
 pub(crate) struct Upgrading {
-    upgrade: OnUpgrade,
+    upgrade: Upgrade,
     held: Option<Hold>,
 }
 
 impl Upgrading {
-    pub(crate) async fn opened(self) -> hyper::Result<Socket> {
+    pub(crate) async fn opened(self) -> Result<Socket, UpgradeFailed> {
         Ok(Socket {
-            io: TokioIo::new(self.upgrade.await?),
+            io: self.upgrade.opened().await?,
             _held: self.held,
         })
     }
@@ -264,7 +329,7 @@ impl Upgrading {
 
 /// An open socket's bytes, which keep its connection open while it lives.
 pub(crate) struct Socket {
-    io: TokioIo<Upgraded>,
+    io: Stream,
     _held: Option<Hold>,
 }
 

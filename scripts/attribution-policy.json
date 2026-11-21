@@ -552,6 +552,27 @@
           "path": "THIRD_PARTY_LICENSES/TlaChecker.txt"
         }
       ]
+    },
+    "git+https://github.com/hyperium/h3?rev=43745ad87e95b0c035ac9c547aad467303213425#43745ad87e95b0c035ac9c547aad467303213425": {
+      "reason": "A git pin of hyperium/h3, whose h3 0.0.8 on crates.io cannot parse `:protocol = websocket`. Both members declare MIT. Each member's LICENSE is a symlink to the repository's root LICENSE, which H3.txt copies byte for byte at the locked revision. Accepted manifest hashes are the original Git bytes.",
+      "packages": {
+        "h3@0.0.8": [
+          "a9029e4b068fe5c49b478ed433a64f491929bfdb3fd1310c7bca7bf4c8658821"
+        ],
+        "h3-quinn@0.0.10": [
+          "c10f2a1609b7697c8689714692d7a2eda678b702eb2a16fc523531bd0ac01bc5"
+        ]
+      },
+      "linked_notices": [
+        "LICENSE"
+      ],
+      "notices": [
+        {
+          "name": "h3/LICENSE",
+          "sha256": "a0d039cdafe68f363893abddb5e4d50dbe6f8b56611e2650aaab4237103285f1",
+          "path": "THIRD_PARTY_LICENSES/H3.txt"
+        }
+      ]
     }
   },
   "web_ui": {

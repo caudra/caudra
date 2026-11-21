@@ -5,6 +5,7 @@
 mod challenges;
 mod cloudflare;
 mod porkbun;
+mod svcb;
 mod zone;
 
 use std::{
@@ -19,6 +20,8 @@ use async_trait::async_trait;
 pub use challenges::{ChallengeAlias, ChallengeDns, RELAY_ALIAS_LABEL};
 pub use cloudflare::CloudflareDns;
 pub use porkbun::PorkbunDns;
+pub use svcb::SvcParams;
+use svcb::parse_https;
 pub use zone::{
     Change, Location, RelayAddresses, Relays, ZoneSpec, diff, digest, is_lets_encrypt_account, plan,
 };
@@ -33,6 +36,8 @@ pub const TXT: &str = "TXT";
 pub const NS: &str = "NS";
 pub const SOA: &str = "SOA";
 pub const CNAME: &str = "CNAME";
+/// A service binding for HTTPS (RFC 9460).
+pub const HTTPS: &str = "HTTPS";
 /// Porkbun's apex alias, which no address record may sit beside.
 pub const ALIAS: &str = "ALIAS";
 /// The exchange of a null MX record (RFC 7505), which says the name takes no mail.
@@ -64,6 +69,12 @@ pub enum RecordData {
     Txt(String),
     /// The target, lower case and without the final dot.
     Cname(String),
+    /// The target is `.`, the owner name itself, since the parser reads no other.
+    Https {
+        priority: u16,
+        target: String,
+        params: SvcParams,
+    },
     /// A type this crate does not manage, or content it cannot read, kept as the host shows it.
     Other {
         kind: String,
@@ -92,6 +103,7 @@ impl RecordData {
             },
             TXT => Self::Txt(content.to_owned()),
             CNAME => Self::Cname(host_name(content)),
+            HTTPS => parse_https(content).unwrap_or_else(other),
             _ => other(),
         }
     }
@@ -104,6 +116,7 @@ impl RecordData {
             Self::Mx { .. } => MX,
             Self::Txt(_) => TXT,
             Self::Cname(_) => CNAME,
+            Self::Https { .. } => HTTPS,
             Self::Other { kind, .. } => kind,
         }
     }
@@ -125,6 +138,16 @@ impl RecordData {
             Self::Mx { exchange, .. } => exchange.clone(),
             Self::Cname(target) => target.clone(),
             Self::Txt(text) => text.clone(),
+            Self::Https {
+                priority,
+                target,
+                params,
+            } if params.is_empty() => format!("{priority} {target}"),
+            Self::Https {
+                priority,
+                target,
+                params,
+            } => format!("{priority} {target} {params}"),
             Self::Other { content, .. } => content.clone(),
         }
     }
@@ -498,6 +521,7 @@ mod tests {
     #[test_case("TXT", "v=spf1 -all", None, r#"TXT relay.caudra.net "v=spf1 -all" (ttl 600)"# ; "txt")]
     #[test_case("A", "not an address", None, "A relay.caudra.net not an address (ttl 600)" ; "unreadable")]
     #[test_case("CNAME", "_Relay.D.Caudra.net.", None, "CNAME relay.caudra.net _relay.d.caudra.net (ttl 600)" ; "cname_final_dot")]
+    #[test_case("https", "1  .  alpn=h3,h2", None, r#"HTTPS relay.caudra.net 1 . alpn="h3,h2" (ttl 600)"# ; "https")]
     #[test_case("SRV", "10 5 443 example.com.", None, "SRV relay.caudra.net 10 5 443 example.com. (ttl 600)" ; "other_type")]
     #[test_case("CAA", r"\# 22 00 05 69 73 73 75 65 6c 65 74 73 65 6e 63 72 79 70 74 2e 6f 72 67", None, r#"CAA relay.caudra.net 0 issue "letsencrypt.org" (ttl 600)"# ; "caa_generic")]
     #[test_case("CAA", r"\# 22 000569737375656c657473656e63727970742e6f7267", None, r#"CAA relay.caudra.net 0 issue "letsencrypt.org" (ttl 600)"# ; "caa_generic_unspaced")]

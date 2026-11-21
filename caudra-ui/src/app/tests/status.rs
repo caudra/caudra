@@ -124,7 +124,7 @@ fn a_typed_hidden_command_names_the_switch_instead_of_prompting() {
     assert!(app.state.session.messages().is_empty());
 }
 
-const LINKED_HUB_ROW: &str = "connected · 1 client";
+const LINKED_HUB_ROW: &str = "connected over QUIC · 1 client";
 
 #[test_case(Some("/link"); "bare_command")]
 #[test_case(Some("/link status"); "status_command")]

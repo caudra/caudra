@@ -9,8 +9,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     io,
     ops::Not,
-    pin::Pin,
-    sync::{Arc, Mutex, atomic::AtomicUsize},
+    pin::{Pin, pin},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
 };
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
@@ -213,7 +216,7 @@ impl Link {
         } else {
             Mode::Server
         };
-        let connection = Connection::new(SecureIo::new(session.records), config, mode);
+        let mut connection = Connection::new(SecureIo::new(session.records), config, mode);
         let (requests, receiver) = mpsc::channel(MAX_STREAMS);
         let (incoming, channels) = mpsc::channel(MAX_DATA_STREAMS);
         let (ready_send, ready_receive) = oneshot::channel();
@@ -241,7 +244,7 @@ impl Link {
         let future = async move {
             let mut guard = guard;
             let mux = drive_mux(
-                connection,
+                &mut connection,
                 receiver,
                 incoming,
                 control_send,
@@ -280,12 +283,17 @@ impl Link {
                 Either::Left((Either::Left((result, _)) | Either::Right((result, _)), _))
                 | Either::Right((result, _)) => result,
             };
+            let closed_here = driver_link.closed.is_closed();
             guard.close(
                 result
                     .as_ref()
                     .err()
                     .map_or(CloseCode::Normal, LinkError::close_code),
             );
+            if closed_here {
+                let closing = poll_fn(|cx| connection.poll_close(cx));
+                select(pin!(closing), pin!(liveness.closing_deadline())).await;
+            }
             result
         }
         .boxed();
@@ -395,11 +403,17 @@ impl Drop for DriverGuard {
 #[derive(Default)]
 pub(crate) struct Termination {
     code: Mutex<Option<CloseCode>>,
+    /// Set once `code` is, so the I/O of an open link checks it without a
+    /// lock.
+    ended: AtomicBool,
     closed: CancellationToken,
 }
 
 impl Termination {
     pub(crate) fn check_open(&self) -> io::Result<()> {
+        if !self.ended.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if let Some(code) = &*self
             .code
             .lock()
@@ -414,7 +428,14 @@ impl Termination {
         if let Ok(mut closed) = self.code.lock() {
             closed.get_or_insert(code);
         }
+        self.ended.store(true, Ordering::Release);
         self.closed.cancel();
+    }
+
+    /// Whether the link is marked closed: before its driver ends, only by
+    /// [`Link::close`], however its I/O ended meanwhile.
+    fn is_closed(&self) -> bool {
+        self.closed.is_cancelled()
     }
 
     /// Resolves once the link is marked closed.
@@ -430,7 +451,7 @@ impl Termination {
 }
 
 async fn drive_mux(
-    mut connection: Connection<SecureIo>,
+    connection: &mut Connection<SecureIo>,
     mut requests: mpsc::Receiver<Request>,
     incoming: mpsc::Sender<(OpenHeader, Responder)>,
     control_send: oneshot::Sender<TrackedStream>,

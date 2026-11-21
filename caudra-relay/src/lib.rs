@@ -32,6 +32,7 @@ mod tests;
 mod throttle;
 mod tls;
 mod tunnels;
+mod udp;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

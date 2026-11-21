@@ -9,6 +9,7 @@ import { PING_SEEN_MS, PING_UNSEEN_MS, type Rtt, sampled } from "@/terminal/rtt"
 import { LINK_END_TEXT, linkEnd } from "@/lib/link-end"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
+import { openSocket } from "@/transport/socket"
 
 export const TERMINAL_PROTOCOL = "caudra.terminal"
 /** The first byte of each frame the server sends says what the rest is. */
@@ -119,7 +120,7 @@ export function terminalSocketUrl(server: ServerAddress, id: number, node?: Node
 
 /** Opens a terminal's WebSocket; output and control frames arrive as binary frames. */
 export function openTerminalSocket(url: string, ticket: string, events: SocketEvents): TerminalSocket {
-  const socket = new WebSocket(url, [TERMINAL_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
+  const socket = openSocket(url, [TERMINAL_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
   socket.binaryType = "arraybuffer"
   socket.addEventListener("open", () => events.opened())
   socket.addEventListener("message", (event) => {

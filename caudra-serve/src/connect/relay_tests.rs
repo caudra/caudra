@@ -3,6 +3,7 @@
 //! server through it under the device's own name.
 
 use std::borrow::Cow;
+use std::fmt::Debug;
 use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -15,7 +16,7 @@ use axum::body::{Body, to_bytes};
 use caudra_config::ConnectConfig;
 use caudra_config::connect::{LocationChoice, RelayChoice};
 use caudra_connect::location::{EU_LOCATION_ID, HOSTED_LOCATIONS, Location, US_LOCATION_ID};
-use caudra_relay::testing::{TEST_DEVICE_ZONE, TestRelay, Topology};
+use caudra_relay::testing::{TEST_DEVICE_ZONE, TEST_RELAY_HOST, TestRelay, Topology};
 use caudra_relay::{Limits, RelayConfig};
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
@@ -46,7 +47,7 @@ use super::limits::PER_NETWORK;
 use super::store::{CONNECT_DIRECTORY, LABEL_FILE, private_state};
 use super::{
     CONNECT_PATH, CONNECT_ROTATE_PATH, Connect, ConnectState, ConnectStatus, HTTPS_SCHEME,
-    RelayNetwork,
+    Http3State, RelayNetwork,
 };
 use crate::Access;
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
@@ -67,7 +68,7 @@ const RELAY_THREADS: usize = 2;
 const HOST_PLACEHOLDER: &str = "{host}";
 const OWN_ORIGIN: &str = "https://{host}";
 const PLAIN_ORIGIN: &str = "http://{host}";
-const FOREIGN_SITE: &str = "https://elsewhere.example";
+pub(crate) const FOREIGN_SITE: &str = "https://elsewhere.example";
 const LAN_HOST: &str = "192.168.1.2:8080";
 const LOOPBACK_HOST: &str = "127.0.0.1";
 const LOCALHOST: &str = "localhost";
@@ -80,6 +81,7 @@ const NONCE_FIELD: &str = "nonce";
 const CHALLENGE_NONCE: &str = "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk";
 const NEVER_ONLINE: &str = "connect never came online";
 const NEVER_CERTIFIED: &str = "connect never got its certificate";
+const NEVER_HTTP3: &str = "connect never served HTTP/3";
 const H2: &[u8] = b"h2";
 const HTTP_1_1: &[u8] = b"http/1.1";
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -89,22 +91,29 @@ const OTHER_NETWORK: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 const REQUESTS: usize = 3;
 const BEARER: &str = "Bearer ";
 const JSON: &str = "application/json";
-const TICKET_FIELD: &str = "ticket";
+pub(crate) const TICKET_FIELD: &str = "ticket";
 pub(crate) const WEBSOCKET_VERSION: &str = "13";
 const OLDER_WEBSOCKET_VERSION: &str = "8";
+/// What a `CONNECT` no route takes gets: the page's fallback serves only
+/// reads.
+#[cfg(feature = "web-ui")]
+const UNROUTED_CONNECT: StatusCode = StatusCode::METHOD_NOT_ALLOWED;
+#[cfg(not(feature = "web-ui"))]
+const UNROUTED_CONNECT: StatusCode = StatusCode::NOT_FOUND;
 const WEBSOCKET_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
-const FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
-const ECHOES: usize = 2;
+pub(crate) const FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+pub(crate) const ECHOES: usize = 2;
 pub(crate) const WRONG_TICKET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-const LINK_SOCKET: &str = "/api/link";
-const TERMINAL_SOCKET: &str = "/api/n/self/terminals/1/connect";
-const WORKBENCH_SOCKET: &str = "/api/n/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/watch/connect";
-const WORKBENCH_PROTOCOL: &str = "caudra.workbench";
-const VIEWER_PROTOCOL: &str = "caudra.browser";
-const VIEWER_SOCKET: &str = "/api/n/self/browser/project/viewer/screencast";
-const DEVTOOLS_SOCKET: &str =
+pub(crate) const LINK_SOCKET: &str = "/api/link";
+pub(crate) const TERMINAL_SOCKET: &str = "/api/n/self/terminals/1/connect";
+pub(crate) const WORKBENCH_SOCKET: &str =
+    "/api/n/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/watch/connect";
+pub(crate) const WORKBENCH_PROTOCOL: &str = "caudra.workbench";
+pub(crate) const VIEWER_PROTOCOL: &str = "caudra.browser";
+pub(crate) const VIEWER_SOCKET: &str = "/api/n/self/browser/project/viewer/screencast";
+pub(crate) const DEVTOOLS_SOCKET: &str =
     "/api/n/self/browser/project/devtools/tab/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-const NO_PROTOCOL: &str = "";
+pub(crate) const NO_PROTOCOL: &str = "";
 
 #[test_case((); "two_local_relays")]
 fn moving_location_revokes_the_old_device_and_auto_keeps_the_new_one(_: ()) {
@@ -123,11 +132,11 @@ fn moving_location_revokes_the_old_device_and_auto_keeps_the_new_one(_: ()) {
         enabled: true,
         relay: RelayChoice::Hosted(LocationChoice::Eu),
         device_zone: TEST_DEVICE_ZONE.to_owned(),
+        http3: true,
     };
     let network = RelayNetwork {
         roots_pem: Some(format!("{}\n{}", eu.relay.root_pem(), us.relay.root_pem())),
-        relay_address: None,
-        transparency: None,
+        ..RelayNetwork::default()
     };
     let connect = Arc::new(Connect::with_locations(
         Some(config),
@@ -228,17 +237,46 @@ impl LocalRelay {
         self.relay.addr()
     }
 
+    /// A relay that takes neither client QUIC nor QUIC tunnels.
+    pub(crate) fn without_udp() -> Self {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(RELAY_THREADS)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut config = RelayConfig::new(TEST_RELAY_HOST, TEST_DEVICE_ZONE);
+        config.udp = false;
+        let relay = runtime
+            .block_on(TestRelay::start_with_config(config))
+            .unwrap();
+        Self { relay, runtime }
+    }
+
+    pub(crate) fn relay(&self) -> &TestRelay {
+        &self.relay
+    }
+
     /// Connect on, against this relay.
     pub(crate) fn access(&self) -> Access {
+        self.access_with(false, true)
+    }
+
+    /// [`Self::access`], with the tunnel kept on a WebSocket when
+    /// `tcp_only`, and `http3` as `[connect] http3`.
+    pub(crate) fn access_with(&self, tcp_only: bool, http3: bool) -> Access {
         Access {
             connect: Some(ConnectConfig {
                 enabled: true,
                 relay: RelayChoice::Own(self.relay.relay_url().clone()),
                 device_zone: TEST_DEVICE_ZONE.to_owned(),
+                http3,
             }),
             connect_network: Some(RelayNetwork {
                 roots_pem: Some(self.relay.root_pem().to_owned()),
                 relay_address: Some(self.relay.addr()),
+                relay_udp_address: Some(self.relay.udp_addr()),
+                tcp_only,
+                quic_retry_first: None,
                 transparency: None,
             }),
             ..Access::default()
@@ -257,27 +295,27 @@ impl LocalRelay {
 
     /// `hub`'s connect status once `wanted` holds, failing the test with
     /// `what` once [`WAIT`] has passed.
-    fn until(
+    pub(crate) fn until(
         &self,
         hub: &TestServer,
         what: &str,
         wanted: impl Fn(&ConnectStatus) -> bool,
     ) -> ConnectStatus {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let status = self.status(hub);
-            if wanted(&status) {
-                return status;
-            }
-            assert!(Instant::now() < deadline, "{what}: {status:?}");
-            thread::sleep(POLL);
-        }
+        polled(what, || self.status(hub), wanted)
     }
 
     /// The host `hub` is reached at once its tunnel is online.
     pub(crate) fn online(&self, hub: &TestServer) -> String {
         let status = self.until(hub, NEVER_ONLINE, |status| {
             status.state == ConnectState::Online
+        });
+        status.host.unwrap()
+    }
+
+    /// [`Self::online`], once the server also takes QUIC.
+    pub(crate) fn online_over_http3(&self, hub: &TestServer) -> String {
+        let status = self.until(hub, NEVER_HTTP3, |status| {
+            status.state == ConnectState::Online && status.http3 == Some(Http3State::On)
         });
         status.host.unwrap()
     }
@@ -403,6 +441,24 @@ pub(crate) fn opening(
 
 pub(crate) fn https_url(host: &str, path: &str) -> String {
     format!("{HTTPS_SCHEME}{host}{path}")
+}
+
+/// What `read` gives once `wanted` holds of it, failing the test with
+/// `what` once [`WAIT`] has passed.
+pub(crate) fn polled<T: Debug>(
+    what: &str,
+    mut read: impl FnMut() -> T,
+    wanted: impl Fn(&T) -> bool,
+) -> T {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let value = read();
+        if wanted(&value) {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "{what}: {value:?}");
+        thread::sleep(POLL);
+    }
 }
 
 fn sign_in(relay: &LocalRelay, host: &str, origin: &str, code: &str) -> Reply {
@@ -987,7 +1043,7 @@ fn every_socket_route_takes_an_http2_opening(path: &str, protocol: &str, expecte
 
 /// A `CONNECT` without `:protocol` names an authority and no path, so no
 /// route takes it.
-#[test_case(None, WEBSOCKET_VERSION, StatusCode::NOT_FOUND ; "connect_without_a_protocol")]
+#[test_case(None, WEBSOCKET_VERSION, UNROUTED_CONNECT ; "connect_without_a_protocol")]
 #[test_case(Some(WEBSOCKET), OLDER_WEBSOCKET_VERSION, StatusCode::UPGRADE_REQUIRED ; "older_version")]
 fn http2_openings_the_server_does_not_speak_are_refused(
     protocol: Option<&'static str>,
