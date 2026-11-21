@@ -6,15 +6,18 @@ import { scrollerOf } from "#web/lib/scroller"
 /** Runs a callback on the next frame; the function it returns cancels it. */
 export type FrameClock = (run: () => void) => () => void
 
-type Waiter = { distance: () => number; grant: () => void }
+type Waiter = { distance: () => number; grant: () => void; settled: (() => void) | null }
 
 const animationFrame: FrameClock = run => {
   const frame = requestAnimationFrame(run)
   return () => cancelAnimationFrame(frame)
 }
 
-/** Lets one waiter mount each frame, the one nearest the view first, so
- * editors that come near the view together do not all build in one frame. */
+/** Lets one waiter mount at a time, the one nearest the view first, so
+ * editors that come near the view together do not all build in one frame.
+ * The next waits for a frame after the last granted one is withdrawn, which
+ * its owner does once its mount committed, so React cannot fold several
+ * mounts into one slow commit. */
 export class MountQueue {
   private readonly waiting = new Set<Waiter>()
   private readonly nextFrame: FrameClock
@@ -26,12 +29,14 @@ export class MountQueue {
   }
 
   /** Calls `grant` on a coming frame, once no waiter is nearer the view by
-   * `distance`, which each frame reads again. The returned function withdraws it. */
+   * `distance`, which each frame reads again. The returned function withdraws
+   * it, or once granted, lets the next waiter go. */
   enqueue(distance: () => number, grant: () => void): () => void {
-    const waiter = { distance, grant }
+    const waiter: Waiter = { distance, grant, settled: null }
     this.waiting.add(waiter)
     this.cancelFrame ??= this.nextFrame(() => this.grantNearest())
     return () => {
+      if (waiter.settled) { waiter.settled(); return }
       this.waiting.delete(waiter)
       if (this.waiting.size > 0) return
       this.cancelFrame?.()
@@ -60,7 +65,7 @@ export class MountQueue {
     }
     if (nearest === null) return
     this.waiting.delete(nearest.waiter)
-    if (this.waiting.size > 0) this.cancelFrame = this.nextFrame(() => this.grantNearest())
+    nearest.waiter.settled = this.hold()
     nearest.waiter.grant()
   }
 }
@@ -79,7 +84,8 @@ export function distanceToView(element: Element, scroller: Element | null): numb
 }
 
 /** Whether what `element` holds may mount: false until it is `wanted` and
- * the queue gives it a frame, then true for good. */
+ * the queue gives it a frame, then true for good. The commit that mounts it
+ * withdraws the turn, which lets the next one go. */
 export function useMountTurn(element: Element | null, wanted: boolean, queue: MountQueue = DIFF_MOUNTS): boolean {
   const root = useContext(NearRoot)
   const [granted, setGranted] = useState(false)
