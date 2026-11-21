@@ -1,23 +1,14 @@
 import { useId } from "react"
 
+import { formatBytes } from "#web/lib/bytes"
 import type { BinarySideInfo } from "./source"
 
 export const BINARY_CHANGED = "Binary file changed. A text diff is not available."
 export const UNKNOWN_SIZE = "unknown size"
 const SHORT_HASH = 8
-const BYTE_UNITS = [["megabyte", 1024 ** 2], ["kilobyte", 1024], ["byte", 1]] as const
 const STATUS_COLORS = { Added: "text-(--git-added)", Deleted: "text-destructive", Modified: "text-muted-foreground" }
 
 export type BinaryStatus = keyof typeof STATUS_COLORS
-
-/** `bytes` in the largest unit it fills, signed when `signed` and not zero. */
-export function formatBytes(bytes: number, signed = false): string {
-  const [unit, size] = BYTE_UNITS.find(([, size]) => Math.abs(bytes) >= size) ?? BYTE_UNITS[2]
-  return new Intl.NumberFormat(undefined, {
-    style: "unit", unit, unitDisplay: unit === "byte" ? "long" : "short", maximumFractionDigits: unit === "byte" ? 0 : 1,
-    signDisplay: signed ? "exceptZero" : "auto",
-  }).format(bytes / size)
-}
 
 export function binaryStatus(old: BinarySideInfo | null, next: BinarySideInfo | null): BinaryStatus {
   return !old ? "Added" : !next ? "Deleted" : "Modified"

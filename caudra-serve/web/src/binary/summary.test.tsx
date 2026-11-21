@@ -2,8 +2,9 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { formatBytes } from "#web/lib/bytes"
 import type { BinarySideInfo } from "./source"
-import { BINARY_CHANGED, BinarySummary, binaryStatus, formatBytes, UNKNOWN_SIZE } from "./summary"
+import { BINARY_CHANGED, BinarySummary, binaryStatus, UNKNOWN_SIZE } from "./summary"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -26,17 +27,6 @@ function render(old: BinarySideInfo | null, next: BinarySideInfo | null) {
   act(() => root.render(<BinarySummary old={old} next={next} />))
   return document.querySelector<HTMLElement>('[role="group"]')!
 }
-
-test.each([
-  [16, false, "16 bytes"],
-  [1536, false, "1.5 kB"],
-  [3 * 1024 * 1024, false, "3 MB"],
-  [1024, true, "+1 kB"],
-  [-16, true, "-16 bytes"],
-  [0, true, "0 bytes"],
-])("%p bytes read as the largest unit they fill", (bytes, signed, expected) => {
-  expect(formatBytes(bytes, signed)).toBe(expected)
-})
 
 test.each([
   ["no old side", null, NEW, "Added"],
