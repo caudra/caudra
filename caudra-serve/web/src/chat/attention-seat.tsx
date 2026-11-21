@@ -1,5 +1,5 @@
 import { ChevronLeftIcon, ChevronRightIcon, HandIcon, MessageCircleQuestionIcon } from "lucide-react"
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react"
 
 import { caudraMeta } from "@/acp/meta"
 import type { AskSeat } from "#web/chat/ask-actions"
@@ -96,8 +96,7 @@ export function AttentionSeat({
     button?.click()
     return button != null
   }
-  const pressed = useRef(press)
-  pressed.current = press
+  const pressed = useEffectEvent(press)
   useEffect(
     () =>
       onAttend((requestId, callId) => {
@@ -121,7 +120,7 @@ export function AttentionSeat({
       if (event.defaultPrevented || seat.current?.contains(event.target as Node)) return
       const context = keyContext(event.target, true)
       if (context.terminal || context.dialog) return
-      if (pressed.current(askAction(event, false, MAC))) event.preventDefault()
+      if (pressed(askAction(event, false, MAC))) event.preventDefault()
     }
     window.addEventListener("keydown", handle)
     return () => window.removeEventListener("keydown", handle)

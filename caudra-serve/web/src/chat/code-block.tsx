@@ -15,6 +15,8 @@ import { useNestingDepth } from "#web/chat/tools/nesting"
 import { COPY_LINE, COPY_SKIP } from "#web/chat/selection-markdown"
 import { cn } from "#web/lib/utils"
 
+const loadHighlight = () => import("#web/chat/highlight")
+
 const CodeLine = memo(function CodeLine({ line, number }: { line: ThemedTokenWithVariants[]; number?: number }) {
   return (
     <span className="block min-h-5" {...{ [COPY_LINE]: true }}>
@@ -53,11 +55,11 @@ export const CodeBlock = memo(function CodeBlock({
   useEffect(() => {
     if (!near) return
     let current = true
-    void import("#web/chat/highlight")
+    void loadHighlight()
       .then(async (module) => {
         if (!current) return null
         if (!streaming) return module.highlight(shown, language)
-        worker.promise ??= module.incrementalHighlight(language)
+        if (!worker.promise) worker.promise = module.incrementalHighlight(language)
         return (await worker.promise).append(shown, () => current)
       })
       .then((lines) => {

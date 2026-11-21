@@ -1,5 +1,5 @@
 import { BrainIcon, ChevronRightIcon } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useState } from "react"
 
 import { CITE_THINKING } from "#web/chat/cite-source"
 import type { MessageItem } from "@/chat/types"
@@ -35,7 +35,7 @@ export const LIVE_REASONING = "Live reasoning"
 export function Thinking({ item }: { item: MessageItem }) {
   const live = useStreaming(item.key)
   const [expanded, setExpanded] = useState(false)
-  const since = useRef(Date.now())
+  const [since] = useState(Date.now)
   const { title, body } = live ? liveReasoningSummary(item.text) : reasoningSummary(item.text)
   const window = useFollowingWindow(live && expanded ? markdownTail(body, THINKING_CHARS) : "", live)
   const header = thoughtHeader(title, live)
@@ -45,7 +45,7 @@ export function Thinking({ item }: { item: MessageItem }) {
     if (!live) setExpanded(false)
   }, [live])
   const foldable = live || body !== ""
-  const time = live ? <Clock since={since.current} /> : item.durationMs !== undefined && formatElapsed(item.durationMs)
+  const time = live ? <Clock since={since} /> : item.durationMs !== undefined && formatElapsed(item.durationMs)
   const line = (
     <>
       {foldable ? <ChevronRightIcon className="tool-chevron" aria-hidden /> : <span className="tool-chevron" />}

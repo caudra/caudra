@@ -1,4 +1,4 @@
-import { useContext, useMemo, useRef, useState } from "react"
+import { useContext, useMemo, useState } from "react"
 
 import { clipText } from "@/chat/budget"
 import { ChangeDiff } from "#web/chat/change-diff"
@@ -40,18 +40,18 @@ function FileChange({ edit }: { edit: FileEdit }) {
   const { editDiff } = useContext(ServicesContext)
   const live = useContext(LiveOutput)
   const notApplied = useContext(NotApplied)
-  const proposed = useRef<string | null>(null)
-  const named = useRef(edit.path)
   const { path, before = "", after = "", patch } = edit
-  if (live && patch !== undefined) proposed.current = patch
-  if (!sameFile(path, named.current)) named.current = path
+  const [proposed, setProposed] = useState<string | null>(null)
+  const [named, setNamed] = useState(path)
+  if (live && patch !== undefined && patch !== proposed) setProposed(patch)
+  if (!sameFile(path, named)) setNamed(path)
   const oversized = before.length + after.length + (patch?.length ?? 0) > MAX_DIFF_CHARS
   const landed = !live && !notApplied
   const view = useEditView(editDiff, oversized || !landed ? null : patch === undefined ? { path, before, after } : { patch })
   return (
     <section className="tool-change" data-state={landed ? "applied" : "proposed"}>
       <p className="tool-change-roster">
-        <FileLink path={named.current} />
+        <FileLink path={named} />
         {edit.additions !== undefined && <span className="text-emerald-700 dark:text-emerald-300">+{edit.additions}</span>}
         {edit.deletions !== undefined && <span className="text-red-700 dark:text-red-300">−{edit.deletions}</span>}
         {edit.truncated && <span>Partial patch</span>}
@@ -61,10 +61,10 @@ function FileChange({ edit }: { edit: FileEdit }) {
         {view ? (
           <ChangeDiff path={path} view={view} />
         ) : view === undefined ? (
-          proposed.current === null ? (
+          proposed === null ? (
             <DiffPending compact />
           ) : (
-            <PatchText patch={proposed.current} />
+            <PatchText patch={proposed} />
           )
         ) : patch !== undefined ? (
           <PatchText patch={patch} />
