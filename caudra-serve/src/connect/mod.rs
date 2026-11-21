@@ -2375,7 +2375,10 @@ mod tests {
     const LOOPBACK: &str = "127.0.0.1:0";
     const VALID_UNTIL: u64 = 1;
     const NOW: u64 = 0;
-    const TEST_BUDGET: Duration = Duration::from_secs(5);
+    /// How long a scenario may take before it counts as hung. Never a bound
+    /// any test asserts: a host busy with the whole workspace's tests takes
+    /// several seconds for what takes a fraction of one alone.
+    const TEST_BUDGET: Duration = Duration::from_secs(30);
     const HEADER_END: &[u8] = b"\r\n\r\n";
     const CONTENT_LENGTH: &str = "content-length:";
     const KEY_FILE: &str = "device-key.der";
