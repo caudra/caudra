@@ -125,10 +125,11 @@ impl Sharing {
         let asked = host.take_releases();
         let served = Served {
             node: Arc::new(Probe::default()),
-            sessions: Arc::new(HostedSessions {
-                host: Agent::holding(session),
-                feed: no_status(),
-            }),
+            sessions: Arc::new(HostedSessions::new(
+                Agent::holding(session),
+                no_status(),
+                StateDir::from_path(root.to_owned()),
+            )),
             holder: Holder {
                 instance: instance.clone(),
                 kind: ProcessKind::Tui,
@@ -454,10 +455,11 @@ async fn a_hub_that_does_not_share_the_state_cannot_move_a_session() {
         store,
         node_state.path(),
         stop.clone(),
-        Arc::new(HostedSessions {
-            host: Agent::holding(held),
-            feed: no_status(),
-        }),
+        Arc::new(HostedSessions::new(
+            Agent::holding(held),
+            no_status(),
+            StateDir::from_path(node_state.path().to_owned()),
+        )),
         Some(Arc::new(terminal.clone())),
     );
     let _linking = tokio::spawn(Arc::clone(&dialer).link(Hub::Paired {

@@ -12,8 +12,8 @@ use caudra_storage::id::{ItemId, MessageId, SessionId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::plans::{PlanFile, create_plan_file};
 use caudra_storage::sessions::{
-    PermissionMode, SessionError, SessionMeta, StoredImage, StoredMode, StoredPlanTarget,
-    StoredSubagent, StoredSubagentTaskSpec,
+    FORK_NUMBER_CLOSE, FORK_NUMBER_OPEN, PermissionMode, SessionError, SessionMeta, StoredImage,
+    StoredMode, StoredPlanTarget, StoredSubagent, StoredSubagentTaskSpec, split_fork_title,
 };
 use caudra_storage::turn_totals::TurnTotals;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -33,8 +33,6 @@ use crate::{
 const TASK_METADATA_OPEN: &str = "<task_metadata>";
 const TASK_METADATA_CLOSE: &str = "</task_metadata>";
 const TASK_ID_PREFIX: &str = "task_id: ";
-const FORK_NUMBER_OPEN: &str = " (fork #";
-const FORK_NUMBER_CLOSE: &str = ")";
 pub const PLAN_STORE_UNAVAILABLE: &str = "The plan document store is unavailable";
 pub const PLAN_COPY_FAILED: &str = "Could not copy the plan to the new session";
 
@@ -215,19 +213,6 @@ pub fn fork_title<'a>(title: &str, siblings: impl IntoIterator<Item = &'a str>) 
         .unwrap_or(0)
         .saturating_add(1);
     format!("{base}{FORK_NUMBER_OPEN}{number}{FORK_NUMBER_CLOSE}")
-}
-
-fn split_fork_title(title: &str) -> (&str, Option<u32>) {
-    let Some((base, suffix)) = title.rsplit_once(FORK_NUMBER_OPEN) else {
-        return (title, None);
-    };
-    let Some(number) = suffix
-        .strip_suffix(FORK_NUMBER_CLOSE)
-        .and_then(|number| number.parse().ok())
-    else {
-        return (title, None);
-    };
-    (base, Some(number))
 }
 
 /// The title of `source`'s next fork, numbered among the sessions of its

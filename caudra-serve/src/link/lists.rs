@@ -88,6 +88,20 @@ struct BrowserStatus {
     install: InstallProgress,
 }
 
+#[cfg(test)]
+impl Watched {
+    /// A node's lists as though its projects were last fetched as `projects`.
+    pub(super) fn told(projects: &str) -> Self {
+        Self {
+            lists: Lists {
+                projects: Some(Arc::from(projects)),
+                ..Lists::default()
+            },
+            ..Self::default()
+        }
+    }
+}
+
 impl Watched {
     /// The `projects` event data the node's projects were last fetched as.
     pub(super) fn projects(&self) -> Option<Arc<str>> {

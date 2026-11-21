@@ -10,9 +10,8 @@ use std::ops::Not;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-use caudra_storage::sessions::{SessionDatabase, SessionName};
+use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use jiff::Timestamp;
 use serde::Serialize;
@@ -55,9 +54,6 @@ const MAX_TITLE_CHARS: usize = 200;
 const COMPACT_CHARS: usize = 48;
 const TITLE_ELLIPSIS: char = '…';
 pub(super) const UNTITLED: &str = "Caudra session";
-/// How long a title read waits for the session's writer, which may be saving
-/// the turn the push is about.
-const TITLE_READ_WAIT: Duration = Duration::from_millis(250);
 pub(super) const APP_URL_PREFIX: &str = "caudra://n/";
 pub(super) const SESSION_SEGMENT: &str = "/s/";
 pub(super) const PERMISSION_BODY: &str = "Asks for permission";
@@ -924,36 +920,6 @@ fn digest_payload(
     })
 }
 
-/// What the node that holds the session calls it: its title, else its first
-/// prompt on this server, or [`UNTITLED`] if neither is known.
-pub(super) async fn session_title(
-    state_dir: &StateDir,
-    links: Option<&LinkHub>,
-    node: &str,
-    session: SessionId,
-) -> SessionName {
-    if node != SELF_NODE {
-        return SessionName::title(links.and_then(|links| links.session_title(node, session)));
-    }
-    let state_dir = state_dir.clone();
-    let read = task::spawn_blocking(move || {
-        SessionDatabase::open_read_only_briefly(&state_dir, TITLE_READ_WAIT)
-            .and_then(|database| database.session_name(session))
-    })
-    .await;
-    match read {
-        Ok(Ok(name)) => name,
-        Ok(Err(error)) => {
-            tracing::debug!(%error, %session, "could not read a session's title for a push");
-            SessionName::Untitled
-        }
-        Err(error) => {
-            tracing::debug!(%error, %session, "reading a session's title did not finish");
-            SessionName::Untitled
-        }
-    }
-}
-
 /// Sends one push, trying again while the push service throttles or fails,
 /// at most [`MAX_ATTEMPTS`] times and never past `until`. A subscription the
 /// service says is gone is forgotten.
@@ -1175,8 +1141,8 @@ mod tests {
         APP_URL_PREFIX, ASK_BURST, Alert, AlertPayloads, Budget, Channel, Collected, DIGEST_ID,
         DIGEST_URL, Deferred, FAILED_BODY, FINISHED_BODY, FIRST_BACKOFF, MAX_ATTEMPTS,
         MAX_TITLE_CHARS, PERMISSION_BODY, PLAN_BODY, Pending, PendingDelivery, PendingKey,
-        Progress, RATE_WINDOW, ROUTINE_BURST, RateLimit, SESSION_SEGMENT, Subject, Timing,
-        UNTITLED, backoff, deliver, digest_payload, payload,
+        Progress, RATE_WINDOW, ROUTINE_BURST, RateLimit, SESSION_SEGMENT, Subject, TITLE_SEPARATOR,
+        Timing, UNTITLED, backoff, deliver, digest_payload, payload,
     };
     use crate::device_sessions::DeviceSessions;
     use crate::devices::{DEVICE_LIFETIME, DeviceId};
@@ -1207,6 +1173,8 @@ mod tests {
     const BODY_FIELD: &str = "body";
     const URL_FIELD: &str = "url";
     const QUIET_FIELD: &str = "quiet";
+    const NAMES_FIELD: &str = "names";
+    const OTHER_TITLE: &str = "Ship the retry fix";
     const REPLACEMENT_ENDPOINT: &str = "https://push.example.test/replaced";
     const NO_ATTEMPT: &str = "the first push attempt never arrived";
 
@@ -1717,19 +1685,34 @@ mod tests {
         assert_eq!(sent[QUIET_FIELD], true);
     }
 
-    #[test_case(Alert::Finished; "finished")]
-    #[test_case(Alert::Failed; "failed")]
-    fn digest_keeps_prompt_names_out_of_legacy_text(alert: Alert) {
-        let collected = [Collected {
-            node: NODE.into(),
-            session: SessionId::generate(),
-            alert,
-        }];
-        let names = [SessionName::Prompt(TITLE.into())];
+    #[test_case(Alert::Finished, None, &[UNTITLED], &[TITLE] ; "finished")]
+    #[test_case(Alert::Failed, None, &[UNTITLED], &[TITLE] ; "failed")]
+    #[test_case(Alert::Finished, Some(OTHER_TITLE), &[OTHER_TITLE, UNTITLED], &[OTHER_TITLE, TITLE] ; "beside_a_session_with_a_title")]
+    fn digest_keeps_prompt_names_out_of_legacy_text(
+        alert: Alert,
+        titled: Option<&str>,
+        body: &[&str],
+        names: &[&str],
+    ) {
+        let named: Vec<SessionName> = titled
+            .map(|title| SessionName::Title(title.into()))
+            .into_iter()
+            .chain([SessionName::Prompt(TITLE.into())])
+            .collect();
+        let collected: Vec<Collected> = named
+            .iter()
+            .map(|_| Collected {
+                node: LINKED_NODE.into(),
+                session: SessionId::generate(),
+                alert,
+            })
+            .collect();
+
         let sent: Value =
-            serde_json::from_slice(&digest_payload(&collected, &names, false).unwrap()).unwrap();
-        assert_eq!(sent[BODY_FIELD], UNTITLED);
-        assert_eq!(sent["names"], TITLE);
+            serde_json::from_slice(&digest_payload(&collected, &named, false).unwrap()).unwrap();
+
+        assert_eq!(sent[BODY_FIELD], body.join(TITLE_SEPARATOR));
+        assert_eq!(sent[NAMES_FIELD], names.join(TITLE_SEPARATOR));
         assert!(!sent[TITLE_FIELD].as_str().unwrap().contains(TITLE));
     }
 

@@ -256,6 +256,10 @@ pub struct Holder {
 pub struct InventorySession {
     pub session: String,
     pub title: String,
+    /// The first line of the session's first prompt, for a session whose
+    /// only title is derived from that prompt, which leaves `title` empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
     pub project: String,
     pub holder: Holder,
     pub private: bool,

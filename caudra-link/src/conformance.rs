@@ -92,6 +92,10 @@ const LINK_DISABLED_REASON: &str = "linking turned off in the TUI";
 const LINK_DISABLED_WIRE: &str = "\"link_disabled\"";
 const WS_POLICY_CLOSE: u16 = 1008;
 const SAVED_SESSION: &str = "session";
+const TITLE_FIELD: &str = "title";
+const PROMPT_FIELD: &str = "prompt";
+const INVENTORY_TITLE: &str = "Fix the flaky test";
+const INVENTORY_PROMPT: &str = "why does the test fail";
 const HOLDER_EPOCH: Counter = Counter(42);
 const IDLE_STATE: &str = "idle";
 /// Well inside the close deadline, which the manual clock never reaches.
@@ -1196,11 +1200,11 @@ fn changed_lists_only_the_browser_projects_that_fit() {
     assert!(message.encode().is_ok());
 }
 
-#[test]
-fn inventory_is_atomic_bounded_and_excludes_private_sessions() {
-    let session = InventorySession {
+fn inventory_session(title: &str, prompt: Option<&str>) -> InventorySession {
+    InventorySession {
         session: "s".into(),
-        title: "t".into(),
+        title: title.into(),
+        prompt: prompt.map(str::to_owned),
         project: "p".into(),
         holder: Holder {
             instance: random_id().unwrap(),
@@ -1208,7 +1212,52 @@ fn inventory_is_atomic_bounded_and_excludes_private_sessions() {
         },
         private: false,
         epoch: Counter(1),
-    };
+    }
+}
+
+fn inventory_of(session: InventorySession) -> Message {
+    Message::Inventory {
+        revision: Counter(1),
+        part: Counter(0),
+        last: true,
+        sessions: vec![session],
+    }
+}
+
+/// A session named by its prompt is told with an empty title, which is all a
+/// hub before `prompt` reads, and a titled one as such a hub's node tells it.
+/// Read without `prompt`, as such a hub reads it, the title is unchanged:
+/// empty for the session named by its prompt.
+#[test_case(INVENTORY_TITLE, None ; "a_title_of_its_own")]
+#[test_case("", Some(INVENTORY_PROMPT) ; "named_by_its_prompt")]
+fn an_inventory_keeps_a_prompt_out_of_the_title(title: &str, prompt: Option<&str>) {
+    let session = inventory_session(title, prompt);
+    let message = inventory_of(session.clone());
+
+    let encoded = message.encode().unwrap();
+
+    let mut wire: Value = serde_json::from_slice(&encoded).unwrap();
+    let told = &wire["sessions"][0];
+    assert_eq!(told[TITLE_FIELD], title);
+    assert_eq!(told.get(PROMPT_FIELD).and_then(Value::as_str), prompt);
+    assert_eq!(Message::decode(&encoded).unwrap(), message);
+    wire["sessions"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove(PROMPT_FIELD);
+    let old_shape = Message::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
+    assert_eq!(
+        old_shape,
+        inventory_of(InventorySession {
+            prompt: None,
+            ..session
+        })
+    );
+}
+
+#[test]
+fn inventory_is_atomic_bounded_and_excludes_private_sessions() {
+    let session = inventory_session(INVENTORY_TITLE, None);
     let mut inventory = Inventory::default();
     let chunk = Message::Inventory {
         revision: Counter(1),
@@ -1226,16 +1275,7 @@ fn inventory_is_atomic_bounded_and_excludes_private_sessions() {
     assert_eq!(inventory.push(&last).unwrap().unwrap().1.len(), 2);
     let mut private = session.clone();
     private.private = true;
-    assert!(
-        Message::Inventory {
-            revision: Counter(1),
-            part: Counter(0),
-            last: true,
-            sessions: vec![private]
-        }
-        .encode()
-        .is_err()
-    );
+    assert!(inventory_of(private).encode().is_err());
     let mut inventory = Inventory::default();
     for part in 0..MAX_INVENTORY_ENTRIES {
         let chunk = Message::Inventory {
