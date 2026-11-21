@@ -90,6 +90,20 @@ const QUEUE_COMMAND = "/queue"
 const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
 const NO_HISTORY: string[] = []
+const UNREADABLE_FILE = "Could not read the file."
+
+/** The files that read as attachments, each failure told in a toast. */
+async function readAttachments(files: File[], pdf: boolean): Promise<Attachment[]> {
+  const attachments: Attachment[] = []
+  for (const file of files) {
+    try {
+      attachments.push(await readAttachment(file, pdf))
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : UNREADABLE_FILE)
+    }
+  }
+  return attachments
+}
 
 export const Composer = memo(function Composer({ session, ready }: { session: SessionFields; ready: boolean }) {
   const store = useContext(StoreContext)!
@@ -150,7 +164,7 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
   )
   const tokens = useMemo(() => withChips(draft, tokenRanges(draft.text, known)), [draft, known])
   const current = () => store.getState().drafts[session.id] ?? EMPTY_DRAFT
-  const chips = useChipField({
+  const { fieldRef: chipField, ...chips } = useChipField({
     scope: `${session.id}:${queueEdit ? `queue:${queueEditId}` : "main"}`,
     field: input,
     backdrop,
@@ -207,19 +221,8 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
       return
     }
     setReading((count) => count + 1)
-    try {
-      const attachments: Attachment[] = []
-      for (const file of files) {
-        try {
-          attachments.push(await readAttachment(file, pdf))
-        } catch (error) {
-          toast.error(error instanceof Error ? error.message : "Could not read the file.")
-        }
-      }
-      if (attachments.length) attach(attachments)
-    } finally {
-      setReading((count) => count - 1)
-    }
+    const attachments = await readAttachments(files, pdf).finally(() => setReading((count) => count - 1))
+    if (attachments.length) attach(attachments)
   }
 
   useEffect(() => {
@@ -242,19 +245,18 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
     }
   }, [session.id, locked, pdf])
 
-  async function attachResource(target: McpTarget) {
-    try {
-      const read = await mcpRead(session.id, target.server, target.uri)
-      const { contexts, images } = resourceAttachments(
-        target.server,
-        findResource(resources, target) ?? { uri: target.uri, name: target.uri },
-        read
-      )
-      if (!contexts.length && !images.length) toast.error("The resource is empty.")
-      else attach([...unquoted(store.getState().drafts[session.id] ?? EMPTY_DRAFT, contexts), ...images])
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Could not read the resource.")
-    }
+  function attachResource(target: McpTarget) {
+    return mcpRead(session.id, target.server, target.uri)
+      .then((read) => {
+        const { contexts, images } = resourceAttachments(
+          target.server,
+          findResource(resources, target) ?? { uri: target.uri, name: target.uri },
+          read
+        )
+        if (!contexts.length && !images.length) toast.error("The resource is empty.")
+        else attach([...unquoted(store.getState().drafts[session.id] ?? EMPTY_DRAFT, contexts), ...images])
+      })
+      .catch((error: unknown) => toast.error(error instanceof Error ? error.message : "Could not read the resource."))
   }
 
   const suggestions = listSuggestions(fileQuery === null ? [] : resourceSuggestions(resources, fileQuery))
@@ -293,12 +295,12 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
     })
   }
 
-  async function save() {
-    try {
-      if (await saveQueueEdit(session.id)) moveKeyboardTo(input.current)
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : SAVE_FAILED)
-    }
+  function save() {
+    return saveQueueEdit(session.id)
+      .then((saved) => {
+        if (saved) moveKeyboardTo(input.current)
+      })
+      .catch((error: unknown) => toast.error(error instanceof Error ? error.message : SAVE_FAILED))
   }
 
   /** The rendered draft a press already sent or acted on. A second press before the page redraws
@@ -414,7 +416,7 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
         <div className="composer-field">
           <Highlights ref={backdrop} text={draft.text} tokens={tokens} caret={chips.caret} />
           <Textarea
-            ref={chips.fieldRef}
+            ref={chipField}
             dir="auto"
             maxLength={MAX_TEXT_BYTES}
             value={draft.text}
