@@ -19,6 +19,7 @@ import type { CommitDetail, DiffQuery } from "@/workbench/schema"
 import { SHOWN_ONLY, shownNote } from "../graph/row"
 import { ACTIVE_SESSIONS, NOT_CLONED } from "../graph-tab/detail"
 import CommitTab from "."
+import { Listings } from "../../listings"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
@@ -122,7 +123,7 @@ async function mount(detail = DETAIL, { focused = true, history = [CHILD, ID, PA
     graph: mock(async () => ({ commits: [], next: null, head: null, shallow: false, upstream: null, layout: { rows: history.map(graphRow), max_lanes: 1 } })),
     diff: mock(async (query: DiffQuery) => ({ value: { path: query.path, old: "same\n", new: "same\n", binary: query.path === "a.ts", structure: null }, etag: "" })),
   }
-  const workbench = { status: null, children: { "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
+  const workbench = { status: null, listings: new Listings({ "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }), loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
   publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench)
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()

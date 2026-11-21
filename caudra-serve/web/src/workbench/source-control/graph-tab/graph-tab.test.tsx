@@ -18,6 +18,7 @@ import { mountSourceControl, unmountAll } from "../testing"
 import { NOT_CLONED } from "./detail"
 import * as table from "./table"
 import GraphTab, { GRAPH_SPLIT } from "."
+import { Listings } from "../../listings"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
@@ -110,7 +111,7 @@ async function mount(commit?: string, graph: GitGraph | ((query: GraphQuery) => 
     commitDetail: mock(async (id: string) => detailOf(id)),
     range: mock(async (_base: string, _head: string) => ({ files: detailOf(C1).files, truncated: false, total: 2 })),
   }
-  const workbench = { status: null, children: { "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
+  const workbench = { status: null, listings: new Listings({ "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }), loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
   publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench)
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()

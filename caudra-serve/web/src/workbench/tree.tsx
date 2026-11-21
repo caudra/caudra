@@ -22,6 +22,7 @@ import { downloadUrl } from "#web/media/client"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
+import { useFolders } from "./listings"
 import { dirty, projectTree, statusDecorations, type TreeOrder, type TreeRow } from "@/workbench/model"
 import { useAddToChat, useOpenInTab } from "./open"
 import { useUploads } from "./uploads/flow"
@@ -54,7 +55,8 @@ type FileTreeProps = { hosted: HostedWorkbench; current: string | null; shown: b
  * A reveal request, or a change of `current`, expands the folders above its file, then selects and scrolls to it once the tree is `shown`.
  * In a `section`, its header holds New and Refresh in place of the toolbar, which otherwise starts with `lead`. */
 export function FileTree({ hosted: { worktree, client, workbench }, current, shown, order, section, lead }: FileTreeProps) {
-  const { children, expanded, setExpanded, loadChildren, includeIgnored, setIncludeIgnored, settle, refresh } = workbench
+  const { listings, expanded, setExpanded, loadChildren, includeIgnored, setIncludeIgnored, settle, refresh } = workbench
+  const children = useFolders(listings)
   const openInTab = useOpenInTab()
   const reconcile = useApp(state => state.reconcileCenterTabs)
   const rowHeight = useRowHeight()

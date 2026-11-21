@@ -10,6 +10,7 @@ import { hold, lift, type At } from "#web/test/touch"
 import type { HostedWorkbench } from "./editors"
 import type { Tree } from "@/workbench/schema"
 import { mountInApp, unmountAll } from "./source-control/testing"
+import { Listings } from "./listings"
 import { FileTree } from "./tree"
 import { EXPAND_ON_HOVER_MS } from "./uploads/use-drop"
 
@@ -38,15 +39,15 @@ let relist = (_path: string, _tree: Tree) => undefined as void
 
 /** The Files tree over a worktree whose folders list only once read, as the workbench reads them. */
 function Files({ client = {} }: { client?: Partial<HostedWorkbench["client"]> }) {
-  const [children, setChildren] = useState<Record<string, Tree>>({ "": LISTINGS[""]! })
-  relist = (path, tree) => setChildren(previous => ({ ...previous, [path]: tree }))
+  const [listings] = useState(() => new Listings({ "": LISTINGS[""]! }))
+  relist = (path, tree) => listings.set(previous => ({ ...previous, [path]: tree }))
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const current = useApp(state => {
     const tab = state.center.tabs[activeTab(state.center)]
     return tab?.kind === "file" && worktreeKey(tab) === worktreeKey(WORKTREE) ? tab.path : null
   })
-  const loadChildren = async (path: string) => { await Promise.resolve(); setChildren(previous => ({ ...previous, [path]: LISTINGS[path]! })) }
-  const workbench = { children, expanded, setExpanded, loadChildren, includeIgnored: false, setIncludeIgnored: () => undefined, status: null, documents: {} }
+  const loadChildren = async (path: string) => { await Promise.resolve(); listings.set(previous => ({ ...previous, [path]: LISTINGS[path]! })) }
+  const workbench = { listings, expanded, setExpanded, loadChildren, includeIgnored: false, setIncludeIgnored: () => undefined, status: null, documents: {} }
   return <FileTree hosted={{ worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench} current={current} shown />
 }
 
