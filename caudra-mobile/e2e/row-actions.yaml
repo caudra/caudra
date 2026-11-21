@@ -2,34 +2,11 @@ appId: ${APP_ID}
 ---
 # Runs in the chat copy.yaml left idle: the turn's footer copies its response, a short swipe on the reply shows More,
 # which opens the reply's actions, and the prompt's Revert asks first, so Cancel leaves the chat as it was.
-# copy.yaml's notice goes first, or it would pass for this copy's.
-- extendedWaitUntil:
-    notVisible: "Copied"
-    timeout: 10000
-# The notice is a short toast: waiting for the screen to settle can outlast it.
+- runFlow: clipboard-clear.yaml
 - tapOn:
     id: copy-response
     below: ${CHAT_REPLY}
-    retryTapIfNoChange: false
-    waitToSettleTimeoutMs: 500
-- extendedWaitUntil:
-    visible: "Copied"
-    timeout: 10000
-# Android's clipboard preview, which shows the copied reply, takes the next gesture to close itself. A tap on the chat's
-# empty top closes it first.
-- runFlow:
-    when:
-      visible:
-        text: ${CHAT_REPLY}
-        index: 1
-    commands:
-      - tapOn:
-          point: "50%,30%"
-      - extendedWaitUntil:
-          notVisible:
-            text: ${CHAT_REPLY}
-            index: 1
-          timeout: 10000
+- runFlow: clipboard-reply.yaml
 - swipe:
     from:
       text: ${CHAT_REPLY}

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 
-import { closes, openedBy } from "#web/chat/heredoc"
+import { closes, openedBy } from "@/highlight/heredoc"
 
 interface Case {
   name: string
@@ -9,7 +9,7 @@ interface Case {
   opens: { delimiter: string; strip_tabs: boolean; language: string | null } | null
 }
 
-const SHARED_CASES = new URL("../../../../caudra-highlight/testdata/heredoc.json", import.meta.url)
+const SHARED_CASES = new URL("../../../../../caudra-highlight/testdata/heredoc.json", import.meta.url)
 const CASES: Case[] = JSON.parse(readFileSync(SHARED_CASES, "utf8"))
 
 test.each(CASES.map((testCase) => [testCase.name, testCase] as const))("%s matches the TUI's rule", (_name, { line, opens }) => {

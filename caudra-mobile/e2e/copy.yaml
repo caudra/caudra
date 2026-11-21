@@ -1,17 +1,15 @@
 appId: ${APP_ID}
 ---
 # Runs in the chat chat.yaml left idle, with its reply shown: a long press on the reply copies it.
+- runFlow: clipboard-clear.yaml
 - longPressOn: ${CHAT_REPLY}
 - extendedWaitUntil:
     visible:
       id: reply-sheet
     timeout: 10000
-# The notice is a short toast: waiting for the closing sheet to settle can outlast it.
-- tapOn:
-    text: "Copy"
-    waitToSettleTimeoutMs: 500
+- tapOn: "Copy"
 - extendedWaitUntil:
-    visible: "Copied"
+    notVisible:
+      id: reply-sheet
     timeout: 10000
-- assertNotVisible:
-    id: reply-sheet
+- runFlow: clipboard-reply.yaml
