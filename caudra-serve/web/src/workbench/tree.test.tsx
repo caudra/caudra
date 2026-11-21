@@ -11,6 +11,7 @@ import type { HostedWorkbench } from "./editors"
 import type { Tree } from "@/workbench/schema"
 import { mountInApp, unmountAll } from "./source-control/testing"
 import { FileTree } from "./tree"
+import { EXPAND_ON_HOVER_MS } from "./uploads/use-drop"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const TARGET = "src/app/main.ts"
@@ -183,4 +184,47 @@ test("files picked into a folder that already holds one of them ask once whether
   expect(dialog.querySelector('[aria-label="Files already there"]')!.textContent).toBe("src/README.md")
   await act(async () => [...dialog.querySelectorAll("button")].find(button => button.textContent === "Cancel")!.click())
   expect(document.querySelector('[role="alertdialog"]')).toBeNull()
+})
+
+/** A drag event of files from the desktop, held over or dropped on `target`. */
+function drag(type: "dragover" | "drop", target: Element, names: string[]) {
+  const entries = names.map(name => ({ name, isFile: true, isDirectory: false, file: (done: (file: File) => void) => done(new File([name], name)) }))
+  const event = new Event(type, { bubbles: true, cancelable: true })
+  Object.defineProperty(event, "dataTransfer", { value: { types: ["Files"], dropEffect: "none", files: [], items: entries.map(entry => ({ kind: "file", webkitGetAsEntry: () => entry })) } })
+  return act(async () => { target.dispatchEvent(event) })
+}
+const rowOf = (name: string) => item(name)!.closest<HTMLElement>("[data-tree-row]")!
+
+test("files held over a folder mark it, and dropped there go to it", async () => {
+  const uploadCheck = jest.fn(async (_paths: string[]) => ({ existing: ["src/a.txt"], blocked: [] }))
+  await mountInApp(<Files client={{ uploadCheck }} />)
+  await drag("dragover", item("src")!, ["a.txt"])
+  expect(rowOf("src").dataset.drop).toBe("target")
+  await drag("drop", item("src")!, ["a.txt"])
+  await act(async () => { await Promise.resolve() })
+
+  expect(rowOf("src").dataset.drop).toBeUndefined()
+  expect(uploadCheck).toHaveBeenCalledWith(["src/a.txt"])
+})
+
+test.each<[string, () => Element, string]>([
+  ["a file's row", () => item("README.md")!, "a.txt"],
+  ["the empty space", () => document.querySelector('[aria-label="File tree"]')!, "a.txt"],
+])("files dropped on %s at the top go to the root", async (_, target, expected) => {
+  const uploadCheck = jest.fn(async (_paths: string[]) => ({ existing: [expected], blocked: [] }))
+  await mountInApp(<Files client={{ uploadCheck }} />)
+  await drag("dragover", target(), ["a.txt"])
+  expect(document.querySelector('[aria-label="File tree"]')!.getAttribute("data-drop")).toBe("root")
+  await drag("drop", target(), ["a.txt"])
+  await act(async () => { await Promise.resolve() })
+  expect(uploadCheck).toHaveBeenCalledWith([expected])
+})
+
+test("files held over a closed folder open it after a moment", async () => {
+  jest.useFakeTimers()
+  await mountInApp(<Files />)
+  await drag("dragover", item("src")!, ["a.txt"])
+  expect(item("src")!.getAttribute("aria-expanded")).toBe("false")
+  await act(async () => jest.advanceTimersByTime(EXPAND_ON_HOVER_MS))
+  expect(item("src")!.getAttribute("aria-expanded")).toBe("true")
 })
