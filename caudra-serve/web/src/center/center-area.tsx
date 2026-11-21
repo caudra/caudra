@@ -1,4 +1,4 @@
-import { Activity, Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef } from "react"
+import { Activity, Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { useRouter } from "@tanstack/react-router"
 import { useShallow } from "zustand/react/shallow"
@@ -225,6 +225,29 @@ function useChatRoute() {
   }, [session])
 }
 
+
+/** The elements each tab's content portals into, one per tab, kept while the tab stays open. */
+function portalHosts() {
+  const hosts = new Map<TabId, HTMLElement>()
+  return {
+    host: (id: TabId) => {
+      let element = hosts.get(id)
+      if (element === undefined) {
+        element = document.createElement("div")
+        element.className = HOST_CLASS
+        hosts.set(id, element)
+      }
+      return element
+    },
+    keep: (ids: TabId[]) => {
+      for (const [id, element] of hosts) {
+        if (ids.includes(id)) continue
+        element.remove()
+        hosts.delete(id)
+      }
+    },
+  }
+}
 /** The tabs beside the chat: terminals, browser pages and chats,
  * in panes split and sized as this browser last left them. On a narrow
  * screen, `flat` shows every pane's tabs in one. */
@@ -245,27 +268,12 @@ export function CenterArea({ flat = false, edges }: { flat?: boolean; edges?: Ta
       .map((machine) => machine.id)
       .join(" ")
   )
-  const hosts = useRef(new Map<TabId, HTMLElement>())
-  const host = useCallback((id: TabId) => {
-    let element = hosts.current.get(id)
-    if (element === undefined) {
-      element = document.createElement("div")
-      element.className = HOST_CLASS
-      hosts.current.set(id, element)
-    }
-    return element
-  }, [])
+  const [{ host, keep }] = useState(portalHosts)
   const context = useMemo(() => ({ flat, host, edges }), [flat, host, edges])
   useEffect(() => {
     if (online) void refreshTerminals()
   }, [online, refreshTerminals, serving])
-  useEffect(() => {
-    for (const [id, element] of hosts.current) {
-      if (ids.includes(id)) continue
-      element.remove()
-      hosts.current.delete(id)
-    }
-  }, [ids])
+  useEffect(() => keep(ids), [keep, ids])
   useBrowserDiscovery()
   useChatRoute()
   return (
