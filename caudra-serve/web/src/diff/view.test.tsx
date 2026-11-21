@@ -1,6 +1,6 @@
 import { afterEach, expect, jest, mock, test } from "bun:test"
 import { readFileSync } from "node:fs"
-import { act, useState, type ReactNode } from "react"
+import { act, Activity, useState, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { EditorView, runScopeHandlers } from "@codemirror/view"
 import { getIndentUnit, indentString } from "@codemirror/language"
@@ -17,6 +17,7 @@ import { EVEN_SHARE, SIDES_KEY, sidesShare, WHOLE } from "./split-setting"
 import DiffView, { RESIZE_SIDES, UPDATING, type DiffViewProps } from "./view"
 
 const PATH = "lib.rs"
+const OTHER_PATH = "main.rs"
 const STALE = "stale reply"
 const FRESH = "fresh reply"
 const HUNK_ACTION = "Stage hunk"
@@ -424,4 +425,28 @@ test("hovering deleted DOM rows reveals their gutter action too", async () => {
   const { container } = await view(EDIT, { onLineAction: () => {} })
   await act(async () => { container.querySelector('[data-old-line="2"]')!.dispatchEvent(new MouseEvent("mousemove", { bubbles: true })) })
   expect(container.querySelector('.dv-line-hover')?.getAttribute("aria-label")).toBe("Comment on line 2 (old side)")
+})
+
+test.each<[string, boolean]>([
+  ["split", true],
+  ["unified", false],
+])("a %s diff that Activity hides and shows again keeps its editors and what they painted", async (_, split) => {
+  const shown = (mode: "visible" | "hidden") => <Activity mode={mode}><DiffView path={PATH} old={MOVES.old} next={MOVES.next} structure={MOVES.structure} split={split} /></Activity>
+  const { container, render } = await mount(shown("visible"))
+  const editor = editorOf(container, `After ${PATH}`)!
+  const paint = editor.state.field(painted)
+  await render(shown("hidden"))
+  await render(shown("visible"))
+  expect(editorOf(container, `After ${PATH}`)).toBe(editor)
+  expect(editor.state.field(painted)).toBe(paint)
+  expect(container.querySelectorAll(".cm-editor")).toHaveLength(split ? 2 : 1)
+})
+
+test("a diff of another file builds new editors and destroys the old", async () => {
+  const { container, render } = await view(MOVES)
+  const editor = editorOf(container, `After ${PATH}`)!
+  await render(<DiffView path={OTHER_PATH} old={MOVES.old} next={MOVES.next} structure={MOVES.structure} />)
+  expect(editorOf(container, `After ${OTHER_PATH}`)).not.toBe(editor)
+  expect(editor.dom.isConnected).toBe(false)
+  expect(container.querySelectorAll(".cm-editor")).toHaveLength(1)
 })

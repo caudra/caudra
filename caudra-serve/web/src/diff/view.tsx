@@ -8,6 +8,7 @@ import { getNonce } from "get-nonce"
 
 import { Button } from "#web/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
+import { useChangeEffect } from "#web/hooks/use-change-effect"
 import { cn } from "#web/lib/utils"
 import { editing, reading } from "#web/workbench/editing"
 import { language, loadedLanguage } from "#web/workbench/language"
@@ -28,6 +29,7 @@ import { diffHighlight, diffLanguage } from "./highlight"
 import { HUNK_KEYS, hunkAt } from "./hunk"
 import { LazySyntax } from "./lazy-syntax"
 import { DiffMinimap, minimapFeed, type OldDoc } from "./minimap"
+import { PARKED_EDITORS } from "./parking"
 import { LINE_HEIGHT } from "./sizes"
 import { DELETED_OCCURRENCE, deletedOccurrences } from "./occurrences"
 import { EVEN_SHARE, keepSidesShare, sidesShare, WHOLE } from "./split-setting"
@@ -54,6 +56,10 @@ const highlightSlot = new Compartment()
 const hunkKeySlot = new Compartment()
 const lineActionSlot = new Compartment()
 const NO_WIDGETS: LineWidget[] = []
+
+type Views = { old: EditorView | null; new: EditorView | null }
+
+const destroyViews = ({ old, new: next }: Views) => { old?.destroy(); next?.destroy() }
 
 export type LineWidget = LineWidgetSpec & { render: () => ReactNode }
 
@@ -130,7 +136,8 @@ export default function DiffView(props: DiffViewProps) {
   const main = useRef<HTMLDivElement>(null)
   const body = useRef<HTMLDivElement>(null)
   const map = useRef<DiffMinimap | null>(null)
-  const views = useRef<{ old: EditorView | null; new: EditorView | null }>({ old: null, new: null })
+  const views = useRef<Views>({ old: null, new: null })
+  const kept = useRef<{ key: string; views: Views; reclaim: () => void } | null>(null)
   const latest = useRef(props)
   latest.current = props
   const mode = props.split ? "split" : "unified"
@@ -255,6 +262,21 @@ export default function DiffView(props: DiffViewProps) {
   }, [path])
 
   useEffect(() => {
+    const key = `${path}\n${mode}\n${editable}`
+    const held = kept.current
+    kept.current = null
+    held?.reclaim()
+    const host = newHost.current
+    const keep = (shown: Views) => () => {
+      views.current = { old: null, new: null }
+      if (host?.isConnected) kept.current = { key, views: shown, reclaim: PARKED_EDITORS.park(host, () => destroyViews(shown)) }
+      else destroyViews(shown)
+    }
+    if (held?.key === key) {
+      views.current = held.views
+      return keep(held.views)
+    }
+    if (held) destroyViews(held.views)
     const base = [
       EditorView.cspNonce.of(getNonce() ?? ""), drawSelection(), theme, painted, occurrences, findMarks, syntaxSlot.of([]), highlightSlot.of([]),
       keymap.of([
@@ -285,7 +307,7 @@ export default function DiffView(props: DiffViewProps) {
     }
     views.current = created
     revealed.current = null
-    return () => { created.old?.destroy(); created.new?.destroy(); views.current = { old: null, new: null } }
+    return keep(created)
   }, [path, mode, editable])
 
   const holder = use(PageHeld)
@@ -298,22 +320,22 @@ export default function DiffView(props: DiffViewProps) {
     return () => { created.destroy(); map.current = null }
   }, [minimapShown, path, mode, editable])
 
-  useEffect(() => {
+  useChangeEffect(() => {
     for (const view of [views.current.old, views.current.new]) view?.dispatch({ effects: [
       syntaxSlot.reconfigure(support ?? []), highlightSlot.reconfigure([syntaxHighlighting(highlighter), minimapHighlight.of(highlighter)]),
     ] })
   }, [support, highlighter, path, mode, editable])
 
-  useEffect(() => {
+  useChangeEffect(() => {
     for (const view of [views.current.old, views.current.new]) if (view) setWordWrap(view, wrap)
   }, [wrap])
 
-  useEffect(() => {
+  useChangeEffect(() => {
     const keys = hunkKeys ? keymap.of(Object.entries(HUNK_KEYS).map(([action, key]) => ({ key, run: (view: EditorView) => handlers.current.hunkKey(action as HunkAction, view) }))) : []
     for (const view of [views.current.old, views.current.new]) view?.dispatch({ effects: hunkKeySlot.reconfigure(keys) })
   }, [hunkKeys, path, mode, editable])
 
-  useEffect(() => {
+  useChangeEffect(() => {
     for (const side of ["old", "new"] as const) {
       const view = views.current[side]
       view?.dispatch({ effects: lineActionSlot.reconfigure(commentActions ? lineActions(side, line => fileLine(latest.current.excerpt, side, line), () => lineCount(side === "old" ? latest.current.old : latest.current.next), handlers.current) : []) })
@@ -321,12 +343,12 @@ export default function DiffView(props: DiffViewProps) {
     }
   }, [commentActions, path, mode, editable])
 
-  useEffect(() => {
+  useChangeEffect(() => {
     const view = views.current.old
     const text = withoutFinalBreak(old)
     if (view && view.state.sliceDoc() !== text) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } })
   }, [old, path, mode, editable])
-  useEffect(() => {
+  useChangeEffect(() => {
     const view = views.current.new
     const text = shownText(next, editable)
     if (view && view.state.sliceDoc() !== text) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } })
@@ -343,7 +365,7 @@ export default function DiffView(props: DiffViewProps) {
 
   const oldSyntax = useMemo(() => mode === "unified" && support ? new LazySyntax(support.language.parser, old) : null, [mode, support, old])
   const version = useRef(0)
-  useEffect(() => {
+  useChangeEffect(() => {
     const { old: before, new: after } = views.current
     if (!after) return
     paintedWidths.current = contentWidths(views.current)
@@ -369,7 +391,7 @@ export default function DiffView(props: DiffViewProps) {
     after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current, metrics(after, wrap), widgetLines, commentActions) })
   }, [model, expanded, mode, old, oldSyntax, highlighter, actions, path, editable, props.excerpt, widgetLines, commentActions, wrap, resized])
 
-  useEffect(() => {
+  useChangeEffect(() => {
     const deleted = mode === "unified" && find.result.matches.some(match => match.side === "old")
       ? deletedFindRows(Text.of(old.split(LINE_BREAK)), find.result.matches, find.match, props.excerpt) : new Map()
     for (const side of ["old", "new"] as const) views.current[side]?.dispatch({ effects: setFindMarks.of({
