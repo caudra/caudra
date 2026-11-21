@@ -31,14 +31,27 @@ export function pillsOn(state: Pick<AppState, "statuses" | "sessions" | "unseenS
 /** The sessions of `pills` in the checkouts of `worktree`'s repository, each
  * in the innermost one that holds its directory, the most pressing first. */
 export function branchSessions(projects: readonly Project[], worktree: Pick<Worktree, "id" | "instance">, known: Readonly<Record<string, ListedSession>>, pills: Readonly<Record<string, Attention>>): BranchSessions {
+  return sessionsIn(repositoryCheckouts(projects, worktree), worktree, known, pills)
+}
+
+/** A checkout as {@link sessionsIn} places sessions in it. */
+export type BranchCheckout = Pick<Worktree, "id" | "root" | "branch">
+
+/** The checkouts of `worktree`'s repository, or null while none lists it. */
+export function repositoryCheckouts(projects: readonly Project[], worktree: Pick<Worktree, "id" | "instance">): BranchCheckout[] | null {
   const trees = projects.find(project => project.instance === worktree.instance && project.worktrees?.some(tree => tree.id === worktree.id))?.worktrees
+  return trees?.map(({ id, root, branch }) => ({ id, root, branch })) ?? null
+}
+
+/** {@link branchSessions} over the checkouts {@link repositoryCheckouts} found. */
+export function sessionsIn(trees: readonly BranchCheckout[] | null, worktree: Pick<Worktree, "id">, known: Readonly<Record<string, ListedSession>>, pills: Readonly<Record<string, Attention>>): BranchSessions {
   if (!trees) return NO_BRANCH_SESSIONS
   const branches = new Map<string, BranchSession[]>()
   const detached: BranchSession[] = []
   for (const [id, pill] of Object.entries(pills)) {
     const session = known[id]
     if (!session) continue
-    const tree = trees.filter(tree => within(tree.root, session.cwd)).reduce<Worktree | null>((inner, tree) => inner && inner.root.length >= tree.root.length ? inner : tree, null)
+    const tree = trees.filter(tree => within(tree.root, session.cwd)).reduce<BranchCheckout | null>((inner, tree) => inner && inner.root.length >= tree.root.length ? inner : tree, null)
     if (!tree) continue
     const found = { session, pill }
     if (tree.branch !== null) branches.set(tree.branch, [...branches.get(tree.branch) ?? [], found])

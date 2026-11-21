@@ -3,6 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import type { SessionStatus } from "@/events/stream"
+import { SELF_NODE } from "@/lib/node"
 import type { Worktree } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { createAppStore, StoreContext } from "@/store"
@@ -25,8 +26,8 @@ afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
 })
 
-test("a known session that is not at work changes, and the branch sessions stay as they were", async () => {
-  const store = createAppStore({
+function storeOf() {
+  return createAppStore({
     fetch: () => new Promise<Response>(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
     openSocket: () => new Promise(() => undefined),
@@ -35,11 +36,9 @@ test("a known session that is not at work changes, and the branch sessions stay 
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  store.setState({
-    projectTree: [{ id: "repo", root: "/repo", name: "repo", worktrees: [MAIN], sessions: [] }],
-    known: { [WORKING.id]: WORKING, [RESTING.id]: RESTING },
-    statuses: { [WORKING.id]: STATUS },
-  })
+}
+
+async function probed(store: ReturnType<typeof storeOf>) {
   const found: BranchSessions[] = []
   function Probe() {
     found.push(useBranchSessions(MAIN))
@@ -48,6 +47,30 @@ test("a known session that is not at work changes, and the branch sessions stay 
   const root = createRoot(document.createElement("div"))
   mounted.push(root)
   await act(async () => root.render(<StoreContext.Provider value={store}><Probe /></StoreContext.Provider>))
+  return found
+}
+
+const repo = (updatedAt: number) => ({ id: "repo", root: "/repo", name: "repo", worktrees: [{ ...MAIN, sessions: [{ id: WORKING.id, title: "", cwd: WORKING.cwd, updated_at: updatedAt }] }], sessions: [] })
+
+test("a listing that moves no more than a session's time leaves the branch sessions as they were", async () => {
+  const store = storeOf()
+  store.setState({ projectTree: [repo(1)], known: { [WORKING.id]: WORKING }, statuses: { [WORKING.id]: STATUS } })
+  const found = await probed(store)
+  const drawn = found.length
+
+  await act(async () => store.getState().hearProjects(SELF_NODE, [repo(2)]))
+
+  expect(found.length).toBe(drawn)
+})
+
+test("a known session that is not at work changes, and the branch sessions stay as they were", async () => {
+  const store = storeOf()
+  store.setState({
+    projectTree: [{ id: "repo", root: "/repo", name: "repo", worktrees: [MAIN], sessions: [] }],
+    known: { [WORKING.id]: WORKING, [RESTING.id]: RESTING },
+    statuses: { [WORKING.id]: STATUS },
+  })
+  const found = await probed(store)
   const drawn = found.length
 
   await act(async () => store.setState(state => ({ known: { ...state.known, [RESTING.id]: { ...RESTING, name: "write the docs again" } } })))
