@@ -72,6 +72,7 @@ mod conflict;
 mod hunk;
 mod intel;
 mod overview;
+mod upload;
 
 const FILE: &str = "hello.txt";
 const CLONE: &str = "clone";

@@ -11,6 +11,7 @@ mod replace;
 mod streams;
 #[cfg(test)]
 mod tests;
+mod upload;
 
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 
 use axum::extract::DefaultBodyLimit;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use caudra_config::LinkService;
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
@@ -103,13 +104,16 @@ impl From<confined::Error> for ApiError {
         let status = match &error {
             confined::Error::Path | confined::Error::Escape => StatusCode::FORBIDDEN,
             confined::Error::Dangling => StatusCode::NOT_FOUND,
-            confined::Error::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            confined::Error::TooLarge | confined::Error::UploadTooLarge => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
             confined::Error::Binary => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             confined::Error::Save(SaveError::Stale(_)) => StatusCode::PRECONDITION_FAILED,
             confined::Error::Io(error) => match error.kind() {
                 ErrorKind::NotFound => StatusCode::NOT_FOUND,
                 ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty => StatusCode::CONFLICT,
                 ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+                ErrorKind::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
                 ErrorKind::NotADirectory | ErrorKind::IsADirectory | ErrorKind::InvalidInput => {
                     StatusCode::BAD_REQUEST
                 }
@@ -328,6 +332,8 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/create", post(files::create))
         .route("/worktrees/{id}/rename", post(files::rename))
         .route("/worktrees/{id}/delete", post(files::delete))
+        .route("/worktrees/{id}/upload", put(upload::upload))
+        .route("/worktrees/{id}/upload/check", post(upload::check))
         .route("/worktrees/{id}/replace/apply", post(replace::apply))
         .route("/worktrees/{id}/git/blob", get(git::blob))
         .route("/worktrees/{id}/git/resolve", post(conflict::resolve))
