@@ -133,7 +133,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
     select(index)
     const commit = graph.items[index]?.commit
     if (commit) { view(commit.id, intent); return }
-    const first = index === selected && detail?.kind === "ready" ? detail.detail.files[0] : undefined
+    const first = keys[index] === selectedKey && detail?.kind === "ready" ? detail.detail.files[0] : undefined
     if (commands && first) commands.openChanges(first, intent)
     else if (details.current?.isCollapsed()) details.current.expand()
   }

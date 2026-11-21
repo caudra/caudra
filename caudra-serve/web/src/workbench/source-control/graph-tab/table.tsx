@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react"
+import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react"
 import type { VirtualItem } from "@tanstack/react-virtual"
 import { cn } from "cn"
 import { GitGraphIcon } from "lucide-react"
@@ -64,7 +64,7 @@ export function CommitTable(props: CommitTableProps) {
     return () => observer.disconnect()
   }, [])
   const chosen = visibleColumns(columns)
-  const visible = fittedColumns(columns, graphWidth, tableWidth)
+  const visible = useMemo(() => fittedColumns(columns, graphWidth, tableWidth), [columns, graphWidth, tableWidth])
   const template = gridTemplate(columns, visible, graphWidth)
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.target !== event.currentTarget) return
@@ -110,8 +110,8 @@ export function CommitTable(props: CommitTableProps) {
         {shown.map(virtual => {
           const item = items[virtual.index]
           if (!item) return null
-          return <CommitTableRow key={virtual.key} index={virtual.index} item={item} graph={graphs[virtual.index]!} top={virtual.start} template={template} visible={visible} focused={focused}
-            current={selected === virtual.index} select={select} activate={activate} search={search} matched={matches.has(virtual.index)} markerLabel={markerLabel} actions={actions} states={states} rowId={rowId} />
+          return <CommitTableRow key={virtual.key} index={virtual.index} item={item} graph={graphs[virtual.index]!} top={virtual.start} template={template} visible={visible} focused={focused && selected === virtual.index}
+            current={selected === virtual.index} select={select} activate={activate} search={matches.has(virtual.index) ? search : null} markerLabel={markerLabel} actions={actions} states={states} rowId={rowId} />
         })}
       </div>
       {footer && <div role="row"><div role="gridcell">{footer}</div></div>}
@@ -140,24 +140,26 @@ function HeaderCell({ id, side, resize }: { id: ColumnId; side: "left" | "right"
   </div>
 }
 
-type RowProps = Pick<CommitTableProps, "select" | "activate" | "search" | "markerLabel" | "actions" | "states" | "rowId"> & {
+type RowProps = Pick<CommitTableProps, "select" | "activate" | "markerLabel" | "actions" | "states" | "rowId"> & {
   index: number
   item: GraphItem
   graph: RowGraph
   top: number
   template: string
   visible: ColumnId[]
+  /** Whether the row is selected in the focused table. */
   focused: boolean
   current: boolean
-  matched: boolean
+  /** The search, when the row matches it. */
+  search: Search | null
 }
 
-function CommitTableRow({ index, item, graph, top, template, visible, focused, current, select, activate, search, matched, markerLabel, actions, states, rowId }: RowProps) {
+const CommitTableRow = memo(function CommitTableRow({ index, item, graph, top, template, visible, focused, current, select, activate, search, markerLabel, actions, states, rowId }: RowProps) {
   const { commit, row } = item
   const labels = commit ? refLabels(commit.refs, states, states.requests.merged.get(commit.id)) : []
   const requests = commit ? states.requests.open.get(commit.id) : undefined
   const working = commit ? commitSessions(commit.refs, states.sessions) : []
-  const text = (value: string) => matched ? highlight(value, search).map((segment, at) => segment.match ? <mark key={at} className="rounded-xs bg-amber-300/60 text-inherit dark:bg-amber-400/40">{segment.text}</mark> : segment.text) : value
+  const text = (value: string) => search ? highlight(value, search).map((segment, at) => segment.match ? <mark key={at} className="rounded-xs bg-amber-300/60 text-inherit dark:bg-amber-400/40">{segment.text}</mark> : segment.text) : value
   const cell = (id: ColumnId) => {
     switch (id) {
       case "graph": return <div key={id} role="gridcell" className="h-full min-w-0 overflow-hidden"><Lanes {...graph} /></div>
@@ -178,4 +180,4 @@ function CommitTableRow({ index, item, graph, top, template, visible, focused, c
   </div>
   if (!commit) return line
   return <LazyContextMenu content={<ContextMenuContent className="w-52"><CommitMenuItems id={commit.id} actions={actions(commit)} /></ContextMenuContent>}>{line}</LazyContextMenu>
-}
+})

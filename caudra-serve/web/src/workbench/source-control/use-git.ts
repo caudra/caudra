@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 
 import type { workbenchClient } from "@/workbench/client"
@@ -83,7 +83,7 @@ export function useGitRunner({ worktree, workbench: { settle } }: HostedWorkbenc
       queue.release()
     }
   }, [queue, settle, setOutput])
-  return { running, output, setOutput, generation, run }
+  return useMemo(() => ({ running, output, setOutput, generation, run }), [running, output, setOutput, generation, run])
 }
 
 export type GitRunner = ReturnType<typeof useGitRunner>

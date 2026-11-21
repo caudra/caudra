@@ -32,7 +32,15 @@ export type GraphState = {
 
 const EMPTY: GraphState = { items: [], next: null, head: null, upstream: null, shallow: false, loading: true, error: null, query: "" }
 
-export const itemGraph = ({ row, commit }: GraphItem): RowGraph => rowGraph(row, commit?.parents.length ?? 0, commit?.boundary, commit?.remote_only)
+const itemGraphs = new WeakMap<GraphItem, RowGraph>()
+
+/** The lanes of `item`, the same object for as long as the item lives, so a
+ * row a further page left alone keeps its props. */
+export function itemGraph(item: GraphItem): RowGraph {
+  let graph = itemGraphs.get(item)
+  if (!graph) itemGraphs.set(item, graph = rowGraph(item.row, item.commit?.parents.length ?? 0, item.commit?.boundary, item.commit?.remote_only))
+  return graph
+}
 
 function items(page: GitGraph, client: ReturnType<typeof workbenchClient>): GraphItem[] {
   const commits = new Map(page.commits.map(commit => [commit.id, commit]))

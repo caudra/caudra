@@ -11,6 +11,7 @@ import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, GitGraph, GitStatus, GraphQuery } from "@/workbench/schema"
+import * as format from "../graph/format"
 import { GRAPH_SOURCE_KEY } from "../graph/graph-source"
 import { SHOWN_ONLY, shownNote } from "../graph/row"
 import { mountSourceControl, unmountAll } from "../testing"
@@ -163,6 +164,17 @@ test("the keyboard moves the selection, and Escape clears it", async () => {
   expect(selectedRow()).toBe("Fix login")
   await press("Escape")
   expect(selectedRow()).toBeNull()
+})
+
+test("focusing the commits renders only the selected row again", async () => {
+  await mount()
+  await press("ArrowDown")
+  const dated = spyOn(format, "relativeTime")
+
+  await act(async () => grid().focus())
+
+  expect(dated).toHaveBeenCalledTimes(1)
+  dated.mockRestore()
 })
 
 test("the details show the message, author, hash, parents and files, and a file opens its commit diff", async () => {
