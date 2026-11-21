@@ -1,6 +1,7 @@
 import { useEffect } from "react"
 import { useShallow } from "zustand/react/shallow"
 
+import { useKept } from "@/lib/use-kept"
 import type { ListedSession } from "@/sessions/api"
 import { activity, byWorkingOrder, needsUser, organize, sessionAttention, shownOrder, type Activity, type Attention, type Organized } from "@/sessions/organization"
 import { useApp, type AppState } from "@/store"
@@ -28,13 +29,13 @@ function knownRows(known: AppState["known"], outside: string[]): ListedSession[]
  * changes. */
 export function useActiveOutside(listed: ListedSession[]): ListedSession[] {
   const outside = useApp(useShallow((state) => activeOutside(state, listed)))
-  const known = useApp((state) => state.known)
+  const rows = useApp(useKept((state) => knownRows(state.known, outside)))
+  const unknown = useApp((state) => outside.filter((id) => !Object.hasOwn(state.known, id)).join())
   const learn = useApp((state) => state.learnSessions)
-  const unknown = outside.filter((id) => !Object.hasOwn(known, id)).join()
   useEffect(() => {
     if (unknown !== "") void learn(unknown.split(","))
   }, [unknown, learn, listed])
-  return knownRows(known, outside)
+  return rows
 }
 
 function arrange(listed: ListedSession[], outside: ListedSession[], pill: (id: string) => Attention | null, order: readonly string[]): Organized {
@@ -47,17 +48,12 @@ function arrange(listed: ListedSession[], outside: ListedSession[], pill: (id: s
 /** The listed sessions by section: what needs the user first, then pins
  * in their order, then the sessions that work and need nobody, the latest to
  * start first, and last the rest newest first. What needs the user and what
- * works list whatever row is picked. */
+ * works list whatever row is picked. A section that holds the same rows
+ * keeps its identity, so a change to one row draws only its section. */
 export function useOrganized(): Organized {
   const listed = useApp((state) => state.listed) ?? NOT_LISTED
   const outside = useActiveOutside(listed)
-  const pills = useApp(
-    useShallow((state) =>
-      Object.fromEntries([...listed, ...outside].map((row) => [row.id, sessionAttention(state, row.id)]))
-    )
-  )
-  const order = useApp((state) => state.workingOrder)
-  return arrange(listed, outside, (id) => pills[id] ?? null, order)
+  return useApp(useKept((state) => arrange(listed, outside, (id) => sessionAttention(state, id), state.workingOrder)))
 }
 
 /** The sessions as {@link useOrganized} has them in `state`, for what reads

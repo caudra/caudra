@@ -21,7 +21,7 @@ import {
   type SessionMatch,
   type SessionPage,
 } from "@/sessions/api"
-import { ATTENTION_LABELS } from "@/sessions/organization"
+import { ATTENTION_LABELS, type Organized } from "@/sessions/organization"
 import {
   INDEXING,
   NO_SESSIONS,
@@ -35,7 +35,7 @@ import { selectedLabel } from "#web/sessions/selection"
 import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "#web/sessions/session-actions"
 import { RENAME_KEY } from "#web/sessions/rename-form"
 import { ARCHIVE, ARCHIVE_KEY, PIN_DRAG_TYPE } from "#web/sessions/session-row"
-import { useOrganized } from "@/sessions/use-organized"
+import { NOT_LISTED, useActiveOutside, useOrganized } from "@/sessions/use-organized"
 import { IN_TERMINAL, moreSubagents, shellsLabel, STOPPING, subagentsLabel } from "#web/status/session-status"
 import type { ChatTarget } from "@/chat/reveal"
 import type { SessionStatus } from "@/events/stream"
@@ -1344,4 +1344,42 @@ test("the tab's title counts the sessions that need the user", async () => {
 
   act(() => store.setState({ statuses: {} }))
   expect(container.textContent).toBe(APP_TITLE)
+})
+
+test("a working session that changes leaves the sections it is not in as they were", async () => {
+  const rows = ["busy", "idle", "other"].map((id) => listedIn(id, APP))
+  const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { busy: statusOf("busy", "working") } })
+  const found: Organized[] = []
+  function Probe() {
+    found.push(useOrganized())
+    return null
+  }
+  mount(store, <Probe />)
+  const before = found.at(-1)!
+
+  act(() => store.setState({ listed: [{ ...rows[0]!, name: "busy again" }, rows[1]!, rows[2]!] }))
+
+  expect(found.at(-1)!.working[0]!.name).toBe("busy again")
+  expect(found.at(-1)!.recent).toBe(before.recent)
+})
+
+test("a known session outside the list that does nothing leaves the active sessions outside it as they were", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage([]))
+  await store.getState().refreshSessions()
+  const elsewhere = listedIn("elsewhere", "/work/other")
+  store.setState({ statuses: { elsewhere: statusOf("elsewhere", "working") }, known: { elsewhere } })
+  let drawn = 0
+  function Probe() {
+    drawn++
+    useActiveOutside(NOT_LISTED)
+    return null
+  }
+  mount(store, <Probe />)
+  const before = drawn
+
+  act(() => store.setState((state) => ({ known: { ...state.known, idle: listedIn("idle", "/work/other") } })))
+
+  expect(drawn).toBe(before)
 })
