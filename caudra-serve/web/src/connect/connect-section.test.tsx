@@ -3,7 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CAP_NOTICE, CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, FLOODED_LOG, FOREIGN_CERTIFICATE, HTTP3_STATES, LABEL_PENDING, LABEL_PENDING_STATUS, MAYBE_ROTATED_AWAY, MORE_FOREIGN, MOVED_REFUSAL, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_URL, TUNNEL_TRANSPORTS, connectApi, connectChangeSchema, connectStatusSchema, type ConnectStatus } from "@/connect/api"
-import { ConnectSection, CONNECT_UNAVAILABLE, connectLabel } from "#web/connect/connect-section"
+import { ConnectSection, CONNECT_UNAVAILABLE } from "#web/connect/connect-section"
 import { createAppStore, DEVICE_TOKEN, StoreContext } from "@/store"
 
 const HOST = "k7q2mz4xnv5r3tbw6hjd2cpgea.device.eu.d.example.test"
@@ -114,24 +114,6 @@ async function click(label: string, parent: ParentNode = document) {
   const button = [...parent.querySelectorAll("button")].find((button) => button.textContent === label)!
   await act(async () => button.click())
 }
-
-test.each<[Partial<ConnectStatus>, string]>([
-  [{ state: "unavailable" }, "Off"],
-  [{ state: "off" }, "Off"],
-  [{ state: "registering" }, "Registering"],
-  [{ suspended: SUSPENSION }, SUSPENDED_LABEL],
-  [{ state: "connecting" }, "Connecting"],
-  [{ state: "online" }, "Waiting for certificate"],
-  [{ state: "online", certificate_valid_until: NOW }, "Waiting for certificate"],
-  [{ state: "online", certificate_valid_until: NOW + 1 }, "Online"],
-  [{ state: "online", label_pending: true }, LABEL_PENDING_STATUS],
-  [{ state: "connecting", label_pending: true }, LABEL_PENDING_STATUS],
-  [{ state: "online", tunnel_error: REFUSED }, "Error"],
-  [{ state: "online", certificate_error: REFUSED }, "Error"],
-  [{ state: "off", tunnel_error: REFUSED }, "Off"],
-])("connect status %j reads %s", (status, label) => {
-  expect(connectLabel({ ...OFF, ...status }, NOW)).toBe(label)
-})
 
 test("an unavailable experiment explains how to enable it and offers no actions", async () => {
   const { store } = server({ ...OFF, state: "unavailable" })

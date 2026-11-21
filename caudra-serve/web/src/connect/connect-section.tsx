@@ -14,7 +14,8 @@ import {
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
-import { APPEAL, CAP_NOTICE, CONTACT_LABEL, FLOODED_LOG, FOREIGN_CERTIFICATE, KNOWN_NETWORKS, LABEL_PENDING, LABEL_PENDING_STATUS, LAST_CHECK, LOG_ENTRY_LABEL, MAYBE_ROTATED_AWAY, MORE_FOREIGN, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_LABEL, TRUST_MODEL_URL, locationChoiceSchema, transportLine, type ConnectStatus, type LocationChoice } from "@/connect/api"
+import { APPEAL, CAP_NOTICE, CONTACT_LABEL, FLOODED_LOG, FOREIGN_CERTIFICATE, KNOWN_NETWORKS, LABEL_PENDING, LAST_CHECK, LOG_ENTRY_LABEL, MAYBE_ROTATED_AWAY, MORE_FOREIGN, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_LABEL, TRUST_MODEL_URL, locationChoiceSchema, transportLine, type ConnectStatus, type LocationChoice } from "@/connect/api"
+import { connectLabel } from "@/connect/progress"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useApp } from "@/store"
 
@@ -26,17 +27,6 @@ export const MOVE_CONNECT = "Moving gives this device a new address. Nodes that 
 function needsMove(status: ConnectStatus, location?: LocationChoice): boolean {
   if (location === undefined) return status.move_required
   return Boolean((status.host || status.device_id) && (!status.device_location || (location !== "auto" && location !== status.device_location)))
-}
-
-export function connectLabel(status: ConnectStatus, now: number): string {
-  if (status.suspended) return SUSPENDED_LABEL
-  if (status.state === "unavailable") return "Off"
-  if (status.state === "off") return "Off"
-  if (status.tunnel_error || status.certificate_error) return "Error"
-  if (status.state === "registering") return "Registering"
-  if (status.label_pending) return LABEL_PENDING_STATUS
-  if (status.state !== "online") return "Connecting"
-  return status.certificate_valid_until !== null && status.certificate_valid_until > now ? "Online" : "Waiting for certificate"
 }
 
 const HTTPS = "https://"
