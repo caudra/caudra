@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 
 import type { workbenchClient } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
+import { sharedBy } from "@/lib/share"
 import type { GitGraph, GraphQuery } from "@/workbench/schema"
 import { rowGraph, type GraphRow, type RowGraph } from "./lanes"
 import { originTarget } from "./origin"
@@ -32,6 +33,9 @@ export type GraphState = {
 
 const EMPTY: GraphState = { items: [], next: null, head: null, upstream: null, shallow: false, loading: true, error: null, query: "" }
 
+/** What names an item among the rows: its commit, or which marker row it is. */
+export const itemKey = ({ commit, row }: GraphItem) => commit?.id ?? row.kind
+
 const itemGraphs = new WeakMap<GraphItem, RowGraph>()
 
 /** The lanes of `item`, the same object for as long as the item lives, so a
@@ -51,7 +55,8 @@ function items(page: GitGraph, client: ReturnType<typeof workbenchClient>): Grap
 }
 
 /** The graph of `query`, a page at a time. A change of `reload` reads it
- * again from the top, as many commits as were shown, so the scroll stays.
+ * again from the top, as many commits as were shown, so the scroll stays,
+ * and keeps each item that reads back unchanged.
  * It reads as loading until the rows answer the latest query. */
 export function useGraph(client: ReturnType<typeof workbenchClient>, query: GraphQuery, reload: string) {
   const [state, setState] = useState(EMPTY)
@@ -68,7 +73,7 @@ export function useGraph(client: ReturnType<typeof workbenchClient>, query: Grap
       if (id !== request.current) return
       const next = items(page, client)
       shown.current = page.commits.length
-      setState({ items: next, next: page.next, head: page.head, upstream: page.upstream, shallow: page.shallow, loading: false, error: null, query: key })
+      setState(previous => ({ items: sharedBy(previous.items, next, itemKey), next: page.next, head: page.head, upstream: page.upstream, shallow: page.shallow, loading: false, error: null, query: key }))
     }, error => { if (id === request.current) setState(previous => ({ ...previous, loading: false, error: errorMessage(error) })) })
   }, [client, key, reload])
   const more = useCallback(() => {

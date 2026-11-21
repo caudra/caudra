@@ -34,7 +34,7 @@ import { useBranchSessions } from "../graph/session-marks"
 import { commitSessions } from "../graph/sessions"
 import { ALL_SOURCE, useGraphSource } from "../graph/graph-source"
 import { SourceMenu, sourceLabel } from "../graph/source-menu"
-import { itemGraph, OVERSCAN, useGraph, useSeek, type GraphItem } from "../graph/use-graph"
+import { itemGraph, itemKey, OVERSCAN, useGraph, useSeek, type GraphItem } from "../graph/use-graph"
 import { readColumns, writeColumns, type ColumnSettings } from "./columns"
 import { DetailPane, useChangesetFiles } from "./detail"
 import { matchPosition, searchMatches, stepMatch, type Search } from "./search"
@@ -50,8 +50,6 @@ type GraphTabProps = { id: TabId; tab: WorktreeTab }
 export default function GraphTab({ id, tab }: GraphTabProps) {
   return <HostedTab id={id} tab={tab}>{hosted => <GraphView id={id} hosted={hosted} />}</HostedTab>
 }
-
-const itemKey = ({ commit, row }: GraphItem) => commit?.id ?? row.kind
 
 function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const { client, workbench, worktree } = hosted
