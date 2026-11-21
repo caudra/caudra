@@ -25,6 +25,7 @@ import type { HostedWorkbench } from "./editors"
 import { useFolders } from "./listings"
 import { dirty, projectTree, statusDecorations, type TreeOrder, type TreeRow } from "@/workbench/model"
 import { useAddToChat, useOpenInTab } from "./open"
+import { NO_SELECTION, pick, pickOf, type Pick, type Selection } from "./selection"
 import { useUploads } from "./uploads/flow"
 import { fromDrop } from "./uploads/items"
 import { TREE_ROW, useFileDrop } from "./uploads/use-drop"
@@ -32,11 +33,14 @@ import type { Status } from "./source-control/model"
 import { Action, Chevron, ChevronSpace, Indent, ON_HOVER, ROW, Section, StatusLetter, TREE_START, treeMove, useRowHeight } from "./source-control/parts"
 import { keyOf, worktreeRefOf } from "./use-worktree"
 import { useVirtualRows } from "./virtual-rows"
-import { copy } from "#web/lib/clipboard"
+import { copy, counted } from "#web/lib/clipboard"
 
 const MENU_NOTE = "max-w-52 text-xs font-normal text-muted-foreground"
 /** What has a menu of its own, which a press on it opens instead of the tree's. */
 const OWN_MENU = `${TREE_ROW}, [role="menu"]`
+const OUTSIDE_SESSION = "Add to chat works only for files in the session's directory."
+const UNSAVED = "Save or close unsaved tabs before renaming or deleting."
+const UNSAVED_DELETE = "Save or close unsaved tabs before deleting."
 const OVERSCAN = 8
 /** The keys that open a menu button's dropdown, as Radix's trigger takes them. */
 const OPENING_KEYS = new Set(["Enter", " ", "ArrowDown"])
@@ -78,6 +82,8 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const { virtualizer, shown: virtualItems, height } = useVirtualRows(scroll, keys, rowHeight, OVERSCAN)
   useEffect(() => virtualizer.measure(), [virtualizer, rowHeight])
   const [active, setActive] = useState<string | null>(null)
+  const [selection, setSelection] = useState<Selection>(NO_SELECTION)
+  const select = (path: string, how: Pick) => setSelection(previous => pick(previous, keys, path, how))
   const activeIndex = Math.max(0, rows.findIndex(row => row.path === active))
   const activeShown = virtualItems.some(item => item.index === activeIndex)
   const request = useApp(state => state.revealPath[keyOf(worktree)])
@@ -97,14 +103,17 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     const index = rows.findIndex(row => row.path === revealing.path)
     if (index >= 0) {
       setActive(revealing.path)
+      select(revealing.path, "only")
       virtualizer.scrollToIndex(index, { align: revealing.align })
       setRevealing(null)
     } else if (["", ...ancestors(revealing.path)].every(folder => Object.hasOwn(children, folder) && (!folder || expanded.has(folder)))) setRevealing(null)
   })
-  const focusRow = (index: number) => {
+  /** Moves the keyboard to row `index`, picking it as `how` says, or leaving the selection as it is when unset. */
+  const focusRow = (index: number, how?: Pick) => {
     const target = Math.max(0, Math.min(rows.length - 1, index))
     if (!rows[target]) return
     setActive(rows[target].path)
+    if (how) select(rows[target].path, how)
     virtualizer.scrollToIndex(target)
     requestAnimationFrame(() => scroll.current?.querySelector<HTMLButtonElement>(`[data-row="${target}"]`)?.focus())
   }
@@ -130,11 +139,19 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     await settle(moved)
     undoToast("Renamed", () => { void client.rename(to, from).then(() => settle(moved)).catch(error => toast.error(error.message)) })
   } })
-  const remove = (path: string) => setAction({ title: "Delete from disk?", description: `${path} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: async () => {
-    await client.delete(path, includeIgnored)
-    closeTabs(path)
-    await settle(new Set([path]))
+  /** Deletes `targets` deepest first, so a folder whose every entry is among them is empty by its turn. */
+  const remove = (targets: TreeRow[]) => setAction({ title: "Delete from disk?", description: `${targets.length === 1 ? targets[0]!.path : counted(targets.length, "item", "items")} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: async () => {
+    try {
+      for (const { path } of targets.toSorted((a, b) => b.depth - a.depth)) {
+        await client.delete(path, includeIgnored)
+        closeTabs(path)
+      }
+    } finally {
+      await settle(new Set(targets.map(target => target.path)))
+    }
   } })
+  /** The rows a command on `row` acts on: every picked row when `row` is one of them, else `row` alone. */
+  const targetsOf = (row: TreeRow) => selection.paths.has(row.path) ? rows.filter(listed => selection.paths.has(listed.path)) : [row]
   const download = (path: string) => client.downloadTicket(path, includeIgnored)
     .then(ticket => downloadUrl(ticket.url), (error: unknown) => { toast.error(errorMessage(error)) })
   const uploads = useUploads({
@@ -175,8 +192,22 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
         <Checkbox checked={includeIgnored} onCheckedChange={checked => setIncludeIgnored(checked === true)}>Show ignored files</Checkbox>
       </>
     }
+    const targets = targetsOf(row)
+    const drafts = targets.some(target => hasDrafts(target.path))
+    if (targets.length > 1) {
+      const mentions = sessionId && cwd && targets.every(target => target.kind !== "directory") ? targets.map(target => worktreeFileMention(cwd, worktree.root, target.path)) : undefined
+      const outside = mentions?.includes(null)
+      return <>
+        <Note>{counted(targets.length, "item", "items")} selected</Note>
+        {mentions !== undefined && <Item disabled={outside} onSelect={() => addToChat(...mentions.filter(mention => mention !== null))}>Add to chat</Item>}
+        <Item onSelect={() => copy(targets.map(target => target.path).join("\n"), "Paths")}>Copy paths</Item>
+        <Separator />
+        <Item variant="destructive" disabled={drafts} onSelect={() => remove(targets)}>Delete…</Item>
+        {outside && <Note className={MENU_NOTE}>{OUTSIDE_SESSION}</Note>}
+        {drafts && <Note className={MENU_NOTE}>{UNSAVED_DELETE}</Note>}
+      </>
+    }
     const mention = sessionId && cwd && row.kind !== "directory" ? worktreeFileMention(cwd, worktree.root, row.path) : undefined
-    const drafts = hasDrafts(row.path)
     return <>
       {creates}
       <Separator />
@@ -185,15 +216,32 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
       {row.kind !== "unknown" && <Item onSelect={() => { void download(row.path) }}>{row.kind === "directory" ? "Download as .zip" : "Download"}</Item>}
       <Separator />
       <Item disabled={drafts} onSelect={() => rename(row.path)}>Rename…</Item>
-      <Item variant="destructive" disabled={drafts} onSelect={() => remove(row.path)}>Delete…</Item>
-      {mention === null && <Note className={MENU_NOTE}>Add to chat works only for files in the session's directory.</Note>}
-      {drafts && <Note className={MENU_NOTE}>Save or close unsaved tabs before renaming or deleting.</Note>}
+      <Item variant="destructive" disabled={drafts} onSelect={() => remove([row])}>Delete…</Item>
+      {mention === null && <Note className={MENU_NOTE}>{OUTSIDE_SESSION}</Note>}
+      {drafts && <Note className={MENU_NOTE}>{UNSAVED}</Note>}
     </>
   }
   const actions = useStableHandlers<RowActions>({
-    choose: row => { setActive(row.path); if (row.kind === "directory") toggle(row); else open(row.path) },
+    choose: (row, how) => {
+      setActive(row.path)
+      select(row.path, how)
+      if (how !== "only") return
+      if (row.kind === "directory") toggle(row)
+      else open(row.path)
+    },
     keep: row => { if (row.kind !== "directory") open(row.path, true) },
     focusRow,
+    selectAll: () => setSelection(previous => ({ paths: new Set(keys), anchor: previous.anchor })),
+    narrow: row => {
+      if (selection.paths.size < 2) return false
+      select(row.path, "only")
+      return true
+    },
+    remove: row => {
+      const targets = targetsOf(row)
+      if (targets.some(target => hasDrafts(target.path))) toast.error(UNSAVED_DELETE)
+      else remove(targets)
+    },
     toggle,
     setMenu,
     menuItems,
@@ -215,12 +263,12 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
           <Button size="xs" variant="outline" onClick={() => uploads.pick("", false)}>Upload files</Button>
         </div>
       </div>}
-      <div role="tree" aria-label={section ? `${section.title} files` : "Worktree files"} tabIndex={activeShown || rows.length === 0 ? undefined : 0} onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}
-        className={HOLD_FOR_MENU} style={{ height, position: "relative" }}>
+      <div role="tree" aria-multiselectable aria-label={section ? `${section.title} files` : "Worktree files"} tabIndex={activeShown || rows.length === 0 ? undefined : 0} onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}
+        className={cn(HOLD_FOR_MENU, "select-none")} style={{ height, position: "relative" }}>
         {virtualItems.map(item => {
           const row = rows[item.index]!
           return <FileRow key={row.path} row={row} index={item.index} count={rows.length} top={item.start} height={rowHeight} status={decoration.get(row.path)}
-            tabbable={item.index === activeIndex} current={row.path === current} menuOpen={menu === row.path} actions={actions}
+            tabbable={item.index === activeIndex} current={row.path === current} selected={selection.paths.has(row.path)} menuOpen={menu === row.path} actions={actions}
             drop={dropShown(dropping.target, row.path)} />
         })}
       </div>
@@ -246,11 +294,16 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
 
 /** What a row of the tree does, which the tree hands every row. */
 type RowActions = {
-  /** A click: selects the row, and opens its file or folds its folder. */
-  choose: (row: TreeRow) => void
+  /** A click: picks the row as `how` says, and opens its file or folds its folder when it picks the row alone. */
+  choose: (row: TreeRow, how: Pick) => void
   /** A double click: keeps the row's file open. */
   keep: (row: TreeRow) => void
-  focusRow: (index: number) => void
+  focusRow: (index: number, how?: Pick) => void
+  selectAll: () => void
+  /** Picks the row alone when more rows are picked, answering whether it did. */
+  narrow: (row: TreeRow) => boolean
+  /** Asks to delete the row, or every picked row when it is one of them. */
+  remove: (row: TreeRow) => void
   toggle: (row: TreeRow) => void
   setMenu: (path: string | null) => void
   menuItems: (row: TreeRow, kind: MenuKind) => ReactNode
@@ -265,6 +318,7 @@ type FileRowProps = {
   status: Status | undefined
   tabbable: boolean
   current: boolean
+  selected: boolean
   menuOpen: boolean
   actions: RowActions
   /** Whether files held over the tree would land in this folder, or in a folder above it. */
@@ -276,22 +330,27 @@ const sameRow = (before: FileRowProps, after: FileRowProps) => (Object.keys(afte
   .every(key => key === "row" ? shared(before.row, after.row) === before.row : Object.is(before[key], after[key]))
 
 /** A file or folder of the tree. Its menus mount only once one opens, so a tree in view costs no Radix menus. */
-const FileRow = memo(function FileRow({ row, index, count, top, height, status, tabbable, current, menuOpen, actions, drop }: FileRowProps) {
-  const { choose, keep, focusRow, toggle, setMenu } = actions
+const FileRow = memo(function FileRow({ row, index, count, top, height, status, tabbable, current, selected, menuOpen, actions, drop }: FileRowProps) {
+  const { choose, keep, focusRow, selectAll, narrow, remove, toggle, setMenu } = actions
   return <LazyContextMenu content={<ContextMenuContent className="w-52"><MenuItems row={row} kind="context" actions={actions} /></ContextMenuContent>}>
     <div role="none" data-tree-row data-path={row.path} data-folder={row.kind === "directory" || undefined} data-collapsed={(row.kind === "directory" && !row.expanded) || undefined} data-drop={drop}
-      className={cn(ROW, "absolute left-0 w-full has-[[aria-current]]:bg-accent/50 data-[drop=inside]:bg-primary/5 data-[drop=target]:bg-primary/10 data-[drop=target]:ring-1 data-[drop=target]:ring-primary data-[drop=target]:ring-inset")} style={{ top, height }}>
+      className={cn(ROW, "absolute left-0 w-full", selected ? "bg-primary/10" : current && "bg-accent/50", "data-[drop=inside]:bg-primary/5 data-[drop=target]:bg-primary/10 data-[drop=target]:ring-1 data-[drop=target]:ring-primary data-[drop=target]:ring-inset")} style={{ top, height }}>
       <Indent depth={row.depth} start={TREE_START} />
       <button role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
-        tabIndex={tabbable ? 0 : -1} aria-current={current ? "true" : undefined}
+        tabIndex={tabbable ? 0 : -1} aria-current={current ? "true" : undefined} aria-selected={selected}
         className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px] focus-visible:outline-1 focus-visible:-outline-offset-1 focus-visible:outline-ring" title={row.path}
-        onClick={() => choose(row)}
-        onDoubleClick={() => keep(row)}
+        onClick={event => choose(row, pickOf(event))}
+        onDoubleClick={event => { if (pickOf(event) === "only") keep(row) }}
         onKeyDown={event => {
           const move = treeMove(event.key, index, count)
-          if (move !== null) { event.preventDefault(); focusRow(move) }
-          else if (event.key === "ArrowRight" && row.kind === "directory") { event.preventDefault(); if (row.expanded) focusRow(index + 1); else toggle(row) }
+          const how = pickOf(event)
+          if (move !== null) { event.preventDefault(); focusRow(move, how === "toggle" ? undefined : how) }
+          else if (event.key === "ArrowRight" && row.kind === "directory") { event.preventDefault(); if (row.expanded) focusRow(index + 1, "only"); else toggle(row) }
           else if (event.key === "ArrowLeft" && row.expanded) { event.preventDefault(); toggle(row) }
+          else if (how === "toggle" && event.key === " ") { event.preventDefault(); choose(row, how) }
+          else if (how === "toggle" && event.key.toLowerCase() === "a") { event.preventDefault(); selectAll() }
+          else if (event.key === "Escape" && narrow(row)) event.preventDefault()
+          else if (event.key === "Delete" || (event.metaKey && event.key === "Backspace")) { event.preventDefault(); remove(row) }
           else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); setMenu(row.path) }
         }} data-row={index}>
         {row.kind === "directory" ? <Chevron open={row.expanded} /> : <ChevronSpace />}
