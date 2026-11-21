@@ -5,7 +5,7 @@ import { ArrowDownIcon, ArrowUpIcon, GitGraphIcon, ListFilterIcon, LocateFixedIc
 import { CommitCardLine } from "#web/board/named-cards"
 import { Button } from "#web/components/ui/button"
 import { DropdownMenuItem } from "#web/components/ui/dropdown-menu"
-import { useHoverCards } from "#web/hooks/use-hover-cards"
+import { useHoverCards, useShownCard } from "#web/hooks/use-hover-cards"
 import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
 import { errorMessage } from "@/lib/error-message"
@@ -68,6 +68,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
   const [tree, setTree] = useFileView(GRAPH_VIEW)
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
   const { cards, list } = useHoverCards()
+  const card = useShownCard(cards)
   const requested = useRef(new Set<string>())
   const scroll = useRef<HTMLDivElement>(null)
   const actions = remoteActions(client, git.run, syncState(refs))
@@ -172,7 +173,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
           return <div key={line.key} className="absolute left-0 w-full" style={{ top: virtual.start, height: ROW_HEIGHT }}>
             {line.kind === "commit" ? <CommitRow item={line.item} graph={line.graph} label={markerLabel(line.item)}
               expanded={line.changeset ? expanded.has(line.changeset.key) : undefined} current={line.item.commit?.id === current} toggle={line.changeset ? () => toggleChangeset(line.changeset!) : undefined}
-              card={!!line.item.commit && cards.card === line.item.commit.id} setCard={line.item.commit ? cards.cardFor(line.item.commit.id) : undefined}
+              card={!!line.item.commit && card === line.item.commit.id} setCard={line.item.commit ? cards.cardFor(line.item.commit.id) : undefined}
               detail={line.changeset ? detailOf(details[line.changeset.key]) : undefined} loadDetail={() => { if (line.changeset) loadDetail(line.changeset) }}
               actions={line.item.commit ? lineActions(line.item.commit) : undefined} states={states}
               cards={line.item.commit && <CommitCardLine client={client} tree={worktree} commit={line.item.commit.id} />} />
