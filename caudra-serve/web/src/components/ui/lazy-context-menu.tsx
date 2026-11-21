@@ -2,10 +2,8 @@ import { useEffect, useRef, useState, type MouseEvent, type PointerEvent, type R
 import { flushSync } from "react-dom"
 import { Slot } from "radix-ui"
 
+import { LONG_PRESS_MS } from "#web/lib/long-press"
 import { ContextMenu, ContextMenuTrigger } from "./context-menu"
-
-/** How long a touch or pen rests on the trigger before the menu opens, as Radix's own trigger waits. */
-export const LONG_PRESS_MS = 700
 
 type Point = Pick<MouseEvent, "clientX" | "clientY" | "screenX" | "screenY">
 

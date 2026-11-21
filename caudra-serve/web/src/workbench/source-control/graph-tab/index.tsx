@@ -27,18 +27,19 @@ import { remoteActions, useGitRunner, useRefs } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetOf, commitActions, fileCommands } from "../graph/actions"
 import { refStates } from "../graph/format"
+import { ROW_HEIGHT } from "../graph/lanes"
 import { ShallowNotice } from "../graph/row"
 import { useGraphRequests } from "../graph/requests"
 import { useBranchSessions } from "../graph/session-marks"
 import { commitSessions } from "../graph/sessions"
 import { ALL_SOURCE, useGraphSource } from "../graph/graph-source"
 import { SourceMenu, sourceLabel } from "../graph/source-menu"
-import { itemGraph, useGraph, useSeek, type GraphItem } from "../graph/use-graph"
+import { itemGraph, OVERSCAN, useGraph, useSeek, type GraphItem } from "../graph/use-graph"
 import { readColumns, writeColumns, type ColumnSettings } from "./columns"
 import { DetailPane, useChangesetFiles } from "./detail"
 import { matchPosition, searchMatches, stepMatch, type Search } from "./search"
 import { CommitTable } from "./table"
-import { useCommitRows } from "./virtual-rows"
+import { useVirtualRows } from "../../virtual-rows"
 
 /** The storage id of the split between the commits and the details, which every graph tab shares. */
 export const GRAPH_SPLIT = "caudra-graph-tab-split"
@@ -101,7 +102,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const busy = !!git.running
   const fetched = useFetched(refs?.fetched_at ?? null)
 
-  const { virtualizer, shown, height } = useCommitRows(scroll, keys)
+  const { virtualizer, shown, height } = useVirtualRows(scroll, keys, ROW_HEIGHT, OVERSCAN)
   const last = shown.at(-1)?.index ?? -1
   const { more } = graph
   useEffect(() => { if (last >= 0 && last >= graph.items.length - shown.length * 2) more() }, [last, graph.items.length, shown.length, more])

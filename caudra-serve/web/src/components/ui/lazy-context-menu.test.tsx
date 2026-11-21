@@ -3,7 +3,8 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { ContextMenuContent, ContextMenuItem } from "./context-menu"
-import { LazyContextMenu, LONG_PRESS_MS } from "./lazy-context-menu"
+import { LONG_PRESS_MS } from "#web/lib/long-press"
+import { LazyContextMenu } from "./lazy-context-menu"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
