@@ -13,9 +13,15 @@ use serde::Serialize;
 use super::read::{self, SaveError};
 
 pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_UPLOAD_BYTES: u64 = 1 << 30;
 pub const MAX_TREE_ENTRIES: usize = 10_000;
 const INVALID_PATH: &str = "Use a relative path without dot components or .git entries";
 const TOO_LARGE: &str = "File exceeds the 8 MiB limit";
+const UPLOAD_TOO_LARGE: &str = "File exceeds the 1 GiB upload limit";
+const NOT_A_FILE: &str =
+    "A folder or special file is already there, and only files can be replaced";
+const PARENT_IS_FILE: &str = "A file is already there where the path needs a folder";
+const TEMPORARY_PREFIX: &str = ".caudra-tmp-";
 const BINARY: &str = "Binary files cannot be edited as text";
 const GIT_DIR: &str = ".git";
 
@@ -31,6 +37,8 @@ pub enum Error {
     Dangling,
     #[error("{TOO_LARGE}")]
     TooLarge,
+    #[error("{UPLOAD_TOO_LARGE}")]
+    UploadTooLarge,
     #[error("{0}")]
     Io(#[from] io::Error),
     #[error("{0}")]
@@ -63,6 +71,16 @@ pub enum WalkedKind {
     Directory,
     File,
     Symlink,
+}
+
+/// What an upload to a path would meet there.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Target {
+    Free,
+    /// A file, which the upload can replace.
+    Exists,
+    /// Something the upload can never write over, and why.
+    Blocked(String),
 }
 
 #[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -101,6 +119,9 @@ impl Root {
             let Some(name) = entry.path().file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
+            if name.starts_with(TEMPORARY_PREFIX) {
+                continue;
+            }
             let child = if relative.is_empty() {
                 name.to_owned()
             } else {
@@ -154,7 +175,13 @@ impl Root {
         }
         let base = relative.to_owned();
         let entries = shown(&start, include_ignored)
-            .filter_entry(|entry| !entry.file_name().eq_ignore_ascii_case(GIT_DIR))
+            .filter_entry(|entry| {
+                let name = entry.file_name();
+                !name.eq_ignore_ascii_case(GIT_DIR)
+                    && !name
+                        .to_str()
+                        .is_some_and(|name| name.starts_with(TEMPORARY_PREFIX))
+            })
             .build()
             .filter_map(move |entry| {
                 let entry = match entry {
@@ -339,6 +366,93 @@ impl Root {
         Ok(())
     }
 
+    /// Writes what `reader` holds to `relative`, creating the folders above it,
+    /// and answers how many bytes it wrote. The file appears whole or not at
+    /// all. With `replace` it may take the place of a file, never of anything
+    /// else. A reader past [`MAX_UPLOAD_BYTES`] leaves nothing behind.
+    pub fn upload(&self, relative: &str, reader: impl Read, replace: bool) -> Result<u64, Error> {
+        self.upload_within(relative, reader, replace, MAX_UPLOAD_BYTES)
+    }
+
+    fn upload_within(
+        &self,
+        relative: &str,
+        mut reader: impl Read,
+        replace: bool,
+        limit: u64,
+    ) -> Result<u64, Error> {
+        if relative.is_empty() {
+            return Err(Error::Path);
+        }
+        self.create_parents(relative)?;
+        let path = self.entry_path(relative, true)?;
+        if replace && fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, NOT_A_FILE).into());
+        }
+        let mut written = 0;
+        let copy = |file: &mut File| {
+            written = io::copy(&mut reader.by_ref().take(limit + 1), file)?;
+            if written > limit {
+                return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+            }
+            Ok(())
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let installed = unix::upload(&path, copy, replace);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let installed = (|| {
+            let mut copy = copy;
+            let mut temporary = tempfile::Builder::new()
+                .prefix(TEMPORARY_PREFIX)
+                .tempfile_in(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+            copy(temporary.as_file_mut())?;
+            temporary.as_file().sync_all()?;
+            let persisted = if replace {
+                temporary.persist(&path)
+            } else {
+                temporary.persist_noclobber(&path)
+            };
+            persisted.map(drop).map_err(|error| error.error)
+        })();
+        installed.map_err(|error| match error.kind() {
+            io::ErrorKind::FileTooLarge => Error::UploadTooLarge,
+            _ => error.into(),
+        })?;
+        Ok(written)
+    }
+
+    /// What [`Root::upload`] would meet at `relative`, without writing.
+    pub fn upload_target(&self, relative: &str) -> Target {
+        if relative.is_empty() {
+            return Target::Blocked(INVALID_PATH.to_owned());
+        }
+        let path = match self.entry_path(relative, true) {
+            Ok(path) => path,
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotADirectory => {
+                return Target::Blocked(PARENT_IS_FILE.to_owned());
+            }
+            Err(error) => return Target::Blocked(error.to_string()),
+        };
+        for ancestor in path.ancestors().skip(1) {
+            match fs::metadata(ancestor) {
+                Ok(metadata) if metadata.is_dir() => break,
+                Ok(_) => return Target::Blocked(PARENT_IS_FILE.to_owned()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => return Target::Blocked(error.to_string()),
+            }
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() => Target::Exists,
+            Ok(_) => Target::Blocked(NOT_A_FILE.to_owned()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Target::Free,
+            Err(error) => Target::Blocked(error.to_string()),
+        }
+    }
+
     pub fn rename(&self, from: &str, to: &str) -> Result<(), Error> {
         let from = self.entry_path(from, true)?;
         let to = self.entry_path(to, true)?;
@@ -508,7 +622,7 @@ mod unix {
         .union(OFlags::NOFOLLOW)
         .union(OFlags::NONBLOCK)
         .union(OFlags::CLOEXEC);
-    const TEMPORARY_PREFIX: &str = ".caudra-tmp-";
+    use super::TEMPORARY_PREFIX;
 
     fn parent(path: &Path) -> io::Result<File> {
         let mut directory = File::from(open("/", DIRECTORY, Mode::empty())?);
@@ -590,21 +704,36 @@ mod unix {
     }
 
     pub(super) fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
-        write_through_temporary(path, contents, |parent, temporary, name| {
-            renameat(parent, temporary, parent, name)
-        })
+        write_through_temporary(
+            path,
+            |file| file.write_all(contents),
+            |parent, temporary, name| renameat(parent, temporary, parent, name),
+        )
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn create_file(path: &Path, contents: &[u8]) -> io::Result<()> {
-        write_through_temporary(path, contents, |parent, temporary, name| {
-            renameat_with(parent, temporary, parent, name, RenameFlags::NOREPLACE)
+        upload(path, |file| file.write_all(contents), false)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn upload(
+        path: &Path,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+        replace: bool,
+    ) -> io::Result<()> {
+        write_through_temporary(path, write, |parent, temporary, name| {
+            if replace {
+                renameat(parent, temporary, parent, name)
+            } else {
+                renameat_with(parent, temporary, parent, name, RenameFlags::NOREPLACE)
+            }
         })
     }
 
     fn write_through_temporary(
         path: &Path,
-        contents: &[u8],
+        write: impl FnOnce(&mut File) -> io::Result<()>,
         install: impl FnOnce(&File, &str, &OsStr) -> Result<(), Errno>,
     ) -> io::Result<()> {
         let parent = parent(path)?;
@@ -620,7 +749,7 @@ mod unix {
             if let Ok(original) = read(path) {
                 file.set_permissions(original.metadata()?.permissions())?;
             }
-            file.write_all(contents)?;
+            write(&mut file)?;
             file.sync_all()?;
             install(&parent, &temporary, name)?;
             parent.sync_all()
@@ -647,15 +776,18 @@ mod unix {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::io::ErrorKind;
+    use std::io::{self, ErrorKind, Read};
     #[cfg(unix)]
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
 
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{Error, MAX_FILE_BYTES, Root, WalkedKind};
+    use super::{
+        Error, MAX_FILE_BYTES, NOT_A_FILE, PARENT_IS_FILE, Root, TEMPORARY_PREFIX, Target,
+        WalkedKind,
+    };
 
     const FILE: &str = "new.txt";
     const NESTED: &str = "a/b/new.txt";
@@ -666,6 +798,28 @@ mod tests {
     const IGNORED: &str = "build.log";
     const HIDDEN: &str = ".hidden";
     const GIT_CONFIG: &str = ".git/config";
+    const UPLOAD_LIMIT: u64 = 16;
+    const ORIGINAL_FILE: &str = "original.txt";
+    const EXECUTABLE: u32 = 0o755;
+    const BROKEN_PIPE: &str = "the browser went away";
+
+    /// A reader that hands out `CONTENTS` once, then fails.
+    struct Failing(bool);
+
+    impl Read for Failing {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.0 {
+                return Err(io::Error::new(ErrorKind::BrokenPipe, BROKEN_PIPE));
+            }
+            self.0 = true;
+            buffer[..CONTENTS.len()].copy_from_slice(CONTENTS.as_bytes());
+            Ok(CONTENTS.len())
+        }
+    }
+
+    fn upload(root: &Root, relative: &str, contents: &str, replace: bool) -> Result<u64, Error> {
+        root.upload_within(relative, contents.as_bytes(), replace, UPLOAD_LIMIT)
+    }
 
     fn names(directory: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(directory)
@@ -798,5 +952,114 @@ mod tests {
         assert!(
             matches!(root.walk(NESTED, false), Err(Error::Io(error)) if error.kind() == ErrorKind::NotADirectory)
         );
+    }
+
+    #[test_case(FILE; "top_level")]
+    #[test_case(NESTED; "missing_parents")]
+    fn upload_writes_the_file_whole(relative: &str) {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        assert_eq!(
+            upload(&root, relative, CONTENTS, false).unwrap(),
+            CONTENTS.len() as u64
+        );
+        let path = directory.path().join(relative);
+        assert_eq!(fs::read_to_string(&path).unwrap(), CONTENTS);
+        assert_eq!(names(path.parent().unwrap()), [FILE]);
+    }
+
+    #[test_case(false => matches Err(Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists; "kept")]
+    #[test_case(true => matches Ok(_); "replaced")]
+    fn upload_replaces_a_file_only_when_asked(replace: bool) -> Result<u64, Error> {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        let path = directory.path().join(FILE);
+        fs::write(&path, ORIGINAL).unwrap();
+        let result = upload(&root, FILE, CONTENTS, replace);
+        let expected = if replace { CONTENTS } else { ORIGINAL };
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(names(directory.path()), [FILE]);
+        result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_keeps_the_mode_of_the_file_it_replaces() {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        let path = directory.path().join(FILE);
+        fs::write(&path, ORIGINAL).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(EXECUTABLE)).unwrap();
+        upload(&root, FILE, CONTENTS, true).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            EXECUTABLE
+        );
+    }
+
+    #[test_case(false; "kept")]
+    #[test_case(true; "replacing")]
+    fn upload_never_writes_over_a_folder(replace: bool) {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        fs::create_dir(directory.path().join(FILE)).unwrap();
+        let error = upload(&root, FILE, CONTENTS, replace).unwrap_err();
+        assert!(
+            matches!(&error, Error::Io(error) if error.kind() == ErrorKind::AlreadyExists),
+            "{error:?}"
+        );
+        assert!(directory.path().join(FILE).is_dir());
+        assert_eq!(names(directory.path()), [FILE]);
+    }
+
+    #[test]
+    fn upload_past_the_limit_leaves_nothing() {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        let contents = "x".repeat(UPLOAD_LIMIT as usize + 1);
+        assert!(matches!(
+            upload(&root, FILE, &contents, false),
+            Err(Error::UploadTooLarge)
+        ));
+        assert!(names(directory.path()).is_empty());
+    }
+
+    #[test]
+    fn upload_from_a_failing_reader_leaves_nothing() {
+        let directory = TempDir::new().unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        let error = root.upload(FILE, Failing(false), false).unwrap_err();
+        assert_eq!(error.to_string(), BROKEN_PIPE);
+        assert!(names(directory.path()).is_empty());
+    }
+
+    #[test_case(FILE => Target::Free; "free")]
+    #[test_case(NESTED => Target::Free; "free_below_missing_folders")]
+    #[test_case(ORIGINAL_FILE => Target::Exists; "existing_file")]
+    #[test_case("a" => Target::Blocked(NOT_A_FILE.to_owned()); "folder")]
+    #[test_case("original.txt/new.txt" => Target::Blocked(PARENT_IS_FILE.to_owned()); "below_a_file")]
+    #[test_case("original.txt/deeper/new.txt" => Target::Blocked(PARENT_IS_FILE.to_owned()); "far_below_a_file")]
+    #[test_case("../new.txt" => matches Target::Blocked(_); "parent")]
+    #[test_case("" => matches Target::Blocked(_); "empty")]
+    fn upload_target_says_what_an_upload_would_meet(relative: &str) -> Target {
+        let directory = TempDir::new().unwrap();
+        fs::create_dir(directory.path().join("a")).unwrap();
+        fs::write(directory.path().join(ORIGINAL_FILE), ORIGINAL).unwrap();
+        Root::new(directory.path()).unwrap().upload_target(relative)
+    }
+
+    #[test]
+    fn tree_hides_files_an_upload_is_writing() {
+        let directory = TempDir::new().unwrap();
+        fs::write(
+            directory.path().join(format!("{TEMPORARY_PREFIX}upload")),
+            CONTENTS,
+        )
+        .unwrap();
+        fs::write(directory.path().join(FILE), CONTENTS).unwrap();
+        let root = Root::new(directory.path()).unwrap();
+        let (entries, _) = root.tree("", true).unwrap();
+        let listed: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(listed, [FILE]);
     }
 }

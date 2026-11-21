@@ -2,9 +2,9 @@ import { z } from "zod"
 import {
   caudraMountsSchema, commandSchema, commitDetailSchema, conflictSchema, diffSchema, diffStructureSchema, errorSchema, eventSchema, graphSchema, hashSchema,
   originsSchema, quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, ticketSchema,
-  treeSchema, undoCommitSchema,
+  treeSchema, undoCommitSchema, uploadCheckSchema,
   type CommitOrigins, type CommitRequest, type DiffQuery, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
-  type FileDiff, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type TagRequest, type WorkbenchEvent,
+  type FileDiff, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type TagRequest, type UploadCheck, type WorkbenchEvent,
 } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { downloadTicketSchema } from "@/media/schema"
@@ -13,6 +13,8 @@ import { INVALID_MESSAGE_CLOSE, openSocket, type Socket } from "@/transport/sock
 
 const PROTOCOL = "caudra.workbench"
 const BAD_FRAME = "The server sent an invalid workbench event"
+/** How many paths the server checks for an upload in one request. */
+const UPLOAD_CHECK_LIMIT = 10_000
 
 export class WorkbenchError extends Error {
   readonly status: number
@@ -55,10 +57,14 @@ export function workbenchClient(id: string, options: Options) {
     const encoded = parameters.toString()
     return instancePath(`${prefix}${suffix}${encoded ? `?${encoded}` : ""}`, options.instance)
   }
+  const authorization = () => {
+    const token = options.token()
+    return token ? `Bearer ${token}` : null
+  }
   const request = async (url: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers)
-    const token = options.token()
-    if (token) headers.set("Authorization", `Bearer ${token}`)
+    const bearer = authorization()
+    if (bearer) headers.set("Authorization", bearer)
     const response = await fetch(url, { ...init, headers })
     if (!response.ok && response.status !== 304) {
       const body = await response.text()
@@ -164,6 +170,20 @@ export function workbenchClient(id: string, options: Options) {
       return downloadTicketSchema.parse(await (await post("download-ticket", { path, include_ignored })).json())
     },
     async delete(path: string, include_ignored = false) { await post("delete", { path, include_ignored }) },
+    /** Where a `PUT` of a file's bytes uploads it to `path`, replacing a file there only with `replace`. */
+    uploadUrl: (filePath: string, replace: boolean) => path("upload", { path: filePath, replace }),
+    /** Which of `paths` hold a file an upload would replace, and which an upload can never write. */
+    async uploadCheck(paths: string[]): Promise<UploadCheck> {
+      const checked: UploadCheck = { existing: [], blocked: [] }
+      for (let start = 0; start < paths.length; start += UPLOAD_CHECK_LIMIT) {
+        const reply = uploadCheckSchema.parse(await (await post("upload/check", { paths: paths.slice(start, start + UPLOAD_CHECK_LIMIT) })).json())
+        checked.existing.push(...reply.existing)
+        checked.blocked.push(...reply.blocked)
+      }
+      return checked
+    },
+    /** The `Authorization` value this device sends, for a request made outside `send`. */
+    authorization,
     async stage(paths: string[]) { await post("git/stage", { paths }) },
     async unstage(paths: string[]) { await post("git/unstage", { paths }) },
     async discard(paths: string[]) { await post("git/discard", { paths }) },

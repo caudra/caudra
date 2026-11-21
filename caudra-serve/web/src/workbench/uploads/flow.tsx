@@ -1,0 +1,91 @@
+import { useRef, useState } from "react"
+import { toast } from "sonner"
+
+import { AlertDialog, AlertDialogBody, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "#web/components/ui/alert-dialog"
+import { Button } from "#web/components/ui/button"
+import { counted } from "#web/lib/clipboard"
+import { errorMessage } from "@/lib/error-message"
+import type { UploadCheck } from "@/workbench/schema"
+import { entriesOf } from "./batch"
+import { fromFiles, type UploadSet } from "./items"
+import { uploadWithProgress } from "./progress"
+import type { UploadClient } from "./store"
+
+/** How many clashing paths the conflict dialog lists before it counts the rest. */
+export const LISTED_CONFLICTS = 50
+
+type FlowOptions = {
+  client: UploadClient & { uploadCheck: (paths: string[]) => Promise<UploadCheck> }
+  /** What the progress card calls the worktree's root. */
+  place: string
+  settle: (paths: ReadonlySet<string>) => Promise<unknown>
+  /** Selects `path` in the Files tree. */
+  reveal: (path: string) => void
+}
+
+type Conflict = { where: string; existing: string[]; go: (replace: boolean) => void }
+
+/** Uploads into a worktree: `upload` checks what is in the way, asks once whether to replace
+ * the files already there, then starts the batch, and `pick` lets the user choose files or a
+ * folder first. `parts` holds the pickers and the dialog, which the caller renders. */
+export function useUploads({ client, place, settle, reveal }: FlowOptions) {
+  const [conflict, setConflict] = useState<Conflict | null>(null)
+  const target = useRef("")
+  const filesInput = useRef<HTMLInputElement>(null)
+  const folderInput = useRef<HTMLInputElement>(null)
+
+  const upload = async (folder: string, set: UploadSet) => {
+    if (set.files.length + set.folders.length === 0) return
+    let check: UploadCheck
+    try { check = await client.uploadCheck(set.files.map(file => file.path)) }
+    catch (error) { toast.error(errorMessage(error)); return }
+    const shown = set.files[0]?.path ?? set.folders[0]!
+    const go = (replace: boolean) => uploadWithProgress({
+      client, target: folder, place, entries: entriesOf(set, check, replace), files: set.files, settle, reveal: () => reveal(shown),
+    })
+    if (check.existing.length === 0) go(false)
+    else setConflict({ where: folder || place, existing: check.existing, go })
+  }
+
+  const pick = (folder: string, whole: boolean) => {
+    target.current = folder
+    ;(whole ? folderInput : filesInput).current?.click()
+  }
+
+  const picked = (input: HTMLInputElement) => {
+    const files = [...input.files ?? []]
+    input.value = ""
+    void upload(target.current, fromFiles(target.current, files))
+  }
+
+  const parts = <>
+    <input ref={filesInput} type="file" multiple hidden aria-label="Files to upload" onChange={event => picked(event.currentTarget)} />
+    <input ref={input => { folderInput.current = input; input?.setAttribute("webkitdirectory", "") }} type="file" hidden aria-label="Folder to upload" onChange={event => picked(event.currentTarget)} />
+    {conflict && <ConflictDialog conflict={conflict} close={() => setConflict(null)} />}
+  </>
+  return { upload, pick, parts }
+}
+
+function ConflictDialog({ conflict: { where, existing, go }, close }: { conflict: Conflict; close: () => void }) {
+  const choose = (replace: boolean) => { close(); go(replace) }
+  const more = existing.length - LISTED_CONFLICTS
+  return <AlertDialog open onOpenChange={open => { if (!open) close() }}>
+    <AlertDialogContent className="workbench sm:max-w-md">
+      <AlertDialogHeader>
+        <AlertDialogTitle>{existing.length === 1 ? "A file" : counted(existing.length, "file", "files")} already {existing.length === 1 ? "exists" : "exist"} in {where}</AlertDialogTitle>
+        <AlertDialogDescription>Replace {existing.length === 1 ? "it" : "them"} with the uploaded {existing.length === 1 ? "file" : "files"}, or upload only the others.</AlertDialogDescription>
+      </AlertDialogHeader>
+      <AlertDialogBody>
+        <ul aria-label="Files already there" className="max-h-48 space-y-0.5 overflow-auto rounded-md border bg-muted/30 p-2 font-mono text-xs">
+          {existing.slice(0, LISTED_CONFLICTS).map(path => <li key={path} className="truncate" title={path}>{path}</li>)}
+          {more > 0 && <li className="font-sans text-muted-foreground">and {counted(more, "more", "more")}</li>}
+        </ul>
+      </AlertDialogBody>
+      <AlertDialogFooter>
+        <AlertDialogCancel>Cancel</AlertDialogCancel>
+        <Button variant="outline" onClick={() => choose(false)}>Skip existing</Button>
+        <Button variant="destructive" onClick={() => choose(true)}>Replace</Button>
+      </AlertDialogFooter>
+    </AlertDialogContent>
+  </AlertDialog>
+}

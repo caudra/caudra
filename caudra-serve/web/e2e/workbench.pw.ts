@@ -340,7 +340,7 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   await tree.getByRole("treeitem", { name: "image.bin", exact: true }).click()
   await expect(page.getByRole("heading", { name: "Binary or non-UTF-8 file", exact: true })).toBeVisible()
   await showFiles()
-  await page.getByRole("button", { name: "New file or folder", exact: true }).click()
+  await page.getByRole("button", { name: "New or upload", exact: true }).click()
   await page.getByRole("menuitem", { name: "New file…", exact: true }).click()
   await page.getByRole("textbox", { name: "Path relative to worktree", exact: true }).fill("notes.txt")
   await page.getByRole("button", { name: "Create", exact: true }).click()

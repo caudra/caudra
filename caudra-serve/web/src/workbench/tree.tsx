@@ -7,8 +7,9 @@ import { worktreeKey } from "@/center/model"
 import type { MenuKind } from "#web/center/tab-menu"
 import { worktreeFileMention } from "@/composer/draft"
 import { FileTypeIcon } from "#web/components/file-icon"
-import { ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator } from "#web/components/ui/context-menu"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { Button } from "#web/components/ui/button"
+import { ContextMenuCheckboxItem, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator } from "#web/components/ui/context-menu"
+import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
 import { useStableHandlers } from "#web/hooks/use-stable-handlers"
 import { errorMessage } from "@/lib/error-message"
@@ -23,6 +24,9 @@ import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
 import { dirty, projectTree, statusDecorations, type TreeOrder, type TreeRow } from "@/workbench/model"
 import { useAddToChat, useOpenInTab } from "./open"
+import { useUploads } from "./uploads/flow"
+import { fromDrop } from "./uploads/items"
+import { TREE_ROW, useFileDrop } from "./uploads/use-drop"
 import type { Status } from "./source-control/model"
 import { Action, Chevron, ChevronSpace, Indent, ON_HOVER, ROW, Section, StatusLetter, TREE_START, treeMove, useRowHeight } from "./source-control/parts"
 import { keyOf, worktreeRefOf } from "./use-worktree"
@@ -30,6 +34,8 @@ import { useVirtualRows } from "./virtual-rows"
 import { copy } from "#web/lib/clipboard"
 
 const MENU_NOTE = "max-w-52 text-xs font-normal text-muted-foreground"
+/** What has a menu of its own, which a press on it opens instead of the tree's. */
+const OWN_MENU = `${TREE_ROW}, [role="menu"]`
 const OVERSCAN = 8
 /** The keys that open a menu button's dropdown, as Radix's trigger takes them. */
 const OPENING_KEYS = new Set(["Enter", " ", "ArrowDown"])
@@ -129,6 +135,14 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   } })
   const download = (path: string) => client.downloadTicket(path, includeIgnored)
     .then(ticket => downloadUrl(ticket.url), (error: unknown) => { toast.error(errorMessage(error)) })
+  const uploads = useUploads({
+    client, settle, place: worktree.root.split("/").at(-1) || worktree.root,
+    reveal: path => openInTab.revealFolder(worktreeRefOf(worktree), path),
+  })
+  const dropping = useFileDrop(
+    (folder, transfer) => { void fromDrop(folder, transfer).then(set => uploads.upload(folder, set)) },
+    path => { const row = rows.find(row => row.path === path); if (row && !row.expanded) toggle(row) },
+  )
   /** The commands for `row`, or for the tree's root when null, as a right-click menu or as the dropdown of a button. */
   const menuItems = (row: TreeRow | null, kind: MenuKind) => {
     const context = kind === "context"
@@ -136,11 +150,29 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     const Separator = context ? ContextMenuSeparator : DropdownMenuSeparator
     const Note = context ? ContextMenuLabel : DropdownMenuLabel
     const parent = row === null ? "" : row.kind === "directory" ? `${row.path}/` : row.path.slice(0, row.path.lastIndexOf("/") + 1)
+    const folder = row === null ? "" : row.kind === "directory" ? row.path : null
     const creates = <>
       <Item onSelect={() => create(parent, false)}>New file…</Item>
       <Item onSelect={() => create(parent, true)}>New folder…</Item>
+      {folder !== null && <>
+        <Separator />
+        <Item onSelect={() => uploads.pick(folder, false)}>Upload files…</Item>
+        <Item onSelect={() => uploads.pick(folder, true)}>Upload folder…</Item>
+      </>}
     </>
-    if (row === null) return creates
+    if (row === null) {
+      const Checkbox = context ? ContextMenuCheckboxItem : DropdownMenuCheckboxItem
+      return <>
+        {creates}
+        <Separator />
+        <Item onSelect={() => { void download("") }}>Download as .zip</Item>
+        <Item onSelect={() => copy(worktree.root, "Path")}>Copy full path</Item>
+        <Separator />
+        <Item onSelect={() => { void refresh() }}>Refresh</Item>
+        <Item disabled={expanded.size === 0} onSelect={() => setExpanded(new Set())}>Collapse all folders</Item>
+        <Checkbox checked={includeIgnored} onCheckedChange={checked => setIncludeIgnored(checked === true)}>Show ignored files</Checkbox>
+      </>
+    }
     const mention = sessionId && cwd && row.kind !== "directory" ? worktreeFileMention(cwd, worktree.root, row.path) : undefined
     const drafts = hasDrafts(row.path)
     return <>
@@ -165,25 +197,36 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     menuItems,
   })
   const newEntry = <DropdownMenu>
-    <DropdownMenuTrigger asChild><Action label="New file or folder"><PlusIcon /></Action></DropdownMenuTrigger>
+    <DropdownMenuTrigger asChild><Action label="New or upload"><PlusIcon /></Action></DropdownMenuTrigger>
     <DropdownMenuContent align="end" className="w-52">{menuItems(null, "dropdown")}</DropdownMenuContent>
   </DropdownMenu>
   const body = <>
     {section && workbench.error && <p role="alert" className="wb-error">{workbench.error}</p>}
-    <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain" aria-label="File tree">
+    <LazyContextMenu except={OWN_MENU} content={<ContextMenuContent className="w-52">{menuItems(null, "context")}</ContextMenuContent>}>
+    <div ref={scroll} {...dropping.handlers} data-drop={dropping.target === "" ? "root" : undefined}
+      className="min-h-0 flex-1 overflow-auto overscroll-contain data-[drop=root]:bg-primary/5 data-[drop=root]:outline-2 data-[drop=root]:-outline-offset-2 data-[drop=root]:outline-primary data-[drop=root]:outline-dashed" aria-label="File tree">
       {!children[""] && <p className="wb-empty">Loading files…</p>}
-      {children[""] && rows.length === 0 && <p className="wb-empty">No files in this folder.</p>}
+      {children[""] && rows.length === 0 && <div className="wb-empty space-y-2">
+        <p>No files in this folder. Drop files here, or:</p>
+        <div className="flex flex-wrap gap-2">
+          <Button size="xs" variant="outline" onClick={() => create("", false)}>New file</Button>
+          <Button size="xs" variant="outline" onClick={() => uploads.pick("", false)}>Upload files</Button>
+        </div>
+      </div>}
       <div role="tree" aria-label={section ? `${section.title} files` : "Worktree files"} tabIndex={activeShown || rows.length === 0 ? undefined : 0} onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}
         className={HOLD_FOR_MENU} style={{ height, position: "relative" }}>
         {virtualItems.map(item => {
           const row = rows[item.index]!
           return <FileRow key={row.path} row={row} index={item.index} count={rows.length} top={item.start} height={rowHeight} status={decoration.get(row.path)}
-            tabbable={item.index === activeIndex} current={row.path === current} menuOpen={menu === row.path} actions={actions} />
+            tabbable={item.index === activeIndex} current={row.path === current} menuOpen={menu === row.path} actions={actions}
+            drop={dropShown(dropping.target, row.path)} />
         })}
       </div>
       {Object.values(children).some(tree => tree.truncated) && <p className="wb-empty">Some folders have more than 10,000 entries. Use quick open to find a file.</p>}
     </div>
+    </LazyContextMenu>
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
+    {uploads.parts}
   </>
   if (section) return <Section {...section} className="flex-1" actions={<>
     {newEntry}
@@ -222,6 +265,8 @@ type FileRowProps = {
   current: boolean
   menuOpen: boolean
   actions: RowActions
+  /** Whether files held over the tree would land in this folder, or in a folder above it. */
+  drop: "target" | "inside" | undefined
 }
 
 /** Whether a row would draw the same: a folder listing read again makes new rows of the same files. */
@@ -229,10 +274,11 @@ const sameRow = (before: FileRowProps, after: FileRowProps) => (Object.keys(afte
   .every(key => key === "row" ? shared(before.row, after.row) === before.row : Object.is(before[key], after[key]))
 
 /** A file or folder of the tree. Its menus mount only once one opens, so a tree in view costs no Radix menus. */
-const FileRow = memo(function FileRow({ row, index, count, top, height, status, tabbable, current, menuOpen, actions }: FileRowProps) {
+const FileRow = memo(function FileRow({ row, index, count, top, height, status, tabbable, current, menuOpen, actions, drop }: FileRowProps) {
   const { choose, keep, focusRow, toggle, setMenu } = actions
   return <LazyContextMenu content={<ContextMenuContent className="w-52"><MenuItems row={row} kind="context" actions={actions} /></ContextMenuContent>}>
-    <div role="none" className={cn(ROW, "absolute left-0 w-full has-[[aria-current]]:bg-accent/50")} style={{ top, height }}>
+    <div role="none" data-tree-row data-path={row.path} data-folder={row.kind === "directory" || undefined} data-collapsed={(row.kind === "directory" && !row.expanded) || undefined} data-drop={drop}
+      className={cn(ROW, "absolute left-0 w-full has-[[aria-current]]:bg-accent/50 data-[drop=inside]:bg-primary/5 data-[drop=target]:bg-primary/10 data-[drop=target]:ring-1 data-[drop=target]:ring-primary data-[drop=target]:ring-inset")} style={{ top, height }}>
       <Indent depth={row.depth} start={TREE_START} />
       <button role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
         tabIndex={tabbable ? 0 : -1} aria-current={current ? "true" : undefined}
@@ -277,6 +323,12 @@ function RowMenu({ label, open, setOpen, children }: { label: string; open: bool
     <DropdownMenuTrigger asChild><Action label={label} tabIndex={-1}>{icon}</Action></DropdownMenuTrigger>
     <DropdownMenuContent align="end" className="w-52" onContextMenu={stop} onPointerDown={stop}>{children}</DropdownMenuContent>
   </DropdownMenu>
+}
+
+/** How row `path` shows files held over the tree that would land in the folder `target`. */
+function dropShown(target: string | null, path: string): FileRowProps["drop"] {
+  if (!target) return undefined
+  return path === target ? "target" : within(target, path) ? "inside" : undefined
 }
 
 /** The folders above `path`, outermost first. */

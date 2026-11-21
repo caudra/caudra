@@ -120,6 +120,12 @@ export const commandSchema = z.strictObject(commandFields)
 export const undoCommitSchema = z.strictObject({ ...commandFields, commit: commitSchema, pushed: z.boolean() })
 export const ticketSchema = z.strictObject({ ticket: z.string().min(1) })
 export const errorSchema = z.strictObject({ error: z.string() })
+/** Which of the paths an upload names hold a file it would replace, and which it can never write. */
+export const uploadCheckSchema = z.strictObject({
+  existing: z.array(z.string()),
+  blocked: z.array(z.strictObject({ path: z.string(), reason: z.string() })),
+})
+export type UploadCheck = z.infer<typeof uploadCheckSchema>
 export const replacePreviewSchema = z.strictObject({
   files: z.array(z.strictObject({ path: z.string(), hash, matches: z.array(z.strictObject({
     line: z.number().int().positive(), column: z.number().int().positive(), before: z.string(), after: z.string(),

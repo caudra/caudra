@@ -4491,4 +4491,38 @@ mod tests {
             runtime.handles.cancel();
         }
     }
+
+    #[cfg(unix)]
+    mod registration {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        use caudra_agent::peers::PeerHost;
+        use caudra_config::{Feature, FeatureFlags};
+
+        use super::super::super::tests::idle_runtime_configured;
+
+        const PEER_DIRECTORY_MODE: u32 = 0o700;
+        const UNREGISTERED: &str = "a local tab's session must register with the TUI's messaging";
+
+        #[test]
+        fn a_local_tab_registers_its_session_with_the_tuis_peer_host() {
+            let directory = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
+                .tempdir()
+                .unwrap();
+            let host =
+                Arc::new(PeerHost::start_in(directory.path().into(), Arc::default()).unwrap());
+
+            let (runtime, _ctx) = idle_runtime_configured(|ctx| {
+                ctx.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
+                ctx.peer_host = Some(Arc::clone(&host));
+            });
+
+            let registration = runtime.handles.peer().current().expect(UNREGISTERED);
+            assert_eq!(registration.session_id(), runtime.id());
+            runtime.handles.cancel();
+        }
+    }
 }
