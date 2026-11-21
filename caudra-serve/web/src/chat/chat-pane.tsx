@@ -23,7 +23,7 @@ import { SessionControlsPanel } from "#web/controls/button"
 import { ServicesContext, useSessionTranscript, type ChatServices } from "@/chat/transcript"
 import { TurnFooter } from "#web/chat/turn/footer"
 import { lastPrompt } from "@/chat/turns"
-import type { ChatSession } from "@/chat/types"
+import type { ChatSession, SessionFields, Transcript } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { closedNotice, REOPEN } from "@/headless/composer"
@@ -47,6 +47,8 @@ export const LOADING_SESSION = "Loading the session…"
 export const UNTITLED_SESSION = "New session"
 /** What progress frames change, which the meters read on their own. */
 const PREFILL_KEYS: ReadonlySet<keyof ChatSession> = new Set(["prefill", "childPrefill"])
+const TRANSCRIPT_KEYS: Record<keyof Transcript, true> = { entities: true, turns: true, children: true, openCalls: true, revision: true }
+const STREAMED_KEYS: ReadonlySet<keyof ChatSession> = new Set([...PREFILL_KEYS, ...Object.keys(TRANSCRIPT_KEYS) as (keyof Transcript)[]])
 
 interface DirectoryFormProps {
   action: string
@@ -152,6 +154,7 @@ export const MACHINE_NOTICES: Partial<Record<Reach, string>> = {
 
 function Session({ session }: { session: ChatSession }) {
   const running = session.turn !== null
+  const fields: SessionFields = useSessionExcept(session.id, STREAMED_KEYS) ?? session
   const writable = useApp((state) => sessionWritable(state, session.id))
   const ready = writable && session.readiness === "ready"
   const outputPage = useApp((state) => state.outputPage)
@@ -242,7 +245,7 @@ function Session({ session }: { session: ChatSession }) {
               <HeldPrompts sessionId={session.id} />
             </div>
             <StatusStrip session={session} todoPanel={todoPanel} todos={todos} actions={covered ? undefined : actions} />
-            <Composer session={session} ready={ready} />
+            <Composer session={fields} ready={ready} />
           </div>
           {mode !== "sheet" && childView}
         </div>
@@ -254,20 +257,25 @@ function Session({ session }: { session: ChatSession }) {
   )
 }
 
-/** Whether `next` differs from `shown` only in its prefills, which the meters read on their own. */
-function onlyPrefillChanged(shown: ChatSession, next: ChatSession): boolean {
+/** Whether `next` differs from `shown` only in `ignored`. */
+function changedOnlyIn(shown: ChatSession, next: ChatSession, ignored: ReadonlySet<keyof ChatSession>): boolean {
   const keys = Object.keys(next) as (keyof ChatSession)[]
-  return keys.length === Object.keys(shown).length && keys.every((key) => PREFILL_KEYS.has(key) || shown[key] === next[key])
+  return keys.length === Object.keys(shown).length && keys.every((key) => ignored.has(key) || shown[key] === next[key])
+}
+
+/** `sessionId`'s session, the same object while only `ignored` changes. */
+function useSessionExcept(sessionId: string, ignored: ReadonlySet<keyof ChatSession>): ChatSession | null {
+  const shown = useRef<ChatSession | null>(null)
+  return useApp((state) => {
+    const next = state.sessions[sessionId] ?? null
+    if (next === null || shown.current === null || !changedOnlyIn(shown.current, next, ignored)) shown.current = next
+    return shown.current
+  })
 }
 
 /** `sessionId`'s session, the same object across progress frames, so they never draw the pane again. */
 function useShownSession(sessionId: string): ChatSession | null {
-  const shown = useRef<ChatSession | null>(null)
-  return useApp((state) => {
-    const next = state.sessions[sessionId] ?? null
-    if (next === null || shown.current === null || !onlyPrefillChanged(shown.current, next)) shown.current = next
-    return shown.current
-  })
+  return useSessionExcept(sessionId, PREFILL_KEYS)
 }
 
 /** The chat of `sessionId`, with what keeps it from working now. */

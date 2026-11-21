@@ -1,6 +1,7 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
 import { PlusIcon, FileTextIcon, PaperclipIcon, PencilIcon, SquareIcon } from "lucide-react"
 import {
+  memo,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -11,7 +12,7 @@ import {
 } from "react"
 import { toast } from "sonner"
 
-import type { ChatSession } from "@/chat/types"
+import type { SessionFields } from "@/chat/types"
 import { PDF_FEATURE, NEWER_SERVER } from "@/acp/composer"
 import { QUEUE_LANES_FEATURE } from "@/acp/controls"
 import { composerCommands, openSidePrompt, sidePrompt } from "@/btw/commands"
@@ -90,7 +91,7 @@ const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
 const NO_HISTORY: string[] = []
 
-export function Composer({ session, ready }: { session: ChatSession; ready: boolean }) {
+export const Composer = memo(function Composer({ session, ready }: { session: SessionFields; ready: boolean }) {
   const store = useContext(StoreContext)!
   const draft = useApp((state) => state.drafts[session.id] ?? EMPTY_DRAFT)
   const setDraft = useApp((state) => state.setDraft)
@@ -581,4 +582,4 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       </form>
     </div>
   )
-}
+})

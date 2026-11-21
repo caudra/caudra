@@ -322,6 +322,10 @@ export interface ChatSession extends Transcript {
   childPrefill: Readonly<Record<string, Prefill>>
 }
 
+/** A session apart from its transcript and prefills, which streaming changes
+ * frame by frame, for views that never read them. */
+export type SessionFields = Omit<ChatSession, keyof Transcript | "prefill" | "childPrefill">
+
 /** Children with sessions of their own, or Vendor children, whose calls the server projects on the parent. */
 export type ChildTier = "sessions" | "vendor"
 

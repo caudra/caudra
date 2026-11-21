@@ -1,7 +1,7 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import { afterEach, describe, expect, mock, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
-import { act, Profiler, type ComponentProps, type ReactNode } from "react"
+import { act, memo, Profiler, type ComponentProps, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { shownList } from "#web/test/plain-list"
@@ -34,6 +34,8 @@ const CHILD_ROW: Subagent = { id: CHILD, label: "Map the callees", state: "worki
 const DELEGATING: SessionUpdate = { sessionUpdate: "tool_call", toolCallId: DELEGATING_CALL, title: DELEGATING_TOOL, status: "in_progress", rawInput: {}, _meta: { caudra: { toolName: DELEGATING_TOOL } } }
 const ELSEWHERE = `[data-testid="chat"] button[aria-label="${SESSION_MENU}"]`
 const ACTIVITY = '[data-testid="status-activity"]'
+const REPLY = "Streaming"
+const REPLY_CHUNK: SessionUpdate = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: REPLY } }
 const PERMISSION: Ask = { kind: "permission", requestId: 1, toolCall: { toolCallId: "c1" }, options: [] }
 const RealComposer = composerModule.Composer
 const RealGuide = guideModule.Guide
@@ -41,10 +43,10 @@ const RealMeter = prefillModule.PrefillMeter
 const renders = { composer: 0, guide: 0, meter: 0 }
 void mock.module("#web/composer/composer", () => ({
   ...composerModule,
-  Composer: (props: ComponentProps<typeof RealComposer>) => {
+  Composer: memo((props: ComponentProps<typeof RealComposer>) => {
     renders.composer++
     return <RealComposer {...props} />
-  },
+  }),
 }))
 void mock.module("#web/orchestration/guide", () => ({
   ...guideModule,
@@ -139,6 +141,16 @@ describe("a progress frame", () => {
     expect(counted()).toEqual({ ...before, meter: before.meter + 1 })
     changed(store, { ...session(), title: "Renamed" })
     expect(renders.composer).toBeGreaterThan(before.composer)
+  })
+
+  test("of a streaming reply shows the reply and never draws the composer again", () => {
+    const { store, container, session } = paneOf(NO_PREFILL, reduce(ready(), [{ type: "update", update: REPLY_CHUNK }]))
+    const before = counted()
+
+    changed(store, reduce(session(), [{ type: "update", update: REPLY_CHUNK }]))
+
+    expect(container.textContent).toContain(`${REPLY}${REPLY}`)
+    expect(counted().composer).toBe(before.composer)
   })
 
   test("of a child draws the child's meter again and nothing else of either conversation", () => {

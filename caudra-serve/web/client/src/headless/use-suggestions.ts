@@ -10,7 +10,7 @@ import { browsable } from "@/workbench/model"
 
 const SEARCH_DELAY_MS = 120
 
-export function useSuggestions(session: ChatSession, text: string, cursor: number | null,
+export function useSuggestions(session: Pick<ChatSession, "id" | "node" | "cwd">, text: string, cursor: number | null,
   commands: AvailableCommand[], listed: ListedSession[]) {
   const projects = useApp((state) => projectsOf(state, session.node))
   const findFiles = useApp((state) => state.findFiles)
