@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react"
+import { memo, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react"
 import { cn } from "cn"
 import { MoreHorizontalIcon, PlusIcon, RefreshCwIcon } from "lucide-react"
 import { toast } from "sonner"
@@ -97,26 +97,26 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const activeIndex = Math.max(0, rows.findIndex(row => row.path === active))
   const activeShown = virtualItems.some(item => item.index === activeIndex)
   const request = useApp(state => state.revealPath[keyOf(worktree)])
-  const [revealed, setRevealed] = useState(0)
-  const [followed, setFollowed] = useState<string | null>(null)
-  const [revealing, setRevealing] = useState<Reveal | null>(null)
-  if (current !== followed) { setFollowed(current); if (current !== null) setRevealing({ path: current, align: "auto" }) }
-  if (request && request.nonce !== revealed) { setRevealed(request.nonce); setRevealing({ path: request.path, align: "center" }) }
-  useEffect(() => {
-    if (revealing === null) return
-    const folders = ancestors(revealing.path)
-    setExpanded(previous => new Set([...previous, ...folders]))
+  /** The file to show once its row is listed, which no render reads, so showing one already in sight draws nothing. */
+  const revealing = useRef<Reveal | null>(null)
+  const reveal = useEffectEvent((next: Reveal) => {
+    revealing.current = next
+    const folders = ancestors(next.path)
+    if (!folders.every(folder => expanded.has(folder))) setExpanded(previous => new Set([...previous, ...folders]))
     for (const folder of folders) if (!Object.hasOwn(children, folder)) void loadChildren(folder)
-  }, [revealing])
+  })
+  useEffect(() => { if (current !== null) reveal({ path: current, align: "auto" }) }, [current])
+  useEffect(() => { if (request) reveal({ path: request.path, align: "center" }) }, [request?.nonce])
   useEffect(() => {
-    if (revealing === null || !shown) return
-    const index = rows.findIndex(row => row.path === revealing.path)
+    const target = revealing.current
+    if (target === null || !shown) return
+    const index = rows.findIndex(row => row.path === target.path)
     if (index >= 0) {
-      setActive(revealing.path)
-      select(revealing.path, "only")
-      virtualizer.scrollToIndex(index, { align: revealing.align })
-      setRevealing(null)
-    } else if (["", ...ancestors(revealing.path)].every(folder => Object.hasOwn(children, folder) && (!folder || expanded.has(folder)))) setRevealing(null)
+      if (active !== target.path) setActive(target.path)
+      if (pick(selection, keys, target.path, "only") !== selection) select(target.path, "only")
+      virtualizer.scrollToIndex(index, { align: target.align })
+      revealing.current = null
+    } else if (["", ...ancestors(target.path)].every(folder => Object.hasOwn(children, folder) && (!folder || expanded.has(folder)))) revealing.current = null
   })
   /** Moves the keyboard to row `index`, picking it as `how` says, or leaving the selection as it is when unset. */
   const focusRow = (index: number, how?: Pick) => {

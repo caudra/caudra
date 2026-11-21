@@ -15,7 +15,7 @@ export function pickOf(event: { shiftKey: boolean; ctrlKey: boolean; metaKey: bo
 
 /** The selection after picking `path` among `keys`, the rows in order. A range from an anchor no longer listed starts at `path`. */
 export function pick(selection: Selection, keys: readonly string[], path: string, how: Pick): Selection {
-  if (how === "only") return { paths: new Set([path]), anchor: path }
+  if (how === "only") return selection.anchor === path && selection.paths.size === 1 && selection.paths.has(path) ? selection : { paths: new Set([path]), anchor: path }
   if (how === "toggle") {
     const paths = new Set(selection.paths)
     if (!paths.delete(path)) paths.add(path)

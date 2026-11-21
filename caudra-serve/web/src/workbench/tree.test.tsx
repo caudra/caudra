@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, jest, test } from "bun:test"
-import { act, useState } from "react"
+import { act, Profiler, useState } from "react"
 
 import { activeTab, worktreeKey } from "@/center/model"
 import * as icons from "#web/components/file-icon"
@@ -103,6 +103,18 @@ test("opening a folder draws again only the rows it adds or moves", async () => 
 
   expect(drawn.mock.calls.map(([props]) => props.path).toSorted()).toEqual(["README.md", "src/app", "src/app/main.ts", "src/app/view.ts", "src/lib"])
   drawn.mockRestore()
+})
+
+test("opening a file from the tree draws the tree once", async () => {
+  let commits = 0
+  await mountInApp(<Profiler id="tree" onRender={() => { commits++ }}><Files /></Profiler>)
+  await act(async () => item("src")!.click())
+  commits = 0
+
+  await act(async () => item("README.md")!.click())
+
+  expect(item("README.md")!.getAttribute("aria-current")).toBe("true")
+  expect(commits).toBe(1)
 })
 
 const menu = () => document.querySelector<HTMLElement>('[role="menu"]')
