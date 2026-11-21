@@ -314,16 +314,11 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
     const grab = grabAt(marks, null, point, reach(touch), bitmap, measureWith(drawing))
     return grab && marks[grab.index].kind === "text" ? grab.index : null
   }
-  /** Where an image point sits in the stage, in CSS pixels. */
-  const inStage = (at: Point) => {
-    const shownAt = canvas.current?.getBoundingClientRect()
-    const box = stage.current?.getBoundingClientRect()
-    if (!bitmap || !shownAt || !box) return { left: 0, top: 0 }
-    return {
-      left: shownAt.left - box.left + (at.x * shownAt.width) / bitmap.width,
-      top: shownAt.top - box.top + (at.y * shownAt.height) / bitmap.height
-    }
-  }
+  /** Where an image point sits in the stage, in CSS pixels, as the view places the canvas. */
+  const inStage = (at: Point) =>
+    placement && shownScale
+      ? { left: placement.left + at.x * shownScale, top: placement.top + at.y * shownScale }
+      : { left: 0, top: 0 }
   const add = (mark: Mark) => {
     if (list.length >= MAX_MARKS) toast.error(TOO_MANY_MARKS)
     else change([...list, mark])
