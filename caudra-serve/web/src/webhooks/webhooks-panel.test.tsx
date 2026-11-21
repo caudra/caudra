@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { createAppStore, DEVICE_TOKEN, StoreContext, webhooksOn, type AppStore } from "@/store"
 import { INVALID_TOKEN, REFUSED_SETTINGS, tokenPath, TOKENS_PATH, type MailToken, type NewMailToken } from "@/webhooks/api"
 import { DEFAULT_SETTINGS, LABEL_REQUIRED, SCOPE_REQUIRED } from "#web/webhooks/model"
-import { CreateWebhook, MESSAGING_OFF, NO_WEBHOOKS, POLICIES, SHOWN_ONCE, WebhookList } from "#web/webhooks/webhooks-panel"
+import { CreateWebhook, MESSAGING_OFF, NEVER_USED, NO_WEBHOOKS, POLICIES, REVOKED, SHOWN_ONCE, SIGNED, WebhookList } from "#web/webhooks/webhooks-panel"
 
 const SECRET = "secret-0123456789abcdef"
 const SIGNING_KEY = "signing-key-fedcba9876543210"
@@ -130,6 +130,24 @@ async function closeDialog() {
   await act(async () => undefined)
 }
 
+/** Opens the card's menu, and answers the labels of its items. */
+async function openMenu(card: Element): Promise<(string | null)[]> {
+  const trigger = card.querySelector<HTMLElement>('[aria-label^="Actions for"]')!
+  await act(async () => void trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  return [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent)
+}
+
+async function choose(card: Element, testId: string) {
+  await openMenu(card)
+  await click(byTestId(testId))
+}
+
+/** Opens the token's details from its card's title. */
+async function openDetails(card: Element): Promise<HTMLElement> {
+  await click(card.querySelector('[data-testid="webhook-label"]')!.closest("button"))
+  return byTestId("webhook-details")!
+}
+
 test.each([
   ["routes no mail", UNAVAILABLE],
   ["predates webhooks", NOT_FOUND],
@@ -155,7 +173,7 @@ test("going online asks the hub for its tokens, so the menu knows whether to off
   expect(webhooksOn(store.getState())).toBe(true)
 })
 
-test("each token's card shows its policy, scopes, limits, and use, never a secret", async () => {
+test("each token's card shows its policy and use, and its details its id, scopes and limits, never a secret", async () => {
   const store = hubStore(fakeHub([TOKEN, { ...TOKEN, id: "mtk_used", last_used_ms: USED }]).fetch)
   mount(store, <WebhookList />)
 
@@ -164,10 +182,16 @@ test("each token's card shows its policy, scopes, limits, and use, never a secre
   const [card, used] = [...document.querySelectorAll(CARD)]
   expect(card.querySelector('[data-testid="webhook-label"]')?.textContent).toBe(TOKEN.label)
   expect(card.querySelector('[data-testid="webhook-policy"]')?.textContent).toBe(POLICIES.hold.badge)
-  expect(card.textContent).toContain("Signed")
-  expect(card.querySelector('[data-testid="webhook-details"]')?.textContent).toContain("Names@house-agentTopicshome.*Limits60 requests a minute")
-  expect(card.textContent).toContain("Last usedNever")
-  expect(used.textContent).not.toContain("Never")
+  expect(card.querySelector(`[data-testid="webhook-signed"][aria-label="${SIGNED}"]`)).not.toBeNull()
+  expect(card.querySelector('[data-testid="webhook-used"]')?.textContent).toBe(NEVER_USED)
+  expect(used.querySelector('[data-testid="webhook-used"]')?.textContent).not.toBe(NEVER_USED)
+
+  const details = await openDetails(card)
+  expect(details.querySelector('[data-testid="webhook-id"]')?.textContent).toBe(TOKEN.id)
+  const scopes = details.querySelector('[data-testid="webhook-scopes"]')?.textContent
+  expect(scopes).toContain("Names@house-agentTopicshome.*")
+  expect(scopes).toContain("Limits60 requests a minute")
+  expect(scopes).toContain("SignatureRequired")
 })
 
 test("a hub with no tokens says how to start", async () => {
@@ -245,7 +269,7 @@ test("editing a token sends only what changed, and the card shows it", async () 
   mount(store, <WebhookList />)
   await act(() => store.getState().refreshWebhooks())
 
-  await click(byTestId("edit-webhook"))
+  await choose(document.querySelector(CARD)!, "edit-webhook")
   expect(document.querySelector('input[type="checkbox"]')).toBeNull()
   await type("Policy", "accept")
   await submit()
@@ -255,19 +279,25 @@ test("editing a token sends only what changed, and the card shows it", async () 
   expect(byTestId("webhook-policy")?.textContent).toBe(POLICIES.accept.badge)
 })
 
-test("revoking a token asks first, then lists it revoked without actions", async () => {
+test.each([
+  ["its menu", (card: Element) => choose(card, "revoke-webhook")],
+  ["its details", async (card: Element) => click((await openDetails(card)).querySelector('[data-testid="webhook-details-revoke"]'))],
+])("revoking a token from %s asks first, then folds it under the revoked tokens, with Details its only action", async (_, revoke) => {
   const hub = fakeHub([TOKEN])
   const store = hubStore(hub.fetch)
   mount(store, <WebhookList />)
   await act(() => store.getState().refreshWebhooks())
 
-  await click(byTestId("revoke-webhook"))
+  await revoke(document.querySelector(CARD)!)
   expect(hub.asked.some((request) => request.method === "DELETE")).toBe(false)
   await click(byTestId("confirm-revoke-webhook"))
 
   expect(hub.asked).toContainEqual({ method: "DELETE", path: tokenPath(TOKEN.id) })
+  await closeDialog()
+  expect(document.querySelector(CARD)).toBeNull()
+  expect(document.body.textContent).toContain(NO_WEBHOOKS)
+  await click(byTestId("revoked-webhooks"))
   const card = document.querySelector(CARD)!
-  expect(card.textContent).toContain("Revoked")
-  expect(card.querySelector('[data-testid="revoke-webhook"]')).toBeNull()
-  expect(card.querySelector('[data-testid="edit-webhook"]')).toBeNull()
+  expect(card.textContent).toContain(REVOKED)
+  expect(await openMenu(card)).toEqual(["Details…"])
 })

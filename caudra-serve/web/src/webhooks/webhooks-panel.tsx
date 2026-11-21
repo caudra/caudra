@@ -1,20 +1,17 @@
-import { CheckIcon, PlusIcon } from "lucide-react"
+import { ChevronRightIcon, FingerprintIcon, InfoIcon, KeyRoundIcon, LockIcon, OctagonXIcon, PencilIcon, PlusIcon, ShieldCheckIcon, ShieldIcon, UnplugIcon, WebhookIcon } from "lucide-react"
 import { useEffect, useState, type FormEvent, type ReactNode } from "react"
 import { cn } from "cn"
 
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "#web/components/ui/alert-dialog"
-import { Badge } from "#web/components/ui/badge"
+import { ConfirmAction, DangerZone, type ConfirmActionProps } from "#web/components/surfaces/confirm-action"
+import { CopyValue } from "#web/components/surfaces/copy-value"
+import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
+import { EmptyState } from "#web/components/surfaces/empty-state"
+import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
+import { Notice } from "#web/components/surfaces/notice"
+import { PanelHeader } from "#web/components/surfaces/panel-header"
+import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "#web/components/ui/collapsible"
 import {
   Dialog,
   DialogBody,
@@ -27,33 +24,25 @@ import {
   DialogTrigger,
 } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
-import {
-  Sheet,
-  SheetBody,
-  SheetClose,
-  SheetContent,
-  SheetDescription,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from "#web/components/ui/sheet"
+import { Sheet, SheetBody, SheetContent, SheetFooter } from "#web/components/ui/sheet"
 import type { PanelSheet } from "#web/devices/devices-panel"
 import { formatTime } from "@/devices/text"
-import { HelpButton } from "#web/docs/help-button"
-import { useCopied } from "#web/hooks/use-copied"
+import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { failureText, useApp, webhooksOn } from "@/store"
 import type { CreatedMailToken, MailToken, NewMailToken, TokenPolicy } from "@/webhooks/api"
 import { changeOf, formOf, limitsText, parseForm, type TokenForm } from "#web/webhooks/model"
 
-export const WEBHOOKS_DETAIL =
-  "A webhook token lets a program, such as a CI service, post messages to this hub over HTTP. Each token reaches only the messaging names and topic patterns it lists."
-export const NO_WEBHOOKS = "This hub has no webhook tokens. Create one to let a program post messages here."
+export const WEBHOOKS_DETAIL = "Tokens that let programs, such as a CI service, post messages here."
+export const NO_WEBHOOKS = "No webhook tokens yet. Create one to let a program post messages here."
 export const MESSAGING_OFF = "This hub routes no messages, so it takes no webhooks. Turn on agent messaging to use them."
 export const SHOWN_ONCE = "Copy them now. The hub does not show them again, and this page discards them when you close the dialog."
 export const BEARER_USAGE = "Send the secret in an Authorization: Bearer header."
 export const SIGNED_USAGE = "Send the HMAC-SHA256 of each request body under the signing key in an X-Caudra-Signature: sha256=<hex> header."
 export const REVOKE_DETAIL = "The hub refuses its requests from then on. Messages it already sent stay queued."
 export const SIGNED_HINT = "Signed tokens need a hub on Linux or macOS. You cannot change this later."
+export const SIGNED = "Signed"
+export const REVOKED = "Revoked"
+export const NEVER_USED = "Never used"
 export const POLICIES: Record<TokenPolicy, { badge: string; choice: string }> = {
   hold: { badge: "Held for review", choice: "Hold every message for review" },
   accept: { badge: "Inbound policy decides", choice: "Let the recipient's inbound policy decide" },
@@ -65,25 +54,16 @@ function listText(items: string[]): string {
   return items.length > 0 ? items.join(", ") : "None"
 }
 
-function SecretField({ name, value, testId }: { name: string; value: string; testId: string }) {
-  const copied = useCopied()
+function lastUsed(token: MailToken): string {
+  return token.last_used_ms === null ? NEVER_USED : `Last used ${formatTime(token.last_used_ms)}`
+}
+
+function Secret({ name, value, testId, children }: { name: string; value: string; testId: string; children?: ReactNode }) {
   return (
     <div className="flex flex-col gap-1">
       <span className="text-xs font-medium">{name}</span>
-      <div className="flex items-center gap-2 rounded-md border bg-muted/30 p-2">
-        <code className="min-w-0 flex-1 font-mono text-xs break-all" data-testid={testId}>
-          {value}
-        </code>
-        <Button
-          size="sm"
-          variant="outline"
-          aria-label={copied.said ?? `Copy ${name.toLowerCase()}`}
-          onClick={() => void copied.copy(value, name)}
-          data-testid={`copy-${testId}`}
-        >
-          {copied.said ? <><CheckIcon />Copied</> : "Copy"}
-        </Button>
-      </div>
+      <CopyValue icon={KeyRoundIcon} value={value} what={name} label={`Copy ${name.toLowerCase()}`} testId={testId} copyTestId={`copy-${testId}`} />
+      {children && <p className="text-xs text-muted-foreground">{children}</p>}
     </div>
   )
 }
@@ -93,13 +73,16 @@ function Created({ created }: { created: CreatedMailToken }) {
     <>
       <DialogHeader>
         <DialogTitle>Token created</DialogTitle>
-        <DialogDescription>{SHOWN_ONCE}</DialogDescription>
+        <DialogDescription>{BEARER_USAGE}</DialogDescription>
       </DialogHeader>
       <DialogBody className="flex flex-col gap-3">
-        <SecretField name="Secret" value={created.secret} testId="webhook-secret" />
-        {created.signing_key !== undefined && <SecretField name="Signing key" value={created.signing_key} testId="webhook-signing-key" />}
-        <p className="text-xs text-muted-foreground">{BEARER_USAGE}</p>
-        {created.signing_key !== undefined && <p className="text-xs text-muted-foreground">{SIGNED_USAGE}</p>}
+        <Notice tone="warning" role="status">{SHOWN_ONCE}</Notice>
+        <Secret name="Secret" value={created.secret} testId="webhook-secret" />
+        {created.signing_key !== undefined && (
+          <Secret name="Signing key" value={created.signing_key} testId="webhook-signing-key">
+            {SIGNED_USAGE}
+          </Secret>
+        )}
       </DialogBody>
       <DialogFooter showCloseButton />
     </>
@@ -244,7 +227,7 @@ export function CreateWebhook() {
   return (
     <Dialog open={open} onOpenChange={openChange}>
       <DialogTrigger asChild>
-        <Button size="sm" data-testid="new-webhook">
+        <Button data-testid="new-webhook">
           <PlusIcon />
           New token
         </Button>
@@ -256,27 +239,21 @@ export function CreateWebhook() {
   )
 }
 
-function EditWebhook({ token }: { token: MailToken }) {
+function EditWebhook({ token, open, onOpenChange }: { token: MailToken; open: boolean; onOpenChange: (open: boolean) => void }) {
   const change = useApp((state) => state.changeWebhook)
-  const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const submit = async (wanted: NewMailToken) => {
     const changed = changeOf(token, wanted)
     setBusy(true)
     try {
       if (Object.keys(changed).length > 0) await change(token.id, changed)
-      setOpen(false)
+      onOpenChange(false)
     } finally {
       setBusy(false)
     }
   }
   return (
-    <Dialog open={open} onOpenChange={(next) => !busy && setOpen(next)}>
-      <DialogTrigger asChild>
-        <Button size="sm" variant="outline" data-testid="edit-webhook">
-          Edit
-        </Button>
-      </DialogTrigger>
+    <Dialog open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
       <DialogContent className="sm:max-w-md" showCloseButton={!busy}>
         <TokenEditor title={`Edit ${token.label}`} initial={formOf(token)} creating={false} action="Save" busy={busy} submit={submit} />
       </DialogContent>
@@ -284,90 +261,144 @@ function EditWebhook({ token }: { token: MailToken }) {
   )
 }
 
-function RevokeWebhook({ token }: { token: MailToken }) {
+function RevokeWebhook({ token, ...props }: { token: MailToken } & Pick<ConfirmActionProps, "open" | "onOpenChange" | "children">) {
   const revoke = useApp((state) => state.revokeWebhook)
+  return <ConfirmAction title={`Revoke ${token.label}?`} detail={REVOKE_DETAIL} confirm="Revoke" onConfirm={() => void revoke(token.id)} testId="confirm-revoke-webhook" {...props} />
+}
+
+function Standing({ token }: { token: MailToken }) {
+  if (token.revoked_ms !== null) return <StatusPill size="sm" tone="error" icon={OctagonXIcon} label={REVOKED} title={`${REVOKED} ${formatTime(token.revoked_ms)}`} />
+  return <StatusPill size="sm" icon={token.policy === "hold" ? ShieldIcon : ShieldCheckIcon} label={POLICIES[token.policy].badge} data-testid="webhook-policy" />
+}
+
+function TokenCard({ token, onDetails }: { token: MailToken; onDetails: () => void }) {
+  const [editing, setEditing] = useState(false)
+  const [revoking, setRevoking] = useState(false)
+  const live = token.revoked_ms === null
+  const actions: RowAction[] = [
+    ...(live ? [{ label: "Edit", icon: PencilIcon, onSelect: () => setEditing(true), movesFocus: true, testId: "edit-webhook" }] : []),
+    { label: "Details…", icon: InfoIcon, onSelect: onDetails, movesFocus: true },
+    ...(live ? [{ label: "Revoke…", icon: UnplugIcon, onSelect: () => setRevoking(true), destructive: true, movesFocus: true, testId: "revoke-webhook" }] : []),
+  ]
   return (
-    <AlertDialog>
-      <AlertDialogTrigger asChild>
-        <Button size="sm" variant="outline" data-testid="revoke-webhook">
-          Revoke
-        </Button>
-      </AlertDialogTrigger>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Revoke {token.label}?</AlertDialogTitle>
-          <AlertDialogDescription>{REVOKE_DETAIL}</AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={() => void revoke(token.id)} data-testid="confirm-revoke-webhook">
-            Revoke
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+    <ListCard
+      icon={WebhookIcon}
+      title={<span data-testid="webhook-label">{token.label}</span>}
+      onOpen={onDetails}
+      className={cn(!live && "opacity-70")}
+      data-testid="webhook-card"
+      data-token-id={token.id}
+      pills={<Standing token={token} />}
+      meta={
+        <>
+          {token.signed && (
+            <span role="img" className="inline-flex" aria-label={SIGNED} title={SIGNED} data-testid="webhook-signed">
+              <LockIcon aria-hidden className="size-3" />
+            </span>
+          )}
+          <span data-testid="webhook-used">{lastUsed(token)}</span>
+        </>
+      }
+      menu={<RowMenu label={`Actions for ${token.label}`} actions={actions} />}
+    >
+      {live && (
+        <>
+          <EditWebhook token={token} open={editing} onOpenChange={setEditing} />
+          <RevokeWebhook token={token} open={revoking} onOpenChange={setRevoking} />
+        </>
+      )}
+    </ListCard>
   )
 }
 
-function TokenCard({ token }: { token: MailToken }) {
-  const revoked = token.revoked_ms !== null
+/** What a token may reach, its limits and its history, with its revocation. */
+function TokenDetails({ token, onOpenChange }: { token: MailToken | undefined; onOpenChange: (open: boolean) => void }) {
+  const returnFocus = useFocusReturn(token !== undefined)
   return (
-    <li className={cn("flex flex-col gap-2 rounded-lg border p-3", revoked && "opacity-70")} data-testid="webhook-card" data-token-id={token.id}>
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="font-medium break-all" data-testid="webhook-label">
-          {token.label}
-        </span>
-        {revoked ? (
-          <Badge variant="destructive">Revoked {formatTime(token.revoked_ms!)}</Badge>
-        ) : (
-          <Badge variant="outline" data-testid="webhook-policy">
-            {POLICIES[token.policy].badge}
-          </Badge>
+    <Dialog open={token !== undefined} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md" onCloseAutoFocus={returnFocus} data-testid="webhook-details">
+        {token && (
+          <>
+            <DialogHeader>
+              <div className="flex flex-wrap items-center gap-2">
+                <DialogTitle>{token.label}</DialogTitle>
+                <Standing token={token} />
+              </div>
+              <DialogDescription>{lastUsed(token)}</DialogDescription>
+            </DialogHeader>
+            <DialogBody className="flex flex-col gap-5">
+              <CopyValue icon={FingerprintIcon} value={token.id} what="Token ID" label="Copy the token ID" testId="webhook-id" />
+              <DetailSection title="Reach">
+                <DetailList testId="webhook-scopes">
+                  <DetailRow name="Names">{listText(token.scopes.aliases)}</DetailRow>
+                  <DetailRow name="Topics">{listText(token.scopes.topics)}</DetailRow>
+                  <DetailRow name="Policy">{POLICIES[token.policy].choice}</DetailRow>
+                  <DetailRow name="Limits">{limitsText(token)}</DetailRow>
+                  <DetailRow name="Signature">{token.signed ? "Required" : "Not required"}</DetailRow>
+                </DetailList>
+              </DetailSection>
+              <DetailSection title="History">
+                <DetailList>
+                  <DetailRow name="Created">{formatTime(token.created_ms)}</DetailRow>
+                  <DetailRow name="Last used">{token.last_used_ms === null ? "Never" : formatTime(token.last_used_ms)}</DetailRow>
+                  {token.revoked_ms !== null && <DetailRow name={REVOKED}>{formatTime(token.revoked_ms)}</DetailRow>}
+                </DetailList>
+              </DetailSection>
+            </DialogBody>
+            {token.revoked_ms === null && (
+              <DangerZone>
+                <RevokeWebhook token={token}>
+                  <Button size="sm" variant="outline" className="text-destructive hover:text-destructive" data-testid="webhook-details-revoke">
+                    <UnplugIcon />
+                    Revoke
+                  </Button>
+                </RevokeWebhook>
+              </DangerZone>
+            )}
+          </>
         )}
-        {token.signed && <Badge variant="secondary">Signed</Badge>}
-      </div>
-      <code className="font-mono text-xs break-all text-muted-foreground">{token.id}</code>
-      <dl className="grid grid-cols-[auto_1fr] gap-x-3 text-xs" data-testid="webhook-details">
-        <dt className="text-muted-foreground">Names</dt>
-        <dd className="break-all">{listText(token.scopes.aliases)}</dd>
-        <dt className="text-muted-foreground">Topics</dt>
-        <dd className="break-all">{listText(token.scopes.topics)}</dd>
-        <dt className="text-muted-foreground">Limits</dt>
-        <dd>{limitsText(token)}</dd>
-        <dt className="text-muted-foreground">Created</dt>
-        <dd>{formatTime(token.created_ms)}</dd>
-        <dt className="text-muted-foreground">Last used</dt>
-        <dd>{token.last_used_ms === null ? "Never" : formatTime(token.last_used_ms)}</dd>
-      </dl>
-      {!revoked && (
-        <div className="flex gap-2">
-          <EditWebhook token={token} />
-          <RevokeWebhook token={token} />
-        </div>
-      )}
-    </li>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function TokenCards({ tokens, onDetails }: { tokens: MailToken[]; onDetails: (id: string) => void }) {
+  return (
+    <ul className="flex flex-col gap-2">
+      {tokens.map((token) => (
+        <TokenCard key={token.id} token={token} onDetails={() => onDetails(token.id)} />
+      ))}
+    </ul>
   )
 }
 
 export function WebhookList() {
   const listing = useApp((state) => state.webhookListing)
   const error = useApp((state) => state.webhooksError)
+  const [shown, setShown] = useState<string | null>(null)
+  const tokens = listing?.kind === "listed" ? listing.tokens : []
+  const live = tokens.filter((token) => token.revoked_ms === null)
+  const revoked = tokens.filter((token) => token.revoked_ms !== null)
   return (
     <SheetBody className="flex flex-col gap-3">
-      {error && (
-        <p role="alert" className="text-xs text-destructive" data-testid="webhooks-error">
-          {error}
-        </p>
+      {error && <Notice tone="danger" role="alert" data-testid="webhooks-error">{error}</Notice>}
+      {listing?.kind === "off" && <EmptyState icon={WebhookIcon}>{MESSAGING_OFF}</EmptyState>}
+      {listing?.kind === "listed" && live.length === 0 && <EmptyState icon={WebhookIcon}>{NO_WEBHOOKS}</EmptyState>}
+      {live.length > 0 && <TokenCards tokens={live} onDetails={setShown} />}
+      {revoked.length > 0 && (
+        <Collapsible className="flex flex-col gap-2">
+          <CollapsibleTrigger asChild>
+            <Button variant="ghost" size="sm" className="group self-start px-1 text-xs font-medium tracking-wide text-muted-foreground uppercase pointer-coarse:min-h-11" data-testid="revoked-webhooks">
+              <ChevronRightIcon className="transition-transform duration-200 group-data-[state=open]:rotate-90 motion-reduce:transition-none" />
+              {REVOKED} ({revoked.length})
+            </Button>
+          </CollapsibleTrigger>
+          <CollapsibleContent>
+            <TokenCards tokens={revoked} onDetails={setShown} />
+          </CollapsibleContent>
+        </Collapsible>
       )}
-      {listing?.kind === "off" && <p className="text-muted-foreground">{MESSAGING_OFF}</p>}
-      {listing?.kind === "listed" && listing.tokens.length === 0 && <p className="text-muted-foreground">{NO_WEBHOOKS}</p>}
-      {listing?.kind === "listed" && listing.tokens.length > 0 && (
-        <ul className="flex flex-col gap-3">
-          {listing.tokens.map((token) => (
-            <TokenCard key={token.id} token={token} />
-          ))}
-        </ul>
-      )}
+      <TokenDetails token={tokens.find((token) => token.id === shown)} onOpenChange={(open) => { if (!open) setShown(null) }} />
     </SheetBody>
   )
 }
@@ -382,15 +413,7 @@ export function WebhooksPanel({ open, onOpenChange, onCloseAutoFocus }: PanelShe
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent className="sm:max-w-lg" onCloseAutoFocus={onCloseAutoFocus}>
-        <SheetHeader>
-          <div className="flex items-center gap-1">
-            <SheetTitle>Webhooks</SheetTitle>
-            <SheetClose asChild>
-              <HelpButton topic="webhooks" label="Webhooks" />
-            </SheetClose>
-          </div>
-          <SheetDescription>{WEBHOOKS_DETAIL}</SheetDescription>
-        </SheetHeader>
+        <PanelHeader title="Webhooks" topic="webhooks" description={WEBHOOKS_DETAIL} />
         <WebhookList />
         {on && (
           <SheetFooter>
