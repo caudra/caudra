@@ -2402,6 +2402,9 @@ impl BackgroundTasks {
     }
 
     pub fn owns_event(&self, envelope: &Envelope) -> bool {
+        if closes_own_ask(envelope, self.0.session) {
+            return true;
+        }
         let state = self.lock();
         self.event_record(&state, envelope)
             .is_some_and(|record| !asks_a_person(&envelope.event) || current_event(&state, record))
@@ -4636,15 +4639,34 @@ fn wakes_held(state: &State, owner: &JobOwner) -> bool {
 
 /// Whether `event` asks a person something, which only a run still going may.
 pub(crate) fn asks_a_person(event: &AgentEvent) -> bool {
+    ask_kind(event).is_some()
+}
+
+/// What `event` asks a person, for logs, or `None` when it asks nothing.
+pub fn ask_kind(event: &AgentEvent) -> Option<&'static str> {
+    match event {
+        AgentEvent::Question(_) => Some("question"),
+        AgentEvent::PermissionRequest(_) => Some("permission_request"),
+        AgentEvent::PermissionRequestUpdated(_) => Some("permission_request_updated"),
+        AgentEvent::AuthRequired { .. } => Some("auth_required"),
+        _ => None,
+    }
+}
+
+/// Whether `envelope` ends an ask of `session`'s background work. It arrives as the run that
+/// asked settles or stops, so it is owned whatever became of that run since: every front end
+/// holding the ask must take it down.
+pub(crate) fn closes_own_ask(envelope: &Envelope, session: SessionId) -> bool {
     matches!(
-        event,
-        AgentEvent::Question(_)
-            | AgentEvent::QuestionClosed { .. }
+        envelope.event,
+        AgentEvent::QuestionClosed { .. }
             | AgentEvent::QuestionResolved { .. }
-            | AgentEvent::PermissionRequest(_)
-            | AgentEvent::PermissionRequestUpdated(_)
-            | AgentEvent::AuthRequired { .. }
-    )
+            | AgentEvent::PermissionRequestResolved { .. }
+    ) && envelope.run_id == BACKGROUND_EVENT_RUN_ID
+        && envelope
+            .task
+            .as_ref()
+            .is_some_and(|origin| origin.session_id == session)
 }
 
 fn current_event(state: &State, record: &TaskRecord) -> bool {
@@ -4758,6 +4780,7 @@ mod tests {
             registry::{BoxFuture, Tool},
             test_support::stub_ctx_with,
         },
+        types::Answerer,
     };
 
     const TASK: &str = "background-test-task";
@@ -4810,6 +4833,9 @@ mod tests {
     const BUSY_OPERATION: &str = "background-test-busy-save";
     pub(super) const ARCHIVE_LIFECYCLE_COUNT: usize = 2;
     const INVALID_TRANSCRIPT: &str = "not a JSON transcript";
+    const ASK: &str = "req_background-test-ask";
+    const NO_ASK_AFTER_STOP: &str = "a stopped run must not ask a person";
+    const ASK_END_DROPPED: &str = "the end of an ask must reach the front ends holding it";
 
     #[test_case(false; "durable_transcript")]
     #[test_case(true; "selected_session_copy")]
@@ -8767,6 +8793,43 @@ mod tests {
             assert!(fixture.tasks.owns_event(&envelope));
             fixture.tasks.rearm();
             assert!(!fixture.tasks.owns_event(&envelope));
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// A front end holding the ask takes it down only on this event, which comes as the run
+    /// that asked stops or settles.
+    #[test_case(AgentEvent::QuestionClosed { request_id: ASK.into() } ; "a_withdrawn_question")]
+    #[test_case(AgentEvent::QuestionResolved { request_id: ASK.into(), by: Answerer::User } ; "an_answered_question")]
+    #[test_case(AgentEvent::PermissionRequestResolved { request_id: ASK.into(), source_request_id: ASK.into(), by: None } ; "a_resolved_permission")]
+    fn the_end_of_an_ask_is_owned_after_its_run_stopped(closure: AgentEvent) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            fixture.launch().await;
+            let launched = fixture.events.recv_async().await.unwrap();
+            let asked = Envelope {
+                event: AgentEvent::Question(Box::default()),
+                ..launched.clone()
+            };
+            let closed = Envelope {
+                event: closure,
+                ..launched
+            };
+            fixture.tasks.stop().await.unwrap();
+            assert!(!fixture.tasks.owns_event(&asked), "{NO_ASK_AFTER_STOP}");
+            assert!(fixture.tasks.owns_event(&closed), "{ASK_END_DROPPED}");
+            fixture.tasks.rearm();
+            assert!(fixture.tasks.owns_event(&closed), "{ASK_END_DROPPED}");
+            let foreign = Envelope {
+                task: closed.task.as_deref().map(|origin| {
+                    Arc::new(TaskProvenance {
+                        session_id: SessionId::generate(),
+                        ..origin.clone()
+                    })
+                }),
+                ..closed
+            };
+            assert!(!fixture.tasks.owns_event(&foreign));
             fixture.tasks.shutdown().await.unwrap();
         });
     }

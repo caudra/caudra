@@ -208,7 +208,7 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::autopilot::{ActionName, DecisionKind};
-use caudra_agent::background::{BackgroundTasks, ShellSnapshot};
+use caudra_agent::background::{BackgroundTasks, ShellSnapshot, ask_kind};
 use caudra_agent::commits::repo;
 use caudra_agent::context::{ContextKey, ContextSnapshot, ContextStore};
 use caudra_agent::headless::InteractiveRun;
@@ -5429,6 +5429,17 @@ impl App {
             .is_some_and(|tasks| tasks.owns_event(&envelope));
         if (envelope.task.is_some() || envelope.run_id == BACKGROUND_EVENT_RUN_ID) && !session_owned
         {
+            if let Some(kind) = ask_kind(&envelope.event) {
+                let origin = envelope.task.as_deref();
+                tracing::debug!(
+                    session_id = %self.state.session.id,
+                    task_id = origin.map(|origin| origin.task_id.as_str()),
+                    invocation_id = origin.map(|origin| origin.invocation_id.as_str()),
+                    kind,
+                    has_runtime = self.session_tasks().is_some(),
+                    "dropped an ask of background work the tab's task runtime does not own"
+                );
+            }
             return Vec::new();
         }
         if let Some(origin) = &envelope.task

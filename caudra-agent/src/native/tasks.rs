@@ -25,7 +25,7 @@ use super::project::Project;
 use super::unproject::FromWire;
 use crate::background::{
     BackgroundTasks, SessionWork, ShellLive, ShellOutputView, ShellSnapshot, ShellView,
-    TaskHistoryPage, TaskSnapshot, asks_a_person,
+    TaskHistoryPage, TaskSnapshot, asks_a_person, closes_own_ask,
 };
 use crate::session::control::TaskControl;
 use crate::types::{
@@ -577,11 +577,12 @@ impl RemoteTasks {
     /// Whether the host's runtime owns `envelope`'s task event, as far as the copy heard: an
     /// event of a run the copy lists under another invocation or an earlier generation is
     /// stale, and only a run still going may ask a person. A run the copy has yet to hear of is
-    /// new, so it owns its events.
+    /// new, so it owns its events. Any of the session's runs owns the end of its asks.
     pub fn owns_event(&self, envelope: &Envelope) -> bool {
-        self.event_run(envelope).is_some_and(|run| {
-            !asks_a_person(&envelope.event) || run.is_none_or(|card| self.current(&card))
-        })
+        closes_own_ask(envelope, self.0.session)
+            || self.event_run(envelope).is_some_and(|run| {
+                !asks_a_person(&envelope.event) || run.is_none_or(|card| self.current(&card))
+            })
     }
 
     /// Whether `envelope`'s run may still ask a person, as far as the copy heard.
@@ -730,9 +731,10 @@ mod tests {
     use super::*;
     use crate::StoredSession;
     use crate::session::control::{ControlError, TaskFuture, TaskOperation, TaskTarget};
-    use crate::types::{AgentEvent, TaskProvenance, TextOutput};
+    use crate::types::{AgentEvent, Answerer, TaskProvenance, TextOutput};
 
     const TASK: &str = "quiet-amber-heron";
+    const REQUEST: &str = "req_asked";
     const FIRST: &str = "first-invocation";
     const NEXT: &str = "next-invocation";
     const RUNNING: &str = "running";
@@ -955,15 +957,18 @@ mod tests {
     }
 
     /// R-4CTASKARCHIVE: a remote tab takes the task events a tab of the host takes.
-    #[test_case(NEXT, false, false, false, true ; "the_latest_run")]
-    #[test_case(FIRST, false, false, false, false ; "a_run_a_later_one_replaced")]
-    #[test_case(NEXT, false, false, true, false ; "another_sessions_run")]
-    #[test_case(NEXT, true, false, false, true ; "a_running_run_asking")]
-    #[test_case(NEXT, true, true, false, false ; "a_settled_run_asking")]
-    #[test_case(NEXT, false, true, false, true ; "a_settled_runs_report")]
+    #[test_case(NEXT, report(), false, false, true ; "the_latest_run")]
+    #[test_case(FIRST, report(), false, false, false ; "a_run_a_later_one_replaced")]
+    #[test_case(NEXT, report(), false, true, false ; "another_sessions_run")]
+    #[test_case(NEXT, ask(), false, false, true ; "a_running_run_asking")]
+    #[test_case(NEXT, ask(), true, false, false ; "a_settled_run_asking")]
+    #[test_case(NEXT, report(), true, false, true ; "a_settled_runs_report")]
+    #[test_case(NEXT, answered(), true, false, true ; "a_settled_runs_answered_ask")]
+    #[test_case(FIRST, withdrawn(), false, false, true ; "a_replaced_runs_withdrawn_ask")]
+    #[test_case(NEXT, answered(), false, true, false ; "another_sessions_answered_ask")]
     fn a_copy_owns_the_task_events_its_host_owns(
         invocation: &str,
-        asks: bool,
+        event: AgentEvent,
         settled: bool,
         foreign: bool,
         owned: bool,
@@ -985,12 +990,7 @@ mod tests {
                 WireTaskSections::of(&host),
             );
             let envelope = Envelope {
-                event: match asks {
-                    true => AgentEvent::AuthRequired {
-                        request_id: String::new(),
-                    },
-                    false => AgentEvent::QueueDrained,
-                },
+                event,
                 subagent: None,
                 run_id: BACKGROUND_EVENT_RUN_ID,
                 workflow: None,
@@ -1015,6 +1015,29 @@ mod tests {
                 "{OWNED_WRONG}"
             );
         });
+    }
+
+    fn report() -> AgentEvent {
+        AgentEvent::QueueDrained
+    }
+
+    fn ask() -> AgentEvent {
+        AgentEvent::AuthRequired {
+            request_id: REQUEST.into(),
+        }
+    }
+
+    fn answered() -> AgentEvent {
+        AgentEvent::QuestionResolved {
+            request_id: REQUEST.into(),
+            by: Answerer::User,
+        }
+    }
+
+    fn withdrawn() -> AgentEvent {
+        AgentEvent::QuestionClosed {
+            request_id: REQUEST.into(),
+        }
     }
 
     #[test]

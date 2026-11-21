@@ -30,7 +30,9 @@ use caudra_agent::session::transition::Swap;
 use caudra_agent::session::{BacklogLimits, NativeSubscription, SessionEvent, SessionStateChange};
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::native::task::configure_background;
-use caudra_agent::types::{AutopilotEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID};
+use caudra_agent::types::{
+    Answerer, AutopilotEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID, QUESTION_DISMISSED_REPLY,
+};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
     AgentConfig, AgentEvent, AgentInput, DoneReason, Envelope, GoalHandle, PromptAdmission,
@@ -89,8 +91,8 @@ use crate::repaint::{
     expect::{OWED, QUIET},
 };
 use crate::test_host::{
-    Tab, app_session, attaching, lease, opener_hosted, runtime_btw_prompt, runtime_cancels,
-    runtime_queue,
+    Tab, app_session, attaching, lease, opener_hosted, runtime_answers, runtime_btw_prompt,
+    runtime_cancels, runtime_queue,
 };
 
 const NO_HISTORY_HERE: &str = "a test reaches the subagent history of whoever runs its session";
@@ -2216,6 +2218,10 @@ const QUESTION_HEADER: &str = "Backend";
 const QUESTION_PICK: &str = "SQLite";
 const RECEIPT_REACHES_MODEL: &str = "the agent must get a receipt rather than wait";
 const ANSWER_REACHES_MODEL: &str = "the user's answer must reach the agent it woke";
+const NEXT_QUESTION_CALL: &str = "next-deferred-question";
+const OTHER_CLIENT: &str = "browser";
+const ANSWERED_ELSEWHERE_STAYED: &str =
+    "a question another client answered must leave the dock to the next one";
 
 /// Feeds the main agent's events to the app until its queue runs dry.
 async fn drain_main(app: &mut App, handles: &AgentHandles) {
@@ -4387,22 +4393,7 @@ fn a_deferred_question_docks_and_its_answer_wakes_the_idle_agent() {
             .await
             .unwrap()
             .reply
-            .send(response(
-                ContentBlock::ToolUse {
-                    id: QUESTION_CALL.into(),
-                    name: "question".into(),
-                    input: json!({
-                        "background": true,
-                        "questions": [{
-                            "question": QUESTION_TEXT,
-                            "header": QUESTION_HEADER,
-                            "options": [{"label": QUESTION_PICK, "description": ""}],
-                        }],
-                    }),
-                    thought_signature: None,
-                },
-                StopReason::ToolUse,
-            ))
+            .send(ask_deferred(QUESTION_CALL))
             .unwrap();
         let request = requests.recv_async().await.unwrap();
         let receipt = request
@@ -4451,6 +4442,89 @@ fn a_deferred_question_docks_and_its_answer_wakes_the_idle_agent() {
         background.shutdown().await.unwrap();
         handles.cancel();
     }));
+}
+
+/// Another client answers a docked deferred question, and the tab reads that only once the
+/// question's job has settled: the form still comes down, so the next question docks.
+#[test]
+fn a_deferred_question_answered_elsewhere_leaves_the_dock_for_the_next() {
+    smol::block_on(bounded(async {
+        let (mut app, handles, _history, requests, tab) = live_app(true);
+        let background = tab.runtime_tasks(&handles).unwrap();
+        let SubmitOutcome::Started(actions) = app.submit_prompt(QueuedMessage {
+            text: PARENT.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        }) else {
+            panic!("parent prompt was not admitted");
+        };
+        enqueue(&app, &handles, actions);
+        let ask = requests.recv_async().await.unwrap();
+        ask.reply.send(ask_deferred(QUESTION_CALL)).unwrap();
+        let receipt = requests.recv_async().await.unwrap();
+        receipt.reply.send(final_response()).unwrap();
+        drain_main(&mut app, &handles).await;
+        while app.question_form.deferred_task().is_none() {
+            let envelope = handles.agent_rx.recv_async().await.unwrap();
+            app.update(Msg::Agent(Box::new(envelope)));
+        }
+
+        assert!(runtime_answers(&handles).answer_as(
+            app.question_form.request_id(),
+            QUESTION_DISMISSED_REPLY.into(),
+            Answerer::Controller {
+                label: OTHER_CLIENT.into(),
+            },
+        ));
+        background.notified().await;
+        deliver_background(&mut app, &handles, &background);
+        let woken = requests.recv_async().await.unwrap();
+        woken.reply.send(ask_deferred(NEXT_QUESTION_CALL)).unwrap();
+        let receipt = requests.recv_async().await.unwrap();
+        receipt.reply.send(final_response()).unwrap();
+        loop {
+            let envelope = handles.agent_rx.recv_async().await.unwrap();
+            let next_asked = matches!(
+                &envelope.event,
+                AgentEvent::Question(question)
+                    if question.call_id.as_deref() == Some(NEXT_QUESTION_CALL)
+            );
+            app.update(Msg::Agent(Box::new(envelope)));
+            if next_asked {
+                break;
+            }
+        }
+
+        assert_eq!(
+            (app.question_form.call_id(), app.open_question_count()),
+            (Some(NEXT_QUESTION_CALL), 1),
+            "{ANSWERED_ELSEWHERE_STAYED}"
+        );
+        background.shutdown().await.unwrap();
+        handles.cancel();
+    }));
+}
+
+/// The model's reply asking one question with `background: true` under `call_id`.
+fn ask_deferred(call_id: &str) -> Result<StreamResponse, AgentError> {
+    response(
+        ContentBlock::ToolUse {
+            id: call_id.into(),
+            name: "question".into(),
+            input: json!({
+                "background": true,
+                "questions": [{
+                    "question": QUESTION_TEXT,
+                    "header": QUESTION_HEADER,
+                    "options": [{"label": QUESTION_PICK, "description": ""}],
+                }],
+            }),
+            thought_signature: None,
+        },
+        StopReason::ToolUse,
+    )
 }
 
 #[test_case(false, false, false; "admission_reply_first")]
