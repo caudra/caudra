@@ -4,6 +4,7 @@ import { WorkbenchError, type workbenchClient } from "@/workbench/client"
 import { readDrafts, writeDrafts } from "./drafts"
 import { errorMessage } from "@/lib/error-message"
 import { within } from "@/lib/paths"
+import { shared } from "@/lib/share"
 import type { Socket } from "@/transport/socket"
 import { dirty, receiveSnapshot, savedDocument, saveFailure, snapshot, type Document } from "@/workbench/model"
 import type { GitStatus, Tree, WorkbenchEvent } from "@/workbench/schema"
@@ -34,6 +35,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [includeIgnored, setIncludeIgnored] = useState(false)
   const [status, setStatus] = useState<GitStatus | null>(null)
+  const keepStatus = useCallback((next: GitStatus) => setStatus(previous => shared(previous, next)), [])
   const [documents, setDocuments] = useState<Record<string, Document>>(() => readDrafts(key, sessionStorage))
   const [backupFailed, setBackupFailed] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -126,7 +128,10 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
         const next = await client.tree(parent, includeIgnored)
         if (current !== generation.current) return
         const loaded = parent
-        setChildren(children => ({ ...children, [loaded]: next }))
+        setChildren(children => {
+          const kept = shared(children[loaded], next)
+          return kept === children[loaded] ? children : { ...children, [loaded]: kept }
+        })
         if (path === "" || next.truncated || next.entries.length !== 1 || next.entries[0].kind !== "directory" || next.entries[0].symlink) break
         parent = next.entries[0].path
       }
@@ -157,10 +162,10 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     if (ready.current) return
     await Promise.all([
       refresh(changed),
-      repository && client.status().then(setStatus, (error: unknown) => setError(errorMessage(error))),
+      repository && client.status().then(keepStatus, (error: unknown) => setError(errorMessage(error))),
       ...Object.keys(docs.current).filter(path => !changed || changed.has(path)).map(path => read(path)),
     ])
-  }, [client, read, refresh, repository])
+  }, [client, keepStatus, read, refresh, repository])
 
   useEffect(() => {
     generation.current++
@@ -214,7 +219,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
           if (disposed) return
           if (event.type === "ready") { ready.current = true; delay = RECONNECT_DELAY; sequence = undefined; setWatch(""); setUnserved(false); sync() }
           if (event.type === "changes") sync(event)
-          if (event.type === "git") setStatus(event.status)
+          if (event.type === "git") keepStatus(event.status)
           if (event.type === "error") setWatch(event.error)
         }, window.location.origin, includeIgnored)
         if (disposed) { next.close(); return }
@@ -229,7 +234,7 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     }
     void connect()
     return () => { disposed = true; ready.current = false; clearTimeout(retry); clearTimeout(coalesce); socket?.close() }
-  }, [active, client, includeIgnored, read, refresh])
+  }, [active, client, includeIgnored, keepStatus, read, refresh])
 
   useEffect(() => {
     const timer = setTimeout(() => setBackupFailed(!writeDrafts(key, docs.current, sessionStorage)), DRAFT_BACKUP_DELAY)

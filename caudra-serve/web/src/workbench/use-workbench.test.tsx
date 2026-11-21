@@ -112,6 +112,17 @@ test("before the watch is ready, settling reads the tree and status itself", asy
   expect(workbench.current?.status).toEqual(STATUS)
 })
 
+test("a listing and a status read again unchanged leave the workbench as it was", async () => {
+  const { client, watch } = fakeClient()
+  client.status = async () => structuredClone(STATUS)
+  const workbench = await render(client, true)
+  await act(async () => { await workbench.current?.settle() })
+  const settled = workbench.current
+  await act(async () => { await workbench.current?.settle() })
+  await act(async () => { watch.tell({ type: "git", status: structuredClone(STATUS) }) })
+  expect(workbench.current).toBe(settled)
+})
+
 test("outside a repository, settling reads the tree but no status", async () => {
   const { client, requests } = fakeClient()
   const workbench = await render(client, true, false)
