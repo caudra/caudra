@@ -11,6 +11,9 @@ use super::names::{
     AUTOMATION_MODULE, BROWSER_MODULE, HOST_MODULE, IMAGE_MODULE, MESSAGING_MODULE, RENDER_MODULE,
     WORKFLOW_MODULE,
 };
+use crate::tools::native::peers::{
+    COMMISSION_NAME, LIST_NAME, PUBLISH_NAME, READ_NAME, SEND_NAME, WORK_NAME,
+};
 
 const DETAIL_FIELD: &str = "detail";
 
@@ -39,33 +42,29 @@ const HOSTED_CALLS: &[(&str, &str, &str)] = &[
         "await automation.<action>(...)",
     ),
     ("browser", BROWSER_MODULE, "await browser.<action>(...)"),
+    (LIST_NAME, MESSAGING_MODULE, "await messaging.sessions()"),
     (
-        "list_sessions",
-        MESSAGING_MODULE,
-        "await messaging.sessions()",
-    ),
-    (
-        "send_message",
+        SEND_NAME,
         MESSAGING_MODULE,
         "await messaging.send(target, text, { reply_to })",
     ),
     (
-        "publish_message",
+        PUBLISH_NAME,
         MESSAGING_MODULE,
         "await messaging.publish(text, { topic })",
     ),
     (
-        "read_topic",
+        READ_NAME,
         MESSAGING_MODULE,
         "await messaging.read({ topic })",
     ),
     (
-        "commission",
+        COMMISSION_NAME,
         MESSAGING_MODULE,
         "await messaging.commission(target, text) or messaging.<action>_commission(commission, ...)",
     ),
     (
-        "work_assignment",
+        WORK_NAME,
         MESSAGING_MODULE,
         "await messaging.work() or messaging.<action>_work(work, ...)",
     ),

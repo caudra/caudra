@@ -39,6 +39,7 @@ fn qn_config(mode: FeatureMode) -> DecisionsConfig {
         ..DecisionsConfig::default()
     };
     config.features.question_tool_nudge = mode;
+    config.features.code_suggestions = FeatureMode::Off;
     config.thresholds.question_tool_nudge = QN_THRESHOLD;
     config
 }
@@ -98,17 +99,26 @@ fn qn_transport(agent: &mut Agent<'_>) -> Arc<AnswerBroker> {
     answers
 }
 
-async fn qn_answer(events: &flume::Receiver<Envelope>, answers: Option<&Arc<AnswerBroker>>) -> Vec<Envelope> {
-    let Some(answers) = answers else { return Vec::new(); };
+async fn qn_answer(
+    events: &flume::Receiver<Envelope>,
+    answers: Option<&Arc<AnswerBroker>>,
+) -> Vec<Envelope> {
+    let Some(answers) = answers else {
+        return Vec::new();
+    };
     let mut seen = Vec::new();
     loop {
         let event = events.recv_async().await.unwrap();
         let answered = match &event.event {
-            AgentEvent::Question(question) => answers.answer(&question.request_id, QN_ANSWER.into()),
+            AgentEvent::Question(question) => {
+                answers.answer(&question.request_id, QN_ANSWER.into())
+            }
             _ => false,
         };
         seen.push(event);
-        if answered { return seen; }
+        if answered {
+            return seen;
+        }
     }
 }
 
@@ -422,9 +432,13 @@ fn question_nudge_reopens_the_turn_for_an_actual_question(local_override: bool, 
         let calls = qn_enable(&agent, &directory, FeatureMode::Advise, QN_POSITIVE, false);
         assert!(agent.can_nudge_question());
         let (outcome, mut seen) = futures_lite::future::zip(
-            agent.run(AgentInput { message: QN_REQUEST.into(), ..default_input() }),
+            agent.run(AgentInput {
+                message: QN_REQUEST.into(),
+                ..default_input()
+            }),
             qn_answer(&events, answers.as_ref()),
-        ).await;
+        )
+        .await;
         assert_eq!(outcome.unwrap(), DoneReason::EndTurn);
         assert_eq!(agent.response_text(), Some(QN_FINAL));
         assert_eq!(calls.load(Ordering::Relaxed), 1, "{QN_CALL_COUNT}");
@@ -633,13 +647,15 @@ fn question_nudge_does_not_charge_its_budget_for_a_legitimate_question_call() {
         let answers = qn_transport(&mut agent);
         let calls = qn_enable(&agent, &directory, FeatureMode::Advise, QN_POSITIVE, false);
 
-        let (outcome, seen) = futures_lite::future::zip(agent.turn(), qn_answer(&events, Some(&answers))).await;
+        let (outcome, seen) =
+            futures_lite::future::zip(agent.turn(), qn_answer(&events, Some(&answers))).await;
         assert!(matches!(outcome.unwrap(), TurnOutcome::Continue));
         assert_eq!(calls.load(Ordering::Relaxed), 0, "{QN_CALL_COUNT}");
         assert_eq!(qn_reminders(agent.history), 0, "{QN_NO_REMINDER}");
         assert_eq!(question_nudge_request(agent.history), Some(QN_REQUEST));
         assert_eq!(
-            seen.into_iter().chain(events.try_iter())
+            seen.into_iter()
+                .chain(events.try_iter())
                 .filter(|event| matches!(event.event, AgentEvent::Question(_)))
                 .count(),
             1

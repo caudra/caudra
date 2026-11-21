@@ -95,6 +95,8 @@ const COMPLETED: &str = "completed";
 const TOOL_CALL: &str = "tool_call";
 const QUESTION_KIND: &str = "question";
 const MESSAGING_CALL: &str = "messaging.";
+/// Reads the module's reference first, as `messaging.commission` needs before its first call.
+const READ_HELP: &str = "await help(\"messaging\");";
 const REQUEST_MEMBER: &str = "commission";
 const ACCEPT_MEMBER: &str = "accept_commission";
 const REPORT_MEMBER: &str = "report_commission";
@@ -332,7 +334,7 @@ fn completion(reply: &Reply, streamed: bool, call: usize) -> String {
         Reply::Call(member, arguments) => {
             let arguments: Vec<String> = arguments.iter().map(Value::to_string).collect();
             let snippet = format!(
-                "return await {MESSAGING_CALL}{member}({});",
+                "{READ_HELP} return await {MESSAGING_CALL}{member}({});",
                 arguments.join(", ")
             );
             let call = json!({

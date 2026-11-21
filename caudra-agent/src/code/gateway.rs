@@ -768,7 +768,7 @@ impl Gateway {
         let offered = hosted.take();
         let structured = || offered.or_else(|| output_value(&done.output));
         let value = match screened {
-            Screened::Withheld => Value::String(text.clone()),
+            Screened::Withheld | Screened::Preview => Value::String(text.clone()),
             Screened::Cautioned => match structured() {
                 Some(Value::Object(mut fields)) => {
                     fields.insert(CAUTION_FIELD.into(), CONTENT_CAUTION.into());

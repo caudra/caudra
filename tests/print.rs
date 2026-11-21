@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use caudra_agent::StoredSession;
 use caudra_agent::peers::NO_HUB;
-use caudra_agent::tools::native::peers::LIST_NAME;
+use caudra_config::CODE_TOOL_NAME;
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -49,6 +49,7 @@ const MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
 /// The lane a request that offers tools is answered from.
 const WITH_TOOLS: &str = " with tools";
 const UNKNOWN_TOOL: &str = "no_such_tool";
+const SESSIONS_SNIPPET: &str = "return await messaging.sessions()";
 const CALL_ID: &str = "call-1";
 const TOOL_USE: &str = "tool_use";
 const END_TURN: &str = "end_turn";
@@ -82,9 +83,9 @@ fn answer(content: Value, stop_reason: &str) -> Value {
     })
 }
 
-fn calling(tool: &str) -> Value {
+fn calling(tool: &str, input: Value) -> Value {
     answer(
-        json!([{"type": "tool_use", "id": CALL_ID, "name": tool, "input": {}}]),
+        json!([{"type": "tool_use", "id": CALL_ID, "name": tool, "input": input}]),
         TOOL_USE,
     )
 }
@@ -163,7 +164,7 @@ fn a_failed_print_run_stores_how_long_its_turn_took() {
     let home = home_with(&[]);
     // The run calls a tool nobody has, asks again, and finds the cassette
     // empty, so it fails after one request completed.
-    write_cassette(home.path(), &[calling(UNKNOWN_TOOL)]);
+    write_cassette(home.path(), &[calling(UNKNOWN_TOOL, json!({}))]);
 
     let output = print_run(home.path(), JSON, &[]);
 
@@ -191,7 +192,7 @@ fn a_print_run_with_no_hub_finishes_and_its_messaging_tools_say_so() {
     write_cassette(
         home.path(),
         &[
-            calling(LIST_NAME),
+            calling(CODE_TOOL_NAME, json!({"code": SESSIONS_SNIPPET})),
             answer(json!([{"type": "text", "text": DONE}]), END_TURN),
         ],
     );

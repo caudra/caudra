@@ -28,6 +28,7 @@ use crate::permissions::{
 use crate::shell_eta::{Forecast, ShellEta, eta_label};
 use crate::shell_slots::{self, ShellSlot};
 use crate::task_set::TaskSet;
+use crate::tool_output::Limited;
 use crate::tools::json_repair::RepairError;
 use crate::tools::native::plan::{self, PlanAccess, PlanTarget};
 use crate::tools::native::{report_to_parent, task_control};
@@ -143,6 +144,9 @@ pub(crate) enum Screened {
     Withheld,
     Cautioned,
     Quiet,
+    /// Only the preview of a result cut without a saved copy was screened, so a caller may pass
+    /// on the model's copy and never the whole result.
+    Preview,
 }
 
 enum DispatchResult {
@@ -640,7 +644,9 @@ pub(crate) async fn run_screened(
             None => "JSON repaired".into(),
         });
     }
-    let omitted = crate::tool_output::limit_named(&mut done, ctx, output_label.as_deref()).await;
+    let Limited { cut, omitted } =
+        crate::tool_output::limit_named(&mut done, ctx, output_label.as_deref()).await;
+    let preview_only = cut && done.output_ref.is_none();
     if !admitted
         && !ctx.cancel.is_cancelled()
         && let Some(omitted) = omitted
@@ -791,6 +797,9 @@ pub(crate) async fn run_screened(
             ),
             Screening::Quiet => None,
         };
+        if preview_only && screened != Screened::Withheld {
+            screened = Screened::Preview;
+        }
         pending.settle(note);
     }
     if !ctx.cancel.is_cancelled()
@@ -2502,6 +2511,7 @@ mod tests {
     };
     use crate::shell_eta::MIN_TRAINING_RUNS;
     use crate::tools::native::batch::BatchTool;
+    use crate::tools::native::peers::{COMMISSION_NAME, CommissionTool};
     use crate::tools::registry::{PermissionIntent, ToolSource};
     use crate::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock};
     use crate::tools::{BATCH_TOOL_NAME, Deadline, OUTPUT_SO_FAR_HEADING};
@@ -3472,6 +3482,18 @@ mod tests {
                 screening_fixture(TASK_CONTROL_TOOL_NAME, FeatureMode::Enforce, Some(1.0)).await;
             if messaging {
                 fixture.ctx.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
+                fixture
+                    .ctx
+                    .registry
+                    .register(
+                        Arc::new(CommissionTool),
+                        ToolSource::Native {
+                            owner: crate::tools::native::OWNER.into(),
+                            contract: COMMISSION_NAME.into(),
+                            trusted: true,
+                        },
+                    )
+                    .unwrap();
             }
             fixture
                 .results

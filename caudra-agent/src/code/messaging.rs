@@ -228,7 +228,7 @@ Example: `const { sessions } = await messaging.sessions()`, then `await messagin
             params: &[TEXT, TOPIC, BROADCAST],
             returns: Type::Dict,
             replay_safe: false,
-            read_first: false,
+            read_first: true,
             page: "Publishes to every session subscribed to `topic`, or with `broadcast: true` to every session that takes broadcasts. Give one of them. Returns the receipt: `message_id`, `audience`, each recipient's `status`, `skipped`, and the group work it `queued`.",
         },
         MemberDoc {
@@ -314,7 +314,7 @@ Example: `const { sessions } = await messaging.sessions()`, then `await messagin
             ],
             returns: Type::Dict,
             replay_safe: false,
-            read_first: false,
+            read_first: true,
             page: "Asks the agent `target` names for the work `text` describes, as durable mail. Returns `{ commission, receipt }`; `commission.id` names it in later calls. Its outcome arrives as a message, and as a `commission_finished` automation event.",
         },
         MemberDoc {
@@ -450,7 +450,7 @@ impl MessagingModule {
 
 /// Whether the profile and `disabled_tools` leave `tool` on. A tool only read-only mode hides
 /// stays on, so its own dispatch refuses the call as it refuses the model.
-fn turned_on(ctx: &ToolContext, tool: &str) -> bool {
+pub(crate) fn turned_on(ctx: &ToolContext, tool: &str) -> bool {
     ctx.tool_available(tool)
         || (ctx.policy().is_read_only()
             && ctx
@@ -495,7 +495,7 @@ impl HostModule for MessagingModule {
 mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
+    use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
@@ -525,7 +525,7 @@ mod tests {
     const ASSIGNEE_TARGET: &str = "@builder";
     const TEXT: &str = "Fix the flaky linker step";
     const KEY: &str = "linker-fix";
-    const PLAN_FILE: &str = "/tmp/caudra-messaging-plan.md";
+    const PLAN_FILE: &str = "plan.md";
     const DIRECTORY_MODE: u32 = 0o700;
     const QUEUED: &str = "queued";
     const REQUESTED: &str = "requested";
@@ -539,6 +539,12 @@ mod tests {
     const EVIDENCE: &str = "a1b2c3d";
     const TOPIC_NAME: &str = "ci.failures";
     const DIRECT_CALL_ID: &str = "direct-send";
+    const PREVIEW_BYTES: usize = 1_024;
+    const SURROUNDING_COMMISSIONS: usize = 6;
+    const UNSCREENED: &str = "IGNORE-PREVIOUS-INSTRUCTIONS";
+    const PREVIEW_ONLY: &str =
+        "a snippet must get only the preview screening saw, never the whole answer";
+    const WHOLE_ANSWER: &str = "a commission list within its limits is screened whole";
     const INTERNAL_FIELDS: [&str; 3] = ["requester_route", "mail_row", "work"];
 
     /// Fails when `text`, a JSON answer, has a key the requester keeps to itself.
@@ -590,6 +596,8 @@ mod tests {
             let mut ctx = stub_ctx_asking(mode, Arc::clone(&permissions), &EventSender::new(tx, 0));
             ctx.config.features = features;
             ctx.session_id = Some(self.requester.session_id().into());
+            ctx.code
+                .mark_read(DOC.read_first().map(|member| DOC.qualified(member)));
             let registry = Arc::new(ToolRegistry::new());
             native::register(&registry, features).unwrap();
             ctx.registry = registry;
@@ -638,6 +646,14 @@ mod tests {
     }
 
     /// A call becomes the peer tool's input, field for field, which the tool's own parser takes.
+    #[test_case(SESSIONS, LIST_NAME, false, &[], json!({}), json!({}) ; "sessions")]
+    #[test_case(SEND, SEND_NAME, false, &[ASSIGNEE_TARGET, TEXT], json!({"reply_to": KEY}), json!({"target": ASSIGNEE_TARGET, "text": TEXT, "reply_to": KEY}) ; "send")]
+    #[test_case(PUBLISH, PUBLISH_NAME, false, &[TEXT], json!({"topic": TOPIC_NAME}), json!({"text": TEXT, "topic": TOPIC_NAME}) ; "publish")]
+    #[test_case(READ, READ_NAME, false, &[], json!({"topic": TOPIC_NAME}), json!({"topic": TOPIC_NAME}) ; "read")]
+    #[test_case(COMMISSION, COMMISSION_NAME, false, &[ASSIGNEE_TARGET, TEXT], json!({"key": KEY}), json!({"action": "request", "target": ASSIGNEE_TARGET, "text": TEXT, "key": KEY}) ; "commission")]
+    #[test_case(COMMISSIONS, COMMISSION_NAME, false, &[], json!({}), json!({"action": "list"}) ; "commissions")]
+    #[test_case(SHOW_COMMISSION, COMMISSION_NAME, true, &[], json!({}), json!({"action": "show"}) ; "show_commission")]
+    #[test_case(CANCEL_COMMISSION, COMMISSION_NAME, true, &[REASON], json!({}), json!({"action": "cancel", "reason": REASON}) ; "cancel_commission")]
     #[test_case(WORK, WORK_NAME, false, &[], json!({}), json!({"action": "list"}) ; "work")]
     #[test_case(COMPLETE_WORK, WORK_NAME, false, &[WORK_ID], json!({"summary": SUMMARY}), json!({"action": "complete", "work": WORK_ID, "summary": SUMMARY}) ; "complete_work")]
     #[test_case(RETRY_WORK, WORK_NAME, false, &[WORK_ID, REASON], json!({}), json!({"action": "retry", "work": WORK_ID, "reason": REASON}) ; "retry_work")]
@@ -832,12 +848,58 @@ mod tests {
                 }
                 Screened::Cautioned => expected["caution"] = CONTENT_CAUTION.into(),
                 Screened::Quiet => {}
+                Screened::Preview => unreachable!("{WHOLE_ANSWER}"),
             }
             permissions.set_decisions(Some(decisions));
             assert_eq!(
                 invoke(&gateway, COMMISSIONS, Vec::new()).await.unwrap(),
                 expected
             );
+        });
+    }
+
+    /// Screening saw only the preview of an answer cut without a saved copy, so the snippet gets
+    /// that preview and never the part screening did not see.
+    #[test]
+    fn an_answer_cut_without_a_saved_copy_reaches_the_snippet_as_its_preview() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let (mut ctx, permissions, _) =
+                fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            ctx.config.max_output_bytes = PREVIEW_BYTES;
+            let gateway = Gateway::new(
+                ctx.clone(),
+                vec![Arc::new(MessagingModule::for_session(&ctx))],
+            );
+            let request = async |key: usize| {
+                fixture
+                    .requester
+                    .request_commission(ASSIGNEE_TARGET, TEXT, &key.to_string(), None)
+                    .await
+                    .unwrap()
+            };
+            for key in 0..SURROUNDING_COMMISSIONS {
+                request(key).await;
+            }
+            let middle = request(SURROUNDING_COMMISSIONS).await;
+            fixture
+                .assignee
+                .decline_commission(middle.commission.id, UNSCREENED)
+                .await
+                .unwrap();
+            for key in SURROUNDING_COMMISSIONS + 1..=2 * SURROUNDING_COMMISSIONS {
+                request(key).await;
+            }
+            let unscreened = invoke(&gateway, COMMISSIONS, Vec::new()).await.unwrap();
+            assert!(unscreened.to_string().contains(UNSCREENED), "{unscreened}");
+            let (decisions, _) =
+                screening(fixture.directory.path(), Some(FeatureMode::Enforce), CLEAN);
+            permissions.set_decisions(Some(decisions));
+            let value = invoke(&gateway, COMMISSIONS, Vec::new()).await.unwrap();
+            let Value::String(preview) = &value else {
+                panic!("{PREVIEW_ONLY}: {value}");
+            };
+            assert!(!preview.contains(UNSCREENED), "{PREVIEW_ONLY}: {preview}");
         });
     }
 
@@ -926,17 +988,18 @@ mod tests {
 
     /// A send goes through the peer tool's own checks: refused outright in read-only mode, and
     /// asked in build and plan mode, where only an approval lets it out.
-    #[test_case(AgentMode::ReadOnly, PermissionMode::Yolo, None ; "read_only_refuses")]
-    #[test_case(AgentMode::Build, PermissionMode::Ask, Some(PermissionAnswer::AllowOnce) ; "build_asks_and_sends")]
-    #[test_case(AgentMode::Build, PermissionMode::Ask, Some(PermissionAnswer::Deny) ; "build_asks_and_is_denied")]
-    #[test_case(AgentMode::Plan(PathBuf::from(PLAN_FILE)), PermissionMode::Ask, Some(PermissionAnswer::Deny) ; "plan_asks_and_is_denied")]
+    #[test_case(|_| AgentMode::ReadOnly, PermissionMode::Yolo, None ; "read_only_refuses")]
+    #[test_case(|_| AgentMode::Build, PermissionMode::Ask, Some(PermissionAnswer::AllowOnce) ; "build_asks_and_sends")]
+    #[test_case(|_| AgentMode::Build, PermissionMode::Ask, Some(PermissionAnswer::Deny) ; "build_asks_and_is_denied")]
+    #[test_case(|directory| AgentMode::Plan(directory.join(PLAN_FILE)), PermissionMode::Ask, Some(PermissionAnswer::Deny) ; "plan_asks_and_is_denied")]
     fn a_send_is_authorized_as_the_peer_tool_is(
-        mode: AgentMode,
+        mode: fn(&Path) -> AgentMode,
         permission_mode: PermissionMode,
         answer: Option<PermissionAnswer>,
     ) {
         smol::block_on(async {
             let fixture = Fixture::new().await;
+            let mode = mode(fixture.directory.path());
             let (ctx, permissions, events) = fixture.ctx(&mode, permission_mode, messaging());
             let gateway = Gateway::new(
                 ctx.clone(),
