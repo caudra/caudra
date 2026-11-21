@@ -1,19 +1,11 @@
 import { useEffect, useState } from "react"
 import { LoaderCircleIcon, RadioTowerIcon, SlidersHorizontalIcon } from "lucide-react"
 
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "#web/components/ui/alert-dialog"
+import { ConfirmAction } from "#web/components/surfaces/confirm-action"
+import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { CONNECT_SUMMARY, ConnectDetails } from "#web/connect/connect-details"
-import { ConnectAddress, FOREIGN_HOLD, ForgetConnect, Notice, PhaseBadge, TransparencyWarnings, WAITING_FOR_CERTIFICATE, WAITING_FOR_TUNNEL } from "#web/connect/connect-parts"
+import { ConnectAddress, FOREIGN_HOLD, ForgetConnect, PhaseBadge, TransparencyWarnings, WAITING_FOR_CERTIFICATE, WAITING_FOR_TUNNEL } from "#web/connect/connect-parts"
 import { ConnectStepsInline } from "#web/connect/connect-steps"
 import { APPEAL, CONTACT_LABEL, LABEL_PENDING, MAYBE_ROTATED_AWAY, ROTATED_AWAY, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, type ConnectStatus, type LocationChoice } from "@/connect/api"
 import { connectProgress, connectRefreshMs, type ConnectPhase, type ConnectProgress } from "@/connect/progress"
@@ -145,21 +137,19 @@ export function ConnectSection() {
           onLocation={chooseLocation}
         />
       )}
-      <AlertDialog open={pending !== null} onOpenChange={(open) => { if (!open) setPending(null) }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Move caudra connect?</AlertDialogTitle>
-            <AlertDialogDescription>{status?.host && `Current address: https://${status.host}. `}{MOVE_CONNECT}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction data-testid="confirm-move-connect" onClick={() => {
-              if (pending) void enable(pending.location, pending.deviceId)
-              setPending(null)
-            }}>Move</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmAction
+        open={pending !== null}
+        onOpenChange={(open) => { if (!open) setPending(null) }}
+        title="Move caudra connect?"
+        detail={<>{status?.host && `Current address: https://${status.host}. `}{MOVE_CONNECT}</>}
+        confirm="Move"
+        destructive={false}
+        testId="confirm-move-connect"
+        onConfirm={() => {
+          if (pending) void enable(pending.location, pending.deviceId)
+          setPending(null)
+        }}
+      />
     </section>
   )
 }

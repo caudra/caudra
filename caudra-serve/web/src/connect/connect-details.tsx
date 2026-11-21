@@ -1,10 +1,12 @@
-import type { ReactNode } from "react"
 import { LoaderCircleIcon } from "lucide-react"
 
+import { DangerZone } from "#web/components/surfaces/confirm-action"
+import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
+import { ExternalLink, Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
-import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
-import { ConnectAddress, ExternalLink, ForgetConnect, moment, Notice, PhaseBadge, RotateConnect } from "#web/connect/connect-parts"
+import { ConnectAddress, ForgetConnect, moment, PhaseBadge, RotateConnect } from "#web/connect/connect-parts"
 import { ConnectSteps } from "#web/connect/connect-steps"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { CAP_NOTICE, HTTP3_STATES, KNOWN_NETWORKS, LAST_CHECK, locationChoiceSchema, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_LABEL, TRUST_MODEL_URL, TUNNEL_TRANSPORTS, type ConnectStatus, type LocationChoice } from "@/connect/api"
@@ -17,24 +19,6 @@ export const CONNECT_OFF = "Enable connect to register with the relay and get a 
 export const LOCATION_ENABLES = "Choosing a location also enables connect."
 export const NOT_ISSUED = "Not issued yet"
 
-function Part({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section aria-label={title} className="flex flex-col gap-2">
-      <h4 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{title}</h4>
-      {children}
-    </section>
-  )
-}
-
-function Row({ name, children, testId }: { name: string; children: ReactNode; testId?: string }) {
-  return (
-    <>
-      <dt className="text-muted-foreground">{name}</dt>
-      <dd className="min-w-0 break-words" data-testid={testId}>{children}</dd>
-    </>
-  )
-}
-
 function certificateText(validUntil: number | null, now: number): string {
   if (validUntil === null) return NOT_ISSUED
   return validUntil > now ? `Valid until ${moment(validUntil)}` : `Expired ${moment(validUntil)}`
@@ -43,26 +27,26 @@ function certificateText(validUntil: number | null, now: number): string {
 function Connection({ status, now }: { status: ConnectStatus; now: number }) {
   const capped = status.client_networks_capped_until !== null && status.client_networks_capped_until > now
   return (
-    <Part title="Connection">
-      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-xs">
-        {status.tunnel_transport && <Row name="Tunnel" testId="connect-tunnel">{TUNNEL_TRANSPORTS[status.tunnel_transport]}</Row>}
-        {status.http3 && <Row name="HTTP/3" testId="connect-http3">{HTTP3_STATES[status.http3]}</Row>}
-        <Row name="Certificate" testId="connect-certificate">{certificateText(status.certificate_valid_until, now)}</Row>
-        {status.relay && <Row name="Relay">{status.relay}</Row>}
-      </dl>
+    <DetailSection title="Connection">
+      <DetailList>
+        {status.tunnel_transport && <DetailRow name="Tunnel" testId="connect-tunnel">{TUNNEL_TRANSPORTS[status.tunnel_transport]}</DetailRow>}
+        {status.http3 && <DetailRow name="HTTP/3" testId="connect-http3">{HTTP3_STATES[status.http3]}</DetailRow>}
+        <DetailRow name="Certificate" testId="connect-certificate">{certificateText(status.certificate_valid_until, now)}</DetailRow>
+        {status.relay && <DetailRow name="Relay">{status.relay}</DetailRow>}
+      </DetailList>
       {capped && (
         <Notice tone="warning" data-testid="connect-cap">
           {CAP_NOTICE} {moment(status.client_networks_capped_until!)}. {KNOWN_NETWORKS}
         </Notice>
       )}
-    </Part>
+    </DetailSection>
   )
 }
 
 /** When the Certificate Transparency watch last checked this device's names, or that the state is unknown. */
 function Transparency({ transparency: { checked_at: checkedAt, error } }: { transparency: ConnectStatus["transparency"] }) {
   return (
-    <Part title="Certificate Transparency">
+    <DetailSection title="Certificate Transparency">
       {error !== null && (
         <p className="text-xs text-muted-foreground" data-testid="connect-transparency">
           {TRANSPARENCY_UNKNOWN} {error}.{checkedAt !== null && <> {LAST_CHECK} {moment(checkedAt)}.</>}
@@ -70,7 +54,7 @@ function Transparency({ transparency: { checked_at: checkedAt, error } }: { tran
       )}
       {error === null && checkedAt !== null && <p className="text-xs text-muted-foreground" data-testid="connect-transparency">{TRANSPARENCY_CHECKED} {moment(checkedAt)}.</p>}
       <p className="text-xs"><ExternalLink href={TRUST_MODEL_URL}>{TRUST_MODEL_LABEL}</ExternalLink></p>
-    </Part>
+    </DetailSection>
   )
 }
 
@@ -111,7 +95,7 @@ export function ConnectDetails({ open, onOpenChange, status, progress, phase, la
           {status.host && !suspended && <ConnectAddress host={status.host} browsable={progress.browsable} here={status.host === pageHost} hold={hold} testId="connect-details-url" />}
           {error && <Notice tone="danger" role="alert">{error}</Notice>}
           {status.hosted && (
-            <Part title="Location">
+            <DetailSection title="Location">
               <Select value={status.move_required ? "" : status.location_auto ? "auto" : status.location?.id ?? "auto"} disabled={busy !== null || suspended} onValueChange={(value) => onLocation(locationChoiceSchema.parse(value))}>
                 <SelectTrigger aria-label="Location" size="sm" className="w-full"><SelectValue placeholder="Choose a location" /></SelectTrigger>
                 <SelectContent>
@@ -122,23 +106,24 @@ export function ConnectDetails({ open, onOpenChange, status, progress, phase, la
               </Select>
               {status.location && <p className="text-xs text-muted-foreground" data-testid="connect-location">{status.location.name}{status.location_auto ? " · chosen automatically" : ""}</p>}
               {!active && <p className="text-xs text-muted-foreground">{LOCATION_ENABLES}</p>}
-            </Part>
+            </DetailSection>
           )}
           {active && <Connection status={status} now={now} />}
           <Transparency transparency={status.transparency} />
         </DialogBody>
-        <DialogFooter className="sm:justify-between">
-          <div className="flex flex-wrap gap-2">
-            {active && status.host && !suspended && (
-              <RotateConnect host={status.host} here={status.host === pageHost} disabled={busy !== null} rotating={busy === "rotate"} onRotate={() => void change("rotate")} />
-            )}
-            {(status.host || suspended || status.tunnel_error || status.certificate_error) && <ForgetConnect disabled={busy !== null} onForget={() => void change("forget")} />}
-          </div>
-          <Button size="sm" variant="outline" disabled={busy !== null || suspended} onClick={() => (active ? void change("disable") : onEnable())}>
-            {(busy === "enable" || busy === "disable") && <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" />}
-            {active ? "Disable" : "Enable"}
-          </Button>
-        </DialogFooter>
+        <DangerZone
+          aside={
+            <Button size="sm" variant="outline" disabled={busy !== null || suspended} onClick={() => (active ? void change("disable") : onEnable())}>
+              {(busy === "enable" || busy === "disable") && <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" />}
+              {active ? "Disable" : "Enable"}
+            </Button>
+          }
+        >
+          {active && status.host && !suspended && (
+            <RotateConnect host={status.host} here={status.host === pageHost} disabled={busy !== null} rotating={busy === "rotate"} onRotate={() => void change("rotate")} />
+          )}
+          {(status.host || suspended || status.tunnel_error || status.certificate_error) && <ForgetConnect disabled={busy !== null} onForget={() => void change("forget")} />}
+        </DangerZone>
       </DialogContent>
     </Dialog>
   )
