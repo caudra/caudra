@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import * as dialog from "#web/components/ui/dialog"
 import AnnotateEditor from "./editor"
 import { HELP_TITLE } from "./help"
 import type { Mark } from "@/annotate/marks"
@@ -12,6 +13,7 @@ const BITMAP = { width: 1280, height: 800 }
 const SHOWN = { left: 20, top: 20, width: 640, height: 400 } as DOMRect
 const bitmapDescriptor = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap")
 const roots: Root[] = []
+const EDITOR_DIALOG = "annotate-dialog"
 let context: ReturnType<typeof spyOn>
 
 beforeEach(() => {
@@ -102,6 +104,17 @@ test("a drag on the half-size image draws in image pixels", async () => {
     { kind: "rect", color: "red", size: "medium", x: 100, y: 100, width: 100, height: 100 },
     { kind: "arrow", color: "blue", size: "medium", from: { x: 0, y: 0 }, to: { x: 1280, y: 800 } }
   ])
+})
+
+test("a stroke draws the editor again, never the dialog around it", async () => {
+  const view = await mount()
+  const drawn = spyOn(dialog, "DialogContent")
+
+  view.drag([30, 30], [60, 60], [90, 90], [120, 120])
+
+  expect(view.confirmed()).toHaveLength(1)
+  expect(drawn.mock.calls.filter(([props]) => props.className === EDITOR_DIALOG)).toEqual([])
+  drawn.mockRestore()
 })
 
 test("the pen records its path and a click alone draws no arrow", async () => {

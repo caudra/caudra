@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react"
 import { ZoomInIcon, ZoomOutIcon } from "lucide-react"
 import { toast } from "sonner"
 
@@ -110,8 +110,46 @@ export type EditorProps = {
   onCancel: () => void
 }
 
-/** Draws marks over `image`. It only edits the list: the caller renders and keeps the result. */
-export default function AnnotateEditor({ title, image, initial, confirmLabel, onConfirm, onCancel }: EditorProps) {
+/** What the dialog around the editor hands on to it: its focus, and the keys and presses that reach it. */
+type EditorHandle = {
+  focus: () => void
+  pressed: () => void
+  escape: (event: KeyboardEvent) => void
+  keyDown: (event: React.KeyboardEvent<HTMLDivElement>) => void
+  keyUp: (event: React.KeyboardEvent<HTMLDivElement>) => void
+}
+
+/** Draws marks over `image`. It only edits the list: the caller renders and keeps the result. The
+ * editor keeps its state below the dialog, so a stroke draws the editor again, not the dialog. */
+export default function AnnotateEditor(props: EditorProps) {
+  const editor = useRef<EditorHandle>(null)
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) props.onCancel()
+      }}
+    >
+      <DialogContent
+        className="annotate-dialog"
+        showCloseButton={false}
+        aria-describedby={undefined}
+        onOpenAutoFocus={(event) => {
+          event.preventDefault()
+          editor.current?.focus()
+        }}
+        onPointerDownCapture={() => editor.current?.pressed()}
+        onEscapeKeyDown={(event) => editor.current?.escape(event)}
+        onKeyDown={(event) => editor.current?.keyDown(event)}
+        onKeyUp={(event) => editor.current?.keyUp(event)}
+      >
+        <Editor {...props} ref={editor} />
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function Editor({ title, image, initial, confirmLabel, onConfirm, onCancel, ref }: EditorProps & { ref: Ref<EditorHandle> }) {
   const [tool, setTool] = useState<EditorTool>("arrow")
   const [style, setStyle] = useState<MarkStyle>({ color: "red", size: "medium" })
   const [fill, setFill] = useState(false)
@@ -436,240 +474,229 @@ export default function AnnotateEditor({ title, image, initial, confirmLabel, on
     }
   }
 
+  useImperativeHandle(ref, () => ({
+    focus: () => canvas.current?.focus(),
+    pressed: () => setPicking(false),
+    escape: (event) => {
+      if (!picking && !typing && !selected.length) return
+      event.preventDefault()
+      if (picking) setPicking(false)
+      else if (typing) setTyping(null)
+      else setSelected([])
+    },
+    keyDown: (event) => {
+      const target = event.target instanceof Element ? event.target : null
+      if (typing || help || event.nativeEvent.isComposing || target?.closest(OWN_KEYS)) return
+      if (picking) {
+        setPicking(false)
+        const color = pickedColor(event.nativeEvent, MAC)
+        if (color) {
+          event.preventDefault()
+          return restyle({ color })
+        }
+      }
+      if (event.code === "Space" && !target?.closest("button")) {
+        event.preventDefault()
+        return setSpaceHeld(true)
+      }
+      const action = editorAction(event.nativeEvent, MAC)
+      if (!action || (action === "edit-label" && target !== canvas.current)) return
+      event.preventDefault()
+      run(action, event.key)
+    },
+    keyUp: (event) => {
+      if (event.code === "Space") setSpaceHeld(false)
+    }
+  }))
+
   return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open) onCancel()
-      }}
-    >
-      <DialogContent
-        className="annotate-dialog"
-        showCloseButton={false}
-        aria-describedby={undefined}
-        onOpenAutoFocus={(event) => {
-          event.preventDefault()
-          canvas.current?.focus()
-        }}
-        onPointerDownCapture={() => setPicking(false)}
-        onEscapeKeyDown={(event) => {
-          if (!picking && !typing && !selected.length) return
-          event.preventDefault()
-          if (picking) setPicking(false)
-          else if (typing) setTyping(null)
-          else setSelected([])
-        }}
-        onKeyDown={(event) => {
-          const target = event.target instanceof Element ? event.target : null
-          if (typing || help || event.nativeEvent.isComposing || target?.closest(OWN_KEYS)) return
-          if (picking) {
-            setPicking(false)
-            const color = pickedColor(event.nativeEvent, MAC)
-            if (color) {
-              event.preventDefault()
-              return restyle({ color })
-            }
-          }
-          if (event.code === "Space" && !target?.closest("button")) {
-            event.preventDefault()
-            return setSpaceHeld(true)
-          }
-          const action = editorAction(event.nativeEvent, MAC)
-          if (!action || (action === "edit-label" && target !== canvas.current)) return
-          event.preventDefault()
-          run(action, event.key)
-        }}
-        onKeyUp={(event) => {
-          if (event.code === "Space") setSpaceHeld(false)
-        }}
+    <>
+      <Toolbar
+        title={title}
+        tool={tool}
+        onTool={choose}
+        style={style}
+        onStyle={restyle}
+        fill={fill}
+        onFill={toggleFill}
+        picking={picking}
+        onUndo={canUndo(changes) || typing ? stepBack : undefined}
+        onRedo={canRedo(changes) ? stepForward : undefined}
+        onDelete={selected.length ? remove : undefined}
+        onClear={list.length || typing ? clear : undefined}
+        onHelp={() => setHelp(true)}
       >
-        <Toolbar
-          title={title}
-          tool={tool}
-          onTool={choose}
-          style={style}
-          onStyle={restyle}
-          fill={fill}
-          onFill={toggleFill}
-          picking={picking}
-          onUndo={canUndo(changes) || typing ? stepBack : undefined}
-          onRedo={canRedo(changes) ? stepForward : undefined}
-          onDelete={selected.length ? remove : undefined}
-          onClear={list.length || typing ? clear : undefined}
-          onHelp={() => setHelp(true)}
-        >
-          <Button variant="ghost" className="annotate-text-button" onClick={onCancel}>
-            Cancel
-          </Button>
-          <Button className="annotate-text-button" onClick={() => onConfirm(typed())}>
-            {confirmLabel}
-          </Button>
-        </Toolbar>
-        <div
-          ref={stage}
-          className="annotate-stage"
-          data-pan={navigating?.kind === "pan" ? "active" : spaceHeld ? "ready" : undefined}
-          onPointerDownCapture={navigateFrom}
-          onPointerMoveCapture={navigate}
-          onPointerUpCapture={stopNavigating}
-          onPointerCancelCapture={stopNavigating}
-        >
-          {failed ? (
-            <p role="alert" className="annotate-message">
-              {IMAGE_UNREADABLE}
-            </p>
-          ) : (
-            <canvas
-              ref={canvas}
-              tabIndex={0}
-              width={bitmap?.width}
-              height={bitmap?.height}
-              className="annotate-canvas"
-              style={placement}
-              data-placed={placement ? "" : undefined}
-              data-testid="annotate-canvas"
-              data-tool={tool}
-              role="img"
-              aria-label={`${title}. Drag or click to draw. Press ? for shortcuts.`}
-              onPointerDown={(event) => {
-                if (event.button !== 0 || gesture) return
-                const point = pointAt(event)
+        <Button variant="ghost" className="annotate-text-button" onClick={onCancel}>
+          Cancel
+        </Button>
+        <Button className="annotate-text-button" onClick={() => onConfirm(typed())}>
+          {confirmLabel}
+        </Button>
+      </Toolbar>
+      <div
+        ref={stage}
+        className="annotate-stage"
+        data-pan={navigating?.kind === "pan" ? "active" : spaceHeld ? "ready" : undefined}
+        onPointerDownCapture={navigateFrom}
+        onPointerMoveCapture={navigate}
+        onPointerUpCapture={stopNavigating}
+        onPointerCancelCapture={stopNavigating}
+      >
+        {failed ? (
+          <p role="alert" className="annotate-message">
+            {IMAGE_UNREADABLE}
+          </p>
+        ) : (
+          <canvas
+            ref={canvas}
+            tabIndex={0}
+            width={bitmap?.width}
+            height={bitmap?.height}
+            className="annotate-canvas"
+            style={placement}
+            data-placed={placement ? "" : undefined}
+            data-testid="annotate-canvas"
+            data-tool={tool}
+            role="img"
+            aria-label={`${title}. Drag or click to draw. Press ? for shortcuts.`}
+            onPointerDown={(event) => {
+              if (event.button !== 0 || gesture) return
+              const point = pointAt(event)
+              const drawing = context()
+              if (!point || !bitmap || !drawing) return
+              event.preventDefault()
+              event.currentTarget.focus()
+              const id = event.pointerId
+              const touch = event.pointerType === "touch"
+              const marks = typed()
+              if (typing) {
+                change(marks)
+                setTyping(null)
+                if (tool !== "text") return
+              }
+              if (tool === "text") {
+                const label = labelAt(marks, point, touch)
+                if (label === null) setTyping({ at: point, text: "", index: null })
+                else editLabel(marks, label)
+              } else if (tool === "select") {
+                const single = selected.length === 1 ? selected[0] : null
+                const grab = grabAt(list, single, point, reach(touch), bitmap, measureWith(drawing))
+                event.currentTarget.setPointerCapture(id)
+                if (!grab) {
+                  const kept = event.shiftKey ? selected : []
+                  setSelected(kept)
+                  return setGesture({ kind: "box", id, from: point, to: point, kept })
+                }
+                const held = selected.includes(grab.index)
+                const picked = held ? selected : event.shiftKey ? [...selected, grab.index] : [grab.index]
+                const deselect = event.shiftKey && held && grab.handle === "move"
+                setSelected(picked)
+                const mark = list[grab.index]
+                setStyle({ color: mark.color, size: mark.size })
+                if (mark.kind === "rect") setFill(!!mark.fill)
+                setGesture({ kind: "drag", id, from: point, to: point, grab, indices: picked, constrained: false, deselect })
+              } else if (tool === "eraser") {
+                event.currentTarget.setPointerCapture(id)
+                const erased = marksAlong(list, point, point, reach(touch), bitmap, measureWith(drawing))
+                setGesture({ kind: "erase", id, from: point, last: point, erased })
+              } else if (tool === "marker") add({ kind: "marker", ...style, at: point, n: nextMarker(list) })
+              else if (list.length >= MAX_MARKS) toast.error(TOO_MANY_MARKS)
+              else {
+                event.currentTarget.setPointerCapture(id)
+                setGesture({ kind: "draw", id, from: point, mark: beginMark(tool, style, point, fill) })
+              }
+            }}
+            onPointerMove={(event) => {
+              const point = pointAt(event)
+              if (!point || !bitmap || gesture?.id !== event.pointerId) return
+              if (gesture.kind === "draw")
+                setGesture({ ...gesture, mark: drawnTo(gesture.mark, gesture.from, point, event.shiftKey, bitmap) })
+              else if (gesture.kind === "drag") setGesture({ ...gesture, to: point, constrained: event.shiftKey })
+              else if (gesture.kind === "erase") {
                 const drawing = context()
-                if (!point || !bitmap || !drawing) return
+                const touched = drawing
+                  ? marksAlong(list, gesture.last, point, reach(event.pointerType === "touch"), bitmap, measureWith(drawing))
+                  : []
+                const erased = [...gesture.erased, ...touched.filter((index) => !gesture.erased.includes(index))]
+                setGesture({ ...gesture, last: point, erased })
+              } else {
+                setGesture({ ...gesture, to: point })
+                setSelected(boxed(gesture, point, bitmap))
+              }
+            }}
+            onPointerUp={(event) => {
+              const point = pointAt(event)
+              if (!bitmap || gesture?.id !== event.pointerId) return
+              setGesture(null)
+              if (gesture.kind === "draw") {
+                const mark = point ? drawnTo(gesture.mark, gesture.from, point, event.shiftKey, bitmap) : gesture.mark
+                if (drawn(mark)) add(mark)
+              } else if (gesture.kind === "drag") {
+                const to = point ?? gesture.to
+                const next = dragged(list, { ...gesture, to, constrained: event.shiftKey }, bitmap)
+                const moved = to.x !== gesture.from.x || to.y !== gesture.from.y
+                if (moved && drawn(next[gesture.grab.index])) change(next)
+                else if (!moved && gesture.deselect) setSelected(selected.filter((index) => index !== gesture.grab.index))
+              } else if (gesture.kind === "erase") change(removeMarks(list, gesture.erased))
+              else if (point) setSelected(boxed(gesture, point, bitmap))
+            }}
+            onPointerCancel={() => setGesture(null)}
+            onDoubleClick={(event) => {
+              const point = pointAt(event)
+              const label = point && tool === "select" ? labelAt(list, point, false) : null
+              if (label !== null) editLabel(list, label)
+            }}
+            onContextMenu={(event) => event.preventDefault()}
+          />
+        )}
+        {typing && (
+          <input
+            autoFocus
+            className="annotate-label"
+            style={inStage(typing.at)}
+            aria-label="Label text"
+            placeholder="Type a label and press Enter"
+            maxLength={MAX_LABEL_CHARS}
+            value={typing.text}
+            onFocus={(event) => event.currentTarget.select()}
+            onChange={(event) => setTyping({ ...typing, text: event.target.value })}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
                 event.preventDefault()
-                event.currentTarget.focus()
-                const id = event.pointerId
-                const touch = event.pointerType === "touch"
-                const marks = typed()
-                if (typing) {
-                  change(marks)
-                  setTyping(null)
-                  if (tool !== "text") return
-                }
-                if (tool === "text") {
-                  const label = labelAt(marks, point, touch)
-                  if (label === null) setTyping({ at: point, text: "", index: null })
-                  else editLabel(marks, label)
-                } else if (tool === "select") {
-                  const single = selected.length === 1 ? selected[0] : null
-                  const grab = grabAt(list, single, point, reach(touch), bitmap, measureWith(drawing))
-                  event.currentTarget.setPointerCapture(id)
-                  if (!grab) {
-                    const kept = event.shiftKey ? selected : []
-                    setSelected(kept)
-                    return setGesture({ kind: "box", id, from: point, to: point, kept })
-                  }
-                  const held = selected.includes(grab.index)
-                  const picked = held ? selected : event.shiftKey ? [...selected, grab.index] : [grab.index]
-                  const deselect = event.shiftKey && held && grab.handle === "move"
-                  setSelected(picked)
-                  const mark = list[grab.index]
-                  setStyle({ color: mark.color, size: mark.size })
-                  if (mark.kind === "rect") setFill(!!mark.fill)
-                  setGesture({ kind: "drag", id, from: point, to: point, grab, indices: picked, constrained: false, deselect })
-                } else if (tool === "eraser") {
-                  event.currentTarget.setPointerCapture(id)
-                  const erased = marksAlong(list, point, point, reach(touch), bitmap, measureWith(drawing))
-                  setGesture({ kind: "erase", id, from: point, last: point, erased })
-                } else if (tool === "marker") add({ kind: "marker", ...style, at: point, n: nextMarker(list) })
-                else if (list.length >= MAX_MARKS) toast.error(TOO_MANY_MARKS)
-                else {
-                  event.currentTarget.setPointerCapture(id)
-                  setGesture({ kind: "draw", id, from: point, mark: beginMark(tool, style, point, fill) })
-                }
-              }}
-              onPointerMove={(event) => {
-                const point = pointAt(event)
-                if (!point || !bitmap || gesture?.id !== event.pointerId) return
-                if (gesture.kind === "draw")
-                  setGesture({ ...gesture, mark: drawnTo(gesture.mark, gesture.from, point, event.shiftKey, bitmap) })
-                else if (gesture.kind === "drag") setGesture({ ...gesture, to: point, constrained: event.shiftKey })
-                else if (gesture.kind === "erase") {
-                  const drawing = context()
-                  const touched = drawing
-                    ? marksAlong(list, gesture.last, point, reach(event.pointerType === "touch"), bitmap, measureWith(drawing))
-                    : []
-                  const erased = [...gesture.erased, ...touched.filter((index) => !gesture.erased.includes(index))]
-                  setGesture({ ...gesture, last: point, erased })
-                } else {
-                  setGesture({ ...gesture, to: point })
-                  setSelected(boxed(gesture, point, bitmap))
-                }
-              }}
-              onPointerUp={(event) => {
-                const point = pointAt(event)
-                if (!bitmap || gesture?.id !== event.pointerId) return
-                setGesture(null)
-                if (gesture.kind === "draw") {
-                  const mark = point ? drawnTo(gesture.mark, gesture.from, point, event.shiftKey, bitmap) : gesture.mark
-                  if (drawn(mark)) add(mark)
-                } else if (gesture.kind === "drag") {
-                  const to = point ?? gesture.to
-                  const next = dragged(list, { ...gesture, to, constrained: event.shiftKey }, bitmap)
-                  const moved = to.x !== gesture.from.x || to.y !== gesture.from.y
-                  if (moved && drawn(next[gesture.grab.index])) change(next)
-                  else if (!moved && gesture.deselect) setSelected(selected.filter((index) => index !== gesture.grab.index))
-                } else if (gesture.kind === "erase") change(removeMarks(list, gesture.erased))
-                else if (point) setSelected(boxed(gesture, point, bitmap))
-              }}
-              onPointerCancel={() => setGesture(null)}
-              onDoubleClick={(event) => {
-                const point = pointAt(event)
-                const label = point && tool === "select" ? labelAt(list, point, false) : null
-                if (label !== null) editLabel(list, label)
-              }}
-              onContextMenu={(event) => event.preventDefault()}
-            />
-          )}
-          {typing && (
-            <input
-              autoFocus
-              className="annotate-label"
-              style={inStage(typing.at)}
-              aria-label="Label text"
-              placeholder="Type a label and press Enter"
-              maxLength={MAX_LABEL_CHARS}
-              value={typing.text}
-              onFocus={(event) => event.currentTarget.select()}
-              onChange={(event) => setTyping({ ...typing, text: event.target.value })}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault()
-                  change(typed())
-                  setTyping(null)
-                } else if (event.key === "Escape") {
-                  event.preventDefault()
-                  event.stopPropagation()
-                  setTyping(null)
-                }
-              }}
-            />
-          )}
-          {view && shownScale && stageSize && bitmap && (
-            <div role="group" aria-label="Zoom" className="annotate-zoom">
-              <ActionButton action="zoom-out" run={view.zoom > 1 ? () => run("zoom-out") : undefined}>
-                <ZoomOutIcon />
-              </ActionButton>
-              <Button
-                variant="ghost"
-                className="annotate-zoom-level"
-                aria-label={`Zoom to fit (now ${Math.round(shownScale * 100)}%)`}
-                title={keyTitle("zoom-fit", MAC)}
-                onClick={() => run("zoom-fit")}
-              >
-                {Math.round(shownScale * 100)}%
-              </Button>
-              <ActionButton
-                action="zoom-in"
-                run={view.zoom < maxZoom(stageSize, bitmap) ? () => run("zoom-in") : undefined}
-              >
-                <ZoomInIcon />
-              </ActionButton>
-            </div>
-          )}
-        </div>
-        <EditorHelp open={help} onOpenChange={setHelp} />
-      </DialogContent>
-    </Dialog>
+                change(typed())
+                setTyping(null)
+              } else if (event.key === "Escape") {
+                event.preventDefault()
+                event.stopPropagation()
+                setTyping(null)
+              }
+            }}
+          />
+        )}
+        {view && shownScale && stageSize && bitmap && (
+          <div role="group" aria-label="Zoom" className="annotate-zoom">
+            <ActionButton action="zoom-out" run={view.zoom > 1 ? () => run("zoom-out") : undefined}>
+              <ZoomOutIcon />
+            </ActionButton>
+            <Button
+              variant="ghost"
+              className="annotate-zoom-level"
+              aria-label={`Zoom to fit (now ${Math.round(shownScale * 100)}%)`}
+              title={keyTitle("zoom-fit", MAC)}
+              onClick={() => run("zoom-fit")}
+            >
+              {Math.round(shownScale * 100)}%
+            </Button>
+            <ActionButton
+              action="zoom-in"
+              run={view.zoom < maxZoom(stageSize, bitmap) ? () => run("zoom-in") : undefined}
+            >
+              <ZoomInIcon />
+            </ActionButton>
+          </div>
+        )}
+      </div>
+      <EditorHelp open={help} onOpenChange={setHelp} />
+    </>
   )
 }
