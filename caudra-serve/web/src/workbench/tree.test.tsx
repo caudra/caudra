@@ -144,3 +144,43 @@ test.each<[string, string]>([
   expect(downloadTicket).toHaveBeenCalledWith(name, false)
   expect(saved).toEqual([DOWNLOAD_URL])
 })
+
+const rightClick = (target: Element) => act(async () => { target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 1, clientY: 1 })) })
+const ROOT_ITEMS = ["New file…", "New folder…", "Upload files…", "Upload folder…", "Download as .zip", "Copy full path", "Refresh", "Collapse all folders"]
+
+test("a right click on the tree's empty space opens the tree's own menu", async () => {
+  await mountInApp(<Files />)
+  await rightClick(document.querySelector('[aria-label="File tree"]')!)
+
+  expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1)
+  expect(ROOT_ITEMS.every(label => menuItem(label))).toBe(true)
+  expect(document.querySelector('[role="menuitemcheckbox"]')?.textContent).toBe("Show ignored files")
+  expect(menuItem("Rename…")).toBeUndefined()
+})
+
+test.each<[string, boolean]>([
+  ["src", true],
+  ["README.md", false],
+])("the menu of %s offers uploads into it: %p", async (name, offered) => {
+  await mountInApp(<Files />)
+  await rightClick(item(name)!)
+  expect(menuItem("Upload files…") !== undefined).toBe(offered)
+  expect(menuItem("Upload folder…") !== undefined).toBe(offered)
+})
+
+test("files picked into a folder that already holds one of them ask once whether to replace it", async () => {
+  const uploadCheck = jest.fn(async (_paths: string[]) => ({ existing: ["src/README.md"], blocked: [] }))
+  await mountInApp(<Files client={{ uploadCheck }} />)
+  await rightClick(item("src")!)
+  await act(async () => menuItem("Upload files…")!.click())
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="Files to upload"]')!
+  Object.defineProperty(input, "files", { configurable: true, value: [new File(["a"], "README.md"), new File(["b"], "new.md")] })
+  await act(async () => { input.dispatchEvent(new Event("change", { bubbles: true })) })
+
+  expect(uploadCheck).toHaveBeenCalledWith(["src/README.md", "src/new.md"])
+  const dialog = document.querySelector('[role="alertdialog"]')!
+  expect(dialog.textContent).toContain("A file already exists in src")
+  expect(dialog.querySelector('[aria-label="Files already there"]')!.textContent).toBe("src/README.md")
+  await act(async () => [...dialog.querySelectorAll("button")].find(button => button.textContent === "Cancel")!.click())
+  expect(document.querySelector('[role="alertdialog"]')).toBeNull()
+})

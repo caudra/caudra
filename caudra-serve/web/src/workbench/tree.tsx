@@ -7,8 +7,9 @@ import { worktreeKey } from "@/center/model"
 import type { MenuKind } from "#web/center/tab-menu"
 import { worktreeFileMention } from "@/composer/draft"
 import { FileTypeIcon } from "#web/components/file-icon"
-import { ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator } from "#web/components/ui/context-menu"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { Button } from "#web/components/ui/button"
+import { ContextMenuCheckboxItem, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator } from "#web/components/ui/context-menu"
+import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
 import { useStableHandlers } from "#web/hooks/use-stable-handlers"
 import { errorMessage } from "@/lib/error-message"
@@ -23,6 +24,7 @@ import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import type { HostedWorkbench } from "./editors"
 import { dirty, projectTree, statusDecorations, type TreeOrder, type TreeRow } from "@/workbench/model"
 import { useAddToChat, useOpenInTab } from "./open"
+import { useUploads } from "./uploads/flow"
 import type { Status } from "./source-control/model"
 import { Action, Chevron, ChevronSpace, Indent, ON_HOVER, ROW, Section, StatusLetter, TREE_START, treeMove, useRowHeight } from "./source-control/parts"
 import { keyOf, worktreeRefOf } from "./use-worktree"
@@ -30,6 +32,8 @@ import { useVirtualRows } from "./virtual-rows"
 import { copy } from "#web/lib/clipboard"
 
 const MENU_NOTE = "max-w-52 text-xs font-normal text-muted-foreground"
+/** What has a menu of its own, which a press on it opens instead of the tree's. */
+const OWN_MENU = '[data-tree-row], [role="menu"]'
 const OVERSCAN = 8
 /** The keys that open a menu button's dropdown, as Radix's trigger takes them. */
 const OPENING_KEYS = new Set(["Enter", " ", "ArrowDown"])
@@ -129,6 +133,10 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   } })
   const download = (path: string) => client.downloadTicket(path, includeIgnored)
     .then(ticket => downloadUrl(ticket.url), (error: unknown) => { toast.error(errorMessage(error)) })
+  const uploads = useUploads({
+    client, settle, place: worktree.root.split("/").at(-1) || worktree.root,
+    reveal: path => openInTab.revealFolder(worktreeRefOf(worktree), path),
+  })
   /** The commands for `row`, or for the tree's root when null, as a right-click menu or as the dropdown of a button. */
   const menuItems = (row: TreeRow | null, kind: MenuKind) => {
     const context = kind === "context"
@@ -136,11 +144,29 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     const Separator = context ? ContextMenuSeparator : DropdownMenuSeparator
     const Note = context ? ContextMenuLabel : DropdownMenuLabel
     const parent = row === null ? "" : row.kind === "directory" ? `${row.path}/` : row.path.slice(0, row.path.lastIndexOf("/") + 1)
+    const folder = row === null ? "" : row.kind === "directory" ? row.path : null
     const creates = <>
       <Item onSelect={() => create(parent, false)}>New file…</Item>
       <Item onSelect={() => create(parent, true)}>New folder…</Item>
+      {folder !== null && <>
+        <Separator />
+        <Item onSelect={() => uploads.pick(folder, false)}>Upload files…</Item>
+        <Item onSelect={() => uploads.pick(folder, true)}>Upload folder…</Item>
+      </>}
     </>
-    if (row === null) return creates
+    if (row === null) {
+      const Checkbox = context ? ContextMenuCheckboxItem : DropdownMenuCheckboxItem
+      return <>
+        {creates}
+        <Separator />
+        <Item onSelect={() => { void download("") }}>Download as .zip</Item>
+        <Item onSelect={() => copy(worktree.root, "Path")}>Copy full path</Item>
+        <Separator />
+        <Item onSelect={() => { void refresh() }}>Refresh</Item>
+        <Item disabled={expanded.size === 0} onSelect={() => setExpanded(new Set())}>Collapse all folders</Item>
+        <Checkbox checked={includeIgnored} onCheckedChange={checked => setIncludeIgnored(checked === true)}>Show ignored files</Checkbox>
+      </>
+    }
     const mention = sessionId && cwd && row.kind !== "directory" ? worktreeFileMention(cwd, worktree.root, row.path) : undefined
     const drafts = hasDrafts(row.path)
     return <>
@@ -165,14 +191,21 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     menuItems,
   })
   const newEntry = <DropdownMenu>
-    <DropdownMenuTrigger asChild><Action label="New file or folder"><PlusIcon /></Action></DropdownMenuTrigger>
+    <DropdownMenuTrigger asChild><Action label="New or upload"><PlusIcon /></Action></DropdownMenuTrigger>
     <DropdownMenuContent align="end" className="w-52">{menuItems(null, "dropdown")}</DropdownMenuContent>
   </DropdownMenu>
   const body = <>
     {section && workbench.error && <p role="alert" className="wb-error">{workbench.error}</p>}
+    <LazyContextMenu except={OWN_MENU} content={<ContextMenuContent className="w-52">{menuItems(null, "context")}</ContextMenuContent>}>
     <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain" aria-label="File tree">
       {!children[""] && <p className="wb-empty">Loading files…</p>}
-      {children[""] && rows.length === 0 && <p className="wb-empty">No files in this folder.</p>}
+      {children[""] && rows.length === 0 && <div className="wb-empty space-y-2">
+        <p>No files in this folder.</p>
+        <div className="flex flex-wrap gap-2">
+          <Button size="xs" variant="outline" onClick={() => create("", false)}>New file</Button>
+          <Button size="xs" variant="outline" onClick={() => uploads.pick("", false)}>Upload files</Button>
+        </div>
+      </div>}
       <div role="tree" aria-label={section ? `${section.title} files` : "Worktree files"} tabIndex={activeShown || rows.length === 0 ? undefined : 0} onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}
         className={HOLD_FOR_MENU} style={{ height, position: "relative" }}>
         {virtualItems.map(item => {
@@ -183,7 +216,9 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
       </div>
       {Object.values(children).some(tree => tree.truncated) && <p className="wb-empty">Some folders have more than 10,000 entries. Use quick open to find a file.</p>}
     </div>
+    </LazyContextMenu>
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
+    {uploads.parts}
   </>
   if (section) return <Section {...section} className="flex-1" actions={<>
     {newEntry}
@@ -232,7 +267,7 @@ const sameRow = (before: FileRowProps, after: FileRowProps) => (Object.keys(afte
 const FileRow = memo(function FileRow({ row, index, count, top, height, status, tabbable, current, menuOpen, actions }: FileRowProps) {
   const { choose, keep, focusRow, toggle, setMenu } = actions
   return <LazyContextMenu content={<ContextMenuContent className="w-52"><MenuItems row={row} kind="context" actions={actions} /></ContextMenuContent>}>
-    <div role="none" className={cn(ROW, "absolute left-0 w-full has-[[aria-current]]:bg-accent/50")} style={{ top, height }}>
+    <div role="none" data-tree-row className={cn(ROW, "absolute left-0 w-full has-[[aria-current]]:bg-accent/50")} style={{ top, height }}>
       <Indent depth={row.depth} start={TREE_START} />
       <button role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
         tabIndex={tabbable ? 0 : -1} aria-current={current ? "true" : undefined}
