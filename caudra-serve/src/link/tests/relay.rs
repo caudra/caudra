@@ -176,9 +176,22 @@ impl Process {
 
     /// Announces `session` as held here, and waits until the hub heard it.
     pub(super) async fn announce(&self, hub: &LinkHub, session: SessionId) {
+        self.announce_titled(hub, session, "", None).await;
+    }
+
+    /// [`Self::announce`], the session titled `title`, else named by the
+    /// first line of its first prompt, `prompt`.
+    pub(super) async fn announce_titled(
+        &self,
+        hub: &LinkHub,
+        session: SessionId,
+        title: &str,
+        prompt: Option<&str>,
+    ) {
         let announced = InventorySession {
             session: session.to_string(),
-            title: String::new(),
+            title: title.to_owned(),
+            prompt: prompt.map(str::to_owned),
             project: String::new(),
             holder: Holder {
                 instance: self.instance.clone(),
@@ -200,7 +213,7 @@ impl Process {
             while !hub
                 .statuses()
                 .iter()
-                .any(|status| status.session == session)
+                .any(|status| status.session == session && status.node == self.key)
             {
                 time::sleep(POLL).await;
             }

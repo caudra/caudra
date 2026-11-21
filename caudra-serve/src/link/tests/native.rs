@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
-use caudra_link::control::{Counter, Hello, Holder, Message, ProcessKind};
+use caudra_link::control::{Control, Counter, Hello, Holder, Message, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::transport::memory_pair;
 use caudra_link::{
@@ -19,28 +19,28 @@ use caudra_link::{
     NodeIdentity, OpenHeader, Session,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
-use caudra_storage::sessions::{Session as StoredSession, SessionDatabase};
+use caudra_storage::id::{ItemId, SessionId};
+use caudra_storage::sessions::{Session as StoredSession, SessionDatabase, SessionName};
 use futures_lite::io::{AsyncReadExt, AsyncWriteExt, copy};
 use futures_util::FutureExt;
 use futures_util::future::{self, BoxFuture};
 use http::StatusCode;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::sync::oneshot;
 use tokio::time;
 use url::Url;
 
-use super::{CWD, FIRST_EPOCH, MODEL, NoSessions, WAIT, WEBSOCKET_SCHEME, link_hub};
+use super::{Agent, CWD, FIRST_EPOCH, MODEL, NoSessions, WAIT, WEBSOCKET_SCHEME, link_hub};
 use crate::acp_socket::{NativeJoin, NativeServing};
-use crate::link::channels::{NodeSession, Served, SessionSource, serve_link};
+use crate::link::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_link};
 use crate::link::moves::Moves;
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, hello, now_ms};
 use crate::node::{AcpClient, Node};
 use crate::sessions::tests::Message as StoredMessage;
-use crate::test_server::{private_dir, projects_of};
+use crate::test_server::{no_status, private_dir, projects_of};
 
 const HUB_ADDRESS: &str = "127.0.0.1:1";
 const REQUEST: &str = "request";
@@ -52,6 +52,8 @@ const FIRST_ASKED: &str = "0";
 const SECOND_ASKED: &str = "1";
 const LAST_ASKED: &str = "2";
 const SAVED: &str = "saved";
+const PROMPT: &str = "why does the node's test fail";
+const NODE_TITLE: &str = "Fix the node's test";
 
 /// A host that joins every session it is asked for, serving the client by
 /// echoing what it sends, and notes each join.
@@ -103,7 +105,7 @@ impl SessionSource for Shown {
     fn sessions(&self) -> Vec<NodeSession> {
         vec![NodeSession {
             id: self.0,
-            title: String::new(),
+            name: SessionName::Untitled,
             project: String::new(),
             activity: None,
         }]
@@ -121,7 +123,7 @@ impl SessionSource for Retitled {
     fn sessions(&self) -> Vec<NodeSession> {
         vec![NodeSession {
             id: self.id,
-            title: self.asked.fetch_add(1, Ordering::Relaxed).to_string(),
+            name: SessionName::Title(self.asked.fetch_add(1, Ordering::Relaxed).to_string()),
             project: String::new(),
             activity: None,
         }]
@@ -336,4 +338,65 @@ async fn a_session_the_nodes_store_saved_is_told(hub_native: bool, expected: &[&
     }
 
     assert_eq!(heard, expected);
+}
+
+/// Reads what the node tells the hub on `control` until an inventory names
+/// `session` `title`, else by the first line of its first prompt, `prompt`.
+async fn announced_as(
+    control: &mut Control,
+    session: SessionId,
+    title: &str,
+    prompt: Option<&str>,
+) {
+    let session = session.to_string();
+    time::timeout(WAIT, async {
+        loop {
+            if let Message::Inventory { sessions, .. } = control.recv().await.unwrap()
+                && sessions.iter().any(|announced| {
+                    announced.session == session
+                        && announced.title == title
+                        && announced.prompt.as_deref() == prompt
+                })
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect(NEVER_ANNOUNCED);
+}
+
+/// A node names each session it holds as its own store does as it
+/// announces, so the hub hears a title saved after the session appeared,
+/// and a title derived from the first prompt as that prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_announces_each_session_as_its_store_names_it() {
+    let node_state = private_dir();
+    let state = StateDir::from_path(node_state.path().canonicalize().unwrap());
+    let mut store = SessionDatabase::open_state(&state).unwrap();
+    let mut session = StoredSession::<StoredMessage, Value, Value>::new(MODEL, CWD);
+    store.save(&session, None).unwrap();
+    let source = HostedSessions::new(Agent::holding(session.id), no_status(), state);
+    let link = NativeLink::start_in(node_state, Arc::new(source), true).await;
+    let mut control = link.hub.control();
+    announced_as(&mut control, session.id, "", None).await;
+
+    session.replace_messages(vec![prompt(PROMPT)]);
+    session.update_title_if_default();
+    store.save(&session, None).unwrap();
+    announced_as(&mut control, session.id, "", Some(PROMPT)).await;
+
+    session.set_title(NODE_TITLE.to_owned());
+    store.save(&session, None).unwrap();
+    announced_as(&mut control, session.id, NODE_TITLE, None).await;
+}
+
+fn prompt(text: &str) -> StoredMessage {
+    serde_json::from_value(json!({
+        "id": ItemId::generate().to_string(),
+        "type": "user",
+        "text": text,
+        "origin": "turn",
+    }))
+    .unwrap()
 }

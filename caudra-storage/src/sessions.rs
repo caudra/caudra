@@ -81,6 +81,10 @@ pub const SESSIONS_DIR: &str = "sessions";
 const DEFAULT_TITLE: &str = "New session";
 pub const DEFAULT_SUBAGENT_PROFILE_NAME: &str = "builtin";
 const MAX_TITLE_LEN: usize = 100;
+/// What a fork's title adds to its source's base title, around the fork's
+/// number.
+pub const FORK_NUMBER_OPEN: &str = " (fork #";
+pub const FORK_NUMBER_CLOSE: &str = ")";
 /// Where a shrink rewrite parks the log it is about to drop, as `archive/<id>/`.
 pub(crate) const ARCHIVE_DIR: &str = "archive";
 /// Archives kept per session. The extra ones go on the next archive, not on a
@@ -1279,12 +1283,30 @@ pub fn normalize_title(title: &str) -> String {
 }
 
 pub fn generate_title<M: TitleSource>(messages: &[M]) -> String {
-    let first_user_text = messages.iter().find_map(|m| m.first_user_text());
+    derived_title(messages.iter().find_map(|m| m.first_user_text()))
+}
 
+/// The title [`generate_title`] derives from the first user text it finds.
+fn derived_title(first_user_text: Option<&str>) -> String {
     let Some(text) = first_user_text.map(str::trim).filter(|t| !t.is_empty()) else {
         return DEFAULT_TITLE.into();
     };
     truncate_title(&normalize_title(text))
+}
+
+/// A fork's title as its base title and its number, else `title` itself and
+/// no number.
+pub fn split_fork_title(title: &str) -> (&str, Option<u32>) {
+    let Some((base, suffix)) = title.rsplit_once(FORK_NUMBER_OPEN) else {
+        return (title, None);
+    };
+    let Some(number) = suffix
+        .strip_suffix(FORK_NUMBER_CLOSE)
+        .and_then(|number| number.parse().ok())
+    else {
+        return (title, None);
+    };
+    (base, Some(number))
 }
 
 /// Shared by the heuristic title and the model-written one, so both render the

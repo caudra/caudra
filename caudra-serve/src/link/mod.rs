@@ -51,6 +51,7 @@ use caudra_link::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
+use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -82,6 +83,7 @@ pub use command::{
 };
 pub use controls::{LinkPhase, LinkWatch, LinkedControl, LinkedHubStatus, ProcessLinkStatus};
 pub use dial::LinkStore;
+use directory::announced_name;
 pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
     NodePolicy, hub_lines, hub_status, pair_hub, remove_hub,
@@ -247,7 +249,8 @@ enum Carries {
 
 /// A session a node announced, as it last told it.
 struct Announced {
-    title: String,
+    /// What the node calls it, `Untitled` where it told no name.
+    name: SessionName,
     holder: Holder,
     pid: u32,
     state: Option<PaneState>,
@@ -1053,7 +1056,7 @@ impl LinkHub {
             node.sessions.insert(
                 session,
                 Announced {
-                    title: announced.title,
+                    name: announced_name(announced.title, announced.prompt),
                     holder: announced.holder,
                     pid,
                     state,

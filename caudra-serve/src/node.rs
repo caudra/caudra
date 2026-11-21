@@ -4,8 +4,9 @@
 //! made relative to that prefix and what it learned of the caller attached.
 //! `caudra serve` holds one node of its own, [`SELF_NODE`], in process.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::Request;
 use axum::middleware::{self, Next};
@@ -18,7 +19,7 @@ use caudra_link::CloseCode;
 use caudra_link::LinkError;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-use caudra_storage::sessions::{SessionDatabase, SessionError};
+use caudra_storage::sessions::{SessionDatabase, SessionError, SessionName};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use http::StatusCode;
@@ -58,6 +59,8 @@ pub(crate) const NOT_SERVED: &str =
     "This machine does not serve it to hubs: [link] services leaves out";
 const ERROR_FIELD: &str = "error";
 const KIND_FIELD: &str = "kind";
+/// How long reading the names of sessions waits for a SQLite writer.
+const NAMES_READ_WAIT: Duration = Duration::from_millis(250);
 const PAUSED_KIND: &str = "paused";
 const SERVICE_DENIED_KIND: &str = "service_denied";
 const LINK_DISABLED_KIND: &str = "link_disabled";
@@ -243,6 +246,117 @@ impl SessionsClock {
         }
         Ok(())
     }
+}
+
+/// The names of sessions as their store tells them, read on one connection
+/// kept while the store has its WAL, so a read learns from `data_version`
+/// whether anything was written since it last checked a session. A session
+/// is named again as its `write_version` moves.
+#[derive(Default)]
+pub(crate) struct SessionNames {
+    database: Option<SessionDatabase>,
+    named: HashMap<SessionId, Named>,
+}
+
+/// A session's name, and when it was read.
+struct Named {
+    write_version: Option<i64>,
+    /// The kept connection's `data_version` when the session was last
+    /// checked, `None` when read on a connection that was not kept.
+    checked: Option<i64>,
+    name: SessionName,
+}
+
+impl SessionNames {
+    /// The name of each of `sessions` in the store of `state_dir`, `Untitled`
+    /// for one that cannot be read, and none when the store cannot be.
+    /// Blocks.
+    pub(crate) fn of(
+        &mut self,
+        state_dir: &StateDir,
+        sessions: &[SessionId],
+    ) -> HashMap<SessionId, SessionName> {
+        if sessions.is_empty() {
+            return HashMap::new();
+        }
+        if let Err(error) = self.read(state_dir, sessions) {
+            tracing::debug!(%error, sessions = sessions.len(), "could not read the names of sessions");
+            self.database = None;
+            self.named.clear();
+            return HashMap::new();
+        }
+        sessions
+            .iter()
+            .map(|session| {
+                let name = self.named.get(session).map(|named| named.name.clone());
+                (*session, name.unwrap_or_default())
+            })
+            .collect()
+    }
+
+    fn read(&mut self, state_dir: &StateDir, sessions: &[SessionId]) -> Result<(), SessionError> {
+        if self.database.is_none() {
+            self.database = SessionDatabase::open_read_only_shared(state_dir, NAMES_READ_WAIT).ok();
+        }
+        match &self.database {
+            Some(database) => {
+                let data_version = database.data_version()?;
+                name_again(&mut self.named, database, Some(data_version), sessions);
+            }
+            None => {
+                let database = SessionDatabase::open_read_only_briefly(state_dir, NAMES_READ_WAIT)?;
+                name_again(&mut self.named, &database, None, sessions);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Names again each of `sessions` that was not checked at `data_version`
+/// and was written since it was named, forgetting one that cannot be read.
+fn name_again(
+    named: &mut HashMap<SessionId, Named>,
+    database: &SessionDatabase,
+    data_version: Option<i64>,
+    sessions: &[SessionId],
+) {
+    for &session in sessions {
+        let known = named.get(&session);
+        if data_version.is_some() && known.is_some_and(|known| known.checked == data_version) {
+            continue;
+        }
+        match name_at(database, session, known) {
+            Ok((write_version, name)) => {
+                let entry = Named {
+                    write_version,
+                    checked: data_version,
+                    name,
+                };
+                named.insert(session, entry);
+            }
+            Err(error) => {
+                tracing::debug!(%error, %session, "could not read a session's name");
+                named.remove(&session);
+            }
+        }
+    }
+}
+
+/// The `write_version` of `session` and its name, `known` unless it was
+/// written since.
+fn name_at(
+    database: &SessionDatabase,
+    session: SessionId,
+    known: Option<&Named>,
+) -> Result<(Option<i64>, SessionName), SessionError> {
+    let write_version = database.write_version(session)?;
+    let name = match known {
+        Some(known) if write_version.is_some() && known.write_version == write_version => {
+            known.name.clone()
+        }
+        _ => database.session_name(session)?,
+    };
+    Ok((write_version, name))
 }
 
 /// What the node services of an in-process node share. `prefix` is where
@@ -444,4 +558,128 @@ async fn served_only(served: bool, service: LinkService, request: Request, next:
         Json(json!({ ERROR_FIELD: format!("{NOT_SERVED} {}", service.name()), KIND_FIELD: SERVICE_DENIED_KIND, "service": service.name() })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use caudra_storage::StateDir;
+    use caudra_storage::id::{ItemId, SessionId};
+    use caudra_storage::sessions::{SESSIONS_DB_FILE, Session, SessionDatabase, SessionName};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::SessionNames;
+    use crate::sessions::tests::Message;
+
+    const MODEL: &str = "anthropic/claude-test";
+    const CWD: &str = "/project";
+    const FIRST_TITLE: &str = "Fix the flaky test";
+    const SECOND_TITLE: &str = "Ship the release";
+    const RENAMED: &str = "Ship the release notes";
+    const PROMPT: &str = "why does the test fail";
+
+    type StoredSession = Session<Message, Value, Value>;
+
+    /// A store held open as a running node holds it, so the names are read
+    /// on a kept connection.
+    fn held_store() -> (TempDir, StateDir, SessionDatabase) {
+        let temp = TempDir::new().unwrap();
+        let state = StateDir::from_path(temp.path().to_owned());
+        let store = SessionDatabase::open_state(&state).unwrap();
+        (temp, state, store)
+    }
+
+    fn titled(store: &mut SessionDatabase, title: &str) -> StoredSession {
+        let mut session = StoredSession::new(MODEL, CWD);
+        session.set_title(title.to_owned());
+        store.save(&session, None).unwrap();
+        session
+    }
+
+    fn named(names: &[(SessionId, &str)]) -> HashMap<SessionId, SessionName> {
+        names
+            .iter()
+            .map(|(session, title)| (*session, SessionName::Title((*title).to_owned())))
+            .collect()
+    }
+
+    #[test_case(true ; "after_another_was_asked")]
+    #[test_case(false ; "asked_first")]
+    fn a_rename_names_a_session_however_the_others_were_asked_since(other_asked_first: bool) {
+        let (_temp, state, mut store) = held_store();
+        let first = titled(&mut store, FIRST_TITLE);
+        let mut second = titled(&mut store, SECOND_TITLE);
+        let mut names = SessionNames::default();
+        let both = names.of(&state, &[first.id, second.id]);
+        assert!(names.database.is_some());
+
+        second.set_title(RENAMED.to_owned());
+        store.save(&second, None).unwrap();
+        let first_again = other_asked_first.then(|| names.of(&state, &[first.id]));
+        let second_again = names.of(&state, &[second.id]);
+
+        assert_eq!(
+            both,
+            named(&[(first.id, FIRST_TITLE), (second.id, SECOND_TITLE)])
+        );
+        assert_eq!(
+            first_again,
+            other_asked_first.then(|| named(&[(first.id, FIRST_TITLE)]))
+        );
+        assert_eq!(second_again, named(&[(second.id, RENAMED)]));
+    }
+
+    #[test_case(false ; "asked_after_a_readable_one")]
+    #[test_case(true ; "asked_before_a_readable_one")]
+    fn a_session_that_cannot_be_read_leaves_the_others_named(unreadable_first: bool) {
+        let (_temp, state, mut store) = held_store();
+        let healthy = titled(&mut store, FIRST_TITLE);
+        let mut unreadable = StoredSession::new(MODEL, CWD);
+        unreadable.replace_messages(vec![
+            serde_json::from_value(json!({
+                "id": ItemId::generate().to_string(),
+                "type": "user",
+                "origin": "turn",
+                "text": PROMPT,
+            }))
+            .unwrap(),
+        ]);
+        store.save(&unreadable, None).unwrap();
+        store.spoil_history(unreadable.id).unwrap();
+        let mut names = SessionNames::default();
+
+        let mut asked = [healthy.id, unreadable.id];
+        if unreadable_first {
+            asked.reverse();
+        }
+
+        let read = names.of(&state, &asked);
+
+        assert_eq!(
+            read,
+            HashMap::from([
+                (healthy.id, SessionName::Title(FIRST_TITLE.into())),
+                (unreadable.id, SessionName::Untitled),
+            ])
+        );
+        assert!(names.database.is_some());
+    }
+
+    #[test_case(true ; "while_a_store_is_held_open")]
+    #[test_case(false ; "while_no_store_exists")]
+    fn asking_for_no_sessions_opens_no_store(stored: bool) {
+        let temp = TempDir::new().unwrap();
+        let state = StateDir::from_path(temp.path().to_owned());
+        let _store = stored.then(|| SessionDatabase::open_state(&state).unwrap());
+        let mut names = SessionNames::default();
+
+        let read = names.of(&state, &[]);
+
+        assert!(read.is_empty());
+        assert!(names.database.is_none());
+        assert_eq!(state.path().join(SESSIONS_DB_FILE).exists(), stored);
+    }
 }

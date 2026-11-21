@@ -16,7 +16,7 @@ use caudra_agent::native::{
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::{ChannelKind, Link, LinkError, OpenHeader, Responder};
 use caudra_storage::id::SessionId;
-use caudra_storage::sessions::{persistent_session_titles, private_sessions};
+use caudra_storage::sessions::{SessionName, persistent_session_titles, private_sessions};
 use caudra_terminal_host::status::PaneState;
 use futures_lite::io::AsyncWriteExt;
 use serde::Deserialize;
@@ -26,8 +26,15 @@ use super::{LinkHub, NodeKind, blocking};
 
 const NO_DIRECTORY: &str = "the hub ended the channel before it sent what it lists";
 
-/// The sessions a node runs that the asking process may attach to, each with what it does.
-type Reachable = BTreeMap<SessionId, Option<PaneState>>;
+/// The sessions a node runs that the asking process may attach to.
+type Reachable = BTreeMap<SessionId, Listed>;
+
+/// A session the asking process may attach to: what it does, and what the
+/// directory calls it.
+struct Listed {
+    state: Option<PaneState>,
+    title: Option<String>,
+}
 
 /// What a `projects` list tells of each session it embeds.
 #[derive(Deserialize)]
@@ -86,7 +93,7 @@ impl LinkHub {
     async fn directory(&self, asker: &str, instance: &Locator) -> Result<WireDirectory, LinkError> {
         let own = self.own.get().map(|own| own.sessions.clone());
         let (pairing, store) = (self.pairing.clone(), self.store.clone());
-        let (records, private, shown, mut titles) = blocking(move || {
+        let (records, private, shown, stored) = blocking(move || {
             (
                 pairing.registry.list(),
                 private_sessions(&store),
@@ -107,37 +114,48 @@ impl LinkHub {
             .map(|record| (record.id.as_str(), record.label()))
             .collect();
         let hub = node_id(self.acceptor.identity());
+        let stored_title = |session: &SessionId| stored.get(session).cloned();
         let mut reachable: BTreeMap<String, Reachable> = BTreeMap::new();
         let own_reachable = reachable.entry(hub.clone()).or_default();
         for session in shown
             .into_iter()
             .filter(|session| !private.contains(&session.id))
         {
-            own_reachable.insert(session.id, session.activity.map(|activity| activity.state));
-            if !session.title.is_empty() {
-                titles.insert(session.id, session.title);
-            }
+            let listed = Listed {
+                state: session.activity.map(|activity| activity.state),
+                title: named(session.name).or_else(|| stored_title(&session.id)),
+            };
+            own_reachable.insert(session.id, listed);
         }
-        let mut listed = Vec::new();
+        let mut announced_by_node = Vec::new();
         for (id, node) in self.linked().iter() {
             if node.kind != NodeKind::Local && !granted.contains(id.as_str()) {
                 continue;
             }
-            let sessions = node.sessions.iter().filter_map(|(&session, announced)| {
-                let held_by_asker = id == asker && announced.holder.instance == *instance;
-                let holder = node.holder(session).filter(|_| !held_by_asker)?;
-                (!holder.policy.paused && !private.contains(&session))
-                    .then_some((session, announced.state))
-            });
-            let node_reachable = reachable.entry(id.clone()).or_default();
-            for (session, state) in sessions {
-                node_reachable.entry(session).or_insert(state);
-            }
-            listed.extend(node.watched.projects());
+            let sessions: Vec<_> = node
+                .sessions
+                .iter()
+                .filter_map(|(&session, announced)| {
+                    let held_by_asker = id == asker && announced.holder.instance == *instance;
+                    let holder = node.holder(session).filter(|_| !held_by_asker)?;
+                    (!holder.policy.paused && !private.contains(&session))
+                        .then(|| (session, announced.state, named(announced.name.clone())))
+                })
+                .collect();
+            announced_by_node.push((id.clone(), sessions, node.watched.projects()));
         }
-        for projects in listed {
-            for (session, title) in told_titles(&projects) {
-                titles.entry(session).or_insert(title);
+        for (id, sessions, projects) in announced_by_node {
+            let told: HashMap<SessionId, String> = projects
+                .map(|projects| told_titles(&projects).into_iter().collect())
+                .unwrap_or_default();
+            let node_reachable = reachable.entry(id).or_default();
+            for (session, state, title) in sessions {
+                node_reachable.entry(session).or_insert_with(|| Listed {
+                    state,
+                    title: title
+                        .or_else(|| stored_title(&session))
+                        .or_else(|| told.get(&session).cloned()),
+                });
             }
         }
         let mut nodes: Vec<WireDirectoryNode> = reachable
@@ -148,10 +166,10 @@ impl LinkHub {
                     .then(|| labels.remove(node.as_str()).unwrap_or(&node).to_owned()),
                 sessions: sessions
                     .into_iter()
-                    .map(|(session, state)| WireDirectorySession {
+                    .map(|(session, listed)| WireDirectorySession {
                         session,
-                        title: titles.remove(&session).unwrap_or_default(),
-                        state: state.map(WirePaneState::from),
+                        title: listed.title.unwrap_or_default(),
+                        state: listed.state.map(WirePaneState::from),
                     })
                     .collect(),
                 node,
@@ -161,20 +179,58 @@ impl LinkHub {
         Ok(WireDirectory { nodes })
     }
 
-    pub(crate) fn session_title(&self, node: &str, session: SessionId) -> Option<String> {
-        let (projects, announced) = {
+    /// What node `node` calls `session`, which it announced: see [`name_of`].
+    pub(crate) fn session_title(&self, node: &str, session: SessionId) -> SessionName {
+        let (announced, projects) = {
             let linked = self.linked();
-            let node = linked.get(node)?;
-            let announced = node.sessions.get(&session)?.title.clone();
-            (node.watched.projects(), announced)
+            let Some(node) = linked.get(node) else {
+                return SessionName::Untitled;
+            };
+            let Some(announced) = node.sessions.get(&session) else {
+                return SessionName::Untitled;
+            };
+            (announced.name.clone(), node.watched.projects())
         };
-        projects
-            .and_then(|projects| {
-                told_titles(&projects).into_iter().find_map(|(id, title)| {
-                    (id == session && !title.trim().is_empty()).then_some(title)
-                })
-            })
-            .or_else(|| (!announced.trim().is_empty()).then_some(announced))
+        name_of(announced, projects.as_deref(), session)
+    }
+}
+
+/// What a node calls a session it announced as `title`, else as the first
+/// line of its first prompt, `prompt`. A blank title or the placeholder one
+/// is none.
+pub(super) fn announced_name(title: String, prompt: Option<String>) -> SessionName {
+    match SessionName::title(Some(title)) {
+        SessionName::Untitled => prompt
+            .filter(|prompt| !prompt.trim().is_empty())
+            .map_or(SessionName::Untitled, SessionName::Prompt),
+        title => title,
+    }
+}
+
+/// The name a node announced for `session`, read from its store as it
+/// announces. Else the title the `projects` event data `projects` told when
+/// last fetched, which says nothing of whether it was derived from the first
+/// prompt, so it names the session only as a prompt does.
+fn name_of(announced: SessionName, projects: Option<&str>, session: SessionId) -> SessionName {
+    if announced != SessionName::Untitled {
+        return announced;
+    }
+    let told = projects.and_then(|projects| {
+        told_titles(projects)
+            .into_iter()
+            .find_map(|(id, title)| (id == session).then_some(title))
+    });
+    match SessionName::title(told) {
+        SessionName::Title(told) => SessionName::Prompt(told),
+        name => name,
+    }
+}
+
+/// The text a directory lists for a session called `name`.
+fn named(name: SessionName) -> Option<String> {
+    match name {
+        SessionName::Title(text) | SessionName::Prompt(text) => Some(text),
+        SessionName::Untitled => None,
     }
 }
 
@@ -247,10 +303,12 @@ mod tests {
         WireDirectory, WireDirectoryNode, WireDirectorySession, WirePaneState,
     };
     use caudra_storage::id::SessionId;
+    use caudra_storage::sessions::SessionName;
     use caudra_terminal_host::status::PaneState;
     use serde_json::json;
+    use test_case::test_case;
 
-    use super::{merge, told_titles};
+    use super::{announced_name, merge, name_of, told_titles};
 
     const HUB: &str = "hub";
     const HUB_LABEL: &str = "the hub as paired";
@@ -260,6 +318,12 @@ mod tests {
     const WORKTREE_TITLE: &str = "in a worktree";
     const ROOT: &str = "/work";
     const WORKTREE_ROOT: &str = "/work-tree";
+    const TITLE: &str = "Fix the flaky test";
+    const PROMPT: &str = "why does the test fail";
+    const STALE: &str = "what the projects list last told";
+    const OTHER_TITLE: &str = "another session";
+    const PLACEHOLDER: &str = "New session";
+    const BLANK: &str = "  ";
 
     fn session(session: SessionId, state: Option<PaneState>) -> WireDirectorySession {
         WireDirectorySession {
@@ -305,6 +369,51 @@ mod tests {
                 (in_worktree, WORKTREE_TITLE.to_owned()),
             ]
         );
+    }
+
+    #[test_case(TITLE, None, SessionName::Title(TITLE.into()) ; "a_title")]
+    #[test_case("", Some(PROMPT), SessionName::Prompt(PROMPT.into()) ; "a_prompt")]
+    #[test_case(TITLE, Some(PROMPT), SessionName::Title(TITLE.into()) ; "a_title_beats_a_prompt")]
+    #[test_case(PLACEHOLDER, None, SessionName::Untitled ; "the_placeholder")]
+    #[test_case("", Some(BLANK), SessionName::Untitled ; "a_blank_prompt")]
+    #[test_case("", None, SessionName::Untitled ; "nothing")]
+    fn an_announced_title_names_the_session(
+        title: &str,
+        prompt: Option<&str>,
+        expected: SessionName,
+    ) {
+        assert_eq!(
+            announced_name(title.to_owned(), prompt.map(str::to_owned)),
+            expected
+        );
+    }
+
+    #[test_case(SessionName::Title(TITLE.into()), Some(STALE), SessionName::Title(TITLE.into()) ; "an_announced_title_beats_a_stale_told_one")]
+    #[test_case(SessionName::Prompt(PROMPT.into()), Some(STALE), SessionName::Prompt(PROMPT.into()) ; "an_announced_prompt_beats_a_told_title")]
+    #[test_case(SessionName::Untitled, Some(STALE), SessionName::Prompt(STALE.into()) ; "a_told_title_names_what_was_announced_untitled_as_a_prompt")]
+    #[test_case(SessionName::Untitled, Some(PLACEHOLDER), SessionName::Untitled ; "a_told_placeholder_is_none")]
+    #[test_case(SessionName::Untitled, Some(BLANK), SessionName::Untitled ; "a_told_blank_title_is_none")]
+    #[test_case(SessionName::Untitled, None, SessionName::Untitled ; "no_projects_told")]
+    fn the_announced_name_wins_over_the_told_title(
+        announced: SessionName,
+        told: Option<&str>,
+        expected: SessionName,
+    ) {
+        let (session, other) = (SessionId::generate(), SessionId::generate());
+        let projects = told.map(|title| {
+            json!({
+                "tree": [{
+                    "root": ROOT,
+                    "sessions": [
+                        { "id": other, "title": OTHER_TITLE },
+                        { "id": session, "title": title },
+                    ],
+                }],
+            })
+            .to_string()
+        });
+
+        assert_eq!(name_of(announced, projects.as_deref(), session), expected);
     }
 
     #[test]
