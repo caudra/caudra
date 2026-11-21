@@ -9,6 +9,7 @@ const HOT = [
   "annotate/editor.tsx",
   "board/board-tab.tsx",
   "board/lane.tsx",
+  "browser/send-to.tsx",
   "browser/use-browser.ts",
   "center/tab-group.tsx",
   "chat/markdown.tsx",
