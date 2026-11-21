@@ -93,7 +93,7 @@ pub(crate) fn pages<S: Clone + Send + Sync + 'static>(router: Router<S>) -> Rout
 
 async fn serve(method: Method, uri: Uri, headers: HeaderMap) -> Response {
     let path = uri.path();
-    if is_server_route(path) {
+    if path.is_empty() || is_server_route(path) {
         return StatusCode::NOT_FOUND.into_response();
     }
     if method != Method::GET && method != Method::HEAD {
@@ -754,6 +754,21 @@ mod tests {
 
         assert_eq!(reply.status, StatusCode::NOT_FOUND);
         assert!(reply.body.is_empty());
+    }
+
+    /// An HTTP/2 `CONNECT` without `:protocol` names an authority and no
+    /// path, so it names no page either.
+    #[test]
+    fn a_target_without_a_path_is_no_page() {
+        let runtime = Builder::new_current_thread().build().unwrap();
+
+        let response = runtime.block_on(serve(
+            Method::CONNECT,
+            Uri::from_static(TEST_HOST),
+            HeaderMap::new(),
+        ));
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]
