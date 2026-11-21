@@ -31,9 +31,10 @@ Caudra never deletes the last lane. Deleting a lane that holds cards asks which 
 
 **Add card** at the bottom of a lane takes a title. Press Enter to create the card. Click a card to edit it:
 
-- **Title** and **Labels**. Each label gets a color from its text, so a label keeps its color on every card. The label field lists the labels already on the board, archived cards included, as soon as it gets focus, the most used first. Typing narrows the list. Pick a label with the arrow keys and Enter, or click it. Enter with no label picked adds the text you typed, and Escape closes the list.
+- **Title**.
+- **Lane** and **Labels**, in one row. Each label gets a color from its text, so a label keeps its color on every card. The label field lists the labels already on the board, archived cards included, as soon as it gets focus, the most used first. Typing narrows the list. Pick a label with the arrow keys and Enter, or click it. Enter with no label picked adds the text you typed, and Escape closes the list.
 - **Description**, in Markdown, with **Preview**. Task lists work as checklists.
-- **Lane**, **Archive**, and **Delete…**.
+- **Archive** and **Delete…**, in the **⋯** menu beside the copy button at the top.
 
 Drag a card to another place in its lane or to another lane. On a phone, or from the keyboard, use the card menu: **Move to lane**, **Move up**, and **Move down**.
 

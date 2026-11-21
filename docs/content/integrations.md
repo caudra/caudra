@@ -18,7 +18,7 @@ This page says pull request throughout. On GitLab, the same controls name merge 
 
 ## Connect a service
 
-Open **Settings** > **Integrations**, or run **Integrations** from the command palette. Each service lists its connections and a form to add one.
+Open **Settings** > **Integrations**, or run **Integrations** from the command palette. Each service has a card that lists its connections. **Add connection** on the card opens the form.
 
 - **GitHub.** Enter the host, which is `github.com` or your GitHub Enterprise Server host. Then pick one way to sign in:
   - **Token.** Paste a personal access token. **Create a token** opens GitHub's token page. The token needs read access to the repositories you open, and write access to pull requests and issues for reviews and merges. Other actions need the matching permission on GitHub, and Caudra hides or disables an action your account cannot take.
@@ -30,7 +30,7 @@ Open **Settings** > **Integrations**, or run **Integrations** from the command p
 - **Codeberg.** Paste an access token made the same way. Codeberg always connects to `codeberg.org`, so the form asks for no host.
 - **Jira.** Enter your site, such as `your-team.atlassian.net`, the email of your Atlassian account, and an API token. **Create a token** opens Atlassian's API token page.
 
-Caudra checks the credentials before it saves the connection. For Gitea and Forgejo it also checks which product the server runs, and refuses a Forgejo server connected as Gitea, or the reverse. A host has one connection, so connecting it again with the same service replaces it. To connect a host as another service, disconnect it first. **Recheck** tests a saved connection, and **Disconnect** deletes it and its credentials.
+Caudra checks the credentials before it saves the connection. For Gitea and Forgejo it also checks which product the server runs, and refuses a Forgejo server connected as Gitea, or the reverse. A host has one connection, so connecting it again with the same service replaces it. To connect a host as another service, disconnect it first. In a connection's **⋯** menu, **Recheck** tests it, and **Disconnect** deletes it and its credentials. When a check fails, the connection says why and offers **Recheck** beside the reason.
 
 ## Pull requests
 
