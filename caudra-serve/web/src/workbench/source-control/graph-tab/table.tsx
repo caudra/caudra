@@ -1,5 +1,5 @@
-import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react"
-import type { VirtualItem } from "@tanstack/react-virtual"
+import { memo, useEffect, useImperativeHandle, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type Ref } from "react"
+import type { Virtualizer } from "@tanstack/react-virtual"
 import { cn } from "cn"
 import { GitGraphIcon } from "lucide-react"
 
@@ -14,7 +14,8 @@ import { CommitMenuItems, Lanes, RefBadges, RequestPills, SELECTED, Summary } fr
 import { OriginChip } from "#web/sessions/origin-chip"
 import { markCount, SessionMarks } from "../graph/session-marks"
 import { commitSessions } from "../graph/sessions"
-import type { GraphCommit, GraphItem } from "../graph/use-graph"
+import { OVERSCAN, type GraphCommit, type GraphItem } from "../graph/use-graph"
+import { useVirtualRows } from "../../virtual-rows"
 import { COLUMN_IDS, COLUMN_LABELS, fittedColumns, gridTemplate, handleSide, resizeColumn, toggleColumn, visibleColumns, type ColumnId, type ColumnSettings } from "./columns"
 import { highlight, type Search } from "./search"
 
@@ -25,9 +26,14 @@ const PAGE_FRACTION = 2
 /** Mod and this key copy the selected commit's hash; with Shift, its message. */
 const COPY_KEY = "c"
 
+/** Scrolls the table to a row, once it is drawn. */
+export type RowScroller = Pick<Virtualizer<HTMLDivElement, Element>, "scrollToIndex">
+
 type CommitTableProps = {
   label: string
   items: readonly GraphItem[]
+  /** The key of each item. */
+  keys: readonly string[]
   graphs: readonly RowGraph[]
   graphWidth: number
   columns: ColumnSettings
@@ -41,11 +47,10 @@ type CommitTableProps = {
   markerLabel: (item: GraphItem) => string
   actions: (commit: GraphCommit) => CommitActions
   states: RefStates
-  scroll: RefObject<HTMLDivElement | null>
-  /** The rows in sight. */
-  shown: readonly VirtualItem[]
-  /** The height of every row together. */
-  height: number
+  /** Asks for more items, once the rows in sight near the last. */
+  more: () => void
+  /** What scrolls the rows, which only the table draws again as they scroll. */
+  ref?: Ref<RowScroller>
   rowId: (index: number) => string
   status: string | null
   /** What follows the last row. */
@@ -54,10 +59,15 @@ type CommitTableProps = {
 
 /** The commits as rows of columns, one selected, which the arrow keys move. */
 export function CommitTable(props: CommitTableProps) {
-  const { label, items, graphs, graphWidth, columns, setColumns, selected, select, activate, search, matches, markerLabel, actions, states, scroll, shown, height, rowId, status, footer } = props
+  const { label, items, keys, graphs, graphWidth, columns, setColumns, selected, select, activate, search, matches, markerLabel, actions, states, more, ref, rowId, status, footer } = props
   const [focused, setFocused] = useState(false)
   const [tableWidth, setTableWidth] = useState(0)
   const table = useRef<HTMLDivElement>(null)
+  const scroll = useRef<HTMLDivElement>(null)
+  const { virtualizer, shown, height } = useVirtualRows(scroll, keys, ROW_HEIGHT, OVERSCAN)
+  useImperativeHandle(ref, () => virtualizer, [virtualizer])
+  const last = shown.at(-1)?.index ?? -1
+  useEffect(() => { if (last >= 0 && last >= keys.length - shown.length * 2) more() }, [last, keys.length, shown.length, more])
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => setTableWidth(Math.round(entry!.contentRect.width)))
     observer.observe(table.current!)
