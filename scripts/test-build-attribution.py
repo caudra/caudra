@@ -770,6 +770,37 @@ class AttributionTests(unittest.TestCase):
         with self.assertRaises(attribution.AttributionError):
             attribution.safe_relative("/secret")
 
+    def test_reviewed_notice_link_skipped_and_other_links_refused(self):
+        outside = self.root / "secret"
+        outside.write_text(MIT)
+        package = self.package()
+        root = Path(package["manifest_path"]).parent
+        (root / "LICENSE").symlink_to(outside)
+        (root / "COPYING").write_text(MIT)
+        linked = frozenset({"LICENSE"})
+        self.assertEqual(
+            attribution.license_files(root, linked=linked), [root / "COPYING"]
+        )
+        (root / "NOTICE").symlink_to(outside)
+        with self.assertRaisesRegex(attribution.AttributionError, "symlink"):
+            attribution.license_files(root, linked=linked)
+
+    def test_reviewed_notice_link_matches_its_path_and_a_file_only(self):
+        outside = self.root / "secret"
+        outside.write_text(MIT)
+        package = self.package()
+        root = Path(package["manifest_path"]).parent
+        nested = root / "vendored"
+        nested.mkdir()
+        (nested / "LICENSE").symlink_to(outside)
+        linked = frozenset({"LICENSE"})
+        with self.assertRaisesRegex(attribution.AttributionError, "symlink"):
+            attribution.license_files(root, linked=linked)
+        (nested / "LICENSE").unlink()
+        (root / "LICENSE").symlink_to(self.root, target_is_directory=True)
+        with self.assertRaisesRegex(attribution.AttributionError, "symlink"):
+            attribution.license_files(root, linked=linked)
+
     def test_source_archive_exact_contents_and_determinism(self):
         source = self.root / "source"
         source.mkdir()

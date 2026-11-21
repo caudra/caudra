@@ -40,6 +40,12 @@ The web UI's separate DOM frame bundle uses `@rrweb/replay` 2.2.0 from the same 
 
 The statechart model checker is [tla-checker](https://github.com/fabracht/tla-rs), built from Caudra's fork at [tensorninja/tla-rs](https://github.com/tensorninja/tla-rs), copyright (c) 2026 Fabrício Bracht, licensed under the MIT License or the Apache License, Version 2.0, at your option. Caudra uses it under the MIT License. See `THIRD_PARTY_LICENSES/TlaChecker.txt`.
 
+HTTP/3 uses [h3](https://github.com/hyperium/h3) and h3-quinn from a pinned revision, `43745ad87e95b0c035ac9c547aad467303213425`, copyright (c) 2020 h3 authors, licensed under the MIT License. Their `LICENSE` files link to the repository's root license, which `THIRD_PARTY_LICENSES/H3.txt` copies.
+
+The Android app's native library (`caudra-mobile-transport`) is built with [UniFFI](https://github.com/mozilla/uniffi-rs), licensed under the Mozilla Public License, Version 2.0, whose text is in `THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE`. It trusts the root certificates of [webpki-roots](https://github.com/rustls/webpki-roots), whose data is licensed under the Community Data License Agreement, Permissive, Version 2.0. The app carries the attribution bundle for this library, with the source of each MPL-2.0 package, under `licenses/<abi>/` in its APK, one for each ABI it holds.
+
+The Android app loads that library through [JNA](https://github.com/java-native-access/jna) 5.19.1, licensed under the Apache License, Version 2.0, or the GNU Lesser General Public License, version 2.1 or later, at your option. Caudra uses it under the Apache License, Version 2.0. See `THIRD_PARTY_LICENSES/JNA.txt`, which each attribution bundle in the APK carries.
+
 The file, shell, web, and code tools are built on [Workcell](https://github.com/caudra/caudra/tree/main/workcell), copyright The Workcell MCP authors, licensed under the Apache License, Version 2.0. See `THIRD_PARTY_LICENSES/Workcell.txt`.
 
 The Workcell shell output filter includes declarative filter rules copied without modification from [RTK](https://github.com/rtk-ai/rtk) at revision `4ef8730cf3a0dea11c8d64a9b90bc0616fe52100` (tag `v1.0.1`), copyright 2026 RTK AI Labs, licensed under the Apache License, Version 2.0. See `THIRD_PARTY_LICENSES/RTK.txt`.

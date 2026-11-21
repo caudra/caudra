@@ -13,6 +13,8 @@ expo-env.d.ts
 .kotlin/
 modules/*/android/build/
 modules/push/android/src/main/res/
+modules/quic/android/generated/
+modules/quic/ios/generated/
 *.orig.*
 *.jks
 *.p8

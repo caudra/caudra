@@ -34,3 +34,8 @@ workspace-hack-line-style = "workspace-dotted"
 # the workspace-hack would bring host-only crates such as aws-lc-rs and crossterm along.
 [final-excludes]
 workspace-members = ["caudra-h3", "caudra-mobile-transport"]
+
+# Only the mobile library uses UniFFI, and only its bindings generator turns on `cli`, so UniFFI must
+# not unify features into the workspace-hack for every other crate.
+[traversal-excludes]
+third-party = [{ name = "uniffi" }]

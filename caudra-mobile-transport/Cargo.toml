@@ -14,6 +14,13 @@ crate-type = ["lib", "cdylib", "staticlib"]
 [lints]
 workspace = true
 
+[features]
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+required-features = ["bindgen"]
+
 [dependencies]
 caudra-h3 = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }

@@ -6,6 +6,8 @@ export const ADDRESSES_PATH = "/api/addresses"
 export const NEARBY_PROBE_MS = 3000
 /** How long the `caudra connect` address has to answer through its relay. */
 export const CONNECT_PROBE_MS = 10_000
+/** The domain whose names are `caudra connect` addresses, which its relay serves. */
+export const CONNECT_DOMAIN = ".d.caudra.net"
 
 const ADDRESS_KINDS = ["direct", "tailscale", "connect"] as const
 const PROBE_ORDER: Record<AddressKind, number> = { direct: 0, tailscale: 1, connect: 2 }

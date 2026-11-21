@@ -27,7 +27,7 @@ const FIRST_APPLICATION_CODE = 3000
 const LAST_APPLICATION_CODE = 4999
 const MASK_BYTES = 4
 const PROTOCOL_SEPARATOR = ", "
-const READY_STATE = { connecting: 0, open: 1, closing: 2, closed: 3 } as const
+export const READY_STATE = { connecting: 0, open: 1, closing: 2, closed: 3 } as const
 const TIMED_OUT = new Error("The WebTransport session did not open in time")
 const ABANDONED = new Error("The socket closed while it opened")
 
@@ -38,7 +38,7 @@ export interface SocketEventMap {
   error: object
 }
 
-type Listener<K extends keyof SocketEventMap> = (event: SocketEventMap[K]) => void
+export type Listener<K extends keyof SocketEventMap> = (event: SocketEventMap[K]) => void
 
 /** What the page's sockets use of a WebSocket, which a socket over
  * WebTransport offers too. */
@@ -65,7 +65,12 @@ export interface Session {
 
 export type OpenSession = (url: string) => Session
 
+/** Opens a socket to `url` over the app's own transport, or answers null
+ * when that transport does not carry it. */
+export type OpenNativeSocket = (url: URL, protocols: readonly string[]) => Socket | null
+
 let openSession: OpenSession | null = null
+let openNative: OpenNativeSocket | null = null
 let failed = false
 
 /** Lets sockets open over WebTransport with `open` from now on, or only as
@@ -74,6 +79,12 @@ let failed = false
 export function offerWebTransport(open: OpenSession | null) {
   openSession = open
   failed = false
+}
+
+/** Lets an app open sockets with `open` first from now on, or no longer
+ * with `null`. A page has no transport of its own. */
+export function offerNativeSockets(open: OpenNativeSocket | null) {
+  openNative = open
 }
 
 /** Whether a socket to `url` tries WebTransport first: offered, never
@@ -91,15 +102,18 @@ export function sessionUrl(url: URL, protocols: readonly string[]): string {
 }
 
 /** Opens a socket to `url`, a `ws:` or `wss:` URL, offering `protocols`:
- * over WebTransport where the page offers it, else, or once that fails, as
- * a WebSocket. */
+ * over the app's own transport where it carries it, over WebTransport where
+ * the page offers it, else, or once that fails, as a WebSocket, which takes
+ * the URL as a string, the only form React Native's takes. */
 export function openSocket(url: string | URL, protocols: readonly string[]): Socket {
   const target = new URL(url)
-  if (!openSession || !triesWebTransport(target)) return new WebSocket(target, [...protocols])
+  const native = openNative?.(target, protocols)
+  if (native) return native
+  if (!openSession || !triesWebTransport(target)) return new WebSocket(target.href, [...protocols])
   return new ChosenSocket(target, protocols, openSession)
 }
 
-class Listeners {
+export class Listeners {
   private readonly listeners = new Map<keyof SocketEventMap, Set<Listener<never>>>()
 
   add<K extends keyof SocketEventMap>(type: K, listener: Listener<K>) {
@@ -134,13 +148,13 @@ function mask(): Uint8Array {
 }
 
 /** An error named as a WebSocket's `DOMException` of the same kind is. */
-function namedError(name: string, message: string): Error {
+export function namedError(name: string, message: string): Error {
   return Object.assign(new Error(message), { name })
 }
 
 /** The close frame `close(code, reason)` sends, refused as a WebSocket's
  * `close` refuses it. A reason without a code closes normally. */
-function closingPayload(code?: number, reason = ""): Uint8Array<ArrayBuffer> {
+export function closingPayload(code?: number, reason = ""): Uint8Array<ArrayBuffer> {
   if (code !== undefined && code !== NORMAL_CLOSURE && (code < FIRST_APPLICATION_CODE || code > LAST_APPLICATION_CODE)) {
     throw namedError(INVALID_ACCESS_ERROR, `The close code ${code} is neither 1000 nor in 3000 to 4999`)
   }
@@ -388,7 +402,7 @@ class ChosenSocket implements Socket {
     if (wholePage) failed = true
     let socket: WebSocket
     try {
-      socket = new WebSocket(this.url, [...this.protocols])
+      socket = new WebSocket(this.url.href, [...this.protocols])
     } catch {
       this.fail()
       return
