@@ -107,14 +107,15 @@ test("the devices sheet keeps its title, close button and actions on screen whil
   await openSettings(page)
   await page.getByRole("menuitem", { name: /^Devices/ }).click()
   const sheet = page.getByRole("dialog", { name: "Devices", exact: true })
-  await expect(sheet.getByTestId("sign-out-all")).toBeVisible()
+  await expect(sheet.getByTestId("pair-device")).toBeVisible()
   await shorten(page)
   const body = sheet.locator(BODY)
   await pad(body)
   await expectPinned(body, [
     sheet.getByRole("heading", { name: "Devices", exact: true }),
     sheet.getByRole("button", { name: "Close", exact: true }),
-    sheet.getByTestId("sign-out-all"),
+    sheet.getByTestId("manage-devices"),
+    sheet.getByTestId("pair-device"),
   ])
 })
 

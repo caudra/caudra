@@ -1,30 +1,18 @@
-import { useEffect } from "react"
+import { useEffect, useState } from "react"
+import { BellIcon, CircleAlertIcon, InfoIcon, LogOutIcon, MonitorSmartphoneIcon, RotateCwIcon } from "lucide-react"
 
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "#web/components/ui/alert-dialog"
-import { Badge } from "#web/components/ui/badge"
+import { ConfirmAction, DangerZone } from "#web/components/surfaces/confirm-action"
+import { DetailList, DetailRow } from "#web/components/surfaces/details"
+import { EmptyState } from "#web/components/surfaces/empty-state"
+import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
+import { Notice } from "#web/components/surfaces/notice"
+import { PanelHeader } from "#web/components/surfaces/panel-header"
+import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
-import {
-  Sheet,
-  SheetBody,
-  SheetClose,
-  SheetContent,
-  SheetDescription,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from "#web/components/ui/sheet"
-import { HelpButton } from "#web/docs/help-button"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { Sheet, SheetBody, SheetContent, SheetFooter } from "#web/components/ui/sheet"
 import { ConnectSection } from "#web/connect/connect-section"
+import { useFocusReturn } from "#web/hooks/use-focus-return"
 import type { Device } from "@/devices/api"
 import { formatTime, lastUsed, NOT_SAVED, pushText, UNSAVED_SIGN_OUTS } from "@/devices/text"
 import { PairDeviceDialog } from "#web/devices/pair-device-dialog"
@@ -37,106 +25,149 @@ export interface PanelSheet {
   onCloseAutoFocus: (event: Event) => void
 }
 
-export const DEVICES_DETAIL =
-  "Each browser stays signed in until it goes unused for 30 days, 90 days pass since it signed in, or it is signed out here. Sign in another with Pair a device, or with a link caudra serve pair prints."
+export const DEVICES_DETAIL = "Browsers signed in to this server."
 export const NO_DEVICES = "No browser is signed in."
 export const SIGN_OUT_ALL_DETAIL =
   "Every browser, this one too, signs in again with a fresh link, and their chats and terminals close here. Sessions keep running on the server."
+export const DEVICE_LIFETIME = "A browser stays signed in until it goes unused for 30 days, or 90 days after it signed in."
+export const THIS_DEVICE = "This device"
+export const MANAGE_DEVICES = "Manage devices"
+export const SIGNED_IN = "Signed in"
 
-function DeviceRow({ device }: { device: Device }) {
+function deviceActions(label: string): string {
+  return `Actions for ${label}`
+}
+
+function DeviceRow({ device, onDetails }: { device: Device; onDetails: () => void }) {
   const signOut = useApp((state) => state.signOutDevice)
+  const unsaved = device.unsaved_sign_out !== null
   return (
-    <li className="flex items-start justify-between gap-3 py-3" data-testid="device-row" data-device-id={device.id}>
-      <div className="flex min-w-0 flex-col gap-0.5">
-        <span className="flex items-center gap-2 font-medium">
-          {device.label}
-          {device.current && (
-            <Badge variant="secondary" data-testid="this-device">
-              This device
-            </Badge>
-          )}
-        </span>
-        <span className="text-xs text-muted-foreground">Signed in {formatTime(device.created_at)}</span>
-        {device.unsaved_sign_out ? (
-          <span className="text-xs text-amber-600 dark:text-amber-400" data-testid="unsaved-sign-out">
-            {NOT_SAVED}
-          </span>
-        ) : (
+    <ListCard
+      icon={MonitorSmartphoneIcon}
+      title={device.label}
+      onOpen={onDetails}
+      data-testid="device-row"
+      data-device-id={device.id}
+      pills={
+        <>
+          {device.current && <StatusPill size="sm" label={THIS_DEVICE} data-testid="this-device" />}
+          {unsaved && <StatusPill size="sm" tone="warn" icon={CircleAlertIcon} label={NOT_SAVED} data-testid="unsaved-sign-out" />}
+        </>
+      }
+      meta={
+        !unsaved && (
           <>
-            <span className="text-xs text-muted-foreground">Last used {lastUsed(device.last_seen, Date.now())}</span>
-            <span className="text-xs text-muted-foreground" data-testid="device-expires">
-              Expires {formatTime(device.expires_at)}
-            </span>
+            <span>Last used {lastUsed(device.last_seen, Date.now())}</span>
             {device.push && (
-              <span className="text-xs text-muted-foreground" data-testid="device-push">
-                {pushText(device.push)}
+              <span role="img" className="inline-flex" aria-label={pushText(device.push)} title={pushText(device.push)} data-testid="device-push">
+                <BellIcon aria-hidden className="size-3" />
               </span>
             )}
           </>
-        )}
-      </div>
-      {device.unsaved_sign_out ? (
-        <Button size="sm" variant="outline" onClick={() => void signOut(device.id)} data-testid="retry-sign-out">
-          Retry
-        </Button>
-      ) : (
-        <Button size="sm" variant="outline" onClick={() => void signOut(device.id)} data-testid="sign-out-device">
-          Sign out
-        </Button>
-      )}
-    </li>
+        )
+      }
+      aside={
+        unsaved && (
+          <Button size="icon-sm" variant="outline" className="pointer-coarse:size-11" aria-label="Retry the sign-out" title="Retry the sign-out" onClick={() => void signOut(device.id)} data-testid="retry-sign-out">
+            <RotateCwIcon />
+          </Button>
+        )
+      }
+      menu={
+        <RowMenu
+          label={deviceActions(device.label)}
+          actions={[
+            { label: "Details…", icon: InfoIcon, onSelect: onDetails, movesFocus: true },
+            ...(unsaved ? [] : [{ label: "Sign out", icon: LogOutIcon, destructive: true, onSelect: () => void signOut(device.id), testId: "sign-out-device" }]),
+          ]}
+        />
+      }
+    />
   )
 }
 
-function SignOutAll() {
-  const signOutAll = useApp((state) => state.signOutEveryDevice)
+/** When a browser signed in and was last used, when it expires, and how it gets notifications, with its sign-out. */
+function DeviceDetails({ device, onOpenChange }: { device: Device | undefined; onOpenChange: (open: boolean) => void }) {
+  const signOut = useApp((state) => state.signOutDevice)
+  const returnFocus = useFocusReturn(device !== undefined)
   return (
-    <AlertDialog>
-      <AlertDialogTrigger asChild>
-        <Button variant="destructive" data-testid="sign-out-all">
-          Sign out every device
-        </Button>
-      </AlertDialogTrigger>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Sign out every device?</AlertDialogTitle>
-          <AlertDialogDescription>{SIGN_OUT_ALL_DETAIL}</AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={() => void signOutAll()} data-testid="confirm-sign-out-all">
-            Sign out all
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+    <Dialog open={device !== undefined} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md" onCloseAutoFocus={returnFocus} data-testid="device-details">
+        {device && (
+          <>
+            <DialogHeader>
+              <div className="flex flex-wrap items-center gap-2">
+                <DialogTitle>{device.label}</DialogTitle>
+                {device.current && <StatusPill size="sm" label={THIS_DEVICE} />}
+              </div>
+              <DialogDescription>{DEVICE_LIFETIME}</DialogDescription>
+            </DialogHeader>
+            <DialogBody>
+              <DetailList>
+                <DetailRow name={SIGNED_IN}>{formatTime(device.created_at)}</DetailRow>
+                <DetailRow name="Last used">{lastUsed(device.last_seen, Date.now())}</DetailRow>
+                <DetailRow name="Expires" testId="device-expires">{formatTime(device.expires_at)}</DetailRow>
+                <DetailRow name="Notifications" testId="device-notifications">{device.push ? pushText(device.push) : "Off"}</DetailRow>
+              </DetailList>
+            </DialogBody>
+            <DangerZone>
+              {device.unsaved_sign_out === null && (
+                <Button size="sm" variant="outline" className="text-destructive hover:text-destructive" onClick={() => void signOut(device.id)} data-testid="device-details-sign-out">
+                  <LogOutIcon />
+                  Sign out
+                </Button>
+              )}
+            </DangerZone>
+          </>
+        )}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+/** The menu of what changes every browser at once. */
+function ManageDevices() {
+  const signOutAll = useApp((state) => state.signOutEveryDevice)
+  const [confirming, setConfirming] = useState(false)
+  return (
+    <>
+      <RowMenu
+        label={MANAGE_DEVICES}
+        testId="manage-devices"
+        actions={[{ label: "Sign out every device…", icon: LogOutIcon, destructive: true, movesFocus: true, onSelect: () => setConfirming(true), testId: "sign-out-all" }]}
+      />
+      <ConfirmAction
+        open={confirming}
+        onOpenChange={setConfirming}
+        title="Sign out every device?"
+        detail={SIGN_OUT_ALL_DETAIL}
+        confirm="Sign out all"
+        onConfirm={() => void signOutAll()}
+        testId="confirm-sign-out-all"
+      />
+    </>
   )
 }
 
 export function DeviceList() {
   const devices = useApp((state) => state.devices)
   const error = useApp((state) => state.devicesError)
+  const [shown, setShown] = useState<string | null>(null)
   const notSaved = devices?.find((device) => device.unsaved_sign_out !== null)?.unsaved_sign_out
   return (
-    <SheetBody className="flex flex-col">
-      {notSaved && (
-        <p role="alert" className="text-xs text-amber-600 dark:text-amber-400" data-testid="devices-warning">
-          {UNSAVED_SIGN_OUTS[notSaved]}
-        </p>
-      )}
-      {error && (
-        <p role="alert" className="text-xs text-destructive" data-testid="devices-error">
-          {error}
-        </p>
-      )}
-      {devices?.length === 0 && <p className="text-muted-foreground">{NO_DEVICES}</p>}
+    <SheetBody className="flex flex-col gap-2 pb-3">
+      <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{SIGNED_IN}</h3>
+      {notSaved && <Notice tone="warning" role="alert" data-testid="devices-warning">{UNSAVED_SIGN_OUTS[notSaved]}</Notice>}
+      {error && <Notice tone="danger" role="alert" data-testid="devices-error">{error}</Notice>}
+      {devices?.length === 0 && <EmptyState icon={MonitorSmartphoneIcon}>{NO_DEVICES}</EmptyState>}
       {devices && devices.length > 0 && (
-        <ul className="divide-y">
+        <ul className="flex flex-col gap-2">
           {devices.map((device) => (
-            <DeviceRow key={device.id} device={device} />
+            <DeviceRow key={device.id} device={device} onDetails={() => setShown(device.id)} />
           ))}
         </ul>
       )}
+      <DeviceDetails device={devices?.find((device) => device.id === shown)} onOpenChange={(open) => { if (!open) setShown(null) }} />
     </SheetBody>
   )
 }
@@ -150,22 +181,13 @@ export function DevicesPanel({ open, onOpenChange, onCloseAutoFocus }: PanelShee
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent onCloseAutoFocus={onCloseAutoFocus}>
-        <SheetHeader>
-          <div className="flex items-center gap-1">
-            <SheetTitle>Devices</SheetTitle>
-            <SheetClose asChild>
-              <HelpButton topic="devices" label="Devices" />
-            </SheetClose>
-          </div>
-          <SheetDescription>{DEVICES_DETAIL}</SheetDescription>
-        </SheetHeader>
+        <PanelHeader title="Devices" topic="devices" description={DEVICES_DETAIL} actions={<ManageDevices />} />
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
           {open && <div className="px-4 pb-3"><ConnectSection /></div>}
           <DeviceList />
         </div>
         <SheetFooter>
           <PairDeviceDialog />
-          <SignOutAll />
         </SheetFooter>
       </SheetContent>
     </Sheet>

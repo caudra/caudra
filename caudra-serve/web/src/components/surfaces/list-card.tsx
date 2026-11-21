@@ -11,8 +11,8 @@ export interface RowAction {
   icon?: LucideIcon
   destructive?: boolean
   disabled?: boolean
-  /** It opens a dialog, which takes the keyboard from the menu. */
-  dialog?: boolean
+  /** It moves the keyboard elsewhere, such as into a dialog, so the menu leaves it there. */
+  movesFocus?: boolean
   testId?: string
 }
 
@@ -33,14 +33,14 @@ export function RowMenu({ label, actions, testId }: { label: string; actions: Ro
           opening.current = false
         }}
       >
-        {actions.map(({ label: name, onSelect, icon: Icon, destructive, disabled, dialog, testId: itemTestId }) => (
+        {actions.map(({ label: name, onSelect, icon: Icon, destructive, disabled, movesFocus, testId: itemTestId }) => (
           <DropdownMenuItem
             key={name}
             className="pointer-coarse:min-h-11"
             variant={destructive ? "destructive" : "default"}
             disabled={disabled}
             onSelect={() => {
-              opening.current = Boolean(dialog)
+              opening.current = Boolean(movesFocus)
               onSelect()
             }}
             data-testid={itemTestId}

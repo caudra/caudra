@@ -25,7 +25,7 @@ export function LiveDot() {
   )
 }
 
-/** A short status tinted by its tone, led by an icon or, when `live`, a pulsing dot. The label fades in as it changes. */
+/** A short status tinted by its tone, led by an icon or, when `live`, a pulsing dot. The label fades in as it changes, unless it ticks, as a countdown does. */
 export function StatusPill({
   tone = "muted",
   size = "md",
@@ -33,9 +33,10 @@ export function StatusPill({
   label,
   live = false,
   spin = false,
+  ticks = false,
   className,
   ...props
-}: { tone?: PillTone; size?: keyof typeof SIZES; icon?: LucideIcon; label: string; live?: boolean; spin?: boolean } & ComponentProps<typeof Badge>) {
+}: { tone?: PillTone; size?: keyof typeof SIZES; icon?: LucideIcon; label: string; live?: boolean; spin?: boolean; ticks?: boolean } & ComponentProps<typeof Badge>) {
   return (
     <Badge
       variant={tone === "error" ? "destructive" : "secondary"}
@@ -43,7 +44,7 @@ export function StatusPill({
       {...props}
     >
       {live ? <LiveDot /> : Icon && <Icon aria-hidden className={cn(spin && "animate-spin motion-reduce:animate-none")} />}
-      <span key={label} className="animate-in fade-in-0 duration-200 motion-reduce:animate-none">{label}</span>
+      {ticks ? <span className="tabular-nums">{label}</span> : <span key={label} className="animate-in fade-in-0 duration-200 motion-reduce:animate-none">{label}</span>}
     </Badge>
   )
 }

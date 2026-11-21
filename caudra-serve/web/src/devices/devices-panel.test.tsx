@@ -48,6 +48,7 @@ const DEVICES_ERROR = '[data-testid="devices-error"]'
 const DEVICES_WARNING = '[data-testid="devices-warning"]'
 const DEVICE_EXPIRES = '[data-testid="device-expires"]'
 const DEVICE_PUSH = '[data-testid="device-push"]'
+const DEVICE_DETAILS = '[data-testid="device-details"]'
 const UNSAVED_SIGN_OUT = '[data-testid="unsaved-sign-out"]'
 const RETRY = '[data-testid="retry-sign-out"]'
 const SIGN_OUT = '[data-testid="sign-out-device"]'
@@ -236,8 +237,38 @@ test("the list marks this browser and only this one", async () => {
   expect(rows.map((row) => row.getAttribute("data-device-id"))).toEqual([THIS.id, PHONE.id])
   expect(rows.map((row) => row.querySelector(THIS_DEVICE) !== null)).toEqual([true, false])
   expect(container.textContent).toContain(PHONE.label)
-  expect(rows[0].querySelector(DEVICE_EXPIRES)?.textContent).toBe(`Expires ${formatTime(THIS.expires_at)}`)
-  expect(rows.map((row) => row.querySelector(DEVICE_PUSH)?.textContent ?? null)).toEqual([null, pushText(PHONE.push!)])
+  expect(rows.map((row) => row.querySelector(DEVICE_PUSH)?.getAttribute("aria-label") ?? null)).toEqual([null, pushText(PHONE.push!)])
+  expect(rows.map((row) => row.querySelector(DEVICE_EXPIRES))).toEqual([null, null])
+})
+
+test.each([
+  [THIS, "Off"],
+  [PHONE, pushText(PHONE.push!)],
+])("a browser's details show when it expires and how it gets notifications", async (device, notifications) => {
+  const { fetch } = fakeServer([THIS, PHONE])
+  const { store } = signedInStore(fetch)
+  const container = mountList(store)
+  await act(() => store.getState().refreshDevices())
+
+  const row = container.querySelector(`${DEVICE_ROW}[data-device-id="${device.id}"]`)!
+  await click([...row.querySelectorAll("button")].find((button) => button.textContent === device.label)!)
+
+  expect(document.querySelector(`${DEVICE_DETAILS} ${DEVICE_EXPIRES}`)?.textContent).toBe(formatTime(device.expires_at))
+  expect(document.querySelector(`${DEVICE_DETAILS} [data-testid="device-notifications"]`)?.textContent).toBe(notifications)
+})
+
+test("signing out from a browser's details signs it out and closes them", async () => {
+  const { fetch, asked } = fakeServer([THIS, PHONE])
+  const { store } = signedInStore(fetch)
+  const container = mountList(store)
+  await act(() => store.getState().refreshDevices())
+  const row = container.querySelector(`${DEVICE_ROW}[data-device-id="${PHONE.id}"]`)!
+  await click([...row.querySelectorAll("button")].find((button) => button.textContent === PHONE.label)!)
+
+  await click(document.querySelector('[data-testid="device-details-sign-out"]'))
+
+  expect(asked).toContain(`DELETE ${devicePath(PHONE.id)}`)
+  expect(document.querySelector(DEVICE_DETAILS)).toBeNull()
 })
 
 test("an empty list says no browser is signed in", async () => {

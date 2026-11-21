@@ -1,11 +1,12 @@
-import { CheckIcon, QrCodeIcon } from "lucide-react"
+import { CircleCheckIcon, LinkIcon, LoaderCircleIcon, QrCodeIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 
 import { InterfacePicker, useChosenInterface } from "#web/components/interface-picker"
 import { QrCode } from "#web/components/qr-code"
-import { Alert, AlertDescription } from "#web/components/ui/alert"
+import { CopyButton, ValueBox } from "#web/components/surfaces/copy-value"
+import { Expiry } from "#web/components/surfaces/expiry"
+import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
-import { useCopied } from "#web/hooks/use-copied"
 import {
   Dialog,
   DialogBody,
@@ -17,13 +18,13 @@ import {
   DialogTrigger,
 } from "#web/components/ui/dialog"
 import type { DevicePairing, PairingOutcome } from "@/devices/api"
-import { countdown, useNow } from "#web/lib/countdown"
+import { useNow } from "#web/lib/countdown"
 import { useApp } from "@/store"
 import { SignedOut } from "@/store/shell"
 
-export const PAIR_DEVICE_DETAIL =
-  "Pick the interface the other device reaches this server on. Scan the code with its camera, or open the link there. The link signs in one device, once."
+export const PAIR_DEVICE_DETAIL = "Scan the code with the other device, or open the link there. It signs in one device, once."
 export const LINK_SECRET = "Whoever opens the link first signs in, so show it only to the device you pair."
+export const COPY_LINK = "Copy link"
 export const LINK_EXPIRED = "This link expired. Make a new one to pair a device."
 export const MAKING_LINK = "Making a sign-in link…"
 export const LINK_CANCELLED = "Signing out every device spent this link. Make a new one to pair a device."
@@ -102,23 +103,15 @@ function NewLink({ text, testId, mint }: { text: string; testId: string; mint: (
 }
 
 function LinkCode({ link }: { link: PairLink }) {
-  const copied = useCopied()
   const address = new URL(link.url)
   const host = address.host
   return (
-    <figure className="flex flex-col items-center gap-2" data-testid="pair-link">
+    <figure className="flex flex-col items-center gap-3" data-testid="pair-link">
       <QrCode qr={link.qr} label={`QR code for ${host}`} />
-      <figcaption className="break-all font-mono text-xs">{address.protocol === "https:" ? address.origin : host}</figcaption>
-      <Button
-        size="sm"
-        variant="outline"
-        title={copied.said ?? undefined}
-        aria-label={copied.said ?? undefined}
-        onClick={() => void copied.copy(link.url, "Link")}
-        data-testid="copy-pair-link"
-      >
-        {copied.said ? <><CheckIcon />Copied</> : "Copy link"}
-      </Button>
+      <ValueBox icon={LinkIcon} className="w-full">
+        <figcaption className="min-w-0 flex-1 font-mono text-xs break-all">{address.protocol === "https:" ? address.origin : host}</figcaption>
+        <CopyButton text={link.url} what="Link" label={COPY_LINK} testId="copy-pair-link" />
+      </ValueBox>
     </figure>
   )
 }
@@ -132,22 +125,12 @@ function Minted({ invitation, mint }: { invitation: DevicePairing; mint: () => v
   const link = invitation.links[chosen]
   return (
     <DialogBody className="flex min-w-0 flex-col gap-3">
-      {invitation.advice && (
-        <Alert data-testid="pair-advice">
-          <AlertDescription>{invitation.advice}</AlertDescription>
-        </Alert>
-      )}
-      {invitation.connect_waiting && (
-        <p role="status" className="text-sm text-muted-foreground" data-testid="connect-waiting">
-          {invitation.connect_waiting}
-        </p>
-      )}
+      {invitation.advice && <Notice tone="warning" data-testid="pair-advice">{invitation.advice}</Notice>}
+      {invitation.connect_waiting && <Notice tone="info" role="status" data-testid="connect-waiting">{invitation.connect_waiting}</Notice>}
       <InterfacePicker choices={invitation.links} chosen={chosen} onChoose={choose} />
       <LinkCode key={link.url} link={link} />
-      <p className="text-sm" data-testid="pair-link-expiry">
-        Expires in {countdown(remaining)}
-      </p>
-      <p className="text-xs text-muted-foreground">{LINK_SECRET}</p>
+      <div className="flex justify-center"><Expiry remaining={remaining} testId="pair-link-expiry" /></div>
+      <Notice tone="info">{LINK_SECRET}</Notice>
     </DialogBody>
   )
 }
@@ -200,7 +183,7 @@ export function PairDeviceDialog() {
   return (
     <Dialog open={pairing !== null} onOpenChange={openChange}>
       <DialogTrigger asChild>
-        <Button variant="outline" data-testid="pair-device">
+        <Button data-testid="pair-device">
           <QrCodeIcon />
           Pair a device
         </Button>
@@ -212,15 +195,16 @@ export function PairDeviceDialog() {
         </DialogHeader>
         {pairing?.kind === "minting" && (
           <DialogBody>
-            <p role="status">{MAKING_LINK}</p>
+            <p role="status" className="flex items-center gap-2 text-muted-foreground">
+              <LoaderCircleIcon aria-hidden className="size-4 animate-spin motion-reduce:animate-none" />
+              {MAKING_LINK}
+            </p>
           </DialogBody>
         )}
         {pairing?.kind === "refused" && (
           <>
             <DialogBody>
-              <p role="alert" className="text-sm text-destructive" data-testid="pair-error">
-                {pairing.reason}
-              </p>
+              <Notice tone="danger" role="alert" data-testid="pair-error">{pairing.reason}</Notice>
             </DialogBody>
             <DialogFooter>
               <Button variant="outline" onClick={mint}>
@@ -235,8 +219,8 @@ export function PairDeviceDialog() {
         {pairing?.kind === "paired" && (
           <>
             <DialogBody>
-              <p role="status" className="flex items-center gap-2" data-testid="pair-signed-in">
-                <CheckIcon className="size-4 shrink-0" />
+              <p role="status" className="flex items-center gap-2 animate-in fade-in-0 zoom-in-95 duration-200 motion-reduce:animate-none" data-testid="pair-signed-in">
+                <CircleCheckIcon aria-hidden className="size-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                 {signedInText(pairing.label, pairing.address)}
               </p>
             </DialogBody>
