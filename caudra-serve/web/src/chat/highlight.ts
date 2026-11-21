@@ -3,7 +3,7 @@ import { createJavaScriptRegexEngine } from "shiki/engine/javascript"
 import { bundledLanguages, type BundledLanguage } from "shiki/langs"
 import type { GrammarState, ThemedTokenWithVariants } from "shiki"
 
-import { closes, openedBy, type Heredoc } from "#web/chat/heredoc"
+import { closes, openedBy, type Heredoc } from "@/highlight/heredoc"
 
 export const HIGHLIGHT_CACHE_ENTRIES = 32
 export const HIGHLIGHT_CACHE_CHARS = 256 * 1024

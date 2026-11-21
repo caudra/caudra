@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 
 import { loadParser, syntaxName } from "@/highlight/languages"
-import { highlightCode, type Highlighted } from "@/highlight/tokens"
+import { highlightCode, parsersFor, type Highlighted } from "@/highlight/tokens"
 
 /** How long one render, and then each later turn of the event loop, works on a block's colours,
  * so a long block never holds the thread for long. */
@@ -25,7 +25,7 @@ export function useHighlighted(text: string, fence: string | null): Highlighted 
       if (done) setFinished(done)
       else timer = setTimeout(step, 0)
     }
-    loadParser(name).then(step, () => {})
+    Promise.all(parsersFor(text, name).map(loadParser)).then(step, () => {})
     return () => {
       current = false
       clearTimeout(timer)
