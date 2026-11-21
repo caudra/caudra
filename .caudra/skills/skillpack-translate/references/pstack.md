@@ -96,7 +96,7 @@ Map first. Remove a step only when Caudra has nothing like it, and then remove i
 | Cursor Automations, routine wakes, `update_state`, `api2.cursor.sh/automations` webhooks | Caudra automations (`experimental.automations`) with a `schedule` or `message_received` trigger. A script from `pstack/caudra/automations/` is bundled: with pstack on it is already listed in `/automations`, so the page gives the arm line and args and never a write, validate, or trust step, and says a project or user script of the same name overrides it. Any other script is written with the `caudra-automation-dev` skill: the agent writes and validates it; the user trusts and arms it. |
 | `SendToUser` secret requests | the user sets the variable in their environment or the global `.env` |
 | a frontier watcher or heartbeat armed through the loop skill | an automation with a `schedule` trigger that messages the session, such as `pstack-watch-pr`; without automations, drain when a report arrives |
-| agents in other chats reporting to an orchestrator | agent messaging (`send_message`, `list_sessions`) when the user has it on; otherwise every worker is a `task` of this session |
+| agents in other chats reporting to an orchestrator | agent messaging (`messaging.send` and `messaging.sessions()` in the `code` tool) when the user has it on; otherwise every worker is a `task` of this session |
 | Cursor cloud agents | worktree tasks, as in Subagent fields |
 | a Cursor restart | a Caudra restart; running tasks end with it, so resume their work from their reports and branches |
 | a built-in PR tool | the forge command the step gives, such as `gh pr create` |

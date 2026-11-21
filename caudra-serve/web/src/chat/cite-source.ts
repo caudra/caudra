@@ -1,14 +1,10 @@
 import type { Context } from "@/composer/draft"
 import { MESSAGE_LIST, selectionMarkdown } from "#web/chat/selection-markdown"
 
-export const CITE_LABEL = "Cite in composer"
 export const CITE_KEYS = "mod+shift+l"
-export const CITE_REPLY = "Reply"
-export const CITE_PROMPT = "Your message"
 export const CITE_THINKING = "Thinking"
 export const CITE_CONVERSATION = "Conversation"
 export const NOTHING_TO_CITE = "Select text in the conversation or an open file first."
-export const CITED_OUT_OF_VIEW = "Quoted in the composer."
 const CITE_SOURCE = "[data-cite]"
 const editors = new WeakMap<Element, () => EditorSelection | null>()
 

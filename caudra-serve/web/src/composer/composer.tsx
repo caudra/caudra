@@ -41,7 +41,7 @@ import {
   EDIT_GONE,
   EDIT_SAVE,
   EDIT_SEND,
-  EDITING_QUEUED,
+  EDITING_QUEUED_WITH_KEY,
   NOTHING_QUEUED,
   editedEntry,
   promptDefers
@@ -382,7 +382,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       {queueEdit && (
         <p className="composer-editing" role="status" data-testid="queue-editing">
           <PencilIcon className="size-4 shrink-0" aria-hidden />
-          {editGone ? EDIT_GONE : EDITING_QUEUED}
+          {editGone ? EDIT_GONE : EDITING_QUEUED_WITH_KEY}
         </p>
       )}
       <Attachments

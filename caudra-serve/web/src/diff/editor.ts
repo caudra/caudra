@@ -3,7 +3,7 @@ import { Decoration, EditorView, GutterMarker, ViewPlugin, WidgetType, gutter, g
 import type { Tree } from "@lezer/common"
 import { highlightTree, type Highlighter } from "@lezer/highlight"
 
-import { visibleColumns, wrapIndent, wrapIndentClass } from "#web/workbench/word-wrap"
+import { visibleColumns, wrapIndent, wrapIndentClass, wrappedRows } from "#web/workbench/word-wrap"
 import type { DiffModel, HunkRef, LineKind, Lines, MoveLink, Side, SideLayout, UnifiedLayout } from "./model"
 import { SEPARATOR_REM } from "./sizes"
 
@@ -21,32 +21,57 @@ export type LineWidgetSpec = { key: string; side: Side; line: number }
 
 /** The heights a diff's widgets estimate, read from the editor's style rather than from
  * CodeMirror, which has not measured anything when a new editor is first painted. A fold is a
- * button, which touch layouts draw at least as tall as a touch target. `columns`, where lines
- * wrap, is how many characters fit on a row. */
-export type Metrics = { lineHeight: number; separator: number; fold: number; columns: number | null }
+ * button, which touch layouts draw at least as tall as a touch target. `wrap` is set where lines
+ * wrap. */
+export type Metrics = { lineHeight: number; separator: number; fold: number; wrap: Wrapping | null }
+/** How lines wrap: `columns` characters fit on a row inside a line's padding, and a move link
+ * after a line's text is `linkColumns` characters wide. */
+type Wrapping = { columns: number; tabSize: number; linkColumns(label: string): number }
+
+const px = (value: string) => parseFloat(value) || 0
+const fontOf = (style: CSSStyleDeclaration) => `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
 
 export function metrics(view: EditorView, wrap: boolean): Metrics {
   const style = getComputedStyle(view.contentDOM)
   const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || ROOT_FONT_PX
-  let charWidth = view.defaultCharacterWidth
-  if (wrap) {
-    const context = document.createElement("canvas").getContext("2d")
-    if (context) {
-      context.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
-      charWidth = context.measureText(WIDTH_SAMPLE).width / WIDTH_SAMPLE.length || charWidth
-    }
-  }
   const probe = view.dom.appendChild(element("button", "dv-fold", ""))
-  const touchTarget = parseFloat(getComputedStyle(probe).minHeight) || 0
+  const touchTarget = px(getComputedStyle(probe).minHeight)
   probe.remove()
   const separator = rem * SEPARATOR_REM
   return {
     lineHeight: parseFloat(style.lineHeight) || view.defaultLineHeight,
     separator,
     fold: Math.max(separator, touchTarget),
-    columns: wrap ? Math.max(1, Math.floor(view.contentDOM.clientWidth / charWidth)) : null,
+    wrap: wrap ? wrapping(view, style) : null,
   }
 }
+
+function wrapping(view: EditorView, style: CSSStyleDeclaration): Wrapping {
+  const context = document.createElement("canvas").getContext("2d")
+  const width = (font: string, text: string) => {
+    if (!context) return 0
+    context.font = font
+    return context.measureText(text).width
+  }
+  const charWidth = width(fontOf(style), WIDTH_SAMPLE) / WIDTH_SAMPLE.length || view.defaultCharacterWidth
+  const content = view.dom.appendChild(element("div", "cm-content"))
+  const line = getComputedStyle(content.appendChild(element("div", "cm-line")))
+  const link = content.appendChild(element("button", "dv-move-link", ""))
+  const linkStyle = getComputedStyle(link)
+  const padding = px(line.paddingLeft) + px(line.paddingRight)
+  const linkChrome = link.getBoundingClientRect().width + px(linkStyle.marginLeft) + px(linkStyle.marginRight)
+  const linkFont = fontOf(linkStyle)
+  content.remove()
+  return {
+    columns: Math.max(1, Math.floor((view.contentDOM.clientWidth - padding) / charWidth)),
+    tabSize: view.state.tabSize,
+    linkColumns: label => Math.ceil((linkChrome + width(linkFont, label)) / charWidth),
+  }
+}
+
+/** The rows `text` wraps to, with `link` after it. */
+const lineRows = ({ columns, tabSize, linkColumns }: Wrapping, text: string, link?: MoveLink) =>
+  wrappedRows(text, tabSize, columns, link ? linkColumns(link.label) : 0)
 
 /** What the widgets of a diff call back into. */
 export type Handlers = {
@@ -160,6 +185,20 @@ export class SpacerWidget extends GapWidget {
   get estimatedHeight() { return this.height }
 }
 
+/** Draws nothing, at the start of a line that may wrap, and estimates the rows the line wraps to.
+ * CodeMirror gives a line it has not drawn a height of its own only when the line holds a
+ * widget, the larger of the widget's and its own guess from the line's length; otherwise it
+ * spreads one guess evenly over a run of lines, which a mix of long and short lines throws off
+ * by rows, as does wrapping at words. A thumb drag then jumps by the difference as the lines
+ * draw, since it places the scroller where its own move says and so undoes any correction. */
+class WrapHint extends WidgetType {
+  readonly height: number
+  constructor(height: number) { super(); this.height = height }
+  eq(other: WrapHint) { return other.height === this.height }
+  get estimatedHeight() { return this.height }
+  toDOM() { return element("span", "") }
+}
+
 /** A widget as tall as a hunk header, set on its element so the estimate CodeMirror gets is
  * the height it draws. */
 abstract class SeparatorWidget extends WidgetType {
@@ -252,7 +291,7 @@ class DeletedWidget extends WidgetType {
   readonly actions: boolean
   /** How tall its lines draw, without the line widgets between them. */
   readonly linesHeight: number
-  constructor(lines: DeletedLine[], start: number, key: string, handlers: Handlers, widgets: LineWidgetSpec[], actions: boolean, { lineHeight, columns }: Metrics) {
+  constructor(lines: DeletedLine[], start: number, key: string, handlers: Handlers, widgets: LineWidgetSpec[], actions: boolean, { lineHeight, wrap }: Metrics) {
     super()
     this.lines = lines
     this.old = { start, end: start + lines.length }
@@ -260,7 +299,7 @@ class DeletedWidget extends WidgetType {
     this.handlers = handlers
     this.widgets = widgets
     this.actions = actions
-    this.linesHeight = lineHeight * (columns ? lines.reduce((rows, { text }) => rows + Math.max(1, Math.ceil(text.length / columns)), 0) : lines.length)
+    this.linesHeight = lineHeight * (wrap ? lines.reduce((sum, { text, link }) => sum + lineRows(wrap, text, link), 0) : lines.length)
   }
   eq(other: DeletedWidget) { return other.key === this.key }
   get estimatedHeight() { return this.widgets.reduce((height, { key }) => height + Math.max(0, this.handlers.widgetHeight?.(key) ?? 0), this.linesHeight) }
@@ -398,6 +437,15 @@ function sideRanges({ side, doc, model, layout, actions, metrics, widgets = [] }
   for (const gap of layout.gaps) ranges.push(blockBefore(doc, gap.before, new GapWidget(gap.rows, metrics.lineHeight), gap.opening ? DELETED_SIDE : GAP_SIDE))
   for (const header of layout.headers) ranges.push(blockBefore(doc, header.before, new HeaderWidget(model.hunks[header.hunk], actions, handlers, metrics.separator), HEADER_SIDE))
   for (const widget of widgets) if (widget.line >= 1 && widget.line <= doc.lines) ranges.push(Decoration.widget({ widget: new LineWidget(widget.key, handlers), block: true, side: 1 }).range(doc.line(widget.line).to))
+  const { wrap } = metrics
+  if (wrap) {
+    const links = new Map(model.links[side].map(link => [link.line, link]))
+    for (let number = 1; number <= doc.lines; number++) {
+      const { from, text } = doc.line(number)
+      const link = links.get(number)
+      if (text.length + (link ? wrap.linkColumns(link.label) : 0) > wrap.columns / 2) ranges.push(Decoration.widget({ widget: new WrapHint(metrics.lineHeight * lineRows(wrap, text, link)), side: -1 }).range(from))
+    }
+  }
   return { ranges, cells: RangeSet.of(cells, true) }
 }
 

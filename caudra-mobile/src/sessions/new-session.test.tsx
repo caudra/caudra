@@ -151,7 +151,7 @@ test("the chosen checkout's project queue is a tap away", async () => {
 })
 
 test("a worktree a session added follows the worktree the session works in, naming the session and what it does now", async () => {
-  const maker = { session: "s-maker", title: "Split the signup", cwd: FEATURE.root }
+  const maker = { session: "s-maker", title: "Split the signup", cwd: FEATURE.root, added_in: FEATURE.root }
   const SPLIT: Worktree = { id: "split", root: "/work/app-split", branch: "split", main: false, sessions: [], origin: maker }
   const LATER: Worktree = { id: "later", root: "/work/app-later", branch: "later", main: false, sessions: [] }
   await renderNewSession({

@@ -2368,6 +2368,7 @@ mod tests {
             ..DecisionsConfig::default()
         };
         config.features.subagent_routing = mode;
+        config.features.code_suggestions = FeatureMode::Off;
         Decisions::with_engine(
             config,
             &StateDir::from_path(directory.path().into()),

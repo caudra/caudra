@@ -1,63 +1,16 @@
 import { useContext, useMemo, useRef, useState } from "react"
 
 import { clipText } from "@/chat/budget"
-import { ChangeDiff, useEditView } from "#web/chat/change-diff"
+import { ChangeDiff } from "#web/chat/change-diff"
 import { FileLink } from "#web/chat/file-link"
 import { useStickToEnd } from "#web/chat/following-window"
 import { More } from "#web/chat/show-more"
-import { Entries, LiveOutput, NotApplied, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
-import { PROBLEM_LABELS } from "@/chat/tools/model"
+import { Entries, LiveOutput, NotApplied, Text, type BodyProps } from "#web/chat/tools/bodies/kit"
+import { filesOf, LINE_KINDS, MAX_DIFF_CHARS, NOT_APPLIED, NOTHING_WRITTEN, PROPOSED, sameFile, useEditView, type Edit, type FileEdit } from "@/chat/tools/edit"
 import { ServicesContext } from "@/chat/transcript"
 import { DiffPending } from "#web/diff/pending"
 import { outputMedia } from "@/media/model"
 import { MediaRow } from "#web/media/row"
-
-/** Past this many characters, an edit shows as text rather than as a diff. */
-const MAX_DIFF_CHARS = 256 * 1024
-const LINE_KINDS: Record<string, string> = { "+": "added", "-": "removed", "@": "hunk" }
-const FILE_HEADERS = ["+++", "---"]
-const HUNK = "@@"
-export const PROPOSED = "Proposed"
-export const NOT_APPLIED = PROBLEM_LABELS.notApplied.state
-export const NOTHING_WRITTEN = "Nothing was written."
-
-type Edit = OutputOf<"Diff"> | OutputOf<"WriteCode"> | OutputOf<"Patch">
-interface FileEdit {
-  path: string
-  before?: string
-  after?: string
-  patch?: string
-  /** Unknown for a diff whose summary is not a patch. */
-  additions?: number
-  deletions?: number
-  truncated?: boolean
-}
-
-/** How many lines a unified patch adds and removes, and nothing for a summary with no hunk to count. */
-function counted(patch: string): Pick<FileEdit, "additions" | "deletions"> {
-  const lines = patch.split("\n")
-  if (!lines.some((line) => line.startsWith(HUNK))) return {}
-  let additions = 0
-  let deletions = 0
-  for (const line of lines) {
-    if (FILE_HEADERS.some((header) => line.startsWith(header))) continue
-    if (line[0] === "+") additions++
-    else if (line[0] === "-") deletions++
-  }
-  return { additions, deletions }
-}
-
-/** The files an edit changed. A diff's summary is its patch, so it is only counted. */
-function filesOf(value: Edit): FileEdit[] {
-  if ("files" in value) return value.files
-  if ("lines" in value) return [{ path: value.path, before: "", after: value.lines.join("\n"), additions: value.lines.length, deletions: 0 }]
-  return [{ path: value.path, before: value.before, after: value.after, ...counted(value.summary) }]
-}
-
-/** Whether two paths name the same file, one relative to the session and one absolute. */
-function sameFile(path: string, named: string): boolean {
-  return path === named || path.endsWith(`/${named}`) || named.endsWith(`/${path}`)
-}
 
 /** A patch as text, each line coloured by what it does, a page at a time. */
 function PatchText({ patch }: { patch: string }) {

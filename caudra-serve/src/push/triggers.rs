@@ -55,6 +55,9 @@ const MAX_TITLE_CHARS: usize = 200;
 const COMPACT_CHARS: usize = 48;
 const TITLE_ELLIPSIS: char = '…';
 pub(super) const UNTITLED: &str = "Caudra session";
+/// How long a title read waits for the session's writer, which may be saving
+/// the turn the push is about.
+const TITLE_READ_WAIT: Duration = Duration::from_millis(250);
 pub(super) const APP_URL_PREFIX: &str = "caudra://n/";
 pub(super) const SESSION_SEGMENT: &str = "/s/";
 pub(super) const PERMISSION_BODY: &str = "Asks for permission";
@@ -934,7 +937,7 @@ pub(super) async fn session_title(
     }
     let state_dir = state_dir.clone();
     let read = task::spawn_blocking(move || {
-        SessionDatabase::open_read_only_nonblocking(&state_dir)
+        SessionDatabase::open_read_only_briefly(&state_dir, TITLE_READ_WAIT)
             .and_then(|database| database.session_name(session))
     })
     .await;

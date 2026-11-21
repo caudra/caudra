@@ -2,17 +2,24 @@ import { ChevronDownIcon, ChevronRightIcon, CopyIcon, LinkIcon } from "lucide-re
 import { useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react"
 import { toast } from "sonner"
 
-import { brief, SUMMARY_CHARS } from "@/chat/budget"
+import { SUMMARY_CHARS } from "@/chat/budget"
 import { isContainer } from "@/chat/json-tree"
 import {
   ancestors,
+  brackets,
   displayPath,
   folds,
+  FORMAT_FAILED,
+  formatted,
   isLarge,
   jsonPointer,
+  keyLabel,
+  leafText,
+  MORE_ROWS,
   OPEN_LEVELS,
   ROW_BUDGET,
   search,
+  showWhole,
   tally,
   toggle,
   visibleRows,
@@ -23,7 +30,8 @@ import {
 } from "@/chat/json-tree-rows"
 import { CodeBlock } from "#web/chat/code-block"
 import { BoundedText } from "#web/chat/show-more"
-import { Caption, PAGE_ENTRIES } from "#web/chat/tools/bodies/kit"
+import { Caption } from "#web/chat/tools/bodies/kit"
+import { PAGE_ENTRIES } from "@/chat/tools/output"
 import { Button } from "#web/components/ui/button"
 import { copy } from "#web/lib/clipboard"
 import "#web/chat/tools/bodies/json-viewer.css"
@@ -35,12 +43,10 @@ const TREE_ITEM = '[role="treeitem"]'
 const CURRENT_HIT = '[aria-current="true"]'
 export const COPY_VALUE = "Copy value"
 export const COPY_PATH = "Copy path"
-const FORMAT_FAILED = "This value is too deep to format."
 export const FORMATTED = "Formatted JSON"
 const SEARCH_LABEL = "Search JSON"
 const NO_MATCHES = "No matches"
 const PARTIAL_SEARCH = "Partial results"
-export const MORE_ROWS = "Show more rows"
 
 /** The folds a reader changed during a search, kept while it stays on the same hit. */
 interface SearchFolds {
@@ -55,14 +61,6 @@ interface RowActions {
   keyDown: (event: KeyboardEvent<HTMLElement>, row: TreeRow) => void
 }
 
-function formatted(value: unknown): string | undefined {
-  try {
-    return JSON.stringify(value, null, INDENT_CH)
-  } catch {
-    return undefined
-  }
-}
-
 /** Copies `source` where the value arrived as text, else the value formatted. */
 function copyValue(value: unknown, source?: string) {
   const text = source ?? formatted(value)
@@ -72,22 +70,6 @@ function copyValue(value: unknown, source?: string) {
 
 function indent(path: Path): CSSProperties {
   return { paddingInlineStart: `${INDENT_CH * path.length}ch` }
-}
-
-export function showWhole(characters: number): string {
-  return `Show all · ${characters.toLocaleString()} characters`
-}
-
-function keyLabel(key: number | string): string {
-  return typeof key === "number" ? `[${key}]` : JSON.stringify(brief(key))
-}
-
-/** How a container reads on its row: its opening bracket while open, else
- * both brackets, around an ellipsis where it holds anything. */
-function brackets(row: TreeRow): string {
-  const [opening, closing] = Array.isArray(row.value) ? "[]" : "{}"
-  if (row.open) return opening
-  return row.count > 0 ? `${opening}…${closing}` : opening + closing
 }
 
 function searchStatus(hits: number, current: number, partial: boolean): string {
@@ -111,7 +93,7 @@ function Leaf({ value }: { value: unknown }) {
   return (
     <>
       <span className="json-leaf" data-type={value === null ? "null" : typeof value}>
-        {typeof value === "string" ? JSON.stringify(brief(value)) : String(value)}
+        {leafText(value)}
       </span>
       {long && (
         <Button type="button" variant="link" size="xs" onClick={() => setWhole(true)}>

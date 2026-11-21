@@ -21,6 +21,8 @@ mod autopilot_tests {
     use crate::peers::held_work;
     use crate::permissions::PermissionAnswer;
     #[cfg(unix)]
+    use crate::tools::native::code::CodeTool;
+    #[cfg(unix)]
     use crate::tools::native::peers::WorkAssignment;
     use crate::tools::native::tests::tempdir;
     use crate::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock};
@@ -1473,50 +1475,68 @@ mod autopilot_tests {
         });
     }
 
-    /// A main agent of `worker`'s session, with messaging on and the tool that
-    /// reports its work.
+    /// A main agent of `worker`'s session, with messaging on, the tool that
+    /// reports its work, and, when `code`, the `code` tool that reaches it.
     #[cfg(unix)]
     fn working_agent<'h>(
         provider: impl Provider + 'static,
         history: &'h mut History,
         worker: &PeerSession,
+        code: bool,
     ) -> (Agent<'h>, flume::Receiver<Envelope>) {
         let (agent, events) = make_agent_configured(provider, history, |params| {
             params.session_id = Some(worker.session_id().into());
             params.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
             params.config.generate_titles = false;
         });
+        let native = |contract: &str| ToolSource::Native {
+            owner: crate::tools::native::OWNER.into(),
+            contract: contract.into(),
+            trusted: true,
+        };
         agent
             .registry
             .register_audited(
                 Arc::new(WorkAssignment),
-                ToolSource::Native {
-                    owner: crate::tools::native::OWNER.into(),
-                    contract: WORK_NAME.into(),
-                    trusted: true,
-                },
+                native(WORK_NAME),
                 ToolEffect::Mutating,
             )
             .unwrap();
+        if code {
+            agent
+                .registry
+                .register_audited(
+                    Arc::new(CodeTool),
+                    native(CODE_TOOL_NAME),
+                    ToolEffect::Orchestrator,
+                )
+                .unwrap();
+        }
         (agent, events)
     }
 
     #[cfg(unix)]
-    #[test_case(|_| {}, true ; "reportable")]
-    #[test_case(|agent| agent.mode = AgentMode::ReadOnly, false ; "read_only")]
-    #[test_case(|agent| agent.tool_filter = ToolFilter::All.excluding(&[WORK_NAME]), false ; "filtered_out")]
-    #[test_case(|agent| agent.config.features = FeatureFlags::NONE, false ; "messaging_off")]
-    #[test_case(|agent| agent.autopilot = None, false ; "no_autopilot")]
+    #[test_case(|_| {}, true, true ; "reportable")]
+    #[test_case(|agent| agent.mode = AgentMode::ReadOnly, true, false ; "read_only")]
+    #[test_case(|agent| agent.tool_filter = ToolFilter::All.excluding(&[WORK_NAME]), true, false ; "filtered_out")]
+    #[test_case(|_| {}, false, false ; "without_the_code_tool")]
+    #[test_case(|agent| agent.config.features = FeatureFlags::NONE, true, false ; "messaging_off")]
+    #[test_case(|agent| agent.autopilot = None, true, false ; "no_autopilot")]
     fn held_work_is_reminded_once_while_it_can_be_reported(
         adjust: fn(&mut Agent<'_>),
+        code: bool,
         reminds: bool,
     ) {
         smol::block_on(async {
             let held = held_work().await;
             let handle = engaged(false);
             let mut history = History::default();
-            let (agent, _events) =
-                working_agent(MockProvider::new(Vec::new()), &mut history, &held.worker);
+            let (agent, _events) = working_agent(
+                MockProvider::new(Vec::new()),
+                &mut history,
+                &held.worker,
+                code,
+            );
             let mut agent = agent.with_autopilot(handle.clone());
             adjust(&mut agent);
 
@@ -1550,7 +1570,7 @@ mod autopilot_tests {
                 answer(QN_FINAL),
             ]);
             let requests = Arc::clone(&provider.captured_messages);
-            let (agent, _events) = working_agent(provider, &mut history, &held.worker);
+            let (agent, _events) = working_agent(provider, &mut history, &held.worker, true);
             install_todo_tool(&agent);
             let mut agent = agent.with_autopilot(handle.clone());
 

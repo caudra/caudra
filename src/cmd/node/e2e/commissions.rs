@@ -18,10 +18,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use caudra_acp::OBSERVING;
-use caudra_agent::tools::native::peers::COMMISSION_NAME;
-use caudra_config::LinkConfig;
 use caudra_config::config_file::CONFIG_VERSION;
 use caudra_config::providers::PROVIDERS_FORMAT;
+use caudra_config::{CODE_TOOL_NAME, LinkConfig};
 use caudra_serve::agents::CreateAgent;
 use caudra_serve::{Claim, Instance, LinkStore, READY_LINE, pair_hub};
 use caudra_storage::StateDir;
@@ -95,6 +94,15 @@ const LABEL_FIELD: &str = "label";
 const COMPLETED: &str = "completed";
 const TOOL_CALL: &str = "tool_call";
 const QUESTION_KIND: &str = "question";
+const MESSAGING_CALL: &str = "messaging.";
+/// Reads the module's reference first, as `messaging.commission` needs before its first call.
+const READ_HELP: &str = "await help(\"messaging\");";
+const REQUEST_MEMBER: &str = "commission";
+const ACCEPT_MEMBER: &str = "accept_commission";
+const REPORT_MEMBER: &str = "report_commission";
+const GUIDE_MEMBER: &str = "guide_commission";
+const COMPLETE_MEMBER: &str = "complete_commission";
+const CODE_FIELD: &str = "code";
 const NOT_SERVING: &str = "the hub's copy never served";
 const NEVER_LINKED: &str = "the hub never listed the machine as linked";
 const NEVER_UNLINKED: &str = "the hub kept the stopped machine linked";
@@ -154,7 +162,8 @@ impl Step {
 
 enum Reply {
     Text(&'static str),
-    Call(Value),
+    /// A `code` call of one `messaging` member with these arguments.
+    Call(&'static str, Vec<Value>),
 }
 
 /// A request the model answered with `step`, and the conversation it read.
@@ -322,12 +331,20 @@ async fn read_request(socket: &mut TcpStream) -> Option<(String, Value)> {
 fn completion(reply: &Reply, streamed: bool, call: usize) -> String {
     let (message, finish) = match reply {
         Reply::Text(text) => (json!({ "role": "assistant", "content": text }), "stop"),
-        Reply::Call(arguments) => {
+        Reply::Call(member, arguments) => {
+            let arguments: Vec<String> = arguments.iter().map(Value::to_string).collect();
+            let snippet = format!(
+                "{READ_HELP} return await {MESSAGING_CALL}{member}({});",
+                arguments.join(", ")
+            );
             let call = json!({
                 "index": 0,
                 "id": format!("call-{call}"),
                 "type": "function",
-                "function": { "name": COMMISSION_NAME, "arguments": arguments.to_string() },
+                "function": {
+                    "name": CODE_TOOL_NAME,
+                    "arguments": json!({ CODE_FIELD: snippet }).to_string(),
+                },
             });
             (
                 json!({ "role": "assistant", "tool_calls": [call] }),
@@ -363,14 +380,15 @@ fn text(message: &Value) -> String {
     }
 }
 
-/// The `action` of the last tool call the model made in `messages`.
-fn last_action(messages: &[Value]) -> Option<String> {
+/// The `messaging` member the last `code` call the model made in `messages` called.
+fn last_member(messages: &[Value]) -> Option<String> {
     let call = messages
         .iter()
         .rev()
         .find_map(|message| message["tool_calls"].as_array()?.first().cloned())?;
     let arguments: Value = serde_json::from_str(call["function"]["arguments"].as_str()?).ok()?;
-    arguments["action"].as_str().map(str::to_owned)
+    let (_, called) = arguments[CODE_FIELD].as_str()?.split_once(MESSAGING_CALL)?;
+    called.split_once('(').map(|(member, _)| member.to_owned())
 }
 
 /// The first commission id `text` names.
@@ -390,23 +408,25 @@ fn commission_in(text: &str) -> Option<String> {
 /// result it was handed last, or acts on what reached it since it last spoke.
 fn decide(agent: Agent, messages: &[Value]) -> (Step, Reply) {
     if messages.last().is_some_and(|last| last["role"] == "tool") {
-        return match (agent, last_action(messages).as_deref()) {
-            (Agent::Lead, Some("request")) => (Step::Committed, Reply::Text(ACKNOWLEDGED)),
-            (Agent::Lead, Some("guide")) => (Step::Guided, Reply::Text(ACKNOWLEDGED)),
-            (Agent::Builder, Some("accept")) => {
+        return match (agent, last_member(messages).as_deref()) {
+            (Agent::Lead, Some(REQUEST_MEMBER)) => (Step::Committed, Reply::Text(ACKNOWLEDGED)),
+            (Agent::Lead, Some(GUIDE_MEMBER)) => (Step::Guided, Reply::Text(ACKNOWLEDGED)),
+            (Agent::Builder, Some(ACCEPT_MEMBER)) => {
                 let commission = commission_in(&everything(messages));
                 (
                     Step::Ask,
-                    Reply::Call(json!({
-                        "action": "progress",
-                        "commission": commission,
-                        "kind": QUESTION_KIND,
-                        "note": QUESTION,
-                    })),
+                    Reply::Call(
+                        REPORT_MEMBER,
+                        vec![
+                            json!(commission),
+                            json!(QUESTION),
+                            json!({ "kind": QUESTION_KIND }),
+                        ],
+                    ),
                 )
             }
-            (Agent::Builder, Some("progress")) => (Step::Asked, Reply::Text(ACKNOWLEDGED)),
-            (Agent::Builder, Some("complete")) => (Step::Done, Reply::Text(DONE)),
+            (Agent::Builder, Some(REPORT_MEMBER)) => (Step::Asked, Reply::Text(ACKNOWLEDGED)),
+            (Agent::Builder, Some(COMPLETE_MEMBER)) => (Step::Done, Reply::Text(DONE)),
             _ => (Step::Idle, Reply::Text(ACKNOWLEDGED)),
         };
     }
@@ -420,23 +440,22 @@ fn decide(agent: Agent, messages: &[Value]) -> (Step, Reply) {
         Agent::Lead if input.contains(RESULT) => (Step::Thank, Reply::Text(THANKS)),
         Agent::Lead if input.contains(QUESTION) => (
             Step::Guide,
-            Reply::Call(json!({ "action": "guide", "commission": commission, "text": GUIDANCE })),
+            Reply::Call(GUIDE_MEMBER, vec![json!(commission), json!(GUIDANCE)]),
         ),
         Agent::Lead if input.contains(KICKOFF) => (
             Step::Commission,
-            Reply::Call(json!({
-                "action": "request", "target": BUILDER_ADDRESS, "text": TASK, "key": KEY,
-            })),
+            Reply::Call(
+                REQUEST_MEMBER,
+                vec![json!(BUILDER_ADDRESS), json!(TASK), json!({ "key": KEY })],
+            ),
         ),
         Agent::Builder if input.contains(GUIDANCE) => (
             Step::Complete,
-            Reply::Call(
-                json!({ "action": "complete", "commission": commission, "result": RESULT }),
-            ),
+            Reply::Call(COMPLETE_MEMBER, vec![json!(commission), json!(RESULT)]),
         ),
         Agent::Builder if input.contains(TASK) => (
             Step::Accept,
-            Reply::Call(json!({ "action": "accept", "commission": commission })),
+            Reply::Call(ACCEPT_MEMBER, vec![json!(commission)]),
         ),
         _ => (Step::Idle, Reply::Text(ACKNOWLEDGED)),
     }
@@ -866,7 +885,7 @@ fn a_commission_between_agents_on_two_linked_machines_reaches_its_requester_acro
     assert!(
         watched
             .iter()
-            .any(|frame| frame.to_string().contains(COMMISSION_NAME)),
+            .any(|frame| frame.to_string().contains(COMPLETE_MEMBER)),
         "{watched:?}"
     );
     assert_eq!(completed["result"], RESULT, "{completed}");

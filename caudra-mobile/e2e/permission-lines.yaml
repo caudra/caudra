@@ -13,10 +13,13 @@ appId: ${APP_ID}
       id: permission-command
       text: "${TWO_LINE_FIRST}.${TWO_LINE_SECOND}.*"
     timeout: 30000
-# The command, its line count and one target per line push the buttons below the fold.
+- assertVisible:
+    id: permission-reject_once
+    enabled: true
 - scrollUntilVisible:
     element:
       id: permission-allow_once
+      enabled: true
     direction: DOWN
     timeout: 20000
 - tapOn:

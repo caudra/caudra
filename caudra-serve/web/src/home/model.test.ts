@@ -106,7 +106,7 @@ test("checkouts list the most recently worked in first, and a picked project lis
 })
 
 test("a worktree a session added follows the checkout the session works in, which lists as recently as anything under it", () => {
-  const madeIn = (cwd: string) => ({ session: "maker", title: "Maker", cwd })
+  const madeIn = (cwd: string) => ({ session: "maker", title: "Maker", cwd, added_in: cwd })
   const linked = (id: string, updated: number, origin: string): Worktree => ({
     id,
     root: `/work/app-${id}`,

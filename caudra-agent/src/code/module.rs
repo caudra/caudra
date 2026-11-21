@@ -32,6 +32,8 @@ pub type CallRun = Box<
 /// for every session, and the pages answer `help()` on demand.
 pub struct ModuleDoc {
     pub namespace: &'static str,
+    /// Request words that suggest this namespace. A multi-word cue needs every word.
+    pub cues: &'static [&'static str],
     /// One line, always loaded, so it must be the same for every session.
     pub summary: &'static str,
     /// What `help("<namespace>")` returns before the member signatures.
@@ -238,6 +240,9 @@ pub trait HostModule: Send + Sync {
     fn unavailable(&self) -> Option<String> {
         None
     }
+    fn member_available(&self, _name: &str) -> bool {
+        true
+    }
     /// What `help(topic)` returns for a topic the static pages do not cover, such as an MCP
     /// server's namespace.
     fn dynamic_help(&self, _topic: &str) -> Option<String> {
@@ -380,7 +385,16 @@ mod tests {
         "board.unlink",
         "messaging.send",
         "messaging.publish",
+        "messaging.complete_work",
+        "messaging.retry_work",
+        "messaging.fail_work",
         "messaging.commission",
+        "messaging.accept_commission",
+        "messaging.decline_commission",
+        "messaging.report_commission",
+        "messaging.complete_commission",
+        "messaging.fail_commission",
+        "messaging.guide_commission",
         "messaging.cancel_commission",
         "decisions.decide",
         "decisions.rerank",

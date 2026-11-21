@@ -2175,8 +2175,13 @@ mod tests {
         })
     }
 
+    /// What a stream `token` opens gets, on a connection of its own: a pooled
+    /// one may reach its lifetime as the request leaves.
     fn open_status(server: &TestServer, token: &str) -> StatusCode {
-        let request = server.request(Method::GET, EVENTS_PATH).bearer_auth(token);
+        let request = server
+            .request(Method::GET, EVENTS_PATH)
+            .bearer_auth(token)
+            .header(CONNECTION, CLOSE);
         server.block_on(async { request.send().await.unwrap().status() })
     }
 

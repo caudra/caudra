@@ -1,5 +1,6 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 import { z } from "zod"
+import { structuredEventNotificationSchema } from "@/acp/structured"
 
 export const BTW_FEATURE = "btw"
 export const BTW_ASK = "_caudra/btw/ask"
@@ -32,6 +33,7 @@ export const btwAskedSchema = z.object({ asideId: z.string(), runId: count.optio
 export const btwCancelledSchema = z.object({ cancelled: z.boolean() })
 const toolStatusSchema = z.enum(["running", "completed", "failed"])
 export const btwUpdateSchema = z.discriminatedUnion("type", [
+  z.object({ ...aside, type: z.literal("event"), notification: structuredEventNotificationSchema }),
   z.object({
     ...aside,
     type: z.literal("session"),

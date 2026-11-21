@@ -5,12 +5,11 @@ import { toast } from "sonner"
 
 import {
   CITE_KEYS,
-  CITE_LABEL,
-  CITED_OUT_OF_VIEW,
   NOTHING_TO_CITE,
   citedRange,
   selectedContext
 } from "#web/chat/cite-source"
+import { CITE_LABEL, CITED_OUT_OF_VIEW } from "@/chat/cite-words"
 import type { Context } from "@/composer/draft"
 import { Button } from "#web/components/ui/button"
 import { COARSE_POINTER } from "#web/lib/soft-keyboard"

@@ -1,14 +1,12 @@
 import { useState, type ReactNode } from "react"
 
 import { EFFORT_OPTION, MODEL_OPTION } from "@/acp/wire"
-import { optionChoices, SWITCH_NOW, SWITCHED_TEXT } from "@/controls/model"
+import { optionChoices, RETRY_NOW_LABEL, RETRYING_NOW_TEXT, retryWaitText, SWITCH_NOW, SWITCHED_TEXT } from "@/controls/model"
 import { useControl, type Said } from "@/headless/use-control"
 import { Button } from "#web/components/ui/button"
 import { controlsOf, useApp } from "@/store"
 
-export const RETRYING_NOW_TEXT = "Retrying now."
 const KEEP = ""
-const MS_PER_SECOND = 1000
 
 export function SaidLine({ said }: { said: Said }) {
   if (said === null) return null
@@ -100,7 +98,7 @@ export function RetryNow({ sessionId, taskId, ready }: { sessionId: string; task
     <div className="flex flex-col gap-2">
       {retry !== null && (
         <p className="text-xs text-muted-foreground" data-testid="retry-wait">
-          Attempt {retry.attempt} failed: {retry.message}. Trying again in {Math.ceil(retry.delayMs / MS_PER_SECOND)}s.
+          {retryWaitText(retry)}
         </p>
       )}
       <Button
@@ -115,7 +113,7 @@ export function RetryNow({ sessionId, taskId, ready }: { sessionId: string; task
           })
         }
       >
-        Retry now
+        {RETRY_NOW_LABEL}
       </Button>
       <SaidLine said={said} />
     </div>

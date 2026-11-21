@@ -4,6 +4,8 @@ import { scriptTags } from "@/highlight/syntax"
 
 /** The language a diff fence names, which colours whole lines and needs no parser. */
 export const DIFF = "diff"
+/** The language of shell commands, which `shell.ts` colours with no parser of its own. */
+export const SHELL = "shell"
 
 const script = (dialect: string) => () =>
   import("@lezer/javascript").then(({ parser }) => parser.configure({ dialect, props: [scriptTags] }))
@@ -42,6 +44,7 @@ const ALIASES = new Map(Object.entries({
   yml: "yaml",
   md: "markdown",
   patch: DIFF,
+  sh: SHELL, bash: SHELL, zsh: SHELL, shellscript: SHELL,
 }))
 
 const loaded = new Map<string, Parser>()
@@ -52,7 +55,7 @@ export function syntaxName(fence: string | null): string | null {
   if (!fence) return null
   const name = fence.toLowerCase()
   const canonical = ALIASES.get(name) ?? name
-  return canonical === DIFF || LOADERS.has(canonical) ? canonical : null
+  return canonical === DIFF || canonical === SHELL || LOADERS.has(canonical) ? canonical : null
 }
 
 /** The parser of `name` once it has loaded; none before. */

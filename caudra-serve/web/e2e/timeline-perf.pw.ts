@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 import { HOLD_PROMPT, HOLD_STATUS } from "./model"
 import { jumpToLatest } from "./timeline"
-import { JUMP_TO_LATEST } from "../src/chat/follow"
+import { JUMP_TO_LATEST } from "../client/src/chat/follow"
 import { startSession } from "./actions"
 
 const CALLS = 5000

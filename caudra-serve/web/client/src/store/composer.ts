@@ -93,6 +93,8 @@ export interface ComposerState {
   returnedGuidance: Record<string, Record<string, ReturnedGuidance[]>>
   findFiles: FileProvider
   setDraft: (sessionId: string, draft: Draft) => void
+  /** Changes the user's draft, not an open queue edit. Returns any send refusal. Incoming content is kept unless `requireSendable` is set. */
+  updateOutsideDraft: (sessionId: string, update: (draft: Draft) => Draft, options?: { requireSendable?: boolean; quiet?: boolean }) => string | null
   /** Adds `back` to what task `taskId` gave back, as `withReturned` does. */
   returnGuidance: (sessionId: string, taskId: string, back: readonly ReturnedGuidance[]) => void
   /** The guidance task `taskId` gave back, joined by `RETURNED_SEPARATOR`,
@@ -224,6 +226,20 @@ export function createComposerSlice(
         set({ drafts: { ...get().drafts, [sessionId]: draft } })
         persist(sessionId)
       },
+      updateOutsideDraft: (sessionId, update, options) => {
+        const edit = controlsOf(get(), sessionId).queueEdit
+        const previous = outsideDraft(sessionId)
+        const next = update(previous)
+        const refusal = draftRefusal(next)
+        if (options?.requireSendable && refusal || next === previous) return refusal
+        if (edit === null) get().setDraft(sessionId, next)
+        else {
+          get().patchControls(sessionId, { queueEdit: { ...edit, stash: next } })
+          persist(sessionId)
+          if (!options?.quiet) notify.message(ADDED_TO_STASH)
+        }
+        return refusal
+      },
       returnGuidance: (sessionId, taskId, back) => {
         if (back.length === 0) return
         const { returnedGuidance } = get()
@@ -250,19 +266,10 @@ export function createComposerSlice(
         return get().addAttachments(sessionId, quoting)
       },
       addAttachments: (sessionId, attachments) => {
-        const edit = controlsOf(get(), sessionId).queueEdit
-        const draft = outsideDraft(sessionId)
-        const next = { ...draft, attachments: [...draft.attachments, ...attachments] }
-        if (edit === null) return accept(sessionId, next)
-        const refusal = draftRefusal(next)
-        if (refusal) {
-          notify.error(refusal)
-          return false
-        }
-        get().patchControls(sessionId, { queueEdit: { ...edit, stash: next } })
-        persist(sessionId)
-        notify.message(ADDED_TO_STASH)
-        return true
+        if (attachments.length === 0) return true
+        const refusal = get().updateOutsideDraft(sessionId, (draft) => ({ ...draft, attachments: [...draft.attachments, ...attachments] }), { requireSendable: true })
+        if (refusal) notify.error(refusal)
+        return refusal === null
       },
       updateAttachment: (sessionId, attachment) => {
         const draft = get().drafts[sessionId] ?? EMPTY_DRAFT

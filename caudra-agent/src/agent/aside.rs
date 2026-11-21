@@ -308,9 +308,9 @@ mod tests {
     use crate::permissions::{PermissionManager, PermissionMode};
     use crate::prompt::TASK_MODE_MARKER;
     use crate::tools::execution::configure_declared;
+    use crate::tools::native;
     use crate::tools::native::plan::{CWD as PLAN_CWD, PlanTarget};
     use crate::tools::native::skill::{BuiltinSkill, install_builtin_skill};
-    use crate::tools::native::{self, peers};
     use crate::tools::registry::{
         ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool, ToolExecResult,
         ToolInvocation, ToolRegistry,
@@ -644,15 +644,14 @@ mod tests {
 
     fn assert_send<T: Send>(_: &T) {}
 
-    /// The main conversation's tools, configured for a session with
-    /// background work, peers among them.
+    /// The main conversation's tools, configured for a session with background work.
     fn main_tools() -> Value {
         let mut tools = Value::Array(
             [
                 FILE_READ_TOOL_NAME,
                 SHELL_TOOL_NAME,
                 TASK_TOOL_NAME,
-                peers::TOOL_NAMES[0],
+                CODE_TOOL_NAME,
             ]
             .iter()
             .map(|name| {

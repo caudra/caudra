@@ -3,10 +3,10 @@ import { useContext, useState, type ComponentProps } from "react"
 import { toast } from "sonner"
 
 import { CenterContext } from "#web/center/context"
-import { cut } from "@/chat/budget"
 import { useDelegated } from "#web/chat/children/source"
 import { cite } from "#web/chat/cite"
-import { CITE_KEYS, CITE_LABEL, CITE_PROMPT, CITE_REPLY } from "#web/chat/cite-source"
+import { CITE_KEYS } from "#web/chat/cite-source"
+import { CITE_LABEL, CITE_PROMPT, CITE_REPLY } from "@/chat/cite-words"
 import { PlaceLink } from "#web/chat/file-link"
 import { RowDetails } from "#web/chat/row-details"
 import { REVIEW_PASSAGES } from "@/chat/review"
@@ -16,24 +16,18 @@ import { splitChildSession } from "@/chat/children/session"
 import { placeOf } from "#web/chat/tools/bodies/registry"
 import { callFile, copyValue, shownCommand, toolOutputText } from "@/chat/tools/model"
 import { ServicesContext, TranscriptContext, useItem } from "@/chat/transcript"
-import { turnFacts } from "@/chat/turn/facts"
 import { lastPrompt } from "@/chat/turns"
 import type { ToolItem } from "@/chat/types"
-import { canFork as forkable, forkPoint, idle, PROMPT_ACTION_LABELS, rowActions, rowAnchor, type RowItem } from "@/chat/row-actions"
+import { canFork as forkable, COPY_LABELS, forkPoint, idle, NESTED_NOTE, OPEN_FULL_OUTPUT, OPEN_SUBAGENT, PROMPT_ACTION_LABELS, promptLabel, rowActions, rowAnchor, rowTime, type RowItem } from "@/chat/row-actions"
 import { DropdownMenuItem, DropdownMenuSeparator, DropdownMenuShortcut } from "#web/components/ui/dropdown-menu"
 import { EditPromptDialog, RevertRowDialog, usePromptRetry } from "#web/composer/prompt-actions"
 import { copy } from "#web/lib/clipboard"
-import { messageCreatedAt } from "@/lib/typeid"
 import { TaskLink } from "#web/orchestration/task-link"
 import { actionFailed } from "#web/sessions/session-row"
 import { controlsOf, sessionFeatures, StoreContext, useApp } from "@/store"
 
-const TIME = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
-const PROMPT_EXCERPT_CHARS = 60
-const NESTED_NOTE = "Fork and revert work from the main chat."
 const ACTION_LABELS = {
-  copy: "Copy", copyCommand: "Copy command", copyInput: "Copy input", copyOutput: "Copy output",
-  cite: CITE_LABEL, ...PROMPT_ACTION_LABELS, review: REVIEW_PASSAGES,
+  ...COPY_LABELS, cite: CITE_LABEL, ...PROMPT_ACTION_LABELS, review: REVIEW_PASSAGES,
 } as const
 const COPY_NOUNS = { user: "Prompt", agent: "Response", thought: "Thinking" } as const
 
@@ -61,13 +55,13 @@ function ToolLinks({ item }: { item: ToolItem }) {
   const file = callFile(item.call)
   const task = output && "Tasks" in output ? output.Tasks : null
   return <>
-    {delegated && <DropdownMenuItem asChild><TaskLink taskId={delegated}><ExternalLinkIcon />Open subagent</TaskLink></DropdownMenuItem>}
+    {delegated && <DropdownMenuItem asChild><TaskLink taskId={delegated}><ExternalLinkIcon />{OPEN_SUBAGENT}</TaskLink></DropdownMenuItem>}
     {file ? (
       <DropdownMenuItem asChild><PlaceLink place={{ file }} className=""><FolderOpenIcon />Open in workbench</PlaceLink></DropdownMenuItem>
     ) : place && (
-      <DropdownMenuItem asChild><PlaceLink place={place} className=""><ExternalLinkIcon />Open full output</PlaceLink></DropdownMenuItem>
+      <DropdownMenuItem asChild><PlaceLink place={place} className=""><ExternalLinkIcon />{OPEN_FULL_OUTPUT}</PlaceLink></DropdownMenuItem>
     )}
-    {!delegated && task?.map((entry) => <DropdownMenuItem key={entry.task_id} asChild><TaskLink taskId={entry.task_id}><ExternalLinkIcon />Open subagent{task.length > 1 ? ` · ${entry.label}` : ""}</TaskLink></DropdownMenuItem>)}
+    {!delegated && task?.map((entry) => <DropdownMenuItem key={entry.task_id} asChild><TaskLink taskId={entry.task_id}><ExternalLinkIcon />{OPEN_SUBAGENT}{task.length > 1 ? ` · ${entry.label}` : ""}</TaskLink></DropdownMenuItem>)}
   </>
 }
 
@@ -122,10 +116,9 @@ export function ChatRowMenu({ rowKey, nested = false, ...props }: ComponentProps
   const item = transcript.get().entities[rowKey]
   const at = item?.type === "message" || item?.type === "tool" ? rowAnchor(item) : null
   const child = nested || childConversation === true || !!sessionId?.includes("/") || (item?.type === "tool" && item.call.subagentId !== null)
-  const created = at && "messageId" in at ? messageCreatedAt(at.messageId) : null
-  const sent = rowKey.startsWith("user:") ? created ?? turnFacts(transcript.get(), rowKey)?.sentAt : null
-  const facts = sent != null || created != null ? [...props.facts, { label: sent != null ? "Sent" : "Created", value: TIME.format((sent ?? created)!) }] : props.facts
-  const label = item?.type === "message" && item.role === "user" ? `prompt · ${cut(item.text.replace(/\s+/g, " ").trim(), PROMPT_EXCERPT_CHARS)}` : props.label
+  const time = item?.type === "message" || item?.type === "tool" ? rowTime(transcript.get(), item) : null
+  const facts = time ? [...props.facts, time] : props.facts
+  const label = item?.type === "message" && item.role === "user" ? promptLabel(item.text) : props.label
   return <>
     <RowDetails {...props} label={label} restoreFocus={dialog === null} facts={facts} notes={child ? [...(props.notes ?? []), NESTED_NOTE] : props.notes}><RowContents rowKey={rowKey} nested={child} dialog={setDialog} /></RowDetails>
     {store && sessionId && !child && dialog === "edit" && <EditPromptDialog sessionId={sessionId} messageKey={rowKey} open onOpenChange={(open) => !open && setDialog(null)} />}

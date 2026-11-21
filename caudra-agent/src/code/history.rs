@@ -116,8 +116,17 @@ pub const UNSAVED: &str = "history is unavailable: this session is not saved";
 /// Raised when a run held to its project asks for another project's history.
 pub const PROJECT_ONLY: &str = "this run reaches only the current project's history: use { scope: \"project\" } or { scope: \"session\" }";
 pub static DOC: ModuleDoc = ModuleDoc {
+    cues: &[
+        "earlier",
+        "past",
+        "last week",
+        "conversation",
+        "conversations",
+        "yesterday",
+        "transcript",
+    ],
     namespace: HISTORY_MODULE,
-    summary: "`history`: full-text search over the conversations stored on this machine, compacted parts and subagents included: `history.search`, `history.read`, `history.sessions`.",
+    summary: "`history`: find what was said or decided in past conversations, including compacted messages and subagent turns. Use `history.search`, then `history.read` for context; `history.sessions` lists stored chats.",
     page: "history: the conversations stored on this machine, compacted parts and subagents included, searched by word with BM25 ranking.\n\
 Scopes: `\"session\"` (this conversation), `\"project\"` (this checkout and its linked worktrees, or this remote workspace), `\"all\"`, or a project path. The current project needs no approval. Another project or `\"all\"` asks first.\n\
 Example: `const { hits } = await history.search(\"flaky snapshot test\", { kinds: [\"user\", \"summary\"] })`, then `await history.read(hits[0].ref, { around: 2 })`.",

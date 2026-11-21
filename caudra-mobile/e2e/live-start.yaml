@@ -1,6 +1,7 @@
 appId: ${APP_ID}
 ---
-# Sends a prompt whose turn writes todos and waits, then leaves the app for the live card.
+# Sends a prompt whose turn writes todos and waits, then leaves the app for the live card, which
+# live-shade.yaml checks once the runner opened the shade.
 - tapOn:
     id: prompt
 - setClipboard: ${LIVE_PROMPT_TEXT}
@@ -20,8 +21,3 @@ appId: ${APP_ID}
 - assertVisible: "Unpin"
 - pressKey: Home
 - waitForAnimationToEnd
-- runFlow:
-    file: notification-shade.yaml
-    env:
-      SHADE_TEXT: "Step 2 of 3: Fix the bug"
-- pressKey: Back

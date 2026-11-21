@@ -176,7 +176,7 @@ pub const INTERRUPTED_BY_GUIDANCE: &str = "Guidance arrived on the commission th
 const NOT_SUBSCRIBED: &str = "The recipient is not subscribed to this topic or to broadcasts";
 const PUBLISH_RATE_EXCEEDED: &str = "Publication rate limit reached; publish again in a minute";
 const DIRECT_PUBLICATION: &str =
-    "Publish to a topic or to broadcasts; send direct messages with send_message";
+    "Publish to a topic or to broadcasts; send direct messages with `messaging.send`";
 const INVALID_TEXT: &str = "Peer text must contain between 1 byte and 32 KiB of UTF-8";
 const INVALID_CORRELATION: &str = "Peer request/correlation identity exceeds its limit";
 const SEND_BLOCKED: &str = "Blocked or ReadOnly sessions cannot send peer messages";
@@ -211,8 +211,7 @@ const ANSWERS_TO: &str = "this session answers to";
 const UNTIL_RESUMED: &str = "until it is resumed while that name is free";
 const UNNAMED: &str = "this session has no messaging name";
 const UNKNOWN_HANDLE: &str = "No live session has this messaging name";
-const AMBIGUOUS_HANDLE: &str =
-    "Several live sessions advertise this messaging name; use an exact target from list_sessions";
+const AMBIGUOUS_HANDLE: &str = "Several live sessions advertise this messaging name; use an exact target from `messaging.sessions()`";
 pub const STALE_REVIEW: &str =
     "Held message review is stale; inspect the current held messages again";
 const NOT_HELD: &str = "Held message no longer exists";
@@ -397,13 +396,13 @@ pub struct PeerSummary {
 }
 
 impl PeerSummary {
-    /// The `@name` form `send_message` accepts, when the session has a name.
+    /// The `@name` form `messaging.send` accepts, when the session has a name.
     pub fn handle_address(&self) -> Option<String> {
         self.handle.as_deref().map(handle_address)
     }
 }
 
-/// Spells a messaging name the way `send_message` accepts it.
+/// Spells a messaging name the way `messaging.send` accepts it.
 pub fn handle_address(handle: &str) -> String {
     format!("{HANDLE_PREFIX}{handle}")
 }

@@ -1,18 +1,9 @@
+import { INDEX_TRUNCATED, languageOf, PARSE_ERROR, rangeLine } from "@/chat/tools/bodies"
 import { CodeBlock } from "#web/chat/code-block"
 import { FileLink } from "#web/chat/file-link"
 import { Entries, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { outputMedia } from "@/media/model"
 import { MediaRow } from "#web/media/row"
-
-function languageOf(path: string): string | undefined {
-  return path.split(".").at(-1)
-}
-
-/** The range a read covers, and of how much. */
-function rangeLine(start: number, count: number, total: number): string {
-  if (count === 0) return `${total.toLocaleString()} lines in file`
-  return `Lines ${start.toLocaleString()}–${(start + count - 1).toLocaleString()} of ${total.toLocaleString()}`
-}
 
 export function ReadCodeBody({ value }: BodyProps<OutputOf<"ReadCode">>) {
   return (
@@ -59,10 +50,10 @@ export function IndexBody({ value }: BodyProps<OutputOf<"Index">>) {
               </div>
             )}
           </Entries>
-          {value.parse_error && <p>Some syntax could not be parsed.</p>}
+          {value.parse_error && <p>{PARSE_ERROR}</p>}
         </>
       )}
-      {value.truncated && <p>Index truncated.</p>}
+      {value.truncated && <p>{INDEX_TRUNCATED}</p>}
     </>
   )
 }

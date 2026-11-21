@@ -33,6 +33,12 @@ mod peer_tests {
         tool_use_response,
     };
     use crate::autopilot::AutopilotHandle;
+    use crate::code::names::MESSAGING_MODULE;
+    use crate::code::output::{CodeCallStatus, CodeOutput};
+    use crate::code::runner::{
+        RunFuture, ScriptCall, ScriptInvocation, ScriptOutcome, ScriptOutput, ScriptRun,
+        ScriptRunner, ScriptStatus, install,
+    };
     use crate::peers::screening_testing::{FLAGGED, screening, source};
     use crate::peers::{
         PeerDecision, PeerDescriptor, PeerHost, PeerSession, ScreenerSource, SendReceipt,
@@ -42,12 +48,13 @@ mod peer_tests {
         PermissionAnswer, PermissionLifetime, PermissionManager, PermissionRisk,
         StructuredPermissionEffect,
     };
-    use crate::tools::ToolFilter;
     use crate::tools::native::{
         self,
-        peers::{LIST_NAME, ListSessions, SEND_NAME, SendMessage},
+        code::CodeTool,
+        peers::{LIST_NAME, SEND_NAME},
     };
     use crate::tools::registry::Tool;
+    use crate::tools::{CODE_TOOL_NAME, ToolFilter};
     use crate::{
         AgentError, AgentEvent, AgentInput, AgentMode, CancelToken, DoneReason, Envelope,
         EventSender, PeerOutput, ToolOutput,
@@ -74,6 +81,8 @@ mod peer_tests {
     const PEER_REVIEW_REQUIRED: &str =
         "Plan peer sends must prompt before disclosing text or waking another session";
     const PEER_TOOL_RESULT: &str = "the native peer invocation must produce a tool result";
+    const SEND_MEMBER: &str = "send";
+    const SESSIONS_MEMBER: &str = "sessions";
     const PEER_STREAM_BOUNDARY: &str = "the provider must stop at its post-arrival stream boundary";
     const PEER_CHECKPOINT_RUNS: usize = 2;
     const PEER_DIRECTORY_MODE: u32 = 0o700;
@@ -81,6 +90,71 @@ mod peer_tests {
     const PEER_REPLY_VERDICT: &str =
         r#"{"action":"reply","reason":"the user said so","text":"Keep them."}"#;
     const PEER_WINS: &str = "a peer message waiting at a reply verdict must win over it";
+
+    /// Runs every snippet as one call of `messaging.<member>` with `args`, as the model's
+    /// `code` call would.
+    struct MessagingRunner {
+        member: &'static str,
+        args: Vec<Value>,
+    }
+
+    impl ScriptRunner for MessagingRunner {
+        fn run(&self, run: ScriptRun) -> RunFuture {
+            let call = ScriptCall {
+                namespace: Some(MESSAGING_MODULE.to_owned()),
+                name: self.member.to_owned(),
+                args: self.args.clone(),
+                kwargs: Default::default(),
+            };
+            Box::pin(async move {
+                let reply = match run.host.call(call) {
+                    ScriptInvocation::Ready(reply) => reply,
+                    ScriptInvocation::Deferred(future) => future.await,
+                };
+                ScriptOutcome {
+                    output: Some(ScriptOutput {
+                        result: reply.unwrap_or_else(|error| Value::from(error.message)),
+                        diagnostic: None,
+                        ..ScriptOutput::refused(ScriptStatus::Completed, String::new())
+                    }),
+                    ..ScriptOutcome::default()
+                }
+            })
+        }
+    }
+
+    /// A model that calls `messaging.<member>(args)` from `code`, then ends its turn.
+    fn calling_messaging(member: &'static str, args: Vec<Value>) -> MockProvider {
+        let snippet = format!("return await {MESSAGING_MODULE}.{member}()");
+        install(Arc::new(MessagingRunner { member, args }));
+        MockProvider::new(vec![
+            tool_use_response(CODE_TOOL_NAME, json!({"code": snippet})),
+            text_response(StopReason::EndTurn),
+        ])
+    }
+
+    /// The peer tool's own result in the `code` run that called it, and whether the call failed.
+    fn hosted_result(events: impl IntoIterator<Item = AgentEvent>) -> (Option<ToolOutput>, bool) {
+        let done = events
+            .into_iter()
+            .find_map(|event| match event {
+                AgentEvent::ToolDone(done) if done.tool.as_ref() == CODE_TOOL_NAME => Some(done),
+                _ => None,
+            })
+            .expect(PEER_TOOL_RESULT);
+        let ToolOutput::Code(CodeOutput { calls, .. }) = done.output else {
+            panic!("{PEER_TOOL_RESULT}");
+        };
+        let [call] = <[_; 1]>::try_from(calls).expect(PEER_TOOL_RESULT);
+        (
+            call.hosted.and_then(|hosted| hosted.output),
+            call.status != CodeCallStatus::Success,
+        )
+    }
+
+    fn declare_code(agent: &mut Agent<'_>) {
+        agent.tools = json!([{"name": CODE_TOOL_NAME, "input_schema": CodeTool.schema()}]);
+    }
 
     struct PeerFixture {
         directory: TempDir,
@@ -227,18 +301,15 @@ mod peer_tests {
             permission_mode: PermissionMode,
             effect: Effect,
         ) -> (Agent<'h>, flume::Receiver<Envelope>) {
-            let input = json!({"target": self.target, "text": PEER_TEXT});
-            let provider = MockProvider::new(vec![
-                tool_use_response(SEND_NAME, input),
-                text_response(StopReason::EndTurn),
-            ]);
+            let provider =
+                calling_messaging(SEND_MEMBER, vec![json!(self.target), json!(PEER_TEXT)]);
             let (mut agent, events) = make_agent(provider, history);
             self.bind(&mut agent);
             agent.peers = Some(self.sender.clone());
             agent.session_id = Some(self.sender.session_id().into());
             agent.host_cwd = None;
             agent.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
-            agent.tool_filter = ToolFilter::Only(vec![SEND_NAME.into()]);
+            agent.tool_filter = ToolFilter::Only(vec![CODE_TOOL_NAME.into(), SEND_NAME.into()]);
             agent.permissions = Arc::new(PermissionManager::new_nonpersistent(
                 PermissionsConfig {
                     rules: vec![PermissionRule {
@@ -253,7 +324,7 @@ mod peer_tests {
             ));
             agent.permissions.set_session_mode(Some(permission_mode));
             native::register(&agent.registry, agent.config.features).unwrap();
-            agent.tools = json!([{"name": SEND_NAME, "input_schema": SendMessage.schema()}]);
+            declare_code(&mut agent);
             (agent, events)
         }
     }
@@ -304,14 +375,8 @@ mod peer_tests {
             assert!(fixture.receiver.held().is_empty());
             assert!(permissions.answer(&request.id, PermissionAnswer::Deny));
             assert_eq!(run.await.unwrap(), DoneReason::EndTurn);
-            let done = events
-                .try_iter()
-                .find_map(|event| match event.event {
-                    AgentEvent::ToolDone(done) if done.tool.as_ref() == SEND_NAME => Some(done),
-                    _ => None,
-                })
-                .expect(PEER_TOOL_RESULT);
-            assert!(done.is_error);
+            let (_, failed) = hosted_result(events.try_iter().map(|event| event.event));
+            assert!(failed);
             assert!(fixture.receiver.claim().is_none());
             assert!(fixture.receiver.held().is_empty());
         });
@@ -344,21 +409,15 @@ mod peer_tests {
                     .iter()
                     .all(|event| !matches!(event, AgentEvent::PermissionRequest(_)))
             );
-            let done = events
-                .iter()
-                .find_map(|event| match event {
-                    AgentEvent::ToolDone(done) if done.tool.as_ref() == SEND_NAME => Some(done),
-                    _ => None,
-                })
-                .expect(PEER_TOOL_RESULT);
-            let sent = match &done.output {
-                ToolOutput::Peers(PeerOutput::Sent { receipt, .. }) => {
+            let (output, failed) = hosted_result(events);
+            let sent = match &output {
+                Some(ToolOutput::Peers(PeerOutput::Sent { receipt, .. })) => {
                     Some(receipt.status.as_str())
                 }
                 _ => None,
             };
             assert_eq!(sent, status);
-            assert_eq!(done.is_error, status.is_none());
+            assert_eq!(failed, status.is_none());
             assert_eq!(fixture.receiver.claim().is_some(), status.is_some());
         });
     }
@@ -393,18 +452,12 @@ mod peer_tests {
                     .iter()
                     .all(|event| !matches!(event, AgentEvent::PermissionRequest(_)))
             );
-            let done = events
-                .iter()
-                .find_map(|event| match event {
-                    AgentEvent::ToolDone(done) if done.tool.as_ref() == SEND_NAME => Some(done),
-                    _ => None,
-                })
-                .expect(PEER_TOOL_RESULT);
-            assert_eq!(!done.is_error, allowed, "{}", done.output.as_text());
+            let (output, failed) = hosted_result(events);
+            assert_eq!(!failed, allowed, "{output:?}");
             let claim = fixture.receiver.claim();
             assert_eq!(claim.is_some(), allowed);
             if let Some(claim) = claim {
-                let ToolOutput::Peers(PeerOutput::Sent { target, receipt }) = &done.output else {
+                let Some(ToolOutput::Peers(PeerOutput::Sent { target, receipt })) = &output else {
                     panic!("{PEER_TOOL_RESULT}");
                 };
                 assert_eq!(target, &fixture.target);
@@ -431,10 +484,7 @@ mod peer_tests {
             let mut descriptor = fixture.receiver.descriptor();
             descriptor.busy = busy;
             fixture.receiver.update(descriptor).unwrap();
-            let provider = MockProvider::new(vec![
-                tool_use_response(LIST_NAME, json!({})),
-                text_response(StopReason::EndTurn),
-            ]);
+            let provider = calling_messaging(SESSIONS_MEMBER, Vec::new());
             let mut history = History::default();
             let (mut agent, events) = make_agent(provider, &mut history);
             fixture.bind(&mut agent);
@@ -442,26 +492,21 @@ mod peer_tests {
             agent.session_id = Some(fixture.sender.session_id().into());
             agent.host_cwd = None;
             agent.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
-            agent.tool_filter = ToolFilter::Only(vec![LIST_NAME.into()]);
+            agent.tool_filter = ToolFilter::Only(vec![CODE_TOOL_NAME.into(), LIST_NAME.into()]);
             native::register(&agent.registry, agent.config.features).unwrap();
-            agent.tools = json!([{"name": LIST_NAME, "input_schema": ListSessions.schema()}]);
+            declare_code(&mut agent);
             assert_eq!(agent.run(peer_input()).await.unwrap(), DoneReason::EndTurn);
-            let done = events
-                .try_iter()
-                .find_map(|event| match event.event {
-                    AgentEvent::ToolDone(done) if done.tool.as_ref() == LIST_NAME => Some(done),
-                    _ => None,
-                })
-                .expect(PEER_TOOL_RESULT);
-            assert!(!done.is_error, "{}", done.output.as_text());
-            let ToolOutput::Peers(PeerOutput::Sessions { sessions, .. }) = &done.output else {
+            let (output, failed) = hosted_result(events.try_iter().map(|event| event.event));
+            assert!(!failed, "{output:?}");
+            let Some(ToolOutput::Peers(peers @ PeerOutput::Sessions { sessions, .. })) = &output
+            else {
                 panic!("{PEER_TOOL_RESULT}");
             };
             assert_eq!(sessions.len(), 1);
             assert_eq!(sessions[0].target, fixture.target);
             assert_eq!(sessions[0].title, PEER_RECEIVER);
             assert_eq!(sessions[0].busy, busy);
-            let model = done.output.as_text();
+            let model = peers.model_value().to_string();
             assert!(!model.contains(&fixture.receiver.session_id().to_string()));
             assert!(!model.contains("session_id"));
         });

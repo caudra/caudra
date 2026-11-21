@@ -148,6 +148,7 @@ impl DecisionFeature {
                 "no notes",
             ),
             Self::SkillSuggestions => deciding("matching skills", "no skill"),
+            Self::CodeSuggestions => deciding("matching code modules", "no code module"),
             Self::GoalPrescreen => deciding("checking goal", "goal checked"),
             Self::QuestionToolNudge => deciding("checking question", "no nudge"),
             Self::MemoryNudge => deciding("checking for a correction", "no correction"),
@@ -164,6 +165,7 @@ impl DecisionFeature {
             self,
             Self::MemoryRecall
                 | Self::SkillSuggestions
+                | Self::CodeSuggestions
                 | Self::GoalPrescreen
                 | Self::QuestionToolNudge
                 | Self::MemoryNudge

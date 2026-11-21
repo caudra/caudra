@@ -77,6 +77,14 @@ pub(crate) struct Omitted {
     pub(crate) lines: RangeInclusive<usize>,
 }
 
+/// What bounding did to a result: whether the model's copy became a preview, and what that
+/// preview left out of a freshly saved text.
+#[derive(Default)]
+pub(crate) struct Limited {
+    pub(crate) cut: bool,
+    pub(crate) omitted: Option<Omitted>,
+}
+
 pub(crate) fn default_store() -> Option<Arc<ToolOutputStore>> {
     DEFAULT_STORE.clone()
 }
@@ -108,13 +116,13 @@ pub(crate) fn shell_output_label(command: &str) -> String {
 }
 
 /// Bounds `done` to its limits, saving the full text when it is cut or large.
-/// Returns what was left out when the preview cut a freshly saved text and
-/// its lines are known exactly.
+/// The omitted part is known only when the preview cut a freshly saved text
+/// and its lines are known exactly.
 pub(crate) async fn limit_named(
     done: &mut ToolDoneEvent,
     ctx: &ToolContext,
     producer: Option<&str>,
-) -> Option<Omitted> {
+) -> Limited {
     let limits = effective_limits(done.output_limits, &ctx.config);
     let pre_persisted = done.model_output_from_ref;
     let pre_persisted_load = if pre_persisted {
@@ -129,7 +137,7 @@ pub(crate) async fn limit_named(
     if !oversized
         && (pre_persisted || done.is_error || full_model_output.len() <= PERSIST_THRESHOLD_BYTES)
     {
-        return None;
+        return Limited::default();
     }
 
     let producer = producer.unwrap_or(&done.tool);
@@ -152,7 +160,7 @@ pub(crate) async fn limit_named(
         output_ref
     };
     if !oversized {
-        return None;
+        return Limited::default();
     }
 
     let marker = marker(
@@ -194,13 +202,14 @@ pub(crate) async fn limit_named(
         limits.max_bytes,
         matches!(pre_persisted_load, PrePersistedLoad::Preview),
     );
-    let lines = omitted
+    let omitted = omitted
         .filter(|_| previewed && !pre_persisted && output_ref.is_some())
-        .and_then(|bytes| omitted_lines(&source, bytes))?;
-    Some(Omitted {
-        text: source,
-        lines,
-    })
+        .and_then(|bytes| omitted_lines(&source, bytes))
+        .map(|lines| Omitted {
+            text: source,
+            lines,
+        });
+    Limited { cut: true, omitted }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1423,7 +1432,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let (ctx, store, session) = stored_context(&temp, max_lines, max_bytes);
         let mut event = done(text, false).with_model_suffix(suffix.map(str::to_owned));
-        let omitted = smol::block_on(limit_named(&mut event, &ctx, None));
+        let omitted = smol::block_on(limit_named(&mut event, &ctx, None)).omitted;
         let stored = event
             .output_ref
             .as_ref()
@@ -1507,7 +1516,8 @@ mod tests {
     fn an_unsaved_output_reports_no_lines() {
         let mut event = done(numbered(NUMBERED_LINES, 0, "\n"), false);
         let ctx = context(TIGHT_LINES, LARGE_BYTE_LIMIT);
-        assert!(smol::block_on(limit_named(&mut event, &ctx, None)).is_none());
+        let limited = smol::block_on(limit_named(&mut event, &ctx, None));
+        assert!(limited.cut && limited.omitted.is_none());
         assert!(event.model_output.unwrap().contains(PREVIEW_GAP));
     }
 
@@ -1519,7 +1529,11 @@ mod tests {
         let mut event = done(String::new(), false);
         event.output_ref = Some(store.put(session.id(), &text).unwrap());
         event.model_output_from_ref = true;
-        assert!(smol::block_on(limit_named(&mut event, &ctx, None)).is_none());
+        assert!(
+            smol::block_on(limit_named(&mut event, &ctx, None))
+                .omitted
+                .is_none()
+        );
     }
 
     #[test_case("ab\ncd", 1..4, Some(1..=2); "both_edges_partial")]

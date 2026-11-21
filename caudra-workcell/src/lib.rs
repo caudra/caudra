@@ -3338,10 +3338,13 @@ impl WorkcellInvocation {
                         let watch = match capture {
                             Some(capture) => {
                                 let workdir = prepared.workdir().to_owned();
-                                tokio::task::spawn_blocking(move || capture.watch(&workdir))
-                                    .await
-                                    .ok()
-                                    .flatten()
+                                let command = prepared.command().to_owned();
+                                tokio::task::spawn_blocking(move || {
+                                    capture.watch(&workdir, &command)
+                                })
+                                .await
+                                .ok()
+                                .flatten()
                             }
                             None => None,
                         };
@@ -3864,6 +3867,7 @@ fn origin_capture(ctx: &ToolContext) -> Option<OriginCapture> {
     OriginCapture::new(
         ctx.secrets.as_ref()?.state_dir(),
         ctx.session_id.as_ref()?.id(),
+        ctx.permissions.project_cwd(),
     )
 }
 

@@ -1,7 +1,8 @@
 import type { PartialParse, Tree } from "@lezer/common"
 import { highlightTree, tagHighlighter, tags } from "@lezer/highlight"
 
-import { DIFF, loadedParser } from "@/highlight/languages"
+import { DIFF, loadedParser, SHELL } from "@/highlight/languages"
+import { heredocLanguages, paintShell } from "@/highlight/shell"
 import { declarationTag, parameterTag, type Palette } from "@/highlight/syntax"
 
 export type SyntaxClass = keyof Palette
@@ -122,13 +123,18 @@ interface Pending {
   at: number
 }
 
-function colour(tree: Tree, spans: number[], from: number, to: number) {
+function mark(spans: number[], start: number, end: number, index: number) {
+  if (end <= start) return
+  const last = spans.length - RUN
+  if (spans[last + 1] === start && spans[last + 2] === index) spans[last + 1] = end
+  else spans.push(start, end, index)
+}
+
+/** Colours `tree` from `from` to `to`, its positions moved on by `offset`. */
+function colour(tree: Tree, spans: number[], from: number, to: number, offset = 0) {
   highlightTree(tree, highlighter, (start, end, classes) => {
     const index = CLASS_INDEX.get(classes.slice(classes.lastIndexOf(" ") + 1))
-    if (index === undefined) return
-    const last = spans.length - RUN
-    if (spans[last + 1] === start && spans[last + 2] === index) spans[last + 1] = end
-    else spans.push(start, end, index)
+    if (index !== undefined) mark(spans, start + offset, end + offset, index)
   }, from, to)
 }
 
@@ -157,6 +163,25 @@ function diffSpans(text: string, starts: number[]): number[] {
   return spans
 }
 
+function shellSpans(text: string): number[] {
+  const spans: number[] = []
+  paintShell(text, 0, text.length, {
+    paint: (start, end, syntax) => mark(spans, start, end, CLASS_INDEX.get(syntax)!),
+    embed: (start, end, language) => {
+      const parser = loadedParser(language)
+      if (parser) colour(parser.parse(text.slice(start, end)), spans, 0, end - start, start)
+      return parser !== undefined
+    },
+  })
+  return spans
+}
+
+/** The languages whose parsers `text` in `name` needs loaded (`loadParser`) before it is coloured:
+ * for shell, those of its heredoc bodies. */
+export function parsersFor(text: string, name: string): string[] {
+  return name === SHELL ? heredocLanguages(text) : [name]
+}
+
 const finished = new Map<string, Highlighted>()
 const pending = new Map<string, Pending>()
 
@@ -178,9 +203,10 @@ export function highlightCode(text: string, name: string, budget = Infinity): Hi
   }
   let work = pending.get(key)
   if (!work) {
-    if (name === DIFF) {
+    if (name === DIFF || name === SHELL) {
+      if (name === SHELL && !heredocLanguages(text).every(loadedParser)) return null
       const starts = lineStarts(text)
-      const highlighted = new Highlighted(text, starts, diffSpans(text, starts))
+      const highlighted = new Highlighted(text, starts, name === DIFF ? diffSpans(text, starts) : shellSpans(text))
       remember(finished, key, highlighted)
       return highlighted
     }

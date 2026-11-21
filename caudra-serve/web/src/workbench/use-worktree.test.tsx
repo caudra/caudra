@@ -1,17 +1,34 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { nodeIdSchema, nodePrefix } from "@/lib/node"
+import { emptySession } from "@/chat/reducer"
+import { nodeIdSchema, nodePrefix, SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
-import { createAppStore, StoreContext } from "@/store"
+import type { Project, Worktree } from "@/projects/api"
+import { appRouter } from "#web/router"
+import { createAppStore, StoreContext, type AppStore } from "@/store"
 import type { workbenchClient } from "@/workbench/client"
 import golden from "./fixtures/golden.json"
-import { useWorkbenchClient } from "./use-worktree"
+import { useWorkbenchClient, useWorktree } from "./use-worktree"
 
 const WORKTREE = "w1"
 const INSTANCE = "i1"
 const NODE = nodeIdSchema.parse("n".repeat(43))
+const SESSION = "ses_01m7xcgkxdexaadrxdjna40jna"
+const MAIN = "/work/app"
+const LINKED = "/work/app.worktrees/login"
+const APP: Project = {
+  id: "app",
+  root: MAIN,
+  name: "app",
+  worktrees: [
+    { id: "main", root: MAIN, branch: "main", main: true, sessions: [] },
+    { id: "login", root: LINKED, branch: "login", main: false, sessions: [] },
+  ],
+  sessions: [],
+}
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -25,7 +42,7 @@ afterEach(() => {
   mock.restore()
 })
 
-async function clientOf(kind: LinkedNode["kind"]) {
+function storeWith(kind: LinkedNode["kind"]): AppStore {
   const store = createAppStore({
     fetch: () => new Promise<Response>(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -36,6 +53,11 @@ async function clientOf(kind: LinkedNode["kind"]) {
     setTimeout: () => () => undefined,
   })
   store.setState({ nodeListing: { kind: "listed", nodes: [{ id: NODE, kind } as LinkedNode] } })
+  return store
+}
+
+async function clientOf(kind: LinkedNode["kind"]) {
+  const store = storeWith(kind)
   const shown: { current: ReturnType<typeof workbenchClient> | null } = { current: null }
   function Probe() {
     shown.current = useWorkbenchClient(WORKTREE, NODE, INSTANCE)
@@ -59,4 +81,34 @@ test.each([
   const origins = (await client.graph()).origins
   expect(fetched.mock.calls.map(([url]) => String(url).split("?")[0])).toEqual([...asked])
   expect(origins).toEqual(kind === "local" ? golden.origins.origins : {})
+})
+
+type Shown = Pick<Worktree, "id" | "node" | "instance"> | null
+
+test.each<[string, LinkedNode["kind"], boolean, Shown]>([
+  ["a terminal of this machine that listed none browses the server's", "local", false, { id: "login", node: undefined, instance: undefined }],
+  ["a terminal of this machine browses the one it listed", "local", true, { id: "login", node: NODE, instance: INSTANCE }],
+  ["a linked machine that listed none waits for its list", "remote", false, null],
+])("the worktree of a session held by %s", async (_, kind, listed, expected) => {
+  const store = storeWith(kind)
+  store.getState().hearProjects(SELF_NODE, [APP])
+  if (listed) store.getState().hearProjects(NODE, [{ ...APP, instance: INSTANCE }])
+  store.setState({ sessions: { [SESSION]: { ...emptySession(SESSION, LINKED, NODE), instance: INSTANCE } } })
+  const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}`] }))
+  await router.load()
+  const shown: { current: Worktree | null } = { current: null }
+  function Probe() {
+    shown.current = useWorktree()
+    return null
+  }
+  const root = createRoot(document.createElement("div"))
+  mounted.push(root)
+  await act(async () => root.render(
+    <RouterContextProvider router={router}>
+      <StoreContext.Provider value={store}><Probe /></StoreContext.Provider>
+    </RouterContextProvider>
+  ))
+
+  const found: Shown = shown.current && { id: shown.current.id, node: shown.current.node, instance: shown.current.instance }
+  expect(found).toEqual(expected)
 })

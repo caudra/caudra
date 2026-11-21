@@ -19,6 +19,7 @@ export class MountQueue {
   private readonly waiting = new Set<Waiter>()
   private readonly nextFrame: FrameClock
   private cancelFrame: (() => void) | null = null
+  private holds = 0
 
   constructor(nextFrame: FrameClock = animationFrame) {
     this.nextFrame = nextFrame
@@ -38,8 +39,20 @@ export class MountQueue {
     }
   }
 
+  /** Grants nothing until the returned function runs, then goes on in the next frame. */
+  hold(): () => void {
+    this.holds++
+    let held = true
+    return () => {
+      if (!held) return
+      held = false
+      if (--this.holds === 0 && this.waiting.size > 0) this.cancelFrame ??= this.nextFrame(() => this.grantNearest())
+    }
+  }
+
   private grantNearest() {
     this.cancelFrame = null
+    if (this.holds > 0) return
     let nearest: { waiter: Waiter; distance: number } | null = null
     for (const waiter of this.waiting) {
       const distance = waiter.distance()
@@ -53,6 +66,9 @@ export class MountQueue {
 }
 
 const DIFF_MOUNTS = new MountQueue()
+
+/** Keeps diffs from mounting until the returned function runs. */
+export const holdDiffMounts = () => DIFF_MOUNTS.hold()
 
 /** How far `element` lies outside the part of `scroller` in view, or of the
  * window when null; zero while any of it shows. */

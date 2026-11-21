@@ -41,6 +41,7 @@ use crate::tools::registry::{PermissionIntent, PermissionScopes, TrustedToolSour
 use crate::tools::{CODE_TOOL_NAME, ToolContext};
 
 pub static DOC: ModuleDoc = ModuleDoc {
+    cues: &[],
     namespace: MCP_MODULE,
     summary: "`mcp`: each server the `# MCP servers` reminder lists is a namespace of its own (`await github.list_issues({ owner: \"o\" })`). `mcp.search(\"query\")` finds the tools it leaves out, `mcp.servers()`, `mcp.resources`, `mcp.read_resource`.",
     page: "mcp: the MCP servers this session connects. Each server is a namespace whose tools are async methods that take one object of arguments: `const issues = await github.list_issues({ owner: \"o\", repo: \"r\" })`. Run independent calls together with `await Promise.all([...])`.\n\

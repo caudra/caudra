@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { use, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { ChevronDownIcon, ChevronUpIcon, InfoIcon, LoaderCircleIcon, SearchIcon } from "lucide-react"
 import { Compartment, EditorState, Text } from "@codemirror/state"
@@ -20,7 +20,7 @@ import { setWordWrap, wordWrap, wrapSlot } from "#web/workbench/word-wrap"
 import { useWordWrap } from "#web/workbench/word-wrap-setting"
 import { WrapButton } from "#web/workbench/wrap-button"
 import { clearSpacers, spacers } from "./align"
-import { ScrollAnchor } from "./anchor"
+import { PageHeld, ScrollAnchor } from "./anchor"
 import { lineActions, metrics, oldNumbers, paintSide, paintUnified, painted, type Handlers, type LineWidgetSpec } from "./editor"
 import { FindBar, useDiffFind } from "./find-bar"
 import { deletedFind, deletedFindRows, findMarks, setFindMarks } from "./find-highlights"
@@ -43,6 +43,10 @@ const SIDE_STYLE = { overflow: "hidden" }
 export const UPDATING = "Updating diff"
 export const RESIZE_SIDES = "Resize diff sides"
 const LINE_BREAK = /\r?\n/
+
+/** The widths wrapped lines fit in, which set the rows a paint estimates for them. */
+const contentWidths = ({ old, new: next }: { old: EditorView | null; new: EditorView | null }) =>
+  [old, next].map(view => view?.contentDOM.clientWidth ?? 0).join()
 const NO_FOLDS: ReadonlySet<string> = new Set()
 const syntaxSlot = new Compartment()
 const highlightSlot = new Compartment()
@@ -283,7 +287,8 @@ export default function DiffView(props: DiffViewProps) {
     return () => { created.old?.destroy(); created.new?.destroy(); views.current = { old: null, new: null } }
   }, [path, mode, editable])
 
-  useEffect(() => anchor.current.attach(body.current!), [fit])
+  const holder = use(PageHeld)
+  useEffect(() => holder ? anchor.current.holdBy(holder) : anchor.current.attach(body.current!), [fit, holder])
 
   useEffect(() => {
     if (!minimapShown || !main.current || !body.current) return
@@ -326,11 +331,21 @@ export default function DiffView(props: DiffViewProps) {
     if (view && view.state.sliceDoc() !== text) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } })
   }, [next, path, mode, editable])
 
+  const paintedWidths = useRef("")
+  const [resized, setResized] = useState(0)
+  useEffect(() => {
+    if (!wrap) return
+    const observer = new ResizeObserver(() => { if (contentWidths(views.current) !== paintedWidths.current) setResized(count => count + 1) })
+    for (const view of [views.current.old, views.current.new]) if (view) observer.observe(view.contentDOM)
+    return () => observer.disconnect()
+  }, [wrap, path, mode, editable])
+
   const oldTree = useMemo(() => mode === "unified" && support ? support.language.parser.parse(old) : null, [mode, support, old])
   const version = useRef(0)
   useEffect(() => {
     const { old: before, new: after } = views.current
     if (!after) return
+    paintedWidths.current = contentWidths(views.current)
     const open = new Set(expanded)
     for (const entry of model.entries) if (entry.kind === "fold" && widgetLines.some(widget => widget.line >= entry[widget.side].start && widget.line < entry[widget.side].end)) open.add(entry.key)
     if (mode === "split") {
@@ -351,7 +366,7 @@ export default function DiffView(props: DiffViewProps) {
     const text = { doc: Text.of(old.split(LINE_BREAK)), tree: oldTree, highlighter, version: ++version.current, fileLine: (line: number) => fileLine(props.excerpt, "old", line) }
     shown.current.old = text
     after.dispatch({ effects: paintUnified(after.state.doc, model, layout, text, actions, handlers.current, metrics(after, wrap), widgetLines, commentActions) })
-  }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt, widgetLines, commentActions, wrap])
+  }, [model, expanded, mode, old, oldTree, highlighter, actions, path, editable, props.excerpt, widgetLines, commentActions, wrap, resized])
 
   useEffect(() => {
     const deleted = mode === "unified" && find.result.matches.some(match => match.side === "old")

@@ -27,6 +27,8 @@ describe("parseMarkdown", () => {
     ["fenced_code_keeps_language", "```rust\nfn main() {}\n```", [{ type: "code", language: "rust", text: "fn main() {}" }]],
     ["bare_fence_has_no_language", "```\nplain\n```", [{ type: "code", language: null, text: "plain" }]],
     ["rule", "---", [{ type: "rule" }]],
+    ["local_file_URI_uses_the_session_editor", "[src](file:///repo/a.ts#L8)", [{ type: "paragraph", children: [{ type: "file", path: "/repo/a.ts", line: 8, children: [{ type: "text", text: "src" }] }] }]],
+    ["file_URI_with_authority_is_not_a_worktree_path", "[src](file://other/repo/a.ts)", [{ type: "paragraph", children: [{ type: "link", href: null, children: [{ type: "text", text: "src" }] }] }]],
     [
       "web_link_keeps_its_target",
       `[docs](${LINK})`,
@@ -38,9 +40,9 @@ describe("parseMarkdown", () => {
       [{ type: "paragraph", children: [{ type: "link", href: null, children: [{ type: "text", text: "x" }] }] }],
     ],
     [
-      "image_becomes_a_link",
+      "image_keeps_source_and_alt",
       `![chart](${LINK})`,
-      [{ type: "paragraph", children: [{ type: "link", href: LINK, children: [{ type: "text", text: "chart" }] }] }],
+      [{ type: "paragraph", children: [{ type: "image", src: LINK, alt: "chart" }] }],
     ],
     [
       "full_reference_link_takes_its_definition",
@@ -58,9 +60,9 @@ describe("parseMarkdown", () => {
       [{ type: "paragraph", children: [{ type: "link", href: LINK, children: [{ type: "text", text: "site" }] }] }],
     ],
     [
-      "reference_image_becomes_a_link",
+      "reference_image_keeps_its_source",
       `![chart][plot]\n\n[plot]: ${LINK}`,
-      [{ type: "paragraph", children: [{ type: "link", href: LINK, children: [{ type: "text", text: "chart" }] }] }],
+      [{ type: "paragraph", children: [{ type: "image", src: LINK, alt: "chart" }] }],
     ],
     [
       "first_definition_wins",
@@ -94,6 +96,18 @@ describe("parseMarkdown", () => {
         ],
       },
     ])
+  })
+
+  test.each(["content://local/doc", "intent:external"])('%s has no markdown link target', url => {
+    expect(parseMarkdown(`[file](${url})`)).toEqual([{ type: "paragraph", children: [{ type: "link", href: null, children: [{ type: "text", text: "file" }] }] }])
+  })
+
+  test.each([false, true])("a footnote can introduce another definition once, including a cycle: %s", cyclic => {
+    const blocks = parseMarkdown(`Here[^a].\n\n[^a]: See[^b].\n\n[^b]: End${cyclic ? "[^a]" : ""}.`)
+    const notes = blocks.filter(block => block.type === "definition")
+    expect(notes.map(note => note.number)).toEqual([1, 2])
+    expect(notes[0]?.children).toEqual([{ type: "paragraph", children: [{ type: "text", text: "See" }, { type: "footnote", number: 2 }, { type: "text", text: "." }] }])
+    if (cyclic) expect(notes[1]?.children[0]).toMatchObject({ children: expect.arrayContaining([{ type: "footnote", number: 1 }]) })
   })
 
   test("table_splits_header_and_rows", () => {

@@ -6,13 +6,15 @@ import { KeyboardAvoidingView } from "react-native-keyboard-controller"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 
 import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
+import { FIND } from "@/chat/navigation"
 import { lastPrompt } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
 import { SESSION_CONTROLS } from "@/controls/model"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { linkedPrompt, linkedServer } from "@/navigation/prompt-link"
 import { sessionLabel } from "@/sessions/api"
-import { sessionWritable, StoreContext, useApp, type AppState } from "@/store"
+import { projectsOf, sessionWritable, StoreContext, useApp, type AppState } from "@/store"
+import { selectedWorktree } from "@/workbench/model"
 import { AttentionSeat } from "~/asks/attention"
 import { ActivityLine } from "~/chat/activity"
 import { BtwSheet } from "~/chat/btw-sheet"
@@ -22,6 +24,7 @@ import { MediaScopeContext, type MediaScope } from "~/chat/media"
 import { MessageList } from "~/chat/message-list"
 import { PlanReady } from "~/chat/plan-ready"
 import { useSavedTranscript } from "~/chat/saved-transcript"
+import { RowServices } from "~/chat/services"
 import { OpenSheet, RowScopeContext, type ChatSheet, type RowScope } from "~/chat/sheets"
 import { Composer } from "~/composer/composer"
 import { PlanChoiceSheet } from "~/composer/plan-choice"
@@ -48,11 +51,13 @@ function Conversation({
   sheet,
   setSheet,
   onFullScreen,
+  closeFind,
 }: {
   session: ChatSession
   sheet: ChatSheet | null
   setSheet: (sheet: ChatSheet | null) => void
   onFullScreen: () => void
+  closeFind?: () => void
 }) {
   const writable = useApp((state) => sessionWritable(state, session.id))
   const ready = writable && session.readiness === READY
@@ -60,7 +65,10 @@ function Conversation({
   const insets = useSafeAreaInsets()
   const messageBox = useRef<TextInputInstance>(null)
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
-  const media = useMemo<MediaScope>(() => ({ session: session.id, node: session.node, instance: session.instance }), [session.id, session.node, session.instance])
+  const projects = useApp(state => projectsOf(state, session.node))
+  const media = useMemo<MediaScope>(() => ({ session: session.id, node: session.node, instance: session.instance, cwd: session.cwd,
+    tree: selectedWorktree(projects?.filter(p => p.instance === session.instance) ?? null, session.id, session.cwd),
+  }), [projects, session.id, session.node, session.instance, session.cwd])
   const scope = useMemo<RowScope>(() => ({ sessionId: session.id, callSessionId: session.id, nested: false }), [session.id])
   return (
     <MediaScopeContext value={media}>
@@ -68,11 +76,15 @@ function Conversation({
         <RowScopeContext value={scope}>
           <View className="flex-1 bg-background" style={{ paddingBottom: insets.bottom }}>
             <AttentionSeat sessionId={session.id} asks={session.asks} writable={writable}>
-              <MessageList sessionId={session.id} running={running} />
+              <RowServices rootSessionId={session.id} sessionId={session.id}>
+                <MessageList key={session.id} sessionId={session.id} running={running} closeFind={closeFind} footers />
+              </RowServices>
               <ActivityLine session={session} />
             </AttentionSeat>
             <PlanReady sessionId={session.id} ready={ready} onRefine={() => messageBox.current?.focus()} />
-            <Composer ref={messageBox} session={session} ready={ready} />
+            <View className={closeFind ? "hidden" : undefined}>
+              <Composer ref={messageBox} session={session} ready={ready} />
+            </View>
             <BtwSheet sessionId={session.id} ready={ready} />
             <PlanChoiceSheet sessionId={session.id} />
           </View>
@@ -97,6 +109,8 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
   const [sheet, setSheet] = useState<ChatSheet | null>(null)
+  const [finding, setFinding] = useState(false)
+  const closeFind = useCallback(() => setFinding(false), [])
   const fullScreen = useFullScreen(FULL_SCREEN_KIND)
 
   useFocusEffect(
@@ -117,6 +131,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
       <Stack.Screen options={{ title, headerShown: !fullScreen.full, headerRight: ({ tintColor }) => (
         <StoreContext.Provider value={connection.store}>
           <View className="flex-row">
+            <HeaderAction testID="chat-find" label={FIND} icon={icons.search} tint={tintColor} disabled={!session} onPress={() => setFinding(!finding)} />
             <FollowAction server={connection.id} node={node} session={sessionId} tint={tintColor} />
             <HeaderAction testID="chat-controls" label={SESSION_CONTROLS} icon={icons.controls} tint={tintColor} onPress={() => setSheet({ kind: "controls" })} />
             <ChatActions sessionId={sessionId} tint={tintColor} />
@@ -128,7 +143,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
       {savedAt !== null && <SavedCopyNote savedAt={savedAt} />}
       {failure !== null && <LoadFailure failure={failure} sessionId={sessionId} node={node} />}
       {session !== undefined ? (
-        <Conversation session={session} sheet={sheet} setSheet={setSheet} onFullScreen={fullScreen.enter} />
+        <Conversation session={session} sheet={sheet} setSheet={setSheet} onFullScreen={fullScreen.enter} closeFind={finding ? closeFind : undefined} />
       ) : (
         failure === null && (
           <Text testID="chat-loading" className="p-4 text-sm text-muted-foreground">

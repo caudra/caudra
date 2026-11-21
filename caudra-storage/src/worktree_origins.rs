@@ -13,10 +13,13 @@ use crate::id::SessionId;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, id_from_row, to_i64};
 
 const CREATED_AT_FIELD: &str = "worktree_origins.created_at";
-const UPSERT: &str = "INSERT INTO worktree_origins (repository, root, session_id, created_at) \
-     SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?3) \
-     ON CONFLICT DO UPDATE SET session_id = excluded.session_id, created_at = excluded.created_at";
-const LOOKUP: &str = "SELECT origin.root, origin.session_id, origin.created_at, session.title, session.cwd \
+const UPSERT: &str = "INSERT INTO worktree_origins \
+     (repository, root, session_id, created_at, added_in) \
+     SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM sessions WHERE id = ?3) \
+     ON CONFLICT DO UPDATE SET session_id = excluded.session_id, created_at = excluded.created_at, \
+     added_in = excluded.added_in";
+const LOOKUP: &str = "SELECT origin.root, origin.session_id, origin.created_at, session.title, \
+     session.cwd, COALESCE(origin.added_in, session.cwd) \
      FROM worktree_origins AS origin JOIN sessions AS session ON session.id = origin.session_id \
      WHERE origin.repository = ?1";
 
@@ -26,6 +29,7 @@ CREATE TABLE worktree_origins (
     root       TEXT NOT NULL,
     session_id BLOB NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     created_at INTEGER NOT NULL,
+    added_in   TEXT,
     PRIMARY KEY (repository, root)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX worktree_origins_session ON worktree_origins(session_id);
@@ -37,6 +41,9 @@ pub struct WorktreeOrigin {
     pub session: SessionId,
     pub title: String,
     pub cwd: String,
+    /// Where the session worked when it added the worktree, or where it works now when the
+    /// recorder could not tell.
+    pub added_in: String,
     /// When the session added it, in Unix seconds.
     pub created_at: u64,
 }
@@ -60,6 +67,7 @@ impl SessionDatabase {
                     created_at: from_i64(row.get(2)?, CREATED_AT_FIELD)?,
                     title: row.get(3)?,
                     cwd: row.get(4)?,
+                    added_in: row.get(5)?,
                 },
             );
         }
@@ -67,7 +75,7 @@ impl SessionDatabase {
     }
 }
 
-/// Records that `session` added the worktree at `root` at `created_at`. A
+/// Records that `session` added the worktree at `root` at `created_at`, working in `added_in`. A
 /// session no longer stored records nothing.
 pub(crate) fn record(
     connection: &Connection,
@@ -75,12 +83,14 @@ pub(crate) fn record(
     root: &Path,
     session: SessionId,
     created_at: u64,
+    added_in: Option<&Path>,
 ) -> Result<(), SessionError> {
     connection.prepare_cached(UPSERT)?.execute(params![
         repository,
         root.to_string_lossy(),
         session.as_bytes().as_slice(),
         to_i64(created_at, CREATED_AT_FIELD)?,
+        added_in.map(Path::to_string_lossy),
     ])?;
     Ok(())
 }
@@ -91,6 +101,7 @@ mod tests {
 
     use serde_json::Value;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::*;
     use crate::StateDir;
@@ -100,12 +111,14 @@ mod tests {
     const MODEL: &str = "test/model";
     const CWD: &str = "/project";
     const OTHER_CWD: &str = "/other";
+    const ADDED_IN: &str = "/project/app";
     const CREATED: u64 = 1_795_188_198;
     const LATER: u64 = CREATED + 60;
     const INGESTED: &str = "a spooled worktree must name the session that added it";
     const LATEST_WINS: &str = "a worktree added again must name the session that added it last";
     const DROPPED: &str = "a worktree of a session no longer stored must be dropped";
     const CASCADE: &str = "a worktree's origin must go with its session";
+    const ADDED_IN_KEPT: &str = "a worktree must name where its session worked when it added it";
 
     type TestSession = Session<Value, Value, Value>;
 
@@ -137,12 +150,17 @@ mod tests {
         }
 
         fn ingest(&self, session: SessionId, created: u64) {
+            self.ingest_from(session, created, None);
+        }
+
+        fn ingest_from(&self, session: SessionId, created: u64, added_in: Option<&str>) {
             self.spool
                 .write(&[SpoolEvent::WorktreeAdded {
                     session,
                     repository: self.repository.path().to_path_buf(),
                     root: self.worktree.path().to_path_buf(),
                     created,
+                    added_in: added_in.map(PathBuf::from),
                 }])
                 .unwrap();
             self.database.ingest_origin_spool(&self.spool).unwrap();
@@ -170,6 +188,22 @@ mod tests {
             (origin.session, origin.cwd.as_str(), origin.created_at),
             (maker, CWD, CREATED),
             "{INGESTED}"
+        );
+    }
+
+    #[test_case(Some(ADDED_IN), ADDED_IN ; "recorded")]
+    #[test_case(None, CWD ; "unknown_falls_back_to_the_session")]
+    fn a_worktree_names_where_its_session_added_it(added_in: Option<&str>, expected: &str) {
+        let mut fixture = Fixture::new();
+        let maker = fixture.session(CWD);
+
+        fixture.ingest_from(maker, CREATED, added_in);
+
+        let origin = fixture.origin().expect(INGESTED);
+        assert_eq!(
+            (origin.cwd.as_str(), origin.added_in.as_str()),
+            (CWD, expected),
+            "{ADDED_IN_KEPT}"
         );
     }
 

@@ -18,7 +18,7 @@ test("decisions stay on the folded call and its prompt across a reload", async (
   const originalProviders = await readFile(providers)
   try {
     await appendFile(providers, `\n[decisions.fixture]\nprotocol = "openai"\nbase_url = "${modelOrigin}/v1"\n`)
-    await appendFile(config, '\n[decisions.features]\ncontent_screening = "shadow"\nskill_suggestions = "shadow"\n')
+    await appendFile(config, '\n[decisions.features]\ncontent_screening = "shadow"\nskill_suggestions = "shadow"\ncode_suggestions = "off"\n')
     await cli("decisions", "use", "fixture")
     const { stdout } = await cli("serve")
     await captureSessionSocket(page)

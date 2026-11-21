@@ -8,7 +8,7 @@ import { useControl } from "@/headless/use-control"
 import { remoteTitle, STATE_LABELS } from "@/inbox/model"
 import { useApp } from "@/store"
 import { availabilityText, SHOW_COMMISSION, SHOW_WHOLE, WATCH_DETAIL } from "@/watch/presentation"
-import { BottomSheet, Buttons, ErrorText, SaidLine, SheetButton } from "~/asks/controls"
+import { BottomSheet, Buttons, ErrorText, SaidLine, SheetButton, SheetTitle } from "~/asks/controls"
 import { MessageList } from "~/chat/message-list"
 import { CommissionRow } from "~/inbox/inbox-screen"
 import { useForeground } from "~/terminal/use-foreground"
@@ -48,10 +48,12 @@ export function WatchScreen({ id }: { id: string }) {
       </View>
       <MessageList key={watch.channel} sessionId={view?.live?.session ?? ""} source={source} running={watch.availability.kind === "live"} />
       {details && view && (
-        <BottomSheet testID="watch-details" visible onClose={() => setDetails(false)}>
-          <CommissionRow commission={view} watching busy={pending} run={run} />
-          <SaidLine said={said} />
-        </BottomSheet>
+        <CommissionRow commission={view} busy={pending} run={run} renderDetails={(body, actions) => (
+          <BottomSheet testID="watch-details" visible onClose={() => setDetails(false)} header={<SheetTitle>{DETAILS}</SheetTitle>} footer={actions}>
+            {body}
+            <SaidLine said={said} />
+          </BottomSheet>
+        )} />
       )}
     </View>
   )

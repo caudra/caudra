@@ -238,8 +238,8 @@ const COMMISSION_UNNAMED: &str =
 const TASK_DONE_PROMPT: &str = "A swarm task finished. Check its result, then publish follow-up tasks to swarm.tasks if any remain.";
 const TASK_FAILED: &str = "Swarm task fix-login is failed after 3 attempts";
 const TASK_PAUSED: &str = "Swarm task fix-login is paused after 1 attempts";
-const NUDGE_LOGIN: &str = "Work item fix-login in group swarm-tasks paused because your turn ended without an outcome. Finish it, then report with work_assignment.";
-const NUDGE_SIGNUP: &str = "Work item fix-signup in group swarm-tasks paused because your turn ended without an outcome. Finish it, then report with work_assignment.";
+const NUDGE_LOGIN: &str = "Work item fix-login in group swarm-tasks paused because your turn ended without an outcome. Finish it, then report it from the code tool with messaging.complete_work(\"fix-login\").";
+const NUDGE_SIGNUP: &str = "Work item fix-signup in group swarm-tasks paused because your turn ended without an outcome. Finish it, then report it from the code tool with messaging.complete_work(\"fix-signup\").";
 const PAUSED_AGAIN: &str = "Work item fix-login in swarm-tasks paused again and needs you";
 
 const STILL_WORKING: &str = "Still working after 65 minutes";

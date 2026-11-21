@@ -11,4 +11,4 @@ if (item.work === state.last) {
     return;
 }
 state.last = item.work;
-await message(`Work item ${item.work} in group ${item.group} paused because your turn ended without an outcome. Finish it, then report with work_assignment.`);
+await message(`Work item ${item.work} in group ${item.group} paused because your turn ended without an outcome. Finish it, then report it from the code tool with messaging.complete_work("${item.work}").`);

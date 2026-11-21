@@ -184,6 +184,7 @@ impl FeatureMode {
 pub struct DecisionFeature {
     pub name: &'static str,
     pub modes: &'static [FeatureMode],
+    pub default: FeatureMode,
     /// What the feature does beyond `shadow`.
     pub description: &'static str,
 }
@@ -231,8 +232,10 @@ fn invalid(field: &'static str, message: &'static str) -> DecisionsConfigError {
 }
 
 macro_rules! features {
-    ($($field:ident: [$($mode:ident),+], $description:literal);+ $(;)?) => {
-        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+    (@default) => { FeatureMode::Off };
+    (@default $default:ident) => { FeatureMode::$default };
+    ($($field:ident: [$($mode:ident),+] $(= $default:ident)?, $description:literal);+ $(;)?) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
         pub struct DecisionFeatures {
             $(pub $field: FeatureMode,)+
         }
@@ -243,10 +246,16 @@ macro_rules! features {
             $(pub $field: Option<FeatureMode>,)+
         }
 
+        impl Default for DecisionFeatures {
+            fn default() -> Self {
+                Self { $($field: features!(@default $($default)?),)+ }
+            }
+        }
+
         impl RawDecisionFeatures {
             fn resolve(self) -> Result<DecisionFeatures, DecisionsConfigError> {
                 let features = DecisionFeatures {
-                    $($field: self.$field.unwrap_or_default(),)+
+                    $($field: self.$field.unwrap_or(features!(@default $($default)?)),)+
                 };
                 features.validate()?;
                 Ok(features)
@@ -271,6 +280,7 @@ macro_rules! features {
             pub const ALL: &[DecisionFeature] = &[$(DecisionFeature {
                 name: stringify!($field),
                 modes: &[FeatureMode::Off, FeatureMode::Shadow $(, FeatureMode::$mode)+],
+                default: features!(@default $($default)?),
                 description: $description,
             }),+];
 
@@ -299,6 +309,8 @@ features! {
         "Screen web, MCP and `code` output for text that tries to instruct the agent. `advise` adds caution to a flagged result and tightens upload/credential Auto screening for the session, and the content stays available. `enforce` does the same, and also withholds from the model a flagged result, or one it could not screen in full, with a notice saying why. You still see the result on its card.";
     skill_suggestions: [Advise],
         "Suggest a shortlisted skill. The agent still chooses whether to load it.";
+    code_suggestions: [Advise] = Advise,
+        "Suggest an available `code` module for the request and show one of its calls.";
     goal_prescreen: [Enforce],
         "Skip an unlikely-to-pass goal evaluation within the continuation budget and continue work. Only the normal evaluator can certify completion.";
     subagent_routing: [Enforce],
@@ -405,7 +417,7 @@ impl DecisionThresholds {
             max: None,
             env: None,
             choices: &[],
-            description: "Confidence required for skill suggestions. Subagent routing picks the Fast model when this much difficulty probability is at or below routine work, and the Best model when this much is on open-ended work. Memory duplicates and output pointers name a candidate only at or above this relevance probability.",
+            description: "Confidence required to suggest a skill or a `code` module. Subagent routing picks the Fast model when this much difficulty probability is at or below routine work, and the Best model when this much is on open-ended work. Memory duplicates and output pointers name a candidate only at or above this relevance probability.",
         },
         ConfigField {
             name: "goal_skip_below",
@@ -1138,7 +1150,7 @@ mod tests {
         assert_eq!(config, DecisionsConfig::default());
         assert!(config.endpoint.is_none());
         assert!(config.endpoint_url().is_none());
-        assert!(!config.features.any_enabled());
+        assert_eq!(config.features.code_suggestions, FeatureMode::Advise);
         assert!(!config.log);
         assert!(config.thresholds.shell_writes.is_none());
         assert_eq!(config.features.question_tool_nudge, FeatureMode::Off);
@@ -1542,6 +1554,7 @@ mod tests {
     #[test_case("auto_screening", false, true)]
     #[test_case("shell_effect", true, false)]
     #[test_case("content_screening", true, true)]
+    #[test_case("code_suggestions", true, false)]
     #[test_case("skill_suggestions", true, false)]
     #[test_case("goal_prescreen", false, true)]
     #[test_case("subagent_routing", false, true)]

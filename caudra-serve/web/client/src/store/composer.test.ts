@@ -2,6 +2,8 @@ import { expect, test } from "bun:test"
 import type { AnyMessage, ContentBlock } from "@agentclientprotocol/sdk"
 
 import { TEST_PAGE } from "@/test/page"
+import { PLAN_CHOICE_CODE, PLAN_CHOICE_FEATURE, PLAN_CHOICE_KIND } from "@/acp/controls"
+import { SILENT } from "@/lib/notifier"
 import { MODELS_CHANGED, MODELS_LIST, TURN_ENDED } from "@/acp/wire"
 import {
   EMPTY_DRAFT,
@@ -18,6 +20,8 @@ import { promptBlocks } from "@/composer/draft"
 import { pasteLabel, type Paste } from "@/composer/pastes"
 import {
   COMPOSER_STORAGE,
+  ADDED_TO_STASH,
+  controlsOf,
   HISTORY_LIMIT,
   createAppStore,
   recall,
@@ -39,6 +43,7 @@ const draft = (text: string): Draft => ({ text, attachments: [] })
 const settled = () => new Promise<void>((resolve) => setImmediate(resolve))
 
 function fixture(storage?: TokenStorage) {
+  const messages: string[] = []
   const memory = new Map<string, string>()
   const saved: TokenStorage = storage ?? {
     getItem: (key) => memory.get(key) ?? null,
@@ -54,6 +59,7 @@ function fixture(storage?: TokenStorage) {
   let incoming: ReadableStreamDefaultController<AnyMessage>
   let sessions = 0
   const store = createAppStore({
+    notify: { ...SILENT, message: (text) => messages.push(text) },
     page: TEST_PAGE,
     storage: saved,
     fetch: async () => Response.json({ ticket: "ticket" }),
@@ -101,6 +107,8 @@ function fixture(storage?: TokenStorage) {
     saved,
     sent,
     replies,
+    messages,
+    refusePlan: (id: number) => incoming.enqueue({ jsonrpc: "2.0", id, error: { code: PLAN_CHOICE_CODE, message: PLAN_CHOICE_KIND, data: { kind: PLAN_CHOICE_KIND } } }),
     push,
     prompts: () => sent.filter((request) => request.method === "session/prompt")
   }
@@ -355,6 +363,44 @@ test("model favourites update across clients", async () => {
   expect(store.getState().modelCatalog).toEqual(starred)
   await push(MODELS_CHANGED, CATALOG)
   expect(store.getState().modelCatalog).toEqual(CATALOG)
+})
+
+test("rewind during a queued edit replaces the composer, not the waiting entry", async () => {
+  const { store, replies } = fixture()
+  await store.getState().newSession("/project")
+  const item = { id: 1, lane: "queue" as const, summary: FOLLOWUP, editing: false, controller: null, messageId: null }
+  store.getState().patchControls(SESSION, { queue: { revision: 1, delivery: "separate", items: [item] } })
+  await store.getState().editQueued(SESSION, item.id)
+  expect(store.getState().drafts[SESSION].text).toBe(FOLLOWUP)
+  replies.set("_caudra/session/rewind", { prompt: [{ type: "text", text: FIRST }] })
+  await store.getState().rewindPrompt(SESSION, "msg_01h455vb4pex5vsknk084sn02q")
+  expect(controlsOf(store.getState(), SESSION)).toMatchObject({ queueEdit: null, queue: { items: [item] } })
+  expect(store.getState().drafts[SESSION].text).toBe(FIRST)
+})
+
+test.each([false, true])("a Plan refusal returns its draft to the stash and choosing Plan silently takes it back (already removed: %s)", async (removed) => {
+  const { store, prompts, messages, refusePlan } = fixture()
+  await store.getState().newSession("/project")
+  store.getState().patchControls(SESSION, { features: [PLAN_CHOICE_FEATURE] })
+  expect(store.getState().submitDraft(SESSION, draft(FIRST), "queue")).toBe(true)
+  await settled()
+  store.getState().patchControls(SESSION, { queueEdit: { id: 1, messageId: null, stash: draft(FOLLOWUP) } })
+  store.getState().setDraft(SESSION, draft(EDITED))
+  refusePlan(prompts()[0].id)
+  await settled()
+  const stash = () => controlsOf(store.getState(), SESSION).queueEdit!.stash
+  expect(stash().text).toBe(`${FOLLOWUP}\n${FIRST}`)
+  expect(store.getState().drafts[SESSION].text).toBe(EDITED)
+  expect(messages).toEqual([ADDED_TO_STASH])
+  if (removed) store.getState().updateOutsideDraft(SESSION, () => draft(FOLLOWUP), { quiet: true })
+  const before = stash()
+  store.getState().choosePlan(SESSION, "queue")
+  await settled()
+  expect(prompts()).toHaveLength(2)
+  expect(stash().text).toBe(FOLLOWUP)
+  if (removed) expect(stash()).toBe(before)
+  expect(store.getState().drafts[SESSION].text).toBe(EDITED)
+  expect(messages).toEqual([ADDED_TO_STASH])
 })
 
 const PASTE: Paste = { id: 2, text: "one\ntwo\nthree" }

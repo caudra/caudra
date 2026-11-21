@@ -13,9 +13,15 @@ import BracesIcon from "lucide-react-native/icons/braces"
 import BrainIcon from "lucide-react-native/icons/brain"
 import CameraIcon from "lucide-react-native/icons/camera"
 import CheckIcon from "lucide-react-native/icons/check"
+import ChevronDownIcon from "lucide-react-native/icons/chevron-down"
 import ChevronLeftIcon from "lucide-react-native/icons/chevron-left"
 import ChevronRightIcon from "lucide-react-native/icons/chevron-right"
+import ChevronUpIcon from "lucide-react-native/icons/chevron-up"
 import CircleAlertIcon from "lucide-react-native/icons/circle-alert"
+import CircleCheckIcon from "lucide-react-native/icons/circle-check"
+import EyeIcon from "lucide-react-native/icons/eye"
+import InfoIcon from "lucide-react-native/icons/info"
+import TriangleAlertIcon from "lucide-react-native/icons/triangle-alert"
 import CircleIcon from "lucide-react-native/icons/circle"
 import ClipboardListIcon from "lucide-react-native/icons/clipboard-list"
 import CopyIcon from "lucide-react-native/icons/copy"
@@ -93,6 +99,7 @@ import type { Attention } from "@/sessions/organization"
 import type { LucideIcon } from "lucide-react-native"
 
 export const icons = {
+  notice: { info: InfoIcon, success: CircleCheckIcon, warning: TriangleAlertIcon, error: CircleAlertIcon, autopilot: BotIcon, stopped: SquareIcon, observation: EyeIcon },
   send: ArrowUpIcon,
   stop: SquareIcon,
   attach: PaperclipIcon,
@@ -132,6 +139,8 @@ export const icons = {
   snooze: AlarmClockIcon,
   quietHours: MoonIcon,
   previous: ChevronLeftIcon,
+  up: ChevronUpIcon,
+  down: ChevronDownIcon,
   forward: ChevronRightIcon,
   note: NotebookPenIcon,
   permission: HandIcon,
@@ -154,7 +163,9 @@ export const icons = {
   board: KanbanIcon,
   approve: CheckIcon,
   deny: XIcon,
+  close: XIcon,
   question: MessageCircleQuestionIcon,
+  answer: { picked: CheckIcon, notPicked: CircleIcon },
   subagent: BotIcon,
   shell: SquareTerminalIcon,
   interrupted: HistoryIcon,

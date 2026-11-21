@@ -5,7 +5,8 @@ import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import type { RowFacts } from "@/chat/count-facts"
-import { browserContextMenu, detailsLabel, DETAILS_TITLE, RowDetails, useRowDetailsKey, type DetailsPlacement } from "#web/chat/row-details"
+import { browserContextMenu, RowDetails, useRowDetailsKey, type DetailsPlacement } from "#web/chat/row-details"
+import { detailsLabel, DETAILS_TITLE } from "@/chat/row-actions"
 import { DropdownMenuItem } from "#web/components/ui/dropdown-menu"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true

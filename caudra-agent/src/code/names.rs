@@ -229,6 +229,8 @@ mod tests {
             [
                 "history.search",
                 "history.read",
+                "messaging.publish",
+                "messaging.commission",
                 "image.generate",
                 "render.html",
                 "workflow.start"

@@ -29,14 +29,22 @@ const collapsedWatchFolders = config.watchFolders.map((folder) => {
   return [`${path.resolve("/", relative)}/`, `${relative}/`]
 })
 const rewriteRequestUrl = config.server.rewriteRequestUrl ?? ((url) => url)
+/**
+ * A release build carries every module in one bundle, so the dev server serves one too, whatever the app asks for:
+ * the debug app asks for `lazy=true` itself. A lazy chunk, such as a highlighter's parser, also carried React
+ * Native's setup modules, and loading it reloaded the app.
+ */
+const LAZY = "lazy"
 config.server.rewriteRequestUrl = (requestUrl) => {
   const rewritten = rewriteRequestUrl(requestUrl)
   const url = new URL(rewritten, "http://metro")
   const match = collapsedWatchFolders.find(([collapsed]) => url.pathname.startsWith(collapsed))
-  if (!match) {
+  const lazy = url.searchParams.has(LAZY)
+  if (!match && !lazy) {
     return rewritten
   }
-  url.searchParams.set("bundleEntry", match[1] + url.pathname.slice(match[0].length))
+  if (match) url.searchParams.set("bundleEntry", match[1] + url.pathname.slice(match[0].length))
+  if (lazy) url.searchParams.set(LAZY, "false")
   return URL.canParse(rewritten) ? url.href : url.pathname + url.search + url.hash
 }
 config.resolver.nodeModulesPaths = [appModules, webModules]

@@ -1151,6 +1151,11 @@ version = 7
 # Type: string.
 # skill_suggestions = "off"
 
+# Suggest an available `code` module for the request and show one of its calls.
+# Modes: off, shadow, advise.
+# Type: string.
+# code_suggestions = "advise"
+
 # Skip an unlikely-to-pass goal evaluation within the continuation budget and
 # continue work. Only the normal evaluator can certify completion. Modes: off,
 # shadow, enforce.
@@ -1252,10 +1257,11 @@ version = 7
 # Type: float.
 # content_addressed_to_agent = 0.9
 
-# Confidence required for skill suggestions. Subagent routing picks the Fast
-# model when this much difficulty probability is at or below routine work, and
-# the Best model when this much is on open-ended work. Memory duplicates and
-# output pointers name a candidate only at or above this relevance probability.
+# Confidence required to suggest a skill or a `code` module. Subagent routing
+# picks the Fast model when this much difficulty probability is at or below
+# routine work, and the Best model when this much is on open-ended work. Memory
+# duplicates and output pointers name a candidate only at or above this
+# relevance probability.
 # Type: float.
 # routing_confidence = 0.9
 

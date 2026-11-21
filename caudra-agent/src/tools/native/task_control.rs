@@ -13,9 +13,10 @@ use smol::Timer;
 use crate::{
     GuidanceOrigin, PeerOutput, TaskCard, ToolOutput,
     background::{GuidanceAttachments, MAX_REQUEST_BYTES, guidance_queued},
+    code::messaging::turned_on,
     tools::{
         DescriptionContext, TASK_CONTROL_TOOL_NAME, ToolContext,
-        native::peers::{self, COMMISSION_EFFECT, CommissionCall},
+        native::peers::{self, COMMISSION_EFFECT, COMMISSION_NAME, CommissionCall},
         registry::{
             BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
             PermissionScopes, PlanModeAccess, Tool, ToolEffect, ToolError, ToolExecResult,
@@ -54,6 +55,8 @@ const COMMISSION_CANCEL_REASON: &str = "The requester cancelled the commission."
 const COMMISSION_IN_BACKGROUND: &str = "A commission always runs in the background on its assignee, so there is nothing to promote. Its outcome arrives as a message.";
 const COMMISSIONS_TIMEOUT: Duration = Duration::from_secs(5);
 const COMMISSIONS_TIMED_OUT: &str = "the messaging hub did not answer in time";
+const COMMISSION_DISABLED: &str =
+    "commissions are unavailable: the profile or `disabled_tools` turns off the `commission` tool";
 /// The actions that only report on jobs, so their cards fold like any lookup's.
 const READ_ACTIONS: &[&str] = &["list", "status"];
 
@@ -269,6 +272,12 @@ impl ToolInvocation for ControlCall {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         match &self.commission {
+            Some(Commissioned::Call(_)) if !turned_on(ctx, COMMISSION_NAME) => {
+                Box::pin(future::ready(Err(ToolError::new(
+                    ToolFailure::Denied,
+                    COMMISSION_DISABLED,
+                ))))
+            }
             Some(Commissioned::Call(call)) => call.preflight(ctx),
             _ => Box::pin(future::ready(Ok(None))),
         }
@@ -347,7 +356,8 @@ impl ToolInvocation for ControlCall {
                     let mut listed = Map::new();
                     let first = self.before.is_none();
                     let lists_commissions = (first || self.commissions_before.is_some())
-                        && ctx.config.features.enabled(Feature::AgentMessaging);
+                        && ctx.config.features.enabled(Feature::AgentMessaging)
+                        && turned_on(ctx, COMMISSION_NAME);
                     if self.commissions_before.is_none() || !first {
                         let (resident, page) = if let Some(jobs) = &ctx.jobs {
                             (
@@ -468,6 +478,7 @@ async fn requested_commissions(
 /// it reads or changes, or the commissions section of a list.
 pub(crate) fn carries_peer_text(input: &Value, ctx: &ToolContext) -> bool {
     ctx.config.features.enabled(Feature::AgentMessaging)
+        && turned_on(ctx, COMMISSION_NAME)
         && match input.get("action").and_then(Value::as_str) {
             Some("list") => {
                 input.get("before").is_none() || input.get(COMMISSIONS_BEFORE).is_some()
@@ -636,9 +647,9 @@ mod commission_tests {
     use test_case::test_case;
 
     use super::{
-        COMMISSION_CANCEL_REASON, COMMISSION_IN_BACKGROUND, COMMISSIONS_FIELD,
+        COMMISSION_CANCEL_REASON, COMMISSION_DISABLED, COMMISSION_IN_BACKGROUND, COMMISSIONS_FIELD,
         CURSOR_REQUIRES_LIST, ERROR_FIELD, INVALID_COMMISSION_ID, INVALID_COMMISSIONS_CURSOR,
-        MESSAGE_TOO_LARGE, NEXT_FIELD, TaskControl,
+        MESSAGE_TOO_LARGE, NEXT_FIELD, TaskControl, carries_peer_text,
     };
     use crate::background::BackgroundTasks;
     use crate::peers::{PeerHost, PeerSession};
@@ -646,7 +657,9 @@ mod commission_tests {
     use crate::tools::registry::{PermissionIntent, Tool, ToolExecResult, ToolFailure};
     use crate::tools::schema::ToolInputErrorKind;
     use crate::tools::test_support::stub_ctx;
-    use crate::tools::{ToolContext, ToolEffect};
+    use crate::tools::{
+        TASK_CONTROL_TOOL_NAME, ToolContext, ToolEffect, ToolFilter, ToolRegistry, native,
+    };
     use crate::{AgentMode, StoredSession, ToolOutput};
 
     const REQUESTER: &str = "planner";
@@ -694,8 +707,7 @@ mod commission_tests {
         }
 
         fn ctx_of(&self, session: &PeerSession, mode: &AgentMode) -> ToolContext {
-            let mut ctx = stub_ctx(mode);
-            ctx.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
+            let mut ctx = messaging_ctx(mode);
             ctx.session_id = Some(session.session_id().into());
             ctx
         }
@@ -730,6 +742,16 @@ mod commission_tests {
             ctx.background = Some(tasks.clone());
             tasks
         }
+    }
+
+    /// A context in `mode` with agent messaging on and the peer tools registered.
+    fn messaging_ctx(mode: &AgentMode) -> ToolContext {
+        let mut ctx = stub_ctx(mode);
+        ctx.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
+        let registry = Arc::new(ToolRegistry::new());
+        native::register(&registry, ctx.config.features).unwrap();
+        ctx.registry = registry;
+        ctx
     }
 
     async fn control(ctx: &ToolContext, input: Value) -> ToolExecResult {
@@ -922,7 +944,7 @@ mod commission_tests {
             commission_input["commission"] = json!(COMMISSION_ID);
             let controlled = TaskControl.parse(&control_input).unwrap();
             let commissioned = CommissionTool.parse(&commission_input).unwrap();
-            let ctx = stub_ctx(&AgentMode::Build);
+            let ctx = messaging_ctx(&AgentMode::Build);
             assert_eq!(
                 controlled.call_effect(ToolEffect::Orchestrator),
                 commissioned.call_effect(ToolEffect::Mutating)
@@ -938,6 +960,33 @@ mod commission_tests {
                 intent(controlled.preflight(&ctx).await.unwrap()),
                 intent(commissioned.preflight(&ctx).await.unwrap())
             );
+        });
+    }
+
+    /// A profile that keeps `task_control` and turns off `commission` reaches no commission
+    /// through `com_` ids or the list.
+    #[test_case(json!({"action":"status","task_id":COMMISSION_ID}); "status")]
+    #[test_case(json!({"action":"cancel","task_id":COMMISSION_ID}); "cancel")]
+    #[test_case(json!({"action":"guide","task_id":COMMISSION_ID,"message":GUIDANCE}); "guide")]
+    fn a_profile_without_commission_reaches_no_commission(input: Value) {
+        smol::block_on(async {
+            let fixture = Fixture::new(true).await;
+            fixture.request(KEYS[0]).await;
+            let mut ctx = fixture.ctx(&AgentMode::Build);
+            ctx.tool_filter = ToolFilter::Only(vec![TASK_CONTROL_TOOL_NAME.into()]);
+            let refused = TaskControl
+                .parse(&input)
+                .unwrap()
+                .preflight(&ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.failure, ToolFailure::Denied);
+            assert_eq!(refused.message, COMMISSION_DISABLED);
+            assert!(!carries_peer_text(&input, &ctx));
+            let tasks = fixture.with_jobs(&mut ctx).await;
+            let listed = model_of(control(&ctx, json!({"action":"list"})).await);
+            assert!(listed.get(COMMISSIONS_FIELD).is_none(), "{listed}");
+            tasks.shutdown().await.unwrap();
         });
     }
 

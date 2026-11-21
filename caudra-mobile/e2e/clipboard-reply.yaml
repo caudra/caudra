@@ -1,0 +1,18 @@
+appId: ${APP_ID}
+---
+# Checks that the clipboard holds the chat's reply by pasting it into the message box, which is emptied again. The copy
+# notice is a short toast that a loaded host can show and take down within one Maestro step, so the copy is checked
+# where it lands.
+# Android's clipboard preview takes the next gesture to close itself. A tap on the chat's empty top closes it first.
+- tapOn:
+    point: "50%,30%"
+- longPressOn:
+    id: prompt
+- tapOn: "Paste"
+- extendedWaitUntil:
+    visible:
+      id: prompt
+      text: ".*${CHAT_REPLY}.*"
+    timeout: 10000
+- eraseText: 200
+- hideKeyboard
