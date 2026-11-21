@@ -6,6 +6,7 @@ import { CommitCards } from "#web/board/named-cards"
 import type { TabId, WorktreeTab } from "@/center/model"
 import { NearRoot, useNear, useNearOf } from "#web/chat/near"
 import { useMountTurn } from "#web/diff/mount-queue"
+import { PageHeld } from "#web/diff/anchor"
 import { DiffPending } from "#web/diff/pending"
 import { diffHeight } from "#web/diff/sizes"
 import { FileTypeIcon } from "#web/components/file-icon"
@@ -34,6 +35,7 @@ import { originTarget } from "../graph/origin"
 import { useBranchSessions } from "../graph/session-marks"
 import { commitSessions, type BranchSession } from "../graph/sessions"
 import { FileStats, Linked, OriginRow, Parents, SessionsRow } from "../graph-tab/detail"
+import { PageHold } from "./hold"
 import { useCommitNeighbours } from "./history"
 
 /** How far outside the view a file's diff and syntax start loading, ahead of `NEAR_MARGIN`, where it draws. */
@@ -85,6 +87,8 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
   }, [focused])
+  const [hold] = useState(() => new PageHold())
+  useEffect(() => scroller ? hold.attach(scroller) : undefined, [scroller, hold])
   useEffect(() => {
     if (!shown) return
     for (const neighbour of [neighbours?.newer, neighbours?.older]) if (neighbour) commitDetail(client, neighbour).catch(NOOP)
@@ -94,11 +98,13 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
   const toggle = (path: string) => setClosed(previous => toggled(previous, path))
   return <div {...surface} data-testid="commit-pager" className="relative flex min-h-0 min-w-0 flex-1 touch-pan-y touch-pinch-zoom overflow-hidden">
     <div ref={track} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-      <div ref={setScroller} className="min-h-0 flex-1 touch-pan-y touch-pinch-zoom overflow-auto overscroll-contain">
+      <div ref={setScroller} className="min-h-0 flex-1 touch-pan-y touch-pinch-zoom overflow-auto overscroll-contain [overflow-anchor:none]">
         <CommitHeader detail={detail.value} client={client} sessions={commitSessions(detail.value.refs, branchSessions)} newer={newer} older={older} openParent={parent => openInTab.commit(worktreeRef, parent)} showInGraph={() => openInTab.graph(worktreeRef, detail.value.id)}
           cards={<CommitCards client={client} tree={worktree} commit={detail.value.id} />} />
         <NearRoot.Provider value={scroller}>
-          {files.map(file => <FileSection key={file.path} file={file} client={client} commands={commands} open={!closed.has(file.path)} toggle={() => toggle(file.path)} />)}
+          <PageHeld value={hold}>
+            {files.map(file => <FileSection key={file.path} file={file} client={client} commands={commands} open={!closed.has(file.path)} toggle={() => toggle(file.path)} />)}
+          </PageHeld>
         </NearRoot.Provider>
         {files.length === 0 && <p className="wb-empty">No files changed.</p>}
         {detail.value.truncated && <p role="note" className="px-3 py-2 text-xs text-muted-foreground">{shownNote(detail.value)}</p>}

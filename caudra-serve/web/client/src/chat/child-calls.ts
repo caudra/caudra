@@ -23,6 +23,11 @@ export function childCallId(root: string, index: number): string {
   return `${root}${CHILD_SEPARATOR}${index}`
 }
 
+/** The indices that lead from the call `root` down to `id`, a call it ran itself or through calls of its own. */
+export function childPath(root: string, id: string): number[] {
+  return id.slice(root.length + CHILD_SEPARATOR.length).split(CHILD_SEPARATOR).map(Number)
+}
+
 /** The call and index `id` names where it reads as one a batch or snippet ran,
  * which only the call it names can confirm. */
 export function splitChildId(id: string): { root: string; index: number } | null {

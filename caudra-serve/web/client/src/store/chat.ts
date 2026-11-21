@@ -276,6 +276,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       },
       rewindPrompt: async (sessionId, messageId) => {
         const content = await connected(sessionId).rewind(sessionId, messageId)
+        get().cancelQueueEdit(sessionId)
         get().setDraft(sessionId, draftFromBlocks(content))
       },
       implementPlan: async (sessionId, clearContext) => {

@@ -28,7 +28,7 @@ import {
 } from "@/controls/model"
 import { useControl } from "@/headless/use-control"
 import { controlsOf, useApp } from "@/store"
-import { BottomSheet, Buttons, SaidLine, SheetButton } from "~/asks/controls"
+import { BottomSheet, Buttons, SaidLine, SheetButton, SheetTitle } from "~/asks/controls"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
 
@@ -65,12 +65,7 @@ function GoalForm({ condition, setCondition, submit, disabled, extra, onSubmit }
 
 /** The owner's goal: how it stands, and Replace and Clear goal, or once it
  * finished, its result with New goal and Dismiss. */
-function GoalCard({ sessionId, state, goal, disabled, act }: { sessionId: string; state: GoalState; goal: ActiveGoal; disabled: boolean; act: Act }) {
-  const setGoal = useApp((app) => app.setGoal)
-  const clearGoal = useApp((app) => app.clearGoal)
-  const [draft, setDraft] = useState<{ number: number; condition: string } | null>(null)
-  const editing = draft?.number === goal.number ? draft : null
-  const finished = goal.phase === "finished"
+function GoalCard({ state, goal }: { state: GoalState; goal: ActiveGoal }) {
   const lastCheck = lastCheckText(goal)
   return (
     <View testID="active-goal" className="gap-2 rounded-lg border border-border p-3">
@@ -81,22 +76,29 @@ function GoalCard({ sessionId, state, goal, disabled, act }: { sessionId: string
       <Text className="text-xs text-muted-foreground">{checksText(goal.evaluations)}</Text>
       {goal.phase === "idle" && <Text className="text-xs text-muted-foreground">{IDLE_HINT}</Text>}
       {lastCheck !== null && <Text className="text-xs text-foreground">{lastCheck}</Text>}
-      {editing ? (
-        <GoalForm
-          condition={editing.condition}
-          setCondition={(condition) => setDraft({ number: goal.number, condition })}
-          submit={finished ? SET_GOAL_LABEL : REPLACE_GOAL_SUBMIT}
-          disabled={disabled}
-          extra={<SheetButton label={CANCEL_LABEL} tone="ghost" onPress={() => setDraft(null)} />}
-          onSubmit={(condition) => act(() => setGoal(sessionId, condition))}
-        />
-      ) : (
-        <Buttons>
-          <SheetButton label={finished ? NEW_GOAL_LABEL : REPLACE_GOAL_LABEL} disabled={disabled} onPress={() => setDraft({ number: goal.number, condition: finished ? "" : goal.condition })} />
-          <SheetButton label={finished ? DISMISS_GOAL_LABEL : CLEAR_GOAL_LABEL} disabled={disabled} onPress={() => act(() => clearGoal(sessionId))} />
-        </Buttons>
-      )}
     </View>
+  )
+}
+
+function GoalActions({ sessionId, goal, disabled, act }: { sessionId: string; goal: ActiveGoal; disabled: boolean; act: Act }) {
+  const setGoal = useApp((app) => app.setGoal)
+  const clearGoal = useApp((app) => app.clearGoal)
+  const [editing, setEditing] = useState<string | null>(null)
+  const finished = goal.phase === "finished"
+  return editing !== null ? (
+    <GoalForm
+      condition={editing}
+      setCondition={setEditing}
+      submit={finished ? SET_GOAL_LABEL : REPLACE_GOAL_SUBMIT}
+      disabled={disabled}
+      extra={<SheetButton label={CANCEL_LABEL} tone="ghost" onPress={() => setEditing(null)} />}
+      onSubmit={(condition) => act(() => setGoal(sessionId, condition))}
+    />
+  ) : (
+    <Buttons>
+      <SheetButton label={finished ? NEW_GOAL_LABEL : REPLACE_GOAL_LABEL} disabled={disabled} onPress={() => setEditing(finished ? "" : goal.condition)} />
+      <SheetButton label={finished ? DISMISS_GOAL_LABEL : CLEAR_GOAL_LABEL} disabled={disabled} onPress={() => act(() => clearGoal(sessionId))} />
+    </Buttons>
   )
 }
 
@@ -153,22 +155,19 @@ export function GoalSheet({ sessionId, ready, goal, autopilot, synced, onClose }
       return AUTOPILOT_STOPPED_TEXT
     })
   return (
-    <BottomSheet testID="sheet-goal" visible onClose={onClose}>
-      <Text accessibilityRole="header" className="text-base font-semibold text-foreground">{goal ? GOAL_LABEL : AUTOPILOT_LABEL}</Text>
-      {state === null && runtime.goal !== null && <Text className="text-xs text-muted-foreground">{runtime.goal}</Text>}
-      {goal && state !== null && shown !== null && <GoalCard sessionId={sessionId} state={state} goal={shown} disabled={disabled} act={act} />}
-      {goal && shown === null && (
-        <GoalForm
-          condition={condition}
-          setCondition={setCondition}
-          submit={SET_GOAL_LABEL}
-          disabled={disabled}
-          extra={state === null && <SheetButton label={CLEAR_GOAL_LABEL} disabled={disabled} onPress={() => act(() => clearGoal(sessionId))} />}
-          onSubmit={(text) => act(() => setGoal(sessionId, text))}
-        />
-      )}
-      {autopilot &&
-        (state === null ? (
+    <BottomSheet testID="sheet-goal" visible onClose={onClose} header={<SheetTitle>{goal ? GOAL_LABEL : AUTOPILOT_LABEL}</SheetTitle>}
+      footer={<>
+        {goal && (shown ? <GoalActions key={shown.number} sessionId={sessionId} goal={shown} disabled={disabled} act={act} /> : (
+          <GoalForm
+            condition={condition}
+            setCondition={setCondition}
+            submit={SET_GOAL_LABEL}
+            disabled={disabled}
+            extra={state === null && <SheetButton label={CLEAR_GOAL_LABEL} disabled={disabled} onPress={() => act(() => clearGoal(sessionId))} />}
+            onSubmit={(text) => act(() => setGoal(sessionId, text))}
+          />
+        ))}
+        {autopilot && (state === null ? (
           <Buttons>
             <SheetButton label={ENGAGE_AUTOPILOT} disabled={disabled} onPress={engage} />
             <SheetButton label={STOP_AUTOPILOT} disabled={disabled} onPress={stop} />
@@ -176,7 +175,10 @@ export function GoalSheet({ sessionId, ready, goal, autopilot, synced, onClose }
         ) : (
           <AutopilotSwitch engaged={state.autopilot.engaged} pursue={pursue} disabled={disabled} engage={engage} stop={stop} />
         ))}
-      <SaidLine said={said} />
+        <SaidLine said={said} />
+      </>}>
+      {state === null && runtime.goal !== null && <Text className="text-xs text-muted-foreground">{runtime.goal}</Text>}
+      {goal && state !== null && shown !== null && <GoalCard state={state} goal={shown} />}
     </BottomSheet>
   )
 }

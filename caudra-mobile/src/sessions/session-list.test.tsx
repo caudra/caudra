@@ -65,6 +65,19 @@ test("a home with a session waiting opens on Needs you, with what it waits for, 
   expect(screen.getByTestId(`session-${LIVE.id}`)).toBeOnTheScreen()
 })
 
+test.each(["needs", "working", "finished", "all"] as const)("tapping the picked %s filter again shows All", async (filter) => {
+  const store = quietStore()
+  store.setState({ listed: [LIVE] })
+  await show(store)
+
+  await fireEvent.press(screen.getByTestId(`filter-${filter}`))
+  expect(screen.getByTestId(`filter-${filter}`)).toBeSelected()
+  await fireEvent.press(screen.getByTestId(`filter-${filter}`))
+
+  expect(screen.getByTestId("filter-all")).toBeSelected()
+  expect(screen.getByTestId(`session-${LIVE.id}`)).toBeOnTheScreen()
+})
+
 test("once nothing waits, Needs you says the inbox is empty", async () => {
   const store = quietStore()
   store.setState({ listed: [LIVE] })

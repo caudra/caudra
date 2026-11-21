@@ -1,0 +1,30 @@
+appId: ${APP_ID}
+---
+# Starts from the session list new-session.yaml left. The reply, a text-only turn, shows the worktree image the runner
+# wrote, which opens full screen, and leaves the remote image a link.
+- runFlow:
+    file: start-session.yaml
+    env:
+      START_PROMPT: ${MARKDOWN_PROMPT}
+- extendedWaitUntil:
+    visible: ${MARKDOWN_REPLY}
+    timeout: 30000
+- assertVisible: ".*Remote image: Remote chart.*"
+# The thumbnail sits above the reply's last line, and shows once the server sent the image.
+- scrollUntilVisible:
+    element:
+      text: "Open image: Session chart"
+    direction: UP
+    timeout: 30000
+    visibilityPercentage: 50
+- tapOn: "Open image: Session chart"
+- extendedWaitUntil:
+    visible:
+      id: full-screen-image
+    timeout: 10000
+- tapOn: "Close"
+- extendedWaitUntil:
+    notVisible:
+      id: full-screen-image
+    timeout: 10000
+- runFlow: back-to-sessions.yaml

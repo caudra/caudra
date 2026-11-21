@@ -589,6 +589,8 @@ pub(crate) struct WorktreeOrigin {
     pub session: SessionId,
     pub title: String,
     pub cwd: String,
+    /// Where the session worked when it added the worktree.
+    pub added_in: String,
 }
 
 impl From<StoredWorktreeOrigin> for WorktreeOrigin {
@@ -597,6 +599,7 @@ impl From<StoredWorktreeOrigin> for WorktreeOrigin {
             session: origin.session,
             title: origin.title,
             cwd: origin.cwd,
+            added_in: origin.added_in,
         }
     }
 }
@@ -3042,6 +3045,7 @@ mod tests {
     const STALE_CREDIT: &str = "a worktree git added after its session's credit must name nobody";
     /// Seconds before git added a worktree that a stale credit says it was.
     const ADDED_AGAIN_AFTER: u64 = 60;
+    const MAKER_DIR: &str = "app";
     const STATUS: &str = "status";
     const MAIN: &str = "main";
     const STATE: &str = "state";
@@ -4780,6 +4784,7 @@ mod tests {
                 repository: main.join(GIT_DIR),
                 root: linked.to_path_buf(),
                 created,
+                added_in: Some(main.join(MAKER_DIR)),
             }])
             .unwrap();
     }
@@ -4815,6 +4820,7 @@ mod tests {
             session: maker,
             title: TITLE.to_owned(),
             cwd: main.to_string_lossy().into_owned(),
+            added_in: main.join(MAKER_DIR).to_string_lossy().into_owned(),
         });
         assert_eq!(origins(&projects), [None, named], "{UNCREDITED}");
     }

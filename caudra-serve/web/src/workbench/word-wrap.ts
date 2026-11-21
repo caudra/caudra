@@ -4,6 +4,8 @@ import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate
 /** The deepest hanging indent drawn, in columns. A deeper line hangs this far. */
 export const MAX_WRAP_INDENT = 64
 const LEADING_WHITESPACE = /^[ \t]*/
+/** A word and the spaces after it, where `break-spaces` may wrap. */
+const WRAP_TOKEN = /([^ ]*)( *)/g
 
 /** How far the rows a wrap carries down hang, in columns: as deep as the line's own indent, as
  * VS Code's `wrappingIndent: "same"` does. An indent half the width or wider leaves too little
@@ -13,6 +15,31 @@ export function wrapIndent(text: string, tabSize: number, columns: number): numb
   if (leading.length === text.length) return 0
   const width = countColumn(leading, tabSize)
   return width * 2 >= columns ? 0 : Math.min(width, MAX_WRAP_INDENT)
+}
+
+/** How many rows `text` takes across `columns`, wrapped as the editor's `white-space:
+ * break-spaces` wraps it: only after a space, so a word moves down with the space after it, and
+ * inside a word only where it is wider than a whole row. Rows after the first hang under
+ * `wrapIndent`. `trailing` columns after the text never split, as an inline block does not. */
+export function wrappedRows(text: string, tabSize: number, columns: number, trailing = 0): number {
+  if (text.length + trailing <= columns) return 1
+  const hung = columns - wrapIndent(text, tabSize, columns)
+  let rows = 1, width = columns, free = columns
+  const wrap = () => { rows++; width = free = hung }
+  for (const [, word, spaces] of text.matchAll(WRAP_TOKEN)) {
+    let left = word.length + Math.min(1, spaces.length)
+    if (left > free && free < width) wrap()
+    while (left > free) { left -= free; wrap() }
+    free -= left
+    for (left = spaces.length - Math.min(1, spaces.length); left > 0;) {
+      if (!free) wrap()
+      const fit = Math.min(free, left)
+      free -= fit
+      left -= fit
+    }
+  }
+  if (trailing > free && free < width) wrap()
+  return rows
 }
 
 /** The class that hangs a wrapped line `columns` deep, or none at the margin. */

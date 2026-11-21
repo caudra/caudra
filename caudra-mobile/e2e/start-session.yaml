@@ -1,0 +1,23 @@
+appId: ${APP_ID}
+---
+# Starts a session from the session list and sends START_PROMPT in it.
+- tapOn:
+    id: new-session
+- extendedWaitUntil:
+    visible:
+      id: start-session
+      enabled: true
+    timeout: 30000
+- tapOn:
+    id: start-session
+- extendedWaitUntil:
+    visible:
+      id: prompt
+    timeout: 30000
+- tapOn:
+    id: prompt
+- setClipboard: ${START_PROMPT}
+- pasteText
+- hideKeyboard
+- waitForAnimationToEnd
+- runFlow: send.yaml

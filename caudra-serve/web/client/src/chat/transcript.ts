@@ -61,6 +61,16 @@ export function useWatchedTranscript(inline?: string): TranscriptSource {
   }, [store, inline])
 }
 
+/** The answer to the side question `key` of the session `sessionId`, which
+ * each row reads piece by piece as it grows. */
+export function useAsideTranscript(sessionId: string, key: string): TranscriptSource {
+  const store = useContext(StoreContext)!
+  return useMemo(() => {
+    const answer = () => store.getState().btwThreads[sessionId]?.exchanges.find((exchange) => exchange.key === key)?.answer
+    return { subscribe: store.subscribe, get: () => answer() ?? EMPTY_TRANSCRIPT }
+  }, [store, sessionId, key])
+}
+
 /** What `pick` reads of `source`, the same value until `same` says it changed. */
 export function usePicked<T>(source: TranscriptSource, pick: (transcript: Transcript) => T, same: (a: T, b: T) => boolean = Object.is): T {
   const held = useRef<{ value: T } | null>(null)

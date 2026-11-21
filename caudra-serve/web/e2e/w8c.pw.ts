@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 
 import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_QUOTE, CITE_REPLY } from "./model"
 import { chooseTab } from "./tabs"
-import { CITE_LABEL, CITE_PROMPT as CITE_PROMPT_LABEL, CITE_REPLY as CITE_REPLY_LABEL, CITED_OUT_OF_VIEW } from "../src/chat/cite-source"
+import { CITE_LABEL, CITE_PROMPT as CITE_PROMPT_LABEL, CITE_REPLY as CITE_REPLY_LABEL, CITED_OUT_OF_VIEW } from "../client/src/chat/cite-words"
 import { startSession } from "./actions"
 
 const FILE_TEXT = "composer-cite-file-context-5521"

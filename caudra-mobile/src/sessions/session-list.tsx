@@ -209,7 +209,7 @@ export function SessionList({ connection, serverName }: { connection: Pick<Serve
               testID={`filter-${each}`}
               label={each === "all" ? TRIAGE_LABELS[each] : `${TRIAGE_LABELS[each]} ${triaged[each].length}`}
               selected={filter === each}
-              onPress={() => setPicked(each)}
+              onPress={() => setPicked(filter === each ? "all" : each)}
             />
           ))}
           <Chip

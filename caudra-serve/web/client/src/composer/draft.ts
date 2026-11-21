@@ -76,6 +76,7 @@ export const EMPTY_DRAFT: Draft = { text: "", attachments: [] }
 
 /** `first`, then what `second` adds to it, chips renumbered where the two would clash. */
 export function joinedDrafts(first: Draft, second: Draft): Draft {
+  if (!second.text && !second.attachments.length) return first
   const [kept, added] = disjoint(first, second)
   const pastes = [...kept.pastes, ...added.pastes]
   return {
@@ -94,7 +95,7 @@ export function withoutDraft(whole: Draft, part: Draft): Draft {
   const text = expandedText(whole).text
   const removed = expandedText(part).text
   const at = removed ? text.lastIndexOf(removed) : -1
-  if (at < 0) return left
+  if (at < 0) return left.attachments.length === whole.attachments.length ? whole : left
   const end = at + removed.length
   const [start, stop] = at >= DRAFT_JOINER.length && text.startsWith(DRAFT_JOINER, at - DRAFT_JOINER.length)
     ? [at - DRAFT_JOINER.length, end]

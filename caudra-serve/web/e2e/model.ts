@@ -40,6 +40,15 @@ export const QUEUE_PROMPT = "Run the edited composer follow-up."
 export const QUEUE_REPLY = "The edited queue item ran in its own turn."
 export const QUEUE_SECOND_PROMPT = "Run the second server-queued prompt."
 export const QUEUE_SECOND_REPLY = "The second server-queued prompt reached the model."
+export const QUEUE_HOLD_PROMPT = "Hold this turn while the phone edits the queue."
+export const QUEUE_HOLD_STATUS = "The turn waits while the phone edits the queue."
+export const QUEUE_HOLD_DONE = "The turn finished after the queue edit."
+export const PHONE_MARKDOWN_PROMPT = "Show the chart images on the phone."
+export const DIFF_PROMPT = "Write the phone diff note, then edit the second line."
+export const DIFF_FILE = "phone-diff.txt"
+export const DIFF_BEFORE = "second line"
+export const DIFF_AFTER = "edited line"
+export const DIFF_REPLY = "The phone diff note is edited."
 export const REPLACE_PROMPT = "Replace the held turn with this queued prompt."
 export const REPLACE_REPLY = "The queued prompt replaced the held turn."
 export const MENTION_PROMPT = "Read the selected composer file context."
@@ -386,6 +395,13 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: HOLD_PROMPT, turns: [{ text: HOLD_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: HOLD_DONE }] },
   { prompt: RESUME_PROMPT, turns: [{ text: RESUME_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: RESUME_DONE }] },
   { prompt: HANDOFF_PROMPT, turns: [{ text: HANDOFF_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: HANDOFF_DONE }] },
+  { prompt: QUEUE_HOLD_PROMPT, turns: [{ text: QUEUE_HOLD_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: QUEUE_HOLD_DONE }] },
+  { prompt: PHONE_MARKDOWN_PROMPT, turns: [{ text: W8B_MARKDOWN }] },
+  { prompt: DIFF_PROMPT, turns: [
+    { tool: { name: "file_write", arguments: { filePath: DIFF_FILE, content: `first line\n${DIFF_BEFORE}\n` } } },
+    { tool: { name: "file_edit", arguments: { filePath: DIFF_FILE, oldString: DIFF_BEFORE, newString: DIFF_AFTER } } },
+    { text: DIFF_REPLY },
+  ] },
   { prompt: UPGRADE_PROMPT, turns: [{ text: UPGRADE_REPLY }] },
   { prompt: STEER_PROMPT, turns: [{ text: STEER_REPLY }] },
   { prompt: QUEUE_PROMPT, turns: [{ text: QUEUE_REPLY }] },

@@ -3,7 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import type { RowFacts } from "@/chat/count-facts"
-import { messageDetails } from "#web/chat/message-details"
+import { messageDetails } from "@/chat/message-details"
 import { Thinking } from "#web/chat/thinking"
 import type { TimelineRow } from "@/chat/timeline"
 import { TimelineItem } from "#web/chat/timeline-row"

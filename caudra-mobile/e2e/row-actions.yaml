@@ -1,0 +1,59 @@
+appId: ${APP_ID}
+---
+# Runs in the chat copy.yaml left idle: the turn's footer copies its response, a short swipe on the reply shows More,
+# which opens the reply's actions, and the prompt's Revert asks first, so Cancel leaves the chat as it was.
+- runFlow: clipboard-clear.yaml
+- tapOn:
+    id: copy-response
+    below: ${CHAT_REPLY}
+- runFlow: clipboard-reply.yaml
+- swipe:
+    from:
+      text: ${CHAT_REPLY}
+    direction: LEFT
+- extendedWaitUntil:
+    visible:
+      id: row-more
+    timeout: 10000
+# The row covers its More until the slide ends.
+- waitForAnimationToEnd
+- tapOn:
+    text: More
+    childOf:
+      id: row-more
+- extendedWaitUntil:
+    visible:
+      id: reply-sheet
+    timeout: 10000
+- tapOn: "Close"
+- extendedWaitUntil:
+    notVisible:
+      id: reply-sheet
+    timeout: 10000
+- longPressOn: "(?s).*${CHAT_PROMPT}.*"
+- extendedWaitUntil:
+    visible:
+      id: prompt-sheet
+    timeout: 10000
+- tapOn:
+    id: row-revert
+- extendedWaitUntil:
+    visible:
+      id: row-revert-confirm
+    timeout: 10000
+- assertVisible:
+    id: row-revert-submit
+- tapOn: "Cancel"
+- extendedWaitUntil:
+    notVisible:
+      id: row-revert-confirm
+    timeout: 10000
+- assertVisible:
+    id: row-revert
+- tapOn: "Close"
+- extendedWaitUntil:
+    notVisible:
+      id: prompt-sheet
+    timeout: 10000
+- assertVisible: "(?s).*${CHAT_PROMPT}.*"
+- assertVisible: ${CHAT_REPLY}

@@ -247,6 +247,15 @@ describe("a page cut", () => {
     expect(clipLines({ lines: [{ text }], total: 1, uncounted: false }, 1).shown).toEqual([{ text: kept }])
     expect(brief(`${"b".repeat(SUMMARY_CHARS - 1)}${EMOJI}`)).toBe(`${"b".repeat(SUMMARY_CHARS - 1)}…`)
   })
+
+  test("of a budget cuts each long line to its share, counting each cut line as hidden, and the next page holds more of it", () => {
+    const budget = { lines: 3, chars: 25, lineChars: 10 }
+    const lines = [{ text: "a".repeat(30) }, { text: "short" }, { text: "b".repeat(30) }, { text: "last" }]
+    const listed = { lines, total: lines.length, uncounted: false }
+
+    expect(clipLines(listed, 1, budget)).toEqual({ shown: [{ text: "a".repeat(10) }, { text: "short" }, { text: "b".repeat(8) }], hidden: 3, uncounted: false })
+    expect(clipLines(listed, 2, budget).shown.map((line) => line.text.length)).toEqual([20, 5, 20, 2])
+  })
 })
 
 describe("one-line summaries", () => {

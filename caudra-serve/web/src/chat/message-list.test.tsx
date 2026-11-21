@@ -7,7 +7,7 @@ import { createPortal } from "react-dom"
 
 import { ChatPane } from "#web/chat/chat-pane"
 import { setDensity, type Density } from "#web/chat/density"
-import { JUMP_TO_LATEST as JUMP } from "#web/chat/follow"
+import { JUMP_TO_LATEST as JUMP } from "@/chat/follow"
 import { MessageList } from "#web/chat/message-list"
 import { ASSISTANT_LABEL, compileReview } from "@/chat/review"
 import { THINKING_LABEL, THOUGHT_LABEL } from "@/chat/reasoning-summary"
