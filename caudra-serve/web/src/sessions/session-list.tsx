@@ -277,6 +277,7 @@ function holding(rows: ListedSession[], activeId: string | null): string | null 
 }
 
 const NOTHING: ReadonlySet<string> = new Set()
+const NO_ROWS: ListedSession[] = []
 const STEPS: Record<string, (at: number, last: number) => number> = {
   ArrowDown: (at, last) => Math.min(at + 1, last),
   ArrowUp: (at) => Math.max(at - 1, 0),
@@ -312,7 +313,7 @@ function OrganizedSessions() {
   const anchor = useRef<string | null>(null)
   const list = useRef<HTMLDivElement>(null)
   const shown = shownOrder(organized)
-  const chosen = shown.filter((row) => selected.has(row.id))
+  const chosen = selected.size === 0 ? NO_ROWS : shown.filter((row) => selected.has(row.id))
   const hints = useApp(useShallow((state) => rowHints(state, shown)))
   const clear = () => {
     anchor.current = null

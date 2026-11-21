@@ -16,6 +16,7 @@ import { DropdownMenu } from "radix-ui"
 import {
   createContext,
   lazy,
+  memo,
   Suspense,
   useContext,
   useEffect,
@@ -273,7 +274,7 @@ export function useSessionLabel(session: ListedSession): string {
   return sessionLabel(session, openTitle)
 }
 
-export function SessionRow({ session }: { session: ListedSession }) {
+export const SessionRow = memo(function SessionRow({ session }: { session: ListedSession }) {
   const now = useNow()
   const open = useApp((state) => state.open)
   const active = useApp((state) => state.activeSessionId === session.id)
@@ -507,4 +508,4 @@ export function SessionRow({ session }: { session: ListedSession }) {
       </SidebarMenuItem>
     </DropdownMenu.Root>
   )
-}
+})
