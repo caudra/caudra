@@ -48,6 +48,16 @@ const OPENING_KEYS = new Set(["Enter", " ", "ArrowDown"])
 /** Keeps a press in a row's dropdown from reaching the row, whose own menu opens on a right click or a held finger. */
 const stop = (event: SyntheticEvent) => event.stopPropagation()
 
+/** Runs `change`, then `settle`, whether `change` went through or not. Outside
+ * the component, as the React Compiler leaves one with a `finally` as written. */
+async function settling(change: () => Promise<void>, settle: () => Promise<void>) {
+  try {
+    await change()
+  } finally {
+    await settle()
+  }
+}
+
 /** A file tree drawn as a collapsible part of a panel, its actions in its header. */
 export type TreeSection = { title: string; open: boolean; toggle: () => void }
 
@@ -140,16 +150,12 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     undoToast("Renamed", () => { void client.rename(to, from).then(() => settle(moved)).catch(error => toast.error(error.message)) })
   } })
   /** Deletes `targets` deepest first, so a folder whose every entry is among them is empty by its turn. */
-  const remove = (targets: TreeRow[]) => setAction({ title: "Delete from disk?", description: `${targets.length === 1 ? targets[0]!.path : counted(targets.length, "item", "items")} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: async () => {
-    try {
-      for (const { path } of targets.toSorted((a, b) => b.depth - a.depth)) {
-        await client.delete(path, includeIgnored)
-        closeTabs(path)
-      }
-    } finally {
-      await settle(new Set(targets.map(target => target.path)))
+  const remove = (targets: TreeRow[]) => setAction({ title: "Delete from disk?", description: `${targets.length === 1 ? targets[0]!.path : counted(targets.length, "item", "items")} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: () => settling(async () => {
+    for (const { path } of targets.toSorted((a, b) => b.depth - a.depth)) {
+      await client.delete(path, includeIgnored)
+      closeTabs(path)
     }
-  } })
+  }, () => settle(new Set(targets.map(target => target.path)))) })
   /** The rows a command on `row` acts on: every picked row when `row` is one of them, else `row` alone. */
   const targetsOf = (row: TreeRow) => selection.paths.has(row.path) ? rows.filter(listed => selection.paths.has(listed.path)) : [row]
   const download = (path: string) => client.downloadTicket(path, includeIgnored)
