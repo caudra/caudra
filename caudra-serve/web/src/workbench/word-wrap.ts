@@ -18,25 +18,27 @@ export function wrapIndent(text: string, tabSize: number, columns: number): numb
 }
 
 /** How many rows `text` takes across `columns`, wrapped as the editor's `white-space:
- * break-spaces` wraps it: after a space, and inside a word only where the word is wider than a
- * whole row. Rows after the first hang under `wrapIndent`. */
-export function wrappedRows(text: string, tabSize: number, columns: number): number {
-  if (text.length <= columns) return 1
+ * break-spaces` wraps it: only after a space, so a word moves down with the space after it, and
+ * inside a word only where it is wider than a whole row. Rows after the first hang under
+ * `wrapIndent`. `trailing` columns after the text never split, as an inline block does not. */
+export function wrappedRows(text: string, tabSize: number, columns: number, trailing = 0): number {
+  if (text.length + trailing <= columns) return 1
   const hung = columns - wrapIndent(text, tabSize, columns)
   let rows = 1, width = columns, free = columns
   const wrap = () => { rows++; width = free = hung }
   for (const [, word, spaces] of text.matchAll(WRAP_TOKEN)) {
-    let left = word.length
+    let left = word.length + Math.min(1, spaces.length)
     if (left > free && free < width) wrap()
     while (left > free) { left -= free; wrap() }
     free -= left
-    for (left = spaces.length; left > 0;) {
+    for (left = spaces.length - Math.min(1, spaces.length); left > 0;) {
       if (!free) wrap()
       const fit = Math.min(free, left)
       free -= fit
       left -= fit
     }
   }
+  if (trailing > free && free < width) wrap()
   return rows
 }
 

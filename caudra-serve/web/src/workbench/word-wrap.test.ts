@@ -27,10 +27,19 @@ test.each([
   ["one that fits", "abcd efgh", 1],
   ["one exactly as wide", "abcde fghi", 1],
   ["words that wrap whole", "abcd efgh ijkl", 2],
+  ["a word that fits only without its space", "abc defghi jklmnop", 3],
   ["a word wider than a row", "a".repeat(25), 3],
   ["a wide word after a short one", `ab ${"c".repeat(12)}`, 3],
   ["rows hanging under its indent", "    abcd efgh ijkl", 3],
   ["spaces that run past the edge", `abcdefghi${" ".repeat(3)}x`, 2],
 ])("a line of %s takes its rows", (_, text, rows) => {
   expect(wrappedRows(text, TAB_SIZE, NARROW)).toBe(rows)
+})
+
+test.each([
+  ["fits after the text", "abcd", 6, 1],
+  ["takes a row of its own", "abcd efgh", 2, 2],
+  ["follows text that already wrapped", "abcd efgh ijkl", 5, 2],
+])("a block after a line that %s", (_, text, trailing, rows) => {
+  expect(wrappedRows(text, TAB_SIZE, NARROW, trailing)).toBe(rows)
 })

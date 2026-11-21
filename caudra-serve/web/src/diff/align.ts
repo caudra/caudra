@@ -44,10 +44,8 @@ function same(a: DecorationSet, b: DecorationSet) {
 
 /** Measures both sides and pads each anchor's line on the side where it starts higher, so it
  * starts level with its pair. A spacer sits above the line, unless the rows before it are only
- * the other side's and open a hunk, where it sits below the hunk's header. Where a side has not
- * rendered an anchor, its heights are only estimated, and changing a spacer there has CodeMirror
- * estimate the lines on both sides of it again, so the sides would never settle: such an anchor
- * keeps the spacers drawn for it, and gets one only while it has none. */
+ * the other side's and open a hunk, where it sits below the hunk's header. Lines not drawn yet
+ * count at their estimates, which `WrapHint` makes the heights they draw at. */
 export function align(views: Record<Side, EditorView>, { anchors, starts }: Alignment) {
   const built = { old: [] as Range<Decoration>[], new: [] as Range<Decoration>[] }
   const drawn = { old: views.old.state.field(spacers).iter(), new: views.new.state.field(spacers).iter() }
@@ -57,26 +55,13 @@ export function align(views: Record<Side, EditorView>, { anchors, starts }: Alig
     const last = index === anchors.length - 1
     if (!last && SIDES.some(side => anchor[side] > views[side].state.doc.lines)) return
     const at = { old: null as number | null, new: null as number | null }
-    const passed = { old: [] as Range<Decoration>[], new: [] as Range<Decoration>[] }
-    let rendered = true
     for (const side of SIDES) {
-      const view = views[side]
-      const pos = at[side] = last ? null : view.state.doc.line(anchor[side]).from
+      const pos = at[side] = last ? null : views[side].state.doc.line(anchor[side]).from
       const spacer = drawn[side]
       while (spacer.value && (pos === null || (spacer.from <= pos && !atEnd(spacer.value)))) {
         offset[side] -= spacerHeight(spacer.value)
-        passed[side].push(spacer.value.range(spacer.from))
         spacer.next()
       }
-      rendered &&= pos === null ? view.viewport.to === view.state.doc.length : pos >= view.viewport.from && pos <= view.viewport.to
-    }
-    if (!rendered && (passed.old.length || passed.new.length)) {
-      for (const side of SIDES) {
-        built[side].push(...passed[side])
-        offset[side] += passed[side].reduce((sum, spacer) => sum + spacerHeight(spacer.value), 0)
-      }
-      Object.assign(previous, anchor)
-      return
     }
     const top = (side: Side) => { const pos = at[side]; return (pos === null ? views[side].contentHeight : textTop(views[side], pos)) + offset[side] }
     const difference = top("old") - top("new")
