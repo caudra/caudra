@@ -13,7 +13,7 @@ import {
 } from "#web/components/ui/alert-dialog"
 import { DialogFooter } from "#web/components/ui/dialog"
 
-interface ConfirmActionProps {
+export interface ConfirmActionProps {
   title: string
   detail: ReactNode
   confirm: string

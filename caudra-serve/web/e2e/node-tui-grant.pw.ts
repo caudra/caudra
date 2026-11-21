@@ -69,7 +69,9 @@ test("pairing leaves a node's TUI access off, and the Nodes sheet grants it and 
   await openSettings(page)
   await page.getByTestId("open-nodes").click()
   const card = sheet.locator(`[data-testid="node-card"][data-node-id="${id}"]`)
-  const grant = card.getByRole("checkbox", { name: TUI_ACCESS, exact: true })
+  const details = page.getByTestId("node-details")
+  const grant = details.getByRole("checkbox", { name: TUI_ACCESS, exact: true })
+  await card.getByTestId("node-label").click()
   await expect(grant).not.toBeChecked()
 
   await grant.click()
@@ -82,10 +84,13 @@ test("pairing leaves a node's TUI access off, and the Nodes sheet grants it and 
 
   for (const [state, checked] of [["on", true], ["off", false]] as const) {
     await exec(runtime.binary, ["serve", "nodes", "tui", id, state], { env: runtime.env, cwd: runtime.project })
+    await details.getByRole("button", { name: "Close", exact: true }).click()
+    await expect(details).not.toBeVisible()
     await sheet.getByRole("button", { name: "Close", exact: true }).click()
     await expect(sheet).not.toBeVisible()
     await openSettings(page)
     await page.getByTestId("open-nodes").click()
+    await card.getByTestId("node-label").click()
     await expect(grant).toBeChecked({ checked })
   }
 })

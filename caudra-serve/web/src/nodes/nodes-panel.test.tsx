@@ -14,7 +14,7 @@ import {
   type LinkedNode,
   type NodePolicy,
 } from "@/nodes/api"
-import { NodeList, NO_NODES, PAUSED, THIS_MACHINE, TUI_ACCESS, UNAVAILABLE, versionSkew } from "#web/nodes/nodes-panel"
+import { NodeList, NO_NODES, PAUSED, REVOKED, THIS_MACHINE, TUI_ACCESS, UNAVAILABLE, versionSkew } from "#web/nodes/nodes-panel"
 import { countdown } from "#web/lib/countdown"
 import { PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
 import { EXPIRED, PairDialog, SHELL_HISTORY } from "#web/nodes/pair-dialog"
@@ -167,7 +167,20 @@ async function click(element: Element | null) {
   await act(async () => (element as HTMLElement).click())
 }
 
-test("each node's card shows its processes, version skew, sessions and policy", async () => {
+/** Opens the card's menu and lists the test ids of its actions. */
+async function menuOf(card: HTMLElement): Promise<(string | undefined)[]> {
+  const trigger = card.querySelector<HTMLElement>('[aria-label^="Actions for"]')!
+  await act(async () => void trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  return [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((item) => item.dataset.testid)
+}
+
+/** Opens the node's details from its card's title. */
+async function openDetails(card: HTMLElement): Promise<HTMLElement> {
+  await click(card.querySelector('[data-testid="node-label"]')!.closest("button"))
+  return document.querySelector<HTMLElement>('[data-testid="node-details"]')!
+}
+
+test("each node's card sums it up, and its details show its processes and policies", async () => {
   const store = hubStore(fakeHub([REMOTE, LOCAL]).fetch)
   const container = mount(store, <NodeList />)
 
@@ -176,19 +189,31 @@ test("each node's card shows its processes, version skew, sessions and policy", 
   const remote = cardOf(container, REMOTE)
   const local = cardOf(container, LOCAL)
   expect([...container.querySelectorAll(NODE_CARD)]).toHaveLength(2)
-  expect(remote.querySelectorAll('[data-testid="node-instance"]')).toHaveLength(2)
   expect([...remote.querySelectorAll('[data-testid="version-skew"]')].map((badge) => badge.textContent)).toEqual([
     versionSkew({ app_version: OLDER_VERSION }, HUB_VERSION)!,
   ])
-  expect(remote.querySelector('[data-testid="node-sessions"]')?.textContent).toContain("3 sessions, 1 offline")
-  expect(remote.querySelector('[data-testid="node-policy"]')?.textContent).toBe(
-    "RootsNoneNew sessionsNot allowedPermission capaskServicesbrowser, workbench"
-  )
+  expect(remote.querySelector('[data-testid="node-sessions"]')?.textContent).toBe("3 sessions, 1 offline · 2 processes")
   expect(remote.textContent).toContain(PAUSED)
+  expect(remote.querySelector('[data-testid="node-instance"]')).toBeNull()
   expect(local.textContent).toContain(THIS_MACHINE)
   expect(local.querySelector('[data-testid="version-skew"]')).toBeNull()
-  expect(local.querySelector('[data-testid="rename-node"]')).toBeNull()
-  expect(remote.querySelector('[data-testid="rename-node"]')).not.toBeNull()
+
+  const details = await openDetails(remote)
+  expect(details.querySelectorAll('[data-testid="node-instance"]')).toHaveLength(2)
+  expect(details.querySelector('[data-testid="node-policy"]')?.textContent).toBe(
+    "RootsNoneNew sessionsNot allowedPermission capaskServicesbrowser, workbench"
+  )
+})
+
+test.each([
+  ["a paired node", REMOTE, [undefined, "rename-node", "revoke-node"]],
+  ["this machine", LOCAL, [undefined]],
+])("%s's menu offers its actions", async (_, node, actions) => {
+  const store = hubStore(fakeHub([REMOTE, LOCAL]).fetch)
+  const container = mount(store, <NodeList />)
+  await act(() => store.getState().refreshNodes())
+
+  expect(await menuOf(cardOf(container, node))).toEqual(actions)
 })
 
 test("a hub with no nodes says how to pair one", async () => {
@@ -212,7 +237,7 @@ test("two TUIs share one machine card but keep their own policies and tab counts
   const container = mount(store, <NodeList />)
   await act(() => store.getState().refreshNodes())
   expect(container.querySelectorAll(NODE_CARD)).toHaveLength(1)
-  const rows = [...container.querySelectorAll('[data-testid="node-instance"]')]
+  const rows = [...(await openDetails(cardOf(container, node))).querySelectorAll('[data-testid="node-instance"]')]
   expect(rows).toHaveLength(2)
   expect(rows[0]!.textContent).toContain("PID 1")
   expect(rows[0]!.textContent).toContain("1 session")
@@ -229,7 +254,8 @@ test("renaming a node saves the trimmed label and lists it", async () => {
   const container = mount(store, <NodeList />)
   await act(() => store.getState().refreshNodes())
 
-  await click(cardOf(container, REMOTE).querySelector('[data-testid="rename-node"]'))
+  await menuOf(cardOf(container, REMOTE))
+  await click(document.querySelector('[data-testid="rename-node"]'))
   const input = cardOf(container, REMOTE).querySelector("input")!
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, ` ${RENAMED} `)
@@ -250,11 +276,13 @@ test("a paired node's TUI access starts off, and the toggle grants it and takes 
   const store = hubStore(hub.fetch)
   const container = mount(store, <NodeList />)
   await act(() => store.getState().refreshNodes())
-  const toggle = () => cardOf(container, REMOTE).querySelector<HTMLInputElement>('[data-testid="node-tui-grant"]')!
+  const toggle = () => document.querySelector<HTMLInputElement>('[data-testid="node-details"] [data-testid="node-tui-grant"]')!
+  expect((await openDetails(cardOf(container, LOCAL))).querySelector('[data-testid="node-tui-grant"]')).toBeNull()
+  await act(async () => void document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })))
 
+  const details = await openDetails(cardOf(container, REMOTE))
   expect(toggle().checked).toBe(false)
-  expect(cardOf(container, REMOTE).textContent).toContain(TUI_ACCESS)
-  expect(cardOf(container, LOCAL).querySelector('[data-testid="node-tui-grant"]')).toBeNull()
+  expect(details.textContent).toContain(TUI_ACCESS)
   await click(toggle())
   await act(async () => undefined)
   const granted = toggle().checked
@@ -275,14 +303,15 @@ test("revoking a node asks first, then lists it revoked without actions", async 
   const container = mount(store, <NodeList />)
   await act(() => store.getState().refreshNodes())
 
-  await click(cardOf(container, REMOTE).querySelector('[data-testid="revoke-node"]'))
+  await menuOf(cardOf(container, REMOTE))
+  await click(document.querySelector('[data-testid="revoke-node"]'))
   expect(hub.asked.some((request) => request.method === "DELETE")).toBe(false)
   await click(document.querySelector('[data-testid="confirm-revoke-node"]'))
   await act(async () => undefined)
 
   expect(hub.asked).toContainEqual({ method: "DELETE", path: nodePath(REMOTE.id) })
-  expect(cardOf(container, REMOTE).textContent).toContain("Revoked")
-  expect(cardOf(container, REMOTE).querySelector('[data-testid="revoke-node"]')).toBeNull()
+  expect(cardOf(container, REMOTE).textContent).toContain(REVOKED)
+  expect(await menuOf(cardOf(container, REMOTE))).toEqual([undefined])
 })
 
 test("a hub that links nothing shows its reason, which names the fix", async () => {
@@ -339,7 +368,7 @@ test("the pair dialog shows the likeliest interface's command and code, and coun
   expect(document.querySelectorAll(LINK_COMMAND)).toHaveLength(1)
   expect(shownCommand()).toEqual({ command: linkCommand(INVITATION_URLS[0]!), qr: QR_PATHS[0] })
   expect(copied).toEqual([linkCommand(INVITATION_URLS[0]!)])
-  expect(document.querySelector('[data-testid="copy-link-command"]')?.textContent).toBe("Copied")
+  expect(document.querySelector('[data-testid="copy-link-command"]')?.getAttribute("aria-label")).toBe("Command copied")
   expect(document.querySelector('[data-testid="invitation-expiry"]')?.textContent).toBe("Expires in 5:00")
   expect(document.body.textContent).toContain(SHELL_HISTORY)
 

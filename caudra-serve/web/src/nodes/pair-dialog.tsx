@@ -1,10 +1,12 @@
-import { CheckIcon, LinkIcon } from "lucide-react"
+import { LinkIcon, LoaderCircleIcon, TerminalIcon } from "lucide-react"
 import { useRef, useState } from "react"
 
 import { InterfacePicker, useChosenInterface } from "#web/components/interface-picker"
 import { QrCode } from "#web/components/qr-code"
+import { CopyValue } from "#web/components/surfaces/copy-value"
+import { Expiry } from "#web/components/surfaces/expiry"
+import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
-import { useCopied } from "#web/hooks/use-copied"
 import {
   Dialog,
   DialogBody,
@@ -17,11 +19,11 @@ import {
 } from "#web/components/ui/dialog"
 import { invitationChoices, linkCommand, type Invitation } from "@/nodes/api"
 import { useApp } from "@/store"
-import { countdown, useNow } from "#web/lib/countdown"
+import { useNow } from "#web/lib/countdown"
 import type { Qr } from "@/lib/qr"
 
-export const PAIR_DETAIL =
-  "Pick the interface the node reaches this server on. Run the command where the Caudra process to link runs, or scan its code there. The command links one node, once."
+export const PAIR_DETAIL = "Run the command where the Caudra process to link runs, or scan the code there. It links one node, once."
+export const COPY_COMMAND = "Copy command"
 export const SHELL_HISTORY =
   "Your shell's history may keep the command you run. Its secret pairs a node until it is used or expires."
 export const EXPIRED = "This invitation expired. Mint a new one to pair a node."
@@ -30,25 +32,13 @@ export const MINTING = "Minting an invitation…"
 type Pairing = { kind: "minting" } | { kind: "minted"; invitation: Invitation } | { kind: "refused"; reason: string }
 
 function CopyCommand({ url, qr }: { url: string; qr: Qr | undefined }) {
-  const copied = useCopied()
-  const command = linkCommand(url)
   return (
-    <li className="flex flex-col items-center gap-2 rounded-md border bg-muted/30 p-2" data-testid="link-command">
+    <div className="flex flex-col items-center gap-3" data-testid="link-command">
       {qr && <QrCode qr={qr} label={`QR code of the invitation for ${new URL(url).host}`} />}
-      <div className="flex w-full items-center gap-2">
-        <code className="min-w-0 flex-1 break-all font-mono text-xs">{command}</code>
-        <Button
-          size="sm"
-          variant="outline"
-          title={copied.said ?? undefined}
-          aria-label={copied.said ?? undefined}
-          onClick={() => void copied.copy(command, "Command")}
-          data-testid="copy-link-command"
-        >
-          {copied.said ? <><CheckIcon />Copied</> : "Copy"}
-        </Button>
+      <div className="w-full">
+        <CopyValue value={linkCommand(url)} what="Command" label={COPY_COMMAND} icon={TerminalIcon} copyTestId="copy-link-command" />
       </div>
-    </li>
+    </div>
   )
 }
 
@@ -76,13 +66,9 @@ function Minted({ invitation, mint }: { invitation: Invitation; mint: () => void
   return (
     <DialogBody className="flex min-w-0 flex-col gap-3">
       <InterfacePicker choices={choices} chosen={chosen} onChoose={choose} />
-      <ul className="flex flex-col gap-2">
-        <CopyCommand key={url} url={url} qr={qr} />
-      </ul>
-      <p className="text-sm" data-testid="invitation-expiry">
-        Expires in {countdown(remaining)}
-      </p>
-      <p className="text-xs text-muted-foreground">{SHELL_HISTORY}</p>
+      <CopyCommand key={url} url={url} qr={qr} />
+      <div className="flex justify-center"><Expiry remaining={remaining} testId="invitation-expiry" /></div>
+      <Notice tone="info">{SHELL_HISTORY}</Notice>
     </DialogBody>
   )
 }
@@ -116,7 +102,7 @@ export function PairDialog() {
   return (
     <Dialog open={pairing !== null} onOpenChange={openChange}>
       <DialogTrigger asChild>
-        <Button size="sm" data-testid="pair-node">
+        <Button data-testid="pair-node">
           <LinkIcon />
           Pair a node
         </Button>
@@ -128,15 +114,16 @@ export function PairDialog() {
         </DialogHeader>
         {pairing?.kind === "minting" && (
           <DialogBody>
-            <p role="status">{MINTING}</p>
+            <p role="status" className="flex items-center gap-2 text-muted-foreground">
+              <LoaderCircleIcon aria-hidden className="size-4 animate-spin motion-reduce:animate-none" />
+              {MINTING}
+            </p>
           </DialogBody>
         )}
         {pairing?.kind === "refused" && (
           <>
             <DialogBody>
-              <p role="alert" className="text-sm text-destructive" data-testid="pair-error">
-                {pairing.reason}
-              </p>
+              <Notice tone="danger" role="alert" data-testid="pair-error">{pairing.reason}</Notice>
             </DialogBody>
             <DialogFooter>
               <Button variant="outline" onClick={mint}>
