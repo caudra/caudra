@@ -63,7 +63,8 @@ function ListedHost({ hostKey, surfaces, inPanel, worktree }: HostProps & { work
     for (const document of untabbed) if (!kept.includes(document)) workbench.close(document.path)
     if (kept.length) reconcile(() => false, kept.map(document => ({ kind: "file", ...worktreeRefOf(worktree), path: document.path })))
   }, [paths, workbench.documents])
-  useEffect(() => publishWorkbench(hostKey, { worktree, client, workbench }))
+  const hosted = useMemo(() => ({ worktree, client, workbench }), [worktree, client, workbench])
+  useEffect(() => publishWorkbench(hostKey, hosted), [hostKey, hosted])
   useEffect(() => () => retractWorkbench(hostKey), [hostKey])
   return null
 }

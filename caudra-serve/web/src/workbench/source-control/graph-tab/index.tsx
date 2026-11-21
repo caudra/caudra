@@ -1,5 +1,4 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react"
-import { useVirtualizer } from "@tanstack/react-virtual"
 import { useDefaultLayout, usePanelRef } from "react-resizable-panels"
 import { cn } from "cn"
 import {
@@ -28,18 +27,18 @@ import { remoteActions, useGitRunner, useRefs } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetOf, commitActions, fileCommands } from "../graph/actions"
 import { refStates } from "../graph/format"
-import { ROW_HEIGHT } from "../graph/lanes"
 import { ShallowNotice } from "../graph/row"
 import { useGraphRequests } from "../graph/requests"
 import { useBranchSessions } from "../graph/session-marks"
 import { commitSessions } from "../graph/sessions"
 import { ALL_SOURCE, useGraphSource } from "../graph/graph-source"
 import { SourceMenu, sourceLabel } from "../graph/source-menu"
-import { itemGraph, OVERSCAN, useGraph, useSeek, type GraphItem } from "../graph/use-graph"
+import { itemGraph, useGraph, useSeek, type GraphItem } from "../graph/use-graph"
 import { readColumns, writeColumns, type ColumnSettings } from "./columns"
 import { DetailPane, useChangesetFiles } from "./detail"
 import { matchPosition, searchMatches, stepMatch, type Search } from "./search"
 import { CommitTable } from "./table"
+import { useCommitRows } from "./virtual-rows"
 
 /** The storage id of the split between the commits and the details, which every graph tab shares. */
 export const GRAPH_SPLIT = "caudra-graph-tab-split"
@@ -80,7 +79,8 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const changeset = useMemo(() => item && changesetOf(item, { head: graph.head, upstream: graph.upstream }), [item, graph.head, graph.upstream])
   const detail = useChangesetFiles(client, changeset)
   const selectedCommit = useCommitDetail(client, item?.commit?.id ?? null)
-  const present = useInWorktree(workbench, detail?.kind === "ready" ? detail.detail.files.map(file => file.path) : [])
+  const paths = useMemo(() => detail?.kind === "ready" ? detail.detail.files.map(file => file.path) : [], [detail])
+  const present = useInWorktree(workbench, paths)
   const commands = changeset && fileCommands(openInTab, worktreeRef, changeset, present)
   const [search, setSearch] = useState<Search>({ query: "", caseSensitive: false })
   const [jump, setJump] = useState(false)
@@ -101,8 +101,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const busy = !!git.running
   const fetched = useFetched(refs?.fetched_at ?? null)
 
-  const virtualizer = useVirtualizer({ count: graph.items.length, getScrollElement: () => scroll.current, estimateSize: () => ROW_HEIGHT, overscan: OVERSCAN, getItemKey: index => keys[index]! })
-  const shown = virtualizer.getVirtualItems()
+  const { virtualizer, shown, height } = useCommitRows(scroll, keys)
   const last = shown.at(-1)?.index ?? -1
   const { more } = graph
   useEffect(() => { if (last >= 0 && last >= graph.items.length - shown.length * 2) more() }, [last, graph.items.length, shown.length, more])
@@ -183,7 +182,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
       <ResizablePanel id="commits" minSize="160px" className="flex min-h-0 min-w-0 flex-col">
         <CommitTable label="Commits" items={graph.items} graphs={graphs} graphWidth={graphWidth} columns={columns} setColumns={setColumns}
           selected={selected} select={index => select(index)} activate={activate} search={search} matches={matchSet}
-          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: intent => view(commit.id, intent) }, { remotes: refs?.remote_names ?? [], states })} states={states} scroll={scroll} virtualizer={virtualizer}
+          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: intent => view(commit.id, intent) }, { remotes: refs?.remote_names ?? [], states })} states={states} scroll={scroll} shown={shown} height={height}
           rowId={index => `${rowPrefix}-${index}`} status={status}
           footer={graph.shallow && graph.next === null && <ShallowNotice actions={actions} busy={busy} />} />
       </ResizablePanel>

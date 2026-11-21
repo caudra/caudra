@@ -33,25 +33,26 @@ const FILE_START = 8
 
 type Detail = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; detail: RangeFiles }
 
+const LOADING: Detail = { kind: "loading" }
+
 /** The files of `changeset`, read once and kept while the tab is open. */
 export function useChangesetFiles(client: ReturnType<typeof workbenchClient>, changeset: Changeset | null): Detail | null {
-  const cache = useRef(new Map<string, RangeFiles>())
+  const cache = useRef(new Map<string, Detail>())
+  const [ready, setReady] = useState<ReadonlyMap<string, Detail>>(() => new Map())
   const [state, setState] = useState<{ key: string; detail: Detail } | null>(null)
   useEffect(() => {
     if (changeset === null || cache.current.has(changeset.key)) return
     const { key } = changeset
     let live = true
-    setState({ key, detail: { kind: "loading" } })
+    setState({ key, detail: LOADING })
     changesetFiles(client, changeset).then(detail => {
-      cache.current.set(key, detail)
-      if (live) setState({ key, detail: { kind: "ready", detail } })
+      cache.current = new Map(cache.current).set(key, { kind: "ready", detail })
+      setReady(cache.current)
     }, error => { if (live) setState({ key, detail: { kind: "error", error: errorMessage(error) } }) })
     return () => { live = false }
   }, [client, changeset])
   if (changeset === null) return null
-  const cached = cache.current.get(changeset.key)
-  if (cached) return { kind: "ready", detail: cached }
-  return state?.key === changeset.key ? state.detail : { kind: "loading" }
+  return ready.get(changeset.key) ?? (state?.key === changeset.key ? state.detail : LOADING)
 }
 
 /** `text` with its web addresses as links. */

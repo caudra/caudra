@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
 import { WorkbenchError, type workbenchClient } from "@/workbench/client"
 import { readDrafts, writeDrafts } from "./drafts"
@@ -83,13 +83,13 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     if (watched.current) void read(path)
   }, [read])
 
-  const close = (path: string) => {
+  const close = useCallback((path: string) => {
     const next = { ...docs.current }
     delete next[path]
     reads.current.set(path, (reads.current.get(path) ?? 0) + 1)
     docs.current = next
     setDocuments(next)
-  }
+  }, [])
 
   /** Writes the draft of `path`, and answers whether it did. */
   const save = useCallback(async (path: string, overwrite = false): Promise<boolean> => {
@@ -244,7 +244,10 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     return () => { window.removeEventListener("beforeunload", prevent); writeDrafts(key, docs.current, sessionStorage) }
   }, [key])
 
-  return { children, expanded, setExpanded, includeIgnored, setIncludeIgnored, status, documents, error, unserved, watch, batch, backupFailed, open, close, read, save, update, loadChildren, refresh, settle }
+  return useMemo(
+    () => ({ children, expanded, setExpanded, includeIgnored, setIncludeIgnored, status, documents, error, unserved, watch, batch, backupFailed, open, close, read, save, update, loadChildren, refresh, settle }),
+    [children, expanded, includeIgnored, status, documents, error, unserved, watch, batch, backupFailed, open, close, read, save, update, loadChildren, refresh, settle],
+  )
 }
 
 export type Workbench = ReturnType<typeof useWorkbench>

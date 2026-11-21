@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from "react"
-import type { Virtualizer } from "@tanstack/react-virtual"
+import type { VirtualItem } from "@tanstack/react-virtual"
 import { cn } from "cn"
 import { GitGraphIcon } from "lucide-react"
 
@@ -41,7 +41,10 @@ type CommitTableProps = {
   actions: (commit: GraphCommit) => CommitActions
   states: RefStates
   scroll: RefObject<HTMLDivElement | null>
-  virtualizer: Virtualizer<HTMLDivElement, Element>
+  /** The rows in sight. */
+  shown: readonly VirtualItem[]
+  /** The height of every row together. */
+  height: number
   rowId: (index: number) => string
   status: string | null
   /** What follows the last row. */
@@ -50,7 +53,7 @@ type CommitTableProps = {
 
 /** The commits as rows of columns, one selected, which the arrow keys move. */
 export function CommitTable(props: CommitTableProps) {
-  const { label, items, graphs, graphWidth, columns, setColumns, selected, select, activate, actions, scroll, virtualizer, rowId, status, footer } = props
+  const { label, items, graphs, graphWidth, columns, setColumns, selected, select, activate, search, matches, markerLabel, actions, states, scroll, shown, height, rowId, status, footer } = props
   const [focused, setFocused] = useState(false)
   const [tableWidth, setTableWidth] = useState(0)
   const table = useRef<HTMLDivElement>(null)
@@ -102,11 +105,12 @@ export function CommitTable(props: CommitTableProps) {
     </ContextMenu>
     <div ref={scroll} role="rowgroup" className="relative min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain [scrollbar-gutter:stable]">
       {status && <p className="wb-empty">{status}</p>}
-      <div className="relative" style={{ height: virtualizer.getTotalSize() }}>
-        {virtualizer.getVirtualItems().map(virtual => {
+      <div className="relative" style={{ height }}>
+        {shown.map(virtual => {
           const item = items[virtual.index]
           if (!item) return null
-          return <CommitTableRow key={virtual.key} {...props} index={virtual.index} item={item} graph={graphs[virtual.index]!} top={virtual.start} template={template} visible={visible} focused={focused} />
+          return <CommitTableRow key={virtual.key} index={virtual.index} item={item} graph={graphs[virtual.index]!} top={virtual.start} template={template} visible={visible} focused={focused}
+            current={selected === virtual.index} select={select} activate={activate} search={search} matched={matches.has(virtual.index)} markerLabel={markerLabel} actions={actions} states={states} rowId={rowId} />
         })}
       </div>
       {footer && <div role="row"><div role="gridcell">{footer}</div></div>}
@@ -135,12 +139,20 @@ function HeaderCell({ id, side, resize }: { id: ColumnId; side: "left" | "right"
   </div>
 }
 
-type RowProps = CommitTableProps & { index: number; item: GraphItem; graph: RowGraph; top: number; template: string; visible: ColumnId[]; focused: boolean }
+type RowProps = Pick<CommitTableProps, "select" | "activate" | "search" | "markerLabel" | "actions" | "states" | "rowId"> & {
+  index: number
+  item: GraphItem
+  graph: RowGraph
+  top: number
+  template: string
+  visible: ColumnId[]
+  focused: boolean
+  current: boolean
+  matched: boolean
+}
 
-function CommitTableRow({ index, item, graph, top, template, visible, focused, selected, select, activate, search, matches, markerLabel, actions, states, rowId }: RowProps) {
+function CommitTableRow({ index, item, graph, top, template, visible, focused, current, select, activate, search, matched, markerLabel, actions, states, rowId }: RowProps) {
   const { commit, row } = item
-  const current = selected === index
-  const matched = matches.has(index)
   const labels = commit ? refLabels(commit.refs, states, states.requests.merged.get(commit.id)) : []
   const requests = commit ? states.requests.open.get(commit.id) : undefined
   const working = commit ? commitSessions(commit.refs, states.sessions) : []

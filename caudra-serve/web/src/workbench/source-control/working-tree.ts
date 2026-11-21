@@ -1,9 +1,11 @@
-import { useEffect } from "react"
+import { useEffect, useMemo } from "react"
 
 import type { HostedWorkbench } from "../editors"
 import type { Tree } from "@/workbench/schema"
 
 export const NOT_IN_WORKTREE = "Not in the working tree"
+/** Joins paths into one key: no path holds it. */
+const SEPARATOR = "\0"
 
 /** Whether `path` is a file in the worktree as the listed folders in
  * `children` say, or the folder to list before that is known. A folder
@@ -27,9 +29,13 @@ export function inWorktree(children: Record<string, Tree>, path: string): boolea
 /** Whether each of `paths` is a file in the worktree, listing the folders on
  * the way that the Files tree has not. A path not known yet counts as present. */
 export function useInWorktree({ children, loadChildren }: HostedWorkbench["workbench"], paths: readonly string[]): (path: string) => boolean {
-  const answers = new Map(paths.map(path => [path, inWorktree(children, path)]))
-  const folders = [...new Set([...answers.values()].filter(answer => typeof answer === "string"))]
-  const key = folders.join("\n")
+  const answers = paths.map(path => inWorktree(children, path))
+  const folders = [...new Set(answers.filter(answer => typeof answer === "string"))]
+  const key = folders.join(SEPARATOR)
   useEffect(() => { for (const folder of folders) void loadChildren(folder) }, [key, loadChildren])
-  return path => answers.get(path) !== false
+  const absent = paths.filter((_, index) => answers[index] === false).join(SEPARATOR)
+  return useMemo(() => {
+    const missing = new Set(absent.split(SEPARATOR))
+    return (path: string) => !missing.has(path)
+  }, [absent])
 }
