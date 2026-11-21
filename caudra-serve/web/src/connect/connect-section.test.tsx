@@ -3,7 +3,9 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CAP_NOTICE, CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, FLOODED_LOG, FOREIGN_CERTIFICATE, HTTP3_STATES, LABEL_PENDING, LABEL_PENDING_STATUS, MAYBE_ROTATED_AWAY, MORE_FOREIGN, MOVED_REFUSAL, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_URL, TUNNEL_TRANSPORTS, connectApi, connectChangeSchema, connectStatusSchema, type ConnectStatus } from "@/connect/api"
+import { FOREIGN_HOLD, WAITING_FOR_CERTIFICATE, WAITING_FOR_TUNNEL } from "#web/connect/connect-parts"
 import { ConnectSection, CONNECT_UNAVAILABLE } from "#web/connect/connect-section"
+import { REFRESH_MS, STARTING_REFRESH_MS, STEP_LABELS, STEP_STATES } from "@/connect/progress"
 import { createAppStore, DEVICE_TOKEN, StoreContext } from "@/store"
 
 const HOST = "k7q2mz4xnv5r3tbw6hjd2cpgea.device.eu.d.example.test"
@@ -115,6 +117,16 @@ async function click(label: string, parent: ParentNode = document) {
   await act(async () => button.click())
 }
 
+function button(label: string, parent: ParentNode = document) {
+  return [...parent.querySelectorAll("button")].find((button) => button.textContent === label)
+}
+
+/** Opens the details dialog and returns it. */
+async function details() {
+  await act(async () => (document.querySelector('[data-testid="connect-open-details"]') as HTMLElement).click())
+  return document.querySelector('[data-testid="connect-details"]')!
+}
+
 test("an unavailable experiment explains how to enable it and offers no actions", async () => {
   const { store } = server({ ...OFF, state: "unavailable" })
   const container = await mount(store)
@@ -131,8 +143,8 @@ test("a suspension survives a refresh and must be forgotten before enabling", as
   expect(container.querySelector('[data-testid="connect-status"]')?.textContent).toBe(SUSPENDED_LABEL)
   expect(container.querySelector('[data-testid="connect-url"]')).toBeNull()
   expect(container.textContent).toContain(SUSPENSION.message)
-  await click("Enable", container)
-  expect(asked.some(({ method }) => method === "POST")).toBe(false)
+  expect(button("Enable", container)).toBeUndefined()
+  expect(container.querySelector('[data-testid="connect-open-details"]')).toBeNull()
   await click("Forget", container)
   await act(async () => (document.querySelector('[data-testid="confirm-forget-connect"]') as HTMLElement).click())
   expect(store.getState().connectStatus?.suspended).toBeNull()
@@ -143,18 +155,20 @@ test("a suspension survives a refresh and must be forgotten before enabling", as
 test.each([true, false])("a network cap notice is shown only before it expires: %s", async (future) => {
   const until = Date.now() + (future ? CAP_DURATION : -CAP_DURATION)
   const { store } = server({ ...ONLINE, client_networks_capped_until: until })
-  const container = await mount(store)
-  expect(container.textContent?.includes(CAP_NOTICE)).toBe(future)
+  await mount(store)
+  expect((await details()).textContent?.includes(CAP_NOTICE)).toBe(future)
 })
 
-test.each<[Partial<ConnectStatus>, string | null]>([
-  [{ tunnel_transport: "quic", http3: "on" }, `Tunnel: ${TUNNEL_TRANSPORTS.quic}. HTTP/3: ${HTTP3_STATES.on}.`],
-  [{ tunnel_transport: "websocket", http3: "relay_without_udp" }, `Tunnel: ${TUNNEL_TRANSPORTS.websocket}. HTTP/3: ${HTTP3_STATES.relay_without_udp}.`],
-  [{}, null],
-])("an online tunnel says what carries it and whether HTTP/3 is on: %j", async (fields, line) => {
+test.each<[Partial<ConnectStatus>, string | null, string | null]>([
+  [{ tunnel_transport: "quic", http3: "on" }, TUNNEL_TRANSPORTS.quic, HTTP3_STATES.on],
+  [{ tunnel_transport: "websocket", http3: "relay_without_udp" }, TUNNEL_TRANSPORTS.websocket, HTTP3_STATES.relay_without_udp],
+  [{}, null, null],
+])("an online tunnel says what carries it and whether HTTP/3 is on: %j", async (fields, tunnel, http3) => {
   const { store } = server({ ...ONLINE, ...fields })
-  const container = await mount(store)
-  expect(container.querySelector("[data-testid=connect-transport]")?.textContent ?? null).toBe(line)
+  await mount(store)
+  const dialog = await details()
+  expect(dialog.querySelector("[data-testid=connect-tunnel]")?.textContent ?? null).toBe(tunnel)
+  expect(dialog.querySelector("[data-testid=connect-http3]")?.textContent ?? null).toBe(http3)
 })
 
 test("a foreign certificate shows a warning with its serial, issuer, validity, and log entry", async () => {
@@ -183,7 +197,7 @@ test.each<[ConnectStatus["transparency"], string | null, boolean]>([
 ])("the transparency watch %j reads %s", async (transparency, said, showsTime) => {
   const { store } = server({ ...ONLINE, transparency })
   const container = await mount(store)
-  const line = container.querySelector('[data-testid="connect-transparency"]')?.textContent ?? null
+  const line = (await details()).querySelector('[data-testid="connect-transparency"]')?.textContent ?? null
   if (said === null) return expect(line).toBeNull()
   expect(line).toContain(said)
   if (transparency.error) expect(line).toContain(transparency.error)
@@ -201,7 +215,7 @@ test("a flooded log is a warning of its own beside the last check", async () => 
   expect(warning?.textContent).toContain(FLOODED_LOG)
   expect(warning?.textContent).toContain(String(FLOODED_COUNT))
   expect([...warning!.querySelectorAll("a")].map((link) => link.getAttribute("href"))).toEqual([TRUST_MODEL_URL])
-  expect(container.querySelector('[data-testid="connect-transparency"]')?.textContent).toContain(TRANSPARENCY_CHECKED)
+  expect((await details()).querySelector('[data-testid="connect-transparency"]')?.textContent).toContain(TRANSPARENCY_CHECKED)
 })
 
 test("a status from before the flood warning reads as not flooded", () => {
@@ -260,14 +274,15 @@ test("connect enables, disables, and forgets only after confirmation", async () 
   const container = await mount(store)
   await click("Enable", container)
   expect(container.querySelector('[data-testid="connect-url"]')?.textContent).toBe(`https://${HOST}`)
-  await click("Disable", container)
+  const dialog = await details()
+  await click("Disable", dialog)
   expect(store.getState().connectStatus?.state).toBe("off")
   expect(store.getState().connectStatus?.host).toBe(HOST)
-  await click("Forget", container)
+  await click("Forget", dialog)
   expect(asked.some(({ method }) => method === "DELETE")).toBe(false)
   await click("Cancel")
   expect(asked.some(({ method }) => method === "DELETE")).toBe(false)
-  await click("Forget", container)
+  await click("Forget", dialog)
   await act(async () => (document.querySelector('[data-testid="confirm-forget-connect"]') as HTMLElement).click())
   expect(store.getState().connectStatus).toEqual(OFF)
   expect(asked).toEqual([
@@ -326,15 +341,16 @@ test("location changes send a validated JSON body", async () => {
 test("automatic location shows the selected region", async () => {
   const location = { id: "eu", name: "Europe (Falkenstein, Germany)" }
   const { store } = server({ ...ONLINE, location })
-  const container = await mount(store)
-  expect(container.querySelector('[aria-label="Location"]')?.textContent).toContain("Closest (automatic)")
-  expect(container.querySelector('[data-testid="connect-location"]')?.textContent).toBe(`${location.name} · chosen automatically`)
+  await mount(store)
+  const dialog = await details()
+  expect(dialog.querySelector('[aria-label="Location"]')?.textContent).toContain("Closest (automatic)")
+  expect(dialog.querySelector('[data-testid="connect-location"]')?.textContent).toBe(`${location.name} · chosen automatically`)
 })
 
 test("a self-hosted relay has no hosted location select", async () => {
   const { store } = server({ ...ONLINE, hosted: false, location_auto: false, relay: "https://relay.example.test" })
-  const container = await mount(store)
-  expect(container.querySelector('[aria-label="Location"]')).toBeNull()
+  await mount(store)
+  expect((await details()).querySelector('[aria-label="Location"]')).toBeNull()
 })
 
 test("enabling a legacy hosted address confirms the move to auto", async () => {
@@ -354,7 +370,7 @@ test("a fixed hosted mismatch confirms, refreshes a stale device and asks again"
   const initial: ConnectStatus = { ...OFF, host: HOST, device_id: "old", move_required: true, location_auto: false, location: { id: "eu", name: "Europe" } }
   const { store, fake, bodies } = server(initial)
   const container = await mount(store)
-  expect(container.querySelector('[aria-label="Location"]')).not.toBeNull()
+  expect((await details()).querySelector('[aria-label="Location"]')).not.toBeNull()
   await click("Enable", container)
   expect(bodies).toEqual([])
   fake.staleOnce = { ...initial, device_id: "new" }
@@ -393,21 +409,21 @@ test("an unconfirmed enable omits the device id and asks after a refreshed confl
   expect(bodies).toEqual([{}, { expected_device_id: "new" }])
 })
 
-async function confirmRotation(container: HTMLElement) {
-  await click(ROTATE_LABEL, container)
+async function confirmRotation() {
+  await click(ROTATE_LABEL, await details())
   await act(async () => (document.querySelector('[data-testid="confirm-rotate-connect"]') as HTMLElement).click())
 }
 
 test("rotating asks first, then shows the new address", async () => {
   const { store, asked, opened } = server(ONLINE)
   const container = await mount(store)
-  await click(ROTATE_LABEL, container)
+  await click(ROTATE_LABEL, await details())
   const dialog = document.querySelector('[role="alertdialog"]')?.textContent
   expect(dialog).toContain(`https://${HOST}`)
   expect(dialog).not.toContain(ROTATE_HERE)
   await click("Cancel")
   expect(asked.some(({ method }) => method === "POST")).toBe(false)
-  await confirmRotation(container)
+  await confirmRotation()
   expect(asked.at(-1)).toEqual({ path: CONNECT_ROTATE_PATH, method: "POST", token: "Bearer token" })
   expect(container.querySelector('[data-testid="connect-url"]')?.textContent).toBe(`https://${ROTATED_HOST}`)
   expect(container.querySelector('[data-testid="connect-rotation-pending"]')).toBeNull()
@@ -417,8 +433,8 @@ test("rotating asks first, then shows the new address", async () => {
 test("a page at the old address says it moves, then opens the sign-in link at the new one", async () => {
   const { store, fake, opened } = server({ ...ONLINE, host: PAGE_HOST })
   fake.rotated = { ...ONLINE, host: ROTATED_HOST, sign_in_url: SIGN_IN_URL }
-  const container = await mount(store)
-  await click(ROTATE_LABEL, container)
+  await mount(store)
+  await click(ROTATE_LABEL, await details())
   expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(ROTATE_HERE)
   await act(async () => (document.querySelector('[data-testid="confirm-rotate-connect"]') as HTMLElement).click())
   expect(opened).toEqual([SIGN_IN_URL])
@@ -430,8 +446,8 @@ test("a rotation still opens its sign-in link after the section closed", async (
   fake.rotated = { ...ONLINE, host: ROTATED_HOST, sign_in_url: SIGN_IN_URL }
   let release!: () => void
   fake.rotationGate = new Promise((resolve) => { release = resolve })
-  const container = await mount(store)
-  await confirmRotation(container)
+  await mount(store)
+  await confirmRotation()
   for (const root of mounted.splice(0)) act(() => root.unmount())
   await act(async () => release())
   expect(opened).toEqual([SIGN_IN_URL])
@@ -443,8 +459,8 @@ test.each([
 ])("a sign-in link over %s is never opened", async (_, link) => {
   const { store, fake, opened } = server({ ...ONLINE, host: PAGE_HOST })
   fake.rotated = { ...ONLINE, host: ROTATED_HOST, sign_in_url: link }
-  const container = await mount(store)
-  await confirmRotation(container)
+  await mount(store)
+  await confirmRotation()
   expect(opened).toEqual([])
 })
 
@@ -461,7 +477,7 @@ test.each([
     fake.status = pending
   }
   const container = await mount(store)
-  await confirmRotation(container)
+  await confirmRotation()
   expect(asked.slice(-2).map(({ path, method }) => `${method} ${path}`)).toEqual([`POST ${CONNECT_ROTATE_PATH}`, `GET ${CONNECT_PATH}`])
   expect(container.querySelector('[data-testid="connect-rotation-here"]')?.textContent).toBe(ROTATION_PENDING_HERE)
   expect(opened).toEqual([])
@@ -475,7 +491,7 @@ test.each<[string, ConnectStatus, boolean]>([
   const { store, fake } = server({ ...ONLINE, host: PAGE_HOST })
   fake.rotated = rotated
   const container = await mount(store)
-  await confirmRotation(container)
+  await confirmRotation()
   expect(container.querySelector('[data-testid="connect-rotated-away"]')?.textContent).toBe(warned ? ROTATED_AWAY : undefined)
 })
 
@@ -485,7 +501,7 @@ test("a page at the old address whose rotation failed with the server out of rea
   fake.rotationRefusal = REFUSED
   fake.rotationFailure = 502
   const container = await mount(store)
-  await confirmRotation(container)
+  await confirmRotation()
   expect(reads).toBe(2)
   expect(container.querySelector('[data-testid="connect-rotated-away"]')?.textContent).toBe(MAYBE_ROTATED_AWAY)
 })
@@ -493,7 +509,7 @@ test("a page at the old address whose rotation failed with the server out of rea
 test("a page elsewhere whose rotation finished gets no warning that it lost the address", async () => {
   const { store } = server(ONLINE)
   const container = await mount(store)
-  await confirmRotation(container)
+  await confirmRotation()
   expect(container.querySelector('[data-testid="connect-rotated-away"]')).toBeNull()
 })
 
@@ -507,7 +523,7 @@ test("a page elsewhere gets no warning that it loses the connect address", async
   const { store, fake, asked } = server(ONLINE)
   fake.rotated = { ...ONLINE, rotation_pending: ROTATION_LIMIT }
   const container = await mount(store)
-  await confirmRotation(container)
+  await confirmRotation()
   expect(asked.at(-1)?.path).toBe(CONNECT_ROTATE_PATH)
   expect(container.querySelector('[data-testid="connect-rotation-pending"]')).not.toBeNull()
   expect(container.querySelector('[data-testid="connect-rotation-here"]')).toBeNull()
@@ -517,7 +533,7 @@ test("a rotation past the relay's limit keeps the current address and says why",
   const { store, fake } = server(ONLINE)
   fake.rotated = { ...ONLINE, rotation_pending: ROTATION_LIMIT }
   const container = await mount(store)
-  await confirmRotation(container)
+  await confirmRotation()
   expect(container.querySelector('[data-testid="connect-url"]')?.textContent).toBe(`https://${HOST}`)
   expect(container.querySelector('[data-testid="connect-rotation-pending"]')?.textContent).toBe(`${ROTATION_PENDING_LABEL} ${ROTATION_LIMIT}`)
 })
@@ -526,21 +542,20 @@ test("a rotation shows its progress and blocks other actions until it ends", asy
   const { store, fake } = server(ONLINE)
   let release!: () => void
   fake.rotationGate = new Promise((resolve) => { release = resolve })
-  const container = await mount(store)
-  await confirmRotation(container)
-  const rotating = [...container.querySelectorAll("button")].find((button) => button.textContent === ROTATING_LABEL)
-  expect(rotating?.disabled).toBe(true)
-  expect([...container.querySelectorAll("button")].every((button) => button.disabled)).toBe(true)
+  await mount(store)
+  await confirmRotation()
+  const dialog = document.querySelector('[data-testid="connect-details"]')!
+  for (const label of [ROTATING_LABEL, "Disable", "Forget"]) expect(button(label, dialog)?.disabled).toBe(true)
   await act(async () => release())
   expect(store.getState().connectBusy).toBeNull()
-  expect([...container.querySelectorAll("button")].some((button) => button.textContent === ROTATE_LABEL)).toBe(true)
+  expect(button(ROTATE_LABEL, dialog)?.disabled).toBe(false)
 })
 
 test("a refused rotation shows the server's reason and keeps the address", async () => {
   const { store, fake } = server(ONLINE)
   fake.rotationRefusal = ROTATION_OFF
   const container = await mount(store)
-  await confirmRotation(container)
+  await confirmRotation()
   expect(container.querySelector('[role="alert"]')?.textContent).toBe(ROTATION_OFF)
   expect(store.getState().connectStatus?.host).toBe(HOST)
   expect(store.getState().connectBusy).toBeNull()
@@ -552,6 +567,77 @@ test.each<[string, ConnectStatus]>([
   ["suspended", { ...ONLINE, suspended: SUSPENSION }],
 ])("connect %s offers no rotation", async (_, status) => {
   const { store } = server(status)
+  await mount(store)
+  if (!status.suspended) await details()
+  expect(button(ROTATE_LABEL)).toBeUndefined()
+})
+
+test.each<[string, Partial<ConnectStatus>, string | null]>([
+  ["online", {}, null],
+  ["waiting for its certificate", { certificate_valid_until: null }, WAITING_FOR_CERTIFICATE],
+  ["reconnecting its tunnel", { state: "connecting" }, WAITING_FOR_TUNNEL],
+  ["with a foreign certificate", { transparency: { checked_at: null, error: null, overflow: null, foreign: [FOREIGN], omitted: 0 } }, FOREIGN_HOLD],
+])("an address %s opens in a new tab only once browsers can open it", async (_, fields, hold) => {
+  const { store } = server({ ...ONLINE, certificate_valid_until: Date.now() + CAP_DURATION, ...fields })
   const container = await mount(store)
-  expect([...container.querySelectorAll("button")].some((button) => button.textContent === ROTATE_LABEL)).toBe(false)
+  const address = container.querySelector('[data-testid="connect-url"]')!
+  expect(address.textContent).toBe(`https://${HOST}`)
+  const link = address.closest("a")
+  if (hold === null) {
+    expect(link?.getAttribute("href")).toBe(`https://${HOST}`)
+    expect(link?.getAttribute("target")).toBe("_blank")
+    expect(link?.getAttribute("rel")).toBe("noreferrer")
+  } else expect(link).toBeNull()
+  expect(container.querySelector('[data-testid="connect-url-hold"]')?.textContent ?? null).toBe(hold)
+  expect(container.querySelector('[data-testid="copy-connect-url"]') === null).toBe(hold === FOREIGN_HOLD)
+})
+
+test("the copy button copies the address and nothing else", async () => {
+  const copied: string[] = []
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void copied.push(text) } })
+  try {
+    const { store } = server(ONLINE)
+    const container = await mount(store)
+    await act(async () => (container.querySelector('[data-testid="copy-connect-url"]') as HTMLElement).click())
+    expect(copied).toEqual([`https://${HOST}`])
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard)
+    else delete (navigator as { clipboard?: Clipboard }).clipboard
+  }
+})
+
+test("the status is read more often while connect comes up", async () => {
+  const intervals: number[] = []
+  const setInterval = window.setInterval
+  window.setInterval = ((_: TimerHandler, timeout?: number) => intervals.push(timeout ?? 0)) as typeof window.setInterval
+  try {
+    const { store, fake } = server({ ...OFF, state: "registering" })
+    await mount(store)
+    expect(intervals.at(-1)).toBe(STARTING_REFRESH_MS)
+    fake.status = { ...ONLINE, certificate_valid_until: Date.now() + CAP_DURATION }
+    await act(async () => store.getState().refreshConnect())
+    expect(intervals.at(-1)).toBe(REFRESH_MS)
+  } finally {
+    window.setInterval = setInterval
+  }
+})
+
+test("each step shows its state, in the card while connect comes up and in the details", async () => {
+  const { store } = server({ ...ONLINE, certificate_valid_until: null })
+  const container = await mount(store)
+  const states = (parent: ParentNode) => [...parent.querySelectorAll("[data-step]")].map((step) => `${step.getAttribute("data-step")}:${step.getAttribute("data-state")}`)
+  const expected = ["register:done", "tunnel:done", "address:done", "certificate:active", "online:pending"]
+  expect(states(container.querySelector('[data-testid="connect-progress"]')!)).toEqual(expected)
+  expect(container.querySelector('[data-testid="connect-current-step"]')?.textContent).toBe(STEP_LABELS.certificate)
+  const steps = (await details()).querySelector('[data-testid="connect-steps"]')!
+  expect(states(steps)).toEqual(expected)
+  expect(steps.textContent).toContain(`${STEP_LABELS.certificate}: ${STEP_STATES.active}`)
+})
+
+test("an online card shows no steps", async () => {
+  const { store } = server({ ...ONLINE, certificate_valid_until: Date.now() + CAP_DURATION })
+  const container = await mount(store)
+  expect(container.querySelector('[data-testid="connect-status"]')?.textContent).toBe("Online")
+  expect(container.querySelector('[data-testid="connect-progress"]')).toBeNull()
 })

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { LoaderCircleIcon, RadioTowerIcon, SlidersHorizontalIcon } from "lucide-react"
 
 import {
   AlertDialog,
@@ -9,66 +10,36 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
-  AlertDialogTrigger,
 } from "#web/components/ui/alert-dialog"
-import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
-import { APPEAL, CAP_NOTICE, CONTACT_LABEL, FLOODED_LOG, FOREIGN_CERTIFICATE, KNOWN_NETWORKS, LABEL_PENDING, LAST_CHECK, LOG_ENTRY_LABEL, MAYBE_ROTATED_AWAY, MORE_FOREIGN, ROTATE_CONNECT, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_LABEL, TRUST_MODEL_URL, locationChoiceSchema, transportLine, type ConnectStatus, type LocationChoice } from "@/connect/api"
-import { connectLabel } from "@/connect/progress"
+import { CONNECT_SUMMARY, ConnectDetails } from "#web/connect/connect-details"
+import { ConnectAddress, FOREIGN_HOLD, ForgetConnect, Notice, PhaseBadge, TransparencyWarnings, WAITING_FOR_CERTIFICATE, WAITING_FOR_TUNNEL } from "#web/connect/connect-parts"
+import { ConnectStepsInline } from "#web/connect/connect-steps"
+import { APPEAL, CONTACT_LABEL, LABEL_PENDING, MAYBE_ROTATED_AWAY, ROTATED_AWAY, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, type ConnectStatus, type LocationChoice } from "@/connect/api"
+import { connectProgress, connectRefreshMs, type ConnectPhase, type ConnectProgress } from "@/connect/progress"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useApp } from "@/store"
 
-const REFRESH_MS = 5_000
 export const CONNECT_UNAVAILABLE = "caudra connect is experimental and off on this server. Set connect = true under [experimental] in the global caudra.toml, then restart caudra serve."
-export const FORGET_CONNECT = "This disconnects the device and queues revocation of its public address. If the relay is unreachable, caudra serve retries later, even while connect is off."
 export const MOVE_CONNECT = "Moving gives this device a new address. Nodes that still reach this server over LAN or a tailnet learn the new address automatically. A node that reaches it only through connect needs a new invitation. Existing bookmarks and QR codes stop working."
+export const DETAILS_LABEL = "Details"
+export const OFF_HOLD = "This address works again once connect is on."
+const ERROR_LABEL = "Error"
 
 function needsMove(status: ConnectStatus, location?: LocationChoice): boolean {
   if (location === undefined) return status.move_required
   return Boolean((status.host || status.device_id) && (!status.device_location || (location !== "auto" && location !== status.device_location)))
 }
 
-const HTTPS = "https://"
-
-function moment(milliseconds: number): string {
-  return new Date(milliseconds).toLocaleString()
+/** Why a browser cannot open the address yet, or null when it can. */
+function addressHold(status: ConnectStatus, progress: ConnectProgress, now: number): string | null {
+  if (status.transparency.foreign.length > 0) return FOREIGN_HOLD
+  if (progress.browsable) return null
+  if (progress.phase === "off") return OFF_HOLD
+  return status.certificate_valid_until !== null && status.certificate_valid_until > now ? WAITING_FOR_TUNNEL : WAITING_FOR_CERTIFICATE
 }
 
-/** Whether the log looks flooded, each foreign certificate the Certificate
- * Transparency watch found, then when its last full check succeeded, or that
- * the state is unknown. */
-function Transparency({ transparency }: { transparency: ConnectStatus["transparency"] }) {
-  const { checked_at: checkedAt, error, overflow, foreign, omitted } = transparency
-  return (
-    <>
-      {overflow !== null && (
-        <div role="alert" className="flex flex-col gap-1 text-xs text-destructive" data-testid="connect-flooded-log">
-          <p>{FLOODED_LOG} It lists {overflow} certificates, so each check reads only the newest.</p>
-          <p><a className="underline" href={TRUST_MODEL_URL} target="_blank" rel="noreferrer">{TRUST_MODEL_LABEL}</a></p>
-        </div>
-      )}
-      {foreign.map((certificate) => (
-        <div key={`${certificate.issuer}/${certificate.serial}`} role="alert" className="flex flex-col gap-1 text-xs text-destructive" data-testid="connect-foreign-certificate">
-          <p>{FOREIGN_CERTIFICATE}</p>
-          <p className="break-all">Serial {certificate.serial}, issued by {certificate.issuer}, valid from {moment(certificate.not_before)} until {moment(certificate.not_after)}.</p>
-          <p className="flex gap-3">
-            {certificate.link.startsWith(HTTPS) && <a className="underline" href={certificate.link} target="_blank" rel="noreferrer">{LOG_ENTRY_LABEL}</a>}
-            <a className="underline" href={TRUST_MODEL_URL} target="_blank" rel="noreferrer">{TRUST_MODEL_LABEL}</a>
-          </p>
-        </div>
-      ))}
-      {omitted > 0 && <p role="alert" className="text-xs text-destructive" data-testid="connect-omitted-foreign">{omitted} {MORE_FOREIGN}</p>}
-      {error !== null && (
-        <p className="text-xs text-muted-foreground" data-testid="connect-transparency">
-          {TRANSPARENCY_UNKNOWN} {error}.{checkedAt !== null && <> {LAST_CHECK} {moment(checkedAt)}.</>}
-        </p>
-      )}
-      {error === null && checkedAt !== null && <p className="text-xs text-muted-foreground" data-testid="connect-transparency">{TRANSPARENCY_CHECKED} {moment(checkedAt)}.</p>}
-    </>
-  )
-}
-
+/** Connect's card in Devices: its phase, address, setup progress, and anything that needs attention. Details opens the rest. */
 export function ConnectSection() {
   const status = useApp((state) => state.connectStatus)
   const error = useApp((state) => state.connectError)
@@ -78,59 +49,101 @@ export function ConnectSection() {
   const pageHost = useApp((state) => state.connectPageHost)
   const movedAway = useApp((state) => state.connectMovedAway)
   const [pending, setPending] = useState<{ location?: LocationChoice; deviceId: string | null } | null>(null)
+  const [details, setDetails] = useState(false)
+  const now = Date.now()
+  const progress = connectProgress(status, busy, now)
+  const every = connectRefreshMs(status, progress.phase)
+  const failed = error !== null && progress.phase !== "suspended"
+  const phase: ConnectPhase = failed ? "error" : progress.phase
+  const label = failed ? ERROR_LABEL : progress.label
   const enable = async (location?: LocationChoice, deviceId?: string | null) => {
     const changed = await change("enable", location, deviceId)
     if (changed) setPending({ location, deviceId: changed.device_id })
   }
+  const turnOn = () => {
+    if (status?.move_required) setPending({ deviceId: status.device_id })
+    else void enable()
+  }
+  const chooseLocation = (location: LocationChoice) => {
+    if (status && needsMove(status, location)) setPending({ location, deviceId: status.device_id })
+    else void enable(location)
+  }
   useEffect(() => {
     void refresh()
-    const timer = window.setInterval(() => void refresh(), REFRESH_MS)
-    return () => window.clearInterval(timer)
   }, [refresh])
+  useEffect(() => {
+    const timer = window.setInterval(() => void refresh(), every)
+    return () => window.clearInterval(timer)
+  }, [refresh, every])
   const available = status && status.state !== "unavailable"
   const active = available && status.state !== "off"
   const here = status?.host === pageHost
-  const transport = status && transportLine(status)
+  const hold = status && addressHold(status, progress, now)
+  const coming = progress.phase === "starting" || progress.phase === "error"
   return (
-    <section className="flex flex-col gap-2 border-b pb-4" aria-label={CONNECT_INTERFACE} data-testid="connect-section">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="text-sm font-medium">{CONNECT_INTERFACE}</h3>
-        <Badge variant="secondary" role="status" data-testid="connect-status">
-          {status?.suspended ? SUSPENDED_LABEL : busy === "enable" ? "Connecting" : error ? "Error" : status ? connectLabel(status, Date.now()) : "Loading…"}
-        </Badge>
+    <section className="flex flex-col gap-3 rounded-xl border bg-card p-3 text-card-foreground shadow-xs" aria-label={CONNECT_INTERFACE} data-testid="connect-section">
+      <div className="flex flex-col gap-1">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <RadioTowerIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+          <h3 className="flex-1 text-sm font-medium whitespace-nowrap">{CONNECT_INTERFACE}</h3>
+          <PhaseBadge phase={phase} label={label} role="status" data-testid="connect-status" />
+        </div>
+        <p className="text-xs text-muted-foreground">{CONNECT_SUMMARY}</p>
       </div>
       {status?.state === "unavailable" && <p className="text-xs text-muted-foreground">{CONNECT_UNAVAILABLE}</p>}
-      {status?.host && !status.suspended && <p className="break-all font-mono text-xs" data-testid="connect-url">https://{status.host}</p>}
-      {active && status.label_pending && !status.suspended && <p className="text-xs text-muted-foreground" data-testid="connect-label-pending">{LABEL_PENDING}</p>}
-      {active && status.rotation_pending && !status.suspended && <p className="text-xs text-muted-foreground" data-testid="connect-rotation-pending">{ROTATION_PENDING_LABEL} {status.rotation_pending}</p>}
-      {active && status.rotation_pending && !status.suspended && here && <p role="alert" className="text-xs text-destructive" data-testid="connect-rotation-here">{ROTATION_PENDING_HERE}</p>}
-      {movedAway && <p role="alert" className="text-xs text-destructive" data-testid="connect-rotated-away">{movedAway === "moved" ? ROTATED_AWAY : MAYBE_ROTATED_AWAY}</p>}
-      {status?.rotation_refused && <p role="alert" className="text-xs text-destructive" data-testid="connect-rotation-refused">{status.rotation_refused}</p>}
-      {status?.suspended && <p role="alert" className="text-xs text-destructive" data-testid="connect-suspension">
-        {SUSPENDED_LABEL} ({status.suspended.reason_label}). {status.suspended.message && <>{status.suspended.message} </>}{status.suspended.contact && <>{CONTACT_LABEL} {status.suspended.contact} {APPEAL}. </>}{SUSPENDED_CONNECT}
-      </p>}
-      {status?.client_networks_capped_until != null && status.client_networks_capped_until > Date.now() && (
-        <p className="text-xs text-muted-foreground" data-testid="connect-cap">
-          {CAP_NOTICE} {new Date(status.client_networks_capped_until).toLocaleString()}. {KNOWN_NETWORKS}
-        </p>
+      {status?.host && !status.suspended && <ConnectAddress host={status.host} browsable={progress.browsable} here={here} hold={hold ?? null} />}
+      {coming && <ConnectStepsInline steps={progress.steps} />}
+      {movedAway && <Notice tone="danger" role="alert" data-testid="connect-rotated-away">{movedAway === "moved" ? ROTATED_AWAY : MAYBE_ROTATED_AWAY}</Notice>}
+      {status?.rotation_refused && <Notice tone="danger" role="alert" data-testid="connect-rotation-refused">{status.rotation_refused}</Notice>}
+      {status?.suspended && (
+        <Notice tone="danger" role="alert" data-testid="connect-suspension">
+          {SUSPENDED_LABEL} ({status.suspended.reason_label}). {status.suspended.message && <>{status.suspended.message} </>}{status.suspended.contact && <>{CONTACT_LABEL} {status.suspended.contact} {APPEAL}. </>}{SUSPENDED_CONNECT}
+        </Notice>
       )}
-      {transport && <p className="text-xs text-muted-foreground" data-testid="connect-transport">{transport}</p>}
-      {available && status.hosted && (
+      {error && <Notice tone="danger" role="alert">{error}</Notice>}
+      {available && status.tunnel_error && <Notice tone="danger" role="alert">Tunnel: {status.tunnel_error}</Notice>}
+      {available && status.certificate_error && <Notice tone="danger" role="alert">Certificate: {status.certificate_error}</Notice>}
+      {status && <TransparencyWarnings transparency={status.transparency} />}
+      {active && !status.suspended && status.label_pending && <Notice tone="info" data-testid="connect-label-pending">{LABEL_PENDING}</Notice>}
+      {active && !status.suspended && status.rotation_pending && (
         <>
-          <Select value={status.move_required ? "" : status.location_auto ? "auto" : status.location?.id ?? "auto"} disabled={busy !== null || status.suspended !== null} onValueChange={(value) => {
-            const location = locationChoiceSchema.parse(value)
-            if (needsMove(status, location)) setPending({ location, deviceId: status.device_id })
-            else void enable(location)
-          }}>
-            <SelectTrigger aria-label="Location" size="sm"><SelectValue placeholder="Choose a location" /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="auto">Closest (automatic)</SelectItem>
-              <SelectItem value="eu">Europe</SelectItem>
-              <SelectItem value="us">United States</SelectItem>
-            </SelectContent>
-          </Select>
-          {status.location && <p className="text-xs text-muted-foreground" data-testid="connect-location">{status.location.name}{status.location_auto ? " · chosen automatically" : ""}</p>}
+          <Notice tone="warning" data-testid="connect-rotation-pending">{ROTATION_PENDING_LABEL} {status.rotation_pending}</Notice>
+          {here && <Notice tone="danger" role="alert" data-testid="connect-rotation-here">{ROTATION_PENDING_HERE}</Notice>}
         </>
+      )}
+      {available && (
+        <div className="flex flex-wrap items-center gap-2">
+          {status.suspended ? (
+            <ForgetConnect disabled={busy !== null} onForget={() => void change("forget")} />
+          ) : (
+            <>
+              {!active && (
+                <Button size="sm" disabled={busy !== null} onClick={turnOn}>
+                  {busy === "enable" && <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" />}
+                  Enable
+                </Button>
+              )}
+              <Button size="sm" variant="outline" onClick={() => setDetails(true)} data-testid="connect-open-details">
+                <SlidersHorizontalIcon aria-hidden />
+                {DETAILS_LABEL}
+              </Button>
+            </>
+          )}
+        </div>
+      )}
+      {available && (
+        <ConnectDetails
+          open={details && !status.suspended}
+          onOpenChange={setDetails}
+          status={status}
+          progress={progress}
+          phase={phase}
+          label={label}
+          hold={hold ?? null}
+          now={now}
+          onEnable={turnOn}
+          onLocation={chooseLocation}
+        />
       )}
       <AlertDialog open={pending !== null} onOpenChange={(open) => { if (!open) setPending(null) }}>
         <AlertDialogContent>
@@ -147,57 +160,6 @@ export function ConnectSection() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
-      {available && status.tunnel_error && <p role="alert" className="text-xs text-destructive">Tunnel: {status.tunnel_error}</p>}
-      {available && status.certificate_error && <p role="alert" className="text-xs text-destructive">Certificate: {status.certificate_error}</p>}
-      {status && <Transparency transparency={status.transparency} />}
-      {available && (
-        <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" disabled={busy !== null || status.suspended !== null} onClick={() => {
-            if (active) void change("disable")
-            else if (status.move_required) setPending({ deviceId: status.device_id })
-            else void enable()
-          }}>
-            {active ? "Disable" : "Enable"}
-          </Button>
-          {active && status.host && !status.suspended && (
-            <AlertDialog>
-              <AlertDialogTrigger asChild>
-                <Button size="sm" variant="outline" disabled={busy !== null}>{busy === "rotate" ? ROTATING_LABEL : ROTATE_LABEL}</Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>Rotate the caudra connect address?</AlertDialogTitle>
-                  <AlertDialogDescription>Current address: https://{status.host}. {ROTATE_CONNECT}{here && <> {ROTATE_HERE}</>}</AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>Cancel</AlertDialogCancel>
-                  <AlertDialogAction onClick={() => void change("rotate")} data-testid="confirm-rotate-connect">Rotate</AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
-          )}
-          {(status.host || status.suspended || status.tunnel_error || status.certificate_error) && (
-            <AlertDialog>
-              <AlertDialogTrigger asChild>
-                <Button size="sm" variant="outline" disabled={busy !== null}>Forget</Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>Forget caudra connect?</AlertDialogTitle>
-                  <AlertDialogDescription>{FORGET_CONNECT}</AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>Cancel</AlertDialogCancel>
-                  <AlertDialogAction variant="destructive" onClick={() => void change("forget")} data-testid="confirm-forget-connect">
-                    Forget
-                  </AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
-          )}
-        </div>
-      )}
     </section>
   )
 }
