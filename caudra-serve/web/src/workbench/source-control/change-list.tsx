@@ -6,7 +6,8 @@ import { FileIcon, FolderGit2Icon, MinusIcon, PlusIcon, Undo2Icon } from "lucide
 import type { WorktreeRef } from "@/center/model"
 import { FileTypeIcon } from "#web/components/file-icon"
 import { Badge } from "#web/components/ui/badge"
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "#web/components/ui/context-menu"
+import { ContextMenuContent, ContextMenuItem, ContextMenuSeparator } from "#web/components/ui/context-menu"
+import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
 import { OPEN_IN_MERGE_EDITOR, useOpenInTab } from "../open"
 import type { GitStatus } from "@/workbench/schema"
 import { copy } from "#web/lib/clipboard"
@@ -187,45 +188,43 @@ function ChangeItem({ line, tree, index, style, tabbable, busy, onKeyDown, onFoc
   const missing = file && row.status === "D"
   const changeable = linePaths(line).length > 0
   const focus = { "data-row": index, tabIndex: tabbable ? 0 : -1, onKeyDown, onFocus }
-  return <ContextMenu>
-    <ContextMenuTrigger asChild>
-      <div className={cn(ROW, LINE)} style={style}>
-        <Indent depth={row.depth} start={TREE_START} />
-        {row.kind === "folder"
-          ? <button {...focus} aria-expanded={row.open} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" title={row.path} onClick={toggle}>
-            <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>
-          </button>
-          : nested
-          ? <button {...focus} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" aria-label={`${NESTED_REPOSITORY} ${row.path}`} title={`${row.path} • ${NESTED_REPOSITORY}`} onClick={() => open()} onDoubleClick={() => open(true)}>
-            {tree && <ChevronSpace />}
-            <FolderGit2Icon className="size-4 shrink-0 text-muted-foreground" />
-            <span className="truncate">{row.name}</span>
-          </button>
-          : <button {...focus} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" aria-label={`Git status ${row.status} ${row.path}`} title={`${changeTitle(row)} • ${STATUS_NAMES[row.status]}`} onClick={() => open()} onDoubleClick={() => open(true)}>
-            {tree && <ChevronSpace />}
-            <FileTypeIcon path={row.path} />
-            <FileName row={row} />
-          </button>}
-        <span className={ON_HOVER}>
-          {file && <Action label={`Open File ${row.path}`} tabIndex={-1} disabled={missing} onClick={openFile}><FileIcon /></Action>}
-          {discardable && changeable && <Action label={`Discard ${row.path}`} tabIndex={-1} disabled={busy} onClick={discard}><Undo2Icon /></Action>}
-          {changeable && <Action label={`${staged ? "Unstage" : "Stage"} ${row.path}`} tabIndex={-1} disabled={busy} onClick={stage}>{staged ? <MinusIcon /> : <PlusIcon />}</Action>}
-        </span>
-        {row.kind === "file" && <StatusLetter status={row.status} />}
-      </div>
-    </ContextMenuTrigger>
-    <ContextMenuContent className="w-48">
-      {file && conflicted && <ContextMenuItem onSelect={openMerge}>{OPEN_IN_MERGE_EDITOR}</ContextMenuItem>}
-      {file && <ContextMenuItem onSelect={openChanges}>Open Changes</ContextMenuItem>}
-      {file && <ContextMenuItem disabled={missing} onSelect={openFile}>Open File</ContextMenuItem>}
-      {nested && <ContextMenuItem onSelect={openFile}>Reveal in Files</ContextMenuItem>}
-      {file && <ContextMenuSeparator />}
-      {changeable && <ContextMenuItem disabled={busy} onSelect={stage}>{staged ? "Unstage" : conflicted ? "Stage (Mark Resolved)" : "Stage"}</ContextMenuItem>}
-      {changeable && discardable && <ContextMenuItem disabled={busy} variant="destructive" onSelect={discard}>Discard Changes…</ContextMenuItem>}
-      {(changeable || nested) && <ContextMenuSeparator />}
-      <ContextMenuItem onSelect={() => copy(row.path, "Path")}>Copy Path</ContextMenuItem>
-    </ContextMenuContent>
-  </ContextMenu>
+  const menu = <ContextMenuContent className="w-48">
+    {file && conflicted && <ContextMenuItem onSelect={openMerge}>{OPEN_IN_MERGE_EDITOR}</ContextMenuItem>}
+    {file && <ContextMenuItem onSelect={openChanges}>Open Changes</ContextMenuItem>}
+    {file && <ContextMenuItem disabled={missing} onSelect={openFile}>Open File</ContextMenuItem>}
+    {nested && <ContextMenuItem onSelect={openFile}>Reveal in Files</ContextMenuItem>}
+    {file && <ContextMenuSeparator />}
+    {changeable && <ContextMenuItem disabled={busy} onSelect={stage}>{staged ? "Unstage" : conflicted ? "Stage (Mark Resolved)" : "Stage"}</ContextMenuItem>}
+    {changeable && discardable && <ContextMenuItem disabled={busy} variant="destructive" onSelect={discard}>Discard Changes…</ContextMenuItem>}
+    {(changeable || nested) && <ContextMenuSeparator />}
+    <ContextMenuItem onSelect={() => copy(row.path, "Path")}>Copy Path</ContextMenuItem>
+  </ContextMenuContent>
+  return <LazyContextMenu content={menu}>
+    <div className={cn(ROW, LINE)} style={style}>
+      <Indent depth={row.depth} start={TREE_START} />
+      {row.kind === "folder"
+        ? <button {...focus} aria-expanded={row.open} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" title={row.path} onClick={toggle}>
+          <Chevron open={row.open} /><FileTypeIcon path={row.path} folder open={row.open} /><span className="truncate">{row.name}</span>
+        </button>
+        : nested
+        ? <button {...focus} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" aria-label={`${NESTED_REPOSITORY} ${row.path}`} title={`${row.path} • ${NESTED_REPOSITORY}`} onClick={() => open()} onDoubleClick={() => open(true)}>
+          {tree && <ChevronSpace />}
+          <FolderGit2Icon className="size-4 shrink-0 text-muted-foreground" />
+          <span className="truncate">{row.name}</span>
+        </button>
+        : <button {...focus} className="flex h-full min-w-0 flex-1 cursor-default items-center gap-1 text-left text-[13px]" aria-label={`Git status ${row.status} ${row.path}`} title={`${changeTitle(row)} • ${STATUS_NAMES[row.status]}`} onClick={() => open()} onDoubleClick={() => open(true)}>
+          {tree && <ChevronSpace />}
+          <FileTypeIcon path={row.path} />
+          <FileName row={row} />
+        </button>}
+      <span className={ON_HOVER}>
+        {file && <Action label={`Open File ${row.path}`} tabIndex={-1} disabled={missing} onClick={openFile}><FileIcon /></Action>}
+        {discardable && changeable && <Action label={`Discard ${row.path}`} tabIndex={-1} disabled={busy} onClick={discard}><Undo2Icon /></Action>}
+        {changeable && <Action label={`${staged ? "Unstage" : "Stage"} ${row.path}`} tabIndex={-1} disabled={busy} onClick={stage}>{staged ? <MinusIcon /> : <PlusIcon />}</Action>}
+      </span>
+      {row.kind === "file" && <StatusLetter status={row.status} />}
+    </div>
+  </LazyContextMenu>
 }
 
 function repository(line: ChangeItemLine): boolean {

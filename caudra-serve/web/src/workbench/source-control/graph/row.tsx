@@ -1,18 +1,18 @@
-import { useState, type MouseEvent, type ReactNode, type SyntheticEvent } from "react"
+import { useState, type MouseEvent, type ReactElement, type ReactNode, type SyntheticEvent } from "react"
 import { cn } from "cn"
 import { CheckIcon, CloudIcon, CopyIcon, FileIcon, GitBranchIcon, GitCommitHorizontalIcon, TagIcon, UnlinkIcon } from "lucide-react"
 
 import { FileTypeIcon } from "#web/components/file-icon"
 import { Button } from "#web/components/ui/button"
 import {
-  ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuSub, ContextMenuSubContent,
-  ContextMenuSubTrigger, ContextMenuTrigger,
+  ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator, ContextMenuSub, ContextMenuSubContent, ContextMenuSubTrigger,
 } from "#web/components/ui/context-menu"
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent,
   DropdownMenuSubTrigger, DropdownMenuTrigger,
 } from "#web/components/ui/dropdown-menu"
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "#web/components/ui/hover-card"
+import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
 import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { useOpenChangeRequest } from "#web/integrations/change-requests/open"
 import { copy } from "#web/lib/clipboard"
@@ -215,27 +215,26 @@ export function CommitRow({ item: { row, commit, origin }, graph, label, expande
     </span> : <span className="min-w-0 flex-1 truncate text-muted-foreground italic">{summary}</span>}
   </div>
   if (!commit || !actions) return line
-  return <ContextMenu>
-    <HoverCard open={card} openDelay={HOVER_DELAY} closeDelay={0} onOpenChange={open => { if (open) loadDetail(); setCard?.(open) }}>
-      <ContextMenuTrigger asChild><HoverCardTrigger asChild>{line}</HoverCardTrigger></ContextMenuTrigger>
-      <HoverCardContent side="right" align="start" className="w-80 space-y-2 text-xs data-closed:animate-none">
-        <p className="font-medium break-words whitespace-pre-wrap">{commitMessage(commit)}</p>
-        <p className="text-muted-foreground"><span className="text-foreground">{commit.author}</span> &lt;{commit.email}&gt;</p>
-        {origin && <p className="flex items-center gap-1 text-muted-foreground">Made in <OriginChip origin={origin} labelled /></p>}
-        <p className="text-muted-foreground">{relativeTime(commit.committed)} ({new Date(commit.committed * 1000).toLocaleString()})</p>
-        {labels.length > 0 && <div className="flex flex-wrap gap-1">{labels.map(label => <LabelBadge key={refKey(label.ref)} label={label} color={color} defaultBranch={states.defaultBranch} />)}</div>}
-        <SessionLines sessions={working} />
-        {cards}
-        <p className="flex flex-wrap items-center gap-2">
-          <button className="rounded hover:underline" title={VIEW_COMMIT} onClick={() => view?.()}><code>{commit.id.slice(0, SHORT_HASH)}</code></button>
-          <button className={CARD_ACTION} onClick={actions.copyId}><CopyIcon className="size-3" />Copy</button>
-          <button className={CARD_ACTION} onClick={() => view?.()}><GitCommitHorizontalIcon className="size-3" />{VIEW_COMMIT}</button>
-          {detail && <span className="ml-auto text-muted-foreground">{detail.files.length} {detail.files.length === 1 ? "file" : "files"}, <span className="text-(--git-added)">+{sum(detail, "additions")}</span> <span className="text-destructive">−{sum(detail, "deletions")}</span></span>}
-        </p>
-      </HoverCardContent>
-    </HoverCard>
-    <ContextMenuContent className="w-52"><CommitMenuItems id={commit.id} actions={actions} /></ContextMenuContent>
-  </ContextMenu>
+  return <HoverCard open={card} openDelay={HOVER_DELAY} closeDelay={0} onOpenChange={open => { if (open) loadDetail(); setCard?.(open) }}>
+    <LazyContextMenu content={<ContextMenuContent className="w-52"><CommitMenuItems id={commit.id} actions={actions} /></ContextMenuContent>}>
+      <HoverCardTrigger asChild>{line}</HoverCardTrigger>
+    </LazyContextMenu>
+    <HoverCardContent side="right" align="start" className="w-80 space-y-2 text-xs data-closed:animate-none">
+      <p className="font-medium break-words whitespace-pre-wrap">{commitMessage(commit)}</p>
+      <p className="text-muted-foreground"><span className="text-foreground">{commit.author}</span> &lt;{commit.email}&gt;</p>
+      {origin && <p className="flex items-center gap-1 text-muted-foreground">Made in <OriginChip origin={origin} labelled /></p>}
+      <p className="text-muted-foreground">{relativeTime(commit.committed)} ({new Date(commit.committed * 1000).toLocaleString()})</p>
+      {labels.length > 0 && <div className="flex flex-wrap gap-1">{labels.map(label => <LabelBadge key={refKey(label.ref)} label={label} color={color} defaultBranch={states.defaultBranch} />)}</div>}
+      <SessionLines sessions={working} />
+      {cards}
+      <p className="flex flex-wrap items-center gap-2">
+        <button className="rounded hover:underline" title={VIEW_COMMIT} onClick={() => view?.()}><code>{commit.id.slice(0, SHORT_HASH)}</code></button>
+        <button className={CARD_ACTION} onClick={actions.copyId}><CopyIcon className="size-3" />Copy</button>
+        <button className={CARD_ACTION} onClick={() => view?.()}><GitCommitHorizontalIcon className="size-3" />{VIEW_COMMIT}</button>
+        {detail && <span className="ml-auto text-muted-foreground">{detail.files.length} {detail.files.length === 1 ? "file" : "files"}, <span className="text-(--git-added)">+{sum(detail, "additions")}</span> <span className="text-destructive">−{sum(detail, "deletions")}</span></span>}
+      </p>
+    </HoverCardContent>
+  </HoverCard>
 }
 
 /** Where a shallow clone's history ends, with the commands that fetch more of it. */
@@ -307,17 +306,14 @@ export function OpenFileAction({ path, commands }: { path: string; commands: Fil
 }
 
 /** A commit's file, whose change opens on click and whose commands open on right-click. */
-export function CommitFileMenu({ file, commands, children }: { file: { path: string; from?: string; status: Status }; commands: FileCommands; children: ReactNode }) {
-  return <ContextMenu>
-    <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-    <ContextMenuContent className="w-52">
-      <ContextMenuItem onSelect={() => commands.openChanges(file, { keep: true })}>Open Changes</ContextMenuItem>
-      <ContextMenuItem disabled={!commands.present(file.path)} onSelect={() => commands.openFile(file.path)}>Open File</ContextMenuItem>
-      <ContextMenuItem disabled={file.status === "D"} onSelect={() => commands.openAt(file.path)}>Open File at {commands.revision.slice(0, SHORT_HASH)}</ContextMenuItem>
-      <ContextMenuSeparator />
-      <ContextMenuItem onSelect={() => copy(file.path, "Path")}>Copy Path</ContextMenuItem>
-    </ContextMenuContent>
-  </ContextMenu>
+export function CommitFileMenu({ file, commands, children }: { file: { path: string; from?: string; status: Status }; commands: FileCommands; children: ReactElement }) {
+  return <LazyContextMenu content={<ContextMenuContent className="w-52">
+    <ContextMenuItem onSelect={() => commands.openChanges(file, { keep: true })}>Open Changes</ContextMenuItem>
+    <ContextMenuItem disabled={!commands.present(file.path)} onSelect={() => commands.openFile(file.path)}>Open File</ContextMenuItem>
+    <ContextMenuItem disabled={file.status === "D"} onSelect={() => commands.openAt(file.path)}>Open File at {commands.revision.slice(0, SHORT_HASH)}</ContextMenuItem>
+    <ContextMenuSeparator />
+    <ContextMenuItem onSelect={() => copy(file.path, "Path")}>Copy Path</ContextMenuItem>
+  </ContextMenuContent>}>{children}</LazyContextMenu>
 }
 
 /** A file of an expanded commit, indented past the commit's lanes, which run beside it. */

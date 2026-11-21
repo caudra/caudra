@@ -4,6 +4,7 @@ import { cn } from "cn"
 import { GitGraphIcon } from "lucide-react"
 
 import { ContextMenu, ContextMenuCheckboxItem, ContextMenuContent, ContextMenuTrigger } from "#web/components/ui/context-menu"
+import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
 import { SHORT_HASH } from "@/workbench/model"
 import { onMiddleClick, openIntent, type OpenIntent } from "../../open"
 import type { CommitActions } from "../graph/actions"
@@ -176,8 +177,5 @@ function CommitTableRow({ index, item, graph, top, template, visible, focused, c
     {visible.map(cell)}
   </div>
   if (!commit) return line
-  return <ContextMenu>
-    <ContextMenuTrigger asChild>{line}</ContextMenuTrigger>
-    <ContextMenuContent className="w-52"><CommitMenuItems id={commit.id} actions={actions(commit)} /></ContextMenuContent>
-  </ContextMenu>
+  return <LazyContextMenu content={<ContextMenuContent className="w-52"><CommitMenuItems id={commit.id} actions={actions(commit)} /></ContextMenuContent>}>{line}</LazyContextMenu>
 }
