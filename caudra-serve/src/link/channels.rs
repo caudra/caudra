@@ -22,7 +22,9 @@ use caudra_link::{
     Channel, ChannelKind, CloseCode, HubAddress, HubPins, Link, LinkError, OpenHeader,
     PIPE_CAPACITY, PublicIdentity, Responder,
 };
+use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
+use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future;
 use futures_lite::io::{AsyncWriteExt, BufReader, copy, split};
@@ -50,7 +52,7 @@ use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
 use crate::auth::Principal;
 use crate::events::{Activity, StatusFeed, saved_open};
 use crate::lifetime::Lifetime;
-use crate::node::{AcpClient, Caller, Node, SessionsClock};
+use crate::node::{AcpClient, Caller, Node, SessionNames, SessionsClock};
 use crate::projects::Projects;
 use crate::websocket;
 use tokio::task::JoinSet;
@@ -69,7 +71,7 @@ const NATIVE_ADDRESS_SEPARATOR: char = '/';
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NodeSession {
     pub id: SessionId,
-    pub title: String,
+    pub name: SessionName,
     pub project: String,
     /// `None` where its holder does not say what it does.
     pub activity: Option<Activity>,
@@ -81,21 +83,39 @@ pub(crate) trait SessionSource: Send + Sync {
     fn sessions(&self) -> Vec<NodeSession>;
 }
 
-/// The sessions an ACP host runs, each doing what its status feed told.
+/// The sessions an ACP host runs, each named as the node's store names it
+/// and doing what its status feed told.
 pub(crate) struct HostedSessions {
-    pub host: Arc<dyn AcpConnector>,
-    pub feed: StatusFeed,
+    host: Arc<dyn AcpConnector>,
+    feed: StatusFeed,
+    state_dir: StateDir,
+    names: Mutex<SessionNames>,
+}
+
+impl HostedSessions {
+    pub(crate) fn new(host: Arc<dyn AcpConnector>, feed: StatusFeed, state_dir: StateDir) -> Self {
+        Self {
+            host,
+            feed,
+            state_dir,
+            names: Mutex::default(),
+        }
+    }
 }
 
 impl SessionSource for HostedSessions {
     fn sessions(&self) -> Vec<NodeSession> {
-        self.host
-            .open_sessions()
-            .unwrap_or_default()
-            .into_iter()
+        let open = self.host.open_sessions().unwrap_or_default();
+        let ids: Vec<SessionId> = open.iter().map(|open| open.id).collect();
+        let mut names = self
+            .names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .of(&self.state_dir, &ids);
+        open.into_iter()
             .map(|open| NodeSession {
                 id: open.id,
-                title: String::new(),
+                name: names.remove(&open.id).unwrap_or_default(),
                 project: open
                     .cwd
                     .map(|cwd| cwd.display().to_string())
@@ -582,7 +602,7 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
         let listed = |sessions: &BTreeMap<SessionId, NodeSession>| {
             sessions
                 .values()
-                .map(|session| (session.id, session.title.clone(), session.project.clone()))
+                .map(|session| (session.id, session.name.clone(), session.project.clone()))
                 .collect::<Vec<_>>()
         };
         let tenures = served.moves.tenures.hold(current.keys().copied());
@@ -694,9 +714,15 @@ fn inventory(
     let mut parts = Vec::new();
     let mut current: Vec<InventorySession> = Vec::new();
     for session in sessions.values() {
+        let (title, prompt) = match &session.name {
+            SessionName::Title(title) => (title.clone(), None),
+            SessionName::Prompt(prompt) => (String::new(), Some(prompt.clone())),
+            SessionName::Untitled => (String::new(), None),
+        };
         let entry = InventorySession {
             session: session.id.to_string(),
-            title: session.title.clone(),
+            title,
+            prompt,
             project: session.project.clone(),
             holder: holder.clone(),
             private: false,
@@ -848,13 +874,13 @@ pub(crate) fn state_name(state: PaneState) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::io;
     use std::sync::Arc;
 
     use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
     use caudra_agent::peers::{MAX_LABEL_BYTES, MAX_LISTED_SHELLS};
-    use caudra_link::control::{Counter, MAX_CONTROL_MESSAGE, ProcessKind};
+    use caudra_link::control::{Counter, Holder, MAX_CONTROL_MESSAGE, Message, ProcessKind};
     use caudra_link::identity::random_id;
     use caudra_link::todos::{MAX_LIVE_TODOS, MAX_TODO_CHARS, TodoState, TodoSummary};
     use caudra_link::transport::{WebSocketTransport, memory_pair};
@@ -863,7 +889,7 @@ mod tests {
         Link, LinkError, LinkOptions, NodeIdentity, OpenHeader, Session,
     };
     use caudra_storage::id::SessionId;
-    use caudra_storage::sessions::PermissionMode;
+    use caudra_storage::sessions::{PermissionMode, SessionName};
     use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
     use futures_util::{FutureExt, future::BoxFuture};
     use rcgen::generate_simple_self_signed;
@@ -878,7 +904,7 @@ mod tests {
     use tokio_tungstenite::accept_async_with_config;
     use url::Url;
 
-    use super::{Moves, NodeSession, admit_native, hear, status};
+    use super::{Moves, NodeSession, admit_native, hear, inventory, status};
     use crate::events::{Activity, MAX_LISTED_SUBAGENTS};
     use crate::link::headless::NodePolicy;
     use crate::link::policy::LiveNodePolicy;
@@ -899,6 +925,44 @@ mod tests {
     const CERTIFICATE_NAME: &str = "untrusted.example";
     /// Four bytes in UTF-8, which JSON writes as they are.
     const WIDEST_CHARACTER: &str = "😀";
+    const TITLE: &str = "Fix the flaky test";
+    const PROMPT: &str = "why does the test fail";
+
+    #[test_case(SessionName::Title(TITLE.into()), TITLE, None ; "a_title")]
+    #[test_case(SessionName::Prompt(PROMPT.into()), "", Some(PROMPT) ; "a_prompt")]
+    #[test_case(SessionName::Untitled, "", None ; "untitled")]
+    fn an_inventory_never_tells_a_prompt_as_a_title(
+        name: SessionName,
+        title: &str,
+        prompt: Option<&str>,
+    ) {
+        let session = NodeSession {
+            id: SessionId::generate(),
+            name,
+            project: String::new(),
+            activity: None,
+        };
+        let holder = Holder {
+            instance: random_id().unwrap(),
+            kind: ProcessKind::Tui,
+        };
+
+        let parts = inventory(
+            &BTreeMap::from([(session.id, session)]),
+            &HashMap::new(),
+            &holder,
+            Counter(1),
+        );
+
+        let [Message::Inventory { sessions, .. }] = parts.as_slice() else {
+            panic!("{parts:?}");
+        };
+        let told: Vec<_> = sessions
+            .iter()
+            .map(|told| (told.title.as_str(), told.prompt.as_deref()))
+            .collect();
+        assert_eq!(told, [(title, prompt)]);
+    }
 
     /// The largest status this server sends fits a control message: as many
     /// subagents, shells and todo items as it lists, under names, ids and
@@ -1145,7 +1209,7 @@ mod tests {
         fn sessions(&self) -> Vec<NodeSession> {
             vec![NodeSession {
                 id: self.shown,
-                title: String::new(),
+                name: SessionName::Untitled,
                 project: self.root.path().display().to_string(),
                 activity: None,
             }]

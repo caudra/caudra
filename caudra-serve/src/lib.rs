@@ -754,10 +754,7 @@ impl Server {
             diffs: Arc::default(),
         }));
         if let Ok(links) = &links {
-            let sessions = HostedSessions {
-                host: Arc::clone(&acp),
-                feed: status,
-            };
+            let sessions = HostedSessions::new(Arc::clone(&acp), status, state_dir.clone());
             links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
             links.wake_agents(Arc::clone(&own_node), runtime.handle().clone());
         }

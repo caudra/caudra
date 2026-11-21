@@ -13,7 +13,8 @@ use zstd::stream::read::Decoder;
 use crate::history_search::strip_reminders;
 use crate::id::SessionId;
 use crate::sessions::{
-    DEFAULT_TITLE, SessionDatabase, SessionError, decompress_payload, deserialize_json,
+    DEFAULT_TITLE, SessionDatabase, SessionError, decompress_payload, derived_title,
+    deserialize_json, split_fork_title,
 };
 
 /// The longest prompt preview, in characters.
@@ -39,6 +40,8 @@ const FIRST_ITEMS: &str =
     "SELECT payload FROM main_history_items WHERE session_id = ?1 ORDER BY ordinal ASC";
 const LAST_ITEMS: &str =
     "SELECT payload FROM main_history_items WHERE session_id = ?1 ORDER BY ordinal DESC";
+#[cfg(debug_assertions)]
+const SPOIL_HISTORY: &str = "UPDATE main_history_items SET payload = X'00' WHERE session_id = ?1";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SessionPreview {
@@ -94,18 +97,17 @@ impl SessionDatabase {
 
     /// What to call a session where a person must tell it apart: its title,
     /// else the first line of its first typed prompt, as the session lists
-    /// name it. `Untitled` for a session with neither, the placeholder title
-    /// counting as none.
+    /// name it. A title derived from that prompt is prompt text, so it names
+    /// the session as the prompt does. `Untitled` for a session with
+    /// neither, the placeholder title counting as none.
     pub fn session_name(&self, id: SessionId) -> Result<SessionName, SessionError> {
-        if let title @ SessionName::Title(_) = SessionName::title(self.session_title(id)?) {
-            return Ok(title);
+        let session = id.as_bytes().as_slice();
+        if let SessionName::Title(title) = SessionName::title(self.session_title(id)?)
+            && !self.derived_from_first_prompt(session, &title)?
+        {
+            return Ok(SessionName::Title(title));
         }
-        let first = self.newest(
-            id.as_bytes().as_slice(),
-            FIRST_ITEMS,
-            USER_KIND,
-            prompt_text,
-        )?;
+        let first = self.newest(session, FIRST_ITEMS, USER_KIND, prompt_text)?;
         Ok(first
             .and_then(|prompt| {
                 prompt
@@ -115,6 +117,23 @@ impl SessionDatabase {
                     .map(str::to_owned)
             })
             .map_or(SessionName::Untitled, SessionName::Prompt))
+    }
+
+    /// Spoils every stored history item of `id`, as a damaged store holds
+    /// them, so none of its prompts reads back.
+    #[cfg(debug_assertions)]
+    pub fn spoil_history(&self, id: SessionId) -> Result<(), SessionError> {
+        self.connection()
+            .execute(SPOIL_HISTORY, params![id.as_bytes().as_slice()])?;
+        Ok(())
+    }
+
+    /// Whether `title`, without a fork's number, is the one Caudra derives
+    /// from the first prompt of `session`, which a fork shares with its
+    /// source.
+    fn derived_from_first_prompt(&self, session: &[u8], title: &str) -> Result<bool, SessionError> {
+        let first = self.newest(session, FIRST_ITEMS, USER_KIND, title_text)?;
+        Ok(derived_title(first.as_deref()) == split_fork_title(title).0)
     }
 
     /// What `read` makes of the first item of `kind` in the order `items`
@@ -174,7 +193,7 @@ fn known_not(stored: &[u8], kind: &str) -> bool {
 /// What the person typed, as the title reads it: the display text when there
 /// is one, else the text without reminders.
 fn prompt_text(payload: &Value) -> Option<String> {
-    if payload[TYPE_FIELD] != USER_KIND || payload[ORIGIN_FIELD] != TURN_ORIGIN {
+    if !typed(payload) {
         return None;
     }
     let mut text = match payload[DISPLAY_TEXT_FIELD].as_str() {
@@ -183,6 +202,27 @@ fn prompt_text(payload: &Value) -> Option<String> {
     };
     cut(&mut text);
     (!text.is_empty()).then_some(text)
+}
+
+/// What a title derived from the first prompt reads of an item, as a
+/// history item tells it: its display text, an empty one skipping the item,
+/// else its text unless blank.
+fn title_text(payload: &Value) -> Option<String> {
+    if !typed(payload) {
+        return None;
+    }
+    match payload[DISPLAY_TEXT_FIELD].as_str() {
+        Some(display) => (!display.is_empty()).then(|| display.to_owned()),
+        None => payload[TEXT_FIELD]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned),
+    }
+}
+
+/// Whether the item is a prompt the person typed.
+fn typed(payload: &Value) -> bool {
+    payload[TYPE_FIELD] == USER_KIND && payload[ORIGIN_FIELD] == TURN_ORIGIN
 }
 
 /// The first line of a complete reply that says something, without the
@@ -219,9 +259,9 @@ mod tests {
     use super::*;
     use crate::StateDir;
     use crate::id::ItemId;
-    use crate::sessions::Session;
     use crate::sessions::database::compress_payload;
     use crate::sessions::lease::SessionLease;
+    use crate::sessions::{FORK_NUMBER_CLOSE, FORK_NUMBER_OPEN, Session, truncate_title};
 
     type TestSession = Session<Value, Value, Value>;
 
@@ -236,9 +276,27 @@ mod tests {
     const EARLIER: &str = "The test passes on its own.";
     const WIDE_CHAR: &str = "é";
     const TITLE: &str = "Retry test fix";
+    /// What a title derived from [`EXPANDED`] reads.
+    const EXPANDED_TITLE: &str = "explain src/lib.rs <file>fn main() {}</file>";
+    const LONG_WORD: &str = "retry ";
+    /// Enough words that a title derived from them is cut short.
+    const LONG_REPEATS: usize = 30;
+    const FORK_NUMBER: u32 = 2;
 
     fn user(text: &str) -> Value {
         json!({"type": USER_KIND, "text": text, "origin": TURN_ORIGIN})
+    }
+
+    fn shown_as(text: &str, display: &str) -> Value {
+        json!({"type": USER_KIND, "text": text, DISPLAY_TEXT_FIELD: display, "origin": TURN_ORIGIN})
+    }
+
+    fn forked(title: &str) -> String {
+        format!("{title}{FORK_NUMBER_OPEN}{FORK_NUMBER}{FORK_NUMBER_CLOSE}")
+    }
+
+    fn long_prompt() -> String {
+        LONG_WORD.repeat(LONG_REPEATS).trim_end().to_owned()
     }
 
     fn with_id(mut item: Value) -> Value {
@@ -336,6 +394,16 @@ mod tests {
     #[test_case(Some("  "), vec![user(&format!("{REMINDER}\n{FIRST}\n{LAST}"))], SessionName::Prompt(FIRST.into()); "blank_title_named_by_the_first_line_typed")]
     #[test_case(None, vec![user(FIRST), user(LAST)], SessionName::Prompt(FIRST.into()); "untitled_named_by_the_first_prompt")]
     #[test_case(None, Vec::new(), SessionName::Untitled; "nothing_to_name_it_by")]
+    #[test_case(Some(FIRST), vec![user(FIRST), user(LAST)], SessionName::Prompt(FIRST.into()); "title_derived_from_the_first_prompt")]
+    #[test_case(Some(&format!("{FIRST} {LAST}")), vec![user(&format!("  {FIRST}\n{LAST} "))], SessionName::Prompt(FIRST.into()); "title_derived_from_a_prompt_of_two_lines")]
+    #[test_case(Some(&truncate_title(&long_prompt())), vec![user(&long_prompt())], SessionName::Prompt(long_prompt()); "title_derived_from_a_long_prompt")]
+    #[test_case(Some(&forked(FIRST)), vec![user(FIRST), user(LAST)], SessionName::Prompt(FIRST.into()); "a_fork_of_a_session_titled_by_its_prompt")]
+    #[test_case(Some(&forked(TITLE)), vec![user(FIRST)], SessionName::Title(forked(TITLE)); "a_fork_of_a_session_with_its_own_title")]
+    #[test_case(Some(LAST), vec![user(FIRST)], SessionName::Title(LAST.into()); "renamed_after_the_prompt")]
+    #[test_case(Some(TYPED), vec![shown_as(EXPANDED, TYPED)], SessionName::Prompt(TYPED.into()); "title_derived_from_the_display_text")]
+    #[test_case(Some(EXPANDED_TITLE), vec![shown_as(EXPANDED, TYPED)], SessionName::Title(EXPANDED_TITLE.into()); "the_expanded_text_behind_a_display_text_is_a_title")]
+    #[test_case(Some(FIRST), vec![shown_as(ANSWER, ""), user(FIRST)], SessionName::Prompt(FIRST.into()); "an_item_shown_as_nothing_is_skipped")]
+    #[test_case(Some(ANSWER), vec![shown_as(ANSWER, ""), user(FIRST)], SessionName::Title(ANSWER.into()); "the_text_of_an_item_shown_as_nothing_is_a_title")]
     fn a_session_is_named_by_its_title_else_its_first_prompt(
         title: Option<&str>,
         items: Vec<Value>,

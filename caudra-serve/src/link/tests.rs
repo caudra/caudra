@@ -129,6 +129,8 @@ const SOME_COOKIE: &str = "session=browser";
 const UNPAIRED_NODE: &str = "unpaired";
 const SHARING_NODE: &str = "sharing";
 const REMOTE_NODE: &str = "remote";
+const RENAMED_TITLE: &str = "renamed on its node";
+const TOLD_TITLE: &str = "told in its projects list";
 const HOLDER_PID: u32 = 7;
 const SELF_FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
 const LINK_LOST: u16 = 4001;
@@ -410,7 +412,7 @@ impl TestNode {
                 policy: None,
                 diffs: Arc::default(),
             });
-            let sessions = HostedSessions { host: agent, feed };
+            let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (
                 Arc::new(node) as Arc<dyn Node>,
                 Arc::new(sessions) as _,
@@ -892,7 +894,7 @@ impl SessionSource for Showing {
             .iter()
             .map(|(id, activity)| NodeSession {
                 id: *id,
-                title: String::new(),
+                name: SessionName::Untitled,
                 project: String::new(),
                 activity: activity.clone(),
             })
@@ -1857,7 +1859,7 @@ async fn only_sessions_of_processes_sharing_the_state_are_read_from_its_store() 
 
 fn announce_title(hub: &LinkHub, node: &str, kind: NodeKind, session: SessionId) {
     let announced = Announced {
-        title: node.to_owned(),
+        name: SessionName::Title(node.to_owned()),
         holder: Holder {
             instance: random_id().unwrap(),
             kind: ProcessKind::Tui,
@@ -1902,6 +1904,62 @@ async fn push_titles_for_the_same_session_id_stay_with_their_node(order: [&str; 
             SessionName::Title(node.into())
         );
     }
+}
+
+/// A linked node's name for a session is held in memory as it announced it,
+/// so a push reads it every time and names a session as it was renamed.
+#[tokio::test]
+async fn a_push_names_a_linked_session_as_last_announced() {
+    let state = private_dir();
+    let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
+    let session = SessionId::generate();
+    announce_title(&hub, REMOTE_NODE, NodeKind::Remote, session);
+    let live = Live::new(
+        no_status(),
+        Some(Arc::clone(&hub)),
+        StateDir::from_path(state.path().to_owned()),
+        Timing::STANDARD,
+        Timestamp::now,
+    );
+    let first = live.title(REMOTE_NODE, session).await;
+
+    hub.linked()
+        .get_mut(REMOTE_NODE)
+        .and_then(|node| node.sessions.get_mut(&session))
+        .unwrap()
+        .name = SessionName::Title(RENAMED_TITLE.into());
+    let next = live.title(REMOTE_NODE, session).await;
+
+    assert_eq!(first, SessionName::Title(REMOTE_NODE.into()));
+    assert_eq!(next, SessionName::Title(RENAMED_TITLE.into()));
+}
+
+/// A title only a node's projects list told may be derived from the first
+/// prompt, so a push names the session by it only as a prompt does.
+#[tokio::test]
+async fn a_push_names_a_session_by_a_told_title_only_as_a_prompt() {
+    let state = private_dir();
+    let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
+    let session = SessionId::generate();
+    announce_title(&hub, REMOTE_NODE, NodeKind::Remote, session);
+    let projects = json!({ "tree": [{ "sessions": [{ "id": session, "title": TOLD_TITLE }] }] });
+    {
+        let mut linked = hub.linked();
+        let node = linked.get_mut(REMOTE_NODE).unwrap();
+        node.watched = Watched::told(&projects.to_string());
+        node.sessions.get_mut(&session).unwrap().name = SessionName::Untitled;
+    }
+    let live = Live::new(
+        no_status(),
+        Some(hub),
+        StateDir::from_path(state.path().to_owned()),
+        Timing::STANDARD,
+        Timestamp::now,
+    );
+
+    let named = live.title(REMOTE_NODE, session).await;
+
+    assert_eq!(named, SessionName::Prompt(TOLD_TITLE.into()));
 }
 
 /// The link records of the next WebSocket dialed to `listener`.

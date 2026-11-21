@@ -13,7 +13,7 @@ use caudra_link::control::{Counter, Message, Policy};
 use caudra_link::{ChannelKind, CloseCode, LinkError, OpenHeader};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-use caudra_storage::sessions::SessionLease;
+use caudra_storage::sessions::{SessionLease, SessionName};
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::time;
@@ -30,6 +30,10 @@ use crate::test_server::private_dir;
 const CONTROLLER: &str = "controller";
 const REQUEST: &str = "request";
 const TITLE: &str = "the hub's own work";
+const HELD_TITLE: &str = "the holder's work";
+const OTHER_HELD_TITLE: &str = "another holder's work";
+const PROMPT_LINE: &str = "why does the holder's test fail";
+const PLACEHOLDER: &str = "New session";
 const POLICY_REVISION: u64 = 1;
 const NEVER_ANSWERED: &str = "the hub never answered what the process may attach to";
 const NEVER_OFFLINE: &str = "the hub never heard the holder's link end";
@@ -55,7 +59,7 @@ impl SessionSource for Titled {
             .iter()
             .map(|&id| NodeSession {
                 id,
-                title: TITLE.to_owned(),
+                name: SessionName::Title(TITLE.to_owned()),
                 project: String::new(),
                 activity: None,
             })
@@ -157,6 +161,72 @@ async fn a_granted_process_hears_the_hubs_sessions_and_each_announced_one_by_nod
         }],
     };
     assert_eq!(directory.nodes, [own_node(&hub, shown), holders]);
+}
+
+/// What a holder announced names its session in what the hub lists and in its pushes.
+#[test_case("", None, "", SessionName::Untitled ; "untitled")]
+#[test_case(PLACEHOLDER, None, "", SessionName::Untitled ; "the_placeholder")]
+#[test_case(HELD_TITLE, None, HELD_TITLE, SessionName::Title(HELD_TITLE.into()) ; "titled")]
+#[test_case("", Some(PROMPT_LINE), PROMPT_LINE, SessionName::Prompt(PROMPT_LINE.into()) ; "named_by_its_first_prompt")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_announced_title_names_the_session(
+    title: &str,
+    prompt: Option<&str>,
+    listed_title: &str,
+    pushed: SessionName,
+) {
+    let (hub, _state) = hub_showing(&[]);
+    let holder = holder(&hub, true, false).await;
+    let held = SessionId::generate();
+    holder.announce_titled(&hub, held, title, prompt).await;
+    let asker = Process::granted(&hub).await;
+
+    let directory = listed(&asker).await.unwrap();
+
+    let holders = WireDirectoryNode {
+        node: holder.key.clone(),
+        label: Some(DEFAULT_LABEL.to_owned()),
+        sessions: vec![WireDirectorySession {
+            session: held,
+            title: listed_title.to_owned(),
+            state: None,
+        }],
+    };
+    assert_eq!(directory.nodes, [holders]);
+    assert_eq!(hub.session_title(&holder.key, held), pushed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_nodes_announcing_one_session_are_each_listed_with_their_own_title() {
+    let (hub, _state) = hub_showing(&[]);
+    let (first, second) = (
+        holder(&hub, true, false).await,
+        holder(&hub, true, false).await,
+    );
+    let held = SessionId::generate();
+    first.announce_titled(&hub, held, HELD_TITLE, None).await;
+    second
+        .announce_titled(&hub, held, OTHER_HELD_TITLE, None)
+        .await;
+    let asker = Process::granted(&hub).await;
+
+    let directory = listed(&asker).await.unwrap();
+
+    let titles: Vec<(&str, &str)> = directory
+        .nodes
+        .iter()
+        .flat_map(|node| {
+            node.sessions
+                .iter()
+                .map(|session| (node.node.as_str(), session.title.as_str()))
+        })
+        .collect();
+    let mut expected = vec![
+        (first.key.as_str(), HELD_TITLE),
+        (second.key.as_str(), OTHER_HELD_TITLE),
+    ];
+    expected.sort_unstable();
+    assert_eq!(titles, expected);
 }
 
 #[test_case(Unlisted::Ungranted ; "held_by_a_node_without_the_tui_grant")]
