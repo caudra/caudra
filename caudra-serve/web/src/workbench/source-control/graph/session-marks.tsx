@@ -16,12 +16,13 @@ export const MAX_MARKS = 3
 const WORKTREE_ACTIVITY = "Sessions in this worktree: "
 const MARK = "flex size-4 shrink-0 items-center justify-center rounded-full hover:bg-accent [&_svg]:size-3"
 
-/** The sessions at work in the checkouts of `worktree`'s repository, kept current as their statuses change. */
+/** The sessions at work in the checkouts of `worktree`'s repository, kept
+ * current as their statuses change, and as the rows of those sessions alone do. */
 export function useBranchSessions(worktree: Worktree): BranchSessions {
   const node = nodeOf(worktree)
   const projects = useApp(state => projectsOf(state, node))
-  const known = useApp(state => state.known)
   const pills = useApp(useShallow(state => pillsOn(state, node)))
+  const known = useApp(useShallow(state => Object.fromEntries(Object.keys(pills).map(id => [id, state.known[id]!]))))
   return useMemo(() => branchSessions(projects ?? [], worktree, known, pills), [projects, worktree, known, pills])
 }
 
