@@ -92,14 +92,19 @@ export function usePanel() {
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const sessionId = sessionAt(router, pathname)
   const panel = search.panel ?? readLayout(localStorage, sessionId).panel
-  const setPanel = (panel: PanelSelection, details: Omit<PanelSearch, "panel"> = {}) => {
-    saveLayout(localStorage, sessionId, { panel })
-    const next = { ...search, ...details, panel }
-    if (sessionId === null) {
-      void router.navigate({ to: "/", search: next, replace: true })
-    } else {
-      void router.navigate({ to: "/sessions/$sessionId", params: { sessionId }, search: next, replace: true })
-    }
-  }
+  const setPanel = (panel: PanelSelection, details: Omit<PanelSearch, "panel"> = {}) => showPanel(router, panel, details)
   return { panel, setPanel, search, sessionId }
+}
+
+/** Shows `panel` for the address the router is at when called, so a
+ * `setPanel` made before a navigation stays the same function after it. */
+function showPanel(router: AppRouter, panel: PanelSelection, details: Omit<PanelSearch, "panel">) {
+  const sessionId = routedSession(router)
+  saveLayout(localStorage, sessionId, { panel })
+  const search = { ...panelSearch(router.latestLocation.search), ...details, panel }
+  if (sessionId === null) {
+    void router.navigate({ to: "/", search, replace: true })
+  } else {
+    void router.navigate({ to: "/sessions/$sessionId", params: { sessionId }, search, replace: true })
+  }
 }
