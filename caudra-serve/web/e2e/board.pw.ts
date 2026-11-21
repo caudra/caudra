@@ -203,7 +203,10 @@ test("plan work on the board: add, edit, move and archive cards, and rename, add
   await expect(lane(RENAMED)).toHaveCount(0)
   await expect(card(lane("Done"), SECOND)).toBeVisible()
 
-  await cardMenu(lane("Done"), SECOND, "Archive")
+  await card(lane("Done"), SECOND).getByRole("button", { name: SECOND, exact: true }).click()
+  await dialog.getByRole("button", { name: "Card actions", exact: true }).click()
+  await page.getByRole("menuitem", { name: "Archive", exact: true }).click()
+  await expect(dialog).toBeHidden()
   await expect(card(lane("Done"), SECOND)).toHaveCount(0)
   const archived = page.getByRole("button", { name: "Show archived", exact: true })
   await archived.click()
