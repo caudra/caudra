@@ -1,29 +1,23 @@
 import { router, useIsFocused } from "expo-router"
-import { useEffect } from "react"
 import { Text, View } from "react-native"
 
 import { useRequestedCommissions } from "@/headless/use-requested-commissions"
-import { assigneeOn, latestNote, STATE_LABELS, UNTRUSTED, watchable } from "@/inbox/model"
-import { useApp } from "@/store"
-import { placeOf } from "@/watch/machine"
+import { STATE_LABELS, UNTRUSTED } from "@/inbox/model"
 import { REMOTE_COMMISSIONS, WATCH } from "@/watch/presentation"
 import { SheetButton } from "~/asks/controls"
+import { useCommission } from "~/inbox/commission"
 import { watchHref } from "~/navigation/routes"
 import { useForeground } from "~/terminal/use-foreground"
 
 function RemoteCommission({ id, onClose }: { id: string; onClose: () => void }) {
-  const view = useApp((state) => state.commissionViews[id])
-  const listing = useApp((state) => state.nodeListing)
-  const showCommission = useApp((state) => state.showCommission)
-  useEffect(() => showCommission(id), [id, showCommission])
-  const note = view && latestNote(view)
+  const shown = useCommission(id)
   return (
     <View className="gap-1 rounded-lg border border-border p-3">
-      {view && <Text className="font-semibold text-foreground">{assigneeOn(view, placeOf(view, listing).machine)}</Text>}
+      {shown && <Text className="font-semibold text-foreground">{shown.assignee}</Text>}
       <Text className="text-xs text-muted-foreground">{id} · {UNTRUSTED}</Text>
-      {view && <Text className="text-sm text-foreground">{STATE_LABELS[view.state]}</Text>}
-      {note && <Text numberOfLines={3} className="text-sm text-muted-foreground">{note}</Text>}
-      {view && watchable(view) && <SheetButton label={WATCH} onPress={() => { onClose(); router.push(watchHref(id)) }} />}
+      {shown && <Text className="text-sm text-foreground">{STATE_LABELS[shown.state]}</Text>}
+      {shown?.note && <Text numberOfLines={3} className="text-sm text-muted-foreground">{shown.note}</Text>}
+      {shown?.watchable && <SheetButton label={WATCH} onPress={() => { onClose(); router.push(watchHref(id)) }} />}
     </View>
   )
 }

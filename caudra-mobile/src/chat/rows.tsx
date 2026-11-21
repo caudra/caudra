@@ -18,12 +18,12 @@ import { toolEntry } from "@/chat/tools/registry"
 import { workSummary } from "@/chat/tools/summary"
 import { useItem, useMessageText, useShownItem, useTools, useTranscript } from "@/chat/transcript"
 import type { Ask, ChatItem, NoticeItem, RequestId, ToolCallState } from "@/chat/types"
-import { documentMedia, mediaKey, outputMedia, type MediaItem } from "@/media/model"
+import { documentMedia, outputMedia, type MediaItem } from "@/media/model"
 import { NoticeLine, PromptText } from "~/chat/row-details"
 import { Markdown } from "~/markdown/markdown"
 import { Clock } from "~/chat/clock"
 import { DecisionChips } from "~/chat/decisions"
-import { MediaView } from "~/chat/media"
+import { MediaList } from "~/chat/media"
 import { useFoldKey } from "~/chat/services"
 import { RowActions } from "~/chat/row-sheet"
 import { OpenSheet } from "~/chat/sheets"
@@ -61,10 +61,6 @@ function messageOf(item: ChatItem | undefined) {
 const MessageText = memo(function MessageText({ id }: { id: string }) {
   return <Markdown text={useMessageText(id)} streaming={useStreaming(id)} />
 })
-
-function MediaList({ items }: { items: readonly MediaItem[] }) {
-  return items.map((item) => <MediaView key={mediaKey(item)} item={item} />)
-}
 
 const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt: boolean }) {
   const media = useTranscript((transcript) => messageOf(transcript.entities[id])?.media) ?? NO_MEDIA

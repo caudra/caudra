@@ -3,16 +3,12 @@ import { useMemo } from "react"
 
 import { answerSheet } from "@/chat/answered"
 import { NO_ANSWER } from "@/chat/ask-words"
+import { AUTOPILOT, commandLine, memorySearch, NOT_PICKED, NOTE, noteTitle, PICKED } from "@/chat/tools/bodies"
 import { Markdown } from "#web/chat/markdown"
 import { FileLink } from "#web/chat/file-link"
 import { BoundedText } from "#web/chat/show-more"
 import { Details, Entries, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { cn } from "#web/lib/utils"
-
-export const PICKED = "Picked"
-export const NOT_PICKED = "Not picked"
-const AUTOPILOT = "Autopilot"
-const NOTE = "Note"
 
 export function PlainBody({ value }: BodyProps<OutputOf<"Plain" | "ReadDir">>) {
   return <Text text={value.text} />
@@ -112,9 +108,7 @@ export function EnvironmentBody({ value }: BodyProps<OutputOf<"Environment">>) {
       </dl>
       <Entries entries={value.commands}>
         {(command) => (
-          <p key={command.id}>
-            {command.available ? "✓" : "×"} {command.id} {command.version}
-          </p>
+          <p key={command.id}>{commandLine(command)}</p>
         )}
       </Entries>
     </>
@@ -142,14 +136,14 @@ export function MemoryBody({ value }: BodyProps<OutputOf<"Memory">>) {
       ) : value.kind === "notes" ? (
         <Entries entries={value.notes}>
           {(note) => (
-            <Details key={note.name} title={`${note.name} · ${note.tokens} tokens`}>
+            <Details key={note.name} title={noteTitle(note)}>
               <Markdown text={note.body} />
             </Details>
           )}
         </Entries>
       ) : value.kind === "hits" ? (
         <>
-          <h4>Search · {value.query}</h4>
+          <h4>{memorySearch(value.query)}</h4>
           <Entries entries={value.hits}>
             {(hit) => (
               <p key={hit.seq}>
@@ -166,9 +160,7 @@ export function MemoryBody({ value }: BodyProps<OutputOf<"Memory">>) {
             <Details key={group.tag} title={group.tag}>
               <Entries entries={group.notes}>
                 {(note) => (
-                  <p key={note.name}>
-                    {note.name} · {note.tokens} tokens
-                  </p>
+                  <p key={note.name}>{noteTitle(note)}</p>
                 )}
               </Entries>
             </Details>

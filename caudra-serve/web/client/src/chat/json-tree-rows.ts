@@ -1,5 +1,9 @@
+import { brief } from "@/chat/budget"
 import { isContainer, keysOf, type Container } from "@/chat/json-tree"
 
+export const MORE_ROWS = "Show more rows"
+export const FORMAT_FAILED = "This value is too deep to format."
+const INDENT = 2
 /** Levels a small value shows open before the reader opens more. */
 export const OPEN_LEVELS = 2
 /** Past this many nodes or characters a value starts with only its root row. */
@@ -69,6 +73,37 @@ function sizeOf(value: Container): number {
 export function tally(row: TreeRow): string {
   const noun = Array.isArray(row.value) ? "item" : "key"
   return `${row.count} ${noun}${row.count === 1 ? "" : "s"}`
+}
+
+/** `value` as indented JSON text, or undefined where it is too deep to format. */
+export function formatted(value: unknown): string | undefined {
+  try {
+    return JSON.stringify(value, null, INDENT)
+  } catch {
+    return undefined
+  }
+}
+
+export function showWhole(characters: number): string {
+  return `Show all · ${characters.toLocaleString()} characters`
+}
+
+/** A row's key as JSON writes it: an index in brackets, a name quoted and cut to a summary. */
+export function keyLabel(key: Key): string {
+  return typeof key === "number" ? `[${key}]` : JSON.stringify(brief(key))
+}
+
+/** How a container reads on its row: its opening bracket while open, else
+ * both brackets, around an ellipsis where it holds anything. */
+export function brackets(row: TreeRow): string {
+  const [opening, closing] = Array.isArray(row.value) ? "[]" : "{}"
+  if (row.open) return opening
+  return row.count > 0 ? `${opening}…${closing}` : opening + closing
+}
+
+/** A scalar as JSON writes it, a string quoted and cut to a summary. */
+export function leafText(value: unknown): string {
+  return typeof value === "string" ? JSON.stringify(brief(value)) : String(value)
 }
 
 export function jsonPointer(path: Path): string {

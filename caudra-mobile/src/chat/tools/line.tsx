@@ -22,8 +22,8 @@ const STATE_GLYPHS: Record<Exclude<Execution, "running" | "cancelling">, string>
 }
 const PROBLEM_GLYPH = "⚠"
 const ABANDONED_GLYPH = "–"
-const OPEN_MARK = "▾"
-const CLOSED_MARK = "▸"
+export const OPEN_MARK = "▾"
+export const CLOSED_MARK = "▸"
 export const TONE_CLASSES: Record<NonNullable<HeaderParts["tone"]>, string> = {
   failed: "text-destructive",
   warning: "text-muted-foreground",

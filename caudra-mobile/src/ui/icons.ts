@@ -165,6 +165,7 @@ export const icons = {
   deny: XIcon,
   close: XIcon,
   question: MessageCircleQuestionIcon,
+  answer: { picked: CheckIcon, notPicked: CircleIcon },
   subagent: BotIcon,
   shell: SquareTerminalIcon,
   interrupted: HistoryIcon,

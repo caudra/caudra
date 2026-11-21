@@ -5,6 +5,8 @@ import { structuredEventSchema, toolOutputSchema, toolPreviewSchema, type Deferr
 import { checkPage, LOAD_FULL, MAX_OUTPUT_BYTES, previewCaption, readablePreview } from "@/chat/deferred-output"
 import { copyValue } from "@/chat/tools/model"
 import { ServicesContext } from "@/chat/transcript"
+import { outputMedia } from "@/media/model"
+import { MediaList } from "~/chat/media"
 import { BodyButton, Caption, ExitInHeader, TextBlock } from "~/chat/tools/kit"
 import { OutputView } from "~/chat/tools/output"
 
@@ -20,8 +22,9 @@ export type Loaded = { output: ToolOutput } | { preview: ToolPreview }
 
 /** A stored output too large to send with its call `id`: a preview read from
  * its first page, and the whole of it, once the reader asks for it, drawn by
- * `show` as the call it belongs to draws it, else by its body. The session
- * around it reads the pages. */
+ * `show` as the call it belongs to draws it, else by its body, with the media
+ * it holds as the row of a call sent whole shows it. The session around it
+ * reads the pages. */
 export function DeferredBody({ id, deferred, show }: { id: string; deferred: DeferredOutput; show?: (loaded: Loaded) => ReactNode }) {
   const { outputPage } = useContext(ServicesContext)
   const pages = useRef<string[]>([])
@@ -71,7 +74,10 @@ export function DeferredBody({ id, deferred, show }: { id: string; deferred: Def
   return (
     <View testID="deferred-output" className="gap-2">
       {parsed.success ? (
-        <ExitInHeader value={false}>{show?.({ output: parsed.data }) ?? <OutputView output={parsed.data} depth={0} />}</ExitInHeader>
+        <ExitInHeader value={false}>
+          {show?.({ output: parsed.data }) ?? <OutputView output={parsed.data} depth={0} />}
+          <MediaList items={outputMedia(parsed.data)} />
+        </ExitInHeader>
       ) : previewed.success ? (
         (show?.({ preview: previewed.data }) ?? <TextBlock text={previewed.data.body ?? previewed.data.preview ?? PREVIEW_LOADED} />)
       ) : event.success ? (

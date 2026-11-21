@@ -97,7 +97,7 @@ export function guidable(commission: Pick<CommissionView, "state">): boolean {
 }
 
 /** Whether a machine ever started on it, so a live view has a session to show. */
-export function watchable(commission: Pick<CommissionView, "live">): boolean {
+export function watchable(commission: { live?: object }): boolean {
   return commission.live !== undefined
 }
 

@@ -3,12 +3,11 @@ import { useMemo } from "react"
 import { jsonTree } from "@/chat/json-tree"
 import { LINK_STYLE, Markdown } from "#web/chat/markdown"
 import { linkable } from "@/chat/markdown-blocks"
+import { ARGUMENTS, hasArguments, mediaBlockLine } from "@/chat/tools/bodies"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
 import { Caption, Entries, Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 
 type Block = OutputOf<"Mcp">["blocks"][number]
-
-export const ARGUMENTS = "Arguments"
 
 function ResourceLink({ uri }: { uri: string }) {
   const href = linkable(uri)
@@ -48,11 +47,7 @@ function BlockBody({ block }: { block: Block }) {
       )
     case "image":
     case "audio":
-      return (
-        <p>
-          {block.kind} · {block.bytes.toLocaleString()} bytes{block.mime_type && ` · ${block.mime_type}`}
-        </p>
-      )
+      return <p>{mediaBlockLine(block)}</p>
   }
 }
 
@@ -61,7 +56,7 @@ function BlockBody({ block }: { block: Block }) {
 export function McpBody({ value, input }: BodyProps<OutputOf<"Mcp">>) {
   return (
     <>
-      {input != null && (typeof input !== "object" || Object.keys(input).length > 0) && (
+      {hasArguments(input) && (
         <>
           <Caption>{ARGUMENTS}</Caption>
           <JsonTree value={input} />

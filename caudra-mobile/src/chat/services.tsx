@@ -2,7 +2,7 @@ import { createContext, useContext, useMemo, type ReactNode } from "react"
 
 import type { EditRequest } from "@/acp/changes"
 import { ServicesContext, type ChatServices } from "@/chat/transcript"
-import { useApp } from "@/store"
+import { chatOpenFor, useApp } from "@/store"
 
 /** Where the rows inside keep whether they are open, apart from rows of the
  * same calls drawn elsewhere: the session's own rows, a child's, or one side
@@ -19,12 +19,15 @@ export function useFoldKey(id: string): string {
 
 /** What the rows around it ask of the session `sessionId` whose calls they
  * are: the pages of an output too large to send, and, of the root
- * `rootSessionId`, the server's diff of an edit. Rows keep whether they are
+ * `rootSessionId`, the server's diff of an edit and, while it is ready, a
+ * stop to a task or child. Rows keep whether they are
  * open under `sessionId` too, unless a `FoldScope` inside says otherwise,
  * and read paths against where it runs. */
 export function RowServices({ rootSessionId, sessionId, children }: { rootSessionId: string; sessionId: string; children: ReactNode }) {
   const outputPage = useApp((state) => state.outputPage)
   const editDiff = useApp((state) => state.editDiff)
+  const stopChild = useApp((state) => state.stopChild)
+  const ready = useApp((state) => chatOpenFor(state, rootSessionId) && state.sessions[rootSessionId]?.readiness === "ready")
   const cwd = useApp((state) => state.sessions[sessionId]?.cwd ?? null)
   const showDecisions = useApp((state) => state.sessionControls[rootSessionId]?.showDecisions ?? true)
   const services = useMemo<ChatServices>(
@@ -33,8 +36,9 @@ export function RowServices({ rootSessionId, sessionId, children }: { rootSessio
       showDecisions,
       outputPage: (id, handle, offset) => outputPage(sessionId, id, handle, offset),
       editDiff: (request: EditRequest) => editDiff(rootSessionId, request),
+      stopChild: ready ? (id, kind) => stopChild(rootSessionId, id, kind) : undefined,
     }),
-    [rootSessionId, sessionId, outputPage, editDiff, showDecisions]
+    [rootSessionId, sessionId, outputPage, editDiff, stopChild, ready, showDecisions]
   )
   return (
     <ServicesContext value={services}>
