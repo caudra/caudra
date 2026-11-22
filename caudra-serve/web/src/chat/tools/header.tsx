@@ -62,8 +62,8 @@ export function Qualifier({ text, hidden }: { text: string; hidden: boolean }) {
 
 function ClockColumn({ clock }: { clock: HeaderClock }) {
   if (clock === null) return null
-  if (clock === BLANK_CLOCK) return <span className="tool-clock" />
-  return "since" in clock ? <Clock since={clock.since} className="tool-clock" /> : <span className="tool-clock">{formatElapsed(clock.ms)}</span>
+  if (clock === BLANK_CLOCK) return <span className="tool-clock" data-still />
+  return "since" in clock ? <Clock since={clock.since} className="tool-clock" /> : <span className="tool-clock" data-still>{formatElapsed(clock.ms)}</span>
 }
 
 /** One line naming a call, the same wherever a call is named: chevron,

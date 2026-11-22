@@ -66,7 +66,7 @@ export function SendButton({
           {laterActions(replace).map((action) => (
             <DropdownMenuItem
               key={action}
-              className="flex-col items-start pointer-coarse:min-h-11"
+              className="flex-col items-start"
               aria-keyshortcuts={SEND_SHORTCUTS[action]}
               onSelect={() => send(action)}
             >

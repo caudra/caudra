@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
+import { ATTACH_LABEL } from "../client/src/composer/draft"
 import { ALL_TABS } from "../src/lib/menu-labels"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 import { startSession } from "./actions"
@@ -13,8 +14,8 @@ const exec = promisify(execFile)
 const TAB_LIMIT = 400
 const REDUCED_MOTION_MS = 1
 const MIN_TOUCH_TARGET = 44
-const DESKTOP_STOPS = ["Toggle Sidebar", "Search everything", "New session", "Open right panel", "Search sessions", "Settings", "Resize sidebar", "New tab", "Tab actions", "Controls", "Session menu", "Message", "Attach images"]
-const PHONE_STOPS = ["Toggle Sidebar", `${ALL_TABS}, 2`, "Menu", "Session menu", "Message", "Attach images", "Tabs", "Files", "Changes", "Tasks"]
+const DESKTOP_STOPS = ["Toggle Sidebar", "Search everything", "New session", "Open right panel", "Search sessions", "Settings", "Resize sidebar", "New tab", "Tab actions", "Controls", "Session menu", "Message", ATTACH_LABEL]
+const PHONE_STOPS = ["Toggle Sidebar", `${ALL_TABS}, 2`, "Menu", "Session menu", "Message", ATTACH_LABEL, "Tabs", "Files", "Changes", "Tasks"]
 
 type CspWindow = Window & { violations: string[] }
 

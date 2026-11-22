@@ -65,7 +65,7 @@ const EXITED_WORD = "Exit 1"
 /** State words a phone line always shows whole. */
 const SHORT_STATE_WORDS: ReadonlySet<string> = new Set([PROVENANCE_LABELS.abandoned, EXITED_WORD])
 /** A line with room for a row's verb, target floor and the state word's first word, never for the whole word. */
-const SQUEEZED_LINE = "19rem"
+const SQUEEZED_LINE = "15.5rem"
 
 interface EarlyWindow extends Window {
   earlySocket: WebSocket
@@ -276,7 +276,7 @@ interface Line {
   overflow: number
 }
 
-/** Measures a row's line, `width` wide if given, plus whatever its ⋮ takes of the line. A part's own
+/** Measures a row's line, `width` wide if given, plus whatever its ⋮ and its clock take of the line. A part's own
  * width is measured on a copy free to take it, since an ellipsis can cut less than a pixel that
  * `scrollWidth` rounds away. */
 async function measured(row: Locator, width = ""): Promise<Line> {
@@ -295,7 +295,8 @@ async function measured(row: Locator, width = ""): Promise<Line> {
     const details = header.querySelector<HTMLElement>(":scope > .row-details")
     const style = details && getComputedStyle(details)
     const detailsWidth = details && style && style.position !== "absolute" ? details.offsetWidth + parseFloat(style.marginInlineStart) : 0
-    header.style.width = width && `calc(${width} + ${detailsWidth}px)`
+    const clockWidth = header.querySelector<HTMLElement>(":scope > .tool-clock")?.offsetWidth ?? 0
+    header.style.width = width && `calc(${width} + ${detailsWidth + clockWidth}px)`
     const end = toggle.getBoundingClientRect().right - parseFloat(getComputedStyle(toggle).paddingRight)
     const shown = (node: HTMLElement) => Math.min(node.getBoundingClientRect().right, end) - node.getBoundingClientRect().left
     const line = { icon: icon.getBoundingClientRect().width, target: target.getBoundingClientRect().width, floor: parseFloat(getComputedStyle(target).minWidth), shown: shown(word), whole: natural(word), leadShown: shown(lead), lead: natural(lead), restCut: rest.clientWidth < rest.scrollWidth, overflow: toggle.scrollWidth - toggle.clientWidth }

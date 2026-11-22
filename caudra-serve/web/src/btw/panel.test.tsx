@@ -9,6 +9,7 @@ import { BTW_CATCHUP_FEATURE, BTW_NEW_THREAD_FEATURE, BTW_TASKS_FEATURE } from "
 import BtwPanel, { ASK_ABOUT_FORM } from "#web/btw/panel"
 import { sideCommandRefusal } from "@/btw/commands"
 import { BTW_STILL_ANSWERING, EMPTY_THREAD, reduceBtw } from "@/btw/reducer"
+import { ANSWERING, askedFrom, SIDE_THREAD } from "@/btw/words"
 import { emptySession } from "@/chat/reducer"
 import type { Ask } from "@/chat/types"
 import type { Draft } from "@/composer/draft"
@@ -29,6 +30,8 @@ const DIR = "/proj"
 const KEY = "local"
 const ASKED = "which one is TypeScript?"
 const NEXT = "hold this side answer"
+const OTHER = "what changed since then?"
+const OTHER_ASIDE = "other"
 const INPUT = '[data-testid="btw-input"]'
 const BUSY = '[data-testid="btw-busy"]'
 const NEW_THREAD = "New thread"
@@ -174,6 +177,26 @@ function idle(askBtw: AppState["askBtw"]): [AppStore, HTMLTextAreaElement] {
   })
   return [store, render(store).querySelector<HTMLTextAreaElement>(INPUT)!]
 }
+
+test("the thread is one conversation whose prompts say who asked, how each ended, and where the thread started over", () => {
+  const store = answering(mock(async () => undefined))
+  const { sessionId, controller, threadId } = ANSWERED
+  act(() => {
+    store.getState().receiveBtw(SESSION, { type: "ended", ended: ANSWERED })
+    store.getState().receiveBtw(SESSION, { type: "started", started: { sessionId, asideId: OTHER_ASIDE, threadId: threadId! + 1, controller, question: OTHER } })
+  })
+  const container = render(store)
+
+  expect(container.querySelector('[role="log"]')?.getAttribute("aria-label")).toBe(SIDE_THREAD)
+  const exchanges = [...container.querySelectorAll('[data-testid="btw-exchange"]')]
+  expect(exchanges.map((exchange) => exchange.getAttribute("data-outcome"))).toEqual(["answered", "pending"])
+  expect(exchanges[0].textContent).toContain(ASKED)
+  expect(exchanges[1].querySelector('[data-testid="btw-from"]')?.textContent).toBe(askedFrom(controller!.label))
+  expect(container.querySelector('[data-testid="agent-message"]')?.textContent).toContain(ANSWERED.answer)
+  expect(container.querySelectorAll('[data-testid="btw-thread-break"]')).toHaveLength(1)
+  expect(container.querySelector('[data-testid="user-message"]')).toBeNull()
+  expect(container.querySelector('[role="status"]')?.textContent).toBe(ANSWERING)
+})
 
 test("session updates render thinking and a file card that pages with the parent session and aside call id", async () => {
   const store = answering(mock(async () => undefined))

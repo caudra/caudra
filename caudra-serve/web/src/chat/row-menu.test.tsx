@@ -6,7 +6,8 @@ import { toast } from "sonner"
 import { FORK_FEATURE, RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
 import { REVERT_AT_FEATURE, REVERT_FEATURE, REVERT_PENDING, SESSION_REVERT, SESSION_UNREVERT, UNREVERT_FEATURE, pendingRevertOf, restoreText, revertPendingSchema, type RevertAnchor } from "@/acp/controls"
 import { ChatRowMenu } from "#web/chat/row-menu"
-import { rowAnchor } from "@/chat/row-actions"
+import { NESTED_NOTE, rowAnchor } from "@/chat/row-actions"
+import { CITE_LABEL } from "@/chat/cite-words"
 import { fixedTranscript, ServicesContext, TranscriptContext } from "@/chat/transcript"
 import { emptySession, reduce } from "@/chat/reducer"
 import { chatStory, given, selfReady, SELF } from "@/chat/machine/fixtures"
@@ -225,14 +226,14 @@ test("a failed Copy output names the output, not the button", async () => {
   }
 })
 
-async function mount(store: AppStore, item: MessageItem | ToolItem, { nested = false, childConversation = false, last = true, serviceSessionId = SESSION, rootSessionId }: { nested?: boolean; childConversation?: boolean; last?: boolean; serviceSessionId?: string; rootSessionId?: string } = {}) {
+async function mount(store: AppStore, item: MessageItem | ToolItem, { nested = false, childConversation = false, sideThread = false, last = true, serviceSessionId = SESSION, rootSessionId }: { nested?: boolean; childConversation?: boolean; sideThread?: boolean; last?: boolean; serviceSessionId?: string; rootSessionId?: string } = {}) {
   const base = reduce(emptySession(SESSION, null), [{ type: "update", update: { sessionUpdate: "user_message_chunk", messageId: last ? MESSAGE : `${MESSAGE}-later`, content: { type: "text", text: TEXT } } }])
   const transcript = { ...base, entities: { ...base.entities, [item.key]: item } }
   store.setState({ sessions: { ...store.getState().sessions, [SESSION]: { ...store.getState().sessions[SESSION], turns: transcript.turns, entities: transcript.entities } } })
   const container = document.createElement("div")
   document.body.append(container)
   root = createRoot(container)
-  await act(async () => root!.render(<StoreContext value={store}><ServicesContext value={{ sessionId: serviceSessionId, rootSessionId, childConversation }}><TranscriptContext value={fixedTranscript(transcript)}><ChatRowMenu rowKey={item.key} facts={[]} label="row" placement="gutter" nested={nested} /></TranscriptContext></ServicesContext></StoreContext>))
+  await act(async () => root!.render(<StoreContext value={store}><ServicesContext value={{ sessionId: serviceSessionId, rootSessionId, childConversation, sideThread }}><TranscriptContext value={fixedTranscript(transcript)}><ChatRowMenu rowKey={item.key} facts={[]} label="row" placement="gutter" nested={nested} /></TranscriptContext></ServicesContext></StoreContext>))
   await act(async () => container.querySelector("button")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })))
   return container
 }
@@ -282,6 +283,13 @@ test("a child's own session id does not enable main-chat actions", async () => {
   const [store] = await opened(listing(FEATURES))
   await mount(store, REPLY, { childConversation: true })
   expect(menuItems()).toEqual(["Copy", "Review passages"])
+})
+
+test("a side thread's prompt copies, reviews and cites, but never edits, forks or reverts", async () => {
+  const [store] = await opened(listing(FEATURES))
+  await mount(store, PROMPT, { sideThread: true })
+  expect(menuItems()).toEqual(["Copy", "Review passages", CITE_LABEL])
+  expect(document.querySelector(PANEL)?.textContent).toContain(NESTED_NOTE)
 })
 
 test("review from a child's real session id collects notes for the parent composer", async () => {

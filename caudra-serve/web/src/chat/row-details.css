@@ -12,6 +12,11 @@
   .row-details[data-state="open"] {
     opacity: 1;
   }
+  @media (prefers-reduced-motion: reduce) {
+    .row-details {
+      transition: none;
+    }
+  }
   /* In front of the row, through the timeline row's 1rem left padding and
    * 0.5rem past it, where the timeline is wide enough to leave that much
    * margin beside a full 46rem lane and its scrollbar. Narrower, it stays
@@ -29,8 +34,5 @@
 @media (pointer: coarse) {
   .row-menu[data-testid="row-details-panel"] {
     width: calc(100vw - 1rem);
-  }
-  .row-menu [role="menuitem"] {
-    min-height: 44px;
   }
 }

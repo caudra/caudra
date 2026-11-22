@@ -3,12 +3,14 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { BTW_TASKS_FEATURE, TASK_QUEUE_FEATURE } from "@/acp/controls"
+import { emptySession } from "@/chat/reducer"
 import type { Subagent } from "@/chat/types"
 import { joinedDrafts } from "@/composer/draft"
 import { REPLACE, REPLACE_CURRENT, SEND_GUIDANCE } from "@/orchestration/model"
 import { createAppStore, NO_CONTROLS, StoreContext, type AppStore } from "@/store"
 
-import { ChildComposer, escapeCloses, sheetKeepsEscape, type ChildMode } from "./child-view"
+import { AncestorSteps, ChildComposer, escapeCloses, sheetKeepsEscape, type ChildMode } from "./child-view"
+import { ParentContext } from "./source"
 import { UnreadGuidance } from "./unread-guidance"
 import { MOVE_TO_COMPOSER, STOP_CHILD, STOP_FAILED, TASK_CONTROLS, UNREAD_GUIDANCE } from "@/chat/children/words"
 
@@ -262,5 +264,40 @@ describe("Escape in a child's conversation", () => {
     ["child draft", true],
   ])("the sheet, from the %s, stays open: %p", (place, keeps) => {
     expect(sheetKeepsEscape(placeOf(place, pane()))).toBe(keeps)
+  })
+})
+
+describe("the way back up from a nested child", () => {
+  const NESTED: Subagent = { ...CHILD, id: "read-the-tests", label: "Read the tests", childSessionId: `${PARENT}/read-the-tests`, parentSessionId: CHILD.childSessionId }
+
+  function steps(subagentId: string) {
+    const { store } = storeWith(() => Promise.resolve(), () => Promise.resolve({ guidance: "queued" }), [])
+    const session = { ...emptySession(PARENT, null), subagents: [CHILD, NESTED] }
+    const container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+    mounted.push(root)
+    act(() =>
+      root.render(
+        <StoreContext value={store}>
+          <ParentContext value={{ sessionId: PARENT, subscribe: () => () => undefined, get: () => session }}>
+            <AncestorSteps sessionId={PARENT} subagentId={subagentId} />
+          </ParentContext>
+        </StoreContext>,
+      ),
+    )
+    return { store, buttons: [...container.querySelectorAll("button")] }
+  }
+
+  test("a child the root started has no steps above it", () => {
+    expect(steps(CHILD.id).buttons).toEqual([])
+  })
+
+  test("a nested child names the child that started it, which opens its conversation", () => {
+    const { store, buttons } = steps(NESTED.id)
+
+    expect(buttons.map((button) => button.textContent)).toEqual([CHILD.label])
+    act(() => buttons[0].click())
+    expect(store.getState().openChildren[PARENT]).toBe(CHILD.id)
   })
 })

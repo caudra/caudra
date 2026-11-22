@@ -15,18 +15,21 @@ export default function McpPicker({
   open,
   onOpenChange,
   listing,
-  pick
+  pick,
+  onCloseAutoFocus
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   listing: McpResources | null
   pick: (target: McpTarget) => void
+  onCloseAutoFocus: (event: Event) => void
 }) {
   const [query, setQuery] = useState("")
   const suggestions = resourceSuggestions(listing, query)
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
+        onCloseAutoFocus={onCloseAutoFocus}
         className="grid max-h-[85dvh] grid-rows-[auto_auto_minmax(0,1fr)]"
         data-testid="mcp-picker"
       >

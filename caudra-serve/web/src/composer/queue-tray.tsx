@@ -58,13 +58,8 @@ import {
 import { AREA_ATTRIBUTE, ROW_ATTRIBUTE, SECTION_ATTRIBUTE, useQueueDrag } from "#web/composer/sortable"
 import { focusDropped, useAnnouncer } from "#web/composer/use-announcer"
 import { Button } from "#web/components/ui/button"
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuShortcut,
-  DropdownMenuTrigger,
-} from "#web/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { MenuActions } from "#web/components/ui/menu-parts"
 import { selectedMode } from "@/controls/model"
 import { Sheet, SheetContent, SheetTitle } from "#web/components/ui/sheet"
 import { useSmallScreen } from "#web/hooks/use-mobile"
@@ -549,17 +544,12 @@ function TrayBody({
                             rowElement(item.id)?.focus()
                           }}
                         >
-                          {actions.map((action) => (
-                            <DropdownMenuItem
-                              key={action}
-                              className="pointer-coarse:min-h-11"
-                              variant={action === "delete" ? "destructive" : "default"}
-                              onSelect={() => void run(action, item)}
-                            >
-                              {actionLabel(action, item, mode)}
-                              {ACTION_KEYS[action] && <DropdownMenuShortcut aria-hidden>{ACTION_KEYS[action]}</DropdownMenuShortcut>}
-                            </DropdownMenuItem>
-                          ))}
+                          <MenuActions kind="dropdown" actions={actions.map((action) => ({
+                            label: actionLabel(action, item, mode),
+                            shortcut: ACTION_KEYS[action],
+                            destructive: action === "delete",
+                            onSelect: () => void run(action, item),
+                          }))} />
                         </DropdownMenuContent>
                       </DropdownMenu>
                     </li>

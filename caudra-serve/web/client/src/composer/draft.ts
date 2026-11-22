@@ -16,6 +16,10 @@ export const MAX_ATTACHMENTS = 8
 export const MAX_TEXT_BYTES = 512 * 1024
 export const MAX_PROMPT_WIRE_BYTES = 7 * 1024 * 1024
 const DRAFT_JOINER = "\n"
+export const ATTACH_LABEL = "Attach"
+/** The file input the Attach menu's Images item opens. */
+export const ATTACH_IMAGES = "Attach images"
+export const ATTACH_ITEMS = { images: "Images", pdf: "PDF", mcp: "MCP resource" } as const
 export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"]
 export const UNSUPPORTED_IMAGE =
   "Use a PNG, JPEG, WebP or GIF image. HEIC and other file types are not supported."

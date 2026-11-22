@@ -14,7 +14,9 @@ import { DelegationCard, SHOWN_STEPS } from "./delegation-card"
 import { applyLive, newConversation, type ChildConversation } from "@/chat/children/reconcile"
 import { ParentContext } from "./source"
 import { delegationKey } from "@/chat/children/session"
-import { BRIEF, CHILD_STATES, DELEGATED, DELEGATING, earlierSteps, ENDINGS, GUIDANCE_QUEUED, IN_BACKGROUND, NEEDS_ANSWER, STOPPING, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
+import { BACKGROUND_CHILD, BRIEF, CANCEL_SUBAGENT, CHILD_DETAILS, CHILD_STATES, DELEGATED, DELEGATING, earlierSteps, ENDINGS, GUIDANCE_QUEUED, IN_BACKGROUND, NEEDS_ANSWER, OPEN_CONVERSATION, STOP_KEEPS, STOPPING, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
+import { ServicesContext, type ChatServices } from "@/chat/transcript"
+import { BACKGROUND_FEATURE } from "@/orchestration/model"
 
 const PARENT = "parent"
 const CHILD = "tsk_find-the-callers"
@@ -114,7 +116,41 @@ function guidedCard(child: Subagent, waiting: string[], returned: ReturnedGuidan
   return host.querySelector<HTMLElement>('[data-testid="delegation-card"]')!
 }
 
-const facts = (root: HTMLElement) => [...root.querySelectorAll(".child-facts")].map((line) => [...line.children].map((fact) => fact.textContent))
+/** The card of `child`, shown live over a ready session that can move children to the background, whose stops it records. */
+function liveCard(child: Subagent, conversations: Record<string, ChildConversation> = {}): { shown: HTMLElement; stops: string[][] } {
+  const store = appStore()
+  const stops: string[][] = []
+  store.setState({ sessionControls: { [PARENT]: { features: [BACKGROUND_FEATURE] } }, sessions: { [PARENT]: { ...emptySession(PARENT, null), readiness: "ready", subagents: [child] } } } as never)
+  const services: ChatServices = {
+    sessionId: PARENT,
+    stopChild: async (...args) => void stops.push(args),
+  }
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  roots.push(root)
+  act(() => root.render(<ServicesContext value={services}>{cardTree(store, child, conversations)}</ServicesContext>))
+  return { shown: host.querySelector<HTMLElement>('[data-testid="delegation-card"]')!, stops }
+}
+
+/** What the card's menu offers, opening it where it has one. */
+async function menuItems(shown: HTMLElement): Promise<string[]> {
+  const trigger = shown.querySelector<HTMLElement>('[data-testid="child-menu"]')
+  if (trigger === null) return []
+  await act(async () => void trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  return [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent ?? "")
+}
+
+/** The facts the card of `child` folds under its details, unfolded, a list per line. */
+function foldedFacts(child: Subagent, conversations: Record<string, ChildConversation> = {}): (string | null)[][] {
+  const { shown } = liveCard(child, conversations)
+  const fold = [...shown.querySelectorAll("details")].find((details) => details.querySelector("summary")!.textContent === CHILD_DETAILS)!
+  act(() => {
+    fold.open = true
+    fold.dispatchEvent(new Event("toggle"))
+  })
+  return [...fold.querySelectorAll(".child-facts")].map((line) => [...line.children].map((fact) => fact.textContent))
+}
 const standing = (root: HTMLElement) => root.querySelector(".delegation-head .tool-qualifier")!.textContent
 const permission = (childSessionId?: string): Ask => ({
   kind: "permission",
@@ -133,7 +169,7 @@ describe("a delegation card", () => {
     expect(shown.querySelector(".delegation-head .tool-verb")!.textContent).toBe(DELEGATING)
     expect(standing(shown)).toBe(CHILD_STATES.working)
     expect(shown.querySelector('[data-testid="clock"]')).not.toBeNull()
-    expect(facts(shown)).toEqual([[MODEL, thinkingText(THINKING), toolCountText(2)], [tokensText(TOKENS)]])
+    expect(foldedFacts(subagent(), { [CHILD]: conversation(CHILD, [readFile(1), readFile(2)]) })).toEqual([[MODEL, thinkingText(THINKING), toolCountText(2)], [tokensText(TOKENS)]])
     expect(steps(shown).map((step) => step.querySelector(".tool-target")!.textContent)).toEqual(["file-1.ts", "file-2.ts"])
   })
 
@@ -145,8 +181,16 @@ describe("a delegation card", () => {
     expect(card(subagent(overrides), {}).querySelector(".delegation-head .tool-verb")!.textContent).toBe(verb)
   })
 
+  test("the way to the conversation leads the card, and what the child runs on stays folded", () => {
+    const { shown } = liveCard(subagent(), { [CHILD]: conversation(CHILD, [readFile(1)]) })
+    const body = [...shown.querySelector(".delegation-body")!.children].map((part) => part.className)
+
+    expect(body.slice(0, 2)).toEqual(["delegation-actions", "delegation-steps"])
+    expect(shown.querySelector(".child-facts")).toBeNull()
+  })
+
   test.each(["off", "none"])("a child whose thinking is %s leaves thinking unsaid", (thinking) => {
-    expect(facts(card(subagent({ thinking }), {}))[0]).toEqual([MODEL])
+    expect(foldedFacts(subagent({ thinking }))[0]).toEqual([MODEL])
   })
 
   test("a running child whose start the page never learned shows no time rather than a clock from zero", () => {
@@ -223,7 +267,7 @@ describe("a delegation card", () => {
     expect(ending.getAttribute("data-ending")).toBe(ENDINGS.result)
     expect(ending.querySelector("summary")!.textContent).toBe(ENDINGS.result)
     expect(ending.querySelector("details")!.hasAttribute("open")).toBe(false)
-    expect(facts(shown).at(-1)).toEqual([tokensText(TOKENS)])
+    expect(foldedFacts(subagent({ state: "completed", output: RESULT, durationMs: 2_000 })).at(-1)).toEqual([tokensText(TOKENS)])
   })
 
   test("a child that ended on a blocker says so in a warning, its blocker open", () => {
@@ -272,6 +316,29 @@ describe("a delegation card", () => {
 
     const [delegating] = steps(shown)
     expect(delegating.querySelector('ol[data-depth="1"] [data-testid="delegation-step"] .tool-target')!.textContent).toBe("file-1.ts")
+  })
+
+  test.each<[string, Partial<Subagent>, string[]]>([
+    ["a running child keeps its stop and its move to the background in its menu", {}, [CANCEL_SUBAGENT, BACKGROUND_CHILD]],
+    ["a child asked to stop offers neither again", { stopping: true }, []],
+    ["a child that ended has no menu", { state: "completed" }, []],
+  ])("%s", async (_, overrides, offered) => {
+    const { shown } = liveCard(subagent(overrides))
+
+    expect(shown.querySelector(".delegation-actions > button")!.textContent).toBe(OPEN_CONVERSATION)
+    expect(await menuItems(shown)).toEqual(offered)
+  })
+
+  test("stopping a child from its card asks first, and stops it only once confirmed", async () => {
+    const { shown, stops } = liveCard(subagent())
+    await menuItems(shown)
+
+    act(() => document.querySelector<HTMLElement>('[data-testid="stop-child"]')!.click())
+    expect(stops).toEqual([])
+    expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain(STOP_KEEPS.subagent)
+
+    await act(async () => document.querySelector<HTMLElement>('[data-testid="confirm-stop-child"]')!.click())
+    expect(stops).toEqual([[CHILD, "subagent"]])
   })
 
   test("a call that is not a delegation never nests a child, even one sharing its id", () => {

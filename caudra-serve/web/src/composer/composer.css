@@ -377,6 +377,11 @@
     width: 2rem;
     padding: 0;
   }
+  @media (pointer: coarse) {
+    .composer-compact-settings {
+      width: 2.75rem;
+    }
+  }
 }
 
 .composer-editing {
