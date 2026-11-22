@@ -10,6 +10,7 @@ import { inCapturedWindow } from "#web/chat/following-window"
 import { NearRoot } from "#web/chat/near"
 import { lastRowOf } from "@/chat/reveal"
 import { ConversationRunning } from "@/chat/streaming"
+import { EARLIER_FAILED, LOAD_EARLIER, LOADING_EARLIER, TRY_AGAIN } from "@/chat/children/words"
 import { CLOSE_FIND, CONVERSATION_TURNS, FIND, matchCount, matchingRows, NEXT_MATCH, PREVIOUS_MATCH, turnLabel, turnStops } from "@/chat/navigation"
 import type { TimelineRow } from "@/chat/timeline"
 import { copyAsMarkdown, MESSAGE_LIST } from "#web/chat/selection-markdown"
@@ -46,6 +47,51 @@ const CONVERSATION = "Conversation"
 /** Padding on the scroller would be room the list never counts, so the room above the first row
  * is a header it counts, and each scroll to a row keeps the same room. */
 const LIST_TOP = <div style={{ height: LIST_TOP_PX }} aria-hidden />
+const EARLIER_HEADER_PX = LIST_TOP_PX + 40
+/** Marks the part of the page a list's Find belongs to, where another list shows beside or over it. */
+export const FIND_LANE = "data-find-lane"
+const DIALOG = '[role="dialog"], [role="alertdialog"]'
+/** The roots of the mounted lists, among which a Find key picks one. */
+const finders = new Set<HTMLElement>()
+
+/** The page of rows before the first one shown, which the list reads at its top. */
+export interface EarlierPage {
+  reading: boolean
+  failed: boolean
+  read: () => void
+}
+
+/** The list Find opens in for a key `target` heard: the one shown in the
+ * target's lane, else the one outside any lane, else the first shown. Only
+ * lists inside a dialog count while one is open. */
+function findOwner(target: EventTarget | null): HTMLElement | null {
+  const dialog = document.querySelector(DIALOG) !== null
+  const shown = [...finders].filter((root) => root.getClientRects().length > 0 && (!dialog || root.closest(DIALOG) !== null))
+  const laneOf = (node: Element | null) => node?.closest(`[${FIND_LANE}]`) ?? null
+  const lane = laneOf(target instanceof Element ? target : null)
+  return shown.find((root) => laneOf(root) === lane) ?? shown.find((root) => laneOf(root) === null) ?? shown[0] ?? null
+}
+
+/** The way to the earlier page at the top of the list: read on as the reader
+ * scrolls there, or by this button, which says when a read failed. */
+function EarlierTrigger({ earlier }: { earlier: EarlierPage }) {
+  return (
+    <div className="chat-lane flex flex-wrap items-center justify-center gap-2 text-xs text-muted-foreground" style={{ paddingTop: LIST_TOP_PX }} data-testid="earlier-trigger">
+      {earlier.failed && <span role="alert">{EARLIER_FAILED}</span>}
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="pointer-coarse:min-h-11"
+        aria-disabled={earlier.reading}
+        data-testid="load-earlier"
+        onClick={() => earlier.reading || earlier.read()}
+      >
+        {earlier.reading ? LOADING_EARLIER : earlier.failed ? TRY_AGAIN : LOAD_EARLIER}
+      </Button>
+    </div>
+  )
+}
 
 interface EndIntent {
   top: number
@@ -117,7 +163,8 @@ export const MessageList = memo(function MessageList({
   turnFooter,
   reveal,
   expand = false,
-  onRevealed
+  onRevealed,
+  earlier = null
 }: {
   transcript: TranscriptSource
   sessionId?: string
@@ -134,6 +181,8 @@ export const MessageList = memo(function MessageList({
   /** Whether the row scrolled to opens, and the item of `reveal` it shows with it. */
   expand?: boolean
   onRevealed?: () => void
+  /** The page before the first row, where there is one to read. Its rows never count as new. */
+  earlier?: EarlierPage | null
 }) {
   const rows = useRows(transcript)
   const density = useDensity(scope)
@@ -146,7 +195,8 @@ export const MessageList = memo(function MessageList({
   const [opened] = useState(() => remembered.get(scope) ?? FOLLOWING)
   const [state, setState] = useState(opened)
   const current = useRef(state)
-  const seen = useRef({ prompt, rows: rows.length })
+  const seen = useRef({ prompt, rows: rows.length, last: rows.at(-1)?.key })
+  const readingEarlier = useRef(false)
   const touchStart = useRef<number | null>(null)
   const endIntent = useRef<EndIntent | null>(null)
   const [finding, setFinding] = useState(false)
@@ -208,10 +258,14 @@ export const MessageList = memo(function MessageList({
     onRevealed?.()
   }, [reveal, expand, rows, sessionId, goTo, onRevealed])
   useLayoutEffect(() => {
-    const added = rows.length - seen.current.rows
+    readingEarlier.current = earlier?.reading === true
+  }, [earlier])
+  useLayoutEffect(() => {
+    const was = seen.current.last === undefined ? -1 : rows.findIndex((row) => row.key === seen.current.last)
+    const added = was < 0 ? rows.length - seen.current.rows : rows.length - 1 - was
     const local = prompt !== null && prompt !== seen.current.prompt && added > 0
     const sent = local ? transcript.get().entities[prompt] : undefined
-    seen.current = { prompt, rows: rows.length }
+    seen.current = { prompt, rows: rows.length, last: rows.at(-1)?.key }
     if (sent?.type === "message" && sent.local) dispatch({ type: "sent", row: prompt! })
     else if (current.current.mode === "released") dispatch({ type: "activity", rows: added, grew: false })
     else if (added > 0) toEnd()
@@ -229,7 +283,7 @@ export const MessageList = memo(function MessageList({
       const next = transcript.get().revision
       if (next === revision) return
       revision = next
-      dispatch({ type: "activity", rows: 0, grew: true })
+      if (!readingEarlier.current) dispatch({ type: "activity", rows: 0, grew: true })
     })
   }, [state.mode, transcript, dispatch])
   useLayoutEffect(() => {
@@ -285,6 +339,8 @@ export const MessageList = memo(function MessageList({
     [scope]
   )
   useEffect(() => {
+    const own = root.current!
+    finders.add(own)
     const onKey = (event: KeyboardEvent) =>
       dispatchKey(
         event,
@@ -293,8 +349,7 @@ export const MessageList = memo(function MessageList({
             id: "find",
             keys: "mod+f",
             label: FIND,
-            when: (context) =>
-              !context.terminal && !context.dialog && !!root.current?.getClientRects().length,
+            when: (context) => !context.terminal && findOwner(event.target) === own,
             run: () => {
               setFinding(true)
               requestAnimationFrame(() => findInput.current?.focus())
@@ -305,7 +360,10 @@ export const MessageList = memo(function MessageList({
         /Mac/.test(navigator.platform)
       )
     document.addEventListener("keydown", onKey)
-    return () => document.removeEventListener("keydown", onKey)
+    return () => {
+      finders.delete(own)
+      document.removeEventListener("keydown", onKey)
+    }
   }, [])
   const moveHit = (next: number) => {
     if (!search.length) return
@@ -448,8 +506,9 @@ export const MessageList = memo(function MessageList({
           anchoredEndSpace={anchoredEndSpace}
           initialScrollAtEnd={restored < 0}
           initialScrollIndex={restored < 0 ? undefined : { index: restored, viewOffset: opened.position!.offset }}
-          ListHeaderComponent={LIST_TOP}
-          estimatedHeaderSize={LIST_TOP_PX}
+          ListHeaderComponent={earlier === null ? LIST_TOP : <EarlierTrigger earlier={earlier} />}
+          estimatedHeaderSize={earlier === null ? LIST_TOP_PX : EARLIER_HEADER_PX}
+          onStartReached={earlier === null || earlier.reading || earlier.failed ? undefined : earlier.read}
           className="isolate min-h-0 flex-1 overflow-y-auto"
           data-testid="message-list"
           {...TIMELINE_ROLE}
