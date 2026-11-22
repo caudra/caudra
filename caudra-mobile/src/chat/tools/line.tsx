@@ -21,7 +21,7 @@ const STATE_ICONS: Record<Exclude<Execution, "running" | "cancelling">, LucideIc
   cancelled: icons.stop,
   unknown: icons.toolState.unknown,
 }
-export const TONE_CLASSES: Record<NonNullable<HeaderParts["tone"]>, string> = {
+const TONE_CLASSES: Record<NonNullable<HeaderParts["tone"]>, string> = {
   failed: "text-destructive",
   warning: "text-muted-foreground",
   attention: "text-primary",
