@@ -18,6 +18,7 @@ const STARTED: TerminalInfo = { id: 7, cwd: CWD, command: null, exited: false }
 const ELSEWHERE: TerminalInfo = { ...STARTED, id: 8 }
 const REFUSAL = "No such directory"
 const mockSight = { focused: true }
+const close = jest.fn()
 
 jest.mock("expo-router", () => ({ router: { push: jest.fn() }, useIsFocused: () => mockSight.focused }))
 
@@ -35,7 +36,7 @@ async function setup(openTerminal: AppState["openTerminal"]) {
   store.setState({ sessions: { [SESSION]: emptySession(SESSION, CWD) }, openTerminal })
   const tree = () => (
     <StoreContext value={store}>
-      <ChatActions sessionId={SESSION} tint={undefined} />
+      <ChatActions sessionId={SESSION} onClose={close} />
     </StoreContext>
   )
   const view = await render(tree())
@@ -49,6 +50,7 @@ test("the Terminal action opens the shell the server started, not another in the
   })
   await fireEvent.press(screen.getByTestId("chat-terminal"))
   expect(jest.mocked(router.push).mock.calls).toEqual([[terminalHref(SELF_NODE, STARTED.id)]])
+  expect(close).toHaveBeenCalledTimes(1)
 })
 
 test("the Terminal action says why the server started no shell", async () => {
@@ -57,6 +59,7 @@ test("the Terminal action says why the server started no shell", async () => {
   await fireEvent.press(screen.getByTestId("chat-terminal"))
   expect(error).toHaveBeenCalledWith(REFUSAL)
   expect(router.push).not.toHaveBeenCalled()
+  expect(close).not.toHaveBeenCalled()
 })
 
 test("a shell that starts after the chat went away opens nothing", async () => {

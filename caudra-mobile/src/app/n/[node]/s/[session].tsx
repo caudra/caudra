@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from "react"
-import { Text, View, type TextInputInstance } from "react-native"
+import { ActivityIndicator, Text, View, type TextInputInstance } from "react-native"
 import { Stack, useFocusEffect, useLocalSearchParams } from "expo-router"
 import { useHeaderHeight } from "expo-router/react-navigation"
 import { KeyboardAvoidingView } from "react-native-keyboard-controller"
@@ -38,7 +38,6 @@ import { ServerScreen } from "~/servers/server-screen"
 import { NextBlocked } from "~/sessions/next-blocked"
 import { FullScreenExit, fullScreenPadding, useFullScreen } from "~/ui/full-screen"
 import { icons } from "~/ui/icons"
-import { ChatActions } from "~/workbench/chat-actions"
 import { HeaderAction } from "~/workbench/header-action"
 
 const LOADING = "Loading…"
@@ -134,7 +133,6 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
             <HeaderAction testID="chat-find" label={FIND} icon={icons.search} tint={tintColor} disabled={!session} onPress={() => setFinding(!finding)} />
             <FollowAction server={connection.id} node={node} session={sessionId} tint={tintColor} />
             <HeaderAction testID="chat-controls" label={SESSION_CONTROLS} icon={icons.controls} tint={tintColor} onPress={() => setSheet({ kind: "controls" })} />
-            <ChatActions sessionId={sessionId} tint={tintColor} />
           </View>
         </StoreContext.Provider>
       ) }} />
@@ -146,9 +144,10 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
         <Conversation session={session} sheet={sheet} setSheet={setSheet} onFullScreen={fullScreen.enter} closeFind={finding ? closeFind : undefined} />
       ) : (
         failure === null && (
-          <Text testID="chat-loading" className="p-4 text-sm text-muted-foreground">
-            {LOADING}
-          </Text>
+          <View testID="chat-loading" className="flex-row items-center gap-2 p-4">
+            <ActivityIndicator />
+            <Text className="text-sm text-muted-foreground">{LOADING}</Text>
+          </View>
         )
       )}
       {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} />}

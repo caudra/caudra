@@ -11,6 +11,8 @@ import { useListFollow } from "~/chat/list-follow"
 import { TurnFooter } from "~/chat/turn-footer"
 import { FindBar, TurnPicker } from "~/chat/navigation"
 import { FoldViewport, PinnedBar, usePinnedFold } from "~/chat/pinned-fold"
+import { Icon } from "~/ui/icon"
+import { icons } from "~/ui/icons"
 
 const ESTIMATED_ROW_PX = 64
 const LIST_STYLE = { flex: 1 }
@@ -90,7 +92,8 @@ export const MessageList = memo(function MessageList({ sessionId, running, sourc
               <TurnPicker rows={rows} transcript={transcript} go={follow.go} />
             </View>
             {follow.state.mode === "released" && (
-              <Pressable testID="jump-to-latest" accessibilityRole="button" onPress={follow.resume} className="absolute bottom-3 min-h-11 self-center justify-center rounded-full border border-border bg-secondary px-4">
+              <Pressable testID="jump-to-latest" accessibilityRole="button" onPress={follow.resume} className="absolute bottom-3 min-h-11 flex-row items-center gap-1.5 self-center rounded-full border border-border bg-secondary px-4">
+                <Icon icon={icons.latest} size="sm" className="text-secondary-foreground" />
                 <Text className="text-secondary-foreground">{JUMP_TO_LATEST}{unseen && ` · ${unseen}`}</Text>
               </Pressable>
             )}

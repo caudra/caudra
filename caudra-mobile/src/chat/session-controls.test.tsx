@@ -9,7 +9,7 @@ import { RETRY_NOW_LABEL, RETRYING_NOW_TEXT, retryWaitText, UNDO_REVERT_LABEL } 
 import { FULL_SCREEN } from "@/navigation/full-screen"
 import { LIST_FEATURE, TASKS_LABEL } from "@/orchestration/model"
 import type { ListedSession } from "@/sessions/api"
-import { SAVE_LABEL, SESSION_RENAMED, SESSION_TITLE_LABEL } from "@/sessions/rename"
+import { RENAME_SESSION, SAVE_LABEL, SESSION_RENAMED, SESSION_TITLE_LABEL } from "@/sessions/rename"
 import { StoreContext, type AppState, type AppStore } from "@/store"
 import { ActivityLine } from "~/chat/activity"
 import { SessionControlsSheet } from "~/chat/session-controls"
@@ -26,6 +26,7 @@ const UNDO_FEATURES = [REVERT_FEATURE, REVERT_AT_FEATURE, UNREVERT_FEATURE]
 const SECTIONS = ["open-todos", "open-background", "controls-prompts", "undo-revert"]
 
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
+jest.mock("expo-router", () => ({ router: { push: jest.fn() }, useIsFocused: () => true }))
 afterEach(() => { jest.clearAllMocks() })
 
 const onClose = jest.fn()
@@ -83,11 +84,13 @@ test("automations alone still open the background sheet", async () => {
   expect(screen.getByRole("button", { name: TASKS_LABEL })).toBeOnTheScreen()
 })
 
-test("Save renames the session", async () => {
+test("Rename opens the title field, and Save renames the session", async () => {
   const store = openStore(sessionWith(), [])
   const changeSession = jest.fn<AppState["changeSession"]>(async () => {})
   store.setState({ known: { [SESSION]: LISTED }, changeSession })
   await renderSheet(store)
+  expect(screen.queryByLabelText(SESSION_TITLE_LABEL)).toBeNull()
+  await fireEvent.press(screen.getByRole("button", { name: RENAME_SESSION }))
   expect(screen.getByLabelText(SESSION_TITLE_LABEL)).toHaveDisplayValue(LISTED.title!)
   await fireEvent.changeText(screen.getByLabelText(SESSION_TITLE_LABEL), NEW_TITLE)
   await fireEvent.press(screen.getByRole("button", { name: SAVE_LABEL }))

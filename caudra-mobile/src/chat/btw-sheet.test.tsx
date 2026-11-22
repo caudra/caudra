@@ -30,7 +30,7 @@ async function chat(serverFeatures = FEATURES) {
   const btwAsk = jest.fn<AppState["btwAsk"]>().mockResolvedValue({ asideId: ASIDE })
   store.setState({ serverFeatures, sessions: { [SESSION]: session }, chatConnection: "open", submitDraft, stop, btwAsk })
   await render(<StoreContext value={store}>
-    <ChatActions tint={undefined} sessionId={SESSION} />
+    <ChatActions sessionId={SESSION} onClose={() => undefined} />
     <Composer session={session} ready />
     <BtwSheet sessionId={SESSION} ready />
   </StoreContext>)
@@ -41,7 +41,7 @@ test.each([
   { features: [], btw: false, catchUp: false },
   { features: [BTW_FEATURE], btw: true, catchUp: false },
   { features: [BTW_CATCHUP_FEATURE], btw: false, catchUp: true },
-])("slash suggestions and the header follow $features", async ({ features, btw, catchUp }) => {
+])("slash suggestions and the session controls follow $features", async ({ features, btw, catchUp }) => {
   await chat(features)
   await fireEvent.changeText(screen.getByTestId("prompt"), "/")
   expect(!!screen.queryByRole("button", { name: "/btw" })).toBe(btw)
