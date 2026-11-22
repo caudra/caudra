@@ -1,11 +1,12 @@
-import { ChevronLeftIcon, XIcon } from "lucide-react"
-import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ElementType, type ReactNode, type RefObject } from "react"
+import { ChevronLeftIcon, ChevronRightIcon, XIcon } from "lucide-react"
+import { Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ElementType, type ReactNode, type RefObject } from "react"
 
 import { MessageList } from "#web/chat/message-list"
 import { todosBefore, todosOf } from "@/chat/todos/model"
 import { TodoChip, TodoPanel } from "#web/chat/todos/panel"
 import { todoSource } from "#web/chat/todos/panel-setting"
 import { Qualifier } from "#web/chat/tools/header"
+import { TurnFooter } from "#web/chat/turn/footer"
 import { ServicesContext, type ChatServices } from "@/chat/transcript"
 import type { Subagent } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
@@ -20,6 +21,7 @@ import { sessionFeatures, useApp } from "@/store"
 import { BackgroundChild } from "./background-child"
 import { ChildFacts, ChildTime, ChildUsage, OPENS_CHILD, StandingIcons } from "./delegation-card"
 import { earlierThan } from "@/chat/children/reconcile"
+import { childPath } from "@/chat/children/session"
 import { childTranscript, ParentContext, useParent, useStanding, useSubagent } from "./source"
 import { UnreadGuidance } from "./unread-guidance"
 import { BACK_TO_MAIN, CLOSE_CONVERSATION, conversationLabel, LOAD_EARLIER, LOADING_EARLIER, STOP_CHILD, STOP_FAILED, STOPPING_CHILD, TASK_CONTROLS } from "@/chat/children/words"
@@ -34,6 +36,38 @@ const CHAT_PANE = '[data-testid="chat"]'
 const CLOSES_VIEW = "data-closes-child"
 const SHEET = '[data-mode="sheet"]'
 const CHILD_VIEW = '[data-testid="child-view"]'
+
+/** A child's own turns end on what they used and the way to copy the reply,
+ * as the parent's do. What a turn changed is the parent's to list. */
+function childTurnFooter(messageId: string) {
+  return (
+    <div className="turn-end">
+      <TurnFooter messageId={messageId} />
+    </div>
+  )
+}
+
+/** A step of the way down to a child: its id and what it is called. */
+type Step = Pick<Subagent, "id" | "label">
+
+function sameSteps(a: readonly Step[], b: readonly Step[]): boolean {
+  return a.length === b.length && a.every((step, index) => step.id === b[index].id && step.label === b[index].label)
+}
+
+/** The children of `sessionId` above `subagentId`, outermost first, each a
+ * step back up to its own conversation. */
+export function AncestorSteps({ sessionId, subagentId }: { sessionId: string; subagentId: string }) {
+  const ancestors = useParent((session) => (session === undefined ? [] : childPath(session, subagentId).slice(0, -1).map(({ id, label }) => ({ id, label }))), sameSteps)
+  const openChild = useApp((state) => state.openChild)
+  return ancestors.map((step) => (
+    <Fragment key={step.id}>
+      <Button type="button" variant="ghost" size="sm" className="child-step min-h-11 md:min-h-8" title={step.label || step.id} onClick={() => openChild(sessionId, step.id)}>
+        <span className="min-w-0 truncate">{step.label || step.id}</span>
+      </Button>
+      <ChevronRightIcon className="child-step-separator" aria-hidden />
+    </Fragment>
+  ))
+}
 
 /** Beside the parent where the pane is wide, over it where it is not, and
  * the whole screen on a phone. */
@@ -213,12 +247,22 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
   const openChild = useApp((state) => state.openChild)
   const readEarlier = useApp((state) => state.readEarlier)
   const outputPage = useApp((state) => state.outputPage)
+  const stopChild = useApp((state) => state.stopChild)
+  const editDiff = useApp((state) => state.editDiff)
   const childSessionId = subagent?.childSessionId ?? `${sessionId}/${subagentId}`
   const showDecisions = useApp(state => state.sessionControls[sessionId]?.showDecisions ?? true)
   const transcript = useMemo(() => childTranscript(parent, subagentId), [parent, subagentId])
   const services = useMemo<ChatServices>(
-    () => ({ sessionId: childSessionId, rootSessionId: sessionId, childConversation: true, showDecisions, outputPage: (id, handle, offset) => outputPage(childSessionId, id, handle, offset) }),
-    [childSessionId, sessionId, outputPage, showDecisions]
+    () => ({
+      sessionId: childSessionId,
+      rootSessionId: sessionId,
+      childConversation: true,
+      showDecisions,
+      outputPage: (id, handle, offset) => outputPage(childSessionId, id, handle, offset),
+      stopChild: ready ? (id, kind) => stopChild(sessionId, id, kind) : undefined,
+      editDiff: (request) => editDiff(sessionId, request),
+    }),
+    [childSessionId, sessionId, outputPage, stopChild, editDiff, ready, showDecisions]
   )
   const view = useRef<HTMLDivElement>(null)
   const close = useCallback(() => openChild(sessionId, null), [openChild, sessionId])
@@ -244,6 +288,7 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
             {BACK_TO_MAIN}
           </Button>
         )}
+        <AncestorSteps sessionId={sessionId} subagentId={subagentId} />
         <span className="child-name tool-header" data-tone={standing.tone ?? undefined}>
           <StandingIcons standing={standing} />
           <Title className="delegation-label" title={label}>{label}</Title>
@@ -264,7 +309,7 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
         </div>
       )}
       <ServicesContext value={services}>
-        <MessageList key={childSessionId} transcript={transcript} sessionId={childSessionId} rootSessionId={sessionId} running={working} />
+        <MessageList key={childSessionId} transcript={transcript} sessionId={childSessionId} rootSessionId={sessionId} running={working} turnFooter={childTurnFooter} />
       </ServicesContext>
       <TodoPanel id={todoPanel} items={todos} task={label} />
       {seat !== undefined && <div className="child-bar">{seat}</div>}

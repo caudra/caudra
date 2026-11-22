@@ -46,7 +46,7 @@ export { STOPPED_TEXT as BTW_STOPPED } from "@/chat/reducer"
 /** Why a question typed while another is answered waits. */
 /** What a catch-up shows until the server names it. */
 export const CATCHUP_QUESTION = "Catch me up"
-const SIDE_FAILED = "The side question failed."
+export const SIDE_FAILED = "The side question failed."
 export const BTW_STILL_ANSWERING = "Still answering. Send this once it finishes."
 export const EMPTY_THREAD: BtwThread = { exchanges: [], fresh: false }
 

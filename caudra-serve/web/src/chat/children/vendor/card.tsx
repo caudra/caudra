@@ -1,7 +1,7 @@
 import { memo, useContext, useMemo } from "react"
 
 import { Markdown } from "#web/chat/markdown"
-import { ChildControls } from "#web/chat/subagent-card"
+import { ChildActions, ChildCalls } from "#web/chat/subagent-card"
 import { Details } from "#web/chat/tools/bodies/kit"
 import { Qualifier } from "#web/chat/tools/header"
 import { ServicesContext, useChildCalls, useShownItem } from "@/chat/transcript"
@@ -13,7 +13,6 @@ import { useDelegated, useParent, useSubagent } from "../source"
 import { childAsking, childStanding } from "@/chat/children/standing"
 import { DELEGATED, DELEGATING } from "@/chat/children/words"
 import { cardKind } from "@/chat/children/vendor/links"
-import { COPY_SKIP } from "#web/chat/selection-markdown"
 
 /** How the server titles a child's call on its parent's transcript: the child's label, then the call's own title. */
 const TITLE_SEPARATOR = ": "
@@ -63,6 +62,7 @@ export function VendorCard({ subagent, underCall = false }: { subagent: Subagent
   const asking = useParent((session) => childAsking(session, subagent.id))
   const standing = useMemo(() => childStanding(subagent, asking), [subagent, asking])
   const working = subagent.state === "working"
+  const { sessionId } = useContext(ServicesContext)
   return (
     <ChildFrame data-testid="subagent" data-child={subagent.id} data-state={subagent.state} data-standing={standing.word} tone={standing.tone} head={
       <>
@@ -84,11 +84,11 @@ export function VendorCard({ subagent, underCall = false }: { subagent: Subagent
       )}
       <Ending subagent={subagent} />
       <ChildUsage subagent={subagent} />
-      <ChildControls id={subagent.id} kind="subagent" active={working} />
-      <div className="delegation-actions" {...{ [COPY_SKIP]: true }}>
+      <ChildCalls id={subagent.id} />
+      <ChildActions sessionId={sessionId} id={subagent.id} kind="subagent" label={subagent.label} active={working}>
         <TaskLink taskId={subagent.id} className={COMPACT_LINK} />
         {working && <TaskLink taskId={subagent.id} className={COMPACT_LINK}>Guide</TaskLink>}
-      </div>
+      </ChildActions>
     </ChildFrame>
   )
 }

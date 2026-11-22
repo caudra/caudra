@@ -12,7 +12,7 @@ const ALL = [REVERT_AT_FEATURE, REVERT_FEATURE, FORK_FEATURE, REWIND_FEATURE, RE
 const READY = { features: ALL, ready: true, canFork: true, last: true, nested: false, pending: false }
 const UNDO_WARNING = "You can undo it until another prompt starts."
 
-test.each<[string, MessageItem, Partial<typeof READY>, RowAction[]]>([
+test.each<[string, MessageItem, Partial<Parameters<typeof rowActions>[1]>, RowAction[]]>([
   ["the last prompt of an idle session", PROMPT, {}, ["cite", "edit", "retry", "forkBefore", "revert"]],
   ["an earlier prompt", PROMPT, { last: false }, ["cite", "edit", "forkBefore", "revert"]],
   ["a prompt while the session works", PROMPT, { ready: false }, ["cite", "forkBefore"]],
@@ -20,6 +20,7 @@ test.each<[string, MessageItem, Partial<typeof READY>, RowAction[]]>([
   ["a reply with a revert to undo", REPLY, { pending: true }, ["cite", "undo", "fork", "revert"]],
   ["a prompt without the session's features", PROMPT, { features: [] }, ["cite"]],
   ["a row of a child's conversation", PROMPT, { nested: true }, []],
+  ["a row of a side thread", PROMPT, { side: true, nested: true, pending: true }, ["cite"]],
 ])("%s offers its actions", (_, item, options, actions) => {
   expect(rowActions(item, { ...READY, ...options })).toEqual(actions)
 })

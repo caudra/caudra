@@ -1,12 +1,12 @@
 import { BotIcon, SquareIcon } from "lucide-react"
-import { memo, useContext, useMemo, useState, type ComponentProps, type ReactNode } from "react"
+import { memo, useContext, useMemo, type ComponentProps, type ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "#web/chat/clock-leaf"
 import { Markdown } from "#web/chat/markdown"
 import { useRowDetailsKey } from "#web/chat/row-details"
 import { ChatRowMenu } from "#web/chat/row-menu"
-import { COPY_SKIP } from "#web/chat/selection-markdown"
+import { ChildActions } from "#web/chat/subagent-card"
 import { measureHeader, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
 import { Details } from "#web/chat/tools/bodies/kit"
 import { Qualifier, StateSlot } from "#web/chat/tools/header"
@@ -24,11 +24,10 @@ import { Button } from "#web/components/ui/button"
 import { cn } from "#web/lib/utils"
 import { returnedOf, useApp } from "@/store"
 
-import { BackgroundChild } from "./background-child"
 import { childSessionOf } from "@/chat/children/session"
 import { ParentContext, useDelegated, useParent, useStanding, useSubagent } from "./source"
 import { childEnding, type Standing } from "@/chat/children/standing"
-import { BRIEF, DELEGATED, DELEGATING, earlierSteps, ENDINGS, OPEN_CONVERSATION } from "@/chat/children/words"
+import { BRIEF, CHILD_DETAILS, DELEGATED, DELEGATING, earlierSteps, ENDINGS, OPEN_CONVERSATION } from "@/chat/children/words"
 import "./children.css"
 
 /** How many of a child's latest steps its card lists; the rest it counts. */
@@ -175,9 +174,27 @@ export function Ending({ subagent }: { subagent: Subagent }) {
   )
 }
 
-/** A child the parent's call started, in place of that call: what it was
- * asked to do, how it stands, its latest steps, what it said last, and the
- * way to its conversation. While it runs, the card never gets shorter. */
+/** What the child runs on and what it used, folded on its card, where it says any. */
+function FoldedFacts({ subagent }: { subagent: Subagent }) {
+  const steps = useParent((session) => stepKeys(session?.childConversations[subagent.id]?.shown).length)
+  const totals = useParent((session) => session?.childConversations[subagent.id]?.live.totals)
+  const facts = childFacts(subagent, steps)
+  const usage = childUsage(subagent, totals)
+  if (![...facts, ...usage].some((fact) => fact !== undefined)) return null
+  return (
+    <div className="delegation-brief">
+      <Details title={CHILD_DETAILS}>
+        <Facts facts={facts} />
+        <Facts facts={usage} />
+      </Details>
+    </div>
+  )
+}
+
+/** A child the parent's call started, in place of that call: how it stands,
+ * the way to its conversation, its latest steps, what it said last, then
+ * what it was asked to do and the rest of what it is, folded. While it runs,
+ * the card never gets shorter. */
 export const DelegationCard = memo(function DelegationCard({ subagentId, item }: { subagentId: string; item?: ToolItem }) {
   const parent = useContext(ParentContext)
   const subagent = useSubagent(subagentId)
@@ -188,7 +205,6 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
   const working = subagent === undefined || subagent.state === "working"
   const held = useHeldHeight(working)
   const label = subagent?.label || subagentId
-  const [said, setSaid] = useState<string | null>(null)
   const details = item ? toolDetails(item.call, item.id) : { facts: [] }
   const menu = useRowDetailsKey(details, !!item)
   return (
@@ -203,7 +219,20 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
         {item && <ChatRowMenu rowKey={item.key} {...details} label={label} placement="trailing" {...menu.control} />}
       </>
     }>
-      {subagent && <ChildFacts subagent={subagent} />}
+      {parent && (
+        <ChildActions sessionId={parent.sessionId} id={subagentId} kind="subagent" label={label} active={working && !subagent?.stopping}>
+          <Button type="button" size="xs" variant="outline" className="pointer-coarse:min-h-11" {...{ [OPENS_CHILD]: subagentId }} onClick={() => openChild(parent.sessionId, subagentId)}>
+            {OPEN_CONVERSATION}
+          </Button>
+          {cameBack && (
+            <span className="self-center text-xs text-muted-foreground" data-testid="guidance-came-back">
+              {GUIDANCE_CAME_BACK}
+            </span>
+          )}
+        </ChildActions>
+      )}
+      <Steps subagentId={subagentId} depth={0} />
+      {subagent && <Ending subagent={subagent} />}
       {subagent?.prompt && (
         <div className="delegation-brief">
           <Details title={BRIEF}>
@@ -211,27 +240,7 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
           </Details>
         </div>
       )}
-      <Steps subagentId={subagentId} depth={0} />
-      {subagent && <Ending subagent={subagent} />}
-      {subagent && <ChildUsage subagent={subagent} />}
-      {parent && (
-        <div className="delegation-actions" {...{ [COPY_SKIP]: true }}>
-          <Button type="button" size="xs" variant="outline" className="pointer-coarse:min-h-11" {...{ [OPENS_CHILD]: subagentId }} onClick={() => openChild(parent.sessionId, subagentId)}>
-            {OPEN_CONVERSATION}
-          </Button>
-          <BackgroundChild sessionId={parent.sessionId} subagentId={subagentId} size="xs" className="pointer-coarse:min-h-11" say={setSaid} />
-          {cameBack && (
-            <span className="self-center text-xs text-muted-foreground" data-testid="guidance-came-back">
-              {GUIDANCE_CAME_BACK}
-            </span>
-          )}
-        </div>
-      )}
-      {said && (
-        <p role="alert" className="delegation-error">
-          {said}
-        </p>
-      )}
+      {subagent && <FoldedFacts subagent={subagent} />}
     </ChildFrame>
   )
 })

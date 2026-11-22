@@ -26,6 +26,31 @@ export async function openConversation(card: Locator): Promise<Locator> {
   return view
 }
 
+/** What the menu of a child's or a background task's `card` offers, closing it again; nothing where it has no menu. */
+export async function cardMenuItems(card: Locator): Promise<string[]> {
+  const menu = card.getByTestId("child-menu")
+  if ((await menu.count()) === 0) return []
+  await menu.click()
+  const items = card.page().getByRole("menu").getByRole("menuitem")
+  await expect(items.first()).toBeVisible()
+  const labels = await items.allTextContents()
+  await card.page().keyboard.press("Escape")
+  await expect(items).toHaveCount(0)
+  return labels
+}
+
+/** Picks `label` in the menu of `card`. */
+export async function chooseCardAction(card: Locator, label: string) {
+  await card.getByTestId("child-menu").click()
+  await card.page().getByRole("menu").getByRole("menuitem", { name: label, exact: true }).click()
+}
+
+/** Stops what `card` stands for from its menu, its stop named `label`, and confirms. */
+export async function stopFromCard(card: Locator, label: string) {
+  await chooseCardAction(card, label)
+  await card.page().getByTestId("confirm-stop-child").click()
+}
+
 /** Back to the parent alone, from a conversation in any of its places. */
 export async function closeConversation(view: Locator) {
   await view.getByTestId("back-to-main").or(view.getByRole("button", { name: CLOSE_CONVERSATION, exact: true })).click()

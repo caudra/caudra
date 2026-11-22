@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState, type ReactNode } from "react"
 import { ChevronRightIcon, RefreshCwIcon } from "lucide-react"
 
 import { UnreadGuidance } from "#web/chat/children/unread-guidance"
+import { OPEN_CONVERSATION } from "@/chat/children/words"
 import { BoundedText } from "#web/chat/show-more"
 import type { Subagent } from "@/chat/types"
 import { CopyButton } from "#web/components/surfaces/copy-value"
@@ -14,6 +15,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "#web/compon
 import { SidebarMenu } from "#web/components/ui/sidebar"
 import { SaidLine } from "#web/controls/parts"
 import { HoverCardsContext, useHoverCards } from "#web/hooks/use-hover-cards"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { saveLayout } from "#web/lib/layout"
 import { usePanel } from "#web/router"
 import { shownOrder } from "@/sessions/organization"
@@ -297,6 +299,10 @@ function TaskDetail({
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const { actions, said, dialog } = useTaskActions(sessionId, task.task_id, !disabled)
   const subagent = task.kind === "agent"
+  const live = useApp((state) => agent !== undefined && state.sessions[sessionId]?.childConversations[agent.id] !== undefined)
+  const openChild = useApp((state) => state.openChild)
+  const { setPanel } = usePanel()
+  const phone = usePhoneLayout()
   return (
     <>
       <section className="flex min-w-0 flex-col gap-3" aria-label="Task details" data-testid="task-detail">
@@ -305,6 +311,18 @@ function TaskDetail({
           <StatePill state={task.state} />
           {subagent && actions.length > 0 && <RowMenu label={TASK_MENU} actions={actions} testId="task-menu" />}
         </div>
+        {live && agent && (
+          <Button
+            variant="outline"
+            className="min-h-11 self-start"
+            onClick={() => {
+              openChild(sessionId, agent.id)
+              if (phone) setPanel("chat")
+            }}
+          >
+            {OPEN_CONVERSATION}
+          </Button>
+        )}
         {agent?.activity && <p className="text-sm">{agent.activity}</p>}
         <DetailList>
           <DetailRow name="ID">

@@ -11,6 +11,7 @@ export const BLOCKED = "Blocked"
 export const DELEGATING = "Delegating"
 export const DELEGATED = "Delegated"
 export const BRIEF = "Brief"
+export const CHILD_DETAILS = "Details"
 /** What heads what a child said last: its answer, a report it sent while it
  * worked or what it had when it stopped, its blocker, or how it failed. */
 export const ENDINGS = { result: "Result", update: "Update", blocked: BLOCKED, error: "Error" } as const
@@ -22,6 +23,10 @@ export const STOP_CHILD = "Stop subagent"
 export const STOPPING_CHILD = "Stopping…"
 export const TASK_CONTROLS = "More controls"
 export const STOP_FAILED = "Could not stop this subagent."
+export const STOP_TASK = "Stop task"
+export const CANCEL_SUBAGENT = "Cancel subagent"
+/** What stopping a child from its card keeps, said before it stops. */
+export const STOP_KEEPS = { task: "The command stops now. What it printed stays.", subagent: "The subagent stops now. What it already did stays." } as const
 export const UNREAD_GUIDANCE = "This guidance did not reach the subagent."
 export const MOVE_TO_COMPOSER = "Move to message box"
 export const BACKGROUND_CHILD = "Move to background"

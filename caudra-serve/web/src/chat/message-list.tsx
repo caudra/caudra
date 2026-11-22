@@ -43,7 +43,8 @@ const remembered = new Map<string, FollowState>()
 const rowKey = (row: TimelineRow) => row.key
 const rowSize = (row: TimelineRow) => row.size
 /** `TurnAnnouncer` announces turns, so the streamed text stays silent. */
-const TIMELINE_ROLE = { role: "log", "aria-label": "Conversation", "aria-live": "off" } as const
+const TIMELINE_ROLE = { role: "log", "aria-live": "off" } as const
+const CONVERSATION = "Conversation"
 /** Padding on the scroller would be room the list never counts, so the room above the first row
  * is a header it counts, and each scroll to a row keeps the same room. */
 const LIST_TOP = <div style={{ height: LIST_TOP_PX }} aria-hidden />
@@ -112,6 +113,8 @@ export const MessageList = memo(function MessageList({
   transcript,
   sessionId = "",
   rootSessionId = sessionId,
+  scope = sessionId,
+  label = CONVERSATION,
   running = false,
   turnFooter,
   reveal,
@@ -122,6 +125,9 @@ export const MessageList = memo(function MessageList({
   sessionId?: string
   /** The saved session whose history holds this conversation, when it is a subagent's. */
   rootSessionId?: string
+  /** Where the list keeps its follow state and density, when not with the session's own. */
+  scope?: string
+  label?: string
   running?: boolean
   /** What shows under the last row of the turn the prompt `messageId` started. */
   turnFooter?: (messageId: string) => ReactNode
@@ -132,14 +138,14 @@ export const MessageList = memo(function MessageList({
   onRevealed?: () => void
 }) {
   const rows = useRows(transcript)
-  const density = useDensity(sessionId)
+  const density = useDensity(scope)
   const prompt = usePicked(transcript, (shown) => lastPrompt(shown.turns))
   const list = useRef<LegendListRef>(null)
   const root = useRef<HTMLDivElement>(null)
   const scroller = useRef<HTMLElement | null>(null)
   const [scrollRoot, setScrollRoot] = useState<HTMLElement | null>(null)
   const findInput = useRef<HTMLInputElement>(null)
-  const [opened] = useState(() => remembered.get(sessionId) ?? FOLLOWING)
+  const [opened] = useState(() => remembered.get(scope) ?? FOLLOWING)
   const [state, setState] = useState(opened)
   const current = useRef(state)
   const seen = useRef({ prompt, rows: rows.length })
@@ -275,11 +281,11 @@ export const MessageList = memo(function MessageList({
   }, [scrollRoot, dispatch])
   useLayoutEffect(
     () => () => {
-      remembered.delete(sessionId)
-      remembered.set(sessionId, follow(current.current, { type: "closed", position: readingPosition(scroller.current) }))
+      remembered.delete(scope)
+      remembered.set(scope, follow(current.current, { type: "closed", position: readingPosition(scroller.current) }))
       if (remembered.size > MAX_REMEMBERED_SESSIONS) remembered.delete(remembered.keys().next().value!)
     },
-    [sessionId]
+    [scope]
   )
   useEffect(() => {
     const onKey = (event: KeyboardEvent) =>
@@ -450,6 +456,7 @@ export const MessageList = memo(function MessageList({
           className="isolate min-h-0 flex-1 overflow-y-auto"
           data-testid="message-list"
           {...TIMELINE_ROLE}
+          aria-label={label}
           aria-busy={running}
         />
         {turns.length > 1 && (

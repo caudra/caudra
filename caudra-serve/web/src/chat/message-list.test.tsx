@@ -749,4 +749,14 @@ describe("following the transcript's end", () => {
     expect(follows(elsewhere)).toBe("following")
     expect(shownList.props).toMatchObject({ initialScrollAtEnd: true, initialScrollIndex: undefined })
   })
+
+  test("a list kept under its own scope leaves where the reader left the session's list alone", () => {
+    const id = `scoped-${session}`
+    const transcript = liveTranscript(working()).source
+    wheelUp(mount(<MessageList transcript={transcript} sessionId={id} scope={`${id}:side`} />))
+    act(() => mounted.pop()!.unmount())
+
+    expect(follows(mount(view(transcript, id)))).toBe("following")
+    expect(follows(mount(<MessageList transcript={transcript} sessionId={id} scope={`${id}:side`} />))).toBe("released")
+  })
 })

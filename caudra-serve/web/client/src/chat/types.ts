@@ -12,6 +12,7 @@ import type {
   ToolKind,
 } from "@agentclientprotocol/sdk"
 
+import type { BtwEnded } from "@/acp/btw"
 import type { RequestRefusalKind } from "@/acp/connection"
 import type { AskedQuestion, QuestionDelivery, QuestionSource } from "@/acp/controls"
 import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
@@ -50,6 +51,22 @@ export interface MessageItem extends DecisionHost {
   thinking?: string | null
   /** The commission a peer's report or outcome, delivered as this prompt, is about. */
   commission?: string
+  /** What the prompt of a side question shows besides its text. */
+  aside?: AsidePrompt
+}
+
+export interface AsidePrompt {
+  outcome: "pending" | BtwEnded["outcome"]
+  /** Who asked it, where anyone but this tab did. */
+  from?: string
+  /** The task it asks about. */
+  taskId?: string
+  /** It asks about a question form this page or the terminal shows. */
+  clarifying?: boolean
+  /** It starts the side conversation over. */
+  threadBreak?: boolean
+  /** It started before this tab heard it, so its text stands in for the question. */
+  unseen?: boolean
 }
 
 /** Where a call is in its run. `cancelling` is this page's own, between the
