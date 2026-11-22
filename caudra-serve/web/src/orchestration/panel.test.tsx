@@ -5,8 +5,10 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { LIVE_SWITCH_FEATURE, RETRY_NOW_FEATURE } from "@/acp/controls"
-import { BACKGROUND_CHILD } from "@/chat/children/words"
+import { newConversation } from "@/chat/children/reconcile"
+import { BACKGROUND_CHILD, OPEN_CONVERSATION } from "@/chat/children/words"
 import { emptySession } from "@/chat/reducer"
+import type { ChatSession, Subagent } from "@/chat/types"
 import { RETRY_NOW_LABEL, RETRYING_NOW_TEXT } from "@/controls/model"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import OrchestrationPanel, { GUIDE_NEEDS_UPDATE, REFRESH, TRANSCRIPT_NEEDS_UPDATE } from "#web/orchestration/panel"
@@ -35,7 +37,7 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-async function mount(path: string) {
+async function mount(path: string, session: Partial<ChatSession> = {}) {
   const store = createAppStore({
     fetch: () => new Promise<Response>(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -50,7 +52,7 @@ async function mount(path: string) {
   store.setState({
     chatConnection: "open",
     activeSessionId: SESSION,
-    sessions: { [SESSION]: { ...emptySession(SESSION, "/project"), readiness: "ready" } },
+    sessions: { [SESSION]: { ...emptySession(SESSION, "/project"), readiness: "ready", ...session } },
     sessionControls: { [SESSION]: { features: [LIST_FEATURE, RETRY_NOW_FEATURE, LIVE_SWITCH_FEATURE] } },
     listTasks,
     retryNow,
@@ -71,7 +73,7 @@ async function mount(path: string) {
       </RouterContextProvider>
     )
   )
-  return { container, listTasks, retryNow }
+  return { container, listTasks, retryNow, store }
 }
 
 const named = (scope: ParentNode, selector: string, label: string) =>
@@ -106,6 +108,7 @@ test("a subagent's details keep Cancel in reach and move Retry and the model swi
   const detail = container.querySelector<HTMLElement>('[data-testid="task-detail"]')!
 
   expect(named(detail, "button", CANCEL_SUBAGENT)).toBeDefined()
+  expect(named(detail, "button", OPEN_CONVERSATION)).toBeUndefined()
   expect(named(detail, "button", RETRY_NOW_LABEL)).toBeUndefined()
   expect(container.textContent).toContain(GUIDE_NEEDS_UPDATE)
   expect(container.textContent).toContain(TRANSCRIPT_NEEDS_UPDATE)
@@ -117,4 +120,16 @@ test("a subagent's details keep Cancel in reach and move Retry and the model swi
 
   await press(named(await openMenu(container), '[role="menuitem"]', SWITCH_MODEL)!)
   expect(document.querySelector(`[role="dialog"] select[aria-label="${SWITCH_MODEL_FIELD}"]`)).not.toBeNull()
+})
+
+test("a subagent whose conversation the page holds opens it from its details", async () => {
+  const agent: Subagent = { id: task.task_id, label: task.label, state: "working", tokens: null, activity: null, error: null }
+  const { container, store } = await mount(`/sessions/${SESSION}?panel=tasks&task=${task.task_id}`, {
+    subagents: [agent],
+    childConversations: { [agent.id]: newConversation(agent.id, `${SESSION}/${agent.id}`, null, true) },
+  })
+
+  await press(named(container.querySelector<HTMLElement>('[data-testid="task-detail"]')!, "button", OPEN_CONVERSATION)!)
+
+  expect(store.getState().openChildren[SESSION]).toBe(agent.id)
 })
