@@ -15,6 +15,7 @@ import { nodeLabel, projectsOf, useApp, type AppState } from "@/store"
 import { chatHref, NEW_SESSION_ROUTE } from "~/navigation/routes"
 import type { ServerConnection } from "~/servers/connection"
 import { SavedCopyNote } from "~/servers/saved-copy-note"
+import { Notice, SCREEN_NOTICE } from "~/ui/notice"
 import { placeLine, SessionRow } from "~/sessions/session-row"
 import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
@@ -183,9 +184,7 @@ export function SessionList({ connection, serverName }: { connection: Pick<Serve
     <View className="flex-1">
       {saved !== null && <SavedCopyNote savedAt={saved.savedAt} />}
       {saved === null && online && !statusLive && !unlisted && (
-        <Text testID="status-stale" className="border-b border-border bg-muted px-4 py-2 text-sm text-muted-foreground">
-          {STATUS_STALE}
-        </Text>
+        <Notice testID="status-stale" className={SCREEN_NOTICE} text={STATUS_STALE} />
       )}
       <View className="flex-row items-center gap-2 border-b border-border px-4">
         <Icon icon={icons.search} size="sm" className="text-muted-foreground" />

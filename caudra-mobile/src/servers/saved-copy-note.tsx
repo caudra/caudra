@@ -1,4 +1,4 @@
-import { Text, View } from "react-native"
+import { Notice, SCREEN_NOTICE } from "~/ui/notice"
 
 /** What a screen showing the saved copy says about it. */
 export function savedCopyText(savedAt: number): string {
@@ -8,9 +8,5 @@ export function savedCopyText(savedAt: number): string {
 
 /** Says the screen shows what the app saved of the server, not what it holds now. */
 export function SavedCopyNote({ savedAt }: { savedAt: number }) {
-  return (
-    <View testID="saved-copy" className="border-b border-border bg-muted px-4 py-2">
-      <Text className="text-sm text-muted-foreground">{savedCopyText(savedAt)}</Text>
-    </View>
-  )
+  return <Notice testID="saved-copy" className={SCREEN_NOTICE} text={savedCopyText(savedAt)} />
 }
