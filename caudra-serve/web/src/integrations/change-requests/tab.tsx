@@ -87,8 +87,9 @@ export default function ChangeRequestTab({ id, tab, shown = true }: { id: string
       {section === "Conversation" && <div className="space-y-4">
         <Conversation request={data} />
         {capabilities?.review && data.permissions.comment && <CommentBox label="Conversation comment" action="Post comment" busy={write.busy} submit={body => write.run(() => client.comment(tab, body))} />}
-        {capabilities?.change_requests && <MergeControls request={tab} detail={data} capabilities={capabilities} write={write} />}
-        {capabilities?.change_requests && <BranchActions key={data.head_sha} request={tab} detail={data} capabilities={capabilities} write={write} />}
+        {capabilities?.change_requests && <MergeControls request={tab} detail={data} capabilities={capabilities} write={write}>
+          <BranchActions key={data.head_sha} request={tab} detail={data} capabilities={capabilities} write={write} />
+        </MergeControls>}
       </div>}
       {section === "Checks" && <Checks data={checks.data} error={checks.error} retry={checks.refresh} />}
       {section === "Files" && <Files tabId={id} request={tab} detail={data} capabilities={capabilities} threads={threads.data?.items ?? []} write={write} shown={shown} service={descriptor?.name} />}

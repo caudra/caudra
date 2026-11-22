@@ -5,7 +5,7 @@ import { tabId } from "@/center/model"
 import { cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, mount, REPO, TIME } from "../testing"
 import type { Capabilities, ChangeRequestDetail, Check } from "@/integrations/schema"
 import { lastMethod, methodStorageKey, rememberMethod } from "./actions-model"
-import { APPROVE_WORKFLOWS, BRANCH_DELETED, BRANCH_UPDATED, deleteBranchWarning, WORKFLOWS_APPROVED } from "./branch-actions"
+import { APPROVE_WORKFLOWS, REQUEST_ACTIONS, BRANCH_DELETED, BRANCH_UPDATED, DELETE_BRANCH, deleteBranchDetail, deleteBranchTitle, REVERT, REVERT_CHANGES, WORKFLOWS_APPROVED } from "./branch-actions"
 import { ChangeRequestList } from "./list"
 import { AUTO_MERGE_DISABLED, AUTO_MERGE_ENABLED } from "./merge"
 import ChangeRequestTab from "./tab"
@@ -28,6 +28,8 @@ const labelled = (text: string) => document.querySelector<HTMLButtonElement>(`[a
 const menuItem = (text: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent?.includes(text))!
 const key = (target: HTMLElement, key: string, options: KeyboardEventInit = {}) => act(async () => { target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options })) })
 const openMenu = (name: string) => key(labelled(name), "ArrowDown")
+const dialog = () => document.querySelector<HTMLElement>('[role="alertdialog"]')
+const dialogButton = (text: string) => [...dialog()!.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === text)!
 const pointer = (target: HTMLElement, type: string) => act(async () => { target.dispatchEvent(new PointerEvent(type, { bubbles: true, button: 0, pointerId: 1, pointerType: "mouse", shiftKey: true })) })
 const field = (text: string) => {
   const label = [...document.querySelectorAll<HTMLLabelElement>("label")].find(label => label.textContent === text)!
@@ -61,8 +63,7 @@ async function setup(options: { detail?: Partial<ChangeRequestDetail>; capabilit
 
 test.each(["capability", "permission"])("branch controls require the %s", async gate => {
   await setup({ detail: { state: "merged", behind_by: 2, ...(gate === "permission" ? { viewer: DETAIL.viewer } : {}) }, capabilities: gate === "capability" ? { delete_branch: false, revert: false, approve_workflows: false, update_methods: [] } : {}, checks: [CHECK] })
-  expect(labelled("Branch actions")).toBeNull()
-  expect(exact("Revert changes")).toBeUndefined()
+  expect(labelled(REQUEST_ACTIONS)).toBeNull()
   expect(exact(APPROVE_WORKFLOWS)).toBeUndefined()
   cleanup()
   await setup({ detail: { behind_by: 2, ...(gate === "permission" ? { viewer: DETAIL.viewer } : {}) }, capabilities: gate === "capability" ? { update_methods: [] } : {} })
@@ -80,21 +81,24 @@ test.each(["merge", "rebase"])("branch update %s sends the displayed head and re
   expect(hasToast(BRANCH_UPDATED)).toBe(true)
 })
 
-test("close arms inline, then a closed request can delete its branch with the expected head", async () => {
+test("close asks first, then a closed request can delete its branch with the expected head", async () => {
   const { writes } = await setup()
-  expect(labelled("Branch actions")).toBeNull()
-  await click(exact(`Close ${NOUN}`))
+  await openMenu(REQUEST_ACTIONS)
+  expect(menuItem(DELETE_BRANCH)).toBeUndefined()
+  await click(menuItem(`Close ${NOUN}`))
   expect(writes).toHaveLength(0)
-  await click(exact("Confirm close?"))
-  await openMenu("Branch actions")
-  await click(menuItem("Delete branch"))
-  expect(document.body.textContent).toContain(deleteBranchWarning(DETAIL.head_ref, REPO))
+  await click(dialogButton(`Close ${NOUN}`))
+  await openMenu(REQUEST_ACTIONS)
+  expect(menuItem(`Close ${NOUN}`)).toBeUndefined()
+  await click(menuItem(`${DELETE_BRANCH} ${DETAIL.head_ref}`))
+  expect(dialog()?.textContent).toContain(deleteBranchTitle(DETAIL.head_ref))
+  expect(dialog()?.textContent).toContain(deleteBranchDetail(DETAIL.head_ref, REPO))
   expect(writes).toHaveLength(1)
-  await click(menuItem("Confirm delete?"))
+  await click(dialogButton(DELETE_BRANCH))
   expect(writes[1]?.method).toBe("DELETE")
   expect(writes[1]?.query.get("expected_head_sha")).toBe(DETAIL.head_sha)
   expect(hasToast(BRANCH_DELETED)).toBe(true)
-  expect(labelled("Branch actions")).toBeNull()
+  expect(labelled(REQUEST_ACTIONS)).toBeNull()
 })
 
 test("auto-merge uses repository methods, remembers the method, and can be disabled", async () => {
@@ -139,9 +143,10 @@ test("an armed auto-merge can still be disabled after a conflict or method remov
 
 test("revert is confirmed and the success action opens the returned request", async () => {
   const { writes, store } = await setup({ detail: { state: "merged" } })
-  await click(exact("Revert changes"))
+  await openMenu(REQUEST_ACTIONS)
+  await click(menuItem(REVERT_CHANGES))
   expect(writes).toHaveLength(0)
-  await click(exact("Confirm revert?"))
+  await click(dialogButton(REVERT))
   expect(writes[0]?.path).toEndWith("/revert")
   const notice = toast.getHistory().slice(toastStart).find(item => "title" in item && item.title === `Revert ${NOUN} opened`)!
   const action = "action" in notice ? notice.action : null

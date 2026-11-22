@@ -1,14 +1,13 @@
 import { useState } from "react"
-import { MoreHorizontalIcon } from "lucide-react"
+import { GitPullRequestClosedIcon, GitPullRequestDraftIcon, Trash2Icon, Undo2Icon } from "lucide-react"
 import { toast } from "sonner"
+import { ConfirmAction } from "#web/components/surfaces/confirm-action"
+import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { useApp } from "@/store"
 import type { Capabilities, ChangeRequestDetail, Check, RequestRef } from "@/integrations/schema"
-import { IntegrationFailure } from "../parts"
 import { ConfirmButton } from "./confirm-button"
-import { useInlineConfirm } from "./use-inline-confirm"
 import { useOpenChangeRequest } from "./open"
 import type { WriteAction } from "./use-write"
 
@@ -16,7 +15,15 @@ export const BRANCH_DELETED = "Branch deleted"
 export const BRANCH_UPDATED = "Branch updated with the base branch"
 export const WORKFLOWS_APPROVED = "Workflows approved"
 export const APPROVE_WORKFLOWS = "Approve"
-export const deleteBranchWarning = (branch: string, repo: string) => `Delete branch ${branch}? This deletes ${branch} from ${repo}. Local branches and worktrees do not change.`
+export const REQUEST_ACTIONS = "More actions"
+export const CONVERT_TO_DRAFT = "Convert to draft"
+export const REVERT_CHANGES = "Revert changes"
+export const REVERT = "Revert"
+export const DELETE_BRANCH = "Delete branch"
+export const deleteBranchTitle = (branch: string) => `Delete branch ${branch}?`
+export const deleteBranchDetail = (branch: string, repo: string) => `This deletes ${branch} from ${repo}. Local branches and worktrees do not change.`
+export const closeDetail = (noun: string) => `You can reopen the ${noun} later.`
+export const revertDetail = (noun: string) => `This opens a new ${noun} that undoes these changes.`
 type Props = { request: RequestRef; detail: ChangeRequestDetail; capabilities: Capabilities; write: WriteAction }
 
 export function BranchUpdate({ request, detail, capabilities, write }: Props) {
@@ -30,19 +37,22 @@ export function BranchUpdate({ request, detail, capabilities, write }: Props) {
   </Notice>
 }
 
+/** The rarer and destructive actions on a request, in one menu: close, convert to draft, revert, and delete its branch. */
 export function BranchActions({ request, detail, capabilities, write }: Props) {
   const client = useApp(state => state.integrationsClient)
   const open = useOpenChangeRequest()
-  const [menu, setMenu] = useState(false)
+  const [asking, setAsking] = useState<"close" | "revert" | "delete" | null>(null)
   const [deleted, setDeleted] = useState<string | null>(null)
   const head = `${detail.head_ref}:${detail.head_sha}`
-  const canDelete = capabilities.delete_branch && detail.viewer.can_delete_branch && detail.state !== "open" && deleted !== head
-  const remove = async () => {
-    if (canDelete && await write.run(() => client.deleteBranch(request, detail.head_sha))) { setDeleted(head); setMenu(false); toast.success(BRANCH_DELETED) }
-  }
-  const { armed, ...confirm } = useInlineConfirm(() => { void remove() })
   const noun = capabilities.change_request_noun ?? "change request"
+  const canClose = detail.permissions.close && detail.state === "open"
+  const canDraft = canClose && capabilities.drafts && !detail.draft
+  const canDelete = capabilities.delete_branch && detail.viewer.can_delete_branch && detail.state !== "open" && deleted !== head
   const canRevert = capabilities.revert && detail.viewer.can_merge && detail.state === "merged"
+  const close = () => { if (canClose) void write.run(() => client.state(request, "closed")) }
+  const remove = async () => {
+    if (canDelete && await write.run(() => client.deleteBranch(request, detail.head_sha))) { setDeleted(head); toast.success(BRANCH_DELETED) }
+  }
   const revert = () => {
     if (!canRevert) return
     void write.run(async () => {
@@ -50,18 +60,20 @@ export function BranchActions({ request, detail, capabilities, write }: Props) {
       toast.success(`Revert ${noun} opened`, { action: { label: `Open ${capabilities.change_request_short_noun ?? noun}`, onClick: () => open({ ...request, number: created.number }) } })
     })
   }
-  return <div className="flex flex-wrap gap-2">
-    {canRevert && <ConfirmButton key={head} label="Revert changes" confirmation="Confirm revert?" variant="outline" disabled={write.busy} action={revert} />}
-    {canDelete && <DropdownMenu open={menu} onOpenChange={setMenu}><DropdownMenuTrigger asChild><Button variant="outline" size="icon" aria-label="Branch actions" className="pointer-coarse:min-h-11 pointer-coarse:min-w-11" disabled={write.busy}><MoreHorizontalIcon className="size-4" /></Button></DropdownMenuTrigger>
-      <DropdownMenuContent className="max-w-80">
-        <DropdownMenuItem asChild variant="destructive" onSelect={event => event.preventDefault()}>
-          <button {...confirm} disabled={write.busy} className="w-full pointer-coarse:min-h-11">{armed ? "Confirm delete?" : <>Delete branch <span className="break-all font-mono">{detail.head_ref}</span></>}</button>
-        </DropdownMenuItem>
-        <p className="px-2 py-1 text-sm">{deleteBranchWarning(detail.head_ref, request.repo)}</p>
-        {write.error != null && <IntegrationFailure error={write.error} />}
-      </DropdownMenuContent>
-    </DropdownMenu>}
-  </div>
+  const actions: RowAction[] = [
+    ...(canDraft ? [{ label: CONVERT_TO_DRAFT, icon: GitPullRequestDraftIcon, disabled: write.busy, onSelect: () => { void write.run(() => client.state(request, "draft")) }, testId: "convert-to-draft" }] : []),
+    ...(canRevert ? [{ label: REVERT_CHANGES, icon: Undo2Icon, disabled: write.busy, movesFocus: true, onSelect: () => setAsking("revert"), testId: "revert-request" }] : []),
+    ...(canClose ? [{ label: `Close ${noun}`, icon: GitPullRequestClosedIcon, destructive: true, disabled: write.busy, movesFocus: true, onSelect: () => setAsking("close"), testId: "close-request" }] : []),
+    ...(canDelete ? [{ label: `Delete branch ${detail.head_ref}`, icon: Trash2Icon, destructive: true, disabled: write.busy, movesFocus: true, onSelect: () => setAsking("delete"), testId: "delete-branch" }] : []),
+  ]
+  if (!actions.length) return null
+  const answer = (shown: boolean) => { if (!shown) setAsking(null) }
+  return <>
+    <RowMenu label={REQUEST_ACTIONS} actions={actions} testId="branch-actions" />
+    <ConfirmAction open={asking === "close"} onOpenChange={answer} title={`Close ${noun}?`} detail={closeDetail(noun)} confirm={`Close ${noun}`} onConfirm={close} testId="confirm-close-request" />
+    <ConfirmAction open={asking === "revert"} onOpenChange={answer} title={`${REVERT_CHANGES}?`} detail={revertDetail(noun)} confirm={REVERT} destructive={false} onConfirm={revert} testId="confirm-revert-request" />
+    <ConfirmAction open={asking === "delete"} onOpenChange={answer} title={deleteBranchTitle(detail.head_ref)} detail={deleteBranchDetail(detail.head_ref, request.repo)} confirm={DELETE_BRANCH} onConfirm={() => { void remove() }} testId="confirm-delete-branch" />
+  </>
 }
 
 export function WorkflowApproval({ request, detail, capabilities, write, checks }: Props & { checks: Check[] }) {

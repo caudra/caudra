@@ -201,8 +201,7 @@ test("connects an integration, reviews a pull request, replies, resolves and mer
     await page.getByRole("menuitem", { name: "Merge now", exact: true }).click()
     const confirmation = page.getByRole("alertdialog", { name: "Merge pull request?", exact: true })
     await expect(confirmation).toBeVisible()
-    await confirmation.getByRole("button", { name: "Merge", exact: true }).click()
-    const merge = await write(page, `${API}/merge`, "POST", 204, () => confirmation.getByRole("button", { name: "Confirm merge?", exact: true }).click())
+    const merge = await write(page, `${API}/merge`, "POST", 204, () => confirmation.getByRole("button", { name: "Merge", exact: true }).click())
     expect(merge.method).toBe("squash")
     expect(merge.expected_head_sha).toBe("c0ffee0000000000000000000000000000000007")
     await expect(confirmation).not.toBeVisible()
@@ -239,20 +238,23 @@ test("deletes a closed request's branch and opens a revert for a merged request"
     return await response.json() as { head_ref: string; head_sha: string }
   }
   const closed = await openFromList(8)
-  await page.getByRole("button", { name: "Branch actions", exact: true }).filter({ visible: true }).click()
+  await page.getByRole("button", { name: "More actions", exact: true }).filter({ visible: true }).click()
   await page.getByRole("menuitem", { name: `Delete branch ${closed.head_ref}`, exact: true }).click()
-  await expect(page.getByText(`Delete branch ${closed.head_ref}? This deletes ${closed.head_ref} from octo/hello. Local branches and worktrees do not change.`, { exact: true })).toBeVisible()
+  const deleting = page.getByRole("alertdialog", { name: `Delete branch ${closed.head_ref}?`, exact: true })
+  await expect(deleting).toContainText(`This deletes ${closed.head_ref} from octo/hello. Local branches and worktrees do not change.`)
   const [deletion] = await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === "/api/integrations/change-requests/8/branch" && response.request().method() === "DELETE"),
-    page.getByRole("menuitem", { name: "Confirm delete?", exact: true }).click(),
+    deleting.getByRole("button", { name: "Delete branch", exact: true }).click(),
   ])
   expect(deletion.status()).toBe(204)
   expect(new URL(deletion.url()).searchParams.get("expected_head_sha")).toBe(closed.head_sha)
   await expect(page.getByText("Branch deleted", { exact: true })).toBeVisible()
 
   await openFromList(9)
-  await page.getByRole("button", { name: "Revert changes", exact: true }).filter({ visible: true }).click()
-  await write(page, "/api/integrations/change-requests/9/revert", "POST", 201, () => page.getByRole("button", { name: "Confirm revert?", exact: true }).filter({ visible: true }).click())
+  await page.getByRole("button", { name: "More actions", exact: true }).filter({ visible: true }).click()
+  await page.getByRole("menuitem", { name: "Revert changes", exact: true }).click()
+  const reverting = page.getByRole("alertdialog", { name: "Revert changes?", exact: true })
+  await write(page, "/api/integrations/change-requests/9/revert", "POST", 201, () => reverting.getByRole("button", { name: "Revert", exact: true }).click())
   const notice = page.locator("[data-sonner-toast]").filter({ hasText: "Revert pull request opened" })
   await notice.getByRole("button", { name: "Open PR", exact: true }).click()
   await expect(page.getByRole("heading", { name: /^#10 / }).filter({ visible: true })).toBeVisible()

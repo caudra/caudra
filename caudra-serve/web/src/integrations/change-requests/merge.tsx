@@ -1,4 +1,4 @@
-import { useId, useState } from "react"
+import { useId, useState, type ReactNode } from "react"
 import { ChevronDownIcon } from "lucide-react"
 import { toast } from "sonner"
 import { AlertDialog, AlertDialogBody, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "#web/components/ui/alert-dialog"
@@ -11,13 +11,13 @@ import type { Capabilities, ChangeRequestDetail, MergeInput, RequestRef } from "
 import { IntegrationFailure } from "../parts"
 import type { WriteAction } from "./use-write"
 import { defaultMethod, lastMethod, METHOD_LABELS, primaryAction, rememberMethod } from "./actions-model"
-import { ConfirmButton } from "./confirm-button"
 
 export const AUTO_MERGE_ENABLED = "Auto-merge enabled"
 export const AUTO_MERGE_DISABLED = "Auto-merge disabled"
 export const mergeWarning = (noun: string) => `This merges the ${noun} into its base branch. This action cannot be undone here.`
 
-export function MergeControls({ request, detail, capabilities, write }: { request: RequestRef; detail: ChangeRequestDetail; capabilities: Capabilities; write: WriteAction }) {
+/** The request's main action, merge or what stands in its way, with `children` such as a menu of the rarer actions at its end. */
+export function MergeControls({ request, detail, capabilities, write, children }: { request: RequestRef; detail: ChangeRequestDetail; capabilities: Capabilities; write: WriteAction; children?: ReactNode }) {
   const client = useApp(state => state.integrationsClient)
   const id = useId()
   const methods = detail.merge_methods ?? capabilities.merge_methods
@@ -42,14 +42,13 @@ export function MergeControls({ request, detail, capabilities, write }: { reques
     if (!confirmation || !canMerge || detail.merge_queue || !methods.includes(confirmation.method)) return
     if (await write.run(() => client.merge(request, confirmation))) { rememberMethod(request, confirmation.method); setConfirmation(null) }
   }
-  return <div className="space-y-3">
-    <div className="space-y-2 rounded border p-3">
-      {detail.permissions.merge && open && method && <>
-        <label htmlFor={`${id}-method`}>Merge method</label>
-        <select id={`${id}-method`} value={method} disabled={write.busy} onChange={event => { const chosen = methods.find(method => method === event.target.value); if (chosen) setChosen(chosen) }} className="block min-h-8 rounded border bg-background px-2 pointer-coarse:min-h-11">
+  return <div className="space-y-2 rounded-lg border p-3">
+      {detail.permissions.merge && open && method && <div className="flex flex-wrap items-center gap-2 text-xs">
+        <label htmlFor={`${id}-method`} className="text-muted-foreground">Merge method</label>
+        <select id={`${id}-method`} value={method} disabled={write.busy} onChange={event => { const chosen = methods.find(method => method === event.target.value); if (chosen) setChosen(chosen) }} className="h-7 rounded-md border bg-background px-2 pointer-coarse:min-h-11">
           {methods.map(method => <option key={method} value={method}>{METHOD_LABELS[method]}</option>)}
         </select>
-      </>}
+      </div>}
       <div className="flex flex-wrap items-center gap-2">
         {primary === "merged" && <span className="text-muted-foreground">Merged</span>}
         {primary === "closed" && (detail.permissions.close ? <Button variant="outline" disabled={write.busy} className="pointer-coarse:min-h-11" onClick={() => { void write.run(() => client.state(request, "open")) }}>Reopen {noun}</Button> : <span className="text-muted-foreground">Closed</span>)}
@@ -65,6 +64,7 @@ export function MergeControls({ request, detail, capabilities, write }: { reques
             {canAuto && detail.auto_merge && <DropdownMenuItem onSelect={() => { void autoMerge(false) }} className="pointer-coarse:min-h-11">Disable auto-merge</DropdownMenuItem>}
           </DropdownMenuContent>
         </DropdownMenu>}
+        {children && <div className="ml-auto">{children}</div>}
       </div>
       <AlertDialog open={confirmation !== null} onOpenChange={open => { if (!open) setConfirmation(null) }}>
         <AlertDialogContent>
@@ -76,13 +76,8 @@ export function MergeControls({ request, detail, capabilities, write }: { reques
               <label htmlFor={`${id}-message`}>Commit message</label><Textarea id={`${id}-message`} value={confirmation.message ?? ""} disabled={write.busy} onChange={event => setConfirmation({ ...confirmation, message: event.target.value })} />
             </>}
           </AlertDialogBody>}
-          <AlertDialogFooter><AlertDialogCancel disabled={write.busy}>Cancel</AlertDialogCancel><ConfirmButton label="Merge" confirmation="Confirm merge?" disabled={write.busy || !canMerge || detail.merge_queue || !confirmation || !methods.includes(confirmation.method)} action={() => { void merge() }} /></AlertDialogFooter>
+          <AlertDialogFooter><AlertDialogCancel disabled={write.busy}>Cancel</AlertDialogCancel><Button disabled={write.busy || !canMerge || detail.merge_queue || !confirmation || !methods.includes(confirmation.method)} className="pointer-coarse:min-h-11" onClick={() => { void merge() }}>Merge</Button></AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </div>
-    {detail.permissions.close && open && <div className="flex flex-wrap gap-2">
-      <ConfirmButton label={`Close ${noun}`} confirmation="Confirm close?" variant="destructive" disabled={write.busy} action={() => { void write.run(() => client.state(request, "closed")) }} />
-      {capabilities.drafts && !detail.draft && <Button variant="outline" disabled={write.busy} className="pointer-coarse:min-h-11" onClick={() => { void write.run(() => client.state(request, "draft")) }}>Convert to draft</Button>}
-    </div>}
   </div>
 }

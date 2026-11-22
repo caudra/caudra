@@ -369,10 +369,11 @@ test("creates, edits, reviews, searches and merges its own live pull request", a
     const button = (label: string) => page.getByRole("button", { name: label, exact: true }).filter({ visible: true })
     await liveStep("Convert the run PR to draft and back", async () => {
       await section("Conversation").click()
-      await write(page, `${api}/state`, "PUT", 204, () => button("Convert to draft").click())
+      await button("More actions").click()
+      await write(page, `${api}/state`, "PUT", 204, () => page.getByRole("menuitem", { name: "Convert to draft", exact: true }).click())
       await expect(button("Ready for review")).toBeVisible({ timeout: GITHUB_TIMEOUT_MS })
       await write(page, `${api}/state`, "PUT", 204, () => button("Ready for review").click())
-      await expect(button("Convert to draft")).toBeVisible({ timeout: GITHUB_TIMEOUT_MS })
+      await expect(button("Ready for review")).not.toBeVisible({ timeout: GITHUB_TIMEOUT_MS })
     })
     await liveStep("Update the isolated head only when it is behind", async step => {
       const compare = `repos/${LIVE_REPO}/compare/${base}...${head}`
@@ -419,10 +420,12 @@ test("creates, edits, reviews, searches and merges its own live pull request", a
 
     await liveStep("Close and reopen the run PR", async () => {
       await section("Conversation").click()
-      await button("Close pull request").click()
-      await write(page, `${api}/state`, "PUT", 204, () => button("Confirm close?").click())
+      await button("More actions").click()
+      await page.getByRole("menuitem", { name: "Close pull request", exact: true }).click()
+      const closing = page.getByRole("alertdialog", { name: "Close pull request?", exact: true })
+      await write(page, `${api}/state`, "PUT", 204, () => closing.getByRole("button", { name: "Close pull request", exact: true }).click())
       await write(page, `${api}/state`, "PUT", 204, () => button("Reopen pull request").click({ timeout: GITHUB_TIMEOUT_MS }))
-      await expect(button("Close pull request")).toBeVisible({ timeout: GITHUB_TIMEOUT_MS })
+      await expect(button("Reopen pull request")).not.toBeVisible({ timeout: GITHUB_TIMEOUT_MS })
     })
 
     await liveStep("Squash merge into the isolated run base and verify it", async () => {
@@ -432,8 +435,7 @@ test("creates, edits, reviews, searches and merges its own live pull request", a
       await button("Merge options").click()
       await page.getByRole("menuitem", { name: "Merge now", exact: true }).click()
       const confirmation = page.getByRole("alertdialog", { name: "Merge pull request?", exact: true })
-      await confirmation.getByRole("button", { name: "Merge", exact: true }).click()
-      const merged = await write(page, `${api}/merge`, "POST", 204, () => confirmation.getByRole("button", { name: "Confirm merge?", exact: true }).click())
+      const merged = await write(page, `${api}/merge`, "POST", 204, () => confirmation.getByRole("button", { name: "Merge", exact: true }).click())
       expect(merged.request().postDataJSON().method).toBe("squash")
       expect(JSON.parse(await gh("api", `repos/${LIVE_REPO}/pulls/${number}`, "--jq", "{merged: .merged}"))).toEqual({ merged: true })
     })

@@ -6,6 +6,7 @@ import { undoHistory } from "@/lib/undo"
 import type { Capabilities, ChangedFile, ChangeRequestDetail, Check, Thread } from "@/integrations/schema"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, LATER, mount, REPO, TIME } from "../testing"
 import { checkText, requestText, textAttachment, threadText } from "./add-to-chat"
+import { REQUEST_ACTIONS, CONVERT_TO_DRAFT } from "./branch-actions"
 import { LARGE_DIFF } from "./files"
 import { mergeWarning } from "./merge"
 import { DRAFT_DISCARDED, PendingComment, ReviewForm } from "./review"
@@ -80,6 +81,8 @@ async function change(element: HTMLInputElement | HTMLTextAreaElement | HTMLSele
     element.dispatchEvent(new Event(element instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }))
   })
 }
+const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === label)!
+const openActions = () => act(async () => { document.querySelector(`[aria-label="${REQUEST_ACTIONS}"]`)!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })) })
 const confirm = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(button => button.textContent === label)!
 const submit = (button: HTMLButtonElement) => act(async () => { button.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })) })
 const showFile = async () => { await click(button("Files")); await click(button(PATH)) }
@@ -270,8 +273,6 @@ test("merge confirms the selected method and sends edited text with the loaded h
   expect(writes).toHaveLength(0)
   expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(mergeWarning(DESCRIPTOR.capabilities.change_request_noun!))
   await click(confirm("Merge"))
-  expect(writes).toHaveLength(0)
-  await click(confirm("Confirm merge?"))
   expect(writes[0]?.body).toEqual({ method: "squash", title: COMMIT_TITLE, message: COMMIT_MESSAGE, expected_head_sha: DETAIL.head_sha })
 })
 
@@ -280,7 +281,6 @@ test("rebase sends null text and a merge conflict shows the reason and reloads",
   const before = reads.length
   await click(button("Merge pull request"))
   await click(confirm("Merge"))
-  await click(confirm("Confirm merge?"))
   expect(writes[0]?.body).toEqual({ method: "rebase", title: null, message: null, expected_head_sha: DETAIL.head_sha })
   expect(document.querySelector('[role="alert"]')?.textContent).toBe(CONFLICT)
   expect(reads.slice(before).some(path => path.includes(`/${DETAIL.number}?`))).toBe(true)
@@ -289,11 +289,13 @@ test("rebase sends null text and a merge conflict shows the reason and reloads",
 
 test("close confirms, reopen and draft transitions use the state route", async () => {
   const { writes } = await setup()
-  await click(button("Close pull request"))
+  await openActions()
+  await click(menuItem("Close pull request"))
   expect(writes).toHaveLength(0)
-  await click(button("Confirm close?"))
+  await click(confirm("Close pull request"))
   await click(button("Reopen pull request"))
-  await click(button("Convert to draft"))
+  await openActions()
+  await click(menuItem(CONVERT_TO_DRAFT))
   expect(button("Merge pull request")).toBeUndefined()
   await click(button("Ready for review"))
   expect(writes.map(write => write.body)).toEqual([{ state: "closed" }, { state: "open" }, { state: "draft" }, { state: "ready" }])
