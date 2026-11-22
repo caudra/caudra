@@ -31,22 +31,33 @@ type Wrapping = { columns: number; tabSize: number; linkColumns(label: string): 
 const px = (value: string) => parseFloat(value) || 0
 const fontOf = (style: CSSStyleDeclaration) => `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`
 
-export function metrics(view: EditorView, wrap: boolean): Metrics {
-  const style = getComputedStyle(view.contentDOM)
-  const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || ROOT_FONT_PX
-  const probe = view.dom.appendChild(element("button", "dv-fold", ""))
-  const touchTarget = px(getComputedStyle(probe).minHeight)
-  probe.remove()
-  const separator = rem * SEPARATOR_REM
-  return {
-    lineHeight: parseFloat(style.lineHeight) || view.defaultLineHeight,
-    separator,
-    fold: Math.max(separator, touchTarget),
-    wrap: wrap ? wrapping(view, style) : null,
-  }
+/** The parts of a line that `wrapping` measures. */
+function lineSample() {
+  const content = element("div", "cm-content")
+  const line = content.appendChild(element("div", "cm-line"))
+  const link = content.appendChild(element("button", "dv-move-link", ""))
+  return { content, line, link }
 }
 
-function wrapping(view: EditorView, style: CSSStyleDeclaration): Wrapping {
+type LineSample = ReturnType<typeof lineSample>
+
+/** Adds every probe it reads to the editor before reading any style, so the page restyles once. */
+export function metrics(view: EditorView, wrap: boolean): Metrics {
+  const probe = element("button", "dv-fold", "")
+  const sample = wrap ? lineSample() : null
+  view.dom.append(probe, ...sample ? [sample.content] : [])
+  const style = getComputedStyle(view.contentDOM)
+  const lineHeight = parseFloat(style.lineHeight) || view.defaultLineHeight
+  const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || ROOT_FONT_PX
+  const touchTarget = px(getComputedStyle(probe).minHeight)
+  const wrapped = sample && wrapping(view, style, sample)
+  probe.remove()
+  sample?.content.remove()
+  const separator = rem * SEPARATOR_REM
+  return { lineHeight, separator, fold: Math.max(separator, touchTarget), wrap: wrapped }
+}
+
+function wrapping(view: EditorView, style: CSSStyleDeclaration, sample: LineSample): Wrapping {
   const context = document.createElement("canvas").getContext("2d")
   const width = (font: string, text: string) => {
     if (!context) return 0
@@ -54,14 +65,11 @@ function wrapping(view: EditorView, style: CSSStyleDeclaration): Wrapping {
     return context.measureText(text).width
   }
   const charWidth = width(fontOf(style), WIDTH_SAMPLE) / WIDTH_SAMPLE.length || view.defaultCharacterWidth
-  const content = view.dom.appendChild(element("div", "cm-content"))
-  const line = getComputedStyle(content.appendChild(element("div", "cm-line")))
-  const link = content.appendChild(element("button", "dv-move-link", ""))
-  const linkStyle = getComputedStyle(link)
+  const line = getComputedStyle(sample.line)
+  const linkStyle = getComputedStyle(sample.link)
   const padding = px(line.paddingLeft) + px(line.paddingRight)
-  const linkChrome = link.getBoundingClientRect().width + px(linkStyle.marginLeft) + px(linkStyle.marginRight)
+  const linkChrome = sample.link.getBoundingClientRect().width + px(linkStyle.marginLeft) + px(linkStyle.marginRight)
   const linkFont = fontOf(linkStyle)
-  content.remove()
   return {
     columns: Math.max(1, Math.floor((view.contentDOM.clientWidth - padding) / charWidth)),
     tabSize: view.state.tabSize,
