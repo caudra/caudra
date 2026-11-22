@@ -15,6 +15,7 @@ import { useSmallScreen } from "#web/hooks/use-mobile"
 import { Guide } from "#web/orchestration/guide"
 import { GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_TAIL_FEATURE, type Task } from "@/orchestration/model"
 import { pastRunOf, taskOfKey } from "@/orchestration/target"
+import { ActivityTrigger } from "#web/status/activity-chips"
 import { PrefillMeter } from "#web/status/prefill"
 import { chatOpenFor, sessionFeatures, sessionWritable, useApp } from "@/store"
 
@@ -338,6 +339,7 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
         {subagent && <ChildTime subagent={subagent} />}
         {subagent && <ChildHeadMenu sessionId={sessionId} subagent={subagent} actionable={ready && working && !past} ready={ready} />}
         {actions}
+        {mode !== "split" && <ActivityTrigger sessionId={sessionId} />}
         {subagent && <ChildFacts subagent={subagent} />}
         {subagent && <ChildUsage subagent={subagent} />}
       </header>

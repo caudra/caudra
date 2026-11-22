@@ -15,6 +15,7 @@ import {
   BACKGROUND_CHILD,
   BACKGROUND_FAILED,
   BACKGROUNDING_CHILD,
+  DOCK_REASONS,
   GUIDANCE_QUEUED,
   MOVE_TO_COMPOSER,
   STOP_CHILD,
@@ -22,6 +23,7 @@ import {
   STOPPING_CHILD,
   UNREAD_GUIDANCE,
 } from "@/chat/children/words"
+import { dockBlock } from "@/chat/children/dock"
 import { EMPTY_TRANSCRIPT } from "@/chat/reducer"
 import type { TranscriptSource } from "@/chat/transcript"
 import type { Subagent } from "@/chat/types"
@@ -37,7 +39,6 @@ import {
   GUIDE_FIELD,
   GUIDE_HINT,
   GUIDE_PLACEHOLDER,
-  guidanceReason,
   guideTransition,
   KEEP_TURN,
   nextDelivery,
@@ -47,7 +48,6 @@ import {
   SEND_GUIDANCE,
   SENDING_GUIDANCE,
   type Delivery,
-  type GuideTarget,
   type Task,
 } from "@/orchestration/model"
 import { pastRunOf } from "@/orchestration/target"
@@ -64,10 +64,6 @@ import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
 
-export const GUIDE_UNSUPPORTED = "Update the server to guide or replace subagent turns."
-export const GUIDE_VENDOR = "This agent's subagents do not take guidance."
-export const GUIDE_READ_ONLY = "This session is read-only here."
-export const GUIDE_OFFLINE = "Reconnecting to the server."
 export const CHILD_ACTIONS = "Subagent actions"
 export const SEND_OPTIONS = "More ways to send"
 export const CHILD_MODEL = "Model"
@@ -190,16 +186,18 @@ function useChildActions(sessionId: string, subagent: Subagent | undefined, chil
   return { actions, said, switching, endSwitch }
 }
 
-/** Why the child takes no guidance now, or null where it does. */
+/** Why the child takes no guidance now, or null where it does, in the words the web's composer uses. */
 function guideBlock(state: AppState, sessionId: string, subagent: Subagent | undefined, past: boolean, ready: boolean): string | null {
-  const working = !past && subagent?.state === "working"
-  const target: GuideTarget = { task_id: subagent?.id ?? "", kind: "agent", state: !working ? "completed" : subagent.stopping ? "cancelling" : "running" }
-  const ended = guidanceReason(target)
-  if (ended !== null) return ended
-  if (!sessionFeatures(state, sessionId).includes(GUIDE_FEATURE)) return GUIDE_UNSUPPORTED
-  if (state.sessions[sessionId]?.childTier === "vendor") return GUIDE_VENDOR
-  if (!chatOpenFor(state, sessionId)) return GUIDE_OFFLINE
-  return ready ? null : GUIDE_READ_ONLY
+  const block = dockBlock({
+    state: subagent?.state ?? null,
+    stopping: subagent?.stopping === true,
+    past,
+    open: chatOpenFor(state, sessionId),
+    readiness: state.sessions[sessionId]?.readiness,
+    guides: sessionFeatures(state, sessionId).includes(GUIDE_FEATURE),
+    writable: ready,
+  })
+  return block === null ? null : DOCK_REASONS[block]
 }
 
 /** The message box docked under a child's conversation: Send guidance, and

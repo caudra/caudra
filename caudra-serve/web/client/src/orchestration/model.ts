@@ -150,16 +150,6 @@ export function taskAgent(task: Pick<Task, "task_id" | "invocation_id">, agents:
   return agents.find((agent) => agent.id === task.task_id || agent.id === task.invocation_id)
 }
 
-/** What guidance needs to know of the task it steers. */
-export type GuideTarget = Pick<Task, "task_id" | "kind" | "state">
-
-export function guidanceReason(task: GuideTarget): string | null {
-  if (task.kind !== "agent") return "Only subagents accept guidance."
-  if (task.state === "cancelling") return "This subagent is stopping."
-  if (!ACTIVE_STATES.has(task.state)) return "This subagent has finished."
-  return null
-}
-
 export function isTerminal(task: Task): boolean {
   return !ACTIVE_STATES.has(task.state) && task.state !== "cancelling"
 }

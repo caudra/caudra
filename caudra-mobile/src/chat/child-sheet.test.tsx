@@ -5,7 +5,7 @@ import { Alert } from "react-native"
 import { NO_RUNTIME, RETRY_NOW_FEATURE, type TaskQueueChanged } from "@/acp/controls"
 import { applyLive, newConversation } from "@/chat/children/reconcile"
 import { childStanding } from "@/chat/children/standing"
-import { BACK_TO_MAIN, BACKGROUND_CHILD, LOAD_EARLIER, BACKGROUND_FAILED, BACKGROUNDING_CHILD, BACKGROUND_WHILE_STOPPING, CHILD_STATES, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, notRunningText, STOP_CHILD, STOP_KEEPS, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
+import { BACK_TO_MAIN, BACKGROUND_CHILD, LOAD_EARLIER, BACKGROUND_FAILED, BACKGROUNDING_CHILD, BACKGROUND_WHILE_STOPPING, CHILD_STATES, DOCK_REASONS, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, notRunningText, STOP_CHILD, STOP_KEEPS, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
 import { RETRY_NOW_LABEL } from "@/controls/model"
 import { NO_PREFILL } from "@/chat/prefill"
@@ -13,10 +13,10 @@ import { panelTitle, TODO_TOOL } from "@/chat/todos/model"
 import { formatCost } from "@/chat/turn/facts"
 import type { QueuedGuidance, Subagent } from "@/chat/types"
 import { GUIDANCE_RETURNED_TEXT } from "@/composer/task-lanes"
-import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDANCE_TAKEN, GUIDE_FEATURE, GUIDE_FIELD, guidanceReason, REPLACE, REPLACE_CURRENT, REPLACEMENT_ACCEPTED, runKey, SEND_GUIDANCE, type Task } from "@/orchestration/model"
+import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDANCE_TAKEN, GUIDE_FEATURE, GUIDE_FIELD, REPLACE, REPLACE_CURRENT, REPLACEMENT_ACCEPTED, runKey, SEND_GUIDANCE, type Task } from "@/orchestration/model"
 import { prefillText, PROCESSING_PROMPT } from "@/status/prefill-words"
 import { StoreContext, type AppState, type AppStore } from "@/store"
-import { CHILD_ACTIONS, ChildSheet, GUIDE_OFFLINE, GUIDE_READ_ONLY, GUIDE_UNSUPPORTED, GUIDE_VENDOR, SEND_OPTIONS } from "~/chat/child-sheet"
+import { CHILD_ACTIONS, ChildSheet, SEND_OPTIONS } from "~/chat/child-sheet"
 import { OpenSheet, type ChatSheet } from "~/chat/sheets"
 import { openStore, SESSION, sessionWith } from "~/test/chat-session"
 
@@ -137,7 +137,7 @@ test("a session that cannot guide says why and keeps Stop, which asks first", as
   const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {})
   store.setState({ stopChild })
   await renderSheet(store)
-  expect(screen.getByTestId("guide-reason")).toHaveTextContent(GUIDE_UNSUPPORTED)
+  expect(screen.getByTestId("guide-reason")).toHaveTextContent(DOCK_REASONS["needs-update"])
   expect(screen.getByRole("button", { name: SEND_GUIDANCE })).toBeDisabled()
   expect(screen.queryByRole("button", { name: STOP_CHILD })).toBeNull()
   await openMenu()
@@ -150,9 +150,8 @@ test("a session that cannot guide says why and keeps Stop, which asks first", as
 })
 
 test.each<[string, (store: AppStore) => void, boolean, string]>([
-  ["offline", (store) => store.setState({ chatConnection: "connecting" }), false, GUIDE_OFFLINE],
-  ["read-only", () => undefined, false, GUIDE_READ_ONLY],
-  ["a vendor's", (store) => store.setState({ sessions: { [SESSION]: { ...store.getState().sessions[SESSION]!, childTier: "vendor" } } }), true, GUIDE_VENDOR],
+  ["offline", (store) => store.setState({ chatConnection: "connecting" }), false, DOCK_REASONS.reconnecting],
+  ["read-only", () => undefined, false, DOCK_REASONS["read-only"]],
 ])("a running child in a session %s keeps its message box and says why it takes no guidance", async (_session, change, ready, reason) => {
   const store = storeWith()
   change(store)
@@ -198,7 +197,7 @@ test("guidance an ended child gives back before its end arrives stays for the me
 test("a finished child keeps its message box, says why it takes no guidance, and offers no actions", async () => {
   await renderSheet(storeWith([GUIDE_FEATURE], { ...CHILD, state: "completed" }))
   expect(screen.getByLabelText(GUIDE_FIELD)).not.toBeEnabled()
-  expect(screen.getByTestId("guide-reason")).toHaveTextContent(guidanceReason({ task_id: CHILD.id, kind: "agent", state: "completed" })!)
+  expect(screen.getByTestId("guide-reason")).toHaveTextContent(DOCK_REASONS.completed)
   expect(screen.getByRole("button", { name: SEND_GUIDANCE })).toBeDisabled()
   expect(screen.queryByRole("button", { name: CHILD_ACTIONS })).toBeNull()
 })
