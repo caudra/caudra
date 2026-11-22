@@ -4,7 +4,7 @@ import { Text, View } from "react-native"
 
 import { isOpen } from "@/chat/calls"
 import { shownCommand } from "@/chat/tools/model"
-import type { Runner } from "@/chat/tools/nested"
+import { rowRunner, type Runner } from "@/chat/tools/nested"
 import { COMMAND_LANGUAGE, PLAIN, SCRIPT_LANGUAGES, shownOf, type Shown } from "@/chat/tools/output"
 import { toolEntry } from "@/chat/tools/registry"
 import { useLiveTail } from "@/chat/transcript"
@@ -81,8 +81,7 @@ export function ToolBody({ item }: { item: ToolItem }) {
   const { call } = item
   const { structured, toolName } = call
   const shown = useMemo(() => shownOf(structured, toolEntry(structured?.card?.family, toolName).drafts), [structured, toolName])
-  // The row's own key, which a side thread leads with its exchange's.
-  const runner = useMemo<Runner>(() => ({ key: item.key, id: item.id }), [item.key, item.id])
+  const runner = useMemo(() => rowRunner(item), [item])
   const command = shownCommand(call)
   const sent = useMemo(() => (shown === null ? call.content.filter(drawn) : []), [shown, call.content])
   const raw = shown === null && sent.length === 0 && !isOpen(call.execution) && call.rawOutput != null && call.rawOutput !== ""
