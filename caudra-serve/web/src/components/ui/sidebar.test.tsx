@@ -61,3 +61,12 @@ test("a short drag leaves the sidebar open", async () => {
   expect(sheet()).not.toBeNull()
   expect(sheet()!.style.transform).toBe("")
 })
+
+test("the sidebar's wrapper styles depend on none of its descendants", async () => {
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  await act(async () => root.render(<SidebarProvider><Sidebar><button>{ROW}</button></Sidebar></SidebarProvider>))
+
+  const wrapper = document.querySelector<HTMLElement>('[data-slot="sidebar-wrapper"]')!
+  expect([...wrapper.classList].filter(name => name.includes("has-"))).toEqual([])
+})
