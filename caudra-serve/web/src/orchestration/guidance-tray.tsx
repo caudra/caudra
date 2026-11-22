@@ -35,6 +35,7 @@ import {
   taskActions,
   type TaskAction,
 } from "@/composer/task-lanes"
+import { QUEUE_ACTION_ICONS } from "#web/composer/queue-tray"
 import { focusDropped, useAnnouncer } from "#web/composer/use-announcer"
 import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
@@ -311,6 +312,7 @@ function TrayBody({
                         >
                           <MenuActions kind="dropdown" actions={actions.map((action) => ({
                             label: TASK_ACTION_LABELS[action],
+                            icon: QUEUE_ACTION_ICONS[action],
                             shortcut: ACTION_KEYS[action],
                             destructive: action === "delete",
                             onSelect: () => void run(action, item),

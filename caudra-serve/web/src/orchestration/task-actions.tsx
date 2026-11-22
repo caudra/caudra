@@ -1,3 +1,4 @@
+import { ArrowDownToLineIcon, CpuIcon, RotateCwIcon } from "lucide-react"
 import { useState, type ReactNode } from "react"
 
 import { LIVE_SWITCH_FEATURE, RETRY_NOW_FEATURE } from "@/acp/controls"
@@ -29,6 +30,7 @@ export function useTaskActions(sessionId: string, taskId: string, ready: boolean
   if (offered && ready)
     actions.push({
       label: backgrounding ? BACKGROUNDING_CHILD : BACKGROUND_CHILD,
+      icon: ArrowDownToLineIcon,
       disabled: backgrounding || pending,
       onSelect: () =>
         void run(async () => {
@@ -41,6 +43,7 @@ export function useTaskActions(sessionId: string, taskId: string, ready: boolean
   if (features.includes(RETRY_NOW_FEATURE))
     actions.push({
       label: RETRY_NOW_LABEL,
+      icon: RotateCwIcon,
       disabled: !ready || pending,
       onSelect: () =>
         void run(async () => {
@@ -48,7 +51,7 @@ export function useTaskActions(sessionId: string, taskId: string, ready: boolean
           return RETRYING_NOW_TEXT
         }),
     })
-  if (features.includes(LIVE_SWITCH_FEATURE)) actions.push({ label: SWITCH_MODEL, disabled: !ready, movesFocus: true, onSelect: () => setSwitching(true) })
+  if (features.includes(LIVE_SWITCH_FEATURE)) actions.push({ label: SWITCH_MODEL, icon: CpuIcon, disabled: !ready, movesFocus: true, onSelect: () => setSwitching(true) })
   const dialog = (
     <Dialog open={switching} onOpenChange={setSwitching}>
       <DialogContent className="sm:max-w-md">

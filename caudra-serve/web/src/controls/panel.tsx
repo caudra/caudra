@@ -1,4 +1,4 @@
-import { BotIcon, RefreshCwIcon, WorkflowIcon, ZapIcon } from "lucide-react"
+import { BanIcon, BotIcon, PauseIcon, PlayIcon, PowerIcon, PowerOffIcon, RefreshCwIcon, WorkflowIcon, ZapIcon } from "lucide-react"
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 
 import {
@@ -301,7 +301,7 @@ function CancelRunMenu({ name, disabled, cancel }: { name: string; disabled: boo
   return (
     <div ref={menu} data-confirming={confirming || undefined}>
       <RowMenu label={`Actions for ${name}`} actions={[{
-        label: RUN_ACTION_LABELS.cancel, destructive: true, movesFocus: true, disabled, onSelect: () => setConfirming(true),
+        label: RUN_ACTION_LABELS.cancel, icon: BanIcon, destructive: true, movesFocus: true, disabled, onSelect: () => setConfirming(true),
       }]} />
       <ConfirmAction
         title={`Cancel ${name}?`}
@@ -448,8 +448,8 @@ function AutomationControls({ sessionId, ready }: { sessionId: string; ready: bo
   return (
     <ControlSection title={AUTOMATIONS_LABEL} action={
       <RowMenu label="Automation actions" actions={[
-        { label: PAUSE_ALL_LABEL, disabled, onSelect: () => act({ action: "pause" }, AUTOMATIONS_PAUSED_TEXT) },
-        { label: RESUME_ALL_LABEL, disabled, onSelect: () => act({ action: "resume" }, AUTOMATIONS_RESUMED_TEXT) },
+        { label: PAUSE_ALL_LABEL, icon: PauseIcon, disabled, onSelect: () => act({ action: "pause" }, AUTOMATIONS_PAUSED_TEXT) },
+        { label: RESUME_ALL_LABEL, icon: PlayIcon, disabled, onSelect: () => act({ action: "resume" }, AUTOMATIONS_RESUMED_TEXT) },
       ]} />
     }>
       <SaidLine said={said} />
@@ -460,7 +460,7 @@ function AutomationControls({ sessionId, ready }: { sessionId: string; ready: bo
               meta={<span className="min-w-0 break-words">{entry.description}</span>}
               pills={<StatusPill size="sm" tone={entry.armed === null ? "muted" : "ok"} label={entry.armed === null ? AUTOMATION_STATES.off : AUTOMATION_STATES.armed} />}
               menu={<RowMenu label={`Actions for ${entry.name}`} actions={[{
-                label: entry.armed === null ? ARM_LABEL : DISARM_LABEL, disabled,
+                label: entry.armed === null ? ARM_LABEL : DISARM_LABEL, icon: entry.armed === null ? PowerIcon : PowerOffIcon, disabled,
                 onSelect: () => act({ action: entry.armed === null ? "arm" : "disarm", name: entry.name }),
               }]} />}
             />

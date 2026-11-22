@@ -1,6 +1,7 @@
 import { ArrowUpIcon, ChevronDownIcon } from "lucide-react"
 
 import { MENU_LABELS, NEXT_LABEL, SEND_KEYS, SEND_LABEL, SEND_SHORTCUTS, SEND_TIPS, type SendAction } from "@/composer/send-keys"
+import { QUEUE_ACTION_ICONS } from "#web/composer/queue-tray"
 import { Button } from "#web/components/ui/button"
 import {
   DropdownMenu,
@@ -63,20 +64,26 @@ export function SendButton({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" side="top" className="max-w-72">
-          {laterActions(replace).map((action) => (
-            <DropdownMenuItem
-              key={action}
-              className="flex-col items-start"
-              aria-keyshortcuts={SEND_SHORTCUTS[action]}
-              onSelect={() => send(action)}
-            >
-              <span className="flex w-full items-center gap-2">
-                {MENU_LABELS[action]}
-                <DropdownMenuShortcut className="pointer-coarse:hidden" aria-hidden>{SEND_KEYS[action]}</DropdownMenuShortcut>
-              </span>
-              <span className="text-xs text-muted-foreground">{SEND_TIPS[action]}</span>
-            </DropdownMenuItem>
-          ))}
+          {laterActions(replace).map((action) => {
+            const Icon = QUEUE_ACTION_ICONS[action]
+            return (
+              <DropdownMenuItem
+                key={action}
+                className="items-start"
+                aria-keyshortcuts={SEND_SHORTCUTS[action]}
+                onSelect={() => send(action)}
+              >
+                <Icon aria-hidden className="mt-0.5" />
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="flex w-full items-center gap-2">
+                    {MENU_LABELS[action]}
+                    <DropdownMenuShortcut className="pointer-coarse:hidden" aria-hidden>{SEND_KEYS[action]}</DropdownMenuShortcut>
+                  </span>
+                  <span className="text-xs text-muted-foreground">{SEND_TIPS[action]}</span>
+                </span>
+              </DropdownMenuItem>
+            )
+          })}
         </DropdownMenuContent>
       </DropdownMenu>
     </div>

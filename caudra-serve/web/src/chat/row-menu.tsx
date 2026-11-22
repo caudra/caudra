@@ -1,4 +1,4 @@
-import { CopyIcon, ExternalLinkIcon, FolderOpenIcon, GitForkIcon, PencilIcon, RotateCcwIcon, TextQuoteIcon, Undo2Icon } from "lucide-react"
+import { CopyIcon, ExternalLinkIcon, FolderOpenIcon, GitForkIcon, HighlighterIcon, PencilIcon, Redo2Icon, RotateCcwIcon, TextQuoteIcon, Undo2Icon } from "lucide-react"
 import { useContext, useState, type ComponentProps } from "react"
 import { toast } from "sonner"
 
@@ -83,7 +83,7 @@ function Actions({ item, sessionId, nested, dialog }: { item: RowItem; sessionId
   const forkAt = forkPoint(anchor, features)
   return <>
     <CopyItems item={item} />
-    <DropdownMenuItem onSelect={() => dialog("review")}><TextQuoteIcon />{ACTION_LABELS.review}</DropdownMenuItem>
+    <DropdownMenuItem onSelect={() => dialog("review")}><HighlighterIcon />{ACTION_LABELS.review}</DropdownMenuItem>
     {actions.includes("cite") && item.type === "message" && (
       <DropdownMenuItem onSelect={() => cite(addContext, sessionId, { label: prompt ? CITE_PROMPT : CITE_REPLY, text: item.text, source: { kind: "selection" } })}>
         <TextQuoteIcon />{ACTION_LABELS.cite}<DropdownMenuShortcut>{CITE_KEYS}</DropdownMenuShortcut>
@@ -97,7 +97,7 @@ function Actions({ item, sessionId, nested, dialog }: { item: RowItem; sessionId
       <DropdownMenuItem onSelect={() => void fork(sessionId, forkAt, flat ? "tab" : undefined).catch(actionFailed)}><GitForkIcon />{ACTION_LABELS[prompt ? "forkBefore" : "fork"]}</DropdownMenuItem>
     )}
     {actions.includes("revert") && <DropdownMenuItem onSelect={() => dialog("revert")}><Undo2Icon />{ACTION_LABELS.revert}</DropdownMenuItem>}
-    {actions.includes("undo") && <DropdownMenuItem onSelect={() => void unrevert(sessionId).then((text) => toast.success(text)).catch(actionFailed)}><RotateCcwIcon />{ACTION_LABELS.undo}</DropdownMenuItem>}
+    {actions.includes("undo") && <DropdownMenuItem onSelect={() => void unrevert(sessionId).then((text) => toast.success(text)).catch(actionFailed)}><Redo2Icon />{ACTION_LABELS.undo}</DropdownMenuItem>}
   </>
 }
 
