@@ -16,6 +16,7 @@ import type { PanelSheet } from "#web/devices/devices-panel"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { formatTime } from "@/devices/text"
 import { TUI_GRANT, type LinkedNode, type NodeInstance, type NodePolicy } from "@/nodes/api"
+import { routeDetail, routeLabel, type Route } from "@/lib/route"
 import { PairDialog } from "#web/nodes/pair-dialog"
 import type { ProcessKind } from "@/events/stream"
 import { OFFLINE, ONLINE, PAUSED, useApp } from "@/store"
@@ -64,6 +65,16 @@ function Reach({ node }: { node: LinkedNode }) {
   return <StatusPill size="sm" icon={CloudOffIcon} label={OFFLINE} title={node.last_seen === null ? undefined : `Last seen ${formatTime(node.last_seen)}`} />
 }
 
+/** Since when the route was taken, beside how it runs. */
+export function connectionText(route: Route): string {
+  return `${routeDetail(route)}, since ${formatTime(route.since)}`
+}
+
+/** The labels of `node`'s instances' routes, each once. */
+function nodeRouteLabels(node: LinkedNode): string[] {
+  return [...new Set(node.instances.flatMap(({ route }) => (route ? [routeLabel(route)] : [])))]
+}
+
 function Instance({ node, instance }: { node: LinkedNode; instance: NodeInstance }) {
   const skew = useApp((state) => versionSkew(instance, state.info?.version ?? null))
   const tabs = useApp((state) => Object.values(state.statuses).filter((status) => status.held_by?.node === node.id && status.held_by.instance === instance.instance).length)
@@ -71,6 +82,7 @@ function Instance({ node, instance }: { node: LinkedNode; instance: NodeInstance
     <li className="flex flex-col gap-2 rounded-lg border p-2.5" data-testid="node-instance" data-instance-id={instance.instance}>
       <div className="flex flex-wrap items-center gap-2 text-sm">
         <span className="font-medium">{PROCESS_KINDS[instance.process_kind]}</span>
+        {instance.route && <StatusPill size="sm" label={routeLabel(instance.route)} title={routeDetail(instance.route)} data-testid="instance-route" />}
         {instance.policy.paused && <StatusPill size="sm" tone="warn" icon={PauseIcon} label={PAUSED} />}
         {skew && <StatusPill size="sm" tone="warn" icon={CircleAlertIcon} label={skew} />}
       </div>
@@ -79,6 +91,7 @@ function Instance({ node, instance }: { node: LinkedNode; instance: NodeInstance
         <DetailRow name="Sessions">{count(tabs, "session")}</DetailRow>
         <DetailRow name="Version">Caudra {instance.app_version}</DetailRow>
         <DetailRow name="Linked">{formatTime(instance.linked_at)}</DetailRow>
+        {instance.route && <DetailRow name="Connection" testId="node-connection">{connectionText(instance.route)}</DetailRow>}
       </DetailList>
       <Policy policy={instance.policy} />
     </li>
@@ -161,6 +174,7 @@ function NodeCard({ node, onDetails }: { node: LinkedNode; onDetails: () => void
         <>
           {node.kind === "local" && <StatusPill size="sm" label={THIS_MACHINE} />}
           <Reach node={node} />
+          {node.online && nodeRouteLabels(node).map((label) => <StatusPill key={label} size="sm" label={label} data-testid="node-route" />)}
           {node.instances.some((instance) => instance.policy.paused) && <StatusPill size="sm" tone="warn" icon={PauseIcon} label={PAUSED} />}
           {skew && <StatusPill size="sm" tone="warn" icon={CircleAlertIcon} label={skew} data-testid="version-skew" />}
         </>

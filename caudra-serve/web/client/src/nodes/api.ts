@@ -4,6 +4,7 @@ import { Refused, signedIn } from "@/lib/api"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { CONNECT_INTERFACE, pairInterfaceSchema } from "@/lib/pair-interface"
 import { qrSchema } from "@/lib/qr"
+import { routeSchema } from "@/lib/route"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const NODES_PATH = "/api/nodes"
@@ -32,6 +33,9 @@ export const instanceSchema = z.object({
   app_version: z.string(),
   linked_at: millis,
   policy: policySchema,
+  /** How the instance's link reaches the hub: absent from a hub too old to
+   * say, or in a shape this page does not know. */
+  route: routeSchema.optional().catch(undefined),
 })
 
 export const nodeSchema = z.object({

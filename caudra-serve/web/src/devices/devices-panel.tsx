@@ -15,6 +15,7 @@ import { ConnectSection } from "#web/connect/connect-section"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import type { Device } from "@/devices/api"
 import { formatTime, lastUsed, NOT_SAVED, pushText, UNSAVED_SIGN_OUTS } from "@/devices/text"
+import { lastRouteLabel, routeDetail, routesLabel } from "@/lib/route"
 import { PairDeviceDialog } from "#web/devices/pair-device-dialog"
 import { useApp } from "@/store"
 
@@ -41,6 +42,8 @@ function deviceActions(label: string): string {
 function DeviceRow({ device, onDetails }: { device: Device; onDetails: () => void }) {
   const signOut = useApp((state) => state.signOutDevice)
   const unsaved = device.unsaved_sign_out !== null
+  const routes = device.routes ?? []
+  const online = !unsaved && routes.length > 0
   return (
     <ListCard
       icon={MonitorSmartphoneIcon}
@@ -51,6 +54,7 @@ function DeviceRow({ device, onDetails }: { device: Device; onDetails: () => voi
       pills={
         <>
           {device.current && <StatusPill size="sm" label={THIS_DEVICE} data-testid="this-device" />}
+          {online && <StatusPill size="sm" tone="ok" live label={routesLabel(routes)} data-testid="device-routes" />}
           {unsaved && <StatusPill size="sm" tone="warn" icon={CircleAlertIcon} label={NOT_SAVED} data-testid="unsaved-sign-out" />}
         </>
       }
@@ -58,6 +62,12 @@ function DeviceRow({ device, onDetails }: { device: Device; onDetails: () => voi
         !unsaved && (
           <>
             <span>Last used {lastUsed(device.last_seen, Date.now())}</span>
+            {!online && device.last_route && (
+              <>
+                <span aria-hidden>·</span>
+                <span data-testid="device-last-route">{lastRouteLabel(device.last_route)}</span>
+              </>
+            )}
             {device.push && (
               <span role="img" className="inline-flex" aria-label={pushText(device.push)} title={pushText(device.push)} data-testid="device-push">
                 <BellIcon aria-hidden className="size-3" />
@@ -90,6 +100,7 @@ function DeviceRow({ device, onDetails }: { device: Device; onDetails: () => voi
 function DeviceDetails({ device, onOpenChange }: { device: Device | undefined; onOpenChange: (open: boolean) => void }) {
   const signOut = useApp((state) => state.signOutDevice)
   const returnFocus = useFocusReturn(device !== undefined)
+  const connections = device?.routes?.length ? device.routes : device?.last_route ? [device.last_route] : []
   return (
     <Dialog open={device !== undefined} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md" onCloseAutoFocus={returnFocus} data-testid="device-details">
@@ -108,6 +119,15 @@ function DeviceDetails({ device, onOpenChange }: { device: Device | undefined; o
                 <DetailRow name="Last used">{lastUsed(device.last_seen, Date.now())}</DetailRow>
                 <DetailRow name="Expires" testId="device-expires">{formatTime(device.expires_at)}</DetailRow>
                 <DetailRow name="Notifications" testId="device-notifications">{device.push ? pushText(device.push) : "Off"}</DetailRow>
+                {connections.length > 0 && (
+                  <DetailRow name={device.routes?.length ? "Connected via" : "Last connected via"} testId="device-connections">
+                    <ul>
+                      {connections.map((route) => (
+                        <li key={routeDetail(route)}>{routeDetail(route)}</li>
+                      ))}
+                    </ul>
+                  </DetailRow>
+                )}
               </DetailList>
             </DialogBody>
             <DangerZone>

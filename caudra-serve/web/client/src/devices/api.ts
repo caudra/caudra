@@ -2,6 +2,7 @@ import { z } from "zod"
 
 import { pairInterfaceSchema } from "@/lib/pair-interface"
 import { qrSchema } from "@/lib/qr"
+import type { Route } from "@/lib/route"
 import { DEVICE_TOKEN, refusalOf, type Fetch, type TokenStorage } from "@/store/shell"
 
 export const DEVICES_PATH = "/api/devices"
@@ -33,6 +34,11 @@ export interface Device {
   unsaved_sign_out: NotSaved | null
   /** The host of the push service that wakes this device, or null. */
   push: string | null
+  /** The ways the device holds a socket or event stream open now, best
+   * first; empty while it holds none, absent from a hub too old to say. */
+  routes?: Route[]
+  /** How its latest request since the server started came, or null. */
+  last_route?: Route | null
 }
 
 export const devicePairingSchema = z.object({
