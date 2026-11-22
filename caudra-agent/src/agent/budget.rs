@@ -2,6 +2,8 @@
 //! or a side question beside the conversation, read from the events it sends.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use caudra_providers::TokenUsage;
 use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
@@ -104,6 +106,26 @@ impl RunBudget {
 
     pub fn tokens(&self) -> u64 {
         self.tokens
+    }
+
+    /// Whether the run has made every tool call it may.
+    pub fn calls_spent(&self) -> bool {
+        self.calls >= self.max_tool_calls
+    }
+}
+
+/// Whether a run has used its tool calls, shared between whoever counts them
+/// and the dispatch that refuses calls once it has. A fresh one is never spent.
+#[derive(Clone, Debug, Default)]
+pub struct CallAllowance(Arc<AtomicBool>);
+
+impl CallAllowance {
+    pub fn spend(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_spent(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
     }
 }
 

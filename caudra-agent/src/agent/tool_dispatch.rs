@@ -11,6 +11,7 @@ use futures_lite::future;
 use serde_json::Value;
 use tracing::{Instrument, debug, error, info_span, warn};
 
+use super::aside::ASIDE_TOOLS_SPENT;
 use super::change_recording;
 use super::relative_paths::{MAX_SUGGESTIONS, PathBase, PathSuggestion};
 use crate::background::{JobScope, RunningShell, ShellJobMetadata, ShellLive, WaitNudge};
@@ -926,6 +927,10 @@ async fn run_inner(
         .with_failure(failure)
         .into()
     };
+
+    if ctx.call_allowance.is_spent() {
+        return done_error(ToolFailure::Denied, ASIDE_TOOLS_SPENT.into());
+    }
 
     // A registry entry is gated once its input parses, so a tool whose
     // commands differ in effect is judged per call, not per registration.

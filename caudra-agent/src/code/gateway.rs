@@ -44,6 +44,7 @@ use super::runner::{
 };
 use super::tool_module::{ToolModule, output_value};
 use super::types::{Fallback, Param, Type};
+use crate::agent::aside::ASIDE_TOOLS_SPENT;
 use crate::agent::change_recording::{self, Recording};
 use crate::agent::tool_dispatch::{self, CONTENT_CAUTION, Emit, Screened, error_type};
 use crate::cancel::{CancelToken, CancelTrigger};
@@ -683,6 +684,17 @@ impl Gateway {
         child
     }
 
+    /// Refuses a call once the run has used its tool calls, before it shows as a row or counts.
+    fn within_allowance(&self) -> Result<(), ScriptError> {
+        match self.0.ctx.call_allowance.is_spent() {
+            true => Err(ScriptError::new(
+                ScriptErrorKind::Permission,
+                ASIDE_TOOLS_SPENT,
+            )),
+            false => Ok(()),
+        }
+    }
+
     /// Shows a planned call as a row, holds it to the session's mode and permissions, and runs it
     /// once it is let through.
     async fn execute(self, plan: HostCallPlan) -> ScriptReply {
@@ -692,6 +704,7 @@ impl Gateway {
             read_only,
             run,
         } = plan;
+        self.within_allowance()?;
         let name = row.qualified_name();
         let input = row.input.clone();
         let index = self.begin(row);
@@ -723,6 +736,7 @@ impl Gateway {
             tool,
             input,
         } = plan;
+        self.within_allowance()?;
         let name = row.called_as.clone();
         if self.0.ctx.policy().is_read_only() && changes_state(&self.0.ctx, tool, &input) {
             let index = self.begin(row);
@@ -1519,6 +1533,21 @@ mod tests {
         );
         assert_eq!(calls[0].status, CodeCallStatus::Refused);
         assert_eq!(calls[0].error.as_deref(), Some(error.message.as_str()));
+    }
+
+    /// A call past the run's allowance never shows as a row, so it counts as no call.
+    #[test]
+    fn a_call_past_the_allowance_is_refused_without_a_row() {
+        let session =
+            recognised_stub_session(HOME_ASSISTANT, &[(LOOKUP_TOOL, true)], lookup_result());
+        let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Yolo);
+        let ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
+        ctx.call_allowance.spend();
+        let (reply, calls) = lookup(session, ctx);
+        let error = reply.unwrap_err();
+        assert_eq!(error.kind, ScriptErrorKind::Permission);
+        assert_eq!(error.message, ASIDE_TOOLS_SPENT);
+        assert!(calls.is_empty(), "{calls:?}");
     }
 
     /// The model reads the server's own text, and the card keeps the output it came with.

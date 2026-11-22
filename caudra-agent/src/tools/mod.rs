@@ -46,6 +46,7 @@ use ignore::WalkBuilder;
 use serde_json::Value;
 
 use crate::agent::LoadedInstructions;
+use crate::agent::budget::CallAllowance;
 use crate::agent::change_recording::ChangeRecorder;
 use crate::background::{JobScope, JobView, ShellLive};
 use crate::cancel::{CancelMap, CancelToken};
@@ -658,6 +659,8 @@ pub struct ToolContext {
     /// result's omitted lines against, redacted and bounded. Set only while
     /// that feature is on, and cleared for batch children and nested dispatch.
     pub decision_focus: Option<Value>,
+    /// Once spent, dispatch and the `code` gateway refuse this run's calls.
+    pub call_allowance: CallAllowance,
 }
 
 impl ToolContext {
@@ -923,6 +926,7 @@ pub fn standalone_tool_ctx(
         steering_order: Vec::new(),
         speculative: None,
         decision_focus: None,
+        call_allowance: CallAllowance::default(),
         model: Arc::clone(&MODEL),
         chat_provider: Arc::clone(&PROVIDER),
         chat_model: Arc::clone(&MODEL),
