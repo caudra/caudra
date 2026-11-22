@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use crate::asks::ClientProfile;
 use crate::child_work::{META_CHILD_SESSIONS, META_CHILD_WORK};
 use crate::compose::COMPOSE_FEATURE;
+use crate::estimate::TOKENS_ESTIMATE_FEATURE;
 use crate::goal_state::{GOAL_STATE_FEATURE, GoalState, META_GOAL_STATE};
 use crate::implement::IMPLEMENT_PLAN_FEATURE;
 use crate::notices::NOTICES_FEATURE;
@@ -78,7 +79,7 @@ pub(crate) const META_PENDING_REVERT: &str = "pendingRevert";
 const META_SHOW_DECISIONS: &str = "showDecisions";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
-pub(crate) const FEATURES: [&str; 28] = [
+pub(crate) const FEATURES: [&str; 29] = [
     "queue",
     "queue/messageId",
     "queue/place",
@@ -107,6 +108,7 @@ pub(crate) const FEATURES: [&str; 28] = [
     PLAN_CHOICE_FEATURE,
     TASK_BACKGROUND_FEATURE,
     OBSERVE_FEATURE,
+    TOKENS_ESTIMATE_FEATURE,
 ];
 
 const SESSION_CONTROLS: [&str; 12] = [
