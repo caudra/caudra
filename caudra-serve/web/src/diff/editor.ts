@@ -463,10 +463,22 @@ export function paintSide(input: SideInput, handlers: Handlers) {
 /** The old text's lines and their syntax, for deleted lines drawn in the unified view. */
 export type OldText = { doc: Text; syntax: LazySyntax | null; highlighter: Highlighter; version: number; fileLine: (line: number) => number }
 
-function oldLines(old: OldText, model: DiffModel, lines: Lines): DeletedLine[] {
+/** The old side's move links and marks by line, which each deleted block reads its own from. */
+type OldMarks = { links: Map<number, MoveLink>; marks: Map<number, Style[]> }
+
+function oldMarks(model: DiffModel): OldMarks {
   const links = new Map(model.links.old.map(link => [link.line, link]))
   const marks = new Map<number, Style[]>()
-  for (const mark of model.marks.old) marks.set(mark.line, [...marks.get(mark.line) ?? [], { from: mark.from, to: mark.to, className: `dv-mark-${mark.kind}` }])
+  for (const mark of model.marks.old) {
+    const style = { from: mark.from, to: mark.to, className: `dv-mark-${mark.kind}` }
+    const line = marks.get(mark.line)
+    if (line) line.push(style)
+    else marks.set(mark.line, [style])
+  }
+  return { links, marks }
+}
+
+function oldLines(old: OldText, model: DiffModel, lines: Lines, { links, marks }: OldMarks): DeletedLine[] {
   return Array.from({ length: Math.min(lines.end, old.doc.lines + 1) - lines.start }, (_, offset) => {
     const number = lines.start + offset
     const line = old.doc.line(number)
@@ -480,7 +492,7 @@ function oldLines(old: OldText, model: DiffModel, lines: Lines): DeletedLine[] {
 }
 
 export function renderOldLines(parent: HTMLElement, old: OldText, model: DiffModel, lines: Lines) {
-  for (const line of oldLines(old, model, lines)) {
+  for (const line of oldLines(old, model, lines, oldMarks(model))) {
     const row = element("div", "cm-change-old-line")
     fill(row, line.text, 0, line.text.length, line.tokens())
     parent.append(row)
@@ -492,9 +504,10 @@ export function paintUnified(doc: Text, model: DiffModel, layout: UnifiedLayout,
   const paired = new Map([...layout.oldLines].map(([next, before]) => [before, next]))
   const mapped = widgets.flatMap(widget => widget.side === "new" ? [widget] : paired.has(widget.line) ? [{ ...widget, line: paired.get(widget.line)! }] : [])
   const { ranges, cells } = sideRanges({ side: "new", doc, model, layout, actions, metrics, widgets: mapped }, handlers)
+  const marks = oldMarks(model)
   for (const { before, old: lines } of layout.deleted) {
     const own = widgets.filter(widget => widget.side === "old" && widget.line >= lines.start && widget.line < lines.end).map(widget => ({ ...widget, line: old.fileLine(widget.line) }))
-    ranges.push(blockBefore(doc, before, new DeletedWidget(oldLines(old, model, lines), lines.start, `${lines.start}:${lines.end}:${old.version}`, handlers, own, lineActions, metrics), DELETED_SIDE))
+    ranges.push(blockBefore(doc, before, new DeletedWidget(oldLines(old, model, lines, marks), lines.start, `${lines.start}:${lines.end}:${old.version}`, handlers, own, lineActions, metrics), DELETED_SIDE))
   }
   const numbers = [...layout.oldLines].filter(([line]) => line <= doc.lines).map(([line, number]) => numberMarker(old.fileLine(number)).range(doc.line(line).from))
   return setDiff.of({ decorations: Decoration.set(ranges, true), cells, numbers: RangeSet.of(numbers, true) })
