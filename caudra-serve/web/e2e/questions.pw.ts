@@ -134,7 +134,7 @@ test("F2 and Ask about this open a side question that reads the browser session'
   await panel.getByTestId("btw-input").fill(WEB_ASK_SIDE_QUESTION)
   await panel.getByTestId("btw-input").press("Enter")
   const exchange = panel.getByTestId("btw-exchange").last()
-  await expect(exchange.getByText(WEB_ASK_SIDE_ANSWER, { exact: true })).toBeVisible()
+  await expect(panel.getByText(WEB_ASK_SIDE_ANSWER, { exact: true })).toBeVisible()
   await expect(exchange.getByTestId("btw-clarifying")).toBeVisible()
 
   const side = await requestsAbout(WEB_ASK_SIDE_QUESTION)

@@ -1,23 +1,19 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useLayoutEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 
 import { BTW_TASKS_FEATURE } from "@/acp/controls"
 import { btwCommands, btwLine, sideCommandRefusal } from "@/btw/commands"
-import { aboutTask, ANSWERING, ASK, askedFrom, NEW_THREAD, SIDE_DESCRIPTION, SIDE_PLACEHOLDER, SIDE_QUESTION } from "@/btw/words"
-import {
-  BTW_STILL_ANSWERING,
-  btwRunning,
-  EMPTY_THREAD,
-  UNSEEN_QUESTION,
-  type BtwExchange
-} from "@/btw/reducer"
+import { ANSWERING, ASK, NEW_THREAD, SIDE_DESCRIPTION, SIDE_PLACEHOLDER, SIDE_QUESTION, SIDE_THREAD } from "@/btw/words"
+import { BTW_STILL_ANSWERING, btwRunning, EMPTY_THREAD, SIDE_FAILED } from "@/btw/reducer"
 import { EMPTY_DRAFT } from "@/composer/draft"
 import { expandedText } from "@/composer/pastes"
 import { commandSuggestions, complete, triggerAt, type Suggestion } from "@/composer/suggestions"
-import { ServicesContext, TranscriptContext, useAsideTranscript, useRows, type ChatServices } from "@/chat/transcript"
-import { TimelineItem } from "#web/chat/timeline-row"
-import { SidePanel, SidePanelBody, SidePanelFooter } from "#web/components/side-panel"
+import { ServicesContext, useBtwTranscript, type ChatServices } from "@/chat/transcript"
+import { lastKey } from "@/chat/turns"
+import { MessageList } from "#web/chat/message-list"
+import { cn } from "#web/lib/utils"
+import { SidePanel, SidePanelFooter } from "#web/components/side-panel"
 import { Button } from "#web/components/ui/button"
 import { Textarea } from "#web/components/ui/textarea"
 import { Highlights, useChipField, useLocalDraft, withChips } from "#web/composer/chip-field"
@@ -27,64 +23,12 @@ import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { chatOpenFor, sessionFeatures, useApp } from "@/store"
 import { btwAboutOpen } from "@/store/btw"
 
-const NEAR_END_PX = 80
 const NO_COMMANDS: AvailableCommand[] = []
+/** Rows keep clear of the turn rail where the list shows it. */
+const CLEAR_OF_TURNS = "lg:[&_.timeline-row]:pr-8!"
+/** A sheet holding a thread takes its full height, since the list in it sizes to the sheet. */
+const FILLED_SHEET = "[&.bottom-sheet]:h-[calc(0.85*var(--viewport-height,100dvh))]"
 export const ASK_ABOUT_FORM = "Ask about the question waiting for you"
-
-type ExchangeProps = Pick<BtwExchange, "question" | "from" | "taskId" | "clarifying" | "outcome"> & {
-  sessionId: string; exchangeKey: string; newThread: boolean
-}
-
-const Exchange = memo(function Exchange({ sessionId, exchangeKey, question, from, taskId, clarifying, outcome, newThread }: ExchangeProps) {
-  const source = useAsideTranscript(sessionId, exchangeKey)
-  const rows = useRows(source)
-  return (
-    <article
-      className="flex min-w-0 flex-col gap-2 text-sm leading-6"
-      data-testid="btw-exchange"
-      data-outcome={outcome}
-    >
-      {newThread && (
-        <p
-          className="flex items-center gap-2 text-xs text-muted-foreground before:h-px before:flex-1 before:bg-border after:h-px after:flex-1 after:bg-border"
-          data-testid="btw-thread-break"
-        >
-          {NEW_THREAD}
-        </p>
-      )}
-      <p className="ml-auto w-fit max-w-[90%] rounded-lg bg-muted px-3 py-2 whitespace-pre-wrap">
-        {question ?? <span className="text-muted-foreground">{UNSEEN_QUESTION}</span>}
-      </p>
-      {from !== undefined && (
-        <p className="ml-auto text-xs text-muted-foreground" data-testid="btw-from">
-          {askedFrom(from)}
-        </p>
-      )}
-      {clarifying && (
-        <p className="ml-auto text-xs text-muted-foreground" data-testid="btw-clarifying">
-          About the open question form
-        </p>
-      )}
-      {taskId !== undefined && (
-        <p className="ml-auto text-xs text-muted-foreground" data-testid="btw-task">
-          {aboutTask(taskId)}
-        </p>
-      )}
-      <TranscriptContext value={source}>
-        {rows.map((row) => (
-          <div key={row.key} className="min-w-0 max-w-full overflow-x-auto" role={row.kind === "notice" && outcome === "failed" ? "alert" : undefined}>
-            <TimelineItem row={row} />
-          </div>
-        ))}
-      </TranscriptContext>
-      {outcome === "pending" && rows.length === 0 && (
-        <p className="text-xs text-muted-foreground" role="status">
-          {ANSWERING}
-        </p>
-      )}
-    </article>
-  )
-})
 
 /** A drawer beside the conversation, a sheet over the bottom on a phone. It
  * leaves the conversation readable, so a turn can be watched while it answers,
@@ -104,9 +48,14 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const outputPage = useApp((state) => state.outputPage)
   const showDecisions = useApp((state) => state.sessionControls[sessionId]?.showDecisions ?? true)
   const services = useMemo<ChatServices>(() => ({
+    sessionId,
+    rootSessionId: sessionId,
+    sideThread: true,
     showDecisions,
     outputPage: (id, handle, offset) => outputPage(sessionId, id, handle, offset)
   }), [outputPage, sessionId, showDecisions])
+  const transcript = useBtwTranscript(sessionId)
+  const scope = `${sessionId}:btw`
   const receiveBtw = useApp((state) => state.receiveBtw)
   const ready = useApp(
     (state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready"
@@ -119,24 +68,20 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const suggestions = trigger ? commandSuggestions(commands, trigger.query) : []
   const palette = useSuggestionKeys(trigger, suggestions, choose, () => setDismissed(true))
   const panel = useRef<HTMLElement>(null)
-  const log = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const backdrop = useRef<HTMLDivElement>(null)
-  const chips = useChipField({ scope: `${sessionId}:btw`, field: input, backdrop, draft, current, setDraft })
+  const chips = useChipField({ scope, field: input, backdrop, draft, current, setDraft })
   const opener = useRef<HTMLElement | null>(null)
-  const following = useRef(true)
   const running = btwRunning(thread)
   const followed = thread.exchanges.at(-1)
+  const waiting = followed?.outcome === "pending" && lastKey(followed.answer.turns) === null
+  const failure = followed?.outcome === "failed" ? followed.error ?? SIDE_FAILED : ""
 
   useLayoutEffect(() => {
     if (!open) return
     if (document.activeElement instanceof HTMLElement) opener.current = document.activeElement
     moveKeyboardTo(input.current)
   }, [open])
-
-  useEffect(() => {
-    if (following.current && log.current) log.current.scrollTop = log.current.scrollHeight
-  }, [thread, open])
 
   useClickOutside(panel, () => setBtwOpen(null), () => chips.editing)
 
@@ -168,7 +113,6 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
       return
     }
     setDraft(EMPTY_DRAFT)
-    following.current = true
     const taskId = native ? followed?.taskId : undefined
     if (line.type === "new-thread") {
       receiveBtw(sessionId, { type: "new-thread" })
@@ -186,36 +130,13 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
       description={SIDE_DESCRIPTION}
       closeLabel="Close side question"
       onClose={close}
+      className={cn(CLEAR_OF_TURNS, thread.exchanges.length > 0 && FILLED_SHEET)}
     >
-      <SidePanelBody
-        ref={log}
-        className="flex flex-col gap-4 px-4"
-        role="log"
-        aria-label="Side questions"
-        onScroll={(event) => {
-          const { scrollTop, scrollHeight, clientHeight } = event.currentTarget
-          following.current = scrollHeight - scrollTop - clientHeight < NEAR_END_PX
-        }}
-      >
-        <ServicesContext value={services}>{thread.exchanges.map((exchange, index) => {
-          const before = thread.exchanges[index - 1]?.threadId
-          return (
-            <Exchange
-              key={exchange.key}
-              sessionId={sessionId}
-              exchangeKey={exchange.key}
-              question={exchange.question}
-              from={exchange.from}
-              taskId={exchange.taskId}
-              clarifying={exchange.clarifying}
-              outcome={exchange.outcome}
-              newThread={
-                before !== undefined && exchange.threadId !== undefined && before !== exchange.threadId
-              }
-            />
-          )
-        })}</ServicesContext>
-      </SidePanelBody>
+      <ServicesContext value={services}>
+        <MessageList transcript={transcript} sessionId={sessionId} scope={scope} label={SIDE_THREAD} running={running} />
+      </ServicesContext>
+      {waiting && <p className="shrink-0 px-4 pb-2 text-xs text-muted-foreground" role="status">{ANSWERING}</p>}
+      <p className="sr-only" role="alert">{failure}</p>
       <SidePanelFooter className="relative @container">
         {trigger && <SuggestionPopup kind="command" {...palette.popup} />}
         <form

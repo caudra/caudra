@@ -77,7 +77,8 @@ function Actions({ item, sessionId, nested, dialog }: { item: RowItem; sessionId
   const addContext = useApp((state) => state.addContext)
   const flat = useContext(CenterContext)?.flat ?? false
   const retry = usePromptRetry(sessionId, item.key)
-  const actions = rowActions(item, { features, ready, canFork, last, nested, pending })
+  const side = useContext(ServicesContext).sideThread
+  const actions = rowActions(item, { features, ready, canFork, last, nested, pending, side })
   const anchor = rowAnchor(item)
   const forkAt = forkPoint(anchor, features)
   return <>
@@ -109,13 +110,13 @@ function RowContents({ rowKey, nested, dialog }: { rowKey: string; nested: boole
 }
 
 export function ChatRowMenu({ rowKey, nested = false, ...props }: ComponentProps<typeof RowDetails> & { rowKey: string; nested?: boolean }) {
-  const { sessionId, rootSessionId, childConversation } = useContext(ServicesContext)
+  const { sessionId, rootSessionId, childConversation, sideThread } = useContext(ServicesContext)
   const transcript = useContext(TranscriptContext)
   const store = useContext(StoreContext)
   const [dialog, setDialog] = useState<Dialog>(null)
   const item = transcript.get().entities[rowKey]
   const at = item?.type === "message" || item?.type === "tool" ? rowAnchor(item) : null
-  const child = nested || childConversation === true || !!sessionId?.includes("/") || (item?.type === "tool" && item.call.subagentId !== null)
+  const child = nested || childConversation === true || sideThread === true || !!sessionId?.includes("/") || (item?.type === "tool" && item.call.subagentId !== null)
   const time = item?.type === "message" || item?.type === "tool" ? rowTime(transcript.get(), item) : null
   const facts = time ? [...props.facts, time] : props.facts
   const label = item?.type === "message" && item.role === "user" ? promptLabel(item.text) : props.label

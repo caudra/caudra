@@ -3,6 +3,7 @@ import { memo, useContext, useState } from "react"
 
 import type { TaskReport } from "@/acp/tasks"
 import { attend } from "#web/chat/attention"
+import { AsideFacts, ThreadBreak } from "#web/btw/prompt"
 import { brief } from "@/chat/budget"
 import { isOpen } from "@/chat/calls"
 import { ChildFrame, COMPACT_LINK, Facts } from "#web/chat/children/delegation-card"
@@ -34,6 +35,7 @@ import type { Ask, Execution, MessageItem, NoticeItem, ToolCallState, Transcript
 import { CodeBlock } from "#web/chat/code-block"
 import { DeferredBody } from "#web/chat/deferred-output"
 import { Button } from "#web/components/ui/button"
+import { cn } from "#web/lib/utils"
 import { MediaRow } from "#web/media/row"
 import { mediaKey } from "@/media/model"
 import { PromptAttribution } from "#web/composer/prompt-actions"
@@ -80,23 +82,26 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
   const model = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.model))
   const thinking = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.thinking))
   const commission = useTranscript((shown) => (prompt ? messageOf(shown, id)?.commission : undefined))
+  const aside = useTranscript((shown) => (prompt ? messageOf(shown, id)?.aside : undefined))
   const details = messageDetails({ model, thinking })
   const detailsKey = useRowDetailsKey(details, true)
-  return (
+  return <>
+    {aside?.threadBreak && <ThreadBreak />}
     <article
-      className={prompt ? "chat-prompt" : "chat-reply"}
-      data-testid={prompt ? "user-message" : "agent-message"}
+      className={cn(prompt ? "chat-prompt" : "chat-reply", aside?.unseen && "text-muted-foreground")}
+      data-testid={aside ? "btw-exchange" : prompt ? "user-message" : "agent-message"}
+      data-outcome={aside?.outcome}
       data-cite={prompt ? CITE_PROMPT : CITE_REPLY}
       {...detailsKey.row}
     >
       <ChatRowMenu rowKey={id} {...details} label={prompt ? ROW_LABELS.prompt : ROW_LABELS.reply} placement="gutter" {...detailsKey.control} />
-      {prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
+      {aside ? <AsideFacts aside={aside} /> : prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
       <MessageText id={id} />
       {media?.map((item) => <MediaRow key={mediaKey(item)} item={item} />)}
       {commission && <CommissionCard id={commission} />}
       <DecisionChips decisions={decisions} />
     </article>
-  )
+  </>
 })
 
 const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
