@@ -52,7 +52,7 @@ function FileContents({ file, ...props }: FilesProps & { file: ChangedFile }) {
     })
   }
   return <>
-    {error !== null && <div className="p-3"><IntegrationFailure error={error} /><Button variant="outline" onClick={refresh}>Retry</Button></div>}
+    {error !== null && <div className="p-3"><IntegrationFailure error={error} onRetry={refresh} /></div>}
     {binary ? !data ? error === null ? <p role="status" className="p-3">Loading diff…</p> : <p className="p-3">{BINARY_DIFF}</p>
       : <Suspense fallback={<p className="p-3">{BINARY_DIFF}</p>}><BinaryDiff source={source} hex={source => <BinaryHex source={source} />} /></Suspense>
       : tooLarge ? <p className="p-3">{LARGE_DIFF}</p> : data ?

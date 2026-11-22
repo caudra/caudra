@@ -72,7 +72,7 @@ export function IssueSearch({ connection, repo, close, busy, onBusyChange }: { c
     </div>
     <div className={detail ? "grid min-w-0 gap-4 md:grid-cols-2" : "space-y-2"}>
       <div className="min-w-0 space-y-2">
-        {error !== null && <><IntegrationFailure error={error} /><Button variant="outline" onClick={() => setAttempt(value => value + 1)}>Retry</Button></>}
+        {error !== null && <IntegrationFailure error={error} onRetry={() => setAttempt(value => value + 1)} />}
         <div ref={list} id={`${id}-results`} role="listbox" aria-label="Issues" className="max-h-72 space-y-1 overflow-auto" onKeyDown={keydown}>
           {!waiting && items.map((issue, index) => <button type="button" role="option" key={issue.key} id={`${id}-result-${index}`} aria-selected={index === selection} tabIndex={-1} disabled={busy} className="w-full space-y-1 rounded border p-3 text-left text-sm aria-selected:bg-accent pointer-coarse:min-h-11" onClick={() => { setSelection(index); setDetail(issue.key) }}>
             <span className="block font-medium">{issue.key}: {issue.title}</span>

@@ -24,7 +24,7 @@ export function IssueDetailPane({ connection, issueKey, repo, close, onBusyChang
   const [busy, setBusy] = useState(false)
   const [attachmentError, setAttachmentError] = useState<Error | null>(null)
   return <section aria-label="Issue details" className="min-w-0 space-y-3">
-    {error !== null && <><IntegrationFailure error={error} /><Button variant="outline" onClick={refresh}>Retry</Button></>}
+    {error !== null && <IntegrationFailure error={error} onRetry={refresh} />}
     {!data && error === null && <p role="status">Loading issue…</p>}
     {attachmentError && <IntegrationFailure error={attachmentError} />}
     {data && <IntegrationContentProvider host={connected?.host ?? ""} repo={repo ?? ""} capabilities={capabilities}>

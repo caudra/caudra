@@ -5,7 +5,7 @@ import { tabId } from "@/center/model"
 import { cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, mount, REPO, TIME } from "../testing"
 import type { Capabilities, ChangeRequestDetail, Check } from "@/integrations/schema"
 import { lastMethod, methodStorageKey, rememberMethod } from "./actions-model"
-import { BRANCH_DELETED, BRANCH_UPDATED, deleteBranchWarning, WORKFLOWS_APPROVED } from "./branch-actions"
+import { APPROVE_WORKFLOWS, BRANCH_DELETED, BRANCH_UPDATED, deleteBranchWarning, WORKFLOWS_APPROVED } from "./branch-actions"
 import { ChangeRequestList } from "./list"
 import { AUTO_MERGE_DISABLED, AUTO_MERGE_ENABLED } from "./merge"
 import ChangeRequestTab from "./tab"
@@ -63,7 +63,7 @@ test.each(["capability", "permission"])("branch controls require the %s", async 
   await setup({ detail: { state: "merged", behind_by: 2, ...(gate === "permission" ? { viewer: DETAIL.viewer } : {}) }, capabilities: gate === "capability" ? { delete_branch: false, revert: false, approve_workflows: false, update_methods: [] } : {}, checks: [CHECK] })
   expect(labelled("Branch actions")).toBeNull()
   expect(exact("Revert changes")).toBeUndefined()
-  expect(exact("Approve workflows to run")).toBeUndefined()
+  expect(exact(APPROVE_WORKFLOWS)).toBeUndefined()
   cleanup()
   await setup({ detail: { behind_by: 2, ...(gate === "permission" ? { viewer: DETAIL.viewer } : {}) }, capabilities: gate === "capability" ? { update_methods: [] } : {} })
   expect(exact("Update branch")).toBeUndefined()
@@ -153,7 +153,7 @@ test("revert is confirmed and the success action opens the returned request", as
 test("action-required checks show approval count, confirm and send the expected head", async () => {
   const { writes } = await setup({ checks: [CHECK, { ...CHECK, name: "Build" }] })
   expect(document.body.textContent).toContain("2 workflows awaiting approval")
-  await click(exact("Approve workflows to run"))
+  await click(exact(APPROVE_WORKFLOWS))
   expect(writes).toHaveLength(0)
   await click(exact("Confirm approve?"))
   expect(writes[0]?.body).toEqual({ expected_head_sha: DETAIL.head_sha })
@@ -181,7 +181,7 @@ test("review verdicts constrain saved drafts as well as the select options", asy
 test("empty verdicts and checks without action-required status offer no writes", async () => {
   await setup({ detail: { verdicts: [] }, checks: [{ ...CHECK, conclusion: "success" }] })
   expect(exact("Submit review").disabled).toBe(true)
-  expect(exact("Approve workflows to run")).toBeUndefined()
+  expect(exact(APPROVE_WORKFLOWS)).toBeUndefined()
 })
 
 async function listSetup(refuse = false, capabilities = CAPS) {
