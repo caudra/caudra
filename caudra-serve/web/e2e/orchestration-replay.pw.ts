@@ -5,9 +5,9 @@ import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
 import { HOLD_PROMPT, HOLD_STATUS } from "./model"
-import { closeConversation, delegationCard, openConversation, shoot, textsInOrder } from "./timeline"
+import { closeConversation, delegationCard, openConversation, shoot, stopFromView, textsInOrder } from "./timeline"
 import { askedBy } from "../src/chat/attention"
-import { CHILD_STATES, NEEDS_ANSWER, NOT_SAVED_TEXT, OPEN_CONVERSATION, STOP_CHILD, STOPPING, STOPPING_CHILD } from "../client/src/chat/children/words"
+import { CHILD_STATES, DOCK_REASONS, NEEDS_ANSWER, NOT_SAVED_TEXT, OPEN_CONVERSATION, STOPPING } from "../client/src/chat/children/words"
 import { startSession } from "./actions"
 
 /** The recorded wire of two children of one parent, as `caudra-acp` sent it to a Sessions client. */
@@ -162,8 +162,9 @@ test("recorded child sessions: an ask, a stream reset, a failure, and a dropped 
   await closeConversation(first)
 
   const second = await openConversation(card(page, SECOND))
-  await second.getByRole("button", { name: STOP_CHILD, exact: true }).click()
-  await expect(second.getByRole("button", { name: STOPPING_CHILD, exact: true })).toBeDisabled()
+  await stopFromView(second)
+  await expect(second.getByTestId("child-state")).toHaveText(STOPPING)
+  await expect(second.getByTestId("child-composer-reason")).toHaveText(DOCK_REASONS.stopping)
   await closeConversation(second)
   await expect(card(page, SECOND)).toHaveAttribute("data-standing", STOPPING)
   await shoot(page, info, CHILD_SHOTS, "15-card-stopping", card(page, SECOND))

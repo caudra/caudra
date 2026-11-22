@@ -1,8 +1,6 @@
 import { ArrowDownToLineIcon } from "lucide-react"
-import type { ComponentProps } from "react"
 
 import type { RowAction } from "#web/components/surfaces/list-card"
-import { Button } from "#web/components/ui/button"
 import { backgroundAnswerText, offersBackground } from "@/chat/children/background"
 import { useApp } from "@/store"
 
@@ -29,20 +27,4 @@ export function useBackgroundAction(sessionId: string | undefined, subagentId: s
         .catch((failure: unknown) => say(failure instanceof Error ? failure.message : BACKGROUND_FAILED))
     },
   }
-}
-
-/** The move to the background as a button of its own. */
-export function BackgroundChild({
-  sessionId,
-  subagentId,
-  say,
-  ...look
-}: { sessionId: string; subagentId: string; say: (text: string | null) => void } & Pick<ComponentProps<typeof Button>, "className" | "size">) {
-  const action = useBackgroundAction(sessionId, subagentId, say)
-  if (action === null) return null
-  return (
-    <Button type="button" variant="outline" {...look} disabled={action.disabled} onClick={action.onSelect}>
-      {action.label}
-    </Button>
-  )
 }

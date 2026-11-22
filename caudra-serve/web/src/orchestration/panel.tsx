@@ -49,7 +49,7 @@ import {
   type Workflow
 } from "@/orchestration/model"
 import { AskAboutTask } from "#web/controls/task-controls"
-import { TASK_MENU, useTaskActions } from "./task-actions"
+import { offered, TASK_MENU, useTaskActions } from "./task-actions"
 import { useRemote } from "./use-remote"
 import { RemoteCommissions } from "#web/watch/remote-commissions"
 import { conversationOf, pastRunOf } from "@/orchestration/target"
@@ -310,7 +310,8 @@ function TaskDetail({
   refresh: () => void
   onCancelled: () => void
 }) {
-  const { actions, said, dialog } = useTaskActions(sessionId, task.task_id, !disabled)
+  const { background, retryNow, switchModel, said, dialog } = useTaskActions(sessionId, task.task_id, !disabled)
+  const actions = offered(background, retryNow, switchModel)
   const subagent = task.kind === "agent"
   const opens = useApp((state) => conversationOf(task, state.sessions[sessionId], sessionFeatures(state, sessionId).includes(TRANSCRIPT_FEATURE)) !== null)
   const open = useOpenTask(sessionId)

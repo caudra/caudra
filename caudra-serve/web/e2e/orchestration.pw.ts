@@ -45,7 +45,7 @@ import {
   SMOKE_PROMPT,
   SMOKE_REPLY
 } from "./model"
-import { cardMenuItems, chooseCardAction, closeConversation, delegationCard, openConversation, shoot } from "./timeline"
+import { cardMenuItems, chooseCardAction, closeConversation, delegationCard, openConversation, shoot, stopFromView } from "./timeline"
 import {
   BACK_TO_MAIN,
   BACKGROUND_CHILD,
@@ -53,11 +53,11 @@ import {
   CHILD_STATES,
   CLOSE_CONVERSATION,
   DELEGATED,
+  DOCK_REASONS,
   ENDINGS,
   GUIDANCE_QUEUED,
   IN_BACKGROUND,
   OPEN_CONVERSATION,
-  STOP_CHILD,
 } from "../client/src/chat/children/words"
 import { JUMP_TO_LATEST } from "../client/src/chat/follow"
 import { SESSION_MENU } from "../src/lib/menu-labels"
@@ -187,7 +187,8 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     await expect(transcript.getByText(ORCHESTRATION_GUIDED, { exact: true })).toBeVisible()
     await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-live.png`), animations: "disabled" })
     await input.fill(ORCHESTRATION_REPLACE)
-    await conversation.getByRole("button", { name: REPLACE, exact: true }).click()
+    await conversation.getByTestId("guide-send-menu").click()
+    await page.getByRole("menuitem").filter({ hasText: REPLACE }).click()
     await expect(conversation.getByRole("group", { name: "Confirm replacement" })).toContainText(
       "cannot undo work already done"
     )
@@ -195,9 +196,10 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     await conversation.getByRole("button", { name: REPLACE_CURRENT, exact: true }).click()
     await expect(conversation.getByRole("status").filter({ hasText: "Replacement accepted." })).toBeVisible()
     await modelReached(ORCHESTRATION_REPLACE_WAIT)
-    await conversation.getByRole("button", { name: STOP_CHILD, exact: true }).click()
+    await stopFromView(conversation)
     await expect(conversation.getByTestId("child-state")).toHaveText(CHILD_STATES.stopped)
-    await expect(input).toHaveCount(0)
+    await expect(input).toBeDisabled()
+    await expect(conversation.getByTestId("child-composer-reason")).toHaveText(DOCK_REASONS.stopped)
     await expect(transcript.getByText(ORCHESTRATION_REPLACED, { exact: true })).toBeVisible()
     await page.screenshot({
       path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-transcript.png`),
@@ -210,7 +212,8 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     const reloaded = page.getByTestId("child-view")
     const saved = reloaded.getByTestId("message-list")
     await expect(saved.getByText(ORCHESTRATION_REPLACED, { exact: true })).toBeVisible()
-    await expect(reloaded.getByRole("textbox", { name: GUIDE_FIELD, exact: true })).toHaveCount(0)
+    await expect(reloaded.getByRole("textbox", { name: GUIDE_FIELD, exact: true })).toBeDisabled()
+    await expect(reloaded.getByTestId("child-composer-reason")).toHaveText(DOCK_REASONS.stopped)
     const reads = () => requests.filter((frame) => frame.method === "_caudra/task/transcript")
     expect(reads().some((frame) => frame.params.from === "end" && frame.params.cursor === undefined)).toBe(true)
     await expect.poll(() => reads().some((frame) => frame.params.cursor === 0)).toBe(true)
@@ -336,7 +339,7 @@ test("two children stream into their cards and conversations, take guidance and 
 
   await closeConversation(view)
   view = await openConversation(second)
-  await view.getByRole("button", { name: STOP_CHILD, exact: true }).click()
+  await stopFromView(view)
   await expect(view.getByTestId("child-state")).toHaveText(CHILD_STATES.stopped)
   expect(sent.find((frame) => frame.method === "_caudra/subagent/cancel")?.params.sessionId).toBe(parentId)
   await closeConversation(view)

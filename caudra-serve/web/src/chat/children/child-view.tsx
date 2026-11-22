@@ -1,26 +1,27 @@
-import { ChevronLeftIcon, ChevronRightIcon, XIcon } from "lucide-react"
+import { BotIcon, ChevronLeftIcon, ChevronRightIcon, XIcon } from "lucide-react"
 import { Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ElementType, type ReactNode, type RefObject } from "react"
 
 import { FIND_LANE, MessageList, type EarlierPage } from "#web/chat/message-list"
 import { todosBefore, todosOf } from "@/chat/todos/model"
 import { TodoChip, TodoPanel } from "#web/chat/todos/panel"
 import { todoSource } from "#web/chat/todos/panel-setting"
-import { Qualifier } from "#web/chat/tools/header"
 import { TurnFooter } from "#web/chat/turn/footer"
 import { ServicesContext, type ChatServices } from "@/chat/transcript"
 import type { Subagent } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
 import { Sheet, SheetContent, SheetTitle } from "#web/components/ui/sheet"
-import { TASK_CONTROL_FEATURES, TaskControls } from "#web/controls/task-controls"
+import { StatusPill, stateTone, type PillTone } from "#web/components/surfaces/status-pill"
 import { useSmallScreen } from "#web/hooks/use-mobile"
 import { Guide } from "#web/orchestration/guide"
-import { LIST_FEATURE, TRANSCRIPT_TAIL_FEATURE, type GuideTarget, type Task } from "@/orchestration/model"
+import { GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_TAIL_FEATURE, type Task } from "@/orchestration/model"
 import { pastRunOf, taskOfKey } from "@/orchestration/target"
 import { PrefillMeter } from "#web/status/prefill"
-import { sessionFeatures, useApp } from "@/store"
+import { chatOpenFor, sessionFeatures, sessionWritable, useApp } from "@/store"
 
-import { BackgroundChild } from "./background-child"
-import { ChildFacts, ChildTime, ChildUsage, OPENS_CHILD, StandingIcons } from "./delegation-card"
+import { ChildHeadMenu } from "./child-head-menu"
+import { ChildFacts, ChildTime, ChildUsage, OPENS_CHILD } from "./delegation-card"
+import { dockBlock } from "@/chat/children/dock"
+import type { Standing } from "@/chat/children/standing"
 import { earlierThan } from "@/chat/children/reconcile"
 import { childPath, childShown, listedChild, type ChildShown } from "@/chat/children/session"
 import { childTranscript, ParentContext, projectedTranscript, useParent, useStanding, useSubagent } from "./source"
@@ -33,11 +34,8 @@ import {
   CONVERSATION_UNAVAILABLE,
   conversationLabel,
   LOADING_CONVERSATION,
+  DOCK_REASONS,
   NO_MESSAGES,
-  STOP_CHILD,
-  STOP_FAILED,
-  STOPPING_CHILD,
-  TASK_CONTROLS,
   TRY_AGAIN,
 } from "@/chat/children/words"
 
@@ -106,51 +104,6 @@ export function useChildMode(pane: HTMLElement | null): ChildMode {
     return () => observer.disconnect()
   }, [pane])
   return phone ? "sheet" : wide ? "split" : "inplace"
-}
-
-/** Guidance for a running child, the ways to stop it or move it to the background, and the controls that
- * target it where the session has any. A refused guide says so and keeps its
- * text; nothing else is sent. The controls fold above the field, so the
- * buttons end the composer level with the parent's. */
-export function ChildComposer({ sessionId, subagent, ready }: { sessionId: string; subagent: Subagent; ready: boolean }) {
-  const stopChild = useApp((state) => state.stopChild)
-  const controls = useApp((state) => sessionFeatures(state, sessionId).some((feature) => TASK_CONTROL_FEATURES.includes(feature)))
-  const [error, setError] = useState<string | null>(null)
-  const stopping = subagent.stopping === true
-  const target: GuideTarget = { task_id: subagent.id, kind: "agent", state: stopping ? "cancelling" : "running" }
-  const stop = () => {
-    setError(null)
-    stopChild(sessionId, subagent.id, "subagent").catch((failure: unknown) => setError(failure instanceof Error ? failure.message : STOP_FAILED))
-  }
-  return (
-    <div className="child-composer" data-testid="child-composer">
-      {controls && (
-        <details className="child-controls">
-          <summary>{TASK_CONTROLS}</summary>
-          <TaskControls sessionId={sessionId} taskId={subagent.id} ready={ready} />
-        </details>
-      )}
-      <Guide
-        compact
-        sessionId={sessionId}
-        task={target}
-        disabled={!ready}
-        actions={
-          <>
-            <BackgroundChild sessionId={sessionId} subagentId={subagent.id} className="min-h-11" say={setError} />
-            <Button type="button" variant="outline" className="min-h-11" disabled={!ready || stopping} onClick={stop}>
-              {stopping ? STOPPING_CHILD : STOP_CHILD}
-            </Button>
-          </>
-        }
-      />
-      {error && (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
-      )}
-    </div>
-  )
 }
 
 /** What the child's provider has read of its prompt, and its todo list's
@@ -274,6 +227,21 @@ function useListedTask(sessionId: string, key: string, needed: boolean): Task | 
   return needed ? task : undefined
 }
 
+function standingTone(standing: Standing): PillTone {
+  if (standing.tone === "failed") return "error"
+  if (standing.tone !== null) return "warn"
+  return stateTone(standing.execution)
+}
+
+/** Why the composer under `subagent`'s conversation takes no guidance now, or null while it does. */
+function useDockBlock(sessionId: string, subagent: Subagent | undefined, past: boolean) {
+  const readiness = useParent((session) => session?.readiness)
+  const open = useApp((state) => chatOpenFor(state, sessionId))
+  const guides = useApp((state) => sessionFeatures(state, sessionId).includes(GUIDE_FEATURE))
+  const writable = useApp((state) => sessionWritable(state, sessionId))
+  return dockBlock({ state: subagent?.state ?? null, stopping: subagent?.stopping === true, past, open, readiness, guides, writable })
+}
+
 /** Why the view shows no rows: it loads, the conversation is empty, or it cannot be read here. */
 function ShownLine({ shown, retry }: { shown: Exclude<ChildShown, "rows" | "calls">; retry: () => void }) {
   return (
@@ -345,6 +313,8 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
   const todos = useParent((session) => todosOf(session, subagentId))
   const todoPanel = useId()
   const working = subagent?.state === "working"
+  const actionTaskId = subagent?.id ?? subagentId
+  const block = useDockBlock(sessionId, subagent, past)
   const Title: ElementType = sheet ? SheetTitle : "h2"
   const body = (
     <>
@@ -360,17 +330,16 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
           </Button>
         )}
         <AncestorSteps sessionId={sessionId} subagentId={subagentId} />
-        <span className="child-name tool-header" data-tone={standing.tone ?? undefined}>
-          <StandingIcons standing={standing} />
+        <span className="child-name tool-header">
+          <BotIcon className="tool-icon" aria-hidden />
           <Title className="delegation-label" title={label}>{label}</Title>
-          <span data-testid="child-state" className="contents">
-            <Qualifier text={standing.word} hidden />
-          </span>
-          {subagent && <ChildTime subagent={subagent} />}
         </span>
+        <StatusPill size="sm" tone={standingTone(standing)} live={standing.execution === "running"} label={standing.word} data-testid="child-state" />
+        {subagent && <ChildTime subagent={subagent} />}
+        {subagent && <ChildHeadMenu sessionId={sessionId} subagent={subagent} actionable={ready && working && !past} ready={ready} />}
+        {actions}
         {subagent && <ChildFacts subagent={subagent} />}
         {subagent && <ChildUsage subagent={subagent} />}
-        {actions}
       </header>
       {shown === "rows" || calls ? (
         <ServicesContext value={services}>
@@ -381,9 +350,9 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
       )}
       <TodoPanel id={todoPanel} items={todos} task={label} />
       {seat !== undefined && <div className="child-bar">{seat}</div>}
-      <UnreadGuidance sessionId={sessionId} taskId={subagent?.id ?? subagentId} />
+      <UnreadGuidance sessionId={sessionId} taskId={actionTaskId} />
       {(working || todos.length > 0) && <ChildStrip subagentId={subagentId} todos={<TodoChip panel={todoPanel} source={todoSource(sessionId, subagentId)} items={todos} task={label} />} />}
-      {subagent?.state === "working" && !past && <ChildComposer sessionId={sessionId} subagent={subagent} ready={ready} />}
+      <Guide sessionId={sessionId} taskId={actionTaskId} reason={block === null ? null : DOCK_REASONS[block]} />
     </>
   )
   const marks = { "data-mode": mode, "data-testid": "child-view", "data-child": subagentId, [FIND_LANE]: true }

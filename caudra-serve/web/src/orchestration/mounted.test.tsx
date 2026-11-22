@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { DOCK_REASONS } from "@/chat/children/words"
 import { taskListResultSchema } from "@/sessions/meta"
 import { FROM_AGENT_TEXT, GUIDANCE_RETURNED_TEXT } from "@/composer/task-lanes"
 import { createAppStore, returnedOf, StoreContext, type AppState } from "@/store"
@@ -52,7 +53,7 @@ test("Enter guides once and a server refusal keeps the draft for correction", as
   app.setState({ guideTask: guide })
   const { container } = mount(
     <StoreContext.Provider value={app}>
-      <Guide sessionId={SESSION} task={task} disabled={false} refresh={() => undefined} />
+      <Guide sessionId={SESSION} taskId={task.task_id} reason={null} />
     </StoreContext.Provider>
   )
   const input = container.querySelector("textarea")!
@@ -76,7 +77,7 @@ test("guidance its task gave back joins the draft after a blank line and says so
   const app = store()
   const { container } = mount(
     <StoreContext.Provider value={app}>
-      <Guide sessionId={SESSION} task={task} disabled={false} refresh={() => undefined} />
+      <Guide sessionId={SESSION} taskId={task.task_id} reason={null} />
     </StoreContext.Provider>
   )
   const input = container.querySelector("textarea")!
@@ -103,11 +104,23 @@ test("a subagent's composer lists its waiting guidance over the field", () => {
   ])
   const { container } = mount(
     <StoreContext.Provider value={app}>
-      <Guide sessionId={SESSION} task={task} disabled={false} refresh={() => undefined} />
+      <Guide sessionId={SESSION} taskId={task.task_id} reason={null} />
     </StoreContext.Provider>
   )
 
   expect(container.querySelector('[data-testid="task-guidance"]')?.textContent).toBe(`${HALF_WRITTEN}${FROM_AGENT_TEXT}`)
+})
+
+test("a composer that cannot guide keeps its field, disabled, over the one line saying why", () => {
+  const { container } = mount(
+    <StoreContext.Provider value={store()}>
+      <Guide sessionId={SESSION} taskId={task.task_id} reason={DOCK_REASONS.past} />
+    </StoreContext.Provider>
+  )
+
+  expect(container.querySelector("textarea")?.disabled).toBe(true)
+  expect(container.querySelector('[data-testid="child-composer-reason"]')?.textContent).toBe(DOCK_REASONS.past)
+  expect(container.querySelector<HTMLButtonElement>('[data-testid="guide-send"]')?.disabled).toBe(true)
 })
 
 test.each<[string, KeyboardEventInit, boolean, number]>([
@@ -121,7 +134,7 @@ test.each<[string, KeyboardEventInit, boolean, number]>([
   app.setState({ guideTask: guide })
   const { container } = mount(
     <StoreContext.Provider value={app}>
-      <Guide sessionId={SESSION} task={task} disabled={false} refresh={() => undefined} />
+      <Guide sessionId={SESSION} taskId={task.task_id} reason={null} />
     </StoreContext.Provider>
   )
   const input = container.querySelector("textarea")!

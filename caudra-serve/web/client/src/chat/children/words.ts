@@ -1,4 +1,5 @@
 import type { SubagentState } from "@/acp/meta"
+import type { DockBlock } from "@/chat/children/dock"
 import { formatTokens } from "@/chat/turn/facts"
 
 export const OPEN_CONVERSATION = "Open conversation"
@@ -26,9 +27,23 @@ export const NO_MESSAGES = "No messages yet."
 export const CONVERSATION_FAILED = "Could not load this conversation."
 export const CONVERSATION_UNAVAILABLE = "Caudra cannot show this subagent's conversation here."
 export const CONVERSATION_NEEDS_UPDATE = "Update Caudra on the server to read this conversation."
+export const TASK_CONTROLS = "More controls"
 export const STOP_CHILD = "Stop subagent"
 export const STOPPING_CHILD = "Stopping…"
-export const TASK_CONTROLS = "More controls"
+export const ASK_DETAIL = "The answer opens in the side panel. The subagent keeps working."
+/** Why a child's composer takes no guidance, one line under its field. */
+export const DOCK_REASONS: Record<DockBlock, string> = {
+  loading: "Loading this subagent…",
+  completed: "This subagent finished.",
+  stopped: "This subagent was stopped.",
+  failed: "This subagent failed.",
+  past: "This is an earlier run. Only the current run takes guidance.",
+  stopping: "This subagent is stopping.",
+  reconnecting: "Reconnecting to the server…",
+  "needs-update": "Update Caudra on the server to guide subagents.",
+  held: "Another process holds this session. Take it over to guide this subagent.",
+  "read-only": "This page cannot change this session now.",
+}
 export const STOP_FAILED = "Could not stop this subagent."
 export const STOP_TASK = "Stop task"
 export const CANCEL_SUBAGENT = "Cancel subagent"

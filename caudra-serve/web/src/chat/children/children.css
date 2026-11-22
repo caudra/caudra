@@ -141,7 +141,7 @@
   font-size: 0.8125rem;
 }
 .child-name {
-  flex: 1 1 12rem;
+  flex: 1 1 0;
   min-width: 0;
   gap: 0.5rem;
 }
@@ -186,22 +186,18 @@
 .child-bar:empty {
   display: none;
 }
-.child-composer {
-  display: flex;
-  width: 100%;
-  max-width: 46rem;
-  flex-direction: column;
-  gap: 0.5rem;
-  margin-inline: auto;
-  padding: 0.5rem 1rem 0.75rem;
+.child-said {
+  flex-basis: 100%;
 }
-.child-controls > summary {
-  width: fit-content;
-  cursor: pointer;
-  font-size: 0.75rem;
-  color: var(--muted-foreground);
+.child-composer-input {
+  min-height: 3.5rem;
+  max-height: min(12rem, 25dvh);
+  resize: none;
+  font-size: 16px;
+  line-height: 1.5;
 }
-.child-controls[open] {
-  max-height: 40vh;
-  overflow: auto;
+@media (max-width: 1023px) {
+  .child-composer-input {
+    min-height: 44px;
+  }
 }

@@ -51,6 +51,13 @@ export async function stopFromCard(card: Locator, label: string) {
   await card.page().getByTestId("confirm-stop-child").click()
 }
 
+/** Stops the child shown in `view` from its head's menu, and confirms. */
+export async function stopFromView(view: Locator) {
+  await view.getByTestId("child-view-menu").click()
+  await view.page().getByTestId("stop-child").click()
+  await view.page().getByTestId("confirm-stop-child").click()
+}
+
 /** Back to the parent alone, from a conversation in any of its places. */
 export async function closeConversation(view: Locator) {
   await view.getByTestId("back-to-main").or(view.getByRole("button", { name: CLOSE_CONVERSATION, exact: true })).click()

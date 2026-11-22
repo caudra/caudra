@@ -15,11 +15,11 @@ import {
   TASK_QUEUE_PROMPT,
   TASK_QUEUE_STARTED,
 } from "./model"
-import { closeConversation, delegationCard, openConversation, shoot } from "./timeline"
+import { closeConversation, delegationCard, openConversation, shoot, stopFromView } from "./timeline"
 import { TASK_QUEUE_FEATURE } from "../client/src/acp/controls"
 import { EDIT_SAVE } from "../client/src/composer/lanes"
 import { FROM_AGENT_TEXT, GUIDANCE_CAME_BACK, GUIDANCE_ROW_MENU_LABEL, RETURNED_SEPARATOR, TASK_ACTION_LABELS } from "../client/src/composer/task-lanes"
-import { CHILD_STATES, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, STOP_CHILD, UNREAD_GUIDANCE } from "../client/src/chat/children/words"
+import { CHILD_STATES, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, UNREAD_GUIDANCE } from "../client/src/chat/children/words"
 import { GUIDANCE_SENT, GUIDE_FIELD } from "../client/src/orchestration/model"
 import { startSession } from "./actions"
 
@@ -118,7 +118,7 @@ test("guidance waiting for a subagent is reordered, edited and deleted in its tr
     await page.keyboard.press("Escape")
     await shoot(page, info, SHOTS, "02-agent-row", view)
 
-    await view.getByRole("button", { name: STOP_CHILD, exact: true }).click()
+    await stopFromView(view)
     await expect(view.getByTestId("child-state")).toHaveText(CHILD_STATES.stopped)
     const unread = view.getByTestId("unread-guidance")
     await expect(unread).toContainText(UNREAD_GUIDANCE)
