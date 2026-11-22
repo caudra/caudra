@@ -116,6 +116,7 @@ export const icons = {
   send: ArrowUpIcon,
   stop: SquareIcon,
   attach: PaperclipIcon,
+  file: FileTextIcon,
   camera: CameraIcon,
   photos: ImageIcon,
   queue: ListOrderedIcon,

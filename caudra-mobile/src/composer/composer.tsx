@@ -28,6 +28,7 @@ import { PromptQueue } from "~/composer/queue"
 import { PICK_SOURCES, pickAttachment, type PickSource } from "~/composer/pick-attachment"
 import { ComposerToolbar } from "~/composer/toolbar"
 import { nativeNotifier } from "~/servers/notifier"
+import { ActionMenu } from "~/ui/action-menu"
 import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
@@ -38,7 +39,8 @@ const STOP_LABEL = "Stop"
 const MAX_INPUT_LINES_CLASS = "max-h-40"
 const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
-const SOURCE_ICONS: Record<PickSource, LucideIcon> = { Camera: icons.camera, Photos: icons.photos, File: icons.attach }
+const ATTACH = "Attach"
+const SOURCE_ICONS: Record<PickSource, LucideIcon> = { Camera: icons.camera, Photos: icons.photos, File: icons.file }
 
 function ComposerButton({ label, icon, hint, onPress, disabled, tone, testID }: { label: string; icon: LucideIcon; hint?: string; onPress: () => void; disabled: boolean; tone: "primary" | "outline"; testID: string }) {
   const primary = tone === "primary"
@@ -70,6 +72,7 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
   const [reading, setReading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [editing, setEditing] = useState<PasteTarget | null>(null)
+  const [choosing, setChoosing] = useState(false)
   const selected = useRef<TextRange>(undefined)
   const lost = useRef("")
   const draft = useApp((state) => state.drafts[session.id] ?? EMPTY_DRAFT)
@@ -214,11 +217,11 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
         className={`min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground ${MAX_INPUT_LINES_CLASS}`}
       />
       <PasteChips draft={draft} disabled={locked !== null || saving} open={(chip) => setEditing({ sessionId: session.id, chip })} />
+      {choosing && <ActionMenu title={ATTACH} testID="attach-menu" visible onClose={() => setChoosing(false)}
+        actions={PICK_SOURCES.map((source) => ({ icon: SOURCE_ICONS[source], title: source, onPress: () => void attach(source) }))} />}
       {editing && editedPaste && <PasteEditor key={`${editing.sessionId}:${editing.chip.start}:${editing.chip.id}`} target={editing} paste={editedPaste} onClose={() => setEditing(null)} />}
       <View className="flex-row flex-wrap items-center gap-1">
-        {locked === null && PICK_SOURCES.map((source) => (
-          <IconButton key={source} icon={SOURCE_ICONS[source]} label={source} disabled={reading || saving} onPress={() => void attach(source)} />
-        ))}
+        {locked === null && <IconButton testID="attach" icon={icons.attach} label={ATTACH} disabled={reading || saving} onPress={() => setChoosing(true)} />}
         <View className="flex-1" />
         {running && locked === null && <IconButton testID="stop" icon={icons.stop} label={STOP_LABEL} onPress={() => stop(session.id)} disabled={!ready} />}
         {queueEdit ? <>
