@@ -74,10 +74,19 @@ export function CiteSelection({ sessionId }: { sessionId: string }) {
   const [offer, setOffer] = useState<Offer | null>(null)
   useEffect(() => {
     let pressed = false
+    let offered = false
     let frame = 0
+    const show = () => {
+      const next = pressed ? null : offerAt()
+      offered = next !== null
+      setOffer(next)
+    }
     const update = () => {
       cancelAnimationFrame(frame)
-      frame = requestAnimationFrame(() => setOffer(pressed ? null : offerAt()))
+      frame = requestAnimationFrame(show)
+    }
+    const follow = () => {
+      if (offered) update()
     }
     const press = (event: PointerEvent) => {
       if (event.target instanceof Element && event.target.closest(CITE_OFFER)) return
@@ -92,16 +101,16 @@ export function CiteSelection({ sessionId }: { sessionId: string }) {
     document.addEventListener("pointerdown", press)
     document.addEventListener("pointerup", release)
     document.addEventListener("pointercancel", release)
-    window.addEventListener("scroll", update, { capture: true, passive: true })
-    window.addEventListener("resize", update)
+    window.addEventListener("scroll", follow, { capture: true, passive: true })
+    window.addEventListener("resize", follow)
     return () => {
       cancelAnimationFrame(frame)
       document.removeEventListener("selectionchange", update)
       document.removeEventListener("pointerdown", press)
       document.removeEventListener("pointerup", release)
       document.removeEventListener("pointercancel", release)
-      window.removeEventListener("scroll", update, { capture: true })
-      window.removeEventListener("resize", update)
+      window.removeEventListener("scroll", follow, { capture: true })
+      window.removeEventListener("resize", follow)
     }
   }, [])
   if (!offer) return null
