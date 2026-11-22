@@ -103,6 +103,23 @@
   align-items: center;
   gap: 0.5rem;
 }
+/* As a row's ⋮ does, Copy response shows for a mouse while it rests on the
+ * turn's last row or focus is in the footer. A finger always sees it. */
+@media (pointer: fine) {
+  .turn-copy {
+    opacity: 0;
+    transition: opacity 120ms ease-out;
+  }
+  .timeline-row:hover .turn-copy,
+  .turn-footer:focus-within .turn-copy {
+    opacity: 1;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .turn-copy {
+      transition: none;
+    }
+  }
+}
 .turn-facts {
   display: flex;
   min-width: 0;

@@ -1,16 +1,13 @@
-import { HistoryIcon } from "lucide-react"
-
 import type { Interrupted } from "@/acp/meta"
 import { interruptedDetail, interruptedTitle } from "@/chat/interrupted"
-import { Alert, AlertDescription, AlertTitle } from "#web/components/ui/alert"
+import { Notice } from "#web/components/surfaces/notice"
 
 /** Says what a restart cut off in the session, until a turn starts. */
 export function InterruptedBanner({ interrupted }: { interrupted: Interrupted }) {
   return (
-    <Alert data-testid="interrupted-notice">
-      <HistoryIcon />
-      <AlertTitle>{interruptedTitle(interrupted)}</AlertTitle>
-      <AlertDescription>{interruptedDetail(interrupted)}</AlertDescription>
-    </Alert>
+    <Notice tone="warning" data-testid="interrupted-notice">
+      <p className="font-medium">{interruptedTitle(interrupted)}</p>
+      <p>{interruptedDetail(interrupted)}</p>
+    </Notice>
   )
 }
