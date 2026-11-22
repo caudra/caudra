@@ -1,13 +1,12 @@
 import { FileTextIcon, GlobeIcon, ImageIcon, LinkIcon, PencilIcon, TextQuoteIcon, XIcon, type LucideIcon } from "lucide-react"
 import { useEffect, useRef } from "react"
 
-import { attachmentText, WITH_MARKS, type Attachment, type ImageAttachment } from "@/composer/draft"
+import { WITH_MARKS, type Attachment, type ImageAttachment } from "@/composer/draft"
+import { inspectLabel } from "@/composer/inspect"
 import { Button } from "#web/components/ui/button"
 
 const THUMBNAIL_SIZE = 40
 const QUOTE_PREVIEW_CHARS = 120
-export const EDIT = "Edit"
-export const VIEW = "View"
 
 function Thumbnail({ attachment }: { attachment: ImageAttachment }) {
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -105,7 +104,7 @@ export function Attachments({
               <button
                 type="button"
                 className="flex min-w-0 cursor-pointer items-center gap-2 self-stretch rounded-l-lg pe-1 text-start transition-colors outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset active:bg-accent motion-reduce:transition-none"
-                aria-label={`${attachmentText(attachment) === null ? VIEW : EDIT} ${attachment.name}`}
+                aria-label={inspectLabel(attachment)}
                 onClick={() => inspect(attachment)}
               >
                 <Icon aria-hidden className="m-2 me-0 size-5 shrink-0 text-muted-foreground" />

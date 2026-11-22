@@ -8,7 +8,8 @@ import { composerCommands, openSidePrompt, sidePrompt } from "@/btw/commands"
 import { BTW_STILL_ANSWERING, btwRunning, EMPTY_THREAD } from "@/btw/reducer"
 import { ASK } from "@/btw/words"
 import type { ChatSession } from "@/chat/types"
-import { draftRefusal, EMPTY_DRAFT, hasPrompt, type Draft } from "@/composer/draft"
+import { draftRefusal, EMPTY_DRAFT, hasPrompt, type Attachment, type Draft } from "@/composer/draft"
+import { inspectLabel } from "@/composer/inspect"
 import { EDIT_CANCEL, EDIT_GONE, EDIT_SAVE, EDIT_SEND, EDITING_QUEUED, editedEntry, promptDefers } from "@/composer/lanes"
 import { chipRanges, editChipLabel, expandedText, linesLabel, type ChipRange, type TextRange } from "@/composer/pastes"
 import { MENU_LABELS, NEXT_LABEL, SEND_DELIVERY, SEND_LABEL, SEND_TIPS, type SendAction } from "@/composer/send-keys"
@@ -20,6 +21,7 @@ import { errorMessage } from "@/lib/error-message"
 import type { ListedSession } from "@/sessions/api"
 import { controlsOf, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
 import { InterruptedBanner } from "~/chat/interrupted-banner"
+import { AttachmentSheet, attachmentIcon } from "~/composer/attachment-sheet"
 import { ClosedNote, HeldNote } from "~/composer/held-note"
 import { HeldPrompts } from "~/composer/held-prompts"
 import { holdsChip, previewLine, textChange } from "~/composer/paste-edits"
@@ -40,7 +42,15 @@ const MAX_INPUT_LINES_CLASS = "max-h-40"
 const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
 const ATTACH = "Attach"
+const CHIP_BODY = "min-h-11 shrink flex-row items-center gap-2 rounded-l-md pl-3"
 const SOURCE_ICONS: Record<PickSource, LucideIcon> = { Camera: icons.camera, Photos: icons.photos, File: icons.file }
+
+function ChipLabel({ attachment }: { attachment: Attachment }) {
+  return <>
+    <Icon icon={attachmentIcon(attachment)} size="sm" className="text-muted-foreground" />
+    <Text numberOfLines={1} className="shrink text-sm text-foreground">{attachment.name}</Text>
+  </>
+}
 
 function ComposerButton({ label, icon, hint, onPress, disabled, tone, testID }: { label: string; icon: LucideIcon; hint?: string; onPress: () => void; disabled: boolean; tone: "primary" | "outline"; testID: string }) {
   const primary = tone === "primary"
@@ -73,6 +83,7 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
   const [saving, setSaving] = useState(false)
   const [editing, setEditing] = useState<PasteTarget | null>(null)
   const [choosing, setChoosing] = useState(false)
+  const [inspecting, setInspecting] = useState<string | null>(null)
   const selected = useRef<TextRange>(undefined)
   const lost = useRef("")
   const draft = useApp((state) => state.drafts[session.id] ?? EMPTY_DRAFT)
@@ -80,6 +91,7 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
    * screen catches up finds it here and does nothing, rather than sending the prompt again, or the
    * attachments a side question left behind. */
   const actedOn = useRef<typeof draft | null>(null)
+  const inspected = draft.attachments.find((item) => item.id === inspecting)
   const editedPaste = editing?.sessionId === session.id && holdsChip(draft, editing.chip) ? draft.pastes?.find((paste) => paste.id === editing.chip.id) : undefined
   const setDraft = useApp((state) => state.setDraft)
   const submitDraft = useApp((state) => state.submitDraft)
@@ -124,6 +136,11 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
     setDraft(session.id, next.draft)
     setCursor(null)
     setSelection({ start: next.cursor, end: next.cursor })
+  }
+
+  function remove(id: string) {
+    const current = store.getState().drafts[session.id] ?? EMPTY_DRAFT
+    setDraft(session.id, { ...current, attachments: current.attachments.filter((item) => item.id !== id) })
   }
 
   async function attach(source: PickSource) {
@@ -179,11 +196,14 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
       {draft.attachments.length > 0 && (
         <ScrollView horizontal keyboardShouldPersistTaps="handled" className="grow-0">
           {draft.attachments.map((item) => (
-            <Pressable key={item.id} accessibilityRole="button" accessibilityLabel={`Remove ${item.name}`} disabled={locked !== null || saving}
-              onPress={() => setDraft(session.id, { ...draft, attachments: draft.attachments.filter((other) => other.id !== item.id) })}
-              className="mr-2 min-h-11 max-w-64 justify-center rounded-md bg-muted px-3">
-              <Text numberOfLines={1} className="text-sm text-foreground">{item.name} ×</Text>
-            </Pressable>
+            <View key={item.id} testID="attachment-chip" className="mr-2 max-w-64 flex-row items-center rounded-md bg-muted">
+              {item.kind === "image" ? <View className={CHIP_BODY}><ChipLabel attachment={item} /></View> : (
+                <Pressable accessibilityRole="button" accessibilityLabel={inspectLabel(item)} onPress={() => setInspecting(item.id)} className={`${CHIP_BODY} active:bg-accent`}>
+                  <ChipLabel attachment={item} />
+                </Pressable>
+              )}
+              <IconButton icon={icons.close} size="sm" label={`Remove ${item.name}`} disabled={locked !== null || saving} onPress={() => remove(item.id)} />
+            </View>
           ))}
         </ScrollView>
       )}
@@ -219,6 +239,11 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
       <PasteChips draft={draft} disabled={locked !== null || saving} open={(chip) => setEditing({ sessionId: session.id, chip })} />
       {choosing && <ActionMenu title={ATTACH} testID="attach-menu" visible onClose={() => setChoosing(false)}
         actions={PICK_SOURCES.map((source) => ({ icon: SOURCE_ICONS[source], title: source, onPress: () => void attach(source) }))} />}
+      {inspected && <AttachmentSheet key={inspected.id} attachment={inspected} locked={locked !== null || saving} save={(attachment) => store.getState().updateAttachment(session.id, attachment)}
+        remove={() => {
+          remove(inspected.id)
+          setInspecting(null)
+        }} onClose={() => setInspecting(null)} />}
       {editing && editedPaste && <PasteEditor key={`${editing.sessionId}:${editing.chip.start}:${editing.chip.id}`} target={editing} paste={editedPaste} onClose={() => setEditing(null)} />}
       <View className="flex-row flex-wrap items-center gap-1">
         {locked === null && <IconButton testID="attach" icon={icons.attach} label={ATTACH} disabled={reading || saving} onPress={() => setChoosing(true)} />}

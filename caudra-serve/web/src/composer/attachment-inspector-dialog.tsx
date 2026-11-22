@@ -8,9 +8,9 @@ import {
   fileUriPath,
   sentHeading,
   withText,
-  type Attachment,
-  type ContextSource
+  type Attachment
 } from "@/composer/draft"
+import { attachmentOrigin, COPY_PATH, LINK_NOTE, SENT_UNDER } from "@/composer/inspect"
 import { linesLabel } from "@/composer/pastes"
 import { BINARY_HEADER } from "@/workbench/client"
 import { sourceUrl } from "@/media/source"
@@ -29,51 +29,17 @@ import { PasteEditorBody } from "./paste-editor-body"
 const PdfViewer = lazy(() => import("#web/media/pdf-viewer"))
 
 export const CLOSE = "Close"
-export const SENT_UNDER = "The agent reads it under"
-export const LINK_NOTE = "Sends a link to this file. The agent reads the file itself."
-export const COPY_PATH = "Copy path"
 export const LOADING_FILE = "Loading the file…"
 export const BINARY_FILE = "This file is binary, so it has no preview."
 export const OUTSIDE_WORKTREE = "This file is outside the session's worktree, so it has no preview."
 const PATH_WHAT = "Path"
 const PREVIEW_CUT = `Showing the first ${formatBytes(TEXT_PREVIEW_BYTES)}.`
-const INLINE_TEXT = "Sent as part of your message"
-const PASTED_TEXT = "Pasted text"
-const FILE_MENTION = "File mention"
-const EMBEDDED_FILE = "Attached file"
-const SOURCES: Record<ContextSource["kind"], string> = {
-  selection: "Quoted from the conversation",
-  file: "Selected in",
-  browser: "Picked on",
-  resource: "MCP resource"
-}
-const QUOTE = "Quote"
 const PDF_TYPE = "application/pdf"
 const SAVE_KEY = "s"
 const EDITOR_PANELS = ".cm-panel"
 const META_SEPARATOR = " · "
 
 type Preview = { text: string; truncated: boolean } | { note: string }
-
-/** Where `attachment` came from, in one line. */
-function origin(attachment: Attachment): string {
-  switch (attachment.kind) {
-    case "context": {
-      const { source } = attachment
-      if (!source) return QUOTE
-      return source.uri && source.kind !== "selection" ? `${SOURCES[source.kind]} ${source.uri}` : SOURCES[source.kind]
-    }
-    case "text":
-      return attachment.inline ? INLINE_TEXT : PASTED_TEXT
-    case "resource": {
-      const { block } = attachment
-      if (block.type === "resource_link") return FILE_MENTION
-      return (block.type === "resource" && block.resource.mimeType) || EMBEDDED_FILE
-    }
-    case "image":
-      return attachment.mimeType
-  }
-}
 
 /** The file whose language colours `attachment`'s text, if it names one. */
 function languagePath(attachment: Attachment): string | undefined {
@@ -137,7 +103,7 @@ export default function AttachmentInspectorDialog({ sessionId, attachment, save,
   const pdf = block?.type === "resource" && "blob" in block.resource && block.resource.mimeType === PDF_TYPE ? block.resource.blob : null
   const Icon = attachmentIcon(attachment)
   const meta = [
-    origin(attachment),
+    attachmentOrigin(attachment),
     ...(original === null ? [] : [linesLabel(text), formatBytes(byteLength(text))]),
     ...(block?.type === "resource" && "blob" in block.resource ? [formatBytes(attachment.size)] : [])
   ].join(META_SEPARATOR)
