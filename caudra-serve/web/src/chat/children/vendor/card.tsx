@@ -1,17 +1,17 @@
-import { memo, useContext, useMemo } from "react"
+import { BotIcon } from "lucide-react"
+import { memo, useContext, useMemo, useState } from "react"
 
 import { Markdown } from "#web/chat/markdown"
-import { ChildActions, ChildCalls } from "#web/chat/subagent-card"
+import { ChildCalls, ChildMenu } from "#web/chat/subagent-card"
 import { Details } from "#web/chat/tools/bodies/kit"
-import { Qualifier } from "#web/chat/tools/header"
 import { ServicesContext, useChildCalls, useShownItem } from "@/chat/transcript"
 import type { Subagent, ToolCallState } from "@/chat/types"
-import { TaskLink } from "#web/orchestration/task-link"
+import { useApp } from "@/store"
 
-import { ChildFacts, ChildFrame, ChildTime, ChildUsage, COMPACT_LINK, Ending, NESTED_DEPTH, StandingIcons, StepLine, StepList } from "../delegation-card"
+import { CardTitle, ChildDetails, ChildFrame, ChildSummary, ChildTime, NESTED_DEPTH, OpenConversation, standingTone, StepLine, StepList, stepText, SummaryLine } from "../delegation-card"
 import { useDelegated, useParent, useSubagent } from "../source"
 import { childAsking, childStanding } from "@/chat/children/standing"
-import { DELEGATED, DELEGATING } from "@/chat/children/words"
+import { SUBAGENT } from "@/chat/children/words"
 import { cardKind } from "@/chat/children/vendor/links"
 
 /** How the server titles a child's call on its parent's transcript: the child's label, then the call's own title. */
@@ -54,41 +54,45 @@ function VendorSteps({ subagentId, label, depth }: { subagentId: string; label: 
   return <StepList keys={keys} depth={depth} step={(key) => <VendorStep key={key} id={key} label={label} depth={depth} />} />
 }
 
-/** A Vendor child's card, drawn as a delegation's is, with its latest calls:
- * under the call that started it, whose verb its head leaves out but whose
- * restored title may not name the child; or a row of its own until the page
- * knows that call. Its id is in the Tasks panel it links to. */
-export function VendorCard({ subagent, underCall = false }: { subagent: Subagent; underCall?: boolean }) {
+/** What the Vendor child does now, while it works: what it says it does, else its latest call, titled without its label. */
+function useVendorActivity(subagent: Subagent): string | null {
+  const keys = useChildCalls(subagent.id)
+  const item = useShownItem(keys.at(-1) ?? "")
+  const call = item?.type === "tool" ? item.call : null
+  const working = subagent.state === "working"
+  return useMemo(() => (working ? subagent.activity || (call === null ? null : stepText(ownTitled(call, subagent.label))) : null), [working, subagent.activity, subagent.label, call])
+}
+
+/** A Vendor child's card, drawn as a delegation's is: under the call that
+ * started it, or a row of its own until the page knows that call. Its latest
+ * calls and the whole transcript fold under Details. */
+export function VendorCard({ subagent }: { subagent: Subagent }) {
   const asking = useParent((session) => childAsking(session, subagent.id))
   const standing = useMemo(() => childStanding(subagent, asking), [subagent, asking])
   const working = subagent.state === "working"
   const { sessionId } = useContext(ServicesContext)
+  const shown = useApp((state) => sessionId !== undefined && state.openChildren[sessionId] === subagent.id)
+  const [said, say] = useState<string | null>(null)
+  const activity = useVendorActivity(subagent)
   return (
-    <ChildFrame data-testid="subagent" data-child={subagent.id} data-state={subagent.state} data-standing={standing.word} tone={standing.tone} head={
+    <ChildFrame data-testid="subagent" data-child={subagent.id} data-state={subagent.state} data-standing={standing.word} aria-current={shown || undefined} tone={standing.tone} head={
       <>
-        <StandingIcons standing={standing} />
-        {!underCall && <span className="tool-verb">{working ? DELEGATING : DELEGATED}</span>}
-        <span className="tool-target delegation-label" title={subagent.label}>{subagent.label}</span>
-        <Qualifier text={standing.word} hidden />
+        <CardTitle icon={BotIcon} kind={SUBAGENT} label={subagent.label} status={standing.word} tone={standingTone(standing, subagent.state)} live={standing.execution === "running"} />
         <ChildTime subagent={subagent} />
+        <ChildMenu sessionId={sessionId} id={subagent.id} kind="subagent" label={subagent.label} active={working} say={say} />
       </>
     }>
-      <ChildFacts subagent={subagent} />
-      {working && subagent.activity && <p className="child-facts">{subagent.activity}</p>}
-      <VendorSteps subagentId={subagent.id} label={subagent.label} depth={0} />
-      {subagent.error && subagent.state !== "failed" && <p className="delegation-error">{subagent.error}</p>}
-      {working && subagent.output && (
-        <Details title={AGENT_REPORT}>
-          <Markdown text={subagent.output} />
-        </Details>
-      )}
-      <Ending subagent={subagent} />
-      <ChildUsage subagent={subagent} />
-      <ChildCalls id={subagent.id} />
-      <ChildActions sessionId={sessionId} id={subagent.id} kind="subagent" label={subagent.label} active={working}>
-        <TaskLink taskId={subagent.id} className={COMPACT_LINK} />
-        {working && <TaskLink taskId={subagent.id} className={COMPACT_LINK}>Guide</TaskLink>}
-      </ChildActions>
+      <ChildSummary line={<SummaryLine subagent={subagent} activity={activity} />} error={subagent.error} said={said}>
+        {sessionId && <OpenConversation sessionId={sessionId} subagentId={subagent.id} />}
+      </ChildSummary>
+      <ChildDetails subagent={subagent} steps={<VendorSteps subagentId={subagent.id} label={subagent.label} depth={0} />} meta={activity !== null}>
+        {working && subagent.output && (
+          <Details title={AGENT_REPORT}>
+            <Markdown text={subagent.output} />
+          </Details>
+        )}
+        <ChildCalls id={subagent.id} />
+      </ChildDetails>
     </ChildFrame>
   )
 }

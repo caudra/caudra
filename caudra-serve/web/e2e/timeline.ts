@@ -7,6 +7,9 @@ import { JUMP_TO_LATEST } from "../client/src/chat/follow"
 /** The label of a call's rendered HTML page, from `HtmlRender` in `src/chat/tools/bodies/registry.ts`. */
 const RENDERED_PAGE = "Rendered page"
 
+/** The actions a child's or a background task's menu leads with, among the row's own. */
+const CARD_ACTIONS = '[data-testid="stop-child"], [data-testid="background-child"]'
+
 /** The jump button, whatever count of new rows it adds. */
 export const jumpToLatest = new RegExp(`^${JUMP_TO_LATEST}`)
 
@@ -26,17 +29,26 @@ export async function openConversation(card: Locator): Promise<Locator> {
   return view
 }
 
-/** What the menu of a child's or a background task's `card` offers, closing it again; nothing where it has no menu. */
+/** What the menu of a child's or a background task's `card` offers to do
+ * with it, closing it again; nothing where it has no menu. */
 export async function cardMenuItems(card: Locator): Promise<string[]> {
   const menu = card.getByTestId("child-menu")
   if ((await menu.count()) === 0) return []
   await menu.click()
-  const items = card.page().getByRole("menu").getByRole("menuitem")
-  await expect(items.first()).toBeVisible()
-  const labels = await items.allTextContents()
+  const items = card.page().getByRole("menu")
+  await expect(items).toBeVisible()
+  const labels = await items.locator(CARD_ACTIONS).allTextContents()
   await card.page().keyboard.press("Escape")
   await expect(items).toHaveCount(0)
   return labels
+}
+
+/** Opens the Details of a child's or a background task's `card`, and returns what it folds. */
+export async function cardDetails(card: Locator): Promise<Locator> {
+  const fold = card.locator(":scope > .delegation-body > details")
+  if ((await fold.getAttribute("open")) === null) await fold.locator(":scope > summary").click()
+  await expect(fold).toHaveAttribute("open", "")
+  return fold
 }
 
 /** Picks `label` in the menu of `card`. */

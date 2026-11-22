@@ -1,12 +1,13 @@
-import { BotIcon, SquareIcon } from "lucide-react"
-import { memo, useContext, useMemo, type ComponentProps, type ReactNode } from "react"
+import { BotIcon, MessagesSquareIcon, SquareIcon, type LucideIcon } from "lucide-react"
+import { memo, useContext, useMemo, useState, type ComponentProps, type ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "#web/chat/clock-leaf"
 import { Markdown } from "#web/chat/markdown"
 import { useRowDetailsKey } from "#web/chat/row-details"
 import { ChatRowMenu } from "#web/chat/row-menu"
-import { ChildActions } from "#web/chat/subagent-card"
+import { COPY_SKIP } from "#web/chat/selection-markdown"
+import { CHILD_MENU, childMenuLabel, useChildMenu } from "#web/chat/subagent-card"
 import { measureHeader, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
 import { Details } from "#web/chat/tools/bodies/kit"
 import { Qualifier, StateSlot } from "#web/chat/tools/header"
@@ -20,6 +21,8 @@ import { DecisionChips } from "#web/chat/tools/decisions"
 import { childFacts, childUsage, stepKeys } from "@/chat/children/facts"
 import type { Subagent, ToolCallState, ToolItem } from "@/chat/types"
 import { GUIDANCE_CAME_BACK } from "@/composer/task-lanes"
+import { RowMenu } from "#web/components/surfaces/list-card"
+import { StatusPill, stateTone, type PillTone } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { cn } from "#web/lib/utils"
 import { returnedOf, useApp } from "@/store"
@@ -27,7 +30,7 @@ import { returnedOf, useApp } from "@/store"
 import { childSessionOf } from "@/chat/children/session"
 import { ParentContext, useDelegated, useParent, useStanding, useSubagent } from "./source"
 import { childEnding, type Standing } from "@/chat/children/standing"
-import { BRIEF, CHILD_DETAILS, DELEGATED, DELEGATING, earlierSteps, ENDINGS, OPEN_CONVERSATION } from "@/chat/children/words"
+import { BRIEF, CHILD_DETAILS, earlierSteps, ENDINGS, OPEN_CONVERSATION, SUBAGENT } from "@/chat/children/words"
 import "./children.css"
 
 /** How many of a child's latest steps its card lists; the rest it counts. */
@@ -36,8 +39,6 @@ export const SHOWN_STEPS = 6
 export const NESTED_DEPTH = 2
 /** Names the button that opened a child's conversation, for focus to return to. */
 export const OPENS_CHILD = "data-opens-child"
-/** A link in a child's frame: a row tall under a fine pointer, a touch target under any other. */
-export const COMPACT_LINK = "pointer-fine:min-h-6"
 
 function sameKeys(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((key, index) => key === b[index])
@@ -154,52 +155,133 @@ export function ChildFrame({ head, tone, children, ...section }: { head: ReactNo
 }
 
 /** What the child said last, folded under what it is: its result, its
- * blocker, how it failed, or a report it sent. A failure says why unfolded. */
+ * blocker, a report it sent, or what it had when it failed. A blocker is open. */
 export function Ending({ subagent }: { subagent: Subagent }) {
   const ending = childEnding(subagent)
-  if (ending === null) return null
+  if (!ending?.text) return null
   return (
     <div className="delegation-ending" data-testid="delegation-ending" data-ending={ending.title}>
-      {ending.error && (
-        <p className="delegation-error" data-testid="delegation-error">
-          {ending.error}
-        </p>
-      )}
-      {ending.text && (
-        <Details title={ending.title} open={ending.title === ENDINGS.blocked}>
-          <Markdown text={ending.text} />
-        </Details>
-      )}
-    </div>
-  )
-}
-
-/** What the child runs on and what it used, folded on its card, where it says any. */
-function FoldedFacts({ subagent }: { subagent: Subagent }) {
-  const steps = useParent((session) => stepKeys(session?.childConversations[subagent.id]?.shown).length)
-  const totals = useParent((session) => session?.childConversations[subagent.id]?.live.totals)
-  const facts = childFacts(subagent, steps)
-  const usage = childUsage(subagent, totals)
-  if (![...facts, ...usage].some((fact) => fact !== undefined)) return null
-  return (
-    <div className="delegation-brief">
-      <Details title={CHILD_DETAILS}>
-        <Facts facts={facts} />
-        <Facts facts={usage} />
+      <Details title={ending.title} open={ending.title === ENDINGS.blocked}>
+        <Markdown text={ending.text} />
       </Details>
     </div>
   )
 }
 
+/** What the child runs on and what it used, as one line. */
+export function ChildMeta({ subagent }: { subagent: Subagent }) {
+  const steps = useParent((session) => stepKeys(session?.childConversations[subagent.id]?.shown).length)
+  const totals = useParent((session) => session?.childConversations[subagent.id]?.live.totals)
+  return <Facts facts={[...childFacts(subagent, steps), ...childUsage(subagent, totals)]} />
+}
+
+/** The tone of the pill that says how a child stands, from its `state` unless it waits, was blocked or failed. */
+export function standingTone(standing: Standing, state: string): PillTone {
+  if (standing.tone === "failed") return "error"
+  return standing.tone === null ? stateTone(state) : "warn"
+}
+
+/** A call of a child as one line of what it does. */
+export function stepText(call: ToolCallState): string {
+  const { verb, target } = headerOf(call)
+  return target ? `${verb} ${target}` : verb
+}
+
+/** The head of a card of work done apart: its kind's icon, what it is, and how it stands. */
+export function CardTitle({ icon: Icon, kind, label, mono = false, status, tone, live }: { icon: LucideIcon; kind: string; label: string; mono?: boolean; status: string; tone: PillTone; live: boolean }) {
+  return (
+    <>
+      <Icon className="tool-icon" role="img" aria-label={kind} />
+      <span className={cn("tool-target delegation-label", mono && "font-mono font-normal")} title={label}>{label}</span>
+      <StatusPill size="sm" tone={tone} live={live} label={status} className="shrink-0" data-testid="delegation-status" />
+    </>
+  )
+}
+
+/** The one line a card says of what its work does now. */
+export function Activity({ text, mono = false }: { text: string; mono?: boolean }) {
+  return <span className={cn("delegation-activity", mono && "font-mono")} title={text} data-testid="delegation-activity">{text}</span>
+}
+
+/** The lines under a card's head: its `line`, what it does now or what it
+ * used, and the way into it; then how it failed and what its menu's last
+ * action said went wrong. */
+export function ChildSummary({ line, error, said, children }: { line: ReactNode; error?: string | null; said: string | null; children: ReactNode }) {
+  return (
+    <>
+      <div className="delegation-summary">
+        {line}
+        <div className="delegation-actions" {...{ [COPY_SKIP]: true }}>{children}</div>
+      </div>
+      {error && <p className="delegation-error" data-testid="delegation-error">{error}</p>}
+      {said && <p role="alert" className="delegation-error">{said}</p>}
+    </>
+  )
+}
+
+/** The way from a child's card to its conversation. */
+export function OpenConversation({ sessionId, subagentId }: { sessionId: string; subagentId: string }) {
+  const openChild = useApp((state) => state.openChild)
+  return (
+    <Button type="button" size="xs" variant="outline" className="pointer-coarse:min-h-11" {...{ [OPENS_CHILD]: subagentId }} onClick={() => openChild(sessionId, subagentId)}>
+      <MessagesSquareIcon aria-hidden />
+      {OPEN_CONVERSATION}
+    </Button>
+  )
+}
+
+/** What a child's card folds under Details, `steps` after its brief and
+ * `children` before what it runs on, unless its summary says that. A blocker
+ * stays open above the fold. */
+export function ChildDetails({ subagent, steps, meta, children }: { subagent: Subagent; steps: ReactNode; meta: boolean; children?: ReactNode }) {
+  const blocked = subagent.state === "completed" && subagent.blocked === true
+  return (
+    <>
+      {blocked && <Ending subagent={subagent} />}
+      <Details title={CHILD_DETAILS}>
+        {subagent.prompt && (
+          <div className="delegation-brief">
+            <Details title={BRIEF}>
+              <Markdown text={subagent.prompt} />
+            </Details>
+          </div>
+        )}
+        {steps}
+        {!blocked && <Ending subagent={subagent} />}
+        {children}
+        {meta && <ChildMeta subagent={subagent} />}
+      </Details>
+    </>
+  )
+}
+
+/** What the child `subagentId` does now, while it works: what it says it does, else its latest call. */
+function useActivity(subagentId: string, subagent: Subagent | undefined): string | null {
+  const call = useParent((session) => {
+    const shown = session?.childConversations[subagentId]?.shown
+    const item = shown?.entities[stepKeys(shown).at(-1) ?? ""]
+    return item?.type === "tool" ? item.call : undefined
+  })
+  const working = subagent === undefined || subagent.state === "working"
+  const said = subagent?.activity
+  return useMemo(() => (working ? said || (call === undefined ? null : stepText(call)) : null), [working, said, call])
+}
+
+/** A child's summary line: what it does now, else what it runs on and used. */
+export function SummaryLine({ subagent, activity }: { subagent: Subagent | undefined; activity: string | null }) {
+  if (activity !== null) return <Activity text={activity} />
+  return subagent ? <ChildMeta subagent={subagent} /> : null
+}
+
 /** A child the parent's call started, in place of that call: how it stands,
- * the way to its conversation, its latest steps, what it said last, then
- * what it was asked to do and the rest of what it is, folded. While it runs,
- * the card never gets shorter. */
+ * what it does now and the way to its conversation, how it failed, then the
+ * rest folded under Details. Its menu is the call's own, led by stopping the
+ * child or moving it to the background. While it runs, the card never gets
+ * shorter. */
 export const DelegationCard = memo(function DelegationCard({ subagentId, item }: { subagentId: string; item?: ToolItem }) {
   const parent = useContext(ParentContext)
   const subagent = useSubagent(subagentId)
   const standing = useStanding(subagentId)
-  const openChild = useApp((state) => state.openChild)
   const shown = useApp((state) => parent !== null && state.openChildren[parent.sessionId] === subagentId)
   const cameBack = useApp((state) => parent !== null && !!returnedOf(state, parent.sessionId, subagentId)?.length)
   const working = subagent === undefined || subagent.state === "working"
@@ -207,40 +289,32 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
   const label = subagent?.label || subagentId
   const details = item ? toolDetails(item.call, item.id) : { facts: [] }
   const menu = useRowDetailsKey(details, !!item)
+  const [said, say] = useState<string | null>(null)
+  const { actions, confirm } = useChildMenu({ sessionId: parent?.sessionId, id: subagentId, kind: "subagent", active: working && !subagent?.stopping }, say)
+  const activity = useActivity(subagentId, subagent)
   return (
     <ChildFrame {...(item ? menu.row : {})} ref={held} data-testid="delegation-card" data-tool={item?.call.toolName ?? undefined} data-status={item?.call.execution} data-state={subagent?.state ?? "working"} data-standing={standing.word} data-child={subagentId} aria-current={shown || undefined} tone={standing.tone} head={
       <>
-        <StandingIcons standing={standing} />
-        <span className="tool-verb">{working && !subagent?.background ? DELEGATING : DELEGATED}</span>
-        <span className="tool-target delegation-label" title={label}>{label}</span>
-        <Qualifier text={standing.word} hidden />
+        <CardTitle icon={BotIcon} kind={SUBAGENT} label={label} status={standing.word} tone={standingTone(standing, subagent?.state ?? "working")} live={standing.execution === "running"} />
         {item && <DecisionChips decisions={headerDecisions(item)} />}
         {subagent && <ChildTime subagent={subagent} />}
-        {item && <ChatRowMenu rowKey={item.key} {...details} label={label} placement="trailing" {...menu.control} />}
+        {item ? (
+          <ChatRowMenu rowKey={item.key} {...details} label={label} placement="trailing" actions={actions} testId={CHILD_MENU} {...menu.control} />
+        ) : (
+          actions.length > 0 && <RowMenu label={childMenuLabel(label)} actions={actions} testId={CHILD_MENU} />
+        )}
       </>
     }>
-      {parent && (
-        <ChildActions sessionId={parent.sessionId} id={subagentId} kind="subagent" label={label} active={working && !subagent?.stopping}>
-          <Button type="button" size="xs" variant="outline" className="pointer-coarse:min-h-11" {...{ [OPENS_CHILD]: subagentId }} onClick={() => openChild(parent.sessionId, subagentId)}>
-            {OPEN_CONVERSATION}
-          </Button>
-          {cameBack && (
-            <span className="self-center text-xs text-muted-foreground" data-testid="guidance-came-back">
-              {GUIDANCE_CAME_BACK}
-            </span>
-          )}
-        </ChildActions>
-      )}
-      <Steps subagentId={subagentId} depth={0} />
-      {subagent && <Ending subagent={subagent} />}
-      {subagent?.prompt && (
-        <div className="delegation-brief">
-          <Details title={BRIEF}>
-            <Markdown text={subagent.prompt} />
-          </Details>
-        </div>
-      )}
-      {subagent && <FoldedFacts subagent={subagent} />}
+      <ChildSummary line={<SummaryLine subagent={subagent} activity={activity} />} error={subagent?.error} said={said}>
+        {cameBack && (
+          <span className="self-center text-xs text-muted-foreground" data-testid="guidance-came-back">
+            {GUIDANCE_CAME_BACK}
+          </span>
+        )}
+        {parent && <OpenConversation sessionId={parent.sessionId} subagentId={subagentId} />}
+      </ChildSummary>
+      {subagent && <ChildDetails subagent={subagent} steps={<Steps subagentId={subagentId} depth={0} />} meta={activity !== null} />}
+      {confirm}
     </ChildFrame>
   )
 })

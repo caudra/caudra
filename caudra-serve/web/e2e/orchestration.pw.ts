@@ -45,14 +45,13 @@ import {
   SMOKE_PROMPT,
   SMOKE_REPLY
 } from "./model"
-import { cardMenuItems, chooseCardAction, closeConversation, delegationCard, openConversation, shoot } from "./timeline"
+import { cardDetails, cardMenuItems, chooseCardAction, closeConversation, delegationCard, openConversation, shoot } from "./timeline"
 import {
   BACK_TO_MAIN,
   BACKGROUND_CHILD,
   CANCEL_SUBAGENT,
   CHILD_STATES,
   CLOSE_CONVERSATION,
-  DELEGATED,
   ENDINGS,
   GUIDANCE_QUEUED,
   IN_BACKGROUND,
@@ -292,7 +291,7 @@ test("two children stream into their cards and conversations, take guidance and 
   await modelReached(CHILD_B_WAIT)
   for (const card of [first, second]) {
     await expect(card).toHaveAttribute("data-state", "working")
-    await expect(card.getByTestId("delegation-step")).toHaveCount(1)
+    await expect((await cardDetails(card)).getByTestId("delegation-step")).toHaveCount(1)
     await expect(card.getByTestId("clock")).toBeVisible()
     await expect(card).not.toHaveAttribute("data-nested")
     await expect(card).toHaveCSS("border-top-width", "1px")
@@ -374,7 +373,7 @@ test("two children stream into their cards and conversations, take guidance and 
   await closeConversation(view)
   await expect(page.getByText(CHILDREN_REPLY, { exact: true })).toBeVisible()
   await shoot(page, info, CHILD_SHOTS, "02-finished")
-  const ending = first.getByTestId("delegation-ending")
+  const ending = (await cardDetails(first)).getByTestId("delegation-ending")
   await ending.getByText(ENDINGS.result, { exact: true }).click()
   await expect(ending).toContainText(CHILD_GUIDED_REPLY)
   await shoot(page, info, CHILD_SHOTS, "16-card-result-open", first)
@@ -419,7 +418,7 @@ test("a running child moves to the background from its card, and its card and th
     /** The card, its head, and the status strip say the same once the parent's turn went on without the child. */
     const agreesInBackground = async () => {
       await expect(card).toHaveAttribute("data-standing", IN_BACKGROUND)
-      await expect(card.locator(".delegation-head .tool-verb")).toHaveText(DELEGATED)
+      await expect(card.getByTestId("delegation-status")).toHaveText(IN_BACKGROUND)
       await expect(page.getByTestId("status-activity")).toHaveAttribute("data-activity", "ready")
     }
     await expect.poll(async () => (await readFile(modelLog, "utf8").catch(() => "")).slice(modelStart).includes(JSON.stringify(BACKGROUND_CHILD_WAIT)), { timeout: 30_000 }).toBe(true)
@@ -500,14 +499,14 @@ test("in a session whose children have no sessions of their own, each child's ca
     const first = underCall(CHILD_A_LABEL)
     const second = underCall(CHILD_B_LABEL)
     for (const card of [first, second]) {
-      await expect(card.getByTestId("delegation-step")).toHaveCount(1)
+      await expect((await cardDetails(card)).getByTestId("delegation-step")).toHaveCount(1)
       await expect(await callRows(card)).toHaveCount(0)
     }
     await expect(ownRows).toHaveCount(0)
     await request.post(`${runtime.modelOrigin}/release`)
     await expect(page.getByText(CHILDREN_REPLY, { exact: true })).toBeVisible()
     for (const card of [first, second]) {
-      await expect(card.getByTestId("delegation-step")).toHaveCount(2)
+      await expect((await cardDetails(card)).getByTestId("delegation-step")).toHaveCount(2)
       await expect(card).toHaveAttribute("data-nested", "true")
       await expect(card).toHaveCSS("border-top-width", "0px")
       await expect(card.locator(":scope > .delegation-body")).toHaveCSS("border-left-width", "1px")
@@ -526,7 +525,7 @@ test("in a session whose children have no sessions of their own, each child's ca
     await request.post(`${runtime.modelOrigin}/release`)
     await modelReached(PLAN_WAIT_CHILD_DONE)
     await expect(background).toHaveAttribute("data-state", "completed")
-    await expect(background.getByTestId("delegation-step")).toHaveCount(1)
+    await expect((await cardDetails(background)).getByTestId("delegation-step")).toHaveCount(1)
     await expect(await callRows(background)).toHaveCount(0)
     await expect(ownRows).toHaveCount(0)
     await shoot(page, info, VENDOR_SHOTS, "02-background-child-under-its-call")
