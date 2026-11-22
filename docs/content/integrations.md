@@ -60,7 +60,7 @@ The description, each comment, and each review show their reactions. Select a re
 
 ### Reviewers and labels
 
-**Change reviewers** searches the people and teams with access to the repository. Select one to request a review, and select a requested one again to remove the request. Each reviewer's ring shows whether they approved, requested changes, commented, or have yet to review. Requesting reviews needs write access to the repository.
+**Reviewers** and **Labels** under the header list the pull request's reviewers and labels, and you can change them there. **Change reviewers** searches the people and teams with access to the repository. Select one to request a review, and select a requested one again to remove the request. Each reviewer's ring shows whether they approved, requested changes, commented, or have yet to review. Requesting reviews needs write access to the repository.
 
 **Change labels** lists the repository's labels. Select a label to add or remove it. Changing labels needs triage access. When the repository has more labels than the list holds, apply the rest on the service.
 
@@ -72,20 +72,29 @@ On GitHub, the marks are GitHub's own, so they match what GitHub shows. GitLab, 
 
 ### Merge
 
-**Merge method** offers the methods the repository allows, and Caudra remembers the last one you used in each repository. **Merge pull request** opens a dialog where you edit the commit title and message, unless the method is rebase. Select **Merge** twice to confirm. Caudra sends the head commit the tab showed, so the service refuses the merge if someone pushed since then. The tab then shows the refusal and loads the pull request again.
+**Merge method** offers the methods the repository allows, and Caudra remembers the last one you used in each repository. **Merge pull request** opens a dialog where you edit the commit title and message, unless the method is rebase. **Merge** in the dialog merges the pull request. Caudra sends the head commit the tab showed, so the service refuses the merge if someone pushed since then. The tab then shows the refusal and loads the pull request again.
 
 The arrow beside the merge button offers **Merge now**, **Enable auto-merge**, and **Disable auto-merge**. Auto-merge merges with the chosen method once the required checks and reviews pass. When the repository merges through a merge queue, Caudra adds the pull request to the queue through auto-merge.
 
-**Close pull request** asks you to confirm. **Reopen pull request**, **Ready for review**, and **Convert to draft** follow your permissions on the repository.
+A closed pull request shows **Reopen pull request** in place of the merge button, and a draft shows **Ready for review**. Both follow your permissions on the repository, as the actions in **More actions** do.
 
-### Branch actions
+### More actions
 
-- **Update the branch.** When the base branch has commits the pull request lacks, the tab says how many. **Update branch** merges the base into the head branch, and **Update with rebase** rebases the head onto it.
-- **Delete the head branch.** After a pull request closes or merges, **Branch actions** offers to delete its head branch from the repository. Local branches and worktrees do not change.
-- **Revert.** A merged pull request has **Revert changes**, which opens a new pull request that reverts it. A toast links to the new one.
-- **Approve workflow runs.** GitHub Actions does not run workflows from a fork until a maintainer approves them. The tab counts the runs that wait, and **Approve workflows to run** approves them for the current head commit.
+**More actions** (⋯) at the end of the merge row holds the rarer actions:
 
-Update, delete, and approve each send the head commit the tab showed, and the service refuses the action if the branch moved since then. Delete, revert, and approve ask you to select them a second time to confirm.
+- **Convert to draft** turns an open pull request back into a draft at once.
+- **Close pull request** closes it. You can reopen it later.
+- **Revert changes**, on a merged pull request, opens a new pull request that reverts it. A toast links to the new one.
+- **Delete branch**, after the pull request closes or merges, deletes its head branch from the repository. Local branches and worktrees do not change.
+
+Close, revert, and delete each open a dialog to confirm.
+
+Two notices under the header offer actions on the branch:
+
+- When the base branch has commits the pull request lacks, a notice says how many. **Update branch** merges the base into the head branch, and **Update with rebase** rebases the head onto it.
+- GitHub Actions does not run workflows from a fork until a maintainer approves them. A notice counts the runs that wait, and **Approve** approves them for the current head commit. Select it a second time to confirm.
+
+Update, delete, and approve each send the head commit the tab showed, and the service refuses the action if the branch moved since then.
 
 ### Close several pull requests
 
@@ -132,15 +141,15 @@ In text from the service, Caudra links issue and pull request references such as
 The **Pull requests** tab searches every repository of the projects in the sidebar, on this machine and on linked nodes, whose remote is on a connected host. **Repository scope** narrows it to one host or one repository.
 
 - Type text to search. Qualifiers narrow the search: `label:bug`, `label:bug,docs` for any of several, `-label:wontfix`, `author:<login>`, `draft:true` or `draft:false`, `review:approved`, `review:changes_requested`, `review:required`, or `review:none`, and `checks:success`, `checks:failure`, or `checks:pending`. Quote a value that has spaces.
-- **Involvement** picks **All**, **Reviewing**, or **Authored**. **State** picks **Open**, **Closed**, **Merged**, or **All**.
-- **Draft**, **Review**, **Checks**, **Author**, and **Labels** set the same qualifiers in the search text. **Author** and **Labels** offer the values in the loaded results.
-- **Sort** orders by **Merge readiness**, **Blocked on me**, **Recently updated**, **Newest**, **Oldest**, **Largest**, or **Smallest**.
+- **State** picks **Open**, **Closed**, **Merged**, or **All**.
+- **Filters** holds the rest, and counts the ones that are on. **Involvement** picks **All**, **Reviewing**, or **Authored**. **Draft**, **Review**, **Checks**, **Author**, and **Labels** set the same qualifiers in the search text. **Author** and **Labels** offer the values in the loaded results. **Reset filters** clears them and keeps the sort.
+- **Sort**, at the foot of **Filters**, orders by **Merge readiness**, **Blocked on me**, **Recently updated**, **Newest**, **Oldest**, **Largest**, or **Smallest**.
 
-Results come in three groups: **Authored**, **Review requested**, and **Others**. Each row shows its state, checks, review decision, lines added and removed, author, last update, and labels. The browser remembers involvement, state, and sort. A repository that cannot be read is listed with its error and **Retry**, and the others still show.
+Results come in three groups: **Authored**, **Review requested**, and **Others**. Each row shows its state, checks, review decision, lines added and removed, author, last update, and labels. The browser remembers involvement, state, and sort. When nothing matches, **Clear search** empties the search text and sets involvement, state, and sort back to their defaults. A repository that cannot be read shows a notice with its error and **Retry**, and the others still show. The refresh button beside **Repository scope** runs the search again.
 
 ## Issues
 
-**Find an issue** in the command palette, or **Issues** in the Changes panel, opens the issue search. Pick a connection first. The dialog remembers it for the browser tab.
+**Find an issue**, in the command palette or the Changes panel's **More Actions** menu, opens the issue search. Pick a connection first. The dialog remembers it for the browser tab.
 
 - With an empty search, the dialog lists open issues assigned to you, most recently updated first.
 - A search for a key such as `ACME-12`, or a number such as `#12` on GitHub and GitLab, opens that issue first. A text search follows it.
@@ -154,13 +163,13 @@ Git clones and pushes with the credentials of the machine that runs it, such as 
 
 ### Clone a repository
 
-**Clone from a service** appears below the form that adds a project in the sidebar. Pick a connection, search its repositories, and select one. Enter the absolute path of the parent directory, pick the machine, and optionally a folder name, which defaults to the repository name. **Clone** runs in the background. The sidebar shows its progress with **Cancel**, and **Retry** or **Dismiss** after a failure. The finished clone appears as a project.
+**Clone from a service** appears below the form that adds a project in the sidebar. Pick a connection, search its repositories, and select one. Enter the absolute path of the parent directory. **Machine** picks where to clone and shows only when other machines are linked. **More options** holds the folder name, which defaults to the repository name. **Clone** runs in the background. The sidebar shows its progress with **Cancel** while it runs. Once the clone stops, the row's **⋯** menu has **Retry** and **Dismiss**, and a failed row also shows **Retry**. The finished clone appears as a project.
 
 The parent directory must exist, and the new folder must not exist or must be empty. On a linked node, the parent must lie inside the node's roots. Caudra clones over SSH first when the machine's other projects use SSH remotes and the service offers an SSH URL, and over HTTPS otherwise or when SSH fails.
 
 ### Publish a project
 
-A project with no remote on a connected host shows **Publish to** and the service name, such as **Publish to GitHub**, in the sidebar and the Changes panel. Pick the owner, which is your account or one of your organizations or groups, a name, an optional description, and whether it is private. **Publish** creates the repository, adds it as the remote `origin`, or as `github` or `gitlab` when `origin` exists, and pushes the current branch with its upstream set.
+A project with no remote on a connected host shows **Publish to** and the service name, such as **Publish to GitHub**. In the sidebar it is in the project row's **⋯** menu and its right-click menu, and in the Changes panel it is in **More Actions**. Pick the owner, which is your account or one of your organizations or groups, a name, an optional description, and whether it is private. **Publish** creates the repository, adds it as the remote `origin`, or as `github` or `gitlab` when `origin` exists, and pushes the current branch with its upstream set.
 
 If the repository was created but the push failed, the form says so and **Retry push** pushes again without creating another repository.
 
