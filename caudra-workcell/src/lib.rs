@@ -3037,6 +3037,21 @@ impl ToolInvocation for WorkcellInvocation {
         }
     }
 
+    fn read_only_refusal(&self) -> Option<String> {
+        let prepared = self
+            .prepared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(PreparedExecution::Shell(_, shell)) =
+            prepared.as_ref().map(|prepared| &prepared.execution)
+        else {
+            return None;
+        };
+        let program = shell.bash_program().ok()?;
+        let contexts = shell.bash_command_contexts().ok()?;
+        read_only_shell::refusal(&pattern_analysis::shell_facts(program, &contexts))
+    }
+
     fn preflight<'a>(
         &'a self,
         ctx: &'a ToolContext,
@@ -9718,6 +9733,11 @@ mod tests {
         let text = done.output.as_text();
         let refused = text.starts_with(READ_ONLY_TOOL_RESTRICTED);
         assert_eq!(done.is_error, refused, "{text}");
+        assert_eq!(
+            text.contains(read_only_shell::REFUSAL_LEAD),
+            refused,
+            "{text}"
+        );
         (asked, refused)
     }
 

@@ -9,7 +9,9 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use caudra_agent::permissions::{ReadRoots, executables::versioned_interpreter, sed_only_prints};
+use caudra_agent::permissions::{
+    ReadRoots, ShellOpacity, executables::versioned_interpreter, sed_only_prints,
+};
 #[cfg(test)]
 use workcell::shell::ShellCommandAnalysis;
 use workcell::shell::{
@@ -17,6 +19,7 @@ use workcell::shell::{
     bash::{BashCwdSet, VariableEffect, logical_path, variable_effect},
 };
 
+use crate::pattern_analysis::{CommandFacts, ShellFacts};
 use crate::shell_glob::expand_glob;
 
 const VERSION_FLAG: &str = "--version";
@@ -425,6 +428,23 @@ const PRINTF: &str = "printf";
 const TR: &str = "tr";
 const UNIQ: &str = "uniq";
 const END_OF_FLAGS: &str = "--";
+pub(crate) const REFUSAL_LEAD: &str = "This line does more than read.";
+const FILE_TOOLS: &str = "Read files with file_read, file_grep, or file_glob instead.";
+const CODE_TOOL: &str = "Use the code tool to compute, or file_grep to search.";
+const WEB_TOOL: &str = "Use webfetch to read a URL.";
+const URL_READERS: &[&str] = &["curl", "wget"];
+const AWK: &str = "awk";
+const CONTROL_FLOW_REFUSAL: &str = "It runs loops or conditions. Run each command on its own.";
+const REDIRECT_REFUSAL: &str = "It writes through a redirect or feeds a command text from a \
+     heredoc or here-string. Drop the redirect, or read the file with file_read.";
+const DYNAMIC_REFUSAL: &str =
+    "Part of it is only known when it runs, such as `$(...)` or `$VAR`. Spell out the values.";
+const WRAPPER_REFUSAL: &str =
+    "It runs a command through another program, such as `xargs` or `env`. Run the command itself.";
+const INLINE_SCRIPT_REFUSAL: &str = "It runs inline code through an interpreter.";
+const INDIRECT_REFUSAL: &str = "It runs code through `eval` or `source`.";
+const PRIVILEGE_REFUSAL: &str = "It runs with elevated privileges.";
+const UNPARSED_REFUSAL: &str = "Caudra couldn't read it. Run each command on its own.";
 const URL_SCHEME_END: &str = "://";
 const URL_SCHEME_PUNCTUATION: &str = "+.-";
 const CD: &str = "cd";
@@ -844,6 +864,64 @@ pub(crate) fn shell_read_only_verdict(
         Ok(())
     } else {
         Err(NotReadOnly::UnsupportedInvocation)
+    }
+}
+
+/// Why a line is not a read, as a read-only agent is told when its call is
+/// refused, or `None` when it is one.
+pub(crate) fn refusal(facts: &ShellFacts) -> Option<String> {
+    let reason = match facts.read_opacity {
+        Some(cause) => opacity_refusal(cause),
+        None => facts.commands.iter().find_map(command_refusal)?,
+    };
+    Some(format!("{REFUSAL_LEAD} {reason}"))
+}
+
+fn opacity_refusal(cause: ShellOpacity) -> String {
+    match cause {
+        ShellOpacity::ControlFlow => CONTROL_FLOW_REFUSAL.into(),
+        ShellOpacity::Redirect => REDIRECT_REFUSAL.into(),
+        ShellOpacity::Dynamic => DYNAMIC_REFUSAL.into(),
+        ShellOpacity::Wrapper => WRAPPER_REFUSAL.into(),
+        ShellOpacity::InlineScript { .. } => format!("{INLINE_SCRIPT_REFUSAL} {CODE_TOOL}"),
+        ShellOpacity::Indirect => INDIRECT_REFUSAL.into(),
+        ShellOpacity::Privilege => PRIVILEGE_REFUSAL.into(),
+        ShellOpacity::Unparsed => UNPARSED_REFUSAL.into(),
+    }
+}
+
+fn command_refusal(command: &CommandFacts) -> Option<String> {
+    let source = &command.scope.source;
+    let executable = command.scope.executable.as_str();
+    Some(
+        match shell_read_only_verdict(&command.scope, &command.globs).err()? {
+            NotReadOnly::UnknownCommand => format!(
+                "Caudra doesn't know whether `{executable}` only reads. {}",
+                pointer(executable)
+            ),
+            NotReadOnly::UnsupportedInvocation => format!(
+                "Caudra doesn't know whether `{source}` only reads. One of its subcommands or \
+                 flags isn't on the read-only list. {FILE_TOOLS}"
+            ),
+            NotReadOnly::UndecodableWord => {
+                format!("`{source}` has a word that is only known when it runs. Spell it out.")
+            }
+            NotReadOnly::SourceMismatch => format!(
+                "`{source}` names its program by a path or in quotes. Use the bare name, \
+                 `{executable}`."
+            ),
+        },
+    )
+}
+
+/// The tool that does what an unknown command was likely reached for.
+fn pointer(executable: &str) -> &'static str {
+    if URL_READERS.contains(&executable) {
+        WEB_TOOL
+    } else if executable == AWK || versioned_interpreter(executable).is_some() {
+        CODE_TOOL
+    } else {
+        FILE_TOOLS
     }
 }
 
@@ -1303,12 +1381,15 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        FIND, GIT, NotReadOnly, RG, ReadRoots, SED, confined_read, is_read_only,
-        scope_is_read_only, shell_read_only_verdict,
+        CODE_TOOL, DYNAMIC_REFUSAL, FILE_TOOLS, FIND, GIT, NotReadOnly, REDIRECT_REFUSAL,
+        REFUSAL_LEAD, RG, ReadRoots, SED, WEB_TOOL, WRAPPER_REFUSAL, confined_read, is_read_only,
+        refusal, scope_is_read_only, shell_read_only_verdict,
     };
     use crate::pattern_analysis::shell_facts;
     use test_case::test_case;
-    use workcell::shell::bash::{BashContextAssumptions, parse_bash};
+    use workcell::shell::bash::{
+        BashCommandContexts, BashContextAssumptions, BashProgram, parse_bash,
+    };
     use workcell::shell::{ShellCommandAnalysis, ShellCommandScope, ShellWord};
 
     const PROJECT: &str = "/home/dev/project";
@@ -1364,6 +1445,29 @@ mod tests {
     #[test_case("find src/* -name x", Err(NotReadOnly::UndecodableWord); "a_glob_for_a_reader_with_an_expression")]
     fn parsed_scope_verdicts(command: &str, expected: Result<(), NotReadOnly>) {
         assert_eq!(parsed_verdict(command), expected);
+    }
+
+    #[test_case("touch notes.md", Some(FILE_TOOLS); "an_unknown_command")]
+    #[test_case("curl https://example.com", Some(WEB_TOOL); "a_url_reader")]
+    #[test_case("awk '{print $1}' notes.md", Some(CODE_TOOL); "awk")]
+    #[test_case("python3 -c 'print(1)'", Some(CODE_TOOL); "inline_python")]
+    #[test_case("git push origin main", Some(FILE_TOOLS); "a_writing_subcommand")]
+    #[test_case("git status > status.txt", Some(REDIRECT_REFUSAL); "an_output_redirect")]
+    #[test_case("cat $(ls)", Some(DYNAMIC_REFUSAL); "a_command_substitution")]
+    #[test_case("ls | xargs cat", Some(WRAPPER_REFUSAL); "xargs")]
+    #[test_case("cat notes.md && git log", None; "a_read")]
+    fn a_refusal_says_why(command: &str, reason: Option<&str>) {
+        let program = parse_bash(command).unwrap();
+        let contexts = assumed_contexts(&program, Path::new(PROJECT));
+        let refusal = refusal(&shell_facts(&program, &contexts));
+        match reason {
+            Some(reason) => {
+                let refusal = refusal.expect("a refusal");
+                assert!(refusal.starts_with(REFUSAL_LEAD), "{refusal}");
+                assert!(refusal.contains(reason), "{refusal}");
+            }
+            None => assert_eq!(refusal, None),
+        }
     }
 
     fn parsed_verdict(command: &str) -> Result<(), NotReadOnly> {
@@ -1468,20 +1572,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(COMMAND_SEPARATOR);
         let program = parse_bash(&source).expect("program");
-        let contexts = program.command_contexts_with_assumptions(
-            workdir,
-            BashContextAssumptions {
-                startup_preserves_cwd: true,
-                no_aliases_functions_or_command_not_found_hook: true,
-                no_traps: true,
-                default_shell_options: true,
-                standard_builtins: true,
-                directory_variables_are_standard: true,
-                cdpath_empty: true,
-                lastpipe_disabled: true,
-                logical_pwd_matches_initial: true,
-            },
-        );
+        let contexts = assumed_contexts(&program, workdir);
         analysis
             .scopes
             .iter()
@@ -1495,6 +1586,23 @@ mod tests {
                     .is_some_and(|context| confined_read(scope, &[], &[], &context.incoming, roots))
             })
             .collect()
+    }
+
+    fn assumed_contexts(program: &BashProgram, workdir: &Path) -> BashCommandContexts {
+        program.command_contexts_with_assumptions(
+            workdir,
+            BashContextAssumptions {
+                startup_preserves_cwd: true,
+                no_aliases_functions_or_command_not_found_hook: true,
+                no_traps: true,
+                default_shell_options: true,
+                standard_builtins: true,
+                directory_variables_are_standard: true,
+                cdpath_empty: true,
+                lastpipe_disabled: true,
+                logical_pwd_matches_initial: true,
+            },
+        )
     }
 
     /// Whether a whole line is confined, for the cases about how one command's

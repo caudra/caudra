@@ -1045,13 +1045,16 @@ async fn run_inner(
             || beyond_reads
         {
             warn!(tool = %name, effect = call_effect.as_str(), "blocked tool in strict read-only mode");
+            let reason = invocation.read_only_refusal().unwrap_or_else(|| {
+                format!(
+                    "This call is {}, and {READ_ONLY_CALL_GUIDANCE}.",
+                    call_effect.as_str()
+                )
+            });
             invocation.abandon(ctx).await;
             return done_error(
                 ToolFailure::Denied,
-                format!(
-                    "{READ_ONLY_TOOL_RESTRICTED}: {name}. This call is {}, and {READ_ONLY_CALL_GUIDANCE}.",
-                    call_effect.as_str()
-                ),
+                format!("{READ_ONLY_TOOL_RESTRICTED}: {name}. {reason}"),
             );
         }
 
