@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type MouseEvent, type PointerEvent, type ReactElement, type ReactNode } from "react"
+import { useRef, useState, type MouseEvent, type PointerEvent, type ReactElement, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { Slot } from "radix-ui"
 
@@ -15,10 +15,10 @@ type Point = Pick<MouseEvent, "clientX" | "clientY" | "screenX" | "screenY">
 export function LazyContextMenu({ children, content, except }: { children: ReactElement; content: ReactNode; except?: string }) {
   const [armed, setArmed] = useState(false)
   const [open, setOpen] = useState(false)
+  const row = useRef<HTMLElement>(null)
   const trigger = useRef<HTMLSpanElement>(null)
   const press = useRef<ReturnType<typeof setTimeout>>(undefined)
   const release = () => clearTimeout(press.current)
-  useEffect(() => release, [])
   const openAt = ({ clientX, clientY, screenX, screenY }: Point) => {
     flushSync(() => setArmed(true))
     trigger.current!.dispatchEvent(new globalThis.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX, clientY, screenX, screenY }))
@@ -35,10 +35,10 @@ export function LazyContextMenu({ children, content, except }: { children: React
     if (event.pointerType === "mouse" || excepted(event.target)) return
     release()
     const { clientX, clientY, screenX, screenY } = event
-    press.current = setTimeout(() => openAt({ clientX, clientY, screenX, screenY }), LONG_PRESS_MS)
+    press.current = setTimeout(() => row.current && openAt({ clientX, clientY, screenX, screenY }), LONG_PRESS_MS)
   }
   return <>
-    <Slot.Root onContextMenu={onContextMenu} onPointerDown={onPointerDown} onPointerMove={release} onPointerUp={release} onPointerCancel={release}
+    <Slot.Root ref={row} onContextMenu={onContextMenu} onPointerDown={onPointerDown} onPointerMove={release} onPointerUp={release} onPointerCancel={release}
       {...armed && { "data-state": open ? "open" : "closed" }}>
       {children}
     </Slot.Root>

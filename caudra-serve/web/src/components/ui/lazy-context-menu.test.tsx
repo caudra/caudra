@@ -1,4 +1,4 @@
-import { afterEach, expect, jest, test } from "bun:test"
+import { afterEach, expect, jest, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
@@ -18,6 +18,7 @@ const mounted: Root[] = []
 
 afterEach(() => {
   jest.useRealTimers()
+  mock.restore()
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
 })
@@ -83,6 +84,26 @@ test.each(["pointerup", "pointermove", "pointercancel"])("a touch that ends with
     row.dispatchEvent(pointer("pointerdown", "touch"))
     row.dispatchEvent(pointer(type, "touch"))
   })
+  act(() => jest.advanceTimersByTime(LONG_PRESS_MS))
+
+  expect(menu()).toBeNull()
+})
+
+test("a row unmounted with no press pending clears no timer", () => {
+  render()
+  const cleared = spyOn(globalThis, "clearTimeout")
+
+  act(() => mounted.splice(0).forEach(root => root.unmount()))
+
+  expect(cleared).not.toHaveBeenCalled()
+})
+
+test("a long press pending when the row unmounts opens no menu", () => {
+  jest.useFakeTimers()
+  const row = render()
+
+  act(() => void row.dispatchEvent(pointer("pointerdown", "touch")))
+  act(() => mounted.splice(0).forEach(root => root.unmount()))
   act(() => jest.advanceTimersByTime(LONG_PRESS_MS))
 
   expect(menu()).toBeNull()
