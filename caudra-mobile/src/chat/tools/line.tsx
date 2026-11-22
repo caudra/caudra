@@ -27,8 +27,9 @@ export const TONE_CLASSES: Record<NonNullable<HeaderParts["tone"]>, string> = {
   attention: "text-primary",
 }
 
-/** A line that opens to more on a tap, and offers its row's actions on a long press where it has any. */
-export function Fold({ line, open, toggle, onLongPress, children }: { line: ReactNode; open: boolean; toggle: (() => void) | null; onLongPress?: () => void; children?: ReactNode }) {
+/** A line that opens to more on a tap, and offers its row's actions on a long press where it has any. A chat
+ * row's line says by its state and icon that it opens, so only a fold inside a body, `marked`, draws a chevron. */
+export function Fold({ line, open, toggle, onLongPress, marked = false, children }: { line: ReactNode; open: boolean; toggle: (() => void) | null; onLongPress?: () => void; marked?: boolean; children?: ReactNode }) {
   const pin = useFoldHeader(line, open ? toggle : null)
   const actionable = toggle !== null || onLongPress !== undefined
   return (
@@ -44,7 +45,7 @@ export function Fold({ line, open, toggle, onLongPress, children }: { line: Reac
         onLongPress={onLongPress}
         className={`${actionable ? "min-h-11" : "min-h-8"} flex-row items-center gap-2`}
       >
-        <FoldMark open={toggle === null ? undefined : open} />
+        {marked && <FoldMark open={toggle === null ? undefined : open} />}
         {line}
       </Pressable>
       {open && children}
