@@ -24,7 +24,8 @@ use super::Connect;
 use super::quic::{DRAIN_SLACK, handshake};
 use crate::http3::serve_http3;
 use crate::interfaces::{is_tailscale, is_unique_local};
-use crate::{DRAIN_BUDGET, SERVE_LIMITS};
+use crate::route::DirectVia;
+use crate::{ConnectPath, DRAIN_BUDGET, SERVE_LIMITS};
 
 /// Direct connections one client address may hold at once.
 const DIRECT_PER_IP: usize = 8;
@@ -32,25 +33,6 @@ const NO_ERROR: u32 = 0;
 /// `H3_REQUEST_REJECTED`: the connection named a host this server is not.
 pub(super) const REQUEST_REJECTED: u32 = 0x10b;
 const WRONG_SERVER_NAME: &[u8] = b"not this server's connect host";
-
-/// How a client reaches a direct address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum DirectVia {
-    /// A global IPv6 address of one of this machine's interfaces.
-    Ipv6,
-    /// The address the relay saw the tunnel arrive from.
-    Public,
-}
-
-impl DirectVia {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Ipv6 => "IPv6",
-            Self::Public => "public address",
-        }
-    }
-}
 
 /// An address the direct endpoint may answer clients at.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,15 +42,18 @@ pub(crate) struct DirectCandidate {
 }
 
 impl DirectCandidate {
-    /// The candidate as a linked node is told it.
-    pub(crate) fn offered(&self) -> OfferedCandidate {
-        OfferedCandidate {
+    /// The candidate as a linked node is told it, `None` for one only a
+    /// punch reaches, which a node cannot dial unasked.
+    pub(crate) fn offered(&self) -> Option<OfferedCandidate> {
+        let via = match self.via {
+            DirectVia::Ipv6 => OfferedVia::Ipv6,
+            DirectVia::Public => OfferedVia::Public,
+            DirectVia::Punched => return None,
+        };
+        Some(OfferedCandidate {
             address: self.address,
-            via: match self.via {
-                DirectVia::Ipv6 => OfferedVia::Ipv6,
-                DirectVia::Public => OfferedVia::Public,
-            },
-        }
+            via,
+        })
     }
 }
 
@@ -328,10 +313,16 @@ async fn serve(
         connection.close(REQUEST_REJECTED.into(), WRONG_SERVER_NAME);
         return;
     }
-    tracing::debug!(%client, "a direct QUIC connection is up");
+    let via = if client.is_ipv6() {
+        DirectVia::Ipv6
+    } else {
+        DirectVia::Public
+    };
+    tracing::debug!(%client, ?via, "a direct QUIC connection is up");
     serve_http3(
         connection,
         client,
+        ConnectPath::Direct(via),
         router,
         SERVE_LIMITS.lifetime,
         HANDSHAKE_DEADLINE,
@@ -354,7 +345,8 @@ mod tests {
 
     use test_case::test_case;
 
-    use super::{DirectCandidate, DirectVia, candidates};
+    use super::{DirectCandidate, candidates};
+    use crate::route::DirectVia;
 
     const DUAL_STACK: &str = "[::]:41641";
     const IPV4_ONLY: &str = "0.0.0.0:41641";

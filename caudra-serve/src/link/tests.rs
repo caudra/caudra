@@ -1843,7 +1843,7 @@ async fn hub_offers_its_direct_endpoint_only_to_nodes_with_the_feature(supports:
             offered.expect(NO_DIRECT_OFFER).unwrap(),
             ControlMessage::DirectCandidates {
                 server_name: CONNECT_HOST.to_owned(),
-                candidates: vec![published.offered()],
+                candidates: published.offered().into_iter().collect(),
             }
         );
         hub.direct_candidates().send_replace(Vec::new());

@@ -39,6 +39,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::udp_gate::{Gate, UdpGate};
 use super::{H3_ALPN, H3_NO_ERROR, serve_http3, transport};
+use crate::ConnectPath;
 use crate::connect::provider;
 use crate::websocket::{self, Socket};
 
@@ -133,7 +134,16 @@ impl Hub {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .push(connection.clone());
-                    serve_http3(connection, peer, router, LONG_LIFETIME, WAIT, stopping).await;
+                    serve_http3(
+                        connection,
+                        peer,
+                        ConnectPath::Relayed,
+                        router,
+                        LONG_LIFETIME,
+                        WAIT,
+                        stopping,
+                    )
+                    .await;
                 });
             }
         });

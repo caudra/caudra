@@ -371,6 +371,17 @@ fn direct_line(status: &ConnectStatus, transport: TunnelTransport) -> String {
     format!("Direct: on at {}.", addresses.join(", "))
 }
 
+/// How many linked nodes and devices reach the server directly and through
+/// the relay, when the status counted them.
+fn peers_line(status: &ConnectStatus) -> Option<String> {
+    status.peers.as_ref().map(|peers| {
+        format!(
+            "Connected now: {} direct, {} through the relay.",
+            peers.direct, peers.relayed
+        )
+    })
+}
+
 fn status_lines(status: &ConnectStatus) -> String {
     if let Some(suspension) = &status.suspended {
         return suspension.to_string();
@@ -426,6 +437,9 @@ fn status_lines(status: &ConnectStatus) -> String {
             http3.label()
         ));
         lines.push_str(&format!("\n{}", direct_line(status, transport)));
+        if let Some(peers) = peers_line(status) {
+            lines.push_str(&format!("\n{peers}"));
+        }
     }
     if status.host.is_some() {
         match status
@@ -561,15 +575,17 @@ mod tests {
         label_pending_line, phone_ready, refused, rotation_lines, status_lines, transparency_lines,
     };
     use crate::ServeError;
-    use crate::connect::direct::{DirectCandidate, DirectVia};
+    use crate::connect::direct::DirectCandidate;
     use crate::connect::quic::{Http3State, TunnelTransport};
     use crate::connect::store::{PendingRegistration, Store, StoredDevice, private_state};
     use crate::connect::transparency::ForeignCertificate;
     use crate::connect::{
-        ROTATION_LIMIT, RefusalReason, SUSPENDED_DEVICE, SUSPENSION_LABEL, Suspension,
+        PeerPaths, ROTATION_LIMIT, RefusalReason, SUSPENDED_DEVICE, SUSPENSION_LABEL, Suspension,
     };
+    use crate::route::DirectVia;
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
+    const PEERS_COUNTED: &str = "Connected now: 1 direct, 2 through the relay.";
     const RELAY: &str = "https://relay.caudra.net/";
     const VALID_UNTIL: u64 = 1_806_537_600_000;
     const CERTIFICATE_LINE: &str = "Its certificate is valid until 2027-04-01T00:00:00Z.";
@@ -828,6 +844,7 @@ mod tests {
             http3: None,
             direct: false,
             direct_candidates: Vec::new(),
+            peers: None,
         }
     }
 
@@ -878,6 +895,26 @@ mod tests {
         };
 
         assert!(status_lines(&online).lines().any(|line| line == said));
+    }
+
+    #[test]
+    fn an_online_tunnel_counts_its_peers_when_the_status_did() {
+        let online = ConnectStatus {
+            tunnel_transport: Some(TunnelTransport::Quic),
+            http3: Some(Http3State::On),
+            direct: true,
+            peers: Some(PeerPaths {
+                direct: 1,
+                relayed: 2,
+            }),
+            ..status(ConnectState::Online, Some(VALID_UNTIL))
+        };
+
+        assert!(
+            status_lines(&online)
+                .lines()
+                .any(|line| line == PEERS_COUNTED)
+        );
     }
 
     #[test_case(ConnectState::Online, "caudra connect is online." ; "online")]

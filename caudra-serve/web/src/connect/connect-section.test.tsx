@@ -2,10 +2,11 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { CAP_NOTICE, CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, FLOODED_LOG, FOREIGN_CERTIFICATE, HTTP3_STATES, LABEL_PENDING, LABEL_PENDING_STATUS, MAYBE_ROTATED_AWAY, MORE_FOREIGN, MOVED_REFUSAL, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_URL, TUNNEL_TRANSPORTS, connectApi, connectChangeSchema, connectStatusSchema, type ConnectStatus } from "@/connect/api"
+import { CAP_NOTICE, CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, DIRECT_OFF, DIRECT_WAITING, FLOODED_LOG, FOREIGN_CERTIFICATE, HTTP3_STATES, LABEL_PENDING, LABEL_PENDING_STATUS, MAYBE_ROTATED_AWAY, MORE_FOREIGN, MOVED_REFUSAL, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_URL, TUNNEL_TRANSPORTS, connectApi, connectChangeSchema, connectStatusSchema, type ConnectStatus } from "@/connect/api"
 import { FOREIGN_HOLD, WAITING_FOR_CERTIFICATE, WAITING_FOR_TUNNEL } from "#web/connect/connect-parts"
 import { ConnectSection, CONNECT_UNAVAILABLE } from "#web/connect/connect-section"
 import { REFRESH_MS, STARTING_REFRESH_MS, STEP_LABELS, STEP_STATES } from "@/connect/progress"
+import { DIRECT_VIA } from "@/lib/route"
 import { createAppStore, DEVICE_TOKEN, StoreContext } from "@/store"
 
 const HOST = "k7q2mz4xnv5r3tbw6hjd2cpgea.device.eu.d.example.test"
@@ -16,10 +17,13 @@ const SIGN_IN_URL = `https://${ROTATED_HOST}/#code=one-time`
 const ROTATION_LIMIT = "The relay takes no more address changes today. The current address keeps working, and this server tries again later."
 const ROTATION_OFF = "caudra connect is off. Turn it on with caudra connect before you rotate its address."
 const NOW = Date.UTC(2026, 10, 15)
+const IPV6_CANDIDATE = "[2001:db8::22]:41641"
+const PUBLIC_CANDIDATE = "203.0.113.7:51234"
+const PEERS_COUNTED = "1 direct, 2 through the relay"
 const REFUSED = "The relay refused this request"
 const STALE = "The connect device changed since confirmation. Refresh its status and confirm the move again."
 const BUSY = "caudra connect is busy with another change. Try again in a moment."
-const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, host: null, relay: null, location: null, location_auto: true, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null, tunnel_transport: null, http3: null, transparency: { checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 } }
+const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, host: null, relay: null, location: null, location_auto: true, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null, tunnel_transport: null, http3: null, direct: false, direct_candidates: [], peers: null, transparency: { checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 } }
 const ONLINE: ConnectStatus = { ...OFF, state: "online", host: HOST, certificate_valid_until: NOW + 60_000 }
 const mounted: Root[] = []
 const CONTACT = "abuse@caudra.ai"
@@ -169,6 +173,23 @@ test.each<[Partial<ConnectStatus>, string | null, string | null]>([
   const dialog = await details()
   expect(dialog.querySelector("[data-testid=connect-tunnel]")?.textContent ?? null).toBe(tunnel)
   expect(dialog.querySelector("[data-testid=connect-http3]")?.textContent ?? null).toBe(http3)
+})
+
+test.each<[Partial<ConnectStatus>, string, string | null]>([
+  [{}, DIRECT_OFF, null],
+  [{ direct: true }, DIRECT_WAITING, null],
+  [
+    { direct: true, direct_candidates: [{ address: IPV6_CANDIDATE, via: "ipv6" }, { address: PUBLIC_CANDIDATE, via: "public" }], peers: { direct: 1, relayed: 2 } },
+    `${IPV6_CANDIDATE} (${DIRECT_VIA.ipv6}), ${PUBLIC_CANDIDATE} (${DIRECT_VIA.public})`,
+    PEERS_COUNTED,
+  ],
+  [{ peers: { direct: 0, relayed: 3 } }, DIRECT_OFF, null],
+])("the details say where clients reach the server directly and how many do: %j", async (fields, addresses, peers) => {
+  const { store } = server({ ...ONLINE, ...fields })
+  await mount(store)
+  const dialog = await details()
+  expect(dialog.querySelector("[data-testid=connect-direct-addresses]")?.textContent).toBe(addresses)
+  expect(dialog.querySelector("[data-testid=connect-direct-peers]")?.textContent ?? null).toBe(peers)
 })
 
 test("a foreign certificate shows a warning with its serial, issuer, validity, and log entry", async () => {

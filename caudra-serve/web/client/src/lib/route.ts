@@ -1,11 +1,17 @@
 import { z } from "zod"
 
+/** How a client reaches the hub past the relay: a global IPv6 address of
+ * the hub, the public address the relay saw, or an address both ends
+ * punched through their NATs. */
+export const directViaSchema = z.enum(["ipv6", "public", "punched"])
+export type DirectVia = z.infer<typeof directViaSchema>
+
 /** How a node or a device reaches the hub: the network it crosses, the
  * transport, the HTTP version, and since when (UTC milliseconds). */
 export const routeSchema = z.object({
   path: z.enum(["local", "direct", "lan", "tailscale", "relay"]),
   /** How a direct route crossed the internet. */
-  direct_via: z.enum(["ipv6", "port_mapping", "punched"]).optional(),
+  direct_via: directViaSchema.optional(),
   transport: z.enum(["quic", "tcp", "unix"]),
   protocol: z.enum(["http/1.1", "h2", "h3"]),
   since: z.number().int().nonnegative(),
@@ -24,9 +30,9 @@ export const ROUTE_PATHS: Record<RoutePath, string> = {
   relay: "Relay",
 }
 
-export const DIRECT_VIA: Record<NonNullable<Route["direct_via"]>, string> = {
+export const DIRECT_VIA: Record<DirectVia, string> = {
   ipv6: "IPv6",
-  port_mapping: "Router port",
+  public: "Public address",
   punched: "Hole-punched",
 }
 

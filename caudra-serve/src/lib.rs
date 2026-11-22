@@ -138,6 +138,7 @@ use node::{LocalNode, Node, NodeState, Nodes, SELF_PREFIX};
 use placeholder::web_ui_build;
 use projects::{Changing, WORKTREE_LIFETIME};
 use push::{Live, LiveNotifier, Notifier, Timing};
+use route::DirectVia;
 use routes::{AppState, ServerInfo};
 use take_over::{Releaser, TakeOvers};
 
@@ -1190,15 +1191,25 @@ pub(crate) enum Ingress {
     Connect,
 }
 
+/// How an [`Ingress::Connect`] connection reached the server: through the
+/// relay, or past it at the direct endpoint. A request that carries none
+/// came through the relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectPath {
+    Relayed,
+    Direct(DirectVia),
+}
+
 /// Hands each request on a connection the [`Peer`] at its other end, the
 /// [`Local`] address it reached, whether it runs over [`Tailnet`], its
-/// [`Ingress`], and its [`Lifetime`].
+/// [`Ingress`], its [`ConnectPath`] when it has one, and its [`Lifetime`].
 struct WithPeer<S> {
     service: S,
     peer: Peer,
     local: Local,
     tailnet: Tailnet,
     ingress: Ingress,
+    path: Option<ConnectPath>,
     lifetime: Lifetime,
 }
 
@@ -1213,6 +1224,9 @@ impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> 
         extensions.insert(self.local.clone());
         extensions.insert(self.tailnet);
         extensions.insert(self.ingress);
+        if let Some(path) = self.path {
+            extensions.insert(path);
+        }
         extensions.insert(self.lifetime.clone());
         self.service.call(request)
     }
@@ -1241,6 +1255,7 @@ pub(crate) async fn serve_connection<I>(
         peer,
         local: Local(local),
         ingress,
+        path: None,
         lifetime: lifetime.clone(),
     };
     match ingress {

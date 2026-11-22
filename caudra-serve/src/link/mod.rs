@@ -1217,7 +1217,7 @@ fn advertised_addresses(addresses: &[HubAddress], kind: NodeKind) -> Vec<HubAddr
 }
 
 /// The connect host among `addresses` and the first of `candidates` a node
-/// is told, `None` while there is no host or no candidate.
+/// may dial, `None` while there is no host or no such candidate.
 fn direct_offer(
     addresses: &[HubAddress],
     candidates: &[DirectCandidate],
@@ -1228,16 +1228,12 @@ fn direct_offer(
         .and_then(|address| Url::parse(&address.url).ok())?
         .host_str()?
         .to_owned();
-    (!candidates.is_empty()).then(|| {
-        (
-            server_name,
-            candidates
-                .iter()
-                .take(MAX_DIRECT_CANDIDATES)
-                .map(DirectCandidate::offered)
-                .collect(),
-        )
-    })
+    let offered: Vec<_> = candidates
+        .iter()
+        .filter_map(DirectCandidate::offered)
+        .take(MAX_DIRECT_CANDIDATES)
+        .collect();
+    (!offered.is_empty()).then_some((server_name, offered))
 }
 
 /// A paired node as listed, and as it is linked now if it is.

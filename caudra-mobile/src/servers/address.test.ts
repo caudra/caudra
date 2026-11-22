@@ -1,12 +1,15 @@
 import { expect, test } from "bun:test"
 import type { ConnectionFailure } from "@/connection/diagnosis"
 
-import { CONNECT_PROBE_MS, NEARBY_PROBE_MS, firstReachable, parseAddresses, probeOrder, type Address, type Candidate } from "./address"
+import { CONNECT_PROBE_MS, NEARBY_PROBE_MS, firstReachable, parseAddresses, parseDirect, probeOrder, type Address, type Candidate, type DirectPaths } from "./address"
 
 const DIRECT = "http://192.168.1.20:22837"
 const TAILNET = "http://100.101.102.103:22837"
 const CONNECT = "https://quiet-otter.d.caudra.net"
 const LOOPBACK = "http://127.0.0.1:7788"
+const CONNECT_HOST = "quiet-otter.d.caudra.net"
+const IPV6_CANDIDATE = "[2001:db8::22]:41641"
+const PUBLIC_CANDIDATE = "203.0.113.7:51234"
 const ADDRESSES: Address[] = [
   { kind: "connect", url: CONNECT },
   { kind: "tailscale", url: TAILNET },
@@ -86,4 +89,28 @@ test("addresses keep the kinds this build knows, as origins", () => {
     { kind: "direct", url: DIRECT },
     { kind: "connect", url: CONNECT },
   ])
+})
+
+test.each<[string, unknown, DirectPaths | null]>([
+  [
+    "candidates and their host",
+    { addresses: [], direct: [{ address: IPV6_CANDIDATE, via: "ipv6" }, { address: PUBLIC_CANDIDATE, via: "public" }], direct_host: CONNECT_HOST },
+    { host: CONNECT_HOST, candidates: [{ address: IPV6_CANDIDATE, via: "ipv6" }, { address: PUBLIC_CANDIDATE, via: "public" }] },
+  ],
+  [
+    "a way this build does not know is dropped",
+    { addresses: [], direct: [{ address: IPV6_CANDIDATE, via: "carrier-pigeon" }, { address: PUBLIC_CANDIDATE, via: "public" }], direct_host: CONNECT_HOST },
+    { host: CONNECT_HOST, candidates: [{ address: PUBLIC_CANDIDATE, via: "public" }] },
+  ],
+  ["a server too old to list any", { addresses: [{ kind: "connect", url: CONNECT }] }, null],
+  ["candidates without a host", { addresses: [], direct: [{ address: PUBLIC_CANDIDATE, via: "public" }] }, null],
+  ["only ways this build does not know", { addresses: [], direct: [{ address: PUBLIC_CANDIDATE, via: "carrier-pigeon" }], direct_host: CONNECT_HOST }, null],
+  ["a direct list that is not one", { addresses: [], direct: "nearby", direct_host: CONNECT_HOST }, null],
+])("direct paths: %s", (_case, body, expected) => {
+  expect(parseDirect(body)).toEqual(expected)
+})
+
+test("addresses read the same with or without direct paths", () => {
+  const body = { addresses: [{ kind: "connect", url: CONNECT }], direct: [{ address: PUBLIC_CANDIDATE, via: "public" }], direct_host: CONNECT_HOST }
+  expect(parseAddresses(body)).toEqual([{ kind: "connect", url: CONNECT }])
 })
