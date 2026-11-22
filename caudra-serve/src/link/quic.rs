@@ -505,6 +505,17 @@ pub(super) async fn dial(
     Ok((WebSocketTransport.opened(socket).await, endpoint))
 }
 
+/// [`dial`] to the first of `addresses` that answers, naming the hub as
+/// `url` does, in TLS and in the request.
+pub(super) async fn dial_at(
+    url: &Url,
+    addresses: &[SocketAddr],
+    handshake: &QuicHandshake,
+) -> Result<(Frames, Endpoint), LinkError> {
+    let (socket, endpoint) = open_at(url, addresses, handshake).await?;
+    Ok((WebSocketTransport.opened(socket).await, endpoint))
+}
+
 /// Waits, at most [`WIND_DOWN_WITHIN`], until each connection `endpoint`
 /// sends from closed and its close went out, so a runtime about to go does
 /// not drop the close and leave the hub to idle the connection out.
@@ -516,6 +527,17 @@ pub(super) async fn wind_down(endpoint: Endpoint) {
 /// once its SETTINGS enabled extended CONNECT, telling `handshake` once the
 /// QUIC handshake completed.
 async fn open(url: &Url, handshake: &QuicHandshake) -> Result<(Carried, Endpoint), LinkError> {
+    let host = url.host_str().ok_or(LinkError::Invitation)?;
+    open_at(url, &resolve(url, host).await?, handshake).await
+}
+
+/// [`open`] at the first of `addresses` that answers, naming the hub as
+/// `url` does.
+async fn open_at(
+    url: &Url,
+    addresses: &[SocketAddr],
+    handshake: &QuicHandshake,
+) -> Result<(Carried, Endpoint), LinkError> {
     if url.scheme() != SECURE_WEBSOCKET || url.fragment().is_some() {
         return Err(LinkError::Invitation);
     }
@@ -524,9 +546,8 @@ async fn open(url: &Url, handshake: &QuicHandshake) -> Result<(Carried, Endpoint
     let opening = websocket_opening(url)
         .and_then(|opening| opening.body(()).ok())
         .ok_or(LinkError::Invitation)?;
-    let addresses = resolve(url, host).await?;
     let endpoint = client_endpoint().map_err(lost)?;
-    let connection = connect(&endpoint, config, &addresses, host)
+    let connection = connect(&endpoint, config, addresses, host)
         .await
         .map_err(lost)?;
     handshake.complete();

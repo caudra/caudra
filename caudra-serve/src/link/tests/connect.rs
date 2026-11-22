@@ -49,6 +49,7 @@ use crate::link::controls::LinkPath;
 use crate::link::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use crate::link::headless::NodePolicy;
 use crate::link::moves::Moves;
+use crate::link::quic::LinkTransport;
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, hello};
 use crate::roots::Roots;
@@ -72,6 +73,7 @@ const NEVER_FOLLOWED: &str = "the node never linked through the rotated address"
 const DIRECT_HOST: &str = "direct.hub.test";
 const NEVER_HELD: &str = "the hub never told the node's session";
 const NEVER_MOVED: &str = "the node never moved its link to the direct address";
+const NEVER_MOVED_DIRECT: &str = "the node never moved its link to the hub's direct endpoint";
 const WENT_OFFLINE: &str = "the hub marked the node's session offline while its link moved";
 const NOT_INITIALIZED: &str = "the node's agent did not answer initialize";
 const SOCKET_KEPT: &str = "the page's socket outlived the link that carried it";
@@ -391,6 +393,84 @@ fn a_node_linked_through_the_relay_moves_to_a_direct_address() {
     assert!(!went_offline.load(Ordering::SeqCst), "{WENT_OFFLINE}");
     assert_eq!(kept().url_kind, AddressKind::Direct);
     eventually(NEVER_MOVED, || path() == Some(LinkPath::Direct));
+    stop.cancel();
+    assert_eq!(
+        node.runtime.block_on(linking).unwrap().unwrap(),
+        HubEnd::Stopped
+    );
+}
+
+/// A node linked through the relay to a hub with `[connect] direct` moves
+/// its link to the hub's direct endpoint, at the address the relay saw the
+/// hub's tunnel arrive from, over QUIC. The hub never marks the node's
+/// session offline, the node's agent answers over the new link, and the
+/// node keeps dialing the connect address first, since the candidates live
+/// only in memory.
+#[test]
+fn a_node_linked_through_the_relay_moves_to_the_hubs_direct_endpoint() {
+    let relay = LocalRelay::start();
+    let mut access = relay.access();
+    access.connect.as_mut().unwrap().direct = true;
+    let rig = Rig::around(TestServer::start_with_access(access));
+    let host = relay.online(&rig.hub);
+    resolve(&host, relay.addr());
+    let invitation = connect_invitation(&rig);
+    let session = SessionId::generate();
+    let node = TestNode::local(Agent::holding(session));
+    let stop = CancellationToken::new();
+    let store = LinkStore::open(node.root())
+        .unwrap()
+        .with_first_probe(Duration::ZERO);
+    let pin = node
+        .runtime
+        .block_on(dial::pair(&store, &invitation, HUB_LABEL))
+        .unwrap();
+    let dialer = serving(&node, store, stop.clone());
+    let (id, links) = (node.id(), Arc::clone(rig.hub.server.links().unwrap()));
+    let offline = || {
+        links
+            .statuses()
+            .into_iter()
+            .find(|status| status.session == session && status.node == id)
+            .map(|status| status.offline)
+    };
+    let carried = || {
+        dialer
+            .activity
+            .hubs()
+            .first()
+            .map(|hub| (hub.path, hub.transport))
+    };
+    let (moved, went_offline) = (AtomicBool::new(false), AtomicBool::new(false));
+
+    let linking = thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut held = false;
+            while !moved.load(Ordering::SeqCst) {
+                let now = offline();
+                held |= now == Some(false);
+                went_offline.fetch_or(held && now != Some(false), Ordering::SeqCst);
+                thread::yield_now();
+            }
+        });
+        let _moved = Raised(&moved);
+        let linking = node.runtime.spawn(Arc::clone(&dialer).link(Hub::Paired {
+            id: pin.id.clone(),
+            label: pin.label.clone(),
+        }));
+        eventually(NEVER_MOVED_DIRECT, || {
+            carried() == Some((Some(LinkPath::Direct), Some(LinkTransport::Quic)))
+        });
+        linking
+    });
+
+    assert!(!went_offline.load(Ordering::SeqCst), "{WENT_OFFLINE}");
+    assert_eq!(offline(), Some(false), "{NEVER_HELD}");
+    let mut socket = rig.open_acp(&id);
+    assert!(initializes(&rig, &mut socket), "{NOT_INITIALIZED}");
+    let kept = dialer.store.pin(&pin.id).unwrap().unwrap();
+    assert_eq!(kept.url, connect_link(&host));
+    assert_eq!(kept.url_kind, AddressKind::Connect);
     stop.cancel();
     assert_eq!(
         node.runtime.block_on(linking).unwrap().unwrap(),
