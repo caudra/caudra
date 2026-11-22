@@ -4,6 +4,7 @@ import { SELF_NODE, nodeIdSchema } from "@/lib/node"
 import { projectsApi, type Project, type Worktree } from "@/projects/api"
 import { workbenchClient } from "@/workbench/client"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount, REPO } from "../testing"
+import { FOLDER_NAME, MORE_OPTIONS } from "./clone"
 import { orderedOwners, publishConnections, publishFailure, repositoryConnections } from "./model"
 import { BROWSE, CloneForm, CloningProjects, CloneFromService, PARENT_DIRECTORY } from "./clone"
 import { PUBLISH_TO, PublishRepository } from "./publish"
@@ -76,6 +77,11 @@ test("browse fills the parent directory with the folder chosen, and only the pic
     }
     return Response.json({ items: [], next_cursor: null })
   })
+  const labelled = (text: string) => [...document.querySelectorAll("label")].find(label => label.textContent?.startsWith(text))
+  expect(labelled("Machine")).toBeUndefined()
+  expect(labelled(FOLDER_NAME)).toBeUndefined()
+  await click(button(MORE_OPTIONS))
+  expect(labelled(FOLDER_NAME)).toBeDefined()
   await click(button(BROWSE))
   await click(document.querySelector<HTMLElement>('[data-testid="folder-pick"]')!)
   expect(listed).toEqual(["/code"])

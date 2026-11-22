@@ -1,6 +1,10 @@
 import { useEffect, useId, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
+import { ChevronRightIcon, CircleAlertIcon, FolderDownIcon, LoaderCircleIcon, RotateCwIcon, XIcon } from "lucide-react"
+import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
+import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "#web/components/ui/collapsible"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -18,6 +22,11 @@ export const CLONE_FROM_SERVICE = "Clone from a service"
 export const PARENT_DIRECTORY = "Parent directory"
 export const BROWSE = "Browse…"
 export const CLONE_INTO = "Clone into"
+export const MORE_OPTIONS = "More options"
+export const FOLDER_NAME = "Folder name (optional)"
+export const CLONING = "Cloning…"
+export const CLONE_FAILED = "Failed"
+const CLONE_DETAIL = "Git clones with this machine's credentials."
 const CHOOSE = "Choose"
 
 /** The services the page can clone from, none until one is connected. */
@@ -77,7 +86,7 @@ export function CloneForm({ node: initialNode, parent: initialParent, close }: {
     finally { paging.current = false; if (current === version.current) setBusy(false) }
   }
   return <Dialog open onOpenChange={value => { if (!value) close() }}><DialogContent>
-    <DialogHeader><DialogTitle>{CLONE_FROM_SERVICE}</DialogTitle><DialogDescription>Git uses this machine's credentials. Enter an absolute path to an allowed parent directory, or browse for one.</DialogDescription></DialogHeader>
+    <DialogHeader><DialogTitle>{CLONE_FROM_SERVICE}</DialogTitle><DialogDescription>{CLONE_DETAIL}</DialogDescription></DialogHeader>
     <DialogForm onSubmit={event => {
       event.preventDefault()
       if (!selected || !parent.trim() || !reachable) return
@@ -95,8 +104,18 @@ export function CloneForm({ node: initialNode, parent: initialParent, close }: {
           <Input id={parentId} value={parent} onChange={event => setParent(event.target.value)} placeholder="Absolute path of a directory" required />
           <Button type="button" variant="outline" className="shrink-0 pointer-coarse:min-h-11" disabled={!reachable} onClick={() => setBrowsing(true)}>{BROWSE}</Button>
         </div></div>
-        <label className="grid gap-1 text-sm">Machine<select value={node} onChange={event => { const selected = nodes.find(node => node === event.target.value); if (selected) setNode(selected) }} className="h-9 rounded-md border bg-background px-2 pointer-coarse:min-h-11">{nodes.map((node, index) => <option key={node} value={node}>{nodeNames[index]}</option>)}</select></label>
-        <label className="grid gap-1 text-sm">Folder name (optional)<Input value={name} onChange={event => setName(event.target.value)} placeholder={selected?.path.split("/").at(-1)} /></label>
+        {nodes.length > 1 && <label className="grid gap-1 text-sm">Machine<select value={node} onChange={event => { const selected = nodes.find(node => node === event.target.value); if (selected) setNode(selected) }} className="h-9 rounded-md border bg-background px-2 pointer-coarse:min-h-11">{nodes.map((node, index) => <option key={node} value={node}>{nodeNames[index]}</option>)}</select></label>}
+        <Collapsible className="flex flex-col gap-2">
+          <CollapsibleTrigger asChild>
+            <Button type="button" variant="ghost" size="sm" className="group self-start px-1 text-muted-foreground pointer-coarse:min-h-11">
+              <ChevronRightIcon className="transition-transform duration-200 group-data-[state=open]:rotate-90 motion-reduce:transition-none" />
+              {MORE_OPTIONS}
+            </Button>
+          </CollapsibleTrigger>
+          <CollapsibleContent>
+            <label className="grid gap-1 text-sm">{FOLDER_NAME}<Input value={name} onChange={event => setName(event.target.value)} placeholder={selected?.path.split("/").at(-1)} /></label>
+          </CollapsibleContent>
+        </Collapsible>
         {error !== null && <IntegrationFailure error={error} />}
       </DialogBody>
       <DialogFooter><Button className="pointer-coarse:min-h-11" disabled={!selected || !parent.trim() || !reachable}>Clone</Button></DialogFooter>
@@ -110,13 +129,18 @@ export function CloningProjects({ node }: { node: NodeId }) {
   const clone = useApp(state => state.cloneProject)
   const cancel = useApp(state => state.cancelClone)
   const dismiss = useApp(state => state.dismissClone)
-  return jobs.map(job => <div key={job.request.id} className="space-y-1 px-2 py-1 text-xs" data-testid="cloning-project">
-    <p>{job.request.name ?? job.request.https_url.split("/").at(-1)?.replace(/\.git$/, "")}</p>
-    {job.running && <p role="status">Cloning…</p>}
-    {job.error && <p role="alert" className="break-words text-destructive">{job.error}</p>}
-    {job.running ? <Button variant="ghost" size="sm" className="pointer-coarse:min-h-11" onClick={() => { void cancel(job.request.id) }}>Cancel</Button> : <>
-      <Button variant="outline" size="sm" className="pointer-coarse:min-h-11" onClick={() => { void clone(job.request, job.node, job.instance) }}>Retry</Button>
-      <Button variant="ghost" size="sm" className="pointer-coarse:min-h-11" onClick={() => dismiss(job.request.id)}>Dismiss</Button>
-    </>}
-  </div>)
+  if (!jobs.length) return null
+  return <ul className="flex flex-col gap-1.5 px-2 py-1 text-xs">{jobs.map(job => {
+    const name = job.request.name ?? job.request.https_url.split("/").at(-1)?.replace(/\.git$/, "") ?? job.request.https_url
+    const retry = () => { void clone(job.request, job.node, job.instance) }
+    return <ListCard key={job.request.id} className="gap-2 p-2" icon={FolderDownIcon} title={name} data-testid="cloning-project"
+      pills={job.running ? <StatusPill size="sm" tone="busy" icon={LoaderCircleIcon} spin label={CLONING} role="status" /> : job.error && <StatusPill size="sm" tone="error" icon={CircleAlertIcon} label={CLONE_FAILED} />}
+      aside={job.running
+        ? <Button variant="ghost" size="sm" className="pointer-coarse:min-h-11" onClick={() => { void cancel(job.request.id) }}>Cancel</Button>
+        : job.error && <Button variant="outline" size="sm" className="pointer-coarse:min-h-11" onClick={retry}><RotateCwIcon />Retry</Button>}
+      menu={!job.running && <RowMenu label={`Actions for ${name}`} actions={[{ label: "Retry", icon: RotateCwIcon, onSelect: retry }, { label: "Dismiss", icon: XIcon, onSelect: () => dismiss(job.request.id) }]} />}
+    >
+      {job.error && <p role="alert" className="break-words text-destructive">{job.error}</p>}
+    </ListCard>
+  })}</ul>
 }
