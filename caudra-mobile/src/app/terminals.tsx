@@ -1,5 +1,5 @@
 import { useCallback, useContext, useState, type ReactNode } from "react"
-import { Alert, Pressable, RefreshControl, ScrollView, Text, View } from "react-native"
+import { Pressable, RefreshControl, ScrollView, Text, View } from "react-native"
 import { router, Stack, useFocusEffect } from "expo-router"
 import { useShallow } from "zustand/react/shallow"
 
@@ -13,6 +13,7 @@ import { useCurrentCheck } from "~/navigation/use-current-check"
 import { ServerScreen } from "~/servers/server-screen"
 import { THIS_MACHINE } from "~/sessions/new-session"
 import { shellDirectories } from "~/terminal/pick"
+import { confirmAction } from "~/ui/confirm-action"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
 
@@ -20,7 +21,6 @@ const TITLE = "Terminals"
 const NEW = "New shell"
 const END = "End"
 const OPEN = "Open"
-const CANCEL = "Cancel"
 const MACHINE = "Machine"
 const CHOOSE_DIRECTORY = "Choose a directory"
 const LOADING_DIRECTORIES = "Loading directories…"
@@ -36,10 +36,7 @@ function TerminalRow({ terminal, disabled, end }: { terminal: TerminalInfo; disa
   function askEnd() {
     if (terminal.exited) end()
     else
-      Alert.alert(`End ${label}?`, `This stops the running terminal in ${terminal.cwd}.`, [
-        { text: CANCEL, style: "cancel" },
-        { text: END, style: "destructive", onPress: end },
-      ])
+      confirmAction(`End ${label}?`, `This stops the running terminal in ${terminal.cwd}.`, END, end)
   }
   return (
     <View className="gap-1 rounded-lg border border-border p-3">

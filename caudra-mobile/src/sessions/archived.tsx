@@ -9,6 +9,7 @@ import { deleteEffect, deleteTitle } from "@/sessions/delete"
 import { useApp } from "@/store"
 import { chatHref } from "~/navigation/routes"
 import { placeLine } from "~/sessions/session-row"
+import { confirmAction } from "~/ui/confirm-action"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
 
@@ -17,7 +18,6 @@ export const RETRY_ARCHIVED = "Retry archived sessions"
 export const UNARCHIVE = "Unarchive"
 export const SESSION_RESTORED = "Session restored"
 export const DELETE = "Delete"
-const CANCEL = "Cancel"
 const ERROR_TITLE = "Error"
 
 function failed(error: unknown) {
@@ -42,10 +42,7 @@ function ArchivedRow({ session }: { session: ListedSession }) {
   const deleteSessions = useApp((state) => state.deleteSessions)
 
   function confirmDelete() {
-    Alert.alert(deleteTitle(1, title), deleteEffect(1), [
-      { text: CANCEL, style: "cancel" },
-      { text: DELETE, style: "destructive", onPress: () => void deleteSessions([session]).catch(failed) },
-    ])
+    confirmAction(deleteTitle(1, title), deleteEffect(1), DELETE, () => void deleteSessions([session]).catch(failed))
   }
 
   return (

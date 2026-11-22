@@ -1,17 +1,17 @@
 import { useEffect, useState } from "react"
-import { Alert, Pressable, RefreshControl, ScrollView, Text, View } from "react-native"
+import { Pressable, RefreshControl, ScrollView, Text, View } from "react-native"
 
 import type { Device } from "@/devices/api"
 import { formatTime, lastUsed, NOT_SAVED, pushText, UNSAVED_SIGN_OUTS } from "@/devices/text"
 import { useApp } from "@/store"
 import { SIGN_OUT } from "~/servers/sign-out"
+import { confirmAction } from "~/ui/confirm-action"
 
 export const DEVICES_DETAIL = "The devices signed in to this server. Pair a new one from the web page. Sign this phone out under Settings."
 export const THIS_DEVICE = "This device"
 export const RETRY = "Retry"
 export const LOADING_DEVICES = "Loading devices…"
 export const SIGN_OUT_DEVICE_DETAIL = "It needs a new sign-in link to reach this server again."
-const CANCEL = "Cancel"
 const SIGNED_IN = "Signed in"
 const LAST_USED = "Last used"
 const EXPIRES = "Expires"
@@ -21,10 +21,7 @@ export function signOutTitle(label: string): string {
 }
 
 function confirmDeviceSignOut(label: string, signOut: () => void) {
-  Alert.alert(signOutTitle(label), SIGN_OUT_DEVICE_DETAIL, [
-    { text: CANCEL, style: "cancel" },
-    { text: SIGN_OUT, style: "destructive", onPress: signOut },
-  ])
+  confirmAction(signOutTitle(label), SIGN_OUT_DEVICE_DETAIL, SIGN_OUT, signOut)
 }
 
 function DeviceRow({ device }: { device: Device }) {
