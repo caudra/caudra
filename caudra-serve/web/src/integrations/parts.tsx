@@ -1,23 +1,34 @@
 import { useContext, useEffect, type ReactNode } from "react"
+import { RotateCwIcon } from "lucide-react"
 import { linkable } from "@/chat/markdown-blocks"
 import { MarkdownPreviewBody } from "#web/media/markdown-preview"
 import { ShellContext } from "#web/components/shell"
+import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { useApp } from "@/store"
 import { SignedOut } from "@/store/shell"
 import { IntegrationError, type Person } from "@/integrations/schema"
 
-export function IntegrationFailure({ error }: { error: unknown }) {
+export const RETRY = "Retry"
+
+export function RetryButton({ onRetry, disabled }: { onRetry: () => void; disabled?: boolean }) {
+  return <Button variant="outline" size="xs" className="pointer-coarse:min-h-11" disabled={disabled} onClick={onRetry}><RotateCwIcon />{RETRY}</Button>
+}
+
+/** A failed integration call as a danger notice, with a retry when `onRetry` can try again. */
+export function IntegrationFailure({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
   const shell = useContext(ShellContext)
   const refresh = useApp((state) => state.refresh)
   const signedOut = error instanceof SignedOut
   useEffect(() => { if (signedOut) void refresh() }, [error, signedOut, refresh])
   if (signedOut) return null
-  return <div role="alert" className="text-sm text-destructive">
-    {error instanceof Error ? error.message : String(error)}
-    {error instanceof IntegrationError && error.reason === "rate_limited" && error.retry_at && <> Retry after <time dateTime={error.retry_at}>{new Date(error.retry_at).toLocaleString()}</time>.</>}
-    {error instanceof IntegrationError && error.reason === "not_connected" && shell && <Button variant="link" onClick={shell.openIntegrations}>Open Integrations</Button>}
-  </div>
+  return <Notice tone="danger" role="alert" action={onRetry && <RetryButton onRetry={onRetry} />}>
+    <p>
+      {error instanceof Error ? error.message : String(error)}
+      {error instanceof IntegrationError && error.reason === "rate_limited" && error.retry_at && <> Retry after <time dateTime={error.retry_at}>{new Date(error.retry_at).toLocaleString()}</time>.</>}
+      {error instanceof IntegrationError && error.reason === "not_connected" && shell && <Button variant="link" size="xs" className="h-auto p-0 pl-1 pointer-coarse:min-h-11" onClick={shell.openIntegrations}>Open Integrations</Button>}
+    </p>
+  </Notice>
 }
 
 export function ExternalLink({ url, children }: { url: string | null; children: ReactNode }) {

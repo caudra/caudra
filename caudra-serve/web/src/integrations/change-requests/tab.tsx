@@ -14,7 +14,7 @@ import { Conversation } from "./conversation"
 import { Files } from "./files"
 import { MergeControls } from "./merge"
 import { CommentBox, ReviewForm } from "./review"
-import { RequestBadges } from "./summary"
+import { RequestPills } from "./summary"
 import { useWrite } from "./use-write"
 import { ExtrasProvider, RequestTitle } from "./editing"
 import { LabelsRow, ReviewersRow } from "./triage"
@@ -65,7 +65,7 @@ export default function ChangeRequestTab({ id, tab, shown = true }: { id: string
     {data && <ExtrasProvider request={tab} detail={data} capabilities={capabilities} login={connection?.account?.login} refresh={() => { refresh(); threads.refresh() }}>
       <header className="space-y-3">
         <RequestTitle title={data.title} number={data.number} sigil={sigil} />
-        <div className="flex flex-wrap gap-2"><RequestBadges request={data} /></div>
+        <div className="flex flex-wrap gap-2"><RequestPills request={data} /></div>
         <div className="flex flex-wrap items-center gap-3"><PersonLabel person={data.author} /><span className="font-mono">{data.base_ref} ← {data.head_ref}</span><ExternalLink url={data.url}>Open on the web</ExternalLink></div>
         {capabilities && <BranchUpdate request={tab} detail={data} capabilities={capabilities} write={write} />}
         {capabilities && checks.data && <WorkflowApproval request={tab} detail={data} capabilities={capabilities} write={write} checks={checks.data.items} />}
