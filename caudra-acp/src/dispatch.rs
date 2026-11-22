@@ -69,8 +69,8 @@ use crate::session::{SessionState, in_force_meta};
 use crate::tabs::{TAB_SESSION, withdraw_client};
 use crate::translate::META_NAMESPACE;
 use crate::{
-    agent_open, btw, changes, compose, controls, implement, locked, mcp_resources, observe, rename,
-    rewind, task_queue, tasks,
+    agent_open, btw, changes, compose, controls, estimate, implement, locked, mcp_resources,
+    observe, rename, rewind, task_queue, tasks,
 };
 
 pub(crate) const INITIALIZE: &str = "initialize";
@@ -354,7 +354,8 @@ impl Server {
             | changes::SESSION_CHANGES_DIFF
             | changes::DIFF
             | mcp_resources::MCP_RESOURCES
-            | mcp_resources::MCP_RESOURCE_READ => true,
+            | mcp_resources::MCP_RESOURCE_READ
+            | estimate::TOKENS_ESTIMATE => true,
             SESSION_LOAD | SESSION_RESUME => session_scope(raw).is_ok_and(|session| {
                 matches!(self.sessions.get(&session), Some(SessionSlot::Active(_)))
             }),
@@ -465,6 +466,7 @@ impl Server {
             changes::DIFF => self.edit_diff(caller, &raw),
             mcp_resources::MCP_RESOURCES => self.list_mcp_resources(caller, &raw),
             mcp_resources::MCP_RESOURCE_READ => self.read_mcp_resource(caller, &raw),
+            estimate::TOKENS_ESTIMATE => self.estimate_tokens(caller, &raw),
             AUTHENTICATE => self.authenticate(caller, &raw),
             MODELS_LIST => self.list_models(caller),
             MODELS_FAVORITE => self.mark_favorite(caller, &raw),

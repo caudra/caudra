@@ -18,6 +18,7 @@ mod dispatch;
 mod e2e;
 pub mod elicitation;
 mod errors;
+mod estimate;
 mod fork;
 mod goal_state;
 mod implement;

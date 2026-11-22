@@ -2244,11 +2244,11 @@ pub(crate) fn mentions_in(message: &str, cwd: &Path, remote: bool) -> Vec<Mentio
 
 /// What a prompt's blocks give the agent.
 #[derive(Debug, Default)]
-struct PromptContent {
-    text: String,
+pub(crate) struct PromptContent {
+    pub(crate) text: String,
     paste_ranges: Vec<Range<usize>>,
-    images: Vec<ImageSource>,
-    documents: Vec<DocumentSource>,
+    pub(crate) images: Vec<ImageSource>,
+    pub(crate) documents: Vec<DocumentSource>,
     /// The files its resource links name in the session's directory.
     linked: Vec<Mention>,
 }
@@ -2256,7 +2256,7 @@ struct PromptContent {
 /// A prompt's text, images and PDFs, and the files its resource links name
 /// in `root`, which the agent reads as it reads an `@` mention, the link
 /// written into the text as one.
-fn extract_prompt_content(
+pub(crate) fn extract_prompt_content(
     blocks: &[ContentBlock],
     root: Option<&Path>,
 ) -> Result<PromptContent, AcpError> {
