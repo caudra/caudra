@@ -1,9 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { Compartment, EditorState } from "@codemirror/state"
 import { EditorView, drawSelection, highlightActiveLine, lineNumbers } from "@codemirror/view"
-import { defaultHighlightStyle, syntaxHighlighting } from "@codemirror/language"
 import { openSearchPanel } from "@codemirror/search"
-import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark"
 import { getNonce } from "get-nonce"
 
 import { watchEditorSelection } from "#web/chat/cite-source"
@@ -16,10 +14,10 @@ import { editing, reading } from "./editing"
 import { editorTheme } from "./editor-theme"
 import { find } from "./find"
 import { folding } from "./fold"
+import { followTheme, highlighting } from "./highlighting"
 import { editorLanguage } from "./language"
 import { PLAIN_TEXT } from "./language-names"
 import { minimap } from "./minimap"
-import { minimapHighlight } from "./minimap-frame"
 import { useMinimap } from "./minimap-setting"
 import { occurrences } from "./occurrences"
 import { stickyScroll } from "./sticky-scroll"
@@ -34,18 +32,6 @@ const compareSlot = new Compartment()
  * `language` names the syntax to show over the one `path` suggests, and `onLanguage` hears the name of the one shown.
  * `autoFocus` takes the keyboard on mount. */
 type Props = { path: string; language?: string; onLanguage?: (name: string) => void; autoFocus?: boolean; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void; changes?: FileChanges; intel?: IntelBinding }
-
-export function highlighting() {
-  const style = document.documentElement.classList.contains("dark") ? oneDarkHighlightStyle : defaultHighlightStyle
-  return [syntaxHighlighting(style), minimapHighlight.of(style)]
-}
-
-/** Recolours `view` through `slot` whenever the page turns light or dark. */
-export function followTheme(view: EditorView, slot: Compartment): () => void {
-  const observer = new MutationObserver(() => view.dispatch({ effects: slot.reconfigure(highlighting()) }))
-  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
-  return () => observer.disconnect()
-}
 
 export default function CodeEditor(props: Props) {
   const host = useRef<HTMLDivElement>(null)

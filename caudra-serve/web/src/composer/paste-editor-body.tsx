@@ -1,38 +1,51 @@
 import { useEffect, useRef, type RefObject } from "react"
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands"
-import { EditorState } from "@codemirror/state"
+import { Compartment, EditorState } from "@codemirror/state"
 import { EditorView, drawSelection, highlightActiveLine, keymap, lineNumbers } from "@codemirror/view"
 import { getNonce } from "get-nonce"
 
 import { editorTheme } from "#web/workbench/editor-theme"
 import { find } from "#web/workbench/find"
+import { followTheme, highlighting } from "#web/workbench/highlighting"
+import { language } from "#web/workbench/language"
 
 export const PASTE_EDITOR_LABEL = "Pasted text"
 
-/** Plain text with line numbers, find, and its own undo, starting from
- * `value` and focused on mount. `view` holds the editor while it shows. */
+/** Text with line numbers, find, and its own undo, starting from `value`.
+ * `path` names the file whose language colours it, if any. Without
+ * `onChange` the text is read-only and the editor leaves focus where it is;
+ * with it, the editor takes focus on mount. `view` holds the editor while it shows. */
 export function PasteEditorBody({
   value,
   onChange,
-  view
+  view,
+  label = PASTE_EDITOR_LABEL,
+  path
 }: {
   value: string
-  onChange: (value: string) => void
-  view: RefObject<EditorView | null>
+  onChange?: (value: string) => void
+  view?: RefObject<EditorView | null>
+  label?: string
+  path?: string
 }) {
   const host = useRef<HTMLDivElement>(null)
   const changed = useRef(onChange)
   changed.current = onChange
-  const initial = useRef(value)
+  const initial = useRef({ value, editable: onChange !== undefined, label, path })
 
   useEffect(() => {
     if (!host.current) return
+    const { value, editable, label, path } = initial.current
+    const highlight = new Compartment()
+    const syntax = new Compartment()
     const editor = new EditorView({
       parent: host.current,
       state: EditorState.create({
-        doc: initial.current,
+        doc: value,
         extensions: [
           EditorView.cspNonce.of(getNonce() ?? ""),
+          EditorState.readOnly.of(!editable),
+          EditorView.editable.of(editable),
           lineNumbers(),
           history(),
           drawSelection(),
@@ -41,17 +54,27 @@ export function PasteEditorBody({
           find,
           keymap.of([...defaultKeymap, ...historyKeymap]),
           editorTheme,
-          EditorView.contentAttributes.of({ "aria-label": PASTE_EDITOR_LABEL, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
+          highlight.of(highlighting()),
+          syntax.of([]),
+          EditorView.contentAttributes.of({ "aria-label": label, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
           EditorView.updateListener.of((update) => {
-            if (update.docChanged) changed.current(update.state.sliceDoc())
+            if (update.docChanged) changed.current?.(update.state.sliceDoc())
           })
         ]
       })
     })
-    view.current = editor
-    editor.focus()
+    let live = true
+    if (path)
+      void language(path).then((support) => {
+        if (live && support) editor.dispatch({ effects: syntax.reconfigure(support) })
+      })
+    const unfollow = followTheme(editor, highlight)
+    if (view) view.current = editor
+    if (editable) editor.focus()
     return () => {
-      view.current = null
+      live = false
+      unfollow()
+      if (view) view.current = null
       editor.destroy()
     }
   }, [view])

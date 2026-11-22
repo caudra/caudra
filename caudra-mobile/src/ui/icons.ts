@@ -53,6 +53,7 @@ import InboxIcon from "lucide-react-native/icons/inbox"
 import KanbanIcon from "lucide-react-native/icons/kanban"
 import KeyRoundIcon from "lucide-react-native/icons/key-round"
 import LayersIcon from "lucide-react-native/icons/layers"
+import LinkIcon from "lucide-react-native/icons/link"
 import ListChecksIcon from "lucide-react-native/icons/list-checks"
 import ListOrderedIcon from "lucide-react-native/icons/list-ordered"
 import ListTodoIcon from "lucide-react-native/icons/list-todo"
@@ -95,6 +96,7 @@ import SquareTerminalIcon from "lucide-react-native/icons/square-terminal"
 import SquareXIcon from "lucide-react-native/icons/square-x"
 import StethoscopeIcon from "lucide-react-native/icons/stethoscope"
 import TargetIcon from "lucide-react-native/icons/target"
+import TextQuoteIcon from "lucide-react-native/icons/text-quote"
 import TextSearchIcon from "lucide-react-native/icons/text-search"
 import TrashIcon from "lucide-react-native/icons/trash"
 import Undo2Icon from "lucide-react-native/icons/undo-2"
@@ -123,6 +125,9 @@ export const icons = {
   stop: SquareIcon,
   attach: PaperclipIcon,
   file: FileTextIcon,
+  quote: TextQuoteIcon,
+  link: LinkIcon,
+  browser: GlobeIcon,
   camera: CameraIcon,
   photos: ImageIcon,
   queue: ListOrderedIcon,

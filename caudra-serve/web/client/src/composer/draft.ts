@@ -32,6 +32,7 @@ export const MAX_CONTEXT_TOTAL_BYTES = 64 * 1024
 export const CONTEXT_TOO_LARGE = "Each quote must be 16 KiB or smaller. Select less text."
 export const CONTEXTS_TOO_LARGE = "Keep quotes under 64 KiB in total. Remove one first."
 const CONTEXT_SCHEME = "context:"
+const FILE_SCHEME = "file:"
 const MAX_WIRE_OFFSET = 2 ** 32 - 1
 const wireOffset = z.number().int().nonnegative().max(MAX_WIRE_OFFSET)
 const wireRangeSchema = z.object({ start: wireOffset, end: wireOffset })
@@ -183,6 +184,45 @@ export function promptBlocks(draft: Draft): ContentBlock[] {
       }
     })
   ]
+}
+
+/** The text `attachment` sends that its owner can edit: a quote, a pasted
+ * text, or an embedded text resource; null for images, links and binary files. */
+export function attachmentText(attachment: Attachment): string | null {
+  switch (attachment.kind) {
+    case "context":
+    case "text":
+      return attachment.text
+    case "resource":
+      return attachment.block.type === "resource" && "text" in attachment.block.resource ? attachment.block.resource.text : null
+    case "image":
+      return null
+  }
+}
+
+/** `attachment` sending `text` in place of what `attachmentText` reads, its size to match. */
+export function withText(attachment: Attachment, text: string): Attachment {
+  const size = byteLength(text)
+  if (attachment.kind === "context" || attachment.kind === "text") return { ...attachment, text, size }
+  if (attachment.kind !== "resource" || attachment.block.type !== "resource" || !("text" in attachment.block.resource)) return attachment
+  return { ...attachment, size, block: { ...attachment.block, resource: { ...attachment.block.resource, text } } }
+}
+
+/** The line the agent reads above `attachment`'s text, as caudra-acp's
+ * `extract_prompt_content` writes it; null when its text goes in as is. */
+export function sentHeading(attachment: Attachment): string | null {
+  const [block] = promptBlocks({ text: "", attachments: [attachment] })
+  return block?.type === "resource" && "text" in block.resource ? `--- ${block.resource.uri} ---` : null
+}
+
+/** The path a `file:` URI names, or null for any other URI. */
+export function fileUriPath(uri: string): string | null {
+  if (!uri.startsWith(FILE_SCHEME)) return null
+  try {
+    return decodeURIComponent(new URL(uri).pathname)
+  } catch {
+    return null
+  }
 }
 
 function attachmentUri(id: string, name: string) {
