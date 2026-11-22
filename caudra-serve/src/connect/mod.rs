@@ -60,6 +60,7 @@ use tokio_util::sync::CancellationToken;
 use url::{ParseError as UrlError, Url};
 
 use crate::link::LinkHub;
+use crate::route::RoutePath;
 use certificate::{CertificateManager, Certificates, Next};
 pub(crate) use direct::DirectCandidate;
 use limits::SignInLimits;
@@ -397,6 +398,36 @@ pub(crate) struct ConnectStatus {
     /// online over QUIC.
     #[serde(default)]
     pub direct_candidates: Vec<DirectCandidate>,
+    /// How the linked nodes and signed-in devices reach the server now, only
+    /// in the answer to `GET /api/connect` while direct is on and the tunnel
+    /// online.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<PeerPaths>,
+}
+
+/// How many peers reach the server past the relay and through it, each
+/// counted once by its best route.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PeerPaths {
+    pub direct: usize,
+    pub relayed: usize,
+}
+
+impl PeerPaths {
+    /// Counts the best `paths` of each peer, skipping those that cross
+    /// neither the relay nor the internet past it.
+    pub(crate) fn counted(paths: impl IntoIterator<Item = RoutePath>) -> Self {
+        paths
+            .into_iter()
+            .fold(Self::default(), |mut counted, path| {
+                match path {
+                    RoutePath::Direct => counted.direct += 1,
+                    RoutePath::Relay => counted.relayed += 1,
+                    RoutePath::Local | RoutePath::Lan | RoutePath::Tailscale => {}
+                }
+                counted
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -905,6 +936,7 @@ impl Connect {
             http3: None,
             direct: config.as_ref().is_some_and(|config| config.direct),
             direct_candidates: Vec::new(),
+            peers: None,
         };
         if let Some(config) = &config {
             if let Err(error) = certificate::record_keys(&store, now()) {

@@ -45,7 +45,7 @@ use super::relay_tests::{
     TERMINAL_SOCKET, TICKET_FIELD, VIEWER_PROTOCOL, VIEWER_SOCKET, WORKBENCH_PROTOCOL,
     WORKBENCH_SOCKET, WRONG_TICKET, https_url, polled,
 };
-use super::{ConnectState, ConnectStatus};
+use super::{ConnectState, ConnectStatus, PeerPaths};
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
 use crate::addresses::{ADDRESSES_PATH, Addresses};
 use crate::auth::{TOO_MANY_SIGN_INS, UNKNOWN_HOST};
@@ -76,6 +76,7 @@ const NOT_SEAMLESS: &str = "connect left Online while its tunnel moved to QUIC";
 const NEVER_SAVED: &str = "connect was never saved as off";
 const NEVER_STOPPED: &str = "connect never stopped";
 const NEVER_DIRECT: &str = "connect never named the address the relay saw";
+const NEVER_COUNTED: &str = "connect never counted one device direct and one through the relay";
 /// A label of the device's zone that is not the server's.
 const OTHER_LABEL: &str = "someone-else";
 const LOCALHOST: &str = "localhost";
@@ -473,6 +474,36 @@ fn addresses_name_the_direct_candidates_and_their_host() {
     let listed: Addresses = serde_json::from_str(&reply.body).unwrap();
     assert_eq!(listed.direct, status.direct_candidates);
     assert_eq!(listed.direct_host, status.host);
+}
+
+#[test]
+fn status_counts_the_devices_held_open_directly_and_through_the_relay() {
+    let relay = LocalRelay::start();
+    let (hub, status, public) = direct_hub(&relay);
+    let host = status.host.unwrap();
+    let tokens = [hub.device_token(), hub.device_token()];
+
+    let _held = relay.block_on(async {
+        let mut direct = H3Client::connect_at(relay.relay(), public, &host).await;
+        let mut relayed = H3Client::connect(relay.relay(), &host).await;
+        let mut streams = Vec::new();
+        for (client, token) in [(&mut direct, &tokens[0]), (&mut relayed, &tokens[1])] {
+            let (response, mut events) = client.open(&host, EVENTS_PATH, Some(token)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(events.recv_data().await.unwrap().is_some());
+            streams.push(events);
+        }
+        (direct, relayed, streams)
+    });
+    let counted = relay.until(&hub, NEVER_COUNTED, |status| {
+        status.peers
+            == Some(PeerPaths {
+                direct: 1,
+                relayed: 1,
+            })
+    });
+
+    assert!(counted.direct);
 }
 
 #[test]

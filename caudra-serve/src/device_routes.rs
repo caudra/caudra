@@ -9,7 +9,7 @@ use tokio::sync::watch;
 
 use crate::auth::Principal;
 use crate::devices::DeviceId;
-use crate::route::Route;
+use crate::route::{Route, RoutePath};
 
 pub(crate) struct DeviceRoutes {
     shared: Arc<Shared>,
@@ -104,6 +104,16 @@ impl DeviceRoutes {
         })
     }
 
+    /// The best route each device holds open now.
+    pub(crate) fn best_paths(&self) -> Vec<RoutePath> {
+        self.shared
+            .held()
+            .open
+            .values()
+            .filter_map(|routes| routes.iter().map(|route| route.path).min())
+            .collect()
+    }
+
     /// The routes `device` holds open, one for each way, best first and each
     /// the longest held of its way, and the route of its latest request.
     pub(crate) fn of(&self, device: &DeviceId) -> (Vec<Route>, Option<Route>) {
@@ -123,7 +133,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::route::{RoutePath, RouteTransport, classify};
+    use crate::route::{RouteTransport, classify};
     use crate::{ConnectPath, Ingress, Peer, Tailnet};
 
     const EARLIER: u64 = 1_700_000_000_000;
@@ -133,6 +143,7 @@ mod tests {
     const LOOPBACK: &str = "127.0.0.1:50000";
     const RELAY: &str = "203.0.113.9:443";
     const DEVICE_ID: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+    const OTHER_DEVICE_ID: &str = "BBBBBBBBBBBBBBBBBBBBBA";
     const CLOCK_STILL: &str = "a new way to the hub did not move the devices clock";
 
     struct Fixture {
@@ -260,6 +271,24 @@ mod tests {
             fixture.routes.of(fixture.id()),
             (Vec::new(), Some(relay(Version::HTTP_3)))
         );
+    }
+
+    #[test]
+    fn best_paths_name_each_device_once_by_its_best_open_route() {
+        let fixture = Fixture::new();
+        let other = Principal::Device(DeviceId::try_from(OTHER_DEVICE_ID.to_owned()).unwrap());
+        let _held = [
+            (&fixture.device, relay(Version::HTTP_3)),
+            (&fixture.device, lan(EARLIER)),
+            (&other, relay(Version::HTTP_2)),
+        ]
+        .map(|(device, route)| fixture.routes.open(device, route));
+        fixture.routes.seen(&other, lan(LATER));
+
+        let mut paths = fixture.routes.best_paths();
+        paths.sort();
+
+        assert_eq!(paths, [RoutePath::Lan, RoutePath::Relay]);
     }
 
     #[test_case(Principal::Cli ; "command_line")]

@@ -9,7 +9,7 @@ const REFUSED = "The relay refused this request"
 const EXPIRED = "the issuer refused the order"
 const SUSPENSION = { reason: "phishing", reason_label: "phishing", contact: "abuse@caudra.ai", message: REFUSED, time: NOW }
 const FOREIGN = { serial: "03a1b2c3", issuer: "C=US, O=Let's Encrypt, CN=R11", not_before: NOW, not_after: NOW + 60_000, link: "https://crt.sh/?id=42" }
-const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, host: null, relay: null, location: null, location_auto: true, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null, tunnel_transport: null, http3: null, transparency: { checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 } }
+const OFF: ConnectStatus = { state: "off", hosted: true, device_id: null, device_location: null, move_required: false, host: null, relay: null, location: null, location_auto: true, certificate_valid_until: null, tunnel_error: null, certificate_error: null, suspended: null, client_networks_capped_until: null, label_pending: false, rotation_pending: null, rotation_refused: null, tunnel_transport: null, http3: null, direct: false, direct_candidates: [], peers: null, transparency: { checked_at: null, error: null, overflow: null, foreign: [], omitted: 0 } }
 const VALID = NOW + 60_000
 const ONLINE: ConnectStatus = { ...OFF, state: "online", host: HOST, certificate_valid_until: VALID }
 
