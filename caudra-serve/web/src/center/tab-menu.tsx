@@ -22,30 +22,7 @@ import {
   type TabId,
 } from "@/center/model"
 import { worktreeFileMention } from "@/composer/draft"
-import {
-  ContextMenuCheckboxItem,
-  ContextMenuItem,
-  ContextMenuLabel,
-  ContextMenuRadioGroup,
-  ContextMenuRadioItem,
-  ContextMenuSeparator,
-  ContextMenuShortcut,
-  ContextMenuSub,
-  ContextMenuSubContent,
-  ContextMenuSubTrigger,
-} from "#web/components/ui/context-menu"
-import {
-  DropdownMenuCheckboxItem,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuSeparator,
-  DropdownMenuShortcut,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
-} from "#web/components/ui/dropdown-menu"
+import { menuParts, type MenuKind } from "#web/components/ui/menu-parts"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { copy } from "#web/lib/clipboard"
 import { EDITOR_KEYS, shellContext, TAB_KEYS, type Keybinding } from "#web/lib/keybindings"
@@ -111,8 +88,6 @@ const SPLITS: { edge: Edge; label: string }[] = [
 ]
 const AT_END = Infinity
 const NO_MINIMAP = "(max-width: 639px)"
-
-export type MenuKind = "context" | "dropdown"
 
 interface TabCopy {
   label: string
@@ -265,11 +240,7 @@ export function useTabBindings(): Keybinding[] {
 export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId; kind: MenuKind }) {
   const phone = usePhoneLayout()
   const flat = useContext(CenterContext)?.flat ?? phone
-  const context = kind === "context"
-  const Item = context ? ContextMenuItem : DropdownMenuItem
-  const Separator = context ? ContextMenuSeparator : DropdownMenuSeparator
-  const Hint = context ? ContextMenuShortcut : DropdownMenuShortcut
-  const Note = context ? ContextMenuLabel : DropdownMenuLabel
+  const { Item, Separator, Shortcut: Hint, Label: Note } = menuParts(kind)
   const store = useContext(StoreContext)!
   const tab = useApp((state) => state.center.tabs[id])
   const lone = useApp((state) => state.center.groups[group]?.tabs.length === 1)
@@ -350,7 +321,7 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
 
 /** A file's, a diff's or a merge's place in Files and in Git, and the chat's link to it. */
 function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "diff" | "merge" }>; kind: MenuKind }) {
-  const Item = kind === "context" ? ContextMenuItem : DropdownMenuItem
+  const { Item } = menuParts(kind)
   const { sessionId, setPanel } = usePanel()
   const cwd = useApp((state) => (sessionId ? state.sessions[sessionId]?.cwd : undefined))
   const reveal = useApp((state) => state.revealInFiles)
@@ -387,8 +358,7 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
 
 /** The editor settings a file's toolbar once held, which every editor shares. */
 function EditorItems({ kind }: { kind: MenuKind }) {
-  const Item = kind === "context" ? ContextMenuCheckboxItem : DropdownMenuCheckboxItem
-  const Hint = kind === "context" ? ContextMenuShortcut : DropdownMenuShortcut
+  const { CheckboxItem: Item, Shortcut: Hint } = menuParts(kind)
   const [wrap, setWrap] = useWordWrap()
   const [minimap, setMinimap] = useMinimap()
   const [intel, setIntel] = useIntelPreferences()
@@ -408,7 +378,7 @@ function EditorItems({ kind }: { kind: MenuKind }) {
 
 /** A chat tab's own items: renaming its session, and the session in Caudra's terminal UI. */
 function ChatItems({ sessionId, kind }: { sessionId: string; kind: MenuKind }) {
-  const Item = kind === "context" ? ContextMenuItem : DropdownMenuItem
+  const { Item } = menuParts(kind)
   const loaded = useApp((state) => state.sessions[sessionId] !== undefined)
   const refusal = useApp((state) => {
     const session = state.sessions[sessionId]
@@ -439,13 +409,7 @@ function mayAskToNotify(): boolean {
  * shows the latest screen rather than every byte. The terminal's own
  * right-click menu lists them too. */
 export function TerminalItems({ id, node, kind }: { id: number; node: NodeId; kind: MenuKind }) {
-  const context = kind === "context"
-  const Item = context ? ContextMenuItem : DropdownMenuItem
-  const Sub = context ? ContextMenuSub : DropdownMenuSub
-  const SubTrigger = context ? ContextMenuSubTrigger : DropdownMenuSubTrigger
-  const SubContent = context ? ContextMenuSubContent : DropdownMenuSubContent
-  const RadioGroup = context ? ContextMenuRadioGroup : DropdownMenuRadioGroup
-  const RadioItem = context ? ContextMenuRadioItem : DropdownMenuRadioItem
+  const { Item, Sub, SubTrigger, SubContent, RadioGroup, RadioItem } = menuParts(kind)
   const predict = useApp((state) => state.terminalPredict)
   const setPredict = useApp((state) => state.setTerminalPredict)
   const mode = useApp((state) => state.terminalMode)

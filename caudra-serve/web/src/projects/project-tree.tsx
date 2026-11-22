@@ -21,7 +21,8 @@ import { terminalLabel } from "@/terminal/api"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { ServerText } from "#web/components/server-text"
 import { Button } from "#web/components/ui/button"
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "#web/components/ui/context-menu"
+import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "#web/components/ui/context-menu"
+import { MenuActions } from "#web/components/ui/menu-parts"
 import { Input } from "#web/components/ui/input"
 import { CloneForm, CloneFromService, CloningProjects } from "#web/integrations/repositories/clone"
 import { PublishForm, PUBLISH_TO, usePublishDestinations, type Destination } from "#web/integrations/repositories/publish"
@@ -176,15 +177,7 @@ function RowMenus({
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent className="w-52">
-        {[newChat, ...actions].map(({ label: name, onSelect, icon: Icon, destructive, disabled }) => (
-          <Fragment key={name}>
-            {destructive && <ContextMenuSeparator />}
-            <ContextMenuItem variant={destructive ? "destructive" : "default"} disabled={disabled} onSelect={onSelect}>
-              {Icon && <Icon aria-hidden />}
-              {name}
-            </ContextMenuItem>
-          </Fragment>
-        ))}
+        <MenuActions kind="context" actions={[newChat, ...actions]} />
       </ContextMenuContent>
     </ContextMenu>
   )

@@ -51,8 +51,8 @@ export function CheckoutRequest({ request, capabilities }: { request: RequestRef
     <DropdownMenu>
       <span title={reason}><DropdownMenuTrigger asChild><Button variant="outline" className="pointer-coarse:min-h-11" disabled={!target || busy}>{busy ? "Checking out…" : "Check out"}</Button></DropdownMenuTrigger></span>
       <DropdownMenuContent>
-        <DropdownMenuItem className="flex-col items-start gap-1 pointer-coarse:min-h-11" onSelect={() => { void checkout(true) }}>In a new worktree<span className="text-xs text-muted-foreground">Creates a separate folder and session. Leaves open worktrees unchanged.</span></DropdownMenuItem>
-        <DropdownMenuItem disabled={!inPlace} className="flex-col items-start gap-1 pointer-coarse:min-h-11" onSelect={() => { void checkout(false) }}>In this worktree<span className="text-xs text-muted-foreground">Switches the branch you are working in.</span></DropdownMenuItem>
+        <DropdownMenuItem className="flex-col items-start gap-1" onSelect={() => { void checkout(true) }}>In a new worktree<span className="text-xs text-muted-foreground">Creates a separate folder and session. Leaves open worktrees unchanged.</span></DropdownMenuItem>
+        <DropdownMenuItem disabled={!inPlace} className="flex-col items-start gap-1" onSelect={() => { void checkout(false) }}>In this worktree<span className="text-xs text-muted-foreground">Switches the branch you are working in.</span></DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
     {error !== null && <div className="basis-full"><IntegrationFailure error={error} /></div>}

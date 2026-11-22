@@ -37,7 +37,8 @@ import {
 } from "@/composer/task-lanes"
 import { focusDropped, useAnnouncer } from "#web/composer/use-announcer"
 import { Button } from "#web/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuShortcut, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { MenuActions } from "#web/components/ui/menu-parts"
 import { Textarea } from "#web/components/ui/textarea"
 import { controlsOf, shownTaskQueue, StoreContext, taskMovesFull, useApp, type TaskNotice } from "@/store"
 
@@ -308,17 +309,12 @@ function TrayBody({
                             rowElement(item.id)?.focus()
                           }}
                         >
-                          {actions.map((action) => (
-                            <DropdownMenuItem
-                              key={action}
-                              className="pointer-coarse:min-h-11"
-                              variant={action === "delete" ? "destructive" : "default"}
-                              onSelect={() => void run(action, item)}
-                            >
-                              {TASK_ACTION_LABELS[action]}
-                              {ACTION_KEYS[action] && <DropdownMenuShortcut aria-hidden>{ACTION_KEYS[action]}</DropdownMenuShortcut>}
-                            </DropdownMenuItem>
-                          ))}
+                          <MenuActions kind="dropdown" actions={actions.map((action) => ({
+                            label: TASK_ACTION_LABELS[action],
+                            shortcut: ACTION_KEYS[action],
+                            destructive: action === "delete",
+                            onSelect: () => void run(action, item),
+                          }))} />
                         </DropdownMenuContent>
                       </DropdownMenu>
                     )}

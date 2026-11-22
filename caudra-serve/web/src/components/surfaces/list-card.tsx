@@ -3,12 +3,14 @@ import { cn } from "cn"
 import { EllipsisIcon, type LucideIcon } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { MenuActions } from "#web/components/ui/menu-parts"
 
 export interface RowAction {
   label: string
   onSelect: () => void
   icon?: LucideIcon
+  shortcut?: string
   destructive?: boolean
   disabled?: boolean
   /** It moves the keyboard elsewhere, such as into a dialog, so the menu leaves it there. */
@@ -33,22 +35,7 @@ export function RowMenu({ label, actions, testId }: { label: string; actions: Ro
           opening.current = false
         }}
       >
-        {actions.map(({ label: name, onSelect, icon: Icon, destructive, disabled, movesFocus, testId: itemTestId }) => (
-          <DropdownMenuItem
-            key={name}
-            className="pointer-coarse:min-h-11"
-            variant={destructive ? "destructive" : "default"}
-            disabled={disabled}
-            onSelect={() => {
-              opening.current = Boolean(movesFocus)
-              onSelect()
-            }}
-            data-testid={itemTestId}
-          >
-            {Icon && <Icon aria-hidden />}
-            {name}
-          </DropdownMenuItem>
-        ))}
+        <MenuActions kind="dropdown" actions={actions} beforeSelect={({ movesFocus }) => { opening.current = Boolean(movesFocus) }} />
       </DropdownMenuContent>
     </DropdownMenu>
   )

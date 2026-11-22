@@ -78,7 +78,7 @@ export function ActionItem({ label, unavailable, run }: MenuAction) {
   return (
     <>
       <DropdownMenuItem
-        className="aria-disabled:opacity-50 pointer-coarse:min-h-11"
+        className="aria-disabled:opacity-50"
         aria-disabled={unavailable ? true : undefined}
         aria-describedby={unavailable ? reason : undefined}
         title={unavailable ?? undefined}

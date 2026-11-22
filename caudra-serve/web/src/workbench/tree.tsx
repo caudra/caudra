@@ -4,13 +4,13 @@ import { MoreHorizontalIcon, PlusIcon, RefreshCwIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { worktreeKey } from "@/center/model"
-import type { MenuKind } from "#web/center/tab-menu"
 import { worktreeFileMention } from "@/composer/draft"
 import { FileTypeIcon } from "#web/components/file-icon"
 import { Button } from "#web/components/ui/button"
-import { ContextMenuCheckboxItem, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuSeparator } from "#web/components/ui/context-menu"
-import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { ContextMenuContent } from "#web/components/ui/context-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
+import { menuParts, type MenuKind } from "#web/components/ui/menu-parts"
 import { useStableHandlers } from "#web/hooks/use-stable-handlers"
 import { errorMessage } from "@/lib/error-message"
 import { HOLD_FOR_MENU } from "#web/lib/long-press"
@@ -170,10 +170,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   )
   /** The commands for `row`, or for the tree's root when null, as a right-click menu or as the dropdown of a button. */
   const menuItems = (row: TreeRow | null, kind: MenuKind) => {
-    const context = kind === "context"
-    const Item = context ? ContextMenuItem : DropdownMenuItem
-    const Separator = context ? ContextMenuSeparator : DropdownMenuSeparator
-    const Note = context ? ContextMenuLabel : DropdownMenuLabel
+    const { Item, Separator, Label: Note, CheckboxItem: Checkbox } = menuParts(kind)
     const parent = row === null ? "" : row.kind === "directory" ? `${row.path}/` : row.path.slice(0, row.path.lastIndexOf("/") + 1)
     const folder = row === null ? "" : row.kind === "directory" ? row.path : null
     const creates = <>
@@ -186,7 +183,6 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
       </>}
     </>
     if (row === null) {
-      const Checkbox = context ? ContextMenuCheckboxItem : DropdownMenuCheckboxItem
       return <>
         {creates}
         <Separator />

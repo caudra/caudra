@@ -226,7 +226,11 @@ button, [role="button"] { touch-action: manipulation; }
   [data-dense] :is(button, [role="button"]) { min-height: 0; min-width: 0; }
   input, textarea, select { font-size: 16px; }
   [data-slot="sidebar-group-label"] { height: 44px; }
-  [data-slot="select-item"], [data-slot="dropdown-menu-item"], [data-slot="dropdown-menu-radio-item"],
+  [data-slot="select-item"],
+  [data-slot="dropdown-menu-item"], [data-slot="dropdown-menu-radio-item"],
+  [data-slot="dropdown-menu-checkbox-item"], [data-slot="dropdown-menu-sub-trigger"],
+  [data-slot="context-menu-item"], [data-slot="context-menu-radio-item"],
+  [data-slot="context-menu-checkbox-item"], [data-slot="context-menu-sub-trigger"],
   [data-slot="sidebar-menu-sub-button"] { min-height: 44px; }
   summary { min-height: 44px; padding-block: 10px; }
   [data-slot="sidebar-group-action"] { top: 8px; right: 8px; }

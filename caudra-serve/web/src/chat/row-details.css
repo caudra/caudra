@@ -30,7 +30,4 @@
   .row-menu[data-testid="row-details-panel"] {
     width: calc(100vw - 1rem);
   }
-  .row-menu [role="menuitem"] {
-    min-height: 44px;
-  }
 }
