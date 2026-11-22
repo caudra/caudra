@@ -6,6 +6,20 @@ export type UploadSet = { files: UploadFile[]; folders: string[] }
 /** `name` inside `folder`, where the worktree's root is "". */
 export const joined = (folder: string, name: string) => folder ? `${folder}/${name}` : name
 
+/** `directory` as a worktree path under `root`, "" for the root itself. Both are spelled with `/`, and `directory` lies within `root`. */
+export const relativeTo = (root: string, directory: string) => directory === root ? "" : directory.slice(root.replace(/\/$/, "").length + 1)
+
+/** `set` moved inside `folder`. */
+export function inside(folder: string, set: UploadSet): UploadSet {
+  return { files: set.files.map(({ path, file }) => ({ path: joined(folder, path), file })), folders: set.folders.map(path => joined(folder, path)) }
+}
+
+/** What was dropped in `folder`, of the uploaded `paths`: each file and each folder at its top, in the order first seen. */
+export function droppedItems(folder: string, paths: readonly string[]): string[] {
+  const start = folder ? folder.length + 1 : 0
+  return [...new Set(paths.map(path => joined(folder, path.slice(start).split("/")[0]!)))]
+}
+
 /** Picked files inside `folder`, each under the folder it was picked in when a whole folder was picked. */
 export function fromFiles(folder: string, files: Iterable<File>): UploadSet {
   return { files: [...files].map(file => ({ path: joined(folder, file.webkitRelativePath || file.name), file })), folders: [] }

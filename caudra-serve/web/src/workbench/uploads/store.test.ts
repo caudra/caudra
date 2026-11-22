@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, test } from "bun:test"
 
 import { WorkbenchError } from "@/workbench/client"
-import { CANCELLED, type BatchEntry } from "./batch"
+import { ALREADY_EXISTS, CANCELLED, type BatchEntry } from "./batch"
 import type { Send } from "./send"
 import { cancelUpload, dismissUpload, pauseUpload, resumeUpload, retryFailed, startUpload, uploadBatch, UPLOAD_CONCURRENCY } from "./store"
 
@@ -15,7 +15,7 @@ afterEach(() => { for (const id of started.splice(0)) dismissUpload(id) })
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 
-function upload(paths = PATHS, folders: string[] = [], create = mock(async (_path: string, _directory?: boolean): Promise<void> => undefined)) {
+function upload(paths = PATHS, folders: string[] = [], create = mock(async (_path: string, _directory?: boolean): Promise<void> => undefined), kept: string[] = []) {
   const calls: Call[] = []
   const send: Send = (url, _authorization, _file, progress) => {
     const call = { url, progress } as Call
@@ -28,11 +28,13 @@ function upload(paths = PATHS, folders: string[] = [], create = mock(async (_pat
   const entries: BatchEntry[] = [
     ...folders.map(path => ({ path, bytes: 0, folder: true, replace: false, state: { kind: "queued" as const } })),
     ...paths.map(path => ({ path, bytes: 10, folder: false, replace: false, state: { kind: "queued" as const } })),
+    ...kept.map(path => ({ path, bytes: 10, folder: false, replace: false, state: { kind: "skipped" as const, reason: ALREADY_EXISTS } })),
   ]
+  const finished = mock((_paths: string[]) => undefined)
   const client = { uploadUrl: (path: string) => path, authorization: () => null, create }
-  const id = startUpload({ client, target: "", place: "repo", entries, files, settle, reveal: () => undefined, send })
+  const id = startUpload({ client, target: "", place: "repo", entries, files, settle, reveal: () => undefined, finished, send })
   started.push(id)
-  return { id, calls, settle, create, batch: () => uploadBatch(id)!, state: (path: string) => uploadBatch(id)!.entries.find(entry => entry.path === path)!.state }
+  return { id, calls, settle, finished, create, batch: () => uploadBatch(id)!, state: (path: string) => uploadBatch(id)!.entries.find(entry => entry.path === path)!.state }
 }
 
 test("an upload sends a few files at a time, reports their bytes, and reads the tree again once done", async () => {
@@ -92,4 +94,16 @@ test("an empty folder is created, and one already there counts as created", asyn
   expect(create.mock.calls).toEqual([["new", true], ["there", true]])
   expect(state("new")).toEqual({ kind: "done" })
   expect(state("there")).toEqual({ kind: "done" })
+})
+
+test("each time a batch ends it names the paths that hold what it carried, written or kept as they were", async () => {
+  const { id, calls, finished } = upload(["a.txt", "b.txt"], [], undefined, ["c.txt"])
+  calls[0]!.resolve()
+  calls[1]!.reject(new WorkbenchError(409, EXISTS))
+  await flush()
+  expect(finished.mock.calls).toEqual([[["a.txt", "c.txt"]]])
+  retryFailed(id)
+  calls[2]!.resolve()
+  await flush()
+  expect(finished.mock.calls.at(-1)).toEqual([["a.txt", "b.txt", "c.txt"]])
 })

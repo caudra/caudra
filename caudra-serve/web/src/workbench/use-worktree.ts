@@ -18,11 +18,31 @@ import type { CaudraKind } from "@/workbench/schema"
  * listed its projects shares the server's. */
 function placeIn(state: AppState, sessionId: string | null) {
   const node = sessionId ? sessionNode(state, sessionId) : nodeOf(state.group)
-  const borrowed = projectsOf(state, node) === null && isLocalNode(state, node)
-  const projects = projectsOf(state, borrowed ? SELF_NODE : node)
   const instance = sessionId ? state.sessions[sessionId]?.instance : state.group?.instance
   const cwd = sessionId ? state.sessions[sessionId]?.cwd ?? null : state.group?.root ?? null
-  return { projects: borrowed ? projects : projects?.filter(project => project.instance === instance) ?? null, cwd }
+  return { projects: projectsIn(state, node, instance), cwd }
+}
+
+/** The projects of `node`'s process `instance`, else the server's while a process of this machine has not listed its own. */
+function projectsIn(state: AppState, node: NodeId, instance: string | undefined) {
+  const { projects, borrowed } = nodeProjects(state, node)
+  return borrowed ? projects : projects?.filter(project => project.instance === instance) ?? null
+}
+
+function nodeProjects(state: AppState, node: NodeId) {
+  const borrowed = projectsOf(state, node) === null && isLocalNode(state, node)
+  return { projects: projectsOf(state, borrowed ? SELF_NODE : node), borrowed }
+}
+
+/** The listed worktree session `sessionId` works in, with none in its place when it works outside them. */
+export function sessionWorktree(state: AppState, sessionId: string): Worktree | null {
+  const { projects, cwd } = placeIn(state, sessionId)
+  return selectedWorktree(projects, sessionId, cwd)
+}
+
+/** The listed worktree of `node` that holds `directory` most closely. */
+export function worktreeAt(state: AppState, node: NodeId, directory: string): Worktree | null {
+  return selectedWorktree(nodeProjects(state, node).projects, null, directory)
 }
 
 function worktreeIn(state: AppState, sessionId: string | null): Worktree | null {
@@ -74,11 +94,19 @@ export function useNoWorktreeReason() {
 
 export function useWorkbenchClient(id: string, node?: NodeId, instance?: string) {
   const local = useApp(state => node !== undefined && isLocalNode(state, node))
-  return useMemo(() => {
-    const token = () => localStorage.getItem(DEVICE_TOKEN)
-    const hub = local ? workbenchClient(id, { token }) : undefined
-    return workbenchClient(id, { node, instance, token, originsFrom: hub?.origins })
-  }, [id, node, instance, local])
+  return useMemo(() => clientOf(id, node, instance, local), [id, node, instance, local])
+}
+
+/** The client of worktree `tree` as the store knows its machine now, for a caller outside a render. */
+export function workbenchClientIn(state: AppState, tree: Worktree) {
+  const node = nodeOf(tree)
+  return clientOf(tree.id, node, tree.instance, isLocalNode(state, node))
+}
+
+function clientOf(id: string, node: NodeId | undefined, instance: string | undefined, local: boolean) {
+  const token = () => localStorage.getItem(DEVICE_TOKEN)
+  const hub = local ? workbenchClient(id, { token }) : undefined
+  return workbenchClient(id, { node, instance, token, originsFrom: hub?.origins })
 }
 
 export function worktreeRefOf(tree: Worktree): WorktreeRef {

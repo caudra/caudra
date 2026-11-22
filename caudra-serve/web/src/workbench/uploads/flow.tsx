@@ -14,38 +14,48 @@ import type { UploadClient } from "./store"
 /** How many clashing paths the conflict dialog lists before it counts the rest. */
 export const LISTED_CONFLICTS = 50
 
-type FlowOptions = {
+/** What the progress card calls the worktree at `root`: its folder's name. */
+export const placeOf = (root: string) => root.split("/").at(-1) || root
+
+/** Where an upload goes: a worktree, by its client, and what follows it. */
+export type Destination = {
   client: UploadClient & { uploadCheck: (paths: string[]) => Promise<UploadCheck> }
   /** What the progress card calls the worktree's root. */
   place: string
   settle: (paths: ReadonlySet<string>) => Promise<unknown>
   /** Selects `path` in the Files tree. */
   reveal: (path: string) => void
+  finished?: (paths: string[]) => void
 }
 
 type Conflict = { where: string; existing: string[]; go: (replace: boolean) => void }
 
 /** Uploads into a worktree: `upload` checks what is in the way, asks once whether to replace
- * the files already there, then starts the batch, and `pick` lets the user choose files or a
- * folder first. `parts` holds the pickers and the dialog, which the caller renders. */
-export function useUploads({ client, place, settle, reveal }: FlowOptions) {
+ * the files already there, then starts the batch. `parts` holds the dialog, which the caller renders. */
+export function useUploadFlow() {
   const [conflict, setConflict] = useState<Conflict | null>(null)
-  const target = useRef("")
-  const filesInput = useRef<HTMLInputElement>(null)
-  const folderInput = useRef<HTMLInputElement>(null)
-
-  const upload = async (folder: string, set: UploadSet) => {
+  const upload = async ({ client, place, settle, reveal, finished }: Destination, folder: string, set: UploadSet) => {
     if (set.files.length + set.folders.length === 0) return
     let check: UploadCheck
     try { check = await client.uploadCheck(set.files.map(file => file.path)) }
     catch (error) { toast.error(errorMessage(error)); return }
     const shown = set.files[0]?.path ?? set.folders[0]!
     const go = (replace: boolean) => uploadWithProgress({
-      client, target: folder, place, entries: entriesOf(set, check, replace), files: set.files, settle, reveal: () => reveal(shown),
+      client, target: folder, place, entries: entriesOf(set, check, replace), files: set.files, settle, reveal: () => reveal(shown), finished,
     })
     if (check.existing.length === 0) go(false)
     else setConflict({ where: folder || place, existing: check.existing, go })
   }
+  return { upload, parts: conflict && <ConflictDialog conflict={conflict} close={() => setConflict(null)} /> }
+}
+
+/** {@link useUploadFlow} into `destination`, and `pick` lets the user choose files or a folder first. */
+export function useUploads(destination: Destination) {
+  const flow = useUploadFlow()
+  const target = useRef("")
+  const filesInput = useRef<HTMLInputElement>(null)
+  const folderInput = useRef<HTMLInputElement>(null)
+  const upload = (folder: string, set: UploadSet) => flow.upload(destination, folder, set)
 
   const pick = (folder: string, whole: boolean) => {
     target.current = folder
@@ -61,7 +71,7 @@ export function useUploads({ client, place, settle, reveal }: FlowOptions) {
   const parts = <>
     <input ref={filesInput} type="file" multiple hidden aria-label="Files to upload" onChange={event => picked(event.currentTarget)} />
     <input ref={input => { folderInput.current = input; input?.setAttribute("webkitdirectory", "") }} type="file" hidden aria-label="Folder to upload" onChange={event => picked(event.currentTarget)} />
-    {conflict && <ConflictDialog conflict={conflict} close={() => setConflict(null)} />}
+    {flow.parts}
   </>
   return { upload, pick, parts }
 }

@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react"
 
 import { errorMessage } from "@/lib/error-message"
 import { WorkbenchError } from "@/workbench/client"
-import { CANCELLED, sampled, withState, type Batch, type BatchEntry } from "./batch"
+import { ALREADY_EXISTS, CANCELLED, sampled, withState, type Batch, type BatchEntry } from "./batch"
 import type { UploadFile } from "./items"
 import { sendFile, type Send } from "./send"
 
@@ -25,6 +25,8 @@ export type UploadStart = {
   settle: (paths: ReadonlySet<string>) => Promise<unknown>
   /** Shows the upload's folder in the Files tree. */
   reveal: () => void
+  /** Hears, each time the batch ends, the paths that now hold what it carried: those it wrote and those it kept as they were. */
+  finished?: (paths: string[]) => void
   send?: Send
 }
 
@@ -125,6 +127,7 @@ function finish(upload: Upload) {
   upload.batch = { ...upload.batch, phase: "finished" }
   const written = upload.batch.entries.filter(entry => entry.state.kind === "done").map(entry => entry.path)
   if (written.length > 0) void upload.settle(new Set(written)).catch(() => undefined)
+  upload.finished?.(upload.batch.entries.filter(entry => entry.state.kind === "done" || (entry.state.kind === "skipped" && entry.state.reason === ALREADY_EXISTS)).map(entry => entry.path))
 }
 
 export function pauseUpload(id: number) {

@@ -96,6 +96,12 @@ export function usePanel() {
   return { panel, setPanel, search, sessionId }
 }
 
+/** Shows a panel, from a component that may render outside the router, as in its own tests, where it shows nothing. */
+export function useShowPanel() {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return (panel: PanelSelection) => { if (router) showPanel(router, panel, {}) }
+}
+
 /** Shows `panel` for the address the router is at when called, so a
  * `setPanel` made before a navigation stays the same function after it. */
 function showPanel(router: AppRouter, panel: PanelSelection, details: Omit<PanelSearch, "panel">) {

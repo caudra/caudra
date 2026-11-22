@@ -4,7 +4,7 @@ import { chatTabId, worktreeRef, type DiffTarget, type TabId, type WorktreeRef }
 import type { Attachment } from "@/composer/draft"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { counted } from "#web/lib/clipboard"
-import { usePanel } from "#web/router"
+import { usePanel, useShowPanel } from "#web/router"
 import { useApp } from "@/store"
 import type { DiffOptions, OpenFileOptions, Placing } from "@/store/center"
 
@@ -32,6 +32,13 @@ export function onMiddleClick(open: (intent: OpenIntent) => void): (event: Gestu
  * shows the tabs, which its panels cover. Opened from tab `source`, they open
  * where `source` stays in sight, except on a phone, which shows one tab and
  * never splits. */
+/** Selects a folder in the Files tree and shows the panel, from a component that may render outside the router. */
+export function useRevealFolder() {
+  const revealInFiles = useApp(state => state.revealInFiles)
+  const showPanel = useShowPanel()
+  return (worktree: WorktreeRef, path: string) => { revealInFiles(worktree, path); showPanel("files") }
+}
+
 export function useOpenInTab(source?: TabId) {
   const phone = usePhoneLayout()
   const { setPanel } = usePanel()
