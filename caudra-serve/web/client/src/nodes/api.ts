@@ -13,6 +13,7 @@ export const INVITATIONS_PATH = "/api/nodes/invitations"
 export const TUI_GRANT = "tui"
 /** What the server answers while it links no process, with why in its body. */
 export const LINKING_UNAVAILABLE = 503
+export const NO_LINKING = "This server links no processes now."
 
 const millis = z.number().int().nonnegative()
 
@@ -66,6 +67,8 @@ export type LinkedNode = z.infer<typeof nodeSchema>
 export type NodeInstance = LinkedNode["instances"][number]
 export type NodePolicy = z.infer<typeof policySchema>
 export type Invitation = z.infer<typeof invitationSchema>
+
+export const PROCESS_KINDS: Record<NodeInstance["process_kind"], string> = { tui: "Terminal UI", headless: "Headless", server: "Server" }
 
 export function invitationChoices(invitation: Invitation) {
   return invitation.urls.map((url, index) => {

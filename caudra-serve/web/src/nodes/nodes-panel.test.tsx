@@ -8,13 +8,14 @@ import {
   LINKING_UNAVAILABLE,
   linkCommand,
   NODES_PATH,
+  NO_LINKING,
   nodePath,
   TUI_GRANT,
   type Invitation,
   type LinkedNode,
   type NodePolicy,
 } from "@/nodes/api"
-import { connectionText, NodeList, NO_NODES, PAUSED, REVOKED, THIS_MACHINE, TUI_ACCESS, UNAVAILABLE, versionSkew } from "#web/nodes/nodes-panel"
+import { connectionText, NodeList, NO_NODES, PAUSED, REVOKED, THIS_MACHINE, TUI_ACCESS, versionSkew } from "#web/nodes/nodes-panel"
 import type { Route } from "@/lib/route"
 import { countdown } from "#web/lib/countdown"
 import { PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
@@ -348,7 +349,7 @@ test("a hub that links nothing shows its reason, which names the fix", async () 
   await act(() => store.getState().refreshNodes())
 
   const shown = container.querySelector('[data-testid="nodes-unavailable"]')
-  expect(shown?.textContent).toBe(`${UNAVAILABLE}${REASON}`)
+  expect(shown?.textContent).toBe(`${NO_LINKING}${REASON}`)
   expect(container.querySelector(NODE_CARD)).toBeNull()
 })
 

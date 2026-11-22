@@ -15,22 +15,19 @@ import { Sheet, SheetBody, SheetContent, SheetFooter } from "#web/components/ui/
 import type { PanelSheet } from "#web/devices/devices-panel"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { formatTime } from "@/devices/text"
-import { TUI_GRANT, type LinkedNode, type NodeInstance, type NodePolicy } from "@/nodes/api"
+import { NO_LINKING, PROCESS_KINDS, TUI_GRANT, type LinkedNode, type NodeInstance, type NodePolicy } from "@/nodes/api"
 import { routeDetail, routeLabel, type Route } from "@/lib/route"
 import { PairDialog } from "#web/nodes/pair-dialog"
-import type { ProcessKind } from "@/events/stream"
 import { OFFLINE, ONLINE, PAUSED, useApp } from "@/store"
 
 export const NODES_DETAIL = "Caudra processes linked to this server, whose sessions show here as its own do."
 export const NO_NODES = "No node is linked. Pair one to work with its sessions here."
-export const UNAVAILABLE = "This server links no processes now."
 export const THIS_MACHINE = "This machine"
 export { OFFLINE, ONLINE, PAUSED }
 export const REVOKED = "Revoked"
 export const REVOKE_DETAIL =
   "Its links and sockets close, and it cannot link again, even with a new invitation. Its sessions keep running where it runs."
 export const TUI_ACCESS = "Its TUI can open sessions through this server"
-export const PROCESS_KINDS: Record<ProcessKind, string> = { tui: "Terminal UI", headless: "Headless", server: "Server" }
 
 /** How the instance's Caudra differs from the hub's, or null when it runs the same. */
 export function versionSkew(instance: Pick<NodeInstance, "app_version">, hubVersion: string | null): string | null {
@@ -251,7 +248,7 @@ export function NodeList() {
     <SheetBody className="flex flex-col gap-3">
       {listing?.kind === "unavailable" && (
         <Notice tone="warning" role="alert" data-testid="nodes-unavailable">
-          <p className="font-medium">{UNAVAILABLE}</p>
+          <p className="font-medium">{NO_LINKING}</p>
           <p className="whitespace-pre-wrap">{listing.reason}</p>
         </Notice>
       )}

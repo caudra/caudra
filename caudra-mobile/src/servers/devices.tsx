@@ -3,8 +3,11 @@ import { Alert, Pressable, RefreshControl, ScrollView, Text, View } from "react-
 
 import type { Device } from "@/devices/api"
 import { formatTime, lastUsed, NOT_SAVED, pushText, UNSAVED_SIGN_OUTS } from "@/devices/text"
+import { lastRouteLabel, routesLabel } from "@/lib/route"
 import { useApp } from "@/store"
+import { LinkedMachines } from "~/servers/linked-machines"
 import { SIGN_OUT } from "~/servers/sign-out"
+import { Pill } from "~/ui/pill"
 
 export const DEVICES_DETAIL = "The devices signed in to this server. Pair a new one from the web page. Sign this phone out under Settings."
 export const THIS_DEVICE = "This device"
@@ -29,12 +32,15 @@ function confirmDeviceSignOut(label: string, signOut: () => void) {
 
 function DeviceRow({ device }: { device: Device }) {
   const signOut = useApp((state) => state.signOutDevice)
+  const routes = device.routes ?? []
+  const online = device.unsaved_sign_out === null && routes.length > 0
   return (
     <View testID={`device-${device.id}`} className="flex-row items-start gap-3 border-b border-border py-3">
       <View className="min-w-0 flex-1 gap-0.5">
         <View className="flex-row flex-wrap items-center gap-2">
           <Text className="text-base font-medium text-foreground">{device.label}</Text>
-          {device.current && <Text testID="this-device" className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">{THIS_DEVICE}</Text>}
+          {device.current && <Pill testID="this-device" label={THIS_DEVICE} />}
+          {online && <Pill testID="device-routes" tone="ok" label={routesLabel(routes)} />}
         </View>
         <Text className="text-xs text-muted-foreground">{SIGNED_IN} {formatTime(device.created_at)}</Text>
         {device.unsaved_sign_out ? (
@@ -42,6 +48,7 @@ function DeviceRow({ device }: { device: Device }) {
         ) : (
           <>
             <Text className="text-xs text-muted-foreground">{LAST_USED} {lastUsed(device.last_seen, Date.now())}</Text>
+            {!online && device.last_route && <Text testID="device-last-route" className="text-xs text-muted-foreground">{lastRouteLabel(device.last_route)}</Text>}
             <Text className="text-xs text-muted-foreground">{EXPIRES} {formatTime(device.expires_at)}</Text>
             {device.push && <Text className="text-xs text-muted-foreground">{pushText(device.push)}</Text>}
           </>
@@ -68,22 +75,24 @@ function DeviceRow({ device }: { device: Device }) {
   )
 }
 
-/** The devices signed in to the server shown, listed fresh each time it opens, each but this phone with Sign out. */
+/** The devices signed in to the server shown, each but this phone with Sign out, and the machines linked to it, listed fresh each time it opens. */
 export function Devices() {
   const devices = useApp((state) => state.devices)
   const error = useApp((state) => state.devicesError)
   const refresh = useApp((state) => state.refreshDevices)
+  const refreshNodes = useApp((state) => state.refreshNodes)
   const [refreshing, setRefreshing] = useState(false)
   const notSaved = devices?.find((device) => device.unsaved_sign_out !== null)?.unsaved_sign_out
 
   useEffect(() => {
     void refresh()
-  }, [refresh])
+    void refreshNodes()
+  }, [refresh, refreshNodes])
 
   async function pull() {
     setRefreshing(true)
     try {
-      await refresh()
+      await Promise.all([refresh(), refreshNodes()])
     } finally {
       setRefreshing(false)
     }
@@ -98,6 +107,7 @@ export function Devices() {
       <View>
         {devices?.map((device) => <DeviceRow key={device.id} device={device} />)}
       </View>
+      <LinkedMachines />
     </ScrollView>
   )
 }
