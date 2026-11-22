@@ -16,6 +16,8 @@ import { EmptyState } from "~/ui/empty-state"
 import { icons } from "~/ui/icons"
 import { ListRow } from "~/ui/list-row"
 import { Notice, SCREEN_NOTICE } from "~/ui/notice"
+import { MotionView, ROW_MOTION } from "~/ui/motion"
+import { useBottomInset } from "~/ui/bottom-inset"
 
 export const NO_ARCHIVED = "No archived sessions."
 export const RETRY_ARCHIVED = "Retry archived sessions"
@@ -42,19 +44,20 @@ function ArchivedRow({ session }: { session: ListedSession }) {
   }
 
   return (
-    <View testID={`archived-${session.id}`} className="border-b border-border px-3 py-1">
+    <MotionView {...ROW_MOTION} testID={`archived-${session.id}`} className="border-b border-border px-3 py-1">
       <ListRow icon={icons.archive} title={title} meta={place} onPress={() => router.push(chatHref(nodeOf(session), session.id))}
         aside={<Button testID={`unarchive-${session.id}`} icon={icons.unarchive} label={UNARCHIVE} disabled={busy}
           onPress={() => void changeSession(session, { archived: false }, SESSION_RESTORED).catch(failed)} />}
         menu={{ testID: `archived-more-${session.id}`, label: `${MORE_FOR} ${title}`, onPress: () => setMenu(true) }} />
       {menu && <ActionMenu title={title} visible testID={`archived-menu-${session.id}`} onClose={() => setMenu(false)}
         actions={[{ testID: `delete-${session.id}`, icon: icons.delete, title: DELETE, disabled: busy, onPress: confirmDelete }]} />}
-    </View>
+    </MotionView>
   )
 }
 
 /** The server's archived sessions, newest first, a page at a time, each to unarchive or delete. */
 export function ArchivedSessions() {
+  const bottomInset = useBottomInset()
   const rows = useApp((state) => state.archived)
   const loading = useApp((state) => state.archiveLoading)
   const error = useApp((state) => state.archiveError)
@@ -80,6 +83,7 @@ export function ArchivedSessions() {
     <View className="flex-1 bg-background">
       <FlatList
         testID="archived-sessions"
+        contentContainerStyle={bottomInset}
         data={rows ?? []}
         keyExtractor={(row) => row.id}
         renderItem={({ item }) => <ArchivedRow session={item} />}

@@ -11,6 +11,7 @@ import { DetailRow } from "~/ui/detail-row"
 import { EmptyState } from "~/ui/empty-state"
 import { icons } from "~/ui/icons"
 import { Notice } from "~/ui/notice"
+import { useBottomInset } from "~/ui/bottom-inset"
 import { QuotaBar } from "~/usage/quota-bar"
 import { useVisible } from "~/usage/visible"
 import { HeaderAction } from "~/workbench/header-action"
@@ -38,6 +39,7 @@ function AccountRow({ account }: { account: Account }) {
 }
 
 function Usage({ session }: { session?: string }) {
+  const bottomInset = useBottomInset()
   const { data, error, busy, refresh } = useAccounts(useVisible())
   const [pulled, setPulled] = useState(false)
   useEffect(() => { if (!busy) setPulled(false) }, [busy])
@@ -45,7 +47,8 @@ function Usage({ session }: { session?: string }) {
   const facts = sessionUsage(totals)
   return <ScrollView
     className="flex-1 bg-background"
-    contentContainerClassName="gap-4 p-4 pb-12"
+    contentContainerClassName="gap-4 p-4"
+    contentContainerStyle={bottomInset}
     refreshControl={<RefreshControl refreshing={pulled && busy} onRefresh={() => { setPulled(true); refresh() }} />}
   >
     <Stack.Screen options={{

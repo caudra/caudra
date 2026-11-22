@@ -22,6 +22,8 @@ import { icons } from "~/ui/icons"
 import { ListRow } from "~/ui/list-row"
 import { Notice } from "~/ui/notice"
 import { StatusPill } from "~/ui/status-pill"
+import { MotionView, ROW_MOTION } from "~/ui/motion"
+import { useBottomInset } from "~/ui/bottom-inset"
 
 const TITLE = "Terminals"
 const NEW = "New shell"
@@ -46,7 +48,7 @@ function TerminalRow({ terminal, disabled, end }: { terminal: TerminalInfo; disa
       confirmAction(`End ${label}?`, `This stops the running terminal in ${terminal.cwd}.`, END, end)
   }
   return (
-    <View testID={`terminal-row-${terminal.id}`} className="border-b border-border py-1">
+    <MotionView {...ROW_MOTION} testID={`terminal-row-${terminal.id}`} className="border-b border-border py-1">
       <ListRow testID={`terminal-${terminal.id}`} icon={icons.terminal} title={label} disabled={disabled}
         pills={<StatusPill label={terminal.exited ? EXITED : RUNNING} tone={terminal.exited ? "muted" : "ok"} />}
         meta={terminal.command === null ? `${LOGIN_SHELL}${terminal.cwd}` : terminal.cwd}
@@ -54,11 +56,12 @@ function TerminalRow({ terminal, disabled, end }: { terminal: TerminalInfo; disa
         menu={{ testID: `terminal-more-${terminal.id}`, label: `${MORE_FOR} ${label}`, onPress: () => setMenu(true) }} />
       {menu && <ActionMenu title={label} visible testID={`terminal-menu-${terminal.id}`} onClose={() => setMenu(false)}
         actions={[{ testID: `terminal-end-${terminal.id}`, icon: icons.stop, title: `${END} ${label}`, disabled, onPress: askEnd }]} />}
-    </View>
+    </MotionView>
   )
 }
 
 function MachineTerminals({ machine, children }: { machine?: LinkedNode; children: ReactNode }) {
+  const bottomInset = useBottomInset()
   const store = useContext(StoreContext)!
   const node = machine?.id ?? SELF_NODE
   const online = useApp((state) => state.connection === "online")
@@ -124,7 +127,8 @@ function MachineTerminals({ machine, children }: { machine?: LinkedNode; childre
   return (
     <ScrollView
       className="flex-1 bg-background"
-      contentContainerClassName="gap-3 p-4 pb-12"
+      contentContainerClassName="gap-3 p-4"
+      contentContainerStyle={bottomInset}
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} />}
     >
       <Stack.Screen options={{ title: TITLE }} />

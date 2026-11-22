@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { router } from "expo-router"
-import { Switch, Text, TextInput, View } from "react-native"
+import { Text, TextInput, View } from "react-native"
 
 import type { CommissionAction, CommissionState, CommissionView } from "@/inbox/api"
 import { awaitsApproval, cancellable, COMMISSION_DECIDED, COMMISSION_DISMISSED, guidable, latestNote, parties, STATE_LABELS, watchable } from "@/inbox/model"
@@ -14,6 +14,7 @@ import { Button } from "~/ui/button"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
 import { StatusPill } from "~/ui/status-pill"
+import { Switch } from "~/ui/switch"
 
 export const GUIDANCE_SENT = "Guidance sent."
 export const NEEDS_APPROVAL = "Needs approval"

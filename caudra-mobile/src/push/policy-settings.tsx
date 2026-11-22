@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { Platform, Switch, Text, TextInput, View } from "react-native"
+import { Platform, Text, TextInput, View } from "react-native"
 import { useStore } from "zustand"
 
 import { useControl } from "@/headless/use-control"
@@ -9,6 +9,7 @@ import { OptionRow, SaidLine, SheetButton } from "~/asks/controls"
 import { settingsUnknown, TRY_AGAIN } from "~/push/session-notifications"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
+import { Switch } from "~/ui/switch"
 
 export const QUIET_HOURS = "Quiet hours"
 const QUIET_HOURS_DETAIL = "Only permission requests, questions, and plans ready for review come through. Finished turns and errors wait for one summary when quiet hours end."

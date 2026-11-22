@@ -1,8 +1,9 @@
 import type { ReactNode } from "react"
-import { Text, View } from "react-native"
+import { Text } from "react-native"
 
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
+import { FADE, MotionView } from "~/ui/motion"
 
 const TONES = {
   info: { icon: icons.notice.info, color: "text-muted-foreground" },
@@ -18,9 +19,9 @@ type Props = { text: string; tone?: keyof typeof TONES; action?: ReactNode; test
 
 export function Notice({ text, tone = "info", action, testID, className = "" }: Props) {
   const { icon, color } = TONES[tone]
-  return <View testID={testID} className={`flex-row flex-wrap items-center gap-2 rounded-md bg-muted px-3 py-1.5 ${className}`}>
+  return <MotionView {...FADE} testID={testID} className={`flex-row flex-wrap items-center gap-2 rounded-md bg-muted px-3 py-1.5 ${className}`}>
     <Icon icon={icon} size="sm" className={color} />
     <Text accessibilityLiveRegion="polite" className="min-w-0 flex-1 text-sm text-foreground">{text}</Text>
     {action}
-  </View>
+  </MotionView>
 }

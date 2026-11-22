@@ -15,6 +15,8 @@ import { icons } from "~/ui/icons"
 import { ListRow } from "~/ui/list-row"
 import { Notice } from "~/ui/notice"
 import { StatusPill } from "~/ui/status-pill"
+import { MotionView, ROW_MOTION } from "~/ui/motion"
+import { useBottomInset } from "~/ui/bottom-inset"
 
 export const DEVICES_DETAIL = "The devices signed in to this server. Pair a new one from the web page."
 export const THIS_DEVICE = "This device"
@@ -47,7 +49,7 @@ function DeviceRow({ device }: { device: Device }) {
     }]),
   ]
   return (
-    <View testID={`device-${device.id}`} className="border-b border-border py-1">
+    <MotionView {...ROW_MOTION} testID={`device-${device.id}`} className="border-b border-border py-1">
       <ListRow icon={icons.devices} title={device.label} meta={device.unsaved_sign_out ? NOT_SAVED : used}
         pills={device.current && <StatusPill testID="this-device" label={THIS_DEVICE} tone="ok" />}
         aside={device.unsaved_sign_out && <Button testID={`device-retry-${device.id}`} icon={icons.retry} label={RETRY} onPress={() => void signOut(device.id)} />}
@@ -59,12 +61,13 @@ function DeviceRow({ device }: { device: Device }) {
         <DetailRow label={EXPIRES} value={formatTime(device.expires_at)} />
         {device.push && <DetailRow label={PUSH} value={pushText(device.push)} />}
       </BottomSheet>}
-    </View>
+    </MotionView>
   )
 }
 
 /** The devices signed in to the server shown, listed fresh each time it opens, each but this phone with Sign out. */
 export function Devices() {
+  const bottomInset = useBottomInset()
   const devices = useApp((state) => state.devices)
   const error = useApp((state) => state.devicesError)
   const refresh = useApp((state) => state.refreshDevices)
@@ -85,7 +88,7 @@ export function Devices() {
   }
 
   return (
-    <ScrollView className="flex-1 bg-background" contentContainerClassName="gap-3 p-4 pb-12" refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void pull()} />}>
+    <ScrollView className="flex-1 bg-background" contentContainerClassName="gap-3 p-4" contentContainerStyle={bottomInset} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void pull()} />}>
       <Text className="text-sm text-muted-foreground">{DEVICES_DETAIL}</Text>
       {notSaved && <Notice tone="danger" text={UNSAVED_SIGN_OUTS[notSaved]} />}
       {error && <Notice tone="danger" text={error} />}
