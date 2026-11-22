@@ -4,6 +4,7 @@ import { ActivityIcon, ArchiveIcon, FileDownIcon, FolderGitIcon, ListFilterIcon,
 
 import { UNTITLED } from "#web/browser/target"
 import type { TabId, WorktreeTab } from "@/center/model"
+import { FilterDisclosure, FilterGroup } from "#web/components/surfaces/filter-disclosure"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import {
@@ -29,12 +30,19 @@ import { boardApi, type Board, type BoardApi, type BoardLane } from "@/board/api
 import { CardDialog } from "./card-dialog"
 import { CARD_DRAG_TYPE, dropIndex, LANE_DRAG_TYPE, LaneColumn, type BoardActions, type Dragged } from "./lane"
 import { boardMarkdown, cardMarkdown, COPIED_BOARD, COPIED_CARD, COPY_SOURCE } from "./markdown"
-import { activityOf, boardLabels, boardRepositories, boardSessions, checkoutNameAt, dropPlace, filtering, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
+import { activityOf, boardLabels, boardRepositories, boardSessions, checkoutNameAt, dropPlace, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
 import { launchDraft } from "@/board/launch"
 import { useBoard } from "./use-board"
 
 const MARKDOWN_TYPE = "text/markdown;charset=utf-8"
 const NO_SESSIONS: string[] = []
+const CRITERION_CLASS = "max-w-full rounded-sm pointer-coarse:min-h-11 aria-pressed:border-primary aria-pressed:bg-accent aria-pressed:text-accent-foreground"
+export const FILTER_CARDS = "Filter cards"
+export const FILTER_BY_LABEL = "Filter by label"
+export const FILTER_BY_SESSION = "Filter by session"
+export const WORKING_NOW = "Working now"
+export const SHOW_ARCHIVED = "Show archived"
+export const EXPORT = "Export"
 
 type BoardTabProps = { id: TabId; tab: Extract<WorktreeTab, { kind: "board" }> }
 
@@ -160,38 +168,46 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
 
 type FilterBarProps = { board: Board; tree: Worktree; filter: BoardFilter; setFilter: (filter: BoardFilter) => void; working: (session: string) => boolean }
 
-function FilterBar({ board, tree, filter, setFilter, working }: FilterBarProps) {
+/** How many of the criteria behind the Filters button are on; the search beside it counts apart. */
+export function criteriaOn(filter: BoardFilter): number {
+  return filter.labels.length + Number(filter.session !== null) + Number(filter.working) + Number(filter.archived)
+}
+
+/** The board's toolbar: the repository and the search stay shown, the rest of the criteria sit behind Filters. */
+export function FilterBar({ board, tree, filter, setFilter, working }: FilterBarProps) {
   const labels = boardLabels(board.cards)
-  const toggle = (label: string, picked: boolean) => setFilter({ ...filter, labels: picked ? [...filter.labels, label] : filter.labels.filter(other => other !== label) })
-  return <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b px-2 py-1">
+  const toggle = (label: string) => setFilter({ ...filter, labels: filter.labels.includes(label) ? filter.labels.filter(other => other !== label) : [...filter.labels, label] })
+  return <div data-testid="board-toolbar" className="@container flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b px-2 py-1">
     <RepositoryPicker tree={tree} />
-    <div className="relative flex min-w-40 flex-1 items-center sm:max-w-80">
+    <div className="relative flex min-w-32 flex-1 items-center sm:max-w-80">
       <ListFilterIcon aria-hidden className="pointer-events-none absolute left-2 size-3.5 text-muted-foreground" />
-      <Input aria-label="Filter cards" placeholder="Filter by title or description" value={filter.query} className="h-7 rounded-sm pl-7 text-[13px] md:text-[13px]"
+      <Input aria-label={FILTER_CARDS} placeholder="Filter by title or description" value={filter.query} className="h-7 rounded-sm pl-7 text-[13px] md:text-[13px]"
         onChange={event => setFilter({ ...filter, query: event.target.value })}
         onKeyDown={event => { if (event.key === "Escape" && filter.query) { event.preventDefault(); setFilter({ ...filter, query: "" }) } }} />
     </div>
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="xs" className="rounded-sm" aria-label={filter.labels.length ? `Filter by label: ${filter.labels.join(", ")}` : "Filter by label"}>
-          <TagIcon />{filter.labels.length ? `Labels (${filter.labels.length})` : "Labels"}
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="max-h-80 w-52 overflow-y-auto">
-        {labels.length === 0 ? <DropdownMenuItem disabled>No labels yet</DropdownMenuItem>
-          : labels.map(label => <DropdownMenuCheckboxItem key={label} checked={filter.labels.includes(label)} onSelect={event => event.preventDefault()}
-            onCheckedChange={picked => toggle(label, picked)}>{label}</DropdownMenuCheckboxItem>)}
-      </DropdownMenuContent>
-    </DropdownMenu>
-    <SessionFilter board={board} tree={tree} filter={filter} setFilter={setFilter} />
-    <Button variant="ghost" size="xs" className="rounded-sm aria-pressed:bg-accent" aria-pressed={filter.working} onClick={() => setFilter({ ...filter, working: !filter.working })}>
-      <ActivityIcon />Working now
-    </Button>
-    <Button variant="ghost" size="xs" className="rounded-sm aria-pressed:bg-accent" aria-pressed={filter.archived} onClick={() => setFilter({ ...filter, archived: !filter.archived })}>
-      <ArchiveIcon />Show archived
-    </Button>
-    {filtering(filter) && <Button variant="ghost" size="xs" className="rounded-sm" onClick={() => setFilter(NO_FILTER)}>Clear filters</Button>}
-    <span className="flex-1" />
+    <FilterDisclosure active={criteriaOn(filter)} onReset={() => setFilter({ ...NO_FILTER, query: filter.query })} testId="board-filters">
+      <FilterGroup title="Labels">
+        {labels.length === 0 ? <p className="text-xs text-muted-foreground">No labels yet</p>
+          : <div role="group" aria-label={filter.labels.length ? `${FILTER_BY_LABEL}: ${filter.labels.join(", ")}` : FILTER_BY_LABEL} className="flex max-h-40 flex-wrap gap-1 overflow-y-auto">
+            {labels.map(label => <Button key={label} variant="outline" size="xs" className={CRITERION_CLASS} aria-pressed={filter.labels.includes(label)} onClick={() => toggle(label)}>
+              <TagIcon /><span className="truncate">{label}</span>
+            </Button>)}
+          </div>}
+      </FilterGroup>
+      <FilterGroup title="Session">
+        <SessionFilter board={board} tree={tree} filter={filter} setFilter={setFilter} />
+      </FilterGroup>
+      <FilterGroup title="Status">
+        <div className="flex flex-wrap gap-1">
+          <Button variant="outline" size="xs" className={CRITERION_CLASS} aria-pressed={filter.working} onClick={() => setFilter({ ...filter, working: !filter.working })}>
+            <ActivityIcon />{WORKING_NOW}
+          </Button>
+          <Button variant="outline" size="xs" className={CRITERION_CLASS} aria-pressed={filter.archived} onClick={() => setFilter({ ...filter, archived: !filter.archived })}>
+            <ArchiveIcon />{SHOW_ARCHIVED}
+          </Button>
+        </div>
+      </FilterGroup>
+    </FilterDisclosure>
     <ExportMenu board={board} tree={tree} filter={filter} working={working} />
   </div>
 }
@@ -209,7 +225,7 @@ function ExportMenu({ board, tree, filter, working }: { board: Board; tree: Work
   const markdown = () => boardMarkdown(board, name, filter, working)
   return <DropdownMenu>
     <DropdownMenuTrigger asChild>
-      <Button variant="ghost" size="xs" className="rounded-sm"><FileDownIcon />Export</Button>
+      <Button variant="ghost" size="icon-xs" className="rounded-sm pointer-coarse:size-11" aria-label={EXPORT} title={EXPORT}><FileDownIcon /></Button>
     </DropdownMenuTrigger>
     <DropdownMenuContent align="end" className="w-52">
       <DropdownMenuItem onSelect={() => copy(markdown(), COPIED_BOARD, true, COPY_SOURCE)}>Copy as Markdown</DropdownMenuItem>
@@ -250,8 +266,8 @@ function SessionFilter({ board, tree, filter, setFilter }: { board: Board; tree:
   const label = picked ? picked.title || UNTITLED : null
   return <DropdownMenu>
     <DropdownMenuTrigger asChild>
-      <Button variant="ghost" size="xs" className="max-w-48 rounded-sm" aria-label={label ? `Filter by session: ${label}` : "Filter by session"}>
-        <MessagesSquareIcon /><span className="truncate">{label ?? "Session"}</span>
+      <Button variant="outline" size="xs" className="w-full justify-start rounded-sm pointer-coarse:min-h-11" aria-label={label ? `${FILTER_BY_SESSION}: ${label}` : FILTER_BY_SESSION}>
+        <MessagesSquareIcon /><span className="truncate">{label ?? "Any session"}</span>
       </Button>
     </DropdownMenuTrigger>
     <DropdownMenuContent align="start" className="max-h-80 w-64 overflow-y-auto">
