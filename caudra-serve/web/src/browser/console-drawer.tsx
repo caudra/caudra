@@ -7,6 +7,7 @@ import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useDragToDismiss } from "#web/lib/drag-dismiss"
 import { Control } from "./control"
 import { levelCounts, shownLines, type ConsoleFilter, type ConsoleLine } from "./console"
+import { useConsoleLines, type PageFeed } from "./use-browser"
 
 const STICK_PX = 24
 const SCOPE_NOTE = "Shows messages logged while this tab is open in the panel."
@@ -24,8 +25,13 @@ const LEVEL_LABELS: Record<ConsoleLine["level"], string> = {
 
 const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`
 
-type Props = {
-  lines: ConsoleLine[]
+/** The console of tab `tab`, which each part reads itself so a message draws only what shows it. */
+type Source = {
+  feed: PageFeed
+  tab: string
+}
+
+type Props = Source & {
   clear: () => void
   cite: (line: ConsoleLine) => void
   citeBlocked: string | null
@@ -39,9 +45,9 @@ type Toggle = {
 }
 
 /** The toolbar button that opens the console, counting its errors and warnings. */
-export function ConsoleButton({ lines, id, open, setOpen, inMenu = false }: Pick<Props, "lines"> & Toggle & { inMenu?: boolean }) {
+export function ConsoleButton({ feed, tab, id, open, setOpen, inMenu = false }: Source & Toggle & { inMenu?: boolean }) {
   const phone = usePhoneLayout()
-  const counts = levelCounts(lines)
+  const counts = levelCounts(useConsoleLines(feed, tab))
   const problems = counts.error + counts.warning
   const props = {
     "aria-expanded": open,
@@ -93,12 +99,14 @@ export function ConsolePanel({ id, ...props }: Props & Pick<Toggle, "id">) {
 }
 
 function ConsoleBody({
-  lines,
+  feed,
+  tab,
   clear,
   cite,
   citeBlocked,
   note = false
 }: Props & { note?: boolean }) {
+  const lines = useConsoleLines(feed, tab)
   const [filter, setFilter] = useState<ConsoleFilter>("all")
   const list = useRef<HTMLOListElement>(null)
   const stuck = useRef(true)

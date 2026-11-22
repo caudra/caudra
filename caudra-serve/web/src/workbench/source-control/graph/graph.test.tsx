@@ -282,6 +282,12 @@ test("a commit file's menu opens the file as that commit left it", async () => {
 const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(element => element.textContent === label)!
 const dialogButton = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(element => element.textContent === label)!
 
+test("a commit's ref labels mount no menu until one is asked for", async () => {
+  await mount()
+
+  expect(row(MERGE).querySelector('[aria-haspopup="menu"]')).toBeNull()
+})
+
 test("the +N chip lists every ref on the commit, and a tag's Delete Tag deletes it once confirmed", async () => {
   const { client } = await mount()
 

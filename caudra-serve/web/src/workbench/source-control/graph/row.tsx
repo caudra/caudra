@@ -109,12 +109,14 @@ export function RequestPills({ requests = [] }: { requests?: readonly GraphReque
 
 /** The first label and a count of the rest, which narrow before the `Summary`
  * beside them does. With `actions`, a click on the count or a right-click on
- * either opens the menu of every label. */
+ * either opens the menu of every label, which mounts only once first asked for,
+ * so scrolling a graph past labelled rows costs no Radix menus. */
 export function RefBadges({ labels, color, defaultBranch, actions, onMenu }: { labels: readonly Label[]; color: string; defaultBranch: string | null; actions?: CommitActions; onMenu?: () => void }) {
   const [menu, setMenu] = useState(false)
+  const [armed, setArmed] = useState(false)
   const [shown, ...hidden] = labels
   if (!shown) return null
-  const open = actions && ((event: MouseEvent) => { event.preventDefault(); event.stopPropagation(); onMenu?.(); setMenu(true) })
+  const open = actions && ((event: MouseEvent) => { event.preventDefault(); event.stopPropagation(); onMenu?.(); setArmed(true); setMenu(true) })
   const badges = <span className={cn("flex shrink items-center gap-1", hidden.length > 0 ? "min-w-16" : "min-w-9")} onContextMenu={open}>
     <LabelBadge label={shown} color={color} defaultBranch={defaultBranch} className="max-w-40" />
     {hidden.length > 0 && <Tooltip>
@@ -124,7 +126,7 @@ export function RefBadges({ labels, color, defaultBranch, actions, onMenu }: { l
       <TooltipContent className="flex-col items-start">{hidden.map(label => <span key={refKey(label.ref)}>{label.ref.name}</span>)}</TooltipContent>
     </Tooltip>}
   </span>
-  if (!actions) return badges
+  if (!actions || !armed) return badges
   const stop = (event: SyntheticEvent) => event.stopPropagation()
   return <DropdownMenu open={menu} onOpenChange={setMenu}>
     <DropdownMenuTrigger asChild onPointerDown={event => event.preventDefault()}>{badges}</DropdownMenuTrigger>

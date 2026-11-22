@@ -12,6 +12,7 @@ import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, useApp, type AppState, type AppStore } from "@/store"
 import type { BrowserTab } from "./page"
 import { ConsoleButton } from "./console-drawer"
+import { pageFeed } from "./use-browser"
 import { BROWSER_MENU, BrowserMenu, type MenuAction } from "./menu"
 import type { ViewerKind } from "@/browser/schema"
 import { MAX_LISTED, useSendTarget } from "./send-to"
@@ -54,6 +55,8 @@ const ACTIONS: MenuAction[] = [
   { label: "DevTools", unavailable: NO_DEVTOOLS, run: openDevtools }
 ]
 
+const FEED = pageFeed()
+
 function Harness() {
   const tab = useApp((state) => state.center.tabs[ID]) as BrowserTab
   const sendTarget = useSendTarget(tab)
@@ -61,7 +64,7 @@ function Harness() {
   return (
     <>
       <BrowserMenu id={ID} tab={tab} sendTarget={sendTarget} view="dom" chooseView={chooseView} actions={ACTIONS}>
-        <ConsoleButton inMenu lines={[]} id="console" open={open} setOpen={setOpen} />
+        <ConsoleButton inMenu feed={FEED} tab={ID} id="console" open={open} setOpen={setOpen} />
       </BrowserMenu>
       <output>{sendTarget.target?.id}</output>
     </>

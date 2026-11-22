@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { ConsoleSheet } from "#web/browser/console-drawer"
 import type { ConsoleLine } from "#web/browser/console"
+import { pageFeed } from "#web/browser/use-browser"
 import { drag, settled, type At } from "#web/test/touch"
 
 declare global {
@@ -14,7 +15,10 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 const HEIGHT = 500
 const X = 200
+const TAB = "t1"
 const LINES: ConsoleLine[] = [{ id: 0, level: "error", text: "boom", url: null, ts: 0 }]
+const FEED = pageFeed()
+FEED.setState({ console: { next: LINES.length, tabs: { [TAB]: LINES } } })
 const mounted: Root[] = []
 
 afterEach(() => {
@@ -24,7 +28,7 @@ afterEach(() => {
 
 function Console() {
   const [open, setOpen] = useState(true)
-  return <ConsoleSheet open={open} setOpen={setOpen} lines={LINES} clear={() => {}} cite={() => {}} citeBlocked={null} />
+  return <ConsoleSheet open={open} setOpen={setOpen} feed={FEED} tab={TAB} clear={() => {}} cite={() => {}} citeBlocked={null} />
 }
 
 async function mountOpen() {
