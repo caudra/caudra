@@ -9,6 +9,7 @@ import {
 } from "react"
 import { browserProjectKey } from "@/center/model"
 import { usePageVisible } from "#web/hooks/use-page-visible"
+import { useQuietState } from "#web/hooks/use-quiet-state"
 import type { NodeId } from "@/lib/node"
 import { useApp, type BrowserFallback } from "@/store"
 import { useStore } from "zustand"
@@ -84,21 +85,21 @@ export function useBrowserPage(
   /** An install that ended, after which the status is asked again for the
    * browser it left. */
   const settled = install !== null && !installing(install) ? install.state : null
-  const [connection, setConnection] = useState<ConnectionState>("connecting")
+  const [connection, setConnection] = useQuietState<ConnectionState>("connecting")
   const preferredKind = useApp((state) => state.browserView)
   const fallbacks = useApp((state) => state.browserFallbacks)
   const chooseView = useApp((state) => state.chooseBrowserView)
   const recordFallback = useApp((state) => state.fallbackBrowserView)
   const reportPages = useApp((state) => state.reportBrowserPages)
-  const [capability, setCapability] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [capability, setCapability] = useQuietState<string | null>(null)
+  const [error, setError] = useQuietState<string | null>(null)
   const [feed] = useState(pageFeed)
   const [downloads, setDownloads] = useState<Download[]>([])
-  const [picker, setPicker] = useState<Extract<ServerMessage, { type: "picker" }> | null>(null)
+  const [picker, setPicker] = useQuietState<Extract<ServerMessage, { type: "picker" }> | null>(null)
   const [retry, setRetry] = useState(0)
-  const [grabbing, setGrabbing] = useState(false)
-  const [selecting, setSelecting] = useState(false)
-  const [shooting, setShooting] = useState(false)
+  const [grabbing, setGrabbing] = useQuietState(false)
+  const [selecting, setSelecting] = useQuietState(false)
+  const [shooting, setShooting] = useQuietState(false)
   const dispatchConsole = (action: ConsoleAction) =>
     feed.setState((state) => ({ console: consoleLog(state.console, action) }))
   const grabbed = useEffectEvent(onGrab)
@@ -148,7 +149,7 @@ export function useBrowserPage(
         waitingForNewTab.current = new Set(feed.getState().tabs.map((tab) => tab.id))
       rawSend(message)
     },
-    [feed, rawSend]
+    [feed, rawSend, setError]
   )
   const subscribe = useCallback((listener: (frame: Frame) => void) => {
     frameListener.current = listener
@@ -164,7 +165,7 @@ export function useBrowserPage(
       .status()
       .then((next) => {
         if (disposed) return
-        setStatus(next)
+        setStatus((previous) => shared(previous, next))
         setError(null)
       })
       .catch((error: unknown) => {

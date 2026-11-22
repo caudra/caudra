@@ -1,7 +1,7 @@
 import { afterEach, expect, mock, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { join } from "node:path"
-import { act } from "react"
+import { act, Profiler } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import type { BrowserStatus, ServerMessage, Tab } from "@/browser/schema"
@@ -20,12 +20,16 @@ const TAB: Tab = { id: "t1", url: "https://example.com/", title: "Example", owne
 const PAGE: BrowserTab = { kind: "browser", node: SELF_NODE, project: PROJECT, page: TAB.id }
 const STATUS = { executable: { path: "/bin/chromium", source: "path", flavor: "full" }, refused: null, install: { state: "idle" } } as BrowserStatus
 const NOTHING = () => undefined
+const DROPPED = 1006
+const container = () => document.body
 
 let tell = (_message: ServerMessage) => undefined as void
+let close = (_code: number, _reason: string) => undefined as void
 const client = {
   status: async () => STATUS,
   connect: async (_kind: string, events: ViewerEvents) => {
     tell = events.message
+    close = events.closed
     return { send: NOTHING, close: NOTHING }
   },
 }
@@ -43,6 +47,8 @@ afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
 })
+
+const commits = { count: 0 }
 
 async function mountPage() {
   const store = createAppStore({
@@ -62,7 +68,9 @@ async function mountPage() {
   mounted.push(root)
   await act(async () => root.render(
     <RouterContextProvider router={router}>
-      <StoreContext.Provider value={store}><BrowserPage id="browser" tab={PAGE} /></StoreContext.Provider>
+      <StoreContext.Provider value={store}>
+        <Profiler id="page" onRender={() => commits.count++}><BrowserPage id="browser" tab={PAGE} /></Profiler>
+      </StoreContext.Provider>
     </RouterContextProvider>,
   ))
   await act(async () => tell({ type: "tabs", tabs: [TAB], active: TAB.id }))
@@ -77,4 +85,14 @@ test("a download leaves the page's toolbar undrawn", async () => {
 
   expect(container.querySelector("summary")?.textContent).toBe("Downloads (1)")
   expect(drawnWith(container, Control)).toBe(before)
+})
+
+test("a dropped connection draws the page once, leaving its picks and grabs as they were", async () => {
+  await mountPage()
+  commits.count = 0
+
+  await act(async () => close(DROPPED, "gone"))
+
+  expect(container().querySelector(".browser-connection")?.textContent).toBe("Reconnecting…")
+  expect(commits.count).toBe(1)
 })

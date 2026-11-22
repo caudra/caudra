@@ -17,6 +17,7 @@ import { chatTabId, type CenterTab, type TabId } from "@/center/model"
 import type { Context } from "@/composer/draft"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { useQuietState } from "#web/hooks/use-quiet-state"
 import { useOpenSession } from "#web/router"
 import { useApp } from "@/store"
 import { errorMessage } from "@/lib/error-message"
@@ -147,7 +148,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const [url, setUrl] = useState("")
   const [ports, setPorts] = useState<ListeningPort[] | null>(null)
   const [portsLoading, setPortsLoading] = useState(false)
-  const [devtools, setDevtools] = useState<{ tab: string; url: string } | null>(null)
+  const [devtools, setDevtools] = useQuietState<{ tab: string; url: string } | null>(null)
   const [devtoolsLoading, setDevtoolsLoading] = useState(false)
   const [consoleOpen, setConsoleOpen] = useState(false)
   const consoleId = useId()

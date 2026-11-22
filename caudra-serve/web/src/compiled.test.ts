@@ -21,6 +21,7 @@ const HOT = [
   "components/shortcuts.tsx",
   "components/workspace.tsx",
   "composer/composer.tsx",
+  "hooks/use-quiet-state.ts",
   "sessions/session-list.tsx",
   "sessions/session-row.tsx",
   "workbench/source-control/commit-tab/index.tsx",
