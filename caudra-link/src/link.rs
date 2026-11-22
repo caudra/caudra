@@ -371,6 +371,11 @@ impl Link {
         self.closed.close(code.clone());
         self.control.close(code);
     }
+
+    /// Whether `other` is a handle to this same link.
+    pub fn same_link(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.closed, &other.closed)
+    }
 }
 
 struct DriverGuard {

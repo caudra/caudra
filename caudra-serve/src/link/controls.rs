@@ -132,15 +132,17 @@ impl LinkActivity {
         }
     }
 
-    /// Notes `link` as the one open to `hub` until the answer drops.
+    /// Notes `link` as the one open to `hub` until the answer drops or
+    /// another link to `hub` is noted.
     pub(super) fn linked(&self, hub: &Hub, link: Link) -> Opened {
         let id = hub_id(hub);
         let mut links = self.links();
         links.retain(|(open, _)| *open != id);
-        links.push((id.clone(), link));
+        links.push((id.clone(), link.clone()));
         Opened {
             activity: self.clone(),
             id,
+            link,
         }
     }
 
@@ -160,11 +162,14 @@ impl LinkActivity {
 pub(super) struct Opened {
     activity: LinkActivity,
     id: String,
+    link: Link,
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
-        self.activity.links().retain(|(open, _)| *open != self.id);
+        self.activity
+            .links()
+            .retain(|(open, link)| *open != self.id || !link.same_link(&self.link));
     }
 }
 
