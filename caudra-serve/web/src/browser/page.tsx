@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useId, useState } from "react"
+import { useCallback, useEffect, useEffectEvent, useId, useRef, useState } from "react"
 import { toast } from "sonner"
 import {
   ArrowLeftIcon,
@@ -31,10 +31,12 @@ import { fallbackText } from "./dom-messages"
 import { receiveGrab, selectionContext } from "./grab"
 import { ActionItem, BrowserMenu, type MenuAction } from "./menu"
 import { installing } from "./model"
+import { groupPorts, PortSections, useBrowserProject } from "./ports"
 import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
 import type { BrowserStatus, Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "@/browser/schema"
 import { receiveScreenshot, type ReceivedShot } from "./screenshot"
 import { useSendTarget } from "./send-to"
+import { BrowserHome } from "./home"
 import { BrowserSplit } from "./split"
 import type { TargetSession } from "./target"
 import { useBrowserPage, type BrowserSession } from "./use-browser"
@@ -75,6 +77,8 @@ const SHOTS: { label: string; area: ShotArea | null }[] = [
   { label: "Full page", area: { kind: "full" } }
 ]
 const AGENT_PICKER = "The agent is using this tab. Take over to choose."
+export const NO_PAGE = "Open a page first."
+const BLANK_URL = "about:blank"
 
 export type BrowserTab = Extract<CenterTab, { kind: "browser" | "browser-new" }>
 
@@ -173,14 +177,21 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const offline = away && OFFLINE[away]
   const tabBlocked = offline ?? (current ? null : OPENING)
   const inputBlocked = tabBlocked ?? (controlled ? AGENT_TAB : null)
+  const blank = current?.url === BLANK_URL && !current.loading
+  const pageBlocked = blank ? NO_PAGE : null
   const grabBlocked = target
-    ? kind === "dom"
-      ? tabBlocked
-      : inputBlocked
+    ? ((kind === "dom" ? tabBlocked : inputBlocked) ?? pageBlocked)
     : NO_SESSION
   const shotBlocked = target
-    ? (tabBlocked ?? (shooting ? SHOOTING : null))
+    ? (tabBlocked ?? pageBlocked ?? (shooting ? SHOOTING : null))
     : NO_SESSION
+  const { roots } = useBrowserProject(node, project)
+  const recordPage = useApp((state) => state.recordBrowserPage)
+  const settledUrl = current && !current.loading ? current.url : null
+  const settledTitle = current?.title ?? ""
+  useEffect(() => {
+    if (settledUrl !== null) recordPage(node, project, { url: settledUrl, title: settledTitle })
+  }, [recordPage, node, project, settledUrl, settledTitle])
   const grabbing = grab.on
   const picking = grabbing || selecting
   const cancelPicking = useEffectEvent((event: KeyboardEvent) => {
@@ -266,7 +277,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const browsing = (
     <>
       <div ref={observeToolbar} className="browser-toolbar">
-        <AddressBar current={current} blocked={inputBlocked} send={send} />
+        <AddressBar current={current} blocked={inputBlocked} send={send} focus={blank && !controlled && !phone} />
         <div className="browser-tools">
           <span role="status" className="browser-connection">
             {away && CONNECTION[away]}
@@ -349,7 +360,9 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       <BrowserSplit
         page={
           <div className="browser-viewport">
-            {current && live ? (
+            {current && live && blank ? (
+              <BrowserHome node={node} project={project} scan={client.ports} send={send} blocked={inputBlocked} />
+            ) : current && live ? (
               <BrowserView
                 key={`${current.id}:${connection}:${kind}`}
                 kind={kind}
@@ -452,22 +465,14 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
             </DialogHeader>
             <DialogBody>
               {ports.length ? (
-                ports.map((port) => (
-                  <button
-                    className="browser-port"
-                    key={port.port}
-                    onClick={() => {
-                      send({ type: "navigate", url: port.url })
-                      setPorts(null)
-                    }}
-                  >
-                    <strong>{port.title || port.url}</strong>
-                    <span>
-                      {port.url} · {port.command || port.server || "HTTP"}
-                      {port.pid ? ` · PID ${port.pid}` : ""}
-                    </span>
-                  </button>
-                ))
+                <PortSections
+                  groups={groupPorts(ports, roots)}
+                  unavailable={inputBlocked}
+                  open={(url) => {
+                    send({ type: "navigate", url })
+                    setPorts(null)
+                  }}
+                />
               ) : (
                 <p>No local HTTP servers found.</p>
               )}
@@ -543,16 +548,26 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
 function AddressBar({
   current,
   blocked,
-  send
+  send,
+  focus
 }: {
   current: Tab | null
   blocked: string | null
   send: BrowserSession["send"]
+  /** Whether to put the caret in the address once for each page that asks, as on a new tab. */
+  focus: boolean
 }) {
   const [url, setUrl] = useState("")
+  const input = useRef<HTMLInputElement>(null)
+  const focusedPage = useRef<string | null>(null)
   useEffect(() => {
-    setUrl(current?.url === "about:blank" ? "" : (current?.url ?? ""))
+    setUrl(current?.url === BLANK_URL ? "" : (current?.url ?? ""))
   }, [current?.url, current?.id])
+  useEffect(() => {
+    if (!focus || blocked || !current || focusedPage.current === current.id) return
+    focusedPage.current = current.id
+    input.current?.focus()
+  }, [focus, blocked, current])
   return (
     <form
       className="browser-address"
@@ -589,6 +604,7 @@ function AddressBar({
         {current?.loading ? <SquareIcon /> : <RotateCwIcon />}
       </Control>
       <input
+        ref={input}
         aria-label="Browser address"
         placeholder="Enter a URL"
         value={url}

@@ -1,3 +1,4 @@
+import { z } from "zod"
 import type { StateCreator } from "zustand/vanilla"
 import type { AppState, TokenStorage } from "@/store"
 import type { DomFallbackReason, Tab, ViewerKind } from "@/browser/schema"
@@ -8,7 +9,24 @@ import { shared } from "@/lib/share"
 import { scopeHasProject } from "@/store/projects"
 
 const VIEW_KEY = "caudra-browser-view"
+const RECENTS_KEY = "caudra-browser-recent"
+export const MAX_RECENTS = 8
+/** The addresses worth opening again: a blank page or the browser's own pages are not. */
+const RECORDED = /^(https?|file):/i
 export type BrowserFallback = DomFallbackReason | "frameFailed"
+
+const recentPageSchema = z.strictObject({ url: z.string(), title: z.string() })
+const recentsSchema = z.record(z.string(), z.array(recentPageSchema))
+export type RecentPage = z.infer<typeof recentPageSchema>
+
+function storedRecents(storage: TokenStorage): Record<string, RecentPage[]> {
+  try {
+    const parsed = recentsSchema.safeParse(JSON.parse(storage.getItem(RECENTS_KEY) ?? "{}"))
+    return parsed.success ? parsed.data : {}
+  } catch {
+    return {}
+  }
+}
 
 export interface BrowserState {
   browserView: ViewerKind
@@ -24,6 +42,9 @@ export interface BrowserState {
    * `browserProjectKey`. */
   browserNews: Record<string, BrowserNews>
   hearBrowser: (news: BrowserNews) => void
+  /** The pages each project's browser showed last, newest first, by `browserProjectKey`. */
+  browserRecents: Record<string, RecentPage[]>
+  recordBrowserPage: (node: NodeId, project: string, page: RecentPage) => void
 }
 
 export function createBrowserSlice(
@@ -69,5 +90,20 @@ export function createBrowserSlice(
         const kept = shared(state.browserNews[key], news)
         return kept === state.browserNews[key] ? state : { browserNews: { ...state.browserNews, [key]: kept } }
       }),
+    browserRecents: storedRecents(storage),
+    recordBrowserPage: (node, project, page) => {
+      if (!RECORDED.test(page.url)) return
+      const key = browserProjectKey(node, project)
+      const pages = get().browserRecents[key] ?? []
+      if (pages[0]?.url === page.url && pages[0].title === page.title) return
+      const browserRecents = {
+        ...get().browserRecents,
+        [key]: [page, ...pages.filter((shown) => shown.url !== page.url)].slice(0, MAX_RECENTS),
+      }
+      set({ browserRecents })
+      try {
+        storage.setItem(RECENTS_KEY, JSON.stringify(browserRecents))
+      } catch {}
+    },
   })
 }

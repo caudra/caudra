@@ -1496,6 +1496,7 @@ fn golden_wire_fixtures_match() {
             command: "node".to_owned(),
             framework: Some("Vite".to_owned()),
             likely_dev_server: true,
+            cwd: Some("/home/user/app".to_owned()),
         }],
     });
     let rendered = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());

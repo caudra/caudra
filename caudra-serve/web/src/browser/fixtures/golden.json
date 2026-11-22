@@ -948,7 +948,8 @@
       "pid": 4242,
       "command": "node",
       "framework": "Vite",
-      "likelyDevServer": true
+      "likelyDevServer": true,
+      "cwd": "/home/user/app"
     }
   ]
 }
