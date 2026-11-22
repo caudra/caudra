@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, expect, mock, spyOn, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, expect, jest, mock, spyOn, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -80,6 +80,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 beforeAll(() => { Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => VIEWPORT_PX }) })
 afterEach(() => {
+  jest.useRealTimers()
   for (const root of mounted.splice(0)) act(() => root.unmount())
   unmountAll()
   retractWorkbench(KEY)
@@ -103,6 +104,7 @@ function onlineStore(): AppStore {
 }
 
 const FIVE_MINUTES = 5 * 60
+const MINUTE_MS = 60_000
 
 async function mount(commit?: string, graph: GitGraph | ((query: GraphQuery) => GitGraph) = GRAPH, fetchedAt: number | null = null) {
   const store = onlineStore()
@@ -153,6 +155,18 @@ test("the toolbar tells how long ago the repository last fetched, with the time 
 
   const fetched = [...document.querySelectorAll("span")].find(span => span.textContent === "Fetched 5 minutes ago")
   expect(fetched?.title).toBe(new Date(fetchedAt * 1000).toLocaleString())
+})
+
+test("a minute passing redraws the fetched note alone, not the graph", async () => {
+  jest.useFakeTimers()
+  await mount(undefined, GRAPH, Math.round(Date.now() / 1000) - FIVE_MINUTES)
+  const drawn = spyOn(table, "CommitTable")
+
+  act(() => jest.advanceTimersByTime(MINUTE_MS))
+
+  expect([...document.querySelectorAll("span")].some(span => span.textContent === "Fetched 6 minutes ago")).toBe(true)
+  expect(drawn).not.toHaveBeenCalled()
+  drawn.mockRestore()
 })
 
 test("the keyboard moves the selection, and Escape clears it", async () => {

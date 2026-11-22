@@ -8,7 +8,7 @@ import {
   DropdownMenuSubTrigger, DropdownMenuTrigger,
 } from "#web/components/ui/dropdown-menu"
 import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
-import { useNow } from "#web/hooks/use-now"
+import { useClock } from "#web/hooks/use-now"
 import type { workbenchClient } from "@/workbench/client"
 import type { ActionDialog } from "../dialogs"
 import type { Stash, StashRequest } from "@/workbench/schema"
@@ -29,10 +29,16 @@ export function FetchItems({ remotes, actions, disabled }: { remotes: readonly s
 }
 
 /** When the repository last fetched, as text and the absolute time, kept
- * current by the minute. `null` before the first fetch. */
+ * current by the minute, and drawing again only when its text changes. `null` before the first fetch. */
 export function useFetched(fetchedAt: number | null): { text: string; time: string } | null {
-  const now = useNow()
-  return fetchedAt === null ? null : { text: fetchedText(fetchedAt, now), time: new Date(fetchedAt * 1000).toLocaleString() }
+  const text = useClock(now => fetchedAt === null ? null : fetchedText(fetchedAt, now))
+  return fetchedAt === null || text === null ? null : { text, time: new Date(fetchedAt * 1000).toLocaleString() }
+}
+
+/** When the repository last fetched, as a note that alone draws again as the minutes pass. */
+export function FetchedNote({ fetchedAt }: { fetchedAt: number | null }) {
+  const fetched = useFetched(fetchedAt)
+  return fetched && <span className="truncate text-xs text-muted-foreground" title={fetched.time}>{fetched.text}</span>
 }
 
 /** Fetch, beside a menu that fetches every remote or one, where there is more than one. */

@@ -23,7 +23,7 @@ import { worktreeRefOf } from "../../use-worktree"
 import { useCommitDetail } from "../commit-detail"
 import { syncState } from "../model"
 import { Action, GitOutputPanel } from "../parts"
-import { FetchButton, useFetched } from "../toolbar"
+import { FetchButton, FetchedNote } from "../toolbar"
 import { remoteActions, useGitRunner, useRefs } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetOf, commitActions, fileCommands } from "../graph/actions"
@@ -97,7 +97,6 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const rowPrefix = useId()
   const actions = remoteActions(client, git.run, syncState(refs))
   const busy = !!git.running
-  const fetched = useFetched(refs?.fetched_at ?? null)
 
   const select = (index: number | null, align: "auto" | "center" = "auto") => {
     setSelectedKey(index === null ? null : keys[index]!)
@@ -163,7 +162,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
       </>}
       <span className="flex-1" />
       {git.running ? <span role="status" className="truncate text-xs text-muted-foreground">{git.running}…</span>
-        : fetched && <span className="truncate text-xs text-muted-foreground" title={fetched.time}>{fetched.text}</span>}
+        : <FetchedNote fetchedAt={refs?.fetched_at ?? null} />}
       <Action label="Go to Current History Item" disabled={!graph.head} onClick={() => { if (graph.head) setPending(graph.head) }}><LocateFixedIcon /></Action>
       <FetchButton actions={actions} remotes={refs?.remote_names ?? []} busy={busy} fetchedAt={refs?.fetched_at ?? null} />
       <Action label="Pull" disabled={busy} onClick={() => { void actions.pull() }}><ArrowDownIcon /></Action>
