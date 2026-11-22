@@ -87,24 +87,25 @@ export function useMediaTarget(sessionId: string | null = null): InstanceTarget 
   return store ? sessionTarget(store.getState(), id) : { node: SELF_NODE }
 }
 
-export function useMediaWorktree() {
+/** The worktree of the session showing the media: the session of the
+ * transcript around it, else `sessionId`. */
+export function useMediaWorktree(sessionId: string | null = null) {
   const store = useContext(StoreContext)
-  const context = useMedia()
+  const id = useMedia()?.sessionId ?? sessionId
   return useCallback(() => {
     const state = store?.getState()
-    const id = context?.sessionId ?? null
     const session = id ? state?.sessions[id] : undefined
     return state
       ? selectedWorktree(projectsOf(state, nodeOf(session)), id, session?.cwd ?? null, session?.instance)
       : null
-  }, [store, context])
+  }, [store, id])
 }
 
 /** Changes when the session's worktree does, so a file read that ran before
  * the projects loaded runs again. */
-export function useMediaWorktreeKey(): string {
+export function useMediaWorktreeKey(sessionId: string | null = null): string {
   const store = useContext(StoreContext)
-  const worktree = useMediaWorktree()
+  const worktree = useMediaWorktree(sessionId)
   return useSyncExternalStore(
     store?.subscribe ?? NO_SUBSCRIPTION,
     () => {

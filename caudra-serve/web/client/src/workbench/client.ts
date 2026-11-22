@@ -15,6 +15,8 @@ const PROTOCOL = "caudra.workbench"
 const BAD_FRAME = "The server sent an invalid workbench event"
 /** How many paths the server checks for an upload in one request. */
 const UPLOAD_CHECK_LIMIT = 10_000
+/** The `read` reply header that says whether the file holds binary bytes. */
+export const BINARY_HEADER = "x-caudra-binary"
 
 export class WorkbenchError extends Error {
   readonly status: number
@@ -143,7 +145,7 @@ export function workbenchClient(id: string, options: Options) {
       const hash = hashSchema.parse({ hash: response.headers.get("x-caudra-content-hash") }).hash
       if (response.status === 304) return { status: 304, hash }
       const status = z.union([z.literal(200), z.literal(206)]).parse(response.status)
-      return { status, hash, etag: response.headers.get("etag") ?? "", binary: response.headers.get("x-caudra-binary") === "true", contentType: response.headers.get("content-type") ?? "application/octet-stream", contentRange: response.headers.get("content-range"), bytes: await response.arrayBuffer() }
+      return { status, hash, etag: response.headers.get("etag") ?? "", binary: response.headers.get(BINARY_HEADER) === "true", contentType: response.headers.get("content-type") ?? "application/octet-stream", contentRange: response.headers.get("content-range"), bytes: await response.arrayBuffer() }
     },
     /** Where `read` fetches `filePath` from, for a reader that asks for its own ranges through `send`. */
     readUrl: (filePath: string, include_ignored = false) => path("read", { path: filePath, include_ignored }),
