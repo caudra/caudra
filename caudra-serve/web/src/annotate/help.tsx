@@ -12,28 +12,36 @@ export function EditorHelp({ open, onOpenChange }: { open: boolean; onOpenChange
           <DialogTitle>{HELP_TITLE}</DialogTitle>
           <DialogDescription>The keys follow Excalidraw. Escape steps back one thing at a time.</DialogDescription>
         </DialogHeader>
-        <DialogBody className="space-y-4">
-          {KEY_GROUPS.map((group) => (
-            <section key={group} aria-label={group}>
-              <h3 className="mb-2 text-sm font-medium text-muted-foreground">{group}</h3>
-              <dl className="space-y-2 text-sm">
-                {EDITOR_KEYS.filter((entry) => entry.group === group).map((entry) => (
-                  <div key={entry.id} className="flex items-center justify-between gap-4">
-                    <dt>{entry.label}</dt>
-                    <dd className="flex flex-wrap justify-end gap-1">
-                      {keysOf(entry, MAC).map((keys) => (
-                        <kbd key={keys} className="rounded border bg-muted px-2 py-1 font-mono text-xs">
-                          {keyLabel(keys, MAC)}
-                        </kbd>
-                      ))}
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-            </section>
-          ))}
-        </DialogBody>
+        <HelpKeys />
       </DialogContent>
     </Dialog>
+  )
+}
+
+/** The key rows, a component of their own so that the closed dialog, which
+ * mounts no content, builds none of them. */
+function HelpKeys() {
+  return (
+    <DialogBody className="space-y-4">
+      {KEY_GROUPS.map((group) => (
+        <section key={group} aria-label={group}>
+          <h3 className="mb-2 text-sm font-medium text-muted-foreground">{group}</h3>
+          <dl className="space-y-2 text-sm">
+            {EDITOR_KEYS.filter((entry) => entry.group === group).map((entry) => (
+              <div key={entry.id} className="flex items-center justify-between gap-4">
+                <dt>{entry.label}</dt>
+                <dd className="flex flex-wrap justify-end gap-1">
+                  {keysOf(entry, MAC).map((keys) => (
+                    <kbd key={keys} className="rounded border bg-muted px-2 py-1 font-mono text-xs">
+                      {keyLabel(keys, MAC)}
+                    </kbd>
+                  ))}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+      ))}
+    </DialogBody>
   )
 }
