@@ -1,12 +1,15 @@
+import type { LucideIcon } from "lucide-react-native"
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react"
-import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native"
+import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from "react-native"
+import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { router } from "expo-router"
 import { useShallow } from "zustand/react/shallow"
 
 import { UNTITLED } from "@/center/model"
-import { modelGroups } from "@/composer/catalog"
+import { modelGroups, type ModelCatalog } from "@/composer/catalog"
 import { EMPTY_DRAFT, hasPrompt, type Draft } from "@/composer/draft"
 import { expandedText } from "@/composer/pastes"
+import { CHOOSE_MODEL, modelDetail, NO_MATCHING_MODELS, SEARCH_MODELS } from "@/controls/model"
 import { createHandoffs, HANDOFF_BUSY, HANDOFF_CHANGED, HANDOFF_DONE, type HandoffOutcome, type HandoffSource } from "@/dispatch/handoff"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { linkedPlace } from "@/navigation/prompt-link"
@@ -18,11 +21,15 @@ import { ATTENTION_LABELS, sessionAttention } from "@/sessions/organization"
 import { placeOptions } from "@/sessions/place"
 import { START_FAILED, startModels, startSession } from "@/sessions/start"
 import { newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
+import { BottomSheet, OptionRow, SheetTitle } from "~/asks/controls"
 import { useHandoff } from "~/dispatch/use-handoff"
 import { useLeaveScreen } from "~/navigation/leave-screen"
 import { queueHref } from "~/navigation/routes"
+import { Button } from "~/ui/button"
+import { ChoiceRow } from "~/ui/choice-row"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
+import { Notice } from "~/ui/notice"
 
 export const NEW_SESSION = "New session"
 export const THIS_MACHINE = "This machine"
@@ -45,8 +52,15 @@ export const HANDOFF_NOTE = "It waits unsent in the new chat's composer, where y
 export const CHECKOUT_GONE = "This checkout is no longer on that machine."
 export const HANDOFF_INTERRUPTED = "The connection dropped before the session started. Start again."
 const TRY_AGAIN = "Try again"
+const CHOOSE_ONE = "Choose one"
+const LOADING = "Loading…"
+const FOOTER_GAP_PX = 12
 const PROCESS_KINDS: Record<NodeInstance["process_kind"], string> = { tui: "Terminal UI", headless: "Headless", server: "Server" }
 const HANDOFF_NOTES: Partial<Record<HandoffOutcome["kind"], string>> = { busy: HANDOFF_BUSY, done: HANDOFF_DONE, interrupted: HANDOFF_INTERRUPTED }
+
+type Picking = "machine" | "instance" | "project" | "worktree" | "model"
+
+const instanceLabel = (row: NodeInstance) => `${PROCESS_KINDS[row.process_kind]} · PID ${row.pid}`
 
 /** Each card or issue starts one session per app run, whichever screen starts it. */
 const startHandoff = createHandoffs()
@@ -59,35 +73,59 @@ interface Place {
   project?: Project
 }
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function Section({ title, icon, children }: { title: string; icon: LucideIcon; children: ReactNode }) {
   return (
     <View className="gap-2">
-      <Text className="text-sm font-medium text-muted-foreground">{title}</Text>
+      <View className="flex-row items-center gap-2">
+        <Icon icon={icon} size="sm" className="text-muted-foreground" />
+        <Text accessibilityRole="header" className="text-sm font-medium text-muted-foreground">{title}</Text>
+      </View>
       {children}
     </View>
   )
 }
 
-function Choice({ id, label, detail, selected, disabled = false, onPress, children }: { id: string; label: string; detail?: string; selected: boolean; disabled?: boolean; onPress: () => void; children?: ReactNode }) {
+/** One thing the session starts with, named with its current choice. Tapping
+ * it lists the choices under it, or opens a sheet where `open` is absent. */
+function Pick({ kind, title, icon, value, open, loading = false, onPress, children }: { kind: Picking; title: string; icon: LucideIcon; value: string; open?: boolean; loading?: boolean; onPress: () => void; children?: ReactNode }) {
+  const chevron = open === undefined ? icons.forward : open ? icons.up : icons.down
   return (
-    <Pressable
-      testID={id}
-      accessibilityRole="radio"
-      accessibilityState={{ selected, disabled }}
-      disabled={disabled}
-      onPress={onPress}
-      className={`rounded-md border px-3 py-2 ${selected ? "border-primary bg-accent" : "border-border"} ${disabled ? "opacity-50" : ""}`}
-    >
-      <Text numberOfLines={1} className="text-foreground">
-        {label}
-      </Text>
-      {detail !== undefined && (
-        <Text numberOfLines={1} className="text-xs text-muted-foreground">
-          {detail}
-        </Text>
-      )}
-      {children}
-    </Pressable>
+    <View>
+      <Pressable testID={`pick-${kind}`} accessibilityRole="button" accessibilityLabel={`${title}: ${value}`} accessibilityState={{ expanded: open }} onPress={onPress}
+        className="min-h-14 flex-row items-center gap-3 rounded-md px-1 py-1 active:bg-accent">
+        <Icon icon={icon} className="text-muted-foreground" />
+        <View className="min-w-0 flex-1">
+          <Text className="text-xs text-muted-foreground">{title}</Text>
+          <Text numberOfLines={1} className="text-foreground">{value}</Text>
+        </View>
+        {loading ? <ActivityIndicator testID={`${kind}-loading`} /> : <Icon icon={chevron} size="sm" className="text-muted-foreground" />}
+      </Pressable>
+      {open && <View accessibilityRole="radiogroup" accessibilityLabel={title} className="pb-2 pl-8">{children}</View>}
+    </View>
+  )
+}
+
+/** The models a session may start on, the server's default first. */
+function ModelSheet({ catalog, model, defaultName, onPick, onClose }: { catalog: ModelCatalog; model: string | undefined; defaultName: string | undefined; onPick: (model: string | undefined) => void; onClose: () => void }) {
+  const [search, setSearch] = useState("")
+  const groups = modelGroups(catalog, search)
+  return (
+    <BottomSheet testID="model-sheet" visible onClose={onClose} header={<>
+      <SheetTitle>{CHOOSE_MODEL}</SheetTitle>
+      <TextInput placeholderTextColorClassName="accent-muted-foreground" accessibilityLabel={SEARCH_MODELS} placeholder={`${SEARCH_MODELS}…`} value={search} onChangeText={setSearch}
+        className="min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground" />
+    </>}>
+      {search === "" && <OptionRow testID="model-default" label={DEFAULT_MODEL} description={defaultName} picked={model === undefined} many={false} onPress={() => onPick(undefined)} />}
+      {groups.map((group) => (
+        <View key={group.name} accessibilityRole="radiogroup" accessibilityLabel={group.name} className="gap-1">
+          <Text accessibilityRole="header" className="py-1 text-xs font-medium text-muted-foreground">{group.name}</Text>
+          {group.models.map((candidate) => (
+            <OptionRow key={candidate.id} testID={`model-${candidate.id}`} label={candidate.name} description={modelDetail(candidate)} picked={model === candidate.id} many={false} onPress={() => onPick(candidate.id)} />
+          ))}
+        </View>
+      ))}
+      {groups.length === 0 && <Text className="text-sm text-muted-foreground">{NO_MATCHING_MODELS}</Text>}
+    </BottomSheet>
   )
 }
 
@@ -118,7 +156,7 @@ const BLANK_START: NewSessionStart = { draft: EMPTY_DRAFT }
 function Carried({ draft }: { draft: Draft }) {
   if (!hasPrompt(draft)) return null
   return (
-    <Section title={MESSAGE}>
+    <Section title={MESSAGE} icon={icons.guide}>
       <View testID="new-session-draft" className="gap-1 rounded-md border border-border px-3 py-2">
         {draft.text !== "" && (
           <Text numberOfLines={4} className="text-foreground">
@@ -139,12 +177,8 @@ function Carried({ draft }: { draft: Draft }) {
 function HandedOver({ handoff }: { handoff: ReturnType<typeof useHandoff> }) {
   const { shown, error, changed } = handoff
   return (
-    <Section title={MESSAGE}>
-      {changed && (
-        <Text testID="handoff-changed" className="text-sm text-destructive">
-          {HANDOFF_CHANGED}
-        </Text>
-      )}
+    <Section title={MESSAGE} icon={icons.guide}>
+      {changed && <Notice testID="handoff-changed" tone="warning" text={HANDOFF_CHANGED} />}
       {shown !== null ? (
         <View testID="handoff-draft" className="gap-1 rounded-md border border-border px-3 py-2">
           <Text className="font-medium text-foreground">{shown.title}</Text>
@@ -155,16 +189,8 @@ function HandedOver({ handoff }: { handoff: ReturnType<typeof useHandoff> }) {
       ) : error === null ? (
         <ActivityIndicator testID="handoff-loading" />
       ) : null}
-      {error !== null && (
-        <View className="flex-row items-center gap-3">
-          <Text testID="handoff-error" className="flex-1 text-sm text-destructive">
-            {error}
-          </Text>
-          <Pressable testID="handoff-retry" accessibilityRole="button" onPress={handoff.retry} className="rounded-md border border-border px-3 py-2">
-            <Text className="text-foreground">{TRY_AGAIN}</Text>
-          </Pressable>
-        </View>
-      )}
+      {error !== null && <Notice testID="handoff-error" tone="danger" text={error}
+        action={<Button testID="handoff-retry" icon={icons.retry} label={TRY_AGAIN} onPress={handoff.retry} />} />}
       <Text className="text-xs text-muted-foreground">{HANDOFF_NOTE}</Text>
     </Section>
   )
@@ -210,6 +236,8 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [note, setNote] = useState<string | null>(null)
+  const [picking, setPicking] = useState<Picking | null>(null)
+  const insets = useSafeAreaInsets()
   const starting = useRef(false)
   const mounted = useRef(false)
   const connections = useRef(0)
@@ -244,7 +272,10 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
     setWorktree(undefined)
     setModel(undefined)
     setError(null)
+    setPicking(null)
   }
+
+  const toggle = (kind: Picking) => setPicking(picking === kind ? null : kind)
 
   async function start() {
     if (cwd === undefined || starting.current) return
@@ -283,143 +314,94 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
 
   const ready = reachable && cwd !== undefined && !busy && (source === undefined || handoff.shown !== null)
   const defaultName = catalog?.models.find((candidate) => candidate.id === catalog.defaultModel)?.name
+  const chosenModel = catalog?.models.find((candidate) => candidate.id === model)?.name
+  const chosenRow = machine?.instances.find((row) => row.instance === instance)
+  const loadingPlaces = projects === undefined && roots.length === 0
   return (
-    <ScrollView testID="new-session-form" className="flex-1" contentContainerClassName="gap-5 p-4" keyboardShouldPersistTaps="handled">
-      {source === undefined ? <Carried draft={opening.draft} /> : <HandedOver handoff={handoff} />}
-      {remotes.length > 0 && !pinned && (
-        <Section title={MACHINE}>
-          <Choice id="machine-self" label={THIS_MACHINE} selected={node === SELF_NODE} onPress={() => chooseNode(SELF_NODE)} />
-          {remotes.map((remote) => {
-            const why = newSessionRefusal(remote)
-            return (
-              <Choice
-                key={remote.id}
-                id={`machine-${remote.id}`}
-                label={remote.label}
-                detail={why ?? undefined}
-                selected={node === remote.id}
-                disabled={why !== null}
-                onPress={() => chooseNode(remote.id)}
-              />
-            )
-          })}
-        </Section>
-      )}
-      {machine !== undefined && machine.instances.length > 1 && !pinned && (
-        <Section title={INSTANCE}>
-          {machine.instances.map((row) => (
-            <Choice
-              key={row.instance}
-              id={`instance-${row.instance}`}
-              label={`${PROCESS_KINDS[row.process_kind]} · PID ${row.pid}`}
-              selected={instance === row.instance}
-              disabled={newSessionRefusal(machine, row.instance) !== null}
-              onPress={() => {
-                setInstance(row.instance)
-                setPlace(undefined)
-                setWorktree(undefined)
-              }}
-            />
-          ))}
-        </Section>
-      )}
-      {!needsInstance && refusal === null && !pinned && (
-        <Section title={PROJECT}>
-          {projects === undefined && roots.length === 0 ? (
-            <ActivityIndicator testID="projects-loading" />
-          ) : places.length === 0 ? (
-            <Text className="text-sm text-muted-foreground">{NO_PROJECTS}</Text>
-          ) : (
-            places.map((candidate) => (
-              <Choice
-                key={candidate.key}
-                id={`place-${candidate.key}`}
-                label={candidate.label}
-                detail={candidate.project === undefined ? undefined : candidate.cwd}
-                selected={candidate.key === place?.key}
-                onPress={() => {
-                  setPlace(candidate.key)
-                  setWorktree(undefined)
-                }}
-              />
-            ))
+    <View className="flex-1">
+      <ScrollView testID="new-session-form" className="flex-1" contentContainerClassName="gap-4 p-4" keyboardShouldPersistTaps="handled">
+        {source === undefined ? <Carried draft={opening.draft} /> : <HandedOver handoff={handoff} />}
+        <View className="gap-1">
+          {remotes.length > 0 && !pinned && (
+            <Pick kind="machine" title={MACHINE} icon={icons.server} value={machine?.label ?? THIS_MACHINE} open={picking === "machine"} onPress={() => toggle("machine")}>
+              <ChoiceRow testID="machine-self" label={THIS_MACHINE} selected={node === SELF_NODE} onPress={() => chooseNode(SELF_NODE)} />
+              {remotes.map((remote) => {
+                const why = newSessionRefusal(remote)
+                return <ChoiceRow key={remote.id} testID={`machine-${remote.id}`} label={remote.label} detail={why ?? undefined} selected={node === remote.id}
+                  disabled={why !== null} onPress={() => chooseNode(remote.id)} />
+              })}
+            </Pick>
           )}
-        </Section>
+          {machine !== undefined && machine.instances.length > 1 && !pinned && (
+            <Pick kind="instance" title={INSTANCE} icon={icons.terminal} value={chosenRow === undefined ? CHOOSE_ONE : instanceLabel(chosenRow)}
+              open={picking === "instance" || (needsInstance && picking === null)} onPress={() => toggle("instance")}>
+              {machine.instances.map((row) => (
+                <ChoiceRow key={row.instance} testID={`instance-${row.instance}`} label={instanceLabel(row)} selected={instance === row.instance}
+                  disabled={newSessionRefusal(machine, row.instance) !== null}
+                  onPress={() => {
+                    setInstance(row.instance)
+                    setPlace(undefined)
+                    setWorktree(undefined)
+                    setPicking(null)
+                  }} />
+              ))}
+            </Pick>
+          )}
+          {!needsInstance && refusal === null && !pinned && (
+            <Pick kind="project" title={PROJECT} icon={icons.folder} value={place?.label ?? (loadingPlaces ? LOADING : NO_PROJECTS)} loading={loadingPlaces}
+              open={picking === "project"} onPress={() => toggle("project")}>
+              {places.map((candidate) => (
+                <ChoiceRow key={candidate.key} testID={`place-${candidate.key}`} label={candidate.label} detail={candidate.project === undefined ? undefined : candidate.cwd}
+                  selected={candidate.key === place?.key}
+                  onPress={() => {
+                    setPlace(candidate.key)
+                    setWorktree(undefined)
+                    setPicking(null)
+                  }} />
+              ))}
+            </Pick>
+          )}
+          {worktrees.length > 1 && place?.project !== undefined && (
+            <Pick kind="worktree" title={WORKTREE} icon={icons.changes} value={worktree === undefined ? CHOOSE_ONE : (worktree.branch ?? DETACHED)}
+              open={picking === "worktree"} onPress={() => toggle("worktree")}>
+              {worktreeOutline(place.project).map(({ worktree: tree, depth }) => (
+                <View key={tree.id} className={INDENTS[Math.min(depth, INDENTS.length - 1)]}>
+                  <ChoiceRow testID={`worktree-${tree.id}`} label={tree.branch ?? DETACHED} detail={tree.main ? MAIN_CHECKOUT : tree.root} selected={tree.id === worktree?.id}
+                    onPress={() => {
+                      setWorktree(tree.id)
+                      setPicking(null)
+                    }}>
+                    <Maker worktree={tree} />
+                  </ChoiceRow>
+                </View>
+              ))}
+            </Pick>
+          )}
+          {catalog !== null && (
+            <Pick kind="model" title={MODEL} icon={icons.model} value={chosenModel ?? [DEFAULT_MODEL, defaultName].filter(Boolean).join(PART_SEPARATOR)} onPress={() => setPicking("model")} />
+          )}
+        </View>
+        {worktree !== undefined && source === undefined && (
+          <View className="flex-row">
+            <Button testID="open-queue" icon={icons.board} label={PROJECT_QUEUE}
+              onPress={() => router.push(queueHref({ node, instance: worktree.instance ?? instance, worktree: worktree.id }))} />
+          </View>
+        )}
+      </ScrollView>
+      <View className="gap-2 border-t border-border bg-background px-4 pt-3" style={{ paddingBottom: insets.bottom + FOOTER_GAP_PX }}>
+        {refusal !== null && <Notice testID="new-session-refusal" tone="danger" text={refusal} />}
+        {checkoutGone && <Notice testID="checkout-gone" tone="danger" text={CHECKOUT_GONE} />}
+        {error !== null && <Notice testID="new-session-error" tone="danger" text={error} />}
+        {note !== null && <Notice testID="handoff-note" text={note} />}
+        <Button testID="start-session" tone="primary" icon={icons.newSession} label={START} busy={busy} disabled={!ready} onPress={() => void start()} />
+      </View>
+      {picking === "model" && catalog !== null && (
+        <ModelSheet catalog={catalog} model={model} defaultName={defaultName} onClose={() => setPicking(null)}
+          onPick={(chosen) => {
+            setModel(chosen)
+            setPicking(null)
+          }} />
       )}
-      {worktrees.length > 1 && place?.project !== undefined && (
-        <Section title={WORKTREE}>
-          {worktreeOutline(place.project).map(({ worktree: tree, depth }) => (
-            <View key={tree.id} className={INDENTS[Math.min(depth, INDENTS.length - 1)]}>
-              <Choice
-                id={`worktree-${tree.id}`}
-                label={tree.branch ?? DETACHED}
-                detail={tree.main ? MAIN_CHECKOUT : tree.root}
-                selected={tree.id === worktree?.id}
-                onPress={() => setWorktree(tree.id)}
-              >
-                <Maker worktree={tree} />
-              </Choice>
-            </View>
-          ))}
-        </Section>
-      )}
-      {worktree !== undefined && source === undefined && (
-        <Pressable
-          testID="open-queue"
-          accessibilityRole="button"
-          onPress={() => router.push(queueHref({ node, instance: worktree.instance ?? instance, worktree: worktree.id }))}
-          className="flex-row items-center gap-2 self-start rounded-md border border-border px-3 py-2"
-        >
-          <Icon icon={icons.board} size="sm" />
-          <Text className="text-foreground">{PROJECT_QUEUE}</Text>
-        </Pressable>
-      )}
-      {catalog !== null && (
-        <Section title={MODEL}>
-          <Choice id="model-default" label={DEFAULT_MODEL} detail={defaultName} selected={model === undefined} onPress={() => setModel(undefined)} />
-          {modelGroups(catalog, "")
-            .flatMap((group) => group.models)
-            .map((candidate) => (
-              <Choice
-                key={candidate.id}
-                id={`model-${candidate.id}`}
-                label={candidate.name}
-                detail={candidate.provider}
-                selected={model === candidate.id}
-                onPress={() => setModel(candidate.id)}
-              />
-            ))}
-        </Section>
-      )}
-      {refusal !== null && (
-        <Text testID="new-session-refusal" className="text-sm text-destructive">
-          {refusal}
-        </Text>
-      )}
-      {checkoutGone && (
-        <Text testID="checkout-gone" className="text-sm text-destructive">
-          {CHECKOUT_GONE}
-        </Text>
-      )}
-      {error !== null && (
-        <Text testID="new-session-error" className="text-sm text-destructive">
-          {error}
-        </Text>
-      )}
-      {note !== null && (
-        <Text testID="handoff-note" className="text-sm text-muted-foreground">
-          {note}
-        </Text>
-      )}
-      <Pressable
-        testID="start-session"
-        accessibilityRole="button"
-        disabled={!ready}
-        onPress={() => void start()}
-        className={`items-center rounded-md bg-primary px-4 py-3 ${ready ? "" : "opacity-50"}`}
-      >
-        {busy ? <ActivityIndicator /> : <Text className="font-medium text-primary-foreground">{START}</Text>}
-      </Pressable>
-    </ScrollView>
+    </View>
   )
 }

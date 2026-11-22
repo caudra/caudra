@@ -59,6 +59,7 @@ import ListTodoIcon from "lucide-react-native/icons/list-todo"
 import ListTreeIcon from "lucide-react-native/icons/list-tree"
 import LoaderCircleIcon from "lucide-react-native/icons/loader-circle"
 import LocateIcon from "lucide-react-native/icons/locate"
+import LogInIcon from "lucide-react-native/icons/log-in"
 import LogOutIcon from "lucide-react-native/icons/log-out"
 import MaximizeIcon from "lucide-react-native/icons/maximize"
 import MessageCircleQuestionIcon from "lucide-react-native/icons/message-circle-question-mark"
@@ -111,6 +112,7 @@ import type { LucideIcon } from "lucide-react-native"
 
 export const icons = {
   inbox: InboxIcon,
+  signIn: LogInIcon,
   signOut: LogOutIcon,
   scan: ScanQrCodeIcon,
   more: Platform.OS === "ios" ? EllipsisIcon : EllipsisVerticalIcon,
@@ -181,6 +183,7 @@ export const icons = {
   pin: PinIcon,
   newSession: MessageSquarePlusIcon,
   board: KanbanIcon,
+  flag: FlagIcon,
   approve: CheckIcon,
   deny: XIcon,
   close: XIcon,

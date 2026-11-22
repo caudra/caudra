@@ -11,6 +11,12 @@ appId: ${APP_ID}
     commands:
       - tapOn:
           id: server-switcher
+      # The menu slides in; a tap during the slide lands where the row was a moment ago.
+      - extendedWaitUntil:
+          visible:
+            id: add-server
+          timeout: 10000
+      - waitForAnimationToEnd
       - tapOn:
           id: add-server
 - extendedWaitUntil:

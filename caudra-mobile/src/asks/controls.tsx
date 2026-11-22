@@ -18,9 +18,10 @@ const CLOSE_LABEL = "Close"
 export { Button as SheetButton, type Tone } from "~/ui/button"
 
 /** A choice among options: a radio, or a checkbox where several may be picked. */
-export function OptionRow({ label, description, picked, many, disabled = false, onPress }: { label: string; description?: string | null; picked: boolean; many: boolean; disabled?: boolean; onPress: () => void }) {
+export function OptionRow({ label, description, picked, many, disabled = false, onPress, testID }: { label: string; description?: string | null; picked: boolean; many: boolean; disabled?: boolean; onPress: () => void; testID?: string }) {
   return (
     <Pressable
+      testID={testID}
       accessibilityRole={many ? "checkbox" : "radio"}
       accessibilityLabel={label}
       accessibilityHint={description ?? undefined}

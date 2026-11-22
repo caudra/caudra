@@ -25,6 +25,7 @@ const SHARE_ID = "5f0c6a1e-8a51-4c3e-9d0b-2f6b1c7e4a90"
 let mockActive: { id: string; store: AppStore } | null = null
 
 jest.mock("expo-router", () => ({ router: { navigate: jest.fn() } }))
+jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 jest.mock("~/servers/provider", () => ({ useServers: () => ({ active: mockActive }) }))
 jest.mock("../../modules/intents", () => ({
   intents: { takeShared: jest.fn(), releaseShared: jest.fn(), setShortcuts: jest.fn(), addListener: jest.fn(() => ({ remove: jest.fn() })) },
