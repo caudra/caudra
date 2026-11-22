@@ -30,6 +30,10 @@ const TOLERANCE = 1
 /** How far a section may shrink before it grows for that to count as drawing twice. */
 const DIP = 50
 const RESOURCE_ERROR = "Failed to load resource"
+/** The most elements showing the commit's tab again may restyle, once all its diffs drew: the
+ * files in view and the graph beside them, not every line of every file, some 50,000. */
+const MAX_RESTYLED = 8000
+const TRACE_CATEGORY = "devtools.timeline"
 const exec = promisify(execFile)
 
 const line = (tag: string, index: number, changed = false) => {
@@ -286,11 +290,52 @@ async function dragCase(page: Page, scroller: Locator, name: string, direction: 
   return failures
 }
 
+/** Scrolls the page to its end a view at a time, letting the diffs near each view draw. */
+async function scrollThrough(scroller: Locator) {
+  for (let step = 0; step < MAX_STEPS; step++) {
+    const end = await scroller.evaluate(element => {
+      element.scrollTop += element.clientHeight
+      return element.scrollTop >= element.scrollHeight - element.clientHeight - 1
+    })
+    await settle(scroller)
+    if (end) return
+  }
+}
+
+/** How many elements Chrome restyles while `run` runs. */
+async function restyled(page: Page, run: () => Promise<void>) {
+  const browser = page.context().browser()!
+  await browser.startTracing(page, { categories: [TRACE_CATEGORY] })
+  await run()
+  const { traceEvents } = JSON.parse((await browser.stopTracing()).toString()) as { traceEvents: { name: string; args?: { elementCount?: number } }[] }
+  return traceEvents.filter(event => event.name === "UpdateLayoutTree").reduce((sum, event) => sum + (event.args?.elementCount ?? 0), 0)
+}
+
+test("a commit's page shown again restyles only the files in view", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "The commit and graph tabs share a desktop pane")
+  test.setTimeout(CASE_TIMEOUT)
+  const session = await openSession(page, `commit-reveal-${info.project.name}`)
+  const scroller = await openCommit(page, session, false)
+  await scrollThrough(scroller)
+  const tab = page.getByTestId("commit-tab").filter({ hasText: SUMMARY })
+  await page.getByTestId("graph-tab").click()
+  await expect(tab).toHaveAttribute("aria-selected", "false")
+  const count = await restyled(page, async () => {
+    await tab.click()
+    await expect(tab).toHaveAttribute("aria-selected", "true")
+    await frames(scroller, QUIET_FRAMES)
+  })
+  console.log(`showing the commit again restyled ${count} elements`)
+  expect(count).toBeLessThan(MAX_RESTYLED)
+})
+
 const CASES = [false, true].flatMap(wrap => (["wheel", "drag"] as const).flatMap(input => (["down", "up"] as const).map(direction => ({ wrap, input, direction }))))
 
 const CASE_TIMEOUT = 300_000
 
-test.use({ launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] } })
+/** Playwright's trace snapshots read the style of every element on the page, which the restyle
+ * count would include. */
+test.use({ launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] }, trace: "off" })
 
 for (const { wrap, input, direction } of CASES) {
   const name = `${input} ${direction}, wrap ${wrap ? "on" : "off"}`
