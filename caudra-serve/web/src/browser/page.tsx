@@ -145,7 +145,6 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     },
     (page) => bindTab(id, { kind: "browser", node, project, page })
   )
-  const [url, setUrl] = useState("")
   const [ports, setPorts] = useState<ListeningPort[] | null>(null)
   const [portsLoading, setPortsLoading] = useState(false)
   const [devtools, setDevtools] = useQuietState<{ tab: string; url: string } | null>(null)
@@ -187,9 +186,6 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   }
   const quote =
     target && current ? (text: string) => cite(selectionContext(text, current.url)) : null
-  useEffect(() => {
-    setUrl(current?.url === "about:blank" ? "" : (current?.url ?? ""))
-  }, [current?.url, current?.id])
   useEffect(() => {
     setDevtools(null)
   }, [current?.id, visible])
@@ -252,54 +248,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const browsing = (
     <>
       <div className="browser-toolbar">
-        <form
-          className="browser-address"
-          onSubmit={(event) => {
-            event.preventDefault()
-            const address = url.trim()
-            if (!address) return
-            const target = /^[a-z][a-z\d+.-]*:/i.test(address) ? address : `http://${address}`
-            send({ type: "navigate", url: target })
-          }}
-        >
-          <Control
-            type="button"
-            aria-label="Back"
-            unavailable={inputBlocked ?? (current?.canBack ? null : NO_BACK)}
-            onClick={() => send({ type: "back" })}
-          >
-            <ArrowLeftIcon />
-          </Control>
-          <Control
-            type="button"
-            aria-label="Forward"
-            unavailable={inputBlocked ?? (current?.canForward ? null : NO_FORWARD)}
-            onClick={() => send({ type: "forward" })}
-          >
-            <ArrowRightIcon />
-          </Control>
-          <Control
-            type="button"
-            aria-label={current?.loading ? "Stop loading" : "Reload page"}
-            unavailable={inputBlocked}
-            onClick={() => send({ type: current?.loading ? "stop" : "reload" })}
-          >
-            {current?.loading ? <SquareIcon /> : <RotateCwIcon />}
-          </Control>
-          <input
-            aria-label="Browser address"
-            placeholder="Enter a URL"
-            value={url}
-            onChange={(event) => setUrl(event.target.value)}
-            disabled={!!inputBlocked}
-            title={inputBlocked ?? undefined}
-            autoCapitalize="off"
-            autoCorrect="off" autoComplete="off"
-            spellCheck={false}
-            inputMode="url"
-            enterKeyHint="go"
-          />
-        </form>
+        <AddressBar current={current} blocked={inputBlocked} send={send} />
         <div className="browser-tools">
           <span role="status" className="browser-connection">
             {away && CONNECTION[away]}
@@ -588,6 +537,73 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
         />
       )}
     </section>
+  )
+}
+
+/** The address and the back, forward and reload buttons, which hold what the user types so a
+ * key draws only the bar. */
+function AddressBar({
+  current,
+  blocked,
+  send
+}: {
+  current: Tab | null
+  blocked: string | null
+  send: BrowserSession["send"]
+}) {
+  const [url, setUrl] = useState("")
+  useEffect(() => {
+    setUrl(current?.url === "about:blank" ? "" : (current?.url ?? ""))
+  }, [current?.url, current?.id])
+  return (
+    <form
+      className="browser-address"
+      onSubmit={(event) => {
+        event.preventDefault()
+        const address = url.trim()
+        if (!address) return
+        const target = /^[a-z][a-z\d+.-]*:/i.test(address) ? address : `http://${address}`
+        send({ type: "navigate", url: target })
+      }}
+    >
+      <Control
+        type="button"
+        aria-label="Back"
+        unavailable={blocked ?? (current?.canBack ? null : NO_BACK)}
+        onClick={() => send({ type: "back" })}
+      >
+        <ArrowLeftIcon />
+      </Control>
+      <Control
+        type="button"
+        aria-label="Forward"
+        unavailable={blocked ?? (current?.canForward ? null : NO_FORWARD)}
+        onClick={() => send({ type: "forward" })}
+      >
+        <ArrowRightIcon />
+      </Control>
+      <Control
+        type="button"
+        aria-label={current?.loading ? "Stop loading" : "Reload page"}
+        unavailable={blocked}
+        onClick={() => send({ type: current?.loading ? "stop" : "reload" })}
+      >
+        {current?.loading ? <SquareIcon /> : <RotateCwIcon />}
+      </Control>
+      <input
+        aria-label="Browser address"
+        placeholder="Enter a URL"
+        value={url}
+        onChange={(event) => setUrl(event.target.value)}
+        disabled={!!blocked}
+        title={blocked ?? undefined}
+        autoCapitalize="off"
+        autoCorrect="off" autoComplete="off"
+        spellCheck={false}
+        inputMode="url"
+        enterKeyHint="go"
+      />
+    </form>
   )
 }
 

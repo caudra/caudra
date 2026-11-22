@@ -96,3 +96,17 @@ test("a dropped connection draws the page once, leaving its picks and grabs as t
   expect(container().querySelector(".browser-connection")?.textContent).toBe("Reconnecting…")
   expect(commits.count).toBe(1)
 })
+
+test("typing an address draws the address bar alone", async () => {
+  const page = await mountPage()
+  const before = drawnWith(page, BrowserPage)
+  const address = page.querySelector<HTMLInputElement>('input[aria-label="Browser address"]')!
+
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(address, "example.org")
+    address.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+
+  expect(address.value).toBe("example.org")
+  expect(drawnWith(page, BrowserPage)).toBe(before)
+})
