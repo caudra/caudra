@@ -380,6 +380,7 @@ mod tests {
             ),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let connect = Arc::new(Connect::new(
             Some(config),

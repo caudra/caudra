@@ -1440,6 +1440,13 @@ version = 7
 # Type: string.
 # device_zone = "d.caudra.net"
 
+# Lets clients reach the server directly over the UDP socket of its QUIC
+# tunnel, skipping the relay when the network allows. The server then accepts
+# QUIC on that socket and shows its addresses in `caudra connect status`. Has
+# no effect when the tunnel runs over WebSocket or through a proxy.
+# Type: bool.
+# direct = false
+
 # Serves browsers over HTTP/3 when the relay accepts QUIC, and tells them so
 # with an Alt-Svc header. Off keeps every browser on HTTP/2 and HTTP/1.1.
 # Type: bool.

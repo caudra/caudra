@@ -617,6 +617,7 @@ mod tests {
             relay: RelayChoice::Own(RELAY.parse().unwrap()),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let error = connect_location_change(None, state.path(), config, None).unwrap_err();
         assert!(error.to_string().contains(SUSPENSION_LABEL));
@@ -653,6 +654,7 @@ mod tests {
             relay: RelayChoice::Hosted(LocationChoice::Auto),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         assert_eq!(
             connect_forget(None, state.path(), config).unwrap(),
@@ -677,6 +679,7 @@ mod tests {
             relay: RelayChoice::Hosted(LocationChoice::Auto),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let host = kept.map(|id| {
             let location = HOSTED_LOCATIONS.iter().find(|location| location.id == id);
@@ -719,6 +722,7 @@ mod tests {
             relay: RelayChoice::Own(RELAY.parse().unwrap()),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let result = connect_location_change(None, state.path(), config, Some(&choice));
         if refused {
@@ -754,6 +758,7 @@ mod tests {
             relay: RelayChoice::Hosted(LocationChoice::Auto),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let preview = connect_location_change(None, state.path(), config, Some(&choice)).unwrap();
         assert_eq!(preview.device_id, Some(key.device_id()));

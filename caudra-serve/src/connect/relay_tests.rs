@@ -133,6 +133,7 @@ fn moving_location_revokes_the_old_device_and_auto_keeps_the_new_one(_: ()) {
         relay: RelayChoice::Hosted(LocationChoice::Eu),
         device_zone: TEST_DEVICE_ZONE.to_owned(),
         http3: true,
+        direct: false,
     };
     let network = RelayNetwork {
         roots_pem: Some(format!("{}\n{}", eu.relay.root_pem(), us.relay.root_pem())),
@@ -270,6 +271,7 @@ impl LocalRelay {
                 relay: RelayChoice::Own(self.relay.relay_url().clone()),
                 device_zone: TEST_DEVICE_ZONE.to_owned(),
                 http3,
+                direct: false,
             }),
             connect_network: Some(RelayNetwork {
                 roots_pem: Some(self.relay.root_pem().to_owned()),

@@ -3129,6 +3129,7 @@ mod tests {
                     relay: RelayChoice::Own(relay.clone()),
                     device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
                     http3: true,
+                    direct: false,
                 }),
                 RelayNetwork::default(),
                 state,
@@ -3627,6 +3628,7 @@ mod tests {
                 ),
                 device_zone: DEFAULT_DEVICE_ZONE.into(),
                 http3: true,
+                direct: false,
             }),
             RelayNetwork::default(),
             state.path(),
@@ -4578,6 +4580,7 @@ mod tests {
                         relay: choice.clone(),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
                         http3: true,
+                        direct: false,
                     }),
                     RelayNetwork::default(),
                     state.path(),
@@ -4620,6 +4623,7 @@ mod tests {
                         relay: RelayChoice::Hosted(choice.clone()),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
                         http3: true,
+                        direct: false,
                     }),
                     RelayNetwork::default(),
                     state.path(),
@@ -4675,6 +4679,7 @@ mod tests {
                         relay: choice.clone(),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
                         http3: true,
+                        direct: false,
                     }),
                     RelayNetwork::default(),
                     state.path(),
@@ -4887,6 +4892,7 @@ mod tests {
             relay: RelayChoice::Hosted(LocationChoice::Eu),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let connect = Arc::new(Connect::new(
             Some(config),
@@ -4938,6 +4944,7 @@ mod tests {
             ),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let connect = Arc::new(Connect::new(
             Some(config),
@@ -4973,6 +4980,7 @@ mod tests {
             relay: RelayChoice::Hosted(LocationChoice::Auto),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let seed = Connect::new(
             Some(config.clone()),
@@ -5129,6 +5137,7 @@ mod tests {
             relay: RelayChoice::Own(Url::parse(RELAY).unwrap()),
             device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
             http3: true,
+            direct: false,
         };
         let connect = Connect::new(
             Some(config),
