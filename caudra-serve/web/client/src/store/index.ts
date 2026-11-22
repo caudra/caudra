@@ -8,6 +8,7 @@ import { SILENT, type Notifier } from "@/lib/notifier"
 import { fetchAccounts, refreshAccounts, type Accounts } from "@/accounts/api"
 import { BUNDLE_VERSION } from "@/lib/version"
 import { sessionAttention, workingOrder } from "@/sessions/organization"
+import { createActivitySlice, type ActivitySourcesState } from "@/store/activity"
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
 import { createBoardSlice, type BoardState } from "@/store/board"
 import { createBrowserSlice, type BrowserState } from "@/store/browser"
@@ -38,6 +39,7 @@ import { createWebhooksSlice, type WebhooksState } from "@/store/webhooks"
 const DEVTOOLS_NAME = "caudra"
 const NO_PAGE = "The store needs the page's location, as no browser gives one"
 
+export * from "@/store/activity"
 export * from "@/store/chat"
 export * from "@/store/board"
 export * from "@/store/browser"
@@ -67,6 +69,7 @@ export * from "@/store/webhooks"
  * browsers signed in, the nodes linked, the hub's webhook tokens, and the
  * mail waiting on its owner. */
 export type AppState = ShellState &
+  ActivitySourcesState &
   BoardState &
   BrowserState &
   BtwState &
@@ -126,6 +129,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
       refresh: () => refreshAccounts(deps.fetch, deps.storage),
     },
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
+    ...createActivitySlice()(...slice),
     ...createBoardSlice(deps.fetch, deps.storage, notify)(...slice),
     ...createBrowserSlice(deps.storage)(...slice),
     ...createBtwSlice()(...slice),
