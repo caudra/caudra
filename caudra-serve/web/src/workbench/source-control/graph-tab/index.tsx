@@ -2,12 +2,12 @@ import { useEffect, useId, useMemo, useRef, useState } from "react"
 import { useDefaultLayout, usePanelRef } from "react-resizable-panels"
 import { cn } from "cn"
 import {
-  ArrowDownIcon, ArrowUpIcon, CaseSensitiveIcon, ChevronDownIcon, ChevronUpIcon, ListFilterIcon, LoaderCircleIcon,
-  LocateFixedIcon, PanelRightIcon, RefreshCwIcon,
+  CaseSensitiveIcon, ChevronDownIcon, ChevronUpIcon, ListFilterIcon, LoaderCircleIcon, LocateFixedIcon, PanelRightIcon,
 } from "lucide-react"
 
 import { CommitCards } from "#web/board/named-cards"
 import type { TabId, WorktreeTab } from "@/center/model"
+import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
@@ -23,7 +23,7 @@ import { worktreeRefOf } from "../../use-worktree"
 import { useCommitDetail } from "../commit-detail"
 import { syncState } from "../model"
 import { Action, GitOutputPanel } from "../parts"
-import { FetchButton, useFetched } from "../toolbar"
+import { SyncMenu, useFetched } from "../toolbar"
 import { remoteActions, useGitRunner, useRefs } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetOf, commitActions, fileCommands } from "../graph/actions"
@@ -162,13 +162,10 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
         <Action label="Next Match (Enter)" disabled={matches.length === 0} onClick={() => step(1)}><ChevronDownIcon /></Action>
       </>}
       <span className="flex-1" />
-      {git.running ? <span role="status" className="truncate text-xs text-muted-foreground">{git.running}…</span>
+      {git.running ? <StatusPill size="sm" tone="busy" icon={LoaderCircleIcon} spin label={`${git.running}…`} role="status" className="max-w-48 truncate" />
         : fetched && <span className="truncate text-xs text-muted-foreground" title={fetched.time}>{fetched.text}</span>}
       <Action label="Go to Current History Item" disabled={!graph.head} onClick={() => { if (graph.head) setPending(graph.head) }}><LocateFixedIcon /></Action>
-      <FetchButton actions={actions} remotes={refs?.remote_names ?? []} busy={busy} fetchedAt={refs?.fetched_at ?? null} />
-      <Action label="Pull" disabled={busy} onClick={() => { void actions.pull() }}><ArrowDownIcon /></Action>
-      <Action label="Push" disabled={busy} onClick={() => { void actions.push() }}><ArrowUpIcon /></Action>
-      <Action label="Refresh" disabled={busy} onClick={() => { void git.run("Refresh", async () => undefined) }}><RefreshCwIcon className={cn(graph.loading && "animate-spin motion-reduce:animate-none")} /></Action>
+      <SyncMenu actions={actions} remotes={refs?.remote_names ?? []} busy={busy} fetchedAt={refs?.fetched_at ?? null} refresh={() => { void git.run("Refresh", async () => undefined) }} />
       <Action label="Toggle Details" onClick={toggleDetails}><PanelRightIcon /></Action>
     </div>
     <GitOutputPanel git={git} />

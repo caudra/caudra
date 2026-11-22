@@ -320,7 +320,8 @@ test("connects an issue tracker, attaches an issue and switches to repository is
     await hideSidebarSheet(page)
 
     await page.goto(`${session}?panel=changes`)
-    await page.getByRole("button", { name: "Find an issue", exact: true }).filter({ visible: true }).click()
+    await page.getByRole("button", { name: "More Actions…", exact: true }).filter({ visible: true }).click()
+    await page.getByRole("menuitem", { name: "Find an issue", exact: true }).click()
     const picker = page.getByRole("dialog", { name: "Find an issue", exact: true })
     const connection = picker.getByLabel("Connection", { exact: true })
     const siteOption = await connection.locator("option").filter({ hasText: ISSUE_SITE }).getAttribute("value")

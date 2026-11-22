@@ -387,7 +387,8 @@ test("creates, edits, reviews, searches and merges its own live pull request", a
 
     await liveStep("Find issue 1 and attach it to chat", async () => {
       await page.goto(`${session}?panel=changes`)
-      await page.getByRole("button", { name: "Find an issue", exact: true }).filter({ visible: true }).click()
+      await page.getByRole("button", { name: "More Actions…", exact: true }).filter({ visible: true }).click()
+      await page.getByRole("menuitem", { name: "Find an issue", exact: true }).click()
       const picker = page.getByRole("dialog", { name: "Find an issue", exact: true })
       const issue = picker.getByRole("option", { name: new RegExp(ISSUE_TITLE) })
       await issue.click({ timeout: GITHUB_TIMEOUT_MS })

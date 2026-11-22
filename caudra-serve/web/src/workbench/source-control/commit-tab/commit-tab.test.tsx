@@ -17,7 +17,7 @@ import { drag as dragFinger, hold as holdFinger, lift as liftFinger, settled as 
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, DiffQuery } from "@/workbench/schema"
 import { SHOWN_ONLY, shownNote } from "../graph/row"
-import { ACTIVE_SESSIONS, NOT_CLONED } from "../graph-tab/detail"
+import { ACTIVE_SESSIONS, NOT_CLONED } from "../commit-facts"
 import CommitTab from "."
 import { Listings } from "../../listings"
 

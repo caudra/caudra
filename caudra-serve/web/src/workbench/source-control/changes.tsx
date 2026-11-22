@@ -4,8 +4,12 @@ import { toast } from "sonner"
 
 import { Button } from "#web/components/ui/button"
 import { RepoPullRequests } from "#web/integrations/change-requests/list"
-import { IssuesButton } from "#web/integrations/issues/button"
-import { PublishRepository } from "#web/integrations/repositories/publish"
+import { Notice } from "#web/components/surfaces/notice"
+import { useShell } from "#web/components/shell"
+import { issueConnections } from "@/integrations/connection"
+import { publishConnections } from "#web/integrations/repositories/model"
+import { PublishForm, type Destination } from "#web/integrations/repositories/publish"
+import { useIntegrations } from "#web/integrations/use-integrations"
 import { WorkbenchDialog, type ActionDialog } from "../dialogs"
 import type { HostedWorkbench } from "../editors"
 import { dirty } from "@/workbench/model"
@@ -19,10 +23,11 @@ import { CHANGES_VIEW, useFileView } from "./file-view"
 import { WorktreeActivity } from "./graph/session-marks"
 import { commitBlocker, commitLabel, primaryCommit, syncState, type CommitMode } from "./model"
 import { Action, GitOutputPanel, Section } from "./parts"
-import { MoreMenu, SyncButton } from "./toolbar"
+import { MoreMenu, SyncButton, type MenuCommand } from "./toolbar"
 import { joined, remoteActions, type GitRunner } from "./use-git"
 
 const MAX_PATHS = 1000
+export const FIND_AN_ISSUE = "Find an issue"
 
 type Operation = "stage" | "unstage" | "discard"
 
@@ -74,10 +79,17 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
     else setDialog({ title: "Create branch", description: `The new branch starts at ${choice.from ?? "the current commit"} and becomes the checked-out branch.`, action: "Create Branch", initial: "", label: "Branch name", run: create })
   }
   const drafts = Object.values(workbench.documents).some(dirty)
+  const { openIssues } = useShell()
+  const integrations = useIntegrations().data ?? null
+  const [publishing, setPublishing] = useState<Destination | null>(null)
+  const services: MenuCommand[] = [
+    ...(integrations && issueConnections(integrations).length > 0 ? [{ label: FIND_AN_ISSUE, onSelect: openIssues }] : []),
+    ...(status ? publishConnections(integrations, status.remote).map(destination => ({ label: `Publish to ${destination.descriptor.name}`, title: destination.connection.host, onSelect: () => setPublishing(destination) })) : []),
+  ]
   return <Section title="Changes" open={open} toggle={toggle} className={className} actions={<>
     <Action label={commitLabel(primary)} reason={blocker(primary)} onClick={() => { void commit(primary) }}><CheckIcon /></Action>
     <Action label="Refresh" disabled={!!git.running} onClick={() => { void git.run("Refresh", async () => { await workbench.refresh() }) }}><RefreshCwIcon /></Action>
-    <MoreMenu client={client} git={git} sync={sync} actions={actions} remotes={refs?.remote_names ?? []} tree={tree} setTree={setTree} confirm={setDialog} openGraph={() => openInTab.graph(worktreeRefOf(worktree))} openBoard={() => openInTab.board(worktreeRefOf(worktree))} />
+    <MoreMenu client={client} git={git} sync={sync} actions={actions} remotes={refs?.remote_names ?? []} tree={tree} setTree={setTree} confirm={setDialog} openGraph={() => openInTab.graph(worktreeRefOf(worktree))} openBoard={() => openInTab.board(worktreeRefOf(worktree))} services={services} />
   </>}>
     <ChangeList status={status} tree={tree} busy={!!git.running} worktree={worktreeRefOf(worktree)} discard={discard}
       stage={(group, paths) => { void mutate(group === "staged" ? "Unstage" : "Stage", group === "staged" ? "unstage" : "stage", paths) }} head={<>
@@ -93,14 +105,13 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
         <CommitBox message={message} setMessage={setMessage} branch={branch} primary={primary} blocker={blocker} commit={mode => { void commit(mode) }}
           undoBlocked={git.running ? `Wait for ${git.running} to finish` : null} undo={undo} />
         {status?.remote && <RepoPullRequests key={`${status.remote.host}/${status.remote.path}`} host={status.remote.host} repo={status.remote.path} branch={branch} creation={{ client, refs, git, worktree }} />}
-        <IssuesButton />
-        {status && <PublishRepository tree={{ ...worktree, remote: status.remote }} />}
-        {drafts && <p className="px-2 pb-2 text-xs text-muted-foreground">Unsaved editor drafts are not included. Stage reads files from disk.</p>}
-        {status?.truncated && <p className="wb-empty">Status is truncated. Group actions affect only the files shown.</p>}
+        {drafts && <div className="px-2 pb-2"><Notice tone="info">Unsaved editor drafts are not included. Stage reads files from disk.</Notice></div>}
+        {status?.truncated && <div className="px-2 pb-2"><Notice tone="info">Status is truncated. Group actions affect only the files shown.</Notice></div>}
         {!status && <p className="wb-empty">Loading changes…</p>}
       </>} />
     <GitOutputPanel git={git} />
     {picking && <BranchPicker refs={refs} close={() => setPicking(false)} choose={choose} />}
     {dialog && <WorkbenchDialog action={dialog} close={() => setDialog(null)} />}
+    {publishing && status && <PublishForm tree={{ ...worktree, remote: status.remote }} destination={publishing} close={() => setPublishing(null)} />}
   </Section>
 }

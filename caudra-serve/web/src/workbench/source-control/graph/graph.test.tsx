@@ -10,6 +10,7 @@ import { WorkbenchError } from "@/workbench/client"
 import type { CommitDetail, FetchRequest, GitGraph, GitRefs, GitStatus, GraphQuery, Tree } from "@/workbench/schema"
 import { GRAPH_VIEW } from "../file-view"
 import { mountSourceControl, unmountAll } from "../testing"
+import { SYNC } from "../toolbar"
 import { FETCH_MORE_COMMITS } from "../use-git"
 import { AUTO_SOURCE, GRAPH_SOURCE_KEY } from "./graph-source"
 import { originTarget } from "./origin"
@@ -361,9 +362,10 @@ test.each<[string, { ahead: number; behind: number } | null, string | null, stri
 
 test("with more than one remote, Fetch offers every remote and each one", async () => {
   const { client } = await mount(WORKTREE_FILES, GRAPH, DETAIL, { remote_names: ["origin", "upstream"] })
-  await act(async () => { document.querySelector('[aria-label="More Fetch Actions"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })) })
+  const openSync = () => act(async () => { document.querySelector(`[aria-label="${SYNC}"]`)!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })) })
+  await openSync()
   await act(async () => menuItem("Fetch All Remotes").click())
-  await act(async () => { document.querySelector('[aria-label="More Fetch Actions"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })) })
+  await openSync()
   await act(async () => menuItem("Fetch upstream").click())
 
   expect(client.fetchRemote.mock.calls).toEqual([[{ all: true }], [{ remote: "upstream" }]])

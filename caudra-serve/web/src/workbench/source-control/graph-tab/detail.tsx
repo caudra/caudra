@@ -1,9 +1,8 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
-import { CopyIcon, XIcon } from "lucide-react"
+import { XIcon } from "lucide-react"
 
 import { FileTypeIcon } from "#web/components/file-icon"
 import { Button } from "#web/components/ui/button"
-import { copy } from "#web/lib/clipboard"
 import type { workbenchClient } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
 import { SHORT_HASH } from "@/workbench/model"
@@ -14,19 +13,14 @@ import { FileViewAction, GRAPH_VIEW, useFileView } from "../file-view"
 import { changeRows, changeTitle, toggled, type ChangeRow } from "../model"
 import { Action, Chevron, ChevronSpace, FileName, Indent, StatusLetter } from "../parts"
 import { changesetFiles, type Changeset, type FileCommands } from "../graph/actions"
-import { relativeTime } from "../graph/format"
 import { paint } from "../graph/lanes"
-import { OriginChip, type OriginTarget } from "#web/sessions/origin-chip"
-import { SessionLines } from "../graph/session-marks"
 import type { BranchSession } from "../graph/sessions"
+import { CommitFacts } from "../commit-facts"
 import { Badge, ChangedCounts, CommitFileMenu, OpenFileAction, shownNote } from "../graph/row"
 import { OVERSCAN, type GraphItem } from "../graph/use-graph"
 import { useVirtualRows } from "../../virtual-rows"
 
 const URL_PATTERN = /(https?:\/\/[^\s<>()]+)/
-/** What a parent past a shallow clone's edge reads, in place of a link. */
-export const NOT_CLONED = "(not in this shallow clone)"
-export const ACTIVE_SESSIONS = "Active sessions"
 /** A changed-file row's `gap-1`, in pixels. */
 const FILE_GAP = 4
 /** Where a changed-file row's indent starts, which with `FILE_GAP` puts the first chevron 12px in. */
@@ -108,7 +102,6 @@ export function DetailPane({ item, detail, upstream, close, select, commands, vi
     </section>
   }
   const color = paint(row.color)
-  const date = new Date(commit.committed * 1000)
   return <section aria-label="Commit details" className="flex min-h-0 flex-1 flex-col">
     {header(`Commit ${commit.id.slice(0, SHORT_HASH)}`)}
     <div ref={scroll} className="relative min-h-0 flex-1 space-y-3 overflow-auto p-3 text-[13px]">
@@ -116,56 +109,12 @@ export function DetailPane({ item, detail, upstream, close, select, commands, vi
         <p className="font-semibold break-words whitespace-pre-wrap"><Linked text={commit.summary} /></p>
         {commit.body && <p className="mt-2 break-words whitespace-pre-wrap text-muted-foreground"><Linked text={commit.body} /></p>}
       </div>
-      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-        <dt className="text-muted-foreground">Author</dt>
-        <dd className="min-w-0 truncate">{commit.author} <a className="text-muted-foreground hover:underline" href={`mailto:${commit.email}`}>&lt;{commit.email}&gt;</a></dd>
-        <dt className="text-muted-foreground">Date</dt>
-        <dd>{date.toLocaleString()} <span className="text-muted-foreground">({relativeTime(commit.committed)})</span></dd>
-        <dt className="text-muted-foreground">Commit</dt>
-        <dd className="flex min-w-0 items-center gap-1">
-          <code className="min-w-0 truncate font-mono" title={commit.id}>{commit.id}</code>
-          <Action label="Copy Commit ID" onClick={() => copy(commit.id, "Commit ID")}><CopyIcon /></Action>
-        </dd>
-        {commit.parents.length > 0 && <>
-          <dt className="text-muted-foreground">{commit.parents.length === 1 ? "Parent" : "Parents"}</dt>
-          <dd className="flex flex-wrap items-center gap-1"><Parents parents={commit.parents} boundary={commit.boundary} verb="Select" go={select} /></dd>
-        </>}
-        <OriginRow origin={item.origin} />
-        <SessionsRow sessions={sessions} />
-        {cards}
-      </dl>
+      <CommitFacts commit={commit} verb="Select" go={select} origin={item.origin} sessions={sessions}>{cards}</CommitFacts>
       {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
       {webUrl && <OpenOnHostButton url={webUrl} />}
       {files}
     </div>
   </section>
-}
-
-/** The session that made a commit, as a row of its details. */
-export function OriginRow({ origin }: { origin?: OriginTarget }) {
-  return origin && <>
-    <dt className="text-muted-foreground">Session</dt>
-    <dd className="flex min-w-0"><OriginChip origin={origin} labelled /></dd>
-  </>
-}
-
-/** The sessions at work on a commit's branches, as a row of its details. */
-export function SessionsRow({ sessions }: { sessions: readonly BranchSession[] }) {
-  return sessions.length > 0 && <>
-    <dt className="text-muted-foreground">{ACTIVE_SESSIONS}</dt>
-    <dd className="min-w-0"><SessionLines sessions={sessions} /></dd>
-  </>
-}
-
-type ParentsProps = { parents: string[]; boundary: boolean; verb: string; go: (id: string) => void }
-
-/** A commit's parents as links, or as plain hashes past a shallow clone's edge. */
-export function Parents({ parents, boundary, verb, go }: ParentsProps) {
-  if (boundary) return <>
-    {parents.map(parent => <code key={parent} className="font-mono text-muted-foreground" title={parent}>{parent.slice(0, SHORT_HASH)}</code>)}
-    <span className="text-muted-foreground">{NOT_CLONED}</span>
-  </>
-  return parents.map(parent => <button key={parent} className="rounded font-mono text-primary hover:underline" aria-label={`${verb} parent ${parent.slice(0, SHORT_HASH)}`} title={parent} onClick={() => go(parent)}>{parent.slice(0, SHORT_HASH)}</button>)
 }
 
 type FileStatsOf = RangeFiles["files"][number]["stats"]

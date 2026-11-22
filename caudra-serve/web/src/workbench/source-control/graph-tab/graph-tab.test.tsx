@@ -15,6 +15,8 @@ import * as format from "../graph/format"
 import { GRAPH_SOURCE_KEY } from "../graph/graph-source"
 import { SHOWN_ONLY, shownNote } from "../graph/row"
 import { mountSourceControl, unmountAll } from "../testing"
+import { NOT_CLONED } from "../commit-facts"
+import { SYNC } from "../toolbar"
 import * as detail from "./detail"
 import * as table from "./table"
 import GraphTab, { GRAPH_SPLIT } from "."
@@ -276,7 +278,7 @@ test("a shallow history ends in a notice, and its edge commit's parent reads as 
 
   expect(grid().querySelector('[role="note"]')!.textContent).toContain("History is shallow: older commits were not cloned")
   await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
-  expect(details()!.textContent).toContain(detail.NOT_CLONED)
+  expect(details()!.textContent).toContain(NOT_CLONED)
   expect(details()!.querySelector('[aria-label^="Select parent"]')).toBeNull()
 })
 
@@ -453,7 +455,8 @@ test("a Git operation the tab starts holds the Source Control panel of the same 
   const { client } = await mount()
   const fetched = Promise.withResolvers<typeof COMMAND_OUTPUT>()
   Object.assign(client, { fetchRemote: () => fetched.promise })
-  await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Fetch"]')!.click())
+  await act(async () => { document.querySelector(`[aria-label="${SYNC}"]`)!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })) })
+  await act(async () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "Fetch")!.click())
   const panelClient = { refs: client.refs, graph: () => new Promise(() => undefined), stashes: async () => ({ stashes: [] }), stage: mock(async () => undefined) }
   await mountSourceControl(panelClient, CHANGED)
   const running = () => [...document.querySelectorAll('[role="status"]')].filter(status => status.textContent === "Fetch…")
