@@ -102,6 +102,7 @@ import {
   NO_WORKFLOWS,
   setAtText,
 } from "#web/controls/model"
+import type { ControlsSection } from "#web/controls/button"
 import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE } from "#web/controls/parts"
 import { useControl } from "@/headless/use-control"
 import { Button } from "#web/components/ui/button"
@@ -113,6 +114,8 @@ import { hideKeyboard } from "#web/lib/soft-keyboard"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 
 type Act = (request: () => Promise<string | null>) => void
+
+const SECTION_TITLES: Record<ControlsSection, string> = { automations: AUTOMATIONS_LABEL }
 
 function goalTone(goal: ActiveGoal) {
   if (goal.phase === "stalled") return "error"
@@ -626,7 +629,7 @@ function Unrevert({ sessionId, ready }: { sessionId: string; ready: boolean }) {
 /** The native controls a shared session lists, beside the conversation: a
  * drawer, or a sheet over the bottom on a phone. A retry's wait leads, and how
  * this browser draws the session comes last. */
-export default function ControlsPanel({ sessionId, close }: { sessionId: string; close: () => void }) {
+export default function ControlsPanel({ sessionId, section, close }: { sessionId: string; section?: ControlsSection; close: () => void }) {
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
   const retrying = useApp((state) => controlsOf(state, sessionId).runtime.retry !== null)
@@ -634,6 +637,9 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
   const panel = useRef<HTMLElement>(null)
   useClickOutside(panel, close, () => Boolean(panel.current?.querySelector('[aria-haspopup="menu"][aria-expanded="true"], [data-confirming]')))
   useEffect(hideKeyboard, [])
+  useEffect(() => {
+    if (section !== undefined) panel.current?.querySelector(`section[aria-label="${SECTION_TITLES[section]}"]`)?.scrollIntoView({ block: "start" })
+  }, [section])
   const has = (feature: string) => features.includes(feature)
   return (
     <SidePanel
