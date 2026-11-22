@@ -3,8 +3,8 @@ use super::{
     NORMALIZED_COMMAND_ATTRIBUTE, PermissionArgumentConstraint, PermissionBroker,
     PermissionExecutorKind, PermissionLifetime, PermissionManager, PermissionRequest,
     PermissionResourceAccess, PermissionResourceConstraint, PermissionResourceKind,
-    PermissionResourceSelector, PermissionRuleRecord, PermissionSubject, PolicyRule, RuleOrigin,
-    SESSION_HISTORY_RESOURCE, SUBTREE_SCOPE_SUFFIX, StructuredPermissionEffect,
+    PermissionResourceSelector, PermissionRuleRecord, PermissionSubject, PolicyRule, ReadRoots,
+    RuleOrigin, SESSION_HISTORY_RESOURCE, SUBTREE_SCOPE_SUFFIX, StructuredPermissionEffect,
     StructuredPermissionRule, command_pattern, hex_encode, normalize_configured_selector,
     permission_rules_cover_request,
 };
@@ -15,7 +15,6 @@ use caudra_config::{
     PermissionsConfig, ToolKey,
 };
 use caudra_storage::StateDir;
-use caudra_storage::paths::incremental_canonicalize;
 use caudra_storage::permission_config_trust::{
     is_project_trusted as is_permission_config_trusted, is_remote_asset_trusted,
     revoke_project_trust as revoke_project_permission_config, revoke_remote_asset_trust,
@@ -24,7 +23,6 @@ use caudra_storage::permission_config_trust::{
 use caudra_storage::permission_state::PermissionState;
 use caudra_storage::permission_state::mutation::PermissionOwner;
 use caudra_storage::permission_state::validate_command_templates;
-use caudra_storage::projects::project_document_dirs;
 use caudra_storage::sessions::SESSIONS_DB_FILE;
 use caudra_workspace::ProjectAssetTrustKey;
 use sha2::Digest;
@@ -129,22 +127,21 @@ pub(super) fn validate_compiled_templates(
 /// local one names nothing any of them can reach. The rule follows the advertised
 /// path in both modes, and covers no more than the root holding it.
 ///
-/// The project's own plans and notes are readable the same way, never writable
-/// through these rules: the plan file and the memory tool keep them under the
-/// state directory, and asking before reading back what this project wrote
-/// protects nothing. Only while tools run on this machine, because a remote
-/// host's path of the same spelling is not Caudra's.
-pub(super) fn builtin_rules(cwd: &Path, state_dir: Option<&StateDir>) -> Vec<PermissionRule> {
+/// The repository's other checkouts and the project's own plans and notes are
+/// readable the same way, never writable through these rules: a linked
+/// worktree is the same project on another branch, the plan file and the
+/// memory tool keep the documents under the state directory, and asking
+/// before reading either protects nothing. [`ReadRoots`] holds them only while
+/// tools run on this machine, because a remote host's path of the same
+/// spelling is not Caudra's.
+pub(super) fn builtin_rules(read_roots: &ReadRoots) -> Vec<PermissionRule> {
     let allow = |tool: &str, scope: &str| PermissionRule {
         tool: ToolKey::native(tool),
         scope: Some(scope.into()),
         effect: Effect::Allow,
     };
-    let cwd_glob = format!(
-        "{}/**",
-        caudra_storage::paths::canonicalize_clean(cwd).display()
-    );
-    let roots: Vec<String> = std::iter::once(cwd_glob)
+    let subtree = |root: &Path| format!("{}/**", root.display());
+    let roots: Vec<String> = std::iter::once(subtree(read_roots.project_root()))
         .chain(crate::scratch::permission_root().map(|scratch| format!("{scratch}/**")))
         .collect();
     let mut rules: Vec<PermissionRule> = Vec::new();
@@ -152,13 +149,7 @@ pub(super) fn builtin_rules(cwd: &Path, state_dir: Option<&StateDir>) -> Vec<Per
         rules.extend(FILE_WRITE_TOOLS.iter().map(|tool| allow(tool, root)));
         rules.extend(PROJECT_READ_TOOLS.iter().map(|tool| allow(tool, root)));
     }
-    let document_roots = state_dir
-        .filter(|_| crate::scratch::tools_run_locally())
-        .into_iter()
-        .flat_map(|state_dir| project_document_dirs(state_dir, cwd))
-        .filter_map(|dir| incremental_canonicalize(&dir))
-        .map(|dir| format!("{}/**", dir.display()));
-    for root in document_roots {
+    for root in read_roots.read_only_roots().map(subtree) {
         rules.extend(PROJECT_READ_TOOLS.iter().map(|tool| allow(tool, &root)));
     }
     rules.extend(TRUSTED_UNSCOPED_TOOLS.iter().map(|tool| allow(tool, "*")));
@@ -1523,8 +1514,8 @@ mod tests {
     use crate::permissions::{
         PermissionAnswer, PermissionExecutorKind, PermissionLifetime, PermissionManager,
         PermissionRequest, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
-        PermissionRisk, PermissionRuleRecord, PermissionSubject, PluginRuleStore, RuleOrigin,
-        StructuredPermissionDecision, StructuredPermissionEffect, hex_encode,
+        PermissionRisk, PermissionRuleRecord, PermissionSubject, PluginRuleStore, ReadRoots,
+        RuleOrigin, StructuredPermissionDecision, StructuredPermissionEffect, hex_encode,
         permission_rule_intersects_request,
     };
     use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey};
@@ -2455,7 +2446,7 @@ mod tests {
     }
 
     fn allow_scopes(cwd: &Path) -> Vec<String> {
-        super::builtin_rules(cwd, None)
+        super::builtin_rules(&ReadRoots::discover(cwd, None))
             .into_iter()
             .filter(|rule| rule.effect == Effect::Allow)
             .filter_map(|rule| rule.scope)
