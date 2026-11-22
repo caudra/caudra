@@ -200,7 +200,7 @@ export const statusSchema = z.strictObject({
 export const portSchema = z.strictObject({
   port: natural, url: z.string(), status: natural, html: z.boolean(), title: z.string().nullable(),
   server: z.string().nullable(), pid: natural.nullable(), command: z.string(), framework: z.string().nullable(),
-  likelyDevServer: z.boolean(),
+  likelyDevServer: z.boolean(), cwd: z.string().nullable().optional(),
 })
 
 export const ticketRequestSchema = z.strictObject({ kind: viewerKindSchema.optional() })
