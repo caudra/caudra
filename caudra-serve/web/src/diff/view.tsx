@@ -368,7 +368,7 @@ export default function DiffView(props: DiffViewProps) {
   useChangeEffect(() => {
     const { old: before, new: after } = views.current
     if (!after) return
-    paintedWidths.current = contentWidths(views.current)
+    if (wrap) paintedWidths.current = contentWidths(views.current)
     const open = new Set(expanded)
     for (const entry of model.entries) if (entry.kind === "fold" && widgetLines.some(widget => widget.line >= entry[widget.side].start && widget.line < entry[widget.side].end)) open.add(entry.key)
     if (mode === "split") {
