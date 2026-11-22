@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 use super::channels::serve_control;
 use super::channels::{Served, serve_link};
-use super::controls::{LinkActivity, LinkPhase, Opened};
+use super::controls::{LinkActivity, LinkPath, LinkPhase, Opened};
 use super::mail::NodeMail;
 use super::policy::LiveNodePolicy;
 use super::probe::{self, FIRST_PROBE, ProbeSchedule};
@@ -337,6 +337,7 @@ pub(crate) struct Dialer {
 /// the endpoint of the QUIC connection that carries it.
 struct Linked<S = Session> {
     session: S,
+    path: LinkPath,
     transport: Option<LinkTransport>,
     endpoint: Option<Endpoint>,
 }
@@ -346,6 +347,7 @@ struct Live {
     link: Link,
     driven: JoinHandle<Result<(), LinkError>>,
     hub_identity: PublicIdentity,
+    path: LinkPath,
     /// What carries it, known only for a link to a connect address.
     transport: Option<LinkTransport>,
     /// Notes it as the link open to its hub, once a move made it so.
@@ -362,9 +364,9 @@ enum Serving {
 
 /// One try at linking, and what it came to.
 pub(super) enum Tried {
-    /// Linked, over a network transport unless through this machine's
-    /// socket.
-    Linked(Box<Session>, Option<LinkTransport>),
+    /// Linked across a path, over a network transport if to a connect
+    /// address.
+    Linked(Box<Session>, LinkPath, Option<LinkTransport>),
     /// The hub's pin went, no longer allows a link, or the hub said it
     /// revoked the node.
     Ended(HubEnd),
@@ -399,19 +401,19 @@ impl Dialer {
             };
             match tried {
                 Tried::Ended(end) => return Ok(end),
-                Tried::Linked(session, transport) => {
-                    self.activity.connected(&hub, transport);
+                Tried::Linked(session, path, transport) => {
+                    self.activity.connected(&hub, path, transport);
                     backoff = Backoff::default();
                     told = None;
                     epoch += 1;
                     self.tell(format_args!("{LINKED_LINE} {hub}"));
-                    let mut live = self.start(&hub, *session, epoch, transport);
+                    let mut live = self.start(&hub, *session, epoch, path, transport);
                     let mut end = None;
                     while let Some(serving) = live.take() {
                         match self.serve(&hub, serving, &mut epoch, admitted).await? {
                             Serving::Ended(ended) => end = ended,
                             Serving::Moved(moved) => {
-                                self.activity.connected(&hub, moved.transport);
+                                self.activity.connected(&hub, moved.path, moved.transport);
                                 live = Some(*moved);
                             }
                         }
@@ -454,13 +456,15 @@ impl Dialer {
         }
     }
 
-    /// Starts link `epoch` to `hub` over `session`, which `transport`
-    /// carries if to a connect address. `None` when it did not start.
+    /// Starts link `epoch` to `hub` over `session`, across `path`, which
+    /// `transport` carries if to a connect address. `None` when it did not
+    /// start.
     fn start(
         &self,
         hub: &Hub,
         session: Session,
         epoch: u64,
+        path: LinkPath,
         transport: Option<LinkTransport>,
     ) -> Option<Live> {
         let hub_identity = session.peer_identity().clone();
@@ -478,6 +482,7 @@ impl Dialer {
                 link,
                 driven: tokio::spawn(driver),
                 hub_identity,
+                path,
                 transport,
                 opened: None,
             }),
@@ -503,8 +508,9 @@ impl Dialer {
             link,
             mut driven,
             hub_identity,
-            transport,
+            path,
             opened,
+            ..
         } = live;
         let _opened = opened.unwrap_or_else(|| self.activity.linked(hub, link.clone()));
         let mailing = self
@@ -541,7 +547,7 @@ impl Dialer {
             }
         });
         let probing = match hub {
-            Hub::Paired { id, .. } if transport.is_some() => Some(id.as_str()),
+            Hub::Paired { id, .. } if path == LinkPath::Relay => Some(id.as_str()),
             _ => None,
         };
         let mut schedule = ProbeSchedule::new(self.store.first_probe);
@@ -622,7 +628,7 @@ impl Dialer {
         epoch: u64,
         old: &mut JoinHandle<Result<(), LinkError>>,
     ) -> Option<Live> {
-        let mut live = self.start(hub, proven.session, epoch, proven.transport)?;
+        let mut live = self.start(hub, proven.session, epoch, proven.path, proven.transport)?;
         let ready = tokio::select! {
             ready = time::timeout(HANDSHAKE_DEADLINE, live.link.ready()) => {
                 ready.unwrap_or(Err(LinkError::Timeout)).map(drop)
@@ -639,7 +645,7 @@ impl Dialer {
         tracing::info!(
             %hub,
             url = address.url,
-            kind = ?address.kind,
+            path = live.path.label(),
             transport = live.transport.unwrap_or(LinkTransport::Tcp).label(),
             "moved a link to a hub off its connect address"
         );
@@ -784,6 +790,7 @@ pub(super) async fn dial(store: &Arc<LinkStore>, hub: &Hub) -> Result<Tried, Lin
             handshaken(
                 session.map(|session| Linked {
                     session,
+                    path: LinkPath::Local,
                     transport: None,
                     endpoint: None,
                 }),
@@ -956,6 +963,7 @@ where
     R: Future<Output = Result<Frames, LinkError>>,
 {
     let connect = address.kind == AddressKind::Connect;
+    let path = LinkPath::of(address);
     let until = Instant::now() + store.connect_deadline;
     let linking = async {
         let dialing = dial(until);
@@ -973,6 +981,7 @@ where
             }
             return Ok(Linked {
                 session,
+                path,
                 transport: dialed.transport,
                 endpoint: dialed.endpoint,
             });
@@ -993,6 +1002,7 @@ where
                 store.races.remember(&address.url, LinkTransport::Quic);
                 return Ok(Linked {
                     session,
+                    path,
                     transport: dialed.transport,
                     endpoint: dialed.endpoint,
                 });
@@ -1007,6 +1017,7 @@ where
         store.races.fell_back_to_tcp(&address.url);
         Ok(Linked {
             session,
+            path,
             transport: Some(LinkTransport::Tcp),
             endpoint: None,
         })
@@ -1022,7 +1033,11 @@ where
 /// What a handshake with `hub` came to.
 fn handshaken(linked: Result<Linked, LinkError>, hub: &Hub) -> Result<Tried, LinkError> {
     match linked {
-        Ok(linked) => Ok(Tried::Linked(Box::new(linked.session), linked.transport)),
+        Ok(linked) => Ok(Tried::Linked(
+            Box::new(linked.session),
+            linked.path,
+            linked.transport,
+        )),
         Err(error) if error.is_storage_refusal() => Err(error),
         Err(error) => {
             tracing::debug!(%hub, %error, "a hub dropped the handshake");

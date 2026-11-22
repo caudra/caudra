@@ -286,7 +286,7 @@ async fn paired_command(
     command: MailCommand,
 ) -> Result<CommandAnswer, MailHubError> {
     let session = match dial_paired(&store, id).await.map_err(NodeError::from)? {
-        Tried::Linked(session, _) => *session,
+        Tried::Linked(session, ..) => *session,
         Tried::Ended(HubEnd::Revoked) => return Err(NodeError::RevokedHub(label).into()),
         Tried::Ended(_) => return Err(NodeError::NoSuchHub(label).into()),
         Tried::Unreachable(source) => {
@@ -431,7 +431,7 @@ async fn keep_mail(
     let mut epoch = 0;
     loop {
         match dial(&store, &hub).await {
-            Ok(Tried::Linked(session, _)) => {
+            Ok(Tried::Linked(session, ..)) => {
                 epoch += 1;
                 let options = mail_only_options(&store, instance.clone(), epoch);
                 if carry_mail(*session, options, &host, &tried).await {

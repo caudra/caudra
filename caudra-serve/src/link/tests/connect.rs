@@ -45,6 +45,7 @@ use crate::connect::{
 };
 use crate::link::api::INVITATIONS_PATH;
 use crate::link::channels::Served;
+use crate::link::controls::LinkPath;
 use crate::link::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use crate::link::headless::NodePolicy;
 use crate::link::moves::Moves;
@@ -361,7 +362,9 @@ fn a_node_linked_through_the_relay_moves_to_a_direct_address() {
     };
     eventually(NEVER_HELD, || offline() == Some(false));
     let kept = || dialer.store.pin(&pin.id).unwrap().unwrap();
+    let path = || dialer.activity.hubs()[0].path;
     assert_eq!(kept().url_kind, AddressKind::Connect);
+    assert_eq!(path(), Some(LinkPath::Relay));
     let mut socket = rig.open_acp(&id);
     assert!(initializes(&rig, &mut socket), "{NOT_INITIALIZED}");
     let (moved, went_offline) = (AtomicBool::new(false), AtomicBool::new(false));
@@ -387,6 +390,7 @@ fn a_node_linked_through_the_relay_moves_to_a_direct_address() {
 
     assert!(!went_offline.load(Ordering::SeqCst), "{WENT_OFFLINE}");
     assert_eq!(kept().url_kind, AddressKind::Direct);
+    eventually(NEVER_MOVED, || path() == Some(LinkPath::Direct));
     stop.cancel();
     assert_eq!(
         node.runtime.block_on(linking).unwrap().unwrap(),

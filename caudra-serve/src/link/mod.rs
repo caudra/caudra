@@ -82,7 +82,9 @@ pub use command::{
     NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, grant_tui, invite_node,
     node_lines, revoke_node,
 };
-pub use controls::{LinkPhase, LinkWatch, LinkedControl, LinkedHubStatus, ProcessLinkStatus};
+pub use controls::{
+    LinkPath, LinkPhase, LinkWatch, LinkedControl, LinkedHubStatus, ProcessLinkStatus,
+};
 pub use dial::LinkStore;
 use directory::announced_name;
 pub use headless::{

@@ -10,7 +10,7 @@ use caudra_agent::worktree::Backend;
 use caudra_config::{Config, Feature, FeatureDisabled};
 use caudra_providers::{Model, Timeouts};
 use caudra_serve::{
-    AcpConnector, CloseCode, HostSessions, Instance, LinkError, LinkPhase, LinkStore,
+    AcpConnector, CloseCode, HostSessions, Instance, LinkError, LinkPath, LinkPhase, LinkStore,
     LinkTransport, LinkedControl, LinkedProcess, LiveNodePolicy, NodeError, NodeParts, NodePolicy,
     Projects, Roots, StatusFeed, move_to_server, pairing_qr,
 };
@@ -364,6 +364,7 @@ impl LinkControl for Controls {
                     LinkPhase::Failed(error) => HubPhase::Failed(error),
                 },
                 clients: hub.clients,
+                path: hub.path.map(LinkPath::label),
                 transport: hub.transport.map(LinkTransport::label),
             })
             .collect();

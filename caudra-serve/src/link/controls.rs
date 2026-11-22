@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 use std::mem;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_agent::native::WireDirectory;
-use caudra_link::{Channel, CloseCode, Link, LinkError};
+use caudra_link::{AddressKind, Channel, CloseCode, HubAddress, Link, LinkError};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use url::{Host, Url};
 
 use super::channels::open_native;
 use super::dial::{Dialer, Hub, HubEnd};
@@ -22,6 +24,9 @@ use super::registry::node_id;
 const LOCAL_ID: &str = "local";
 #[cfg(unix)]
 const LOCAL_LABEL: &str = "local server";
+/// The suffix of the names mDNS answers on the local network.
+const MDNS_SUFFIX: &str = ".local";
+const LOCALHOST: &str = "localhost";
 
 pub(super) type DialTasks = Vec<(Hub, JoinHandle<Result<HubEnd, LinkError>>)>;
 
@@ -35,13 +40,77 @@ pub enum LinkPhase {
     Failed(String),
 }
 
+/// The network a link to a hub crosses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkPath {
+    /// The socket of the server of this machine.
+    Local,
+    /// A direct address on a private network, such as a home LAN.
+    Lan,
+    /// Any other direct address.
+    Direct,
+    Tailscale,
+    /// The hub's `caudra connect` address, through the relay.
+    Relay,
+}
+
+impl LinkPath {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "This machine",
+            Self::Lan => "LAN",
+            Self::Direct => "Direct",
+            Self::Tailscale => "Tailscale",
+            Self::Relay => "Relay",
+        }
+    }
+
+    /// The network a link dialed at `address` crosses.
+    pub(super) fn of(address: &HubAddress) -> Self {
+        match address.kind {
+            AddressKind::Connect => Self::Relay,
+            AddressKind::Tailnet => Self::Tailscale,
+            AddressKind::Direct if Url::parse(&address.url).is_ok_and(|url| on_lan(&url)) => {
+                Self::Lan
+            }
+            AddressKind::Direct => Self::Direct,
+        }
+    }
+}
+
+/// Whether `url`'s host is on this machine or a private network: a private,
+/// link-local or loopback address, or an mDNS name.
+fn on_lan(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(ip)) => private_v4(ip),
+        Some(Host::Ipv6(ip)) => ip
+            .to_ipv4_mapped()
+            .map_or_else(|| private_v6(ip), private_v4),
+        Some(Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == LOCALHOST || name.ends_with(MDNS_SUFFIX)
+        }
+        None => false,
+    }
+}
+
+fn private_v4(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_link_local() || ip.is_loopback()
+}
+
+fn private_v6(ip: Ipv6Addr) -> bool {
+    ip.is_unique_local() || ip.is_unicast_link_local() || IpAddr::V6(ip).is_loopback()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkedHubStatus {
     pub id: String,
     pub label: String,
     pub phase: LinkPhase,
     pub clients: usize,
-    /// What carries the link while it is connected over the network.
+    /// The network a connected link crosses.
+    pub path: Option<LinkPath>,
+    /// What carries a connected link over the network.
     pub transport: Option<LinkTransport>,
 }
 
@@ -79,20 +148,26 @@ fn hub_id(hub: &Hub) -> String {
 
 impl LinkActivity {
     pub(super) fn phase(&self, hub: &Hub, phase: LinkPhase) {
-        self.note(hub, phase, None);
+        self.note(hub, phase, None, None);
     }
 
-    /// Notes `hub` as connected, over `transport` unless through this
-    /// machine's socket.
-    pub(super) fn connected(&self, hub: &Hub, transport: Option<LinkTransport>) {
-        self.note(hub, LinkPhase::Connected, transport);
+    /// Notes `hub` as connected across `path`, over `transport` if to a
+    /// connect address.
+    pub(super) fn connected(&self, hub: &Hub, path: LinkPath, transport: Option<LinkTransport>) {
+        self.note(hub, LinkPhase::Connected, Some(path), transport);
     }
 
     pub(super) fn hubs(&self) -> Vec<LinkedHubStatus> {
         self.statuses.borrow().clone()
     }
 
-    fn note(&self, hub: &Hub, phase: LinkPhase, transport: Option<LinkTransport>) {
+    fn note(
+        &self,
+        hub: &Hub,
+        phase: LinkPhase,
+        path: Option<LinkPath>,
+        transport: Option<LinkTransport>,
+    ) {
         let id = hub_id(hub);
         let label = match hub {
             Hub::Paired { label, .. } => label.clone(),
@@ -101,10 +176,11 @@ impl LinkActivity {
         };
         self.statuses.send_if_modified(|hubs| {
             if let Some(status) = hubs.iter_mut().find(|hub| hub.id == id) {
-                if status.phase == phase && status.transport == transport {
+                if status.phase == phase && status.path == path && status.transport == transport {
                     return false;
                 }
                 status.phase = phase;
+                status.path = path;
                 status.transport = transport;
             } else {
                 hubs.push(LinkedHubStatus {
@@ -112,6 +188,7 @@ impl LinkActivity {
                     label,
                     phase,
                     clients: 0,
+                    path,
                     transport,
                 });
             }
@@ -215,6 +292,7 @@ impl LinkedControl {
         if !policy.enabled {
             for hub in &mut hubs {
                 hub.phase = LinkPhase::Disabled;
+                hub.path = None;
                 hub.transport = None;
             }
         }
@@ -429,8 +507,9 @@ impl LinkWatch {
 
 #[cfg(test)]
 mod tests {
-    use super::{LinkActivity, LinkPhase, nearest_first};
+    use super::{LinkActivity, LinkPath, LinkPhase, nearest_first};
     use crate::link::dial::Hub;
+    use caudra_link::{AddressKind, HubAddress};
     use test_case::test_case;
 
     const HUB: &str = "hub";
@@ -449,6 +528,26 @@ mod tests {
             .collect();
 
         assert_eq!(order, tried);
+    }
+
+    #[test_case("wss://quiet-otter.eu.d.caudra.net/api/link", AddressKind::Connect, LinkPath::Relay ; "connect")]
+    #[test_case("ws://100.64.0.1:4096/api/link", AddressKind::Tailnet, LinkPath::Tailscale ; "tailnet")]
+    #[test_case("ws://192.168.1.2:4096/api/link", AddressKind::Direct, LinkPath::Lan ; "rfc1918")]
+    #[test_case("ws://169.254.3.4:4096/api/link", AddressKind::Direct, LinkPath::Lan ; "link_local")]
+    #[test_case("ws://[fd12:3456::1]:4096/api/link", AddressKind::Direct, LinkPath::Lan ; "unique_local")]
+    #[test_case("ws://[fe80::1]:4096/api/link", AddressKind::Direct, LinkPath::Lan ; "link_local_v6")]
+    #[test_case("ws://[::ffff:10.0.0.2]:4096/api/link", AddressKind::Direct, LinkPath::Lan ; "mapped_private")]
+    #[test_case("ws://studio.local:4096/api/link", AddressKind::Direct, LinkPath::Lan ; "mdns")]
+    #[test_case("ws://203.0.113.7:4096/api/link", AddressKind::Direct, LinkPath::Direct ; "public_v4")]
+    #[test_case("ws://[2001:db8::7]:4096/api/link", AddressKind::Direct, LinkPath::Direct ; "public_v6")]
+    #[test_case("wss://hub.example.com/api/link", AddressKind::Direct, LinkPath::Direct ; "public_name")]
+    fn a_link_names_the_network_its_address_crosses(url: &str, kind: AddressKind, path: LinkPath) {
+        let address = HubAddress {
+            url: url.to_owned(),
+            kind,
+        };
+
+        assert_eq!(LinkPath::of(&address), path);
     }
 
     #[test_case(LinkPhase::Connecting; "reconnecting")]
