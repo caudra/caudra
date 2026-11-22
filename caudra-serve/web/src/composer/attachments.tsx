@@ -2,11 +2,13 @@ import { FileTextIcon, GlobeIcon, ImageIcon, LinkIcon, PencilIcon, TextQuoteIcon
 import { useEffect, useRef } from "react"
 
 import { WITH_MARKS, type Attachment, type ImageAttachment } from "@/composer/draft"
-import { inspectLabel } from "@/composer/inspect"
+import { inspectLabel, tokensLabel } from "@/composer/inspect"
+import { useAttachmentTokens } from "@/headless/use-attachment-tokens"
 import { Button } from "#web/components/ui/button"
 
 const THUMBNAIL_SIZE = 40
 const QUOTE_PREVIEW_CHARS = 120
+const TOKENS_SEPARATOR = "·"
 
 function Thumbnail({ attachment }: { attachment: ImageAttachment }) {
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -49,32 +51,39 @@ export function attachmentIcon(attachment: Attachment): LucideIcon {
   return attachment.kind === "resource" && attachment.block.type === "resource_link" ? LinkIcon : FileTextIcon
 }
 
-function ChipLabel({ attachment }: { attachment: Attachment }) {
+function ChipLabel({ sessionId, attachment }: { sessionId: string; attachment: Attachment }) {
+  const tokens = useAttachmentTokens(sessionId, attachment)
+  const detail =
+    attachment.kind === "context"
+      ? attachment.source?.kind === "browser"
+        ? attachment.source.uri
+        : attachment.text.slice(0, QUOTE_PREVIEW_CHARS)
+      : attachment.kind === "resource" && attachment.block.type === "resource_link"
+        ? "File mention"
+        : `${Math.max(1, Math.round(attachment.size / 1024))} KiB${attachment.kind === "image" && attachment.marks?.list.length ? WITH_MARKS : ""}`
   return (
     <span className="min-w-0">
       <span className="block max-w-36 truncate text-xs">{attachment.name}</span>
-      {attachment.kind === "context" ? (
-        <span className="block max-w-48 truncate text-xs text-muted-foreground">
-          {attachment.source?.kind === "browser" ? attachment.source.uri : attachment.text.slice(0, QUOTE_PREVIEW_CHARS)}
-        </span>
-      ) : (
-        <span className="text-xs text-muted-foreground">
-          {attachment.kind === "resource" && attachment.block.type === "resource_link"
-            ? "File mention"
-            : `${Math.max(1, Math.round(attachment.size / 1024))} KiB`}
-          {attachment.kind === "image" && attachment.marks?.list.length ? WITH_MARKS : ""}
-        </span>
-      )}
+      <span className="flex max-w-48 gap-1 text-xs text-muted-foreground">
+        <span className="truncate">{detail}</span>
+        {tokens !== null && (
+          <span className="shrink-0" data-testid="attachment-tokens">
+            {TOKENS_SEPARATOR} {tokensLabel(tokens)}
+          </span>
+        )}
+      </span>
     </span>
   )
 }
 
 export function Attachments({
+  sessionId,
   attachments,
   remove,
   annotate,
   inspect
 }: {
+  sessionId: string
   attachments: Attachment[]
   remove: (id: string) => void
   annotate: (image: ImageAttachment) => void
@@ -98,7 +107,7 @@ export function Attachments({
             {attachment.kind === "image" ? (
               <span className="flex min-w-0 items-center gap-2 pl-1">
                 <Thumbnail attachment={attachment} />
-                <ChipLabel attachment={attachment} />
+                <ChipLabel sessionId={sessionId} attachment={attachment} />
               </span>
             ) : (
               <button
@@ -108,7 +117,7 @@ export function Attachments({
                 onClick={() => inspect(attachment)}
               >
                 <Icon aria-hidden className="m-2 me-0 size-5 shrink-0 text-muted-foreground" />
-                <ChipLabel attachment={attachment} />
+                <ChipLabel sessionId={sessionId} attachment={attachment} />
               </button>
             )}
             {attachment.kind === "image" && (

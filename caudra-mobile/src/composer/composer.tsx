@@ -9,13 +9,14 @@ import { BTW_STILL_ANSWERING, btwRunning, EMPTY_THREAD } from "@/btw/reducer"
 import { ASK } from "@/btw/words"
 import type { ChatSession } from "@/chat/types"
 import { draftRefusal, EMPTY_DRAFT, hasPrompt, type Attachment, type Draft } from "@/composer/draft"
-import { inspectLabel } from "@/composer/inspect"
+import { inspectLabel, tokensLabel } from "@/composer/inspect"
 import { EDIT_CANCEL, EDIT_GONE, EDIT_SAVE, EDIT_SEND, EDITING_QUEUED, editedEntry, promptDefers } from "@/composer/lanes"
 import { chipRanges, editChipLabel, expandedText, linesLabel, type ChipRange, type TextRange } from "@/composer/pastes"
 import { MENU_LABELS, NEXT_LABEL, SEND_DELIVERY, SEND_LABEL, SEND_TIPS, type SendAction } from "@/composer/send-keys"
 import { completeDraft, type Suggestion } from "@/composer/suggestions"
 import { featureNotice } from "@/connection/compatibility"
 import { lockedText, unsentText } from "@/headless/composer"
+import { useAttachmentTokens } from "@/headless/use-attachment-tokens"
 import { useSuggestions } from "@/headless/use-suggestions"
 import { errorMessage } from "@/lib/error-message"
 import type { ListedSession } from "@/sessions/api"
@@ -45,10 +46,12 @@ const ATTACH = "Attach"
 const CHIP_BODY = "min-h-11 shrink flex-row items-center gap-2 rounded-l-md pl-3"
 const SOURCE_ICONS: Record<PickSource, LucideIcon> = { Camera: icons.camera, Photos: icons.photos, File: icons.file }
 
-function ChipLabel({ attachment }: { attachment: Attachment }) {
+function ChipLabel({ sessionId, attachment }: { sessionId: string; attachment: Attachment }) {
+  const tokens = useAttachmentTokens(sessionId, attachment)
   return <>
     <Icon icon={attachmentIcon(attachment)} size="sm" className="text-muted-foreground" />
     <Text numberOfLines={1} className="shrink text-sm text-foreground">{attachment.name}</Text>
+    {tokens !== null && <Text testID="attachment-tokens" className="shrink-0 text-xs text-muted-foreground">{tokensLabel(tokens)}</Text>}
   </>
 }
 
@@ -197,9 +200,9 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
         <ScrollView horizontal keyboardShouldPersistTaps="handled" className="grow-0">
           {draft.attachments.map((item) => (
             <View key={item.id} testID="attachment-chip" className="mr-2 max-w-64 flex-row items-center rounded-md bg-muted">
-              {item.kind === "image" ? <View className={CHIP_BODY}><ChipLabel attachment={item} /></View> : (
+              {item.kind === "image" ? <View className={CHIP_BODY}><ChipLabel sessionId={session.id} attachment={item} /></View> : (
                 <Pressable accessibilityRole="button" accessibilityLabel={inspectLabel(item)} onPress={() => setInspecting(item.id)} className={`${CHIP_BODY} active:bg-accent`}>
-                  <ChipLabel attachment={item} />
+                  <ChipLabel sessionId={session.id} attachment={item} />
                 </Pressable>
               )}
               <IconButton icon={icons.close} size="sm" label={`Remove ${item.name}`} disabled={locked !== null || saving} onPress={() => remove(item.id)} />
@@ -239,7 +242,7 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
       <PasteChips draft={draft} disabled={locked !== null || saving} open={(chip) => setEditing({ sessionId: session.id, chip })} />
       {choosing && <ActionMenu title={ATTACH} testID="attach-menu" visible onClose={() => setChoosing(false)}
         actions={PICK_SOURCES.map((source) => ({ icon: SOURCE_ICONS[source], title: source, onPress: () => void attach(source) }))} />}
-      {inspected && <AttachmentSheet key={inspected.id} attachment={inspected} locked={locked !== null || saving} save={(attachment) => store.getState().updateAttachment(session.id, attachment)}
+      {inspected && <AttachmentSheet key={inspected.id} sessionId={session.id} attachment={inspected} locked={locked !== null || saving} save={(attachment) => store.getState().updateAttachment(session.id, attachment)}
         remove={() => {
           remove(inspected.id)
           setInspecting(null)

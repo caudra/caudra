@@ -410,6 +410,7 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
         </p>
       )}
       <Attachments
+        sessionId={session.id}
         attachments={draft.attachments}
         remove={(id) =>
           setDraft(session.id, { ...draft, attachments: draft.attachments.filter((item) => item.id !== id) })
