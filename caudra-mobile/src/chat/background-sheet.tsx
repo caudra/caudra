@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react"
-import { Pressable, Text, TextInput, View } from "react-native"
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
+import { Pressable, Text, TextInput, View, type ViewInstance } from "react-native"
 
-import { AUTOMATION_FEATURE, automationList, WORKFLOW_FEATURE, workflowCatalog, workflowRuns, type AutomationEntry, type ControlResult, type WorkflowEntry, type WorkflowRun } from "@/acp/controls"
+import { AUTOMATION_FEATURE, automationList, unseenFailures, WORKFLOW_FEATURE, workflowCatalog, workflowRuns, type AutomationEntry, type ControlResult, type WorkflowEntry, type WorkflowRun } from "@/acp/controls"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import {
   ARM_LABEL,
@@ -20,7 +20,6 @@ import {
 } from "@/controls/model"
 import { useControl } from "@/headless/use-control"
 import { errorMessage } from "@/lib/error-message"
-import { stateTone } from "@/lib/state-tone"
 import {
   ACTIVE_STATES,
   elapsed,
@@ -32,23 +31,22 @@ import {
   NO_TASKS,
   READ_ONLY_TASKS,
   REFRESH_TASKS,
-  stateText,
   stopTaskText,
   TASKS_LABEL,
   TRANSCRIPT_FEATURE,
   type Task,
-  type TaskList,
 } from "@/orchestration/model"
 import { conversationOf } from "@/orchestration/target"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
-import { BottomSheet, Buttons, ErrorText, OptionRow, SaidLine, SheetButton, SheetTitle } from "~/asks/controls"
-import type { ChatSheet } from "~/chat/sheets"
+import { Buttons, ErrorText, OptionRow, SaidLine, SheetButton, SheetContent, SheetFrame, SheetTitle, type SheetScroll } from "~/asks/controls"
+import type { BackgroundAt, ChatSheet } from "~/chat/sheets"
+import { useTaskList } from "~/chat/task-list"
+import { TaskState } from "~/chat/task-state"
 import { workflowArgs } from "~/chat/workflow-args"
 import { RemoteCommissions } from "~/inbox/remote-commissions"
 import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
-import { StatusPill } from "~/ui/status-pill"
 
 const FACT_SEPARATOR = " · "
 const INDENT_DP = 12
@@ -59,13 +57,25 @@ export const START = "Start"
 export const WORKFLOW_INPUT = "Input"
 const WORKFLOW_INPUT_HINT = "Optional. Text, or a JSON object of arguments."
 
-function Badge({ state }: { state: string }) {
-  return <StatusPill label={stateText(state)} tone={stateTone(state)} live={ACTIVE_STATES.has(state)} />
+type Scroll = RefObject<SheetScroll | null>
+type Reveal = { ref: RefObject<ViewInstance | null>; onLayout: () => void }
+
+/** Scrolls `scroll` once to the view it is set on, the first time that lays out while `wanted`. */
+function useReveal(scroll: Scroll, wanted: boolean): Reveal {
+  const ref = useRef<ViewInstance>(null)
+  const shown = useRef(false)
+  const onLayout = () => {
+    const inner = scroll.current?.getInnerViewRef()
+    if (!wanted || shown.current || !inner || !ref.current) return
+    shown.current = true
+    scroll.current?.scrollTo({ y: ref.current.getBoundingClientRect().top - inner.getBoundingClientRect().top, animated: false })
+  }
+  return { ref, onLayout }
 }
 
-function Section({ title, icon, children }: { title: string; icon: typeof icons.workflow; children: ReactNode }) {
+export function Section({ title, icon, reveal, children }: { title: string; icon: typeof icons.workflow; reveal?: Reveal; children: ReactNode }) {
   return (
-    <View className="gap-2 border-t border-border pt-3" accessibilityLabel={title}>
+    <View ref={reveal?.ref} onLayout={reveal?.onLayout} className="gap-2 border-t border-border pt-3" accessibilityLabel={title}>
       <View className="flex-row items-center gap-2">
         <Icon icon={icon} size="sm" className="text-muted-foreground" />
         <Text accessibilityRole="header" className="text-sm font-medium text-foreground">{title}</Text>
@@ -87,7 +97,8 @@ function Latest({ task }: { task: Task }) {
   )
 }
 
-function TaskRow({ sessionId, task, depth, transcripts, ready, stopped, open }: { sessionId: string; task: Task; depth: number; transcripts: boolean; ready: boolean; stopped: () => void; open: (sheet: ChatSheet) => void }) {
+function TaskRow({ sessionId, task, depth, transcripts, ready, stopped, open, focused, scroll }: { sessionId: string; task: Task; depth: number; transcripts: boolean; ready: boolean; stopped: () => void; open: (sheet: ChatSheet) => void; focused: boolean; scroll: Scroll }) {
+  const reveal = useReveal(scroll, focused)
   const stopChild = useApp((state) => state.stopChild)
   const child = useApp((state) => conversationOf(task, state.sessions[sessionId], transcripts))
   const [busy, setBusy] = useState(false)
@@ -102,11 +113,11 @@ function TaskRow({ sessionId, task, depth, transcripts, ready, stopped, open }: 
       .finally(() => setBusy(false))
   }
   return (
-    <View testID="task-row" className="gap-1 rounded-md border border-border p-3" style={{ marginLeft: Math.min(depth, MAX_DEPTH) * INDENT_DP }}>
+    <View ref={reveal.ref} onLayout={reveal.onLayout} testID="task-row" accessibilityState={{ selected: focused }} className={`gap-1 rounded-md border p-3 ${focused ? "border-primary" : "border-border"}`} style={{ marginLeft: Math.min(depth, MAX_DEPTH) * INDENT_DP }}>
       <View className="flex-row items-start gap-2">
         <Icon icon={task.kind === "shell" ? icons.shell : icons.subagent} size="sm" className="text-muted-foreground" />
         <Text className="min-w-0 flex-1 text-sm font-medium text-foreground">{task.label}</Text>
-        <Badge state={task.state} />
+        <TaskState state={task.state} />
       </View>
       <Text className="text-xs text-muted-foreground">{facts}</Text>
       <Latest task={task} />
@@ -121,27 +132,9 @@ function TaskRow({ sessionId, task, depth, transcripts, ready, stopped, open }: 
   )
 }
 
-function Tasks({ sessionId, ready, open }: { sessionId: string; ready: boolean; open: (sheet: ChatSheet) => void }) {
-  const listTasks = useApp((state) => state.listTasks)
-  const revision = useApp((state) => state.orchestrationRevision[sessionId] ?? 0)
+function Tasks({ sessionId, ready, open, focus, scroll }: { sessionId: string; ready: boolean; open: (sheet: ChatSheet) => void; focus: string | null; scroll: Scroll }) {
   const transcripts = useApp((state) => sessionFeatures(state, sessionId).includes(TRANSCRIPT_FEATURE))
-  const [data, setData] = useState<TaskList | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [asked, setAsked] = useState(0)
-  const refresh = useCallback(() => setAsked((count) => count + 1), [])
-  useEffect(() => {
-    let current = true
-    listTasks(sessionId)
-      .then((list) => {
-        if (!current) return
-        setData(list)
-        setError(null)
-      })
-      .catch((failure: unknown) => current && setError(errorMessage(failure)))
-    return () => {
-      current = false
-    }
-  }, [listTasks, sessionId, revision, asked])
+  const { list: data, error, refresh } = useTaskList(sessionId)
   const rows = data === null ? [] : flattened(lineage(data.tasks))
   return (
     <View testID="tasks" className="gap-2">
@@ -159,6 +152,8 @@ function Tasks({ sessionId, ready, open }: { sessionId: string; ready: boolean; 
           ready={ready}
           stopped={refresh}
           open={open}
+          focused={node.task.task_id === focus}
+          scroll={scroll}
         />
       ))}
       <View className="flex-row">
@@ -254,7 +249,7 @@ function Workflows({ sessionId, ready }: { sessionId: string; ready: boolean }) 
           <View key={workflow.run_id} testID="workflow-run" className="gap-1 rounded-md border border-border p-3">
             <View className="flex-row items-start gap-2">
               <Text className="min-w-0 flex-1 text-sm text-foreground">{workflow.display_name}</Text>
-              <Badge state={workflow.status} />
+              <TaskState state={workflow.status} />
             </View>
             {workflow.pause_message && <Text className="text-xs text-foreground">{workflow.pause_message}</Text>}
             <ErrorText text={workflow.error} />
@@ -272,8 +267,14 @@ function Workflows({ sessionId, ready }: { sessionId: string; ready: boolean }) 
   )
 }
 
-function Automations({ sessionId, ready }: { sessionId: string; ready: boolean }) {
+/** The session's automations to arm or disarm. Showing them counts the failed firings heard so far as seen. */
+function Automations({ sessionId, ready, reveal }: { sessionId: string; ready: boolean; reveal: Reveal }) {
   const automationControl = useApp((state) => state.automationControl)
+  const sawFailures = useApp((state) => state.sawAutomationFailures)
+  const unseen = useApp((state) => unseenFailures(controlsOf(state, sessionId).automations))
+  useEffect(() => {
+    if (unseen > 0) sawFailures(sessionId)
+  }, [unseen, sawFailures, sessionId])
   const [entries, setEntries] = useState<AutomationEntry[]>([])
   const { said, pending, run } = useControl()
   const list = useCallback(async () => {
@@ -291,7 +292,7 @@ function Automations({ sessionId, ready }: { sessionId: string; ready: boolean }
     })
   const disabled = !ready || pending
   return (
-    <Section title={AUTOMATIONS_LABEL} icon={icons.automation}>
+    <Section title={AUTOMATIONS_LABEL} icon={icons.automation} reveal={reveal}>
       <Buttons>
         <SheetButton testID="automations-pause" label={PAUSE_ALL_LABEL} disabled={disabled} onPress={() => act({ action: "pause" }, AUTOMATIONS_PAUSED_TEXT)} />
         <SheetButton testID="automations-resume" label={RESUME_ALL_LABEL} disabled={disabled} onPress={() => act({ action: "resume" }, AUTOMATIONS_RESUMED_TEXT)} />
@@ -317,17 +318,21 @@ function Automations({ sessionId, ready }: { sessionId: string; ready: boolean }
 /** The session's work that runs beside the conversation: its tasks, each
  * with Stop and a way into a child's conversation, its workflow runs with
  * Cancel, Resume and Acknowledge and a way to start one, and its automations
- * to arm or disarm.
+ * to arm or disarm. It opens scrolled to the task or the automations `at` names.
  * Each part shows only where the session lists its feature. */
-export function BackgroundSheet({ sessionId, open, onClose }: { sessionId: string; open: (sheet: ChatSheet) => void; onClose: () => void }) {
+export function BackgroundSheet({ sessionId, at, open, onClose }: { sessionId: string; at?: BackgroundAt; open: (sheet: ChatSheet) => void; onClose: () => void }) {
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
+  const scroll = useRef<SheetScroll>(null)
+  const automations = useReveal(scroll, at?.kind === "automations")
   return (
-    <BottomSheet testID="background-sheet" visible onClose={onClose} header={<SheetTitle icon={icons.background}>{TASKS_LABEL}</SheetTitle>}>
-      {features.includes(LIST_FEATURE) && <Tasks sessionId={sessionId} ready={ready} open={open} />}
-      <RemoteCommissions sessionId={sessionId} onClose={onClose} />
-      {features.includes(WORKFLOW_FEATURE) && <Workflows sessionId={sessionId} ready={ready} />}
-      {features.includes(AUTOMATION_FEATURE) && <Automations sessionId={sessionId} ready={ready} />}
-    </BottomSheet>
+    <SheetFrame testID="background-sheet" visible onClose={onClose} header={<SheetTitle icon={icons.background}>{TASKS_LABEL}</SheetTitle>}>
+      <SheetContent scrollRef={scroll}>
+        {features.includes(LIST_FEATURE) && <Tasks sessionId={sessionId} ready={ready} open={open} focus={at?.kind === "task" ? at.taskId : null} scroll={scroll} />}
+        <RemoteCommissions sessionId={sessionId} onClose={onClose} />
+        {features.includes(WORKFLOW_FEATURE) && <Workflows sessionId={sessionId} ready={ready} />}
+        {features.includes(AUTOMATION_FEATURE) && <Automations sessionId={sessionId} ready={ready} reveal={automations} />}
+      </SheetContent>
+    </SheetFrame>
   )
 }

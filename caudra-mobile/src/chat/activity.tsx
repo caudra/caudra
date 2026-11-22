@@ -1,4 +1,4 @@
-import type { ReactNode } from "react"
+import { useContext, type ReactNode } from "react"
 import { ActivityIndicator, Text, View } from "react-native"
 
 import { RETRY_NOW_FEATURE, type RuntimeState } from "@/acp/controls"
@@ -9,8 +9,10 @@ import { useControl } from "@/headless/use-control"
 import { activityOf } from "@/status/activity"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 import { SaidLine, SheetButton } from "~/asks/controls"
+import { ActivityChip } from "~/chat/activity-sheet"
 import { PrefillLine } from "~/chat/child-details"
 import { Clock } from "~/chat/clock"
+import { OpenSheet } from "~/chat/sheets"
 import { icons } from "~/ui/icons"
 
 const CLOCK_SEPARATOR = "· "
@@ -44,27 +46,33 @@ export function RetryWait({ sessionId, children }: { sessionId: string; children
  * the reader. */
 export function ActivityLine({ session }: { session: ChatSession }) {
   const activity = activityOf(session)
+  const open = useContext(OpenSheet)
   const { prefill } = session
   const startedAt = session.turn === null ? null : (lastTurn(session.turns)?.startedAt ?? null)
   return (
-    <RetryWait sessionId={session.id}>
-      <View testID="activity" className="min-h-6 flex-row items-center gap-2 px-4">
-        {activity.kind === "working" || activity.kind === "stopping" ? (
-          <ActivityIndicator size="small" colorClassName="accent-primary" />
-        ) : (
-          <View className={`size-2 rounded-full ${activity.kind === "waiting" ? "bg-destructive" : "bg-muted-foreground"}`} />
-        )}
-        <View testID="activity-status" accessibilityRole="text" accessibilityLiveRegion="polite" className="min-w-0 shrink">
-          {prefill.progress !== null && activity.kind !== "waiting" ? (
-            <PrefillLine progress={prefill.progress} rate={prefill.rate.perSecond} />
-          ) : (
-            <Text testID="activity-text" numberOfLines={1} className="text-xs text-muted-foreground">
-              {activity.text}
-            </Text>
-          )}
-        </View>
-        {startedAt !== null && <Clock since={startedAt} prefix={CLOCK_SEPARATOR} testID="activity-clock" />}
+    <View className="flex-row items-center gap-2 pr-4">
+      <View className="min-w-0 flex-1">
+        <RetryWait sessionId={session.id}>
+          <View testID="activity" className="min-h-6 flex-row items-center gap-2 pl-4">
+            {activity.kind === "working" || activity.kind === "stopping" ? (
+              <ActivityIndicator size="small" colorClassName="accent-primary" />
+            ) : (
+              <View className={`size-2 rounded-full ${activity.kind === "waiting" ? "bg-destructive" : "bg-muted-foreground"}`} />
+            )}
+            <View testID="activity-status" accessibilityRole="text" accessibilityLiveRegion="polite" className="min-w-0 shrink">
+              {prefill.progress !== null && activity.kind !== "waiting" ? (
+                <PrefillLine progress={prefill.progress} rate={prefill.rate.perSecond} />
+              ) : (
+                <Text testID="activity-text" numberOfLines={1} className="text-xs text-muted-foreground">
+                  {activity.text}
+                </Text>
+              )}
+            </View>
+            {startedAt !== null && <Clock since={startedAt} prefix={CLOCK_SEPARATOR} testID="activity-clock" />}
+          </View>
+        </RetryWait>
       </View>
-    </RetryWait>
+      <ActivityChip sessionId={session.id} open={open} />
+    </View>
   )
 }
