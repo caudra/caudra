@@ -3,10 +3,12 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import type { ClientMessage, ListeningPort } from "@/browser/schema"
+import { browserProjectKey } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import type { Project } from "@/projects/api"
 import { createAppStore, StoreContext } from "@/store"
-import { BrowserHome, NO_SERVERS } from "./home"
+import type { RecentPage } from "@/store/browser"
+import { BrowserHome, NO_SERVERS, RECENT_PAGES } from "./home"
 import { DEV_SERVERS, groupPorts, OTHER_DEV_SERVERS, PORTS_POLL_MS, THIS_PROJECT } from "./ports"
 
 const BLOCKED = "Someone else holds this tab."
@@ -54,7 +56,7 @@ afterEach(() => {
   jest.useRealTimers()
 })
 
-async function mountHome(scan: () => Promise<ListeningPort[]>, blocked: string | null = null) {
+async function mountHome(scan: () => Promise<ListeningPort[]>, blocked: string | null = null, recents: RecentPage[] = []) {
   const store = createAppStore({
     fetch: (async () => Response.json([])) as unknown as typeof globalThis.fetch,
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -64,7 +66,7 @@ async function mountHome(scan: () => Promise<ListeningPort[]>, blocked: string |
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined
   })
-  store.setState({ projectTree: [PROJECT] })
+  store.setState({ projectTree: [PROJECT], browserRecents: { [browserProjectKey(SELF_NODE, PROJECT.id)]: recents } })
   const send = mock((_message: ClientMessage) => undefined)
   const container = document.createElement("div")
   document.body.append(container)
@@ -140,4 +142,15 @@ test("the next scan waits for the last answer and stops once the page leaves", a
   await act(async () => answers[1]!([]))
   act(() => jest.advanceTimersByTime(PORTS_POLL_MS * 2))
   expect(scan).toHaveBeenCalledTimes(2)
+})
+
+test("a recent page opens again from the list, which stays away while empty", async () => {
+  const recent = { url: "http://localhost:4321/blog", title: "Blog" }
+  const empty = await mountHome(async () => [])
+  expect(section(empty.container, RECENT_PAGES)).toBeNull()
+
+  const { container, send } = await mountHome(async () => [], null, [recent])
+  await act(async () => section(container, RECENT_PAGES)!.querySelector<HTMLElement>("button")!.click())
+
+  expect(send).toHaveBeenCalledWith({ type: "navigate", url: recent.url })
 })

@@ -9,7 +9,7 @@ import { within } from "@/lib/paths"
 import { projectsOf, useApp } from "@/store"
 
 export const PORTS_POLL_MS = 5000
-const PORT_ROWS = 6
+export const PORT_ROWS = 6
 export const THIS_PROJECT = "This project"
 export const DEV_SERVERS = "Dev servers"
 export const OTHER_DEV_SERVERS = "Other dev servers"

@@ -186,6 +186,12 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     ? (tabBlocked ?? pageBlocked ?? (shooting ? SHOOTING : null))
     : NO_SESSION
   const { roots } = useBrowserProject(node, project)
+  const recordPage = useApp((state) => state.recordBrowserPage)
+  const settledUrl = current && !current.loading ? current.url : null
+  const settledTitle = current?.title ?? ""
+  useEffect(() => {
+    if (settledUrl !== null) recordPage(node, project, { url: settledUrl, title: settledTitle })
+  }, [recordPage, node, project, settledUrl, settledTitle])
   const grabbing = grab.on
   const picking = grabbing || selecting
   const cancelPicking = useEffectEvent((event: KeyboardEvent) => {
