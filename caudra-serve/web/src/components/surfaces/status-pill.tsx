@@ -15,6 +15,8 @@ const SIZES = { sm: "gap-1", md: "h-6 gap-1.5 px-2.5" } as const
 
 const STATE_TONES: Record<string, PillTone> = {
   running: "busy",
+  active: "busy",
+  cancelling: "busy",
   working: "busy",
   starting: "busy",
   queued: "busy",

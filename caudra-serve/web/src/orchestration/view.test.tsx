@@ -1,29 +1,58 @@
-import { expect, test } from "bun:test"
+import { afterEach, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { taskListResultSchema } from "@/sessions/meta"
-import { WorkflowDetails } from "./panel"
+import { WORKFLOW_LOGS, WORKFLOW_USAGE, WorkflowDetails } from "./panel"
 import { TaskLink } from "./task-link"
 
+const LOG = "Reviewing 3 changes"
+const TOKENS = "120,000 tokens used"
 const list = taskListResultSchema.parse(
   JSON.parse(
     readFileSync(new URL("../sessions/fixtures/acp/task-list-result.json", import.meta.url), "utf8")
   )
 )
+const [workflow] = list.workflows
 
-test("workflow fixture shows its current phase, admitted budget, usage and log", () => {
-  const markup = renderToStaticMarkup(
-    <WorkflowDetails workflow={list.workflows[0]} select={() => undefined} />
-  )
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean
+}
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
+
+test("workflow fixture shows its current phase and admitted budget, with usage and logs folded", () => {
+  const markup = renderToStaticMarkup(<WorkflowDetails workflow={workflow} select={() => undefined} />)
   expect(markup).toContain("Review the release")
   expect(markup).toContain('aria-current="step"')
   expect(markup).toContain("Review · current")
   expect(markup).toContain("Plan · visited")
-  expect(markup).toContain("3 / 8 agents · 5 remaining")
-  expect(markup).toContain('value="37.5"')
-  expect(markup).toContain("120,000 tokens used")
-  expect(markup).toContain("Reviewing 3 changes")
+  expect(markup).toContain("release-review · 3/8 agents")
+  expect(markup).toContain(WORKFLOW_USAGE)
+  expect(markup).toContain(`${WORKFLOW_LOGS} (1)`)
+  expect(markup).not.toContain(TOKENS)
+  expect(markup).not.toContain(LOG)
+})
+
+test("opening the folds shows the workflow's usage and log", async () => {
+  const container = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(container)
+  mounted.push(root)
+  act(() => root.render(<WorkflowDetails workflow={workflow} select={() => undefined} />))
+  for (const title of [WORKFLOW_USAGE, `${WORKFLOW_LOGS} (1)`])
+    await act(async () => [...container.querySelectorAll("button")].find((button) => button.textContent === title)!.click())
+
+  expect(container.textContent).toContain("3 / 8 agents · 5 remaining")
+  expect(container.querySelector("progress")?.getAttribute("value")).toBe("37.5")
+  expect(container.textContent).toContain(TOKENS)
+  expect(container.textContent).toContain(LOG)
 })
 
 test("deep links encode both identifiers and escape their labels", () => {
