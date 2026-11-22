@@ -12,7 +12,7 @@ import { useOpenInTab } from "../../open"
 import { useVirtualRows } from "../../virtual-rows"
 import type { GitRefs, RangeFiles } from "@/workbench/schema"
 import { useShownCommit, worktreeRefOf } from "../../use-worktree"
-import { FileViewAction, GRAPH_VIEW, useFileView, viewLabel } from "../file-view"
+import { FileViewAction, GRAPH_VIEW, useFileView, viewLabel, ViewIcon } from "../file-view"
 import { changeRows, syncState, toggled, type ChangeRow } from "../model"
 import { Action, Section } from "../parts"
 import { SyncMenu } from "../toolbar"
@@ -145,7 +145,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
 
   return <Section title="Graph" open={open} toggle={toggle} className={className} actions={<>
     <Action label="Open Graph" onClick={() => openInTab.graph(worktreeRefOf(worktree))}><GitGraphIcon /></Action>
-    <SourceMenu source={source} setSource={setSource} refs={refs} extra={<DropdownMenuItem onSelect={() => setTree(!tree)}>{viewLabel(tree)}</DropdownMenuItem>}><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="Graph source"><ListFilterIcon /></Button></SourceMenu>
+    <SourceMenu source={source} setSource={setSource} refs={refs} extra={<DropdownMenuItem onSelect={() => setTree(!tree)}><ViewIcon tree={tree} />{viewLabel(tree)}</DropdownMenuItem>}><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="Graph source"><ListFilterIcon /></Button></SourceMenu>
     <Action label="Go to Current History Item" disabled={!graph.head} onClick={goToCurrent}><LocateFixedIcon /></Action>
     <SyncMenu actions={actions} remotes={refs?.remote_names ?? []} busy={busy} fetchedAt={refs?.fetched_at ?? null} refresh={() => { void git.run("Refresh", async () => undefined) }} />
     <FileViewAction tree={tree} setTree={setTree} />

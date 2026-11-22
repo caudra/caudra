@@ -1,4 +1,4 @@
-import { CheckIcon, ChevronDownIcon } from "lucide-react"
+import { CheckIcon, ChevronDownIcon, CloudUploadIcon, GitCommitVerticalIcon, PencilIcon, Undo2Icon } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
@@ -28,7 +28,10 @@ export function CommitBox({ message, setMessage, branch, primary, blocker, undoB
   const shortcut = MAC ? "⌘Enter" : "Ctrl+Enter"
   const blocked = blocker(primary)
   const on = branch ? ` on "${branch}"` : ""
-  const item = (mode: CommitMode) => <DropdownMenuItem key={commitLabel(mode)} disabled={!!blocker(mode)} onSelect={() => commit(mode)}>{commitLabel(mode)}</DropdownMenuItem>
+  const item = (mode: CommitMode) => <DropdownMenuItem key={commitLabel(mode)} disabled={!!blocker(mode)} onSelect={() => commit(mode)}>
+    {mode.push ? <CloudUploadIcon /> : mode.amend ? <PencilIcon /> : <GitCommitVerticalIcon />}
+    {commitLabel(mode)}
+  </DropdownMenuItem>
   return <form className="flex flex-col gap-1.5 px-2 pb-2" onSubmit={event => { event.preventDefault(); if (!blocked) commit(primary) }}>
     <Textarea aria-label="Commit message" placeholder={`Message (${shortcut} to commit${on})`} value={message} rows={1}
       className="max-h-40 min-h-8 resize-none rounded-sm px-2 py-1 text-[13px] md:text-[13px]" onChange={event => setMessage(event.target.value)}
@@ -48,7 +51,7 @@ export function CommitBox({ message, setMessage, branch, primary, blocker, undoB
           {MENU.map(item)}
           {item({ ...primary, push: true })}
           <DropdownMenuSeparator />
-          <DropdownMenuItem disabled={!!undoBlocked} onSelect={undo}>Undo Last Commit…</DropdownMenuItem>
+          <DropdownMenuItem disabled={!!undoBlocked} onSelect={undo}><Undo2Icon />Undo Last Commit…</DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
     </div>

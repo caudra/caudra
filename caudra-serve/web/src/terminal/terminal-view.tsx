@@ -1,6 +1,6 @@
 import "@xterm/xterm/css/xterm.css"
 
-import { KeyboardIcon, KeyboardOffIcon } from "lucide-react"
+import { ClipboardPasteIcon, CopyIcon, KeyboardIcon, KeyboardOffIcon, TextSelectIcon } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { toast } from "sonner"
 
@@ -279,14 +279,19 @@ export function TerminalView({ id, node, shown }: { id: number; node: NodeId; sh
           }}
         >
           <ContextMenuItem disabled={!selected} onSelect={() => copy(terminal.current?.xterm.getSelection() ?? "", SELECTION, true, COPIED_SOURCE)}>
+            <CopyIcon />
             {COPY}
           </ContextMenuItem>
           <ContextMenuItem disabled={!readsClipboard} onSelect={paste}>
+            <ClipboardPasteIcon />
             {PASTE}
             <ContextMenuShortcut>{pasteKeys(mac)}</ContextMenuShortcut>
           </ContextMenuItem>
-          {!readsClipboard && <ContextMenuLabel className="font-normal text-muted-foreground">{pasteHint(mac)}</ContextMenuLabel>}
-          <ContextMenuItem onSelect={() => terminal.current?.xterm.selectAll()}>{SELECT_ALL}</ContextMenuItem>
+          {!readsClipboard && <ContextMenuLabel inset className="font-normal text-muted-foreground">{pasteHint(mac)}</ContextMenuLabel>}
+          <ContextMenuItem onSelect={() => terminal.current?.xterm.selectAll()}>
+            <TextSelectIcon />
+            {SELECT_ALL}
+          </ContextMenuItem>
           <ContextMenuSeparator />
           <TerminalItems id={id} node={node} kind="context" />
         </ContextMenuContent>

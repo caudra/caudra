@@ -1,6 +1,9 @@
 import { memo, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react"
 import { cn } from "cn"
-import { MoreHorizontalIcon, PlusIcon, RefreshCwIcon } from "lucide-react"
+import {
+  AtSignIcon, ChevronsDownUpIcon, CopyIcon, DownloadIcon, FileArchiveIcon, FilePlusIcon, FolderPlusIcon, FolderUpIcon, MoreHorizontalIcon,
+  PencilIcon, PlusIcon, RefreshCwIcon, Trash2Icon, UploadIcon,
+} from "lucide-react"
 import { toast } from "sonner"
 
 import { worktreeKey } from "@/center/model"
@@ -174,24 +177,24 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     const parent = row === null ? "" : row.kind === "directory" ? `${row.path}/` : row.path.slice(0, row.path.lastIndexOf("/") + 1)
     const folder = row === null ? "" : row.kind === "directory" ? row.path : null
     const creates = <>
-      <Item onSelect={() => create(parent, false)}>New file…</Item>
-      <Item onSelect={() => create(parent, true)}>New folder…</Item>
+      <Item onSelect={() => create(parent, false)}><FilePlusIcon />New file…</Item>
+      <Item onSelect={() => create(parent, true)}><FolderPlusIcon />New folder…</Item>
       {folder !== null && <>
         <Separator />
-        <Item onSelect={() => uploads.pick(folder, false)}>Upload files…</Item>
-        <Item onSelect={() => uploads.pick(folder, true)}>Upload folder…</Item>
+        <Item onSelect={() => uploads.pick(folder, false)}><UploadIcon />Upload files…</Item>
+        <Item onSelect={() => uploads.pick(folder, true)}><FolderUpIcon />Upload folder…</Item>
       </>}
     </>
     if (row === null) {
       return <>
         {creates}
         <Separator />
-        <Item onSelect={() => { void download("") }}>Download as .zip</Item>
-        <Item onSelect={() => copy(worktree.root, "Path")}>Copy full path</Item>
+        <Item onSelect={() => { void download("") }}><FileArchiveIcon />Download as .zip</Item>
+        <Item onSelect={() => copy(worktree.root, "Path")}><CopyIcon />Copy full path</Item>
         <Separator />
-        <Item onSelect={() => { void refresh() }}>Refresh</Item>
-        <Item disabled={expanded.size === 0} onSelect={() => setExpanded(new Set())}>Collapse all folders</Item>
-        <Checkbox checked={includeIgnored} onCheckedChange={checked => setIncludeIgnored(checked === true)}>Show ignored files</Checkbox>
+        <Item onSelect={() => { void refresh() }}><RefreshCwIcon />Refresh</Item>
+        <Item disabled={expanded.size === 0} onSelect={() => setExpanded(new Set())}><ChevronsDownUpIcon />Collapse all folders</Item>
+        <Checkbox inset checked={includeIgnored} onCheckedChange={checked => setIncludeIgnored(checked === true)}>Show ignored files</Checkbox>
       </>
     }
     const targets = targetsOf(row)
@@ -201,26 +204,26 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
       const outside = mentions?.includes(null)
       return <>
         <Note>{counted(targets.length, "item", "items")} selected</Note>
-        {mentions !== undefined && <Item disabled={outside} onSelect={() => addToChat(...mentions.filter(mention => mention !== null))}>Add to chat</Item>}
-        <Item onSelect={() => copy(targets.map(target => target.path).join("\n"), "Paths")}>Copy paths</Item>
+        {mentions !== undefined && <Item disabled={outside} onSelect={() => addToChat(...mentions.filter(mention => mention !== null))}><AtSignIcon />Add to chat</Item>}
+        <Item onSelect={() => copy(targets.map(target => target.path).join("\n"), "Paths")}><CopyIcon />Copy paths</Item>
         <Separator />
-        <Item variant="destructive" disabled={drafts} onSelect={() => remove(targets)}>Delete…</Item>
-        {outside && <Note className={MENU_NOTE}>{OUTSIDE_SESSION}</Note>}
-        {drafts && <Note className={MENU_NOTE}>{UNSAVED_DELETE}</Note>}
+        <Item variant="destructive" disabled={drafts} onSelect={() => remove(targets)}><Trash2Icon />Delete…</Item>
+        {outside && <Note inset className={MENU_NOTE}>{OUTSIDE_SESSION}</Note>}
+        {drafts && <Note inset className={MENU_NOTE}>{UNSAVED_DELETE}</Note>}
       </>
     }
     const mention = sessionId && cwd && row.kind !== "directory" ? worktreeFileMention(cwd, worktree.root, row.path) : undefined
     return <>
       {creates}
       <Separator />
-      {mention !== undefined && <Item disabled={!mention} onSelect={() => { if (mention) addToChat(mention) }}>Add to chat</Item>}
-      <Item onSelect={() => copy(row.path, "Path")}>Copy path</Item>
-      {row.kind !== "unknown" && <Item onSelect={() => { void download(row.path) }}>{row.kind === "directory" ? "Download as .zip" : "Download"}</Item>}
+      {mention !== undefined && <Item disabled={!mention} onSelect={() => { if (mention) addToChat(mention) }}><AtSignIcon />Add to chat</Item>}
+      <Item onSelect={() => copy(row.path, "Path")}><CopyIcon />Copy path</Item>
+      {row.kind !== "unknown" && <Item onSelect={() => { void download(row.path) }}>{row.kind === "directory" ? <><FileArchiveIcon />Download as .zip</> : <><DownloadIcon />Download</>}</Item>}
       <Separator />
-      <Item disabled={drafts} onSelect={() => rename(row.path)}>Rename…</Item>
-      <Item variant="destructive" disabled={drafts} onSelect={() => remove([row])}>Delete…</Item>
-      {mention === null && <Note className={MENU_NOTE}>{OUTSIDE_SESSION}</Note>}
-      {drafts && <Note className={MENU_NOTE}>{UNSAVED}</Note>}
+      <Item disabled={drafts} onSelect={() => rename(row.path)}><PencilIcon />Rename…</Item>
+      <Item variant="destructive" disabled={drafts} onSelect={() => remove([row])}><Trash2Icon />Delete…</Item>
+      {mention === null && <Note inset className={MENU_NOTE}>{OUTSIDE_SESSION}</Note>}
+      {drafts && <Note inset className={MENU_NOTE}>{UNSAVED}</Note>}
     </>
   }
   const actions = useStableHandlers<RowActions>({
