@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test"
 
 import { ABNORMAL_CLOSURE, INVALID_STATE_ERROR, NORMAL_CLOSURE, offerNativeSockets, openSocket, READY_STATE, type Socket, type SocketEventMap } from "@/transport/socket"
 import { BACKLOGGED, REFUSED, UNAVAILABLE, type QuicEvent, type QuicModule } from "../../modules/quic/protocol"
-import { createQuicSockets, openPlatformSocket } from "~/servers/quic-sockets"
+import { createQuicSockets, openPlatformSocket, type SocketTransport } from "~/servers/quic-sockets"
 
 const HOST = "quiet-otter.d.caudra.net"
 const SOCKET_URL = `wss://${HOST}/api/acp?node=self`
@@ -95,8 +95,9 @@ function webSockets() {
 function transport() {
   const quic = fakeQuic()
   const web = webSockets()
-  const openQuic = createQuicSockets(quic.native, web.open)
-  return { quic, web, open: (url = SOCKET_URL) => openQuic(new URL(url), PROTOCOLS) }
+  const heard: [string, SocketTransport][] = []
+  const openQuic = createQuicSockets(quic.native, web.open, (host, over) => heard.push([host, over]))
+  return { quic, web, heard, open: (url = SOCKET_URL) => openQuic(new URL(url), PROTOCOLS) }
 }
 
 /** Every event `socket` dispatches, in order. */
@@ -192,6 +193,22 @@ test("an opening that never went out hands the socket to a WebSocket, and later 
   expect(open(OTHER_SOCKET_URL)).not.toBeNull()
   quic.moved()
   expect(open()).not.toBeNull()
+})
+
+test("the app hears whether each socket to a connect host opened over QUIC or as a WebSocket, and nothing for other hosts", () => {
+  const { quic, heard, open } = transport()
+  open("wss://192.168.1.20:22837/api/acp")
+  open()
+  expect(heard).toEqual([])
+
+  quic.tell(OPENED)
+  open()
+  quic.tell({ ...UNANSWERED, id: 1 })
+  open()
+  quic.refuse(UNAVAILABLE)
+  open(OTHER_SOCKET_URL)
+
+  expect(heard).toEqual([[HOST, "quic"], [HOST, "websocket"], [HOST, "websocket"], [new URL(OTHER_SOCKET_URL).host, "websocket"]])
 })
 
 test("a socket after one that went unanswered opens as a platform WebSocket given its URL as a string", () => {

@@ -4,6 +4,7 @@ import { useStore } from "zustand"
 
 import { PAIR_ROUTE, SETTINGS_ROUTE } from "~/navigation/routes"
 import { useServers } from "~/servers/provider"
+import { RouteLabel } from "~/servers/route-label"
 import { confirmSignOut, SIGN_OUT } from "~/servers/sign-out"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
@@ -34,7 +35,7 @@ export function ServerBar() {
           ))}
         </ScrollView>
       )}
-      <View className="flex-row gap-4">
+      <View className="flex-row items-center gap-4">
         <Pressable testID="settings" accessibilityRole="button" onPress={() => router.push(SETTINGS_ROUTE)} className="flex-row items-center gap-1.5">
           <Icon icon={icons.settings} size="sm" className="text-primary" />
           <Text className="text-primary">{SETTINGS}</Text>
@@ -46,6 +47,7 @@ export function ServerBar() {
         <Pressable testID="sign-out" onPress={() => shown && confirmSignOut(shown.name, signOut)}>
           <Text className="text-destructive">{SIGN_OUT}</Text>
         </Pressable>
+        {active && <View className="ml-auto"><RouteLabel connection={active} /></View>}
       </View>
     </View>
   )

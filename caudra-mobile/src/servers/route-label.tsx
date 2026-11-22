@@ -1,0 +1,53 @@
+import { useState } from "react"
+import { Pressable, Text, View } from "react-native"
+import { useStore } from "zustand"
+
+import { BottomSheet, SheetTitle } from "~/asks/controls"
+import type { ServerConnection } from "~/servers/connection"
+import { socketTransports } from "~/servers/quic"
+import type { SocketTransport } from "~/servers/quic-sockets"
+import { PROTOCOLS, REACH_TEXT, routeLabel, routeTitle, socketTransport, type Route } from "~/servers/route"
+
+const TITLE = "Connection"
+const ROUTE = "Route"
+const ADDRESS = "Address"
+const PROTOCOL = "Protocol"
+
+function Detail({ name, value }: { name: string; value: string }) {
+  return (
+    <View className="gap-0.5">
+      <Text className="text-xs text-muted-foreground">{name}</Text>
+      <Text selectable className="text-sm text-foreground">{value}</Text>
+    </View>
+  )
+}
+
+/** How the phone reaches the server: the address, what its sockets run over, and whether a closer address may exist. */
+function RouteSheet({ route, transport, onClose }: { route: Route; transport: SocketTransport | undefined; onClose: () => void }) {
+  return (
+    <BottomSheet testID="route-sheet" visible onClose={onClose} header={<SheetTitle>{TITLE}</SheetTitle>}>
+      <Detail name={ROUTE} value={routeLabel(route)} />
+      <Detail name={ADDRESS} value={route.url} />
+      {transport && <Detail name={PROTOCOL} value={PROTOCOLS[transport]} />}
+      <Text testID="route-reach" className="text-sm text-muted-foreground">{REACH_TEXT[route.reach]}</Text>
+    </BottomSheet>
+  )
+}
+
+/** How the phone reaches `connection`'s server, such as LAN or Relay · QUIC, which opens the details when tapped. */
+export function RouteLabel({ connection }: { connection: Pick<ServerConnection, "route"> }) {
+  const route = useStore(connection.route)
+  const heard = useStore(socketTransports, (transports) => (route === null ? undefined : transports[new URL(route.url).host]))
+  const [open, setOpen] = useState(false)
+  if (route === null) return null
+  const transport = socketTransport(route.url, heard)
+  const title = routeTitle(route, transport)
+  return (
+    <>
+      <Pressable testID="route-label" accessibilityRole="button" accessibilityLabel={`${TITLE}: ${title}`} onPress={() => setOpen(true)} className="min-h-8 justify-center rounded-md border border-border px-2">
+        <Text className="text-xs text-muted-foreground">{title}</Text>
+      </Pressable>
+      {open && <RouteSheet route={route} transport={transport} onClose={() => setOpen(false)} />}
+    </>
+  )
+}
