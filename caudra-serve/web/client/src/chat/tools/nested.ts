@@ -1,12 +1,11 @@
 import { toolOutputSchema, type BatchEntry, type CodeCall, type ToolOutput } from "@/acp/structured"
 import { brief } from "@/chat/budget"
 import { childCallId } from "@/chat/child-calls"
-import { toolKey } from "@/chat/draft"
 import { answerSummary, decisionAnswer, type DecisionAnswer } from "@/chat/tools/decision-answers"
 import { clockOf, exitLabel, foundNothing, isFailure, outputProblem, PROBLEM_LABELS, provenanceParts, STATE_LABELS, verbFor, type HeaderParts, type LeftBehind, type Tone } from "@/chat/tools/model"
 import { kindOf, type OutputKind, type OutputOf } from "@/chat/tools/output"
 import { toolEntry } from "@/chat/tools/registry"
-import type { Decision, Execution, Provenance } from "@/chat/types"
+import type { Decision, Execution, Provenance, ToolItem } from "@/chat/types"
 
 type Outcome = OutputOf<"Code">["outcome"]
 
@@ -74,10 +73,11 @@ export interface Runner {
   id: string
 }
 
-/** The call `id` the transcript shows on a row of its own, as the runner of
- * the calls it makes, or nothing where no call is known. */
-export function rowRunner(id: string | undefined): Runner | undefined {
-  return id === undefined ? undefined : { key: toolKey(id), id }
+/** The call a row shows, as the runner of the calls it makes, or nothing
+ * where no row is known. The row's own key, not one derived from the call's
+ * id, because a side thread leads every key with its exchange's. */
+export function rowRunner(row: Pick<ToolItem, "key" | "id"> | null | undefined): Runner | undefined {
+  return row ? { key: row.key, id: row.id } : undefined
 }
 
 /** Where `runner` ran its `index`th call, or nothing where no call is known to have. */

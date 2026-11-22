@@ -16,7 +16,7 @@ export const HOVER_CLOSE_MS = 200
 const MOUSE = "mouse"
 
 type Props = { decisions?: readonly Decision[] }
-export const CallDecisionContext = createContext<Pick<ToolItem, "id" | "decisions"> | null>(null)
+export const CallDecisionContext = createContext<Pick<ToolItem, "key" | "id" | "decisions"> | null>(null)
 
 function DetailLine({ text }: { text: string }) {
   const scored = scoreLine(text)
