@@ -21,7 +21,7 @@ export function FilterDisclosure({ active, onReset, children, className, testId 
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant="ghost" size="xs" aria-label={filtersLabel(active)} className={cn("rounded-sm pointer-coarse:min-h-11 aria-expanded:bg-accent", active > 0 && "text-primary", className)} data-testid={testId}>
+        <Button variant="ghost" size="xs" aria-label={filtersLabel(active)} className={cn("shrink-0 rounded-sm pointer-coarse:min-h-11 aria-expanded:bg-accent", active > 0 && "text-primary", className)} data-testid={testId}>
           <SlidersHorizontalIcon />
           <span className="hidden @xs:inline">{FILTERS}</span>
           {active > 0 && <span className="tabular-nums">({active})</span>}

@@ -8,7 +8,7 @@ import { DEFAULT_SEARCH_PREFERENCES, searchPreferencesSchema, SORTS } from "./se
 import { parseSearch, rewriteQualifier, type Qualifier } from "./search-query"
 
 const FILTER_QUALIFIERS: Qualifier[] = ["draft", "review", "checks", "author", "label"]
-const SELECT = "h-8 min-w-0 rounded-md border bg-background px-2 text-sm pointer-coarse:min-h-11"
+const SELECT = "h-8 w-36 min-w-0 rounded-md border bg-background px-2 text-sm pointer-coarse:min-h-11"
 const FIELD = "flex items-center justify-between gap-2 text-sm"
 const capitalized = (value: string) => value.charAt(0).toUpperCase() + value.slice(1)
 

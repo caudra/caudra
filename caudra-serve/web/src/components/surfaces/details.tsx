@@ -12,7 +12,7 @@ export function DetailSection({ title, children }: { title: string; children: Re
 
 /** Names beside their values, for `DetailRow`s. */
 export function DetailList({ children, testId }: { children: ReactNode; testId?: string }) {
-  return <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-xs" data-testid={testId}>{children}</dl>
+  return <dl className="grid grid-cols-[auto_1fr] items-baseline gap-x-4 gap-y-1 text-xs" data-testid={testId}>{children}</dl>
 }
 
 export function DetailRow({ name, children, testId }: { name: string; children: ReactNode; testId?: string }) {

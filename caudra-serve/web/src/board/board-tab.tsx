@@ -177,11 +177,11 @@ export function criteriaOn(filter: BoardFilter): number {
 export function FilterBar({ board, tree, filter, setFilter, working }: FilterBarProps) {
   const labels = boardLabels(board.cards)
   const toggle = (label: string) => setFilter({ ...filter, labels: filter.labels.includes(label) ? filter.labels.filter(other => other !== label) : [...filter.labels, label] })
-  return <div data-testid="board-toolbar" className="@container flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b px-2 py-1">
+  return <div data-testid="board-toolbar" className="@container flex min-h-9 shrink-0 items-center gap-1 border-b px-2 py-1">
     <RepositoryPicker tree={tree} />
-    <div className="relative flex min-w-32 flex-1 items-center sm:max-w-80">
+    <div className="relative flex min-w-0 flex-1 items-center sm:max-w-80">
       <ListFilterIcon aria-hidden className="pointer-events-none absolute left-2 size-3.5 text-muted-foreground" />
-      <Input aria-label={FILTER_CARDS} placeholder="Filter by title or description" value={filter.query} className="h-7 rounded-sm pl-7 text-[13px] md:text-[13px]"
+      <Input aria-label={FILTER_CARDS} placeholder={FILTER_CARDS} value={filter.query} className="h-7 rounded-sm pl-7 text-[13px] md:text-[13px]"
         onChange={event => setFilter({ ...filter, query: event.target.value })}
         onKeyDown={event => { if (event.key === "Escape" && filter.query) { event.preventDefault(); setFilter({ ...filter, query: "" }) } }} />
     </div>
@@ -225,7 +225,7 @@ function ExportMenu({ board, tree, filter, working }: { board: Board; tree: Work
   const markdown = () => boardMarkdown(board, name, filter, working)
   return <DropdownMenu>
     <DropdownMenuTrigger asChild>
-      <Button variant="ghost" size="icon-xs" className="rounded-sm pointer-coarse:size-11" aria-label={EXPORT} title={EXPORT}><FileDownIcon /></Button>
+      <Button variant="ghost" size="icon-xs" className="shrink-0 rounded-sm pointer-coarse:size-11" aria-label={EXPORT} title={EXPORT}><FileDownIcon /></Button>
     </DropdownMenuTrigger>
     <DropdownMenuContent align="end" className="w-52">
       <DropdownMenuItem onSelect={() => copy(markdown(), COPIED_BOARD, true, COPY_SOURCE)}>Copy as Markdown</DropdownMenuItem>
@@ -240,7 +240,7 @@ function RepositoryPicker({ tree }: { tree: Worktree }) {
   const { repositories, current, name } = useBoardRepositories(tree)
   return <DropdownMenu>
     <DropdownMenuTrigger asChild>
-      <Button variant="ghost" size="xs" className="max-w-48 rounded-sm" aria-label={`Repository: ${name}`}>
+      <Button variant="ghost" size="xs" className="min-w-0 max-w-48 shrink rounded-sm pointer-coarse:min-h-11" aria-label={`Repository: ${name}`}>
         <FolderGitIcon /><span className="truncate">{name}</span>
       </Button>
     </DropdownMenuTrigger>
