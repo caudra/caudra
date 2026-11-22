@@ -87,7 +87,6 @@ export function useBrowserPage(
   const settled = install !== null && !installing(install) ? install.state : null
   const [connection, setConnection] = useQuietState<ConnectionState>("connecting")
   const preferredKind = useApp((state) => state.browserView)
-  const fallbacks = useApp((state) => state.browserFallbacks)
   const chooseView = useApp((state) => state.chooseBrowserView)
   const recordFallback = useApp((state) => state.fallbackBrowserView)
   const reportPages = useApp((state) => state.reportBrowserPages)
@@ -113,7 +112,7 @@ export function useBrowserPage(
   const keepGrabbing = useRef(false)
   const current = useStore(feed, (state) => state.tabs.find((tab) => tab.id === page) ?? null)
   const tabKey = page ? tabKeyOf(project, page) : null
-  const fallback = tabKey ? fallbacks[tabKey] : undefined
+  const fallback = useApp((state) => (tabKey ? state.browserFallbacks[tabKey] : undefined))
   const kind: ViewerKind = fallback ? "screencast" : preferredKind
   const currentRef = useRef(current)
   useLayoutEffect(() => {

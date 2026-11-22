@@ -21,6 +21,7 @@ const PAGE: BrowserTab = { kind: "browser", node: SELF_NODE, project: PROJECT, p
 const STATUS = { executable: { path: "/bin/chromium", source: "path", flavor: "full" }, refused: null, install: { state: "idle" } } as BrowserStatus
 const NOTHING = () => undefined
 const DROPPED = 1006
+const OTHER_PAGE = `${PROJECT}:t2`
 const container = () => document.body
 
 let tell = (_message: ServerMessage) => undefined as void
@@ -74,11 +75,11 @@ async function mountPage() {
     </RouterContextProvider>,
   ))
   await act(async () => tell({ type: "tabs", tabs: [TAB], active: TAB.id }))
-  return container
+  return { page: container, store }
 }
 
 test("a download leaves the page's toolbar undrawn", async () => {
-  const container = await mountPage()
+  const { page: container } = await mountPage()
   const before = drawnWith(container, Control)
 
   await act(async () => tell({ type: "download", download: { guid: "d1", url: "https://example.com/a.zip", name: "a.zip", state: "inProgress", bytes: 1 } }))
@@ -98,7 +99,7 @@ test("a dropped connection draws the page once, leaving its picks and grabs as t
 })
 
 test("typing an address draws the address bar alone", async () => {
-  const page = await mountPage()
+  const { page } = await mountPage()
   const before = drawnWith(page, BrowserPage)
   const address = page.querySelector<HTMLInputElement>('input[aria-label="Browser address"]')!
 
@@ -108,5 +109,14 @@ test("typing an address draws the address bar alone", async () => {
   })
 
   expect(address.value).toBe("example.org")
+  expect(drawnWith(page, BrowserPage)).toBe(before)
+})
+
+test("another page falling back to the screencast leaves this page undrawn", async () => {
+  const { page, store } = await mountPage()
+  const before = drawnWith(page, BrowserPage)
+
+  await act(async () => store.getState().fallbackBrowserView(OTHER_PAGE, "frameFailed"))
+
   expect(drawnWith(page, BrowserPage)).toBe(before)
 })
