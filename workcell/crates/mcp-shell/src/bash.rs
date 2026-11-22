@@ -15,7 +15,7 @@ mod variables;
 pub use contexts::{
     BashCommandContext, BashCommandContexts, BashContextAssumptions, BashContextDiagnostic,
     BashContextError, BashContextIssue, BashCwdSet, MAX_CONTEXT_BYTES, MAX_CWD_PATH_BYTES,
-    MAX_CWD_STATES,
+    MAX_CWD_STATES, logical_path,
 };
 pub use variables::{
     VariableEffect, names_variables, plain_identifier, variable_builtin, variable_effect,

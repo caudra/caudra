@@ -389,17 +389,11 @@ impl ContextBuilder {
                 [_, "--", operand] if *operand != "-" && !operand.is_empty() => *operand,
                 _ => return self.unknown_effect(id),
             };
-            if operand
-                .split('/')
-                .any(|component| matches!(component, "." | ".."))
-            {
-                return self.unknown_effect(id);
-            }
             let success = match &incoming {
                 BashCwdSet::Known(paths) => {
                     let mut changed = Vec::new();
                     for path in paths {
-                        let next = path.join(operand);
+                        let next = logical_path(path, operand);
                         if next.as_os_str().len() > MAX_CWD_PATH_BYTES {
                             self.issue(id, BashContextIssue::PathLimit);
                             return Outcomes {
@@ -438,6 +432,28 @@ impl ContextBuilder {
         self.issue(id, BashContextIssue::UnknownStateEffect);
         Outcomes::unchanged(BashCwdSet::Unknown)
     }
+}
+
+/// Where `cd operand` leaves a shell in `current`, as Bash's default logical
+/// mode computes it: `..` drops the component before it from the text, never
+/// from wherever a symlink there points.
+#[must_use]
+pub fn logical_path(current: &Path, operand: &str) -> PathBuf {
+    let mut path = if operand.starts_with('/') {
+        PathBuf::from("/")
+    } else {
+        current.to_path_buf()
+    };
+    for component in operand.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                path.pop();
+            }
+            name => path.push(name),
+        }
+    }
+    path
 }
 
 /// A program the shell starts cannot change the shell's own state, so what its
@@ -804,7 +820,6 @@ mod tests {
             "pushd left; cat note",
             "read CDPATH; cd left; cat note",
             "printf -v CDPATH /outside; cat note",
-            "cd left/../right; cat note",
             "test -v 'array[CDPATH=1]'; cat note",
             "wait -p CDPATH; cat note",
             "shopt -s lastpipe; cat note | cd left; cat note",
@@ -847,6 +862,12 @@ mod tests {
                 BashCwdSet::Known(vec![PathBuf::from("/different/nonexistent")]),
             ),
             ("cd -- -literal && cat note", paths(&["-literal"])),
+            ("cd left/../right && cat note", paths(&["right"])),
+            ("cd ./left/. && cat note", paths(&["left"])),
+            (
+                "cd ../sibling && cat note",
+                BashCwdSet::Known(vec![PathBuf::from("/history/sibling")]),
+            ),
         ] {
             let result = contexts(source);
             assert!(result.complete);

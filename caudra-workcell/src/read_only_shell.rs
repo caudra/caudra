@@ -14,7 +14,7 @@ use caudra_agent::permissions::{ReadRoots, executables::versioned_interpreter, s
 use workcell::shell::ShellCommandAnalysis;
 use workcell::shell::{
     ShellCommandScope, ShellWord,
-    bash::{BashCwdSet, VariableEffect, variable_effect},
+    bash::{BashCwdSet, VariableEffect, logical_path, variable_effect},
 };
 
 use crate::shell_glob::expand_glob;
@@ -61,17 +61,34 @@ const TYPE_FLAGS: &str = "afptP";
 const GIT: &str = "git";
 const GIT_READ_SUBCOMMANDS: &[&str] = &[
     "blame",
+    "check-ignore",
+    "check-ref-format",
     "describe",
     "diff",
+    "for-each-ref",
     "log",
     "ls-files",
     "ls-tree",
+    "merge-base",
+    "name-rev",
     "rev-list",
     "rev-parse",
     "shortlog",
     "show",
+    "show-ref",
     "status",
 ];
+/// `git grep` takes too many flags to list, and only these run anything:
+/// `-O` opens a pager on the matches, and `--textconv` runs the conversion
+/// drivers the repository configures.
+const GIT_GREP_DENIED_FLAGS: &[&str] = &["-O", "--open-files-in-pager", "--textconv"];
+const GIT_WORKTREE_LIST_FLAGS: &[&str] = &["--porcelain", "-v", "--verbose", "-z"];
+/// `cat-file` reads objects through these alone. `--textconv`, `--filters`, and
+/// the batch modes are absent.
+const GIT_CAT_FILE_FLAGS: &[&str] = &["-p", "-t", "-s", "-e"];
+/// Short flags whose value travels glued to them, as in `-U5`, `-M50%`, and
+/// `-Sneedle`.
+const GIT_GLUED_FLAGS: &[&str] = &["-U", "-M", "-C", "-B", "-S", "-G", "-n"];
 const GIT_READ_FLAGS: &[&str] = &[
     "--oneline",
     "--short",
@@ -124,10 +141,63 @@ const GIT_READ_FLAGS: &[&str] = &[
     "--follow",
     "--shortstat",
     "--no-patch",
+    "--word-diff",
+    "--find-renames",
+    "--find-copies",
+    "--ancestry-path",
+    "--topo-order",
+    "--date-order",
+    "--untracked-files",
+    "--ignored",
+    "--branch",
+    "--others",
+    "--modified",
+    "--deleted",
+    "--exclude-standard",
+    "--ignore-case",
+    "--regexp-ignore-case",
+    "--extended-regexp",
+    "--fixed-strings",
+    "--perl-regexp",
+    "--all-match",
+    "--invert-grep",
+    "--ignore-all-space",
+    "--ignore-space-change",
+    "--ignore-blank-lines",
+    "--is-ancestor",
+    "--fork-point",
+    "--octopus",
+    "--independent",
+    "--hash",
+    "--dereference",
+    "--always",
+    "--name-only",
+    "--no-index",
+    "--stdin",
+    "--normalize",
+    "--allow-onelevel",
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
     "-p",
     "-s",
+    "-sb",
+    "-b",
+    "-w",
+    "-i",
+    "-E",
+    "-F",
+    "-P",
+    "-c",
+    "-d",
+    "-m",
+    "-o",
     "-u",
     "-uno",
+    "-uall",
+    "-unormal",
     "-z",
     "-r",
     "-t",
@@ -148,6 +218,22 @@ const GIT_READ_VALUE_FLAGS: &[&str] = &[
     "--committer=",
     "--grep=",
     "--skip=",
+    "--unified=",
+    "--find-renames=",
+    "--find-copies=",
+    "--stat=",
+    "--short=",
+    "--word-diff=",
+    "--diff-filter=",
+    "--untracked-files=",
+    "--ignored=",
+    "--sort=",
+    "--count=",
+    "--exclude=",
+    "--contains=",
+    "--merged=",
+    "--no-merged=",
+    "--points-at=",
 ];
 const GIT_FORMAT_FLAGS: &[&str] = &["--format=", "--pretty="];
 /// `%G?`, `%GS`, and the rest of the signature placeholders verify a signature,
@@ -475,14 +561,29 @@ pub(crate) fn name_lookup(executable: &str, arguments: &[&str]) -> bool {
             .all(|name| !name.is_empty() && !name.starts_with('-'))
 }
 
-fn git_is_read_only(mut arguments: &[&str]) -> bool {
-    while let [
-        "--no-pager" | "--literal-pathspecs" | "--no-optional-locks",
-        rest @ ..,
-    ] = arguments
-    {
-        arguments = rest;
+/// Splits git's global options from its subcommand and what follows, and
+/// returns the directories its `-C` options move it to, in order.
+fn git_globals<'a, 'b>(mut arguments: &'b [&'a str]) -> (Vec<&'a str>, &'b [&'a str]) {
+    let mut directories = Vec::new();
+    loop {
+        match arguments {
+            [
+                "--no-pager" | "-P" | "--literal-pathspecs" | "--no-optional-locks",
+                rest @ ..,
+            ] => {
+                arguments = rest;
+            }
+            ["-C", directory, rest @ ..] => {
+                directories.push(*directory);
+                arguments = rest;
+            }
+            _ => return (directories, arguments),
+        }
     }
+}
+
+fn git_is_read_only(arguments: &[&str]) -> bool {
+    let (_, arguments) = git_globals(arguments);
     let Some((&subcommand, arguments)) = arguments.split_first() else {
         return false;
     };
@@ -504,6 +605,21 @@ fn git_is_read_only(mut arguments: &[&str]) -> bool {
             ["show", rest @ ..] => git_read_arguments(rest),
             _ => false,
         },
+        "stash" => match arguments {
+            ["list" | "show", rest @ ..] => git_read_arguments(rest),
+            _ => false,
+        },
+        "worktree" => match arguments {
+            ["list", rest @ ..] => rest
+                .iter()
+                .all(|argument| GIT_WORKTREE_LIST_FLAGS.contains(argument)),
+            _ => false,
+        },
+        "grep" => !denies(arguments, GIT_GREP_DENIED_FLAGS),
+        "cat-file" => match arguments {
+            [mode, _object] => GIT_CAT_FILE_FLAGS.contains(mode) || !mode.starts_with('-'),
+            _ => false,
+        },
         subcommand => GIT_READ_SUBCOMMANDS.contains(&subcommand) && git_read_arguments(arguments),
     }
 }
@@ -521,6 +637,11 @@ fn git_read_arguments(arguments: &[&str]) -> bool {
         } else if argument.starts_with('-')
             && !GIT_READ_FLAGS.contains(&argument)
             && !git_read_value_flag(argument)
+            && !GIT_GLUED_FLAGS.iter().any(|flag| {
+                argument
+                    .strip_prefix(flag)
+                    .is_some_and(|value| !value.is_empty())
+            })
             && !argument.strip_prefix('-').is_some_and(decimal)
             && !argument.strip_prefix("--max-count=").is_some_and(decimal)
         {
@@ -595,10 +716,7 @@ pub(crate) fn confined_read(
                 && match scope.executable.as_str() {
                     CD => cd_target(scope, directory, roots).is_some(),
                     UNSET | SET => true,
-                    GIT => {
-                        roots.admits_git(directory)
-                            && scope_stays_in_roots(scope, globs, directory, roots)
-                    }
+                    GIT => git_stays_in_checkouts(scope, globs, directory, roots),
                     _ => scope_stays_in_roots(scope, globs, directory, roots),
                 }
         })
@@ -616,11 +734,40 @@ fn cd_target(scope: &ShellCommandScope, current: &Path, roots: &ReadRoots) -> Op
         [target] | ["--", target] => *target,
         _ => return None,
     };
-    if target.starts_with('-') || !stays_inside(target) {
+    if target.starts_with(['-', '~']) {
         return None;
     }
-    let moved = current.join(target);
+    let moved = logical_path(current, target);
     roots.admits(&moved).then_some(moved)
+}
+
+/// Git reads where its `-C` options move it, each taken like a `cd`, and only
+/// in the repository's own checkouts, whose config is the project's.
+fn git_stays_in_checkouts(
+    scope: &ShellCommandScope,
+    globs: &[Option<&str>],
+    workdir: &Path,
+    roots: &ReadRoots,
+) -> bool {
+    let Some(arguments) = reviewed_arguments(scope, globs) else {
+        return false;
+    };
+    let (directories, rest) = git_globals(&arguments);
+    let mut directory = workdir.to_path_buf();
+    for moved in directories {
+        if moved.starts_with('~') {
+            return false;
+        }
+        directory = logical_path(&directory, moved);
+    }
+    roots.admits_git(&directory)
+        && arguments_stay_in_roots(
+            &arguments,
+            globs,
+            arguments.len() - rest.len(),
+            &directory,
+            roots,
+        )
 }
 
 fn scope_stays_in_roots(
@@ -629,15 +776,29 @@ fn scope_stays_in_roots(
     workdir: &Path,
     roots: &ReadRoots,
 ) -> bool {
-    reviewed_arguments(scope, globs).is_some_and(|arguments| {
-        arguments.iter().enumerate().all(|(index, argument)| {
+    reviewed_arguments(scope, globs)
+        .is_some_and(|arguments| arguments_stay_in_roots(&arguments, globs, 0, workdir, roots))
+}
+
+/// Whether every argument from `first` on stays inside the roots.
+fn arguments_stay_in_roots(
+    arguments: &[&str],
+    globs: &[Option<&str>],
+    first: usize,
+    workdir: &Path,
+    roots: &ReadRoots,
+) -> bool {
+    arguments
+        .iter()
+        .enumerate()
+        .skip(first)
+        .all(|(index, argument)| {
             if glob_at(globs, index).is_some() {
                 glob_stays_in_roots(argument, workdir, roots)
             } else {
                 argument_stays_in_roots(argument, workdir, roots)
             }
         })
-    })
 }
 
 /// Bash passes what a glob matches, or the pattern itself when nothing does,
@@ -666,7 +827,7 @@ fn argument_stays_in_roots(argument: &str, workdir: &Path, roots: &ReadRoots) ->
     // `--file=/etc/passwd` reads it just as surely as a bare path would.
     argument
         .split(['=', ':'])
-        .all(|part| stays_inside(part) && roots.admits(&workdir.join(part)))
+        .all(|part| stays_inside(part, workdir) && roots.admits(&workdir.join(part)))
 }
 
 /// The words the shell will pass, or `None` when any of them is not knowable
@@ -704,16 +865,22 @@ fn glob_at<'a>(globs: &[Option<&'a str>], index: usize) -> Option<&'a str> {
 /// `join` treats `~` as an ordinary component, so `~/.ssh/id_rsa` would resolve
 /// to a file inside the project that happens not to exist and pass. A `..`
 /// climbing out of a path that does not exist has nothing to canonicalize
-/// against, so it has to be read off the text.
+/// against, so it is only judged where what it climbs out of exists.
 ///
 /// An absolute path has neither problem and is left to resolution: `join`
 /// replaces the base with it, and a path inside the project is inside the
 /// project however it was spelled.
-fn stays_inside(operand: &str) -> bool {
+fn stays_inside(operand: &str, workdir: &Path) -> bool {
+    let components: Vec<Component> = Path::new(operand).components().collect();
     !operand.starts_with('~')
-        && !Path::new(operand)
-            .components()
-            .any(|component| component == Component::ParentDir)
+        && components
+            .iter()
+            .rposition(|component| *component == Component::ParentDir)
+            .is_none_or(|last| {
+                workdir
+                    .join(components[..=last].iter().collect::<PathBuf>())
+                    .exists()
+            })
 }
 
 fn denies(arguments: &[&str], denied: &[&str]) -> bool {
@@ -1002,7 +1169,33 @@ mod tests {
     #[test_case("git rev-list --count HEAD" => true ; "git_rev_list")]
     #[test_case("git push origin main" => false ; "git_push_is_not_a_read_subcommand")]
     #[test_case("git -c core.pager=sh log" => false ; "git_dash_c_can_run_a_pager")]
-    #[test_case("git -C /elsewhere log" => false ; "git_dash_big_c_leaves_the_repository")]
+    #[test_case("git -C /elsewhere log" => true ; "git_dash_big_c_is_judged_by_where_it_reads")]
+    #[test_case("git -C src -c core.pager=sh log" => false ; "git_dash_c_after_a_directory")]
+    #[test_case("git diff -U5 --stat=120 --word-diff -M50% HEAD~1" => true ; "git_diff_shapes")]
+    #[test_case("git diff --unified=3 --diff-filter=AM --find-renames=40" => true ; "git_diff_attached_values")]
+    #[test_case("git log -Sneedle -Gregex -i -E --grep=x --ancestry-path a..b" => true ; "git_log_searches")]
+    #[test_case("git status -sb --untracked-files=no" => true ; "git_status_short_branch")]
+    #[test_case("git ls-files --others --exclude-standard" => true ; "git_untracked_listing")]
+    #[test_case("git rev-parse --short=12 HEAD" => true ; "git_short_revision_length")]
+    #[test_case("git grep -n needle -- src" => true ; "git_grep")]
+    #[test_case("git grep -O needle" => false ; "git_grep_opening_a_pager")]
+    #[test_case("git grep -Ovim needle" => false ; "git_grep_naming_its_pager")]
+    #[test_case("git grep --textconv needle" => false ; "git_grep_running_textconv")]
+    #[test_case("git merge-base --is-ancestor a b" => true ; "git_merge_base")]
+    #[test_case("git for-each-ref --sort=-committerdate --count=5 --format=%(refname) refs/heads" => true ; "git_for_each_ref")]
+    #[test_case("git show-ref --heads" => true ; "git_show_ref")]
+    #[test_case("git name-rev HEAD" => true ; "git_name_rev")]
+    #[test_case("git worktree list --porcelain" => true ; "git_worktree_list")]
+    #[test_case("git worktree add ../x" => false ; "git_worktree_add")]
+    #[test_case("git stash list" => true ; "git_stash_list")]
+    #[test_case("git stash show -p" => true ; "git_stash_show")]
+    #[test_case("git stash pop" => false ; "git_stash_pop")]
+    #[test_case("git cat-file -p HEAD" => true ; "git_cat_file_print")]
+    #[test_case("git cat-file commit HEAD" => true ; "git_cat_file_by_type")]
+    #[test_case("git cat-file --textconv HEAD:a" => false ; "git_cat_file_textconv")]
+    #[test_case("git cat-file --batch" => false ; "git_cat_file_batch")]
+    #[test_case("git hash-object -w f" => false ; "git_hash_object_writes")]
+    #[test_case("git diff --output=patch" => false ; "git_diff_writing_a_file")]
     #[test_case("git --git-dir=/elsewhere/.git log" => false ; "attached_value_form_is_denied")]
     #[test_case("git" => false ; "git_with_no_subcommand")]
     #[test_case("rg pattern src" => true ; "ripgrep")]
@@ -1338,6 +1531,14 @@ mod tests {
     #[test_case(|roots: &Roots| format!("cd {} && git log", roots.documents.display()) => vec![true, false] ; "git_among_the_documents")]
     #[test_case(|roots: &Roots| format!("cd {} && ls", roots.outside.display()) => vec![false, false] ; "a_directory_outside_every_root")]
     #[test_case(|roots: &Roots| format!("cat {}/.env", roots.checkout.display()) => vec![false] ; "a_protected_file_in_another_checkout")]
+    #[test_case(|roots: &Roots| format!("git -C {} log --oneline", roots.checkout.display()) => vec![true] ; "git_moved_into_another_checkout")]
+    #[test_case(|roots: &Roots| format!("git -C {} log", roots.documents.display()) => vec![false] ; "git_moved_among_the_documents")]
+    #[test_case(|_: &Roots| "git -C ../checkout log -- notes.md".to_owned() => vec![true] ; "git_moved_to_a_sibling_checkout")]
+    #[test_case(|_: &Roots| "git -C ../outside log".to_owned() => vec![false] ; "git_moved_outside_every_root")]
+    #[test_case(|_: &Roots| "cd ../checkout && git status".to_owned() => vec![true, true] ; "a_move_to_a_sibling_checkout")]
+    #[test_case(|_: &Roots| format!("cat ../checkout/{NOTES}") => vec![true] ; "a_file_in_a_sibling_checkout")]
+    #[test_case(|_: &Roots| format!("cat ../outside/{NOTES}") => vec![false] ; "a_file_outside_every_root")]
+    #[test_case(|_: &Roots| format!("cat missing/../../outside/{NOTES}") => vec![false] ; "a_climb_out_of_a_missing_directory")]
     fn a_read_reaches_every_root(command: fn(&Roots) -> String) -> Vec<bool> {
         let roots = roots();
         let command = command(&roots);

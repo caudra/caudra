@@ -7261,7 +7261,7 @@ mod tests {
     #[test_case("if true; then cargo check; fi"; "unsupported_conditional")]
     #[test_case("f() { cargo check; }; f"; "function_body")]
     #[test_case("bash -c 'cargo check'"; "interpreter_wrapper")]
-    #[test_case("cd . && cargo check"; "unknown_cwd_effect")]
+    #[test_case("cd - && cargo check"; "unknown_cwd_effect")]
     #[test_case("hash -p ./cargo cargo; cargo check"; "builtin_command_resolution_state")]
     #[test_case("pwd -P; cargo check"; "builtin_flags_need_positive_classification")]
     #[test_case("umask 000; cargo check"; "builtin_process_state")]
