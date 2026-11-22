@@ -37,11 +37,13 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Fingerprint, Principal, SHA256_BYTES};
+use crate::device_routes::DeviceRoutes;
 use crate::device_sessions::forget_signed_out;
 #[cfg(unix)]
 use crate::instance::{MODE_BITS, OTHERS_ACCESS, open_private_directory};
 use crate::lifetime::Lifetime;
 use crate::push::Registration;
+use crate::route::Route;
 use crate::routes::AppState;
 use crate::{ServeError, print_warning};
 
@@ -203,6 +205,11 @@ pub(crate) struct DeviceView {
     /// The host of the push service the device's app subscribed through,
     /// such as `ntfy.sh`.
     push: Option<String>,
+    /// The ways the device holds a socket or an event stream open now, one
+    /// for each, best first. Empty while it holds none.
+    routes: Vec<Route>,
+    /// The route of its latest request since the server started.
+    last_route: Option<Route>,
 }
 
 /// What a restart does to a device whose sign-out the file does not hold.
@@ -217,7 +224,13 @@ pub(crate) enum NotSaved {
 }
 
 impl DeviceView {
-    fn of(record: &DeviceRecord, current: bool, unsaved_sign_out: Option<NotSaved>) -> Self {
+    fn of(
+        record: &DeviceRecord,
+        current: bool,
+        unsaved_sign_out: Option<NotSaved>,
+        routes: &DeviceRoutes,
+    ) -> Self {
+        let (routes, last_route) = routes.of(&record.id);
         Self {
             id: record.id.clone(),
             label: record.label.clone(),
@@ -227,6 +240,8 @@ impl DeviceView {
             current,
             unsaved_sign_out,
             push: record.push.as_ref().and_then(Registration::service),
+            routes,
+            last_route,
         }
     }
 }
@@ -363,7 +378,8 @@ pub(crate) struct Devices {
     /// Wakes [`Devices::expire_when_due`] when a device signs in.
     signed_in: Notify,
     /// Moves each time the list changes.
-    clock: watch::Sender<u64>,
+    clock: Arc<watch::Sender<u64>>,
+    routes: DeviceRoutes,
     #[cfg(test)]
     pub(crate) probe: WriteProbe,
 }
@@ -405,13 +421,15 @@ impl Devices {
             held.devices
                 .insert(device.record.token_sha256.clone(), device);
         }
+        let clock = Arc::new(watch::Sender::new(0));
         Ok(Self {
             path,
             stop,
             held: Mutex::new(held),
             saving: Mutex::new(()),
             signed_in: Notify::new(),
-            clock: watch::Sender::new(0),
+            routes: DeviceRoutes::new(Arc::clone(&clock)),
+            clock,
             #[cfg(test)]
             probe: WriteProbe::default(),
         })
@@ -424,6 +442,11 @@ impl Devices {
 
     fn changed(&self) {
         self.clock.send_modify(|clock| *clock += 1);
+    }
+
+    /// The routes each device reaches the hub over.
+    pub(crate) fn routes(&self) -> &DeviceRoutes {
+        &self.routes
     }
 
     #[cfg(test)]
@@ -738,12 +761,12 @@ impl Devices {
             .filter(|device| now < device.record.expires_at)
             .map(|device| {
                 let record = &device.record;
-                DeviceView::of(record, current == Some(&record.id), None)
+                DeviceView::of(record, current == Some(&record.id), None, &self.routes)
             });
         let unsaved = held
             .unsaved_sign_outs
             .values()
-            .map(|record| DeviceView::of(record, false, Some(held.not_saved)));
+            .map(|record| DeviceView::of(record, false, Some(held.not_saved), &self.routes));
         let mut listed: Vec<DeviceView> = signed_in.chain(unsaved).collect();
         listed.sort_by_key(|view| {
             (

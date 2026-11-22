@@ -911,6 +911,7 @@ mod tests {
     use crate::link::tests::link_hub;
     use crate::link::{LinkHub, hello, now_ms};
     use crate::roots::Roots;
+    use crate::route::tests::loopback;
     use crate::test_server::private_dir;
 
     const NODE_KEY: &str = "node-key";
@@ -1111,7 +1112,7 @@ mod tests {
         )
         .unwrap();
         let driven = tokio::spawn(driver);
-        let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session));
+        let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session, loopback()));
         let hearing = tokio::spawn({
             let link = link.clone();
             let pins = Arc::clone(&pins);

@@ -68,6 +68,7 @@ use crate::events::{Changes, HeldBy, NodePresence, SessionStatus};
 use crate::instance::SERVE_DIRECTORY;
 use crate::interfaces::is_tailscale;
 use crate::node::{Node, NodeLookup};
+use crate::route::Route;
 pub(crate) use api::InstanceView;
 pub(crate) use api::{
     INVITATIONS_PATH, LINK_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path,
@@ -482,8 +483,9 @@ impl LinkHub {
     }
 
     /// Serves the link `session` opened until it ends or the server stops.
-    /// The sessions it announced stay, offline, once it goes.
-    pub(crate) async fn serve(self: Arc<Self>, session: Session) {
+    /// The sessions it announced stay, offline, once it goes. `route` is how
+    /// the link reaches the hub.
+    pub(crate) async fn serve(self: Arc<Self>, session: Session, route: Route) {
         let peer = session.peer_identity().clone();
         let id = node_id(&peer);
         let kind = if peer == *self.acceptor.identity() {
@@ -507,7 +509,7 @@ impl LinkHub {
             }
         };
         let driven = tokio::spawn(driver);
-        let link = HubLink::new(link);
+        let link = HubLink::new(link, route);
         let instance = match link.link.ready().await {
             Ok(negotiated) => {
                 let instance = negotiated.peer.instance.clone();
@@ -1220,6 +1222,7 @@ fn instance_views(linked: Option<&Linked>) -> Vec<InstanceView> {
                 app_version: attached.app_version.clone(),
                 linked_at: attached.linked_at,
                 policy: attached.policy.clone(),
+                route: Some(attached.link.route.clone()),
             })
             .collect()
     })

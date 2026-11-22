@@ -84,6 +84,7 @@ use crate::projects::{PROJECTS_PATH, Projects};
 use crate::push::{Live, Timing};
 use crate::qr;
 use crate::roots::Roots;
+use crate::route::tests::loopback;
 use crate::routes::{NODE_OFFLINE, UNKNOWN_NODE};
 use crate::sessions::tests::Message as StoredMessage;
 use crate::take_over::TakeOvers;
@@ -144,6 +145,8 @@ const ONLINE_FIELD: &str = "online";
 const REVOKED_FIELD: &str = "revoked";
 const POLICY_FIELD: &str = "policy";
 const INSTANCES_FIELD: &str = "instances";
+const ROUTE_FIELD: &str = "route";
+const PATH_FIELD: &str = "path";
 const INSTANCE_FIELD: &str = "instance";
 const REVISION_FIELD: &str = "revision";
 const PAUSED_FIELD: &str = "paused";
@@ -1653,6 +1656,7 @@ fn an_instance_is_first_listed_online_with_its_hello_policy() {
         assert_eq!(policy[PAUSED_FIELD], false);
         assert_eq!(policy["roots"], json!([node.root()]));
         assert_eq!(policy["allow_new_sessions"], true);
+        assert_eq!(instances[0][ROUTE_FIELD][PATH_FIELD], "local");
     }
     node.lose(open);
 }
@@ -1733,7 +1737,7 @@ async fn hub_pushes_addresses_only_to_nodes_with_the_feature(supports: bool) {
     )
     .unwrap();
     let driven = tokio::spawn(driver);
-    let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session));
+    let serving = tokio::spawn(Arc::clone(&hub).serve(hub_session, loopback()));
     let initial = link.ready().await.unwrap();
     hub.changed().await;
     time::pause();

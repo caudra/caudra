@@ -46,10 +46,12 @@ use tokio_util::sync::CancellationToken;
 use crate::acp_socket::AcpConnector;
 use crate::auth::{Principal, unauthorized};
 use crate::browser::BrowserState;
+use crate::device_routes::OpenRoute;
 use crate::lifetime::{Hold, Lifetime};
 use crate::link::{InstanceView, LinkHub};
 use crate::node::{ChangeCounts, SELF_NODE, SessionsClock};
 use crate::projects::{Project, Projects};
+use crate::route::Route;
 use crate::routes::{AppState, ServerInfo};
 use crate::sessions::{SessionVisibility, split_holders};
 
@@ -590,6 +592,8 @@ struct Joined {
     closed: CancellationToken,
     _slot: OwnedSemaphorePermit,
     _held: Hold,
+    /// The way its device holds it open, which the Devices panel lists.
+    _route: Option<OpenRoute>,
 }
 
 impl Joined {
@@ -598,6 +602,7 @@ impl Joined {
         opening: oneshot::Sender<Vec<Event>>,
         slot: OwnedSemaphorePermit,
         held: Hold,
+        route: Option<OpenRoute>,
         closed: CancellationToken,
     ) -> Self {
         Self {
@@ -608,6 +613,7 @@ impl Joined {
             closed,
             _slot: slot,
             _held: held,
+            _route: route,
         }
     }
 
@@ -1272,6 +1278,7 @@ pub(crate) async fn stream(
     State(state): State<Arc<AppState>>,
     Extension(lifetime): Extension<Lifetime>,
     Extension(holder): Extension<Principal>,
+    route: Option<Extension<Route>>,
 ) -> Response {
     let Some(closed) = state.auth.closer(&holder) else {
         return unauthorized();
@@ -1281,7 +1288,16 @@ pub(crate) async fn stream(
     };
     let (events, received) = mpsc::channel(STREAM_BUFFER);
     let (opening, opened) = oneshot::channel();
-    let joined = Joined::new(events, opening, slot, lifetime.hold_open(), closed.clone());
+    let route =
+        route.and_then(|Extension(route)| state.auth.devices().routes().open(&holder, route));
+    let joined = Joined::new(
+        events,
+        opening,
+        slot,
+        lifetime.hold_open(),
+        route,
+        closed.clone(),
+    );
     if state.events.joins.send(joined).is_err() {
         return (StatusCode::SERVICE_UNAVAILABLE, STOPPING).into_response();
     }
@@ -1322,6 +1338,7 @@ mod tests {
     use tokio::runtime::Builder;
 
     use super::*;
+    use crate::devices::DEVICES_PATH;
     use crate::projects::{PROJECT_PATH, PROJECTS_PATH, path_id};
     use crate::sessions::tests::{LeaseHolder, Message};
     use crate::test_server::{Echo, Hang, TestServer, no_status, projects_of, self_path};
@@ -1467,6 +1484,7 @@ mod tests {
                 opening,
                 Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
                 Lifetime::starting_now(SHORT_LIFETIME).hold_open(),
+                None,
                 CancellationToken::new(),
             )
         };
@@ -2091,6 +2109,7 @@ mod tests {
                 opening,
                 slot,
                 Lifetime::starting_now(SHORT_LIFETIME).hold_open(),
+                None,
                 CancellationToken::new(),
             );
             (joining, opened)
@@ -2518,6 +2537,31 @@ mod tests {
             .as_u64()
             .unwrap();
         assert!(told > opened, "{told} <= {opened}");
+    }
+
+    #[test]
+    fn a_device_holding_a_stream_open_lists_the_route_it_holds() {
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
+        let token = server.device_token();
+        let request = server.request(Method::GET, EVENTS_PATH).bearer_auth(&token);
+        let _stream = server.block_on(async { request.send().await.unwrap() });
+
+        let reply = server.send(Method::GET, DEVICES_PATH, |request| {
+            request.bearer_auth(&token)
+        });
+
+        let listed: Vec<Value> = serde_json::from_str(&reply.body).unwrap();
+        let routes: Vec<_> = listed[0]["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|route| (&route["path"], &route["transport"], &route["protocol"]))
+            .collect();
+        assert_eq!(
+            routes,
+            [(&json!("local"), &json!("tcp"), &json!("http/1.1"))]
+        );
+        assert_eq!(listed[0]["last_route"]["path"], "local");
     }
 
     #[test]

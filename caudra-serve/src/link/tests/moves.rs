@@ -50,6 +50,7 @@ use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, LinkHub, hello};
 use crate::node::{NODES_PREFIX, SELF_NODE};
 use crate::projects::PROJECTS_PATH;
+use crate::route::tests::loopback;
 use crate::routes::UNKNOWN_NODE;
 use crate::take_over::Releaser;
 use crate::test_server::{TestServer, no_status, private_dir, projects_of};
@@ -101,7 +102,7 @@ impl Sharing {
             hub.accept_local(hub_frames),
         )
         .unwrap();
-        tokio::spawn(Arc::clone(hub).serve(hub_session));
+        tokio::spawn(Arc::clone(hub).serve(hub_session, loopback()));
         let instance = random_id().unwrap();
         let options = LinkOptions {
             addresses: Vec::new(),
@@ -467,7 +468,7 @@ async fn a_hub_that_does_not_share_the_state_cannot_move_a_session() {
         label: pin.label,
     }));
     let linked = hub.accept(accepted(&listener).await).await.unwrap();
-    tokio::spawn(Arc::clone(&hub).serve(linked));
+    tokio::spawn(Arc::clone(&hub).serve(linked, loopback()));
     until_announced(&hub, held).await;
 
     let unasked = ended(take_over(&hub, announced, ReleaseWhen::Now, WAIT)).await;

@@ -35,6 +35,7 @@ use crate::auth::{Principal, Ticket};
 use crate::devices::DeviceId;
 use crate::link::Selection;
 use crate::node::{AcpClient, Node};
+use crate::route::Route;
 use crate::routes::{AppState, reach};
 use crate::sessions::HostSessions;
 use crate::websocket::{self, Socket, Upgrading};
@@ -354,6 +355,10 @@ pub(crate) async fn upgrade(
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
     };
     let device_socket = sockets.held_by(holder.as_ref());
+    let open_route = holder
+        .as_ref()
+        .zip(Route::of(&request))
+        .and_then(|(holder, route)| state.auth.devices().routes().open(holder, route));
     let controller = holder.map(|holder| state.auth.attribution(&holder));
     let limits = sockets.limits();
     let closed = accepted.closed;
@@ -366,6 +371,7 @@ pub(crate) async fn upgrade(
             Err(error) => tracing::debug!(%error, "a socket upgrade did not finish"),
         }
         drop(device_socket);
+        drop(open_route);
         drop(slot);
     });
     accepted.response

@@ -16,6 +16,7 @@ mod connect;
 mod console;
 mod detect_language;
 mod device_proof;
+mod device_routes;
 mod device_sessions;
 mod devices;
 mod docs;
@@ -46,6 +47,7 @@ pub use qr::pairing_qr;
 mod remote_media;
 mod removals;
 mod roots;
+mod route;
 mod routes;
 mod sessions;
 #[cfg(test)]

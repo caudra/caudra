@@ -30,6 +30,7 @@ use crate::devices::{DeviceId, Devices, UnsavedSignOut};
 use crate::instance::{HTTP_SCHEME, ServerUrl};
 use crate::interfaces::{PairChoice, PairInterface};
 use crate::node::Caller;
+use crate::route::Route;
 use crate::routes::AppState;
 use crate::terminal::TerminalId;
 use crate::{Ingress, ServeError};
@@ -1084,6 +1085,14 @@ pub(crate) async fn require_credential(
         tracing::debug!(route = route(&request), "{NO_CREDENTIAL_REFUSED}");
         return unauthorized();
     };
+    if let Some(route) = Route::of(&request) {
+        state
+            .auth
+            .devices()
+            .routes()
+            .seen(&principal, route.clone());
+        request.extensions_mut().insert(route);
+    }
     request.extensions_mut().insert(principal);
     next.run(request).await
 }

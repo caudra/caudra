@@ -28,6 +28,7 @@ use crate::instance::HTTP_SCHEME;
 use crate::interfaces::PairInterface;
 use crate::lifetime::Lifetime;
 use crate::qr::{self, QrView};
+use crate::route::Route;
 use crate::routes::AppState;
 use crate::websocket::{self, Socket};
 
@@ -94,6 +95,10 @@ pub(crate) struct InstanceView {
     pub app_version: String,
     pub linked_at: u64,
     pub policy: PolicyView,
+    /// How the process's link reaches the hub; absent from a hub too old to
+    /// say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<Route>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -279,17 +284,18 @@ pub(crate) async fn upgrade(
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,
     };
+    let route = Route::reached(&peer, &request);
     match peer {
-        Peer::Network(_) => upgrade_websocket(links, request),
+        Peer::Network(_) => upgrade_websocket(links, request, route),
         #[cfg(unix)]
-        Peer::ControlSocket => local::upgrade(links, request),
+        Peer::ControlSocket => local::upgrade(links, request, route),
     }
 }
 
 /// Anyone may open the socket, so it holds an HTTP/2 connection only once
 /// the handshake proved a node's keys. Until then the handshake's own
 /// deadline bounds it.
-fn upgrade_websocket(links: Arc<LinkHub>, mut request: Request) -> Response {
+fn upgrade_websocket(links: Arc<LinkHub>, mut request: Request, route: Route) -> Response {
     let Ok(opening) = websocket::opening(&request) else {
         return (StatusCode::BAD_REQUEST, NO_LINK_UPGRADE).into_response();
     };
@@ -308,7 +314,7 @@ fn upgrade_websocket(links: Arc<LinkHub>, mut request: Request) -> Response {
             .ok()
             .and(lifetime.as_ref())
             .map(Lifetime::hold_open);
-        serve_session(links, session).await;
+        serve_session(links, session, route).await;
     });
     response
 }
@@ -318,13 +324,13 @@ async fn accept_websocket(links: &LinkHub, socket: Socket) -> Result<Session, Li
     links.accept(frames).await
 }
 
-async fn serve_session(links: Arc<LinkHub>, session: Result<Session, LinkError>) {
+async fn serve_session(links: Arc<LinkHub>, session: Result<Session, LinkError>, route: Route) {
     #[cfg(test)]
     if let Ok(session) = &session {
         accepted::note(node_id(session.peer_identity()));
     }
     match session {
-        Ok(session) => links.serve(session).await,
+        Ok(session) => links.serve(session, route).await,
         Err(error) => tracing::info!(%error, code = ?error.close_code(), "refused a link"),
     }
 }
@@ -383,6 +389,7 @@ pub(crate) mod local {
 
     use super::{LINK_PROTOCOL, LinkHub, NO_LINK_UPGRADE, serve_session};
     use crate::acp_socket::single;
+    use crate::route::Route;
     use crate::websocket::{CONNECTION_UPGRADE, switching};
 
     /// The first record's length, magic and version come before its mode.
@@ -390,7 +397,7 @@ pub(crate) mod local {
     const LOCAL_MODE: u8 = 3;
     const SENT_EARLY: &str = "a process sent link records before the upgrade";
 
-    pub(super) fn upgrade(links: Arc<LinkHub>, mut request: Request) -> Response {
+    pub(super) fn upgrade(links: Arc<LinkHub>, mut request: Request, route: Route) -> Response {
         let upgrades = single(request.headers(), UPGRADE) == Some(LINK_PROTOCOL);
         let connection = single(request.headers(), CONNECTION)
             .is_some_and(|value| value.eq_ignore_ascii_case(CONNECTION_UPGRADE));
@@ -403,7 +410,7 @@ pub(crate) mod local {
                 Ok(upgraded) => accept(&links, upgraded).await,
                 Err(error) => Err(LinkError::Io(io::Error::other(error))),
             };
-            serve_session(links, session).await;
+            serve_session(links, session, route).await;
         });
         switching(LINK_PROTOCOL)
     }
