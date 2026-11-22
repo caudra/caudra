@@ -30,7 +30,6 @@ import {
   TIP_SEND_ANYWAY,
   UNANSWERED_MARK,
 } from "@/chat/ask-words"
-import { brief } from "@/chat/budget"
 import {
   isTyped,
   nextUnanswered,
@@ -84,7 +83,7 @@ function QuestionField({
     <fieldset className="flex flex-col gap-1 text-sm" data-question={question.header} data-answered={answered ?? undefined}>
       <legend className="mb-1 flex items-center gap-1.5 font-medium">
         {answered !== null && <AnsweredMark answered={answered} />}
-        {brief(question.header)}
+        {question.header}
       </legend>
       <BoundedText text={question.question} className="font-sans whitespace-pre-wrap" />
       {question.options.map((option) => (
@@ -97,8 +96,8 @@ function QuestionField({
             className="mt-1"
           />
           <span>
-            {brief(option.label)}
-            {option.description && <span className="block text-xs text-muted-foreground">{brief(option.description)}</span>}
+            {option.label}
+            {option.description && <span className="block text-xs text-muted-foreground">{option.description}</span>}
           </span>
         </label>
       ))}
@@ -132,7 +131,7 @@ function SecretCard({ ask, question, answer, seat }: { ask: QuestionAsk; questio
     <Card size="sm" className="attention-card" data-testid="secret-card">
       <form onSubmit={save} className="contents">
         <CardHeader>
-          <CardTitle>{brief(question.header)}</CardTitle>
+          <CardTitle>{question.header}</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-2 text-sm">
           <BoundedText text={question.question} className="font-sans whitespace-pre-wrap" />
@@ -168,7 +167,7 @@ function LinkCard({ ask, url, answer, seat }: { ask: QuestionAsk; url: string; a
       </CardHeader>
       <CardContent className="text-sm break-all">
         <a href={url} target="_blank" rel="noreferrer" className="underline">
-          {OPEN} {brief(url)}
+          {OPEN} {url}
         </a>
       </CardContent>
       <AskFooter ask={ask} seat={seat} later={null} dismiss={null} note={null}>
@@ -191,11 +190,11 @@ function Review({ questions, labels }: { questions: AskedQuestion[]; labels: str
     <dl className="flex max-h-32 flex-col gap-0.5 overflow-auto text-xs" aria-label={REVIEW_LABEL} data-testid="ask-review">
       {questions.map((question, index) => (
         <div key={index} className="flex min-w-0 gap-2">
-          <dt className="shrink-0 font-medium">{brief(question.header)}</dt>
+          <dt className="shrink-0 font-medium">{question.header}</dt>
           {labels[index].length === 0 ? (
             <dd className="text-(--tool-warning)">{NO_ANSWER}</dd>
           ) : (
-            <dd className="min-w-0 truncate">{brief(labels[index].join(LABEL_SEPARATOR))}</dd>
+            <dd className="min-w-0 break-words">{labels[index].join(LABEL_SEPARATOR)}</dd>
           )}
         </div>
       ))}

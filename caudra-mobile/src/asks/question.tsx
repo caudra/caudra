@@ -25,7 +25,6 @@ import {
   STOP_AGENT,
   SUBMIT,
 } from "@/chat/ask-words"
-import { brief } from "@/chat/budget"
 import {
   isTyped,
   nextUnanswered,
@@ -71,7 +70,7 @@ function QuestionField({
   const typed = isTyped(question)
   return (
     <View testID="question-field" onLayout={event => onPosition(event.nativeEvent.layout.y)} className={`gap-1 rounded-md p-2 ${marked ? "border border-primary" : ""}`}>
-      <Text className="text-sm font-medium text-foreground">{brief(question.header)}</Text>
+      <Text className="text-sm font-medium text-foreground">{question.header}</Text>
       <Text selectable className="text-sm text-foreground">
         {question.question}
       </Text>
@@ -80,8 +79,8 @@ function QuestionField({
         return (
           <OptionRow
             key={option.label}
-            label={brief(option.label)}
-            description={option.description && brief(option.description)}
+            label={option.label}
+            description={option.description}
             picked={picked}
             many={question.multiple}
             onPress={() => onChange(pick(question, draft, option.label, !picked))}
@@ -114,9 +113,9 @@ function Review({ questions, labels }: { questions: AskedQuestion[]; labels: str
   return (
     <View accessibilityLabel={REVIEW_LABEL} className="gap-0.5">
       {questions.map((question, index) => (
-        <Text key={index} numberOfLines={1} className="text-xs text-foreground">
-          <Text className="font-medium">{`${brief(question.header)} `}</Text>
-          <Text className="text-muted-foreground">{labels[index].length === 0 ? NO_ANSWER : brief(labels[index].join(LABEL_SEPARATOR))}</Text>
+        <Text key={index} className="text-xs text-foreground">
+          <Text className="font-medium">{`${question.header} `}</Text>
+          <Text className="text-muted-foreground">{labels[index].length === 0 ? NO_ANSWER : labels[index].join(LABEL_SEPARATOR)}</Text>
         </Text>
       ))}
     </View>
@@ -222,7 +221,7 @@ function SecretQuestion({ ask, question, answer }: { ask: QuestionAsk; question:
         <SheetButton label={DECLINE} onPress={() => answer(ask.requestId, secretReply(null, false))} />
       </Buttons>
     }>
-      <Title text={brief(question.header)} />
+      <Title text={question.header} />
       <Text selectable className="text-sm text-foreground">
         {question.question}
       </Text>
@@ -246,7 +245,7 @@ function LinkQuestion({ ask, url, answer }: { ask: QuestionAsk; url: string; ans
     }>
       <Title text={questionTitle(ask)} />
       <Text className="text-sm text-primary underline" onPress={() => void Linking.openURL(url)}>
-        {`${OPEN} ${brief(url)}`}
+        {`${OPEN} ${url}`}
       </Text>
     </SheetContent>
   )
