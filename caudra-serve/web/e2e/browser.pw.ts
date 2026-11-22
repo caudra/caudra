@@ -257,7 +257,14 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
       } finally {
         await touch.detach()
       }
-      await page.getByRole("button", { name: /^Console,/ }).click()
+      await expect(page.getByRole("button", { name: "Screenshot", exact: true })).toBeHidden()
+      await expect(page.getByRole("button", { name: /^Console,/ })).toBeHidden()
+      const menu = await openBrowserMenu(page)
+      await menu.getByRole("menuitem", { name: "Select area", exact: true }).click()
+      await expect(page.getByTestId("browser-area-select")).toBeVisible()
+      await page.keyboard.press("Escape")
+      await expect(page.getByRole("button", { name: "Browser menu", exact: true })).toBeFocused()
+      await (await openBrowserMenu(page)).getByRole("menuitem", { name: /^Console,/ }).click()
       const consoleSheet = page.getByRole("dialog", { name: "Console", exact: true })
       await expect(consoleSheet).toBeVisible()
       const header = (await page.getByTestId("console-sheet-header").boundingBox())!
@@ -573,6 +580,7 @@ test("browser download asks for consent and shows progress without downloading",
   await newBrowserTab(page, info.project.name === "phone")
   await expect(page.getByRole("heading", { name: "No browser found" })).toBeVisible()
   expect(consent).toBeNull()
+  await page.getByText("Download options", { exact: true }).click()
   await page.getByRole("radio", { name: "Full Chrome, includes DevTools" }).check()
   await page.getByRole("button", { name: "Download browser", exact: true }).click()
   await expect(page.getByRole("progressbar", { name: "Browser download" })).toHaveAttribute(

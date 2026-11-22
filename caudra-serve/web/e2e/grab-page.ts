@@ -107,6 +107,16 @@ export async function openBrowserMenu(page: Page) {
   return menu
 }
 
+/** Opens the screenshot choices, which a narrow panel keeps in the Browser menu instead of the toolbar, and returns the menu holding them. */
+export async function openScreenshotChoices(page: Page) {
+  const toolbar = page.getByRole("button", { name: "Screenshot", exact: true })
+  if (!(await toolbar.isVisible())) return openBrowserMenu(page)
+  await toolbar.click()
+  const menu = page.getByRole("menu")
+  await expect(menu).toBeVisible()
+  return menu
+}
+
 /** Switches the browser tab from the default DOM view to the screencast and waits for a frame. */
 export async function showScreencast(page: Page) {
   await (await openBrowserMenu(page)).getByRole("menuitemradio", { name: "Screencast", exact: true }).click()

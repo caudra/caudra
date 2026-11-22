@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
-import { act } from "react"
+import { act, useState } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { tabId } from "@/center/model"
@@ -11,6 +11,7 @@ import type { Project, ProjectSession } from "@/projects/api"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, useApp, type AppState, type AppStore } from "@/store"
 import type { BrowserTab } from "./page"
+import { ConsoleButton } from "./console-drawer"
 import { BROWSER_MENU, BrowserMenu, type MenuAction } from "./menu"
 import type { ViewerKind } from "@/browser/schema"
 import { MAX_LISTED, useSendTarget } from "./send-to"
@@ -56,9 +57,12 @@ const ACTIONS: MenuAction[] = [
 function Harness() {
   const tab = useApp((state) => state.center.tabs[ID]) as BrowserTab
   const sendTarget = useSendTarget(tab)
+  const [open, setOpen] = useState(false)
   return (
     <>
-      <BrowserMenu id={ID} tab={tab} sendTarget={sendTarget} view="dom" chooseView={chooseView} actions={ACTIONS} />
+      <BrowserMenu id={ID} tab={tab} sendTarget={sendTarget} view="dom" chooseView={chooseView} actions={ACTIONS}>
+        <ConsoleButton inMenu lines={[]} id="console" open={open} setOpen={setOpen} />
+      </BrowserMenu>
       <output>{sendTarget.target?.id}</output>
     </>
   )
@@ -193,6 +197,18 @@ test("the browser menu switches the view", async () => {
   expect(menuItem("DOM view")!.getAttribute("aria-checked")).toBe("true")
   await select(menuItem("Screencast")!)
   expect(chooseView.mock.calls).toEqual([["screencast"]])
+})
+
+test("the console can be toggled from the browser menu", async () => {
+  await mount()
+  const label = "Console, 0 errors, 0 warnings"
+  for (const expanded of [false, true]) {
+    await openMenu()
+    const toggle = menuItem(label)!
+    expect(toggle.getAttribute("aria-expanded")).toBe(String(expanded))
+    await select(toggle)
+    expect(menuItem(label)).toBeUndefined()
+  }
 })
 
 test("a menu action runs, and one that cannot act names why instead", async () => {

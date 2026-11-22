@@ -1,4 +1,4 @@
-import { useId } from "react"
+import { useId, type ReactNode } from "react"
 import { EllipsisVerticalIcon } from "lucide-react"
 import type { TabId } from "@/center/model"
 import {
@@ -33,10 +33,11 @@ type Props = {
   view: ViewerKind
   chooseView: (kind: ViewerKind) => void
   actions: MenuAction[]
+  children?: ReactNode
 }
 
 /** The browser tab's ⋮ menu: where Grab and Screenshot send, the view, and the less used tools. */
-export function BrowserMenu({ id, tab, sendTarget, view, chooseView, actions }: Props) {
+export function BrowserMenu({ id, tab, sendTarget, view, chooseView, actions, children }: Props) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger className="browser-button" aria-label={BROWSER_MENU} title={BROWSER_MENU}>
@@ -49,6 +50,7 @@ export function BrowserMenu({ id, tab, sendTarget, view, chooseView, actions }: 
           <span className="ml-auto shrink-0">Experimental</span>
         </DropdownMenuLabel>
         <SendToMenu id={id} tab={tab} {...sendTarget} />
+        {children}
         <DropdownMenuSeparator />
         <DropdownMenuLabel>View</DropdownMenuLabel>
         <DropdownMenuRadioGroup
@@ -71,12 +73,12 @@ export function BrowserMenu({ id, tab, sendTarget, view, chooseView, actions }: 
 }
 
 /** A menu item that stays focusable while it cannot act and says why when chosen, like `Control`. */
-function ActionItem({ label, unavailable, run }: MenuAction) {
+export function ActionItem({ label, unavailable, run }: MenuAction) {
   const reason = useId()
   return (
     <>
       <DropdownMenuItem
-        className="aria-disabled:opacity-50"
+        className="aria-disabled:opacity-50 pointer-coarse:min-h-11"
         aria-disabled={unavailable ? true : undefined}
         aria-describedby={unavailable ? reason : undefined}
         title={unavailable ?? undefined}

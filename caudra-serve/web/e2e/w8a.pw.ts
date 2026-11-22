@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
-import { ERROR, INFO, LOG_BUTTON, MAPPED_CREATED_LINE, MAPPED_LISTENER_LINE, MAPPED_SOURCE, SAVE_BUTTON, WARNING, addScreenshot, canvasClick, dragArea, grabFixture, openBrowserMenu, openBrowserTab, shot, showScreencast } from "./grab-page"
+import { ERROR, INFO, LOG_BUTTON, MAPPED_CREATED_LINE, MAPPED_LISTENER_LINE, MAPPED_SOURCE, SAVE_BUTTON, WARNING, addScreenshot, canvasClick, dragArea, grabFixture, openBrowserMenu, openBrowserTab, openScreenshotChoices, shot, showScreencast } from "./grab-page"
 import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_REPLY } from "./model"
 import { startSession } from "./actions"
 
@@ -91,10 +91,17 @@ test("browser grabs an element into the composer and shows the page console", as
     await showScreencast(page)
 
     await canvasClick(page, LOG_BUTTON, phone)
-    const toggle = page.getByRole("button", { name: /^Console, 1 error, 1 warning$/ })
-    await expect(toggle).toBeVisible()
-    await expect(page.getByTestId("console-badge")).toHaveText("2")
-    await toggle.click()
+    const consoleName = /^Console, 1 error, 1 warning$/
+    const toggle = page.getByRole("button", { name: consoleName })
+    if (phone) {
+      const menu = await openBrowserMenu(page)
+      await expect(menu.getByTestId("console-badge")).toHaveText("2")
+      await menu.getByRole("menuitem", { name: consoleName }).click()
+    } else {
+      await expect(toggle).toBeVisible()
+      await expect(page.getByTestId("console-badge")).toHaveText("2")
+      await toggle.click()
+    }
     const messages = page.getByRole("list", { name: "Console messages" })
     await expect(messages.locator('li[data-level="info"]')).toContainText(INFO)
     await expect(messages.locator('li[data-level="warning"]')).toContainText(WARNING)
@@ -140,21 +147,17 @@ test("browser grabs an element into the composer and shows the page console", as
     await shot(page, `${info.project.name}-w8a-grabbed-dark`)
     await page.emulateMedia({ colorScheme: "light" })
 
-    const screenshot = page.getByRole("button", { name: "Screenshot", exact: true })
-    await screenshot.click()
-    await page.getByRole("menuitem", { name: "Visible page" }).click()
+    await (await openScreenshotChoices(page)).getByRole("menuitem", { name: "Visible page" }).click()
     await addScreenshot(page)
     await expect(page.locator("[data-sonner-toast]").filter({ hasText: "visible page with its elements" })).toBeVisible()
     await expect.poll(() => shots.map((taken) => taken.kind)).toEqual(["visible"])
     expect(shots[0].selectors).toContain("#save")
-    await screenshot.click()
-    await page.getByRole("menuitem", { name: "Select area" }).click()
+    await (await openScreenshotChoices(page)).getByRole("menuitem", { name: "Select area" }).click()
     const selecting = page.getByRole("status").filter({ hasText: "Drag over the page" })
     await expect(selecting).toBeVisible()
     await page.keyboard.press("Escape")
     await expect(selecting).toHaveCount(0)
-    await screenshot.click()
-    await page.getByRole("menuitem", { name: "Select area" }).click()
+    await (await openScreenshotChoices(page)).getByRole("menuitem", { name: "Select area" }).click()
     await dragArea(page, { x: SAVE_BUTTON.x - SAVE_MARGIN.x, y: SAVE_BUTTON.y - SAVE_MARGIN.y }, { x: SAVE_BUTTON.x + SAVE_MARGIN.x, y: SAVE_BUTTON.y + SAVE_MARGIN.y })
     await addScreenshot(page)
     const area = page.locator("[data-sonner-toast]").filter({ hasText: "selected area with its elements" })
@@ -243,8 +246,7 @@ test("Send to adds a screenshot to the session chosen for the browser tab", asyn
     await page.keyboard.press("Escape")
     expect(sessionOf(page.url())).toBe(second)
 
-    await page.getByRole("button", { name: "Screenshot", exact: true }).click()
-    await page.getByRole("menuitem", { name: "Visible page" }).click()
+    await (await openScreenshotChoices(page)).getByRole("menuitem", { name: "Visible page" }).click()
     await addScreenshot(page)
     const added = page.locator("[data-sonner-toast]").filter({ hasText: "visible page with its elements" })
     await expect(added).toBeVisible()

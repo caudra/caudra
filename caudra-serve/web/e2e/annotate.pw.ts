@@ -4,7 +4,7 @@ import { mkdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { SAVE_BUTTON, grabFixture, openBrowserMenu, openBrowserTab, shot } from "./grab-page"
+import { SAVE_BUTTON, grabFixture, openBrowserMenu, openBrowserTab, openScreenshotChoices, shot } from "./grab-page"
 import { UNSCRIPTED_REPLY } from "./model"
 import { startSession } from "./actions"
 
@@ -91,16 +91,14 @@ test("a screenshot opens in the editor, and its marks reach the model on the ima
     await (await openBrowserMenu(page)).getByRole("menuitem", { name: /^Send to / }).click()
     await page.locator(`[role="menuitemradio"][data-session-id="${session}"]`).click()
 
-    await page.getByRole("button", { name: "Screenshot", exact: true }).click()
-    await page.getByRole("menuitem", { name: "Visible page" }).click()
+    await (await openScreenshotChoices(page)).getByRole("menuitem", { name: "Visible page" }).click()
     const editor = page.getByRole("dialog")
     await expect(editor).toBeVisible()
     await editor.getByRole("button", { name: "Cancel", exact: true }).click()
     await expect(editor).toHaveCount(0)
     await expect(page.locator("[data-sonner-toast]").filter({ hasText: "visible page" })).toHaveCount(0)
 
-    await page.getByRole("button", { name: "Screenshot", exact: true }).click()
-    await page.getByRole("menuitem", { name: "Visible page" }).click()
+    await (await openScreenshotChoices(page)).getByRole("menuitem", { name: "Visible page" }).click()
     await expect.poll(() => scales.length).toBe(2)
     const scale = scales[1]
     await editor.getByRole("button", { name: "Rectangle", exact: true }).click()
