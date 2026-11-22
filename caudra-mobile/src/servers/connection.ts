@@ -24,6 +24,8 @@ import { createGate } from "~/servers/gate"
 import { watchNetwork } from "~/servers/network-watch"
 import { parsePairingLink } from "~/servers/pairing-link"
 import type { ServerRecord } from "~/servers/registry"
+import type { Route } from "~/servers/route"
+import { createUpgrade } from "~/servers/upgrade"
 import { forgetWhenSignedOut } from "~/servers/forget-offline"
 import type { ServerFiles } from "~/servers/server-files"
 import { createTrust, either, guarded, NO_COOKIES, NO_REDIRECTS, PAIRING_PATH, parsed, reread, storedPairing, type AddressedFetch } from "~/servers/trust"
@@ -66,6 +68,8 @@ export interface ServerConnection {
   readonly probes: StoreApi<ProbeOutcomes>
   /** How images are read while the current address proved it is the paired server, else null. */
   readonly media: StoreApi<MediaAccess | null>
+  /** The address the last pick chose, null before one did. */
+  readonly route: StoreApi<Route | null>
   /** Signed, address-aware requests without opening sockets, held while the app is in the background. */
   request: Send
   /** Opens `sessionId`'s chat on `node`, as the web does when its address names the session. */
@@ -142,6 +146,16 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   const probeFailure = createStore<ConnectionFailure | null>(() => null)
   const probes = createStore<ProbeOutcomes>(() => ({}))
   const media = createStore<MediaAccess | null>(() => null)
+  const chosenRoute = createStore<Route | null>(() => null)
+  const upgrade = createUpgrade({
+    look: lookCloser,
+    found: moveCloser,
+    heard: (reach) => {
+      const shown = chosenRoute.getState()
+      if (shown !== null && shown.reach !== reach) chosenRoute.setState({ ...shown, reach }, true)
+    },
+    later,
+  })
   let signingIn = pairingSignal
   const cancelled = () => pairingSignal?.aborted === true
   const trust = createTrust({
@@ -326,7 +340,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     const answered = new Set<AddressKind>()
     /** Notes how `candidate`'s probe ended under its address's kind, where no other address of that kind answered in this pick. */
     const noted = (candidate: Candidate) => {
-      const kind = addresses.find((address) => address.url === candidate.url)?.kind ?? pairedKind(candidate.url)
+      const kind = kindOf(candidate.url)
       const note = (outcome: ProbeOutcome) => {
         if (trust.generation() !== generation || answered.has(kind)) return
         if (outcome === "answered") answered.add(kind)
@@ -347,6 +361,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
           if (origin.protocol === HTTPS && trust.proved(origin.origin) && stored.kind === "paired" && token) {
             push?.bindAnswers(server.id, JSON.stringify({ origin: origin.origin, token, ...stored.pairing }))
           }
+          chose(url)
         }
         probeFailure.setState(failure)
         return failure
@@ -357,6 +372,36 @@ export function createConnection(server: ServerRecord, { storage, notify, change
       })
     picking = { generation, done }
     return done
+  }
+
+  function kindOf(url: string): AddressKind {
+    return addresses.find((address) => address.url === url)?.kind ?? pairedKind(url)
+  }
+
+  /** Notes the address a pick chose, and while it is the relay and the app is awake, looks for a closer one. */
+  function chose(url: string) {
+    const kind = kindOf(url)
+    chosenRoute.setState({ url, kind, reach: kind === "connect" ? "checking" : "closest" }, true)
+    if (kind === "connect" && awake) upgrade.start()
+    else upgrade.stop()
+  }
+
+  /** The first local or Tailscale address that proves it is the paired server in this generation, while the app still uses the relay. */
+  async function lookCloser(): Promise<string | null> {
+    const nearby = addresses.filter((address) => address.kind !== "connect")
+    if (nearby.length === 0) return null
+    const generation = trust.generation()
+    const { url } = await firstReachable(probeOrder(nearby, null), (candidate) => trust.probe(candidate))
+    const stillRelayed = awake && !cancelled() && trust.generation() === generation && kindOf(origin.origin) === "connect"
+    return url !== null && stillRelayed && trust.proved(url) ? url : null
+  }
+
+  /** Makes `url` the address that worked last, then picks again and reconnects as after a network change, so requests and sockets move there. */
+  function moveCloser(url: string) {
+    if (!awake || cancelled()) return
+    lastWorking = url
+    changed({ lastWorking })
+    networkChanged()
   }
 
   /** Picks an address again while the server stays unreachable, waiting longer each time. */
@@ -470,6 +515,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     awake = false
     invalidate()
     stopReprobing()
+    upgrade.stop()
     gate.close()
     store.getState().stopEvents()
     for (const socket of sockets) socket.close()
@@ -505,6 +551,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     probeFailure,
     probes,
     media,
+    route: chosenRoute,
     request: async (path, init) => {
       const send = signedIn(serverFetch, storage)
       try {
