@@ -503,7 +503,7 @@ async function expectLightbox(image: Locator) {
   await expect(dialog).toHaveCount(0)
 }
 
-test("images open in the lightbox in a child's conversation, the Tasks panel, and the side panel", async ({ page }, info) => {
+test("images open in the lightbox in a child's conversation, opened from its card and from the Tasks panel, and in the side panel", async ({ page }, info) => {
   test.setTimeout(120_000)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const phone = info.project.name !== "desktop"
@@ -536,12 +536,13 @@ test("images open in the lightbox in a child's conversation, the Tasks panel, an
     .click()
   const panel = page.getByTestId("orchestration-panel")
   await panel.getByRole("list", { name: "Task lineage" }).getByRole("button", { name: new RegExp(MEDIA_CHILD_LABEL) }).click()
-  const transcript = panel.getByTestId("task-transcript")
-  await expect(transcript).toContainText(MEDIA_CHILD_REPLY)
-  await expectLightbox(transcript.getByRole("button", { name: `${OPEN_IMAGE}${MEDIA_CHILD_ALT}`, exact: true }))
-  await expandMedia(transcript)
-  await expectLightbox(transcript.locator('[data-tool="view_image"]').getByRole("button", { name: OPEN_IMAGE }))
-  await page.getByRole("button", { name: "Close panel", exact: true }).click()
+  const listed = conversation.getByTestId("message-list")
+  await expect(listed).toContainText(MEDIA_CHILD_REPLY)
+  await expectLightbox(listed.getByRole("button", { name: `${OPEN_IMAGE}${MEDIA_CHILD_ALT}`, exact: true }))
+  await expandMedia(listed)
+  await expectLightbox(listed.locator('[data-tool="view_image"]').getByRole("button", { name: OPEN_IMAGE }))
+  await closeConversation(conversation)
+  if (!phone) await page.getByRole("button", { name: "Close panel", exact: true }).click()
 
   await chatAction(page, "open-btw", phone)
   const side = page.getByTestId("btw-panel")

@@ -7,7 +7,7 @@ import type { ChatEvent, ChatSession, Subagent } from "@/chat/types"
 import type { TranscriptPage } from "@/orchestration/model"
 import { taskListResultSchema } from "@/sessions/meta"
 
-import { childPath, childReads, delegatedAt, reduceChildren } from "./session"
+import { childPath, childReads, childShown, delegatedAt, reduceChildren } from "./session"
 import { cardKind } from "./vendor/links"
 
 const PARENT = "parent"
@@ -221,5 +221,33 @@ describe("the path to a child", () => {
     ["a child the root does not list has no path", [row(CHILD)], OTHER, []],
   ])("%s", (_name, subagents, subagentId, path) => {
     expect(ids(listing(...subagents), subagentId)).toEqual(path)
+  })
+})
+
+describe("what a child's view shows", () => {
+  const opened = (tier: ChatSession["childTier"]) =>
+    childReads(after([{ type: "child-opened", subagentId: CHILD }], { ...emptySession(PARENT, null), readiness: "ready", childTier: tier })).session
+  const answered = (session: ChatSession, page: Partial<TranscriptPage> = {}) => {
+    const event = wholePage(session.childConversations[CHILD].history.reading)
+    return after([event.type === "child-page" ? { ...event, page: { ...event.page, ...page } } : event], session)
+  }
+  const failed = (session: ChatSession) => after([{ type: "child-page-failed", subagentId: CHILD }], session)
+
+  test("a saved conversation loads, then shows its rows, or why it shows none", () => {
+    const loading = opened("sessions")
+
+    expect(childShown(loading, CHILD, true)).toBe("loading")
+    expect(childShown(answered(loading), CHILD, true)).toBe("rows")
+    expect(childShown(answered(loading, { updates: [], total: 0, end: 0, snapshotId: null }), CHILD, true)).toBe("empty")
+    expect(childShown(failed(loading), CHILD, true)).toBe("failed")
+    expect(childShown(loading, CHILD, false)).toBe("needs-update")
+    expect(childShown(loading, OTHER, true)).toBe("unavailable")
+  })
+
+  test("a Vendor child shows the calls its parent was told of, and is unavailable without them", () => {
+    const unread = failed(opened("vendor"))
+
+    expect(childShown(unread, CHILD, true)).toBe("unavailable")
+    expect(childShown({ ...unread, children: { [CHILD]: ["tool:read"] } }, CHILD, true)).toBe("calls")
   })
 })

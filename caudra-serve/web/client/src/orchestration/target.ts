@@ -72,3 +72,11 @@ export function listedSubagent(session: Children | undefined, task: Task): Subag
   const live = liveChild(task, session)
   return (live === null ? undefined : session?.subagents.find((row) => row.id === live)) ?? listedChild(task)
 }
+
+/** The run of `tasks` the conversation key `key` names: the past run its run
+ * key names, else the newest run of the task or invocation it names. */
+export function taskOfKey(tasks: readonly Task[], key: string): Task | undefined {
+  const named = tasks.filter((task) => task.task_id === key || task.invocation_id === key)
+  const newest = named.reduce<Task | undefined>((held, task) => (held === undefined || task.created_at > held.created_at ? task : held), undefined)
+  return tasks.find((task) => runKey({ taskId: task.task_id, invocationId: task.invocation_id }) === key) ?? newest
+}

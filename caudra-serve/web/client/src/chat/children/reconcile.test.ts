@@ -7,9 +7,11 @@ import type { ChatEvent, ChatItem } from "@/chat/types"
 import type { TranscriptPage } from "@/orchestration/model"
 import { MAX_HAVE_ID_BYTES, MAX_HAVE_IDS } from "@/sessions/meta"
 import {
+  applyEarlier,
   applyEnd,
   applyLive,
   applyPage,
+  applyReadFailed,
   applySave,
   earlierThan,
   newConversation,
@@ -500,6 +502,19 @@ describe("a child's conversation from live frames and saved pages", () => {
     conversation = applyLive(conversation, update({ ...call("waiting", "asking"), _meta: { caudra: { toolName: "shell", messageId: "asking", stage: "awaitingApproval" } } } as SessionUpdate), null)
     conversation = applySave(conversation, { type: "task_transcript_saved", taskId: CHILD, invocationId: INVOCATION, messages: 2, snapshotId: "snapshot-2", rewritten: true })
     expect(shownKeys(conversation)).toEqual(["agent:asking", "tool:waiting"])
+  })
+
+  test("a failed read reads again only once asked, and a page answering it clears the failure", () => {
+    const read = nextRead(newConversation(CHILD, CHILD_SESSION, null, true))!
+    const failed = applyReadFailed(startRead(newConversation(CHILD, CHILD_SESSION, null, true), read))
+    const asked = applyEarlier(failed)
+    const retried = nextRead(asked)!
+    const answered = applyPage(startRead(asked, retried), retried, answer(HISTORY, 2, false, retried))
+
+    expect(failed.history.failed).toBe(true)
+    expect(nextRead(failed)).toBeNull()
+    expect(retried.position).toBe("end")
+    expect(answered.history.failed).toBe(false)
   })
 
   test("have holds at most the ids a request takes, each within its byte bound", () => {

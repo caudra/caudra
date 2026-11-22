@@ -8,7 +8,7 @@ import type { ChatSession } from "@/chat/types"
 import { taskListResultSchema } from "@/sessions/meta"
 
 import { runKey, type Task } from "./model"
-import { actionTaskId, childTarget, conversationKey, conversationOf, listedSubagent, pastRun, pastRunOf } from "./target"
+import { actionTaskId, childTarget, conversationKey, conversationOf, listedSubagent, pastRun, pastRunOf, taskOfKey } from "./target"
 
 const PARENT = "parent"
 const OLDER_INVOCATION = "invocation-6"
@@ -61,5 +61,15 @@ describe("the conversation a task opens", () => {
   test("a listed subagent is its live child's row while current, else the task's own", () => {
     expect(listedSubagent(holding(fixture.invocation_id), running).label).toBe(ROW_LABEL)
     expect(listedSubagent(holding(fixture.task_id, OLDER_INVOCATION), settled)).toEqual(listedChild(settled))
+  })
+
+  test("a key names its past run, else the newest run of its task", () => {
+    const older: Task = { ...settled, invocation_id: OLDER_INVOCATION, created_at: settled.created_at - 1 }
+    const tasks = [settled, older]
+
+    expect(taskOfKey(tasks, runKey({ taskId: older.task_id, invocationId: older.invocation_id }))).toBe(older)
+    expect(taskOfKey(tasks, fixture.task_id)).toBe(settled)
+    expect(taskOfKey(tasks, OLDER_INVOCATION)).toBe(older)
+    expect(taskOfKey(tasks, "elsewhere")).toBeUndefined()
   })
 })

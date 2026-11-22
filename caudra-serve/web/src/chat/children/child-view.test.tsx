@@ -3,16 +3,17 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { BTW_TASKS_FEATURE, TASK_QUEUE_FEATURE } from "@/acp/controls"
-import { emptySession } from "@/chat/reducer"
-import type { Subagent } from "@/chat/types"
+import { applyPage, applyReadFailed, newConversation, startRead, type ChildConversation, type PageRead } from "@/chat/children/reconcile"
+import { emptySession, reduce } from "@/chat/reducer"
+import type { ChatSession, Subagent } from "@/chat/types"
 import { joinedDrafts } from "@/composer/draft"
-import { REPLACE, REPLACE_CURRENT, SEND_GUIDANCE } from "@/orchestration/model"
+import { LIST_FEATURE, REPLACE, REPLACE_CURRENT, SEND_GUIDANCE, TRANSCRIPT_FEATURE, TRANSCRIPT_TAIL_FEATURE, type Task, type TranscriptPage } from "@/orchestration/model"
 import { createAppStore, NO_CONTROLS, StoreContext, type AppStore } from "@/store"
 
-import { AncestorSteps, ChildComposer, escapeCloses, sheetKeepsEscape, type ChildMode } from "./child-view"
+import { AncestorSteps, ChildComposer, ChildView, escapeCloses, sheetKeepsEscape, type ChildMode } from "./child-view"
 import { ParentContext } from "./source"
 import { UnreadGuidance } from "./unread-guidance"
-import { MOVE_TO_COMPOSER, STOP_CHILD, STOP_FAILED, TASK_CONTROLS, UNREAD_GUIDANCE } from "@/chat/children/words"
+import { MOVE_TO_COMPOSER, STOP_CHILD, STOP_FAILED, TASK_CONTROLS, TRY_AGAIN, UNREAD_GUIDANCE } from "@/chat/children/words"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -299,5 +300,103 @@ describe("the way back up from a nested child", () => {
     expect(buttons.map((button) => button.textContent)).toEqual([CHILD.label])
     act(() => buttons[0].click())
     expect(store.getState().openChildren[PARENT]).toBe(CHILD.id)
+  })
+})
+
+describe("a conversation read from saved pages", () => {
+  const TASK: Task = { kind: "agent", owner: null, task_id: "tsk_find-the-callers", invocation_id: "inv_1", call_id: "call-1", root_call_id: "call-1", label: CHILD.label, state: "succeeded", background: true, mode: "build", generation: 1, created_at: 1, updated_at: 2, result_truncated: false, reports_truncated: false }
+  const SAVED_REPLY = "Every caller is in src/chat."
+
+  function page(start: number): TranscriptPage {
+    return {
+      taskId: TASK.task_id,
+      invocationId: TASK.invocation_id,
+      updates: [{ sessionUpdate: "agent_message_chunk", messageId: "reply", content: { type: "text", text: SAVED_REPLY }, _meta: { caudra: { messageIndex: start } } }],
+      nextCursor: null,
+      prevCursor: start === 0 ? null : start - 50,
+      total: start + 1,
+      snapshotId: "snapshot-1",
+      snapshotChanged: false,
+      stableIds: true,
+      start,
+      end: start + 1,
+      saved: [],
+      settled: [],
+      finished: true,
+      dropped: false,
+    }
+  }
+
+  function saved(start: number): ChildConversation {
+    const read: PageRead = { position: "end", have: [] }
+    return applyPage(startRead(newConversation(TASK.task_id, null, null, true), read), read, page(start))
+  }
+
+  function view(conversation: ChildConversation | undefined, session: Partial<ChatSession> = {}) {
+    const { store } = storeWith(() => Promise.resolve(), () => Promise.resolve({ guidance: "queued" }), [LIST_FEATURE, TRANSCRIPT_FEATURE, TRANSCRIPT_TAIL_FEATURE])
+    const reads: string[][] = []
+    store.setState({
+      sessions: { [PARENT]: { ...emptySession(PARENT, null), readiness: "ready", childConversations: conversation === undefined ? {} : { [TASK.task_id]: conversation }, ...session } },
+      listTasks: async () => ({ tasks: [TASK], workflows: [] }),
+      readEarlier: (...args: string[]) => void reads.push(args),
+    } as never)
+    const container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+    mounted.push(root)
+    act(() =>
+      root.render(
+        <StoreContext value={store}>
+          <ParentContext value={{ sessionId: PARENT, subscribe: store.subscribe, get: () => store.getState().sessions[PARENT] }}>
+            <ChildView sessionId={PARENT} subagentId={TASK.task_id} mode="split" ready />
+          </ParentContext>
+        </StoreContext>,
+      ),
+    )
+    const shown = () => container.querySelector('[data-testid="child-shown"]')?.getAttribute("data-shown") ?? null
+    return { container, reads, shown }
+  }
+
+  test("a task the session holds no row of stands on its listed row, and reads its earlier page at the list's top", async () => {
+    const { container, reads } = view(saved(50))
+    await act(async () => undefined)
+    const asked = reads.length
+
+    act(() => container.querySelector<HTMLButtonElement>('[data-testid="load-earlier"]')!.click())
+
+    expect(container.querySelector("h2")?.textContent).toBe(TASK.label)
+    expect(container.querySelector('[data-testid="message-list"]')?.textContent).toContain(SAVED_REPLY)
+    expect(container.querySelector('[data-testid="child-composer"]')).toBeNull()
+    expect(reads.slice(asked)).toEqual([[PARENT, TASK.task_id]])
+  })
+
+  test.each<[string, () => ChildConversation | undefined, string | null]>([
+    ["a read under way", () => startRead(newConversation(TASK.task_id, null, null, true), { position: "end", have: [] }), "loading"],
+    ["a failed read", () => applyReadFailed(startRead(newConversation(TASK.task_id, null, null, true), { position: "end", have: [] })), "failed"],
+    ["no conversation", () => undefined, "unavailable"],
+  ])("%s says so in place of the rows", async (_name, conversation, expected) => {
+    const { shown } = view(conversation())
+    await act(async () => undefined)
+
+    expect(shown()).toBe(expected)
+  })
+
+  test("a failed read offers to try again", async () => {
+    const { container, reads } = view(applyReadFailed(startRead(newConversation(TASK.task_id, null, null, true), { position: "end", have: [] })))
+
+    act(() => [...container.querySelectorAll("button")].find((button) => button.textContent === TRY_AGAIN)!.click())
+
+    expect(reads).toEqual([[PARENT, TASK.task_id]])
+  })
+
+  test("a child whose conversation this page cannot read shows the calls its parent was told of", async () => {
+    const parent = reduce({ ...emptySession(PARENT, null), readiness: "ready" }, [
+      { type: "update", update: { sessionUpdate: "tool_call", toolCallId: "read-callers", title: "Read callers", status: "completed", _meta: { caudra: { toolName: "file_read" } } } },
+    ])
+    const { container, shown } = view(undefined, { entities: parent.entities, children: { [TASK.task_id]: ["tool:read-callers"] }, childTier: "vendor" })
+    await act(async () => undefined)
+
+    expect(shown()).toBeNull()
+    expect(container.querySelector('[data-testid="message-list"] [data-row-key]')).not.toBeNull()
   })
 })

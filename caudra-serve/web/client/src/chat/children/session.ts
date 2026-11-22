@@ -389,6 +389,25 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
     : { ...session, childConversations: conversations, delegations, subagents, childTier: tier, childPrefill: prefills }
 }
 
+/** What a child's view shows of the conversation `key`: its rows, else the
+ * calls its parent was told of, else why it shows neither. */
+export type ChildShown = "rows" | "calls" | "loading" | "empty" | "failed" | "unavailable" | "needs-update"
+
+/** What the view of the conversation `key` of `session` shows, on a server that reads transcripts from their end where `tail`. */
+export function childShown(session: ChatSession | undefined, key: string, tail: boolean): ChildShown {
+  if (session === undefined) return "unavailable"
+  const conversation = session.childConversations[key]
+  if (conversation?.shown.turns.order.length) return "rows"
+  if (session.children[key]?.length) return "calls"
+  if (conversation === undefined) return "unavailable"
+  if (!conversation.paged) return "empty"
+  if (!tail) return "needs-update"
+  const { history } = conversation
+  if (history.reading !== null) return "loading"
+  if (history.failed) return session.childTier === "vendor" ? "unavailable" : "failed"
+  return history.snapshotId === undefined ? "loading" : "empty"
+}
+
 /** The reads each child of `session` needs now, marked as under way. A
  * session still loading reads nothing: its replay may yet name what it holds. */
 export function childReads(session: ChatSession): { session: ChatSession; reads: { subagentId: string; read: PageRead }[] } {

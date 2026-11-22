@@ -1,7 +1,7 @@
 import { ChevronLeftIcon, ChevronRightIcon, XIcon } from "lucide-react"
 import { Fragment, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ElementType, type ReactNode, type RefObject } from "react"
 
-import { MessageList } from "#web/chat/message-list"
+import { FIND_LANE, MessageList, type EarlierPage } from "#web/chat/message-list"
 import { todosBefore, todosOf } from "@/chat/todos/model"
 import { TodoChip, TodoPanel } from "#web/chat/todos/panel"
 import { todoSource } from "#web/chat/todos/panel-setting"
@@ -14,17 +14,32 @@ import { Sheet, SheetContent, SheetTitle } from "#web/components/ui/sheet"
 import { TASK_CONTROL_FEATURES, TaskControls } from "#web/controls/task-controls"
 import { useSmallScreen } from "#web/hooks/use-mobile"
 import { Guide } from "#web/orchestration/guide"
-import type { GuideTarget } from "@/orchestration/model"
+import { LIST_FEATURE, TRANSCRIPT_TAIL_FEATURE, type GuideTarget, type Task } from "@/orchestration/model"
+import { pastRunOf, taskOfKey } from "@/orchestration/target"
 import { PrefillMeter } from "#web/status/prefill"
 import { sessionFeatures, useApp } from "@/store"
 
 import { BackgroundChild } from "./background-child"
 import { ChildFacts, ChildTime, ChildUsage, OPENS_CHILD, StandingIcons } from "./delegation-card"
 import { earlierThan } from "@/chat/children/reconcile"
-import { childPath } from "@/chat/children/session"
-import { childTranscript, ParentContext, useParent, useStanding, useSubagent } from "./source"
+import { childPath, childShown, listedChild, type ChildShown } from "@/chat/children/session"
+import { childTranscript, ParentContext, projectedTranscript, useParent, useStanding, useSubagent } from "./source"
 import { UnreadGuidance } from "./unread-guidance"
-import { BACK_TO_MAIN, CLOSE_CONVERSATION, conversationLabel, LOAD_EARLIER, LOADING_EARLIER, STOP_CHILD, STOP_FAILED, STOPPING_CHILD, TASK_CONTROLS } from "@/chat/children/words"
+import {
+  BACK_TO_MAIN,
+  CLOSE_CONVERSATION,
+  CONVERSATION_FAILED,
+  CONVERSATION_NEEDS_UPDATE,
+  CONVERSATION_UNAVAILABLE,
+  conversationLabel,
+  LOADING_CONVERSATION,
+  NO_MESSAGES,
+  STOP_CHILD,
+  STOP_FAILED,
+  STOPPING_CHILD,
+  TASK_CONTROLS,
+  TRY_AGAIN,
+} from "@/chat/children/words"
 
 /** How wide the pane must be to show a child's conversation beside its parent's. */
 export const SPLIT_MIN_PX = 1100
@@ -36,6 +51,13 @@ const CHAT_PANE = '[data-testid="chat"]'
 const CLOSES_VIEW = "data-closes-child"
 const SHEET = '[data-mode="sheet"]'
 const CHILD_VIEW = '[data-testid="child-view"]'
+const SHOWN_TEXT: Record<Exclude<ChildShown, "rows" | "calls">, string> = {
+  loading: LOADING_CONVERSATION,
+  empty: NO_MESSAGES,
+  failed: CONVERSATION_FAILED,
+  unavailable: CONVERSATION_UNAVAILABLE,
+  "needs-update": CONVERSATION_NEEDS_UPDATE,
+}
 
 /** A child's own turns end on what they used and the way to copy the reply,
  * as the parent's do. What a turn changed is the parent's to list. */
@@ -231,39 +253,88 @@ function useTodosReadBack(sessionId: string, subagentId: string) {
   }, [before, readEarlier, sessionId, subagentId])
 }
 
+/** The task the session lists for the conversation `key` where it holds no
+ * row of it, as for a task in the background or a past run, read again each
+ * time the session's tasks change. */
+function useListedTask(sessionId: string, key: string, needed: boolean): Task | undefined {
+  const listTasks = useApp((state) => state.listTasks)
+  const revision = useApp((state) => state.orchestrationRevision[sessionId] ?? 0)
+  const lists = useApp((state) => sessionFeatures(state, sessionId).includes(LIST_FEATURE))
+  const [task, setTask] = useState<Task>()
+  useEffect(() => {
+    if (!needed || !lists) return
+    let current = true
+    listTasks(sessionId)
+      .then((list) => current && setTask(taskOfKey(list.tasks, key)))
+      .catch(() => undefined)
+    return () => {
+      current = false
+    }
+  }, [listTasks, sessionId, key, needed, lists, revision])
+  return needed ? task : undefined
+}
+
+/** Why the view shows no rows: it loads, the conversation is empty, or it cannot be read here. */
+function ShownLine({ shown, retry }: { shown: Exclude<ChildShown, "rows" | "calls">; retry: () => void }) {
+  return (
+    <div className="child-shown" role="status" data-testid="child-shown" data-shown={shown}>
+      <p>{SHOWN_TEXT[shown]}</p>
+      {shown === "failed" && (
+        <Button type="button" variant="outline" size="sm" className="pointer-coarse:min-h-11" onClick={retry}>
+          {TRY_AGAIN}
+        </Button>
+      )}
+    </div>
+  )
+}
+
 /** The conversation of the child `subagentId` of `sessionId`, as its own
  * list, with its composer, `seat` where the parent's seat cannot show, and
  * the parent chat's `actions` in its head where it covers the parent's strip.
- * On a phone it is a dialog over the page, which keeps focus inside it. */
+ * `subagentId` is the key the conversation is kept under: a child's id, a
+ * listed task's, or a past run's. A child the session holds no row of stands
+ * on the row its listed task makes, and one whose conversation this page
+ * cannot read shows the calls its parent was told of. On a phone it is a
+ * dialog over the page, which keeps focus inside it. */
 export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }: { sessionId: string; subagentId: string; mode: ChildMode; ready: boolean; seat?: ReactNode; actions?: ReactNode }) {
   const parent = useContext(ParentContext)!
-  const subagent = useSubagent(subagentId)
-  const standing = useStanding(subagentId)
-  const earlier = useParent((session) => {
+  const row = useSubagent(subagentId)
+  const task = useListedTask(sessionId, subagentId, row === undefined)
+  const subagent = useMemo(() => row ?? (task && listedChild(task)), [row, task])
+  const past = row === undefined && task !== undefined && pastRunOf(task, subagentId) !== undefined
+  const standing = useStanding(subagentId, subagent)
+  const tail = useApp((state) => sessionFeatures(state, sessionId).includes(TRANSCRIPT_TAIL_FEATURE))
+  const shown = useParent((session) => childShown(session, subagentId, tail))
+  const earlierAt = useParent((session) => {
     const conversation = session?.childConversations[subagentId]
     return conversation === undefined ? null : earlierThan(conversation)
   })
-  const loadingEarlier = useParent((session) => session?.childConversations[subagentId]?.history.reading?.earlier === true)
+  const readingEarlier = useParent((session) => session?.childConversations[subagentId]?.history.reading?.earlier === true)
+  const failed = useParent((session) => session?.childConversations[subagentId]?.history.failed === true)
   const openChild = useApp((state) => state.openChild)
   const readEarlier = useApp((state) => state.readEarlier)
   const outputPage = useApp((state) => state.outputPage)
   const stopChild = useApp((state) => state.stopChild)
   const editDiff = useApp((state) => state.editDiff)
-  const childSessionId = subagent?.childSessionId ?? `${sessionId}/${subagentId}`
+  const childSessionId = subagent?.childSessionId ?? `${sessionId}/${task?.task_id ?? subagentId}`
+  const calls = shown === "calls"
+  const rowsSessionId = calls ? sessionId : childSessionId
   const showDecisions = useApp(state => state.sessionControls[sessionId]?.showDecisions ?? true)
-  const transcript = useMemo(() => childTranscript(parent, subagentId), [parent, subagentId])
+  const transcript = useMemo(() => (calls ? projectedTranscript : childTranscript)(parent, subagentId), [calls, parent, subagentId])
   const services = useMemo<ChatServices>(
     () => ({
-      sessionId: childSessionId,
+      sessionId: rowsSessionId,
       rootSessionId: sessionId,
       childConversation: true,
       showDecisions,
-      outputPage: (id, handle, offset) => outputPage(childSessionId, id, handle, offset),
+      outputPage: (id, handle, offset) => outputPage(rowsSessionId, id, handle, offset),
       stopChild: ready ? (id, kind) => stopChild(sessionId, id, kind) : undefined,
       editDiff: (request) => editDiff(sessionId, request),
     }),
-    [childSessionId, sessionId, outputPage, stopChild, editDiff, ready, showDecisions]
+    [rowsSessionId, sessionId, outputPage, stopChild, editDiff, ready, showDecisions]
   )
+  const read = useCallback(() => readEarlier(sessionId, subagentId), [readEarlier, sessionId, subagentId])
+  const earlier = useMemo<EarlierPage | null>(() => (earlierAt === null ? null : { reading: readingEarlier, failed, read }), [earlierAt, readingEarlier, failed, read])
   const view = useRef<HTMLDivElement>(null)
   const close = useCallback(() => openChild(sessionId, null), [openChild, sessionId])
   const sheet = mode === "sheet"
@@ -301,24 +372,21 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
         {subagent && <ChildUsage subagent={subagent} />}
         {actions}
       </header>
-      {earlier !== null && (
-        <div className="child-bar">
-          <Button type="button" variant="outline" size="sm" className="self-center" disabled={loadingEarlier} onClick={() => readEarlier(sessionId, subagentId)}>
-            {loadingEarlier ? LOADING_EARLIER : LOAD_EARLIER}
-          </Button>
-        </div>
+      {shown === "rows" || calls ? (
+        <ServicesContext value={services}>
+          <MessageList key={rowsSessionId} transcript={transcript} sessionId={rowsSessionId} rootSessionId={sessionId} scope={childSessionId} running={working} turnFooter={calls ? undefined : childTurnFooter} earlier={calls ? null : earlier} />
+        </ServicesContext>
+      ) : (
+        <ShownLine shown={shown} retry={read} />
       )}
-      <ServicesContext value={services}>
-        <MessageList key={childSessionId} transcript={transcript} sessionId={childSessionId} rootSessionId={sessionId} running={working} turnFooter={childTurnFooter} />
-      </ServicesContext>
       <TodoPanel id={todoPanel} items={todos} task={label} />
       {seat !== undefined && <div className="child-bar">{seat}</div>}
-      <UnreadGuidance sessionId={sessionId} taskId={subagentId} />
+      <UnreadGuidance sessionId={sessionId} taskId={subagent?.id ?? subagentId} />
       {(working || todos.length > 0) && <ChildStrip subagentId={subagentId} todos={<TodoChip panel={todoPanel} source={todoSource(sessionId, subagentId)} items={todos} task={label} />} />}
-      {subagent?.state === "working" && <ChildComposer sessionId={sessionId} subagent={subagent} ready={ready} />}
+      {subagent?.state === "working" && !past && <ChildComposer sessionId={sessionId} subagent={subagent} ready={ready} />}
     </>
   )
-  const marks = { "data-mode": mode, "data-testid": "child-view", "data-child": subagentId }
+  const marks = { "data-mode": mode, "data-testid": "child-view", "data-child": subagentId, [FIND_LANE]: true }
   if (sheet) {
     return (
       <Sheet open onOpenChange={(open) => open || close()}>

@@ -64,6 +64,8 @@ export interface History {
   earlier: boolean
   /** A save or an end calls for the tail again. */
   stale: boolean
+  /** The last read failed: none is made again until a save, the end or the reader asks. */
+  failed: boolean
 }
 
 /** Whether a live item no held page shows is older than the snapshot's end, or newer than all of it. */
@@ -118,6 +120,7 @@ const EMPTY_HISTORY: History = {
   next: null,
   earlier: false,
   stale: false,
+  failed: false,
 }
 
 function liveSession(id: string): ChatSession {
@@ -331,18 +334,18 @@ export function applySave(conversation: ChildConversation, save: TranscriptSaved
   }
   const continued = history.invocationId !== null && save.invocationId !== history.invocationId
   const told = continued ? save.messages : Math.max(history.told, save.messages)
-  return { ...conversation, history: { ...history, invocationId: save.invocationId, told, stale: history.stale || !history.stableIds } }
+  return { ...conversation, history: { ...history, invocationId: save.invocationId, told, stale: history.stale || !history.stableIds, failed: false } }
 }
 
 /** The child ended: the next read of its tail tells whether its saved
  * transcript is whole, and which live items it never saved. A child seen
  * whole live reads it too, once. */
 export function applyEnd(conversation: ChildConversation): ChildConversation {
-  return conversation.history.finished ? conversation : { ...conversation, history: { ...conversation.history, stale: true } }
+  return conversation.history.finished ? conversation : { ...conversation, history: { ...conversation.history, stale: true, failed: false } }
 }
 
 export function applyEarlier(conversation: ChildConversation): ChildConversation {
-  return { ...conversation, history: { ...conversation.history, earlier: true } }
+  return { ...conversation, history: { ...conversation.history, earlier: true, failed: false } }
 }
 
 function pageStart(page: TranscriptPage, read: PageRead): number {
@@ -388,6 +391,7 @@ export function applyPage(conversation: ChildConversation, read: PageRead, page:
       next: onward,
       earlier: read.earlier === undefined && history.earlier,
       stale: false,
+      failed: false,
     },
     saved: savedOf(pages),
   })
@@ -398,9 +402,9 @@ export function pageTranscript(page: TranscriptPage, start: number): Transcript 
   return applyPage(newConversation(page.taskId, null, null, true), { position: start, have: [] }, page).shown
 }
 
-/** A read that failed: the conversation keeps what it holds, and reads again at the next save. */
+/** A read that failed: the conversation keeps what it holds, and reads again at the next save, at its end, or when asked. */
 export function applyReadFailed(conversation: ChildConversation): ChildConversation {
-  return { ...conversation, history: { ...conversation.history, reading: null, next: null, earlier: false, stale: false } }
+  return { ...conversation, history: { ...conversation.history, reading: null, next: null, earlier: false, stale: false, failed: true } }
 }
 
 /** The live ids, and the messages that own live calls, that no held page
@@ -425,7 +429,7 @@ export function nextRead(conversation: ChildConversation): PageRead | null {
 
 function pageNeeded(conversation: ChildConversation): PageRead | null {
   const { history } = conversation
-  if (history.reading !== null || (!conversation.paged && !history.stale)) return null
+  if (history.reading !== null || history.failed || (!conversation.paged && !history.stale)) return null
   const have = history.stableIds ? unplaced(conversation) : []
   if (history.snapshotId === undefined) return { position: "end", have }
   const snapshot = history.snapshotId === null ? {} : { snapshotId: history.snapshotId }

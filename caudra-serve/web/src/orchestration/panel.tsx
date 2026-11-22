@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type ReactNode } from "react"
+import { useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
 import { ChevronRightIcon, RefreshCwIcon } from "lucide-react"
 
 import { UnreadGuidance } from "#web/chat/children/unread-guidance"
@@ -21,12 +21,10 @@ import { usePanel } from "#web/router"
 import { shownOrder } from "@/sessions/organization"
 import { SESSION_ROW, SessionRow } from "#web/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
-import { chatConnectionOf, sessionFeatures, sessionNode, useApp } from "@/store"
+import { chatConnectionOf, sessionFeatures, sessionNode, StoreContext, useApp } from "@/store"
 import { errorMessage } from "@/lib/error-message"
-import { Guide } from "./guide"
 import {
   ACTIVE_STATES,
-  GUIDE_FEATURE,
   IN_BACKGROUND_FACT,
   LIST_FEATURE,
   LOADING_TASKS,
@@ -39,7 +37,6 @@ import {
   agentBudget,
   elapsed,
   flattened,
-  isTerminal,
   lineage,
   selectsTask,
   selectsWorkflow,
@@ -53,9 +50,9 @@ import {
 } from "@/orchestration/model"
 import { AskAboutTask } from "#web/controls/task-controls"
 import { TASK_MENU, useTaskActions } from "./task-actions"
-import { Transcript } from "./transcript"
 import { useRemote } from "./use-remote"
 import { RemoteCommissions } from "#web/watch/remote-commissions"
+import { conversationOf, pastRunOf } from "@/orchestration/target"
 
 const PAGE_ENTRIES = 50
 const TEXT_STYLE = "max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs"
@@ -64,16 +61,17 @@ const ROW_STYLE =
   "flex min-h-11 w-full flex-col gap-1 rounded-lg border p-3 text-left text-sm transition-colors hover:bg-accent/50 focus-visible:outline-2 focus-visible:outline-ring motion-reduce:transition-none"
 export const OPEN_SESSION = "Open a session to inspect its tasks."
 export const REFRESH = "Refresh"
-export const GUIDE_NEEDS_UPDATE = "Update the server to guide subagents."
-export const TRANSCRIPT_NEEDS_UPDATE = "Update the server to read transcripts."
 const PARENT_NOT_LISTED = "parent not listed"
 const PHASE_HISTORY = "Phase history"
 export const WORKFLOW_USAGE = "Usage"
-const WORKFLOW_AGENTS = "Agents"
+export const WORKFLOW_AGENTS = "Agents"
 export const WORKFLOW_LOGS = "Logs"
 const NO_SUBAGENTS: readonly Subagent[] = []
 const LISTED_SESSIONS = 8
 const TASKS_PANEL = "tasks"
+/** The task each session's address last selected, whose conversation opened
+ * once: the panel mounting again, as on a phone coming back to it, opens it no more. */
+const resolvedLinks = new Map<string, string>()
 const TASK_REFUSAL =
   "This server does not support the Tasks panel. Update Caudra on the server to use it."
 
@@ -279,12 +277,29 @@ export function WorkflowDetails({
   )
 }
 
+/** Opens the conversation of `task`, at its exact run, where it has one,
+ * over the chat on a phone. */
+function useOpenTask(sessionId: string): (task: Task) => void {
+  const store = useContext(StoreContext)!
+  const { setPanel } = usePanel()
+  const phone = usePhoneLayout()
+  return useCallback(
+    (task: Task) => {
+      const state = store.getState()
+      const key = conversationOf(task, state.sessions[sessionId], sessionFeatures(state, sessionId).includes(TRANSCRIPT_FEATURE))
+      if (key === null) return
+      state.openChild(sessionId, key, pastRunOf(task, key))
+      if (phone) setPanel("chat")
+    },
+    [store, sessionId, setPanel, phone]
+  )
+}
+
 function TaskDetail({
   sessionId,
   task,
   agent,
   disabled,
-  revision,
   refresh,
   onCancelled
 }: {
@@ -292,17 +307,13 @@ function TaskDetail({
   task: Task
   agent: Subagent | undefined
   disabled: boolean
-  revision: number
   refresh: () => void
   onCancelled: () => void
 }) {
-  const features = useApp((state) => sessionFeatures(state, sessionId))
   const { actions, said, dialog } = useTaskActions(sessionId, task.task_id, !disabled)
   const subagent = task.kind === "agent"
-  const live = useApp((state) => agent !== undefined && state.sessions[sessionId]?.childConversations[agent.id] !== undefined)
-  const openChild = useApp((state) => state.openChild)
-  const { setPanel } = usePanel()
-  const phone = usePhoneLayout()
+  const opens = useApp((state) => conversationOf(task, state.sessions[sessionId], sessionFeatures(state, sessionId).includes(TRANSCRIPT_FEATURE)) !== null)
+  const open = useOpenTask(sessionId)
   return (
     <>
       <section className="flex min-w-0 flex-col gap-3" aria-label="Task details" data-testid="task-detail">
@@ -311,15 +322,8 @@ function TaskDetail({
           <StatePill state={task.state} />
           {subagent && actions.length > 0 && <RowMenu label={TASK_MENU} actions={actions} testId="task-menu" />}
         </div>
-        {live && agent && (
-          <Button
-            variant="outline"
-            className="min-h-11 self-start"
-            onClick={() => {
-              openChild(sessionId, agent.id)
-              if (phone) setPanel("chat")
-            }}
-          >
+        {opens && (
+          <Button variant="outline" className="min-h-11 self-start" onClick={() => open(task)}>
             {OPEN_CONVERSATION}
           </Button>
         )}
@@ -356,25 +360,8 @@ function TaskDetail({
       </section>
       {subagent && (
         <>
-          {features.includes(GUIDE_FEATURE) ? (
-            <Guide key={task.invocation_id} sessionId={sessionId} task={task} disabled={disabled} refresh={refresh} />
-          ) : (
-            <Notice tone="info">{GUIDE_NEEDS_UPDATE}</Notice>
-          )}
           <UnreadGuidance sessionId={sessionId} taskId={task.task_id} />
           <AskAboutTask sessionId={sessionId} taskId={task.task_id} ready={!disabled} />
-          {features.includes(TRANSCRIPT_FEATURE) ? (
-            <Transcript
-              key={task.invocation_id}
-              sessionId={sessionId}
-              taskId={task.task_id}
-              invocationId={task.invocation_id}
-              terminal={isTerminal(task)}
-              revision={JSON.stringify([revision, task])}
-            />
-          ) : (
-            <Notice tone="info">{TRANSCRIPT_NEEDS_UPDATE}</Notice>
-          )}
           {dialog}
         </>
       )}
@@ -411,6 +398,14 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
   const selected = selection === undefined ? undefined : tasks.find((task) => selectsTask(task, selection))
   const workflow = selection === undefined ? undefined : data?.workflows.find((workflow) => selectsWorkflow(workflow, selection))
   const select = (task?: string) => setPanel("tasks", { task })
+  const open = useOpenTask(sessionId)
+  const loaded = readiness !== undefined && readiness !== "loading"
+  useEffect(() => {
+    if (selection === undefined) resolvedLinks.delete(sessionId)
+    if (selection === undefined || data === null || !loaded || resolvedLinks.get(sessionId) === selection) return
+    resolvedLinks.set(sessionId, selection)
+    if (selected) open(selected)
+  }, [sessionId, selection, data, loaded, selected, open])
   const readOnly = readiness !== "ready"
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="orchestration-panel">
@@ -460,7 +455,6 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
                 task={selected}
                 agent={taskAgent(selected, subagents)}
                 disabled={readOnly || !!error}
-                revision={revision}
                 refresh={refresh}
                 onCancelled={() =>
                   setCancelling((previous) => new Set([...previous, selected.invocation_id]))
