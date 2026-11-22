@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { startSession } from "./actions"
-import { CHILD_A_LABEL, CHILD_A_WAIT, CHILD_B_LABEL, CHILD_B_WAIT, CHILDREN_PROMPT, CHILDREN_REPLY, SHELL_REVEAL_BACKGROUND, SHELL_REVEAL_PROMPT, SHELL_REVEAL_RELEASE } from "./model"
+import { CHILD_A_LABEL, CHILD_A_WAIT, CHILD_B_LABEL, CHILD_B_WAIT, CHILDREN_PROMPT, CHILDREN_REPLY, SHELL_REVEAL_BACKGROUND, SHELL_REVEAL_PROMPT, SHELL_REVEAL_RELEASE, SHELL_REVEAL_REPLY } from "./model"
 import { closeConversation, shoot, stopFromCard } from "./timeline"
 import { AUTOMATION_CONTROL, AUTOMATION_FEATURE, AUTOMATION_FIRED } from "../client/src/acp/controls"
 import { STOP_TASK } from "../client/src/chat/children/words"
@@ -185,6 +185,7 @@ test("running shells show as a chip that opens the background one in Tasks besid
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const release = join(runtime.project, SHELL_REVEAL_RELEASE)
   const background = page.getByTestId("background-task").filter({ hasText: SHELL_REVEAL_BACKGROUND })
+  const reply = page.getByText(SHELL_REVEAL_REPLY, { exact: true })
   try {
     await signIn(page, runtime)
     await page.getByTestId("prompt").fill(SHELL_REVEAL_PROMPT)
@@ -205,8 +206,14 @@ test("running shells show as a chip that opens the background one in Tasks besid
       const search = new URL(page.url()).searchParams
       expect([search.get("panel"), search.get("task")]).toEqual([TASKS_PANEL, task])
     }
-  } finally {
     await writeFile(release, "")
+    await expect(reply).toBeVisible()
+    if (phone) await expect(page.getByTestId("activity-summary")).toContainText(runningText(1))
+    else await expect(page.getByTestId("activity-chip-shells")).toHaveText(`${SHELLS_LABEL}1`)
+  } finally {
+    // The foreground loop must see the release before it is removed, or it polls for the rest of the run.
+    await writeFile(release, "")
+    await expect(reply).toBeVisible().catch(() => undefined)
     await stopFromCard(background, STOP_TASK).catch(() => undefined)
     await rm(release, { force: true })
   }
