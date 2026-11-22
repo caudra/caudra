@@ -22,7 +22,7 @@ use caudra_connect::{PacketReceiver, PacketSender, Tunnel};
 use http::HeaderValue;
 use http::header::ALT_SVC;
 use quinn::crypto::rustls::QuicServerConfig;
-use quinn::{Endpoint, EndpointConfig, Incoming, ServerConfig, TokioRuntime};
+use quinn::{Connection, Endpoint, EndpointConfig, Incoming, ServerConfig, TokioRuntime};
 use rustls::ServerConfig as TlsServerConfig;
 use rustls::version::TLS13;
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,7 @@ use crate::{DRAIN_BUDGET, SERVE_LIMITS};
 const ENDPOINT_ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 443);
 /// How long a stop waits for HTTP/3 connections to wind down, past the
 /// drain budget each has.
-const DRAIN_SLACK: Duration = Duration::from_millis(500);
+pub(super) const DRAIN_SLACK: Duration = Duration::from_millis(500);
 const NO_ERROR: u32 = 0;
 /// HTTP/3 at the relay's public UDP port, remembered for a day. A connect
 /// address is always `https://` at its host alone, so browsers reach it
@@ -295,7 +295,9 @@ fn reported(enabled: bool, attached: Http3State) -> Http3State {
 /// HTTP/3 over TLS 1.3 with the device's connect certificate, renewed as
 /// the TCP ingress's is, and no 0-RTT, whose early data a replay could
 /// repeat.
-fn server_config(certificates: Arc<Certificates>) -> Result<ServerConfig, ConnectFailure> {
+pub(super) fn server_config(
+    certificates: Arc<Certificates>,
+) -> Result<ServerConfig, ConnectFailure> {
     let mut tls = TlsServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&TLS13])?
         .with_no_client_auth()
@@ -382,20 +384,8 @@ async fn serve(
     slot: OwnedSemaphorePermit,
 ) {
     let client = incoming.remote_address();
-    let handshake = tokio::select! {
-        handshake = time::timeout(HANDSHAKE_DEADLINE, incoming) => handshake,
-        () = stop.cancelled() => return,
-    };
-    let connection = match handshake {
-        Ok(Ok(connection)) => connection,
-        Ok(Err(error)) => {
-            tracing::debug!(%error, %client, "a connect client failed its QUIC handshake");
-            return;
-        }
-        Err(_) => {
-            tracing::debug!(%client, "a connect client timed out in its QUIC handshake");
-            return;
-        }
+    let Some(connection) = handshake(incoming, client, &stop).await else {
+        return;
     };
     serve_http3(
         connection,
@@ -407,6 +397,30 @@ async fn serve(
     )
     .await;
     drop(slot);
+}
+
+/// The connection `incoming` becomes once its handshake completes within
+/// [`HANDSHAKE_DEADLINE`], unless a stop comes first.
+pub(super) async fn handshake(
+    incoming: Incoming,
+    client: SocketAddr,
+    stop: &CancellationToken,
+) -> Option<Connection> {
+    let handshake = tokio::select! {
+        handshake = time::timeout(HANDSHAKE_DEADLINE, incoming) => handshake,
+        () = stop.cancelled() => return None,
+    };
+    match handshake {
+        Ok(Ok(connection)) => Some(connection),
+        Ok(Err(error)) => {
+            tracing::debug!(%error, %client, "a connect client failed its QUIC handshake");
+            None
+        }
+        Err(_) => {
+            tracing::debug!(%client, "a connect client timed out in its QUIC handshake");
+            None
+        }
+    }
 }
 
 #[cfg(test)]

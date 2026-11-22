@@ -6,6 +6,7 @@
 pub(crate) mod api;
 mod certificate;
 mod command;
+mod direct;
 #[cfg(test)]
 mod http3_tests;
 mod limits;
@@ -60,6 +61,7 @@ use url::{ParseError as UrlError, Url};
 
 use crate::link::LinkHub;
 use certificate::{CertificateManager, Certificates, Next};
+use direct::DirectCandidate;
 use limits::SignInLimits;
 #[cfg(feature = "web-ui")]
 pub(crate) use quic::OffersHttp3;
@@ -388,6 +390,13 @@ pub(crate) struct ConnectStatus {
     /// online, or why not.
     #[serde(default)]
     pub http3: Option<Http3State>,
+    /// Whether `[connect] direct` is on.
+    #[serde(default)]
+    pub direct: bool,
+    /// Where clients reach the server past the relay while the tunnel is
+    /// online over QUIC.
+    #[serde(default)]
+    pub direct_candidates: Vec<DirectCandidate>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -822,6 +831,8 @@ pub(crate) struct Connect {
     writes: Arc<Mutex<()>>,
     retirement_wake: Notify,
     sign_ins: SignInLimits,
+    /// Where clients reach the direct endpoint while it serves.
+    direct: watch::Sender<Vec<DirectCandidate>>,
 }
 
 struct RunningConnect {
@@ -892,6 +903,8 @@ impl Connect {
             transparency: TransparencyStatus::default(),
             tunnel_transport: None,
             http3: None,
+            direct: config.as_ref().is_some_and(|config| config.direct),
+            direct_candidates: Vec::new(),
         };
         if let Some(config) = &config {
             if let Err(error) = certificate::record_keys(&store, now()) {
@@ -982,6 +995,7 @@ impl Connect {
             writes: Arc::default(),
             retirement_wake: Notify::new(),
             sign_ins: SignInLimits::new(Instant::now()),
+            direct: watch::Sender::new(Vec::new()),
         }
     }
 
@@ -1018,7 +1032,9 @@ impl Connect {
         if !status.is_active() {
             status.rotation_pending = None;
         }
-        if status.state != ConnectState::Online {
+        if status.state == ConnectState::Online {
+            status.direct_candidates = self.direct.borrow().clone();
+        } else {
             status.tunnel_transport = None;
             status.http3 = None;
         }

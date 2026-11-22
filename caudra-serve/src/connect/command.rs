@@ -12,6 +12,7 @@ use tokio::runtime::Builder;
 use url::Url;
 
 use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, ConnectChange, Refusal};
+use super::quic::TunnelTransport;
 use super::transparency::{MAX_ENTRIES, TransparencyStatus};
 use super::{
     Connect, ConnectLink, ConnectRefusal, ConnectState, ConnectStatus, ENABLE_ANSWER_WITHIN,
@@ -351,6 +352,25 @@ pub fn connect_forget(
         })
 }
 
+/// What `[connect] direct` does while the tunnel runs over `transport`.
+fn direct_line(status: &ConnectStatus, transport: TunnelTransport) -> String {
+    if !status.direct {
+        return "Direct: off.".to_owned();
+    }
+    if transport == TunnelTransport::WebSocket {
+        return "Direct: waiting for a QUIC tunnel.".to_owned();
+    }
+    if status.direct_candidates.is_empty() {
+        return "Direct: on, with no address found.".to_owned();
+    }
+    let addresses: Vec<String> = status
+        .direct_candidates
+        .iter()
+        .map(|candidate| format!("{} ({})", candidate.address, candidate.via.label()))
+        .collect();
+    format!("Direct: on at {}.", addresses.join(", "))
+}
+
 fn status_lines(status: &ConnectStatus) -> String {
     if let Some(suspension) = &status.suspended {
         return suspension.to_string();
@@ -405,6 +425,7 @@ fn status_lines(status: &ConnectStatus) -> String {
             transport.label(),
             http3.label()
         ));
+        lines.push_str(&format!("\n{}", direct_line(status, transport)));
     }
     if status.host.is_some() {
         match status
@@ -540,6 +561,7 @@ mod tests {
         label_pending_line, phone_ready, refused, rotation_lines, status_lines, transparency_lines,
     };
     use crate::ServeError;
+    use crate::connect::direct::{DirectCandidate, DirectVia};
     use crate::connect::quic::{Http3State, TunnelTransport};
     use crate::connect::store::{PendingRegistration, Store, StoredDevice, private_state};
     use crate::connect::transparency::ForeignCertificate;
@@ -804,6 +826,8 @@ mod tests {
             transparency: TransparencyStatus::default(),
             tunnel_transport: None,
             http3: None,
+            direct: false,
+            direct_candidates: Vec::new(),
         }
     }
 
@@ -817,6 +841,39 @@ mod tests {
         let online = ConnectStatus {
             tunnel_transport: Some(transport),
             http3: Some(http3),
+            ..status(ConnectState::Online, Some(VALID_UNTIL))
+        };
+
+        assert!(status_lines(&online).lines().any(|line| line == said));
+    }
+
+    #[test_case(false, TunnelTransport::Quic, &[], "Direct: off." ; "off")]
+    #[test_case(true, TunnelTransport::WebSocket, &[], "Direct: waiting for a QUIC tunnel." ; "websocket")]
+    #[test_case(true, TunnelTransport::Quic, &[], "Direct: on, with no address found." ; "no_address")]
+    #[test_case(
+        true,
+        TunnelTransport::Quic,
+        &[("[2001:db8::22]:41641", DirectVia::Ipv6), ("203.0.113.7:51234", DirectVia::Public)],
+        "Direct: on at [2001:db8::22]:41641 (IPv6), 203.0.113.7:51234 (public address)."
+        ; "addresses"
+    )]
+    fn an_online_tunnel_says_where_clients_reach_it_directly(
+        direct: bool,
+        transport: TunnelTransport,
+        candidates: &[(&str, DirectVia)],
+        said: &str,
+    ) {
+        let online = ConnectStatus {
+            tunnel_transport: Some(transport),
+            http3: Some(Http3State::On),
+            direct,
+            direct_candidates: candidates
+                .iter()
+                .map(|(address, via)| DirectCandidate {
+                    address: address.parse().unwrap(),
+                    via: *via,
+                })
+                .collect(),
             ..status(ConnectState::Online, Some(VALID_UNTIL))
         };
 

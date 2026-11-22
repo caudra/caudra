@@ -218,8 +218,13 @@ pub(crate) fn is_tailscale(ip: IpAddr) -> bool {
 fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
-        IpAddr::V6(ip) => ip.segments()[0] & UNIQUE_LOCAL_MASK == UNIQUE_LOCAL,
+        IpAddr::V6(ip) => is_unique_local(ip),
     }
+}
+
+/// Whether `ip` is in `fc00::/7`, which only a private network routes.
+pub(crate) fn is_unique_local(ip: Ipv6Addr) -> bool {
+    ip.segments()[0] & UNIQUE_LOCAL_MASK == UNIQUE_LOCAL
 }
 
 #[cfg(test)]

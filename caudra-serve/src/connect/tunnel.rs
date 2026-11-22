@@ -37,7 +37,8 @@ use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use super::certificate::Certificates;
-use super::quic::{QuicIngress, TunnelTransport};
+use super::direct::DirectEndpoint;
+use super::quic::{QuicIngress, TunnelTransport, server_config};
 use super::{
     Backoff, Connect, ConnectFailure, ConnectState, RelayNetwork, Session, TUNNEL_RETRY_FIRST,
     TUNNEL_RETRY_LAST, provider, stopped,
@@ -73,10 +74,28 @@ const QUIC_RETRY_LAST: Duration = Duration::from_secs(10 * 60);
 /// Keeps the tunnel open until `stop`: online while it lasts, dialled again
 /// from half a second up to half a minute apart. The connect address stays
 /// in the link address list across a drop, so nodes keep it as a fallback.
+/// With `[connect] direct`, QUIC tunnels dial from one endpoint that also
+/// takes direct clients, which a stop lets wind down.
 pub(super) async fn run(
-    connect: &Connect,
+    connect: &Arc<Connect>,
     session: &Session,
     stop: &CancellationToken,
+) -> Result<(), ConnectFailure> {
+    let mut direct = None;
+    let carried = carry(connect, session, stop, &mut direct).await;
+    if carried.is_ok()
+        && let Some(direct) = direct
+    {
+        direct.drain().await;
+    }
+    carried
+}
+
+async fn carry(
+    connect: &Arc<Connect>,
+    session: &Session,
+    stop: &CancellationToken,
+    direct: &mut Option<DirectEndpoint>,
 ) -> Result<(), ConnectFailure> {
     let Some(serving) = connect.serving.get() else {
         return Ok(());
@@ -125,14 +144,36 @@ pub(super) async fn run(
                 .unwrap_or(QUIC_RETRY_FIRST),
         )
     });
+    let direct_config = (quic.is_some()
+        && connect.config.as_ref().is_some_and(|config| config.direct))
+    .then(|| server_config(Arc::clone(&connect.certificates)))
+    .and_then(|config| {
+        config
+            .inspect_err(|error| tracing::warn!(%error, "direct QUIC has no TLS config"))
+            .ok()
+    });
     let mut retry = Backoff::new(TUNNEL_RETRY_FIRST, TUNNEL_RETRY_LAST);
     let mut upgraded = None;
     loop {
+        if let Some(config) = &direct_config
+            && direct.is_none()
+        {
+            *direct = DirectEndpoint::open(
+                connect,
+                config.clone(),
+                router.clone(),
+                stop.clone(),
+                Arc::clone(&slots),
+            )
+            .inspect_err(|error| tracing::warn!(%error, "the direct QUIC endpoint did not start"))
+            .ok();
+        }
+        let shared = direct.as_ref().map(DirectEndpoint::endpoint);
         let dialled = match upgraded.take() {
             Some(tunnel) => Ok(tunnel),
             None => tokio::select! {
                 () = stop.cancelled() => return Ok(()),
-                dialled = dialer.dial(quic.as_mut()) => dialled,
+                dialled = dialer.dial(quic.as_mut(), shared) => dialled,
             },
         };
         let failure = match dialled {
@@ -142,12 +183,18 @@ pub(super) async fn run(
                 let transport = TunnelTransport::of(&tunnel);
                 let http3 = ingress.attach(&mut tunnel);
                 tracing::info!(host = %tunnel.ready().host, ?transport, ?http3, "connect tunnel online");
+                if let Some(direct) = direct.as_ref() {
+                    match transport {
+                        TunnelTransport::Quic => direct.publish(tunnel.ready().observed),
+                        TunnelTransport::WebSocket => direct.withdraw(),
+                    }
+                }
                 connect.came_online(session, transport, http3);
                 let mut upgrade = pin!(Fuse::terminated());
                 if transport == TunnelTransport::WebSocket
                     && let Some(quic) = &quic
                 {
-                    upgrade.set(dialer.upgrade(quic.due_at()).fuse());
+                    upgrade.set(dialer.upgrade(quic.due_at(), shared).fuse());
                 }
                 let ended = loop {
                     let accepted = tokio::select! {
@@ -160,7 +207,7 @@ pub(super) async fn run(
                             Some(ended) => break ended,
                             None => {
                                 if let Some(quic) = &quic {
-                                    upgrade.set(dialer.upgrade(quic.due_at()).fuse());
+                                    upgrade.set(dialer.upgrade(quic.due_at(), shared).fuse());
                                 }
                                 continue;
                             }
@@ -224,6 +271,7 @@ pub(super) async fn run(
                 code: RefuseCode::Revoked | RefuseCode::UnknownDevice,
                 ..
             } => {
+                *direct = None;
                 tokio::select! {
                     () = stop.cancelled() => return Ok(()),
                     result = connect.poll_device(session) => result?,
@@ -333,11 +381,15 @@ impl Dialer<'_> {
     /// The QUIC tunnel when `quic` says it is due and it comes up within
     /// [`QUIC_FALLBACK`], else the WebSocket one. A relay that refuses the
     /// device over QUIC would refuse it over a WebSocket too.
-    async fn dial(&self, quic: Option<&mut QuicRetry>) -> Result<Tunnel, ConnectError> {
+    async fn dial(
+        &self,
+        quic: Option<&mut QuicRetry>,
+        shared: Option<&Endpoint>,
+    ) -> Result<Tunnel, ConnectError> {
         if let Some(quic) = quic
             && quic.due()
         {
-            match self.dial_quic().await {
+            match self.dial_quic(shared).await {
                 Ok(tunnel) => return Ok(tunnel),
                 Err(error @ (ConnectError::Suspended { .. } | ConnectError::Refused { .. })) => {
                     return Err(error);
@@ -359,16 +411,21 @@ impl Dialer<'_> {
     }
 
     /// The QUIC tunnel that replaces a WebSocket one, dialled at `at`.
-    async fn upgrade(&self, at: Instant) -> Result<Tunnel, ConnectError> {
+    async fn upgrade(
+        &self,
+        at: Instant,
+        shared: Option<&Endpoint>,
+    ) -> Result<Tunnel, ConnectError> {
         time::sleep_until(at).await;
-        self.dial_quic().await
+        self.dial_quic(shared).await
     }
 
     /// Opens the tunnel over QUIC to the relay's UDP port, the relay URL's,
     /// or where the network sends it in place of its host, trying each
     /// address the host resolves to with an equal share of what is left of
-    /// [`QUIC_FALLBACK`], handshake included.
-    async fn dial_quic(&self) -> Result<Tunnel, ConnectError> {
+    /// [`QUIC_FALLBACK`], handshake included. It dials from `shared` when
+    /// given, else from an endpoint of its own.
+    async fn dial_quic(&self, shared: Option<&Endpoint>) -> Result<Tunnel, ConnectError> {
         let deadline = Instant::now() + QUIC_FALLBACK;
         let name = server_name(self.relay)?;
         let port = self
@@ -396,9 +453,12 @@ impl Dialer<'_> {
         for (tried, &address) in addresses.iter().enumerate() {
             let left = u32::try_from(addresses.len() - tried).unwrap_or(u32::MAX);
             let share = deadline.saturating_duration_since(Instant::now()) / left;
-            let dialled = time::timeout(share, self.dial_quic_at(config.clone(), address, &name))
-                .await
-                .unwrap_or(Err(ConnectError::Timeout));
+            let dialled = time::timeout(
+                share,
+                self.dial_quic_at(config.clone(), address, &name, shared),
+            )
+            .await
+            .unwrap_or(Err(ConnectError::Timeout));
             match dialled {
                 Ok(tunnel) => return Ok(tunnel),
                 Err(error @ (ConnectError::Suspended { .. } | ConnectError::Refused { .. })) => {
@@ -418,19 +478,23 @@ impl Dialer<'_> {
         config: QuinnClientConfig,
         address: SocketAddr,
         name: &str,
+        shared: Option<&Endpoint>,
     ) -> Result<Tunnel, ConnectError> {
         let host = self
             .relay
             .host_str()
             .ok_or(ConnectError::RelayUrl(NO_HOST))?;
-        let local = match address {
-            SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
-            SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        let connecting = match shared {
+            Some(endpoint) => endpoint.connect_with(config, address, name),
+            None => {
+                let local = match address {
+                    SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                    SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+                };
+                Endpoint::client(local)?.connect_with(config, address, name)
+            }
         };
-        let connection = Endpoint::client(local)?
-            .connect_with(config, address, name)
-            .map_err(io::Error::other)?
-            .await?;
+        let connection = connecting.map_err(io::Error::other)?.await?;
         let tunnel = Tunnel::handshake_quic(connection, self.key, host).await?;
         if tunnel.ready().host != self.expected_host {
             return Err(ConnectError::RelayUrl(WRONG_READY_HOST));
