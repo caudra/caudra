@@ -123,7 +123,7 @@ export function Entries<T>({ entries, children }: { entries: readonly T[]; child
 export function Details({ id, title, children }: { id: string; title: string; children: ReactNode }) {
   const [open, setOpen] = useOpen(useFoldKey(`${useContext(BodyFold)}/${id}`), false)
   return (
-    <Fold line={<Text className="min-w-0 flex-1 text-sm text-foreground">{title}</Text>} open={open} toggle={() => setOpen(!open)}>
+    <Fold line={<Text className="min-w-0 flex-1 text-sm text-foreground">{title}</Text>} open={open} toggle={() => setOpen(!open)} marked>
       <View className="ml-5 gap-1">{children}</View>
     </Fold>
   )

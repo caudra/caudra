@@ -1,6 +1,5 @@
 import {
   CheckIcon,
-  ChevronRightIcon,
   CircleDashedIcon,
   CircleHelpIcon,
   CircleIcon,
@@ -66,11 +65,11 @@ function ClockColumn({ clock }: { clock: HeaderClock }) {
   return "since" in clock ? <Clock since={clock.since} className="tool-clock" /> : <span className="tool-clock" data-still>{formatElapsed(clock.ms)}</span>
 }
 
-/** One line naming a call, the same wherever a call is named: chevron,
- * state, icon, verb, target, why it stands there, what it holds, chips, then
- * outside the toggle its details, and its time. Every slot keeps its width as
- * the state changes, so nothing moves sideways. On the timeline it pins while
- * its row, a `STICKY_SCOPE`, is in sight. */
+/** One line naming a call, the same wherever a call is named: state, icon,
+ * verb, target, why it stands there, what it holds, chips, then outside the
+ * toggle its details, and its time. Every slot keeps its width as the state
+ * changes, so nothing moves sideways. On the timeline it pins while its row,
+ * a `STICKY_SCOPE`, is in sight. */
 export function ToolHeader({
   parts,
   icon: Icon,
@@ -101,7 +100,6 @@ export function ToolHeader({
           onToggle()
         }}
       >
-        <ChevronRightIcon className="tool-chevron" aria-hidden />
         <StateSlot execution={parts.execution} label={parts.state} problem={parts.problem !== null} abandoned={parts.abandoned} />
         <Icon className="tool-icon" aria-hidden />
         <span className="tool-verb">{parts.verb}</span>
