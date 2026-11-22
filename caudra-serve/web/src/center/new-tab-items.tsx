@@ -7,6 +7,7 @@ import { HOME, type GroupId } from "@/center/model"
 import { HOME_LABEL, NEW_CHAT, newChatTab } from "#web/center/tab-menu"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
+import { useKept } from "@/lib/use-kept"
 import { newTerminalDirectory, newTerminalNode } from "#web/lib/session-directory"
 import { checkouts } from "@/projects/api"
 import { usePanel } from "#web/router"
@@ -59,7 +60,8 @@ export function useNewTabItems(group: GroupId, opened: () => void = () => undefi
   const openUntitled = useApp((state) => state.openUntitled)
   const addProject = useApp((state) => state.addProject)
   const online = useApp((state) => state.connection === "online")
-  const projects = useApp(useShallow(everyProject))
+  const checkoutPlaces = useApp(useKept((state) => checkouts(everyProject(state)).map(({ label, group }) => ({ label, group }))))
+  const projectPlaces = useApp(useKept((state) => everyProject(state).map(({ id, name, node, instance }) => ({ id, name, node, instance }))))
   const store = useContext(StoreContext)!
   const { sessionId } = usePanel()
   const { node, cwd, project } = useSessionBrowserProject()
@@ -112,7 +114,7 @@ export function useNewTabItems(group: GroupId, opened: () => void = () => undefi
           disabled: !online,
           note: null,
           refuses: true,
-          places: checkouts(projects).map(({ label, group: checkout }) => ({
+          places: checkoutPlaces.map(({ label, group: checkout }) => ({
             key: `${checkout.instance ?? ""}${checkout.sessions}`,
             label,
             node: nodeOf(checkout),
@@ -142,7 +144,7 @@ export function useNewTabItems(group: GroupId, opened: () => void = () => undefi
           disabled: !online,
           note: null,
           refuses: false,
-          places: projects.map((listed) => ({
+          places: projectPlaces.map((listed) => ({
             key: `${nodeOf(listed)}/${listed.instance ?? ""}/${listed.id}`,
             label: listed.name,
             node: nodeOf(listed),

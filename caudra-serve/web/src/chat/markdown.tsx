@@ -51,6 +51,24 @@ const DOCUMENT_REHYPE_PLUGINS = [rehypeTaskStates]
 const Diagram = lazy(() => import("#web/chat/mermaid"))
 const MathText = lazy(() => import("#web/chat/math"))
 const HtmlMarkdown = lazy(() => import("#web/chat/html-markdown"))
+/** How many parsed blocks `parsedBlocks` keeps. */
+const MAX_PARSED_BLOCKS = 500
+
+/** Blocks of settled chat Markdown as they parsed, by `blockKey`, the
+ * latest drawn last, so a row drawn again once a list recycled it, or its
+ * tab showed again, skips the parse. */
+const parsedBlocks = new Map<string, ReactNode>()
+
+/** What a block parses from. The footnote prefix counts only where the
+ * block may hold a footnote, the one place it shows. */
+const blockKey = (text: string, base: number, prefix: string, skipHtml: boolean) =>
+  [base, skipHtml, text.includes("[^") ? prefix : "", text].join("\n")
+
+function rememberBlock(key: string, parsed: ReactNode) {
+  parsedBlocks.delete(key)
+  parsedBlocks.set(key, parsed)
+  if (parsedBlocks.size > MAX_PARSED_BLOCKS) parsedBlocks.delete(parsedBlocks.keys().next().value!)
+}
 
 /** `children`, drawn for `node` by a component of ours, in a box that carries
  * where `node` came from in the source, when it has a place there. */
@@ -99,7 +117,8 @@ function FootnoteLink({ href, id, children }: { href: string; id: string | undef
 
 /** Whether text renders inside a link, where another link cannot go. */
 const InsideLink = createContext(false)
-export const MarkdownPlugins = createContext<NonNullable<Options["rehypePlugins"]>>([])
+const NO_PLUGINS: NonNullable<Options["rehypePlugins"]> = []
+export const MarkdownPlugins = createContext(NO_PLUGINS)
 export const MarkdownLink = createContext<ComponentType<{ href: string; children: ReactNode }> | null>(null)
 
 function Link({ href, children }: { href: string; children: ReactNode }) {
@@ -203,14 +222,20 @@ function InlineCode({ children, className, node }: { children?: ReactNode; class
 type Density = "compact" | "document"
 
 /** One block of agent text, `base` characters into the whole it is part of. */
-const Block = memo(function Block({ text, base = 0, ids, skipHtml }: { text: string; base?: number; ids: Options["remarkRehypeOptions"]; skipHtml?: boolean }) {
+const Block = memo(function Block({ text, base = 0, prefix, skipHtml = false }: { text: string; base?: number; prefix: string; skipHtml?: boolean }) {
   const extraPlugins = useContext(MarkdownPlugins)
-  const plugins = useMemo<NonNullable<Options["rehypePlugins"]>>(() => [rehypeTaskStates, ...extraPlugins, [rehypeSourceSpans, { base }]], [extraPlugins, base])
-  return (
-    <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={plugins} remarkRehypeOptions={ids} components={COMPONENTS} skipHtml={skipHtml}>
-      {text}
-    </ReactMarkdown>
-  )
+  const streaming = useContext(Streaming)
+  const key = streaming || extraPlugins !== NO_PLUGINS ? null : blockKey(text, base, prefix, skipHtml)
+  const parsed = useMemo(() => (key === null ? undefined : parsedBlocks.get(key)) ?? ReactMarkdown({
+    remarkPlugins: REMARK_PLUGINS,
+    rehypePlugins: [rehypeTaskStates, ...extraPlugins, [rehypeSourceSpans, { base }]],
+    remarkRehypeOptions: { clobberPrefix: prefix },
+    components: COMPONENTS,
+    skipHtml,
+    children: text,
+  }), [key, extraPlugins, base, prefix, skipHtml, text])
+  useEffect(() => { if (key !== null) rememberBlock(key, parsed) }, [key, parsed])
+  return parsed
 })
 
 /** A whole Markdown document of the server's own, such as a docs page,
@@ -289,8 +314,7 @@ export function Markdown({
     const math = mathDelimiters(clipped)
     return streaming ? streamingText(math) : math
   }, [clipped, streaming])
-  const prefix = useId()
-  const ids = useMemo(() => ({ clobberPrefix: `${prefix}-` }), [prefix])
+  const prefix = `${useId()}-`
   const document = wholeDocument(clipped)
   const whole = useThrottled(document ? shown : "", WHOLE_PARSE_MS)
   const blocks = useMemo(
@@ -313,11 +337,11 @@ export function Markdown({
     <div className="markdown-frame flex flex-col">
       <Streaming value={streaming}><div ref={host} className={cn("markdown relative min-w-0 break-words", className)} data-density={density} data-streaming={streaming || undefined} {...{ [MARKDOWN_SOURCE]: html ? undefined : true }}>
         {html ? (
-          <Suspense fallback={<Block text={shown} ids={ids} skipHtml />}>
-            <HtmlMarkdown text={onTaskToggle ? clipped : shown} prefix={ids.clobberPrefix} onTaskToggle={onTaskToggle} />
+          <Suspense fallback={<Block text={shown} prefix={prefix} skipHtml />}>
+            <HtmlMarkdown text={onTaskToggle ? clipped : shown} prefix={prefix} onTaskToggle={onTaskToggle} />
           </Suspense>
         ) : (
-          blocks.map((block, index) => <Block key={index} text={block} base={bases[index]} ids={ids} />)
+          blocks.map((block, index) => <Block key={index} text={block} base={bases[index]} prefix={prefix} />)
         )}
       </div></Streaming>
       <More hidden={hidden} uncounted={uncounted} onMore={() => setPages(pages + 1)} />

@@ -123,6 +123,15 @@ test("a listing and a status read again unchanged leave the workbench as it was"
   expect(workbench.current).toBe(settled)
 })
 
+test("a folder that lists changes the listings, but leaves the workbench as it was", async () => {
+  const { client } = fakeClient()
+  const workbench = await render(client, false)
+  const before = workbench.current
+  await act(async () => { await workbench.current?.loadChildren("src") })
+  expect(workbench.current).toBe(before)
+  expect(workbench.current?.listings.get()).toEqual({ src: { entries: [], truncated: false } })
+})
+
 test("outside a repository, settling reads the tree but no status", async () => {
   const { client, requests } = fakeClient()
   const workbench = await render(client, true, false)

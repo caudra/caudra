@@ -2478,12 +2478,12 @@ impl SessionDatabase {
     }
 
     pub fn open_read_only(state_dir: &StateDir) -> Result<Self, SessionError> {
-        Self::open_read_only_inner(state_dir, None)
+        Self::open_read_only_inner(state_dir, None, true)
     }
 
     /// Background inspection must not wait on a migration or SQLite writer.
     pub fn open_read_only_nonblocking(state_dir: &StateDir) -> Result<Self, SessionError> {
-        Self::open_read_only_inner(state_dir, Some(Duration::ZERO))
+        Self::open_read_only_inner(state_dir, Some(Duration::ZERO), true)
     }
 
     /// Like [`Self::open_read_only_nonblocking`], but waits up to `wait` for a
@@ -2492,14 +2492,29 @@ impl SessionDatabase {
         state_dir: &StateDir,
         wait: Duration,
     ) -> Result<Self, SessionError> {
-        Self::open_read_only_inner(state_dir, Some(wait))
+        Self::open_read_only_inner(state_dir, Some(wait), true)
+    }
+
+    /// Like [`Self::open_read_only_briefly`], for a connection kept across
+    /// reads. It refuses a database closed without its WAL, which only an
+    /// immutable snapshot under an exclusive lock reads, so the connection
+    /// never locks writers out and [`Self::data_version`] moves with each
+    /// commit.
+    pub fn open_read_only_shared(
+        state_dir: &StateDir,
+        wait: Duration,
+    ) -> Result<Self, SessionError> {
+        Self::open_read_only_inner(state_dir, Some(wait), false)
     }
 
     /// `writer_wait` is how long to wait for a SQLite writer without waiting
     /// for a migration; `None` waits for both as an ordinary open does.
+    /// Without `snapshot`, a database closed without its WAL, which only an
+    /// immutable snapshot reads, is refused.
     fn open_read_only_inner(
         state_dir: &StateDir,
         writer_wait: Option<Duration>,
+        snapshot: bool,
     ) -> Result<Self, SessionError> {
         let path = absolute(state_dir.path().join(SESSIONS_DB_FILE)).map_err(StorageError::from)?;
         match fs::symlink_metadata(&path) {
@@ -2529,7 +2544,7 @@ impl SessionDatabase {
         };
         let offline = match database_sidecars_exist(&path)? {
             [true, true, _] => false,
-            [false, false, false] => true,
+            [false, false, false] if snapshot => true,
             _ => return Err(unavailable().into()),
         };
         let lock_path = path.with_file_name(SESSIONS_DB_LOCK_FILE);
@@ -10984,6 +10999,31 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
+    #[test_case(true; "opens_while_another_connection_holds_it")]
+    #[test_case(false; "refuses_one_closed_without_its_wal")]
+    fn a_shared_read_only_open_needs_the_database_held_open(held: bool) {
+        let (_temp, state) = state_dir();
+        let writer = SessionDatabase::open(&state).unwrap();
+        let _writer = if held {
+            Some(writer)
+        } else {
+            configure_wal_retention(&writer.connection, false).unwrap();
+            drop(writer);
+            None
+        };
+
+        let result = SessionDatabase::open_read_only_shared(&state, Duration::ZERO);
+
+        match result {
+            Ok(_) => assert!(held),
+            Err(SessionError::Storage(StorageError::Io(error))) => {
+                assert!(!held);
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+
     #[test_case(false; "source_records_have_validated_id_and_timestamp")]
     #[test_case(true; "partial_read_failure_retains_scan_counts")]
     fn history_record_visitor_preserves_source_and_partial_reports(corrupt: bool) {
@@ -14388,6 +14428,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let result = SessionDatabase::open_read_only_inner(
             &state_dir,
             nonblocking.then_some(Duration::ZERO),
+            true,
         );
         assert_eq!(database_file_snapshot(&state_dir), before);
         assert_read_only_unavailable(result);
@@ -14417,6 +14458,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let read_only = SessionDatabase::open_read_only_inner(
             &state_dir,
             nonblocking.then_some(Duration::ZERO),
+            true,
         )
         .unwrap();
         assert_eq!(read_only.latest_id(CWD).unwrap(), Some(session.id));
@@ -14441,6 +14483,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let read_only = SessionDatabase::open_read_only_inner(
             &state_dir,
             nonblocking.then_some(Duration::ZERO),
+            true,
         )
         .unwrap();
         assert_eq!(read_only.latest_id(CWD).unwrap(), Some(session.id));
@@ -14475,6 +14518,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert_read_only_unavailable(SessionDatabase::open_read_only_inner(
             &state_dir,
             nonblocking.then_some(Duration::ZERO),
+            true,
         ));
         assert_eq!(database_file_snapshot(&state_dir), before);
     }
@@ -14490,6 +14534,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let read_only = SessionDatabase::open_read_only_inner(
             &state_dir,
             nonblocking.then_some(Duration::ZERO),
+            true,
         )
         .unwrap();
         let contender = existing_state_lock(&state_dir.path().join(SESSIONS_DB_LOCK_FILE)).unwrap();
@@ -14505,6 +14550,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert_read_only_unavailable(SessionDatabase::open_read_only_inner(
             &state_dir,
             nonblocking.then_some(Duration::ZERO),
+            true,
         ));
         assert!(matches!(SessionDatabase::open_permission_admin(&state_dir),
             Err(SessionError::Storage(StorageError::Io(error)))
@@ -14532,6 +14578,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert_read_only_unavailable(SessionDatabase::open_read_only_inner(
             &state_dir,
             nonblocking.then_some(Duration::ZERO),
+            true,
         ));
         assert_eq!(database_file_snapshot(&state_dir), before);
     }
@@ -14558,6 +14605,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let read_only = SessionDatabase::open_read_only_inner(
             &state_dir,
             nonblocking.then_some(Duration::ZERO),
+            true,
         )
         .unwrap();
         assert_eq!(read_only.latest_id(CWD).unwrap(), Some(session.id));

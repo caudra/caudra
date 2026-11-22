@@ -15,6 +15,7 @@ import { BROWSER_MENU, BrowserMenu, type MenuAction } from "./menu"
 import type { ViewerKind } from "@/browser/schema"
 import { MAX_LISTED, useSendTarget } from "./send-to"
 import { attachmentsWaiting } from "./target"
+import { drawnWith } from "#web/test/drawn"
 
 const ROOT = "/work/app"
 const OPEN = { id: "open", title: "Fix the login form", cwd: ROOT, updated_at: 1 }
@@ -91,7 +92,7 @@ async function mount(open: ProjectSession = OPEN, projects: Project[] = [PROJECT
       </RouterContextProvider>
     )
   )
-  return { store, newSession, target: () => container.querySelector("output")!.textContent }
+  return { store, container, newSession, target: () => container.querySelector("output")!.textContent }
 }
 
 const sendTo = () => document.querySelector<HTMLElement>('[aria-label^="Send to"]')!
@@ -122,6 +123,15 @@ async function choose(name: string) {
   expect(item).toBeDefined()
   await select(item!)
 }
+
+test("a listing that moves no more than a session's time leaves the browser menu as it was", async () => {
+  const { store, container } = await mount()
+  const before = drawnWith(container, Harness)
+
+  await act(async () => store.setState({ projectTree: [{ ...PROJECT, sessions: [OPEN, { ...OTHER, updated_at: OTHER.updated_at + 1 }] }] }))
+
+  expect(drawnWith(container, Harness)).toBe(before)
+})
 
 test("a browser tab follows the open chat until a session is chosen for it", async () => {
   const { store, target } = await mount()

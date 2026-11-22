@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
+import * as reactMarkdown from "react-markdown"
 
 import type { ElicitationSchema, SessionConfigOption } from "@agentclientprotocol/sdk"
 
@@ -252,6 +253,22 @@ describe("a reply's footnotes", () => {
         expect(container.textContent).toContain(`w${frame - lagFrames} `)
       }
     }
+  })
+})
+
+describe("a reply drawn again", () => {
+  test("parses once, however often its row mounts again, and draws as it did", () => {
+    const text = "A **settled** reply.\n\nWith a second paragraph."
+    const first = mount(<Markdown text={text} />)
+    const drawn = first.container.innerHTML
+    const parses = spyOn(reactMarkdown, "default")
+
+    for (const root of mounted.splice(0)) act(() => root.unmount())
+    const again = mount(<Markdown text={text} />)
+
+    expect(parses).not.toHaveBeenCalled()
+    expect(again.container.innerHTML).toBe(drawn)
+    parses.mockRestore()
   })
 })
 

@@ -4,12 +4,13 @@ import { useShallow } from "zustand/react/shallow"
 import { isWorktreeTab, worktreeKey, type WorktreeRef } from "@/center/model"
 import { usePageVisible } from "#web/hooks/use-page-visible"
 import type { Worktree } from "@/projects/api"
+import { useKept } from "@/lib/use-kept"
 import { useApp } from "@/store"
 import { useIntelHost } from "#web/intel/host"
 import { publishWorkbench, retractWorkbench } from "./editors"
 import { dirty } from "@/workbench/model"
 import { useWorkbench } from "./use-workbench"
-import { caudraMountsOf, findWorktree, keyOf, useWorkbenchClient, useWorktree, worktreeRefOf } from "./use-worktree"
+import { caudraMountsOf, findWorktree, keptCheckout, keyOf, useWorkbenchClient, useWorktree, worktreeRefOf } from "./use-worktree"
 
 /** Where the page shows worktree files: the Files or Changes panel, for the
  * session's own worktree, the Files panel's Caudra view, for its Caudra
@@ -39,7 +40,7 @@ export default function WorkbenchHosts({ withCurrent, surfaces }: { withCurrent:
 }
 
 function WorkbenchHost({ worktreeRef, ...props }: HostProps & { worktreeRef: WorktreeRef }) {
-  const worktree = useApp(state => findWorktree(state, worktreeRef))
+  const worktree = useApp(useKept(state => findWorktree(state, worktreeRef), keptCheckout))
   return worktree && <ListedHost {...props} worktree={worktree} />
 }
 

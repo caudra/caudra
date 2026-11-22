@@ -4,7 +4,9 @@ import type { Worktree } from "@/projects/api"
 import type { workbenchClient } from "@/workbench/client"
 import type { Workbench } from "./use-workbench"
 
-/** A worktree's open files and tree, which its host keeps for the tabs and panels that show them. */
+/** A worktree's open files and tree, which its host keeps for the tabs and
+ * panels that show them. The titles and times of the worktree's sessions are
+ * those listed when it last changed otherwise, so read them from the store. */
 export interface HostedWorkbench {
   worktree: Worktree
   client: ReturnType<typeof workbenchClient>

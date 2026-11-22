@@ -3,26 +3,28 @@ import { useShallow } from "zustand/react/shallow"
 
 import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { nodeOf } from "@/lib/node"
+import { useKept } from "@/lib/use-kept"
 import type { Worktree } from "@/projects/api"
 import { usePlaceActivity } from "#web/projects/use-place-activity"
 import { ActivityMark } from "#web/sessions/activity-mark"
 import { ATTENTION_LABELS } from "@/sessions/organization"
 import { Glyph, TONES } from "#web/sessions/session-row"
 import { projectsOf, useApp } from "@/store"
-import { branchSessions, pillsOn, type BranchSession, type BranchSessions } from "./sessions"
+import { pillsOn, repositoryCheckouts, sessionsIn, type BranchSession, type BranchSessions } from "./sessions"
 
 /** How many sessions a commit marks before it counts the rest. */
 export const MAX_MARKS = 3
 const WORKTREE_ACTIVITY = "Sessions in this worktree: "
 const MARK = "flex size-4 shrink-0 items-center justify-center rounded-full hover:bg-accent [&_svg]:size-3"
 
-/** The sessions at work in the checkouts of `worktree`'s repository, kept current as their statuses change. */
+/** The sessions at work in the checkouts of `worktree`'s repository, kept
+ * current as their statuses change, and as the rows of those sessions alone do. */
 export function useBranchSessions(worktree: Worktree): BranchSessions {
   const node = nodeOf(worktree)
-  const projects = useApp(state => projectsOf(state, node))
-  const known = useApp(state => state.known)
+  const trees = useApp(useKept(state => repositoryCheckouts(projectsOf(state, node) ?? [], worktree)))
   const pills = useApp(useShallow(state => pillsOn(state, node)))
-  return useMemo(() => branchSessions(projects ?? [], worktree, known, pills), [projects, worktree, known, pills])
+  const known = useApp(useShallow(state => Object.fromEntries(Object.keys(pills).map(id => [id, state.known[id]!]))))
+  return useMemo(() => sessionsIn(trees, worktree, known, pills), [trees, worktree, known, pills])
 }
 
 /** What the sessions in `worktree` itself do, as one mark. */

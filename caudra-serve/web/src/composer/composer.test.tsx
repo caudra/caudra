@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
-import { act } from "react"
+import { act, Profiler } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import {
@@ -165,4 +165,27 @@ test("a second press on Send for an edit whose prompt moved on leaves the draft 
 
   expect(agent.requests(PROMPT)).toHaveLength(1)
   expect(store.getState().drafts[SESSION]?.text).toBe(STASHED)
+})
+
+test("a listed session that changes leaves the composer as it was while no mention is typed", async () => {
+  const agent = listing([])
+  const [store] = await opened(agent)
+  store.setState({ listed: [{ id: SESSION, cwd: "/repo", title: null, name: "fix the build" }] })
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  roots.push(root)
+  let commits = 0
+  act(() =>
+    root.render(
+      <StoreContext.Provider value={store}>
+        <Profiler id="composer" onRender={() => commits++}>
+          <Composer session={store.getState().sessions[SESSION]} ready />
+        </Profiler>
+      </StoreContext.Provider>
+    )
+  )
+  const before = commits
+
+  act(() => store.setState({ listed: [{ id: SESSION, cwd: "/repo", title: null, name: "fix the build again" }] }))
+
+  expect(commits).toBe(before)
 })

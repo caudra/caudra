@@ -15,8 +15,10 @@ import * as format from "../graph/format"
 import { GRAPH_SOURCE_KEY } from "../graph/graph-source"
 import { SHOWN_ONLY, shownNote } from "../graph/row"
 import { mountSourceControl, unmountAll } from "../testing"
-import { NOT_CLONED } from "./detail"
+import * as detail from "./detail"
+import * as table from "./table"
 import GraphTab, { GRAPH_SPLIT } from "."
+import { Listings } from "../../listings"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
 const KEY = worktreeKey(WORKTREE)
@@ -67,6 +69,9 @@ const clientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "cli
 const mounted: Root[] = []
 /** Far more changed files than the details pane shows at once. */
 const MANY_FILES = 1000
+/** Far more commits than the table shows at once. */
+const MANY_COMMITS = 200
+const SCROLLED_PX = 2000
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -109,7 +114,7 @@ async function mount(commit?: string, graph: GitGraph | ((query: GraphQuery) => 
     commitDetail: mock(async (id: string) => detailOf(id)),
     range: mock(async (_base: string, _head: string) => ({ files: detailOf(C1).files, truncated: false, total: 2 })),
   }
-  const workbench = { status: null, children: { "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
+  const workbench = { status: null, listings: new Listings({ "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0 }], truncated: false } }), loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
   publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench)
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
@@ -179,6 +184,21 @@ test("focusing the commits renders only the selected row again", async () => {
   dated.mockRestore()
 })
 
+test("selecting a commit and reading its files hands the rows the same select and activate", async () => {
+  const drawn = spyOn(table, "CommitTable")
+  await mount()
+  const before = drawn.mock.calls.at(-1)![0]
+
+  await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
+
+  expect(details()!.textContent).toContain("2 files changed")
+  const after = drawn.mock.calls.at(-1)![0]
+  expect(after.selected).not.toBe(before.selected)
+  expect(after.select).toBe(before.select)
+  expect(after.activate).toBe(before.activate)
+  drawn.mockRestore()
+})
+
 test("the details show the message, author, hash, parents and files, and a file opens its commit diff", async () => {
   const { store, client } = await mount()
   await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
@@ -222,6 +242,28 @@ test("a commit with many files draws only the rows in sight of its details", asy
   expect(drawn).toBeLessThan(MANY_FILES / 10)
 })
 
+test("scrolling the commits draws only the table again, not the details beside it", async () => {
+  const ids = Array.from({ length: MANY_COMMITS }, (_, index) => `c${index}`)
+  const long: GitGraph = {
+    ...GRAPH,
+    commits: ids.map((id, index) => ({ ...COMMIT, id, summary: `Change ${index}`, author: "Ada", parents: index + 1 < ids.length ? [ids[index + 1]!] : [] })),
+    head: ids[0]!,
+    layout: { rows: ids.map((id, index) => ({ id, kind: "node", column: 0, color: "current", input: [{ id, color: "current" }], output: index + 1 < ids.length ? [{ id: ids[index + 1]!, color: "current" }] : [] })), max_lanes: 1 },
+  }
+  await mount(undefined, long)
+  const pane = spyOn(detail, "DetailPane")
+  const rows = grid().querySelector<HTMLElement>('[role="rowgroup"]')!
+
+  await act(async () => {
+    rows.scrollTop = SCROLLED_PX
+    rows.dispatchEvent(new Event("scroll"))
+  })
+
+  expect(grid().querySelector(`[aria-label="Change ${MANY_COMMITS / 2}"]`)).not.toBeNull()
+  expect(pane).not.toHaveBeenCalled()
+  pane.mockRestore()
+})
+
 test("a shallow history ends in a notice, and its edge commit's parent reads as not cloned", async () => {
   const [head, edge] = GRAPH.layout.rows
   const shallow: GitGraph = {
@@ -234,7 +276,7 @@ test("a shallow history ends in a notice, and its edge commit's parent reads as 
 
   expect(grid().querySelector('[role="note"]')!.textContent).toContain("History is shallow: older commits were not cloned")
   await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
-  expect(details()!.textContent).toContain(NOT_CLONED)
+  expect(details()!.textContent).toContain(detail.NOT_CLONED)
   expect(details()!.querySelector('[aria-label^="Select parent"]')).toBeNull()
 })
 

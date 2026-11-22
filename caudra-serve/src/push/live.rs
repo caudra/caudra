@@ -27,22 +27,18 @@ use super::follows::{
 };
 use super::triggers::{
     APP_URL_PREFIX, Channel, Pending, PendingDelivery, PendingKey, SESSION_SEGMENT, Subject,
-    deliver, push_names, session_title, shortened,
+    deliver, push_names, shortened,
 };
 use super::{LIVE_VERSION, Message, Registration, Topic, WebPush};
 use crate::devices::{DeviceId, Devices};
 use crate::events::{SessionStatus, StatusFeed};
 use crate::link::LinkHub;
-use crate::node::SELF_NODE;
+use crate::node::{SELF_NODE, SessionNames};
 
 pub(super) const LIVE_KIND: &str = "live";
 /// Short against the card's lease: a snapshot the device missed for two
 /// minutes is better replaced than shown late.
 pub(super) const LIVE_TTL: Duration = Duration::from_secs(120);
-/// How long a session's title is reused before it is read again for a rename.
-/// A session without one yet is read at every push, so a title generated
-/// during the first turn reaches the next card or alert.
-const TITLE_FRESH: Duration = Duration::from_secs(30);
 const MAX_LIVE_TITLE_CHARS: usize = 120;
 /// What a live payload is held to, well inside the push limit, by leaving
 /// out the items farthest from the focus.
@@ -51,7 +47,7 @@ const TOPIC_SEPARATOR: char = '\0';
 
 /// The follows, and where the server sees their sessions.
 pub(crate) struct Live {
-    titles: Mutex<TitleCache>,
+    names: Arc<Mutex<SessionNames>>,
     tracker: Mutex<Tracker>,
     changed: Notify,
     feed: StatusFeed,
@@ -71,7 +67,7 @@ impl Live {
         clock: fn() -> Timestamp,
     ) -> Self {
         Self {
-            titles: Mutex::default(),
+            names: Arc::default(),
             tracker: Mutex::default(),
             changed: Notify::new(),
             feed,
@@ -219,8 +215,6 @@ pub(crate) struct LiveNotifier {
     devices: Arc<Devices>,
 }
 
-type TitleCache = HashMap<(String, SessionId), (String, Instant)>;
-
 impl LiveNotifier {
     pub(crate) fn new(live: Arc<Live>, push: Arc<WebPush>, devices: Arc<Devices>) -> Self {
         Self {
@@ -305,29 +299,34 @@ impl LiveNotifier {
 }
 
 impl Live {
-    /// The name for a card or alert. A title is read again once it is
-    /// [`TITLE_FRESH`] old; anything less, such as the first prompt before the
-    /// title is generated or a read that failed, is read again every time.
+    /// The name for a card or alert, as the node that holds the session
+    /// calls it now. A linked node's is what it last announced; the server's
+    /// own is read from its store, again only as the store changed.
     pub(crate) async fn title(&self, node: &str, session: SessionId) -> SessionName {
-        let key = (node.to_owned(), session);
-        if let Some((title, _)) = self
-            .titles()
-            .get(&key)
-            .filter(|(_, read)| read.elapsed() < TITLE_FRESH)
-        {
-            return SessionName::Title(title.clone());
+        if node != SELF_NODE {
+            return self
+                .links
+                .as_deref()
+                .map_or(SessionName::Untitled, |links| {
+                    links.session_title(node, session)
+                });
         }
-        let read = session_title(&self.state_dir, self.links.as_deref(), node, session).await;
-        let mut titles = self.titles();
-        titles.retain(|_, (_, at)| at.elapsed() < TITLE_FRESH);
-        if let SessionName::Title(title) = &read {
-            titles.insert(key, (title.clone(), Instant::now()));
+        let (names, state_dir) = (Arc::clone(&self.names), self.state_dir.clone());
+        let read = task::spawn_blocking(move || {
+            names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .of(&state_dir, &[session])
+                .remove(&session)
+        })
+        .await;
+        match read {
+            Ok(name) => name.unwrap_or_default(),
+            Err(error) => {
+                tracing::debug!(%error, %session, "reading a session's title did not finish");
+                SessionName::Untitled
+            }
         }
-        read
-    }
-
-    fn titles(&self) -> MutexGuard<'_, TitleCache> {
-        self.titles.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -426,7 +425,9 @@ fn drop_peripheral(todos: &mut TodoSummary) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::iter;
+    use std::path::PathBuf;
     use std::time::Instant;
 
     use base64::Engine;
@@ -435,7 +436,7 @@ mod tests {
     use caudra_link::todos::{MAX_LIVE_TODOS, MAX_TODO_CHARS, TodoState, TodoSummary};
     use caudra_storage::StateDir;
     use caudra_storage::id::{ItemId, SessionId};
-    use caudra_storage::sessions::{Session, SessionDatabase, SessionName};
+    use caudra_storage::sessions::{SESSIONS_DB_FILE, Session, SessionDatabase, SessionName};
     use caudra_terminal_host::status::{BlockKind, PaneState};
     use jiff::Timestamp;
     use serde_json::{Value, json};
@@ -454,6 +455,7 @@ mod tests {
 
     const NODE: &str = "self";
     const TITLE: &str = "Fix the flaky test";
+    const RENAMED: &str = "Ship the retry fix";
     const DEVICE: &str = "AQEBAQEBAQEBAQEBAQEBAQ";
     const GENERATION: u64 = 1_795_000_000_000;
     const REV: u64 = 1_795_000_000_123;
@@ -465,6 +467,7 @@ mod tests {
     const SHELLS: usize = 1;
     const TERMINAL_NODE: &str = "terminal-node";
     const TERMINAL_INSTANCE: &str = "terminal";
+    const WAL_SIDECARS: [&str; 2] = ["-wal", "-shm"];
     const TERMINAL_PID: u32 = 42;
     const PROMPT: &str = "Why does the test fail?";
     const MODEL: &str = "anthropic/claude-test";
@@ -532,6 +535,26 @@ mod tests {
             .unwrap();
     }
 
+    fn sidecars(state: &StateDir) -> [PathBuf; WAL_SIDECARS.len()] {
+        WAL_SIDECARS.map(|suffix| state.path().join(format!("{SESSIONS_DB_FILE}{suffix}")))
+    }
+
+    fn sidecars_exist(state: &StateDir) -> bool {
+        sidecars(state).iter().any(|sidecar| sidecar.exists())
+    }
+
+    /// Saves as a writer that then closes the store the way a store left by no
+    /// one is found: checkpointed, without its WAL sidecars.
+    fn saved_and_closed(state: &StateDir, session: &Session<Message, Value, Value>) {
+        let mut store = SessionDatabase::open_state(state).unwrap();
+        store.save(session, None).unwrap();
+        store.checkpoint(true).unwrap();
+        drop(store);
+        for sidecar in sidecars(state) {
+            fs::remove_file(sidecar).unwrap();
+        }
+    }
+
     fn prompt(text: &str) -> Message {
         serde_json::from_value(json!({
             "id": ItemId::generate().to_string(),
@@ -569,6 +592,43 @@ mod tests {
 
         assert_eq!(first, before);
         assert_eq!(next, SessionName::Title(TITLE.into()));
+    }
+
+    /// The server's store is read again as it changes, whether another
+    /// connection holds it open between pushes or none does.
+    #[test_case(true ; "while_the_store_is_held_open")]
+    #[test_case(false ; "while_nothing_holds_the_store_open")]
+    #[tokio::test]
+    async fn a_rename_names_the_next_push(held_open: bool) {
+        let temp = tempdir().unwrap();
+        let state = StateDir::from_path(temp.path().to_owned());
+        let mut session =
+            Session::<Message, Value, Value>::new(MODEL, &temp.path().to_string_lossy());
+        session.set_title(TITLE.to_owned());
+        let mut store = held_open.then(|| SessionDatabase::open_state(&state).unwrap());
+        let mut save = |session: &Session<Message, Value, Value>| match &mut store {
+            Some(store) => {
+                store.save(session, None).unwrap();
+            }
+            None => saved_and_closed(&state, session),
+        };
+        save(&session);
+        let live = Live::new(
+            StatusFeed::default(),
+            None,
+            state.clone(),
+            Timing::STANDARD,
+            Timestamp::now,
+        );
+        assert_eq!(sidecars_exist(&state), held_open);
+        let first = live.title(SELF_NODE, session.id).await;
+
+        session.set_title(RENAMED.to_owned());
+        save(&session);
+        let next = live.title(SELF_NODE, session.id).await;
+
+        assert_eq!(first, SessionName::Title(TITLE.into()));
+        assert_eq!(next, SessionName::Title(RENAMED.into()));
     }
 
     fn list(states: &[TodoState], text: &str) -> TodoSummary {

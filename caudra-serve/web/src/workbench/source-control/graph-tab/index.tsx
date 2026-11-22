@@ -12,6 +12,7 @@ import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
 import { useSmallScreen } from "#web/hooks/use-mobile"
+import { useStableHandlers } from "#web/hooks/use-stable-handlers"
 import { useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
@@ -27,19 +28,17 @@ import { remoteActions, useGitRunner, useRefs } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetOf, commitActions, fileCommands } from "../graph/actions"
 import { refStates } from "../graph/format"
-import { ROW_HEIGHT } from "../graph/lanes"
 import { ShallowNotice } from "../graph/row"
 import { useGraphRequests } from "../graph/requests"
 import { useBranchSessions } from "../graph/session-marks"
 import { commitSessions } from "../graph/sessions"
 import { ALL_SOURCE, useGraphSource } from "../graph/graph-source"
 import { SourceMenu, sourceLabel } from "../graph/source-menu"
-import { itemGraph, OVERSCAN, useGraph, useSeek, type GraphItem } from "../graph/use-graph"
+import { itemGraph, itemKey, useGraph, useSeek, type GraphItem } from "../graph/use-graph"
 import { readColumns, writeColumns, type ColumnSettings } from "./columns"
 import { DetailPane, useChangesetFiles } from "./detail"
 import { matchPosition, searchMatches, stepMatch, type Search } from "./search"
-import { CommitTable } from "./table"
-import { useVirtualRows } from "../../virtual-rows"
+import { CommitTable, type RowScroller } from "./table"
 
 /** The storage id of the split between the commits and the details, which every graph tab shares. */
 export const GRAPH_SPLIT = "caudra-graph-tab-split"
@@ -50,8 +49,6 @@ type GraphTabProps = { id: TabId; tab: WorktreeTab }
 export default function GraphTab({ id, tab }: GraphTabProps) {
   return <HostedTab id={id} tab={tab}>{hosted => <GraphView id={id} hosted={hosted} />}</HostedTab>
 }
-
-const itemKey = ({ commit, row }: GraphItem) => commit?.id ?? row.kind
 
 function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const { client, workbench, worktree } = hosted
@@ -92,7 +89,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const [revealed, setRevealed] = useState(0)
   if (reveal && reveal.nonce !== revealed) { setRevealed(reveal.nonce); setPending(reveal.commit) }
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
-  const scroll = useRef<HTMLDivElement>(null)
+  const scroller = useRef<RowScroller>(null)
   const searchBox = useRef<HTMLInputElement>(null)
   const details = usePanelRef()
   const orientation = smallScreen ? "vertical" : "horizontal"
@@ -102,14 +99,9 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const busy = !!git.running
   const fetched = useFetched(refs?.fetched_at ?? null)
 
-  const { virtualizer, shown, height } = useVirtualRows(scroll, keys, ROW_HEIGHT, OVERSCAN)
-  const last = shown.at(-1)?.index ?? -1
-  const { more } = graph
-  useEffect(() => { if (last >= 0 && last >= graph.items.length - shown.length * 2) more() }, [last, graph.items.length, shown.length, more])
-
   const select = (index: number | null, align: "auto" | "center" = "auto") => {
     setSelectedKey(index === null ? null : keys[index]!)
-    if (index !== null) virtualizer.scrollToIndex(index, { align })
+    if (index !== null) scroller.current?.scrollToIndex(index, { align })
   }
   const exhausted = useSeek(pending !== null ? `reveal:${pending}` : search.query && matches.length === 0 ? `search:${search.caseSensitive}:${search.query}` : null, graph)
   useEffect(() => {
@@ -138,6 +130,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
     if (commands && first) commands.openChanges(first, intent)
     else if (details.current?.isCollapsed()) details.current.expand()
   }
+  const rows = useStableHandlers({ select: (index: number | null) => select(index), activate })
   const markerLabel = (marker: GraphItem) => marker.row.kind === "incoming" ? `Incoming Changes${graph.upstream ? ` (${graph.upstream.name})` : ""}` : "Outgoing Changes"
   const position = matchPosition(matches, selected)
   const noMatch = !!search.query && matches.length === 0 && !graph.loading
@@ -181,9 +174,9 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
     <GitOutputPanel git={git} />
     <ResizablePanelGroup orientation={orientation} className="min-h-0 flex-1" defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
       <ResizablePanel id="commits" minSize="160px" className="flex min-h-0 min-w-0 flex-col">
-        <CommitTable label="Commits" items={graph.items} graphs={graphs} graphWidth={graphWidth} columns={columns} setColumns={setColumns}
-          selected={selected} select={index => select(index)} activate={activate} search={search} matches={matchSet}
-          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: intent => view(commit.id, intent) }, { remotes: refs?.remote_names ?? [], states })} states={states} scroll={scroll} shown={shown} height={height}
+        <CommitTable label="Commits" items={graph.items} keys={keys} graphs={graphs} graphWidth={graphWidth} columns={columns} setColumns={setColumns}
+          selected={selected} select={rows.select} activate={rows.activate} search={search} matches={matchSet}
+          markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { view: intent => view(commit.id, intent) }, { remotes: refs?.remote_names ?? [], states })} states={states} more={graph.more} ref={scroller}
           rowId={index => `${rowPrefix}-${index}`} status={status}
           footer={graph.shallow && graph.next === null && <ShallowNotice actions={actions} busy={busy} />} />
       </ResizablePanel>

@@ -11,6 +11,7 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import type { HostedWorkbench } from "../editors"
 import type { GitStatus, Tree } from "@/workbench/schema"
 import { SourceControl } from "."
+import { Listings } from "../listings"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -30,7 +31,7 @@ export function unmountAll() {
 /** Renders the Source Control panel over `client`, a fake that answers what
  * the test needs, with the worktree's folders listed as `children` says. */
 export async function mountSourceControl(client: object, status: GitStatus, children: Record<string, Tree> = { "": { entries: [], truncated: false } }, worktree: object = {}, prepare?: (store: AppStore) => void) {
-  const workbench = { status, children, loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined, refresh: async () => undefined }
+  const workbench = { status, listings: new Listings(children), loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined, refresh: async () => undefined }
   const hosted = { worktree: { id: "w1", root: "/repo", ...worktree }, client: { worktreeId: "w1", ...client }, workbench } as unknown as HostedWorkbench
   return mountInApp(<SourceControl hosted={hosted} shown />, prepare)
 }

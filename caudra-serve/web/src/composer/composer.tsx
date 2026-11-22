@@ -11,6 +11,7 @@ import {
   type KeyboardEvent
 } from "react"
 import { toast } from "sonner"
+import { useShallow } from "zustand/react/shallow"
 
 import type { SessionFields } from "@/chat/types"
 import { PDF_FEATURE, NEWER_SERVER } from "@/acp/composer"
@@ -76,6 +77,7 @@ import { Button } from "#web/components/ui/button"
 import { Textarea } from "#web/components/ui/textarea"
 import { lockedText, unsentText } from "@/headless/composer"
 import { useSuggestions } from "@/headless/use-suggestions"
+import { triggerAt } from "@/composer/suggestions"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { controlsOf, recall, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { ListedSession } from "@/sessions/api"
@@ -115,7 +117,6 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
   const setBtwOpen = useApp((state) => state.setBtwOpen)
   const askBtw = useApp((state) => state.askBtw)
   const commands = useMemo(() => composerCommands(sideFeatures, listedCommands), [sideFeatures, listedCommands])
-  const listed = useApp((state) => state.listed ?? NO_SESSIONS)
   const history = useApp((state) => state.promptHistory[session.id] ?? NO_HISTORY)
   const storageError = useApp((state) => state.draftStorageError)
   const pdf = useApp((state) => sessionFeatures(state, session.id).includes(PDF_FEATURE))
@@ -151,16 +152,20 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
   const running = session.turn !== null
   const pending = pendingMode(session.configOptions, session.inForce)
   const locked = lockedText(session.readiness)
-  const { trigger, suggestions: listSuggestions, paths, filesError } = useSuggestions(session, draft.text, dismissed || locked ? null : cursor, commands, listed)
+  const suggesting = dismissed || locked ? null : cursor
+  const mentioning = suggesting !== null && triggerAt(draft.text, suggesting)?.kind === "mention"
+  const listed = useApp((state) => (mentioning ? (state.listed ?? NO_SESSIONS) : NO_SESSIONS))
+  const listedIds = useApp(useShallow((state) => (state.listed ?? NO_SESSIONS).map((listedSession) => listedSession.id)))
+  const { trigger, suggestions: listSuggestions, paths, filesError } = useSuggestions(session, draft.text, suggesting, commands, listed)
   const fileQuery = trigger?.kind === "mention" ? trigger.query : null
   const resources = useMcpResources(session.id, fileQuery !== null || mcpOpen)
   const known = useMemo(
     () => ({
       commands: new Set(commands.map((command) => command.name)),
-      sessions: new Set(listed.map((listedSession) => listedSession.id)),
+      sessions: new Set(listedIds),
       files: knownFiles
     }),
-    [commands, listed, knownFiles]
+    [commands, listedIds, knownFiles]
   )
   const tokens = useMemo(() => withChips(draft, tokenRanges(draft.text, known)), [draft, known])
   const current = () => store.getState().drafts[session.id] ?? EMPTY_DRAFT

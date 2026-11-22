@@ -12,6 +12,7 @@ import type { Worktree } from "@/projects/api"
 import type { workbenchClient } from "@/workbench/client"
 import type { GitRefs } from "@/workbench/schema"
 import type { GitRunner } from "#web/workbench/source-control/use-git"
+import { keyOf } from "#web/workbench/use-worktree"
 import { IntegrationFailure } from "../parts"
 import { IntegrationError, type Capabilities, type ChangeRequest, type Repo } from "@/integrations/schema"
 import { useIntegrationRead } from "../use-read"
@@ -59,7 +60,8 @@ export function CreateRequestForm({ host, repo, branch, context, defaultBranch, 
   const edited = useRef({ title: false, body: false })
   const pending = useRef(false)
   const projects = useApp(useShallow(everyProject))
-  const tree = context.worktree ?? projects.flatMap(project => project.worktrees ?? []).find(tree => tree.id === context.client.worktreeId) ?? null
+  const named = (tree: Worktree) => context.worktree ? keyOf(tree) === keyOf(context.worktree) : tree.id === context.client.worktreeId
+  const tree = projects.flatMap(project => project.worktrees ?? []).find(named) ?? context.worktree ?? null
   const session = useApp(useShallow(state => composeSession(tree, state.activeSessionId, state.sessions, state.known)))
   const supported = useApp(state => session !== null && (state.sessions[session.id] ? sessionFeatures(state, session.id) : featuresOf(state, nodeOf(session), session.instance)).includes(CHANGE_REQUEST_COMPOSE_FEATURE))
   const compose = useApp(state => state.composeChangeRequest)

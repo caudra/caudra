@@ -327,10 +327,11 @@ impl LinkedProcess {
             policy: Some(policy.clone()),
             diffs: Arc::default(),
         }));
-        let sessions = Arc::new(HostedSessions {
-            host: Arc::clone(&acp),
-            feed: status,
-        });
+        let sessions = Arc::new(HostedSessions::new(
+            Arc::clone(&acp),
+            status,
+            state_dir.clone(),
+        ));
         let holder = Holder {
             instance: random_id()?,
             kind: kind.clone(),

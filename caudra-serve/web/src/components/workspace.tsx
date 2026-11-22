@@ -163,8 +163,7 @@ function DesktopWorkspace({ workbenchLoaded }: { workbenchLoaded: boolean }) {
 }
 
 function useSwipeBack(enabled: boolean, back: () => void) {
-  const latest = useRef(back)
-  latest.current = back
+  const goBack = useEffectEvent(back)
   useEffect(() => {
     if (!enabled) return
     let start: Point | null = null
@@ -174,7 +173,7 @@ function useSwipeBack(enabled: boolean, back: () => void) {
     }
     const up = (event: TouchEvent) => {
       const touch = event.changedTouches[0]
-      if (start && isEdgeSwipe(start, { x: touch.clientX, y: touch.clientY })) latest.current()
+      if (start && isEdgeSwipe(start, { x: touch.clientX, y: touch.clientY })) goBack()
       start = null
     }
     document.addEventListener("touchstart", down, { passive: true })

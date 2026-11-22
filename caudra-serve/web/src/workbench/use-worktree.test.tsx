@@ -112,3 +112,34 @@ test.each<[string, LinkedNode["kind"], boolean, Shown]>([
   const found: Shown = shown.current && { id: shown.current.id, node: shown.current.node, instance: shown.current.instance }
   expect(found).toEqual(expected)
 })
+
+test("a listing that moves no more than its sessions' titles and times keeps the session's worktree as it was", async () => {
+  const store = storeWith("local")
+  const listing = (title: string, updatedAt: number, branch = "login"): Project => ({
+    ...APP,
+    worktrees: [APP.worktrees![0]!, { ...APP.worktrees![1]!, branch, sessions: [{ id: SESSION, title, cwd: LINKED, updated_at: updatedAt }] }],
+  })
+  store.getState().hearProjects(SELF_NODE, [listing("Fix the login", 1)])
+  store.setState({ sessions: { [SESSION]: emptySession(SESSION, LINKED) } })
+  const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}`] }))
+  await router.load()
+  const shown: { current: Worktree | null } = { current: null }
+  function Probe() {
+    shown.current = useWorktree()
+    return null
+  }
+  const root = createRoot(document.createElement("div"))
+  mounted.push(root)
+  await act(async () => root.render(
+    <RouterContextProvider router={router}>
+      <StoreContext.Provider value={store}><Probe /></StoreContext.Provider>
+    </RouterContextProvider>
+  ))
+  const before = shown.current
+
+  await act(async () => store.getState().hearProjects(SELF_NODE, [listing("Fixed the login", 2)]))
+  expect(shown.current).toBe(before)
+
+  await act(async () => store.getState().hearProjects(SELF_NODE, [listing("Fixed the login", 2, "signin")]))
+  expect(shown.current?.branch).toBe("signin")
+})

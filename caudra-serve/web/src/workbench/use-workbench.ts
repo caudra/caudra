@@ -4,10 +4,11 @@ import { WorkbenchError, type workbenchClient } from "@/workbench/client"
 import { readDrafts, writeDrafts } from "./drafts"
 import { errorMessage } from "@/lib/error-message"
 import { within } from "@/lib/paths"
+import { Listings } from "./listings"
 import { shared } from "@/lib/share"
 import type { Socket } from "@/transport/socket"
 import { dirty, receiveSnapshot, savedDocument, saveFailure, snapshot, type Document } from "@/workbench/model"
-import type { GitStatus, Tree, WorkbenchEvent } from "@/workbench/schema"
+import type { GitStatus, WorkbenchEvent } from "@/workbench/schema"
 
 const RECONNECT_DELAY = 1500
 const MAX_RECONNECT_DELAY = 15_000
@@ -31,7 +32,7 @@ const FIRST_BATCH: Batch = { sequence: 0, moved: 0, paths: new Set(), git: true,
  * and only those are read again. Outside a `repository` there is no status
  * to read. */
 export function useWorkbench(key: string, client: ReturnType<typeof workbenchClient>, active: boolean, repository = true) {
-  const [children, setChildren] = useState<Record<string, Tree>>({})
+  const [listings] = useState(() => new Listings())
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [includeIgnored, setIncludeIgnored] = useState(false)
   const [status, setStatus] = useState<GitStatus | null>(null)
@@ -44,7 +45,6 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
   const [batch, setBatch] = useState(FIRST_BATCH)
   const docs = useRef(documents)
   const revision = useRef(0)
-  const tree = useRef(children)
   const generation = useRef(0)
   const ready = useRef(false)
   const reads = useRef(new Map<string, number>())
@@ -54,7 +54,6 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
    * without waiting for the watch, which a large tree keeps from starting. */
   const watched = useRef(active)
   watched.current = active
-  tree.current = children
   const update = useCallback((path: string, change: (document: Document) => Document) => {
     if (!Object.hasOwn(docs.current, path)) return
     const previous = docs.current[path]
@@ -128,9 +127,9 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
         const next = await client.tree(parent, includeIgnored)
         if (current !== generation.current) return
         const loaded = parent
-        setChildren(children => {
-          const kept = shared(children[loaded], next)
-          return kept === children[loaded] ? children : { ...children, [loaded]: kept }
+        listings.set(folders => {
+          const kept = shared(folders[loaded], next)
+          return kept === folders[loaded] ? folders : { ...folders, [loaded]: kept }
         })
         if (path === "" || next.truncated || next.entries.length !== 1 || next.entries[0].kind !== "directory" || next.entries[0].symlink) break
         parent = next.entries[0].path
@@ -138,22 +137,22 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
     })().catch(error => {
       if (current !== generation.current) return
       if (path && error instanceof WorkbenchError && error.status === 404) {
-        setChildren(children => Object.fromEntries(Object.entries(children).filter(([loaded]) => !within(path, loaded))))
+        listings.set(folders => Object.fromEntries(Object.entries(folders).filter(([loaded]) => !within(path, loaded))))
         return
       }
       setError(errorMessage(error))
     }).finally(() => loads.current.delete(key))
     loads.current.set(key, pending)
     return pending
-  }, [client, includeIgnored])
+  }, [client, includeIgnored, listings])
 
   const refresh = useCallback(async (changed?: ReadonlySet<string>) => {
     const request = ++listing.current
     const parents = changed ? new Set([...changed].map(path => path.slice(0, Math.max(0, path.lastIndexOf("/"))))) : null
-    const directories = [...new Set(["", ...Object.keys(tree.current)])].filter(path => !parents || parents.has(path) || changed?.has(path))
+    const directories = [...new Set(["", ...Object.keys(listings.get())])].filter(path => !parents || parents.has(path) || changed?.has(path))
     if (request === listing.current) setError(null)
     await Promise.all(directories.map(path => loadChildren(path)))
-  }, [loadChildren])
+  }, [listings, loadChildren])
 
   /** Catches up after this page changed the `changed` paths, or anything when
    * unset. The watch reports the change itself, so this reads the tree, the
@@ -169,10 +168,9 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
 
   useEffect(() => {
     generation.current++
-    setChildren({})
-    tree.current = {}
+    listings.set(() => ({}))
     setExpanded(new Set())
-  }, [includeIgnored])
+  }, [includeIgnored, listings])
 
   useEffect(() => {
     if (!active) return
@@ -251,8 +249,8 @@ export function useWorkbench(key: string, client: ReturnType<typeof workbenchCli
   }, [key])
 
   return useMemo(
-    () => ({ children, expanded, setExpanded, includeIgnored, setIncludeIgnored, status, documents, error, unserved, watch, batch, backupFailed, open, close, read, save, update, loadChildren, refresh, settle }),
-    [children, expanded, includeIgnored, status, documents, error, unserved, watch, batch, backupFailed, open, close, read, save, update, loadChildren, refresh, settle],
+    () => ({ listings, expanded, setExpanded, includeIgnored, setIncludeIgnored, status, documents, error, unserved, watch, batch, backupFailed, open, close, read, save, update, loadChildren, refresh, settle }),
+    [listings, expanded, includeIgnored, status, documents, error, unserved, watch, batch, backupFailed, open, close, read, save, update, loadChildren, refresh, settle],
   )
 }
 

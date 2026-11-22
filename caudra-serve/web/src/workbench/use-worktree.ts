@@ -2,6 +2,8 @@ import { useMemo } from "react"
 
 import { activeTab, isWorktreeTab, worktreeKey, worktreeRef, type WorktreeRef } from "@/center/model"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { shared } from "@/lib/share"
+import { useKept } from "@/lib/use-kept"
 import type { Worktree } from "@/projects/api"
 import { usePanel } from "#web/router"
 import { isLocalNode, projectsOf, sessionNode, useApp, type AppState } from "@/store"
@@ -14,39 +16,60 @@ import type { CaudraKind } from "@/workbench/schema"
 /** The session's directory, else the picked row's while `sessionId` is null,
  * and the projects of its process. A process of this machine that has not
  * listed its projects shares the server's. */
-function usePlace(sessionId: string | null) {
-  const node = useApp(state => sessionId ? sessionNode(state, sessionId) : nodeOf(state.group))
-  const shared = useApp(state => projectsOf(state, node) === null && isLocalNode(state, node))
-  const projects = useApp(state => projectsOf(state, shared ? SELF_NODE : node))
-  const instance = useApp(state => sessionId ? state.sessions[sessionId]?.instance : state.group?.instance)
-  const cwd = useApp(state => sessionId ? state.sessions[sessionId]?.cwd ?? null : state.group?.root ?? null)
-  return { projects: shared ? projects : projects?.filter(project => project.instance === instance) ?? null, cwd }
+function placeIn(state: AppState, sessionId: string | null) {
+  const node = sessionId ? sessionNode(state, sessionId) : nodeOf(state.group)
+  const borrowed = projectsOf(state, node) === null && isLocalNode(state, node)
+  const projects = projectsOf(state, borrowed ? SELF_NODE : node)
+  const instance = sessionId ? state.sessions[sessionId]?.instance : state.group?.instance
+  const cwd = sessionId ? state.sessions[sessionId]?.cwd ?? null : state.group?.root ?? null
+  return { projects: borrowed ? projects : projects?.filter(project => project.instance === instance) ?? null, cwd }
+}
+
+function worktreeIn(state: AppState, sessionId: string | null): Worktree | null {
+  const session = placeIn(state, sessionId)
+  const failed = sessionId !== null && state.sessions[sessionId]?.readiness === "failed"
+  const placed = failed || (session.cwd !== null && session.projects !== null)
+  const found = selectedWorktree(session.projects, sessionId, session.cwd)
+  if (found || !placed) return found
+  const row = placeIn(state, null)
+  return selectedWorktree(row.projects, null, row.cwd)
+}
+
+/** The parts of `tree` that place a session in it, without each session's title and time. */
+function placing(tree: Worktree) {
+  return { ...tree, sessions: tree.sessions.map(({ id, cwd }) => ({ id, cwd })) }
+}
+
+/** `previous` while `next` differs from it in no more than its sessions'
+ * titles and times, which move on every turn an agent takes there, else
+ * `next`. */
+export function keptCheckout(previous: Worktree | null | undefined, next: Worktree | null): Worktree | null {
+  if (!previous || !next || previous === next) return next
+  const before = placing(previous)
+  return shared(before, placing(next)) === before ? previous : next
 }
 
 /** The open session's worktree. Once the session is placed outside every
- * worktree, the picked row's. */
+ * worktree, the picked row's. The titles and times of its sessions are those
+ * listed when it last changed otherwise, so read them from the store. */
 export function useWorktree() {
   const { sessionId } = usePanel()
-  const session = usePlace(sessionId)
-  const row = usePlace(null)
-  const failed = useApp(state => sessionId !== null && state.sessions[sessionId]?.readiness === "failed")
-  const placed = failed || (session.cwd !== null && session.projects !== null)
-  return selectedWorktree(session.projects, sessionId, session.cwd) ?? (placed ? selectedWorktree(row.projects, null, row.cwd) : null)
+  return useApp(useKept(state => worktreeIn(state, sessionId), keptCheckout))
 }
 
 /** The worktree whose board the palette opens, as {@link boardWorktree} picks
  * it from what {@link useWorktree} found. */
 export function useBoardWorktree(worktree: Worktree | null) {
   const { sessionId } = usePanel()
-  const session = usePlace(sessionId)
-  const row = usePlace(null)
-  return boardWorktree(worktree, [session, row])
+  return useApp(useKept(state => boardWorktree(worktree, [placeIn(state, sessionId), placeIn(state, null)]), keptCheckout))
 }
 
 export function useNoWorktreeReason() {
   const { sessionId } = usePanel()
-  const { projects, cwd } = usePlace(sessionId)
-  return noWorktreeReason(projects, sessionId, cwd)
+  return useApp(state => {
+    const { projects, cwd } = placeIn(state, sessionId)
+    return noWorktreeReason(projects, sessionId, cwd)
+  })
 }
 
 export function useWorkbenchClient(id: string, node?: NodeId, instance?: string) {

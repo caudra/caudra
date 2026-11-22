@@ -1,4 +1,3 @@
-import { useMemo } from "react"
 import { PlusIcon, SendIcon } from "lucide-react"
 import type { TabId } from "@/center/model"
 import {
@@ -14,7 +13,8 @@ import {
 } from "#web/components/ui/dropdown-menu"
 import { inProject, type Project } from "@/projects/api"
 import { usePanel } from "#web/router"
-import { projectsOf, useApp } from "@/store"
+import { useKept } from "@/lib/use-kept"
+import { projectsOf, useApp, type AppState } from "@/store"
 import { sessionBrowserProject } from "./discovery"
 import type { BrowserTab } from "./page"
 import { attachmentsWaiting, projectSessions, resolveTarget, UNTITLED, type TargetSession } from "./target"
@@ -23,27 +23,33 @@ export const FOLLOW = "follow"
 export const NO_TARGET = "No session"
 export const MAX_LISTED = 8
 
+/** What a browser tab shows of its project, and where a new session there starts. */
+export type TargetProject = Pick<Project, "root" | "name" | "instance">
+
 export interface SendTarget {
-  project: Project | undefined
+  project: TargetProject | undefined
   sessions: TargetSession[]
   target: TargetSession | null
 }
 
-/** The sessions a browser tab can add to, and the one it adds to now. */
+function sendTargetIn(state: AppState, tab: BrowserTab, sessionId: string | null): Omit<SendTarget, "target"> {
+  const project = projectsOf(state, tab.node)?.find((listed) => listed.id === tab.project)
+  const at = sessionId === null ? null : sessionBrowserProject(state, sessionId)
+  // A repository nested in the tab's project gets a row of its own once the listing catches up with a session started there.
+  const works = at !== null && at.node === tab.node && (at.project === tab.project || (at.cwd !== null && project !== undefined && inProject(project, at.cwd)))
+  const open = sessionId !== null && works ? { id: sessionId, title: state.sessions[sessionId]?.title || UNTITLED } : null
+  return {
+    project: project && { root: project.root, name: project.name, instance: project.instance },
+    sessions: projectSessions(project, open),
+  }
+}
+
+/** The sessions a browser tab can add to, and the one it adds to now. Only
+ * their titles and order count, so a listing that moves no more than a
+ * session's time keeps them as they were. */
 export function useSendTarget(tab: BrowserTab): SendTarget {
   const { sessionId } = usePanel()
-  const project = useApp((state) => projectsOf(state, tab.node)?.find((listed) => listed.id === tab.project))
-  const openTitle = useApp((state) => {
-    if (sessionId === null) return null
-    const at = sessionBrowserProject(state, sessionId)
-    // A repository nested in the tab's project gets a row of its own once the listing catches up with a session started there.
-    const works = at.project === tab.project || (at.cwd !== null && project !== undefined && inProject(project, at.cwd))
-    return at.node === tab.node && works ? state.sessions[sessionId]?.title || UNTITLED : null
-  })
-  const sessions = useMemo(
-    () => projectSessions(project, sessionId !== null && openTitle !== null ? { id: sessionId, title: openTitle } : null),
-    [project, sessionId, openTitle]
-  )
+  const { project, sessions } = useApp(useKept((state) => sendTargetIn(state, tab, sessionId)))
   return { project, sessions, target: resolveTarget({ chosen: tab.target, routed: sessionId, sessions }) }
 }
 
