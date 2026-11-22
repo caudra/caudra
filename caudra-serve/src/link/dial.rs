@@ -25,21 +25,24 @@ use caudra_link::identity::random_id;
 use caudra_link::transport::Frames;
 use caudra_link::{
     AddressKind, CloseCode, HANDSHAKE_DEADLINE, HubAddress, HubPin, HubPins, HubTrust, Invitation,
-    Link, LinkError, LinkOptions, NodeIdentity, Session,
+    Link, LinkError, LinkOptions, NodeIdentity, PublicIdentity, Session,
 };
 use caudra_storage::private_file::PrivateFileError;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use quinn::Endpoint;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
 use super::channels::serve_control;
 use super::channels::{Served, serve_link};
-use super::controls::{LinkActivity, LinkPhase};
+use super::controls::{LinkActivity, LinkPath, LinkPhase, Opened};
 use super::mail::NodeMail;
 use super::policy::LiveNodePolicy;
+use super::probe::{self, FIRST_PROBE, ProbeSchedule};
 use super::quic::{self, Cycle, Dialed, LinkTransport, Raced, Races};
 use super::{blocking, now_ms};
 use crate::print_line;
@@ -71,6 +74,11 @@ pub struct LinkStore {
     /// How long one try at a connect address gets, from its dial to its
     /// proven handshake.
     connect_deadline: Duration,
+    /// How long after a link through a connect address the first probe of
+    /// the hub's other addresses runs.
+    first_probe: Duration,
+    /// Told each time a pin is saved, as when a hub tells its addresses.
+    pins_saved: watch::Sender<()>,
 }
 
 /// The hubs a node trusts. Every call reads or writes their file, so async
@@ -119,7 +127,22 @@ impl LinkStore {
             }),
             races: Races::default(),
             connect_deadline: HANDSHAKE_DEADLINE,
+            first_probe: FIRST_PROBE,
+            pins_saved: watch::Sender::new(()),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_first_probe(self, first_probe: Duration) -> Self {
+        Self {
+            first_probe,
+            ..self
+        }
+    }
+
+    /// Wakes each time a pin is saved.
+    pub(super) fn pins_saved(&self) -> watch::Receiver<()> {
+        self.pins_saved.subscribe()
     }
 
     /// The store with QUIC dialing alone for `head_start` before TCP joins.
@@ -189,7 +212,12 @@ impl HubPins for LinkStore {
 
     fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
         let (pins, pin) = (Arc::clone(&self.pins), pin.clone());
-        async move { blocking(move || pins.trust()?.save(&pin)).await? }.boxed()
+        async move {
+            blocking(move || pins.trust()?.save(&pin)).await??;
+            self.pins_saved.send_replace(());
+            Ok(())
+        }
+        .boxed()
     }
 }
 
@@ -309,15 +337,36 @@ pub(crate) struct Dialer {
 /// the endpoint of the QUIC connection that carries it.
 struct Linked<S = Session> {
     session: S,
+    path: LinkPath,
     transport: Option<LinkTransport>,
     endpoint: Option<Endpoint>,
 }
 
+/// A link started over a proven session, its driver running.
+struct Live {
+    link: Link,
+    driven: JoinHandle<Result<(), LinkError>>,
+    hub_identity: PublicIdentity,
+    path: LinkPath,
+    /// What carries it, known only for a link to a connect address.
+    transport: Option<LinkTransport>,
+    /// Notes it as the link open to its hub, once a move made it so.
+    opened: Option<Opened>,
+}
+
+/// How serving a link ended.
+enum Serving {
+    /// The link ended, for good when it says how.
+    Ended(Option<HubEnd>),
+    /// A probe proved another link to the hub, which took the old one's place.
+    Moved(Box<Live>),
+}
+
 /// One try at linking, and what it came to.
 pub(super) enum Tried {
-    /// Linked, over a network transport unless through this machine's
-    /// socket.
-    Linked(Box<Session>, Option<LinkTransport>),
+    /// Linked across a path, over a network transport if to a connect
+    /// address.
+    Linked(Box<Session>, LinkPath, Option<LinkTransport>),
     /// The hub's pin went, no longer allows a link, or the hub said it
     /// revoked the node.
     Ended(HubEnd),
@@ -352,13 +401,24 @@ impl Dialer {
             };
             match tried {
                 Tried::Ended(end) => return Ok(end),
-                Tried::Linked(session, transport) => {
-                    self.activity.connected(&hub, transport);
+                Tried::Linked(session, path, transport) => {
+                    self.activity.connected(&hub, path, transport);
                     backoff = Backoff::default();
                     told = None;
                     epoch += 1;
                     self.tell(format_args!("{LINKED_LINE} {hub}"));
-                    if let Some(end) = self.serve(&hub, *session, epoch, admitted).await? {
+                    let mut live = self.start(&hub, *session, epoch, path, transport);
+                    let mut end = None;
+                    while let Some(serving) = live.take() {
+                        match self.serve(&hub, serving, &mut epoch, admitted).await? {
+                            Serving::Ended(ended) => end = ended,
+                            Serving::Moved(moved) => {
+                                self.activity.connected(&hub, moved.path, moved.transport);
+                                live = Some(*moved);
+                            }
+                        }
+                    }
+                    if let Some(end) = end {
                         return Ok(end);
                     }
                     self.activity.phase(&hub, LinkPhase::Connecting);
@@ -396,17 +456,18 @@ impl Dialer {
         }
     }
 
-    /// Serves `hub` over `session` until the link drops, then `None`, or
-    /// until the node stops, the hub's pin goes, or the hub closes the link
-    /// because it revoked the node.
-    async fn serve(
+    /// Starts link `epoch` to `hub` over `session`, across `path`, which
+    /// `transport` carries if to a connect address. `None` when it did not
+    /// start.
+    fn start(
         &self,
         hub: &Hub,
         session: Session,
         epoch: u64,
-        admitted: Counter,
-    ) -> Result<Option<HubEnd>, LinkError> {
-        let peer = session.peer_identity().clone();
+        path: LinkPath,
+        transport: Option<LinkTransport>,
+    ) -> Option<Live> {
+        let hub_identity = session.peer_identity().clone();
         let options = LinkOptions {
             addresses: Vec::new(),
             hello: Hello {
@@ -416,15 +477,42 @@ impl Dialer {
             link_epoch: Counter(epoch),
             authorize: Arc::new(|_| Ok(())),
         };
-        let (link, driver) = match Link::start(session, options) {
-            Ok(started) => started,
+        match Link::start(session, options) {
+            Ok((link, driver)) => Some(Live {
+                link,
+                driven: tokio::spawn(driver),
+                hub_identity,
+                path,
+                transport,
+                opened: None,
+            }),
             Err(error) => {
                 tracing::warn!(%hub, %error, "a link to a hub did not start");
-                return Ok(None);
+                None
             }
-        };
-        let mut driven = tokio::spawn(driver);
-        let _opened = self.activity.linked(hub, link.clone());
+        }
+    }
+
+    /// Serves `hub` over `live` until the link drops, until the node stops,
+    /// the hub's pin goes, or the hub closes the link because it revoked the
+    /// node, or until a probe moved the link off a connect address. `epoch`
+    /// counts the links to `hub`, the one a move starts too.
+    async fn serve(
+        &self,
+        hub: &Hub,
+        live: Live,
+        epoch: &mut u64,
+        admitted: Counter,
+    ) -> Result<Serving, LinkError> {
+        let Live {
+            link,
+            mut driven,
+            hub_identity,
+            path,
+            opened,
+            ..
+        } = live;
+        let _opened = opened.unwrap_or_else(|| self.activity.linked(hub, link.clone()));
         let mailing = self
             .mail
             .as_ref()
@@ -449,7 +537,7 @@ impl Dialer {
             async move {
                 serve_link(
                     link,
-                    &peer,
+                    &hub_identity,
                     served,
                     Some((policy, admitted)),
                     Some(activity),
@@ -458,25 +546,39 @@ impl Dialer {
                 .await
             }
         });
-        let end = tokio::select! {
-            ended = &mut driven => match (ended, hub) {
-                (Ok(Err(LinkError::Closed(CloseCode::Revoked))), Hub::Paired { id, .. }) => {
-                    revoked(&self.store, id).await.map(Some)
-                }
-                _ => Ok(None),
-            },
-            () = self.stop.cancelled() => Ok(Some(HubEnd::Stopped)),
-            removed = self.removed(hub) => removed.map(Some),
-            served = &mut serving => {
-                if matches!(served, Ok(CloseCode::LinkDisabled)) {
-                    link.control().send(Message::Unlink {
-                        op_id: random_id()?,
-                        reason: CloseCode::LinkDisabled.websocket_reason().to_owned(),
-                    })?;
-                    let _ = time::timeout(HANDSHAKE_DEADLINE, &mut driven).await;
-                }
-                Ok(None)
-            },
+        let probing = match hub {
+            Hub::Paired { id, .. } if path == LinkPath::Relay => Some(id.as_str()),
+            _ => None,
+        };
+        let mut schedule = ProbeSchedule::new(self.store.first_probe);
+        let end = loop {
+            tokio::select! {
+                ended = &mut driven => break match (ended, hub) {
+                    (Ok(Err(LinkError::Closed(CloseCode::Revoked))), Hub::Paired { id, .. }) => {
+                        revoked(&self.store, id).await.map(|end| Serving::Ended(Some(end)))
+                    }
+                    _ => Ok(Serving::Ended(None)),
+                },
+                () = self.stop.cancelled() => break Ok(Serving::Ended(Some(HubEnd::Stopped))),
+                removed = self.removed(hub) => break removed.map(|end| Serving::Ended(Some(end))),
+                served = &mut serving => {
+                    if matches!(served, Ok(CloseCode::LinkDisabled)) {
+                        link.control().send(Message::Unlink {
+                            op_id: random_id()?,
+                            reason: CloseCode::LinkDisabled.websocket_reason().to_owned(),
+                        })?;
+                        let _ = time::timeout(HANDSHAKE_DEADLINE, &mut driven).await;
+                    }
+                    break Ok(Serving::Ended(None));
+                },
+                proven = self.probed(probing, &mut schedule) => {
+                    if let Some(moved) = self.switch(hub, proven, *epoch + 1, &mut driven).await {
+                        *epoch += 1;
+                        break Ok(Serving::Moved(Box::new(moved)));
+                    }
+                    schedule.failed();
+                },
+            }
         };
         if !driven.is_finished() {
             link.close(CloseCode::Normal);
@@ -487,6 +589,80 @@ impl Dialer {
             mailing.abort();
         }
         end
+    }
+
+    /// A link to paired hub `id` that a probe of its direct and Tailscale
+    /// addresses proved as `schedule` says, and the address. Without `id`,
+    /// as for a link that no connect address carries, it never resolves.
+    async fn probed(&self, id: Option<&str>, schedule: &mut ProbeSchedule) -> (Linked, HubAddress) {
+        let Some(id) = id else {
+            return std::future::pending().await;
+        };
+        let store = &self.store;
+        probe::probe(
+            store,
+            id,
+            schedule,
+            caudra_config::proxy_route,
+            |address| async move {
+                linked(store, &address, Cycle::Shared, |frames| {
+                    Session::reconnect(frames, &store.identity, &**store, id, now_ms())
+                })
+                .await
+            },
+        )
+        .await
+    }
+
+    /// Moves the link to `hub` onto `proven`, the link a probe proved at an
+    /// address: starts it as link `epoch` and, once the hub took its hello,
+    /// notes it as the link open to `hub`, keeps the address as the one to
+    /// dial first, and waits for the hub to close `old`, as it does the link
+    /// a process had before. Make before break, so the hub never sees the
+    /// process gone and never marks its sessions offline. `None` when the
+    /// new link did not start, which leaves `old` as it was.
+    async fn switch(
+        &self,
+        hub: &Hub,
+        (proven, address): (Linked, HubAddress),
+        epoch: u64,
+        old: &mut JoinHandle<Result<(), LinkError>>,
+    ) -> Option<Live> {
+        let mut live = self.start(hub, proven.session, epoch, proven.path, proven.transport)?;
+        let ready = tokio::select! {
+            ready = time::timeout(HANDSHAKE_DEADLINE, live.link.ready()) => {
+                ready.unwrap_or(Err(LinkError::Timeout)).map(drop)
+            }
+            () = self.stop.cancelled() => Err(LinkError::Closed(CloseCode::Normal)),
+        };
+        if let Err(error) = ready {
+            tracing::debug!(%hub, url = address.url, %error, "a probed link to a hub did not start");
+            live.link.close(CloseCode::Normal);
+            let _ = live.driven.await;
+            return None;
+        }
+        live.opened = Some(self.activity.linked(hub, live.link.clone()));
+        tracing::info!(
+            %hub,
+            url = address.url,
+            path = live.path.label(),
+            transport = live.transport.unwrap_or(LinkTransport::Tcp).label(),
+            "moved a link to a hub off its connect address"
+        );
+        if let Hub::Paired { id, .. } = hub
+            && let Err(error) = dial_first(&self.store, id, address).await
+        {
+            tracing::warn!(%hub, %error, "could not keep the address a probe linked at");
+        }
+        tokio::select! {
+            superseded = time::timeout(HANDSHAKE_DEADLINE, old) => {
+                if superseded.is_err() {
+                    tracing::debug!(%hub, "the hub kept the link a probe replaced open");
+                }
+            }
+            () = self.stop.cancelled() => {}
+        }
+        Some(live)
     }
 
     /// Resolves once `hub`'s pin went or no longer allows a link. A hub of
@@ -614,6 +790,7 @@ pub(super) async fn dial(store: &Arc<LinkStore>, hub: &Hub) -> Result<Tried, Lin
             handshaken(
                 session.map(|session| Linked {
                     session,
+                    path: LinkPath::Local,
                     transport: None,
                     endpoint: None,
                 }),
@@ -642,21 +819,11 @@ pub(super) async fn dial_paired(store: &Arc<LinkStore>, id: &str) -> Result<Trie
         })
         .await;
         match &result {
-            Ok(_) => {
-                let mut current = match store.load_pin(id).await {
-                    Ok(Some(current)) => current,
-                    Ok(None) => return Ok(Tried::Ended(HubEnd::Removed)),
-                    Err(error) => return unreachable(error),
-                };
-                if current.url != address.url || current.url_kind != address.kind {
-                    current.url = address.url;
-                    current.url_kind = address.kind;
-                    if let Err(error) = store.save_pin(&current).await {
-                        return unreachable(error);
-                    }
-                }
-                break;
-            }
+            Ok(_) => match dial_first(store, id, address).await {
+                Ok(true) => break,
+                Ok(false) => return Ok(Tried::Ended(HubEnd::Removed)),
+                Err(error) => return unreachable(error),
+            },
             Err(error) if ends_the_dial(error) => break,
             Err(_) => {}
         }
@@ -671,6 +838,20 @@ pub(super) async fn dial_paired(store: &Arc<LinkStore>, id: &str) -> Result<Trie
             },
         ),
     }
+}
+
+/// Keeps `address` as the one to dial paired hub `id` at first. False when
+/// the hub's pin went.
+async fn dial_first(store: &LinkStore, id: &str, address: HubAddress) -> Result<bool, LinkError> {
+    let Some(mut current) = store.load_pin(id).await? else {
+        return Ok(false);
+    };
+    if current.url != address.url || current.url_kind != address.kind {
+        current.url = address.url;
+        current.url_kind = address.kind;
+        store.save_pin(&current).await?;
+    }
+    Ok(true)
 }
 
 /// Whether `error` ends a dial rather than leaving the next address or
@@ -782,6 +963,7 @@ where
     R: Future<Output = Result<Frames, LinkError>>,
 {
     let connect = address.kind == AddressKind::Connect;
+    let path = LinkPath::of(address);
     let until = Instant::now() + store.connect_deadline;
     let linking = async {
         let dialing = dial(until);
@@ -799,6 +981,7 @@ where
             }
             return Ok(Linked {
                 session,
+                path,
                 transport: dialed.transport,
                 endpoint: dialed.endpoint,
             });
@@ -819,6 +1002,7 @@ where
                 store.races.remember(&address.url, LinkTransport::Quic);
                 return Ok(Linked {
                     session,
+                    path,
                     transport: dialed.transport,
                     endpoint: dialed.endpoint,
                 });
@@ -833,6 +1017,7 @@ where
         store.races.fell_back_to_tcp(&address.url);
         Ok(Linked {
             session,
+            path,
             transport: Some(LinkTransport::Tcp),
             endpoint: None,
         })
@@ -848,7 +1033,11 @@ where
 /// What a handshake with `hub` came to.
 fn handshaken(linked: Result<Linked, LinkError>, hub: &Hub) -> Result<Tried, LinkError> {
     match linked {
-        Ok(linked) => Ok(Tried::Linked(Box::new(linked.session), linked.transport)),
+        Ok(linked) => Ok(Tried::Linked(
+            Box::new(linked.session),
+            linked.path,
+            linked.transport,
+        )),
         Err(error) if error.is_storage_refusal() => Err(error),
         Err(error) => {
             tracing::debug!(%hub, %error, "a hub dropped the handshake");

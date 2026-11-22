@@ -359,7 +359,7 @@ fn races_by(url: &Url, kind: &AddressKind, route: impl FnOnce(&Url) -> ProxyRout
 
 /// Whether an HTTP proxy, the one `route` picks for an HTTPS URL, carries
 /// what Caudra sends to `url`.
-fn proxied_by(url: &Url, route: impl FnOnce(&Url) -> ProxyRoute) -> bool {
+pub(super) fn proxied_by(url: &Url, route: impl FnOnce(&Url) -> ProxyRoute) -> bool {
     let mut https = url.clone();
     https.set_scheme(HTTPS).is_err()
         || https
