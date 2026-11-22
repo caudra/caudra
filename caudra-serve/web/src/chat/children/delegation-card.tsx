@@ -27,7 +27,7 @@ import { returnedOf, useApp } from "@/store"
 import { childSessionOf } from "@/chat/children/session"
 import { ParentContext, useDelegated, useParent, useStanding, useSubagent } from "./source"
 import { childEnding, type Standing } from "@/chat/children/standing"
-import { BRIEF, DELEGATED, DELEGATING, earlierSteps, ENDINGS, OPEN_CONVERSATION } from "@/chat/children/words"
+import { BRIEF, CHILD_DETAILS, DELEGATED, DELEGATING, earlierSteps, ENDINGS, OPEN_CONVERSATION } from "@/chat/children/words"
 import "./children.css"
 
 /** How many of a child's latest steps its card lists; the rest it counts. */
@@ -174,9 +174,27 @@ export function Ending({ subagent }: { subagent: Subagent }) {
   )
 }
 
-/** A child the parent's call started, in place of that call: what it was
- * asked to do, how it stands, its latest steps, what it said last, and the
- * way to its conversation. While it runs, the card never gets shorter. */
+/** What the child runs on and what it used, folded on its card, where it says any. */
+function FoldedFacts({ subagent }: { subagent: Subagent }) {
+  const steps = useParent((session) => stepKeys(session?.childConversations[subagent.id]?.shown).length)
+  const totals = useParent((session) => session?.childConversations[subagent.id]?.live.totals)
+  const facts = childFacts(subagent, steps)
+  const usage = childUsage(subagent, totals)
+  if (![...facts, ...usage].some((fact) => fact !== undefined)) return null
+  return (
+    <div className="delegation-brief">
+      <Details title={CHILD_DETAILS}>
+        <Facts facts={facts} />
+        <Facts facts={usage} />
+      </Details>
+    </div>
+  )
+}
+
+/** A child the parent's call started, in place of that call: how it stands,
+ * the way to its conversation, its latest steps, what it said last, then
+ * what it was asked to do and the rest of what it is, folded. While it runs,
+ * the card never gets shorter. */
 export const DelegationCard = memo(function DelegationCard({ subagentId, item }: { subagentId: string; item?: ToolItem }) {
   const parent = useContext(ParentContext)
   const subagent = useSubagent(subagentId)
@@ -201,17 +219,6 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
         {item && <ChatRowMenu rowKey={item.key} {...details} label={label} placement="trailing" {...menu.control} />}
       </>
     }>
-      {subagent && <ChildFacts subagent={subagent} />}
-      {subagent?.prompt && (
-        <div className="delegation-brief">
-          <Details title={BRIEF}>
-            <Markdown text={subagent.prompt} />
-          </Details>
-        </div>
-      )}
-      <Steps subagentId={subagentId} depth={0} />
-      {subagent && <Ending subagent={subagent} />}
-      {subagent && <ChildUsage subagent={subagent} />}
       {parent && (
         <ChildActions sessionId={parent.sessionId} id={subagentId} kind="subagent" label={label} active={working && !subagent?.stopping}>
           <Button type="button" size="xs" variant="outline" className="pointer-coarse:min-h-11" {...{ [OPENS_CHILD]: subagentId }} onClick={() => openChild(parent.sessionId, subagentId)}>
@@ -224,6 +231,16 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
           )}
         </ChildActions>
       )}
+      <Steps subagentId={subagentId} depth={0} />
+      {subagent && <Ending subagent={subagent} />}
+      {subagent?.prompt && (
+        <div className="delegation-brief">
+          <Details title={BRIEF}>
+            <Markdown text={subagent.prompt} />
+          </Details>
+        </div>
+      )}
+      {subagent && <FoldedFacts subagent={subagent} />}
     </ChildFrame>
   )
 })

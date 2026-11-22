@@ -145,6 +145,17 @@
   min-width: 0;
   gap: 0.5rem;
 }
+.child-step {
+  max-width: 12rem;
+  min-width: 0;
+  color: var(--muted-foreground);
+}
+.child-step-separator {
+  flex-shrink: 0;
+  width: 0.875rem;
+  height: 0.875rem;
+  color: var(--muted-foreground);
+}
 .child-head .delegation-label {
   font: inherit;
   font-weight: 500;

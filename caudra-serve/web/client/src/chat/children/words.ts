@@ -11,6 +11,7 @@ export const BLOCKED = "Blocked"
 export const DELEGATING = "Delegating"
 export const DELEGATED = "Delegated"
 export const BRIEF = "Brief"
+export const CHILD_DETAILS = "Details"
 /** What heads what a child said last: its answer, a report it sent while it
  * worked or what it had when it stopped, its blocker, or how it failed. */
 export const ENDINGS = { result: "Result", update: "Update", blocked: BLOCKED, error: "Error" } as const

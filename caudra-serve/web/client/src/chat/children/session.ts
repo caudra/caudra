@@ -59,6 +59,22 @@ export function childSessionOf(session: ChatSession, subagentId: string): string
   return session.subagents.find((row) => row.id === subagentId)?.childSessionId ?? `${session.id}/${subagentId}`
 }
 
+/** The children from the root `session` down to `subagentId`, outermost
+ * first, each the one whose session started the next. The path ends at a
+ * child the root started, at a parent the root does not list, or where the
+ * parents loop. Empty where the root does not list `subagentId`. */
+export function childPath(session: ChatSession, subagentId: string): Subagent[] {
+  const path: Subagent[] = []
+  let row = session.subagents.find((candidate) => candidate.id === subagentId)
+  while (row !== undefined && !path.includes(row)) {
+    path.unshift(row)
+    const parent = row.parentSessionId
+    if (parent === undefined || parent === session.id) break
+    row = session.subagents.find((candidate) => childSessionOf(session, candidate.id) === parent)
+  }
+  return path
+}
+
 /** The key the root `rootId` holds the child that the call `callId` of the
  * session `callSessionId` started under: the call id alone for the root's own
  * calls, or one a server that names no session gave, else scoped by its session,

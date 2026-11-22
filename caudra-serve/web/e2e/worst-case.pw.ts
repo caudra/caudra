@@ -230,10 +230,10 @@ test("a child of two hundred steps keeps its card the size it had at twenty, and
     { jsonrpc: "2.0", method: "_caudra/subagent/progress", params: { sessionId: session, subagentId: CHILD, durationMs: 90_000, turnCount: to, toolCallCount: to, tokensUsed: to * 12_000, activity: "responding" } },
   ]
   await heard(page, steps(0, CHILD_STEPS_EARLY))
-  await expect(card).toContainText(`${CHILD_STEPS_EARLY} tool calls`)
+  await expect(card).toContainText(`src/module-${CHILD_STEPS_EARLY - 1}.ts`)
   const early = (await card.boundingBox())!.height
   await heard(page, steps(CHILD_STEPS_EARLY, CHILD_STEPS))
-  await expect(card).toContainText(`${CHILD_STEPS} tool calls`)
+  await expect(card).toContainText(`src/module-${CHILD_STEPS - 1}.ts`)
   expect(Math.abs((await card.boundingBox())!.height - early)).toBeLessThanOrEqual(SLACK_PX)
   await fits(page, card)
   await shoot(page, info, SHOTS, "06-child-card")
