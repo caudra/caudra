@@ -109,6 +109,7 @@ export async function openBrowserMenu(page: Page) {
 
 /** Opens the screenshot choices, which a narrow panel keeps in the Browser menu instead of the toolbar, and returns the menu holding them. */
 export async function openScreenshotChoices(page: Page) {
+  await expect(page.getByRole("button", { name: "Browser menu", exact: true })).toBeVisible()
   const toolbar = page.getByRole("button", { name: "Screenshot", exact: true })
   if (!(await toolbar.isVisible())) return openBrowserMenu(page)
   await toolbar.click()

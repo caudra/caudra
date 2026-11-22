@@ -155,7 +155,10 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   // The menu is portalled, so read the toolbar's container query before placing its tools.
   const observeToolbar = useCallback((toolbar: HTMLDivElement | null) => {
     if (!toolbar) return
-    const measure = () => setCompact(getComputedStyle(toolbar).getPropertyValue("--browser-compact").trim() === "1")
+    const measure = () => {
+      if (toolbar.offsetWidth === 0) return
+      setCompact(getComputedStyle(toolbar).getPropertyValue("--browser-compact").trim() === "1")
+    }
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(toolbar)
