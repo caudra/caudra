@@ -172,6 +172,7 @@ export const icons = {
   settings: SettingsIcon,
   server: MonitorIcon,
   search: SearchIcon,
+  watch: EyeIcon,
   grouping: LayersIcon,
   archive: ArchiveIcon,
   unarchive: ArchiveRestoreIcon,
