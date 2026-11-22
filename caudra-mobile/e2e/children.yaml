@@ -27,7 +27,7 @@ appId: ${APP_ID}
 - tapOn:
     id: activity-chip
 - extendedWaitUntil:
-    visible: "Running agents"
+    visible: "Running subagents"
     timeout: 10000
 - tapOn:
     id: activity-agent

@@ -1,19 +1,17 @@
-import { useEffect, useMemo } from "react"
 import { Pressable, Text, View } from "react-native"
 
-import { AUTOMATION_FEATURE } from "@/acp/controls"
 import { NEEDS_ANSWER } from "@/chat/children/words"
 import { toolKey } from "@/chat/draft"
 import type { ChatSession } from "@/chat/types"
 import { AUTOMATIONS_LABEL } from "@/controls/model"
-import { activityOf, type Activity, type RunningAgent, type RunningShell } from "@/orchestration/activity"
+import { type Activity, type RunningAgent, type RunningShell } from "@/orchestration/activity"
 import type { TaskList } from "@/orchestration/model"
-import { chatOpenFor, sessionFeatures, useApp } from "@/store"
+import { useActivity } from "@/orchestration/use-activity"
+import { useApp } from "@/store"
 import { BottomSheet, SheetTitle } from "~/asks/controls"
 import { Section } from "~/chat/background-sheet"
 import { Clock } from "~/chat/clock"
 import type { ChatSheet } from "~/chat/sheets"
-import { useTaskList } from "~/chat/task-list"
 import { TaskState } from "~/chat/task-state"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
@@ -21,9 +19,9 @@ import { ListRow } from "~/ui/list-row"
 import { StatusPill } from "~/ui/status-pill"
 
 export const ACTIVITY = "Activity"
-export const RUNNING_AGENTS = "Running agents"
+export const RUNNING_AGENTS = "Running subagents"
 export const SHELLS = "Shells"
-export const WAITING_FOR_YOU = "Waiting for you"
+export const WAITING_FOR_YOU = "Subagents waiting for you"
 export const SHELL_COMMAND = "Shell command"
 export const NOTHING_RUNS = "Nothing runs or waits for you now."
 const SHOW_ACTIVITY = "Shows what runs and waits beside this conversation."
@@ -51,23 +49,10 @@ export function moreText(count: number): string {
 }
 
 /** What runs and waits beside the conversation of `sessionId`, with the task
- * list it was read with. Where the session runs automations, it lists them
- * once to count those armed. */
+ * list it was read from, which the store holds for every view. */
 export function useSessionActivity(sessionId: string): { activity: Activity; list: TaskList | null } {
-  const { list } = useTaskList(sessionId)
-  const status = useApp((state) => (Object.hasOwn(state.statuses, sessionId) ? state.statuses[sessionId] : undefined))
-  const session = useApp((state) => state.sessions[sessionId])
-  const controls = useApp((state) => state.sessionControls[sessionId])
-  const automationControl = useApp((state) => state.automationControl)
-  const automations = useApp((state) => sessionFeatures(state, sessionId).includes(AUTOMATION_FEATURE) && chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
-  useEffect(() => {
-    if (automations) automationControl(sessionId, { action: "list" }).catch(() => undefined)
-  }, [automations, automationControl, sessionId])
-  const activity = useMemo(() => activityOf({
-    statuses: status === undefined ? {} : { [sessionId]: status },
-    sessions: session === undefined ? {} : { [sessionId]: session },
-    sessionControls: controls === undefined ? {} : { [sessionId]: controls },
-  }, sessionId, list), [status, session, controls, sessionId, list])
+  const activity = useActivity(sessionId)
+  const list = useApp((state) => state.taskLists[sessionId] ?? null)
   return { activity, list }
 }
 
