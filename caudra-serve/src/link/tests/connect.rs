@@ -4,9 +4,16 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
+use caudra_config::LinkService;
+use caudra_link::control::{Holder, ProcessKind};
 use caudra_link::testing::resolve;
 use caudra_link::{AddressKind, HubPin, Invitation, LinkError};
+use caudra_storage::id::SessionId;
+use caudra_storage::sessions::PermissionMode;
 use http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL};
 use http::{HeaderValue, Method, StatusCode};
 use hyper::ext::Protocol;
@@ -21,22 +28,29 @@ use tokio_tungstenite::WebSocketStream;
 #[cfg(unix)]
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_util::sync::CancellationToken;
+use url::{Host, Url};
 
 use super::{
-    HUB_LABEL, ID_PLACEHOLDER, Linked, NODE_THREADS, Rig, TestNode, URLS_FIELD, dialer, eventually,
+    Agent, HUB_LABEL, ID_PLACEHOLDER, INITIALIZE, LINK_LOST, Linked, NODE_THREADS,
+    PROTOCOL_VERSION, Rig, Socket, TestNode, URLS_FIELD, dialer, eventually,
 };
 #[cfg(unix)]
 use super::{NEVER_ECHOED, echoes};
+use crate::Access;
 use crate::connect::relay_tests::{
     LocalRelay, WEBSOCKET_VERSION, WRONG_TICKET, https_url, opening,
 };
 use crate::connect::{
     CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, ConnectState, ConnectStatus,
 };
-use crate::link::LINK_PATH;
 use crate::link::api::INVITATIONS_PATH;
+use crate::link::channels::Served;
 use crate::link::dial::{self, Dialer, Hub, HubEnd, LinkStore};
+use crate::link::headless::NodePolicy;
+use crate::link::moves::Moves;
 use crate::link::registry::node_id;
+use crate::link::{LINK_PATH, hello};
+use crate::roots::Roots;
 use crate::terminal::{TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINALS_PATH};
 use crate::test_server::{PAGE_PATH, TestServer, private_dir, self_path};
 use crate::websocket::WEBSOCKET;
@@ -52,6 +66,14 @@ const NO_CONNECT_ADDRESS: &str = "the node never kept the hub's connect address"
 const CONNECT_ADDRESS_KEPT: &str = "the node kept the connect address the hub withdrew";
 const NEVER_TOLD: &str = "the node never heard the rotated address alone";
 const NEVER_FOLLOWED: &str = "the node never linked through the rotated address";
+/// A name of the hub's that no DNS knows, which the node's dials reach the
+/// hub at.
+const DIRECT_HOST: &str = "direct.hub.test";
+const NEVER_HELD: &str = "the hub never told the node's session";
+const NEVER_MOVED: &str = "the node never moved its link to the direct address";
+const WENT_OFFLINE: &str = "the hub marked the node's session offline while its link moved";
+const NOT_INITIALIZED: &str = "the node's agent did not answer initialize";
+const SOCKET_KEPT: &str = "the page's socket outlived the link that carried it";
 
 type Linking = JoinHandle<Result<HubEnd, LinkError>>;
 
@@ -232,6 +254,144 @@ fn a_node_paired_through_the_relay_follows_a_rotated_address() {
     eventually(NEVER_FOLLOWED, || kept().url == followed);
     stop.cancel();
     assert_eq!(node.block_on(linking).unwrap().unwrap(), HubEnd::Stopped);
+}
+
+/// A dialer for `node`, with `store`, that serves the hub what `node` holds
+/// until `stop`.
+fn serving(node: &TestNode, store: LinkStore, stop: CancellationToken) -> Arc<Dialer> {
+    let (instance, served_node) = (node.instance.clone(), Arc::clone(&node.node));
+    let (sessions, projects) = (Arc::clone(&node.sessions), Arc::clone(&node.projects));
+    let node_key = node.id();
+    Arc::new(Dialer {
+        activity: Default::default(),
+        hello: hello(
+            store.identity().public(),
+            instance.clone(),
+            ProcessKind::Headless,
+        ),
+        store: Arc::new(store),
+        policy: NodePolicy {
+            roots: Arc::new(Roots::new(&[node.root().to_owned()]).unwrap()),
+            allow_new_sessions: true,
+            max_permission_mode: PermissionMode::Ask,
+            services: LinkService::ALL.into(),
+        }
+        .into(),
+        served: Box::new(move || Served {
+            node: Arc::clone(&served_node),
+            sessions: Arc::clone(&sessions),
+            holder: Holder {
+                instance: instance.clone(),
+                kind: ProcessKind::Headless,
+            },
+            projects: Arc::clone(&projects),
+            node_key: node_key.clone(),
+            moves: Moves {
+                instance: instance.clone(),
+                tenures: Arc::default(),
+                releases: None,
+            },
+        }),
+        mail: None,
+        stop,
+    })
+}
+
+/// Raises its flag once dropped, as when the test ends or fails.
+struct Raised<'a>(&'a AtomicBool);
+
+impl Drop for Raised<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Whether the node's agent answers `initialize` over `socket`.
+fn initializes(rig: &Rig, socket: &mut Socket) -> bool {
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": INITIALIZE,
+        "params": { "protocolVersion": PROTOCOL_VERSION },
+    });
+    rig.exchange(socket, request)
+        .last()
+        .is_some_and(|answer| answer["result"].is_object())
+}
+
+/// A node linked through the relay moves its link to the hub's direct
+/// address once the hub lists one, making the new link before the hub
+/// closes the old: the hub never marks the node's session offline, and a
+/// page's socket to the node, which the old link carried, closes as a lost
+/// link does and opens again over the new one.
+#[test]
+fn a_node_linked_through_the_relay_moves_to_a_direct_address() {
+    let relay = LocalRelay::start();
+    let rig = Rig::around(TestServer::start_with_access(Access {
+        allowed_hosts: vec![Host::Domain(DIRECT_HOST.to_owned())],
+        ..relay.access()
+    }));
+    let host = relay.online(&rig.hub);
+    resolve(&host, relay.addr());
+    let hub_addr = rig.hub.server.url().addr();
+    resolve(DIRECT_HOST, hub_addr);
+    let invitation = connect_invitation(&rig);
+    let session = SessionId::generate();
+    let node = TestNode::local(Agent::holding(session));
+    let stop = CancellationToken::new();
+    let store = LinkStore::open(node.root())
+        .unwrap()
+        .with_first_probe(Duration::ZERO);
+    let pin = node
+        .runtime
+        .block_on(dial::pair(&store, &invitation, HUB_LABEL))
+        .unwrap();
+    let dialer = serving(&node, store, stop.clone());
+    let linking = node.runtime.spawn(Arc::clone(&dialer).link(Hub::Paired {
+        id: pin.id.clone(),
+        label: pin.label.clone(),
+    }));
+    let (id, links) = (node.id(), Arc::clone(rig.hub.server.links().unwrap()));
+    let offline = || {
+        links
+            .statuses()
+            .into_iter()
+            .find(|status| status.session == session && status.node == id)
+            .map(|status| status.offline)
+    };
+    eventually(NEVER_HELD, || offline() == Some(false));
+    let kept = || dialer.store.pin(&pin.id).unwrap().unwrap();
+    assert_eq!(kept().url_kind, AddressKind::Connect);
+    let mut socket = rig.open_acp(&id);
+    assert!(initializes(&rig, &mut socket), "{NOT_INITIALIZED}");
+    let (moved, went_offline) = (AtomicBool::new(false), AtomicBool::new(false));
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !moved.load(Ordering::SeqCst) {
+                went_offline.fetch_or(offline() != Some(false), Ordering::SeqCst);
+                thread::yield_now();
+            }
+        });
+        let _moved = Raised(&moved);
+        let direct = format!("ws://{DIRECT_HOST}:{}{LINK_PATH}", hub_addr.port());
+        links
+            .set_addresses(&[Url::parse(&direct).unwrap()])
+            .unwrap();
+        eventually(NEVER_MOVED, || kept().url == direct);
+        let closed = rig.close_code(&mut socket);
+        let mut reopened = rig.open_acp(&id);
+        assert_eq!(closed, Some(LINK_LOST), "{SOCKET_KEPT}");
+        assert!(initializes(&rig, &mut reopened), "{NOT_INITIALIZED}");
+    });
+
+    assert!(!went_offline.load(Ordering::SeqCst), "{WENT_OFFLINE}");
+    assert_eq!(kept().url_kind, AddressKind::Direct);
+    stop.cancel();
+    assert_eq!(
+        node.runtime.block_on(linking).unwrap().unwrap(),
+        HubEnd::Stopped
+    );
 }
 
 /// A node linked with a hub that `relay` certified, and the hub's host.

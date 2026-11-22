@@ -17,6 +17,7 @@ mod mail;
 mod mail_client;
 mod moves;
 mod policy;
+mod probe;
 mod quic;
 mod registry;
 mod relay;

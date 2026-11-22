@@ -511,6 +511,8 @@ pub struct Server {
     stop: CancellationToken,
     runtime: Handle,
     thread: Option<JoinHandle<Result<(), ServeError>>>,
+    #[cfg(test)]
+    links: Option<Arc<LinkHub>>,
 }
 
 /// Whom a server answers besides loopback and the addresses it listens on:
@@ -640,6 +642,8 @@ impl Server {
             }
         }
         let links_at_stop = links.as_ref().ok().cloned();
+        #[cfg(test)]
+        let links_held = links_at_stop.clone();
         let connect = Arc::new(Connect::new(
             access.connect,
             access
@@ -834,7 +838,15 @@ impl Server {
             stop,
             runtime: handle,
             thread: Some(thread),
+            #[cfg(test)]
+            links: links_held,
         })
+    }
+
+    /// The hub that links nodes, unless linking did not start.
+    #[cfg(test)]
+    pub(crate) fn links(&self) -> Option<&Arc<LinkHub>> {
+        self.links.as_ref()
     }
 
     #[cfg(test)]
