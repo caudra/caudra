@@ -6,6 +6,10 @@ import { useShallow } from "zustand/react/shallow"
 import { groupOf, type CenterTab, type TabId, type WorktreeRef } from "@/center/model"
 import { HOME_LABEL } from "#web/center/tab-menu"
 import { NEW_SESSION, ShellContext } from "#web/components/shell"
+import { EmptyState } from "#web/components/surfaces/empty-state"
+import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
+import { Notice } from "#web/components/surfaces/notice"
+import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import type { OverviewCard, OverviewCommit } from "@/home/api"
 import { homePlaces, homeSessions, projectName, scopeName, type HomePlace, type HomeState } from "#web/home/model"
@@ -49,12 +53,7 @@ const INDENTS = ["", "pl-4", "pl-8", "pl-12"]
 function MachineBadge({ node }: { node: NodeId }) {
   const label = useApp((state) => (node === SELF_NODE ? null : nodeLabel(state, node)))
   if (label === null) return null
-  return (
-    <span className="flex shrink-0 items-center gap-1 rounded-sm border px-1 text-xs text-muted-foreground" data-testid="machine-badge">
-      <MonitorIcon aria-hidden className="size-3" />
-      {label}
-    </span>
-  )
+  return <StatusPill tone="muted" size="sm" icon={MonitorIcon} label={label} data-testid="machine-badge" />
 }
 
 /** A row that opens what it names, with what it says below its name. */
@@ -76,17 +75,10 @@ function Row({ title, details, badge, mark, onOpen, actions, testId, indent = ""
   )
 }
 
-function RowAction({ label, onClick, disabled, testId, children }: { label: string; onClick: () => void; disabled?: boolean; testId: string; children: ReactNode }) {
-  return (
-    <Button type="button" variant="ghost" size="icon" className="size-8 shrink-0" title={label} aria-label={label} disabled={disabled} data-testid={testId} onClick={onClick}>
-      {children}
-    </Button>
-  )
-}
-
 /** A titled list of at most `limit` rows until asked for all, or what it says when it has none. */
-function Section({ title, testId, rows, limit, empty, more }: { title: string; testId: string; rows: ReactNode[] | null; limit: number; empty: string; more?: { label: string; run: () => void } }) {
+function Section({ title, testId, rows, limit, empty, more }: { title: string; testId: string; rows: ReactNode[] | null; limit: number; empty?: string; more?: { label: string; run: () => void } }) {
   const [all, setAll] = useState(false)
+  if (rows?.length === 0 && empty === undefined) return null
   const longer = rows !== null && rows.length > limit
   const toggle = longer && more === undefined ? { label: all ? SHOW_FEWER : SHOW_ALL, run: () => setAll(!all) } : null
   const link = more ?? toggle
@@ -103,7 +95,7 @@ function Section({ title, testId, rows, limit, empty, more }: { title: string; t
       {rows === null ? (
         <p role="status" className="text-sm text-muted-foreground">{LOADING}</p>
       ) : rows.length === 0 ? (
-        <p className="text-sm text-muted-foreground" data-testid="home-empty">{empty}</p>
+        <EmptyState compact data-testid="home-empty">{empty}</EmptyState>
       ) : (
         <ul className="grid divide-y rounded-md border">{all ? rows : rows.slice(0, limit)}</ul>
       )}
@@ -140,6 +132,12 @@ function PlaceItem({ place, group }: { place: HomePlace; group: string | undefin
   const mark = usePlaceActivity({ root, node })
   const opens = (tab: CenterTab) => openCenterTab(tab, { group, focus: true })
   const ref = place.worktree === null ? null : refOf({ node, instance, worktree: place.worktree.id })
+  const actions: RowAction[] = ref === null ? [] : [
+    { label: OPEN_BOARD, icon: KanbanIcon, testId: "home-place-board", disabled: !reachable, movesFocus: true, onSelect: () => opens({ kind: "board", ...ref }) },
+    { label: OPEN_GRAPH, icon: GitGraphIcon, testId: "home-place-graph", disabled: !reachable, movesFocus: true, onSelect: () => opens({ kind: "graph", ...ref }) },
+  ]
+  actions.push({ label: OPEN_TERMINAL, icon: SquareTerminalIcon, testId: "home-place-terminal", disabled: !reachable, movesFocus: true, onSelect: () => void openTerminal(root, undefined, node, group) })
+  const newSession = `${NEW_SESSION} in ${place.label}`
   return (
     <Row
       testId="home-place"
@@ -154,22 +152,10 @@ function PlaceItem({ place, group }: { place: HomePlace; group: string | undefin
       actions={
         <>
           {place.worktree !== null && <OriginChip origin={makerOf(place.worktree)} made={MADE_BY} live testId="home-place-origin" className="mx-1" />}
-          <RowAction label={`${NEW_SESSION} in ${place.label}`} testId="home-place-new-session" disabled={!reachable} onClick={() => opens({ kind: "chat-new", nonce: randomId(), node, ...(instance === undefined ? {} : { instance }), cwd: root })}>
+          <Button type="button" variant="ghost" size="icon-sm" className="shrink-0 pointer-coarse:size-11" title={newSession} aria-label={newSession} data-testid="home-place-new-session" disabled={!reachable} onClick={() => opens({ kind: "chat-new", nonce: randomId(), node, ...(instance === undefined ? {} : { instance }), cwd: root })}>
             <MessageSquarePlusIcon />
-          </RowAction>
-          {ref !== null && (
-            <>
-              <RowAction label={OPEN_BOARD} testId="home-place-board" disabled={!reachable} onClick={() => opens({ kind: "board", ...ref })}>
-                <KanbanIcon />
-              </RowAction>
-              <RowAction label={OPEN_GRAPH} testId="home-place-graph" disabled={!reachable} onClick={() => opens({ kind: "graph", ...ref })}>
-                <GitGraphIcon />
-              </RowAction>
-            </>
-          )}
-          <RowAction label={OPEN_TERMINAL} testId="home-place-terminal" disabled={!reachable} onClick={() => void openTerminal(root, undefined, node, group)}>
-            <SquareTerminalIcon />
-          </RowAction>
+          </Button>
+          <RowMenu label={`Actions for ${place.label}`} actions={actions} testId="home-place-menu" />
         </>
       }
     />
@@ -288,29 +274,24 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
       <div className="mx-auto grid w-full max-w-6xl gap-6 p-4 md:p-6">
         <h1 className="truncate text-lg font-semibold">{heading}</h1>
         <SessionStarter placement="tab" />
-        {error !== null && (
-          <p role="alert" className="text-sm text-destructive">
-            {error}
-          </p>
-        )}
+        {error !== null && <Notice tone="danger" role="alert">{error}</Notice>}
         <div className={cn("grid min-w-0 gap-6", !phone && "grid-cols-2 items-start")}>
           <div className="grid min-w-0 gap-6">
             <Section title={NEEDS_YOU} testId="home-needs" rows={sessionRows(sessions.needs)} limit={limit} empty="Nothing waits on you." />
-            <Section title={WORKING_NOW} testId="home-working" rows={sessionRows(sessions.working)} limit={limit} empty="No session is working." />
+            <Section title={WORKING_NOW} testId="home-working" rows={sessionRows(sessions.working)} limit={limit} />
             <Section title={RECENT_SESSIONS_LABEL} testId="home-recent" rows={sessionRows(sessions.recent)} limit={phone ? PHONE_ROWS : sessions.recent.length} empty="No sessions yet." />
           </div>
           <div className="grid min-w-0 gap-6">
-            <Section title={PLACES} testId="home-places" rows={places.map((place) => <PlaceItem key={place.key} place={place} group={group} />)} limit={limit} empty="No projects yet." />
-            <Section title={BOARD_CARDS} testId="home-cards" rows={overview?.cards.map((card) => <CardItem key={`${card.node}/${card.instance ?? ""}/${card.repository}/${card.card}`} card={card} />) ?? null} limit={limit} empty="No open cards." />
+            <Section title={PLACES} testId="home-places" rows={places.map((place) => <PlaceItem key={place.key} place={place} group={group} />)} limit={limit} />
+            <Section title={BOARD_CARDS} testId="home-cards" rows={overview?.cards.map((card) => <CardItem key={`${card.node}/${card.instance ?? ""}/${card.repository}/${card.card}`} card={card} />) ?? null} limit={limit} />
             <Section
               title={RECENT_COMMITS}
               testId="home-commits"
               rows={overview?.commits.map((commit) => <CommitItem key={`${commit.node}/${commit.instance ?? ""}/${commit.worktree}/${commit.id}`} commit={commit} group={group} />) ?? null}
               limit={limit}
-              empty="No commits yet."
               more={graph === null ? undefined : { label: OPEN_GRAPH, run: () => openCenterTab({ kind: "graph", ...graph }, { group, focus: true }) }}
             />
-            {machines.length > 0 && <Section title={MACHINES} testId="home-machines" rows={machines.map((machine) => <MachineItem key={machine.id} machine={machine} />)} limit={limit} empty="" />}
+            <Section title={MACHINES} testId="home-machines" rows={machines.map((machine) => <MachineItem key={machine.id} machine={machine} />)} limit={limit} />
           </div>
         </div>
       </div>

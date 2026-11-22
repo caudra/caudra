@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { HOME_TAB, tabId, type CenterTab, type WorktreeRef } from "@/center/model"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import type { OpenTarget } from "@/chat/machine/messages"
-import Home, { MACHINES } from "#web/home/home"
+import Home, { MACHINES, NEEDS_YOU, RECENT_SESSIONS_LABEL } from "#web/home/home"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import type { Project, Worktree } from "@/projects/api"
@@ -32,6 +32,7 @@ const REMOTE: LinkedNode = {
   revoked_at: null,
 }
 const MAIN_REF: WorktreeRef = { node: SELF_NODE, worktree: "main" }
+const PLACE_ACTIONS = ["home-place-board", "home-place-graph", "home-place-terminal"]
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -42,9 +43,9 @@ afterEach(() => {
   mock.restore()
 })
 
-async function mountHome(nodes: LinkedNode[] = [], projects: Project[] = [APP]): Promise<AppStore> {
+async function mountHome(nodes: LinkedNode[] = [], projects: Project[] = [APP], overview = { commits: [COMMIT], cards: [CARD] }): Promise<AppStore> {
   spyOn(globalThis, "fetch").mockImplementation((async (path: RequestInfo | URL) =>
-    String(path).includes("/overview") ? Response.json({ commits: [COMMIT], cards: [CARD] }) : Response.json([])) as unknown as typeof globalThis.fetch)
+    String(path).includes("/overview") ? Response.json(overview) : Response.json([])) as unknown as typeof globalThis.fetch)
   const store = createAppStore({
     fetch: (async () => Response.json([])) as unknown as typeof globalThis.fetch,
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -78,6 +79,41 @@ async function mountHome(nodes: LinkedNode[] = [], projects: Project[] = [APP]):
 function click(selector: string) {
   act(() => document.querySelector<HTMLElement>(`${selector} button`)!.click())
 }
+
+async function openPlaceMenu(place: Element) {
+  const trigger = place.querySelector<HTMLButtonElement>('[data-testid="home-place-menu"]')!
+  await act(async () => { trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })) })
+  return [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+}
+
+test("only Needs you and Recent sessions show an empty state", async () => {
+  await mountHome([], [], { commits: [], cards: [] })
+  const sections = [...document.querySelectorAll('section[data-testid^="home-"]')]
+  expect(sections.map((section) => section.getAttribute("aria-label"))).toEqual([NEEDS_YOU, RECENT_SESSIONS_LABEL])
+  for (const section of sections) expect(section.querySelector('[data-testid="home-empty"]')).not.toBeNull()
+})
+
+test("a checkout keeps New session inline and opens its graph from the menu", async () => {
+  const store = await mountHome()
+  const place = document.querySelector('[data-testid="home-place"]')!
+  expect(place.querySelector<HTMLButtonElement>('[data-testid="home-place-new-session"]')!.disabled).toBe(false)
+  for (const id of PLACE_ACTIONS) expect(document.querySelector(`[data-testid="${id}"]`)).toBeNull()
+
+  const items = await openPlaceMenu(place)
+  expect(items.map((item) => item.dataset.testid)).toEqual(PLACE_ACTIONS)
+  await act(async () => document.querySelector<HTMLElement>('[data-testid="home-place-graph"]')!.click())
+  const { groups, activeGroup } = store.getState().center
+  expect(groups[activeGroup]!.tabs).toEqual([HOME_TAB, tabId({ kind: "graph", ...MAIN_REF })])
+})
+
+test("offline checkouts disable New session and all menu actions", async () => {
+  await mountHome([{ ...REMOTE, online: false }], [{ ...APP, node: NODE, worktrees: [{ ...MAIN, node: NODE }] }])
+  const place = document.querySelector('[data-testid="home-place"]')!
+  expect(place.querySelector<HTMLButtonElement>('[data-testid="home-place-new-session"]')!.disabled).toBe(true)
+  const items = await openPlaceMenu(place)
+  expect(items.map((item) => item.dataset.testid)).toEqual(PLACE_ACTIONS)
+  for (const item of items) expect(item.getAttribute("aria-disabled")).toBe("true")
+})
 
 test("a recent session opens in a tab of its own", async () => {
   const store = await mountHome()
