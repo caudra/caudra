@@ -61,7 +61,7 @@ use url::{ParseError as UrlError, Url};
 
 use crate::link::LinkHub;
 use certificate::{CertificateManager, Certificates, Next};
-use direct::DirectCandidate;
+pub(crate) use direct::DirectCandidate;
 use limits::SignInLimits;
 #[cfg(feature = "web-ui")]
 pub(crate) use quic::OffersHttp3;

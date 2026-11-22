@@ -19,7 +19,7 @@ import { createAppStore, DEVICE_TOKEN, INFO_PATH, LOGIN_PATH, type AppState, typ
 import type { PageLocation } from "@/store/connect"
 import type { OpenNodeTerminalSocket } from "@/store/terminals"
 import { openTerminalSocket, terminalSocketUrl } from "@/terminal/link"
-import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddresses, probeOrder, type Address, type AddressKind, type Candidate, type ProbeOutcome, type ProbeOutcomes } from "~/servers/address"
+import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddresses, parseDirect, probeOrder, type Address, type AddressKind, type Candidate, type DirectPaths, type ProbeOutcome, type ProbeOutcomes } from "~/servers/address"
 import { createGate } from "~/servers/gate"
 import { watchNetwork } from "~/servers/network-watch"
 import { parsePairingLink } from "~/servers/pairing-link"
@@ -70,6 +70,8 @@ export interface ServerConnection {
   readonly media: StoreApi<MediaAccess | null>
   /** The address the last pick chose, null before one did. */
   readonly route: StoreApi<Route | null>
+  /** Where the server last said it takes QUIC past the relay, kept in memory only, null while it named nowhere. */
+  readonly direct: StoreApi<DirectPaths | null>
   /** Signed, address-aware requests without opening sockets, held while the app is in the background. */
   request: Send
   /** Opens `sessionId`'s chat on `node`, as the web does when its address names the session. */
@@ -147,6 +149,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   const probes = createStore<ProbeOutcomes>(() => ({}))
   const media = createStore<MediaAccess | null>(() => null)
   const chosenRoute = createStore<Route | null>(() => null)
+  const direct = createStore<DirectPaths | null>(() => null)
   const upgrade = createUpgrade({
     look: lookCloser,
     found: moveCloser,
@@ -429,7 +432,9 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   async function learnAddresses() {
     try {
       const response = await signedIn(serverFetch, storage)(ADDRESSES_PATH)
-      addresses = parseAddresses(await response.json())
+      const body: unknown = await response.json()
+      addresses = parseAddresses(body)
+      direct.setState(parseDirect(body), true)
       changed({ addresses })
     } catch (error) {
       console.debug("Caudra kept the addresses it knew", error)
@@ -552,6 +557,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     probes,
     media,
     route: chosenRoute,
+    direct,
     request: async (path, init) => {
       const send = signedIn(serverFetch, storage)
       try {

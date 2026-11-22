@@ -47,6 +47,7 @@ use super::relay_tests::{
 };
 use super::{ConnectState, ConnectStatus};
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
+use crate::addresses::{ADDRESSES_PATH, Addresses};
 use crate::auth::{TOO_MANY_SIGN_INS, UNKNOWN_HOST};
 use crate::devices::DEVICES_PATH;
 use crate::events::EVENTS_PATH;
@@ -456,6 +457,22 @@ fn direct_sign_ins_stop_at_the_limit_for_the_clients_network() {
         });
         assert_eq!(elsewhere.status, StatusCode::OK, "{}", elsewhere.body);
     }
+}
+
+#[test]
+fn addresses_name_the_direct_candidates_and_their_host() {
+    let relay = LocalRelay::start();
+    let (hub, status, _) = direct_hub(&relay);
+    let token = hub.device_token();
+
+    let reply = hub.send(Method::GET, ADDRESSES_PATH, |request| {
+        request.bearer_auth(&token)
+    });
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let listed: Addresses = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(listed.direct, status.direct_candidates);
+    assert_eq!(listed.direct_host, status.host);
 }
 
 #[test]
