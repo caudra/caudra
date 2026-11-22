@@ -19,6 +19,12 @@ type SocketData = string | ArrayBuffer | ArrayBufferView<ArrayBuffer>
 
 export type OpenWebSocket = (url: URL, protocols: readonly string[]) => Socket
 
+/** What a socket to a `caudra connect` host runs over: HTTP/3, or a platform WebSocket. */
+export type SocketTransport = "quic" | "websocket"
+
+/** Hears what the last socket to `host` opened over. */
+export type TransportHeard = (host: string, transport: SocketTransport) => void
+
 /** A platform WebSocket, whose React Native constructor takes the URL as a string only. */
 export const openPlatformSocket: OpenWebSocket = (url, protocols) => new WebSocket(url.href, [...protocols])
 
@@ -42,9 +48,10 @@ function bufferOf(data: ArrayBuffer | ArrayBufferView): ArrayBuffer {
  * app opens a WebSocket elsewhere, without a module that works, or to a host where QUIC failed on this network. A
  * socket whose opening never went out opens as a WebSocket with `openWebSocket` instead, and so do later sockets to its
  * host until the phone's network changes, as QUIC may be blocked there. One that went out and then failed closes with
- * 1006, as the server may have spent its ticket.
+ * 1006, as the server may have spent its ticket. `heard` learns, for each socket to a `caudra connect` host, whether it
+ * opened over QUIC or as a WebSocket.
  */
-export function createQuicSockets(native: QuicModule | null, openWebSocket: OpenWebSocket): OpenNativeSocket {
+export function createQuicSockets(native: QuicModule | null, openWebSocket: OpenWebSocket, heard: TransportHeard = () => {}): OpenNativeSocket {
   const sockets = new Map<number, QuicSocket>()
   /** The hosts whose openings never went out on the network in use. */
   const failedHosts = new Set<string>()
@@ -57,15 +64,19 @@ export function createQuicSockets(native: QuicModule | null, openWebSocket: Open
     failedHosts.clear()
   })
 
-  function takes(url: URL): boolean {
-    return url.protocol === SECURE_SOCKETS && url.hostname.endsWith(CONNECT_DOMAIN) && !failedHosts.has(url.host)
+  function connectHost(url: URL): boolean {
+    return url.protocol === SECURE_SOCKETS && url.hostname.endsWith(CONNECT_DOMAIN)
   }
 
   return (url, protocols) => {
-    if (native === null || unavailable || !takes(url)) return null
+    if (!connectHost(url)) return null
+    if (native === null || unavailable || failedHosts.has(url.host)) {
+      heard(url.host, "websocket")
+      return null
+    }
     const id = nextId++
     const openedOn = network
-    const socket = new QuicSocket(id, native, () => {
+    const socket = new QuicSocket(id, native, () => heard(url.host, "quic"), () => {
       sockets.delete(id)
       try {
         native.release(id)
@@ -76,6 +87,7 @@ export function createQuicSockets(native: QuicModule | null, openWebSocket: Open
       // An opening that began on the network before marks no host failed on this one, so at worst a host blocked here
       // costs one more try of a few seconds.
       if (openedOn === network) failedHosts.add(url.host)
+      heard(url.host, "websocket")
       return openWebSocket(url, protocols)
     })
     sockets.set(id, socket)
@@ -85,6 +97,7 @@ export function createQuicSockets(native: QuicModule | null, openWebSocket: Open
       sockets.delete(id)
       if (errorCode(error) === UNAVAILABLE) {
         unavailable = true
+        heard(url.host, "websocket")
         return null
       }
       socket.failSoon()
@@ -107,6 +120,7 @@ class QuicSocket implements Socket {
   constructor(
     private readonly id: number,
     private readonly native: QuicModule,
+    private readonly opened: () => void,
     private readonly release: () => void,
     private readonly fallBack: () => Socket,
   ) {}
@@ -168,6 +182,7 @@ class QuicSocket implements Socket {
       case "opened":
         if (this.state !== READY_STATE.connecting) return
         this.state = READY_STATE.open
+        this.opened()
         this.listeners.dispatch("open", {})
         return
       case "text":
