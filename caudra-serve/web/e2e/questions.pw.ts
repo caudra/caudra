@@ -17,7 +17,7 @@ import {
   WEB_ASK_SIDE_ANSWER,
   WEB_ASK_SIDE_QUESTION,
 } from "./model"
-import { answeredCountText, DEFERRED_QUESTION, nextUnansweredText } from "../client/src/chat/ask-words"
+import { answeredCountText, DEFERRED_QUESTION, MORE_ASK_ACTIONS, nextUnansweredText } from "../client/src/chat/ask-words"
 import { startSession } from "./actions"
 
 const exec = promisify(execFile)
@@ -128,8 +128,11 @@ test("F2 and Ask about this open a side question that reads the browser session'
   const shown = await ask(page, WEB_ASK_ABOUT_PROMPT)
   const panel = page.getByTestId("btw-panel")
 
-  if (info.project.name === "phone") await shown.getByTestId("ask-about").click()
-  else await page.keyboard.press("F2")
+  const more = shown.getByRole("button", { name: MORE_ASK_ACTIONS, exact: true })
+  if (info.project.name === "phone") {
+    await more.click()
+    await page.getByRole("menu").getByTestId("ask-about").click()
+  } else await page.keyboard.press("F2")
   await expect(panel).toBeVisible()
   await panel.getByTestId("btw-input").fill(WEB_ASK_SIDE_QUESTION)
   await panel.getByTestId("btw-input").press("Enter")
@@ -140,6 +143,7 @@ test("F2 and Ask about this open a side question that reads the browser session'
   const side = await requestsAbout(WEB_ASK_SIDE_QUESTION)
   expect(side.some((request) => JSON.stringify(request.userMessages).includes(ASK_REGION.question))).toBe(true)
   await panel.getByRole("button", { name: "Close side question", exact: true }).click()
+  if (info.project.name === "phone") await expect(more).toBeFocused()
   await shown.getByRole("radio").first().check()
   await shown.getByRole("button", { name: "Answer", exact: true }).click()
   await expect(page.getByText(WEB_ASK_REPLY, { exact: true })).toBeVisible()

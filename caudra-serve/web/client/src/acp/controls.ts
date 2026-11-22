@@ -150,11 +150,11 @@ export const implementedSchema = z.object({ sessionId: z.string().optional(), wa
 export const PLAN_READY_TEXTS = {
   title: "Plan complete",
   implement: "Implement plan",
-  implementHint: "Keep current context, implement the plan",
+  implementHint: "Keeps this conversation",
   clear: "Clear context and implement",
-  clearHint: "Start fresh session, then implement the plan",
+  clearHint: "New session with only the plan",
   refine: "Refine plan",
-  refineHint: "Dismiss and keep editing the plan",
+  refineHint: "Keep editing the plan",
   failed: "Could not implement the plan",
 } as const
 /** How a prompt that would plan behind Build work goes in: next in the queue, or in place of that work. */

@@ -1,5 +1,5 @@
-import { MessageSquareIcon, NotebookPenIcon, SquareIcon } from "lucide-react"
-import type { ComponentProps, ReactNode } from "react"
+import { EllipsisIcon, MessageSquareIcon, NotebookPenIcon, SquareIcon, type LucideIcon } from "lucide-react"
+import { useRef, type ComponentProps, type ReactNode } from "react"
 
 import { BTW_CLARIFY_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
 import {
@@ -8,6 +8,7 @@ import {
   ASK_ABOUT_HINT,
   EDIT_NOTE,
   HIDE_NOTE,
+  MORE_ASK_ACTIONS,
   NOTE_HINT,
   NOTE_LABEL,
   NOTE_PLACEHOLDER,
@@ -23,6 +24,7 @@ import type { AskDraft } from "@/chat/question"
 import type { Ask } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
 import { CardFooter } from "#web/components/ui/card"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuShortcut, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { Textarea } from "#web/components/ui/textarea"
 import { useStopFromAsk, type AskSeat, type FooterAction } from "@/headless/asks"
 import { sessionFeatures, useApp } from "@/store"
@@ -76,9 +78,68 @@ function useAskAbout(sessionId: string, ask: Ask): (() => void) | null {
   return () => setBtwOpen(sessionId, { requestId: ask.requestId, context, ...(taskId !== undefined && { taskId }) })
 }
 
+interface MenuAction {
+  action: AskAction
+  label: string
+  tip: string
+  icon: LucideIcon
+  run: () => void
+  testId: string
+}
+
+/** The ask's rarer actions behind an ellipsis. Each also waits, hidden, where its key finds it, and
+ * a pick runs once the menu has handed focus back to the ellipsis, so whatever it opens returns there. */
+function MoreActions({ actions }: { actions: MenuAction[] }) {
+  const trigger = useRef<HTMLButtonElement>(null)
+  const picked = useRef<(() => void) | null>(null)
+  return (
+    <>
+      {actions.map(({ action, run }) => (
+        <span key={action} hidden {...actionKey(action)} onClick={run} />
+      ))}
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button ref={trigger} type="button" variant="ghost" size="icon-sm" aria-label={MORE_ASK_ACTIONS} title={MORE_ASK_ACTIONS}>
+            <EllipsisIcon />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent
+          align="end"
+          onCloseAutoFocus={(event) => {
+            const run = picked.current
+            picked.current = null
+            if (!run) return
+            event.preventDefault()
+            trigger.current?.focus()
+            run()
+          }}
+        >
+          {actions.map(({ action, label, tip, icon: Icon, run, testId }) => (
+            <DropdownMenuItem
+              key={action}
+              title={tip}
+              aria-keyshortcuts={ASK_KEYS[action].shortcut}
+              onSelect={() => {
+                picked.current = run
+              }}
+              data-testid={testId}
+            >
+              <Icon aria-hidden />
+              {label}
+              <DropdownMenuShortcut className="pointer-coarse:hidden" aria-hidden>
+                {ASK_KEYS[action].label}
+              </DropdownMenuShortcut>
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </>
+  )
+}
+
 /** An ask's footer: anything `above` its buttons, its answers, then Later
- * and Dismiss, and at the end the note, a side question about the form, and
- * Stop, with a row naming their keys where a keyboard has them.
+ * and Dismiss, and at the end the note, then a menu with a side question about
+ * the form and Stop, with a row naming their keys where a keyboard has them.
  * An ask that offers no note or no Later passes null. */
 export function AskFooter({
   children,
@@ -106,6 +167,9 @@ export function AskFooter({
     stop && `${ASK_KEYS.stop.label} ${STOP_HINT}`,
     dismiss && `${ASK_KEYS.dismiss.label} ${dismiss.hint}`,
   ].filter(Boolean)
+  const menu: MenuAction[] = []
+  if (about) menu.push({ action: "about", label: ASK_ABOUT, tip: TIP_ASK_ABOUT, icon: MessageSquareIcon, run: about, testId: "ask-about" })
+  if (stop) menu.push({ action: "stop", label: STOP_AGENT, tip: TIP_STOP, icon: SquareIcon, run: stop, testId: "ask-stop" })
   return (
     <CardFooter className="flex flex-col items-stretch gap-1">
       {above}
@@ -140,18 +204,7 @@ export function AskFooter({
               <span className="ask-action-label">{noteLabel(note.draft)}</span>
             </KeyedButton>
           )}
-          {about !== null && (
-            <KeyedButton action="about" tip={TIP_ASK_ABOUT} onClick={about} variant="ghost" aria-label={ASK_ABOUT} data-testid="ask-about">
-              <MessageSquareIcon aria-hidden />
-              <span className="ask-action-label">{ASK_ABOUT}</span>
-            </KeyedButton>
-          )}
-          {stop !== null && (
-            <KeyedButton action="stop" tip={TIP_STOP} onClick={stop} variant="ghost" aria-label={STOP_AGENT} data-testid="ask-stop">
-              <SquareIcon aria-hidden className="size-3 fill-current" />
-              <span className="ask-action-label">{STOP_AGENT}</span>
-            </KeyedButton>
-          )}
+          {menu.length > 0 && <MoreActions actions={menu} />}
         </span>
       </div>
       {hints.length > 0 && (
