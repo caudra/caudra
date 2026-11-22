@@ -45,10 +45,11 @@ import {
   SMOKE_PROMPT,
   SMOKE_REPLY
 } from "./model"
-import { closeConversation, delegationCard, openConversation, shoot } from "./timeline"
+import { cardMenuItems, chooseCardAction, closeConversation, delegationCard, openConversation, shoot } from "./timeline"
 import {
   BACK_TO_MAIN,
   BACKGROUND_CHILD,
+  CANCEL_SUBAGENT,
   CHILD_STATES,
   CLOSE_CONVERSATION,
   DELEGATED,
@@ -418,12 +419,12 @@ test("a running child moves to the background from its card, and its card and th
     await expect.poll(async () => (await readFile(modelLog, "utf8").catch(() => "")).slice(modelStart).includes(JSON.stringify(BACKGROUND_CHILD_WAIT)), { timeout: 30_000 }).toBe(true)
     expect(features).toContain(BACKGROUND_FEATURE)
     await expect(card).toHaveAttribute("data-state", "working")
-    const move = card.getByRole("button", { name: BACKGROUND_CHILD, exact: true })
+    expect(await cardMenuItems(card)).toEqual([CANCEL_SUBAGENT, BACKGROUND_CHILD])
     await shoot(page, info, BACKGROUND_SHOTS, "01-card-offers-background", card)
-    await move.click()
+    await chooseCardAction(card, BACKGROUND_CHILD)
     await expect(card).toHaveAttribute("data-standing", IN_BACKGROUND)
-    await expect(move).toHaveCount(0)
     await expect(page.getByText(BACKGROUND_REPLY, { exact: true })).toBeVisible()
+    expect(await cardMenuItems(card)).toEqual([CANCEL_SUBAGENT])
     expect(sent).toHaveLength(1)
     expect(sent[0].params).toMatchObject({ sessionId: parentId, taskId: expect.any(String) })
     expect(answers.get(sent[0].id)).toMatchObject({ outcome: "backgrounded" })
@@ -432,7 +433,7 @@ test("a running child moves to the background from its card, and its card and th
 
     await page.reload()
     await agreesInBackground()
-    await expect(card.getByRole("button", { name: BACKGROUND_CHILD, exact: true })).toHaveCount(0)
+    expect(await cardMenuItems(card)).not.toContain(BACKGROUND_CHILD)
     if (!phone) await page.getByRole("button", { name: "Open right panel" }).click()
     await page
       .getByRole("navigation", { name: phone ? "Workspace" : "Right panel", exact: true })

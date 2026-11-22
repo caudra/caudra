@@ -14,7 +14,9 @@ import { DelegationCard, SHOWN_STEPS } from "./delegation-card"
 import { applyLive, newConversation, type ChildConversation } from "@/chat/children/reconcile"
 import { ParentContext } from "./source"
 import { delegationKey } from "@/chat/children/session"
-import { BRIEF, CHILD_STATES, DELEGATED, DELEGATING, earlierSteps, ENDINGS, GUIDANCE_QUEUED, IN_BACKGROUND, NEEDS_ANSWER, STOPPING, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
+import { BACKGROUND_CHILD, BRIEF, CANCEL_SUBAGENT, CHILD_STATES, DELEGATED, DELEGATING, earlierSteps, ENDINGS, GUIDANCE_QUEUED, IN_BACKGROUND, NEEDS_ANSWER, OPEN_CONVERSATION, STOP_KEEPS, STOPPING, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
+import { ServicesContext, type ChatServices } from "@/chat/transcript"
+import { BACKGROUND_FEATURE } from "@/orchestration/model"
 
 const PARENT = "parent"
 const CHILD = "tsk_find-the-callers"
@@ -112,6 +114,31 @@ function guidedCard(child: Subagent, waiting: string[], returned: ReturnedGuidan
   roots.push(root)
   act(() => root.render(cardTree(store, child, {})))
   return host.querySelector<HTMLElement>('[data-testid="delegation-card"]')!
+}
+
+/** The card of `child`, shown live over a ready session that can move children to the background, whose stops it records. */
+function liveCard(child: Subagent): { shown: HTMLElement; stops: string[][] } {
+  const store = appStore()
+  const stops: string[][] = []
+  store.setState({ sessionControls: { [PARENT]: { features: [BACKGROUND_FEATURE] } }, sessions: { [PARENT]: { ...emptySession(PARENT, null), readiness: "ready", subagents: [child] } } } as never)
+  const services: ChatServices = {
+    sessionId: PARENT,
+    stopChild: async (...args) => void stops.push(args),
+  }
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  roots.push(root)
+  act(() => root.render(<ServicesContext value={services}>{cardTree(store, child, {})}</ServicesContext>))
+  return { shown: host.querySelector<HTMLElement>('[data-testid="delegation-card"]')!, stops }
+}
+
+/** What the card's menu offers, opening it where it has one. */
+async function menuItems(shown: HTMLElement): Promise<string[]> {
+  const trigger = shown.querySelector<HTMLElement>('[data-testid="child-menu"]')
+  if (trigger === null) return []
+  await act(async () => void trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  return [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent ?? "")
 }
 
 const facts = (root: HTMLElement) => [...root.querySelectorAll(".child-facts")].map((line) => [...line.children].map((fact) => fact.textContent))
@@ -272,6 +299,29 @@ describe("a delegation card", () => {
 
     const [delegating] = steps(shown)
     expect(delegating.querySelector('ol[data-depth="1"] [data-testid="delegation-step"] .tool-target')!.textContent).toBe("file-1.ts")
+  })
+
+  test.each<[string, Partial<Subagent>, string[]]>([
+    ["a running child keeps its stop and its move to the background in its menu", {}, [CANCEL_SUBAGENT, BACKGROUND_CHILD]],
+    ["a child asked to stop offers neither again", { stopping: true }, []],
+    ["a child that ended has no menu", { state: "completed" }, []],
+  ])("%s", async (_, overrides, offered) => {
+    const { shown } = liveCard(subagent(overrides))
+
+    expect(shown.querySelector(".delegation-actions > button")!.textContent).toBe(OPEN_CONVERSATION)
+    expect(await menuItems(shown)).toEqual(offered)
+  })
+
+  test("stopping a child from its card asks first, and stops it only once confirmed", async () => {
+    const { shown, stops } = liveCard(subagent())
+    await menuItems(shown)
+
+    act(() => document.querySelector<HTMLElement>('[data-testid="stop-child"]')!.click())
+    expect(stops).toEqual([])
+    expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain(STOP_KEEPS.subagent)
+
+    await act(async () => document.querySelector<HTMLElement>('[data-testid="confirm-stop-child"]')!.click())
+    expect(stops).toEqual([[CHILD, "subagent"]])
   })
 
   test("a call that is not a delegation never nests a child, even one sharing its id", () => {

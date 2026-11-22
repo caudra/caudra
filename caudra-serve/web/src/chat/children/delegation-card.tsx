@@ -1,12 +1,12 @@
 import { BotIcon, SquareIcon } from "lucide-react"
-import { memo, useContext, useMemo, useState, type ComponentProps, type ReactNode } from "react"
+import { memo, useContext, useMemo, type ComponentProps, type ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "#web/chat/clock-leaf"
 import { Markdown } from "#web/chat/markdown"
 import { useRowDetailsKey } from "#web/chat/row-details"
 import { ChatRowMenu } from "#web/chat/row-menu"
-import { COPY_SKIP } from "#web/chat/selection-markdown"
+import { ChildActions } from "#web/chat/subagent-card"
 import { measureHeader, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
 import { Details } from "#web/chat/tools/bodies/kit"
 import { Qualifier, StateSlot } from "#web/chat/tools/header"
@@ -24,7 +24,6 @@ import { Button } from "#web/components/ui/button"
 import { cn } from "#web/lib/utils"
 import { returnedOf, useApp } from "@/store"
 
-import { BackgroundChild } from "./background-child"
 import { childSessionOf } from "@/chat/children/session"
 import { ParentContext, useDelegated, useParent, useStanding, useSubagent } from "./source"
 import { childEnding, type Standing } from "@/chat/children/standing"
@@ -188,7 +187,6 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
   const working = subagent === undefined || subagent.state === "working"
   const held = useHeldHeight(working)
   const label = subagent?.label || subagentId
-  const [said, setSaid] = useState<string | null>(null)
   const details = item ? toolDetails(item.call, item.id) : { facts: [] }
   const menu = useRowDetailsKey(details, !!item)
   return (
@@ -215,22 +213,16 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
       {subagent && <Ending subagent={subagent} />}
       {subagent && <ChildUsage subagent={subagent} />}
       {parent && (
-        <div className="delegation-actions" {...{ [COPY_SKIP]: true }}>
+        <ChildActions sessionId={parent.sessionId} id={subagentId} kind="subagent" label={label} active={working && !subagent?.stopping}>
           <Button type="button" size="xs" variant="outline" className="pointer-coarse:min-h-11" {...{ [OPENS_CHILD]: subagentId }} onClick={() => openChild(parent.sessionId, subagentId)}>
             {OPEN_CONVERSATION}
           </Button>
-          <BackgroundChild sessionId={parent.sessionId} subagentId={subagentId} size="xs" className="pointer-coarse:min-h-11" say={setSaid} />
           {cameBack && (
             <span className="self-center text-xs text-muted-foreground" data-testid="guidance-came-back">
               {GUIDANCE_CAME_BACK}
             </span>
           )}
-        </div>
-      )}
-      {said && (
-        <p role="alert" className="delegation-error">
-          {said}
-        </p>
+        </ChildActions>
       )}
     </ChildFrame>
   )

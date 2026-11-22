@@ -19,11 +19,10 @@ import { messageDetails } from "@/chat/message-details"
 import { useRowDetailsKey } from "#web/chat/row-details"
 import { ChatRowMenu } from "#web/chat/row-menu"
 import { ROW_LABELS } from "@/chat/row-actions"
-import { COPY_SKIP } from "#web/chat/selection-markdown"
 import { Thinking } from "#web/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
 import { BoundedText } from "#web/chat/show-more"
-import { ChildControls } from "#web/chat/subagent-card"
+import { ChildActions, ChildCalls } from "#web/chat/subagent-card"
 import { WorkGroup } from "#web/chat/tools/group"
 import { DecisionChips } from "#web/chat/tools/decisions"
 import { Qualifier, StateSlot } from "#web/chat/tools/header"
@@ -206,10 +205,10 @@ function BackgroundTaskRow({ task }: { task: TaskReport }) {
           task.truncated ? `Output truncated · ${task.outputTotalBytes?.toLocaleString()} bytes total` : undefined,
         ]}
       />
-      <ChildControls id={task.taskId} kind="task" active={isOpen(execution)} />
-      <div className="delegation-actions" {...{ [COPY_SKIP]: true }}>
+      <ChildCalls id={task.taskId} />
+      <ChildActions id={task.taskId} kind="task" label={target} active={isOpen(execution)}>
         <TaskLink taskId={task.taskId} className={COMPACT_LINK} />
-      </div>
+      </ChildActions>
     </ChildFrame>
   )
 }
