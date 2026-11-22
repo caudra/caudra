@@ -6,7 +6,7 @@ import { workbenchClient } from "@/workbench/client"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount, REPO } from "../testing"
 import { orderedOwners, publishConnections, publishFailure, repositoryConnections } from "./model"
 import { BROWSE, CloneForm, CloningProjects, CloneFromService, PARENT_DIRECTORY } from "./clone"
-import { PublishRepository } from "./publish"
+import { PUBLISH_TO, PublishRepository } from "./publish"
 
 const TREE: Worktree = { id: "tree", root: "/code/app", branch: "main", main: true, sessions: [], remote: null }
 const PROJECT: Project = { id: "project", name: "app", root: TREE.root, sessions: [], worktrees: [TREE] }
@@ -34,7 +34,7 @@ test("repository capability gates clone and publish, and owners sort user first"
 test("clone and publish buttons stay absent without the repository capability", async () => {
   await mount(<><CloneFromService onClick={() => {}} /><PublishRepository tree={TREE} /></>, async () => Response.json({ ...DATA, integrations: [DESCRIPTOR] }))
   expect(button("Clone from a service")).toBeUndefined()
-  expect(button("Publish to")).toBeUndefined()
+  expect(button(PUBLISH_TO)).toBeUndefined()
 })
 
 test.each([[], ["origin"]].map(remotes => ({ remotes })))("publish uses a private user-owned repository, retains partial success and retries only the push: %j", async ({ remotes }) => {
@@ -54,7 +54,7 @@ test.each([[], ["origin"]].map(remotes => ({ remotes })))("publish uses a privat
     }
     globalThis.fetch = fetch as typeof globalThis.fetch
     await mount(<PublishRepository tree={TREE} />, fetch)
-    await click(button("Publish to Forge"))
+    await click(button(`${PUBLISH_TO} ${DESCRIPTOR.name}`))
     await act(async () => { document.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })) })
     expect(document.querySelector('[role="alert"]')?.textContent).toBe(publishFailure(REPO, remote, FAILURE))
     expect(requests[0]?.body).toEqual({ owner: OWNER.id, name: "app", private: true, description: null })

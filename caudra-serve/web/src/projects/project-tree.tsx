@@ -1,4 +1,16 @@
-import { ChevronRightIcon, FolderIcon, GitBranchIcon, GitBranchPlusIcon, MessageSquarePlusIcon, PlusIcon, Trash2Icon, XIcon } from "lucide-react"
+import {
+  ChevronRightIcon,
+  CopyIcon,
+  FolderIcon,
+  GitBranchIcon,
+  GitBranchPlusIcon,
+  KanbanIcon,
+  MessageSquarePlusIcon,
+  PlusIcon,
+  Trash2Icon,
+  UploadIcon,
+  XIcon,
+} from "lucide-react"
 import { cn } from "cn"
 import { Fragment, useContext, useState, type ComponentProps, type FormEvent, type ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
@@ -6,12 +18,13 @@ import { useShallow } from "zustand/react/shallow"
 import { UNTITLED } from "#web/browser/target"
 import { scopeKey, type WorktreeRef } from "@/center/model"
 import { terminalLabel } from "@/terminal/api"
+import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { ServerText } from "#web/components/server-text"
 import { Button } from "#web/components/ui/button"
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger } from "#web/components/ui/context-menu"
 import { Input } from "#web/components/ui/input"
 import { CloneForm, CloneFromService, CloningProjects } from "#web/integrations/repositories/clone"
-import { PublishRepository } from "#web/integrations/repositories/publish"
+import { PublishForm, PUBLISH_TO, usePublishDestinations, type Destination } from "#web/integrations/repositories/publish"
 import {
   SidebarGroup,
   SidebarGroupAction,
@@ -68,20 +81,23 @@ const ADD = "Add"
 const BRANCH_NAME = "Branch, or empty for a new name"
 const CANCEL = "Cancel"
 const DISMISS = "Dismiss"
-const COPY_PATH = "Copy path"
+export const COPY_PATH = "Copy path"
 const PATH = "Path"
 const SHOW = "Show"
 const HIDE = "Hide"
 const WORKTREES_UNDER = "worktrees under"
 const WITH_WORKTREES_UNDER = "With the worktrees under it"
+const ACTIONS_FOR = "Actions for"
 /** Where this browser remembers a worktree row whose worktrees it hides. */
 const FOLDED_KEY = "caudra-sidebar-folded-"
 const FOLDED = "folded"
 /** How deep worktrees under worktrees indent before they line up, as the sidebar is narrow. */
 const MAX_INDENT_DEPTH = 3
 
-/** Shows a row's actions once a pointer or the keyboard reaches the row; a small screen always shows them. */
-const ON_ROW = "md:opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
+/** Shows a row's actions once a pointer or the keyboard reaches the row; a small screen or a touch screen always shows them. */
+const ON_ROW = "md:pointer-fine:opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
+/** Keeps a row's menu button shown while its menu is open. */
+const MENU_OPEN = "has-data-[state=open]:opacity-100"
 
 /** Whether `row` is the project or worktree row picked now. */
 function usePicked(row: SessionGroup): boolean {
@@ -117,7 +133,7 @@ function useOpenBoard(): (tree: Worktree) => void {
   }
 }
 
-function RowAction({
+function RowButton({
   label,
   testId,
   ...props
@@ -135,16 +151,50 @@ function RowAction({
   )
 }
 
-/** A row and its action buttons, whose commands `items` also open on a right click or a held finger. */
-function RowMenu({ items, children }: { items: ReactNode; children: ReactNode }) {
+/** A row, its buttons, and a ⋯ menu of its `actions`, which a right click or a held finger also opens after `newChat`. */
+function RowMenus({
+  label,
+  testId,
+  newChat,
+  actions,
+  children,
+}: {
+  label: string
+  testId: string
+  newChat: RowAction
+  actions: RowAction[]
+  children: ReactNode
+}) {
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
-        <div className={cn("group/row flex items-center", HOLD_FOR_MENU)}>{children}</div>
+        <div className={cn("group/row flex items-center", HOLD_FOR_MENU)}>
+          {children}
+          <div className={cn("flex shrink-0", ON_ROW, MENU_OPEN)}>
+            <RowMenu label={label} actions={actions} testId={testId} />
+          </div>
+        </div>
       </ContextMenuTrigger>
-      <ContextMenuContent className="w-52">{items}</ContextMenuContent>
+      <ContextMenuContent className="w-52">
+        {[newChat, ...actions].map(({ label: name, onSelect, icon: Icon, destructive, disabled }) => (
+          <Fragment key={name}>
+            {destructive && <ContextMenuSeparator />}
+            <ContextMenuItem variant={destructive ? "destructive" : "default"} disabled={disabled} onSelect={onSelect}>
+              {Icon && <Icon aria-hidden />}
+              {name}
+            </ContextMenuItem>
+          </Fragment>
+        ))}
+      </ContextMenuContent>
     </ContextMenu>
   )
+}
+
+/** What a menu calls publishing to `destination`, naming its host when another destination shares its service's name. */
+function publishLabel(destination: Destination, destinations: Destination[]): string {
+  const { descriptor, connection } = destination
+  const shared = destinations.filter((other) => other.descriptor.name === descriptor.name).length > 1
+  return `${PUBLISH_TO} ${shared ? `${descriptor.name} (${connection.host})` : descriptor.name}…`
 }
 
 /** Where a refused row is: its node, its directory, and its checkout when it is one. */
@@ -302,18 +352,18 @@ function WorktreeRow({ node, reachable }: { node: WorktreeNode; reachable: boole
   const newChat = () => void chatIn(worktreeGroup(worktree))
   const name = worktreeName(worktree)
   const foldLabel = `${folded ? SHOW : HIDE} ${WORKTREES_UNDER} ${name}`
+  const actions: RowAction[] = [
+    { label: OPEN_BOARD, icon: KanbanIcon, disabled: !reachable, onSelect: () => openBoard(worktree) },
+    { label: COPY_PATH, icon: CopyIcon, onSelect: () => copy(worktree.root, PATH) },
+    { label: `${REMOVE}…`, icon: Trash2Icon, destructive: true, disabled: !reachable, movesFocus: true, onSelect: () => setRemoving(true), testId: "remove-worktree" },
+  ]
   return (
     <SidebarMenuSubItem data-testid="worktree" data-worktree-id={worktree.id}>
-      <RowMenu
-        items={
-          <>
-            <ContextMenuItem disabled={!reachable} onSelect={newChat}>{NEW_CHAT}</ContextMenuItem>
-            <ContextMenuItem disabled={!reachable} onSelect={() => openBoard(worktree)}>{OPEN_BOARD}</ContextMenuItem>
-            <ContextMenuItem onSelect={() => copy(worktree.root, PATH)}>{COPY_PATH}</ContextMenuItem>
-            <ContextMenuSeparator />
-            <ContextMenuItem variant="destructive" disabled={!reachable} onSelect={() => setRemoving(true)}>{REMOVE}…</ContextMenuItem>
-          </>
-        }
+      <RowMenus
+        label={`${ACTIONS_FOR} ${name}`}
+        testId="worktree-actions"
+        newChat={{ label: NEW_CHAT, icon: MessageSquarePlusIcon, disabled: !reachable, onSelect: newChat }}
+        actions={actions}
       >
         <SidebarMenuSubButton asChild isActive={picked} className="min-w-0 flex-1">
           <button type="button" onClick={() => pick(worktreeGroup(worktree))} title={worktree.root}>
@@ -337,18 +387,10 @@ function WorktreeRow({ node, reachable }: { node: WorktreeNode; reachable: boole
             <ChevronRightIcon className={cn("transition-transform", !folded && "rotate-90")} />
           </Button>
         )}
-        <RowAction
-          label={`${REMOVE} ${name}`}
-          testId="remove-worktree"
-          disabled={!reachable}
-          onClick={() => setRemoving(true)}
-        >
-          <Trash2Icon />
-        </RowAction>
-        <RowAction label={`${NEW_CHAT} in ${name}`} testId="worktree-new-chat" disabled={!reachable} onClick={newChat}>
+        <RowButton label={`${NEW_CHAT} in ${name}`} testId="worktree-new-chat" disabled={!reachable} onClick={newChat}>
           <MessageSquarePlusIcon />
-        </RowAction>
-      </RowMenu>
+        </RowButton>
+      </RowMenus>
       {removing && reachable && <RemoveWorktreeDialog worktree={worktree} close={() => setRemoving(false)} />}
       <Refusal row={refusalRow(worktree.id, nodeOf(worktree), worktree.instance)} at={{ node: nodeOf(worktree), root: worktree.root, worktree: worktreeRefOf(worktree) }} />
       {children.length > 0 && !folded && (
@@ -372,24 +414,35 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
   const openBoard = useOpenBoard()
   const [creating, setCreating] = useState(false)
   const [removing, setRemoving] = useState(false)
+  const [publishing, setPublishing] = useState<Destination | null>(null)
   const linked = worktreeForest(project)
   const main = project.worktrees?.find(worktree => worktree.main)
+  const publishable = reachable ? main : undefined
+  const destinations = usePublishDestinations(publishable)
   const activity = useProjectActivity(project)
   const forming = creating && reachable
   const newChat = () => void chatIn(projectGroup(project))
+  const actions: RowAction[] = [
+    ...(project.worktrees === null
+      ? []
+      : [{ label: `${NEW_WORKTREE}…`, icon: GitBranchPlusIcon, disabled: !reachable, movesFocus: true, onSelect: () => setCreating(true), testId: "new-worktree" }]),
+    ...(main ? [{ label: OPEN_BOARD, icon: KanbanIcon, disabled: !reachable, onSelect: () => openBoard(main) }] : []),
+    { label: COPY_PATH, icon: CopyIcon, onSelect: () => copy(project.root, PATH) },
+    ...destinations.map((destination) => ({
+      label: publishLabel(destination, destinations),
+      icon: UploadIcon,
+      movesFocus: true,
+      onSelect: () => setPublishing(destination),
+    })),
+    { label: `${REMOVE}…`, icon: Trash2Icon, destructive: true, disabled: !reachable, movesFocus: true, onSelect: () => setRemoving(true), testId: "remove-project" },
+  ]
   return (
     <SidebarMenuItem data-testid="project-item">
-      <RowMenu
-        items={
-          <>
-            <ContextMenuItem disabled={!reachable} onSelect={newChat}>{NEW_CHAT}</ContextMenuItem>
-            {project.worktrees !== null && <ContextMenuItem disabled={!reachable} onSelect={() => setCreating(true)}>{NEW_WORKTREE}…</ContextMenuItem>}
-            {main && <ContextMenuItem disabled={!reachable} onSelect={() => openBoard(main)}>{OPEN_BOARD}</ContextMenuItem>}
-            <ContextMenuItem onSelect={() => copy(project.root, PATH)}>{COPY_PATH}</ContextMenuItem>
-            <ContextMenuSeparator />
-            <ContextMenuItem variant="destructive" disabled={!reachable} onSelect={() => setRemoving(true)}>{REMOVE}…</ContextMenuItem>
-          </>
-        }
+      <RowMenus
+        label={`${ACTIONS_FOR} ${project.name}`}
+        testId="project-actions"
+        newChat={{ label: NEW_CHAT, icon: MessageSquarePlusIcon, disabled: !reachable, onSelect: newChat }}
+        actions={actions}
       >
         <SidebarMenuButton
           size="sm"
@@ -404,23 +457,10 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
           <span className="truncate">{project.name}</span>
           <ActivityMark activity={activity} />
         </SidebarMenuButton>
-        {project.worktrees !== null && (
-          <RowAction
-            label={`${NEW_WORKTREE} of ${project.name}`}
-            testId="new-worktree"
-            disabled={!reachable}
-            onClick={() => setCreating(true)}
-          >
-            <GitBranchPlusIcon />
-          </RowAction>
-        )}
-        <RowAction label={`${REMOVE} ${project.name}`} testId="remove-project" disabled={!reachable} onClick={() => setRemoving(true)}>
-          <Trash2Icon />
-        </RowAction>
-        <RowAction label={`${NEW_CHAT} in ${project.name}`} testId="project-new-chat" disabled={!reachable} onClick={newChat}>
+        <RowButton label={`${NEW_CHAT} in ${project.name}`} testId="project-new-chat" disabled={!reachable} onClick={newChat}>
           <MessageSquarePlusIcon />
-        </RowAction>
-      </RowMenu>
+        </RowButton>
+      </RowMenus>
       {removing && reachable && <RemoveProjectDialog project={project} close={() => setRemoving(false)} />}
       {(linked.length > 0 || forming) && (
         <SidebarMenuSub data-testid="worktrees">
@@ -443,7 +483,7 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
         </SidebarMenuSub>
       )}
       <Refusal row={refusalRow(project.id, nodeOf(project), project.instance)} at={{ node: nodeOf(project), root: project.root }} />
-      {reachable && main && <PublishRepository tree={main} />}
+      {publishable && publishing && <PublishForm tree={publishable} destination={publishing} close={() => setPublishing(null)} />}
     </SidebarMenuItem>
   )
 }
