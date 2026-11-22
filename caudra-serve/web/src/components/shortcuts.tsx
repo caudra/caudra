@@ -155,15 +155,33 @@ function PageTitle() {
   return null
 }
 
-/** Owns the page's keys and the dialogs they open, and lets `children` open the same ones. */
-export function Shortcuts({ children }: { children: ReactNode }) {
-  const router = useRouter()
-  const store = useContext(StoreContext)!
-  const [help, setHelp] = useState(false)
-  const [picker, setPicker] = useState<PickerKind | null>(null)
-  const [palette, setPalette] = useState(false)
-  const [newTab, setNewTab] = useState(false)
-  const [sheet, setSheet] = useState<"devices" | "nodes" | "accounts" | "integrations" | "webhooks" | "inbox" | "issues" | null>(null)
+/** Marks the sessions the shown tabs hold as seen, apart from the
+ * shortcuts, so a tab switch redraws only this. */
+function SeenSessions() {
+  const seeSession = useApp((state) => state.seeSession)
+  const shown = useApp(useShallow((state) => shownSessions(state.center)))
+  useEffect(() => {
+    for (const id of shown) seeSession(id)
+  }, [shown, seeSession])
+  return null
+}
+
+function ShownGroupPicker({ close }: { close: () => void }) {
+  const activeGroup = useApp((state) => state.center.activeGroup)
+  return <NewTabPicker group={activeGroup} close={close} />
+}
+
+/** The palette's actions read what the page shows only while it is open, so
+ * a tab switch or a worktree change leaves the shortcuts undrawn. */
+function ShellPalette({ close, bindings, shell }: { close: () => void; bindings: Keybinding[]; shell: Shell }) {
+  const online = useApp((state) => state.connection === "online")
+  const webhooks = useApp(webhooksOn)
+  const activeGroup = useApp((state) => state.center.activeGroup)
+  const openUntitled = useApp((state) => state.openUntitled)
+  const shownTab = useApp((state) => activeTab(state.center))
+  const editorShown = useApp((state) => ["file", "untitled"].includes(state.center.tabs[activeTab(state.center)]?.kind ?? ""))
+  const chooseLanguage = useApp((state) => state.setChoosingLanguage)
+  const chatActions = useChatActions(online)
   const worktree = useWorktree()
   const boardTree = useBoardWorktree(worktree)
   const openPullRequests = useOpenPullRequests()
@@ -173,6 +191,35 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     const descriptor = integrations?.integrations.find(descriptor => descriptor.id === connection.integration)
     return descriptor?.capabilities.change_requests ? [{ descriptor }] : []
   }))
+  return (
+    <Palette
+      close={close}
+      actions={[
+        ...bindings
+          .filter((binding) => binding.run && !PALETTE_SKIPS.has(binding.id))
+          .map((binding) => ({ id: binding.id, label: binding.label, run: binding.run! })),
+        ...(online ? [{ id: "new-session", label: NEW_SESSION, run: shell.newSession }] : []),
+        { id: "new-file", label: NEW_FILE, run: () => openUntitled(activeGroup) },
+        ...(editorShown ? [{ id: "change-language", label: CHANGE_LANGUAGE, run: () => chooseLanguage(shownTab) }] : []),
+        ...chatActions,
+        ...settingsActions(shell, online, webhooks),
+        ...(online && boardTree ? [{ id: "open-board", label: "Open board", run: () => openInTab.board(worktreeRefOf(boardTree)) }] : []),
+        ...(online ? [{ id: "pull-requests", label: `${requestsNoun.charAt(0).toUpperCase()}${requestsNoun.slice(1)}s`, run: () => openPullRequests(worktree?.remote ? { host: worktree.remote.host, repo: worktree.remote.path } : undefined) }] : []),
+        ...(online && integrations && issueConnections(integrations).length > 0 ? [{ id: "issues", label: "Find an issue", run: shell.openIssues }] : []),
+      ]}
+    />
+  )
+}
+
+/** Owns the page's keys and the dialogs they open, and lets `children` open the same ones. */
+export function Shortcuts({ children }: { children: ReactNode }) {
+  const router = useRouter()
+  const store = useContext(StoreContext)!
+  const [help, setHelp] = useState(false)
+  const [picker, setPicker] = useState<PickerKind | null>(null)
+  const [palette, setPalette] = useState(false)
+  const [newTab, setNewTab] = useState(false)
+  const [sheet, setSheet] = useState<"devices" | "nodes" | "accounts" | "integrations" | "webhooks" | "inbox" | "issues" | null>(null)
   const returnFromHelp = useFocusReturn(help)
   const returnFromSheet = useFocusReturn(sheet !== null)
   const shell = useMemo<Shell>(
@@ -198,19 +245,11 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const docs = useDocsNavigation()
   const { toggleSidebar } = useSidebar()
   const online = useApp((state) => state.connection === "online")
-  const webhooks = useApp(webhooksOn)
-  const activeGroup = useApp((state) => state.center.activeGroup)
-  const openUntitled = useApp((state) => state.openUntitled)
-  const shownTab = useApp((state) => activeTab(state.center))
-  const editorShown = useApp((state) => ["file", "untitled"].includes(state.center.tabs[activeTab(state.center)]?.kind ?? ""))
-  const chooseLanguage = useApp((state) => state.setChoosingLanguage)
   const active = useApp((state) => state.activeSessionId)
   const open = useApp((state) => state.open)
-  const seeSession = useApp((state) => state.seeSession)
   const addContext = useApp((state) => state.addContext)
   const tabBindings = useTabBindings()
   const tabIds = new Set(tabBindings.map((binding) => binding.id))
-  const chatActions = useChatActions(online)
   const [wordWrap, setWordWrap] = useWordWrap()
   const [todoPanel, setTodoPanel] = useTodoPanel()
   const shownChild = useApp((state) => (active === null ? null : (state.openChildren[active] ?? null)))
@@ -233,10 +272,6 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     if (row !== null) open(row)
   }
   const next = (direction: -1 | 1) => step(shownOrder(organizedIn(store.getState())), direction)
-  const shown = useApp(useShallow((state) => shownSessions(state.center)))
-  useEffect(() => {
-    for (const id of shown) seeSession(id)
-  }, [shown, seeSession])
   useEffect(() => {
     if (active) recordVisit(localStorage, active)
   }, [active])
@@ -386,7 +421,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   return (
     <ShellContext.Provider value={shell}>
       {children}
-      {newTab && <NewTabPicker group={activeGroup} close={() => setNewTab(false)} />}
+      {newTab && <ShownGroupPicker close={() => setNewTab(false)} />}
       {picker && (
         <Suspense fallback={null}>
           <WorkbenchPicker kind={picker} close={() => setPicker(null)} />
@@ -394,22 +429,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       )}
       {palette && (
         <Suspense fallback={null}>
-          <Palette
-            close={() => setPalette(false)}
-            actions={[
-              ...bindings
-                .filter((binding) => binding.run && !PALETTE_SKIPS.has(binding.id))
-                .map((binding) => ({ id: binding.id, label: binding.label, run: binding.run! })),
-              ...(online ? [{ id: "new-session", label: NEW_SESSION, run: shell.newSession }] : []),
-              { id: "new-file", label: NEW_FILE, run: () => openUntitled(activeGroup) },
-              ...(editorShown ? [{ id: "change-language", label: CHANGE_LANGUAGE, run: () => chooseLanguage(shownTab) }] : []),
-              ...chatActions,
-              ...settingsActions(shell, online, webhooks),
-              ...(online && boardTree ? [{ id: "open-board", label: "Open board", run: () => openInTab.board(worktreeRefOf(boardTree)) }] : []),
-              ...(online ? [{ id: "pull-requests", label: `${requestsNoun.charAt(0).toUpperCase()}${requestsNoun.slice(1)}s`, run: () => openPullRequests(worktree?.remote ? { host: worktree.remote.host, repo: worktree.remote.path } : undefined) }] : []),
-              ...(online && integrations && issueConnections(integrations).length > 0 ? [{ id: "issues", label: "Find an issue", run: shell.openIssues }] : []),
-            ]}
-          />
+          <ShellPalette close={() => setPalette(false)} bindings={bindings} shell={shell} />
         </Suspense>
       )}
       <DevicesPanel
@@ -434,6 +454,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       />
       <WatchSheet />
       <PageTitle />
+      <SeenSessions />
       {sheet === "integrations" && <Suspense fallback={null}><IntegrationsDialog open onOpenChange={open => setSheet(open ? "integrations" : null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       {sheet === "issues" && <Suspense fallback={null}><IssuesDialog close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
       {sheet === "accounts" && <Suspense fallback={null}><AccountsPanel close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}

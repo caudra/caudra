@@ -3,6 +3,8 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { activeTab, HOME, tabId } from "@/center/model"
+import { newChatTab } from "#web/center/tab-menu"
 import { Shortcuts } from "#web/components/shortcuts"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import { TooltipProvider } from "#web/components/ui/tooltip"
@@ -25,7 +27,7 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-test("a listed session that changes but needs nobody leaves the shortcuts as they were", async () => {
+async function mountShortcuts() {
   const store = createAppStore({
     fetch: () => new Promise<Response>(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -54,9 +56,30 @@ test("a listed session that changes but needs nobody leaves the shortcuts as the
       </RouterContextProvider>
     )
   )
+  return { store, container }
+}
+
+test("a listed session that changes but needs nobody leaves the shortcuts as they were", async () => {
+  const { store, container } = await mountShortcuts()
   const before = drawnWith(container, Shortcuts)
 
   await act(async () => store.setState({ listed: [{ ...SESSION, name: "fix the build again" }] }))
 
+  expect(drawnWith(container, Shortcuts)).toBe(before)
+})
+
+test("switching the shown tab leaves the shortcuts as they were", async () => {
+  const { store, container } = await mountShortcuts()
+  const chat = newChatTab(store.getState())
+  await act(async () => {
+    const { openCenterTab, center } = store.getState()
+    openCenterTab(HOME, { group: center.activeGroup, focus: true })
+    openCenterTab(chat, { group: center.activeGroup, focus: true })
+  })
+  const before = drawnWith(container, Shortcuts)
+
+  await act(async () => store.getState().focusCenterTab(tabId(HOME)))
+
+  expect(activeTab(store.getState().center)).toBe(tabId(HOME))
   expect(drawnWith(container, Shortcuts)).toBe(before)
 })
