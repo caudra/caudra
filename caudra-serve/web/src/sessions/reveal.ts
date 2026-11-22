@@ -1,16 +1,16 @@
 import { useRouter } from "@tanstack/react-router"
 
+import type { OpenTarget } from "@/chat/machine/messages"
 import type { ChatTarget } from "@/chat/reveal"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { saveLayout } from "#web/lib/layout"
-import type { ListedSession } from "@/sessions/api"
 import { useApp } from "@/store"
 
 const TASKS_PANEL = "tasks"
 
 /** Shows `session`'s chat at `target`, and beside it on a wide screen the
  * Tasks panel at the background task a shell target runs as. */
-export function useRevealInChat(): (session: ListedSession, target: ChatTarget) => void {
+export function useRevealInChat(): (session: OpenTarget, target: ChatTarget) => void {
   const revealInChat = useApp((state) => state.revealInChat)
   const router = useRouter({ warn: false })
   const phone = usePhoneLayout()
