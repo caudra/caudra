@@ -1,7 +1,5 @@
 import { useEffect, useState } from "react"
-import { ExternalLinkIcon } from "lucide-react"
 
-import { Button } from "#web/components/ui/button"
 import { ContextMenuItem } from "#web/components/ui/context-menu"
 import type { workbenchClient } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
@@ -63,13 +61,10 @@ export function openOnLabel(url: string): string {
   return `Open on ${new URL(url).host}`
 }
 
-function openOnHost(url: string) {
+export function openOnHost(url: string) {
   window.open(url, "_blank", "noopener")
 }
 
-export function OpenOnHostButton({ url, className }: { url: string; className?: string }) {
-  return <Button variant="outline" size="xs" className={className} onClick={() => openOnHost(url)}><ExternalLinkIcon />{openOnLabel(url)}</Button>
-}
 
 /** The commit menu's way to its page on the code host, once its detail says
  * where that is. A repository without a hosted remote has none. */

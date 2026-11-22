@@ -1,32 +1,31 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
-import { XIcon } from "lucide-react"
+import { ArrowDownIcon, ArrowUpIcon, XIcon } from "lucide-react"
 
 import { FileTypeIcon } from "#web/components/file-icon"
+import { DetailSection } from "#web/components/surfaces/details"
 import { Button } from "#web/components/ui/button"
 import type { workbenchClient } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
-import { SHORT_HASH } from "@/workbench/model"
 import { onMiddleClick, openIntent } from "../../open"
 import type { RangeFiles } from "@/workbench/schema"
-import { OpenOnHostButton } from "../commit-detail"
 import { FileViewAction, GRAPH_VIEW, useFileView } from "../file-view"
 import { changeRows, changeTitle, toggled, type ChangeRow } from "../model"
 import { Action, Chevron, ChevronSpace, FileName, Indent, StatusLetter } from "../parts"
 import { changesetFiles, type Changeset, type FileCommands } from "../graph/actions"
 import { paint } from "../graph/lanes"
 import type { BranchSession } from "../graph/sessions"
-import { CommitFacts } from "../commit-facts"
-import { Badge, ChangedCounts, CommitFileMenu, OpenFileAction, shownNote } from "../graph/row"
+import { CommitFacts, CommitMenu, CommitSummary, Linked } from "../commit-facts"
+import { ChangedCounts, CommitFileMenu, OpenFileAction, shownNote } from "../graph/row"
 import { OVERSCAN, type GraphItem } from "../graph/use-graph"
 import { useVirtualRows } from "../../virtual-rows"
 
-const URL_PATTERN = /(https?:\/\/[^\s<>()]+)/
 /** A changed-file row's `gap-1`, in pixels. */
 const FILE_GAP = 4
 /** Where a changed-file row's indent starts, which with `FILE_GAP` puts the first chevron 12px in. */
 const FILE_START = 8
 /** A changed-file row's `h-[22px]`. */
 const FILE_ROW_PX = 22
+const FOOTER_BUTTON = "w-full rounded-sm pointer-coarse:min-h-11"
 
 type Detail = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; detail: RangeFiles }
 
@@ -52,13 +51,6 @@ export function useChangesetFiles(client: ReturnType<typeof workbenchClient>, ch
   return ready.get(changeset.key) ?? (state?.key === changeset.key ? state.detail : LOADING)
 }
 
-/** `text` with its web addresses as links. */
-export function Linked({ text }: { text: string }) {
-  return text.split(URL_PATTERN).map((part, index) => index % 2 === 1
-    ? <a key={index} href={part} target="_blank" rel="noreferrer" className="text-primary underline-offset-2 hover:underline">{part}</a>
-    : part)
-}
-
 type DetailPaneProps = {
   item: GraphItem | null
   detail: Detail | null
@@ -77,43 +69,42 @@ type DetailPaneProps = {
   cards?: ReactNode
 }
 
-/** The selected commit: its message, author, date, hash, parents, refs and files. */
+/** The selected commit: a header that stays put over its message, details and files, and a footer that opens them. */
 export function DetailPane({ item, detail, upstream, close, select, commands, view, webUrl, sessions, cards }: DetailPaneProps) {
   const scroll = useRef<HTMLDivElement>(null)
   if (!item) return <p className="wb-empty">Select a commit to see its details.</p>
   const { commit, row } = item
-  const header = (title: string) => <div className="flex h-8 shrink-0 items-center gap-1 border-b pr-1 pl-3">
-    <span className="min-w-0 flex-1 truncate text-xs font-semibold">{title}</span>
-    <Action label="Close Details" onClick={close}><XIcon /></Action>
-  </div>
-  const files = detail?.kind === "error" ? <p role="alert" className="text-xs text-destructive">{detail.error}</p>
-    : detail?.kind === "ready" && commands ? <Files scroll={scroll} detail={detail.detail} commands={commands} view={commit ? () => view(commit.id) : undefined} />
-    : detail && <p role="status" className="text-xs text-muted-foreground">Loading files…</p>
-  if (!commit) {
-    const incoming = row.kind === "incoming"
-    return <section aria-label="Commit details" className="flex min-h-0 flex-1 flex-col">
-      {header(incoming ? "Incoming Changes" : "Outgoing Changes")}
-      <div ref={scroll} className="relative min-h-0 flex-1 space-y-3 overflow-auto p-3 text-[13px]">
-        <p className="text-xs text-muted-foreground">{incoming
+  const ready = detail?.kind === "ready" ? detail.detail : null
+  const files = detail?.kind === "error" ? <p role="alert" className="px-3 text-xs text-destructive">{detail.error}</p>
+    : ready && commands ? <Files scroll={scroll} detail={ready} commands={commands} />
+    : detail && <p role="status" className="px-3 text-xs text-muted-foreground">Loading files…</p>
+  const closeAction = <Action label="Close Details" onClick={close}><XIcon /></Action>
+  const first = ready?.files[0]
+  const footer = commit ? <Button variant="secondary" size="sm" className={FOOTER_BUTTON} onClick={() => view(commit.id)}>View Commit</Button>
+    : first && commands && <Button variant="secondary" size="sm" className={FOOTER_BUTTON} onClick={() => commands.openChanges(first, { keep: true })}>Open All Changes</Button>
+  const incoming = row.kind === "incoming"
+  const RangeIcon = incoming ? ArrowDownIcon : ArrowUpIcon
+  return <section aria-label="Commit details" className="flex min-h-0 flex-1 flex-col text-[13px]">
+    <header className="shrink-0 border-b py-2 pr-1 pl-3">
+      {commit ? <CommitSummary commit={commit} color={paint(row.color)} actions={<><CommitMenu commit={commit} webUrl={webUrl} verb="Select" go={select} />{closeAction}</>} />
+        : <div className="flex min-w-0 items-center gap-2">
+          <RangeIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+          <h3 className="min-w-0 flex-1 truncate font-semibold">{incoming ? "Incoming Changes" : "Outgoing Changes"}</h3>
+          {closeAction}
+        </div>}
+    </header>
+    <div ref={scroll} data-testid="commit-details-body" className="relative flex min-h-0 flex-1 flex-col gap-3 overflow-auto pb-2">
+      <div className="flex flex-col gap-3 px-3 pt-3">
+        {commit ? <>
+          {commit.body && <p className="break-words whitespace-pre-wrap text-muted-foreground"><Linked text={commit.body} /></p>}
+          <DetailSection title="Details"><CommitFacts commit={commit} verb="Select" go={select} origin={item.origin} sessions={sessions}>{cards}</CommitFacts></DetailSection>
+        </> : <p className="text-xs text-muted-foreground">{incoming
           ? `Commits on ${upstream ?? "the upstream branch"} that this branch does not have yet. Pull to bring them in.`
-          : "Commits on this branch that its upstream does not have yet. Push to share them."}</p>
-        {files}
+          : "Commits on this branch that its upstream does not have yet. Push to share them."}</p>}
       </div>
-    </section>
-  }
-  const color = paint(row.color)
-  return <section aria-label="Commit details" className="flex min-h-0 flex-1 flex-col">
-    {header(`Commit ${commit.id.slice(0, SHORT_HASH)}`)}
-    <div ref={scroll} className="relative min-h-0 flex-1 space-y-3 overflow-auto p-3 text-[13px]">
-      <div className="max-h-60 overflow-auto">
-        <p className="font-semibold break-words whitespace-pre-wrap"><Linked text={commit.summary} /></p>
-        {commit.body && <p className="mt-2 break-words whitespace-pre-wrap text-muted-foreground"><Linked text={commit.body} /></p>}
-      </div>
-      <CommitFacts commit={commit} verb="Select" go={select} origin={item.origin} sessions={sessions}>{cards}</CommitFacts>
-      {commit.refs.length > 0 && <div className="flex flex-wrap gap-1">{commit.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={color} />)}</div>}
-      {webUrl && <OpenOnHostButton url={webUrl} />}
       {files}
     </div>
+    {footer && <footer className="shrink-0 border-t p-2">{footer}</footer>}
   </section>
 }
 
@@ -167,10 +158,9 @@ const FolderLine = memo(function FolderLine({ row, top, toggle }: FolderLineProp
   </button>
 })
 
-/** The changeset's files, and a button that opens them: the commit's own
- * tab with `view`, else the first file's change. Only the rows in sight of
- * `scroll` are drawn. */
-function Files({ scroll, detail, commands, view }: { scroll: RefObject<HTMLDivElement | null>; detail: RangeFiles; commands: FileCommands; view?: () => void }) {
+/** The changeset's files under their counts, which stay in sight while
+ * they scroll. Only the rows in sight of `scroll` are drawn. */
+function Files({ scroll, detail, commands }: { scroll: RefObject<HTMLDivElement | null>; detail: RangeFiles; commands: FileCommands }) {
   const [tree, setTree] = useFileView(GRAPH_VIEW)
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
   const stats = useMemo(() => new Map(detail.files.map(file => [file.path, file.stats])), [detail.files])
@@ -180,14 +170,13 @@ function Files({ scroll, detail, commands, view }: { scroll: RefObject<HTMLDivEl
   const margin = useOffsetIn(scroll, list)
   const { shown, height } = useVirtualRows(scroll, keys, FILE_ROW_PX, OVERSCAN, margin)
   const toggle = (path: string) => setClosed(previous => toggled(previous, path))
-  const first = detail.files[0]
   return <div>
-    <div className="flex items-center gap-1 text-xs">
+    <div data-testid="commit-files-bar" className="sticky top-0 z-10 flex h-7 items-center gap-1 border-y bg-background px-3 text-xs">
       <ChangedCounts detail={detail} />
       <span className="flex-1" />
       <FileViewAction tree={tree} setTree={setTree} />
     </div>
-    <div ref={list} role="list" aria-label="Changed files" className="relative -mx-3 my-1" style={{ height }}>
+    <div ref={list} role="list" aria-label="Changed files" className="relative my-1" style={{ height }}>
       {shown.map(item => {
         const row = rows[item.index]!
         const top = item.start - margin
@@ -196,9 +185,7 @@ function Files({ scroll, detail, commands, view }: { scroll: RefObject<HTMLDivEl
           : <FolderLine key={row.path} row={row} top={top} toggle={toggle} />
       })}
     </div>
-    {detail.files.length === 0 && <p className="text-xs text-muted-foreground">No files changed.</p>}
-    {detail.truncated && <p role="note" className="text-xs text-muted-foreground">{shownNote(detail)}</p>}
-    {view ? <Button variant="secondary" size="sm" className="mt-1 w-full rounded-sm" onClick={view}>View Commit</Button>
-      : first && <Button variant="secondary" size="sm" className="mt-1 w-full rounded-sm" onClick={() => commands.openChanges(first, { keep: true })}>Open All Changes</Button>}
+    {detail.files.length === 0 && <p className="px-3 text-xs text-muted-foreground">No files changed.</p>}
+    {detail.truncated && <p role="note" className="px-3 text-xs text-muted-foreground">{shownNote(detail)}</p>}
   </div>
 }

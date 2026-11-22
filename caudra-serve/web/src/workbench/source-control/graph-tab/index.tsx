@@ -178,7 +178,7 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
           footer={graph.shallow && graph.next === null && <ShallowNotice actions={actions} busy={busy} />} />
       </ResizablePanel>
       <ResizableHandle aria-label="Resize commit details" />
-      <ResizablePanel id="details" panelRef={details} defaultSize="35%" minSize="200px" collapsible collapsedSize="0px" className="flex min-h-0 min-w-0 flex-col">
+      <ResizablePanel id="details" panelRef={details} defaultSize={smallScreen ? "55%" : "35%"} minSize="200px" collapsible collapsedSize="0px" className="flex min-h-0 min-w-0 flex-col">
         <DetailPane item={item} detail={detail} upstream={graph.upstream?.name ?? null} close={() => select(null)}
           select={commit => setPending(commit)} commands={commands} view={view} sessions={item?.commit ? commitSessions(item.commit.refs, sessions) : []}
           webUrl={selectedCommit?.kind === "ready" ? selectedCommit.value.web_url : null}

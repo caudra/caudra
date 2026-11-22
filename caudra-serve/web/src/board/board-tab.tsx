@@ -241,7 +241,7 @@ function RepositoryPicker({ tree }: { tree: Worktree }) {
   return <DropdownMenu>
     <DropdownMenuTrigger asChild>
       <Button variant="ghost" size="xs" className="min-w-0 max-w-48 shrink rounded-sm pointer-coarse:min-h-11" aria-label={`Repository: ${name}`}>
-        <FolderGitIcon /><span className="truncate">{name}</span>
+        <FolderGitIcon /><span className="hidden truncate @md:inline">{name}</span>
       </Button>
     </DropdownMenuTrigger>
     <DropdownMenuContent align="start" className="max-h-80 w-64 overflow-y-auto">
