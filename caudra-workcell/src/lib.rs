@@ -3907,7 +3907,28 @@ fn shell_prepared(
                 ));
             }
         }
-        for command in &facts.commands {
+        let confined: Vec<bool> = facts
+            .commands
+            .iter()
+            .map(|command| {
+                facts.read_opacity.is_none()
+                    && command.context.is_some_and(|context| {
+                        read_only_shell::confined_read(
+                            &command.scope,
+                            &command.globs,
+                            &command.reads,
+                            &context.incoming,
+                            read_roots,
+                        )
+                    })
+            })
+            .collect();
+        // Past `read_opacity`, only redirects reading files can leave the line
+        // opaque, and each was confined with the command it feeds.
+        if !confined.is_empty() && confined.iter().all(|confined| *confined) {
+            opacity = None;
+        }
+        for (command, confined) in facts.commands.iter().zip(confined) {
             let workdir = pattern_analysis::singleton_workdir(command);
             let mut attributes = BTreeMap::new();
             if let Some(workdir) = workdir {
@@ -3922,16 +3943,7 @@ fn shell_prepared(
                 NORMALIZED_COMMAND_ATTRIBUTE.into(),
                 command.scope.normalized.clone(),
             );
-            if opacity.is_none()
-                && command.context.is_some_and(|context| {
-                    read_only_shell::confined_read(
-                        &command.scope,
-                        &command.globs,
-                        &context.incoming,
-                        read_roots,
-                    )
-                })
-            {
+            if opacity.is_none() && confined {
                 attributes.insert(CONFINED_READ_ATTRIBUTE.into(), CONFINED_READ_VALUE.into());
             }
             if !facts.opaque
@@ -6430,7 +6442,9 @@ mod tests {
     #[test_case("cat &> combined", true; "combined_redirect")]
     #[test_case("cat >& combined", true; "descriptor_syntax_file_target")]
     #[test_case("cat >&2log", true; "descriptor_prefixed_file_target")]
-    #[test_case("cat <input", true; "input_redirect")]
+    #[test_case("cat <input", false; "a_confined_input_redirect")]
+    #[test_case("cat </etc/passwd", true; "an_input_redirect_from_outside")]
+    #[test_case("cat </dev/tcp/example.com/80", true; "an_input_redirect_from_a_socket")]
     #[test_case("cat >/dev/nullx", true; "a_path_beginning_with_the_device")]
     #[test_case("cat >/dev/nul", true; "a_path_shorter_than_the_device")]
     #[test_case("cat >/dev/null/../../etc/passwd", true; "a_path_leading_through_the_device")]
@@ -6696,6 +6710,12 @@ mod tests {
     #[test_case("wc -l target/review/*.diff" => true ; "mined_glob_matching_nothing")]
     #[test_case("cd external_repos/OpenMausBot && ls" => true ; "mined_move_into_a_missing_directory")]
     #[test_case("git log --format='%h %ad %s' --date=short -n 1 HEAD~400" => true ; "mined_dated_log_line")]
+    #[test_case("wc -l < Cargo.toml" => true ; "a_count_of_a_redirected_file")]
+    #[test_case("wc -l < /etc/passwd" => false ; "a_count_of_a_file_from_outside")]
+    #[test_case("sort < .env" => false ; "a_protected_file_redirected")]
+    #[test_case("grep -rn /api/ src | sort -t: -k2,2n | uniq -c" => true ; "a_search_for_a_path_shaped_pattern")]
+    #[test_case("grep -A3 -m5 needle src/lib.rs" => true ; "mined_glued_context_and_count")]
+    #[test_case("diff -u Cargo.toml Cargo.lock" => true ; "a_unified_diff")]
     fn shell_preflight_marks_only_a_confined_read(command: &str) -> bool {
         let root = TempDir::new().expect("tempdir");
         confined_read_preflight_marks(root.path(), command)
@@ -9429,8 +9449,8 @@ mod tests {
 
     const PLAN_MARKER: &str = "planned";
     const PLAN_READ_COMMAND: &str = "ls";
-    const UNCLASSIFIED_COMMAND: &str = "true";
-    const UNCLASSIFIED_ALLOW_SCOPE: &str = "true";
+    const UNCLASSIFIED_COMMAND: &str = ":";
+    const UNCLASSIFIED_ALLOW_SCOPE: &str = ":";
 
     fn shell_in_plan_mode(command: &str) -> caudra_agent::ToolDoneEvent {
         let root = TempDir::new().expect("tempdir");
