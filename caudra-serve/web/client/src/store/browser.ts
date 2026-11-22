@@ -4,6 +4,7 @@ import type { DomFallbackReason, Tab, ViewerKind } from "@/browser/schema"
 import { browserProjectKey } from "@/center/model"
 import type { BrowserNews } from "@/events/stream"
 import type { NodeId } from "@/lib/node"
+import { shared } from "@/lib/share"
 import { scopeHasProject } from "@/store/projects"
 
 const VIEW_KEY = "caudra-browser-view"
@@ -63,6 +64,10 @@ export function createBrowserSlice(
     },
     browserNews: {},
     hearBrowser: (news) =>
-      set((state) => ({ browserNews: { ...state.browserNews, [browserProjectKey(news.node, news.project)]: news } })),
+      set((state) => {
+        const key = browserProjectKey(news.node, news.project)
+        const kept = shared(state.browserNews[key], news)
+        return kept === state.browserNews[key] ? state : { browserNews: { ...state.browserNews, [key]: kept } }
+      }),
   })
 }
