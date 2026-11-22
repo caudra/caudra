@@ -13,10 +13,10 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "#web/components/ui/sidebar"
-import { useNow } from "#web/hooks/use-now"
+import { useClock } from "#web/hooks/use-now"
 import type { ListedSession, Segment, SessionMatch } from "@/sessions/api"
 import { DELETE, DeleteSessionsDialog, HELD_IN_TERMINAL, useAnyHeldInTerminal } from "#web/sessions/delete-sessions"
-import { recentGroups, shownOrder, type Section } from "@/sessions/organization"
+import { midnight, recentGroups, shownOrder, type Section } from "@/sessions/organization"
 import { picked, selectedLabel, SelectionContext, type Selection } from "#web/sessions/selection"
 import {
   actionFailed,
@@ -191,7 +191,7 @@ function Rows({ items }: { items: ListedSession[] }) {
 
 /** Recent's rows under a heading for each day group they span, when they span more than one. */
 function RecentRows({ items }: { items: ListedSession[] }) {
-  const groups = recentGroups(items, useNow())
+  const groups = recentGroups(items, useClock(midnight))
   if (groups.length < 2) return <Rows items={items} />
   return groups.map((group) => (
     <Fragment key={group.rows[0]!.id}>

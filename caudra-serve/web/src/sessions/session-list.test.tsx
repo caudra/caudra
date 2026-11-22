@@ -1,5 +1,5 @@
 import { afterEach, expect, jest, mock, test } from "bun:test"
-import { act, StrictMode, type ReactNode } from "react"
+import { act, Profiler, StrictMode, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
@@ -582,6 +582,7 @@ test("rows from one checkout with one model have no colour bar or model name, an
 const RECENT_DIVIDER = '[data-testid="recent-divider"]'
 const DAYS_AGO_THIS_WEEK = 4
 const DAYS_AGO_OLDER = 30
+const MINUTE_MS = 60_000
 
 test("Recent heads each day group its rows span, in their order, and draws no heading for one group", () => {
   const daysAgo = (days: number) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString()
@@ -607,6 +608,24 @@ test("Recent heads each day group its rows span, in their order, and draws no he
   act(() => store.setState({ listed: rows.slice(2) }))
 
   expect(container.querySelector(RECENT_DIVIDER)).toBeNull()
+})
+
+test("a minute passing leaves Recent undrawn while its day groups stay the same", () => {
+  jest.useFakeTimers()
+  const daysAgo = (days: number) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString()
+  const rows = [
+    { ...listedIn("week", APP), updatedAt: daysAgo(DAYS_AGO_THIS_WEEK) },
+    { ...listedIn("old", APP), updatedAt: daysAgo(DAYS_AGO_OLDER) },
+  ]
+  const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
+  store.setState({ listed: rows })
+  let draws = 0
+  mount(store, <Profiler id="list" onRender={() => draws++}><SessionList /></Profiler>)
+  draws = 0
+
+  act(() => jest.advanceTimersByTime(MINUTE_MS))
+
+  expect(draws).toBe(0)
 })
 
 test("the open row counts its subagents and shells on one line, as every other row does", async () => {

@@ -202,7 +202,8 @@ const DAY_MS = 24 * 60 * 60 * 1000
 /** The days before yesterday that still count as this week. */
 const WEEK_DAYS = 7
 
-function midnight(time: number): number {
+/** The start of the local day `time` falls in, all a {@link RecentGroup} reads of the time. */
+export function midnight(time: number): number {
   const day = new Date(time)
   return new Date(day.getFullYear(), day.getMonth(), day.getDate()).getTime()
 }
