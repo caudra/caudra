@@ -24,6 +24,9 @@ import EyeIcon from "lucide-react-native/icons/eye"
 import InfoIcon from "lucide-react-native/icons/info"
 import TriangleAlertIcon from "lucide-react-native/icons/triangle-alert"
 import CircleIcon from "lucide-react-native/icons/circle"
+import CircleDotIcon from "lucide-react-native/icons/circle-dot"
+import CircleDashedIcon from "lucide-react-native/icons/circle-dashed"
+import CircleHelpIcon from "lucide-react-native/icons/circle-question-mark"
 import ClipboardListIcon from "lucide-react-native/icons/clipboard-list"
 import CopyIcon from "lucide-react-native/icons/copy"
 import CornerDownLeftIcon from "lucide-react-native/icons/corner-down-left"
@@ -62,6 +65,7 @@ import MessageCircleQuestionIcon from "lucide-react-native/icons/message-circle-
 import MessageSquareIcon from "lucide-react-native/icons/message-square"
 import MessageSquarePlusIcon from "lucide-react-native/icons/message-square-plus"
 import MinimizeIcon from "lucide-react-native/icons/minimize"
+import MinusIcon from "lucide-react-native/icons/minus"
 import MonitorIcon from "lucide-react-native/icons/monitor"
 import MonitorSmartphoneIcon from "lucide-react-native/icons/monitor-smartphone"
 import MoonIcon from "lucide-react-native/icons/moon"
@@ -180,6 +184,8 @@ export const icons = {
   close: XIcon,
   question: MessageCircleQuestionIcon,
   answer: { picked: CheckIcon, notPicked: CircleIcon },
+  option: { picked: CircleDotIcon, unpicked: CircleIcon, checked: SquareCheckIcon, unchecked: SquareIcon },
+  toolState: { drafting: CircleDashedIcon, queued: CircleIcon, unknown: CircleHelpIcon, abandoned: MinusIcon },
   subagent: BotIcon,
   shell: SquareTerminalIcon,
   interrupted: HistoryIcon,

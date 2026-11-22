@@ -14,10 +14,6 @@ const SHEET_GAP_PX = 12
 const MIN_BODY_FRACTION = 0.12
 const END_TOLERANCE = 1
 const CLOSE_LABEL = "Close"
-const PICKED = "●"
-const UNPICKED = "○"
-const CHECKED = "☑"
-const UNCHECKED = "☐"
 
 export { Button as SheetButton, type Tone } from "~/ui/button"
 
@@ -33,7 +29,7 @@ export function OptionRow({ label, description, picked, many, disabled = false, 
       onPress={onPress}
       className={`min-h-11 flex-row items-start gap-3 py-1 ${disabled ? "opacity-50" : ""}`}
     >
-      <Text className="text-base text-primary">{many ? (picked ? CHECKED : UNCHECKED) : picked ? PICKED : UNPICKED}</Text>
+      <Icon icon={many ? (picked ? icons.option.checked : icons.option.unchecked) : picked ? icons.option.picked : icons.option.unpicked} className="text-primary" />
       <View className="min-w-0 flex-1">
         <Text className="text-base text-foreground">{label}</Text>
         {description ? <Text className="text-xs text-muted-foreground">{description}</Text> : null}

@@ -10,20 +10,17 @@ import { useFoldHeader } from "~/chat/pinned-fold"
 import { HeaderNotes } from "~/chat/row-details"
 import { MONO } from "~/markdown/fonts"
 import { Icon } from "~/ui/icon"
+import { icons } from "~/ui/icons"
 
-const STATE_GLYPHS: Record<Exclude<Execution, "running" | "cancelling">, string> = {
-  drafting: "◌",
-  queued: "○",
-  awaitingApproval: "✋",
-  succeeded: "✓",
-  failed: "✕",
-  cancelled: "■",
-  unknown: "?",
+const STATE_ICONS: Record<Exclude<Execution, "running" | "cancelling">, LucideIcon> = {
+  drafting: icons.toolState.drafting,
+  queued: icons.toolState.queued,
+  awaitingApproval: icons.permission,
+  succeeded: icons.check,
+  failed: icons.close,
+  cancelled: icons.stop,
+  unknown: icons.toolState.unknown,
 }
-const PROBLEM_GLYPH = "⚠"
-const ABANDONED_GLYPH = "–"
-export const OPEN_MARK = "▾"
-export const CLOSED_MARK = "▸"
 export const TONE_CLASSES: Record<NonNullable<HeaderParts["tone"]>, string> = {
   failed: "text-destructive",
   warning: "text-muted-foreground",
@@ -47,7 +44,7 @@ export function Fold({ line, open, toggle, onLongPress, children }: { line: Reac
         onLongPress={onLongPress}
         className={`${actionable ? "min-h-11" : "min-h-8"} flex-row items-center gap-2`}
       >
-        <Text className="w-3 text-xs text-muted-foreground">{toggle === null ? "" : open ? OPEN_MARK : CLOSED_MARK}</Text>
+        <FoldMark open={toggle === null ? undefined : open} />
         {line}
       </Pressable>
       {open && children}
@@ -55,10 +52,20 @@ export function Fold({ line, open, toggle, onLongPress, children }: { line: Reac
   )
 }
 
+/** A chevron that turns down while its fold is open, or the room for one where nothing opens. */
+export function FoldMark({ open }: { open: boolean | undefined }) {
+  if (open === undefined) return <View className="w-4" />
+  return <Icon icon={open ? icons.down : icons.forward} size="sm" className="text-muted-foreground" />
+}
+
+/** A call's state as one icon, named for screen readers. A finished call that went wrong shows a warning, never a
+ * check, and one the response left behind a dash, never a cross. */
 function StateMark({ parts }: { parts: HeaderParts }) {
-  if (parts.execution === "running" || parts.execution === "cancelling") return <ActivityIndicator size="small" />
-  const glyph = parts.abandoned ? ABANDONED_GLYPH : parts.problem !== null ? PROBLEM_GLYPH : STATE_GLYPHS[parts.execution]
-  return <Text className={`w-4 text-center text-sm ${parts.tone === null ? "text-muted-foreground" : TONE_CLASSES[parts.tone]}`}>{glyph}</Text>
+  if (parts.execution === "running" || parts.execution === "cancelling") return <ActivityIndicator size="small" accessibilityLabel={parts.state} />
+  const icon = parts.abandoned ? icons.toolState.abandoned : parts.problem !== null ? icons.notice.warning : STATE_ICONS[parts.execution]
+  return <View accessible accessibilityRole="image" accessibilityLabel={parts.state}>
+    <Icon icon={icon} size="sm" className={parts.tone === null ? "text-muted-foreground" : TONE_CLASSES[parts.tone]} />
+  </View>
 }
 
 const CLOCK_CLASSES = "text-xs text-muted-foreground"
@@ -70,7 +77,7 @@ function LineClock({ clock }: { clock: HeaderClock }) {
   return <Text testID="tool-clock" className={CLOCK_CLASSES}>{formatElapsed(clock.ms)}</Text>
 }
 
-/** A call's header: how it stands, its verb and target, what qualifies its state, and its time. */
+/** A call's header: how it stands, its verb and target, which take the width, what qualifies its state, and its time. */
 export function ToolLine({ parts, icon }: { parts: HeaderParts; icon: LucideIcon }) {
   return (
     <View accessibilityLabel={`${rowName(parts)}, ${parts.state}`} className="min-w-0 flex-1 flex-row items-center gap-2">
@@ -84,8 +91,8 @@ export function ToolLine({ parts, icon }: { parts: HeaderParts; icon: LucideIcon
           </Text>
         )}
       </Text>
-      {parts.qualifier !== null && (
-        <Text numberOfLines={1} className={`max-w-32 text-xs ${parts.tone === null ? "text-muted-foreground" : TONE_CLASSES[parts.tone]}`}>
+      {parts.qualifier !== null && parts.qualifier !== parts.state && (
+        <Text numberOfLines={1} className={`max-w-24 text-xs ${parts.tone === null ? "text-muted-foreground" : TONE_CLASSES[parts.tone]}`}>
           {parts.qualifier}
         </Text>
       )}

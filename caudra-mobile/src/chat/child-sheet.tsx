@@ -1,12 +1,12 @@
 import { useContext, useEffect, useMemo, useReducer, useRef, useState } from "react"
-import { Modal, ScrollView, Text, TextInput, View } from "react-native"
+import { Modal, Pressable, ScrollView, Text, TextInput, View } from "react-native"
 import { KeyboardAvoidingView } from "react-native-keyboard-controller"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { useShallow } from "zustand/react/shallow"
 
 import { backgroundAnswerText, offersBackground } from "@/chat/children/background"
 import { earlierThan } from "@/chat/children/reconcile"
-import { listedChild } from "@/chat/children/session"
+import { childPath, listedChild } from "@/chat/children/session"
 import { childAsking, childEnding, childStanding } from "@/chat/children/standing"
 import {
   BACK_TO_MAIN,
@@ -19,6 +19,7 @@ import {
   MOVE_TO_COMPOSER,
   STOP_CHILD,
   STOPPING_CHILD,
+  TASK_CONTROLS,
   UNREAD_GUIDANCE,
 } from "@/chat/children/words"
 import { EMPTY_TRANSCRIPT } from "@/chat/reducer"
@@ -52,7 +53,9 @@ import { Buttons, ErrorText, SheetButton } from "~/asks/controls"
 import { ChildFacts, ChildStrip } from "~/chat/child-details"
 import { CallList, MessageList } from "~/chat/message-list"
 import { RowServices } from "~/chat/services"
-import { RowScopeContext, type RowScope } from "~/chat/sheets"
+import { OpenSheet, RowScopeContext, type RowScope } from "~/chat/sheets"
+import { FoldMark } from "~/chat/tools/line"
+import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
 
@@ -60,6 +63,7 @@ export const GUIDE_UNSUPPORTED = "Update the server to guide or replace subagent
 const FILL = { flex: 1 }
 const NO_WAITING: readonly string[] = []
 const NO_CALLS: readonly string[] = []
+const NO_STEPS: readonly Subagent[] = []
 
 /** The guidance `subagentId` has waiting: its task's list where the session keeps one, else what the session said it queued. */
 function waitingOf(state: AppState, sessionId: string, subagent: Subagent | undefined): readonly string[] {
@@ -90,8 +94,9 @@ function UnreadGuidance({ sessionId, subagentId }: { sessionId: string; subagent
   )
 }
 
-/** Guidance for a running child, with Replace behind a confirmation and Stop.
- * It says whether what was sent waits for the child or the child took it. */
+/** Guidance for a running child, with the rarer Replace, behind a
+ * confirmation, Move to background and Stop under More controls. It says
+ * whether what was sent waits for the child or the child took it. */
 function ChildGuide({ sessionId, subagent, ready, waiting }: { sessionId: string; subagent: Subagent; ready: boolean; waiting: number }) {
   const store = useContext(StoreContext)!
   const supported = useApp((state) => sessionFeatures(state, sessionId).includes(GUIDE_FEATURE))
@@ -103,6 +108,7 @@ function ChildGuide({ sessionId, subagent, ready, waiting }: { sessionId: string
   const [guide, dispatch] = useReducer(guideTransition, { kind: "editing" })
   const [delivery, setDelivery] = useState<Delivery | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [more, setMore] = useState(false)
   const submitting = useRef(false)
   const stopping = subagent.stopping === true
   const target: GuideTarget = { task_id: subagent.id, kind: "agent", state: stopping ? "cancelling" : "running" }
@@ -187,12 +193,20 @@ function ChildGuide({ sessionId, subagent, ready, waiting }: { sessionId: string
           </Buttons>
         </View>
       ) : (
-        <Buttons>
-          <SheetButton testID="guide-send" tone="primary" icon={icons.guide} label={busy ? SENDING_GUIDANCE : SEND_GUIDANCE} disabled={unavailable || busy || !text.trim()} onPress={() => submit(false)} />
-          <SheetButton testID="guide-replace" label={REPLACE} disabled={unavailable || busy || !text.trim()} onPress={() => submit(true)} />
-          {canBackground && <SheetButton label={subagent.backgrounding ? BACKGROUNDING_CHILD : BACKGROUND_CHILD} disabled={subagent.backgrounding} onPress={() => void background()} />}
-          <SheetButton testID="child-stop" icon={icons.stop} label={stopping ? STOPPING_CHILD : STOP_CHILD} disabled={!ready || stopping} onPress={stop} />
-        </Buttons>
+        <>
+          <View className="flex-row items-center gap-2">
+            <SheetButton testID="guide-send" tone="primary" icon={icons.guide} label={busy ? SENDING_GUIDANCE : SEND_GUIDANCE} disabled={unavailable || busy || !text.trim()} onPress={() => submit(false)} />
+            <Pressable testID="child-more" accessibilityRole="button" accessibilityState={{ expanded: more }} onPress={() => setMore(!more)} className="min-h-11 flex-row items-center gap-1 px-2">
+              <FoldMark open={more} />
+              <Text className="text-sm text-muted-foreground">{TASK_CONTROLS}</Text>
+            </Pressable>
+          </View>
+          {more && <Buttons>
+            <SheetButton testID="guide-replace" label={REPLACE} disabled={unavailable || busy || !text.trim()} onPress={() => submit(true)} />
+            {canBackground && <SheetButton icon={icons.background} label={subagent.backgrounding ? BACKGROUNDING_CHILD : BACKGROUND_CHILD} disabled={subagent.backgrounding} onPress={() => void background()} />}
+            <SheetButton testID="child-stop" icon={icons.stop} label={stopping ? STOPPING_CHILD : STOP_CHILD} disabled={!ready || stopping} onPress={stop} />
+          </Buttons>}
+        </>
       )}
       {restored && <Text accessibilityLiveRegion="polite" testID="guidance-returned" className="text-sm text-foreground">{GUIDANCE_RETURNED_TEXT}</Text>}
       {guide.kind === "editing" && <ErrorText text={guide.error} />}
@@ -233,9 +247,14 @@ function useListedTask(sessionId: string, initial: Task | undefined): Task | und
 export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { sessionId: string; subagentId: string; task?: Task; ready: boolean; onClose: () => void }) {
   const store = useContext(StoreContext)!
   const insets = useSafeAreaInsets()
+  const openSheet = useContext(OpenSheet)
   const row = useApp((state) => state.sessions[sessionId]?.subagents.find((child) => child.id === subagentId))
   const listedTask = useListedTask(sessionId, row === undefined ? task : undefined)
   const subagent = useMemo(() => row ?? (listedTask && listedChild(listedTask)), [row, listedTask])
+  const ancestors = useApp(useShallow((state) => {
+    const session = state.sessions[sessionId]
+    return session === undefined ? NO_STEPS : childPath(session, subagentId).slice(0, -1)
+  }))
   const asking = useApp((state) => childAsking(state.sessions[sessionId], subagentId))
   const listed = useApp((state) => taskWaiting(state, sessionId, subagentId))
   const waiting = useApp(useShallow((state) => waitingOf(state, sessionId, subagent)))
@@ -266,13 +285,21 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
     <Modal visible animationType="slide" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
       <KeyboardAvoidingView behavior="padding" style={FILL}>
         <View testID="child-sheet" className="flex-1 gap-2 bg-background px-3" style={{ paddingTop: insets.top, paddingBottom: insets.bottom }}>
-          <View className="flex-row items-center gap-2">
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} className="grow-0" contentContainerClassName="items-center gap-1">
             <IconButton testID="back-to-main" icon={icons.previous} label={BACK_TO_MAIN} chipLabel={BACK_TO_MAIN} onPress={onClose} />
-            <View className="min-w-0 flex-1">
-              <Text accessibilityRole="header" numberOfLines={1} className="text-base font-semibold text-foreground">{label}</Text>
-              <Text testID="child-state" className={`text-xs ${standing.tone === "failed" ? "text-destructive" : "text-muted-foreground"}`}>{standing.word}</Text>
-              {subagent && <ChildFacts sessionId={sessionId} subagent={subagent} />}
-            </View>
+            {ancestors.map((step) => (
+              <View key={step.id} className="flex-row items-center gap-1">
+                <Icon icon={icons.forward} size="sm" className="text-muted-foreground" />
+                <Pressable testID={`child-step-${step.id}`} accessibilityRole="button" onPress={() => openSheet({ kind: "child", subagentId: step.id })} className="min-h-11 max-w-48 justify-center px-2 active:bg-accent">
+                  <Text numberOfLines={1} className="text-sm text-foreground">{step.label || step.id}</Text>
+                </Pressable>
+              </View>
+            ))}
+          </ScrollView>
+          <View className="min-w-0 px-1">
+            <Text accessibilityRole="header" numberOfLines={1} className="text-base font-semibold text-foreground">{label}</Text>
+            <Text testID="child-state" className={`text-xs ${standing.tone === "failed" ? "text-destructive" : "text-muted-foreground"}`}>{standing.word}</Text>
+            {subagent && <ChildFacts sessionId={sessionId} subagent={subagent} />}
           </View>
           {earlier !== null && (
             <Buttons>
@@ -281,7 +308,7 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
           )}
           <RowScopeContext value={scope}>
             <RowServices rootSessionId={sessionId} sessionId={callSessionId}>
-              {projectedOnly ? <CallList sessionId={sessionId} keys={projected} /> : <MessageList sessionId={sessionId} running={working} source={source} />}
+              {projectedOnly ? <CallList sessionId={sessionId} keys={projected} /> : <MessageList sessionId={sessionId} running={working} source={source} footers />}
             </RowServices>
           </RowScopeContext>
           {ending && !working && (

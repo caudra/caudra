@@ -20,10 +20,11 @@ export function useFoldKey(id: string): string {
 /** What the rows around it ask of the session `sessionId` whose calls they
  * are: the pages of an output too large to send, and, of the root
  * `rootSessionId`, the server's diff of an edit and, while it is ready, a
- * stop to a task or child. Rows keep whether they are
+ * stop to a task or child. A `sideThread`'s rows are a side answer's, which
+ * the session cites but never forks or reverts at. Rows keep whether they are
  * open under `sessionId` too, unless a `FoldScope` inside says otherwise,
  * and read paths against where it runs. */
-export function RowServices({ rootSessionId, sessionId, children }: { rootSessionId: string; sessionId: string; children: ReactNode }) {
+export function RowServices({ rootSessionId, sessionId, sideThread = false, children }: { rootSessionId: string; sessionId: string; sideThread?: boolean; children: ReactNode }) {
   const outputPage = useApp((state) => state.outputPage)
   const editDiff = useApp((state) => state.editDiff)
   const stopChild = useApp((state) => state.stopChild)
@@ -34,11 +35,12 @@ export function RowServices({ rootSessionId, sessionId, children }: { rootSessio
     () => ({
       sessionId,
       showDecisions,
+      sideThread,
       outputPage: (id, handle, offset) => outputPage(sessionId, id, handle, offset),
       editDiff: (request: EditRequest) => editDiff(rootSessionId, request),
       stopChild: ready ? (id, kind) => stopChild(rootSessionId, id, kind) : undefined,
     }),
-    [rootSessionId, sessionId, outputPage, editDiff, stopChild, ready, showDecisions]
+    [rootSessionId, sessionId, sideThread, outputPage, editDiff, stopChild, ready, showDecisions]
   )
   return (
     <ServicesContext value={services}>

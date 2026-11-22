@@ -2,6 +2,7 @@ import type { LucideIcon } from "lucide-react-native"
 import { createContext, memo, useContext, useRef, useState } from "react"
 import { ActivityIndicator, Pressable, Text, View } from "react-native"
 
+import { ABOUT_FORM, aboutTask, askedFrom, NEW_THREAD } from "@/btw/words"
 import { brief } from "@/chat/budget"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { CHILD_STATES } from "@/chat/children/words"
@@ -17,7 +18,7 @@ import { useOpen } from "@/chat/tools/pins"
 import { toolEntry } from "@/chat/tools/registry"
 import { workSummary } from "@/chat/tools/summary"
 import { useItem, useMessageText, useShownItem, useTools, useTranscript } from "@/chat/transcript"
-import type { Ask, ChatItem, NoticeItem, RequestId, ToolCallState } from "@/chat/types"
+import type { Ask, AsidePrompt, ChatItem, NoticeItem, RequestId, ToolCallState } from "@/chat/types"
 import { documentMedia, outputMedia, type MediaItem } from "@/media/model"
 import { NoticeLine, PromptText } from "~/chat/row-details"
 import { Markdown } from "~/markdown/markdown"
@@ -62,26 +63,49 @@ const MessageText = memo(function MessageText({ id }: { id: string }) {
   return <Markdown text={useMessageText(id)} streaming={useStreaming(id)} />
 })
 
+/** The line that parts a side conversation from the one before it. */
+function ThreadBreak() {
+  return (
+    <View testID="btw-thread-break" className="mb-2 flex-row items-center gap-2">
+      <View className="h-px flex-1 bg-border" />
+      <Text className="text-xs text-muted-foreground">{NEW_THREAD}</Text>
+      <View className="h-px flex-1 bg-border" />
+    </View>
+  )
+}
+
+/** Who asked a side question, and what about, over its text. */
+function AsideFacts({ aside }: { aside: AsidePrompt }) {
+  return <>
+    {aside.from !== undefined && <Text testID="btw-from" className="text-xs text-muted-foreground">{askedFrom(aside.from)}</Text>}
+    {aside.clarifying && <Text testID="btw-clarifying" className="text-xs text-muted-foreground">{ABOUT_FORM}</Text>}
+    {aside.taskId !== undefined && <Text testID="btw-task" className="text-xs text-muted-foreground">{aboutTask(aside.taskId)}</Text>}
+  </>
+}
+
 const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt: boolean }) {
   const media = useTranscript((transcript) => messageOf(transcript.entities[id])?.media) ?? NO_MEDIA
   const decisions = useTranscript((transcript) => messageOf(transcript.entities[id])?.decisions)
+  const aside = useTranscript((transcript) => (prompt ? messageOf(transcript.entities[id])?.aside : undefined))
   const label = prompt ? ROW_LABELS.prompt : ROW_LABELS.reply
-  return (
+  return <>
+    {aside?.threadBreak && <ThreadBreak />}
     <RowActions target={{ kind: "item", key: id }} label={label}>
       {(open) => (
         <Pressable
-          testID={prompt ? "user-message" : "agent-message"}
+          testID={aside ? "btw-exchange" : prompt ? "user-message" : "agent-message"}
           accessible={false}
           onLongPress={open}
-          className={prompt ? "max-w-[90%] gap-2 self-end rounded-2xl bg-muted px-3 py-2" : "gap-2"}
+          className={prompt ? `max-w-[90%] gap-2 self-end rounded-2xl bg-muted px-3 py-2 ${aside?.unseen ? "opacity-70" : ""}` : "gap-2"}
         >
+          {aside && <AsideFacts aside={aside} />}
           {prompt ? <PromptText id={id} /> : <MessageText id={id} />}
           <MediaList items={media} />
           <DecisionChips decisions={decisions} />
         </Pressable>
       )}
     </RowActions>
-  )
+  </>
 })
 
 const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
@@ -222,7 +246,7 @@ function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?:
       {settled ? (
         <Text className="text-sm text-muted-foreground">{answer ?? ASK_CLOSED}</Text>
       ) : (
-        <Pressable onPress={() => attend(ask.requestId)} className="min-h-11 justify-center rounded-md border border-border px-3">
+        <Pressable accessibilityRole="button" onPress={() => attend(ask.requestId)} className="min-h-11 justify-center rounded-md border border-border px-3">
           <Text className="text-sm text-foreground">{ANSWER_ASK}</Text>
         </Pressable>
       )}
@@ -232,7 +256,7 @@ function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?:
 
 function StatusLine({ label, state, icon, onPress, testID }: { label: string; state: string; icon: LucideIcon; onPress: () => void; testID: string }) {
   return (
-    <Pressable testID={testID} accessibilityRole="button" onPress={onPress} className="min-h-8 flex-row items-center gap-2">
+    <Pressable testID={testID} accessibilityRole="button" onPress={onPress} className="min-h-11 flex-row items-center gap-2">
       <Icon icon={icon} size="sm" className="text-muted-foreground" />
       <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">
         <Text className="font-medium text-foreground">{label}</Text>
