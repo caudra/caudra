@@ -15,6 +15,8 @@ import * as format from "../graph/format"
 import { GRAPH_SOURCE_KEY } from "../graph/graph-source"
 import { SHOWN_ONLY, shownNote } from "../graph/row"
 import { mountSourceControl, unmountAll } from "../testing"
+import { COMMIT_ACTIONS, NOT_CLONED } from "../commit-facts"
+import { SYNC } from "../toolbar"
 import * as detail from "./detail"
 import * as table from "./table"
 import GraphTab, { GRAPH_SPLIT } from "."
@@ -256,6 +258,27 @@ test("a commit with many files draws only the rows in sight of its details", asy
   expect(drawn).toBeLessThan(MANY_FILES / 10)
 })
 
+test("the details' header and footer stay put while the message, facts and files scroll under the file counts", async () => {
+  const { client } = await mount()
+  const files = Array.from({ length: MANY_FILES }, (_, index) => ({ path: `src/f${index}.ts`, status: "M" as const, stats: { additions: 1, deletions: 0 } }))
+  client.commitDetail.mockImplementation(async () => ({ ...detailOf(C2), files, total: MANY_FILES }))
+  await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
+  const pane = details()!
+  const body = pane.querySelector<HTMLElement>('[data-testid="commit-details-body"]')!
+  const bar = body.querySelector<HTMLElement>('[data-testid="commit-files-bar"]')!
+
+  await act(async () => { body.scrollTop = body.scrollHeight; body.dispatchEvent(new Event("scroll")) })
+
+  const [header, scrolled, footer] = pane.children
+  expect(scrolled).toBe(body)
+  expect(header!.tagName).toBe("HEADER")
+  expect(header!.textContent).toContain("Add logout")
+  expect(footer!.tagName).toBe("FOOTER")
+  expect(footer!.textContent).toBe("View Commit")
+  expect(bar.classList).toContain("sticky")
+  expect(bar.nextElementSibling!.getAttribute("aria-label")).toBe("Changed files")
+})
+
 test("scrolling the commits draws only the table again, not the details beside it", async () => {
   const ids = Array.from({ length: MANY_COMMITS }, (_, index) => `c${index}`)
   const long: GitGraph = {
@@ -290,7 +313,7 @@ test("a shallow history ends in a notice, and its edge commit's parent reads as 
 
   expect(grid().querySelector('[role="note"]')!.textContent).toContain("History is shallow: older commits were not cloned")
   await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
-  expect(details()!.textContent).toContain(detail.NOT_CLONED)
+  expect(details()!.textContent).toContain(NOT_CLONED)
   expect(details()!.querySelector('[aria-label^="Select parent"]')).toBeNull()
 })
 
@@ -403,9 +426,10 @@ test("View Commit opens the commit's tab, and Open on the code host opens its pa
   try {
     const { store } = await mount()
     await act(async () => grid().querySelector<HTMLElement>('[aria-label="Add logout"]')!.click())
-    const button = (label: string) => [...details()!.querySelectorAll("button")].find(button => button.textContent === label)!
+    const button = (label: string) => [...details()!.querySelectorAll("button")].find(button => button.textContent === label || button.getAttribute("aria-label") === label)!
 
-    await act(async () => button("Open on example.com").click())
+    await act(async () => void button(COMMIT_ACTIONS).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+    await act(async () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "Open on example.com")!.click())
     expect(opened).toHaveBeenCalledWith(`${COMMITS_PAGE}${C2}`, "_blank", "noopener")
     await act(async () => button("View Commit").click())
     const commit = { kind: "commit" as const, ...WORKTREE, id: C2 }
@@ -467,7 +491,8 @@ test("a Git operation the tab starts holds the Source Control panel of the same 
   const { client } = await mount()
   const fetched = Promise.withResolvers<typeof COMMAND_OUTPUT>()
   Object.assign(client, { fetchRemote: () => fetched.promise })
-  await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Fetch"]')!.click())
+  await act(async () => { document.querySelector(`[aria-label="${SYNC}"]`)!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })) })
+  await act(async () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent === "Fetch")!.click())
   const panelClient = { refs: client.refs, graph: () => new Promise(() => undefined), stashes: async () => ({ stashes: [] }), stage: mock(async () => undefined) }
   await mountSourceControl(panelClient, CHANGED)
   const running = () => [...document.querySelectorAll('[role="status"]')].filter(status => status.textContent === "Fetch…")

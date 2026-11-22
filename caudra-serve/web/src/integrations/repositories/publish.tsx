@@ -8,23 +8,32 @@ import { useApp } from "@/store"
 import { useWorkbenchClient } from "#web/workbench/use-worktree"
 import { IntegrationFailure } from "../parts"
 import type { Owner, RepositorySummary } from "@/integrations/schema"
-import { useIntegrations } from "../use-integrations"
 import { orderedOwners, publishConnections, publishFailure } from "./model"
 
-type Destination = ReturnType<typeof publishConnections>[number]
+export type Destination = ReturnType<typeof publishConnections>[number]
 type Published = { repository: RepositorySummary; remote: string; added: boolean }
 
+export const PUBLISH_TO = "Publish to"
+
+/** Where `tree` can be published, none while there is no tree to publish. */
+export function usePublishDestinations(tree: Worktree | undefined): Destination[] {
+  const data = useApp(state => state.integrations)
+  const refresh = useApp(state => state.refreshIntegrations)
+  const wanted = tree !== undefined
+  useEffect(() => { if (wanted) void refresh() }, [wanted, refresh])
+  return tree ? publishConnections(data, tree.remote) : []
+}
+
 export function PublishRepository({ tree }: { tree: Worktree }) {
-  const { data } = useIntegrations()
-  const destinations = publishConnections(data, tree.remote)
+  const destinations = usePublishDestinations(tree)
   const [destination, setDestination] = useState<Destination | null>(null)
   return <>
-    {destinations.map(item => <Button key={item.connection.id} variant="ghost" size="sm" className="w-full justify-start text-xs pointer-coarse:min-h-11" title={item.connection.host} onClick={() => setDestination(item)}>Publish to {item.descriptor.name}</Button>)}
+    {destinations.map(item => <Button key={item.connection.id} variant="ghost" size="sm" className="w-full justify-start text-xs pointer-coarse:min-h-11" title={item.connection.host} onClick={() => setDestination(item)}>{PUBLISH_TO} {item.descriptor.name}</Button>)}
     {destination && <PublishForm tree={tree} destination={destination} close={() => setDestination(null)} />}
   </>
 }
 
-function PublishForm({ tree, destination: { connection, descriptor }, close }: { tree: Worktree; destination: Destination; close: () => void }) {
+export function PublishForm({ tree, destination: { connection, descriptor }, close }: { tree: Worktree; destination: Destination; close: () => void }) {
   const hub = useApp(state => state.integrationsClient)
   const client = useWorkbenchClient(tree.id, tree.node, tree.instance)
   const refresh = useApp(state => state.refreshProjects)
@@ -75,7 +84,7 @@ function PublishForm({ tree, destination: { connection, descriptor }, close }: {
     } finally { pending.current = false; setBusy(false) }
   }
   return <Dialog open onOpenChange={value => { if (!value && !busy) close() }}><DialogContent showCloseButton={!busy}>
-    <DialogHeader><DialogTitle>Publish to {descriptor.name}</DialogTitle><DialogDescription>Create a repository on {connection.host} and push this checkout.</DialogDescription></DialogHeader>
+    <DialogHeader><DialogTitle>{PUBLISH_TO} {descriptor.name}</DialogTitle><DialogDescription>Create a repository on {connection.host} and push this checkout.</DialogDescription></DialogHeader>
     <DialogForm onSubmit={event => { event.preventDefault(); void publish() }}>
       <DialogBody className="space-y-3">
         <fieldset disabled={busy || created !== null} className="space-y-3">

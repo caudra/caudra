@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { CheckIcon, TagsIcon, UserPlusIcon } from "lucide-react"
 import { toast } from "sonner"
+import { DetailRow } from "#web/components/surfaces/details"
 import { Button } from "#web/components/ui/button"
 import { Popover, PopoverBody, PopoverContent, PopoverHeader, PopoverTitle, PopoverTrigger } from "#web/components/ui/popover"
 import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
@@ -12,13 +13,14 @@ import { labelColors, mergeCandidates, overlayValue, type Overlay } from "./extr
 export const REVIEWERS_PERMISSION = "Requesting reviews requires write access to this repository"
 export const LABELS_PERMISSION = "Changing labels requires triage access to this repository"
 export const PEOPLE_FAILED = "Could not load people with access to this repository."
+const NONE = "None"
 const SEARCH_MS = 250
 const OUTCOME_RINGS: Record<Reviewer["outcome"], string> = { requested: "ring-muted-foreground", approved: "ring-green-600", changes_requested: "ring-destructive", commented: "ring-blue-500", dismissed: "ring-muted" }
 type Props = { request: RequestRef; detail: ChangeRequestDetail; descriptor: Descriptor; refresh: () => void }
 
 function Picker({ label, disabled, reason, icon, children, open, setOpen }: { label: string; disabled: boolean; reason: string; icon: ReactNode; children: ReactNode; open: boolean; setOpen: (open: boolean) => void }) {
   return <Popover open={open} onOpenChange={setOpen}>
-    <Tooltip><TooltipTrigger asChild><span><PopoverTrigger asChild><Button variant="ghost" size="icon" aria-label={label} disabled={disabled} className="pointer-coarse:min-h-11 pointer-coarse:min-w-11">{icon}</Button></PopoverTrigger></span></TooltipTrigger><TooltipContent>{disabled ? reason : label}</TooltipContent></Tooltip>
+    <Tooltip><TooltipTrigger asChild><span><PopoverTrigger asChild><Button variant="ghost" size="icon-xs" aria-label={label} disabled={disabled} className="pointer-coarse:size-11">{icon}</Button></PopoverTrigger></span></TooltipTrigger><TooltipContent>{disabled ? reason : label}</TooltipContent></Tooltip>
     <PopoverContent className="w-80 max-w-[calc(100vw-2rem)] [&>p]:shrink-0 [&>[role=status]]:shrink-0" align="start" showCloseButton><PopoverHeader><PopoverTitle>{label}</PopoverTitle></PopoverHeader>{children}</PopoverContent>
   </Popover>
 }
@@ -80,9 +82,10 @@ export function ReviewersRow({ request, detail, refresh }: Props) {
     } catch { toast.error(on ? `Could not request a review from ${person.login}` : `Could not remove the review request for ${person.login}`) }
     finally { pending.current = false; setBusy(false) }
   }
-  return <div className="flex flex-wrap items-center gap-3"><span className="text-muted-foreground">Reviewers</span>
-    {reviewers.map(person => <Tooltip key={`${person.team}:${person.login}`}><TooltipTrigger asChild><span tabIndex={0} aria-label={`${person.login}, ${person.outcome.replaceAll("_", " ")}`} className={`inline-flex size-7 items-center justify-center rounded-full bg-muted text-xs uppercase ring-2 ${OUTCOME_RINGS[person.outcome]}`}>{person.login.split("/").at(-1)!.slice(0, 2)}</span></TooltipTrigger><TooltipContent>{person.login}: {person.outcome.replaceAll("_", " ")}</TooltipContent></Tooltip>)}
-    <Picker label="Change reviewers" disabled={!allowed} reason={REVIEWERS_PERMISSION} icon={<UserPlusIcon className="size-4" />} open={open} setOpen={setOpen}>
+  return <DetailRow name="Reviewers"><div className="flex flex-wrap items-center gap-2">
+    {!reviewers.length && <span className="text-muted-foreground">{NONE}</span>}
+    {reviewers.map(person => <Tooltip key={`${person.team}:${person.login}`}><TooltipTrigger asChild><span tabIndex={0} aria-label={`${person.login}, ${person.outcome.replaceAll("_", " ")}`} className={`inline-flex size-6 items-center justify-center rounded-full bg-muted text-[0.65rem] uppercase ring-2 ${OUTCOME_RINGS[person.outcome]}`}>{person.login.split("/").at(-1)!.slice(0, 2)}</span></TooltipTrigger><TooltipContent>{person.login}: {person.outcome.replaceAll("_", " ")}</TooltipContent></Tooltip>)}
+    <Picker label="Change reviewers" disabled={!allowed} reason={REVIEWERS_PERMISSION} icon={<UserPlusIcon />} open={open} setOpen={setOpen}>
       <Search label="Search people with access" query={query} setQuery={setQuery} list={id} />
       {error != null && <p role="alert">{PEOPLE_FAILED} {error instanceof Error ? error.message : String(error)}</p>}
       {(!first.data || searching) && !error && <div role="status" aria-label="Loading people with access" className="space-y-2">{[0, 1, 2].map(row => <div key={row} className="h-8 rounded bg-muted" />)}</div>}
@@ -92,7 +95,7 @@ export function ReviewersRow({ request, detail, refresh }: Props) {
       })}</Options>
       {first.data && !searching && !candidates.length && !error && <p className="text-sm text-muted-foreground">{query.trim() ? "Nobody with access matches that." : "Nobody else has access to this repository."}</p>}
     </Picker>
-  </div>
+  </div></DetailRow>
 }
 
 function LabelChip({ label }: { label: Label }) { return <span className="rounded-full border px-2 py-0.5 text-xs" style={labelColors(label.color)}>{label.name}</span> }
@@ -124,8 +127,10 @@ export function LabelsRow({ request, detail, descriptor, refresh }: Props) {
     } catch { toast.error(on ? `Could not add label ${label.name}` : `Could not remove label ${label.name}`) }
     finally { pending.current = false; setBusy(false) }
   }
-  return <div className="flex flex-wrap items-center gap-2"><span className="text-muted-foreground">Labels</span>{labels.map(label => <LabelChip key={label.name} label={label} />)}
-    <Picker label="Change labels" disabled={!detail.viewer.can_triage} reason={LABELS_PERMISSION} icon={<TagsIcon className="size-4" />} open={open} setOpen={setOpen}>
+  return <DetailRow name="Labels"><div className="flex flex-wrap items-center gap-1.5">
+    {!labels.length && <span className="text-muted-foreground">{NONE}</span>}
+    {labels.map(label => <LabelChip key={label.name} label={label} />)}
+    <Picker label="Change labels" disabled={!detail.viewer.can_triage} reason={LABELS_PERMISSION} icon={<TagsIcon />} open={open} setOpen={setOpen}>
       <Search label="Search labels" query={query} setQuery={setQuery} list={id} />
       {error != null && <p role="alert">{error instanceof Error ? error.message : String(error)}</p>}
       {!data && !error && <p role="status">Loading labels…</p>}
@@ -136,5 +141,5 @@ export function LabelsRow({ request, detail, descriptor, refresh }: Props) {
       {data && !candidates.length && <p className="text-sm text-muted-foreground">{all.length ? "No label matches that." : "This repository has no labels."}</p>}
       {data?.truncated && <p className="text-xs text-muted-foreground">There are more labels than are listed here. Apply the rest on {descriptor.name}.</p>}
     </Picker>
-  </div>
+  </div></DetailRow>
 }

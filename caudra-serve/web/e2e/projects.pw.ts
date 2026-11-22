@@ -65,7 +65,8 @@ test("a refusal and the removal dialog link what they name, and removing a proje
 
   await page.getByTestId("scope").filter({ visible: true }).click()
   await row.hover()
-  await row.getByTestId("remove-project").click()
+  await row.getByTestId("project-actions").click()
+  await page.getByTestId("remove-project").click()
   const dialog = page.getByTestId("remove-project-dialog")
   await expect(dialog).toContainText("Terminals (1)")
   await dialog.getByRole("button", { name, exact: true }).click()
@@ -74,7 +75,8 @@ test("a refusal and the removal dialog link what they name, and removing a proje
 
   await page.getByTestId("scope").filter({ visible: true }).click()
   await row.hover()
-  await row.getByTestId("remove-project").click()
+  await row.getByTestId("project-actions").click()
+  await page.getByTestId("remove-project").click()
   await expect(dialog).toContainText("Sessions to archive (1)")
   await expect(dialog).toContainText("Terminals (1)")
   await expect(dialog).toContainText(`Tabs on this page (2)`)

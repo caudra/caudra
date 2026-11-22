@@ -7,7 +7,7 @@ import { branchRequests } from "@/integrations/client"
 import { useIntegrationRead } from "../use-read"
 import { newestChangeRequest } from "./model"
 import { useOpenChangeRequest } from "./open"
-import { RequestBadges } from "./summary"
+import { RequestPills } from "./summary"
 import { CreateRequest, type CreationContext } from "./create"
 import { requestNames } from "./naming"
 
@@ -21,7 +21,7 @@ export function ChangeRequestChip({ host, repo, branch, onOpen, creation, capabi
   return <>
     {error !== null && <IntegrationFailure error={error} />}
     {request && <Button variant="ghost" className="h-auto w-full flex-wrap justify-start gap-1 whitespace-normal text-left pointer-coarse:min-h-11" onClick={() => { open({ host, repo, number: request.number }); onOpen?.() }}>
-      <span>{sigil}{request.number} {request.title}</span><RequestBadges request={request} />
+      <span>{sigil}{request.number} {request.title}</span><RequestPills request={request} />
     </Button>}
     {data && error === null && creation && <CreateRequest key={branch} host={host} repo={repo} branch={branch} context={creation} existing={request ?? null} refresh={refresh} capabilities={capabilities} />}
   </>

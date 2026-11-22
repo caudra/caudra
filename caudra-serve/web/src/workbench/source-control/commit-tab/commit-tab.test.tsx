@@ -17,7 +17,7 @@ import { drag as dragFinger, hold as holdFinger, lift as liftFinger, settled as 
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "../../editors"
 import type { CommitDetail, DiffQuery } from "@/workbench/schema"
 import { SHOWN_ONLY, shownNote } from "../graph/row"
-import { ACTIVE_SESSIONS, NOT_CLONED } from "../graph-tab/detail"
+import { ACTIVE_SESSIONS, COMMIT_ACTIONS, NOT_CLONED } from "../commit-facts"
 import CommitTab from "."
 import { Listings } from "../../listings"
 
@@ -143,12 +143,19 @@ async function mount(detail = DETAIL, { focused = true, history = [CHILD, ID, PA
 const header = () => document.querySelector<HTMLElement>('header[aria-label="Commit"]')!
 const section = (title: string) => document.querySelector<HTMLElement>(`section[aria-label="${title}"]`)!
 const button = (within: HTMLElement, label: string) => [...within.querySelectorAll<HTMLButtonElement>("button")].find(element => element.textContent === label || element.getAttribute("aria-label") === label)!
+/** Opens the header's commit menu and lists its items' names. */
+async function commitMenu(): Promise<HTMLElement[]> {
+  await act(async () => void button(header(), COMMIT_ACTIONS).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  return [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+}
 
 test("the header shows the message, author, date, hash, parents, refs and totals", async () => {
   await mount()
 
   const text = header().textContent
-  for (const part of [SUBJECT, BODY, "Ada", "<ada@example.invalid>", ID, PARENT.slice(0, 7), "main", "v1", "2 files changed", "+3", "−1", "Open on example.com"]) expect(text).toContain(part)
+  for (const part of [SUBJECT, BODY, "Ada", "<ada@example.invalid>", ID, PARENT.slice(0, 7), "main", "+1", "2 files changed", "+3", "−1"]) expect(text).toContain(part)
+  expect(header().querySelector('[title="main, v1"]')).not.toBeNull()
+  expect((await commitMenu()).map(item => item.textContent)).toEqual(["Open on example.com", "Copy Commit ID", `Open parent ${PARENT.slice(0, 7)}`])
 })
 
 test("the header lists the sessions at work on the commit's branches, and a click opens one in a tab of its own", async () => {
@@ -218,7 +225,8 @@ test("Open on the code host opens the commit's page in a new window", async () =
   const opened = spyOn(window, "open").mockImplementation(() => null)
   try {
     await mount()
-    await act(async () => button(header(), "Open on example.com").click())
+    const [host] = await commitMenu()
+    await act(async () => host!.click())
     expect(opened).toHaveBeenCalledWith(PAGE, "_blank", "noopener")
   } finally { opened.mockRestore() }
 })
@@ -234,9 +242,9 @@ test("the session that made the commit shows in the header and opens in a tab of
   expect(open.mock.calls).toEqual([[{ id: origin.session, title: origin.title, cwd: origin.cwd }, "tab"]])
 })
 
-test("a commit without a hosted remote has no Open on button", async () => {
+test("a commit without a hosted remote has no Open on item", async () => {
   await mount({ ...DETAIL, web_url: null })
-  expect(header().textContent).not.toContain("Open on")
+  expect((await commitMenu()).map(item => item.textContent)).not.toContain("Open on example.com")
 })
 
 test("a file opens as it is now, revealed in Files, or as its change in a diff tab", async () => {

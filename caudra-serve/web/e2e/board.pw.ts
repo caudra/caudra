@@ -44,6 +44,11 @@ async function closeTab(page: Page, testId: string) {
   await expect(page.getByTestId(testId)).toHaveCount(0)
 }
 
+/** Opens the board's Filters popover, which holds the labels, session, working and archived criteria. */
+async function openFilters(page: Page) {
+  await page.getByTestId("board-toolbar").filter({ visible: true }).getByRole("button", { name: /^Filters/ }).click()
+}
+
 async function fixture(name: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const root = join(runtime.project, name)
@@ -151,11 +156,13 @@ test("plan work on the board: add, edit, move and archive cards, and rename, add
   await expect(card(lane("Todo"), EDITED)).toBeVisible()
   await expect(card(lane("Review"), SECOND)).toHaveCount(0)
   await filter.fill("")
-  await page.getByRole("button", { name: "Filter by label", exact: true }).click()
-  await page.getByRole("menuitemcheckbox", { name: LABEL, exact: true }).click()
-  await page.keyboard.press("Escape")
+  await openFilters(page)
+  const labelToggle = page.getByRole("group", { name: /^Filter by label/ }).getByRole("button", { name: LABEL, exact: true })
+  await labelToggle.click()
+  await expect(labelToggle).toHaveAttribute("aria-pressed", "true")
   await expect(card(lane("Review"), SECOND)).toHaveCount(0)
-  await page.getByRole("button", { name: "Clear filters", exact: true }).click()
+  await page.getByRole("button", { name: "Reset filters", exact: true }).click()
+  await page.keyboard.press("Escape")
   await expect(card(lane("Review"), SECOND)).toBeVisible()
 
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
@@ -209,11 +216,15 @@ test("plan work on the board: add, edit, move and archive cards, and rename, add
   await expect(dialog).toBeHidden()
   await expect(card(lane("Done"), SECOND)).toHaveCount(0)
   const archived = page.getByRole("button", { name: "Show archived", exact: true })
+  await openFilters(page)
   await archived.click()
   await expect(archived).toHaveAttribute("aria-pressed", "true")
+  await page.keyboard.press("Escape")
   await expect(card(lane("Done"), SECOND)).toContainText("Archived")
   await cardMenu(lane("Done"), SECOND, "Unarchive")
+  await openFilters(page)
   await archived.click()
+  await page.keyboard.press("Escape")
   await expect(card(lane("Done"), SECOND)).toBeVisible()
 
   await closeTab(page, "board-tab")
@@ -277,11 +288,13 @@ test("link a session and a commit to a card, follow the links both ways, and sta
   await backlog.getByRole("textbox", { name: "New card in Backlog", exact: true }).press("Enter")
   const unlinked = backlog.getByTestId("board-card").filter({ hasText: SECOND })
   await expect(unlinked).toBeVisible()
+  await openFilters(page)
   await page.getByRole("button", { name: "Filter by session", exact: true }).click()
   await page.getByRole("menuitemcheckbox").first().click()
   await expect(unlinked).toBeHidden()
   await expect(card).toBeVisible()
-  await page.getByRole("button", { name: "Clear filters", exact: true }).click()
+  await page.getByRole("button", { name: "Reset filters", exact: true }).click()
+  await page.keyboard.press("Escape")
   await expect(unlinked).toBeVisible()
 
   const id = await cardId(card)
@@ -424,8 +437,10 @@ test("open a linked worktree's board from the sidebar, switch repositories, and 
   await expect(sessions).toContainText("Linked")
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
   await expect(dialog).toBeHidden()
+  await openFilters(page)
   await page.getByRole("button", { name: "Filter by session", exact: true }).filter({ visible: true }).click()
   await expect(page.getByRole("menuitemcheckbox").filter({ has: named })).toHaveCount(1)
+  await page.keyboard.press("Escape")
   await page.keyboard.press("Escape")
   expect(errors).toEqual([])
 })

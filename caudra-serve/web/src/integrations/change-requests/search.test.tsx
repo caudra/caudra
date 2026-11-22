@@ -6,7 +6,9 @@ import type { Project } from "@/projects/api"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount, REPO, REQUEST } from "../testing"
 import type { ChangeRef, Integrations, SearchEntry, SearchQuery, SearchResult } from "@/integrations/schema"
 import { SEARCH_CAP, SEARCH_PREFERENCES, SEARCH_STALE_MS } from "./search-model"
-import PullRequestsTab from "./search-tab"
+import PullRequestsTab, { CLEAR_SEARCH, REFRESH } from "./search-tab"
+import { FILTERS, filtersLabel, RESET_FILTERS } from "#web/components/surfaces/filter-disclosure"
+import { RETRY } from "../parts"
 import { useOpenPullRequests } from "./open"
 
 const TAB = { kind: "pull-requests" as const, host: HOST, repo: REPO }
@@ -28,6 +30,7 @@ async function change(name: string, value: string) {
   })
 }
 const enter = () => act(async () => { labelled(`Search ${NOUN}s`).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+const openFilters = () => click(document.querySelector<HTMLButtonElement>(`[aria-label^="${FILTERS}"]`)!)
 const answer = (entries: SearchEntry[] = [ENTRY], cursor: string | null = null): SearchResult => ({ entries, cursor, errors_by_repo: {} })
 
 async function setup(options: {
@@ -90,16 +93,22 @@ test("text filters and menu choices send the parsed query and persist preference
   await change(`Search ${NOUN}s`, 'label:bug -label:wontfix author:ada fix')
   await enter()
   expect(calls.at(-1)?.query).toMatchObject({ labels: ["bug"], exclude_labels: ["wontfix"], author: "ada", text: "fix" })
+  expect(labelled(filtersLabel(2))).not.toBeNull()
+  await openFilters()
   await change("Draft", "false")
   expect(labelled<HTMLInputElement>(`Search ${NOUN}s`).value).toContain("draft:false")
   expect(calls.at(-1)?.query.draft).toBe(false)
   await act(async () => { labelled<HTMLElement>("Involvement").querySelectorAll<HTMLButtonElement>("button")[1]!.click() })
   await change("Sort", "newest")
   expect(JSON.parse(localStorage.getItem(SEARCH_PREFERENCES)!)).toMatchObject({ involvement: "reviewing", sort: "newest" })
+  await click(button(RESET_FILTERS))
+  expect(labelled<HTMLInputElement>(`Search ${NOUN}s`).value).toBe("-label:wontfix fix")
+  expect(JSON.parse(localStorage.getItem(SEARCH_PREFERENCES)!)).toMatchObject({ involvement: "all", sort: "newest" })
 })
 
 test.each(["Author", "Labels"])("the loaded %s picker rewrites the matching qualifier", async name => {
   const { calls } = await setup({ search: () => Response.json(answer([{ ...ENTRY, labels: [{ name: "bug", color: null, description: null }] }])) })
+  await openFilters()
   await click([...document.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === name)!)
   await click(document.querySelector<HTMLButtonElement>('[role="option"]')!)
   expect(calls.at(-1)?.query).toMatchObject(name === "Author" ? { author: ENTRY.author!.login } : { labels: ["bug"] })
@@ -119,20 +128,21 @@ test("loading placeholders give way to an empty result with clear and refresh", 
   expect(labelled(`Loading ${NOUN}s…`)).not.toBeNull()
   await act(async () => { finish(Response.json(answer([]))) })
   expect(document.body.textContent).toContain(`No ${NOUN}s match this search.`)
-  expect(button("Clear search")).toBeDefined()
-  expect(button("Refresh")).toBeDefined()
+  expect(button(CLEAR_SEARCH)).toBeDefined()
+  expect(labelled(REFRESH)).not.toBeNull()
 })
 
 test("repository errors have a retry banner and failed refreshes retain the last rows", async () => {
   let fail = false
   const { calls } = await setup({ search: () => fail ? Response.json({ error: FAILURE, reason: "unsupported", retry_at: null }, { status: 422 }) : Response.json({ ...answer(), errors_by_repo: { "team/hidden": { error: FAILURE, reason: "forbidden", retry_at: null } } }) })
   expect(document.querySelector("details")?.textContent).toContain(`team/hidden: ${FAILURE}`)
-  expect(document.querySelector("details button")?.textContent).toBe("Retry")
-  fail = true
-  await click(button("Refresh"))
+  await click(button(RETRY))
   expect(calls).toHaveLength(2)
+  fail = true
+  await click(labelled(REFRESH))
+  expect(calls).toHaveLength(3)
   expect(button(`#${ENTRY.number} ${ENTRY.title}`)).toBeDefined()
-  expect(document.body.textContent).toContain(`${FAILURE} Showing the last ${NOUN}s loaded.`)
+  expect(document.querySelector('[role="alert"]')?.textContent).toBe(`${FAILURE} Showing the last ${NOUN}s loaded.`)
 })
 
 test("load more carries each host cursor, deduplicates rows, and stops at 500", async () => {

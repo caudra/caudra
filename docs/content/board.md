@@ -13,7 +13,7 @@ The board lives in the session database in your [state directory](/docs/configur
 
 ## Open the board
 
-- In the sidebar's project list, right-click a project or worktree row, or touch and hold it, and choose **Open board**. A project row opens the board of its main checkout.
+- In the sidebar's project list, open a project or worktree row's **⋯** menu, or right-click the row or touch and hold it, and choose **Open board**. A project row opens the board of its main checkout.
 - In **Changes**, open **More Actions…** and choose **Open Board**.
 - In the command palette, run **Open board**. It opens the board of the open session's worktree, else of the picked project or worktree. A directory outside every worktree uses the main checkout of the project that holds it.
 
@@ -40,13 +40,13 @@ Drag a card to another place in its lane or to another lane. On a phone, or from
 
 Each saved edit or move raises the card's revision, and saving a draft with another lane does both at once. When someone else changed the card while you had it open, the dialog keeps your draft, or the archive you asked for, and shows their version. **Use theirs** loads it, and **Keep mine** saves your change over it. When you left the lane alone, the card stays in the lane their version put it in.
 
-The filter bar above the lanes finds cards by title or description, by label, and by linked session. The session filter names each session's worktree under its title. **Working now** shows only cards with a linked session that is working. Archived cards stay hidden until you turn on **Show archived**. **Clear filters** shows every card again.
+The search box above the lanes finds cards by title or description. **Filters** beside it holds **Labels** and **Session**, which find cards by label and by linked session, **Working now**, and **Show archived**. The button counts the filters that are on, such as **Filters (2)**. The session filter names each session's worktree under its title. **Working now** shows only cards with a linked session that is working. Archived cards stay hidden until you turn on **Show archived**. **Reset filters** turns every filter off and keeps the search text.
 
 ## Copy as Markdown
 
 To paste a card into a chat, an issue, or a document, choose **Copy as Markdown** in the card's menu, or the copy button next to the title in the card dialog. The text has the card's title as a heading, its lane and labels, its description as written, and lists of its linked sessions, commits, branches, and pull requests. Parts the card lacks are left out. The dialog copies what it shows, including edits you have not saved and the commits that linked sessions made. The card menu copies the saved card and lists only pinned commits.
 
-**Export** at the right of the filter bar copies the whole board as Markdown, or downloads it as `<repository>-board.md`. The export holds the cards that the filters show, lane by lane, each with its labels, description, linked sessions, and references. While a filter is on, a line under the title names it, and the export skips lanes that show no card.
+**Export**, the icon button at the end of the filter bar, copies the whole board as Markdown, or downloads it as `<repository>-board.md`. The export holds the cards that the filters show, lane by lane, each with its labels, description, linked sessions, and references. While a filter is on, a line under the title names it, and the export skips lanes that show no card.
 
 ## Sessions
 

@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { cn } from "cn"
-import { ArrowDownIcon, ArrowUpIcon, ChevronDownIcon, CloudDownloadIcon, CloudUploadIcon, MoreHorizontalIcon, RefreshCwIcon } from "lucide-react"
+import { ArrowDownIcon, ArrowDownUpIcon, ArrowUpIcon, ChevronDownIcon, CloudDownloadIcon, CloudUploadIcon, MoreHorizontalIcon, RefreshCwIcon } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
 import {
@@ -15,8 +15,9 @@ import type { Stash, StashRequest } from "@/workbench/schema"
 import { viewLabel } from "./file-view"
 import { fetchedText } from "./graph/format"
 import { SYNC_BLOCKED, syncLabel, type Sync } from "./model"
-import { Action } from "./parts"
 import { useStashes, type GitRunner, type RemoteActions } from "./use-git"
+
+export const SYNC = "Sync"
 
 type RemoteProps = { git: GitRunner; sync: Sync; actions: RemoteActions; remotes: readonly string[]; confirm: (dialog: ActionDialog) => void }
 
@@ -41,19 +42,22 @@ export function FetchedNote({ fetchedAt }: { fetchedAt: number | null }) {
   return fetched && <span className="truncate text-xs text-muted-foreground" title={fetched.time}>{fetched.text}</span>
 }
 
-/** Fetch, beside a menu that fetches every remote or one, where there is more than one. */
-export function FetchButton({ actions, remotes, busy, fetchedAt }: { actions: RemoteActions; remotes: readonly string[]; busy: boolean; fetchedAt: number | null }) {
-  const several = remotes.length > 1
+/** Fetch, pull, push and refresh in one menu, with a fetch of each remote where there is more than one. Its icon spins while `busy`. */
+export function SyncMenu({ actions, remotes, busy, fetchedAt, refresh }: { actions: RemoteActions; remotes: readonly string[]; busy: boolean; fetchedAt: number | null; refresh: () => void }) {
   const fetched = useFetched(fetchedAt)
-  const fetch = <Action label="Fetch" detail={fetched?.text} disabled={busy} className={cn(several && "rounded-r-none")} onClick={() => { void actions.fetch() }}><CloudDownloadIcon /></Action>
-  if (!several) return fetch
-  return <span className="inline-flex">
-    {fetch}
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-xs" className="w-4 rounded-sm rounded-l-none" aria-label="More Fetch Actions"><ChevronDownIcon /></Button></DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-48"><FetchItems remotes={remotes} actions={actions} disabled={busy} /></DropdownMenuContent>
-    </DropdownMenu>
-  </span>
+  return <DropdownMenu>
+    <DropdownMenuTrigger asChild>
+      <Button variant="ghost" size="icon-xs" className="rounded-sm pointer-coarse:size-11" aria-label={SYNC} title={SYNC}><ArrowDownUpIcon className={cn(busy && "animate-pulse motion-reduce:animate-none")} /></Button>
+    </DropdownMenuTrigger>
+    <DropdownMenuContent align="end" className="w-56">
+      <DropdownMenuItem disabled={busy} onSelect={() => { void actions.fetch() }}><CloudDownloadIcon />Fetch{fetched && <span className="ml-auto truncate text-xs text-muted-foreground" title={fetched.time}>{fetched.text}</span>}</DropdownMenuItem>
+      {remotes.length > 1 && <FetchItems remotes={remotes} actions={actions} disabled={busy} />}
+      <DropdownMenuItem disabled={busy} onSelect={() => { void actions.pull() }}><ArrowDownIcon />Pull</DropdownMenuItem>
+      <DropdownMenuItem disabled={busy} onSelect={() => { void actions.push() }}><ArrowUpIcon />Push</DropdownMenuItem>
+      <DropdownMenuSeparator />
+      <DropdownMenuItem disabled={busy} onSelect={refresh}><RefreshCwIcon />Refresh</DropdownMenuItem>
+    </DropdownMenuContent>
+  </DropdownMenu>
 }
 
 /** Pull, push, force push and fetch, each off when the branch's state rules
@@ -110,10 +114,14 @@ type MoreMenuProps = {
   confirm: (dialog: ActionDialog) => void
   openGraph: () => void
   openBoard: () => void
+  /** What connected services offer here, such as finding an issue or publishing the repository. */
+  services: MenuCommand[]
 }
 
-/** Pull, push, fetch and stash commands, the graph tab, and how the changes show. */
-export function MoreMenu({ client, git, sync, actions, remotes, tree, setTree, confirm, openGraph, openBoard }: MoreMenuProps) {
+export type MenuCommand = { label: string; title?: string; onSelect: () => void }
+
+/** Pull, push, fetch and stash commands, the graph tab, how the changes show, and the services' commands. */
+export function MoreMenu({ client, git, sync, actions, remotes, tree, setTree, confirm, openGraph, openBoard, services }: MoreMenuProps) {
   const [open, setOpen] = useState(false)
   const stashes = useStashes(client, open, git.generation)
   const idle = !git.running
@@ -158,6 +166,8 @@ export function MoreMenu({ client, git, sync, actions, remotes, tree, setTree, c
       <DropdownMenuItem onSelect={openGraph}>Open Graph</DropdownMenuItem>
       <DropdownMenuItem onSelect={openBoard}>Open Board</DropdownMenuItem>
       <DropdownMenuItem onSelect={() => setTree(!tree)}>{viewLabel(tree)}</DropdownMenuItem>
+      {services.length > 0 && <DropdownMenuSeparator />}
+      {services.map(({ label, title, onSelect }) => <DropdownMenuItem key={label} title={title} onSelect={onSelect}>{label}</DropdownMenuItem>)}
     </DropdownMenuContent>
   </DropdownMenu>
 }

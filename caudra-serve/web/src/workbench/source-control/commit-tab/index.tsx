@@ -1,6 +1,6 @@
 import { useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useState, type ReactNode } from "react"
 import { cn } from "cn"
-import { ChevronLeftIcon, ChevronRightIcon, CopyIcon, FileIcon, GitCompareIcon, GitGraphIcon } from "lucide-react"
+import { ChevronLeftIcon, ChevronRightIcon, FileIcon, GitCompareIcon, GitGraphIcon } from "lucide-react"
 
 import { CommitCards } from "#web/board/named-cards"
 import type { TabId, WorktreeTab } from "@/center/model"
@@ -10,8 +10,8 @@ import { PageHeld } from "#web/diff/anchor"
 import { DiffPending } from "#web/diff/pending"
 import { diffHeight } from "#web/diff/sizes"
 import { FileTypeIcon } from "#web/components/file-icon"
+import { DetailSection } from "#web/components/surfaces/details"
 import { Button } from "#web/components/ui/button"
-import { copy } from "#web/lib/clipboard"
 import { dispatchKey, keyContext, shellContext } from "#web/lib/keybindings"
 import { useSwipePager } from "#web/lib/swipe-pager"
 import { language } from "#web/workbench/language"
@@ -22,19 +22,19 @@ import { HostedTab } from "../../hosted-tab"
 import { useOpenInTab } from "../../open"
 import type { CommitDetail, DiffQuery } from "@/workbench/schema"
 import { worktreeRefOf } from "../../use-worktree"
-import { commitDetail, OpenOnHostButton, useCommitDetail, type Client } from "../commit-detail"
+import { commitDetail, useCommitDetail, type Client } from "../commit-detail"
 import { changeTitle, STATUS_NAMES, toggled } from "../model"
 import { Action, Chevron, StatusLetter } from "../parts"
 import { NOT_IN_WORKTREE, useInWorktree } from "../working-tree"
 import { fileCommands, type FileCommands } from "../graph/actions"
-import { relativeTime } from "../graph/format"
 import { useGraphSource } from "../graph/graph-source"
 import { paint } from "../graph/lanes"
-import { Badge, ChangedCounts, shownNote } from "../graph/row"
+import { ChangedCounts, shownNote } from "../graph/row"
 import { originTarget } from "../graph/origin"
 import { useBranchSessions } from "../graph/session-marks"
 import { commitSessions, type BranchSession } from "../graph/sessions"
-import { FileStats, Linked, OriginRow, Parents, SessionsRow } from "../graph-tab/detail"
+import { CommitFacts, CommitMenu, CommitSummary, Linked } from "../commit-facts"
+import { FileStats } from "../graph-tab/detail"
 import { PageHold } from "./hold"
 import { useCommitNeighbours } from "./history"
 
@@ -146,29 +146,13 @@ type CommitHeaderProps = {
 
 function CommitHeader({ detail, client, sessions, newer, older, openParent, showInGraph, cards }: CommitHeaderProps) {
   return <header aria-label="Commit" className="space-y-3 border-b p-4 text-[13px]">
-    <div>
-      <h2 className="text-base font-semibold break-words whitespace-pre-wrap"><Linked text={detail.summary} /></h2>
-      {detail.body && <p className="mt-2 break-words whitespace-pre-wrap text-muted-foreground"><Linked text={detail.body} /></p>}
+    <CommitSummary page commit={detail} color={paint("current")} actions={<CommitMenu commit={detail} webUrl={detail.web_url} verb="Open" go={openParent} />} />
+    <div className="space-y-3 sm:pl-7">
+      {detail.body && <p className="break-words whitespace-pre-wrap text-muted-foreground"><Linked text={detail.body} /></p>}
+      <DetailSection title="Details">
+        <CommitFacts commit={detail} verb="Open" go={openParent} origin={detail.origin ? originTarget(detail.origin, client) : undefined} sessions={sessions}>{cards}</CommitFacts>
+      </DetailSection>
     </div>
-    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
-      <dt className="text-muted-foreground">Author</dt>
-      <dd className="min-w-0 truncate">{detail.author} <a className="text-muted-foreground hover:underline" href={`mailto:${detail.email}`}>&lt;{detail.email}&gt;</a></dd>
-      <dt className="text-muted-foreground">Date</dt>
-      <dd>{new Date(detail.committed * 1000).toLocaleString()} <span className="text-muted-foreground">({relativeTime(detail.committed)})</span></dd>
-      <dt className="text-muted-foreground">Commit</dt>
-      <dd className="flex min-w-0 items-center gap-1">
-        <code className="min-w-0 truncate font-mono">{detail.id}</code>
-        <Action label="Copy Commit ID" onClick={() => copy(detail.id, "Commit ID")}><CopyIcon /></Action>
-      </dd>
-      {detail.parents.length > 0 && <>
-        <dt className="text-muted-foreground">{detail.parents.length === 1 ? "Parent" : "Parents"}</dt>
-        <dd className="flex flex-wrap items-center gap-2"><Parents parents={detail.parents} boundary={detail.boundary} verb="Open" go={openParent} /></dd>
-      </>}
-      <OriginRow origin={detail.origin ? originTarget(detail.origin, client) : undefined} />
-      <SessionsRow sessions={sessions} />
-      {cards}
-    </dl>
-    {detail.refs.length > 0 && <div className="flex flex-wrap gap-1">{detail.refs.map(ref => <Badge key={`${ref.kind}:${ref.name}`} reference={ref} color={paint("current")} />)}</div>}
     <div className="flex flex-wrap items-center gap-2 text-xs">
       <span className="flex items-center">
         <Action label="Newer Commit (←)" disabled={!newer} onClick={newer}><ChevronLeftIcon /></Action>
@@ -176,8 +160,7 @@ function CommitHeader({ detail, client, sessions, newer, older, openParent, show
       </span>
       <ChangedCounts detail={detail} />
       <span className="flex-1" />
-      <Button variant="outline" size="xs" onClick={showInGraph}><GitGraphIcon />Show in Graph</Button>
-      {detail.web_url && <OpenOnHostButton url={detail.web_url} />}
+      <Button variant="outline" size="xs" className="pointer-coarse:min-h-11" onClick={showInGraph}><GitGraphIcon />Show in Graph</Button>
     </div>
   </header>
 }

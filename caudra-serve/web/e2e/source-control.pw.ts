@@ -23,6 +23,7 @@ const OLDER = "Older Commit (→)"
 const NEWER = "Newer Commit (←)"
 const HOSTED_REMOTE = "https://github.com/example/demo.git"
 const OPEN_ON_HOST = "Open on github.com"
+const COMMIT_ACTIONS = "Commit actions"
 const SHALLOW_DEPTH = "2"
 const SHALLOW_NOTICE = "History is shallow: older commits were not cloned"
 const EDGE_COMMIT = "Add b"
@@ -291,7 +292,9 @@ test("a commit opens in a tab of its own, with every file's diff, its parents an
   const row = (name: string) => commits.getByRole("row", { name, exact: true })
   await row(TWO_FILES).click()
   const details = page.getByRole("region", { name: "Commit details", exact: true })
-  await expect(details.getByRole("button", { name: OPEN_ON_HOST, exact: true })).toBeVisible()
+  await details.getByRole("button", { name: COMMIT_ACTIONS, exact: true }).click()
+  await expect(page.getByRole("menuitem", { name: OPEN_ON_HOST, exact: true })).toBeVisible()
+  await page.keyboard.press("Escape")
   await row(TWO_FILES).click({ button: "right" })
   await expect(page.getByRole("menuitem", { name: OPEN_ON_HOST, exact: true })).toBeVisible()
   await page.keyboard.press("Escape")
@@ -353,7 +356,8 @@ test("a commit opens in a tab of its own, with every file's diff, its parents an
 
   await page.context().route("https://github.com/**", route => route.fulfill({ body: "commit page" }))
   const popup = page.context().waitForEvent("page")
-  await header.getByRole("button", { name: OPEN_ON_HOST, exact: true }).click()
+  await header.getByRole("button", { name: COMMIT_ACTIONS, exact: true }).click()
+  await page.getByRole("menuitem", { name: OPEN_ON_HOST, exact: true }).click()
   await expect.poll(async () => (await popup).url()).toBe(`https://github.com/example/demo/commit/${head}`)
   await (await popup).close()
 

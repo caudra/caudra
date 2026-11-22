@@ -1,4 +1,4 @@
-import { BotIcon } from "lucide-react"
+import { BotIcon, RefreshCwIcon, WorkflowIcon, ZapIcon } from "lucide-react"
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 
 import {
@@ -18,13 +18,16 @@ import {
   type ActiveGoal,
   type AutomationEntry,
   type ControlResult,
-  type GoalPhase,
   type GoalState,
   type WorkflowEntry,
   type WorkflowRun,
 } from "@/acp/controls"
 import { DENSITIES, DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES, setDensity, useDensity } from "#web/chat/density"
 import { SidePanel, SidePanelBody } from "#web/components/side-panel"
+import { ConfirmAction } from "#web/components/surfaces/confirm-action"
+import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
+import { Notice } from "#web/components/surfaces/notice"
+import { StatusPill, stateTone } from "#web/components/surfaces/status-pill"
 import {
   ARM_LABEL,
   AUTOMATIONS_LABEL,
@@ -63,10 +66,9 @@ import {
   WORKFLOWS_LABEL,
   workflowEntryLabel,
 } from "@/controls/model"
-import { setAtText } from "#web/controls/model"
+import { AUTOMATION_STATES, CANCEL_RUN, setAtText } from "#web/controls/model"
 import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE } from "#web/controls/parts"
 import { useControl } from "@/headless/use-control"
-import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { Toggle } from "#web/components/ui/toggle"
@@ -76,6 +78,13 @@ import { hideKeyboard } from "#web/lib/soft-keyboard"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 
 type Act = (request: () => Promise<string | null>) => void
+
+function goalTone(goal: ActiveGoal) {
+  if (goal.phase === "stalled") return "error"
+  if (goal.phase === "checking") return "busy"
+  if (goal.phase === "finished") return goal.lastVerdict === "impossible" ? "error" : "ok"
+  return stateTone(goal.phase ?? "")
+}
 
 /** A condition field that sets the goal on Enter or with `submit`, and offers `extra` beside it. */
 function GoalForm({
@@ -122,8 +131,6 @@ function GoalForm({
   )
 }
 
-const BADGES: Partial<Record<GoalPhase, "destructive" | "outline">> = { stalled: "destructive", finished: "outline" }
-
 /** The owner's goal: its condition, how it stands, and Replace and Clear goal,
  * or once it finished, its result with New goal and Dismiss. */
 function GoalCard({ sessionId, state, goal, disabled, act }: { sessionId: string; state: GoalState; goal: ActiveGoal; disabled: boolean; act: Act }) {
@@ -137,9 +144,7 @@ function GoalCard({ sessionId, state, goal, disabled, act }: { sessionId: string
     <div className="flex flex-col gap-2 rounded-lg border p-3" data-testid="active-goal" data-phase={goal.phase ?? "unknown"}>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
         <span aria-live="polite">
-          <Badge variant={(goal.phase && BADGES[goal.phase]) || "secondary"} data-testid="goal-status">
-            {goalStatus(goal)}
-          </Badge>
+          <StatusPill size="sm" tone={goalTone(goal)} label={goalStatus(goal)} data-testid="goal-status" />
         </span>
         {state.autopilot.ownsGoal && <span>{SET_BY_AUTOPILOT}</span>}
       </div>
@@ -148,8 +153,8 @@ function GoalCard({ sessionId, state, goal, disabled, act }: { sessionId: string
       </p>
       <p className="text-xs text-muted-foreground">
         {checksText(goal.evaluations)} · <time dateTime={new Date(goal.setAtMs).toISOString()}>{setAtText(goal.setAtMs, Date.now())}</time>
+        {goal.phase === "idle" && ` · ${IDLE_HINT}`}
       </p>
-      {goal.phase === "idle" && <p className="text-xs text-muted-foreground">{IDLE_HINT}</p>}
       {lastCheck !== null && <p className="text-xs [overflow-wrap:anywhere]" data-testid="goal-last-check">{lastCheck}</p>}
       {editing ? (
         <GoalForm
@@ -290,6 +295,29 @@ function GoalControls({ sessionId, ready, goal, autopilot, synced }: { sessionId
   )
 }
 
+function CancelRunMenu({ name, disabled, cancel }: { name: string; disabled: boolean; cancel: () => void }) {
+  const [confirming, setConfirming] = useState(false)
+  const menu = useRef<HTMLDivElement>(null)
+  return (
+    <div ref={menu} data-confirming={confirming || undefined}>
+      <RowMenu label={`Actions for ${name}`} actions={[{
+        label: RUN_ACTION_LABELS.cancel, destructive: true, movesFocus: true, disabled, onSelect: () => setConfirming(true),
+      }]} />
+      <ConfirmAction
+        title={`Cancel ${name}?`}
+        detail="This stops the current run."
+        confirm={CANCEL_RUN}
+        open={confirming}
+        onOpenChange={(open) => {
+          setConfirming(open)
+          if (!open) requestAnimationFrame(() => menu.current?.querySelector("button")?.focus())
+        }}
+        onConfirm={() => { if (!disabled) cancel() }}
+      />
+    </div>
+  )
+}
+
 function WorkflowRow({
   sessionId,
   workflow,
@@ -304,38 +332,35 @@ function WorkflowRow({
   const workflowControl = useApp((state) => state.workflowControl)
   const actions = runActions(workflow)
   return (
-    <li className="flex flex-col gap-1 rounded-lg border p-2" data-testid="workflow-run">
-      <div className="flex min-w-0 items-center gap-2">
-        <p className="min-w-0 flex-1 truncate text-sm">{workflow.display_name}</p>
-        <Badge variant="secondary">{workflow.status}</Badge>
-      </div>
-      {workflow.pause_message && <p className="text-xs">{workflow.pause_message}</p>}
-      {workflow.error && <p className="text-xs text-destructive">{workflow.error}</p>}
-      <div className="flex flex-wrap gap-1">
-        {actions.cancel && (
-          <Button type="button" variant="ghost" size="sm" className="min-h-11" disabled={disabled} onClick={() => act(() => workflowControl(sessionId, { action: "cancel", runId: workflow.run_id }))}>
-            {RUN_ACTION_LABELS.cancel}
-          </Button>
-        )}
+    <ListCard
+      icon={WorkflowIcon}
+      title={workflow.display_name}
+      data-testid="workflow-run"
+      pills={<StatusPill size="sm" tone={stateTone(workflow.status)} label={workflow.status} />}
+      aside={(actions.resume || actions.ack) && <div className="flex flex-col items-end gap-1">
         {actions.resume && (
-          <Button type="button" variant="ghost" size="sm" className="min-h-11" disabled={disabled} onClick={() => act(() => workflowControl(sessionId, { action: "resume", runId: workflow.run_id }))}>
+          <Button type="button" variant="outline" size="sm" className="pointer-coarse:min-h-11" disabled={disabled} onClick={() => act(() => workflowControl(sessionId, { action: "resume", runId: workflow.run_id }))}>
             {RUN_ACTION_LABELS.resume}
           </Button>
         )}
         {actions.ack && (
           <Button
             type="button"
-            variant="ghost"
+            variant="outline"
             size="sm"
-            className="min-h-11"
+            className="pointer-coarse:min-h-11"
             disabled={disabled}
             onClick={() => act(() => workflowControl(sessionId, { action: "ack", runId: workflow.run_id, revision: workflow.revision }))}
           >
             {RUN_ACTION_LABELS.ack}
           </Button>
         )}
-      </div>
-    </li>
+      </div>}
+      menu={actions.cancel && <CancelRunMenu name={workflow.display_name} disabled={disabled} cancel={() => act(() => workflowControl(sessionId, { action: "cancel", runId: workflow.run_id }))} />}
+    >
+      {workflow.pause_message && <Notice tone="warning">{workflow.pause_message}</Notice>}
+      {workflow.error && <Notice tone="danger">{workflow.error}</Notice>}
+    </ListCard>
   )
 }
 
@@ -372,7 +397,11 @@ function WorkflowControls({ sessionId, ready }: { sessionId: string; ready: bool
   const runs = mergedRuns(listed, live)
   const name = chosen || catalog[0]?.name || ""
   return (
-    <ControlSection title={WORKFLOWS_LABEL}>
+    <ControlSection title={WORKFLOWS_LABEL} action={
+      <Button type="button" variant="ghost" size="icon-sm" className="pointer-coarse:size-11" aria-label="Refresh" disabled={!ready || pending} onClick={() => void refresh()}>
+        <RefreshCwIcon aria-hidden />
+      </Button>
+    }>
       <div className="flex flex-wrap gap-2">
         <select className={SELECT_STYLE} aria-label="Workflow" value={name} onChange={(event) => setChosen(event.target.value)}>
           {catalog.map((entry) => (
@@ -384,17 +413,14 @@ function WorkflowControls({ sessionId, ready }: { sessionId: string; ready: bool
         <Button type="button" className="min-h-11" disabled={!ready || pending || !name} onClick={() => act(() => workflowControl(sessionId, { action: "start", name }), WORKFLOW_STARTED_TEXT)}>
           Start
         </Button>
-        <Button type="button" variant="ghost" className="min-h-11" disabled={!ready || pending} onClick={() => void refresh()}>
-          Refresh
-        </Button>
       </div>
       <SaidLine said={said} />
       {runs.length > 0 && (
-        <ol className="flex flex-col gap-1">
+        <ul className="flex flex-col gap-1">
           {runs.map((entry) => (
             <WorkflowRow key={entry.run_id} sessionId={sessionId} workflow={entry} act={act} disabled={!ready || pending} />
           ))}
-        </ol>
+        </ul>
       )}
     </ControlSection>
   )
@@ -420,34 +446,24 @@ function AutomationControls({ sessionId, ready }: { sessionId: string; ready: bo
   }
   const disabled = !ready || pending
   return (
-    <ControlSection title={AUTOMATIONS_LABEL}>
-      <div className="flex flex-wrap gap-2">
-        <Button type="button" variant="outline" className="min-h-11" disabled={disabled} onClick={() => act({ action: "pause" }, AUTOMATIONS_PAUSED_TEXT)}>
-          {PAUSE_ALL_LABEL}
-        </Button>
-        <Button type="button" variant="outline" className="min-h-11" disabled={disabled} onClick={() => act({ action: "resume" }, AUTOMATIONS_RESUMED_TEXT)}>
-          {RESUME_ALL_LABEL}
-        </Button>
-      </div>
+    <ControlSection title={AUTOMATIONS_LABEL} action={
+      <RowMenu label="Automation actions" actions={[
+        { label: PAUSE_ALL_LABEL, disabled, onSelect: () => act({ action: "pause" }, AUTOMATIONS_PAUSED_TEXT) },
+        { label: RESUME_ALL_LABEL, disabled, onSelect: () => act({ action: "resume" }, AUTOMATIONS_RESUMED_TEXT) },
+      ]} />
+    }>
       <SaidLine said={said} />
       {entries.length > 0 && (
         <ul className="flex flex-col gap-1">
           {entries.map((entry) => (
-            <li key={entry.name} className="flex min-w-0 items-center gap-2 rounded-lg border p-2" data-testid="automation">
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm">{entry.name}</p>
-                <p className="truncate text-xs text-muted-foreground">{entry.description}</p>
-              </div>
-              {entry.armed === null ? (
-                <Button type="button" variant="ghost" size="sm" className="min-h-11" disabled={disabled} onClick={() => act({ action: "arm", name: entry.name })}>
-                  {ARM_LABEL}
-                </Button>
-              ) : (
-                <Button type="button" variant="ghost" size="sm" className="min-h-11" disabled={disabled} onClick={() => act({ action: "disarm", name: entry.name })}>
-                  {DISARM_LABEL}
-                </Button>
-              )}
-            </li>
+            <ListCard key={entry.name} icon={ZapIcon} title={entry.name} data-testid="automation"
+              meta={<span className="min-w-0 break-words">{entry.description}</span>}
+              pills={<StatusPill size="sm" tone={entry.armed === null ? "muted" : "ok"} label={entry.armed === null ? AUTOMATION_STATES.off : AUTOMATION_STATES.armed} />}
+              menu={<RowMenu label={`Actions for ${entry.name}`} actions={[{
+                label: entry.armed === null ? ARM_LABEL : DISARM_LABEL, disabled,
+                onSelect: () => act({ action: entry.armed === null ? "arm" : "disarm", name: entry.name }),
+              }]} />}
+            />
           ))}
         </ul>
       )}
@@ -503,7 +519,7 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
   const retrying = useApp((state) => controlsOf(state, sessionId).runtime.retry !== null)
   const pendingRevert = useApp((state) => controlsOf(state, sessionId).pendingRevert)
   const panel = useRef<HTMLElement>(null)
-  useClickOutside(panel, close)
+  useClickOutside(panel, close, () => Boolean(panel.current?.querySelector('[aria-haspopup="menu"][aria-expanded="true"], [data-confirming]')))
   useEffect(hideKeyboard, [])
   const has = (feature: string) => features.includes(feature)
   return (

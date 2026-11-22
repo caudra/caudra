@@ -74,14 +74,6 @@ test("Home opens first, starts a session from its prompt beside itself, reopens 
   await expect(home.getByRole("heading", { level: 1 })).toHaveText(HOME)
   await expectTabCount(page, (scope) => scope.getByTestId("home-tab"), 1)
 
-  const needs = (await home.getByTestId("home-needs").boundingBox())!
-  const places = (await home.getByTestId("home-places").boundingBox())!
-  if (phone) {
-    expect(places.x).toBe(needs.x)
-    expect(places.y).toBeGreaterThan(needs.y + needs.height)
-  } else expect(places.x).toBeGreaterThanOrEqual(needs.x + needs.width)
-  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-home.png`), animations: "disabled" })
-
   const flow = await choosePlace(home, root)
   const starter = flow.getByTestId("starter-prompt")
   await starter.fill(SMOKE_PROMPT)
@@ -97,6 +89,13 @@ test("Home opens first, starts a session from its prompt beside itself, reopens 
   await paletteAction(page, OPEN_HOME)
   await expect(home).toBeVisible()
   await expectTabCount(page, (scope) => scope.getByTestId("home-tab"), 1)
+  const needs = (await home.getByTestId("home-needs").boundingBox())!
+  const places = (await home.getByTestId("home-places").boundingBox())!
+  if (phone) {
+    expect(places.x).toBe(needs.x)
+    expect(places.y).toBeGreaterThan(needs.y + needs.height)
+  } else expect(places.x).toBeGreaterThanOrEqual(needs.x + needs.width)
+  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-home.png`), animations: "disabled" })
   await closeTab(page, (scope) => scope.getByTestId("home-tab"))
   await expect(chatOf(page, session).getByTestId("prompt")).toBeVisible()
   await paletteAction(page, OPEN_HOME)
@@ -148,7 +147,8 @@ test("Home's rows open a session, a commit and a board card in tabs, and a proje
   await expect(page.getByTestId("commit-tab")).toHaveAttribute("aria-selected", "true")
 
   await homeTab.click()
-  await home.locator(`[data-testid="home-place"][data-root="${pickedRoot}"]`).getByTestId("home-place-board").click()
+  await place.getByTestId("home-place-menu").click()
+  await page.getByTestId("home-place-board").click()
   await expect(page.getByTestId("board-tab")).toHaveAttribute("aria-selected", "true")
   const backlog = page.getByRole("region", { name: "Backlog", exact: true }).filter({ visible: true })
   await backlog.getByRole("button", { name: "Add card to Backlog", exact: true }).click()

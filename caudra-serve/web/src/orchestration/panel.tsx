@@ -1,13 +1,18 @@
-import { useCallback, useMemo, useState } from "react"
+import { useCallback, useMemo, useState, type ReactNode } from "react"
+import { ChevronRightIcon, RefreshCwIcon } from "lucide-react"
 
-import { BackgroundChild } from "#web/chat/children/background-child"
 import { UnreadGuidance } from "#web/chat/children/unread-guidance"
 import { BoundedText } from "#web/chat/show-more"
 import type { Subagent } from "@/chat/types"
-import { Badge } from "#web/components/ui/badge"
+import { CopyButton } from "#web/components/surfaces/copy-value"
+import { DetailList, DetailRow } from "#web/components/surfaces/details"
+import { RowMenu } from "#web/components/surfaces/list-card"
+import { Notice } from "#web/components/surfaces/notice"
+import { StatusPill, stateTone } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "#web/components/ui/collapsible"
 import { SidebarMenu } from "#web/components/ui/sidebar"
-import { TaskControls } from "#web/controls/task-controls"
+import { SaidLine } from "#web/controls/parts"
 import { HoverCardsContext, useHoverCards } from "#web/hooks/use-hover-cards"
 import { saveLayout } from "#web/lib/layout"
 import { usePanel } from "#web/router"
@@ -44,6 +49,8 @@ import {
   type Task,
   type Workflow
 } from "@/orchestration/model"
+import { AskAboutTask } from "#web/controls/task-controls"
+import { TASK_MENU, useTaskActions } from "./task-actions"
 import { Transcript } from "./transcript"
 import { useRemote } from "./use-remote"
 import { RemoteCommissions } from "#web/watch/remote-commissions"
@@ -51,18 +58,47 @@ import { RemoteCommissions } from "#web/watch/remote-commissions"
 const PAGE_ENTRIES = 50
 const TEXT_STYLE = "max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs"
 const INDENTS = ["pl-0", "pl-3", "pl-6", "pl-9"]
+const ROW_STYLE =
+  "flex min-h-11 w-full flex-col gap-1 rounded-lg border p-3 text-left text-sm transition-colors hover:bg-accent/50 focus-visible:outline-2 focus-visible:outline-ring motion-reduce:transition-none"
 export const OPEN_SESSION = "Open a session to inspect its tasks."
+export const REFRESH = "Refresh"
+export const GUIDE_NEEDS_UPDATE = "Update the server to guide subagents."
+export const TRANSCRIPT_NEEDS_UPDATE = "Update the server to read transcripts."
+const PARENT_NOT_LISTED = "parent not listed"
+const PHASE_HISTORY = "Phase history"
+export const WORKFLOW_USAGE = "Usage"
+const WORKFLOW_AGENTS = "Agents"
+export const WORKFLOW_LOGS = "Logs"
 const NO_SUBAGENTS: readonly Subagent[] = []
 const LISTED_SESSIONS = 8
 const TASKS_PANEL = "tasks"
 const TASK_REFUSAL =
   "This server does not support the Tasks panel. Update Caudra on the server to use it."
 
-function StateBadge({ state }: { state: string }) {
+function facts(...parts: (string | false | null | undefined)[]): string {
+  return parts.filter(Boolean).join(" · ")
+}
+
+function StatePill({ state }: { state: string }) {
+  return <StatusPill size="sm" tone={stateTone(state)} label={stateText(state)} />
+}
+
+/** A titled part of the details, closed until asked for. */
+function Fold({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <Badge variant={["failed", "error"].includes(state) ? "destructive" : "secondary"}>
-      {stateText(state)}
-    </Badge>
+    <Collapsible className="flex flex-col gap-2">
+      <CollapsibleTrigger asChild>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="group self-start px-1 text-xs font-medium tracking-wide text-muted-foreground uppercase pointer-coarse:min-h-11"
+        >
+          <ChevronRightIcon className="transition-transform duration-200 group-data-[state=open]:rotate-90 motion-reduce:transition-none" />
+          {title}
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent>{children}</CollapsibleContent>
+    </Collapsible>
   )
 }
 
@@ -83,7 +119,7 @@ function StopTask({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   return (
-    <div className="flex flex-col gap-2">
+    <>
       <Button
         variant="outline"
         className="min-h-11 self-start"
@@ -102,15 +138,12 @@ function StopTask({
       >
         {stopTaskText(task, busy)}
       </Button>
-      {task.kind === "agent" && !task.background && !disabled && (
-        <BackgroundChild sessionId={sessionId} subagentId={task.task_id} className="min-h-11 self-start" say={setError} />
-      )}
       {error && (
         <p role="alert" className="text-sm text-destructive">
           {error}
         </p>
       )}
-    </div>
+    </>
   )
 }
 
@@ -125,25 +158,17 @@ export function WorkflowDetails({
   const [logs, setLogs] = useState(PAGE_ENTRIES)
   return (
     <section className="flex min-w-0 flex-col gap-3" aria-label="Workflow details">
-      <div className="flex items-start justify-between gap-2">
-        <h3 className="min-w-0 break-words font-medium">{workflow.display_name}</h3>
-        <StateBadge state={workflow.status} />
-      </div>
-      <p className="text-xs text-muted-foreground">{workflow.workflow_name}</p>
-      <div className="flex flex-col gap-1">
-        <label htmlFor={`budget-${workflow.run_id}`} className="text-xs">
-          {budget.used} / {budget.limit} agents · {budget.remaining} remaining
-        </label>
-        <progress
-          id={`budget-${workflow.run_id}`}
-          className="h-2 w-full accent-primary"
-          max={100}
-          value={budget.percent}
-        />
+      <div className="flex flex-col gap-0.5">
+        <div className="flex items-start justify-between gap-2">
+          <h3 className="min-w-0 break-words font-medium">{workflow.display_name}</h3>
+          <StatePill state={workflow.status} />
+        </div>
         <p className="text-xs text-muted-foreground">
-          {workflow.usage.tokens_used.toLocaleString()} tokens used
+          {facts(workflow.workflow_name, `${budget.used}/${budget.limit} agents`)}
         </p>
       </div>
+      {workflow.pause_message && <Notice tone="warning">{workflow.pause_message}</Notice>}
+      {workflow.error && <Notice tone="danger">{workflow.error}</Notice>}
       <ol className="flex flex-col gap-2 border-l pl-3 text-sm" aria-label="Workflow phases">
         {workflow.phases.map((phase, index) => (
           <li
@@ -161,9 +186,8 @@ export function WorkflowDetails({
         ))}
       </ol>
       {workflow.phase_history.length > 0 && (
-        <details className="text-xs">
-          <summary className="min-h-11 py-3">Phase history</summary>
-          <ol className="flex flex-col gap-2 border-l pl-3" aria-label="Phase history">
+        <Fold title={PHASE_HISTORY}>
+          <ol className="flex flex-col gap-2 border-l pl-3 text-xs" aria-label={PHASE_HISTORY}>
             {workflow.phase_history.slice(-PAGE_ENTRIES).map((phase, index) => (
               <li key={`${phase.started_at}:${index}`}>
                 {phase.title} ·{" "}
@@ -173,66 +197,170 @@ export function WorkflowDetails({
               </li>
             ))}
           </ol>
-        </details>
+        </Fold>
       )}
-      {workflow.pause_message && <p className="text-sm">{workflow.pause_message}</p>}
-      {workflow.error && <p className="text-sm text-destructive">{workflow.error}</p>}
-      {workflow.roster.length > 0 && (
-        <section aria-label="Workflow agents" className="flex flex-col gap-1">
-          <h4 className="text-sm font-medium">Agents</h4>
-          {workflow.roster.slice(0, PAGE_ENTRIES).map((entry, index) => {
-            const row = entry && typeof entry === "object" && !Array.isArray(entry) ? entry : {}
-            const id = typeof row.task_id === "string" ? row.task_id : null
-            const label =
-              typeof row.label === "string"
-                ? row.label
-                : typeof row.name === "string"
-                  ? row.name
-                  : (id ?? `Agent ${index + 1}`)
-            return (
-              <div key={index} className="flex flex-wrap items-center gap-2 text-xs">
-                {id ? (
-                  <Button
-                    variant="link"
-                    className="min-h-11 min-w-0 whitespace-normal"
-                    onClick={() => select(id)}
-                  >
-                    {label}
-                  </Button>
-                ) : (
-                  <span>{label}</span>
-                )}
-                {typeof row.state === "string" && <StateBadge state={row.state} />}
-              </div>
-            )
-          })}
-          {workflow.roster.length > PAGE_ENTRIES && (
-            <p className="text-xs text-muted-foreground">More agents appear in the task list.</p>
-          )}
-        </section>
-      )}
-      <section className="flex flex-col gap-2 text-xs" aria-label="Workflow logs">
-        <h4 className="text-sm font-medium">Logs</h4>
-        {workflow.logs.length === 0 && <p className="text-muted-foreground">No log entries yet.</p>}
-        {workflow.logs.slice(0, logs).map((log, index) => (
-          <p key={index} className="break-words">
-            {log.message}
+      <Fold title={WORKFLOW_USAGE}>
+        <div className="flex flex-col gap-1">
+          <label htmlFor={`budget-${workflow.run_id}`} className="text-xs">
+            {budget.used} / {budget.limit} agents · {budget.remaining} remaining
+          </label>
+          <progress
+            id={`budget-${workflow.run_id}`}
+            className="h-2 w-full accent-primary"
+            max={100}
+            value={budget.percent}
+          />
+          <p className="text-xs text-muted-foreground">
+            {workflow.usage.tokens_used.toLocaleString()} tokens used
           </p>
-        ))}
-        {workflow.logs.length > logs && (
-          <Button
-            className="min-h-11"
-            variant="outline"
-            onClick={() => setLogs(logs + PAGE_ENTRIES)}
-          >
-            Show more logs
-          </Button>
-        )}
-      </section>
+        </div>
+      </Fold>
+      {workflow.roster.length > 0 && (
+        <Fold title={`${WORKFLOW_AGENTS} (${workflow.roster.length})`}>
+          <section aria-label="Workflow agents" className="flex flex-col gap-1">
+            {workflow.roster.slice(0, PAGE_ENTRIES).map((entry, index) => {
+              const row = entry && typeof entry === "object" && !Array.isArray(entry) ? entry : {}
+              const id = typeof row.task_id === "string" ? row.task_id : null
+              const label =
+                typeof row.label === "string"
+                  ? row.label
+                  : typeof row.name === "string"
+                    ? row.name
+                    : (id ?? `Agent ${index + 1}`)
+              return (
+                <div key={index} className="flex flex-wrap items-center gap-2 text-xs">
+                  {id ? (
+                    <Button
+                      variant="link"
+                      className="min-h-11 min-w-0 whitespace-normal"
+                      onClick={() => select(id)}
+                    >
+                      {label}
+                    </Button>
+                  ) : (
+                    <span>{label}</span>
+                  )}
+                  {typeof row.state === "string" && <StatePill state={row.state} />}
+                </div>
+              )
+            })}
+            {workflow.roster.length > PAGE_ENTRIES && (
+              <p className="text-xs text-muted-foreground">More agents appear in the task list.</p>
+            )}
+          </section>
+        </Fold>
+      )}
+      {workflow.logs.length > 0 && (
+        <Fold title={`${WORKFLOW_LOGS} (${workflow.logs.length})`}>
+          <section className="flex flex-col gap-2 text-xs" aria-label="Workflow logs">
+            {workflow.logs.slice(0, logs).map((log, index) => (
+              <p key={index} className="break-words">
+                {log.message}
+              </p>
+            ))}
+            {workflow.logs.length > logs && (
+              <Button
+                className="min-h-11"
+                variant="outline"
+                onClick={() => setLogs(logs + PAGE_ENTRIES)}
+              >
+                Show more logs
+              </Button>
+            )}
+          </section>
+        </Fold>
+      )}
       {workflow.result_preview && (
         <BoundedText className={TEXT_STYLE} text={workflow.result_preview} />
       )}
     </section>
+  )
+}
+
+function TaskDetail({
+  sessionId,
+  task,
+  agent,
+  disabled,
+  revision,
+  refresh,
+  onCancelled
+}: {
+  sessionId: string
+  task: Task
+  agent: Subagent | undefined
+  disabled: boolean
+  revision: number
+  refresh: () => void
+  onCancelled: () => void
+}) {
+  const features = useApp((state) => sessionFeatures(state, sessionId))
+  const { actions, said, dialog } = useTaskActions(sessionId, task.task_id, !disabled)
+  const subagent = task.kind === "agent"
+  return (
+    <>
+      <section className="flex min-w-0 flex-col gap-3" aria-label="Task details" data-testid="task-detail">
+        <div className="flex items-start gap-2">
+          <h3 className="min-w-0 flex-1 break-words font-medium">{task.label}</h3>
+          <StatePill state={task.state} />
+          {subagent && actions.length > 0 && <RowMenu label={TASK_MENU} actions={actions} testId="task-menu" />}
+        </div>
+        {agent?.activity && <p className="text-sm">{agent.activity}</p>}
+        <DetailList>
+          <DetailRow name="ID">
+            <span className="flex items-center gap-1">
+              <code className="min-w-0 break-all font-mono">{task.task_id}</code>
+              <CopyButton text={task.task_id} what="Task ID" label="Copy task ID" />
+            </span>
+          </DetailRow>
+          <DetailRow name="Kind">{facts(task.kind, task.background && IN_BACKGROUND_FACT)}</DetailRow>
+          <DetailRow name="Elapsed">{elapsed(task)}</DetailRow>
+          {agent?.model && <DetailRow name="Model">{agent.model}</DetailRow>}
+          {agent?.tokens != null && <DetailRow name="Tokens">{agent.tokens.toLocaleString()}</DetailRow>}
+        </DetailList>
+        {task.reports?.length ? (
+          <Fold title={`Reports (${task.reports.length})`}>
+            <BoundedText className={TEXT_STYLE} text={task.reports.join("\n\n")} />
+            {task.reports_truncated && <p className="text-xs text-muted-foreground">The server truncated earlier reports.</p>}
+          </Fold>
+        ) : null}
+        {task.result_preview && <BoundedText className={TEXT_STYLE} text={task.result_preview} />}
+        {task.result_truncated && <p className="text-xs text-muted-foreground">Result preview truncated.</p>}
+        <StopTask
+          key={task.invocation_id}
+          sessionId={sessionId}
+          task={task}
+          disabled={disabled}
+          refresh={refresh}
+          onCancelled={onCancelled}
+        />
+        <SaidLine said={said} />
+      </section>
+      {subagent && (
+        <>
+          {features.includes(GUIDE_FEATURE) ? (
+            <Guide key={task.invocation_id} sessionId={sessionId} task={task} disabled={disabled} refresh={refresh} />
+          ) : (
+            <Notice tone="info">{GUIDE_NEEDS_UPDATE}</Notice>
+          )}
+          <UnreadGuidance sessionId={sessionId} taskId={task.task_id} />
+          <AskAboutTask sessionId={sessionId} taskId={task.task_id} ready={!disabled} />
+          {features.includes(TRANSCRIPT_FEATURE) ? (
+            <Transcript
+              key={task.invocation_id}
+              sessionId={sessionId}
+              taskId={task.task_id}
+              invocationId={task.invocation_id}
+              terminal={isTerminal(task)}
+              revision={JSON.stringify([revision, task])}
+            />
+          ) : (
+            <Notice tone="info">{TRANSCRIPT_NEEDS_UPDATE}</Notice>
+          )}
+          {dialog}
+        </>
+      )}
+    </>
   )
 }
 
@@ -264,15 +392,14 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
   const selection = search.task
   const selected = selection === undefined ? undefined : tasks.find((task) => selectsTask(task, selection))
   const workflow = selection === undefined ? undefined : data?.workflows.find((workflow) => selectsWorkflow(workflow, selection))
-  const agent = selected ? taskAgent(selected, subagents) : undefined
   const select = (task?: string) => setPanel("tasks", { task })
   const readOnly = readiness !== "ready"
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="orchestration-panel">
       <header className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1">
         <h2 className="text-sm font-medium">{TASKS_LABEL}</h2>
-        <Button variant="ghost" size="sm" className="min-h-11" onClick={refresh}>
-          {REFRESH_TASKS}
+        <Button variant="ghost" size="icon-sm" className="pointer-coarse:size-11" aria-label={REFRESH} title={REFRESH_TASKS} onClick={refresh}>
+          <RefreshCwIcon />
         </Button>
       </header>
       <div
@@ -281,14 +408,14 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
         className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain p-3 pb-[max(1rem,env(safe-area-inset-bottom))]"
       >
         {readOnly && (
-          <p role="status" className="text-sm text-muted-foreground">
+          <Notice tone="info" role="status">
             {READ_ONLY_TASKS}
-          </p>
+          </Notice>
         )}
         {error && (
-          <p role="alert" className="text-sm text-destructive">
+          <Notice tone="danger" role="alert">
             {error}
-          </p>
+          </Notice>
         )}
         {!data && !error && (
           <p role="status" className="text-sm text-muted-foreground">
@@ -309,86 +436,18 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
               <WorkflowDetails key={workflow.run_id} workflow={workflow} select={select} />
             )}
             {selected && (
-              <>
-                <section
-                  className="flex min-w-0 flex-col gap-2"
-                  aria-label="Task details"
-                  data-testid="task-detail"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <h3 className="min-w-0 break-words font-medium">{selected.label}</h3>
-                    <StateBadge state={selected.state} />
-                  </div>
-                  <p className="break-all font-mono text-xs text-muted-foreground">
-                    {selected.task_id}
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    {selected.kind} · {elapsed(selected)}
-                    {selected.background && ` · ${IN_BACKGROUND_FACT}`}
-                    {agent?.model && ` · ${agent.model}`}
-                    {agent?.tokens != null && ` · ${agent.tokens.toLocaleString()} tokens`}
-                  </p>
-                  {agent?.activity && <p className="text-sm">{agent.activity}</p>}
-                  {selected.reports?.length ? (
-                    <details className="text-sm">
-                      <summary className="min-h-11 py-3">
-                        Reports · {selected.reports.length}
-                      </summary>
-                      <BoundedText className={TEXT_STYLE} text={selected.reports.join("\n\n")} />
-                      {selected.reports_truncated && <p>The server truncated earlier reports.</p>}
-                    </details>
-                  ) : null}
-                  {selected.result_preview && (
-                    <BoundedText className={TEXT_STYLE} text={selected.result_preview} />
-                  )}
-                  {selected.result_truncated && (
-                    <p className="text-xs text-muted-foreground">Result preview truncated.</p>
-                  )}
-                  <StopTask
-                    key={selected.invocation_id}
-                    sessionId={sessionId}
-                    task={selected}
-                    disabled={readOnly || !!error}
-                    refresh={refresh}
-                    onCancelled={() =>
-                      setCancelling((previous) => new Set([...previous, selected.invocation_id]))
-                    }
-                  />
-                </section>
-                {selected.kind === "agent" &&
-                  (features.includes(GUIDE_FEATURE) ? (
-                    <Guide
-                      key={selected.invocation_id}
-                      sessionId={sessionId}
-                      task={selected}
-                      disabled={readOnly || !!error}
-                      refresh={refresh}
-                    />
-                  ) : (
-                    <p className="text-sm text-muted-foreground">
-                      Update the server to guide or replace subagent turns.
-                    </p>
-                  ))}
-                {selected.kind === "agent" && <UnreadGuidance sessionId={sessionId} taskId={selected.task_id} />}
-                {selected.kind === "agent" && (
-                  <TaskControls sessionId={sessionId} taskId={selected.task_id} ready={!readOnly && !error} />
-                )}
-                {selected.kind === "agent" &&
-                  (features.includes(TRANSCRIPT_FEATURE) ? (
-                    <Transcript
-                      key={selected.invocation_id}
-                      sessionId={sessionId}
-                      taskId={selected.task_id}
-                      invocationId={selected.invocation_id}
-                      terminal={isTerminal(selected)}
-                      revision={JSON.stringify([revision, selected])}
-                    />
-                  ) : (
-                    <p className="text-sm text-muted-foreground">
-                      Update the server to read subagent transcripts.
-                    </p>
-                  ))}
-              </>
+              <TaskDetail
+                key={selected.task_id}
+                sessionId={sessionId}
+                task={selected}
+                agent={taskAgent(selected, subagents)}
+                disabled={readOnly || !!error}
+                revision={revision}
+                refresh={refresh}
+                onCancelled={() =>
+                  setCancelling((previous) => new Set([...previous, selected.invocation_id]))
+                }
+              />
             )}
           </>
         ) : (
@@ -396,24 +455,22 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
             {data?.workflows.map((workflow) => (
               <button
                 key={workflow.run_id}
-                className="flex min-h-11 items-start justify-between gap-2 rounded-lg border p-3 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring"
+                className={ROW_STYLE}
                 onClick={() => select(workflowSelection(workflow))}
               >
-                <span className="min-w-0 break-words">
-                  <span className="block font-medium">{workflow.display_name}</span>
-                  <span className="text-xs text-muted-foreground">
-                    Workflow · {workflow.phase ?? "Not started"} · {workflow.usage.agents_admitted}/
-                    {workflow.agent_budget} agents
-                  </span>
+                <span className="flex w-full items-start justify-between gap-2">
+                  <span className="min-w-0 break-words font-medium">{workflow.display_name}</span>
+                  <StatePill state={workflow.status} />
                 </span>
-                <StateBadge state={workflow.status} />
+                <span className="truncate text-xs text-muted-foreground">
+                  {facts(
+                    "Workflow",
+                    workflow.phase ?? "Not started",
+                    `${workflow.usage.agents_admitted}/${workflow.agent_budget} agents`
+                  )}
+                </span>
               </button>
             ))}
-            {data?.workflows.length === 0 && (
-              <p className="text-xs text-muted-foreground">
-                No workflow runs reported by this server.
-              </p>
-            )}
             {data && rows.length === 0 && (
               <p className="text-sm text-muted-foreground">{NO_TASKS}</p>
             )}
@@ -425,28 +482,22 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
                     key={node.task.invocation_id}
                     className={INDENTS[Math.min(depth, INDENTS.length - 1)]}
                   >
-                    <button
-                      className="flex min-h-11 w-full flex-col gap-2 rounded-lg border p-3 text-left text-sm hover:bg-accent/50 focus-visible:outline-2 focus-visible:outline-ring"
-                      onClick={() => select(node.task.task_id)}
-                    >
+                    <button className={ROW_STYLE} onClick={() => select(node.task.task_id)}>
                       <span className="flex w-full items-start justify-between gap-2">
                         <span className="min-w-0 break-words font-medium">{node.task.label}</span>
-                        <StateBadge state={node.task.state} />
+                        <StatePill state={node.task.state} />
                       </span>
-                      <span className="text-xs text-muted-foreground">
-                        {node.task.kind} · {elapsed(node.task)}
-                        {node.task.background && ` · ${IN_BACKGROUND_FACT}`}
-                        {depth > 0 && " · child task"}
-                        {node.missingParent && " · parent not listed"}
+                      <span className="truncate text-xs text-muted-foreground">
+                        {facts(
+                          node.task.kind,
+                          elapsed(node.task),
+                          node.task.background && IN_BACKGROUND_FACT,
+                          agent?.model,
+                          node.missingParent && PARENT_NOT_LISTED
+                        )}
                       </span>
-                      {agent?.model && (
-                        <span className="text-xs text-muted-foreground">{agent.model}</span>
-                      )}
-                      {!!node.task.reports?.length && (
-                        <span className="text-xs">{node.task.reports.length} reports</span>
-                      )}
                       {agent?.activity && (
-                        <span className="line-clamp-2 text-xs text-muted-foreground">
+                        <span className="line-clamp-1 text-xs text-muted-foreground">
                           {agent.activity}
                         </span>
                       )}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { ArrowDownIcon, ArrowUpIcon, GitGraphIcon, ListFilterIcon, LocateFixedIcon, RefreshCwIcon } from "lucide-react"
+import { GitGraphIcon, ListFilterIcon, LocateFixedIcon } from "lucide-react"
 
 import { CommitCardLine } from "#web/board/named-cards"
 import { Button } from "#web/components/ui/button"
@@ -15,7 +15,7 @@ import { useShownCommit, worktreeRefOf } from "../../use-worktree"
 import { FileViewAction, GRAPH_VIEW, useFileView, viewLabel } from "../file-view"
 import { changeRows, syncState, toggled, type ChangeRow } from "../model"
 import { Action, Section } from "../parts"
-import { FetchButton } from "../toolbar"
+import { SyncMenu } from "../toolbar"
 import { remoteActions, type GitRunner } from "../use-git"
 import { useInWorktree } from "../working-tree"
 import { changesetFiles, changesetOf, commitActions, fileCommands, type Changeset } from "./actions"
@@ -147,10 +147,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
     <Action label="Open Graph" onClick={() => openInTab.graph(worktreeRefOf(worktree))}><GitGraphIcon /></Action>
     <SourceMenu source={source} setSource={setSource} refs={refs} extra={<DropdownMenuItem onSelect={() => setTree(!tree)}>{viewLabel(tree)}</DropdownMenuItem>}><Button variant="ghost" size="icon-xs" className="rounded-sm" aria-label="Graph source"><ListFilterIcon /></Button></SourceMenu>
     <Action label="Go to Current History Item" disabled={!graph.head} onClick={goToCurrent}><LocateFixedIcon /></Action>
-    <FetchButton actions={actions} remotes={refs?.remote_names ?? []} busy={busy} fetchedAt={refs?.fetched_at ?? null} />
-    <Action label="Pull" disabled={busy} onClick={() => { void actions.pull() }}><ArrowDownIcon /></Action>
-    <Action label="Push" disabled={busy} onClick={() => { void actions.push() }}><ArrowUpIcon /></Action>
-    <Action label="Refresh" disabled={busy} onClick={() => { void git.run("Refresh", async () => undefined) }}><RefreshCwIcon /></Action>
+    <SyncMenu actions={actions} remotes={refs?.remote_names ?? []} busy={busy} fetchedAt={refs?.fetched_at ?? null} refresh={() => { void git.run("Refresh", async () => undefined) }} />
     <FileViewAction tree={tree} setTree={setTree} />
   </>}>
     <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain" {...list}>

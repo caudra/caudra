@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react"
 import { TerminalIcon } from "lucide-react"
 import { Badge } from "#web/components/ui/badge"
+import { DropdownMenuItem } from "#web/components/ui/dropdown-menu"
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "#web/components/ui/sheet"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useDragToDismiss } from "#web/lib/drag-dismiss"
@@ -44,26 +45,30 @@ type Toggle = {
 }
 
 /** The toolbar button that opens the console, counting its errors and warnings. */
-export function ConsoleButton({ feed, tab, id, open, setOpen }: Source & Toggle) {
+export function ConsoleButton({ feed, tab, id, open, setOpen, inMenu = false }: Source & Toggle & { inMenu?: boolean }) {
   const phone = usePhoneLayout()
   const counts = levelCounts(useConsoleLines(feed, tab))
   const problems = counts.error + counts.warning
-  return (
-    <button
-      className="browser-button"
-      title="Console"
-      aria-expanded={open}
-      aria-controls={open && !phone ? id : undefined}
-      aria-label={`Console, ${plural(counts.error, "error")}, ${plural(counts.warning, "warning")}`}
-      onClick={() => setOpen(!open)}
-    >
+  const props = {
+    "aria-expanded": open,
+    "aria-controls": open && !phone ? id : undefined,
+    "aria-label": `Console, ${plural(counts.error, "error")}, ${plural(counts.warning, "warning")}`
+  }
+  const content = (
+    <>
       <TerminalIcon />
+      {inMenu && "Console"}
       {!!problems && (
         <Badge variant={counts.error ? "destructive" : "secondary"} data-testid="console-badge">
           {problems}
         </Badge>
       )}
-    </button>
+    </>
+  )
+  return inMenu ? (
+    <DropdownMenuItem {...props} className="pointer-coarse:min-h-11" onSelect={() => setOpen(!open)}>{content}</DropdownMenuItem>
+  ) : (
+    <button {...props} className="browser-button" title="Console" onClick={() => setOpen(!open)}>{content}</button>
   )
 }
 

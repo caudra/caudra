@@ -1,6 +1,5 @@
-import { useEffect, useEffectEvent, useId, useState } from "react"
+import { useCallback, useEffect, useEffectEvent, useId, useState } from "react"
 import { toast } from "sonner"
-import { DropdownMenu } from "radix-ui"
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
@@ -15,7 +14,10 @@ import {
 import { Annotator } from "#web/annotate/annotator"
 import { chatTabId, type CenterTab, type TabId } from "@/center/model"
 import type { Context } from "@/composer/draft"
+import { Notice } from "#web/components/surfaces/notice"
+import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useQuietState } from "#web/hooks/use-quiet-state"
 import { useOpenSession } from "#web/router"
@@ -25,10 +27,9 @@ import type { ConnectionState } from "./connection"
 import { consoleContext, type ConsoleLine } from "./console"
 import { ConsoleButton, ConsolePanel, ConsoleSheet } from "./console-drawer"
 import { Control } from "./control"
-import { MENU_ITEM } from "./dom-menu"
 import { fallbackText } from "./dom-messages"
 import { receiveGrab, selectionContext } from "./grab"
-import { BrowserMenu, type MenuAction } from "./menu"
+import { ActionItem, BrowserMenu, type MenuAction } from "./menu"
 import { installing } from "./model"
 import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
 import type { BrowserStatus, Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "@/browser/schema"
@@ -150,6 +151,19 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const [devtools, setDevtools] = useQuietState<{ tab: string; url: string } | null>(null)
   const [devtoolsLoading, setDevtoolsLoading] = useState(false)
   const [consoleOpen, setConsoleOpen] = useState(false)
+  const [compact, setCompact] = useState(false)
+  // The menu is portalled, so read the toolbar's container query before placing its tools.
+  const observeToolbar = useCallback((toolbar: HTMLDivElement | null) => {
+    if (!toolbar) return
+    const measure = () => {
+      if (toolbar.offsetWidth === 0) return
+      setCompact(getComputedStyle(toolbar).getPropertyValue("--browser-compact").trim() === "1")
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(toolbar)
+    return () => observer.disconnect()
+  }, [])
   const consoleId = useId()
   const phone = usePhoneLayout()
   const live = connection === "live" && visible
@@ -224,6 +238,10 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     cite: (line: ConsoleLine) => cite(consoleContext(line, current.url)),
     citeBlocked: target ? null : NO_SESSION
   }
+  const consoleToggle = current && <ConsoleButton feed={feed} tab={current.id} id={consoleId} open={consoleOpen} setOpen={setConsoleOpen} inMenu={compact} />
+  const shots = SHOTS.map(({ label, area }) => (
+    <ActionItem key={label} label={label} unavailable={shotBlocked} run={() => area ? screenshot(area) : selectArea(true)} />
+  ))
   const menuActions: MenuAction[] = [
     ...(current && !controlled
       ? [
@@ -247,21 +265,21 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
    * would memoize it as one piece, so each control draws again only when its own values change. */
   const browsing = (
     <>
-      <div className="browser-toolbar">
+      <div ref={observeToolbar} className="browser-toolbar">
         <AddressBar current={current} blocked={inputBlocked} send={send} />
         <div className="browser-tools">
           <span role="status" className="browser-connection">
             {away && CONNECTION[away]}
           </span>
           {current && (
-            <span
-              className="browser-owner"
+            <StatusPill
+              size="sm"
+              tone={controlled ? "busy" : "muted"}
+              label={OWNERS[current.owner].chip}
               data-owner={current.owner}
               data-testid="browser-owner"
               title={OWNERS[current.owner].title}
-            >
-              {OWNERS[current.owner].chip}
-            </span>
+            />
           )}
           {controlled && (
             <Control unavailable={offline} onClick={() => claim("takeControl")}>
@@ -278,7 +296,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
             <CrosshairIcon />
             <span className="browser-label">Grab</span>
           </Control>
-          {shotBlocked ? (
+          {!compact && (shotBlocked ? (
             <Control aria-label="Screenshot" unavailable={shotBlocked}>
               {shooting ? (
                 <LoaderCircleIcon className="animate-spin motion-reduce:animate-none" />
@@ -288,8 +306,8 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
               <span className="browser-label">Screenshot</span>
             </Control>
           ) : (
-            <DropdownMenu.Root>
-              <DropdownMenu.Trigger
+            <DropdownMenu>
+              <DropdownMenuTrigger
                 className="browser-button"
                 aria-label="Screenshot"
                 title="Screenshot"
@@ -297,34 +315,11 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
               >
                 <CameraIcon />
                 <span className="browser-label">Screenshot</span>
-              </DropdownMenu.Trigger>
-              <DropdownMenu.Portal>
-                <DropdownMenu.Content
-                  align="end"
-                  className="z-50 min-w-40 rounded-lg border bg-popover p-1 text-popover-foreground shadow-lg"
-                >
-                  {SHOTS.map(({ label, area }) => (
-                    <DropdownMenu.Item
-                      key={label}
-                      className={MENU_ITEM}
-                      onSelect={() => (area ? screenshot(area) : selectArea(true))}
-                    >
-                      {label}
-                    </DropdownMenu.Item>
-                  ))}
-                </DropdownMenu.Content>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Root>
-          )}
-          {current && (
-            <ConsoleButton
-              feed={feed}
-              tab={current.id}
-              id={consoleId}
-              open={consoleOpen}
-              setOpen={setConsoleOpen}
-            />
-          )}
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">{shots}</DropdownMenuContent>
+            </DropdownMenu>
+          ))}
+          {!compact && consoleToggle}
           <BrowserMenu
             id={id}
             tab={tab}
@@ -332,14 +327,24 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
             view={kind}
             chooseView={chooseView}
             actions={menuActions}
-          />
+          >
+            {compact && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuLabel>Screenshot</DropdownMenuLabel>
+                {shots}
+                {consoleToggle && <DropdownMenuSeparator />}
+                {consoleToggle}
+              </>
+            )}
+          </BrowserMenu>
         </div>
       </div>
       {fallback && (
-        <p className="browser-dom-notice" role="status">
+        <Notice tone="info" role="status">
           {fallbackText[fallback]} Showing the screencast until you choose DOM view in
           the browser menu.
-        </p>
+        </Notice>
       )}
       <BrowserSplit
         page={
@@ -415,19 +420,12 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     <section className="browser-panel" aria-label="Built-in browser">
       {status?.unsandboxed && <UnsandboxedNotice cause={status.unsandboxed} />}
       {failure && (
-        <div className="browser-error">
-          <p role="alert">{failure}</p>
-          <button className="browser-button" onClick={refresh}>
-            Retry
-          </button>
-          <button
-            className="browser-button"
-            aria-label="Dismiss browser error"
-            onClick={() => setError(null)}
-          >
-            <XIcon />
-          </button>
-        </div>
+        <Notice tone="danger" role="alert" action={
+          <>
+            <button className="browser-button" onClick={refresh}>Retry</button>
+            <button className="browser-button" aria-label="Dismiss browser error" onClick={() => setError(null)}><XIcon /></button>
+          </>
+        }>{failure}</Notice>
       )}
       {!status ? (
         <p className="browser-empty" role="status">
@@ -705,34 +703,32 @@ function InstallBrowser({
   const progressMessage = progressText(progress)
   return (
     <div className="browser-install">
-      <GlobeIcon className="size-8 text-muted-foreground" />
-      <h2>No browser found</h2>
-      <p>{status.missing}</p>
-      <p>
-        Use an installed Chrome or Chromium, or download Chrome for Testing to the server. The
-        download is 100 to 200 MB, depending on platform and version.
-      </p>
-      <fieldset disabled={busy}>
-        <legend>Browser to download</legend>
-        <label>
-          <input
-            type="radio"
-            name="browser-flavor"
-            checked={flavor === "headlessShell"}
-            onChange={() => setFlavor("headlessShell")}
-          />
-          Headless shell, smaller download, no DevTools
-        </label>
-        <label>
-          <input
-            type="radio"
-            name="browser-flavor"
-            checked={flavor === "full"}
-            onChange={() => setFlavor("full")}
-          />
-          Full Chrome, includes DevTools
-        </label>
-      </fieldset>
+      <h2 className="flex items-center gap-2"><GlobeIcon aria-hidden />No browser found</h2>
+      <details>
+        <summary className="cursor-pointer content-center pointer-coarse:min-h-11">Download options</summary>
+        <p>{status.missing}</p>
+        <fieldset disabled={busy}>
+          <legend>Chrome for Testing (100 to 200 MB)</legend>
+          <label>
+            <input
+              type="radio"
+              name="browser-flavor"
+              checked={flavor === "headlessShell"}
+              onChange={() => setFlavor("headlessShell")}
+            />
+            Headless shell, smaller download, no DevTools
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="browser-flavor"
+              checked={flavor === "full"}
+              onChange={() => setFlavor("full")}
+            />
+            Full Chrome, includes DevTools
+          </label>
+        </fieldset>
+      </details>
       <button
         className="browser-button border"
         disabled={busy}

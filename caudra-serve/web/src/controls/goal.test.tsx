@@ -103,6 +103,7 @@ async function chip(features: string[], goalState: GoalState, openControls: () =
 
 const goalSection = () => document.querySelector('section[aria-label="Goal"]')!
 const card = () => goalSection().querySelector('[data-testid="active-goal"]')
+const status = () => card()?.querySelector('[data-testid="goal-status"]')?.textContent
 const button = (name: string) => [...goalSection().querySelectorAll("button")].find((node) => (node.getAttribute("aria-label") ?? node.textContent) === name) ?? null
 const buttons = () => [...goalSection().querySelectorAll("button")].map((node) => node.getAttribute("aria-label") ?? node.textContent)
 const conditionField = () => goalSection().querySelector<HTMLInputElement>(`input[aria-label="${GOAL_CONDITION_LABEL}"]`)
@@ -253,7 +254,7 @@ test("an active goal autopilot owns shows its condition, owner, status, checks, 
   await mounted(SYNCED, OWNED)
 
   expect(card()!.querySelector('[data-testid="goal-condition"]')?.textContent).toBe(CONDITION)
-  expect(card()!.querySelector('[data-testid="goal-status"]')?.textContent).toBe(GOAL_STATUS.checking)
+  expect(status()).toBe(GOAL_STATUS.checking)
   expect(card()!.textContent).toContain(SET_BY_AUTOPILOT)
   expect(card()!.textContent).toContain(checksText(ACTIVE.evaluations))
   expect(card()!.querySelector('[data-testid="goal-last-check"]')?.textContent).toBe(`${VERDICTS.not_met}. ${REASON}`)
@@ -267,8 +268,8 @@ test("a goal autopilot does not own names no owner, and an idle one says what st
   await mounted(SYNCED, { ...YOURS, goal: { ...ACTIVE, phase: "idle" } })
 
   expect(card()!.textContent).not.toContain(SET_BY_AUTOPILOT)
-  expect(card()!.querySelector('[data-testid="goal-status"]')?.textContent).toBe(GOAL_STATUS.idle)
-  expect(card()!.textContent).toContain(IDLE_HINT)
+  expect(status()).toBe(GOAL_STATUS.idle)
+  expect(card()!.querySelector("time")?.parentElement?.textContent).toContain(IDLE_HINT)
 })
 
 test("Replace opens the condition prefilled and sets the edited goal, and Cancel puts the actions back", async () => {
@@ -290,7 +291,7 @@ test("a finished goal stays as its result, with New goal opening an empty field 
   const { agent } = await mounted(SYNCED, FINISHED)
   agent.answers[GOAL_CONTROL] = { cleared: CONDITION }
 
-  expect(card()!.querySelector('[data-testid="goal-status"]')?.textContent).toBe(VERDICTS.met)
+  expect(status()).toBe(VERDICTS.met)
   expect(buttons()).toEqual([NEW_GOAL_LABEL, DISMISS_GOAL_LABEL, AUTOPILOT_LABEL])
   await press(NEW_GOAL_LABEL)
   expect(conditionField()?.value).toBe("")

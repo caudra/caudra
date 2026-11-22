@@ -47,7 +47,7 @@ export function CheckoutRequest({ request, capabilities }: { request: RequestRef
     finally { pending.current = false; setBusy(false) }
   }
   const reason = target ? undefined : `Open a project whose remote is ${request.host}/${request.repo} to check this out`
-  return <div className="space-y-2">
+  return <>
     <DropdownMenu>
       <span title={reason}><DropdownMenuTrigger asChild><Button variant="outline" className="pointer-coarse:min-h-11" disabled={!target || busy}>{busy ? "Checking out…" : "Check out"}</Button></DropdownMenuTrigger></span>
       <DropdownMenuContent>
@@ -55,6 +55,6 @@ export function CheckoutRequest({ request, capabilities }: { request: RequestRef
         <DropdownMenuItem disabled={!inPlace} className="flex-col items-start gap-1 pointer-coarse:min-h-11" onSelect={() => { void checkout(false) }}>In this worktree<span className="text-xs text-muted-foreground">Switches the branch you are working in.</span></DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
-    {error !== null && <IntegrationFailure error={error} />}
-  </div>
+    {error !== null && <div className="basis-full"><IntegrationFailure error={error} /></div>}
+  </>
 }

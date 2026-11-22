@@ -23,7 +23,9 @@ import {
   type Worktree,
   type WorktreeOrigin,
 } from "@/projects/api"
-import { OPEN_BOARD, ProjectTree } from "#web/projects/project-tree"
+import { CONNECTION, DESCRIPTOR } from "#web/integrations/testing"
+import { PUBLISH_TO } from "#web/integrations/repositories/publish"
+import { COPY_PATH, OPEN_BOARD, ProjectTree } from "#web/projects/project-tree"
 import { MADE_BY } from "@/projects/forest"
 import { ATTENTION_LABELS } from "@/sessions/organization"
 import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TERMINALS_TO_CLOSE, WORKING, WORKING_REFUSES, WORKTREE_REMOVAL_EFFECT, type RemovalState } from "#web/projects/remove-project"
@@ -225,6 +227,24 @@ function type(container: HTMLElement, form: string, value: string) {
   act(() => (container.querySelector(form) as HTMLFormElement).requestSubmit())
 }
 
+const PROJECT_MENU = '[data-testid="project-actions"]'
+const WORKTREE_MENU = '[data-testid="worktree-actions"]'
+
+/** Opens the first ⋯ menu `menu` names within `within`. */
+async function openMenu(within: ParentNode, menu: string) {
+  const trigger = within.querySelector(menu)
+  expect(trigger).toBeInstanceOf(HTMLElement)
+  await act(async () => void trigger!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+}
+
+/** Picks the item `item` names from the first ⋯ menu `menu` names within `within`. */
+async function choose(within: ParentNode, menu: string, item: string) {
+  await openMenu(within, menu)
+  click(document.body, `[data-testid="${item}"]`)
+}
+
+const projectItem = (container: HTMLElement, id: string) => container.querySelector(`[data-project-id="${id}"]`)!.closest("li")!
+
 async function shown(projects: Project[], change?: Answer, router?: AppRouter) {
   const store = projectsStore(listing(projects, change))
   await store.store.getState().refreshProjects()
@@ -237,12 +257,14 @@ test("a repository lists its linked worktrees under it, and a directory outside 
 
   const projects = [...container.querySelectorAll(PROJECT_ROW)].map((row) => row.getAttribute("title"))
   const worktrees = [...container.querySelectorAll(WORKTREE_ROW)].map((row) => row.textContent)
-  const notGit = container.querySelector(`[data-project-id="${NOT_GIT.id}"]`)!.closest("li")!
+  const notGit = projectItem(container, NOT_GIT.id)
 
   expect(projects).toEqual([MAIN, NOTES])
   expect(worktrees).toEqual([BRANCH])
   expect(notGit.querySelector('[data-testid="worktrees"]')).toBeNull()
-  expect(notGit.querySelector('[data-testid="new-worktree"]')).toBeNull()
+  await openMenu(notGit, PROJECT_MENU)
+  expect(menuItem(COPY_PATH)).toBeDefined()
+  expect(document.querySelector('[data-testid="new-worktree"]')).toBeNull()
 })
 
 test("an empty list says there are no projects only once it arrives", async () => {
@@ -357,7 +379,7 @@ test("a new worktree is created on its branch, picked, and opens a chat there", 
   const created = worktree("signup", CREATED, NEW_BRANCH, false)
   const { store, container, changes, newSession } = await shown([APP], () => Response.json(created, { status: 201 }))
 
-  click(container, '[data-testid="new-worktree"]')
+  await choose(container, PROJECT_MENU, "new-worktree")
   type(container, '[data-testid="new-worktree-form"]', ` ${NEW_BRANCH} `)
   await settle()
 
@@ -379,7 +401,7 @@ function rightClick(element: Element) {
 test("removing a worktree asks in a dialog first, and Cancel removes nothing", async () => {
   const { container, changes } = await shown([APP])
 
-  click(container, '[data-testid="remove-worktree"]')
+  await choose(container, WORKTREE_MENU, "remove-worktree")
   const asked = document.body.querySelector(WORKTREE_DIALOG)!
   expect(asked.textContent).toContain(`Remove ${BRANCH}?`)
   expect(asked.textContent).toContain(WORKTREE_REMOVAL_EFFECT)
@@ -398,6 +420,30 @@ test.each([
   rightClick(container.querySelector(row)!)
 
   expect([...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent)).toEqual(labels)
+})
+
+test.each([
+  ["a project", PROJECT_MENU, ["New worktree…", OPEN_BOARD, COPY_PATH, "Remove…"]],
+  ["a worktree", WORKTREE_MENU, [OPEN_BOARD, COPY_PATH, "Remove…"]],
+])("the ⋯ menu of %s row lists its commands but the new session its row shows", async (_, menu, labels) => {
+  const { container } = await shown([APP])
+
+  await openMenu(container, menu)
+
+  expect([...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent)).toEqual(labels)
+})
+
+test("a project's ⋯ menu publishes its main checkout to a connected service", async () => {
+  const { store, container } = await shown([APP])
+  await settle()
+  act(() => store.setState({ integrations: { connections: [CONNECTION], integrations: [{ ...DESCRIPTOR, capabilities: { ...DESCRIPTOR.capabilities, repositories: true } }] } }))
+  const publish = `${PUBLISH_TO} ${DESCRIPTOR.name}`
+
+  await openMenu(container, PROJECT_MENU)
+  act(() => menuItem(`${publish}…`)!.click())
+  await settle()
+
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(publish)
 })
 
 test.each([
@@ -438,7 +484,7 @@ test("removing the picked worktree picks every project again", async () => {
   const { store, container, changes } = await shown([APP])
   act(() => store.getState().pickProject(LINKED_GROUP))
 
-  click(container, '[data-testid="remove-worktree"]')
+  await choose(container, WORKTREE_MENU, "remove-worktree")
   click(document.body, CONFIRM_REMOVE)
   await settle()
 
@@ -455,7 +501,7 @@ test.each([
   const { store, container } = await shown([APP], () => new Response(`${refusal}\n`, { status }))
   act(() => store.getState().pickProject(LINKED_GROUP))
 
-  click(container, '[data-testid="remove-worktree"]')
+  await choose(container, WORKTREE_MENU, "remove-worktree")
   click(document.body, CONFIRM_REMOVE)
   await settle()
 
@@ -504,7 +550,7 @@ test("removing a project asks first, listing what it archives and closes, and Ca
     store.setState({ statuses: { [OPEN_SESSION]: { session: OPEN_SESSION, state: "working", subagents: [], more: 0, holder: { kind: "self" } } as unknown as SessionStatus } })
   })
 
-  click(container, `[data-project-id="${APP.id}"] ~ [data-testid="remove-project"]`)
+  await choose(projectItem(container, APP.id), PROJECT_MENU, "remove-project")
   const groups = [...dialog()!.querySelectorAll('[data-testid="removal-group"]')].map((group) => group.textContent)
 
   expect(groups).toEqual([
@@ -530,7 +576,7 @@ test("removing the project of the picked worktree and the open session leaves bo
     store.setState({ known: { ...store.getState().known, [OPEN_SESSION]: { id: OPEN_SESSION, cwd: LINKED, title: null, name: APP_SESSION.title } } })
   })
 
-  click(container, `[data-project-id="${APP.id}"] ~ [data-testid="remove-project"]`)
+  await choose(projectItem(container, APP.id), PROJECT_MENU, "remove-project")
   act(() => (dialog()!.querySelector('[data-testid="confirm-remove-project"]') as HTMLElement).click())
   await settle()
 
@@ -544,7 +590,7 @@ test("removing the project of the picked worktree and the open session leaves bo
 test("a refused project removal keeps the project and shows why on its row", async () => {
   const { store, container } = await removable(new Response(`${HELD}\n`, { status: CONFLICT }))
 
-  click(container, `[data-project-id="${APP.id}"] ~ [data-testid="remove-project"]`)
+  await choose(projectItem(container, APP.id), PROJECT_MENU, "remove-project")
   act(() => (dialog()!.querySelector('[data-testid="confirm-remove-project"]') as HTMLElement).click())
   await settle()
 
@@ -561,14 +607,14 @@ test("the removal dialog links what it names, and a link closes it and shows tha
   const { store, container } = await removable(undefined, router)
   act(() => store.getState().hearTerminals(SELF_NODE, [{ id: 3, cwd: `${LINKED}/src`, command: null, exited: false }]))
 
-  click(container, `[data-project-id="${APP.id}"] ~ [data-testid="remove-project"]`)
+  await choose(projectItem(container, APP.id), PROJECT_MENU, "remove-project")
   expect(jumps(dialog()!).map((link) => link.textContent)).toEqual([APP_SESSION.title, "src"])
   jumpTo(dialog()!, "src")
   const { center } = store.getState()
 
   expect(dialog()).toBeNull()
   expect(center.groups[center.activeGroup]!.active).toBe(tabId(terminalTab(3, SELF_NODE)))
-  click(container, `[data-project-id="${APP.id}"] ~ [data-testid="remove-project"]`)
+  await choose(projectItem(container, APP.id), PROJECT_MENU, "remove-project")
   jumpTo(dialog()!, APP_SESSION.title)
   await settle()
 
@@ -612,7 +658,7 @@ test("a refusal links the sessions, changed files and listed terminals it names"
     store.getState().pickProject(worktreeGroup(APP.worktrees![0]!))
   })
 
-  click(container, '[data-testid="remove-worktree"]')
+  await choose(container, WORKTREE_MENU, "remove-worktree")
   click(document.body, CONFIRM_REMOVE)
   await settle()
   const blockers = container.querySelector(`${WORKTREE_ROW} [data-testid="refusal-blockers"]`)!
