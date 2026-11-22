@@ -1,4 +1,5 @@
 import { LegendList, type LegendListRef } from "@legendapp/list/react"
+import { ChevronDownIcon, ChevronUpIcon, XIcon } from "lucide-react"
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 
 import { CITE_CONVERSATION } from "#web/chat/cite-source"
@@ -403,30 +404,30 @@ export const MessageList = memo(function MessageList({
               {matchCount(hit, search.length)}
             </span>
             <Button
-              size="sm"
+              size="icon-sm"
               variant="ghost"
               aria-label={PREVIOUS_MATCH}
               data-keeps-keyboard
               onClick={() => moveHit(hit - 1)}
             >
-              ↑
+              <ChevronUpIcon aria-hidden />
             </Button>
             <Button
-              size="sm"
+              size="icon-sm"
               variant="ghost"
               aria-label={NEXT_MATCH}
               data-keeps-keyboard
               onClick={() => moveHit(hit + 1)}
             >
-              ↓
+              <ChevronDownIcon aria-hidden />
             </Button>
             <Button
-              size="sm"
+              size="icon-sm"
               variant="ghost"
               aria-label={CLOSE_FIND}
               onClick={() => setFinding(false)}
             >
-              ×
+              <XIcon aria-hidden />
             </Button>
           </div>
         )}
