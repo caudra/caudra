@@ -17,10 +17,13 @@ export function SaidLine({ said }: { said: Said }) {
   )
 }
 
-export function ControlSection({ title, children }: { title: string; children: ReactNode }) {
+export function ControlSection({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
   return (
     <section className="flex flex-col gap-2 border-t px-4 py-3" aria-label={title}>
-      <h3 className="text-sm font-medium">{title}</h3>
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-sm font-medium">{title}</h3>
+        {action}
+      </div>
       {children}
     </section>
   )

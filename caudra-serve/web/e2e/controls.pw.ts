@@ -260,6 +260,7 @@ test("a goal set from Controls shows in Controls and on the strip, and both surv
   const phone = info.project.name === "phone"
   const chip = page.getByTestId("goal-chip")
   const card = page.getByTestId("active-goal")
+  const status = card.getByTestId("goal-status")
   try {
     await openSession(page, info, runtime, "goal")
     expect(answered.find((entry) => entry.method === "session/new")?.result?._meta?.caudra?.features).toContain(GOAL_STATE_FEATURE)
@@ -270,7 +271,7 @@ test("a goal set from Controls shows in Controls and on the strip, and both surv
     await page.getByLabel(GOAL_CONDITION_LABEL).fill(GOAL_CONDITION)
     await page.getByLabel(GOAL_CONDITION_LABEL).press("Enter")
     await expect(card.getByTestId("goal-condition")).toHaveText(GOAL_CONDITION)
-    await expect(card.getByTestId("goal-status")).toHaveText(GOAL_STATUS.waitingForTurn)
+    await expect(status).toHaveText(GOAL_STATUS.waitingForTurn)
     await expect(page.getByLabel(GOAL_CONDITION_LABEL)).toHaveCount(0)
     await shoot(page, info, GOAL_SHOTS, "01-active-goal", page.getByTestId("controls-panel"))
     await clickOutside(page, page.getByTestId("controls-panel"))
@@ -283,6 +284,7 @@ test("a goal set from Controls shows in Controls and on the strip, and both surv
     await expect(chip).toHaveAccessibleName(GOAL_SUMMARY)
     await chip.click()
     await expect(card.getByTestId("goal-condition")).toHaveText(GOAL_CONDITION)
+    await expect(status).toHaveText(GOAL_STATUS.waitingForTurn)
     await card.getByRole("button", { name: CLEAR_GOAL_LABEL, exact: true }).click()
     await expect(card).toHaveCount(0)
     await expect(page.getByLabel(GOAL_CONDITION_LABEL)).toBeVisible()
