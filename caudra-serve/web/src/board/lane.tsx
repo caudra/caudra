@@ -1,6 +1,9 @@
 import { memo, useState, type DragEvent, type KeyboardEvent } from "react"
 import { cn } from "cn"
-import { ArchiveIcon, CheckIcon, MessagesSquareIcon, PlusIcon } from "lucide-react"
+import {
+  ArchiveIcon, ArchiveRestoreIcon, ArrowDownIcon, ArrowLeftIcon, ArrowRightIcon, ArrowRightLeftIcon, ArrowUpIcon, CheckIcon, ClipboardCopyIcon,
+  MessageSquarePlusIcon, MessagesSquareIcon, PencilIcon, PlusIcon, SquareArrowOutUpRightIcon, Trash2Icon,
+} from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
 import {
@@ -104,14 +107,14 @@ export const LaneColumn = memo(function LaneColumn({ lane, lanes, cards, actions
       <span className="shrink-0 text-xs tabular-nums text-muted-foreground" aria-label={`${cards.length} cards`}>{cards.length}</span>
       <span className="flex-1" />
       <ActionsMenu label={`Lane actions for ${lane.name}`} className={MENU_BUTTON} contentClassName="w-52">
-        <DropdownMenuItem onSelect={() => setRenaming(true)}>Rename</DropdownMenuItem>
-        <DropdownMenuCheckboxItem checked={lane.done} onCheckedChange={done => actions.setLaneDone(lane.id, done)}>Done lane</DropdownMenuCheckboxItem>
+        <DropdownMenuItem onSelect={() => setRenaming(true)}><PencilIcon />Rename</DropdownMenuItem>
+        <DropdownMenuCheckboxItem inset checked={lane.done} onCheckedChange={done => actions.setLaneDone(lane.id, done)}>Done lane</DropdownMenuCheckboxItem>
         <DropdownMenuSeparator />
-        <DropdownMenuItem disabled={left === null} onSelect={() => { if (left) actions.moveLane(lane.id, left) }}>Move left</DropdownMenuItem>
-        <DropdownMenuItem disabled={right === null} onSelect={() => { if (right) actions.moveLane(lane.id, right) }}>Move right</DropdownMenuItem>
-        <DropdownMenuItem onSelect={() => actions.addLane({ after: lane.id })}>Add lane to the right…</DropdownMenuItem>
+        <DropdownMenuItem disabled={left === null} onSelect={() => { if (left) actions.moveLane(lane.id, left) }}><ArrowLeftIcon />Move left</DropdownMenuItem>
+        <DropdownMenuItem disabled={right === null} onSelect={() => { if (right) actions.moveLane(lane.id, right) }}><ArrowRightIcon />Move right</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => actions.addLane({ after: lane.id })}><PlusIcon />Add lane to the right…</DropdownMenuItem>
         <DropdownMenuSeparator />
-        <DropdownMenuItem variant="destructive" disabled={lanes.length === 1} onSelect={() => actions.deleteLane(lane)}>Delete lane…</DropdownMenuItem>
+        <DropdownMenuItem variant="destructive" disabled={lanes.length === 1} onSelect={() => actions.deleteLane(lane)}><Trash2Icon />Delete lane…</DropdownMenuItem>
       </ActionsMenu>
     </header>
     <ul aria-label={`${lane.name} cards`} className="flex min-h-12 flex-1 flex-col gap-1.5 overflow-y-auto p-2"
@@ -157,22 +160,22 @@ const CardItem = memo(function CardItem({ card, lane, lanes, previous, next, act
         </span>}
       </button>
       <ActionsMenu label={`Card actions for ${card.title}`} className={cn("absolute top-1.5 right-1.5", MENU_BUTTON)} contentClassName="w-48">
-        <DropdownMenuItem onSelect={() => actions.openCard(card.id)}>Open</DropdownMenuItem>
-        <DropdownMenuItem onSelect={() => actions.startSession(card)}>Start session</DropdownMenuItem>
-        <DropdownMenuItem onSelect={() => actions.copyCard(card)}>Copy as Markdown</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => actions.openCard(card.id)}><SquareArrowOutUpRightIcon />Open</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => actions.startSession(card)}><MessageSquarePlusIcon />Start session</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => actions.copyCard(card)}><ClipboardCopyIcon />Copy as Markdown</DropdownMenuItem>
         <DropdownMenuSub>
-          <DropdownMenuSubTrigger>Move to lane</DropdownMenuSubTrigger>
+          <DropdownMenuSubTrigger><ArrowRightLeftIcon />Move to lane</DropdownMenuSubTrigger>
           <DropdownMenuPortal>
             <DropdownMenuSubContent>
               {lanes.map(other => <DropdownMenuItem key={other.id} disabled={other.id === lane.id} onSelect={() => actions.moveCard(card.id, other.id, {})}>{other.name}</DropdownMenuItem>)}
             </DropdownMenuSubContent>
           </DropdownMenuPortal>
         </DropdownMenuSub>
-        <DropdownMenuItem disabled={previous === null} onSelect={() => { if (previous) actions.moveCard(card.id, lane.id, { before: previous }) }}>Move up</DropdownMenuItem>
-        <DropdownMenuItem disabled={next === null} onSelect={() => { if (next) actions.moveCard(card.id, lane.id, { after: next }) }}>Move down</DropdownMenuItem>
+        <DropdownMenuItem disabled={previous === null} onSelect={() => { if (previous) actions.moveCard(card.id, lane.id, { before: previous }) }}><ArrowUpIcon />Move up</DropdownMenuItem>
+        <DropdownMenuItem disabled={next === null} onSelect={() => { if (next) actions.moveCard(card.id, lane.id, { after: next }) }}><ArrowDownIcon />Move down</DropdownMenuItem>
         <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={() => actions.archiveCard(card, !archived)}>{archived ? "Unarchive" : "Archive"}</DropdownMenuItem>
-        <DropdownMenuItem variant="destructive" onSelect={() => actions.deleteCard(card)}>Delete…</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => actions.archiveCard(card, !archived)}>{archived ? <><ArchiveRestoreIcon />Unarchive</> : <><ArchiveIcon />Archive</>}</DropdownMenuItem>
+        <DropdownMenuItem variant="destructive" onSelect={() => actions.deleteCard(card)}><Trash2Icon />Delete…</DropdownMenuItem>
       </ActionsMenu>
     </li>
   </>

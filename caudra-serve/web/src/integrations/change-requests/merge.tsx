@@ -1,5 +1,5 @@
 import { useId, useState, type ReactNode } from "react"
-import { ChevronDownIcon } from "lucide-react"
+import { ChevronDownIcon, GitMergeIcon, TimerIcon, TimerOffIcon } from "lucide-react"
 import { toast } from "sonner"
 import { AlertDialog, AlertDialogBody, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "#web/components/ui/alert-dialog"
 import { Button } from "#web/components/ui/button"
@@ -59,9 +59,9 @@ export function MergeControls({ request, detail, capabilities, write, children }
         {primary === "merge" && detail.permissions.merge && method && <Button disabled={write.busy || !canMerge} className="pointer-coarse:min-h-11" onClick={showMerge}>Merge {noun}</Button>}
         {(canMerge || (canAuto && detail.auto_merge)) && <DropdownMenu><DropdownMenuTrigger asChild><Button variant="outline" size="icon" disabled={write.busy} aria-label="Merge options" className="pointer-coarse:min-h-11 pointer-coarse:min-w-11"><ChevronDownIcon className="size-4" /></Button></DropdownMenuTrigger>
           <DropdownMenuContent>
-            {canMerge && !detail.merge_queue && <DropdownMenuItem onSelect={showMerge}>Merge now</DropdownMenuItem>}
-            {enableAuto && !detail.auto_merge && <DropdownMenuItem onSelect={() => { void autoMerge(true) }}>Enable auto-merge</DropdownMenuItem>}
-            {canAuto && detail.auto_merge && <DropdownMenuItem onSelect={() => { void autoMerge(false) }}>Disable auto-merge</DropdownMenuItem>}
+            {canMerge && !detail.merge_queue && <DropdownMenuItem onSelect={showMerge}><GitMergeIcon />Merge now</DropdownMenuItem>}
+            {enableAuto && !detail.auto_merge && <DropdownMenuItem onSelect={() => { void autoMerge(true) }}><TimerIcon />Enable auto-merge</DropdownMenuItem>}
+            {canAuto && detail.auto_merge && <DropdownMenuItem onSelect={() => { void autoMerge(false) }}><TimerOffIcon />Disable auto-merge</DropdownMenuItem>}
           </DropdownMenuContent>
         </DropdownMenu>}
         {children && <div className="ml-auto">{children}</div>}

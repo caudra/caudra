@@ -5,11 +5,18 @@ import {
   ArrowRightIcon,
   CameraIcon,
   CrosshairIcon,
+  FullscreenIcon,
   GlobeIcon,
+  HandIcon,
   LoaderCircleIcon,
+  NetworkIcon,
   RotateCwIcon,
+  ScanIcon,
   SquareIcon,
-  XIcon
+  SquareTerminalIcon,
+  Undo2Icon,
+  XIcon,
+  type LucideIcon
 } from "lucide-react"
 import { Annotator } from "#web/annotate/annotator"
 import { chatTabId, type CenterTab, type TabId } from "@/center/model"
@@ -69,10 +76,10 @@ const GRABBING =
   "Click or tap an element in the page to add it to the composer. Shift-click to keep picking. Press Escape to cancel."
 const SELECTING = "Drag over the page to capture an area. Press Escape to cancel."
 const SHOOTING = "Taking a screenshot…"
-const SHOTS: { label: string; area: ShotArea | null }[] = [
-  { label: "Select area", area: null },
-  { label: "Visible page", area: { kind: "visible" } },
-  { label: "Full page", area: { kind: "full" } }
+const SHOTS: { label: string; icon: LucideIcon; area: ShotArea | null }[] = [
+  { label: "Select area", icon: ScanIcon, area: null },
+  { label: "Visible page", icon: CameraIcon, area: { kind: "visible" } },
+  { label: "Full page", icon: FullscreenIcon, area: { kind: "full" } }
 ]
 const AGENT_PICKER = "The agent is using this tab. Take over to choose."
 
@@ -239,24 +246,26 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     citeBlocked: target ? null : NO_SESSION
   }
   const consoleToggle = current && <ConsoleButton feed={feed} tab={current.id} id={consoleId} open={consoleOpen} setOpen={setConsoleOpen} inMenu={compact} />
-  const shots = SHOTS.map(({ label, area }) => (
-    <ActionItem key={label} label={label} unavailable={shotBlocked} run={() => area ? screenshot(area) : selectArea(true)} />
+  const shots = SHOTS.map(({ label, icon, area }) => (
+    <ActionItem key={label} label={label} icon={icon} unavailable={shotBlocked} run={() => area ? screenshot(area) : selectArea(true)} />
   ))
   const menuActions: MenuAction[] = [
     ...(current && !controlled
       ? [
           current.owner === "user"
-            ? { label: "Hand back to agent", unavailable: offline, run: () => claim("release") }
-            : { label: "Take over", unavailable: offline, run: () => claim("takeControl") }
+            ? { label: "Hand back to agent", icon: Undo2Icon, unavailable: offline, run: () => claim("release") }
+            : { label: "Take over", icon: HandIcon, unavailable: offline, run: () => claim("takeControl") }
         ]
       : []),
     {
       label: portsLoading ? "Finding ports…" : "Local ports…",
+      icon: NetworkIcon,
       unavailable: inputBlocked,
       run: () => void findPorts()
     },
     {
       label: devtoolsOpen ? "Close DevTools" : "DevTools",
+      icon: SquareTerminalIcon,
       unavailable: tabBlocked ?? (status?.devtools ? null : NO_DEVTOOLS),
       run: () => void openDevtools()
     }

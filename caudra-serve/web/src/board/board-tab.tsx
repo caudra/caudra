@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
 import { useShallow } from "zustand/react/shallow"
-import { ActivityIcon, ArchiveIcon, FileDownIcon, FolderGitIcon, ListFilterIcon, MessagesSquareIcon, PlusIcon, TagIcon } from "lucide-react"
+import { ActivityIcon, ArchiveIcon, ClipboardCopyIcon, DownloadIcon, FileDownIcon, FolderGitIcon, ListFilterIcon, MessagesSquareIcon, PlusIcon, TagIcon } from "lucide-react"
 
 import { UNTITLED } from "#web/browser/target"
 import type { TabId, WorktreeTab } from "@/center/model"
@@ -228,8 +228,8 @@ function ExportMenu({ board, tree, filter, working }: { board: Board; tree: Work
       <Button variant="ghost" size="icon-xs" className="shrink-0 rounded-sm pointer-coarse:size-11" aria-label={EXPORT} title={EXPORT}><FileDownIcon /></Button>
     </DropdownMenuTrigger>
     <DropdownMenuContent align="end" className="w-52">
-      <DropdownMenuItem onSelect={() => copy(markdown(), COPIED_BOARD, true, COPY_SOURCE)}>Copy as Markdown</DropdownMenuItem>
-      <DropdownMenuItem onSelect={() => downloadBlob(new Blob([markdown()], { type: MARKDOWN_TYPE }), `${name}-board.md`)}>Download as Markdown</DropdownMenuItem>
+      <DropdownMenuItem onSelect={() => copy(markdown(), COPIED_BOARD, true, COPY_SOURCE)}><ClipboardCopyIcon />Copy as Markdown</DropdownMenuItem>
+      <DropdownMenuItem onSelect={() => downloadBlob(new Blob([markdown()], { type: MARKDOWN_TYPE }), `${name}-board.md`)}><DownloadIcon />Download as Markdown</DropdownMenuItem>
     </DropdownMenuContent>
   </DropdownMenu>
 }
