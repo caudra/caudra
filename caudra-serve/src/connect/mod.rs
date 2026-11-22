@@ -61,7 +61,7 @@ use url::{ParseError as UrlError, Url};
 
 use crate::link::LinkHub;
 use certificate::{CertificateManager, Certificates, Next};
-use direct::DirectCandidate;
+pub(crate) use direct::DirectCandidate;
 use limits::SignInLimits;
 #[cfg(feature = "web-ui")]
 pub(crate) use quic::OffersHttp3;
@@ -971,6 +971,10 @@ impl Connect {
             }
             status.certificate_valid_until = certificates.valid_until().map(milliseconds);
         }
+        let direct = links.as_ref().map_or_else(
+            || watch::Sender::new(Vec::new()),
+            |links| links.direct_candidates().clone(),
+        );
         Self {
             choice: Mutex::new(
                 config
@@ -995,7 +999,7 @@ impl Connect {
             writes: Arc::default(),
             retirement_wake: Notify::new(),
             sign_ins: SignInLimits::new(Instant::now()),
-            direct: watch::Sender::new(Vec::new()),
+            direct,
         }
     }
 

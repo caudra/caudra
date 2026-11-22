@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
 use caudra_connect::wire::HANDSHAKE_DEADLINE;
+use caudra_link::control::{DirectCandidate as OfferedCandidate, DirectVia as OfferedVia};
 use quinn::crypto::rustls::HandshakeData;
 use quinn::{Connection, Endpoint, EndpointConfig, Incoming, ServerConfig, TokioRuntime};
 use serde::{Deserialize, Serialize};
@@ -56,6 +57,19 @@ impl DirectVia {
 pub(crate) struct DirectCandidate {
     pub address: SocketAddr,
     pub via: DirectVia,
+}
+
+impl DirectCandidate {
+    /// The candidate as a linked node is told it.
+    pub(crate) fn offered(&self) -> OfferedCandidate {
+        OfferedCandidate {
+            address: self.address,
+            via: match self.via {
+                DirectVia::Ipv6 => OfferedVia::Ipv6,
+                DirectVia::Public => OfferedVia::Public,
+            },
+        }
+    }
 }
 
 /// The tunnel's QUIC endpoint while `[connect] direct` is on: the tunnel

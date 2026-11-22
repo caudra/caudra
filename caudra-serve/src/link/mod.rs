@@ -39,8 +39,9 @@ use std::time::{Duration, Instant};
 
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
-    ADDRESSES_FEATURE, Counter, Hello, Holder, Inventory, InventorySession, Message, Policy,
-    ProcessKind, StatusActivity, StatusShell, StatusSubagent,
+    ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
+    Inventory, InventorySession, MAX_DIRECT_CANDIDATES, Message, Policy, ProcessKind,
+    StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
@@ -65,6 +66,7 @@ use url::{Host, Url};
 
 use crate::VERSION;
 use crate::auth::Auth;
+use crate::connect::DirectCandidate;
 use crate::events::{Changes, HeldBy, NodePresence, SessionStatus};
 use crate::instance::SERVE_DIRECTORY;
 use crate::interfaces::is_tailscale;
@@ -290,6 +292,9 @@ pub(crate) struct LinkHub {
     pairing: Arc<Pairing>,
     hello: Hello,
     addresses: watch::Sender<Vec<HubAddress>>,
+    /// Where the server's direct endpoint takes connections, which connect
+    /// publishes, and remote nodes are told of.
+    direct: watch::Sender<Vec<DirectCandidate>>,
     epoch: AtomicU64,
     linked: Mutex<HashMap<String, Linked>>,
     /// Each node that linked, unlinked, or was revoked since the server
@@ -341,6 +346,7 @@ impl LinkHub {
             pairing,
             hello: hello(&public, random_id()?, ProcessKind::Server),
             addresses: watch::channel(Vec::new()).0,
+            direct: watch::Sender::new(Vec::new()),
             epoch: AtomicU64::default(),
             linked: Mutex::default(),
             presences: Mutex::default(),
@@ -445,6 +451,12 @@ impl LinkHub {
         Ok(())
     }
 
+    /// Where connect publishes the direct endpoint's candidates, for the
+    /// hub to tell remote nodes.
+    pub(crate) fn direct_candidates(&self) -> &watch::Sender<Vec<DirectCandidate>> {
+        &self.direct
+    }
+
     /// The connect address linked nodes are told of, if any.
     #[cfg(test)]
     pub(crate) fn connect_address(&self) -> Option<String> {
@@ -543,6 +555,7 @@ impl LinkHub {
                                 }
                             }
                         }, if carries == Carries::Channels && negotiated.peer.features.contains(ADDRESSES_FEATURE) => {}
+                        () = self.offer_direct(&link), if carries == Carries::Channels && kind == NodeKind::Remote && negotiated.peer.features.contains(DIRECT_FEATURE) => {}
                     }
                 }
                 Some(instance)
@@ -565,6 +578,38 @@ impl LinkHub {
             self.note_link_ended(&id).await;
         }
         tracing::info!(node = %id, ?code, "a node's link ended");
+    }
+
+    /// Tells the node at the other end of `link` where the server's direct
+    /// endpoint takes connections, under the connect host a dial there names,
+    /// each time that changes, and no candidates once they are withdrawn.
+    /// Ends once the link refused a message.
+    async fn offer_direct(&self, link: &HubLink) {
+        let (mut addresses, mut direct) = (self.addresses.subscribe(), self.direct.subscribe());
+        let mut told = (String::new(), Vec::new());
+        loop {
+            let offer = direct_offer(&addresses.borrow_and_update(), &direct.borrow_and_update())
+                .unwrap_or_else(|| (told.0.clone(), Vec::new()));
+            if offer != told {
+                let (server_name, candidates) = offer.clone();
+                let message = Message::DirectCandidates {
+                    server_name,
+                    candidates,
+                };
+                if let Err(error) = link.link.control().send(message) {
+                    link.close(error.close_code());
+                    return;
+                }
+                told = offer;
+            }
+            let changed = tokio::select! {
+                changed = addresses.changed() => changed,
+                changed = direct.changed() => changed,
+            };
+            if changed.is_err() {
+                return;
+            }
+        }
     }
 
     /// [`Self::note_seen`] for a link that ended now, off the runtime's
@@ -1171,6 +1216,30 @@ fn advertised_addresses(addresses: &[HubAddress], kind: NodeKind) -> Vec<HubAddr
         .collect()
 }
 
+/// The connect host among `addresses` and the first of `candidates` a node
+/// is told, `None` while there is no host or no candidate.
+fn direct_offer(
+    addresses: &[HubAddress],
+    candidates: &[DirectCandidate],
+) -> Option<(String, Vec<OfferedCandidate>)> {
+    let server_name = addresses
+        .iter()
+        .find(|address| address.kind == AddressKind::Connect)
+        .and_then(|address| Url::parse(&address.url).ok())?
+        .host_str()?
+        .to_owned();
+    (!candidates.is_empty()).then(|| {
+        (
+            server_name,
+            candidates
+                .iter()
+                .take(MAX_DIRECT_CANDIDATES)
+                .map(DirectCandidate::offered)
+                .collect(),
+        )
+    })
+}
+
 /// A paired node as listed, and as it is linked now if it is.
 fn paired_view(record: NodeRecord, linked: Option<&Linked>) -> NodeView {
     let label = record.label().to_owned();
@@ -1244,6 +1313,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
         features: BTreeSet::from([
             ChannelKind::Native.as_str().to_owned(),
             ADDRESSES_FEATURE.to_owned(),
+            DIRECT_FEATURE.to_owned(),
         ]),
         required_features: BTreeSet::new(),
         policy: Policy::default(),

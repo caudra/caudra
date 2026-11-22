@@ -12,6 +12,7 @@ use serde::{
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, VecDeque},
+    net::SocketAddr,
     str::FromStr,
     sync::{Arc, Mutex},
     task::Poll,
@@ -27,6 +28,10 @@ use crate::{
 
 pub const MAX_CONTROL_MESSAGE: usize = 16 * 1024;
 pub const ADDRESSES_FEATURE: &str = "addresses";
+/// Offered by a process that takes [`Message::DirectCandidates`].
+pub const DIRECT_FEATURE: &str = "direct";
+/// The most candidates one [`Message::DirectCandidates`] names.
+pub const MAX_DIRECT_CANDIDATES: usize = 16;
 pub const LOCAL_CONTROL_SERVICE: &str = "local-control";
 const MOVE_RESULT_STATE: &str = "move";
 const INVALID_MOVE_RESULT: &str = "invalid move result";
@@ -341,6 +346,26 @@ pub enum MoveOutcome {
     TimedOut,
 }
 
+/// How a node reaches a hub's direct endpoint past the relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectVia {
+    /// A global IPv6 address of the hub.
+    Ipv6,
+    /// The address the relay saw the hub's tunnel arrive from.
+    Public,
+    /// A way a newer hub names, which this process does not dial.
+    #[serde(other)]
+    Unknown,
+}
+
+/// An address at which a hub's direct endpoint may take a QUIC connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectCandidate {
+    pub address: SocketAddr,
+    pub via: DirectVia,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
@@ -430,6 +455,13 @@ pub enum Message {
     /// per link and only over a link that negotiated `native`.
     Saved {
         session: String,
+    },
+    /// Where the hub's direct endpoint takes connections now, none once it
+    /// withdrew them, with `server_name` the TLS name a dial there names.
+    /// Told only over a link whose node offered [`DIRECT_FEATURE`].
+    DirectCandidates {
+        server_name: String,
+        candidates: Vec<DirectCandidate>,
     },
 }
 
@@ -838,8 +870,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Counter, Hello, INVALID_MOVE_RESULT, LOCAL_CONTROL_SERVICE, MOVE_RESULT_STATE, Message,
-        MoveOutcome, MoveRefusal, MoveWhen, Policy, ProcessKind,
+        Counter, DIRECT_FEATURE, DirectCandidate, DirectVia, Hello, INVALID_MOVE_RESULT,
+        LOCAL_CONTROL_SERVICE, MOVE_RESULT_STATE, Message, MoveOutcome, MoveRefusal, MoveWhen,
+        Policy, ProcessKind,
     };
     use crate::{CloseCode, LinkError, NodeIdentity, WIRE_VERSION, identity::random_id};
 
@@ -856,6 +889,11 @@ mod tests {
     const DEADLINE_FIELD: &str = "deadline_ms";
     const EPOCH_FIELD: &str = "expected_epoch";
     const WHEN_FIELD: &str = "when";
+    const SERVER_NAME: &str = "quiet-otter.eu.d.caudra.net";
+    const IPV6_CANDIDATE: &str = "[2001:db8:1::22]:41641";
+    const PUBLIC_CANDIDATE: &str = "203.0.113.7:51234";
+    const DIRECT_CANDIDATES_TYPE: &str = "direct_candidates";
+    const NEWER_WAY: &str = "punched";
 
     fn move_request(when: MoveWhen) -> Message {
         Message::Move {
@@ -1001,6 +1039,7 @@ mod tests {
     #[test_case(Message::Policy(Policy::default()); "policy_cannot_upgrade")]
     #[test_case(Message::Saved { session: SESSION.into() }; "saved")]
     #[test_case(Message::Addresses { addresses: Vec::new() }; "addresses")]
+    #[test_case(Message::DirectCandidates { server_name: SERVER_NAME.into(), candidates: Vec::new() }; "direct_candidates")]
     #[test_case(Message::Unlink { op_id: random_id().unwrap(), reason: UNKNOWN_OUTCOME.into() }; "unlink")]
     #[test_case(Message::OperationStatus { op_id: random_id().unwrap() }; "operation_status")]
     #[test_case(Message::Result { op_id: random_id().unwrap(), state: UNKNOWN_OUTCOME.into(), value: None, code: None }; "unrelated_result")]
@@ -1009,5 +1048,83 @@ mod tests {
             message.validate_local_control(),
             Err(LinkError::Closed(CloseCode::PolicyDenied))
         ));
+    }
+
+    #[test]
+    fn direct_candidates_travel_as_addresses_and_ways() {
+        let message = Message::DirectCandidates {
+            server_name: SERVER_NAME.into(),
+            candidates: vec![
+                DirectCandidate {
+                    address: IPV6_CANDIDATE.parse().unwrap(),
+                    via: DirectVia::Ipv6,
+                },
+                DirectCandidate {
+                    address: PUBLIC_CANDIDATE.parse().unwrap(),
+                    via: DirectVia::Public,
+                },
+            ],
+        };
+
+        let encoded = message.encode().unwrap();
+
+        assert_eq!(Message::decode(&encoded).unwrap(), message);
+        let wire: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            wire,
+            json!({
+                "v": WIRE_VERSION,
+                "type": DIRECT_CANDIDATES_TYPE,
+                "server_name": SERVER_NAME,
+                "candidates": [
+                    { "address": IPV6_CANDIDATE, "via": "ipv6" },
+                    { "address": PUBLIC_CANDIDATE, "via": "public" },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn a_way_a_newer_hub_names_decodes_as_unknown() {
+        let wire = json!({
+            "v": WIRE_VERSION,
+            "type": DIRECT_CANDIDATES_TYPE,
+            "server_name": SERVER_NAME,
+            "candidates": [{ "address": PUBLIC_CANDIDATE, "via": NEWER_WAY }],
+        });
+
+        let decoded = Message::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
+
+        assert_eq!(
+            decoded,
+            Message::DirectCandidates {
+                server_name: SERVER_NAME.into(),
+                candidates: vec![DirectCandidate {
+                    address: PUBLIC_CANDIDATE.parse().unwrap(),
+                    via: DirectVia::Unknown,
+                }],
+            }
+        );
+    }
+
+    #[test_case(true, true, true ; "both_offer_it")]
+    #[test_case(true, false, false ; "old_node")]
+    #[test_case(false, true, false ; "old_hub")]
+    fn direct_is_selected_only_when_both_offer_it(
+        hub_offers: bool,
+        node_offers: bool,
+        selected: bool,
+    ) {
+        let (mut hub, mut node) = (hello(), hello());
+        for (greeting, offers) in [(&mut hub, hub_offers), (&mut node, node_offers)] {
+            if offers {
+                greeting.features.insert(DIRECT_FEATURE.into());
+            }
+        }
+
+        let negotiated = hub.negotiate(&node, HOLDER_EPOCH).unwrap();
+
+        assert_eq!(negotiated.features.contains(DIRECT_FEATURE), selected);
+        assert_eq!(negotiated, node.negotiate(&hub, HOLDER_EPOCH).unwrap());
     }
 }
