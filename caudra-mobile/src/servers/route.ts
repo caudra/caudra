@@ -1,14 +1,8 @@
+import { ROUTE_PATHS, ROUTE_SEPARATOR, TRANSPORTS, type RoutePath } from "@/lib/route"
 import { CONNECT_DOMAIN, type AddressKind } from "~/servers/address"
 import type { SocketTransport } from "~/servers/quic-sockets"
 import type { UpgradeState } from "~/servers/upgrade"
 
-/** The web's words for how a machine is reached. */
-export const THIS_MACHINE = "This machine"
-export const LAN = "LAN"
-export const TAILSCALE = "Tailscale"
-export const RELAY = "Relay"
-export const DIRECT = "Direct"
-export const QUIC_SUFFIX = " · QUIC"
 export const PROTOCOLS: Record<SocketTransport, string> = { quic: "QUIC/HTTP/3", websocket: "WebSocket/TCP" }
 
 /** Whether the app looks for a closer address than the one it uses, and what it found. */
@@ -51,13 +45,18 @@ function isRelay(url: URL): boolean {
   return url.protocol === HTTPS && url.hostname.endsWith(CONNECT_DOMAIN)
 }
 
-/** How the app reaches `url`, in the web's words. */
-export function routeLabel({ url, kind }: Pick<Route, "url" | "kind">): string {
+/** The network the app crosses to reach `url`, as the hub names a route's path. */
+export function routePath({ url, kind }: Pick<Route, "url" | "kind">): RoutePath {
   const parsed = new URL(url)
-  if (isLoopback(parsed.hostname)) return THIS_MACHINE
-  if (kind === "tailscale") return TAILSCALE
-  if (isRelay(parsed)) return RELAY
-  return kind === "direct" && isPrivate(parsed.hostname) ? LAN : DIRECT
+  if (isLoopback(parsed.hostname)) return "local"
+  if (kind === "tailscale") return "tailscale"
+  if (isRelay(parsed)) return "relay"
+  return kind === "direct" && isPrivate(parsed.hostname) ? "lan" : "direct"
+}
+
+/** How the app reaches `url`, in the web's words. */
+export function routeLabel(route: Pick<Route, "url" | "kind">): string {
+  return ROUTE_PATHS[routePath(route)]
 }
 
 /** What the sockets to `url` run over: what the quic layer `heard` for a relay host, which it may not have yet, and WebSocket anywhere else. */
@@ -67,5 +66,5 @@ export function socketTransport(url: string, heard: SocketTransport | undefined)
 
 /** The route's label, with the protocol when its sockets run over QUIC. */
 export function routeTitle(route: Pick<Route, "url" | "kind">, transport: SocketTransport | undefined): string {
-  return `${routeLabel(route)}${transport === "quic" ? QUIC_SUFFIX : ""}`
+  return transport === "quic" ? [routeLabel(route), TRANSPORTS.quic].join(ROUTE_SEPARATOR) : routeLabel(route)
 }

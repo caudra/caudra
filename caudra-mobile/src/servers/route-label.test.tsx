@@ -3,7 +3,8 @@ import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { createStore } from "zustand/vanilla"
 
 import { socketTransports } from "~/servers/quic"
-import { LAN, PROTOCOLS, QUIC_SUFFIX, REACH_TEXT, RELAY, type Route } from "~/servers/route"
+import { ROUTE_PATHS, ROUTE_SEPARATOR, TRANSPORTS } from "@/lib/route"
+import { PROTOCOLS, REACH_TEXT, type Route } from "~/servers/route"
 import { RouteLabel } from "~/servers/route-label"
 
 const HOME_LAN = "http://192.168.1.20:22837"
@@ -31,7 +32,7 @@ test("before the app picked an address it shows no label", async () => {
 
 test("on the home network the label reads LAN, and its sheet shows the address, WebSocket, and that the route is the closest", async () => {
   await showLabel({ url: HOME_LAN, kind: "direct", reach: "closest" })
-  expect(screen.getByTestId(ROUTE_LABEL)).toHaveTextContent(LAN)
+  expect(screen.getByTestId(ROUTE_LABEL)).toHaveTextContent(ROUTE_PATHS.lan)
 
   await fireEvent.press(screen.getByTestId(ROUTE_LABEL))
 
@@ -44,7 +45,7 @@ test("on the home network the label reads LAN, and its sheet shows the address, 
 test("through the relay over QUIC the label says so, and the sheet follows the look for a closer route", async () => {
   socketTransports.setState({ [RELAY_HOST]: "quic" })
   const route = await showLabel({ url: RELAY_URL, kind: "connect", reach: "checking" })
-  expect(screen.getByTestId(ROUTE_LABEL)).toHaveTextContent(`${RELAY}${QUIC_SUFFIX}`)
+  expect(screen.getByTestId(ROUTE_LABEL)).toHaveTextContent(`${ROUTE_PATHS.relay}${ROUTE_SEPARATOR}${TRANSPORTS.quic}`)
 
   await fireEvent.press(screen.getByTestId(ROUTE_LABEL))
   expect(screen.getByTestId(ROUTE_SHEET)).toHaveTextContent(PROTOCOLS.quic, { exact: false })
@@ -60,7 +61,7 @@ test("sockets to the relay that fell back to WebSocket drop QUIC from the label"
 
   await act(() => socketTransports.setState({ [RELAY_HOST]: "websocket" }))
 
-  expect(screen.getByTestId(ROUTE_LABEL)).toHaveTextContent(RELAY)
+  expect(screen.getByTestId(ROUTE_LABEL)).toHaveTextContent(ROUTE_PATHS.relay)
 })
 
 test("before a socket to the relay opened the sheet names no protocol", async () => {

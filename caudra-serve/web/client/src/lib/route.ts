@@ -14,7 +14,7 @@ export const routeSchema = z.object({
 export type Route = z.infer<typeof routeSchema>
 export type RoutePath = Route["path"]
 
-const SEPARATOR = " · "
+export const ROUTE_SEPARATOR = " · "
 
 export const ROUTE_PATHS: Record<RoutePath, string> = {
   local: "This machine",
@@ -46,7 +46,7 @@ export const PROTOCOLS: Record<Route["protocol"], string> = {
  * such as "Relay · QUIC". */
 export function routeLabel(route: Route): string {
   const via = route.direct_via && DIRECT_VIA[route.direct_via]
-  return [ROUTE_PATHS[route.path], via, TRANSPORTS[route.transport]].filter(Boolean).join(SEPARATOR)
+  return [ROUTE_PATHS[route.path], via, TRANSPORTS[route.transport]].filter(Boolean).join(ROUTE_SEPARATOR)
 }
 
 /** `routes`, which the hub lists best first, as one line. */
@@ -61,5 +61,5 @@ export function lastRouteLabel(route: Route): string {
 
 /** The route as a details dialog shows it, with its HTTP version. */
 export function routeDetail(route: Route): string {
-  return `${routeLabel(route)}${SEPARATOR}${PROTOCOLS[route.protocol]}`
+  return `${routeLabel(route)}${ROUTE_SEPARATOR}${PROTOCOLS[route.protocol]}`
 }
