@@ -37,6 +37,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH};
+use super::direct::{DirectVia, REQUEST_REJECTED};
 use super::quic::{ALT_SVC_H3, Http3State, TunnelTransport};
 use super::relay_tests::{
     DEVTOOLS_SOCKET, ECHOES, FOREIGN_SITE, FRAME, LINK_SOCKET, LocalRelay, NO_PROTOCOL,
@@ -70,6 +71,9 @@ const NEVER_FELL_BACK: &str = "the tunnel never fell back to a WebSocket";
 const NOT_SEAMLESS: &str = "connect left Online while its tunnel moved to QUIC";
 const NEVER_SAVED: &str = "connect was never saved as off";
 const NEVER_STOPPED: &str = "connect never stopped";
+const NEVER_DIRECT: &str = "connect never named the address the relay saw";
+/// A label of the device's zone that is not the server's.
+const OTHER_LABEL: &str = "someone-else";
 
 /// What moves under a live HTTP/3 connection.
 #[derive(Debug)]
@@ -89,7 +93,11 @@ struct H3Client {
 
 impl H3Client {
     async fn connect(relay: &TestRelay, host: &str) -> Self {
-        let (endpoint, connection) = quic_connect(relay, host).await.unwrap();
+        Self::connect_at(relay, relay.udp_addr(), host).await
+    }
+
+    async fn connect_at(relay: &TestRelay, address: SocketAddr, host: &str) -> Self {
+        let (endpoint, connection) = quic_connect_at(relay, address, host).await.unwrap();
         let (mut driver, requests) = h3::client::new(h3_quinn::Connection::new(connection))
             .await
             .unwrap();
@@ -152,12 +160,21 @@ async fn quic_connect(
     relay: &TestRelay,
     host: &str,
 ) -> Result<(Endpoint, Connection), QuicConnectionError> {
+    quic_connect_at(relay, relay.udp_addr(), host).await
+}
+
+/// A client QUIC connection to `host` at `address`, trusting the relay's CA.
+async fn quic_connect_at(
+    relay: &TestRelay,
+    address: SocketAddr,
+    host: &str,
+) -> Result<(Endpoint, Connection), QuicConnectionError> {
     let mut tls = ClientConfig::clone(&relay.client_config());
     tls.alpn_protocols = vec![H3_ALPN.to_vec()];
     let config = QuinnClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
     let endpoint = Endpoint::client(SocketAddr::new(LOOPBACK, 0)).unwrap();
     let connection = endpoint
-        .connect_with(config, relay.udp_addr(), host)
+        .connect_with(config, address, host)
         .unwrap()
         .await?;
     Ok((endpoint, connection))
@@ -257,6 +274,64 @@ fn no_http3_is_advertised_while_it_is_off(relay_without_udp: bool) {
     assert_eq!(alt_svc(&tcp.headers), None);
     #[cfg(feature = "web-ui")]
     assert!(!tcp.body.contains(WEBTRANSPORT_OFFERED));
+}
+
+#[test]
+fn a_client_reaches_the_server_directly_at_the_address_the_relay_saw() {
+    let relay = LocalRelay::start();
+    let mut access = relay.access();
+    access.connect.as_mut().unwrap().direct = true;
+    let hub = TestServer::start_with_access(access);
+    let status = relay.until(&hub, NEVER_DIRECT, |status| {
+        status.state == ConnectState::Online
+            && status.certificate_valid_until.is_some()
+            && status
+                .direct_candidates
+                .iter()
+                .any(|candidate| candidate.via == DirectVia::Public)
+    });
+    let public = status
+        .direct_candidates
+        .iter()
+        .find(|candidate| candidate.via == DirectVia::Public)
+        .unwrap()
+        .address;
+    let host = status.host.unwrap();
+    let other_host = format!("{OTHER_LABEL}.{}", status.device_host.unwrap());
+
+    let (page, refused) = relay.block_on(async {
+        let page = H3Client::connect_at(relay.relay(), public, &host)
+            .await
+            .get(&host, PAGE_PATH, None)
+            .await;
+        let (_endpoint, connection) = quic_connect_at(relay.relay(), public, &other_host)
+            .await
+            .unwrap();
+        (
+            page,
+            time::timeout(WAIT, connection.closed()).await.unwrap(),
+        )
+    });
+
+    assert!(status.direct);
+    assert_eq!(public.ip(), LOOPBACK);
+    assert_ne!(public, relay.relay().udp_addr());
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(
+        matches!(&refused, QuicConnectionError::ApplicationClosed(close) if close.error_code == REQUEST_REJECTED.into()),
+        "{refused}"
+    );
+}
+
+#[test]
+fn without_direct_the_server_names_no_direct_address() {
+    let relay = LocalRelay::start();
+    let hub = TestServer::start_with_access(relay.access());
+
+    let status = carried(&relay, &hub, TunnelTransport::Quic, Http3State::On);
+
+    assert!(!status.direct);
+    assert_eq!(status.direct_candidates, []);
 }
 
 #[test]

@@ -24,6 +24,7 @@ pub const OWN_LOCATION_CONFLICT: &str = "location must be auto or unset when rel
 const INVALID_LOCATION: &str = "location must be auto, eu, or us";
 const DEVICE_ZONE_FIELD: &str = "device_zone";
 const HTTP3_FIELD: &str = "http3";
+const DIRECT_FIELD: &str = "direct";
 const HTTPS_SCHEME: &str = "https";
 const HTTP_SCHEME: &str = "http";
 const NOT_RELAY: &str = "is not an https:// URL of a relay, such as \"https://relay.example.net\"";
@@ -42,12 +43,14 @@ pub struct ConnectFileConfig {
     pub location: Option<LocationChoice>,
     pub device_zone: Option<String>,
     pub http3: Option<bool>,
+    pub direct: Option<bool>,
 }
 
 impl ConnectFileConfig {
     pub(crate) fn merge(&mut self, overlay: Self) {
         self.enabled = overlay.enabled.or(self.enabled);
         self.http3 = overlay.http3.or(self.http3);
+        self.direct = overlay.direct.or(self.direct);
         self.relay = overlay.relay.or(self.relay.take());
         self.location = overlay.location.or(self.location.take());
         self.device_zone = overlay.device_zone.or(self.device_zone.take());
@@ -63,6 +66,8 @@ pub struct ConnectConfig {
     pub device_zone: String,
     /// Whether browsers may reach the server over HTTP/3 when the relay takes client QUIC.
     pub http3: bool,
+    /// Whether clients may reach the server directly over the tunnel's own UDP socket.
+    pub direct: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +143,16 @@ impl ConnectConfig {
             description: "The DNS zone for a self-hosted relay's device names. Ignored when relay is unset, since hosted locations always use d.caudra.net",
         },
         ConfigField {
+            name: DIRECT_FIELD,
+            ty: "bool",
+            default: ConfigValue::Bool(false),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Lets clients reach the server directly over the UDP socket of its QUIC tunnel, skipping the relay when the network allows. The server then accepts QUIC on that socket and shows its addresses in `caudra connect status`. Has no effect when the tunnel runs over WebSocket or through a proxy",
+        },
+        ConfigField {
             name: HTTP3_FIELD,
             ty: "bool",
             default: ConfigValue::Bool(true),
@@ -206,6 +221,7 @@ impl ConnectConfig {
             relay,
             device_zone,
             http3: file.http3.unwrap_or(true),
+            direct: file.direct.unwrap_or(false),
         })
     }
 }
@@ -295,6 +311,7 @@ mod tests {
         assert_eq!(config.device_zone, DEFAULT_DEVICE_ZONE);
         assert!(!config.enabled);
         assert!(config.http3);
+        assert!(!config.direct);
         assert_eq!(config.relay, RelayChoice::Hosted(LocationChoice::Auto));
     }
 
@@ -302,12 +319,13 @@ mod tests {
     #[test_case(LOCAL_RELAY ; "plain_http_on_loopback")]
     fn connect_reads_every_key(relay: &str) {
         let config = connect(&format!(
-            "enabled = true\nrelay = \"{relay}\"\ndevice_zone = \"{OWN_ZONE}\"\nhttp3 = false"
+            "enabled = true\nrelay = \"{relay}\"\ndevice_zone = \"{OWN_ZONE}\"\nhttp3 = false\ndirect = true"
         ))
         .unwrap();
 
         assert!(config.enabled);
         assert!(!config.http3);
+        assert!(config.direct);
         assert_eq!(config.relay, RelayChoice::Own(relay.parse().unwrap()));
         assert_eq!(config.device_zone, OWN_ZONE);
     }

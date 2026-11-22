@@ -6,6 +6,7 @@
 pub(crate) mod api;
 mod certificate;
 mod command;
+mod direct;
 #[cfg(test)]
 mod http3_tests;
 mod limits;
@@ -60,6 +61,7 @@ use url::{ParseError as UrlError, Url};
 
 use crate::link::LinkHub;
 use certificate::{CertificateManager, Certificates, Next};
+use direct::DirectCandidate;
 use limits::SignInLimits;
 #[cfg(feature = "web-ui")]
 pub(crate) use quic::OffersHttp3;
@@ -388,6 +390,13 @@ pub(crate) struct ConnectStatus {
     /// online, or why not.
     #[serde(default)]
     pub http3: Option<Http3State>,
+    /// Whether `[connect] direct` is on.
+    #[serde(default)]
+    pub direct: bool,
+    /// Where clients reach the server past the relay while the tunnel is
+    /// online over QUIC.
+    #[serde(default)]
+    pub direct_candidates: Vec<DirectCandidate>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -822,6 +831,8 @@ pub(crate) struct Connect {
     writes: Arc<Mutex<()>>,
     retirement_wake: Notify,
     sign_ins: SignInLimits,
+    /// Where clients reach the direct endpoint while it serves.
+    direct: watch::Sender<Vec<DirectCandidate>>,
 }
 
 struct RunningConnect {
@@ -892,6 +903,8 @@ impl Connect {
             transparency: TransparencyStatus::default(),
             tunnel_transport: None,
             http3: None,
+            direct: config.as_ref().is_some_and(|config| config.direct),
+            direct_candidates: Vec::new(),
         };
         if let Some(config) = &config {
             if let Err(error) = certificate::record_keys(&store, now()) {
@@ -982,6 +995,7 @@ impl Connect {
             writes: Arc::default(),
             retirement_wake: Notify::new(),
             sign_ins: SignInLimits::new(Instant::now()),
+            direct: watch::Sender::new(Vec::new()),
         }
     }
 
@@ -1018,7 +1032,9 @@ impl Connect {
         if !status.is_active() {
             status.rotation_pending = None;
         }
-        if status.state != ConnectState::Online {
+        if status.state == ConnectState::Online {
+            status.direct_candidates = self.direct.borrow().clone();
+        } else {
             status.tunnel_transport = None;
             status.http3 = None;
         }
@@ -3129,6 +3145,7 @@ mod tests {
                     relay: RelayChoice::Own(relay.clone()),
                     device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
                     http3: true,
+                    direct: false,
                 }),
                 RelayNetwork::default(),
                 state,
@@ -3627,6 +3644,7 @@ mod tests {
                 ),
                 device_zone: DEFAULT_DEVICE_ZONE.into(),
                 http3: true,
+                direct: false,
             }),
             RelayNetwork::default(),
             state.path(),
@@ -4578,6 +4596,7 @@ mod tests {
                         relay: choice.clone(),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
                         http3: true,
+                        direct: false,
                     }),
                     RelayNetwork::default(),
                     state.path(),
@@ -4620,6 +4639,7 @@ mod tests {
                         relay: RelayChoice::Hosted(choice.clone()),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
                         http3: true,
+                        direct: false,
                     }),
                     RelayNetwork::default(),
                     state.path(),
@@ -4675,6 +4695,7 @@ mod tests {
                         relay: choice.clone(),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
                         http3: true,
+                        direct: false,
                     }),
                     RelayNetwork::default(),
                     state.path(),
@@ -4887,6 +4908,7 @@ mod tests {
             relay: RelayChoice::Hosted(LocationChoice::Eu),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let connect = Arc::new(Connect::new(
             Some(config),
@@ -4938,6 +4960,7 @@ mod tests {
             ),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let connect = Arc::new(Connect::new(
             Some(config),
@@ -4973,6 +4996,7 @@ mod tests {
             relay: RelayChoice::Hosted(LocationChoice::Auto),
             device_zone: DEFAULT_DEVICE_ZONE.into(),
             http3: true,
+            direct: false,
         };
         let seed = Connect::new(
             Some(config.clone()),
@@ -5129,6 +5153,7 @@ mod tests {
             relay: RelayChoice::Own(Url::parse(RELAY).unwrap()),
             device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
             http3: true,
+            direct: false,
         };
         let connect = Connect::new(
             Some(config),
