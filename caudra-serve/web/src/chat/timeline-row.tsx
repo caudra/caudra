@@ -1,4 +1,4 @@
-import { BotIcon, CircleAlertIcon, CircleCheckIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon, TriangleAlertIcon } from "lucide-react"
+import { BotIcon, ChevronsDownUpIcon, CircleAlertIcon, CircleCheckIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon, TriangleAlertIcon } from "lucide-react"
 import { memo, useContext, useState } from "react"
 
 import type { TaskReport } from "@/acp/tasks"
@@ -45,6 +45,9 @@ import "#web/chat/turn/turn.css"
 export const ANSWER_ASK = "Answer"
 export const ASK_CLOSED = "Closed"
 export const BACKGROUND_TASK = "Background task"
+export const COMPACTED = "Context compacted"
+const COMPACTING = "Compacting context…"
+export const EVENT_DETAILS = "Additional event details"
 const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
 const NOTICE_ICONS = { info: InfoIcon, success: CircleCheckIcon, warning: TriangleAlertIcon, error: CircleAlertIcon, autopilot: BotIcon }
 /** The state a background task reports before it says one. */
@@ -226,9 +229,11 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
       return <NoticeRow item={item} />
     case "compaction":
       return (
-        <div className="border-y py-2 text-center text-xs text-muted-foreground"><span role="status">
-          {item.complete ? "Context compacted" : "Compacting context…"}
-        </span><DecisionChips decisions={item.decisions} /></div>
+        <div className="chat-notice" data-testid="compaction">
+          <ChevronsDownUpIcon aria-hidden />
+          <span role="status" className="min-w-0 flex-1">{item.complete ? COMPACTED : COMPACTING}</span>
+          <DecisionChips decisions={item.decisions} />
+        </div>
       )
     case "subagent":
       return <VendorCard subagent={item.subagent} />
@@ -238,14 +243,21 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
       return <AskRow ask={item.ask} settled={item.settled} answer={item.answer} />
     case "deferred-event":
       return "deferred" in item.notification.event ? (
-        <details>
-          <summary className="text-xs">Additional event details</summary>
+        <details
+          className="chat-notice chat-observation"
+          onToggle={(event) => {
+            if (event.currentTarget.open) setExpanded(true)
+          }}
+        >
+          <summary>
+            <InfoIcon aria-hidden />
+            <span className="min-w-0 flex-1 truncate">{EVENT_DETAILS}</span>
+          </summary>
           {expanded && (
-            <DeferredBody id={item.notification.eventId ?? ""} deferred={item.notification.event} />
+            <div className="mt-1 pl-5.5">
+              <DeferredBody id={item.notification.eventId ?? ""} deferred={item.notification.event} />
+            </div>
           )}
-          <Button size="sm" variant="ghost" onClick={() => setExpanded(true)}>
-            Load details
-          </Button>
         </details>
       ) : null
     default:

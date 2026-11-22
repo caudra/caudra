@@ -24,6 +24,7 @@ import { ServicesContext, useSessionTranscript, type ChatServices } from "@/chat
 import { TurnFooter } from "#web/chat/turn/footer"
 import { lastPrompt } from "@/chat/turns"
 import type { ChatSession, SessionFields, Transcript } from "@/chat/types"
+import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { closedNotice, REOPEN } from "@/headless/composer"
@@ -45,6 +46,8 @@ const BtwPanel = lazy(() => import("#web/btw/panel"))
 const CWD_PLACEHOLDER = "/path/to/project"
 export const LOADING_SESSION = "Loading the session…"
 export const UNTITLED_SESSION = "New session"
+const CONNECT_AGAIN = "Connect again"
+const RECONNECTING_CHAT = "Reconnecting to the chat…"
 /** What progress frames change, which the meters read on their own. */
 const PREFILL_KEYS: ReadonlySet<keyof ChatSession> = new Set(["prefill", "childPrefill"])
 const TRANSCRIPT_KEYS: Record<keyof Transcript, true> = { entities: true, turns: true, children: true, openCalls: true, revision: true }
@@ -99,12 +102,18 @@ function MissingSession({ sessionId }: { sessionId: string }) {
 function ClosedBanner({ sessionId, worktree }: { sessionId: string; worktree: string }) {
   const reopen = useApp((state) => state.reopen)
   return (
-    <div className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm" role="status" data-testid="closed-session">
-      <p className="min-w-0 flex-1 text-muted-foreground">{closedNotice(worktree)}</p>
-      <Button size="sm" variant="outline" onClick={() => reopen(sessionId)} data-testid="reopen-session">
-        {REOPEN}
-      </Button>
-    </div>
+    <Notice
+      tone="info"
+      role="status"
+      data-testid="closed-session"
+      action={
+        <Button size="sm" variant="outline" onClick={() => reopen(sessionId)} data-testid="reopen-session">
+          {REOPEN}
+        </Button>
+      }
+    >
+      {closedNotice(worktree)}
+    </Notice>
   )
 }
 
@@ -290,24 +299,32 @@ export function ChatPane({ sessionId }: { sessionId: string }) {
   const reconnectNode = useApp((state) => state.reconnectNode)
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {notice !== undefined ? (
-        <p role="status" className="border-b px-4 py-1 text-xs text-muted-foreground" data-testid="machine-notice" data-reach={reach}>
-          {notice}
-        </p>
-      ) : ended !== null ? (
-        <div role="alert" className="flex flex-wrap items-center gap-2 border-b px-4 py-1 text-xs" data-testid="link-ended">
-          <span>{ended}</span>
-          <Button size="sm" variant="outline" onClick={() => reconnectNode(node, session?.instance)} data-testid="reconnect-node">
-            Connect again
-          </Button>
-        </div>
-      ) : (
-        (error || connection === "reconnecting") && (
-          <p role="status" className="border-b px-4 py-1 text-xs text-muted-foreground" data-testid="chat-status">
-            {connection === "reconnecting" ? "Reconnecting to the chat…" : error}
-          </p>
-        )
-      )}
+      <div className="px-4 pt-2 empty:hidden">
+        {notice !== undefined ? (
+          <Notice tone={reach === "revoked" ? "warning" : "info"} role="status" data-testid="machine-notice" data-reach={reach}>
+            {notice}
+          </Notice>
+        ) : ended !== null ? (
+          <Notice
+            tone="warning"
+            role="alert"
+            data-testid="link-ended"
+            action={
+              <Button size="sm" variant="outline" onClick={() => reconnectNode(node, session?.instance)} data-testid="reconnect-node">
+                {CONNECT_AGAIN}
+              </Button>
+            }
+          >
+            {ended}
+          </Notice>
+        ) : (
+          (error || connection === "reconnecting") && (
+            <Notice tone={connection === "reconnecting" ? "info" : "danger"} role="status" data-testid="chat-status">
+              {connection === "reconnecting" ? RECONNECTING_CHAT : error}
+            </Notice>
+          )
+        )}
+      </div>
       {session === null ? (
         <p role="status" className="p-6 text-sm text-muted-foreground" data-testid="chat-loading">
           {LOADING_SESSION}

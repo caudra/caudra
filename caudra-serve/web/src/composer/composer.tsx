@@ -1,5 +1,5 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
-import { PlusIcon, FileTextIcon, PaperclipIcon, PencilIcon, SquareIcon } from "lucide-react"
+import { FileTextIcon, ImageIcon, PaperclipIcon, PencilIcon, PlugIcon, SquareIcon } from "lucide-react"
 import {
   memo,
   useContext,
@@ -23,6 +23,9 @@ import { Annotator } from "#web/annotate/annotator"
 import { PendingReview } from "#web/chat/review-panel"
 import { Attachments } from "#web/composer/attachments"
 import {
+  ATTACH_IMAGES,
+  ATTACH_ITEMS,
+  ATTACH_LABEL,
   ATTACHMENTS_TOO_LARGE,
   EMPTY_DRAFT,
   IMAGE_TYPES,
@@ -74,6 +77,7 @@ import {
 } from "#web/mcp/resources"
 import McpPicker from "#web/mcp/picker"
 import { Button } from "#web/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { Textarea } from "#web/components/ui/textarea"
 import { lockedText, unsentText } from "@/headless/composer"
 import { useSuggestions } from "@/headless/use-suggestions"
@@ -144,6 +148,9 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
   const upload = useRef<HTMLInputElement>(null)
   const tray = useRef<TrayHandle>(null)
   const uploadPdf = useRef<HTMLInputElement>(null)
+  const attachTrigger = useRef<HTMLButtonElement>(null)
+  /** What the Attach menu last picked, so its close knows where focus goes next. */
+  const attachPick = useRef<"files" | "mcp" | null>(null)
   const [cursor, setCursor] = useState(draft.text.length)
   const [dismissed, setDismissed] = useState(true)
   const [historyIndex, setHistoryIndex] = useState(-1)
@@ -298,6 +305,12 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
       input.current?.focus()
       input.current?.setSelectionRange(next.cursor, next.cursor)
     })
+  }
+
+  /** Back to the prompt after an attachment pick, or to Attach where focusing the prompt would raise the keyboard. */
+  function returnFocus(event: Event) {
+    event.preventDefault()
+    if (!moveKeyboardTo(input.current)) attachTrigger.current?.focus()
   }
 
   function save() {
@@ -474,22 +487,12 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
             accept={IMAGE_TYPES.join(",")}
             multiple
             className="hidden"
-            aria-label="Attach images"
+            aria-label={ATTACH_IMAGES}
             onChange={(event) => {
               void readFiles([...(event.target.files ?? [])])
               event.target.value = ""
             }}
           />
-          <Button
-            type="button"
-            variant="ghost"
-            className="size-8 shrink-0 pointer-coarse:size-11"
-            disabled={locked !== null}
-            aria-label="Attach images"
-            onClick={() => upload.current?.click()}
-          >
-            <PaperclipIcon />
-          </Button>
           <input
             ref={uploadPdf}
             type="file"
@@ -502,32 +505,74 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
               event.target.value = ""
             }}
           />
-          <span title={pdf ? "Attach PDF" : NEWER_SERVER}>
-            <Button
-              type="button"
-              variant="ghost"
-              className="size-8 shrink-0 pointer-coarse:size-11"
-              aria-label={pdf ? "Attach PDF" : `Attach PDF · ${NEWER_SERVER}`}
-              disabled={locked !== null || !pdf}
-              onClick={() => uploadPdf.current?.click()}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                ref={attachTrigger}
+                type="button"
+                variant="ghost"
+                className="size-8 shrink-0 pointer-coarse:size-11"
+                disabled={locked !== null}
+                aria-label={ATTACH_LABEL}
+                title={ATTACH_LABEL}
+              >
+                <PaperclipIcon />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              side="top"
+              className="max-w-72"
+              onCloseAutoFocus={(event) => {
+                const picked = attachPick.current
+                attachPick.current = null
+                if (picked === "files") returnFocus(event)
+                else if (picked === "mcp") event.preventDefault()
+              }}
             >
-              <FileTextIcon />
-            </Button>
-          </span>
-          {mcp && (
-            <Button
-              type="button"
-              variant="ghost"
-              className="size-8 shrink-0 pointer-coarse:size-11"
-              disabled={locked !== null}
-              aria-label="Attach MCP resource"
-              title="Attach MCP resource"
-              onClick={() => setMcpOpen(true)}
-            >
-              <PlusIcon />
-            </Button>
-          )}
-          <McpPicker open={mcpOpen} onOpenChange={setMcpOpen} listing={resources} pick={(target) => void attachResource(target)} />
+              <DropdownMenuItem
+                onSelect={() => {
+                  attachPick.current = "files"
+                  upload.current?.click()
+                }}
+              >
+                <ImageIcon />
+                {ATTACH_ITEMS.images}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={!pdf}
+                onSelect={() => {
+                  attachPick.current = "files"
+                  uploadPdf.current?.click()
+                }}
+              >
+                <FileTextIcon />
+                {pdf ? ATTACH_ITEMS.pdf : (
+                  <span className="flex flex-col">
+                    {ATTACH_ITEMS.pdf}
+                    <span className="text-xs text-muted-foreground">{NEWER_SERVER}</span>
+                  </span>
+                )}
+              </DropdownMenuItem>
+              {mcp && (
+                <DropdownMenuItem
+                  onSelect={() => {
+                    attachPick.current = "mcp"
+                    setMcpOpen(true)
+                  }}
+                >
+                  <PlugIcon />
+                  {ATTACH_ITEMS.mcp}
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <McpPicker
+            open={mcpOpen}
+            onOpenChange={setMcpOpen}
+            listing={resources}
+            pick={(target) => void attachResource(target)}
+            onCloseAutoFocus={returnFocus}
+          />
           <Pickers sessionId={session.id} options={session.configOptions} omitted={session.configOmitted} ready={ready} />
           {defers && locked === null && !queueEdit && <SendHints replace={lanes} />}
           {running && locked === null && (

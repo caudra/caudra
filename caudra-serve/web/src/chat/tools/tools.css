@@ -586,6 +586,10 @@
   .tool-header[data-has-action]:has(.tool-state[data-execution="awaitingApproval"]) .tool-qualifier {
     display: none;
   }
+  /* A clock that no longer ticks gives its column back, unless the row failed or waits on approval. */
+  .tool-header:not([data-tone="failed"], [data-tone="attention"]) > .tool-clock[data-still] {
+    display: none;
+  }
   .tool-toggle,
   .thought {
     --row-gap: 0.3125rem;
