@@ -100,7 +100,15 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   const editor = page.getByRole("textbox", { name: "Editor for src/app/main.ts", exact: true })
   await expect(editor).toContainText("Hello workbench")
   const tabRow = (await page.getByRole("tablist", { name: "Open tabs", exact: true }).filter({ visible: true }).locator("..").boundingBox())!
-  expect((await editor.boundingBox())!.y, "the editor starts under the tab row, with no toolbar between").toBeCloseTo(tabRow.y + tabRow.height, 0)
+  const breadcrumbs = page.getByRole("navigation", { name: "Editor breadcrumbs", exact: true })
+  let editorTop = tabRow.y + tabRow.height
+  if (!phone) {
+    await expect(breadcrumbs).toBeVisible()
+    const crumbs = (await breadcrumbs.boundingBox())!
+    expect(crumbs.y, "the breadcrumbs start under the tab row").toBeCloseTo(editorTop, 0)
+    editorTop = crumbs.y + crumbs.height
+  }
+  expect((await editor.boundingBox())!.y, "the editor starts under the tab row and breadcrumbs, with no toolbar between").toBeCloseTo(editorTop, 0)
   await expect(page.getByRole("button", { name: "Save", exact: true })).toHaveCount(0)
   await editor.press("Control+a")
   await page.keyboard.type(EDITED.trimEnd())
