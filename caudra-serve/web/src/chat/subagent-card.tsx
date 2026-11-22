@@ -18,6 +18,8 @@ export function childMenuLabel(label: string): string {
   return `Actions for ${label}`
 }
 
+export const CHILD_MENU = "child-menu"
+
 type ChildKind = "subagent" | "task"
 
 interface ChildMenuProps {
@@ -31,10 +33,11 @@ interface ChildMenuProps {
   background?: boolean
 }
 
-/** The menu of a running child's card: stopping it, once the reader
- * confirms, and moving a subagent to the background where its session can.
- * It draws nothing while neither is offered. `say` gets what went wrong. */
-function ChildMenu({ sessionId, id, kind, label, active, background = false, say }: ChildMenuProps & { say: (text: string | null) => void }) {
+/** What a running child's menu offers: stopping it, once the reader
+ * confirms in `confirm`, and moving a subagent to the background where its
+ * session can. `say` gets what went wrong. A card whose row has a menu of its
+ * own puts these in that one. */
+export function useChildMenu({ sessionId, id, kind, active, background = false }: Omit<ChildMenuProps, "label">, say: (text: string | null) => void): { actions: RowAction[]; confirm: ReactNode } {
   const { stopChild } = useContext(ServicesContext)
   const [stopping, setStopping] = useState(false)
   const [confirming, setConfirming] = useState(false)
@@ -51,11 +54,18 @@ function ChildMenu({ sessionId, id, kind, label, active, background = false, say
   const actions: RowAction[] = []
   if (active && stopChild) actions.push({ label: stopping ? STOPPING_CHILD : stopLabel, icon: SquareIcon, destructive: true, disabled: stopping, movesFocus: true, onSelect: () => setConfirming(true), testId: "stop-child" })
   if (active && !background && move !== null) actions.push(move)
+  const confirm = <ConfirmAction open={confirming} onOpenChange={setConfirming} title={`${stopLabel}?`} detail={STOP_KEEPS[kind]} confirm={stopLabel} onConfirm={stop} testId="confirm-stop-child" />
+  return { actions, confirm }
+}
+
+/** The menu of a running child's card, which draws nothing while it offers nothing. */
+export function ChildMenu({ label, say, ...menu }: ChildMenuProps & { say: (text: string | null) => void }) {
+  const { actions, confirm } = useChildMenu(menu, say)
   if (actions.length === 0) return null
   return (
     <>
-      <RowMenu label={childMenuLabel(label)} actions={actions} testId="child-menu" />
-      <ConfirmAction open={confirming} onOpenChange={setConfirming} title={`${stopLabel}?`} detail={STOP_KEEPS[kind]} confirm={stopLabel} onConfirm={stop} testId="confirm-stop-child" />
+      <RowMenu label={childMenuLabel(label)} actions={actions} testId={CHILD_MENU} />
+      {confirm}
     </>
   )
 }

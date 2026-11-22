@@ -1,6 +1,7 @@
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
-import { expect, test } from "bun:test"
-import type { ReactNode } from "react"
+import { afterEach, expect, test } from "bun:test"
+import { act, type ReactNode } from "react"
+import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { emptySession, reduce } from "@/chat/reducer"
@@ -13,7 +14,7 @@ import { createAppStore, StoreContext } from "@/store"
 
 import { SHOWN_STEPS } from "../delegation-card"
 import { ParentContext } from "../source"
-import { earlierSteps } from "@/chat/children/words"
+import { CHILD_DETAILS, earlierSteps } from "@/chat/children/words"
 import { VendorCard } from "./card"
 import { projectedId } from "@/chat/children/vendor/ids"
 
@@ -24,6 +25,13 @@ const GRANDCHILD = "trace-the-callers"
 const GRANDCHILD_LABEL = "Trace the callers"
 const NESTED_CALL = "delegate-on"
 const CALLS = SHOWN_STEPS + 2
+const roots: Root[] = []
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+afterEach(() => {
+  for (const root of roots.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
 
 const subagent = (id: string, label: string): Subagent => ({ id, label, state: "working", tokens: null, activity: null, error: null })
 
@@ -35,7 +43,7 @@ function projected(subagentId: string, label: string, callId: string, title: str
 
 const projectedRead = (n: number) => projected(CHILD, LABEL, `read-${n}`, `file-${n}.ts`)
 
-function rendered(parent: ChatSession, shown: ReactNode): HTMLElement {
+function tree(parent: ChatSession, shown: ReactNode): ReactNode {
   const store = createAppStore({
     fetch: () => new Promise(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -45,33 +53,56 @@ function rendered(parent: ChatSession, shown: ReactNode): HTMLElement {
     newPromptId: () => "prompt",
     setTimeout: () => () => undefined,
   })
-  const host = document.createElement("div")
-  host.innerHTML = renderToStaticMarkup(
+  return (
     <StoreContext value={store}>
       <ParentContext value={{ sessionId: PARENT, subscribe: () => () => undefined, get: () => parent }}>
         <TranscriptContext value={fixedTranscript(parent)}>{shown}</TranscriptContext>
       </ParentContext>
     </StoreContext>
   )
+}
+
+function rendered(parent: ChatSession, shown: ReactNode): HTMLElement {
+  const host = document.createElement("div")
+  host.innerHTML = renderToStaticMarkup(tree(parent, shown))
   return host
 }
 
+/** The card of the child, shown live with its Details open. */
 function card(parent: ChatSession): HTMLElement {
-  return rendered(parent, <VendorCard subagent={subagent(CHILD, LABEL)} />).querySelector<HTMLElement>('[data-testid="subagent"]')!
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  roots.push(root)
+  act(() => root.render(tree(parent, <VendorCard subagent={subagent(CHILD, LABEL)} />)))
+  const fold = host.querySelector<HTMLDetailsElement>('[data-testid="subagent"] > .delegation-body > details')!
+  expect(fold.querySelector("summary")!.textContent).toBe(CHILD_DETAILS)
+  act(() => {
+    fold.open = true
+    fold.dispatchEvent(new Event("toggle"))
+  })
+  return host.querySelector<HTMLElement>('[data-testid="subagent"]')!
 }
 
 const targets = (steps: Element) => [...steps.querySelectorAll(":scope > li > .tool-header .tool-target")].map((target) => target.textContent)
 
-test("a Vendor child's card lists its latest calls by what they worked on, counts the earlier ones, and opens the whole transcript", () => {
+test("a Vendor child's card folds its latest calls by what they worked on, counts the earlier ones, and opens the whole transcript", () => {
   const shown = card(reduce(emptySession(PARENT, null), Array.from({ length: CALLS }, (_, index) => projectedRead(index + 1))))
   const steps = [...shown.querySelectorAll<HTMLElement>('[data-testid="delegation-step"]')]
 
   expect(steps.map((step) => step.querySelector(".tool-target")!.textContent)).toEqual(Array.from({ length: SHOWN_STEPS }, (_, index) => `file-${CALLS - SHOWN_STEPS + index + 1}.ts`))
   expect(shown.querySelector(".delegation-earlier")!.textContent).toBe(earlierSteps(CALLS - SHOWN_STEPS))
-  expect(shown.querySelector("summary")!.textContent).toBe(openTranscriptText(CALLS))
+  expect([...shown.querySelectorAll("summary")].map((summary) => summary.textContent)).toContain(openTranscriptText(CALLS))
 })
 
-test("a Vendor child's card lists the calls of a child it started under the call that started it", () => {
+test("a running Vendor child's card names its latest call as its own conversation titles it", () => {
+  const activity = card(reduce(emptySession(PARENT, null), [projectedRead(1), projectedRead(2)])).querySelector('[data-testid="delegation-activity"]')!.textContent
+
+  expect(activity).toEndWith("file-2.ts")
+  expect(activity).not.toContain(LABEL)
+})
+
+test("a Vendor child's card folds the calls of a child it started under the call that started it", () => {
   const reduced = reduce(emptySession(PARENT, null), [
     projectedRead(1),
     projected(CHILD, LABEL, NESTED_CALL, GRANDCHILD_LABEL, "task"),
