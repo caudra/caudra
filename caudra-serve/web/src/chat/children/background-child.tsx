@@ -18,6 +18,7 @@ export function useBackgroundAction(sessionId: string | undefined, subagentId: s
     label: asking ? BACKGROUNDING_CHILD : BACKGROUND_CHILD,
     icon: ArrowDownToLineIcon,
     disabled: asking,
+    testId: "background-child",
     onSelect: () => {
       say(null)
       backgroundChild(sessionId, subagentId)

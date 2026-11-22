@@ -11,6 +11,7 @@ export const IN_BACKGROUND = "In background"
 export const BLOCKED = "Blocked"
 export const DELEGATING = "Delegating"
 export const DELEGATED = "Delegated"
+export const SUBAGENT = "Subagent"
 export const BRIEF = "Brief"
 export const CHILD_DETAILS = "Details"
 /** What heads what a child said last: its answer, a report it sent while it

@@ -77,6 +77,7 @@ export function RowDetails({
   offset,
   children,
   restoreFocus = true,
+  testId = "row-details",
 }: RowFacts & {
   label: string
   placement: DetailsPlacement
@@ -85,6 +86,7 @@ export function RowDetails({
   offset?: Offset | null
   children?: ReactNode
   restoreFocus?: boolean
+  testId?: string
 }) {
   const title = useId()
   const description = useId()
@@ -92,7 +94,7 @@ export function RowDetails({
   return (
     <DropdownMenu open={open} onOpenChange={onOpenChange} modal={false}>
       <DropdownMenuTrigger asChild>
-        <Button type="button" variant="ghost" size="icon-xs" className="row-details text-muted-foreground pointer-coarse:size-11" data-placement={placement} data-testid="row-details" aria-label={detailsLabel(label)}>
+        <Button type="button" variant="ghost" size="icon-xs" className="row-details text-muted-foreground pointer-coarse:size-11" data-placement={placement} data-testid={testId} aria-label={detailsLabel(label)}>
           <EllipsisVerticalIcon aria-hidden />
         </Button>
       </DropdownMenuTrigger>

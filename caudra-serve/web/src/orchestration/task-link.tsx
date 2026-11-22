@@ -2,11 +2,13 @@ import { useRouter } from "@tanstack/react-router"
 import { cn } from "cn"
 import type { ComponentProps, ReactNode } from "react"
 
+export const OPEN_IN_TASKS = "Open in Tasks"
+
 export function TaskLink({
   taskId,
   sessionId,
   className,
-  children = "Open in Tasks",
+  children = OPEN_IN_TASKS,
   ...props
 }: {
   taskId?: string

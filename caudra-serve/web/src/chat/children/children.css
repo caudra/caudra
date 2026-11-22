@@ -69,11 +69,44 @@
   gap: 0.375rem;
   font-size: 0.8125rem;
 }
+.delegation-summary {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.5rem;
+  padding-inline: 0.375rem;
+}
+.delegation-activity {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+.delegation-summary > .child-facts {
+  display: block;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  padding-inline: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.delegation-summary > .child-facts > span + span {
+  margin-inline-start: 0.75rem;
+}
 .delegation-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 0.375rem;
   padding-inline: 0.375rem;
+}
+.delegation-summary > .delegation-actions {
+  justify-content: flex-end;
+  margin-inline-start: auto;
+  padding-inline: 0;
 }
 .delegation-error {
   padding-inline: 0.375rem;

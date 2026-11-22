@@ -487,7 +487,10 @@ export function createChatRuntime(
         over(
           channel,
           (through) => through.listTasks(sessionId),
-          (listed) => ({ type: "TasksListed", key, channel, sessionId, tasks: listed.tasks }),
+          (listed) => {
+            get().holdTaskList(sessionId, listed)
+            return { type: "TasksListed", key, channel, sessionId, tasks: listed.tasks }
+          },
           () => ({ type: "TasksListed", key, channel, sessionId, tasks: [] })
         )
         return

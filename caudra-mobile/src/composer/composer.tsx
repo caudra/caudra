@@ -52,7 +52,7 @@ function ChipLabel({ attachment }: { attachment: Attachment }) {
   </>
 }
 
-function ComposerButton({ label, icon, hint, onPress, disabled, tone, testID }: { label: string; icon: LucideIcon; hint?: string; onPress: () => void; disabled: boolean; tone: "primary" | "outline"; testID: string }) {
+export function ComposerButton({ label, icon, hint, onPress, disabled, tone, testID }: { label: string; icon: LucideIcon; hint?: string; onPress: () => void; disabled: boolean; tone: "primary" | "outline"; testID: string }) {
   const primary = tone === "primary"
   const foreground = primary ? "text-primary-foreground" : "text-foreground"
   return (

@@ -35,6 +35,7 @@ import { BodyButton } from "~/chat/tools/kit"
 import { Fold, ToolLine } from "~/chat/tools/line"
 import { Icon } from "~/ui/icon"
 import { icons, toolIcons } from "~/ui/icons"
+import { StatusPill } from "~/ui/status-pill"
 import { OpenFileAction } from "~/workbench/open-file-action"
 
 const NOTICE_COLORS = {
@@ -254,14 +255,18 @@ function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?:
   )
 }
 
-function StatusLine({ label, state, icon, onPress, testID }: { label: string; state: string; icon: LucideIcon; onPress: () => void; testID: string }) {
+/** Work that runs beside the turn, as one compact row: its label, its state,
+ * what it does now, and a tap that opens it. */
+function StatusLine({ label, state, doing, icon, onPress, testID }: { label: string; state: string; doing?: string | null; icon: LucideIcon; onPress: () => void; testID: string }) {
   return (
-    <Pressable testID={testID} accessibilityRole="button" onPress={onPress} className="min-h-11 flex-row items-center gap-2">
+    <Pressable testID={testID} accessibilityRole="button" onPress={onPress} className="min-h-11 flex-row items-center gap-2 rounded-md border border-border px-3 py-1 active:bg-accent">
       <Icon icon={icon} size="sm" className="text-muted-foreground" />
-      <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">
-        <Text className="font-medium text-foreground">{label}</Text>
-        {`${TIME_SEPARATOR}${state}`}
-      </Text>
+      <View className="min-w-0 flex-1">
+        <Text numberOfLines={1} className="text-sm font-medium text-foreground">{label}</Text>
+        {doing ? <Text numberOfLines={1} className="text-xs text-muted-foreground">{doing}</Text> : null}
+      </View>
+      <StatusPill label={state} />
+      <Icon icon={icons.forward} size="sm" className="text-muted-foreground" />
     </Pressable>
   )
 }
@@ -303,7 +308,8 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
           testID="subagent-row"
           icon={icons.subagent}
           label={item.subagent.label}
-          state={item.subagent.activity ?? CHILD_STATES[item.subagent.state]}
+          state={CHILD_STATES[item.subagent.state]}
+          doing={item.subagent.state === "working" ? item.subagent.activity : item.subagent.error}
           onPress={() => open({ kind: "child", subagentId: item.subagent.id })}
         />
       )
@@ -317,7 +323,7 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
             icon={icons.shell}
             label={item.task.command?.split("\n", 1)[0] ?? BACKGROUND_TASK}
             state={item.task.state ?? STATE_LABELS.running}
-            onPress={() => open({ kind: "background" })}
+            onPress={() => open({ kind: "background", at: { kind: "task", taskId: item.task.taskId } })}
           />
           <DecisionChips decisions={item.decisions} />
         </>

@@ -1,0 +1,124 @@
+import { afterEach, describe, expect, mock, test } from "bun:test"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { listedChild } from "@/chat/children/session"
+import { emptySession } from "@/chat/reducer"
+import type { Ask, ChatSession } from "@/chat/types"
+import { AUTOMATIONS_LABEL } from "@/controls/model"
+import type { SessionStatus } from "@/events/stream"
+import type { Task } from "@/orchestration/model"
+import { NO_CONTROLS, StoreContext, type AppStore } from "@/store"
+import { ActivityRow, ACTIVITY_TITLE, failedText, moreText, OpenAutomations, runningText, WAITING_LABEL } from "#web/status/activity-chips"
+import { quietStore } from "#web/test/seat"
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+const SESSION = "parent"
+const FIRST = "child-1"
+const SECOND = "child-2"
+const FIRST_LABEL = "Fix the parser"
+const SECOND_LABEL = "Review the change"
+const UNLISTED = 2
+
+let root: Root | null = null
+let host: HTMLElement | null = null
+
+afterEach(() => {
+  act(() => root?.unmount())
+  host?.remove()
+  root = null
+  host = null
+})
+
+function question(requestId: number, subagentId: string): Ask {
+  return { kind: "question", requestId, nativeId: `question-${requestId}`, message: "Which?", questions: [], source: null, subagentId }
+}
+
+function status(more: Partial<SessionStatus> = {}): SessionStatus {
+  return { session: SESSION, state: null, subagents: [], more: 0, holder: null, ...more }
+}
+
+function child(id: string, label: string) {
+  return { ...listedChild({ task_id: id, invocation_id: id, label, state: "running", kind: "agent", created_at: 0 } as Task), id, label }
+}
+
+function seeded(session: Partial<ChatSession>, told: SessionStatus = status()): AppStore {
+  const store = quietStore()
+  store.setState({ sessions: { [SESSION]: { ...emptySession(SESSION, null), ...session } }, statuses: { [SESSION]: told } })
+  return store
+}
+
+function render(store: AppStore, openAutomations: () => void = () => undefined): HTMLElement {
+  host = document.createElement("div")
+  document.body.append(host)
+  root = createRoot(host)
+  act(() =>
+    root!.render(
+      <StoreContext value={store}>
+        <OpenAutomations value={openAutomations}>
+          <ActivityRow sessionId={SESSION} />
+        </OpenAutomations>
+      </StoreContext>
+    )
+  )
+  return host
+}
+
+function byTestId(testId: string): HTMLElement {
+  const found = document.querySelector<HTMLElement>(`[data-testid="${testId}"]`)
+  if (found === null) throw new Error(`no ${testId}`)
+  return found
+}
+
+describe("the activity row", () => {
+  test("shows nothing while the session runs and waits on nothing", () => {
+    expect(render(seeded({})).querySelector('[data-testid="activity-row"]')).toBeNull()
+  })
+
+  test("counts the running subagents, lists those it can name and how many more, and opens one", async () => {
+    const store = seeded({ subagents: [child(FIRST, FIRST_LABEL)] }, status({ subagents: [{ id: FIRST, name: FIRST_LABEL, started_at_ms: 1 }], more: UNLISTED }))
+    const openChild = mock()
+    store.setState({ openChild })
+    render(store)
+    expect(byTestId("activity-chip-running").textContent).toContain(String(1 + UNLISTED))
+    expect(byTestId("activity-summary").textContent).toContain(runningText(1 + UNLISTED))
+
+    await act(async () => byTestId("activity-chip-running").click())
+    expect(byTestId("activity-agent").textContent).toContain(FIRST_LABEL)
+    expect(document.body.textContent).toContain(moreText(UNLISTED))
+
+    act(() => byTestId("activity-agent").click())
+    expect(openChild).toHaveBeenCalledWith(SESSION, FIRST)
+  })
+
+  const asking: { name: string; asks: Ask[]; opened: string[][]; listed: number }[] = [
+    { name: "one asking subagent opens from the chip", asks: [question(1, FIRST), question(2, FIRST)], opened: [[SESSION, FIRST]], listed: 0 },
+    { name: "several asking subagents list first", asks: [question(1, FIRST), question(2, SECOND)], opened: [], listed: 2 },
+  ]
+  test.each(asking)("$name", async ({ asks, opened, listed }) => {
+    const store = seeded({ subagents: [child(FIRST, FIRST_LABEL), child(SECOND, SECOND_LABEL)], asks })
+    const openChild = mock()
+    store.setState({ openChild })
+    render(store)
+    expect(byTestId("activity-chip-waiting").textContent).toContain(WAITING_LABEL)
+    expect(byTestId("activity-summary").textContent).toContain(ACTIVITY_TITLE)
+
+    await act(async () => byTestId("activity-chip-waiting").click())
+    expect(openChild.mock.calls).toEqual(opened)
+    expect(document.querySelectorAll('[data-testid="activity-waiting-child"]')).toHaveLength(listed)
+  })
+
+  test("names the armed automations and failed firings not yet seen, and opens them in the controls", () => {
+    const store = seeded({})
+    store.setState({ sessionControls: { [SESSION]: { ...NO_CONTROLS, automations: { armed: 2, failed: ["fire-1"], seen: 0 } } } })
+    const openAutomations = mock()
+    render(store, openAutomations)
+    const chip = byTestId("activity-chip-automations")
+    expect(chip.textContent).toBe(`${AUTOMATIONS_LABEL}2${failedText(1)}`)
+    expect(byTestId("activity-summary").textContent).toContain(failedText(1))
+
+    act(() => chip.click())
+    expect(openAutomations).toHaveBeenCalledTimes(1)
+  })
+})

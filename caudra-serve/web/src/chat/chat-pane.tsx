@@ -19,7 +19,7 @@ import { MessageList } from "#web/chat/message-list"
 import { revealKeys } from "@/chat/reveal"
 import { NO_TODOS, todosOf } from "@/chat/todos/model"
 import { TodoPanel } from "#web/chat/todos/panel"
-import { SessionControlsPanel } from "#web/controls/button"
+import { SessionControlsPanel, type ControlsSection } from "#web/controls/button"
 import { ServicesContext, useSessionTranscript, type ChatServices } from "@/chat/transcript"
 import { TurnFooter } from "#web/chat/turn/footer"
 import { lastPrompt } from "@/chat/turns"
@@ -30,6 +30,7 @@ import { Input } from "#web/components/ui/input"
 import { closedNotice, REOPEN } from "@/headless/composer"
 import { HeldBanner } from "#web/sessions/held-banner"
 import { RenameSessionDialog } from "#web/sessions/rename-dialog"
+import { ActivityRow, OpenAutomations } from "#web/status/activity-chips"
 import { StatusStrip } from "#web/status/strip"
 import {
   chatConnectionOf,
@@ -199,11 +200,12 @@ function Session({ session }: { session: ChatSession }) {
     if (reveal?.length === 0 && session.readiness !== "loading") revealed()
   }, [reveal, session.readiness, revealed])
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
-  const [controlsOpen, setControlsOpen] = useState(false)
+  const [controls, setControls] = useState<{ section?: ControlsSection } | null>(null)
   const actions = useMemo(
-    () => <ChatActions sessionId={session.id} node={session.node} cwd={session.cwd} openControls={() => setControlsOpen(true)} />,
+    () => <ChatActions sessionId={session.id} node={session.node} cwd={session.cwd} openControls={() => setControls({})} />,
     [session.id, session.node, session.cwd]
   )
+  const openAutomations = useCallback(() => setControls({ section: "automations" }), [])
   const parent = useParentSource(session.id)
   const openChild = useApp((state) => state.openChild)
   const child = useApp((state) => state.openChildren[session.id] ?? null)
@@ -223,12 +225,16 @@ function Session({ session }: { session: ChatSession }) {
       <PlanReady sessionId={session.id} />
     </fieldset>
   )
-  const childView = child !== null && <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={seatInChild ? seat : undefined} actions={covered ? actions : undefined} />
+  const childView = child !== null && (
+    <OpenAutomations value={openAutomations}>
+      <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={seatInChild ? seat : undefined} actions={covered ? actions : undefined} />
+    </OpenAutomations>
+  )
   return (
     <ParentContext value={parent}>
       <div ref={setPane} className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-session-id={session.id} data-busy={running}>
         <SideQuestionPanel sessionId={session.id} />
-        {controlsOpen && <SessionControlsPanel sessionId={session.id} close={() => setControlsOpen(false)} />}
+        {controls && <SessionControlsPanel sessionId={session.id} section={controls.section} close={() => setControls(null)} />}
         <RenameSessionDialog
           session={{ id: session.id, cwd: session.cwd ?? "", title: session.title, name: session.title || UNTITLED_SESSION, node: session.node, instance: session.instance }}
         />
@@ -253,6 +259,9 @@ function Session({ session }: { session: ChatSession }) {
               {!seatInChild && seat}
               <HeldPrompts sessionId={session.id} />
             </div>
+            <OpenAutomations value={openAutomations}>
+              <ActivityRow sessionId={session.id} />
+            </OpenAutomations>
             <StatusStrip session={session} todoPanel={todoPanel} todos={todos} actions={covered ? undefined : actions} />
             <Composer session={fields} ready={ready} />
           </div>

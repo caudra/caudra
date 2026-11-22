@@ -1,4 +1,4 @@
-import { BotIcon, ChevronsDownUpIcon, CircleAlertIcon, CircleCheckIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon, TriangleAlertIcon } from "lucide-react"
+import { BotIcon, ChevronsDownUpIcon, CircleAlertIcon, CircleCheckIcon, EyeIcon, HandIcon, InfoIcon, ListTreeIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon, TriangleAlertIcon } from "lucide-react"
 import { memo, useContext, useState } from "react"
 
 import type { TaskReport } from "@/acp/tasks"
@@ -6,12 +6,13 @@ import { attend } from "#web/chat/attention"
 import { AsideFacts, ThreadBreak } from "#web/btw/prompt"
 import { brief } from "@/chat/budget"
 import { isOpen } from "@/chat/calls"
-import { ChildFrame, COMPACT_LINK, Facts } from "#web/chat/children/delegation-card"
+import { Activity, CardTitle, ChildFrame, ChildSummary, Facts } from "#web/chat/children/delegation-card"
 import { observationParts } from "@/chat/observation"
 import { VendorCard } from "#web/chat/children/vendor/card"
 import { projected } from "@/chat/children/vendor/ids"
 import { toolKey } from "@/chat/draft"
 import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-words"
+import { CHILD_DETAILS } from "@/chat/children/words"
 import type { TimelineRow } from "@/chat/timeline"
 import { Markdown } from "#web/chat/markdown"
 import { reviewParts } from "@/chat/review"
@@ -23,10 +24,9 @@ import { ROW_LABELS } from "@/chat/row-actions"
 import { Thinking } from "#web/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
 import { BoundedText } from "#web/chat/show-more"
-import { ChildActions, ChildCalls } from "#web/chat/subagent-card"
+import { ChildCalls, ChildMenu } from "#web/chat/subagent-card"
 import { WorkGroup } from "#web/chat/tools/group"
 import { DecisionChips } from "#web/chat/tools/decisions"
-import { Qualifier, StateSlot } from "#web/chat/tools/header"
 import { holdsAnswers, STATE_LABELS } from "@/chat/tools/model"
 import { ToolRow } from "#web/chat/tools/row"
 import { ServicesContext, useItem, useMessageText, useTranscript } from "@/chat/transcript"
@@ -34,12 +34,14 @@ import { secretQuestion } from "@/chat/question"
 import type { Ask, Execution, MessageItem, NoticeItem, ToolCallState, Transcript } from "@/chat/types"
 import { CodeBlock } from "#web/chat/code-block"
 import { DeferredBody } from "#web/chat/deferred-output"
-import { Button } from "#web/components/ui/button"
+import { Details } from "#web/chat/tools/bodies/kit"
+import { stateTone } from "#web/components/surfaces/status-pill"
+import { Button, buttonVariants } from "#web/components/ui/button"
 import { cn } from "#web/lib/utils"
 import { MediaRow } from "#web/media/row"
 import { mediaKey } from "@/media/model"
 import { PromptAttribution } from "#web/composer/prompt-actions"
-import { TaskLink } from "#web/orchestration/task-link"
+import { OPEN_IN_TASKS, TaskLink } from "#web/orchestration/task-link"
 import { CommissionCard } from "#web/watch/commission-card"
 import "#web/chat/turn/turn.css"
 
@@ -62,6 +64,8 @@ const TASK_EXECUTIONS: Readonly<Record<string, Execution>> = {
   cancelled: "cancelled",
 }
 const COMMAND_LANGUAGE = "shellscript"
+/** The way to a background task in Tasks, drawn as the button a child's card opens its conversation with. */
+const TASKS_BUTTON = cn(buttonVariants({ variant: "outline", size: "xs" }), "min-h-0 no-underline max-md:min-h-11 pointer-coarse:min-h-11")
 
 function messageOf(transcript: Transcript, id: string): MessageItem | undefined {
   const item = transcript.entities[id]
@@ -185,38 +189,47 @@ function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?:
   )
 }
 
-/** A command the agent left running, drawn as a child's card is: how it
- * stands and the first line of what it runs, then the whole command, what it
- * printed and how it ended. */
+/** The last line `text` holds that says anything. */
+function lastLine(text: string): string {
+  const trimmed = text.trimEnd()
+  return trimmed.slice(trimmed.lastIndexOf("\n") + 1)
+}
+
+/** A command the agent left running, drawn as a child's card is: the first
+ * line of what it runs, how it stands, the last line it printed, and the way
+ * to it in Tasks; the whole command, its output and how it ended fold under
+ * Details. */
 function BackgroundTaskRow({ task }: { task: TaskReport }) {
-  const execution = TASK_EXECUTIONS[task.state ?? RUNNING_TASK] ?? "unknown"
-  const label = STATE_LABELS[execution]
+  const state = task.state ?? RUNNING_TASK
+  const execution = TASK_EXECUTIONS[state] ?? "unknown"
   const target = task.command?.split("\n", 1)[0] ?? task.taskId
+  const [said, say] = useState<string | null>(null)
   return (
-    <ChildFrame data-testid="background-task" data-state={task.state ?? RUNNING_TASK} tone={execution === "failed" ? "failed" : null} head={
+    <ChildFrame data-testid="background-task" data-state={state} tone={execution === "failed" ? "failed" : null} head={
       <>
-        <StateSlot execution={execution} label={label} />
-        <SquareTerminalIcon className="tool-icon" aria-hidden />
-        <span className="tool-verb">{BACKGROUND_TASK}</span>
-        <span className="tool-target font-mono" title={target}>{target}</span>
-        <Qualifier text={label} hidden />
-        <span className="tool-clock" />
+        <CardTitle icon={SquareTerminalIcon} kind={BACKGROUND_TASK} label={target} mono status={STATE_LABELS[execution]} tone={stateTone(state)} live={execution === "running"} />
+        <ChildMenu id={task.taskId} kind="task" label={target} active={isOpen(execution)} say={say} />
       </>
     }>
-      {task.command && <CodeBlock text={task.command} language={COMMAND_LANGUAGE} />}
-      {task.output && <BoundedText text={task.output} className="tool-tail" live={isOpen(execution)} />}
-      <Facts
-        facts={[
-          task.command ? task.taskId : undefined,
-          task.exitCode != null ? `Exit ${task.exitCode}` : undefined,
-          task.signal != null ? `Signal ${task.signal}` : undefined,
-          task.truncated ? `Output truncated · ${task.outputTotalBytes?.toLocaleString()} bytes total` : undefined,
-        ]}
-      />
-      <ChildCalls id={task.taskId} />
-      <ChildActions id={task.taskId} kind="task" label={target} active={isOpen(execution)}>
-        <TaskLink taskId={task.taskId} className={COMPACT_LINK} />
-      </ChildActions>
+      <ChildSummary line={task.output && <Activity text={lastLine(task.output)} mono />} said={said}>
+        <TaskLink taskId={task.taskId} className={TASKS_BUTTON}>
+          <ListTreeIcon aria-hidden />
+          {OPEN_IN_TASKS}
+        </TaskLink>
+      </ChildSummary>
+      <Details title={CHILD_DETAILS}>
+        {task.command && <CodeBlock text={task.command} language={COMMAND_LANGUAGE} />}
+        {task.output && <BoundedText text={task.output} className="tool-tail" live={isOpen(execution)} />}
+        <Facts
+          facts={[
+            task.command ? task.taskId : undefined,
+            task.exitCode != null ? `Exit ${task.exitCode}` : undefined,
+            task.signal != null ? `Signal ${task.signal}` : undefined,
+            task.truncated ? `Output truncated · ${task.outputTotalBytes?.toLocaleString()} bytes total` : undefined,
+          ]}
+        />
+        <ChildCalls id={task.taskId} />
+      </Details>
     </ChildFrame>
   )
 }

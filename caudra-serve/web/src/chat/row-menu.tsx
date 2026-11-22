@@ -19,7 +19,9 @@ import { ServicesContext, TranscriptContext, useItem } from "@/chat/transcript"
 import { lastPrompt } from "@/chat/turns"
 import type { ToolItem } from "@/chat/types"
 import { canFork as forkable, COPY_LABELS, forkPoint, idle, NESTED_NOTE, OPEN_FULL_OUTPUT, OPEN_SUBAGENT, PROMPT_ACTION_LABELS, promptLabel, rowActions, rowAnchor, rowTime, type RowItem } from "@/chat/row-actions"
+import type { RowAction } from "#web/components/surfaces/list-card"
 import { DropdownMenuItem, DropdownMenuSeparator, DropdownMenuShortcut } from "#web/components/ui/dropdown-menu"
+import { MenuActions } from "#web/components/ui/menu-parts"
 import { EditPromptDialog, RevertRowDialog, usePromptRetry } from "#web/composer/prompt-actions"
 import { copy } from "#web/lib/clipboard"
 import { TaskLink } from "#web/orchestration/task-link"
@@ -109,11 +111,13 @@ function RowContents({ rowKey, nested, dialog }: { rowKey: string; nested: boole
   return store && sessionId ? <Actions item={item} sessionId={sessionId} nested={nested} dialog={dialog} /> : <CopyItems item={item} />
 }
 
-export function ChatRowMenu({ rowKey, nested = false, ...props }: ComponentProps<typeof RowDetails> & { rowKey: string; nested?: boolean }) {
+/** A row's menu. `actions` lead it, as a card's own actions do. */
+export function ChatRowMenu({ rowKey, nested = false, actions = [], ...props }: ComponentProps<typeof RowDetails> & { rowKey: string; nested?: boolean; actions?: RowAction[] }) {
   const { sessionId, rootSessionId, childConversation, sideThread } = useContext(ServicesContext)
   const transcript = useContext(TranscriptContext)
   const store = useContext(StoreContext)
   const [dialog, setDialog] = useState<Dialog>(null)
+  const [handedOff, setHandedOff] = useState(false)
   const item = transcript.get().entities[rowKey]
   const at = item?.type === "message" || item?.type === "tool" ? rowAnchor(item) : null
   const child = nested || childConversation === true || sideThread === true || !!sessionId?.includes("/") || (item?.type === "tool" && item.call.subagentId !== null)
@@ -121,7 +125,20 @@ export function ChatRowMenu({ rowKey, nested = false, ...props }: ComponentProps
   const facts = time ? [...props.facts, time] : props.facts
   const label = item?.type === "message" && item.role === "user" ? promptLabel(item.text) : props.label
   return <>
-    <RowDetails {...props} label={label} restoreFocus={dialog === null} facts={facts} notes={child ? [...(props.notes ?? []), NESTED_NOTE] : props.notes}><RowContents rowKey={rowKey} nested={child} dialog={setDialog} /></RowDetails>
+    <RowDetails
+      {...props}
+      label={label}
+      restoreFocus={dialog === null && !handedOff}
+      facts={facts}
+      notes={child ? [...(props.notes ?? []), NESTED_NOTE] : props.notes}
+      onOpenChange={(open) => {
+        if (open) setHandedOff(false)
+        props.onOpenChange?.(open)
+      }}
+    >
+      {actions.length > 0 && <><MenuActions kind="dropdown" actions={actions} beforeSelect={({ movesFocus }) => setHandedOff(Boolean(movesFocus))} /><DropdownMenuSeparator /></>}
+      <RowContents rowKey={rowKey} nested={child} dialog={setDialog} />
+    </RowDetails>
     {store && sessionId && !child && dialog === "edit" && <EditPromptDialog sessionId={sessionId} messageKey={rowKey} open onOpenChange={(open) => !open && setDialog(null)} />}
     {store && sessionId && !child && at && dialog === "revert" && <RevertRowDialog sessionId={sessionId} at={at} open onOpenChange={(open) => !open && setDialog(null)} />}
     {store && sessionId && dialog === "review" && (item?.type === "message" || item?.type === "tool") && <ReviewPanel sessionId={rootSessionId ?? splitChildSession(sessionId)?.parent ?? sessionId} sources={reviewSources(item, sessionId)} close={() => setDialog(null)} />}

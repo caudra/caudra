@@ -6,10 +6,12 @@ import { AT_END_PX, follow, FOLLOWING, LIST_TOP_PX } from "@/chat/follow"
 import { usePicked, type TranscriptSource } from "@/chat/transcript"
 import { lastPrompt } from "@/chat/turns"
 
-export function useListFollow(list: RefObject<LegendListRef | null>, transcript: TranscriptSource, count: number) {
+/** Follows the list's end while the reader stays there. `count` rows end with
+ * the row `last`: rows added before it, as earlier pages, never count as new. */
+export function useListFollow(list: RefObject<LegendListRef | null>, transcript: TranscriptSource, count: number, last: string | undefined) {
   const [state, dispatch] = useReducer(follow, FOLLOWING)
   const prompt = usePicked(transcript, (shown) => lastPrompt(shown.turns))
-  const seen = useRef({ count, prompt })
+  const seen = useRef({ count, last, prompt })
   const offset = useRef(0)
   const dragging = useRef(false)
   const resume = useCallback(() => {
@@ -18,12 +20,12 @@ export function useListFollow(list: RefObject<LegendListRef | null>, transcript:
     void list.current?.scrollToEnd({ animated: false })
   }, [list])
   useLayoutEffect(() => {
-    const added = count - seen.current.count
+    const added = last === seen.current.last ? 0 : count - seen.current.count
     const sent = added > 0 && prompt && prompt !== seen.current.prompt ? transcript.get().entities[prompt] : undefined
-    seen.current = { count, prompt }
+    seen.current = { count, last, prompt }
     if (sent?.type === "message" && sent.local) resume()
     else if (added > 0) dispatch({ type: "activity", rows: added, grew: false })
-  }, [count, prompt, transcript, resume])
+  }, [count, last, prompt, transcript, resume])
   useEffect(() => {
     if (state.mode !== "released" || state.unseen.grew) return
     let revision = transcript.get().revision
