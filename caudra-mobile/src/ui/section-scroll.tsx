@@ -1,11 +1,16 @@
-import { Children, type ReactNode } from "react"
+import { Children, type ReactElement, type ReactNode } from "react"
 import type { LucideIcon } from "lucide-react-native"
-import { ScrollView, Text, View } from "react-native"
+import { Text, View, type RefreshControlProps } from "react-native"
+import { useBottomInset } from "~/ui/bottom-inset"
 import { Icon } from "~/ui/icon"
+import { KeyboardScroll } from "~/ui/keyboard-scroll"
+
+const KEYBOARD_GAP_PX = 16
 
 export type ScreenSection = { key: string; title: string; icon?: LucideIcon; body: ReactNode }
 
-export function SectionScroll({ sections, children, after }: { sections: ScreenSection[]; children?: ReactNode; after?: ReactNode }) {
+export function SectionScroll({ sections, children, after, refreshControl }: { sections: ScreenSection[]; children?: ReactNode; after?: ReactNode; refreshControl?: ReactElement<RefreshControlProps> }) {
+  const bottomInset = useBottomInset()
   const rows: ReactNode[] = []
   const headers: number[] = []
   const before = Children.toArray(children)
@@ -17,8 +22,9 @@ export function SectionScroll({ sections, children, after }: { sections: ScreenS
       <Text accessibilityRole="header" className="shrink text-lg font-semibold text-foreground">{title}</Text>
     </View>, <View key={`body:${key}`} className="gap-2 pb-3">{body}</View>)
   }
-  return <ScrollView className="flex-1 bg-background" contentContainerClassName="px-4 pt-2 pb-12" stickyHeaderIndices={headers} keyboardShouldPersistTaps="handled">
+  return <KeyboardScroll className="flex-1 bg-background" contentContainerClassName="px-4 pt-2" contentContainerStyle={bottomInset} stickyHeaderIndices={headers}
+    keyboardShouldPersistTaps="handled" bottomOffset={KEYBOARD_GAP_PX} refreshControl={refreshControl}>
     {rows}
     {after}
-  </ScrollView>
+  </KeyboardScroll>
 }

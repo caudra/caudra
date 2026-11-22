@@ -7,12 +7,15 @@ import { workbenchClient } from "@/workbench/client"
 import type { Worktree } from "@/projects/api"
 import type { NodeId } from "@/lib/node"
 import type { ServerConnection } from "~/servers/connection"
+import { DetailRow } from "~/ui/detail-row"
+import { Notice } from "~/ui/notice"
 import { ReceiptFile } from "./files"
 import { useRead } from "./read"
 import { reviewSections } from "./review"
 import type { ScreenSection } from "~/ui/section-scroll"
 
 const RECENT_COMMITS = 20
+const FACTS = { branch: "Branch", revision: "Revision", upstream: "Upstream", commit: "Session commit" }
 
 function sameCheckout(a: Checkout, b: Checkout) {
   return !!a.head && a.head === b.head && a.branch === b.branch && b.status.branch === a.branch
@@ -33,7 +36,7 @@ function GroupFiles({ git, local, draft }: { git: ReturnType<typeof workbenchCli
         await verifyHead()
         return { edits: value.structure ? [{ before: value.old, after: value.new, structure: value.structure }] : [], incomplete: !value.structure }
       }} />))}
-    {status.truncated && <Text className="text-muted-foreground">{NOTES.truncated}</Text>}
+    {status.truncated && <Notice tone="warning" text={NOTES.truncated} />}
   </>
 }
 
@@ -59,13 +62,14 @@ export function useCheckoutSections({ connection, tree, node, session, revision,
     return { review: dirty(current.status) ? { ...review, stale: NOTES.edits } : review, local: current }
   }, [forge, git, local]))
   if (!git) return []
-  if (!local) return [{ key: "checkout", title: NOTES.checkout, body: <Text className="text-muted-foreground">{snapshot?.error ? `${NOTES.unknownCheckout} · ${snapshot.error}` : NOTES.loadingCheckout}</Text> }]
+  if (!local) return [{ key: "checkout", title: NOTES.checkout, body: <Notice tone={snapshot?.error ? "danger" : "info"} text={snapshot?.error ? `${NOTES.unknownCheckout} · ${snapshot.error}` : NOTES.loadingCheckout} /> }]
   const current = verified?.value?.local ?? local
   const { upstream } = current
   return [{ key: "checkout", title: NOTES.checkout, body: <>
-    <Text selectable className="text-foreground">{local.branch ?? NOTES.detached} · {local.head ?? NOTES.noRevision}</Text>
-    {commit && <Text selectable className="text-muted-foreground">Recent session commit: {commit.id} · {commit.summary}</Text>}
-    <Text className="text-muted-foreground">{upstream ? `${upstream.ahead} ahead, ${upstream.behind} behind ${upstream.name}` : NOTES.noUpstream}</Text>
+    <DetailRow label={FACTS.branch} value={local.branch ?? NOTES.detached} />
+    <DetailRow label={FACTS.revision} value={local.head ?? NOTES.noRevision} />
+    <DetailRow label={FACTS.upstream} value={upstream ? `${upstream.ahead} ahead, ${upstream.behind} behind ${upstream.name}` : NOTES.noUpstream} />
+    {commit && <DetailRow label={FACTS.commit} value={`${commit.id} · ${commit.summary}`} />}
   </> }, { key: "uncommitted", title: NOTES.uncommitted, body: <GroupFiles key={`${id}:${revision}`} local={current} git={git} draft={draft} /> },
-  ...(verified?.value ? reviewSections(verified.value.review, draft) : [{ key: "pr", title: NOTES.pr, body: <Text className="text-muted-foreground">{verified?.error ? `${NOTES.checks}: ${NOTES.unknown} · ${verified.error}` : NOTES.loadingPr}</Text> }])]
+  ...(verified?.value ? reviewSections(verified.value.review, draft) : [{ key: "pr", title: NOTES.pr, body: <Notice tone={verified?.error ? "danger" : "info"} text={verified?.error ? `${NOTES.checks}: ${NOTES.unknown} · ${verified.error}` : NOTES.loadingPr} /> }])]
 }

@@ -11,7 +11,11 @@ import { receiptFixture, type Scenario } from "@/receipt/fixtures"
 import { NOTES } from "@/receipt/review"
 import { ReceiptScreen } from "./screen"
 
-jest.mock("expo-router", () => ({ router: { dismissTo: jest.fn() }, useFocusEffect: () => undefined }))
+jest.mock("expo-router", () => ({
+  router: { dismissTo: jest.fn() },
+  useFocusEffect: () => undefined,
+  Stack: { Screen: ({ options }: { options: { headerRight?: (props: { tintColor?: string }) => unknown } }) => options.headerRight?.({}) ?? null },
+}))
 
 const SESSION = "s1"
 const MESSAGE = "m1"
@@ -84,7 +88,7 @@ test("opening a file after the checkout moved does not fetch its diff", async ()
   const { path, paths } = await open("no remote", { moveHead: true })
   await fireEvent.press(await screen.findByText(`${path} · unstaged`))
   expect(await screen.findByText(NOTES.moved)).toBeVisible()
-  expect(screen.getByText(NOTES.refresh)).toBeVisible()
+  expect(screen.getByLabelText(NOTES.refresh)).toBeVisible()
   expect(paths.some(path => path.endsWith("/diff"))).toBe(false)
 })
 
@@ -116,7 +120,7 @@ test("refresh retries project discovery before confirming that a session has no 
   await act(async () => { finish() })
   expect(await screen.findByText(NOTES.unknownCheckout)).toBeVisible()
   refreshProjects.mockImplementationOnce(async () => { store.setState({ projectTree: [] }) })
-  await fireEvent.press(screen.getByText(NOTES.refresh))
+  await fireEvent.press(screen.getByLabelText(NOTES.refresh))
   expect(await screen.findByText(NOTES.noCheckout)).toBeVisible()
   expect(refreshProjects).toHaveBeenCalledTimes(2)
 })

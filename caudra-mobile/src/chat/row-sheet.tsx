@@ -36,7 +36,7 @@ import {
 import { useStreaming } from "@/chat/streaming"
 import { callFile, copyValue, shownCommand, toolDetails, toolOutputText } from "@/chat/tools/model"
 import type { NestedCall } from "@/chat/tools/nested"
-import { TranscriptContext, useItem } from "@/chat/transcript"
+import { ServicesContext, TranscriptContext, useItem } from "@/chat/transcript"
 import { lastPrompt, PROMPT_KEY } from "@/chat/turns"
 import type { Subagent, ToolItem } from "@/chat/types"
 import { CANCEL_LABEL, RESTORE_MODES } from "@/controls/model"
@@ -175,8 +175,10 @@ function ItemSheet({ itemKey, label, onClose }: { itemKey: string; label: string
   const item = useItem(itemKey)
   const live = useStreaming(itemKey)
   const row = item?.type === "message" || item?.type === "tool" ? item : null
+  const services = useContext(ServicesContext)
+  const side = services.sideThread === true
   const nested = scope === null || scope.nested || (row?.type === "tool" && row.call.subagentId !== null)
-  const sessionId = nested ? "" : scope.sessionId
+  const sessionId = side ? (services.sessionId ?? "") : nested ? "" : scope.sessionId
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const ready = useApp((state) => idle(state, sessionId))
   const prompt = row?.type === "message" && row.role === "user"
@@ -187,7 +189,8 @@ function ItemSheet({ itemKey, label, onClose }: { itemKey: string; label: string
   const [mode, setMode] = useState<RestoreMode>("both")
   const { said, pending: busy, run } = useControl()
   if (row === null) return null
-  const actions = rowActions(row, { features, ready, canFork: forkable, last, nested, pending })
+  const actions = rowActions(row, { features, ready, canFork: forkable, last, nested, pending, side })
+  const changes = actions.filter(sessionAction)
   const anchor = rowAnchor(row)
   const before = anchor !== null && "role" in anchor && anchor.role === "user"
   const canUndo = features.includes(UNREVERT_FEATURE)
@@ -246,10 +249,12 @@ function ItemSheet({ itemKey, label, onClose }: { itemKey: string; label: string
           <CopyButtons copies={itemCopies(row)} close={onClose} />
           {actions.includes("cite") && <SheetButton testID="row-cite" icon={icons.note} label={CITE_LABEL} disabled={busy} onPress={cite} />}
           {row.type === "tool" && <ToolLinks item={row} close={onClose} />}
-          {actions.filter(sessionAction).map((action) => (
+        </View>
+        {changes.length > 0 && <View testID="row-changes" className="gap-2 border-t border-border pt-3">
+          {changes.map((action) => (
             <SheetButton key={action} testID={`row-${action}`} icon={ACTION_ICONS[action]} label={PROMPT_ACTION_LABELS[action]} disabled={busy} onPress={press[action]} />
           ))}
-        </View>
+        </View>}
       </>}
       {step === "edit" && (
         <View testID="row-edit-confirm" className="gap-2">
@@ -287,8 +292,8 @@ function NestedSheet({ call, label, onClose }: { call: NestedCall; label: string
 
 /** What a person can do with one row: what it says of itself and when it was
  * written, its copies, the ways to what it touched, and, in the main chat,
- * what the session can do from it now. A subagent's rows and a side answer's
- * offer only their copies and links, as the web's do. */
+ * what the session can do from it now. A subagent's rows offer only their
+ * copies and links, and a side answer's their copies and Cite, as the web's do. */
 export function RowSheet({ target, label, onClose }: { target: RowTarget; label: string; onClose: () => void }) {
   return target.kind === "item" ? <ItemSheet itemKey={target.key} label={label} onClose={onClose} /> : <NestedSheet call={target.call} label={label} onClose={onClose} />
 }

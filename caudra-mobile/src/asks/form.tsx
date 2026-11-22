@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { Switch, Text, TextInput, View } from "react-native"
+import { Text, TextInput, View } from "react-native"
 
 import { DISMISS, SKIP, SUBMIT } from "@/chat/ask-words"
 import { brief } from "@/chat/budget"
@@ -7,6 +7,7 @@ import { byField, draftsOf, fieldsOf, submission, withDraft, type Draft, type Dr
 import type { Ask } from "@/chat/types"
 import type { Answer } from "@/headless/asks"
 import { SheetContent, Buttons, ErrorText, OptionRow, SheetButton } from "~/asks/controls"
+import { Switch } from "~/ui/switch"
 
 const INPUT_CLASS = "min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground"
 const REQUIRED_MARK = " *"

@@ -21,6 +21,7 @@ import {
 } from "@/controls/model"
 import { useControl } from "@/headless/use-control"
 import { errorMessage } from "@/lib/error-message"
+import { stateTone } from "@/lib/state-tone"
 import {
   ACTIVE_STATES,
   elapsed,
@@ -48,13 +49,13 @@ import { RemoteCommissions } from "~/inbox/remote-commissions"
 import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
+import { StatusPill } from "~/ui/status-pill"
 
 const FACT_SEPARATOR = " · "
 const AGENT_KIND = "agent"
 const INDENT_DP = 12
 const MAX_DEPTH = 3
 const FOLDED_LINES = 3
-const FAILED_STATES = new Set(["failed", "error"])
 const NO_SUBAGENTS: readonly Subagent[] = []
 export const START_WORKFLOW = "Start a workflow"
 export const START = "Start"
@@ -69,11 +70,7 @@ export function conversationOf(task: Pick<Task, "kind" | "task_id" | "invocation
 }
 
 function Badge({ state }: { state: string }) {
-  return (
-    <Text className={`rounded-md px-2 py-0.5 text-xs ${FAILED_STATES.has(state) ? "bg-destructive text-white" : "bg-muted text-muted-foreground"}`}>
-      {stateText(state)}
-    </Text>
-  )
+  return <StatusPill label={stateText(state)} tone={stateTone(state)} live={ACTIVE_STATES.has(state)} />
 }
 
 function Section({ title, icon, children }: { title: string; icon: typeof icons.workflow; children: ReactNode }) {

@@ -35,6 +35,15 @@ appId: ${APP_ID}
 # The sheet's facts name the child's model.
 - assertVisible: "scripted/scripted"
 - assertNotVisible: ${CHILD_B_STARTED}
+# Stop waits under More controls.
+- assertNotVisible:
+    id: child-stop
+- tapOn:
+    id: child-more
+- assertVisible:
+    id: child-stop
+- tapOn:
+    id: child-more
 - tapOn:
     id: guide-input
 - setClipboard: ${CHILD_GUIDE}

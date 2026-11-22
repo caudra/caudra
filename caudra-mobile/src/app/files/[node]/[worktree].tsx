@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { Alert, Text, View } from "react-native"
+import { Alert, View } from "react-native"
 import { Stack, useLocalSearchParams, usePreventRemove } from "expo-router"
 import { useHeaderHeight } from "expo-router/react-navigation"
 import { KeyboardAvoidingView } from "react-native-keyboard-controller"
@@ -14,6 +14,7 @@ import type { FilePlace } from "~/navigation/routes"
 import type { ServerConnection } from "~/servers/connection"
 import { nativeNotifier } from "~/servers/notifier"
 import { ServerScreen } from "~/servers/server-screen"
+import { Notice, SCREEN_NOTICE } from "~/ui/notice"
 import { HeaderAction } from "~/workbench/header-action"
 import { useWorktreeFile, type FileState } from "~/workbench/use-file"
 
@@ -29,13 +30,9 @@ const FIRST_LINE = 1
 const FILL = { flex: 1 }
 const DOM_STYLE = { style: FILL }
 
-function Notice({ file }: { file: Exclude<FileState, { kind: "text" }> }) {
+function FileNotice({ file }: { file: Exclude<FileState, { kind: "text" }> }) {
   const text = file.kind === "loading" ? LOADING : file.kind === "binary" ? BINARY : file.message
-  return (
-    <Text testID="file-notice" className={`p-4 text-sm ${file.kind === "failed" ? "text-destructive" : "text-muted-foreground"}`}>
-      {text}
-    </Text>
-  )
+  return <Notice testID="file-notice" className={SCREEN_NOTICE} tone={file.kind === "failed" ? "danger" : file.kind === "binary" ? "warning" : "info"} text={text} />
 }
 
 function FileEditor({ connection, place }: { connection: ServerConnection; place: FilePlace }) {
@@ -118,7 +115,7 @@ function FileEditor({ connection, place }: { connection: ServerConnection; place
           />
         </KeyboardAvoidingView>
       ) : (
-        <Notice file={file} />
+        <FileNotice file={file} />
       )}
     </View>
   )

@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react-n
 import type { TaskQueueChanged } from "@/acp/controls"
 import { applyLive, newConversation } from "@/chat/children/reconcile"
 import { childStanding } from "@/chat/children/standing"
-import { BACK_TO_MAIN, BACKGROUND_CHILD, BACKGROUND_FAILED, BACKGROUNDING_CHILD, BACKGROUND_WHILE_STOPPING, CHILD_STATES, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, notRunningText, STOP_CHILD, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
+import { BACK_TO_MAIN, BACKGROUND_CHILD, BACKGROUND_FAILED, BACKGROUNDING_CHILD, BACKGROUND_WHILE_STOPPING, CHILD_STATES, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, notRunningText, STOP_CHILD, TASK_CONTROLS, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
 import { NO_PREFILL } from "@/chat/prefill"
 import { panelTitle, TODO_TOOL } from "@/chat/todos/model"
@@ -15,6 +15,7 @@ import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDANCE_TAKEN, GUIDE_FEATURE, GUIDE
 import { prefillText, PROCESSING_PROMPT } from "@/status/prefill-words"
 import { StoreContext, type AppState, type AppStore } from "@/store"
 import { ChildSheet, GUIDE_UNSUPPORTED } from "~/chat/child-sheet"
+import { OpenSheet, type ChatSheet } from "~/chat/sheets"
 import { openStore, SESSION, sessionWith } from "~/test/chat-session"
 
 const CHILD: Subagent = { id: "child-1", label: "Fix the parser", state: "working", tokens: null, activity: null, error: null }
@@ -38,13 +39,20 @@ async function setChild(store: AppStore, child: Subagent) {
   await act(async () => store.setState({ sessions: { [SESSION]: { ...session, subagents: [child, SIBLING] } } }))
 }
 
-async function renderSheet(store: AppStore, onClose = jest.fn()) {
+async function renderSheet(store: AppStore, onClose = jest.fn(), subagentId = CHILD.id) {
+  const openSheet = jest.fn<(sheet: ChatSheet) => void>()
   const view = await render(
     <StoreContext value={store}>
-      <ChildSheet sessionId={SESSION} subagentId={CHILD.id} ready onClose={onClose} />
+      <OpenSheet value={openSheet}>
+        <ChildSheet sessionId={SESSION} subagentId={subagentId} ready onClose={onClose} />
+      </OpenSheet>
     </StoreContext>
   )
-  return { view, onClose }
+  return { view, onClose, openSheet }
+}
+
+async function moreControls() {
+  await fireEvent.press(screen.getByRole("button", { name: TASK_CONTROLS }))
 }
 
 function withdrawn(ended: boolean): TaskQueueChanged {
@@ -53,6 +61,7 @@ function withdrawn(ended: boolean): TaskQueueChanged {
 
 async function guide(text: string, button: string) {
   await fireEvent.changeText(screen.getByLabelText(GUIDE_FIELD), text)
+  if (button !== SEND_GUIDANCE) await moreControls()
   await fireEvent.press(screen.getByRole("button", { name: button }))
 }
 
@@ -105,6 +114,8 @@ test("a session that cannot guide says why and keeps Stop", async () => {
   await renderSheet(store)
   expect(screen.getByText(GUIDE_UNSUPPORTED)).toBeOnTheScreen()
   expect(screen.getByRole("button", { name: SEND_GUIDANCE })).toBeDisabled()
+  expect(screen.queryByRole("button", { name: STOP_CHILD })).toBeNull()
+  await moreControls()
   await fireEvent.press(screen.getByRole("button", { name: STOP_CHILD }))
   expect(stopChild).toHaveBeenCalledWith(SESSION, CHILD.id, "subagent")
 })
@@ -230,6 +241,7 @@ test("moving targets only this child, shows the answer, and cannot be repeated w
   })
   store.setState({ backgroundChild })
   await renderSheet(store)
+  await moreControls()
   await fireEvent.press(screen.getByRole("button", { name: BACKGROUND_CHILD }))
   const moving = screen.getByRole("button", { name: BACKGROUNDING_CHILD })
   expect(moving).toBeDisabled()
@@ -251,6 +263,7 @@ test.each<[string, AppState["backgroundChild"], string]>([
   const store = storeWith([BACKGROUND_FEATURE])
   store.setState({ backgroundChild })
   await renderSheet(store)
+  await moreControls()
   await fireEvent.press(screen.getByRole("button", { name: BACKGROUND_CHILD }))
   expect(screen.getByRole("alert")).toHaveTextContent(expected)
 })
@@ -258,5 +271,17 @@ test.each<[string, AppState["backgroundChild"], string]>([
 test("a session without the background feature offers guidance but no move", async () => {
   await renderSheet(storeWith())
   expect(screen.getByLabelText(GUIDE_FIELD)).toBeEnabled()
+  await moreControls()
   expect(screen.queryByRole("button", { name: BACKGROUND_CHILD })).toBeNull()
+})
+
+test("a nested child names the children above it, and each opens its own conversation", async () => {
+  const nested: Subagent = { ...CHILD, id: "child-3", label: "Read the grammar", parentSessionId: `${SESSION}/${CHILD.id}` }
+  const store = openStore(sessionWith([], { subagents: [CHILD, SIBLING, nested] }), [GUIDE_FEATURE])
+  store.setState({ openChild: jest.fn<AppState["openChild"]>() })
+  const { openSheet } = await renderSheet(store, jest.fn(), nested.id)
+  expect(screen.getByRole("header")).toHaveTextContent(nested.label)
+  expect(screen.queryByTestId(`child-step-${SIBLING.id}`)).toBeNull()
+  await fireEvent.press(screen.getByTestId(`child-step-${CHILD.id}`))
+  expect(openSheet).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD.id })
 })

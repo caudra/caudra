@@ -1,7 +1,7 @@
 appId: ${APP_ID}
 ---
 # Runs in the chat terminal.yaml left idle. Full screen hides the chat's header, Back leaves it for that chat alone, so
-# the chat opens in full screen again, and Exit full screen turns it off. A shell from the header does the same, and
+# the chat opens in full screen again, and Exit full screen turns it off. A shell from the session controls does the same, and
 # then ends.
 - tapOn:
     id: chat-controls
@@ -38,6 +38,8 @@ appId: ${APP_ID}
       id: chat-controls
     timeout: 10000
 - tapOn:
+    id: chat-controls
+- tapOn:
     id: chat-terminal
 - extendedWaitUntil:
     visible: "Show keyboard"
@@ -59,6 +61,8 @@ appId: ${APP_ID}
       id: terminal-end
     timeout: 10000
 - runFlow: terminal-leave.yaml
+- tapOn:
+    id: chat-controls
 - tapOn:
     id: chat-terminal
 - extendedWaitUntil:

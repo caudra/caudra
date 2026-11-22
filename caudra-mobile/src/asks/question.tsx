@@ -1,5 +1,5 @@
 import { useRef, useState } from "react"
-import { Linking, Pressable, ScrollView, Switch, Text, TextInput, View } from "react-native"
+import { Linking, Pressable, ScrollView, Text, TextInput, View } from "react-native"
 
 import { QUESTION_ACCEPTED_REPLY, QUESTION_DECLINED_REPLY, questionReply, secretReply, type AskedQuestion } from "@/acp/controls"
 import {
@@ -44,6 +44,7 @@ import { dismissAction, laterAction, useStopFromAsk, type Answer, type AskSeat }
 import { useQuestionDraft } from "@/headless/question-form"
 import { SheetContent, Buttons, ErrorText, OptionRow, SheetButton, type SheetScroll } from "~/asks/controls"
 import { icons } from "~/ui/icons"
+import { Switch } from "~/ui/switch"
 
 const INPUT_CLASS = "min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground"
 const NUMBER_KEYBOARD = "decimal-pad"

@@ -1,3 +1,4 @@
+import "~/runtime/known-cycles"
 import "~/runtime/polyfills"
 import "../global.css"
 

@@ -1,4 +1,3 @@
-import { Pressable, Text, View } from "react-native"
 import { router } from "expo-router"
 import { useStore } from "zustand"
 
@@ -9,6 +8,9 @@ import { PAIR_ROUTE } from "~/navigation/routes"
 import type { ServerConnection } from "~/servers/connection"
 import type { AddressKind } from "~/servers/address"
 import { mobileConnectionNote } from "~/servers/recovery"
+import { Button } from "~/ui/button"
+import { icons } from "~/ui/icons"
+import { Notice, SCREEN_NOTICE } from "~/ui/notice"
 
 const PAIR_AGAIN = "Pair again"
 const TRY_AGAIN = "Try again"
@@ -26,19 +28,12 @@ export function ConnectionNote({ connection, kind }: { connection: Pick<ServerCo
     "signed-out": CONNECTION_NOTES["signed-out"],
   }[state]
   if (!note) return null
+  const canPair = state === "signed-out" || (state === "unreachable" && (probed === "pairing-unreadable" || probed === "unpaired-address"))
   return (
-    <View testID="connection-note" className="gap-2 border-b border-border bg-muted px-4 py-2">
-      <Text className="text-sm text-muted-foreground">{note}</Text>
-      {(state === "signed-out" || (state === "unreachable" && (probed === "pairing-unreadable" || probed === "unpaired-address"))) && (
-        <Pressable onPress={() => router.push(PAIR_ROUTE)}>
-          <Text className="text-primary">{PAIR_AGAIN}</Text>
-        </Pressable>
-      )}
-      {state === "unreachable" && (
-        <Pressable testID="connection-retry" onPress={() => void connection.wake()}>
-          <Text className="text-primary">{TRY_AGAIN}</Text>
-        </Pressable>
-      )}
-    </View>
+    <Notice testID="connection-note" className={SCREEN_NOTICE} text={note} tone={state === "unreachable" || state === "signed-out" ? "warning" : "info"}
+      action={<>
+        {canPair && <Button label={PAIR_AGAIN} icon={icons.scan} onPress={() => router.push(PAIR_ROUTE)} />}
+        {state === "unreachable" && <Button testID="connection-retry" label={TRY_AGAIN} icon={icons.retry} onPress={() => void connection.wake()} />}
+      </>} />
   )
 }

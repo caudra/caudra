@@ -76,9 +76,9 @@ test("iOS settings have no push service to choose, and link to iOS Settings whil
 
 test("the checklist follows the connection after the server goes offline", async () => {
   await renderSettings()
-  expect(screen.getByText("Server reached: Yes")).toBeTruthy()
+  expect(screen.getByLabelText("Server reached: Yes")).toBeTruthy()
   await act(() => mockStore.setState({ connection: "unreachable" }))
-  expect(screen.getByText("Server reached: Not yet")).toBeTruthy()
+  expect(screen.getByLabelText("Server reached: Not yet")).toBeTruthy()
 })
 
 test("a server test records push service acceptance", async () => {
@@ -94,7 +94,7 @@ test("a server test records push service acceptance", async () => {
   expect(send).toHaveBeenCalledWith(PUSH_PATH, expect.anything())
   await fireEvent.press(screen.getByTestId(`push-test-${SERVER}`))
   expect(send).toHaveBeenCalledWith(TEST_PUSH_PATH, expect.objectContaining({ method: "POST" }))
-  expect(await screen.findByText("Push service accepted the test: Yes")).toBeTruthy()
+  expect(await screen.findByLabelText("Push service accepted the test: Yes")).toBeTruthy()
 })
 
 test("the full screen switches keep a choice for terminals and one for chats on the device", async () => {

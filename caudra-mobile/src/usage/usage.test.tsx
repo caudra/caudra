@@ -20,7 +20,7 @@ const mockActive = {}
 
 let mockFocused = true
 
-jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, useLocalSearchParams: () => ({ session: "chat" }), useIsFocused: () => mockFocused, router: { push: jest.fn() } }))
+jest.mock("expo-router", () => ({ Stack: { Screen: ({ options }: { options: { headerRight?: (props: { tintColor?: string }) => unknown } }) => options.headerRight?.({}) ?? null }, useLocalSearchParams: () => ({ session: "chat" }), useIsFocused: () => mockFocused, router: { push: jest.fn() } }))
 jest.mock("~/servers/provider", () => ({ useServers: () => ({ active: mockActive }) }))
 afterEach(() => { mockFocused = true; jest.useRealTimers(); jest.clearAllMocks() })
 
@@ -81,7 +81,7 @@ test("an older server explains why account usage is missing", async () => {
   const { store, client } = setup()
   client.list.mockRejectedValue(new Refused("Not found", 404))
   await render(<StoreContext value={store}><UsageScreen /></StoreContext>)
-  expect(screen.getByRole("alert")).toHaveTextContent("This server is too old for account usage. Update Caudra on the computer.")
+  expect(screen.getByText("This server is too old for account usage. Update Caudra on the computer.")).toBeTruthy()
 })
 
 test("the usage chip opens Usage for its session at the lowest known quota", async () => {

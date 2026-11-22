@@ -215,7 +215,7 @@ export function Markdown({ text, streaming = false }: { text: string; streaming?
         <Part key={index} text={part} />
       ))}
       {more !== null && (
-        <Pressable onPress={showMore}>
+        <Pressable accessibilityRole="button" onPress={showMore} className="min-h-11 justify-center self-start">
           <Text className="text-sm text-primary">{more}</Text>
         </Pressable>
       )}

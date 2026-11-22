@@ -1,5 +1,6 @@
+import type { LucideIcon } from "lucide-react-native"
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
-import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native"
+import { ActivityIndicator, ScrollView, Text, View } from "react-native"
 import { router, useFocusEffect } from "expo-router"
 
 import { boardApi } from "@/board/api"
@@ -8,8 +9,12 @@ import { assignedIssues, issueSource, queueCards, type HandoffSource } from "@/d
 import { StoreContext, useApp } from "@/store"
 import { handoffHref } from "~/navigation/routes"
 import { useRead } from "~/receipt/read"
+import { Button } from "~/ui/button"
+import { EmptyState } from "~/ui/empty-state"
 import { Icon } from "~/ui/icon"
+import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
+import { Notice } from "~/ui/notice"
 
 export const HAND_TO_CAUDRA = "Hand to Caudra"
 export const NO_CARDS = "No open cards on this project's board."
@@ -19,42 +24,26 @@ const CARDS = "Board"
 const ISSUES = "Issues"
 const REFRESH = "Refresh"
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function Section({ title, icon, children }: { title: string; icon: LucideIcon; children: ReactNode }) {
   return (
     <View className="gap-2">
-      <Text accessibilityRole="header" className="text-sm font-medium text-muted-foreground">
-        {title}
-      </Text>
+      <View className="flex-row items-center gap-2">
+        <Icon icon={icon} size="sm" className="text-muted-foreground" />
+        <Text accessibilityRole="header" className="text-sm font-medium text-muted-foreground">{title}</Text>
+      </View>
       {children}
     </View>
   )
 }
 
-function Note({ text, failed = false }: { text: string; failed?: boolean }) {
-  return <Text className={`text-sm ${failed ? "text-destructive" : "text-muted-foreground"}`}>{text}</Text>
-}
-
 function QueueRow({ id, title, detail, onHand }: { id: string; title: string; detail: string; onHand: () => void }) {
   return (
-    <View className="flex-row items-center gap-3 rounded-md border border-border px-3 py-2">
-      <View className="flex-1">
-        <Text numberOfLines={2} className="text-foreground">
-          {title}
-        </Text>
-        <Text numberOfLines={1} className="text-xs text-muted-foreground">
-          {detail}
-        </Text>
+    <View className="flex-row items-center gap-2 rounded-md border border-border py-1 pl-3 pr-1">
+      <View className="min-w-0 flex-1">
+        <Text numberOfLines={2} className="text-foreground">{title}</Text>
+        <Text numberOfLines={1} className="text-xs text-muted-foreground">{detail}</Text>
       </View>
-      <Pressable
-        testID={`hand-${id}`}
-        accessibilityRole="button"
-        accessibilityLabel={`${HAND_TO_CAUDRA}: ${title}`}
-        onPress={onHand}
-        className="flex-row items-center gap-1 rounded-md bg-primary px-3 py-2"
-      >
-        <Icon icon={icons.newSession} size="sm" className="text-primary-foreground" />
-        <Text className="text-sm font-medium text-primary-foreground">{HAND_TO_CAUDRA}</Text>
-      </Pressable>
+      <IconButton testID={`hand-${id}`} icon={icons.newSession} label={`${HAND_TO_CAUDRA}: ${title}`} onPress={onHand} />
     </View>
   )
 }
@@ -108,13 +97,13 @@ export function ProjectQueue({ place }: { place: WorktreeRef }) {
 
   return (
     <ScrollView testID="project-queue" className="flex-1" contentContainerClassName="gap-5 p-4">
-      <Section title={CARDS}>
+      <Section title={CARDS} icon={icons.board}>
         {cards?.error !== undefined ? (
-          <Note text={cards.error} failed />
+          <Notice tone="danger" text={cards.error} />
         ) : cards?.value == null ? (
           <ActivityIndicator testID="queue-loading" />
         ) : cards.value.cards.length === 0 ? (
-          <Note text={NO_CARDS} />
+          <EmptyState icon={icons.board} text={NO_CARDS} />
         ) : (
           cards.value.cards.map((card) => (
             <QueueRow key={card.id} id={card.id} title={card.title} detail={lane(card.lane)} onHand={() => hand({ kind: "card", place, card: card.id })} />
@@ -122,14 +111,14 @@ export function ProjectQueue({ place }: { place: WorktreeRef }) {
         )}
       </Section>
       {issuesError !== undefined && (
-        <Section title={ISSUES}>
-          <Note text={issuesError} failed />
+        <Section title={ISSUES} icon={icons.flag}>
+          <Notice tone="danger" text={issuesError} />
         </Section>
       )}
       {issues?.value != null && (
-        <Section title={ISSUES}>
+        <Section title={ISSUES} icon={icons.flag}>
           {issues.value.items.length === 0 ? (
-            <Note text={NO_ISSUES} />
+            <EmptyState icon={icons.flag} text={NO_ISSUES} />
           ) : (
             issues.value.items.map((issue) => (
               <QueueRow
@@ -143,10 +132,9 @@ export function ProjectQueue({ place }: { place: WorktreeRef }) {
           )}
         </Section>
       )}
-      <Pressable testID="queue-refresh" accessibilityRole="button" onPress={() => setAttempt((count) => count + 1)} className="flex-row items-center gap-2 self-start rounded-md border border-border px-3 py-2">
-        <Icon icon={icons.refresh} size="sm" />
-        <Text className="text-foreground">{REFRESH}</Text>
-      </Pressable>
+      <View className="flex-row">
+        <Button testID="queue-refresh" icon={icons.refresh} label={REFRESH} onPress={() => setAttempt((count) => count + 1)} />
+      </View>
     </ScrollView>
   )
 }
