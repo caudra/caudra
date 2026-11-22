@@ -36,6 +36,11 @@ import {
   EMPTY_DRAFT,
   joinedDrafts,
   withoutDraft,
+  attachmentText,
+  fileUriPath,
+  sentHeading,
+  withText,
+  type Attachment,
   type Draft,
   type ImageAttachment
 } from "@/composer/draft"
@@ -463,4 +468,45 @@ test("taking back a draft whose chip text was folded differently still finds it"
   const before: Draft = { text: "Earlier", attachments: [] }
   const whole: Draft = { text: `Earlier\n${EXPANDED}`, attachments: [] }
   expect(withoutDraft(whole, CHIPPED)).toEqual(before)
+})
+
+const ORIGINAL_TEXT = "quoted line"
+const EDITED_TEXT = "edited line\nand more"
+const PDF_BLOB: Attachment = { id: "pdf", kind: "resource", name: "a.pdf", size: 3, block: { type: "resource", resource: { uri: "attachment:pdf/a.pdf", mimeType: "application/pdf", blob: "AAAA" } } }
+const EMBEDDED: Attachment = { id: "doc", kind: "resource", name: "notes.md", size: ORIGINAL_TEXT.length, block: { type: "resource", resource: { uri: "mcp://docs/notes.md", mimeType: "text/markdown", text: ORIGINAL_TEXT } } }
+
+test.each([
+  contextAttachment({ label: "Quote", text: ORIGINAL_TEXT }),
+  textAttachment(ORIGINAL_TEXT),
+  { ...textAttachment(ORIGINAL_TEXT), inline: true as const },
+  EMBEDDED
+])("editing an attachment's text changes what it sends and its size", (attachment) => {
+  expect(attachmentText(attachment)).toBe(ORIGINAL_TEXT)
+  const edited = withText(attachment, EDITED_TEXT)
+  expect(attachmentText(edited)).toBe(EDITED_TEXT)
+  expect(edited.size).toBe(byteLength(EDITED_TEXT))
+  expect(JSON.stringify(promptBlocks({ text: "", attachments: [edited] }))).toContain(JSON.stringify(EDITED_TEXT))
+})
+
+test.each([fileMention("/project", "src/a.ts")!, PDF_BLOB])("links and binary files have no text to edit", (attachment) => {
+  expect(attachmentText(attachment)).toBeNull()
+  expect(withText(attachment, EDITED_TEXT)).toBe(attachment)
+  expect(sentHeading(attachment)).toBeNull()
+})
+
+test.each([
+  [contextAttachment({ label: "src/a.ts:3", text: ORIGINAL_TEXT, source: { kind: "file", uri: "src/a.ts", line: 3 } }), "--- src/a.ts#L3 ---"],
+  [contextAttachment({ label: "Reply", text: ORIGINAL_TEXT, source: { kind: "selection" } }), "--- context:Reply ---"],
+  [EMBEDDED, "--- mcp://docs/notes.md ---"],
+  [{ ...textAttachment(ORIGINAL_TEXT), inline: true as const }, null]
+] as const)("the heading an attachment's text goes under is the one its block sends", (attachment, heading) => {
+  expect(sentHeading(attachment)).toBe(heading)
+})
+
+test.each([
+  ["file:///project/src/my%20file.ts", "/project/src/my file.ts"],
+  ["https://example.com/a.ts", null],
+  ["context:Quote", null]
+])("%s names a path only when it is a file URI", (uri, path) => {
+  expect(fileUriPath(uri)).toBe(path)
 })

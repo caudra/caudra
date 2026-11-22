@@ -1,11 +1,13 @@
-import { FileTextIcon, GlobeIcon, LinkIcon, PencilIcon, TextQuoteIcon, XIcon } from "lucide-react"
+import { FileTextIcon, GlobeIcon, ImageIcon, LinkIcon, PencilIcon, TextQuoteIcon, XIcon, type LucideIcon } from "lucide-react"
 import { useEffect, useRef } from "react"
 
-import { WITH_MARKS, type Attachment, type ImageAttachment } from "@/composer/draft"
+import { attachmentText, WITH_MARKS, type Attachment, type ImageAttachment } from "@/composer/draft"
 import { Button } from "#web/components/ui/button"
 
 const THUMBNAIL_SIZE = 40
 const QUOTE_PREVIEW_CHARS = 120
+export const EDIT = "Edit"
+export const VIEW = "View"
 
 function Thumbnail({ attachment }: { attachment: ImageAttachment }) {
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -41,14 +43,43 @@ function Thumbnail({ attachment }: { attachment: ImageAttachment }) {
   )
 }
 
+/** The icon a chip and its inspector show for `attachment`. */
+export function attachmentIcon(attachment: Attachment): LucideIcon {
+  if (attachment.kind === "image") return ImageIcon
+  if (attachment.kind === "context") return attachment.source?.kind === "browser" ? GlobeIcon : TextQuoteIcon
+  return attachment.kind === "resource" && attachment.block.type === "resource_link" ? LinkIcon : FileTextIcon
+}
+
+function ChipLabel({ attachment }: { attachment: Attachment }) {
+  return (
+    <span className="min-w-0">
+      <span className="block max-w-36 truncate text-xs">{attachment.name}</span>
+      {attachment.kind === "context" ? (
+        <span className="block max-w-48 truncate text-xs text-muted-foreground">
+          {attachment.source?.kind === "browser" ? attachment.source.uri : attachment.text.slice(0, QUOTE_PREVIEW_CHARS)}
+        </span>
+      ) : (
+        <span className="text-xs text-muted-foreground">
+          {attachment.kind === "resource" && attachment.block.type === "resource_link"
+            ? "File mention"
+            : `${Math.max(1, Math.round(attachment.size / 1024))} KiB`}
+          {attachment.kind === "image" && attachment.marks?.list.length ? WITH_MARKS : ""}
+        </span>
+      )}
+    </span>
+  )
+}
+
 export function Attachments({
   attachments,
   remove,
-  annotate
+  annotate,
+  inspect
 }: {
   attachments: Attachment[]
   remove: (id: string) => void
   annotate: (image: ImageAttachment) => void
+  inspect: (attachment: Attachment) => void
 }) {
   if (!attachments.length) return null
   return (
@@ -56,68 +87,57 @@ export function Attachments({
       className="flex max-h-32 flex-wrap gap-2 overflow-y-auto overscroll-contain px-2 pt-2"
       aria-label="Attachments"
     >
-      {attachments.map((attachment) => (
-        <li
-          key={attachment.id}
-          className="flex max-w-full items-center gap-2 rounded-lg border pl-1"
-          data-testid={attachment.kind === "context" ? "context-chip" : "attachment-chip"}
-          title={attachment.kind === "context" ? attachment.text.slice(0, QUOTE_PREVIEW_CHARS * 4) : undefined}
-        >
-          {attachment.kind === "image" ? (
-            <Thumbnail attachment={attachment} />
-          ) : attachment.kind === "context" ? (
-            attachment.source?.kind === "browser" ? (
-              <GlobeIcon className="m-2 size-5 shrink-0 text-muted-foreground" />
-            ) : (
-              <TextQuoteIcon className="m-2 size-5 shrink-0 text-muted-foreground" />
-            )
-          ) : attachment.kind === "resource" && attachment.block.type === "resource_link" ? (
-            <LinkIcon className="m-2 size-5 shrink-0 text-muted-foreground" />
-          ) : (
-            <FileTextIcon className="m-2 size-5 shrink-0 text-muted-foreground" />
-          )}
-          <span className="min-w-0">
-            <span className="block max-w-36 truncate text-xs">{attachment.name}</span>
-            {attachment.kind === "context" ? (
-              <span className="block max-w-48 truncate text-xs text-muted-foreground">
-                {attachment.source?.kind === "browser"
-                  ? attachment.source.uri
-                  : attachment.text.slice(0, QUOTE_PREVIEW_CHARS)}
+      {attachments.map((attachment) => {
+        const Icon = attachmentIcon(attachment)
+        return (
+          <li
+            key={attachment.id}
+            className="flex max-w-full items-center gap-1 rounded-lg border"
+            data-testid={attachment.kind === "context" ? "context-chip" : "attachment-chip"}
+            title={attachment.kind === "context" ? attachment.text.slice(0, QUOTE_PREVIEW_CHARS) : undefined}
+          >
+            {attachment.kind === "image" ? (
+              <span className="flex min-w-0 items-center gap-2 pl-1">
+                <Thumbnail attachment={attachment} />
+                <ChipLabel attachment={attachment} />
               </span>
             ) : (
-              <span className="text-xs text-muted-foreground">
-                {attachment.kind === "resource" && attachment.block.type === "resource_link"
-                  ? "File mention"
-                  : `${Math.max(1, Math.round(attachment.size / 1024))} KiB`}
-                {attachment.kind === "image" && attachment.marks?.list.length ? WITH_MARKS : ""}
-              </span>
+              <button
+                type="button"
+                className="flex min-w-0 cursor-pointer items-center gap-2 self-stretch rounded-l-lg pe-1 text-start transition-colors outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset active:bg-accent motion-reduce:transition-none"
+                aria-label={`${attachmentText(attachment) === null ? VIEW : EDIT} ${attachment.name}`}
+                onClick={() => inspect(attachment)}
+              >
+                <Icon aria-hidden className="m-2 me-0 size-5 shrink-0 text-muted-foreground" />
+                <ChipLabel attachment={attachment} />
+              </button>
             )}
-          </span>
-          {attachment.kind === "image" && (
+            {attachment.kind === "image" && (
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                className="size-11 shrink-0"
+                aria-label={`Annotate ${attachment.name}`}
+                onClick={() => annotate(attachment)}
+              >
+                <PencilIcon />
+              </Button>
+            )}
             <Button
               type="button"
               size="icon"
               variant="ghost"
               className="size-11 shrink-0"
-              aria-label={`Annotate ${attachment.name}`}
-              onClick={() => annotate(attachment)}
+              aria-label={`Remove ${attachment.name}`}
+              data-keeps-keyboard
+              onClick={() => remove(attachment.id)}
             >
-              <PencilIcon />
+              <XIcon />
             </Button>
-          )}
-          <Button
-            type="button"
-            size="icon"
-            variant="ghost"
-            className="size-11 shrink-0"
-            aria-label={`Remove ${attachment.name}`}
-            data-keeps-keyboard
-            onClick={() => remove(attachment.id)}
-          >
-            <XIcon />
-          </Button>
-        </li>
-      ))}
+          </li>
+        )
+      })}
     </ul>
   )
 }

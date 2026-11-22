@@ -21,6 +21,7 @@ import { SuggestionPopup, useSuggestionKeys } from "#web/composer/suggestion-pop
 import { MCP_RESOURCES_FEATURE } from "@/acp/mcp"
 import { Annotator } from "#web/annotate/annotator"
 import { PendingReview } from "#web/chat/review-panel"
+import { AttachmentInspector } from "#web/composer/attachment-inspector"
 import { Attachments } from "#web/composer/attachments"
 import {
   ATTACH_IMAGES,
@@ -141,6 +142,8 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
   const mcpRead = useApp((state) => state.mcpRead)
   const updateAttachment = useApp((state) => state.updateAttachment)
   const [annotating, setAnnotating] = useState<ImageAttachment | null>(null)
+  const [inspecting, setInspecting] = useState<string | null>(null)
+  const inspected = draft.attachments.find((item) => item.id === inspecting)
   const [mcpOpen, setMcpOpen] = useState(false)
   const root = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
@@ -412,9 +415,23 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
           setDraft(session.id, { ...draft, attachments: draft.attachments.filter((item) => item.id !== id) })
         }
         annotate={setAnnotating}
+        inspect={(attachment) => setInspecting(attachment.id)}
       />
       <PendingReview key={session.id} sessionId={session.id} />
       {chips.editor}
+      {inspected && (
+        <AttachmentInspector
+          key={inspected.id}
+          sessionId={session.id}
+          attachment={inspected}
+          save={(attachment) => updateAttachment(session.id, attachment)}
+          remove={() => {
+            setDraft(session.id, { ...current(), attachments: current().attachments.filter((item) => item.id !== inspected.id) })
+            moveKeyboardTo(input.current)
+          }}
+          close={() => setInspecting(null)}
+        />
+      )}
       {annotating && (
         <Annotator
           image={annotating}

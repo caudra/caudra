@@ -91,13 +91,15 @@
 .composer-field:has([data-composing]) .composer-chips {
   visibility: hidden;
 }
-.paste-editor[data-slot="dialog-content"] {
+:is(.paste-editor, .attachment-inspector)[data-slot="dialog-content"] {
   width: calc(100% - 2rem);
   max-width: 56rem;
+}
+:is(.paste-editor, .attachment-inspector[data-fill])[data-slot="dialog-content"] {
   height: min(40rem, calc(100dvh - 2rem));
 }
 @media (pointer: coarse) {
-  .paste-editor[data-slot="dialog-content"] {
+  :is(.paste-editor, .attachment-inspector)[data-slot="dialog-content"] {
     width: 100%;
     max-width: none;
     height: 100dvh;

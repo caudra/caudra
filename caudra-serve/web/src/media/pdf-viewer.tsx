@@ -19,6 +19,7 @@ import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url"
 import "pdfjs-dist/web/pdf_viewer.css"
 
 import { useNear } from "#web/chat/near"
+import { fromBase64 } from "@/lib/base64"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { downloadBlob, mediaError, mediaRequest, UNAVAILABLE } from "./client"
 import { sourceUrl } from "@/media/source"
@@ -30,6 +31,7 @@ GlobalWorkerOptions.workerSrc = workerUrl
 const THUMBNAIL_WIDTH = 88
 const MAX_PAGE_EDGE = 4096
 const EMPTY_PAGES: number[] = []
+const PDF_TYPE = "application/pdf"
 
 function PdfPage({
   document,
@@ -144,7 +146,8 @@ function PdfThumbnail({
   )
 }
 
-export default function PdfViewer({ item }: { item: PdfMedia }) {
+/** Shows `item`, or the PDF whose bytes `data` holds in base64. */
+export default function PdfViewer({ item, data }: { item: PdfMedia; data?: string }) {
   const [document, setDocument] = useState<PDFDocumentProxy | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [downloading, setDownloading] = useState(false)
@@ -172,15 +175,15 @@ export default function PdfViewer({ item }: { item: PdfMedia }) {
     setDocument(null)
     setPage(1)
     setError(null)
-    if (!url) {
+    if (!url && !data) {
       setError(sourceError)
       return
     }
     const token = localStorage.getItem(DEVICE_TOKEN)
     const loading = getDocument({
-      url,
-      httpHeaders: token ? { Authorization: `Bearer ${token}` } : {},
-      withCredentials: false,
+      ...(data
+        ? { data: fromBase64(data) }
+        : { url: url!, httpHeaders: token ? { Authorization: `Bearer ${token}` } : {}, withCredentials: false }),
       disableStream: true,
       disableAutoFetch: true,
       rangeChunkSize: 64 * 1024,
@@ -205,7 +208,7 @@ export default function PdfViewer({ item }: { item: PdfMedia }) {
       active = false
       void loading.destroy()
     }
-  }, [url, sourceError])
+  }, [url, data, sourceError])
   useEffect(() => {
     if (!stage.current) return
     const observer = new ResizeObserver(([entry]) =>
@@ -321,15 +324,15 @@ export default function PdfViewer({ item }: { item: PdfMedia }) {
         <button
           className="media-action"
           aria-label="Download PDF"
-          disabled={!url || downloading}
+          disabled={(!url && !data) || downloading}
           onClick={() => {
+            const name = item.title.endsWith(".pdf") ? item.title : `${item.title}.pdf`
+            if (data) return downloadBlob(new Blob([fromBase64(data)], { type: PDF_TYPE }), name)
             if (!url) return
             setDownloading(true)
             void mediaRequest(url)
               .then((response) => response.blob())
-              .then((blob) =>
-                downloadBlob(blob, item.title.endsWith(".pdf") ? item.title : `${item.title}.pdf`)
-              )
+              .then((blob) => downloadBlob(blob, name))
               .catch((error) => setError(mediaError(error)))
               .finally(() => setDownloading(false))
           }}

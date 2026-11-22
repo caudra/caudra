@@ -23,6 +23,21 @@ const EDITOR_PANELS = ".cm-panel"
 
 type Edit = (field: HTMLTextAreaElement) => void
 
+/** Asks whether to drop unsaved edits, Keep editing taking the focus. */
+export function DiscardConfirm({ keep, discard }: { keep: () => void; discard: () => void }) {
+  return (
+    <div role="alert" className="flex flex-wrap items-center gap-2 rounded-md bg-muted px-3 py-2" data-testid="paste-discard">
+      <span className="flex-1">{DISCARD_QUESTION}</span>
+      <Button variant="outline" autoFocus onClick={keep}>
+        {KEEP_EDITING}
+      </Button>
+      <Button variant="destructive" onClick={discard}>
+        {DISCARD}
+      </Button>
+    </div>
+  )
+}
+
 /** Edits `chip`'s text. Every way out closes the dialog first and edits the
  * field after, once the dialog's focus trap lets go of it, so the edit goes
  * through the field's own undo. A chip that leaves its place in the draft
@@ -113,17 +128,7 @@ export default function PasteEditorDialog({ chip, draft, field, live, setDraft, 
           </DialogDescription>
         </DialogHeader>
         <PasteEditorBody value={paste.text} onChange={setText} view={view} />
-        {confirming && (
-          <div role="alert" className="flex flex-wrap items-center gap-2 rounded-md bg-muted px-3 py-2" data-testid="paste-discard">
-            <span className="flex-1">{DISCARD_QUESTION}</span>
-            <Button variant="outline" autoFocus onClick={keepEditing}>
-              {KEEP_EDITING}
-            </Button>
-            <Button variant="destructive" onClick={cancel}>
-              {DISCARD}
-            </Button>
-          </div>
-        )}
+        {confirming && <DiscardConfirm keep={keepEditing} discard={cancel} />}
         <DialogFooter>
           <Button variant="destructive" className="sm:me-auto" onClick={() => finish((input) => editField(input, chip.start, chip.end, ""))}>
             {REMOVE}

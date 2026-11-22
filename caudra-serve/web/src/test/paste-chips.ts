@@ -4,7 +4,8 @@ import { act } from "react"
 import { PASTE_EDITOR_LABEL } from "#web/composer/paste-editor-body"
 
 const SETTLE_TIMEOUT_MS = 5_000
-const EDITOR_BODY = `[aria-label="${PASTE_EDITOR_LABEL}"]`
+const editorBody = (label: string) => `[aria-label="${label}"]`
+const EDITOR_BODY = editorBody(PASTE_EDITOR_LABEL)
 
 /** Pastes `text` into `input` through a clipboard event. */
 export function paste(input: HTMLTextAreaElement, text: string) {
@@ -36,9 +37,9 @@ export async function openChip(input: HTMLTextAreaElement, offset: number) {
   await settled(() => document.querySelector(EDITOR_BODY) !== null)
 }
 
-/** Replaces the open paste editor's text with `text`. */
-export function typeInEditor(text: string) {
-  const view = EditorView.findFromDOM(document.querySelector<HTMLElement>(EDITOR_BODY)!)!
+/** Replaces the text of the open editor that `label` names with `text`. */
+export function typeInEditor(text: string, label = PASTE_EDITOR_LABEL) {
+  const view = EditorView.findFromDOM(document.querySelector<HTMLElement>(editorBody(label))!)!
   act(() => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } }))
 }
 
