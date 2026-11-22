@@ -88,7 +88,7 @@ export function useLeaveSession(): () => void {
 
 export function usePanel() {
   const router = useRouter()
-  const search = useRouterState({ select: (state) => panelSearch(state.location.search) })
+  const search = useRouterState({ select: (state) => panelSearch(state.location.search), structuralSharing: true })
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const sessionId = sessionAt(router, pathname)
   const panel = search.panel ?? readLayout(localStorage, sessionId).panel
