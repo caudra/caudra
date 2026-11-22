@@ -51,7 +51,7 @@ Receiving has a separate policy under `[agent.messaging]`:
 
 | `inbound` | Behavior |
 |---|---|
-| `auto` (default) | Automatic delivery from every agent session linked to your hub, on this machine or another one, whatever its workspace, mode, or permissions. The hub's [commission](/docs/tools/#commission) requests and outcomes arrive the same way. A message from a [script](/docs/messaging/#messages-from-scripts) or a [webhook](/docs/messaging/#webhooks-and-machine-senders) arrives only once [content screening](#screening-received-messages) finds it clean, and otherwise waits for review |
+| `auto` (default) | Automatic delivery from every agent session linked to your hub, on this machine or another one, whatever its workspace, mode, or permissions. The hub's [commission](/docs/messaging/#commissions) requests and outcomes arrive the same way. A message from a [script](/docs/messaging/#messages-from-scripts) or a [webhook](/docs/messaging/#webhooks-and-machine-senders) arrives only once [content screening](#screening-received-messages) finds it clean, and otherwise waits for review |
 | `accept` | Automatic delivery from any session or script, on this machine or another one linked to the same hub, subject to [rate limits](/docs/messaging/#rate-limits-and-cost). Messages can start billable turns |
 | `hold` | Requires local approval before delivery. The outcome of a commission this session requested still arrives on its own |
 | `refuse` | Rejects incoming messages |
