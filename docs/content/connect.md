@@ -137,7 +137,11 @@ A node dials a connect address over QUIC, as a WebSocket over HTTP/3, and over T
 
 A hub tells remote nodes its direct addresses except loopback, its Tailscale addresses, and its connect address while connect is on. It sends the list each time a node links, and again when the list changes, such as when you turn connect on or off. The node keeps the list in `link/hubs.json` and replaces it each time.
 
-To link, a node first dials the address that worked last time. Then it tries the direct and Tailscale addresses, waiting up to 3 seconds for each, and then the connect address. A laptop paired on your LAN therefore reaches the hub through the relay when you take it elsewhere. Since the address that worked comes first, it keeps using the relay until that fails.
+To link, a node first dials the address that worked last time. Then it tries the direct and Tailscale addresses, waiting up to 3 seconds for each, and then the connect address. A laptop paired on your LAN therefore reaches the hub through the relay when you take it elsewhere.
+
+While a node is linked through the relay, it tries the hub's direct and Tailscale addresses again in the background: 5 seconds after the link opens, then after 30 seconds, waiting twice as long after each try that fails, at most 10 minutes. A new list of addresses from the hub starts the waits over. It skips addresses that a proxy would carry. When one address completes the Noise handshake, the node opens a link there, and the hub closes the link through the relay once the new one works. The node's sessions stay online during the move. Sockets that a page opened to the node through the old link close, and the page opens them again over the new one. The address becomes the one that worked last.
+
+The `/link` modal in a TUI shows the network each hub's link crosses: **LAN**, **Direct**, **Tailscale**, **Relay**, or **This machine**, such as `connected over Relay · QUIC`. **Nodes** in the web UI shows the same for each node, as [Nodes](/docs/serve/#linked-processes-experimental) describes.
 
 `url` in `link/hubs.json` records the address that worked last. The node dials it only while `addresses` lists it, so editing `url` by hand no longer moves a node to another address. A node paired before this version has only the address it paired at, until it links once.
 
