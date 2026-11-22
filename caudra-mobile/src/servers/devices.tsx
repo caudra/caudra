@@ -1,20 +1,32 @@
 import { useEffect, useState } from "react"
-import { Pressable, RefreshControl, ScrollView, Text, View } from "react-native"
+import { ActivityIndicator, RefreshControl, ScrollView, Text, View } from "react-native"
 
 import type { Device } from "@/devices/api"
 import { formatTime, lastUsed, NOT_SAVED, pushText, UNSAVED_SIGN_OUTS } from "@/devices/text"
 import { useApp } from "@/store"
+import { BottomSheet, SheetTitle } from "~/asks/controls"
 import { SIGN_OUT } from "~/servers/sign-out"
+import { ActionMenu } from "~/ui/action-menu"
+import { Button } from "~/ui/button"
 import { confirmAction } from "~/ui/confirm-action"
+import { DetailRow } from "~/ui/detail-row"
+import { EmptyState } from "~/ui/empty-state"
+import { icons } from "~/ui/icons"
+import { ListRow } from "~/ui/list-row"
+import { Notice } from "~/ui/notice"
+import { StatusPill } from "~/ui/status-pill"
 
-export const DEVICES_DETAIL = "The devices signed in to this server. Pair a new one from the web page. Sign this phone out under Settings."
+export const DEVICES_DETAIL = "The devices signed in to this server. Pair a new one from the web page."
 export const THIS_DEVICE = "This device"
 export const RETRY = "Retry"
-export const LOADING_DEVICES = "Loading devices…"
+export const NO_DEVICES = "No devices are signed in."
 export const SIGN_OUT_DEVICE_DETAIL = "It needs a new sign-in link to reach this server again."
+const DETAILS = "Details"
+const MORE_FOR = "More for"
 const SIGNED_IN = "Signed in"
 const LAST_USED = "Last used"
 const EXPIRES = "Expires"
+const PUSH = "Push"
 
 export function signOutTitle(label: string): string {
   return `${SIGN_OUT} ${label}?`
@@ -26,41 +38,27 @@ function confirmDeviceSignOut(label: string, signOut: () => void) {
 
 function DeviceRow({ device }: { device: Device }) {
   const signOut = useApp((state) => state.signOutDevice)
+  const [open, setOpen] = useState<"menu" | "details" | null>(null)
+  const used = `${LAST_USED} ${lastUsed(device.last_seen, Date.now())}`
+  const actions = [
+    { testID: `device-details-${device.id}`, icon: icons.notice.info, title: DETAILS, onPress: () => setOpen("details") },
+    ...(device.current || device.unsaved_sign_out ? [] : [{
+      testID: `device-sign-out-${device.id}`, icon: icons.signOut, title: SIGN_OUT, onPress: () => confirmDeviceSignOut(device.label, () => void signOut(device.id)),
+    }]),
+  ]
   return (
-    <View testID={`device-${device.id}`} className="flex-row items-start gap-3 border-b border-border py-3">
-      <View className="min-w-0 flex-1 gap-0.5">
-        <View className="flex-row flex-wrap items-center gap-2">
-          <Text className="text-base font-medium text-foreground">{device.label}</Text>
-          {device.current && <Text testID="this-device" className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">{THIS_DEVICE}</Text>}
-        </View>
-        <Text className="text-xs text-muted-foreground">{SIGNED_IN} {formatTime(device.created_at)}</Text>
-        {device.unsaved_sign_out ? (
-          <Text className="text-xs text-destructive">{NOT_SAVED}</Text>
-        ) : (
-          <>
-            <Text className="text-xs text-muted-foreground">{LAST_USED} {lastUsed(device.last_seen, Date.now())}</Text>
-            <Text className="text-xs text-muted-foreground">{EXPIRES} {formatTime(device.expires_at)}</Text>
-            {device.push && <Text className="text-xs text-muted-foreground">{pushText(device.push)}</Text>}
-          </>
-        )}
-      </View>
-      {device.unsaved_sign_out ? (
-        <Pressable testID={`device-retry-${device.id}`} accessibilityRole="button" onPress={() => void signOut(device.id)} className="min-h-11 justify-center rounded-md border border-border px-3">
-          <Text className="text-sm text-foreground">{RETRY}</Text>
-        </Pressable>
-      ) : (
-        !device.current && (
-          <Pressable
-            testID={`device-sign-out-${device.id}`}
-            accessibilityRole="button"
-            accessibilityLabel={signOutTitle(device.label)}
-            onPress={() => confirmDeviceSignOut(device.label, () => void signOut(device.id))}
-            className="min-h-11 justify-center rounded-md border border-border px-3"
-          >
-            <Text className="text-sm text-destructive">{SIGN_OUT}</Text>
-          </Pressable>
-        )
-      )}
+    <View testID={`device-${device.id}`} className="border-b border-border py-1">
+      <ListRow icon={icons.devices} title={device.label} meta={device.unsaved_sign_out ? NOT_SAVED : used}
+        pills={device.current && <StatusPill testID="this-device" label={THIS_DEVICE} tone="ok" />}
+        aside={device.unsaved_sign_out && <Button testID={`device-retry-${device.id}`} icon={icons.retry} label={RETRY} onPress={() => void signOut(device.id)} />}
+        menu={{ testID: `device-more-${device.id}`, label: `${MORE_FOR} ${device.label}`, onPress: () => setOpen("menu") }} />
+      {open === "menu" && <ActionMenu title={device.label} visible testID={`device-menu-${device.id}`} actions={actions} onClose={() => setOpen(null)} />}
+      {open === "details" && <BottomSheet testID={`device-details-sheet-${device.id}`} visible onClose={() => setOpen(null)} header={<SheetTitle>{device.label}</SheetTitle>}>
+        <DetailRow label={SIGNED_IN} value={formatTime(device.created_at)} />
+        <DetailRow label={LAST_USED} value={lastUsed(device.last_seen, Date.now())} />
+        <DetailRow label={EXPIRES} value={formatTime(device.expires_at)} />
+        {device.push && <DetailRow label={PUSH} value={pushText(device.push)} />}
+      </BottomSheet>}
     </View>
   )
 }
@@ -89,9 +87,10 @@ export function Devices() {
   return (
     <ScrollView className="flex-1 bg-background" contentContainerClassName="gap-3 p-4 pb-12" refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void pull()} />}>
       <Text className="text-sm text-muted-foreground">{DEVICES_DETAIL}</Text>
-      {notSaved && <Text accessibilityRole="alert" className="text-sm text-destructive">{UNSAVED_SIGN_OUTS[notSaved]}</Text>}
-      {error && <Text accessibilityRole="alert" className="text-sm text-destructive">{error}</Text>}
-      {devices === null && error === null && <Text className="text-muted-foreground">{LOADING_DEVICES}</Text>}
+      {notSaved && <Notice tone="danger" text={UNSAVED_SIGN_OUTS[notSaved]} />}
+      {error && <Notice tone="danger" text={error} />}
+      {devices === null && error === null && <ActivityIndicator testID="devices-loading" />}
+      {devices?.length === 0 && <EmptyState testID="devices-none" icon={icons.devices} text={NO_DEVICES} />}
       <View>
         {devices?.map((device) => <DeviceRow key={device.id} device={device} />)}
       </View>

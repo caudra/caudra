@@ -13,14 +13,20 @@ import { useCurrentCheck } from "~/navigation/use-current-check"
 import { ServerScreen } from "~/servers/server-screen"
 import { THIS_MACHINE } from "~/sessions/new-session"
 import { shellDirectories } from "~/terminal/pick"
+import { ActionMenu } from "~/ui/action-menu"
 import { confirmAction } from "~/ui/confirm-action"
+import { EmptyState } from "~/ui/empty-state"
+import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
+import { ListRow } from "~/ui/list-row"
+import { Notice } from "~/ui/notice"
+import { StatusPill } from "~/ui/status-pill"
 
 const TITLE = "Terminals"
 const NEW = "New shell"
 const END = "End"
-const OPEN = "Open"
+const MORE_FOR = "More for"
 const MACHINE = "Machine"
 const CHOOSE_DIRECTORY = "Choose a directory"
 const LOADING_DIRECTORIES = "Loading directories…"
@@ -33,31 +39,21 @@ const RUNNING = "Running"
 
 function TerminalRow({ terminal, disabled, end }: { terminal: TerminalInfo; disabled: boolean; end: () => void }) {
   const label = terminalLabel(terminal)
+  const [menu, setMenu] = useState(false)
   function askEnd() {
     if (terminal.exited) end()
     else
       confirmAction(`End ${label}?`, `This stops the running terminal in ${terminal.cwd}.`, END, end)
   }
   return (
-    <View className="gap-1 rounded-lg border border-border p-3">
-      <Text className="font-semibold text-foreground">{label}</Text>
-      <Text selectable className="text-sm text-muted-foreground">
-        {terminal.cwd}
-      </Text>
-      <Text className="text-sm text-muted-foreground">
-        {terminal.command === null ? LOGIN_SHELL : ""}
-        {terminal.exited ? EXITED : RUNNING}
-      </Text>
-      <View className="mt-1 flex-row gap-2">
-        <IconButton
-          icon={icons.terminal}
-          chipLabel={OPEN}
-          label={`${OPEN} ${label}`}
-          disabled={disabled}
-          onPress={() => router.push(terminalHref(nodeOf(terminal), terminal.id))}
-        />
-        <IconButton icon={icons.stop} chipLabel={END} label={`${END} ${label}`} disabled={disabled} onPress={askEnd} />
-      </View>
+    <View testID={`terminal-row-${terminal.id}`} className="border-b border-border py-1">
+      <ListRow testID={`terminal-${terminal.id}`} icon={icons.terminal} title={label} disabled={disabled}
+        pills={<StatusPill label={terminal.exited ? EXITED : RUNNING} tone={terminal.exited ? "muted" : "ok"} />}
+        meta={terminal.command === null ? `${LOGIN_SHELL}${terminal.cwd}` : terminal.cwd}
+        onPress={() => router.push(terminalHref(nodeOf(terminal), terminal.id))}
+        menu={{ testID: `terminal-more-${terminal.id}`, label: `${MORE_FOR} ${label}`, onPress: () => setMenu(true) }} />
+      {menu && <ActionMenu title={label} visible testID={`terminal-menu-${terminal.id}`} onClose={() => setMenu(false)}
+        actions={[{ testID: `terminal-end-${terminal.id}`, icon: icons.stop, title: `${END} ${label}`, disabled, onPress: askEnd }]} />}
     </View>
   )
 }
@@ -151,31 +147,21 @@ function MachineTerminals({ machine, children }: { machine?: LinkedNode; childre
             {CHOOSE_DIRECTORY}
           </Text>
           {directories.map((cwd) => (
-            <Pressable
-              key={cwd}
-              accessibilityRole="button"
-              disabled={starting || refreshing}
-              onPress={() => void start(cwd)}
-              className="min-h-11 justify-center rounded-md border border-border px-3 disabled:opacity-50"
-            >
-              <Text className="text-foreground">{cwd}</Text>
-            </Pressable>
+            <ListRow key={cwd} icon={icons.folder} title={cwd} disabled={starting || refreshing} onPress={() => void start(cwd)} />
           ))}
           {directories.length === 0 && (
             <Text className="text-muted-foreground">{projectsError ?? (projects === null ? LOADING_DIRECTORIES : NO_DIRECTORIES)}</Text>
           )}
         </View>
       )}
-      {!allowed && <Text className="text-muted-foreground">{refusal ?? OFFLINE}</Text>}
-      {error && (
-        <Text accessibilityRole="alert" className="text-destructive">
-          {error}
-        </Text>
-      )}
-      {allowed && !error && !refreshing && terminals.length === 0 && <Text className="text-muted-foreground">{NO_TERMINALS}</Text>}
-      {terminals.map((terminal) => (
-        <TerminalRow key={terminal.id} terminal={terminal} disabled={!allowed} end={() => void end(terminal.id)} />
-      ))}
+      {!allowed && <Notice tone="warning" text={refusal ?? OFFLINE} />}
+      {error && <Notice testID="terminals-error" tone="danger" text={error} />}
+      {allowed && !error && !refreshing && terminals.length === 0 && <EmptyState testID="terminals-none" icon={icons.terminal} text={NO_TERMINALS} />}
+      <View>
+        {terminals.map((terminal) => (
+          <TerminalRow key={terminal.id} terminal={terminal} disabled={!allowed} end={() => void end(terminal.id)} />
+        ))}
+      </View>
     </ScrollView>
   )
 }
@@ -192,17 +178,20 @@ function Terminals() {
           <Text accessibilityRole="header" className="text-sm font-medium text-muted-foreground">
             {MACHINE}
           </Text>
-          {[{ id: SELF_NODE, label: THIS_MACHINE }, ...remotes].map((option) => (
-            <Pressable
-              key={option.id}
-              accessibilityRole="radio"
-              accessibilityState={{ selected: node === option.id }}
-              onPress={() => setNode(option.id)}
-              className={`min-h-11 justify-center rounded-md border px-3 ${node === option.id ? "border-primary bg-accent" : "border-border"}`}
-            >
-              <Text className="text-foreground">{option.label}</Text>
-            </Pressable>
-          ))}
+          <View accessibilityRole="radiogroup" accessibilityLabel={MACHINE} className="flex-row flex-wrap gap-2">
+            {[{ id: SELF_NODE, label: THIS_MACHINE }, ...remotes].map((option) => (
+              <Pressable
+                key={option.id}
+                accessibilityRole="radio"
+                accessibilityState={{ checked: node === option.id }}
+                onPress={() => setNode(option.id)}
+                className={`min-h-11 flex-row items-center gap-1.5 rounded-full border px-3 ${node === option.id ? "border-primary bg-accent" : "border-border"}`}
+              >
+                {node === option.id && <Icon icon={icons.check} size="sm" className="text-primary" />}
+                <Text className="text-sm text-foreground">{option.label}</Text>
+              </Pressable>
+            ))}
+          </View>
         </View>
       )}
     </MachineTerminals>

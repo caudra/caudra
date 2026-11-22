@@ -49,6 +49,12 @@ appId: ${APP_ID}
 - tapOn:
     id: settings
 - tapOn: "Terminals"
+- tapOn:
+    id: terminal-more-.*
+- extendedWaitUntil:
+    visible: "End project"
+    timeout: 10000
+- waitForAnimationToEnd
 - tapOn: "End project"
 - tapOn:
     id: android:id/button1

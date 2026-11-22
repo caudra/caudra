@@ -1,5 +1,5 @@
-import { useContext, useEffect, useMemo } from "react"
-import { Text, View } from "react-native"
+import { useCallback, useContext, useEffect, useMemo, useState } from "react"
+import { View } from "react-native"
 import { Stack, useLocalSearchParams } from "expo-router"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 
@@ -11,10 +11,15 @@ import { chatOpenFor, sessionFeatures, StoreContext, useApp } from "@/store"
 import ChangesDom from "~/dom/changes"
 import { useDark } from "~/dom/use-dark"
 import { ServerScreen } from "~/servers/server-screen"
+import { Button } from "~/ui/button"
+import { icons } from "~/ui/icons"
+import { Notice, SCREEN_NOTICE } from "~/ui/notice"
 import { changeSections } from "~/workbench/changes"
 import { openSessionFile } from "~/workbench/open-file"
 
 const TITLE = "Changes"
+const WAITING = "Waiting for the session to connect."
+const RETRY = "Retry"
 const EMPTY_TRANSCRIPT = { entities: {}, turns: NO_TURNS }
 const DOM_STYLE = { style: { flex: 1 } }
 
@@ -29,14 +34,17 @@ function SessionChanges({ sessionId }: { sessionId: string }) {
   const dark = useDark()
   const insets = useSafeAreaInsets()
   const sections = useMemo(() => changeSections(Object.values(changes?.turns ?? {}), transcript), [changes, transcript])
+  const [failure, setFailure] = useState<string | null>(null)
+  const load = useCallback(() => void loadChanges(sessionId).then(setFailure), [loadChanges, sessionId])
 
   useEffect(() => {
-    if (!missing) void loadChanges(sessionId)
-  }, [missing, loadChanges, sessionId])
+    if (!missing) load()
+  }, [missing, load])
 
-  if (missing) return <Text className="p-4 text-sm text-muted-foreground">{connected ? missing : "Waiting for the session to connect."}</Text>
+  if (missing) return <Notice className={SCREEN_NOTICE} tone={connected ? "warning" : "info"} text={connected ? missing : WAITING} />
   return (
     <View testID="changes-screen" className="flex-1 bg-background" style={{ paddingBottom: insets.bottom }}>
+      {failure && <Notice testID="changes-failed" className={SCREEN_NOTICE} tone="danger" text={failure} action={<Button label={RETRY} icon={icons.retry} tone="ghost" onPress={load} />} />}
       <ChangesDom
         sections={sections}
         complete={changes?.complete ?? false}

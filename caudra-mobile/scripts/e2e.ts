@@ -540,7 +540,7 @@ try {
   }
   const values = {
     APP_ID: APP, PAIRING_LINK: await pairingLink(), SESSION_ID: session,
-    RECEIPT_CHECKS: `${NOTES.checks}: ${NOTES.stale} · ${NOTES.edits}`, RECEIPT_HEAD: `PR head: ${receiptHead}`,
+    RECEIPT_CHECKS: `${NOTES.checks}: ${NOTES.stale} · ${NOTES.edits}`, RECEIPT_HEAD: receiptHead,
     RECEIPT_FILE_LABEL: `${RECEIPT_FILE} · unstaged`, HUNK_LABEL: `${NOTES.fix} for ${RECEIPT_FILE} at line 1`,
     CHAT_PROMPT: IMAGE_PROMPT, CHAT_REPLY: IMAGE_REPLY,
     BTW_QUESTION, BTW_ANSWER,

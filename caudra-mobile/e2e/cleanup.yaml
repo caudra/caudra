@@ -8,7 +8,14 @@ appId: ${APP_ID}
     id: settings
 - scrollUntilVisible:
     element:
+      id: settings-server-more-.*
+- tapOn:
+    id: settings-server-more-.*
+- extendedWaitUntil:
+    visible:
       id: settings-sign-out-.*
+    timeout: 10000
+- waitForAnimationToEnd
 - tapOn:
     id: settings-sign-out-.*
 - tapOn:

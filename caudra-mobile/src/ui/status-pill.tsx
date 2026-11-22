@@ -10,8 +10,8 @@ const TONES: Record<PillTone, string> = {
   error: "text-destructive",
 }
 
-export function StatusPill({ label, tone = stateTone(label), live }: { label: string; tone?: PillTone; live?: boolean }) {
-  return <View className="max-w-full flex-row items-center gap-1.5 self-start rounded-full bg-muted px-2 py-0.5">
+export function StatusPill({ label, tone = stateTone(label), live, testID }: { label: string; tone?: PillTone; live?: boolean; testID?: string }) {
+  return <View testID={testID} className="max-w-full flex-row items-center gap-1.5 self-start rounded-full bg-muted px-2 py-0.5">
     {live && <View className="size-2 rounded-full bg-emerald-500" />}
     <Text className={`shrink text-xs font-medium ${TONES[tone]}`}>{label}</Text>
   </View>

@@ -31,6 +31,7 @@ jest.mock("expo-router", () => ({ Stack: { Screen: () => null }, router: { push:
   useFocusEffect: (effect: () => void) => require("react").useEffect(effect, [effect]),
 }))
 jest.mock("~/servers/provider", () => ({ useServers: () => ({ active: mockActive }) }))
+jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 afterEach(() => { jest.restoreAllMocks(); jest.clearAllMocks() })
 
 async function setup(state: Partial<AppState> = {}) {
@@ -52,10 +53,10 @@ async function setup(state: Partial<AppState> = {}) {
 
 test("shows status and command on the selected machine and opens an existing terminal without starting one", async () => {
   const { open } = await setup({ terminals: [RUNNING, EXITED, { ...RUNNING, node: NODE, cwd: ROOT }] })
-  for (const text of ["app", RUNNING.cwd, "Login shell · Running", "build", EXITED.cwd, "Exited"]) expect(screen.getByText(text)).toBeTruthy()
+  for (const text of ["app", `Login shell · ${RUNNING.cwd}`, "Running", "build", EXITED.cwd, "Exited"]) expect(screen.getByText(text)).toBeTruthy()
   await fireEvent.press(screen.getByRole("radio", { name: REMOTE.label }))
   expect(screen.queryByText(EXITED.cwd)).toBeNull()
-  await fireEvent.press(screen.getByRole("button", { name: "Open work" }))
+  await fireEvent.press(screen.getByTestId(`terminal-${RUNNING.id}`))
   expect(router.push).toHaveBeenCalledWith(terminalHref(NODE, RUNNING.id))
   expect(open).not.toHaveBeenCalled()
 })
@@ -63,12 +64,14 @@ test("shows status and command on the selected machine and opens an existing ter
 test("End asks before closing a running terminal but closes an exited one directly", async () => {
   const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {})
   const { close } = await setup({ terminals: [RUNNING, EXITED] })
+  await fireEvent.press(screen.getByTestId(`terminal-more-${RUNNING.id}`))
   await fireEvent.press(screen.getByRole("button", { name: "End app" }))
   expect(close).not.toHaveBeenCalled()
   const buttons = alert.mock.calls[0]![2]!
   expect(buttons).toContainEqual({ text: "Cancel", style: "cancel" })
   await act(() => buttons.find(button => button.style === "destructive")!.onPress!())
   expect(close).toHaveBeenCalledWith(RUNNING.id, SELF_NODE)
+  await fireEvent.press(screen.getByTestId(`terminal-more-${EXITED.id}`))
   await fireEvent.press(screen.getByRole("button", { name: "End build" }))
   expect(close).toHaveBeenCalledWith(EXITED.id, SELF_NODE)
   expect(alert).toHaveBeenCalledTimes(1)
@@ -91,7 +94,7 @@ test("a shell the server refused says why and opens nothing", async () => {
     openTerminal: async () => REFUSAL })
   await fireEvent.press(screen.getByRole("button", { name: "New shell" }))
   await fireEvent.press(screen.getByRole("button", { name: ROOT }))
-  expect(screen.getByRole("alert")).toHaveTextContent(REFUSAL)
+  expect(screen.getByTestId("terminals-error")).toHaveTextContent(REFUSAL)
   expect(router.push).not.toHaveBeenCalled()
 })
 
