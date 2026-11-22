@@ -2,7 +2,7 @@ import type { SubagentReport, SubagentState } from "@/acp/meta"
 import { defined } from "@/chat/draft"
 import { NO_PREFILL, prefillAfter, stopped, type Prefill } from "@/chat/prefill"
 import type { Ask, ChatEvent, ChatSession, ChildBackground, ChildTier, Subagent } from "@/chat/types"
-import { parentInvocation, type Task, type TranscriptPage } from "@/orchestration/model"
+import { parentInvocation, type Task, type TaskRun, type TranscriptPage } from "@/orchestration/model"
 
 import {
   applyEarlier,
@@ -110,8 +110,9 @@ function childEvent(event: ChatEvent): boolean {
   }
 }
 
-/** A child the page holds no frames of, read from its saved pages alone. */
-function pagedConversation(session: ChatSession, subagentId: string): ChildConversation {
+/** A child the page holds no frames of, or a past run of one, read from its saved pages alone. */
+function pagedConversation(session: ChatSession, subagentId: string, run: TaskRun | undefined): ChildConversation {
+  if (run !== undefined) return newConversation(subagentId, null, null, true, run)
   const childSessionId = session.subagents.find((row) => row.id === subagentId)?.childSessionId ?? null
   return newConversation(subagentId, childSessionId, null, true)
 }
@@ -334,7 +335,7 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
         change(event.subagentId, applyEarlier)
         break
       case "child-opened":
-        change(event.subagentId, kept, () => pagedConversation({ ...session, subagents }, event.subagentId))
+        change(event.subagentId, kept, () => pagedConversation({ ...session, subagents }, event.subagentId, event.run))
         break
       case "tasks":
         for (const task of event.tasks) {

@@ -473,10 +473,10 @@ export function createChatRuntime(
         return
       case "ReadChildPage": {
         const { key, channel, sessionId, subagentId, read } = effect
-        const held = { ...(read.snapshotId === undefined ? {} : { snapshotId: read.snapshotId }), have: read.have }
+        const held = { ...(read.snapshotId === undefined ? {} : { snapshotId: read.snapshotId }), have: read.have, ...(read.run && { invocationId: read.run.invocationId }) }
         over(
           channel,
-          (through) => through.taskTranscript(sessionId, subagentId, read.position, held),
+          (through) => through.taskTranscript(sessionId, read.run?.taskId ?? subagentId, read.position, held),
           (page) => ({ type: "ChildPageRead", key, channel, sessionId, subagentId, read, page }),
           (error) => ({ type: "ChildPageFailed", key, channel, sessionId, subagentId, error })
         )

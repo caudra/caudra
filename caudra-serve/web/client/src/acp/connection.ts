@@ -168,8 +168,9 @@ export interface AcpChannel {
   listTasks: (sessionId: string) => Promise<TaskList>
   guideTask: (sessionId: string, taskId: string, message: string, interrupt: boolean) => Promise<Guidance>
   backgroundTask: (sessionId: string, taskId: string) => Promise<BackgroundAnswer>
-  /** A page of a task's saved transcript; a child session's read names the snapshot it holds and the live ids no page showed. */
-  taskTranscript: (sessionId: string, taskId: string, cursor: TranscriptPosition, held?: { snapshotId?: string; have?: readonly string[] }) => Promise<TranscriptPage>
+  /** A page of a task's saved transcript, of the run `invocationId` names or else its newest; a child
+   * session's read names the snapshot it holds and the live ids no page showed. */
+  taskTranscript: (sessionId: string, taskId: string, cursor: TranscriptPosition, held?: { invocationId?: string; snapshotId?: string; have?: readonly string[] }) => Promise<TranscriptPage>
   /** The session's queue. */
   ownerQueue: (sessionId: string) => Promise<OwnerQueue>
   /** Changes the owner's queue as listed at `revision`. */
@@ -422,7 +423,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     taskTranscript: async (sessionId, taskId, cursor, held = {}) =>
       taskTranscriptResultSchema.parse(
         await agent.request("_caudra/task/transcript", {
-          sessionId, taskId, ...(cursor === "end" ? { from: "end" } : { cursor }),
+          sessionId, taskId, ...(held.invocationId === undefined ? {} : { invocationId: held.invocationId }), ...(cursor === "end" ? { from: "end" } : { cursor }),
           ...(held.snapshotId === undefined ? {} : { snapshotId: held.snapshotId }), ...(held.have?.length ? { have: held.have } : {}),
         })
       ),

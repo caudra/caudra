@@ -23,7 +23,7 @@ import type { Prefill, PrefillProgress } from "@/chat/prefill"
 import type { Turns, UsageTotals } from "@/chat/turns"
 import type { NodeId } from "@/lib/node"
 import type { MediaItem } from "@/media/model"
-import type { Task, TranscriptPage } from "@/orchestration/model"
+import type { Task, TaskRun, TranscriptPage } from "@/orchestration/model"
 import type { ProcessKind } from "@/events/stream"
 
 export type RequestId = string | number | null
@@ -388,8 +388,8 @@ export type ChatEvent =
   | { type: "child-page-failed"; subagentId: string }
   /** The reader asked for the child's messages before the ones held. */
   | { type: "child-earlier"; subagentId: string }
-  /** The reader opened the child's conversation. */
-  | { type: "child-opened"; subagentId: string }
+  /** The reader opened the child's conversation, or the past `run` kept under `subagentId`. */
+  | { type: "child-opened"; subagentId: string; run?: TaskRun }
   /** The reader asked the child to stop, or the server refused it. */
   | { type: "child-stopping"; subagentId: string; stopping: boolean }
   /** The reader asked to move the child to the background, or the server answered. */

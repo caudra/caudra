@@ -47,10 +47,22 @@ export const ACTIVE_STATES = new Set(["queued", "running"])
 const WORKFLOW_SELECTION = "workflow:"
 const INVOCATION_PREFIX = "inv"
 const RUN_PREFIX = "run"
+const RUN_SEPARATOR = "@"
 const SETTLED_STATES: Partial<Record<Subagent["state"], string>> = {
   completed: "completed",
   failed: "failed",
   stopped: "cancelled"
+}
+
+/** One run of a task, which a read names to show that run however many followed it. */
+export interface TaskRun {
+  taskId: string
+  invocationId: string
+}
+
+/** The key a past run's conversation is kept under, apart from the live child's. */
+export function runKey(run: TaskRun): string {
+  return `${run.taskId}${RUN_SEPARATOR}${run.invocationId}`
 }
 
 export interface TaskNode {

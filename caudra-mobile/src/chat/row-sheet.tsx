@@ -1,5 +1,6 @@
 import { useContext, useMemo, useState, type ReactNode } from "react"
 import { Text, View } from "react-native"
+import { useShallow } from "zustand/react/shallow"
 
 import { restoreText, UNREVERT_FEATURE } from "@/acp/controls"
 import { delegationKey } from "@/chat/children/session"
@@ -38,14 +39,14 @@ import { callFile, copyValue, shownCommand, toolDetails, toolOutputText } from "
 import type { NestedCall } from "@/chat/tools/nested"
 import { ServicesContext, TranscriptContext, useItem } from "@/chat/transcript"
 import { lastPrompt, PROMPT_KEY } from "@/chat/turns"
-import type { Subagent, ToolItem } from "@/chat/types"
+import type { ToolItem } from "@/chat/types"
 import { CANCEL_LABEL, RESTORE_MODES } from "@/controls/model"
 import { useControl } from "@/headless/use-control"
-import { TRANSCRIPT_FEATURE } from "@/orchestration/model"
+import { TRANSCRIPT_FEATURE, type Task } from "@/orchestration/model"
+import { conversationOf } from "@/orchestration/target"
 import { controlsOf, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { RestoreMode } from "@/store/controls"
 import { BottomSheet, Buttons, OptionRow, SaidLine, SheetButton, SheetTitle } from "~/asks/controls"
-import { conversationOf } from "~/chat/background-sheet"
 import { MediaScopeContext } from "~/chat/media"
 import { RevealRow } from "~/chat/reveal-row"
 import { OpenSheet, RowScopeContext } from "~/chat/sheets"
@@ -60,7 +61,6 @@ export const COPY_MARKDOWN = "Copy as Markdown"
 const SESSION_ACTIONS = ["edit", "retry", "forkBefore", "fork", "revert", "undo"] as const satisfies readonly RowAction[]
 const ACTION_ICONS = { edit: icons.edit, retry: icons.retry, forkBefore: icons.fork, fork: icons.fork, revert: icons.revert, undo: icons.retry }
 const SHEET_IDS = { user: "prompt-sheet", agent: "reply-sheet", thought: "thought-sheet", tool: "tool-sheet" } as const
-const NO_SUBAGENTS: readonly Subagent[] = []
 
 /** The row a sheet acts on: an item of the transcript around it, or a call made inside another. */
 export type RowTarget = { kind: "item"; key: string } | { kind: "nested"; call: NestedCall }
@@ -140,20 +140,20 @@ function ToolLinks({ item, close }: { item: ToolItem; close: () => void }) {
     const session = scope && state.sessions[scope.sessionId]
     return session && item.call.toolName === DELEGATING_TOOL ? session.delegations[delegationKey(session.id, scope.callSessionId, item.id)] : undefined
   })
-  const subagents = useApp((state) => (scope && state.sessions[scope.sessionId]?.subagents) || NO_SUBAGENTS)
   const transcripts = useApp((state) => scope !== null && sessionFeatures(state, scope.sessionId).includes(TRANSCRIPT_FEATURE))
   const output = item.call.structured?.output
   const settled = output && !("deferred" in output) ? output : null
   const file = callFile(item.call)
   const shown = file === null && settled ? outputFile(settled) : null
   const listed = scope === null || delegated !== undefined || !settled || !("Tasks" in settled) ? [] : settled.Tasks
-  const tasks = listed.flatMap((entry) => {
-    const conversation = conversationOf(entry, subagents, transcripts)
-    return conversation === null ? [] : [{ conversation, label: entry.label }]
+  const conversations = useApp(useShallow((state) => listed.map((entry) => conversationOf(entry, scope ? state.sessions[scope.sessionId] : undefined, transcripts))))
+  const tasks = listed.flatMap((task, index) => {
+    const conversation = conversations[index]
+    return conversation === null ? [] : [{ conversation, task }]
   })
-  const child = (subagentId: string) => () => {
+  const child = (subagentId: string, task?: Task) => () => {
     close()
-    openSheet({ kind: "child", subagentId })
+    openSheet({ kind: "child", subagentId, task })
   }
   const openFile = (path: string, line?: number) => () => {
     close()
@@ -164,7 +164,7 @@ function ToolLinks({ item, close }: { item: ToolItem; close: () => void }) {
     {delegated !== undefined && <SheetButton icon={icons.subagent} label={OPEN_SUBAGENT} onPress={child(delegated)} />}
     {files && file !== null && <SheetButton icon={icons.external} label={OPEN_FILE} onPress={openFile(file)} />}
     {files && shown !== null && <SheetButton icon={icons.external} label={OPEN_FULL_OUTPUT} onPress={openFile(shown.path, shown.line)} />}
-    {tasks.map((task) => <SheetButton key={task.conversation} icon={icons.subagent} label={tasks.length > 1 ? `${OPEN_SUBAGENT} · ${task.label}` : OPEN_SUBAGENT} onPress={child(task.conversation)} />)}
+    {tasks.map(({ conversation, task }) => <SheetButton key={conversation} icon={icons.subagent} label={tasks.length > 1 ? `${OPEN_SUBAGENT} · ${task.label}` : OPEN_SUBAGENT} onPress={child(conversation, task)} />)}
   </>
 }
 

@@ -11,7 +11,7 @@ import { panelTitle, TODO_TOOL } from "@/chat/todos/model"
 import { formatCost } from "@/chat/turn/facts"
 import type { QueuedGuidance, Subagent } from "@/chat/types"
 import { GUIDANCE_RETURNED_TEXT } from "@/composer/task-lanes"
-import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDANCE_TAKEN, GUIDE_FEATURE, GUIDE_FIELD, REPLACE, REPLACE_CURRENT, REPLACEMENT_ACCEPTED, SEND_GUIDANCE } from "@/orchestration/model"
+import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDANCE_TAKEN, GUIDE_FEATURE, GUIDE_FIELD, REPLACE, REPLACE_CURRENT, REPLACEMENT_ACCEPTED, runKey, SEND_GUIDANCE, type Task } from "@/orchestration/model"
 import { prefillText, PROCESSING_PROMPT } from "@/status/prefill-words"
 import { StoreContext, type AppState, type AppStore } from "@/store"
 import { ChildSheet, GUIDE_UNSUPPORTED } from "~/chat/child-sheet"
@@ -70,11 +70,27 @@ test("the sheet shows the child, follows its conversation while open, and Back c
   const { view, onClose } = await renderSheet(store)
   expect(screen.getByRole("header")).toHaveTextContent(CHILD.label)
   expect(screen.getByTestId("child-state")).toHaveTextContent(childStanding(CHILD, false, null).word)
-  expect(store.getState().openChild).toHaveBeenLastCalledWith(SESSION, CHILD.id)
+  expect(store.getState().openChild).toHaveBeenLastCalledWith(SESSION, CHILD.id, undefined)
   await fireEvent.press(screen.getByRole("button", { name: BACK_TO_MAIN }))
   expect(onClose).toHaveBeenCalled()
   await view.unmount()
   expect(store.getState().openChild).toHaveBeenLastCalledWith(SESSION, null)
+})
+
+test("a past run of a task follows its own invocation, not the task's newest", async () => {
+  const task: Task = {
+    kind: "agent", owner: null, task_id: "task-old", invocation_id: "inv-old", call_id: "call-old", root_call_id: "call-old", label: "Fix the parser before", state: "completed",
+    background: true, mode: "build", generation: 1, created_at: 1, updated_at: 2, result_truncated: false, reports_truncated: false,
+  }
+  const run = { taskId: task.task_id, invocationId: task.invocation_id }
+  const store = storeWith()
+  await render(
+    <StoreContext value={store}>
+      <ChildSheet sessionId={SESSION} subagentId={runKey(run)} task={task} ready onClose={jest.fn()} />
+    </StoreContext>
+  )
+  expect(screen.getByRole("header")).toHaveTextContent(task.label)
+  expect(store.getState().openChild).toHaveBeenLastCalledWith(SESSION, runKey(run), run)
 })
 
 test("guidance goes to this child alone, waits while queued, and says when the child took it", async () => {

@@ -589,7 +589,7 @@ test("a task a tool listed opens in Tasks and in its conversation, and stops thr
   await fireEvent.press(within(card).getByRole("button", { name: OPEN_IN_TASKS }))
   expect(open).toHaveBeenCalledWith({ kind: "background" })
   await fireEvent.press(within(card).getByRole("button", { name: OPEN_CONVERSATION }))
-  expect(open).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD.id })
+  expect(open).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD.id, task: TASK })
   await fireEvent.press(within(card).getByRole("button", { name: stopTaskText(TASK, false) }))
   expect(stopChild).toHaveBeenCalledWith(SESSION, CHILD.id, "subagent")
 })

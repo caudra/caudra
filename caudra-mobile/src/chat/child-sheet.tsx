@@ -48,6 +48,7 @@ import {
   type GuideTarget,
   type Task,
 } from "@/orchestration/model"
+import { pastRunOf } from "@/orchestration/target"
 import { controlsOf, returnedOf, sessionFeatures, shownTaskQueue, StoreContext, taskWaiting, useApp, type AppState } from "@/store"
 import { Buttons, ErrorText, SheetButton } from "~/asks/controls"
 import { ChildFacts, ChildStrip } from "~/chat/child-details"
@@ -220,8 +221,9 @@ function ChildGuide({ sessionId, subagent, ready, waiting }: { sessionId: string
   )
 }
 
-/** `initial` as the session's task list names it now, read again each time the session's tasks change. */
-function useListedTask(sessionId: string, initial: Task | undefined): Task | undefined {
+/** `initial` as the session's task list names it now, read again each time
+ * the session's tasks change: its newest run, or the same run where it is a past one. */
+function useListedTask(sessionId: string, initial: Task | undefined, past: boolean): Task | undefined {
   const listTasks = useApp((state) => state.listTasks)
   const revision = useApp((state) => state.orchestrationRevision[sessionId] ?? 0)
   const [task, setTask] = useState(initial)
@@ -230,12 +232,12 @@ function useListedTask(sessionId: string, initial: Task | undefined): Task | und
     if (taskId === undefined || revision === 0) return
     let current = true
     listTasks(sessionId)
-      .then((list) => current && setTask((was) => list.tasks.find((listed) => listed.task_id === taskId) ?? was))
+      .then((list) => current && setTask((was) => list.tasks.find((listed) => listed.task_id === taskId && (!past || listed.invocation_id === was?.invocation_id)) ?? was))
       .catch(() => undefined)
     return () => {
       current = false
     }
-  }, [listTasks, sessionId, taskId, revision])
+  }, [listTasks, sessionId, taskId, revision, past])
   return initial && task
 }
 
@@ -249,7 +251,8 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
   const insets = useSafeAreaInsets()
   const openSheet = useContext(OpenSheet)
   const row = useApp((state) => state.sessions[sessionId]?.subagents.find((child) => child.id === subagentId))
-  const listedTask = useListedTask(sessionId, row === undefined ? task : undefined)
+  const run = useMemo(() => task && pastRunOf(task, subagentId), [task, subagentId])
+  const listedTask = useListedTask(sessionId, row === undefined ? task : undefined, run !== undefined)
   const subagent = useMemo(() => row ?? (listedTask && listedChild(listedTask)), [row, listedTask])
   const ancestors = useApp(useShallow((state) => {
     const session = state.sessions[sessionId]
@@ -274,9 +277,9 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
   const callSessionId = projectedOnly ? sessionId : childSessionId
   const scope = useMemo<RowScope>(() => ({ sessionId, callSessionId, nested: true }), [sessionId, callSessionId])
   useEffect(() => {
-    store.getState().openChild(sessionId, subagentId)
+    store.getState().openChild(sessionId, subagentId, run)
     return () => store.getState().openChild(sessionId, null)
-  }, [store, sessionId, subagentId])
+  }, [store, sessionId, subagentId, run])
   const standing = childStanding(subagent, asking, listed)
   const ending = subagent && childEnding(subagent)
   const working = subagent?.state === "working"

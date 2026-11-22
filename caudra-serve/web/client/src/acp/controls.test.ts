@@ -1,10 +1,13 @@
 import { expect, test } from "bun:test"
 
 import {
+  AUTOMATION_FIRED,
   CANCEL_IDLE_TEXT,
   CANCEL_NOT_ISSUED_TEXT,
   CANCEL_STALE_TEXT,
   DEFERRED_ANSWER,
+  MAX_FAILED_FIRINGS,
+  NO_AUTOMATION_WATCH,
   NO_RUNTIME,
   QUESTION_DECLINED_REPLY,
   QUESTION_DEFERRED_REPLY,
@@ -25,18 +28,22 @@ import {
   controllerOf,
   forkOffer,
   goalText,
+  heardFiring,
+  listedAutomations,
   nativeQuestionSchema,
   ownerQueueChangedSchema,
   queueMutationSchema,
   queueOutcomeText,
   questionReply,
   restoreText,
+  sawFailures,
   runIdOf,
   secretReply,
   sessionFeatureList,
   taskQueueChangedSchema,
   taskQueueMutationSchema,
   taskQueueOutcomeText,
+  unseenFailures,
   workflowCatalog,
   workflowRuns,
   type QueueOutcome,
@@ -321,4 +328,36 @@ test("an automation answer lists one or many", () => {
   expect(automationList({ kind: "automations", detail: [automation] })).toHaveLength(1)
   expect(automationList({ kind: "automation", detail: automation })).toHaveLength(1)
   expect(automationList({ kind: "history", detail: [] })).toEqual([])
+})
+
+const firing = (fireId: string, status = "failed") => ({ type: AUTOMATION_FIRED, automation: "nightly", fire_id: fireId, status })
+
+test("a failed firing counts once, and showing them leaves none unseen until the next", () => {
+  let watch = heardFiring(NO_AUTOMATION_WATCH, firing("fire-1"))
+  watch = heardFiring(watch, firing("fire-1"))
+  watch = heardFiring(watch, firing("fire-2", "succeeded"))
+  expect(unseenFailures(watch)).toBe(1)
+
+  watch = sawFailures(watch)
+  expect(unseenFailures(watch)).toBe(0)
+  expect(sawFailures(watch)).toBe(watch)
+
+  expect(unseenFailures(heardFiring(watch, firing("fire-3")))).toBe(1)
+})
+
+test("failed firings past the cap drop the oldest, seen ones first", () => {
+  let watch = NO_AUTOMATION_WATCH
+  for (let fire = 0; fire < MAX_FAILED_FIRINGS; fire++) watch = heardFiring(watch, firing(`fire-${fire}`))
+  watch = heardFiring(sawFailures(watch), firing("newest"))
+
+  expect(watch.failed).toHaveLength(MAX_FAILED_FIRINGS)
+  expect(unseenFailures(watch)).toBe(1)
+})
+
+test("a listing counts the armed automations, and failures count with none armed", () => {
+  const nightly = { name: "nightly", description: "Runs at night", status: "idle" }
+  const watch = listedAutomations(NO_AUTOMATION_WATCH, [{ ...nightly, armed: { at: "02:00" } }, { ...nightly, name: "weekly", armed: null }])
+
+  expect(watch.armed).toBe(1)
+  expect(unseenFailures(heardFiring(listedAutomations(watch, []), firing("fire-1")))).toBe(1)
 })

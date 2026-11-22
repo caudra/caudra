@@ -36,6 +36,7 @@ import {
   REVERT_AT_FEATURE,
   WORKFLOW_FEATURE,
   automationList,
+  unseenFailures,
   workflowCatalog,
   workflowRuns,
   type ActiveGoal,
@@ -530,6 +531,11 @@ function WorkflowControls({ sessionId, ready }: { sessionId: string; ready: bool
 
 function AutomationControls({ sessionId, ready }: { sessionId: string; ready: boolean }) {
   const automationControl = useApp((state) => state.automationControl)
+  const sawFailures = useApp((state) => state.sawAutomationFailures)
+  const unseen = useApp((state) => unseenFailures(controlsOf(state, sessionId).automations))
+  useEffect(() => {
+    if (unseen > 0) sawFailures(sessionId)
+  }, [unseen, sawFailures, sessionId])
   const [entries, setEntries] = useState<AutomationEntry[] | null>(null)
   const { said, pending, run } = useControl()
   const list = useCallback(async () => {

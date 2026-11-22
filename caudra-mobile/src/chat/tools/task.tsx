@@ -8,13 +8,12 @@ import { OPEN_CONVERSATION } from "@/chat/children/words"
 import { AGENTS, NO_COMMISSIONS, NO_TASKS, phaseLine, taskIds, taskOutput, workflowUsage } from "@/chat/tools/bodies"
 import type { OutputOf } from "@/chat/tools/output"
 import { ServicesContext } from "@/chat/transcript"
-import type { Subagent } from "@/chat/types"
 import { STATE_LABELS, UNTRUSTED } from "@/inbox/model"
 import { errorMessage } from "@/lib/error-message"
 import { ACTIVE_STATES, LIST_FEATURE, stopTaskText, TRANSCRIPT_FEATURE } from "@/orchestration/model"
 import { sessionFeatures, useApp } from "@/store"
 import { WATCH } from "@/watch/presentation"
-import { conversationOf } from "~/chat/background-sheet"
+import { conversationOf } from "@/orchestration/target"
 import { OpenSheet, RowScopeContext } from "~/chat/sheets"
 import { BODY, BodyButton, CARD, Details, Entries, JsonBlock, MUTED, WORD_SEPARATOR, type BodyProps } from "~/chat/tools/kit"
 import { useCommission, type PeerCommission } from "~/inbox/commission"
@@ -23,7 +22,6 @@ import { MONO } from "~/markdown/fonts"
 import { watchHref } from "~/navigation/routes"
 
 export const OPEN_IN_TASKS = "Open in Tasks"
-const NO_SUBAGENTS: readonly Subagent[] = []
 const NO_FEATURES: readonly string[] = []
 
 type TaskCard = OutputOf<"Tasks">[number]
@@ -41,10 +39,9 @@ function TaskActions({ task }: { task: TaskCard }) {
   const { stopChild } = useContext(ServicesContext)
   const open = useContext(OpenSheet)
   const { sessionId, features } = useRowSession()
-  const subagents = useApp((state) => state.sessions[sessionId]?.subagents ?? NO_SUBAGENTS)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const child = conversationOf(task, subagents, features.includes(TRANSCRIPT_FEATURE))
+  const child = useApp((state) => conversationOf(task, state.sessions[sessionId], features.includes(TRANSCRIPT_FEATURE)))
   const stop = (stopping: NonNullable<typeof stopChild>) => {
     setBusy(true)
     setError(null)
@@ -56,7 +53,7 @@ function TaskActions({ task }: { task: TaskCard }) {
     <>
       <View className="flex-row flex-wrap gap-x-4">
         {features.includes(LIST_FEATURE) && <BodyButton label={OPEN_IN_TASKS} onPress={() => open({ kind: "background" })} />}
-        {child !== null && <BodyButton label={OPEN_CONVERSATION} onPress={() => open({ kind: "child", subagentId: child })} />}
+        {child !== null && <BodyButton label={OPEN_CONVERSATION} onPress={() => open({ kind: "child", subagentId: child, task })} />}
         {stopChild && ACTIVE_STATES.has(task.state) && <BodyButton label={stopTaskText(task, busy)} disabled={busy} onPress={() => stop(stopChild)} />}
       </View>
       {error && <Text accessibilityRole="alert" className="text-sm text-destructive">{error}</Text>}

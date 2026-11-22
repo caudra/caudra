@@ -24,6 +24,7 @@ import { NOT_SAVED_TEXT } from "./words"
 const CHILD = "child"
 const CHILD_SESSION = `parent/${CHILD}`
 const INVOCATION = "invocation-1"
+const NEWER_INVOCATION = "invocation-2"
 const SNAPSHOT = "snapshot-1"
 const PAGE = 50
 const SEEDS = 300
@@ -386,6 +387,26 @@ describe("a child's conversation from live frames and saved pages", () => {
     conversation = applyPage(startRead(conversation, again), again, { ...answer(HISTORY, 4, false, again), snapshotId: "snapshot-2" })
     expect(shownKeys(conversation)).toEqual([])
     expect(nextRead(conversation)).toEqual({ position: "end", have: [] })
+  })
+
+  test("a past run reads its own invocation, and a page of another run changes nothing", () => {
+    const run = { taskId: CHILD, invocationId: INVOCATION }
+    let conversation = newConversation(CHILD, null, null, true, run)
+    const read = nextRead(conversation)!
+    expect(read.run).toEqual(run)
+    conversation = startRead(conversation, read)
+    const stale = applyPage(conversation, read, { ...answer(HISTORY, 3, true, read), invocationId: NEWER_INVOCATION })
+    expect(stale).toBe(conversation)
+    conversation = applyPage(conversation, read, answer(HISTORY, 3, true, read))
+    expect(shownKeys(conversation)).toEqual(EXPECTED_KEYS.slice(0, 4))
+  })
+
+  test("a conversation that follows the task takes the page of its newest run", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    const read = nextRead(conversation)!
+    expect(read.run).toBeUndefined()
+    conversation = applyPage(startRead(conversation, read), read, { ...answer(HISTORY, 3, true, read), invocationId: NEWER_INVOCATION })
+    expect(shownKeys(conversation)).toEqual(EXPECTED_KEYS.slice(0, 4))
   })
 
   test("a live call left out of its saved message is dropped", () => {

@@ -40,6 +40,12 @@ export const GOAL_STATE = "_caudra/goal/state"
 export const SESSION_REVERT = "_caudra/session/revert"
 export const REVERT_PENDING = "_caudra/session/revertPending"
 export const revertPendingSchema = z.object({ sessionId: z.string(), pending: z.boolean() })
+/** The `_caudra/event` that tells a firing once it ended. */
+export const AUTOMATION_FIRED = "automation_fired"
+const FAILED_FIRING = "failed"
+/** The kind of an automation answer that lists them all. */
+export const AUTOMATIONS_LISTED = "automations"
+export const MAX_FAILED_FIRINGS = 100
 export const revertAnchorSchema = z.union([
   z.strictObject({ messageId: z.string(), role: z.enum(["user", "agent"]) }),
   z.strictObject({ messageId: z.string(), role: z.literal("thought"), part: z.number().int().nonnegative() }),
@@ -598,12 +604,48 @@ const automationSchema = z.looseObject({
 export type AutomationEntry = z.infer<typeof automationSchema>
 
 export function automationList(result: ControlResult): AutomationEntry[] {
-  if (result.kind === "automations") return z.array(automationSchema).catch([]).parse(result.detail)
+  if (result.kind === AUTOMATIONS_LISTED) return z.array(automationSchema).catch([]).parse(result.detail)
   if (result.kind === "automation") {
     const parsed = automationSchema.safeParse(result.detail)
     return parsed.success ? [parsed.data] : []
   }
   return []
+}
+
+/** What of the session's automations wants a look: how many are armed, as
+ * the last listing said, and the failed firings heard, by fire id, oldest
+ * first, of which the first `seen` were shown. */
+export interface AutomationWatch {
+  armed: number | null
+  failed: readonly string[]
+  seen: number
+}
+
+export const NO_AUTOMATION_WATCH: AutomationWatch = { armed: null, failed: [], seen: 0 }
+
+const failedFiringSchema = z.looseObject({ type: z.literal(AUTOMATION_FIRED), fire_id: z.string(), status: z.literal(FAILED_FIRING) })
+
+/** `watch` once it heard the `_caudra/event` `event`: a failed firing it had
+ * not heard counts, and only the newest `MAX_FAILED_FIRINGS` are kept. */
+export function heardFiring(watch: AutomationWatch, event: unknown): AutomationWatch {
+  const parsed = failedFiringSchema.safeParse(event)
+  if (!parsed.success || watch.failed.includes(parsed.data.fire_id)) return watch
+  const failed = [...watch.failed, parsed.data.fire_id]
+  const dropped = Math.max(0, failed.length - MAX_FAILED_FIRINGS)
+  return { ...watch, failed: failed.slice(dropped), seen: Math.max(0, watch.seen - dropped) }
+}
+
+export function listedAutomations(watch: AutomationWatch, entries: readonly AutomationEntry[]): AutomationWatch {
+  const armed = entries.filter((entry) => entry.armed !== null).length
+  return armed === watch.armed ? watch : { ...watch, armed }
+}
+
+export function sawFailures(watch: AutomationWatch): AutomationWatch {
+  return watch.seen === watch.failed.length ? watch : { ...watch, seen: watch.failed.length }
+}
+
+export function unseenFailures(watch: AutomationWatch): number {
+  return watch.failed.length - watch.seen
 }
 
 /** A workflow run's state that needs acknowledging: it settled and its

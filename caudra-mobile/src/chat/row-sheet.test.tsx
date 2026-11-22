@@ -256,12 +256,13 @@ test("a task list opens the conversation of each agent task, and never a shell t
     kind, owner: null, task_id: id, invocation_id: `${id}-run`, call_id: `${id}-call`, root_call_id: `${id}-call`, label: id, state: "running",
     background: false, mode: "foreground", generation: 1, created_at: 0, updated_at: 0, result_truncated: false, reports_truncated: false,
   })
-  const tasks = call("call-tasks", { toolName: "task", kind: "other", structured: { output: { Tasks: [card("shell", "shell-1"), card("agent", CHILD)] } } })
+  const agent = card("agent", CHILD)
+  const tasks = call("call-tasks", { toolName: "task", kind: "other", structured: { output: { Tasks: [card("shell", "shell-1"), agent] } } })
   const store = storeWith([tasks], ALL_FEATURES, { subagents: [{ id: CHILD, label: CHILD, state: "working", tokens: null, activity: null, error: null }] })
   const { open } = await renderSheet(store, tasks.key, { label: "task" })
   expect(screen.getAllByRole("button", { name: new RegExp(OPEN_SUBAGENT) })).toHaveLength(1)
   await fireEvent.press(screen.getByRole("button", { name: OPEN_SUBAGENT }))
-  expect(open).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD })
+  expect(open).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD, task: agent })
 })
 
 test.each([

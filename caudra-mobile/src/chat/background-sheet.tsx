@@ -3,7 +3,6 @@ import { Pressable, Text, TextInput, View } from "react-native"
 
 import { AUTOMATION_FEATURE, automationList, WORKFLOW_FEATURE, workflowCatalog, workflowRuns, type AutomationEntry, type ControlResult, type WorkflowEntry, type WorkflowRun } from "@/acp/controls"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
-import type { Subagent } from "@/chat/types"
 import {
   ARM_LABEL,
   AUTOMATIONS_LABEL,
@@ -35,12 +34,12 @@ import {
   REFRESH_TASKS,
   stateText,
   stopTaskText,
-  taskAgent,
   TASKS_LABEL,
   TRANSCRIPT_FEATURE,
   type Task,
   type TaskList,
 } from "@/orchestration/model"
+import { conversationOf } from "@/orchestration/target"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 import { BottomSheet, Buttons, ErrorText, OptionRow, SaidLine, SheetButton, SheetTitle } from "~/asks/controls"
 import type { ChatSheet } from "~/chat/sheets"
@@ -52,22 +51,13 @@ import { icons } from "~/ui/icons"
 import { StatusPill } from "~/ui/status-pill"
 
 const FACT_SEPARATOR = " · "
-const AGENT_KIND = "agent"
 const INDENT_DP = 12
 const MAX_DEPTH = 3
 const FOLDED_LINES = 3
-const NO_SUBAGENTS: readonly Subagent[] = []
 export const START_WORKFLOW = "Start a workflow"
 export const START = "Start"
 export const WORKFLOW_INPUT = "Input"
 const WORKFLOW_INPUT_HINT = "Optional. Text, or a JSON object of arguments."
-
-/** The child whose conversation an agent task opens: its row, else the task
- * itself where the session reads task transcripts. A shell task opens none. */
-export function conversationOf(task: Pick<Task, "kind" | "task_id" | "invocation_id">, subagents: readonly Subagent[], transcripts: boolean): string | null {
-  if (task.kind !== AGENT_KIND) return null
-  return taskAgent(task, subagents)?.id ?? (transcripts ? task.task_id : null)
-}
 
 function Badge({ state }: { state: string }) {
   return <StatusPill label={stateText(state)} tone={stateTone(state)} live={ACTIVE_STATES.has(state)} />
@@ -97,8 +87,9 @@ function Latest({ task }: { task: Task }) {
   )
 }
 
-function TaskRow({ sessionId, task, depth, child, ready, stopped, open }: { sessionId: string; task: Task; depth: number; child: string | null; ready: boolean; stopped: () => void; open: (sheet: ChatSheet) => void }) {
+function TaskRow({ sessionId, task, depth, transcripts, ready, stopped, open }: { sessionId: string; task: Task; depth: number; transcripts: boolean; ready: boolean; stopped: () => void; open: (sheet: ChatSheet) => void }) {
   const stopChild = useApp((state) => state.stopChild)
+  const child = useApp((state) => conversationOf(task, state.sessions[sessionId], transcripts))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const facts = [task.kind, elapsed(task), ...(task.background ? [IN_BACKGROUND_FACT] : [])].join(FACT_SEPARATOR)
@@ -133,7 +124,6 @@ function TaskRow({ sessionId, task, depth, child, ready, stopped, open }: { sess
 function Tasks({ sessionId, ready, open }: { sessionId: string; ready: boolean; open: (sheet: ChatSheet) => void }) {
   const listTasks = useApp((state) => state.listTasks)
   const revision = useApp((state) => state.orchestrationRevision[sessionId] ?? 0)
-  const subagents = useApp((state) => state.sessions[sessionId]?.subagents ?? NO_SUBAGENTS)
   const transcripts = useApp((state) => sessionFeatures(state, sessionId).includes(TRANSCRIPT_FEATURE))
   const [data, setData] = useState<TaskList | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -165,7 +155,7 @@ function Tasks({ sessionId, ready, open }: { sessionId: string; ready: boolean; 
           sessionId={sessionId}
           task={node.task}
           depth={depth}
-          child={conversationOf(node.task, subagents, transcripts)}
+          transcripts={transcripts}
           ready={ready}
           stopped={refresh}
           open={open}
