@@ -46,7 +46,7 @@ export function LineLink({ path, line }: { path: string; line: number }) {
   )
 }
 
-/** Takes a call's file or change out of the chat into the workbench, which the chevron never does. */
+/** Takes a call's file or change out of the chat into the workbench, which a row's line never does. */
 export function OpenFull({ place }: { place: Place }) {
   return (
     <PlaceLink place={place} className="tool-open-full">

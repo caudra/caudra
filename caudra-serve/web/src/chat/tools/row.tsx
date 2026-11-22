@@ -36,7 +36,7 @@ export const REVIEW_APPROVAL = "Review"
  * open or closed outlives the row. A card open only because it ran as a
  * window, a todo list, and answered questions fold as the session's density says, once out of
  * view; one open for what it is (a write, a diff, a call that `standsOut`)
- * never does. The chevron only opens and closes it; `Open full` takes its
+ * never does. Its line only opens and closes it; `Open full` takes its
  * file or change to the workbench. While it runs, and after that for as long
  * as it is the last row, its body never gets shorter. Under another row it
  * draws no box (`frameOf`), and `children`, a Vendor child's card, go under
