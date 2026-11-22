@@ -63,29 +63,24 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
 async fn status(State(state): State<Arc<AppState>>) -> Json<ConnectStatus> {
     let mut status = state.connect.status();
     if status.direct && status.state == ConnectState::Online {
-        status.peers = Some(peer_paths(&state).await);
+        status.peers = Some(peer_paths(&state));
     }
     Json(status)
 }
 
-/// How the nodes linked now and the devices with a socket or an event
-/// stream open reach the hub, each by its best route.
-async fn peer_paths(state: &AppState) -> PeerPaths {
-    let nodes = match state.nodes.links() {
-        Ok(links) => links.views().await.unwrap_or_else(|error| {
-            tracing::warn!(%error, "connect status counts no linked nodes");
-            Vec::new()
-        }),
-        Err(_) => Vec::new(),
-    };
-    let node_paths = nodes.iter().filter_map(|node| {
-        node.instances
-            .iter()
-            .filter_map(|instance| instance.route.as_ref())
-            .map(|route| route.path)
-            .min()
-    });
-    PeerPaths::counted(node_paths.chain(state.auth.devices().routes().best_paths()))
+/// How the remote nodes linked now and the devices with a socket or an
+/// event stream open reach the hub, each by its best route.
+fn peer_paths(state: &AppState) -> PeerPaths {
+    let node_paths = state
+        .nodes
+        .links()
+        .map(|links| links.remote_paths())
+        .unwrap_or_default();
+    PeerPaths::counted(
+        node_paths
+            .into_iter()
+            .chain(state.auth.devices().routes().best_paths()),
+    )
 }
 
 /// `POST /api/connect`: starts connect, and answers once the tunnel is

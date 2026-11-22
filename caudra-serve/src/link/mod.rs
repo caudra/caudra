@@ -71,7 +71,7 @@ use crate::events::{Changes, HeldBy, NodePresence, SessionStatus};
 use crate::instance::SERVE_DIRECTORY;
 use crate::interfaces::is_tailscale;
 use crate::node::{Node, NodeLookup};
-use crate::route::Route;
+use crate::route::{Route, RoutePath};
 pub(crate) use api::InstanceView;
 pub(crate) use api::{
     INVITATIONS_PATH, LINK_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path,
@@ -752,6 +752,20 @@ impl LinkHub {
             paired_view(record, node)
         }));
         Ok(views)
+    }
+
+    /// The best path of each remote node online now, across the processes
+    /// it linked, read from memory alone.
+    pub(crate) fn remote_paths(&self) -> Vec<RoutePath> {
+        self.linked()
+            .values()
+            .filter(|node| node.kind == NodeKind::Remote)
+            .filter_map(|node| {
+                node.serving()
+                    .map(|attached| attached.link.route.path)
+                    .min()
+            })
+            .collect()
     }
 
     /// What each session a node announced does, offline once the process
