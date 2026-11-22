@@ -125,6 +125,13 @@ export function useBrowserDiscovery() {
   }, [online, projects, news, report])
 }
 
+/** Runs {@link useBrowserDiscovery} on its own, so the browser news it
+ * reads redraws only this. */
+export function BrowserDiscovery() {
+  useBrowserDiscovery()
+  return null
+}
+
 /** Closes `page` in `project`'s browser over a viewer of its own, which
  * attaches to no page, and lets the viewer go once the page is gone.
  * Polling the project waits meanwhile, so it cannot reopen the tab. */

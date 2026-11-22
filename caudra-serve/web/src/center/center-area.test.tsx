@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import type { Tab } from "@/browser/schema"
 import { attachmentsWaiting } from "#web/browser/target"
 import { CenterArea } from "#web/center/center-area"
 import { activeTab, chatTab, chatTabId, HOME_TAB, tabId } from "@/center/model"
@@ -10,6 +11,8 @@ import { sessionTitle } from "#web/chat/chat-pane"
 import { emptySession } from "@/chat/reducer"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { contextAttachment } from "@/composer/draft"
+import type { BrowserNews } from "@/events/stream"
+import { drawnWith } from "#web/test/drawn"
 import { ALL_TABS, TAB_SWITCHER } from "#web/lib/menu-labels"
 import { SELF_NODE } from "@/lib/node"
 import { appRouter } from "#web/router"
@@ -79,6 +82,7 @@ async function mount(store: AppStore, flat = false, path = "/") {
       </RouterContextProvider>
     )
   )
+  return container
 }
 
 const tabNames = (pane: Element) => [...pane.querySelectorAll(TAB)].map((tab) => tab.textContent)
@@ -307,4 +311,18 @@ test.each([
   await act(async () => rows[0]!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })))
 
   expect(document.activeElement).toBe(rows[focused]!)
+})
+
+test("news of a watched project's browser leaves the center area undrawn", async () => {
+  const store = signedOutStore()
+  const page = (title: string) => ({ id: "t1", url: "https://example.com/", title, owner: "user", loading: false }) as Tab
+  const news = (title: string) => ({ node: SELF_NODE, project: DIR, running: true, tabs: [page(title)], install: { state: "idle" } }) as BrowserNews
+  store.getState().openCenterTab({ kind: "browser", node: SELF_NODE, project: DIR, page: "t1" })
+  store.getState().hearBrowser(news("Example"))
+  const container = await mount(store)
+  const before = drawnWith(container, CenterArea)
+
+  await act(async () => store.getState().hearBrowser(news("Retitled")))
+
+  expect(drawnWith(container, CenterArea)).toBe(before)
 })

@@ -4,7 +4,7 @@ import { useRouter } from "@tanstack/react-router"
 import { useShallow } from "zustand/react/shallow"
 import { useDefaultLayout } from "react-resizable-panels"
 
-import { useBrowserDiscovery } from "#web/browser/discovery"
+import { BrowserDiscovery } from "#web/browser/discovery"
 import type { BrowserTab } from "#web/browser/page"
 import { CloseTabsDialog } from "#web/center/close-tabs"
 import { CenterContext, useCenter, type TabBarEdges } from "#web/center/context"
@@ -274,10 +274,10 @@ export function CenterArea({ flat = false, edges }: { flat?: boolean; edges?: Ta
     if (online) void refreshTerminals()
   }, [online, refreshTerminals, serving])
   useEffect(() => keep(ids), [keep, ids])
-  useBrowserDiscovery()
   useChatRoute()
   return (
     <CenterContext.Provider value={context}>
+      <BrowserDiscovery />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {error && (
           <p role="status" className="border-b px-4 py-1 text-xs text-muted-foreground" data-testid="terminal-status">
