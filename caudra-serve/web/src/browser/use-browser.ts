@@ -11,12 +11,20 @@ import { browserProjectKey } from "@/center/model"
 import { usePageVisible } from "#web/hooks/use-page-visible"
 import type { NodeId } from "@/lib/node"
 import { useApp, type BrowserFallback } from "@/store"
+import { useStore } from "zustand"
+import { createStore, type StoreApi } from "zustand/vanilla"
 import { errorMessage } from "@/lib/error-message"
 import { shared } from "@/lib/share"
 import type { AreaControl } from "./area-select"
 import type { Frame, Viewer } from "./client"
 import { connectViewer, type ConnectionState } from "./connection"
-import { EMPTY_CONSOLE, consoleLog, type ConsoleAction, type ConsoleLine } from "./console"
+import {
+  EMPTY_CONSOLE,
+  consoleLog,
+  type ConsoleAction,
+  type ConsoleLine,
+  type ConsoleLog
+} from "./console"
 import { browserFor, holdDiscovery } from "./discovery"
 import type { DomMessage } from "./dom-messages"
 import { installing, ownership, startable } from "./model"
@@ -32,10 +40,32 @@ import type {
 import type { GrabControl } from "./screencast"
 
 type Download = Extract<ServerMessage, { type: "download" }>["download"]
+type AgentCursor = Extract<ServerMessage, { type: "agentCursor" }>
 const MAX_DOWNLOADS = 30
 const NO_LINES: ConsoleLine[] = []
 const OWNER_BLOCKED = "Agent is using this tab. Choose Take over to interact with it."
 const tabKeyOf = (project: string, tab: string) => `${project}:${tab}`
+
+/** What the page's socket tells most often. Only the parts that show a value read it, so a console
+ * message, a moving agent cursor, or a change to another tab leaves the rest of the page undrawn. */
+interface Feed {
+  tabs: Tab[]
+  console: ConsoleLog
+  cursor: AgentCursor | null
+  selection: string
+}
+export type PageFeed = StoreApi<Feed>
+
+export const pageFeed = (): PageFeed =>
+  createStore<Feed>(() => ({ tabs: [], console: EMPTY_CONSOLE, cursor: null, selection: "" }))
+
+export const useConsoleLines = (feed: PageFeed, tab: string) =>
+  useStore(feed, (state) => state.console.tabs[tab] ?? NO_LINES)
+
+export const useAgentCursor = (feed: PageFeed, tab: string) =>
+  useStore(feed, (state) => (state.cursor?.tab === tab ? state.cursor : null))
+
+export const usePageSelection = (feed: PageFeed) => useStore(feed, (state) => state.selection)
 
 /** One page of `project`'s browser, or, while `page` is null, the page it
  * opens once the browser can start, which `onCreated` names. */
@@ -62,17 +92,15 @@ export function useBrowserPage(
   const reportPages = useApp((state) => state.reportBrowserPages)
   const [capability, setCapability] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [tabs, setTabs] = useState<Tab[]>([])
+  const [feed] = useState(pageFeed)
   const [downloads, setDownloads] = useState<Download[]>([])
-  const [cursor, setCursor] = useState<Extract<ServerMessage, { type: "agentCursor" }> | null>(null)
   const [picker, setPicker] = useState<Extract<ServerMessage, { type: "picker" }> | null>(null)
-  const [selection, setSelection] = useState("")
   const [retry, setRetry] = useState(0)
   const [grabbing, setGrabbing] = useState(false)
   const [selecting, setSelecting] = useState(false)
   const [shooting, setShooting] = useState(false)
-  const [consoleState, setConsoleState] = useState(EMPTY_CONSOLE)
-  const dispatchConsole = (action: ConsoleAction) => setConsoleState((log) => consoleLog(log, action))
+  const dispatchConsole = (action: ConsoleAction) =>
+    feed.setState((state) => ({ console: consoleLog(state.console, action) }))
   const grabbed = useEffectEvent(onGrab)
   const shot = useEffectEvent(onScreenshot)
   const created = useEffectEvent(onCreated)
@@ -82,14 +110,12 @@ export function useBrowserPage(
   const waitingForNewTab = useRef<Set<string> | null>(null)
   const askedForPage = useRef(false)
   const keepGrabbing = useRef(false)
-  const tabsRef = useRef(tabs)
-  const current = tabs.find((tab) => tab.id === page) ?? null
+  const current = useStore(feed, (state) => state.tabs.find((tab) => tab.id === page) ?? null)
   const tabKey = page ? tabKeyOf(project, page) : null
   const fallback = tabKey ? fallbacks[tabKey] : undefined
   const kind: ViewerKind = fallback ? "screencast" : preferredKind
   const currentRef = useRef(current)
   useLayoutEffect(() => {
-    tabsRef.current = tabs
     currentRef.current = current
   })
 
@@ -119,10 +145,10 @@ export function useBrowserPage(
         return
       }
       if (message.type === "newTab")
-        waitingForNewTab.current = new Set(tabsRef.current.map((tab) => tab.id))
+        waitingForNewTab.current = new Set(feed.getState().tabs.map((tab) => tab.id))
       rawSend(message)
     },
-    [rawSend]
+    [feed, rawSend]
   )
   const subscribe = useCallback((listener: (frame: Frame) => void) => {
     frameListener.current = listener
@@ -193,19 +219,22 @@ export function useBrowserPage(
               waiting &&
               message.tabs.find((tab) => !waiting.has(tab.id) && tab.owner === "user")
             listed = true
-            // A new tab asked for before the next render must not take one of these for its own.
-            tabsRef.current = message.tabs
             if (opened) {
               waitingForNewTab.current = null
               created(opened.id)
             }
-            setTabs((previous) => shared(previous, message.tabs))
-            dispatchConsole({ type: "keep", tabs: message.tabs.map((tab) => tab.id) })
+            feed.setState((state) => ({
+              tabs: shared(state.tabs, message.tabs),
+              console: consoleLog(state.console, {
+                type: "keep",
+                tabs: message.tabs.map((tab) => tab.id)
+              })
+            }))
             reportPages(node, project, message.tabs)
             break
           }
           case "agentCursor":
-            setCursor(message)
+            feed.setState({ cursor: message })
             break
           case "picker":
             setPicker(message)
@@ -226,7 +255,7 @@ export function useBrowserPage(
             shot(message, currentRef.current)
             break
           case "selection":
-            setSelection(message.text)
+            feed.setState({ selection: message.text })
             break
           case "download":
             setDownloads((items) =>
@@ -261,7 +290,7 @@ export function useBrowserPage(
       viewer.current = null
       waitingForNewTab.current = null
     }
-  }, [client, available, visible, retry, kind, failDom, node, project, reportPages])
+  }, [client, available, visible, retry, kind, failDom, node, project, reportPages, feed])
   useEffect(() => {
     if (connection === "live" && page) rawSend({ type: "attach", id: page })
     else if (connection === "live" && !askedForPage.current) {
@@ -269,13 +298,12 @@ export function useBrowserPage(
       send({ type: "newTab" })
     }
     setPicker(null)
-    setCursor(null)
-    setSelection("")
+    feed.setState({ cursor: null, selection: "" })
     setGrabbing(false)
     setSelecting(false)
     setShooting(false)
     keepGrabbing.current = false
-  }, [page, connection, rawSend, send, visible])
+  }, [page, connection, rawSend, send, visible, feed])
   const screencastGrabbing = grabbing && kind === "screencast" && current?.owner === "agent"
   useEffect(() => {
     if (!screencastGrabbing) return
@@ -308,10 +336,9 @@ export function useBrowserPage(
     dom: { capability, frameTicket: client.domFrame, subscribe: subscribeDom, fallback: failDom },
     error,
     current,
+    feed,
     downloads,
-    cursor,
     picker,
-    selection,
     grab: {
       on: grabbing,
       /** Chromium leaves inspect mode after each pick, so the screencast turns it on again once
@@ -330,7 +357,6 @@ export function useBrowserPage(
     area: selecting
       ? ({ select: screenshot, cancel: () => setSelecting(false) } satisfies AreaControl)
       : null,
-    consoleLines: current ? (consoleState.tabs[current.id] ?? NO_LINES) : NO_LINES,
     clearConsole: () => {
       if (current) dispatchConsole({ type: "clear", tab: current.id })
     },

@@ -107,8 +107,6 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     clearConsole,
     client,
     connection,
-    consoleLines,
-    cursor,
     dismissPicker,
     dom,
     downloads,
@@ -116,13 +114,13 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     fallback,
     grab,
     kind,
+    feed,
     picker,
     rawSend,
     refresh,
     screenshot,
     selectArea,
     selecting,
-    selection,
     setError,
     setGrab,
     shooting,
@@ -223,7 +221,8 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     setPortsLoading(false)
   }
   const consoleProps = current && {
-    lines: consoleLines,
+    feed,
+    tab: current.id,
     clear: clearConsole,
     cite: (line: ConsoleLine) => cite(consoleContext(line, current.url)),
     citeBlocked: target ? null : NO_SESSION
@@ -369,7 +368,8 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           )}
           {current && (
             <ConsoleButton
-              lines={consoleLines}
+              feed={feed}
+              tab={current.id}
               id={consoleId}
               open={consoleOpen}
               setOpen={setConsoleOpen}
@@ -402,8 +402,8 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
                 send={send}
                 ack={rawSend}
                 enabled={!controlled}
-                cursor={cursor?.tab === current.id ? cursor : null}
-                selection={selection}
+                feed={feed}
+                tab={current.id}
                 dom={dom}
                 grab={grab}
                 area={areaSelect}

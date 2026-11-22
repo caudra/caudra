@@ -24,7 +24,7 @@ const client = {
   },
 }
 void mock.module("#web/browser/discovery", () => ({ ...discovery, browserFor: () => client, holdDiscovery: () => NOTHING }))
-const { useBrowserPage } = await import("./use-browser")
+const { useBrowserPage, useConsoleLines } = await import("./use-browser")
 type BrowserSession = ReturnType<typeof useBrowserPage>
 
 declare global {
@@ -49,11 +49,15 @@ async function mountPage() {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const page = { shown: null as BrowserSession | null, renders: 0 }
+  const page = { shown: null as BrowserSession | null, renders: 0, lines: 0 }
+  function Lines({ feed }: { feed: BrowserSession["feed"] }) {
+    page.lines = useConsoleLines(feed, TAB.id).length
+    return null
+  }
   function Page() {
     page.renders++
     page.shown = useBrowserPage(PROJECT, SELF_NODE, TAB.id, NOTHING, NOTHING, NOTHING)
-    return null
+    return <Lines feed={page.shown.feed} />
   }
   const root = createRoot(document.createElement("div"))
   mounted.push(root)
@@ -66,12 +70,13 @@ const tellTabs = () => act(async () => tell({ type: "tabs", tabs: [structuredClo
 test("a tab list told again unchanged leaves the shown tab and its console as they were", async () => {
   const page = await mountPage()
   await tellTabs()
-  const { current, consoleLines } = page.shown!
+  const { current, feed } = page.shown!
+  const { console } = feed.getState()
 
   await tellTabs()
 
   expect(page.shown!.current).toBe(current)
-  expect(page.shown!.consoleLines).toBe(consoleLines)
+  expect(feed.getState().console).toBe(console)
 })
 
 test("a tab list told again unchanged, once the page settled, leaves the page undrawn", async () => {
@@ -81,5 +86,21 @@ test("a tab list told again unchanged, once the page settled, leaves the page un
 
   await tellTabs()
 
+  expect(page.renders).toBe(before)
+})
+
+test("console messages, the agent's cursor and the page's selection reach their readers without drawing the page", async () => {
+  const page = await mountPage()
+  for (let told = 0; told < SETTLING_TELLS; told++) await tellTabs()
+  const before = page.renders
+
+  await act(async () => {
+    tell({ type: "console", tab: TAB.id, entry: { level: "log", text: "hello", url: null, ts: 0 } })
+    tell({ type: "console", tab: "elsewhere", entry: { level: "log", text: "hi", url: null, ts: 0 } })
+    tell({ type: "agentCursor", tab: TAB.id, x: 1, y: 2, action: "click" })
+    tell({ type: "selection", tab: TAB.id, text: "picked" })
+  })
+
+  expect(page.lines).toBe(1)
   expect(page.renders).toBe(before)
 })
