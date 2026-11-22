@@ -16,6 +16,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 const PROBE_BYTES: usize = 16 * 1024;
 const MAX_COMMAND_CHARS: usize = 160;
 const LOCAL_URL_PREFIX: &str = "http://localhost:";
+/// The longest character reference [`decode_entities`] reads, `&#x10FFFF;`.
+const MAX_ENTITY_CHARS: usize = 9;
 /// A word in a listener's command line, and the framework it names.
 const FRAMEWORKS: &[(&str, &str)] = &[
     ("vite", "Vite"),
@@ -131,7 +133,9 @@ fn parse(response: &str) -> Option<Probe> {
     let lower = response.to_ascii_lowercase();
     let title = lower.find("<title>").and_then(|start| {
         let end = lower[start..].find("</title>")? + start;
-        Some(response[start + "<title>".len()..end].trim().to_owned())
+        Some(decode_entities(
+            response[start + "<title>".len()..end].trim(),
+        ))
     });
     Some(Probe {
         status,
@@ -139,6 +143,54 @@ fn parse(response: &str) -> Option<Probe> {
         title,
         server: header("server"),
     })
+}
+
+/// `text` with its character references decoded, as a page's title reads: the five XML names,
+/// `&nbsp;`, and numeric ones. Any other `&` stays as it is.
+fn decode_entities(text: &str) -> String {
+    let mut decoded = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        decoded.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let character = rest
+            .char_indices()
+            .take(MAX_ENTITY_CHARS + 1)
+            .find(|&(_, character)| character == ';')
+            .and_then(|(end, _)| Some((entity(&rest[1..end])?, end)));
+        match character {
+            Some((character, end)) => {
+                decoded.push(character);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                decoded.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    decoded.push_str(rest);
+    decoded
+}
+
+fn entity(name: &str) -> Option<char> {
+    let numeric = |digits: &str, radix| {
+        u32::from_str_radix(digits, radix)
+            .ok()
+            .and_then(char::from_u32)
+    };
+    match name {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some('\u{a0}'),
+        _ => match name.strip_prefix('#')? {
+            hex if hex.starts_with(['x', 'X']) => numeric(&hex[1..], 16),
+            decimal => numeric(decimal, 10),
+        },
+    }
 }
 
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
@@ -456,6 +508,13 @@ mod tests {
         expected: Option<(u64, u16)>,
     ) {
         assert_eq!(listeners::own_listener(line, uid), expected);
+    }
+
+    #[test_case("Files within caudra-apk&#47;", "Files within caudra-apk/" ; "decimal")]
+    #[test_case("Data &amp; AI &#x2014; &lt;Home&gt;", "Data & AI \u{2014} <Home>" ; "named_and_hex")]
+    #[test_case("Fish &chips; & &#xD800; &", "Fish &chips; & &#xD800; &" ; "unknown_kept")]
+    fn a_title_reads_with_its_character_references_decoded(raw: &str, expected: &str) {
+        assert_eq!(decode_entities(raw), expected);
     }
 
     #[cfg(target_os = "linux")]
