@@ -64,7 +64,7 @@ use caudra_agent::permissions::pattern_recognition::ObservationProvenance;
 use caudra_agent::permissions::{
     COMMAND_OBSERVATION_BINDING_ATTRIBUTE, CONFINED_READ_ATTRIBUTE, CONFINED_READ_VALUE,
     OPACITY_ATTRIBUTE, PermissionAuthorityProfile, PermissionResource, PermissionResourceAccess,
-    PermissionResourceKind, PermissionRisk, RemotePermissionIdentity, ShellOpacity,
+    PermissionResourceKind, PermissionRisk, ReadRoots, RemotePermissionIdentity, ShellOpacity,
     filesystem_permission_resource, prepared_command_binding, shell_permission_scope,
 };
 use caudra_agent::secrets::redact::Redactor;
@@ -1458,6 +1458,7 @@ impl WorkcellInvocation {
                     group,
                     shell,
                     &project,
+                    &ctx.permissions.read_roots(),
                     self.raw_input.as_ref(),
                     ctx.config.shell_native_redirect,
                     ctx.config.shell_workdir_redirect,
@@ -3024,29 +3025,12 @@ impl ToolInvocation for WorkcellInvocation {
         )
     }
 
-    /// A shell line counts as read-only only when preflight proved every one of
-    /// its commands both harmless and confined to the project. An unparsed line
-    /// contributes one opaque resource without the attribute, so a line nobody
-    /// could read keeps the registered effect.
+    /// A shell line counts as read-only when every one of its commands only
+    /// reads, wherever it reaches: how far it may reach without asking is the
+    /// permission rules' answer, not the effect's. An unparsed line keeps the
+    /// registered effect.
     fn call_effect(&self, registered: ToolEffect) -> ToolEffect {
-        if !matches!(self.input, Input::Shell(_)) {
-            return registered;
-        }
-        let prepared = self
-            .prepared
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(resources) = prepared
-            .as_ref()
-            .map(|prepared| &prepared.intent.resources)
-            .filter(|resources| !resources.is_empty())
-        else {
-            return registered;
-        };
-        if resources
-            .iter()
-            .all(|resource| resource.attributes.contains_key(CONFINED_READ_ATTRIBUTE))
-        {
+        if self.plan_mode_access() == PlanModeAccess::ReadOnly {
             ToolEffect::ReadOnly
         } else {
             registered
@@ -3875,6 +3859,7 @@ fn shell_prepared(
     group: ShellToolGroup,
     shell: PreparedShell,
     project: &Path,
+    read_roots: &ReadRoots,
     raw_input: Option<&Value>,
     redirect: ShellNativeRedirect,
     workdir_redirect: bool,
@@ -3943,7 +3928,7 @@ fn shell_prepared(
                         &command.scope,
                         &command.globs,
                         &context.incoming,
-                        project,
+                        read_roots,
                     )
                 })
             {
@@ -6707,6 +6692,9 @@ mod tests {
     #[test_case("unset PATH; cat Cargo.toml" => false ; "clearing_the_command_search_path")]
     #[test_case("export A=1; cat Cargo.toml" => false ; "exporting_before_a_read")]
     #[test_case("set" => false ; "printing_every_variable")]
+    #[test_case("git rev-parse --short HEAD" => true ; "mined_short_revision")]
+    #[test_case("wc -l target/review/*.diff" => true ; "mined_glob_matching_nothing")]
+    #[test_case("cd external_repos/OpenMausBot && ls" => true ; "mined_move_into_a_missing_directory")]
     fn shell_preflight_marks_only_a_confined_read(command: &str) -> bool {
         let root = TempDir::new().expect("tempdir");
         confined_read_preflight_marks(root.path(), command)
@@ -7015,11 +7003,13 @@ mod tests {
 
     #[test_case("rg needle src", true => ToolEffect::ReadOnly ; "a confined read")]
     #[test_case("cargo build", true => ToolEffect::Mutating ; "a command that executes")]
-    #[test_case("cat /etc/passwd", true => ToolEffect::Mutating ; "a read outside the project")]
+    #[test_case("cat /etc/passwd", true => ToolEffect::ReadOnly ; "a read outside the project")]
+    #[test_case("cd /tmp && git log --oneline -3", true => ToolEffect::ReadOnly ; "a read after a move out of the project")]
+    #[test_case("cat notes.md > copy.md", true => ToolEffect::Mutating ; "a read that writes its output")]
     #[test_case("rg needle src && cargo build", true => ToolEffect::Mutating ; "one command short")]
     #[test_case("$UNREADABLE", true => ToolEffect::Mutating ; "a line nobody could parse")]
     #[test_case("rg needle src", false => ToolEffect::Mutating ; "a line nobody has parsed")]
-    fn a_shell_line_is_read_only_only_when_every_command_is_a_confined_read(
+    fn a_shell_line_is_read_only_when_every_command_only_reads(
         command: &str,
         preflight: bool,
     ) -> ToolEffect {
@@ -9647,6 +9637,64 @@ mod tests {
 
     fn planning() -> AgentMode {
         AgentMode::Plan(PathBuf::from(PLAN_FILE))
+    }
+
+    /// A read-only agent runs a shell line that only reads, wherever it
+    /// reaches. How far it reaches without asking is the permission rules'
+    /// answer: inside the project it runs, outside it asks, and a write is
+    /// refused before anything asks. Returns whether it asked and whether it
+    /// was refused as a write.
+    #[test_case("ls" => (false, false) ; "a_read_in_the_project")]
+    #[test_case("ls /" => (true, false) ; "a_read_outside_the_project_asks")]
+    #[test_case("touch notes.md" => (false, true) ; "a_write_is_refused")]
+    fn a_read_only_agent_reads_wherever_the_rules_allow(command: &str) -> (bool, bool) {
+        let root = TempDir::new().expect("tempdir");
+        let (_host, registry) = host_and_registry(root.path());
+        let permissions = Arc::new(PermissionManager::new_persistent_in(
+            PermissionsConfig {
+                default: DefaultEffect::Prompt,
+                ..PermissionsConfig::default()
+            },
+            root.path().to_path_buf(),
+            Arc::default(),
+            StateDir::from_path(root.path().join(STATE_DIRECTORY)),
+        ));
+        permissions.set_seed_mode(PermissionMode::Ask);
+        let (tx, events) = flume::unbounded::<Envelope>();
+        let ctx = standalone_tool_ctx(
+            &AgentMode::ReadOnly,
+            &EventSender::new(tx, 0),
+            CancelToken::none(),
+            Arc::clone(&permissions),
+            Arc::new(FileReadTracker::new()),
+            Some(Arc::default()),
+            Arc::clone(&registry),
+        );
+        let mut asked = false;
+        let done = smol::block_on(future::or(
+            tool_dispatch::run(
+                &registry,
+                None,
+                "read-only-shell".into(),
+                SHELL_TOOL_NAME,
+                &json!({"command": command}),
+                &ctx,
+                Emit::Silent,
+            ),
+            async {
+                loop {
+                    let event = events.recv_async().await.expect("agent events");
+                    if let AgentEvent::PermissionRequest(request) = event.event {
+                        asked = true;
+                        assert!(permissions.answer(&request.id, PermissionAnswer::AllowOnce));
+                    }
+                }
+            },
+        ));
+        let text = done.output.as_text();
+        let refused = text.starts_with(READ_ONLY_TOOL_RESTRICTED);
+        assert_eq!(done.is_error, refused, "{text}");
+        (asked, refused)
     }
 
     /// The probes can have effects, so an inspection asks first. While

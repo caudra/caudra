@@ -9,10 +9,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use caudra_agent::permissions::{
-    PermissionResourceAccess, PermissionResourceKind, executables::versioned_interpreter,
-    filesystem_permission_resource, physical_boundary_check, sed_only_prints,
-};
+use caudra_agent::permissions::{ReadRoots, executables::versioned_interpreter, sed_only_prints};
 #[cfg(test)]
 use workcell::shell::ShellCommandAnalysis;
 use workcell::shell::{
@@ -578,11 +575,15 @@ fn no_attached_pattern_file(arguments: &[&str]) -> bool {
         .all(|argument| *argument == "-f" || !hides_in_cluster(argument, "-f"))
 }
 
+/// Whether a command only reads, and only where reading needs no approval:
+/// every directory it may run in, and every operand, resolves inside one of
+/// `roots`. Git runs only in the repository's own checkouts, whose config is
+/// the project's.
 pub(crate) fn confined_read(
     scope: &ShellCommandScope,
     globs: &[Option<&str>],
     incoming: &BashCwdSet,
-    project: &Path,
+    roots: &ReadRoots,
 ) -> bool {
     let BashCwdSet::Known(directories) = incoming else {
         return false;
@@ -590,19 +591,22 @@ pub(crate) fn confined_read(
     !directories.is_empty()
         && scope_is_read_only(scope, globs)
         && directories.iter().all(|directory| {
-            directory.starts_with(project)
-                && resolves_inside("", directory, project)
+            roots.admits(directory)
                 && match scope.executable.as_str() {
-                    CD => cd_target(scope, directory, project).is_some(),
+                    CD => cd_target(scope, directory, roots).is_some(),
                     UNSET | SET => true,
-                    _ => scope_stays_in_project(scope, globs, directory, project),
+                    GIT => {
+                        roots.admits_git(directory)
+                            && scope_stays_in_roots(scope, globs, directory, roots)
+                    }
+                    _ => scope_stays_in_roots(scope, globs, directory, roots),
                 }
         })
 }
 
 /// Where a `cd` leaves the shell, or `None` when the command does not say, or
-/// says somewhere outside the project.
-fn cd_target(scope: &ShellCommandScope, current: &Path, project: &Path) -> Option<PathBuf> {
+/// says somewhere reading would need approval.
+fn cd_target(scope: &ShellCommandScope, current: &Path, roots: &ReadRoots) -> Option<PathBuf> {
     if !scope_is_read_only(scope, &[]) {
         return None;
     }
@@ -616,21 +620,21 @@ fn cd_target(scope: &ShellCommandScope, current: &Path, project: &Path) -> Optio
         return None;
     }
     let moved = current.join(target);
-    resolves_inside(target, current, project).then_some(moved)
+    roots.admits(&moved).then_some(moved)
 }
 
-fn scope_stays_in_project(
+fn scope_stays_in_roots(
     scope: &ShellCommandScope,
     globs: &[Option<&str>],
     workdir: &Path,
-    project: &Path,
+    roots: &ReadRoots,
 ) -> bool {
     reviewed_arguments(scope, globs).is_some_and(|arguments| {
         arguments.iter().enumerate().all(|(index, argument)| {
             if glob_at(globs, index).is_some() {
-                glob_stays_in_project(argument, workdir, project)
+                glob_stays_in_roots(argument, workdir, roots)
             } else {
-                argument_stays_in_project(argument, workdir, project)
+                argument_stays_in_roots(argument, workdir, roots)
             }
         })
     })
@@ -639,24 +643,30 @@ fn scope_stays_in_project(
 /// Bash passes what a glob matches, or the pattern itself when nothing does,
 /// so each of those has to stay inside. An expansion past its bounds is not
 /// confined.
-fn glob_stays_in_project(pattern: &str, workdir: &Path, project: &Path) -> bool {
+fn glob_stays_in_roots(pattern: &str, workdir: &Path, roots: &ReadRoots) -> bool {
     expand_glob(pattern, workdir).is_some_and(|matches| {
         if matches.is_empty() {
-            resolves_inside(pattern, workdir, project)
+            roots.admits(&workdir.join(pattern))
         } else {
-            matches
-                .iter()
-                .all(|path| resolves_inside(path, workdir, project))
+            matches.iter().all(|path| roots.admits(&workdir.join(path)))
         }
     })
 }
 
-fn argument_stays_in_project(argument: &str, workdir: &Path, project: &Path) -> bool {
+/// Text cannot see through a symlink, and a root can contain one pointing
+/// anywhere, so an operand is resolved and bounded by the same symlink-aware
+/// check the file tools use.
+///
+/// Most words are not paths at all, and they need no special case: the rules
+/// above have already excluded every form that escapes, so a flag or a pattern
+/// joins the workdir and canonicalizes to its own lexical form, which is inside.
+/// Only a link can leave, and only resolving finds it.
+fn argument_stays_in_roots(argument: &str, workdir: &Path, roots: &ReadRoots) -> bool {
     // A flag carrying an attached value hides a second operand, and
     // `--file=/etc/passwd` reads it just as surely as a bare path would.
     argument
         .split(['=', ':'])
-        .all(|part| stays_inside(part) && resolves_inside(part, workdir, project))
+        .all(|part| stays_inside(part) && roots.admits(&workdir.join(part)))
 }
 
 /// The words the shell will pass, or `None` when any of them is not knowable
@@ -687,26 +697,6 @@ fn reviewed_arguments<'a>(
 
 fn glob_at<'a>(globs: &[Option<&'a str>], index: usize) -> Option<&'a str> {
     globs.get(index).copied().flatten()
-}
-
-/// Text cannot see through a symlink, and a project can contain one pointing
-/// anywhere, so an operand is resolved and bounded by the same symlink-aware
-/// check the file tools use.
-///
-/// Most words are not paths at all, and they need no special case: the rules
-/// above have already excluded every form that escapes, so a flag or a pattern
-/// joins the workdir and canonicalizes to its own lexical form, which is inside.
-/// Only a link can leave, and only resolving finds it.
-fn resolves_inside(operand: impl AsRef<Path>, workdir: &Path, project: &Path) -> bool {
-    let path = workdir.join(operand);
-    physical_boundary_check(project, &path) == Some(true)
-        && !filesystem_permission_resource(
-            PermissionResourceKind::File,
-            &path,
-            PermissionResourceAccess::Read,
-            project,
-        )
-        .requires_prompt
 }
 
 /// The two forms resolution cannot be trusted to judge.
@@ -758,11 +748,11 @@ fn hides_in_cluster(argument: &str, flag: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::{
-        FIND, GIT, NotReadOnly, RG, SED, confined_read, is_read_only, scope_is_read_only,
-        shell_read_only_verdict,
+        FIND, GIT, NotReadOnly, RG, ReadRoots, SED, confined_read, is_read_only,
+        scope_is_read_only, shell_read_only_verdict,
     };
     use crate::pattern_analysis::shell_facts;
     use test_case::test_case;
@@ -772,6 +762,7 @@ mod tests {
     const PROJECT: &str = "/home/dev/project";
     const DENIAL_IS_LOAD_BEARING: &str = "a denied flag must keep disqualifying its command";
     const COMMAND_SEPARATOR: &str = " && ";
+    const NOTES: &str = "notes.md";
 
     #[test_case("git diff HEAD~1", Err(NotReadOnly::UndecodableWord); "unquoted_revision")]
     #[test_case("git diff 'HEAD~1'", Ok(()); "single_quoted_revision")]
@@ -909,6 +900,14 @@ mod tests {
         workdir: &Path,
         project: &Path,
     ) -> Vec<bool> {
+        confined_reads_in(analysis, workdir, &ReadRoots::project(project))
+    }
+
+    fn confined_reads_in(
+        analysis: &ShellCommandAnalysis,
+        workdir: &Path,
+        roots: &ReadRoots,
+    ) -> Vec<bool> {
         let source = analysis
             .scopes
             .iter()
@@ -940,7 +939,7 @@ mod tests {
                     .find(|context| {
                         program.nodes()[context.command.0].span.start == scope.start_byte
                     })
-                    .is_some_and(|context| confined_read(scope, &[], &context.incoming, project))
+                    .is_some_and(|context| confined_read(scope, &[], &context.incoming, roots))
             })
             .collect()
     }
@@ -1297,5 +1296,54 @@ mod tests {
     #[test_case(&["cd -", "cat notes.md"] => vec![false, false] ; "a_move_nothing_can_place_disqualifies_the_rest")]
     fn each_command_on_the_line_is_answered_on_its_own(commands: &[&str]) -> Vec<bool> {
         confined_reads(&analysis(commands), Path::new(PROJECT), Path::new(PROJECT))
+    }
+
+    struct Roots {
+        _temp: tempfile::TempDir,
+        roots: ReadRoots,
+        project: PathBuf,
+        checkout: PathBuf,
+        documents: PathBuf,
+        outside: PathBuf,
+    }
+
+    fn roots() -> Roots {
+        let temp = tempfile::tempdir().expect("roots");
+        let [project, checkout, documents, outside] =
+            ["project", "checkout", "documents", "outside"].map(|name| {
+                let directory = temp.path().join(name);
+                std::fs::create_dir(&directory).expect("root");
+                std::fs::write(directory.join(NOTES), "notes").expect("notes");
+                directory.canonicalize().expect("canonical root")
+            });
+        Roots {
+            roots: ReadRoots::project(&project)
+                .with_checkouts(vec![checkout.clone()])
+                .with_documents(vec![documents.clone()]),
+            _temp: temp,
+            project,
+            checkout,
+            documents,
+            outside,
+        }
+    }
+
+    /// A read reaches every root the permission rules let reads into, and git
+    /// runs only in the repository's own checkouts: a repository anywhere else
+    /// brings a config that can name programs for git to run.
+    #[test_case(|roots: &Roots| format!("cd {} && git log --oneline -3", roots.checkout.display()) => vec![true, true] ; "git_in_another_checkout")]
+    #[test_case(|roots: &Roots| format!("cat {}/{NOTES}", roots.checkout.display()) => vec![true] ; "a_file_in_another_checkout")]
+    #[test_case(|roots: &Roots| format!("cat {}/{NOTES}", roots.documents.display()) => vec![true] ; "a_project_document")]
+    #[test_case(|roots: &Roots| format!("cd {} && git log", roots.documents.display()) => vec![true, false] ; "git_among_the_documents")]
+    #[test_case(|roots: &Roots| format!("cd {} && ls", roots.outside.display()) => vec![false, false] ; "a_directory_outside_every_root")]
+    #[test_case(|roots: &Roots| format!("cat {}/.env", roots.checkout.display()) => vec![false] ; "a_protected_file_in_another_checkout")]
+    fn a_read_reaches_every_root(command: fn(&Roots) -> String) -> Vec<bool> {
+        let roots = roots();
+        let command = command(&roots);
+        confined_reads_in(
+            &analysis(&command.split(COMMAND_SEPARATOR).collect::<Vec<_>>()),
+            &roots.project,
+            &roots.roots,
+        )
     }
 }

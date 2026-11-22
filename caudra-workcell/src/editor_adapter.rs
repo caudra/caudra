@@ -11,7 +11,7 @@ use caudra_agent::permissions::editor::{
 };
 use caudra_agent::permissions::{
     PermissionAuthorityProfile, PermissionCapabilityFamily, PermissionResource,
-    PermissionResourceAccess, PermissionResourceKind, PermissionRisk, PermissionSubject,
+    PermissionResourceAccess, PermissionResourceKind, PermissionRisk, PermissionSubject, ReadRoots,
     pattern_recognition::ObservationProvenance,
 };
 use caudra_agent::tools::native::plan::{self, PlanAuthority, PlanTarget};
@@ -639,6 +639,7 @@ async fn prepare_example(
                 groups.shell,
                 shell,
                 &project,
+                &ReadRoots::project(&project),
                 Some(&raw),
                 ShellNativeRedirect::Off,
                 false,
@@ -851,7 +852,7 @@ mod tests {
     };
     use caudra_agent::permissions::{
         COMMAND_OBSERVATION_ATTRIBUTE, PermissionLifetime, PermissionManager,
-        PermissionResourceAccess, PermissionResourceKind, StructuredPermissionEffect,
+        PermissionResourceAccess, PermissionResourceKind, ReadRoots, StructuredPermissionEffect,
         pattern_recognition::CommandObservation,
     };
     use caudra_agent::tools::native::{
@@ -1574,7 +1575,7 @@ mod tests {
                         &command.scope,
                         &command.globs,
                         &command.context.unwrap().incoming,
-                        &fixture.project(),
+                        &ReadRoots::project(fixture.project()),
                     )
                 })
                 .collect::<Vec<_>>(),
