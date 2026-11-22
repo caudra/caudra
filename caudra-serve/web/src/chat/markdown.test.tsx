@@ -6,8 +6,11 @@ import { prerender } from "react-dom/static"
 import { SHOWN_CHARS } from "@/chat/budget"
 import { Markdown, markdownBlocks } from "#web/chat/markdown"
 import { linkable } from "@/chat/markdown-blocks"
+import { emptySession } from "@/chat/reducer"
 import { thoughtHeader } from "@/chat/reasoning-summary"
+import { createAppStore, StoreContext } from "@/store"
 import { MessageList } from "#web/chat/message-list"
+import { OPEN_IMAGE } from "#web/media/row"
 import { sourceOf } from "@/test/transcript"
 import { ToolContent } from "#web/chat/tool-content"
 import type { Role } from "@/chat/types"
@@ -39,6 +42,7 @@ const CENTERED = '<p align="center">Caudra</p>'
 const COMMENTED = "Before.\n\n<!-- a template hint -->\n\nAfter."
 const RAW_IMAGE = "look <img src=x onerror=alert(1)> here"
 const REMOTE_IMAGE = "Remote image: "
+const PARENT = "parent"
 const FOOTNOTE = "The footnote itself."
 const REFERENCED = [
   "Read [the docs][docs] first.[^1]",
@@ -154,6 +158,26 @@ describe("Markdown from the agent", () => {
     expect(markup).not.toContain("<img")
     expect(markup).toContain('aria-label="Open image: the chart"')
     expect(markup).toMatch(/<p[^>]*>See (?:<span[^>]*>)+<button/)
+  })
+
+  test("a subagent's relative image resolves in its parent's directory, the one the store knows", () => {
+    const store = createAppStore({
+      fetch: () => new Promise(() => undefined),
+      storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      openSocket: () => new Promise(() => undefined),
+      route: { read: () => null, write: () => undefined },
+      schedule: queueMicrotask,
+      newPromptId: () => crypto.randomUUID(),
+      setTimeout: () => () => undefined
+    })
+    store.setState({ sessions: { [PARENT]: emptySession(PARENT, "/project") } })
+    const markup = renderToStaticMarkup(
+      <StoreContext.Provider value={store}>
+        <MessageList transcript={sourceOf([{ type: "message", key: "m", role: "agent", text: "![the chart](chart.png)" }])} sessionId={`${PARENT}/child`} rootSessionId={PARENT} />
+      </StoreContext.Provider>
+    )
+
+    expect(markup).toContain(`aria-label="${OPEN_IMAGE}the chart"`)
   })
 
   test("a prompt renders markdown with the same safety rules as a reply", () => {

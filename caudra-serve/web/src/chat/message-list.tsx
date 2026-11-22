@@ -8,7 +8,6 @@ import { AT_END_PX, follow, FOLLOWING, JUMP_TO_LATEST, LIST_TOP_PX, SCROLL_INPUT
 import { FollowOutput } from "#web/chat/follow-output"
 import { inCapturedWindow } from "#web/chat/following-window"
 import { NearRoot } from "#web/chat/near"
-import { itemsOf } from "@/chat/reducer"
 import { lastRowOf } from "@/chat/reveal"
 import { ConversationRunning } from "@/chat/streaming"
 import { CLOSE_FIND, CONVERSATION_TURNS, FIND, matchCount, matchingRows, NEXT_MATCH, PREVIOUS_MATCH, turnLabel, turnStops } from "@/chat/navigation"
@@ -22,7 +21,6 @@ import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { dispatchKey, keyContext } from "#web/lib/keybindings"
 import { MediaProvider } from "#web/media/context"
-import { sessionMedia } from "@/media/model"
 import "#web/chat/timeline.css"
 
 const ESTIMATED_ROW_PX = 90
@@ -123,7 +121,7 @@ export const MessageList = memo(function MessageList({
 }: {
   transcript: TranscriptSource
   sessionId?: string
-  /** The saved session whose history holds this conversation, when it is a subagent's. */
+  /** The saved session whose history and worktree hold this conversation's media, when it is a subagent's. */
   rootSessionId?: string
   /** Where the list keeps its follow state and density, when not with the session's own. */
   scope?: string
@@ -209,7 +207,6 @@ export const MessageList = memo(function MessageList({
     goTo(index)
     onRevealed?.()
   }, [reveal, expand, rows, sessionId, goTo, onRevealed])
-  const media = useCallback(() => sessionMedia(itemsOf(transcript.get())), [transcript])
   useLayoutEffect(() => {
     const added = rows.length - seen.current.rows
     const local = prompt !== null && prompt !== seen.current.prompt && added > 0
@@ -328,7 +325,7 @@ export const MessageList = memo(function MessageList({
   const unseen = unseenLabel(state)
   const restored = opened.mode === "released" && opened.position !== null ? rows.findIndex((row) => row.key === opened.position!.row) : -1
   return (
-    <TranscriptContext value={transcript}><ConversationRunning value={running}><MediaProvider key={sessionId} media={media} sessionId={sessionId} rootSessionId={rootSessionId}><FollowOutput value={followOutput}><NearRoot value={scrollRoot}>
+    <TranscriptContext value={transcript}><ConversationRunning value={running}><MediaProvider key={sessionId} transcripts={[transcript]} sessionId={rootSessionId}><FollowOutput value={followOutput}><NearRoot value={scrollRoot}>
       <div
         ref={root}
         className="@container/timeline relative flex min-h-0 flex-1 flex-col"

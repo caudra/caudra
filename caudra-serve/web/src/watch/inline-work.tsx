@@ -1,9 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useRef } from "react"
+import { useEffect, useLayoutEffect, useRef } from "react"
 
-import { itemsOf } from "@/chat/reducer"
 import { ConversationRunning } from "@/chat/streaming"
 import { TranscriptContext, useRows, useWatchedTranscript } from "@/chat/transcript"
-import { sessionMedia } from "@/media/model"
 import { useApp } from "@/store"
 import type { Watch } from "@/watch/machine"
 import { AT_END_PX } from "@/chat/follow"
@@ -17,7 +15,6 @@ function WorkRows({ id, watch }: { id: string; watch: Watch }) {
   const rows = useRows(transcript)
   const box = useRef<HTMLDivElement>(null)
   const atEnd = useRef(true)
-  const media = useCallback(() => sessionMedia(itemsOf(transcript.get())), [transcript])
   useLayoutEffect(() => {
     if (atEnd.current && box.current) box.current.scrollTop = box.current.scrollHeight
   }, [rows])
@@ -25,7 +22,7 @@ function WorkRows({ id, watch }: { id: string; watch: Watch }) {
   return (
     <TranscriptContext value={transcript}>
       <ConversationRunning value={watch.availability.kind === "live"}>
-        <MediaProvider media={media} sessionId={watch.view?.live?.session ?? ""}>
+        <MediaProvider transcripts={[transcript]} sessionId={watch.view?.live?.session ?? ""}>
           <div
             ref={box}
             className="flex max-h-96 min-w-0 flex-col gap-2 overflow-y-auto"

@@ -5,6 +5,7 @@ import { deriveRows } from "@/chat/timeline"
 import { TimelineItem } from "#web/chat/timeline-row"
 import { fixedTranscript, ServicesContext, TranscriptContext, type ChatServices } from "@/chat/transcript"
 import { Button } from "#web/components/ui/button"
+import { MediaProvider } from "#web/media/context"
 import { sessionFeatures, useApp } from "@/store"
 import {
   TRANSCRIPT_PAGE_MESSAGES,
@@ -148,17 +149,19 @@ function TailTranscript({ sessionId, taskId, invocationId, terminal = false }: T
       )}
       {data && empty && <p className="text-sm text-muted-foreground">No saved messages yet.</p>}
       <ServicesContext value={READ_ONLY}>
-        <div className="flex min-w-0 flex-col gap-4" data-testid="task-transcript-rows">
-          {pages.map(({ cursor, source, rows }) => (
-            <TranscriptContext key={cursor} value={source}>
-              {rows.map((row) => (
-                <div key={row.key} data-transcript-row={`${cursor}/${row.key}`}>
-                  <TimelineItem row={row} />
-                </div>
-              ))}
-            </TranscriptContext>
-          ))}
-        </div>
+        <MediaProvider transcripts={pages.map(({ source }) => source)} sessionId={sessionId}>
+          <div className="flex min-w-0 flex-col gap-4" data-testid="task-transcript-rows">
+            {pages.map(({ cursor, source, rows }) => (
+              <TranscriptContext key={cursor} value={source}>
+                {rows.map((row) => (
+                  <div key={row.key} data-transcript-row={`${cursor}/${row.key}`}>
+                    <TimelineItem row={row} />
+                  </div>
+                ))}
+              </TranscriptContext>
+            ))}
+          </div>
+        </MediaProvider>
       </ServicesContext>
     </section>
   )
@@ -234,13 +237,15 @@ function ForwardTranscript({ sessionId, taskId, revision }: TranscriptProps) {
       )}
       {shownPage && (
         <ServicesContext value={READ_ONLY}>
-          <TranscriptContext value={shownPage.source}>
-            <div className="flex min-w-0 flex-col gap-4" data-testid="task-transcript-rows">
-              {rows.slice(0, shown).map((row) => (
-                <TimelineItem key={row.key} row={row} />
-              ))}
-            </div>
-          </TranscriptContext>
+          <MediaProvider transcripts={[shownPage.source]} sessionId={sessionId}>
+            <TranscriptContext value={shownPage.source}>
+              <div className="flex min-w-0 flex-col gap-4" data-testid="task-transcript-rows">
+                {rows.slice(0, shown).map((row) => (
+                  <TimelineItem key={row.key} row={row} />
+                ))}
+              </div>
+            </TranscriptContext>
+          </MediaProvider>
         </ServicesContext>
       )}
       {rows.length > shown && (

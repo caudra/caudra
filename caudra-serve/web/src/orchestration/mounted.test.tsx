@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { PROTOCOL_VERSION, type AnyMessage } from "@agentclientprotocol/sdk"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 
 import { emptySession } from "@/chat/reducer"
 import {
@@ -14,6 +15,8 @@ import { FROM_AGENT_TEXT, GUIDANCE_RETURNED_TEXT } from "@/composer/task-lanes"
 import { createAppStore, returnedOf, StoreContext, type AppState, type StoreDeps } from "@/store"
 import { Guide } from "./guide"
 import { Transcript } from "./transcript"
+import { appRouter } from "#web/router"
+import { OPEN_IMAGE } from "#web/media/row"
 import { TRANSCRIPT_FEATURE, TRANSCRIPT_TAIL_FEATURE, type TranscriptPosition } from "@/orchestration/model"
 
 const SESSION = "parent"
@@ -102,6 +105,34 @@ test("transcript pages replace each other, refresh generated IDs, and leave the 
   expect(button(container, "Load earlier").disabled).toBe(true)
   expect(app.getState().sessions[SESSION]).toBe(parent)
   expect(container.textContent).not.toContain("Fork from here")
+})
+
+test.each([["paged", []], ["tail", [TRANSCRIPT_TAIL_FEATURE]]])("an image in a %s saved transcript opens in the viewer", async (_view, serverFeatures) => {
+  const app = store()
+  app.setState({
+    serverFeatures,
+    sessions: { [SESSION]: emptySession(SESSION, "/project") },
+    taskTranscript: async () => ({
+      ...page,
+      updates: [{ ...page.updates[0], content: { type: "image", data: btoa("chart"), mimeType: "image/png" } }]
+    })
+  })
+  const { container } = mount(
+    <RouterContextProvider router={appRouter(createMemoryHistory({ initialEntries: ["/"] }))}>
+      <StoreContext.Provider value={app}>
+        <Transcript sessionId={SESSION} taskId={page.taskId} invocationId={page.invocationId} revision={0} />
+      </StoreContext.Provider>
+    </RouterContextProvider>
+  )
+  await act(async () => {})
+  const image = container.querySelector<HTMLButtonElement>(`button[aria-label^="${OPEN_IMAGE}"]`)
+  expect(image).not.toBeNull()
+  await act(async () => {
+    image!.click()
+    await import("#web/media/lightbox")
+  })
+  await act(async () => {})
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(image!.getAttribute("aria-label")!.slice(OPEN_IMAGE.length))
 })
 
 test("tail view prepends history, follows only matching saves, and resets for a replacement invocation", async () => {
