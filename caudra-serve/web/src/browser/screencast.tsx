@@ -48,6 +48,19 @@ export type BrowserViewProps = {
   area?: AreaControl | null
 }
 
+/** Draws a decoded frame of a `header.width` by `header.height` page, then frees its bitmap. */
+function paint(element: HTMLCanvasElement, bitmap: ImageBitmap, header: Frame["header"]) {
+  try {
+    element.width = bitmap.width
+    element.height = bitmap.height
+    element.style.aspectRatio = `${header.width} / ${header.height}`
+    element.getContext("2d")?.drawImage(bitmap, 0, 0)
+    element.dataset.frame = String(header.seq)
+  } finally {
+    bitmap.close()
+  }
+}
+
 export default function Screencast({
   subscribe,
   send,
@@ -71,8 +84,6 @@ export default function Screencast({
   const heldKeys = useRef(new Map<string, ReturnType<typeof keyMessage>>())
   const escape = useRef(0)
   const [countClick] = useState(clickCounter)
-  const selectionRef = useRef(selection)
-  selectionRef.current = selection
 
   useEffect(() => {
     const element = canvas.current!
@@ -83,18 +94,10 @@ export default function Screencast({
       newest = header.seq
       void createImageBitmap(new Blob([new Uint8Array(jpeg)], { type: "image/jpeg" }))
         .then((bitmap) => {
-          try {
-            if (disposed || header.seq !== newest) return
-            element.width = bitmap.width
-            element.height = bitmap.height
-            element.style.aspectRatio = `${header.width} / ${header.height}`
-            viewport.current = { width: header.width, height: header.height }
-            element.getContext("2d")?.drawImage(bitmap, 0, 0)
-            element.dataset.frame = String(header.seq)
-            setFrameError(false)
-          } finally {
-            bitmap.close()
-          }
+          if (disposed || header.seq !== newest) return bitmap.close()
+          viewport.current = { width: header.width, height: header.height }
+          paint(element, bitmap, header)
+          setFrameError(false)
         })
         .catch(() => {
           if (!disposed) setFrameError(true)
@@ -280,8 +283,8 @@ export default function Screencast({
       onCopy={(event) => {
         event.preventDefault()
         event.stopPropagation()
-        event.clipboardData.setData("text/plain", selectionRef.current)
-        if (selectionRef.current) sayCopied(copiedLabel(selectionRef.current, SELECTION, true), SELECTION)
+        event.clipboardData.setData("text/plain", selection)
+        if (selection) sayCopied(copiedLabel(selection, SELECTION, true), SELECTION)
       }}
     >
       <div ref={stage} className="browser-stage" data-keyboard-surface>

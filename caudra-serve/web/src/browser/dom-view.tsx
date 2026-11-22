@@ -71,8 +71,7 @@ export default function DomView({
   const [menu, setMenu] = useState<FrameMenu | null>(null)
   const queue = useRef<ReturnType<typeof frameQueue> | null>(null)
   const grabbing = grab?.on ?? false
-  const state = useRef({ type: "state" as const, enabled, selection, grabbing })
-  state.current = { type: "state", enabled, selection, grabbing }
+  const viewState = useEffectEvent(() => ({ type: "state" as const, enabled, selection, grabbing }))
   const { capability, frameTicket, subscribe, fallback } = dom
   const picked = useEffectEvent((keep: boolean) => grab?.pick(keep))
   const canceled = useEffectEvent(() => grab?.cancel())
@@ -94,11 +93,13 @@ export default function DomView({
       switch (message.type) {
         case "ready":
           clearTimeout(timeout)
-          pending.push(state.current)
+          pending.push(viewState())
           pending.ready()
           break
         case "input":
-          if (state.current.enabled) send({ type: "domInput", seq: ++seq, input: message.input })
+          if (!viewState().enabled) break
+          seq += 1
+          send({ type: "domInput", seq, input: message.input })
           break
         case "regions":
           ack({ type: "domRegions", nodes: message.nodes })
@@ -116,7 +117,7 @@ export default function DomView({
           setHover(message.box ? message : null)
           break
         case "pick":
-          if (!state.current.grabbing) break
+          if (!viewState().grabbing) break
           picked(message.keep)
           send({ type: "domGrab", target: message.target })
           break
@@ -149,7 +150,7 @@ export default function DomView({
   }, [capability, frameTicket, subscribe, fallback, send, ack])
 
   useEffect(() => {
-    queue.current?.push(state.current)
+    queue.current?.push({ type: "state", enabled, selection, grabbing })
     if (!grabbing) setHover(null)
   }, [enabled, selection, grabbing])
   useEffect(() => {
