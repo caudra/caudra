@@ -158,6 +158,10 @@ A `question` that starts with the name of a [custom command](#slash-commands), s
 
 `clarify: {"context"}` asks about a question form that waits for an answer, as **Ask about this** does in the [web UI](/docs/serve/#chat). `context` is the form as the client shows it, with its questions and choices. The model answers with that form in view, and the notifications carry `clarifying: true`. Each ask with `clarify` continues one clarifying thread per conversation, kept apart from the other side questions. `newThread` has no effect beside `clarify`, so a client cannot start a fresh clarifying thread. An empty `context`, one over 64 KiB, or `clarify` in a session that does not list `btw/clarify` fails with `invalid_params`. Sessions list `btw/clarify` in their features only when they send their questions as `_caudra/question`. A session a TUI tab holds does, and so does a session started by a client that sets [`caudra/nativeQuestions`](#permissions-and-questions).
 
+### Token estimates (experimental)
+
+Sessions that list `tokens/estimate` in their features take `_caudra/tokens/estimate`, with `sessionId` and `items`. Each item is an array of the content blocks one part of a prompt would send, such as a quote or an image. The answer is `{"tokens", "total"}`. `tokens` has one count per item, in order, and `total` adds them up. Caudra reads each item as a prompt reads it, so a quote counts the `--- uri ---` line it is sent under, an image counts by its size in pixels, and a PDF counts by its pages. Counts use the o200k encoding, scaled for the session's model by what its provider billed. Treat them as estimates. An item with a `resource_link` counts as `null`, because the agent reads the linked file itself, and so does a block the prompt cannot read. A request with more than 64 items, or more than 8 MiB of text and base64, fails with `invalid_params`.
+
 ### Changed files (experimental)
 
 | Method | What it does |
