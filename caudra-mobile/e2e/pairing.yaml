@@ -2,13 +2,15 @@ appId: ${APP_ID}
 ---
 - extendedWaitUntil:
     visible:
-      id: (pairing-link|add-server)
+      id: (pairing-link|server-switcher)
     timeout: 120000
 - runFlow:
     when:
       visible:
-        id: add-server
+        id: server-switcher
     commands:
+      - tapOn:
+          id: server-switcher
       - tapOn:
           id: add-server
 - extendedWaitUntil:

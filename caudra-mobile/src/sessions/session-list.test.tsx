@@ -1,12 +1,17 @@
 import { expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
+import { router } from "expo-router"
 
 import type { SessionStatus } from "@/events/stream"
+import { SELF_NODE } from "@/lib/node"
+import { RECEIPT_LABEL } from "@/receipt/review"
 import type { ListedSession } from "@/sessions/api"
+import { ATTENTION_LABELS } from "@/sessions/organization"
 import { BLOCKERS } from "@/sessions/triage"
 import { StoreContext, type AppState, type AppStore } from "@/store"
 import { savedCopyText } from "~/servers/saved-copy-note"
 import { INBOX_EMPTY, SessionList, STATUS_STALE } from "~/sessions/session-list"
+import { receiptHref } from "~/receipt/link"
 import { SESSION_ARCHIVED } from "~/sessions/session-row"
 import { quietStore } from "~/test/quiet-store"
 
@@ -58,7 +63,8 @@ test("a home with a session waiting opens on Needs you, with what it waits for, 
   store.setState({ listed: [BLOCKED, LIVE], statuses: { [BLOCKED.id]: blocked(BLOCKED.id) } })
   await show(store)
 
-  expect(screen.getByTestId(`blocker-${BLOCKED.id}`)).toHaveTextContent(BLOCKERS.approval!, { exact: false })
+  expect(screen.getByTestId(`session-${BLOCKED.id}`)).toHaveTextContent(ATTENTION_LABELS.approval, { exact: false })
+  expect(screen.getByTestId(`blocker-${BLOCKED.id}`)).toHaveTextContent(new RegExp(`^${BLOCKERS.approval!}.* · repo$`))
   expect(screen.queryByTestId(`session-${LIVE.id}`)).toBeNull()
 
   await fireEvent.press(screen.getByTestId("filter-all"))
@@ -97,6 +103,8 @@ test("Finished since you looked lists what changed after the last look, with wha
 
   expect(screen.getByTestId(`session-${DONE.id}`)).toHaveTextContent(DONE.lastReply!, { exact: false })
   expect(screen.queryByTestId(`session-${BLOCKED.id}`)).toBeNull()
+  await fireEvent.press(screen.getByRole("button", { name: `${RECEIPT_LABEL}: ${DONE.title}` }))
+  expect(router.push).toHaveBeenCalledWith(receiptHref(SELF_NODE, DONE.id))
 })
 
 test("archiving a row goes through the store's change, which offers the Undo", async () => {

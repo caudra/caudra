@@ -5,7 +5,12 @@ appId: ${APP_ID}
       id: session-${SESSION_ID}
     timeout: 15000
 - tapOn:
-    id: sign-out
+    id: settings
+- scrollUntilVisible:
+    element:
+      id: settings-sign-out-.*
+- tapOn:
+    id: settings-sign-out-.*
 - tapOn:
     id: android:id/button1
 - assertNotVisible:

@@ -2,10 +2,11 @@ import { Alert, Pressable, Text, View } from "react-native"
 import { router } from "expo-router"
 
 import { errorMessage } from "@/lib/error-message"
+import type { PillTone } from "@/lib/state-tone"
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import { outcomeLine, sessionLabel, type ListedSession } from "@/sessions/api"
-import { ATTENTION_LABELS, needsUser, sessionAttention } from "@/sessions/organization"
+import { ATTENTION_LABELS, needsUser, sessionAttention, type Attention } from "@/sessions/organization"
 import { BLOCKERS, blockerDetail, finishedSinceLooked, waited, waitingSince } from "@/sessions/triage"
 import { nodeLabel, projectsOf, useApp, type AppState } from "@/store"
 import { chatHref } from "~/navigation/routes"
@@ -15,7 +16,9 @@ import { useSilence } from "~/push/session-notifications"
 import { SessionGlyph } from "~/sessions/session-glyph"
 import { SwipeRow } from "~/sessions/swipe-row"
 import { Icon } from "~/ui/icon"
+import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
+import { StatusPill } from "~/ui/status-pill"
 
 export const ARCHIVE = "Archive"
 export const PIN = "Pin"
@@ -25,6 +28,14 @@ export const SESSION_PINNED = "Session pinned"
 export const SESSION_UNPINNED = "Session unpinned"
 const ERROR_TITLE = "Error"
 const PLACE_SEPARATOR = " · "
+const ATTENTION_TONES: Record<Attention, PillTone> = {
+  approval: "warn",
+  input: "warn",
+  plan: "warn",
+  failed: "error",
+  working: "busy",
+  unseen: "ok",
+}
 
 /** Where `session` works: its project and checkout, and the machine when it is not the server's own. */
 export function placeLine(state: AppState, session: ListedSession): string {
@@ -34,8 +45,9 @@ export function placeLine(state: AppState, session: ListedSession): string {
 }
 
 /** One session in the home list: its title, whether its notifications are
- * muted or snoozed, what it waits on and for how long, what it last came to,
- * and where it works. A swipe archives or pins it, each with an Undo. */
+ * muted or snoozed, how it stands, and one line of what it waits on and for
+ * how long, else what it last came to, then where it works. A swipe archives
+ * or pins it, each with an Undo. */
 export function SessionRow({ session }: { session: ListedSession }) {
   const title = sessionLabel(session, useApp((state) => state.sessions[session.id]?.title))
   const pill = useApp((state) => sessionAttention(state, session.id))
@@ -47,8 +59,8 @@ export function SessionRow({ session }: { session: ListedSession }) {
   const waiting = needsUser(pill)
   const finished = useApp(state => finishedSinceLooked(session, pill, state.looked)) || (pill === null && !!session.lastReply)
   const since = waiting ? waitingSince(session, heard) : null
-  const blocker = waiting && pill !== null ? [BLOCKERS[pill], since === null ? null : waited(since, Date.now())].filter(Boolean).join(PLACE_SEPARATOR) : null
-  const outcome = outcomeLine(session, title)
+  const blocker = waiting && pill !== null ? [BLOCKERS[pill], since === null ? null : waited(since, Date.now()), detail].filter(Boolean).join(PLACE_SEPARATOR) : null
+  const lead = blocker ?? outcomeLine(session, title)
   const pinLabel = session.pinned ? UNPIN : PIN
 
   function change(patch: { archived?: boolean; pinned?: boolean }, label: string) {
@@ -59,50 +71,37 @@ export function SessionRow({ session }: { session: ListedSession }) {
 
   return (
     <SwipeRow left={{ label: ARCHIVE, icon: icons.archive, run: archive }} right={{ label: pinLabel, icon: icons.pin, run: pin }}>
-      <Pressable
-        testID={`session-${session.id}`}
-        accessibilityRole="button"
-        accessibilityActions={[
-          { name: "archive", label: ARCHIVE },
-          { name: "pin", label: pinLabel },
-        ]}
-        onAccessibilityAction={({ nativeEvent }) => (nativeEvent.actionName === "archive" ? archive() : pin())}
-        className="gap-1 border-b border-border px-4 py-3 active:bg-accent"
-        onPress={() => router.push(chatHref(nodeOf(session), session.id))}
-      >
-        <View className="flex-row items-center gap-2">
-          <SessionGlyph pill={pill} pinned={session.pinned} />
-          <Text numberOfLines={1} className="flex-1 text-base text-foreground">
-            {title}
-          </Text>
-          {silence !== null && (
-            <View testID={`silenced-${session.id}`} accessible accessibilityLabel={silence}>
-              <Icon icon={icons.mute} size="sm" className="text-muted-foreground" />
-            </View>
-          )}
-          {pill !== null && (
-            <Text className={`rounded-md px-2 py-0.5 text-xs ${waiting ? "bg-destructive text-white" : "bg-muted text-muted-foreground"}`}>
-              {ATTENTION_LABELS[pill]}
+      <View className="flex-row items-center border-b border-border pr-2">
+        <Pressable
+          testID={`session-${session.id}`}
+          accessibilityRole="button"
+          accessibilityActions={[
+            { name: "archive", label: ARCHIVE },
+            { name: "pin", label: pinLabel },
+          ]}
+          onAccessibilityAction={({ nativeEvent }) => (nativeEvent.actionName === "archive" ? archive() : pin())}
+          className="min-w-0 flex-1 gap-1 py-3 pl-4 pr-2 active:bg-accent"
+          onPress={() => router.push(chatHref(nodeOf(session), session.id))}
+        >
+          <View className="flex-row items-center gap-2">
+            <SessionGlyph pill={pill} pinned={session.pinned} />
+            <Text numberOfLines={1} className="flex-1 text-base text-foreground">
+              {title}
             </Text>
-          )}
-        </View>
-        {blocker !== null && (
-          <Text testID={`blocker-${session.id}`} numberOfLines={2} className="text-sm font-medium text-destructive">
-            {detail === null ? blocker : `${blocker}${PLACE_SEPARATOR}${detail}`}
+            {silence !== null && (
+              <View testID={`silenced-${session.id}`} accessible accessibilityLabel={silence}>
+                <Icon icon={icons.mute} size="sm" className="text-muted-foreground" />
+              </View>
+            )}
+            {pill !== null && <StatusPill label={ATTENTION_LABELS[pill]} tone={ATTENTION_TONES[pill]} live={pill === "working"} />}
+          </View>
+          <Text testID={blocker === null ? undefined : `blocker-${session.id}`} numberOfLines={2} className="text-sm text-muted-foreground">
+            {lead !== null && <Text className={blocker === null ? undefined : "font-medium text-foreground"}>{lead}{PLACE_SEPARATOR}</Text>}
+            {place}
           </Text>
-        )}
-        {outcome !== null && (
-          <Text numberOfLines={1} className="text-sm text-muted-foreground">
-            {outcome}
-          </Text>
-        )}
-        <Text numberOfLines={1} className="text-xs text-muted-foreground">
-          {place}
-        </Text>
-      </Pressable>
-      {finished && <Pressable accessibilityRole="button" accessibilityLabel={`${RECEIPT_LABEL}: ${title}`} testID={`receipt-${session.id}`} className="min-h-11 justify-center px-4" onPress={() => router.push(receiptHref(nodeOf(session), session.id))}>
-        <Text className="text-sm text-primary">{RECEIPT_LABEL}</Text>
-      </Pressable>}
+        </Pressable>
+        {finished && <IconButton testID={`receipt-${session.id}`} icon={icons.diff} label={`${RECEIPT_LABEL}: ${title}`} onPress={() => router.push(receiptHref(nodeOf(session), session.id))} />}
+      </View>
     </SwipeRow>
   )
 }
