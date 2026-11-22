@@ -18,6 +18,7 @@ import {
   type RevertAnchor,
 } from "@/acp/controls"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
+import { TOKENS_ESTIMATE_FEATURE, type TokenEstimate } from "@/acp/tokens"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks, promptBlocks, type Draft } from "@/composer/draft"
 import type { AskDraft } from "@/chat/question"
@@ -76,6 +77,8 @@ export interface ChatState {
   editDiff: (sessionId: string, request: EditRequest) => Promise<ChangeView | null>
   mcpResources: AcpChannel["mcpResources"]
   mcpRead: AcpChannel["mcpRead"]
+  /** What each item would add to `sessionId`'s context, or null where its server cannot say. */
+  estimateTokens: (sessionId: string, items: ContentBlock[][]) => Promise<TokenEstimate | null>
   orchestrationRevision: Record<string, number>
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
   /** The child conversation each session shows beside or over its own, by session id. */
@@ -385,6 +388,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       },
       mcpResources: async (sessionId) => explained(opened(sessionId).mcpResources(sessionId)),
       mcpRead: async (sessionId, server, uri) => explained(opened(sessionId).mcpRead(sessionId, server, uri)),
+      estimateTokens: async (sessionId, items) => {
+        const through = ready(sessionId)
+        return through && supports(sessionId, TOKENS_ESTIMATE_FEATURE) ? through.estimateTokens(sessionId, items) : null
+      },
       newSession: (cwd, model, node = SELF_NODE, instance, placement = "tab") =>
         runtime.startSession((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(instance === undefined ? {} : { instance }) })),
       send: (sessionId, text, draft) => {

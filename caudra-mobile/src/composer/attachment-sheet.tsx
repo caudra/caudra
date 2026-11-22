@@ -1,9 +1,10 @@
 import type { LucideIcon } from "lucide-react-native"
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import { Text, TextInput } from "react-native"
 
 import { attachmentText, sentHeading, withText, type Attachment } from "@/composer/draft"
-import { attachmentOrigin, COPY_PATH, LINK_NOTE, SENT_UNDER } from "@/composer/inspect"
+import { attachmentOrigin, COPY_PATH, LINK_NOTE, SENT_UNDER, tokensLabel } from "@/composer/inspect"
+import { useAttachmentTokens } from "@/headless/use-attachment-tokens"
 import { linesLabel } from "@/composer/pastes"
 import { BottomSheet, Buttons, SheetButton, SheetTitle } from "~/asks/controls"
 import { DISCARD_QUESTION } from "~/composer/paste-editor"
@@ -21,6 +22,8 @@ const PATH_LABEL = "Path"
 const MAX_EDITOR_HEIGHT_CLASS = "max-h-96"
 const META_SEPARATOR = " · "
 const KIB = 1024
+/** How long the estimate of edited text waits for typing to pause. */
+const ESTIMATE_DELAY_MS = 400
 
 function kibLabel(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / KIB))} KiB`
@@ -36,11 +39,13 @@ export function attachmentIcon(attachment: Attachment): LucideIcon {
 /** What `attachment` sends: its text to edit, or what it links or holds.
  * `save` stores an edit and answers whether the draft took it; closing with
  * edits asks before dropping them. */
-export function AttachmentSheet({ attachment, locked, save, remove, onClose }: { attachment: Attachment; locked: boolean; save: (attachment: Attachment) => boolean; remove: () => void; onClose: () => void }) {
+export function AttachmentSheet({ sessionId, attachment, locked, save, remove, onClose }: { sessionId: string; attachment: Attachment; locked: boolean; save: (attachment: Attachment) => boolean; remove: () => void; onClose: () => void }) {
   const original = attachmentText(attachment)
   const [text, setText] = useState(original ?? "")
   const [discarding, setDiscarding] = useState(false)
   const dirty = original !== null && text !== original
+  const sent = useMemo(() => (original === null ? attachment : withText(attachment, text)), [attachment, original, text])
+  const tokens = useAttachmentTokens(sessionId, sent, dirty ? ESTIMATE_DELAY_MS : 0)
   const heading = sentHeading(attachment)
   const link = attachment.kind === "resource" && attachment.block.type === "resource_link" ? attachment.block : null
 
@@ -70,7 +75,7 @@ export function AttachmentSheet({ attachment, locked, save, remove, onClose }: {
   )
 
   const blob = attachment.kind === "resource" && attachment.block.type === "resource" && "blob" in attachment.block.resource
-  const meta = [attachmentOrigin(attachment), ...(original === null ? [] : [linesLabel(text)]), ...(blob ? [kibLabel(attachment.size)] : [])].join(META_SEPARATOR)
+  const meta = [attachmentOrigin(attachment), ...(original === null ? [] : [linesLabel(text)]), ...(blob ? [kibLabel(attachment.size)] : []), ...(tokens === null ? [] : [tokensLabel(tokens)])].join(META_SEPARATOR)
 
   return (
     <BottomSheet visible onClose={close} testID="attachment-sheet" footer={footer}

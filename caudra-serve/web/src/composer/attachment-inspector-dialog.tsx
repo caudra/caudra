@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react"
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 import type { EditorView } from "@codemirror/view"
 import { FileIcon } from "lucide-react"
 
@@ -10,7 +10,8 @@ import {
   withText,
   type Attachment
 } from "@/composer/draft"
-import { attachmentOrigin, COPY_PATH, LINK_NOTE, SENT_UNDER } from "@/composer/inspect"
+import { attachmentOrigin, COPY_PATH, LINK_NOTE, SENT_UNDER, tokensLabel } from "@/composer/inspect"
+import { useAttachmentTokens } from "@/headless/use-attachment-tokens"
 import { linesLabel } from "@/composer/pastes"
 import { BINARY_HEADER } from "@/workbench/client"
 import { sourceUrl } from "@/media/source"
@@ -38,6 +39,8 @@ const PDF_TYPE = "application/pdf"
 const SAVE_KEY = "s"
 const EDITOR_PANELS = ".cm-panel"
 const META_SEPARATOR = " · "
+/** How long the estimate of edited text waits for typing to pause. */
+const ESTIMATE_DELAY_MS = 400
 
 type Preview = { text: string; truncated: boolean } | { note: string }
 
@@ -97,6 +100,8 @@ export default function AttachmentInspectorDialog({ sessionId, attachment, save,
   const removed = useRef(false)
   const dirty = original !== null && text !== original
   const blank = text.trim() === ""
+  const sent = useMemo(() => (original === null ? attachment : withText(attachment, text)), [attachment, original, text])
+  const tokens = useAttachmentTokens(sessionId, sent, dirty ? ESTIMATE_DELAY_MS : 0)
   const heading = sentHeading(attachment)
   const block = attachment.kind === "resource" ? attachment.block : null
   const link = block?.type === "resource_link" ? block : null
@@ -105,7 +110,8 @@ export default function AttachmentInspectorDialog({ sessionId, attachment, save,
   const meta = [
     attachmentOrigin(attachment),
     ...(original === null ? [] : [linesLabel(text), formatBytes(byteLength(text))]),
-    ...(block?.type === "resource" && "blob" in block.resource ? [formatBytes(attachment.size)] : [])
+    ...(block?.type === "resource" && "blob" in block.resource ? [formatBytes(attachment.size)] : []),
+    ...(tokens === null ? [] : [tokensLabel(tokens)])
   ].join(META_SEPARATOR)
 
   const store = () => {

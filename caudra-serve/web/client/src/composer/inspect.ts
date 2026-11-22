@@ -1,3 +1,4 @@
+import { formatTokens } from "@/chat/turn/facts"
 import { attachmentText, type Attachment, type ContextSource } from "@/composer/draft"
 
 export const EDIT = "Edit"
@@ -40,4 +41,9 @@ export function attachmentOrigin(attachment: Attachment): string {
     case "image":
       return attachment.mimeType
   }
+}
+
+/** An estimate as the agent words it: `~340 tokens`, `~2.1k tokens`, `~1 token`. */
+export function tokensLabel(tokens: number): string {
+  return `~${formatTokens(tokens)} ${tokens === 1 ? "token" : "tokens"}`
 }

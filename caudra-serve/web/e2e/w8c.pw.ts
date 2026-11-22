@@ -14,6 +14,8 @@ const FILE_CHIP = "fixture.txt:1"
 const EDIT_QUOTE = `Edit ${CITE_REPLY_LABEL}`
 const SAVE = "Save"
 const EDIT_MARK = "edited-in-inspector-7731"
+/** A token estimate as the server's count reads: `~12 tokens`, `~1.2k tokens`. */
+const ESTIMATE = /~\d[\d.]*[kmb]? tokens?/
 const exec = promisify(execFile)
 
 async function select(target: Locator, phrase: string) {
@@ -114,6 +116,7 @@ test("composer highlights tokens, quotes a selection and sends the quote with th
   await expect(chips).toHaveCount(2)
   await expect(chips.filter({ hasText: FILE_CHIP })).toContainText(FILE_TEXT)
   await expect(reply).toBeVisible()
+  await expect(chips.getByTestId("attachment-tokens")).toHaveText([ESTIMATE, ESTIMATE])
   await shot(page, `${info.project.name}-w8c-chips-dark`)
   await input.fill("/compact")
   await input.press("Escape")
@@ -128,6 +131,7 @@ test("composer highlights tokens, quotes a selection and sends the quote with th
   const inspector = page.getByTestId("attachment-inspector")
   const quote = inspector.getByRole("textbox", { name: CITE_REPLY_LABEL, exact: true })
   await expect(quote).toContainText(CITE_QUOTE)
+  await expect(inspector).toContainText(ESTIMATE)
   await shot(page, `${info.project.name}-w8c-inspector`)
   await quote.press("Control+End")
   await quote.pressSequentially(` ${EDIT_MARK}`)
