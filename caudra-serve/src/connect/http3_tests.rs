@@ -26,7 +26,7 @@ use quinn::{
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use rustls::{ClientConfig, RootCertStore};
-use serde_json::Value;
+use serde_json::{Value, json};
 use test_case::test_case;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::runtime::Handle;
@@ -37,7 +37,8 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH};
-use super::direct::{DirectVia, REQUEST_REJECTED};
+use super::direct::REQUEST_REJECTED;
+use super::limits::PER_NETWORK;
 use super::quic::{ALT_SVC_H3, Http3State, TunnelTransport};
 use super::relay_tests::{
     DEVTOOLS_SOCKET, ECHOES, FOREIGN_SITE, FRAME, LINK_SOCKET, LocalRelay, NO_PROTOCOL,
@@ -46,13 +47,15 @@ use super::relay_tests::{
 };
 use super::{ConnectState, ConnectStatus};
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
+use crate::auth::{TOO_MANY_SIGN_INS, UNKNOWN_HOST};
 use crate::devices::DEVICES_PATH;
 use crate::events::EVENTS_PATH;
 use crate::http3::H3_ALPN;
 use crate::http3::native_socket_tests::{Listener, next};
 use crate::http3::test_client::{self, Opened, Requests};
 use crate::http3::udp_gate::{Gate, UdpGate};
-use crate::routes::{INFO_PATH, NO_REFERRER};
+use crate::route::DirectVia;
+use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_PATH, NO_REFERRER};
 use crate::terminal::TERMINAL_PROTOCOL;
 use crate::test_server::{PAGE_PATH, Reply, TestServer, own_acp_path};
 
@@ -74,6 +77,12 @@ const NEVER_STOPPED: &str = "connect never stopped";
 const NEVER_DIRECT: &str = "connect never named the address the relay saw";
 /// A label of the device's zone that is not the server's.
 const OTHER_LABEL: &str = "someone-else";
+const LOCALHOST: &str = "localhost";
+const WRONG_CODE: &str = "not-a-login-code";
+const JSON: &str = "application/json";
+/// Another client network: sign-ins count per IPv4 address.
+#[cfg(target_os = "linux")]
+const OTHER_NETWORK: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 
 /// What moves under a live HTTP/3 connection.
 #[derive(Debug)]
@@ -97,7 +106,16 @@ impl H3Client {
     }
 
     async fn connect_at(relay: &TestRelay, address: SocketAddr, host: &str) -> Self {
-        let (endpoint, connection) = quic_connect_at(relay, address, host).await.unwrap();
+        Self::connect_from(relay, LOOPBACK, address, host).await
+    }
+
+    async fn connect_from(
+        relay: &TestRelay,
+        from: IpAddr,
+        address: SocketAddr,
+        host: &str,
+    ) -> Self {
+        let (endpoint, connection) = quic_connect_from(relay, from, address, host).await.unwrap();
         let (mut driver, requests) = h3::client::new(h3_quinn::Connection::new(connection))
             .await
             .unwrap();
@@ -142,16 +160,40 @@ impl H3Client {
     }
 
     async fn get(&mut self, host: &str, path: &str, token: Option<&str>) -> Reply {
-        let (response, mut stream) = self.open(host, path, token).await;
-        let mut body = Vec::new();
-        while let Some(mut chunk) = stream.recv_data().await.unwrap() {
-            body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
-        }
-        Reply {
-            status: response.status(),
-            headers: response.headers().clone(),
-            body: String::from_utf8(body).unwrap(),
-        }
+        let (response, stream) = self.open(host, path, token).await;
+        replied(response, stream).await
+    }
+
+    /// Posts `body` as JSON to `path` at `host`, from a page of its own.
+    async fn post_json(&mut self, host: &str, path: &str, body: &Value) -> Reply {
+        let request = Request::post(https_url(host, path))
+            .header(ORIGIN, https_url(host, ""))
+            .header(CONTENT_TYPE, JSON)
+            .body(())
+            .unwrap();
+        let mut stream = self.requests.send_request(request).await.unwrap();
+        stream
+            .send_data(Bytes::from(body.to_string()))
+            .await
+            .unwrap();
+        stream.finish().await.unwrap();
+        let response = stream.recv_response().await.unwrap();
+        replied(response, stream).await
+    }
+}
+
+async fn replied(
+    response: Response<()>,
+    mut stream: RequestStream<BidiStream<Bytes>, Bytes>,
+) -> Reply {
+    let mut body = Vec::new();
+    while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+        body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    Reply {
+        status: response.status(),
+        headers: response.headers().clone(),
+        body: String::from_utf8(body).unwrap(),
     }
 }
 
@@ -169,10 +211,20 @@ async fn quic_connect_at(
     address: SocketAddr,
     host: &str,
 ) -> Result<(Endpoint, Connection), QuicConnectionError> {
+    quic_connect_from(relay, LOOPBACK, address, host).await
+}
+
+/// [`quic_connect_at`] from a socket at `from`.
+async fn quic_connect_from(
+    relay: &TestRelay,
+    from: IpAddr,
+    address: SocketAddr,
+    host: &str,
+) -> Result<(Endpoint, Connection), QuicConnectionError> {
     let mut tls = ClientConfig::clone(&relay.client_config());
     tls.alpn_protocols = vec![H3_ALPN.to_vec()];
     let config = QuinnClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
-    let endpoint = Endpoint::client(SocketAddr::new(LOOPBACK, 0)).unwrap();
+    let endpoint = Endpoint::client(SocketAddr::new(from, 0)).unwrap();
     let connection = endpoint
         .connect_with(config, address, host)
         .unwrap()
@@ -276,9 +328,9 @@ fn no_http3_is_advertised_while_it_is_off(relay_without_udp: bool) {
     assert!(!tcp.body.contains(WEBTRANSPORT_OFFERED));
 }
 
-#[test]
-fn a_client_reaches_the_server_directly_at_the_address_the_relay_saw() {
-    let relay = LocalRelay::start();
+/// A server with `[connect] direct` on, its status once it names the
+/// address the relay saw, and that address.
+fn direct_hub(relay: &LocalRelay) -> (TestServer, ConnectStatus, SocketAddr) {
     let mut access = relay.access();
     access.connect.as_mut().unwrap().direct = true;
     let hub = TestServer::start_with_access(access);
@@ -296,6 +348,13 @@ fn a_client_reaches_the_server_directly_at_the_address_the_relay_saw() {
         .find(|candidate| candidate.via == DirectVia::Public)
         .unwrap()
         .address;
+    (hub, status, public)
+}
+
+#[test]
+fn a_client_reaches_the_server_directly_at_the_address_the_relay_saw() {
+    let relay = LocalRelay::start();
+    let (_hub, status, public) = direct_hub(&relay);
     let host = status.host.unwrap();
     let other_host = format!("{OTHER_LABEL}.{}", status.device_host.unwrap());
 
@@ -321,6 +380,82 @@ fn a_client_reaches_the_server_directly_at_the_address_the_relay_saw() {
         matches!(&refused, QuicConnectionError::ApplicationClosed(close) if close.error_code == REQUEST_REJECTED.into()),
         "{refused}"
     );
+}
+
+#[test]
+fn a_direct_connection_answers_only_the_connect_host_and_shows_as_direct() {
+    let relay = LocalRelay::start();
+    let (hub, status, public) = direct_hub(&relay);
+    let host = status.host.unwrap();
+    let token = hub.device_token();
+
+    let (misdirected, devices) = relay.block_on(async {
+        let mut client = H3Client::connect_at(relay.relay(), public, &host).await;
+        (
+            client.get(LOCALHOST, PAGE_PATH, None).await,
+            client.get(&host, DEVICES_PATH, Some(&token)).await,
+        )
+    });
+
+    assert_eq!(misdirected.status, StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(misdirected.body, UNKNOWN_HOST);
+    assert_eq!(devices.status, StatusCode::OK, "{}", devices.body);
+    let devices: Value = serde_json::from_str(&devices.body).unwrap();
+    let route = devices
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["current"] == true)
+        .map(|device| &device["last_route"])
+        .unwrap();
+    assert_eq!(
+        (&route["path"], &route["direct_via"], &route["transport"]),
+        (&json!("direct"), &json!("public"), &json!("quic"))
+    );
+}
+
+/// Past the limit even a good code is refused from that client's address,
+/// as through the relay, while another address still signs in.
+#[test]
+fn direct_sign_ins_stop_at_the_limit_for_the_clients_network() {
+    let relay = LocalRelay::start();
+    let (hub, status, public) = direct_hub(&relay);
+    let host = status.host.unwrap();
+    let code = hub.login_code();
+
+    let (failed, refused) = relay.block_on(async {
+        let mut client = H3Client::connect_at(relay.relay(), public, &host).await;
+        let mut failed = Vec::new();
+        for _ in 0..PER_NETWORK {
+            let reply = client
+                .post_json(&host, LOGIN_PATH, &json!({ LOGIN_CODE_FIELD: WRONG_CODE }))
+                .await;
+            failed.push(reply.status);
+        }
+        let refused = client
+            .post_json(&host, LOGIN_PATH, &json!({ LOGIN_CODE_FIELD: code }))
+            .await;
+        (failed, refused)
+    });
+
+    assert!(
+        failed
+            .iter()
+            .all(|status| *status == StatusCode::UNAUTHORIZED),
+        "{failed:?}"
+    );
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.body, TOO_MANY_SIGN_INS);
+    #[cfg(target_os = "linux")]
+    {
+        let elsewhere = relay.block_on(async {
+            H3Client::connect_from(relay.relay(), OTHER_NETWORK, public, &host)
+                .await
+                .post_json(&host, LOGIN_PATH, &json!({ LOGIN_CODE_FIELD: code }))
+                .await
+        });
+        assert_eq!(elsewhere.status, StatusCode::OK, "{}", elsewhere.body);
+    }
 }
 
 #[test]

@@ -124,7 +124,7 @@ mod tests {
 
     use super::*;
     use crate::route::{RoutePath, RouteTransport, classify};
-    use crate::{Ingress, Peer, Tailnet};
+    use crate::{ConnectPath, Ingress, Peer, Tailnet};
 
     const EARLIER: u64 = 1_700_000_000_000;
     const LATER: u64 = EARLIER + 1;
@@ -168,7 +168,14 @@ mod tests {
 
     fn route(addr: &str, tailnet: bool, ingress: Ingress, version: Version, since: u64) -> Route {
         let addr: SocketAddr = addr.parse().unwrap();
-        classify(&Peer::from(addr), Tailnet(tailnet), ingress, version, since)
+        classify(
+            &Peer::from(addr),
+            Tailnet(tailnet),
+            ingress,
+            ConnectPath::Relayed,
+            version,
+            since,
+        )
     }
 
     fn lan(since: u64) -> Route {

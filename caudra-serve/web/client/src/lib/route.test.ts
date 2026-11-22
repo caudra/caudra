@@ -12,7 +12,7 @@ test.each<[Route, string]>([
   [{ ...LAN, path: "tailscale" }, "Tailscale · TCP"],
   [{ ...LAN, path: "local", transport: "unix" }, "This machine · Unix socket"],
   [{ ...RELAY, path: "direct", direct_via: "ipv6" }, "Direct · IPv6 · QUIC"],
-  [{ ...RELAY, path: "direct", direct_via: "port_mapping" }, "Direct · Router port · QUIC"],
+  [{ ...RELAY, path: "direct", direct_via: "public" }, "Direct · Public address · QUIC"],
   [{ ...RELAY, path: "direct", direct_via: "punched" }, "Direct · Hole-punched · QUIC"],
 ])("%o reads %s", (route, label) => {
   expect(routeLabel(route)).toBe(label)

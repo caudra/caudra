@@ -5,7 +5,7 @@ import { z } from "zod"
 export const routeSchema = z.object({
   path: z.enum(["local", "direct", "lan", "tailscale", "relay"]),
   /** How a direct route crossed the internet. */
-  direct_via: z.enum(["ipv6", "port_mapping", "punched"]).optional(),
+  direct_via: z.enum(["ipv6", "public", "punched"]).optional(),
   transport: z.enum(["quic", "tcp", "unix"]),
   protocol: z.enum(["http/1.1", "h2", "h3"]),
   since: z.number().int().nonnegative(),
@@ -26,7 +26,7 @@ export const ROUTE_PATHS: Record<RoutePath, string> = {
 
 export const DIRECT_VIA: Record<NonNullable<Route["direct_via"]>, string> = {
   ipv6: "IPv6",
-  port_mapping: "Router port",
+  public: "Public address",
   punched: "Hole-punched",
 }
 

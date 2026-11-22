@@ -561,13 +561,14 @@ mod tests {
         label_pending_line, phone_ready, refused, rotation_lines, status_lines, transparency_lines,
     };
     use crate::ServeError;
-    use crate::connect::direct::{DirectCandidate, DirectVia};
+    use crate::connect::direct::DirectCandidate;
     use crate::connect::quic::{Http3State, TunnelTransport};
     use crate::connect::store::{PendingRegistration, Store, StoredDevice, private_state};
     use crate::connect::transparency::ForeignCertificate;
     use crate::connect::{
         ROTATION_LIMIT, RefusalReason, SUSPENDED_DEVICE, SUSPENSION_LABEL, Suspension,
     };
+    use crate::route::DirectVia;
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
     const RELAY: &str = "https://relay.caudra.net/";
