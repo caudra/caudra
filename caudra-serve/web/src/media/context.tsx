@@ -10,39 +10,37 @@ import {
   type ReactNode
 } from "react"
 
+import { itemsOf } from "@/chat/reducer"
+import type { TranscriptSource } from "@/chat/transcript"
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { sessionTarget, type InstanceTarget } from "@/nodes/routing"
 import { projectsOf, StoreContext } from "@/store"
 import { selectedWorktree } from "@/workbench/model"
-import type { MediaItem } from "@/media/model"
+import { sessionMedia, type MediaItem } from "@/media/model"
 import "./media.css"
 
 const Lightbox = lazy(() => import("./lightbox"))
 const NO_SUBSCRIPTION = () => () => {}
+export const OPENING_MEDIA = "Opening media…"
 const MediaContext = createContext<{
   sessionId: string
-  rootSessionId: string
   open: (item: MediaItem) => void
 } | null>(null)
 
 export function MediaProvider({
-  media,
+  transcripts,
   sessionId,
-  rootSessionId = sessionId,
   children
 }: {
-  /** Every media item of the conversation, read only once one is opened. */
-  media: () => MediaItem[]
+  /** The conversation, whose media the viewer pages through once one is opened. */
+  transcripts: readonly TranscriptSource[]
+  /** The session whose history holds the conversation and whose instance and
+   * worktree serve its files: a subagent's parent, which the store knows. */
   sessionId: string
-  /** The session whose history holds the conversation: a subagent's parent. */
-  rootSessionId?: string
   children: ReactNode
 }) {
   const [selected, setSelected] = useState<MediaItem | null>(null)
-  const value = useMemo(
-    () => ({ sessionId, rootSessionId, open: setSelected }),
-    [sessionId, rootSessionId]
-  )
+  const value = useMemo(() => ({ sessionId, open: setSelected }), [sessionId])
   return (
     <MediaContext value={value}>
       {children}
@@ -50,13 +48,13 @@ export function MediaProvider({
         <Suspense
           fallback={
             <p className="media-opening" role="status">
-              Opening media…
+              {OPENING_MEDIA}
             </p>
           }
         >
           <Lightbox
             item={selected}
-            items={media()}
+            items={sessionMedia(transcripts.flatMap((transcript) => itemsOf(transcript.get())))}
             select={setSelected}
             close={() => setSelected(null)}
           />
@@ -72,7 +70,7 @@ export function useMedia() {
 
 /** The saved session whose history holds the media shown, if any. */
 export function useMediaSession(): string | undefined {
-  return useMedia()?.rootSessionId || undefined
+  return useMedia()?.sessionId || undefined
 }
 
 export function useMediaCwd(): string | null {

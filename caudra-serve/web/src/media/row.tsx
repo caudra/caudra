@@ -20,6 +20,7 @@ import type { ImageMedia, MediaItem } from "@/media/model"
 
 const HtmlPreview = lazy(() => import("./html-preview"))
 const DEFAULT_ASPECT = 4 / 3
+export const OPEN_IMAGE = "Open image: "
 
 /** The width over height an image's box keeps before and after it loads. */
 function aspectRatio(item: ImageMedia): number {
@@ -68,7 +69,7 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
       <button
         className="media-thumbnail focus-visible:outline-2 focus-visible:outline-ring"
         style={{ aspectRatio: aspectRatio(item) }}
-        aria-label={`Open image: ${item.title}`}
+        aria-label={`${OPEN_IMAGE}${item.title}`}
         onClick={() => media?.open(item)}
       >
         {url ? (

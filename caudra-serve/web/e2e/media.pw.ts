@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import { readFile, writeFile } from "node:fs/promises"
@@ -6,8 +6,24 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { finger } from "./finger"
-import { IMAGE_PROMPT, IMAGE_REPLY, MEDIA_PROMPT, MEDIA_REPLY, PREVIEW_SVG, previewWav } from "./model"
-import { backToLatest, revealEarlier } from "./timeline"
+import {
+  IMAGE_PROMPT,
+  IMAGE_REPLY,
+  MEDIA_CHILD_ALT,
+  MEDIA_CHILD_LABEL,
+  MEDIA_CHILD_PROMPT,
+  MEDIA_CHILD_REPLY,
+  MEDIA_CHILD_STARTED,
+  MEDIA_FIXTURE,
+  MEDIA_PROMPT,
+  MEDIA_REPLY,
+  MEDIA_SIDE_ANSWER,
+  MEDIA_SIDE_QUESTION,
+  PREVIEW_SVG,
+  previewWav
+} from "./model"
+import { backToLatest, closeConversation, delegationCard, openConversation, revealEarlier } from "./timeline"
+import { chatAction } from "./menus"
 import { NEAR_MARGIN } from "../src/chat/near"
 import { startSession } from "./actions"
 
@@ -15,7 +31,8 @@ import { startSession } from "./actions"
 const FILLER_ROWS = 120
 /** Within the timeline's loading margin. */
 const NEAR_GAP_PX = Number.parseInt(NEAR_MARGIN) / 2
-const ATTACHED_IMAGE = "Open image: Attached image"
+const OPEN_IMAGE = "Open image: "
+const ATTACHED_IMAGE = `${OPEN_IMAGE}Attached image`
 
 interface MediaWindow extends Window {
   mediaSocket: WebSocket
@@ -51,16 +68,16 @@ function pdfFixture() {
   return Buffer.from(pdf)
 }
 
-async function expandMedia(page: Page) {
-  for (const group of await page.getByTestId("work-group").all()) {
+async function expandMedia(scope: Page | Locator) {
+  for (const group of await scope.getByTestId("work-group").all()) {
     const button = group.getByRole("button").first()
     if ((await button.getAttribute("aria-expanded")) === "false") await button.click()
   }
-  for (const card of await page.getByTestId("tool-card").all()) {
+  for (const card of await scope.getByTestId("tool-card").all()) {
     const button = card.getByRole("button").first()
     if ((await button.getAttribute("aria-expanded")) === "false") await button.click()
   }
-  for (const toggle of await page
+  for (const toggle of await scope
     .locator('[data-tool="code"] [data-testid="nested-call"] .tool-toggle[aria-expanded="false"]')
     .all())
     await toggle.click()
@@ -148,7 +165,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
     }
     return output
   })
-  await writeFile(join(runtime.project, "media-fixture.png"), Buffer.from(images[0], "base64"))
+  await writeFile(join(runtime.project, MEDIA_FIXTURE), Buffer.from(images[0], "base64"))
   await input.fill(MEDIA_PROMPT)
   await page.getByTestId("send").click()
   await expect(page.getByText(MEDIA_REPLY, { exact: true })).toBeVisible()
@@ -469,4 +486,69 @@ test("timeline images load once they come within the margin of the visible timel
     await expect(image.locator("img")).toBeVisible({ timeout: 1_000 })
   }).toPass()
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-near.png`) })
+})
+
+/** Opens `image` in the lightbox, sees it load there, and closes it again. */
+async function expectLightbox(image: Locator) {
+  const page = image.page()
+  await image.scrollIntoViewIfNeeded()
+  await expect(image.locator("img")).toBeVisible()
+  const title = (await image.getAttribute("aria-label"))!.replace(OPEN_IMAGE, "")
+  await image.click()
+  const dialog = page.getByRole("dialog", { name: title, exact: true })
+  await expect(dialog.getByTestId("image-stage")).toBeVisible()
+  await expect(dialog.getByTestId("image-stage").locator(".media-placeholder")).toHaveCount(0)
+  await expect(dialog.getByRole("button", { name: "Download", exact: true })).toBeEnabled()
+  await page.keyboard.press("Escape")
+  await expect(dialog).toHaveCount(0)
+}
+
+test("images open in the lightbox in a child's conversation, the Tasks panel, and the side panel", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const phone = info.project.name !== "desktop"
+  const input = await openSession(page, runtime)
+  const chart = await input.evaluate(() => {
+    const canvas = document.createElement("canvas")
+    canvas.width = 640
+    canvas.height = 360
+    const context = canvas.getContext("2d")!
+    context.fillStyle = "#253952"
+    context.fillRect(0, 0, 640, 360)
+    return canvas.toDataURL("image/png").split(",")[1]
+  })
+  await writeFile(join(runtime.project, MEDIA_FIXTURE), Buffer.from(chart, "base64"))
+  await input.fill(MEDIA_CHILD_PROMPT)
+  await page.getByTestId("send").click()
+  await expect(page.getByText(MEDIA_CHILD_STARTED, { exact: true }).first()).toBeVisible()
+
+  const conversation = await openConversation(delegationCard(page, { label: MEDIA_CHILD_LABEL }))
+  await expect(conversation.getByText(MEDIA_CHILD_REPLY, { exact: true })).toBeVisible()
+  await expectLightbox(conversation.getByRole("button", { name: `${OPEN_IMAGE}${MEDIA_CHILD_ALT}`, exact: true }))
+  await expandMedia(conversation)
+  await expectLightbox(conversation.locator('[data-tool="view_image"]').getByRole("button", { name: OPEN_IMAGE }))
+  await closeConversation(conversation)
+
+  if (!phone) await page.getByRole("button", { name: "Open right panel" }).click()
+  await page
+    .getByRole("navigation", { name: phone ? "Workspace" : "Right panel", exact: true })
+    .getByRole("button", { name: "Tasks", exact: true })
+    .click()
+  const panel = page.getByTestId("orchestration-panel")
+  await panel.getByRole("list", { name: "Task lineage" }).getByRole("button", { name: new RegExp(MEDIA_CHILD_LABEL) }).click()
+  const transcript = panel.getByTestId("task-transcript")
+  await expect(transcript).toContainText(MEDIA_CHILD_REPLY)
+  await expectLightbox(transcript.getByRole("button", { name: `${OPEN_IMAGE}${MEDIA_CHILD_ALT}`, exact: true }))
+  await expandMedia(transcript)
+  await expectLightbox(transcript.locator('[data-tool="view_image"]').getByRole("button", { name: OPEN_IMAGE }))
+  await page.getByRole("button", { name: "Close panel", exact: true }).click()
+
+  await chatAction(page, "open-btw", phone)
+  const side = page.getByTestId("btw-panel")
+  await side.getByTestId("btw-input").fill(MEDIA_SIDE_QUESTION)
+  await side.getByTestId("btw-input").press("Enter")
+  await expect(side.getByText(MEDIA_SIDE_ANSWER, { exact: true })).toBeVisible()
+  await expandMedia(side)
+  await expectLightbox(side.locator('[data-tool="view_image"]').getByRole("button", { name: OPEN_IMAGE }))
+  await expect(side).toBeVisible()
 })
