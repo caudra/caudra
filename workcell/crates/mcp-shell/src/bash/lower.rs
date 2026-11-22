@@ -1209,13 +1209,22 @@ fn reject_substitutions(node: Node<'_>) -> Result<(), BashDiagnosticKind> {
     Ok(())
 }
 
+/// A tilde starting a word, or following `=` or `:` where Bash may read the
+/// word as an assignment, names a home directory. Anywhere else it is a
+/// character like any other, as in the revision `HEAD~3`.
 pub(crate) fn decode_static_word(word: &str) -> Option<String> {
     let mut decoded = String::new();
     let mut characters = word.chars();
     let mut quote = None;
     let mut has_word = false;
+    let mut previous = None;
     while let Some(character) = characters.next() {
+        let after = previous.replace(character);
         match (quote, character) {
+            (None, '~') if after.is_some_and(|after| !matches!(after, '=' | ':')) => {
+                decoded.push(character);
+                has_word = true;
+            }
             (None, '\'') => {
                 quote = Some('\'');
                 has_word = true;

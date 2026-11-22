@@ -1498,7 +1498,7 @@ mod tests {
     }
 
     #[test_case("git status --short", false, true; "read_only")]
-    #[test_case("git diff HEAD~1", true, false; "unquoted_revision")]
+    #[test_case("git diff HEAD~1", false, true; "unquoted_revision")]
     #[test_case("git diff 'HEAD~1'", false, true; "quoted_revision")]
     #[test_case("find . -name *.rs", true, false; "unquoted_glob")]
     #[test_case("find . -name '*.rs'", false, true; "quoted_glob")]

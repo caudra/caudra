@@ -6695,6 +6695,7 @@ mod tests {
     #[test_case("git rev-parse --short HEAD" => true ; "mined_short_revision")]
     #[test_case("wc -l target/review/*.diff" => true ; "mined_glob_matching_nothing")]
     #[test_case("cd external_repos/OpenMausBot && ls" => true ; "mined_move_into_a_missing_directory")]
+    #[test_case("git log --format='%h %ad %s' --date=short -n 1 HEAD~400" => true ; "mined_dated_log_line")]
     fn shell_preflight_marks_only_a_confined_read(command: &str) -> bool {
         let root = TempDir::new().expect("tempdir");
         confined_read_preflight_marks(root.path(), command)
@@ -7006,6 +7007,9 @@ mod tests {
     #[test_case("cat /etc/passwd", true => ToolEffect::ReadOnly ; "a read outside the project")]
     #[test_case("cd /tmp && git log --oneline -3", true => ToolEffect::ReadOnly ; "a read after a move out of the project")]
     #[test_case("cat notes.md > copy.md", true => ToolEffect::Mutating ; "a read that writes its output")]
+    #[test_case("cd ~/project && git log -1 HEAD~1", true => ToolEffect::ReadOnly ; "a read under the home directory")]
+    #[test_case("export HOME=/tmp; cat ~/notes.md", true => ToolEffect::Mutating ; "a line that moves the home directory")]
+    #[test_case("HOME=/tmp cat ~/notes.md", true => ToolEffect::Mutating ; "a command given another home directory")]
     #[test_case("rg needle src && cargo build", true => ToolEffect::Mutating ; "one command short")]
     #[test_case("$UNREADABLE", true => ToolEffect::Mutating ; "a line nobody could parse")]
     #[test_case("rg needle src", false => ToolEffect::Mutating ; "a line nobody has parsed")]

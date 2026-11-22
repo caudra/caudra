@@ -42,6 +42,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use workcell_host_contract::DirectExecOptions;
 use workcell_output_filter::{Rule as FilterRule, collapse_progress_lines, strip_escape_sequences};
+use workcell_tool_contract::shell_env::command_environment;
 
 /// Name reported for the command-independent escape reduction.
 const ESCAPE_STAGE: &str = "escapes";
@@ -50,6 +51,7 @@ const ESCAPE_STAGE: &str = "escapes";
 const PROGRESS_STAGE: &str = "progress";
 
 const SHELL_CONCURRENCY: usize = 4;
+const HOME_VARIABLE: &str = "HOME";
 
 /// Resolved name and value pairs a group adds to every command, on top of the fixed allowlist.
 pub type ShellEnvironment = Arc<[(String, OsString)]>;
@@ -303,7 +305,9 @@ impl ShellToolGroup {
         } else {
             workdir::resolve_unconfined(&self.root, requested_workdir).await?
         };
-        let (analysis, bash_program, policy_decision) = self.policy.prepare(&command);
+        let (analysis, bash_program, policy_decision) = self
+            .policy
+            .prepare(&command, self.command_home().as_deref());
         Ok(PreparedShell::new(
             command,
             timeout_ms,
@@ -313,6 +317,17 @@ impl ShellToolGroup {
             self.output_filter,
             Arc::clone(&self.launcher),
         ))
+    }
+
+    /// The `HOME` a command starts with, read the way its launch reads it, so a
+    /// leading `~` is decoded to the directory Bash will name.
+    fn command_home(&self) -> Option<String> {
+        command_environment(&self.environment, |name| std::env::var_os(name))
+            .into_iter()
+            .find_map(|(name, value)| (name == HOME_VARIABLE).then_some(value))?
+            .into_string()
+            .ok()
+            .filter(|home| Path::new(home).is_absolute())
     }
 
     /// Execute after a native host has authorized the prepared scopes.

@@ -764,7 +764,8 @@ mod tests {
     const COMMAND_SEPARATOR: &str = " && ";
     const NOTES: &str = "notes.md";
 
-    #[test_case("git diff HEAD~1", Err(NotReadOnly::UndecodableWord); "unquoted_revision")]
+    #[test_case("git diff HEAD~1", Ok(()); "unquoted_revision")]
+    #[test_case("cat ~dev/notes.md", Err(NotReadOnly::UndecodableWord); "another_accounts_home")]
     #[test_case("git diff 'HEAD~1'", Ok(()); "single_quoted_revision")]
     #[test_case("git diff \"HEAD~1\"", Ok(()); "double_quoted_revision")]
     #[test_case("find . -name *.rs", Err(NotReadOnly::UndecodableWord); "unquoted_glob")]
