@@ -47,6 +47,7 @@ use super::sockets::PROTOCOLS_PARAMETER;
 use super::test_client::{self, ClientSettings, Driver, Opened, Requests};
 use super::udp_gate::{Gate, UdpGate};
 use super::{H3_ALPN, H3_NO_ERROR, NO_VALID_HEAD, serve_http3, transport};
+use crate::ConnectPath;
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::connect::provider;
 use crate::websocket::{self, WEBSOCKET};
@@ -189,6 +190,7 @@ impl Served {
         let served = tokio::spawn(serve_http3(
             accepted,
             peer,
+            ConnectPath::Relayed,
             router,
             LONG_LIFETIME,
             setup_within,

@@ -6,7 +6,7 @@ use http::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::link::now_ms;
-use crate::{Ingress, Peer, Tailnet};
+use crate::{ConnectPath, Ingress, Peer, Tailnet};
 
 /// One connection's way to the hub. Clients ignore fields they do not know,
 /// so later fields come as optional ones.
@@ -40,12 +40,27 @@ pub(crate) enum RoutePath {
     Relay,
 }
 
+/// How a client reaches the hub past the relay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DirectVia {
+    /// A global IPv6 address of one of the hub's interfaces.
     Ipv6,
-    PortMapping,
+    /// The address the relay saw the tunnel arrive from, reached without a
+    /// punch.
+    Public,
+    /// An address both ends punched through their NATs.
     Punched,
+}
+
+impl DirectVia {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Ipv6 => "IPv6",
+            Self::Public => "public address",
+            Self::Punched => "hole-punched",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -88,6 +103,10 @@ impl Route {
                 .get::<Ingress>()
                 .copied()
                 .unwrap_or(Ingress::Direct),
+            extensions
+                .get::<ConnectPath>()
+                .copied()
+                .unwrap_or(ConnectPath::Relayed),
             request.version(),
             now_ms(),
         )
@@ -99,12 +118,13 @@ impl Route {
     }
 }
 
-/// The route of a connection from `peer` that came in through `ingress`
-/// and speaks `version`.
+/// The route of a connection from `peer` that came in through `ingress`,
+/// over `connect_path` when that is connect, and speaks `version`.
 pub(crate) fn classify(
     peer: &Peer,
     tailnet: Tailnet,
     ingress: Ingress,
+    connect_path: ConnectPath,
     version: Version,
     since: u64,
 ) -> Route {
@@ -113,26 +133,27 @@ pub(crate) fn classify(
         Version::HTTP_2 => RouteProtocol::Http2,
         _ => RouteProtocol::Http1,
     };
-    let (path, transport) = match peer {
+    let (path, direct_via, transport) = match peer {
         #[cfg(unix)]
-        Peer::ControlSocket => (RoutePath::Local, RouteTransport::Unix),
+        Peer::ControlSocket => (RoutePath::Local, None, RouteTransport::Unix),
         Peer::Network(addr) => {
             let transport = match protocol {
                 RouteProtocol::Http3 => RouteTransport::Quic,
                 RouteProtocol::Http1 | RouteProtocol::Http2 => RouteTransport::Tcp,
             };
-            let path = match ingress {
-                Ingress::Connect => RoutePath::Relay,
-                Ingress::Direct if addr.ip().is_loopback() => RoutePath::Local,
-                Ingress::Direct if tailnet.0 => RoutePath::Tailscale,
-                Ingress::Direct => RoutePath::Lan,
+            let (path, direct_via) = match (ingress, connect_path) {
+                (Ingress::Connect, ConnectPath::Relayed) => (RoutePath::Relay, None),
+                (Ingress::Connect, ConnectPath::Direct(via)) => (RoutePath::Direct, Some(via)),
+                (Ingress::Direct, _) if addr.ip().is_loopback() => (RoutePath::Local, None),
+                (Ingress::Direct, _) if tailnet.0 => (RoutePath::Tailscale, None),
+                (Ingress::Direct, _) => (RoutePath::Lan, None),
             };
-            (path, transport)
+            (path, direct_via, transport)
         }
     };
     Route {
         path,
-        direct_via: None,
+        direct_via,
         transport,
         protocol,
         since,
@@ -144,6 +165,7 @@ pub(crate) mod tests {
     use std::net::SocketAddr;
 
     use axum::body::Body;
+    use http::Request as HttpRequest;
     use serde_json::json;
     use test_case::test_case;
 
@@ -155,6 +177,8 @@ pub(crate) mod tests {
     const LAN: &str = "192.168.1.20:50000";
     const TAILNET: &str = "100.101.102.103:50000";
     const RELAY: &str = "203.0.113.9:443";
+    const PUBLIC_V4: &str = "198.51.100.4:51234";
+    const PUBLIC_V6: &str = "[2001:db8::7]:51234";
 
     /// A route a test links a node over.
     pub(crate) fn loopback() -> Route {
@@ -163,7 +187,30 @@ pub(crate) mod tests {
 
     fn network(addr: &str, tailnet: bool, ingress: Ingress, version: Version) -> Route {
         let addr: SocketAddr = addr.parse().unwrap();
-        classify(&Peer::from(addr), Tailnet(tailnet), ingress, version, SINCE)
+        classify(
+            &Peer::from(addr),
+            Tailnet(tailnet),
+            ingress,
+            ConnectPath::Relayed,
+            version,
+            SINCE,
+        )
+    }
+
+    /// The route of an HTTP/3 request from `addr` through connect, with
+    /// `path` on it when there is one.
+    fn connect_request(addr: &str, path: Option<ConnectPath>) -> Route {
+        let addr: SocketAddr = addr.parse().unwrap();
+        let mut request = HttpRequest::builder()
+            .version(Version::HTTP_3)
+            .extension(Peer::from(addr))
+            .extension(Ingress::Connect)
+            .body(Body::empty())
+            .unwrap();
+        if let Some(path) = path {
+            request.extensions_mut().insert(path);
+        }
+        Route::of(&request).unwrap()
     }
 
     #[test_case(LOOPBACK_V4, false, Ingress::Direct, Version::HTTP_11, RoutePath::Local, RouteTransport::Tcp, RouteProtocol::Http1 ; "loopback_v4")]
@@ -203,6 +250,7 @@ pub(crate) mod tests {
             &Peer::ControlSocket,
             Tailnet(false),
             Ingress::Direct,
+            ConnectPath::Relayed,
             Version::HTTP_11,
             SINCE,
         );
@@ -210,6 +258,53 @@ pub(crate) mod tests {
         assert_eq!(
             (route.path, route.transport, route.protocol),
             (RoutePath::Local, RouteTransport::Unix, RouteProtocol::Http1)
+        );
+    }
+
+    #[test_case(PUBLIC_V4, None, RoutePath::Relay, None ; "no_path_is_the_relay")]
+    #[test_case(PUBLIC_V4, Some(ConnectPath::Relayed), RoutePath::Relay, None ; "relayed")]
+    #[test_case(PUBLIC_V6, Some(ConnectPath::Direct(DirectVia::Ipv6)), RoutePath::Direct, Some(DirectVia::Ipv6) ; "direct_ipv6")]
+    #[test_case(PUBLIC_V4, Some(ConnectPath::Direct(DirectVia::Public)), RoutePath::Direct, Some(DirectVia::Public) ; "direct_public")]
+    #[test_case(PUBLIC_V4, Some(ConnectPath::Direct(DirectVia::Punched)), RoutePath::Direct, Some(DirectVia::Punched) ; "direct_punched")]
+    fn connect_requests_take_their_path(
+        addr: &str,
+        connect_path: Option<ConnectPath>,
+        path: RoutePath,
+        direct_via: Option<DirectVia>,
+    ) {
+        let route = connect_request(addr, connect_path);
+
+        assert_eq!(
+            (route.path, route.direct_via, route.transport),
+            (path, direct_via, RouteTransport::Quic)
+        );
+    }
+
+    #[test]
+    fn direct_path_means_nothing_off_connect() {
+        let route = classify(
+            &Peer::from(LAN.parse::<SocketAddr>().unwrap()),
+            Tailnet(false),
+            Ingress::Direct,
+            ConnectPath::Direct(DirectVia::Public),
+            Version::HTTP_11,
+            SINCE,
+        );
+
+        assert_eq!((route.path, route.direct_via), (RoutePath::Lan, None));
+    }
+
+    #[test]
+    fn direct_route_serializes_how_it_crossed() {
+        let route = connect_request(PUBLIC_V6, Some(ConnectPath::Direct(DirectVia::Ipv6)));
+
+        assert_eq!(
+            serde_json::to_value(Route {
+                since: SINCE,
+                ..route
+            })
+            .unwrap(),
+            json!({"path": "direct", "direct_via": "ipv6", "transport": "quic", "protocol": "h3", "since": SINCE})
         );
     }
 

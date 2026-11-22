@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 use super::certificate::Certificates;
 use super::{ConnectFailure, provider};
 use crate::http3::{H3_ALPN, serve_http3, transport};
-use crate::{DRAIN_BUDGET, SERVE_LIMITS};
+use crate::{ConnectPath, DRAIN_BUDGET, SERVE_LIMITS};
 
 /// Where the endpoint believes it listens: the relay's public port.
 const ENDPOINT_ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 443);
@@ -390,6 +390,7 @@ async fn serve(
     serve_http3(
         connection,
         client,
+        ConnectPath::Relayed,
         router,
         SERVE_LIMITS.lifetime,
         HANDSHAKE_DEADLINE,

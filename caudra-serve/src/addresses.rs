@@ -7,12 +7,22 @@
 //!   {"kind": "direct", "url": "http://192.168.1.20:22837"},
 //!   {"kind": "tailscale", "url": "http://100.101.102.103:22837"},
 //!   {"kind": "connect", "url": "https://quiet-otter.d.caudra.net"}
-//! ]}
+//! ],
+//!  "direct": [
+//!   {"address": "[2001:db8::22]:41641", "via": "ipv6"},
+//!   {"address": "203.0.113.7:51234", "via": "public"}
+//! ],
+//!  "direct_host": "quiet-otter.d.caudra.net"}
 //! ```
 //!
-//! `direct` is an address on a local network, `tailscale` one on a tailnet,
-//! and `connect` the `caudra connect` address while it is on. Loopback is
-//! never listed. A client ignores a kind it does not know.
+//! The kind `direct` is an address on a local network, `tailscale` one on a
+//! tailnet, and `connect` the `caudra connect` address while it is on.
+//! Loopback is never listed. A client ignores a kind it does not know.
+//!
+//! While connect is online with `[connect] direct` on, the `direct` list
+//! names the UDP addresses where a client opens QUIC to this server past the
+//! relay, and `direct_host` the name its TLS handshake and requests must
+//! carry there. Both are absent otherwise.
 
 use std::sync::Arc;
 
@@ -21,6 +31,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 
+use crate::connect::DirectCandidate;
 use crate::instance::HTTP_SCHEME;
 use crate::interfaces::{PairInterface, is_tailscale};
 use crate::routes::AppState;
@@ -47,6 +58,10 @@ pub(crate) struct Address {
 #[cfg_attr(test, derive(serde::Deserialize))]
 pub(crate) struct Addresses {
     pub addresses: Vec<Address>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct: Vec<DirectCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_host: Option<String>,
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
@@ -58,8 +73,17 @@ async fn addresses(State(state): State<Arc<AppState>>) -> Json<Addresses> {
         kind: AddressKind::Connect,
         url: link.url(),
     });
+    let status = state.connect.status();
+    let (direct, direct_host) = match status.host {
+        Some(host) if status.direct && !status.direct_candidates.is_empty() => {
+            (status.direct_candidates, Some(host))
+        }
+        _ => (Vec::new(), None),
+    };
     Json(Addresses {
         addresses: listed(&state.pair_interfaces).chain(connect).collect(),
+        direct,
+        direct_host,
     })
 }
 
@@ -142,5 +166,7 @@ mod tests {
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         let listed: Addresses = serde_json::from_str(&reply.body).unwrap();
         assert!(listed.addresses.is_empty());
+        assert!(listed.direct.is_empty());
+        assert_eq!(listed.direct_host, None);
     }
 }

@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { bestFailure, transportFailure, type ConnectionFailure } from "@/connection/diagnosis"
+import { directViaSchema, type DirectVia } from "@/lib/route"
 
 export const ADDRESSES_PATH = "/api/addresses"
 /** How long a direct or Tailscale address, or the one that last worked, has to answer. */
@@ -41,6 +42,34 @@ const addressesSchema = z.object({ addresses: z.array(z.unknown()) }).transform(
 
 export function parseAddresses(body: unknown): Address[] {
   return addressesSchema.parse(body)
+}
+
+/** A UDP address, such as `203.0.113.7:51234`, where the server takes QUIC past the relay. */
+export interface DirectCandidate {
+  address: string
+  via: DirectVia
+}
+
+/** Where the server takes QUIC past the relay, and the host name a connection there must carry. */
+export interface DirectPaths {
+  host: string
+  candidates: DirectCandidate[]
+}
+
+const directCandidateSchema = z.object({ address: z.string().min(1), via: directViaSchema })
+
+/** What `GET /api/addresses` says of direct paths, without the ways this build does not know. */
+const directSchema = z.object({ direct: z.array(z.unknown()).default([]), direct_host: z.string().min(1).optional() })
+
+/** The direct paths the server listed beside its addresses, or null from a server that lists none. */
+export function parseDirect(body: unknown): DirectPaths | null {
+  const parsed = directSchema.safeParse(body)
+  if (!parsed.success || parsed.data.direct_host === undefined) return null
+  const candidates = parsed.data.direct.flatMap((candidate) => {
+    const known = directCandidateSchema.safeParse(candidate)
+    return known.success ? [known.data] : []
+  })
+  return candidates.length === 0 ? null : { host: parsed.data.direct_host, candidates }
 }
 
 /** The kind of the address a sign-in link opened: `caudra connect` serves only HTTPS. */

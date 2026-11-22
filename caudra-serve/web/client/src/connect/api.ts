@@ -1,6 +1,7 @@
 import { z } from "zod"
 
 import { Refused, signedIn } from "@/lib/api"
+import { DIRECT_VIA, directViaSchema } from "@/lib/route"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const CONNECT_PATH = "/api/connect"
@@ -38,6 +39,8 @@ export const HTTP3_STATES = {
   relay_without_udp: "off: the relay takes no QUIC",
   endpoint_down: "off: the QUIC endpoint did not start",
 } as const
+export const DIRECT_OFF = "Off"
+export const DIRECT_WAITING = "Waiting for the relay"
 export const locationChoiceSchema = z.enum(["auto", "eu", "us"])
 export type LocationChoice = z.infer<typeof locationChoiceSchema>
 export const connectChangeSchema = z.object({ location: locationChoiceSchema.optional(), expected_device_id: z.string().nullable().optional() })
@@ -71,6 +74,15 @@ export const connectStatusSchema = z.object({
   /** Whether browsers reach the server over HTTP/3 while the tunnel is
    * online, or why not. */
   http3: z.enum(["on", "off_by_config", "relay_without_udp", "endpoint_down"]).nullable().default(null),
+  /** Whether `[connect] direct` is on. */
+  direct: z.boolean().default(false),
+  /** Where clients reach the server past the relay while the tunnel is
+   * online over QUIC. */
+  direct_candidates: z.array(z.object({ address: z.string(), via: directViaSchema })).default([]),
+  /** How many linked nodes and signed-in devices reach the server directly
+   * and through the relay, in a status read while direct is on and the
+   * tunnel online. */
+  peers: z.object({ direct: z.number().int().nonnegative(), relayed: z.number().int().nonnegative() }).nullable().default(null),
   transparency: z.object({
     checked_at: z.number().int().nonnegative().nullable(),
     error: z.string().nullable(),
@@ -98,6 +110,18 @@ export type ConnectStatus = z.infer<typeof connectStatusSchema>
 export function transportLine(status: ConnectStatus): string | null {
   if (!status.tunnel_transport || !status.http3) return null
   return `Tunnel: ${TUNNEL_TRANSPORTS[status.tunnel_transport]}. HTTP/3: ${HTTP3_STATES[status.http3]}.`
+}
+
+/** Where clients reach the server past the relay, or why nowhere. */
+export function directAddresses(status: ConnectStatus): string {
+  if (!status.direct) return DIRECT_OFF
+  if (status.direct_candidates.length === 0) return DIRECT_WAITING
+  return status.direct_candidates.map(({ address, via }) => `${address} (${DIRECT_VIA[via]})`).join(", ")
+}
+
+/** How many peers reach the server directly and through the relay, such as "1 direct, 2 through the relay". */
+export function peersText(peers: NonNullable<ConnectStatus["peers"]>): string {
+  return `${peers.direct} direct, ${peers.relayed} through the relay`
 }
 
 export type ConnectAction = "enable" | "disable" | "forget" | "rotate"

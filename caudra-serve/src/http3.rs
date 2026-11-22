@@ -52,8 +52,8 @@ use self::sockets::{Sessions, request_socket};
 use crate::lifetime::Lifetime;
 use crate::websocket::{H3Upgrade, WEBSOCKET};
 use crate::{
-    CONNECT_HEADER_TIMEOUT, DRAIN_BUDGET, Ingress, Local, MAX_H2_HEADER_LIST_BYTES, MAX_H2_STREAMS,
-    Peer, Tailnet, WithPeer, ending, wound_down,
+    CONNECT_HEADER_TIMEOUT, ConnectPath, DRAIN_BUDGET, Ingress, Local, MAX_H2_HEADER_LIST_BYTES,
+    MAX_H2_STREAMS, Peer, Tailnet, WithPeer, ending, wound_down,
 };
 
 /// A connection carries one WebTransport session, whose first stream is a
@@ -130,8 +130,8 @@ pub(crate) fn transport() -> TransportConfig {
     config
 }
 
-/// Serves `connection`, from the client at `peer`, with `router` as connect
-/// ingress until it ends, it reaches `lifetime`, or a stop, then sends
+/// Serves `connection`, from the client at `peer` over `path`, with `router`
+/// as connect ingress until it ends, it reaches `lifetime`, or a stop, then sends
 /// GOAWAY and lets it wind down within the drain budget, as
 /// [`crate::serve_connection`] does. A client that keeps the server from
 /// opening its streams for `setup_within` is let go, and so is a
@@ -139,6 +139,7 @@ pub(crate) fn transport() -> TransportConfig {
 pub(crate) async fn serve_http3(
     connection: Connection,
     peer: SocketAddr,
+    path: ConnectPath,
     router: Router,
     lifetime: Duration,
     setup_within: Duration,
@@ -152,6 +153,7 @@ pub(crate) async fn serve_http3(
         peer,
         local: Local(None),
         ingress: Ingress::Connect,
+        path: Some(path),
         lifetime: lifetime.clone(),
     });
     let mut builder = h3::server::builder();

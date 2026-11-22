@@ -819,6 +819,8 @@ fn addresses_list_the_connect_host_while_it_is_on() {
             url: https_url(&host, ""),
         }]
     );
+    assert_eq!(listed.direct, []);
+    assert_eq!(listed.direct_host, None);
 }
 
 #[test_case(LAN_HOST ; "a_lan_address")]
