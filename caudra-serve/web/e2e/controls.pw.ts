@@ -48,6 +48,7 @@ import {
 import { MENU_LABELS, NEXT_LABEL } from "../client/src/composer/send-keys"
 import { DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES } from "../src/chat/density"
 import { AUTOPILOT_LABEL, CLEAR_GOAL_LABEL, GOAL_CONDITION_LABEL, GOAL_STATUS } from "../client/src/controls/model"
+import { CLEAR_GOAL_TITLE, GOAL_ACTIONS } from "../src/controls/model"
 
 const NOT_OFFERED = [
   WORKFLOW_FEATURE,
@@ -285,8 +286,11 @@ test("a goal set from Controls shows in Controls and on the strip, and both surv
     await chip.click()
     await expect(card.getByTestId("goal-condition")).toHaveText(GOAL_CONDITION)
     await expect(status).toHaveText(GOAL_STATUS.waitingForTurn)
-    await card.getByRole("button", { name: CLEAR_GOAL_LABEL, exact: true }).click()
+    await card.getByRole("button", { name: GOAL_ACTIONS, exact: true }).click()
+    await page.getByRole("menuitem", { name: CLEAR_GOAL_LABEL, exact: true }).click()
+    await page.getByRole("alertdialog", { name: CLEAR_GOAL_TITLE, exact: true }).getByRole("button", { name: CLEAR_GOAL_LABEL, exact: true }).click()
     await expect(card).toHaveCount(0)
+    await expect(page.getByTestId("controls-panel")).toBeVisible()
     await expect(page.getByLabel(GOAL_CONDITION_LABEL)).toBeVisible()
     await expect(chip).toHaveCount(0)
     expect(errors).toEqual([])

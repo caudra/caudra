@@ -1,11 +1,12 @@
 import { cn } from "cn"
-import { XIcon } from "lucide-react"
+import { XIcon, type LucideIcon } from "lucide-react"
 import { useId, type ComponentProps, type ReactNode } from "react"
 
 import { Button } from "#web/components/ui/button"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 
-export function SidePanel({ title, description, closeLabel, onClose, className, children, onKeyDown, ...props }: Omit<ComponentProps<"aside">, "title"> & {
+export function SidePanel({ icon: Icon, title, description, closeLabel, onClose, className, children, onKeyDown, ...props }: Omit<ComponentProps<"aside">, "title"> & {
+  icon?: LucideIcon
   title: ReactNode
   description: ReactNode
   closeLabel: string
@@ -32,7 +33,10 @@ export function SidePanel({ title, description, closeLabel, onClose, className, 
     >
       <header className="flex shrink-0 items-start gap-2 p-4">
         <div className="min-w-0 flex-1">
-          <h2 id={titleId} className="font-medium">{title}</h2>
+          <h2 id={titleId} className="flex items-center gap-2 font-medium">
+            {Icon && <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />}
+            {title}
+          </h2>
           <p className="text-xs text-muted-foreground">{description}</p>
         </div>
         <Button variant="ghost" size="icon" className="size-11 shrink-0" aria-label={closeLabel} onClick={onClose}>
