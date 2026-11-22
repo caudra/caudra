@@ -1,0 +1,73 @@
+import { afterEach, expect, jest, test } from "@jest/globals"
+import { act, fireEvent, render, screen } from "@testing-library/react-native"
+import { createStore } from "zustand/vanilla"
+
+import { socketTransports } from "~/servers/quic"
+import { LAN, PROTOCOLS, QUIC_SUFFIX, REACH_TEXT, RELAY, type Route } from "~/servers/route"
+import { RouteLabel } from "~/servers/route-label"
+
+const HOME_LAN = "http://192.168.1.20:22837"
+const RELAY_HOST = "quiet-otter.d.caudra.net"
+const RELAY_URL = `https://${RELAY_HOST}`
+const ROUTE_LABEL = "route-label"
+const ROUTE_SHEET = "route-sheet"
+
+jest.mock("react-native-safe-area-context", () => require("react-native-safe-area-context/jest/mock").default)
+
+afterEach(() => {
+  socketTransports.setState({}, true)
+})
+
+async function showLabel(route: Route | null) {
+  const store = createStore<Route | null>(() => route)
+  await render(<RouteLabel connection={{ route: store }} />)
+  return store
+}
+
+test("before the app picked an address it shows no label", async () => {
+  await showLabel(null)
+  expect(screen.queryByTestId(ROUTE_LABEL)).toBeNull()
+})
+
+test("on the home network the label reads LAN, and its sheet shows the address, WebSocket, and that the route is the closest", async () => {
+  await showLabel({ url: HOME_LAN, kind: "direct", reach: "closest" })
+  expect(screen.getByTestId(ROUTE_LABEL)).toHaveTextContent(LAN)
+
+  await fireEvent.press(screen.getByTestId(ROUTE_LABEL))
+
+  const sheet = screen.getByTestId(ROUTE_SHEET)
+  expect(sheet).toHaveTextContent(HOME_LAN, { exact: false })
+  expect(sheet).toHaveTextContent(PROTOCOLS.websocket, { exact: false })
+  expect(screen.getByTestId("route-reach")).toHaveTextContent(REACH_TEXT.closest)
+})
+
+test("through the relay over QUIC the label says so, and the sheet follows the look for a closer route", async () => {
+  socketTransports.setState({ [RELAY_HOST]: "quic" })
+  const route = await showLabel({ url: RELAY_URL, kind: "connect", reach: "checking" })
+  expect(screen.getByTestId(ROUTE_LABEL)).toHaveTextContent(`${RELAY}${QUIC_SUFFIX}`)
+
+  await fireEvent.press(screen.getByTestId(ROUTE_LABEL))
+  expect(screen.getByTestId(ROUTE_SHEET)).toHaveTextContent(PROTOCOLS.quic, { exact: false })
+  expect(screen.getByTestId("route-reach")).toHaveTextContent(REACH_TEXT.checking)
+
+  await act(() => route.setState({ url: RELAY_URL, kind: "connect", reach: "relay-only" }, true))
+  expect(screen.getByTestId("route-reach")).toHaveTextContent(REACH_TEXT["relay-only"])
+})
+
+test("sockets to the relay that fell back to WebSocket drop QUIC from the label", async () => {
+  socketTransports.setState({ [RELAY_HOST]: "quic" })
+  await showLabel({ url: RELAY_URL, kind: "connect", reach: "relay-only" })
+
+  await act(() => socketTransports.setState({ [RELAY_HOST]: "websocket" }))
+
+  expect(screen.getByTestId(ROUTE_LABEL)).toHaveTextContent(RELAY)
+})
+
+test("before a socket to the relay opened the sheet names no protocol", async () => {
+  await showLabel({ url: RELAY_URL, kind: "connect", reach: "checking" })
+  await fireEvent.press(screen.getByTestId(ROUTE_LABEL))
+
+  const sheet = screen.getByTestId(ROUTE_SHEET)
+  expect(sheet).not.toHaveTextContent(PROTOCOLS.quic, { exact: false })
+  expect(sheet).not.toHaveTextContent(PROTOCOLS.websocket, { exact: false })
+})

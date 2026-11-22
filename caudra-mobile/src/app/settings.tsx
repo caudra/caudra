@@ -15,6 +15,7 @@ import type { PushStatus } from "~/push/registration"
 import type { PromotionStatus } from "../../modules/push"
 import { useServers } from "~/servers/provider"
 import type { ServerRecord } from "~/servers/registry"
+import { RouteLabel } from "~/servers/route-label"
 import { confirmSignOut, SIGN_OUT } from "~/servers/sign-out"
 import { SetupChecklist, useReached } from "~/servers/setup-checklist"
 import { chooseFullScreen, useFullScreenChoice } from "~/ui/full-screen"
@@ -124,7 +125,8 @@ function ServerSettings({ server }: { server: ServerRecord }) {
     <View className="gap-3 rounded-lg border border-border p-4">
       <View className="flex-row items-center gap-2">
         <Icon icon={icons.server} className="text-foreground" />
-        <Text className="text-lg font-semibold text-foreground">{server.name}</Text>
+        <Text className="shrink text-lg font-semibold text-foreground">{server.name}</Text>
+        {active?.id === server.id && connection && <View className="ml-auto"><RouteLabel connection={connection} /></View>}
       </View>
       <SetupChecklist reached={reached} allowed={allowed} accepted={last !== null} />
       <Text className="text-muted-foreground">{last ? `${LAST_ACCEPTED} ${new Date(last).toLocaleString()}. ${DELIVERY_WINDOW}` : DELIVERY_WINDOW}</Text>
