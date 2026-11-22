@@ -12,13 +12,14 @@ const NOTICE_TONES = {
 
 export type NoticeTone = keyof typeof NOTICE_TONES
 
-/** A boxed line of text with an icon for how much it matters. */
-export function Notice({ tone, children, ...props }: { tone: NoticeTone; children: ReactNode } & ComponentProps<"div">) {
+/** A boxed line of text with an icon for how much it matters, and an `action` at its end, such as a retry. */
+export function Notice({ tone, action, children, ...props }: { tone: NoticeTone; action?: ReactNode; children: ReactNode } & ComponentProps<"div">) {
   const { icon: Icon, box, text } = NOTICE_TONES[tone]
   return (
-    <div className={cn("flex gap-2 rounded-lg border px-2.5 py-2 text-xs animate-in fade-in-0 slide-in-from-top-1 duration-200 motion-reduce:animate-none", box, text)}>
+    <div className={cn("flex gap-2 rounded-lg border px-2.5 py-2 text-xs animate-in fade-in-0 slide-in-from-top-1 duration-200 motion-reduce:animate-none", action && "flex-wrap gap-y-1.5", box, text)}>
       <Icon aria-hidden className="mt-px size-3.5 shrink-0" />
-      <div className="flex min-w-0 flex-1 flex-col gap-1 break-words" {...props}>{children}</div>
+      <div className={cn("flex min-w-0 flex-1 flex-col gap-1 break-words", action && "basis-40")} {...props}>{children}</div>
+      {action && <div className="ml-auto flex shrink-0 items-center gap-1 self-center">{action}</div>}
     </div>
   )
 }

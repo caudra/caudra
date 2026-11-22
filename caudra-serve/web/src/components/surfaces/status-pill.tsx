@@ -13,7 +13,31 @@ const TONES = {
 } as const
 const SIZES = { sm: "gap-1", md: "h-6 gap-1.5 px-2.5" } as const
 
+const STATE_TONES: Record<string, PillTone> = {
+  running: "busy",
+  working: "busy",
+  starting: "busy",
+  queued: "busy",
+  pending: "busy",
+  completed: "ok",
+  complete: "ok",
+  done: "ok",
+  succeeded: "ok",
+  paused: "warn",
+  waiting: "warn",
+  blocked: "warn",
+  held: "warn",
+  interrupted: "warn",
+  failed: "error",
+  error: "error",
+}
+
 export type PillTone = keyof typeof TONES
+
+/** The tone for a run's or a task's state word, such as `running` or `failed`; anything else is muted. */
+export function stateTone(state: string): PillTone {
+  return STATE_TONES[state.toLowerCase()] ?? "muted"
+}
 
 /** A green dot whose halo pulses, for something live right now. */
 export function LiveDot() {
