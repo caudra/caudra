@@ -101,6 +101,21 @@ test("uses header CSS geometry even when the first JPEG has a different height, 
   expect(view.sent).toEqual([{ type: "ack", seq: 1 }])
 })
 
+test("keeps the canvas backing store across frames of the same size", async () => {
+  const view = mount()
+  view.frame()
+  await act(async () => {})
+  const resized = mock(() => {})
+  for (const side of ["width", "height"] as const) {
+    const value = view.canvas[side]
+    Object.defineProperty(view.canvas, side, { get: () => value, set: resized })
+  }
+  view.frame({ ...FRAME, header: { ...HEADER, seq: 2 } })
+  await act(async () => {})
+  expect(draw).toHaveBeenCalledTimes(2)
+  expect(resized).not.toHaveBeenCalled()
+})
+
 test("disposes a decoded bitmap without drawing or ACKing into an unmounted viewer", async () => {
   const view = mount()
   view.frame()
