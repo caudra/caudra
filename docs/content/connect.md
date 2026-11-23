@@ -160,11 +160,13 @@ The server sends its addresses to each linked node over the link, and only to a 
 
 A direct connection gets the same checks as one through the relay. The server closes a connection whose TLS server name lacks the current secret label, refuses a request for another host, and counts failed [sign-ins](#sign-ins-from-the-internet) against the address the connection came from. It asks a client it has not heard from before to prove its address, and takes at most 8 direct connections from one address at once. Turning connect off, forgetting the device, a suspension, and a revocation close the socket and every direct connection on it.
 
-Most home routers and firewalls drop QUIC that the server did not start, so a direct connection often fails and the node stays on the relay. A server with a public IPv6 address and a firewall that lets UDP through to its port works best.
+Most home routers and firewalls drop QUIC that the server did not start. When no offered address answers, a node linked through the relay over QUIC asks the server to punch a hole. Both ends then send small signed packets at each other's public address for up to 3 seconds, from the sockets that carry their QUIC, so each router sees outgoing traffic and lets the other end's packets in. The node then dials again. The server counts a connection from an address whose punch it verified in the last 60 seconds as hole-punched. A node asks at most 3 times per link, a device at most 3 times a minute, and the server runs one round at a time for each.
 
-Signed-in devices also get the addresses from `GET /api/addresses`, in a `direct` list beside the host name to dial them under. Browsers never use them, and the mobile app does not dial them yet.
+Punching fails when both routers give each new destination a different public port, as many mobile networks and some corporate firewalls do, and when UDP to the relay is blocked. The node then stays on the relay. A server with a public IPv6 address and a firewall that lets UDP through to its port needs no punching.
 
-`caudra connect status` shows whether direct connections are on and at which addresses, and how many linked nodes and devices reach the server directly or through the relay. **Details** on the caudra connect card in **Devices** shows the same under **Direct connections**. **Devices** and **Nodes** show a direct connection as `Direct · IPv6` or `Direct · Public address`.
+Signed-in devices also get the addresses from `GET /api/addresses`, in a `direct` list beside the host name to dial them under. Browsers never use them. The Android app dials them for chat and terminal sockets, as [Addresses](/docs/mobile/#addresses) describes.
+
+`caudra connect status` shows whether direct connections are on and at which addresses, and how many linked nodes and devices reach the server directly or through the relay. **Details** on the caudra connect card in **Devices** shows the same under **Direct connections**. **Devices** and **Nodes** show a direct connection as `Direct · IPv6`, `Direct · Public address`, or `Direct · Hole-punched`.
 
 ## What the relay sees
 
