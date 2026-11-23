@@ -15,14 +15,15 @@ use std::time::Duration;
 use quinn::{IdleTimeout, MtuDiscoveryConfig, TransportConfig, VarInt};
 
 pub use self::client::{
-    ANSWER_WITHIN, ATTEMPT_STAGGER, CLOSE_WITHIN, Carried, MAX_FIELD_SECTION, OpenError, Opened,
-    Refusal, SOCKET_BUFFER, Sent, Session, Unanswered, WEBSOCKET_VERSION, client_endpoint,
-    client_socket, connect, open_websocket, punch_endpoint, websocket_opening,
+    ANSWER_WITHIN, ATTEMPT_STAGGER, CLOSE_WITHIN, Carried, GATHER_WITHIN, Gathered,
+    MAX_FIELD_SECTION, OpenError, Opened, Refusal, SOCKET_BUFFER, Sent, Session, Unanswered,
+    WEBSOCKET_VERSION, client_endpoint, client_socket, connect, gather, open_websocket,
+    punch_endpoint, websocket_opening,
 };
 pub use self::frames::{Bounded, BoundedConnection};
 pub use self::punch::{
-    PUNCH_EVERY, PUNCH_KEY_LEN, PUNCH_LEN, PUNCH_WITHIN, PunchKey, PunchRefusal, PunchRole,
-    PunchRound, PunchSocket, Puncher, punch, punch_key, punching_endpoint,
+    Families, PUNCH_EVERY, PUNCH_KEY_LEN, PUNCH_LEN, PUNCH_WITHIN, PunchKey, PunchRefusal,
+    PunchRole, PunchRound, PunchSocket, Puncher, punch, punch_key, punching_endpoint,
 };
 
 /// The ALPN protocol of HTTP/3.

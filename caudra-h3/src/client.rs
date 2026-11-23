@@ -55,6 +55,10 @@ pub const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 /// client reads from a connect host: what the host reads from its clients.
 pub const MAX_FIELD_SECTION: u64 = 64 * 1024;
 pub const WEBSOCKET_VERSION: &str = "13";
+/// How long a [`gather`] before a punch round may take: a handshake and a
+/// request to a relay nearby take a fraction of it, and a family the
+/// network does not route never answers, so the round starts without it.
+pub const GATHER_WITHIN: Duration = Duration::from_secs(2);
 /// How long a dial to one address runs alone before the next address
 /// joins it (RFC 8305 section 5).
 pub const ATTEMPT_STAGGER: Duration = Duration::from_millis(250);
@@ -430,6 +434,54 @@ pub async fn open_websocket(
         .await?
         .answer()
         .await
+}
+
+/// What a request sent over a QUIC connection of its own came to.
+#[derive(Debug)]
+pub enum Gathered {
+    /// No QUIC connection reached the server.
+    Unreached(Unanswered),
+    /// A QUIC connection reached the server at `at`, which took the
+    /// request with a successful answer unless `answer` says otherwise.
+    Reached {
+        at: SocketAddr,
+        answer: Result<(), OpenError>,
+    },
+}
+
+/// Sends `request` to `host` at one of `addresses` over a QUIC connection
+/// of its own from `endpoint` with `config`, so the server sees it arrive
+/// from the address the endpoint's socket sends to those addresses from,
+/// then closes the connection, once answered or once `within` passed. The
+/// server's SETTINGS must enable extended CONNECT, as a connect host's do.
+pub async fn gather(
+    endpoint: &Endpoint,
+    config: ClientConfig,
+    addresses: &[SocketAddr],
+    host: &str,
+    request: Request<()>,
+    within: Duration,
+) -> Gathered {
+    let deadline = Instant::now() + within;
+    let connection =
+        match time::timeout_at(deadline, connect(endpoint, config, addresses, host)).await {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(error)) => return Gathered::Unreached(error),
+            Err(_) => return Gathered::Unreached(Unanswered::TimedOut),
+        };
+    let at = connection.remote_address();
+    let answer = time::timeout_at(deadline, async {
+        let session = Session::new(connection.clone(), MAX_FIELD_SECTION).await?;
+        session.send(request, deadline).await?.answer().await?;
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|_| Err(Unanswered::TimedOut.into()));
+    connection.close(H3_NO_ERROR, CLOSED);
+    Gathered::Reached {
+        at: SocketAddr::new(at.ip().to_canonical(), at.port()),
+        answer,
+    }
 }
 
 /// What the server said as it refused an opening, as much as is kept of it.

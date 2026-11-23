@@ -67,7 +67,7 @@ use super::moves::{Moves, Releases};
 use super::registry::node_id;
 use super::{
     Announced, LINK_PATH, LinkHub, Linked as LinkedNode, NodeKind, hello, now_ms, parse_state,
-    punchable,
+    punchable, round_targets,
 };
 use crate::acp_socket::{
     ACP_PATH, ACP_PROTOCOL, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
@@ -87,6 +87,7 @@ use crate::projects::{PROJECTS_PATH, Projects};
 use crate::push::{Live, Timing};
 use crate::qr;
 use crate::roots::Roots;
+use crate::route::DirectVia;
 use crate::route::tests::loopback;
 use crate::routes::{NODE_OFFLINE, UNKNOWN_NODE};
 use crate::sessions::tests::Message as StoredMessage;
@@ -2556,4 +2557,34 @@ mod over_the_socket {
 fn a_hub_punches_only_toward_addresses_a_node_can_answer_from(address: &str, expected: bool) {
     let address: SocketAddr = address.parse().expect("a socket address");
     assert_eq!(punchable(address), expected);
+}
+
+/// A hub reached over IPv4 alone punches toward where the relay saw the
+/// node's IPv4 gather arrive from, never toward the IPv6 address its link
+/// came from, then toward the addresses the node named on its networks.
+#[test_case(&["203.0.113.7:41641"], &["198.51.100.4:51000", "192.168.1.20:41641"] ; "ipv4_hub")]
+#[test_case(&["203.0.113.7:41641", "[2001:db8:1::22]:41641"], &["[2001:db8::9]:51000", "198.51.100.4:51000", "192.168.1.20:41641"] ; "dual_stack_hub")]
+fn a_hub_punches_toward_a_node_only_in_the_families_it_reaches(public: &[&str], expected: &[&str]) {
+    let address = |text: &str| -> SocketAddr { text.parse().expect("a socket address") };
+    let direct: Vec<DirectCandidate> = public
+        .iter()
+        .map(|text| DirectCandidate {
+            address: address(text),
+            via: if address(text).is_ipv6() {
+                DirectVia::Ipv6
+            } else {
+                DirectVia::Public
+            },
+        })
+        .collect();
+
+    let targets = round_targets(
+        &direct,
+        address("[2001:db8::9]:51000"),
+        &[address("[::ffff:198.51.100.4]:51000")],
+        vec![address("192.168.1.20:41641"), address("127.0.0.1:41641")],
+    );
+
+    let expected: Vec<SocketAddr> = expected.iter().map(|text| address(text)).collect();
+    assert_eq!(targets, expected);
 }

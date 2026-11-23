@@ -46,8 +46,9 @@ use super::relay_tests::{
     WORKBENCH_SOCKET, WRONG_TICKET, https_url, polled,
 };
 use super::{
-    ConnectState, ConnectStatus, DIRECT_PUNCH_PATH, HTTPS_PORT, PUNCH_IN, PeerPaths, PunchOffer,
-    TOO_MANY_PUNCHES, offered_candidates,
+    ConnectState, ConnectStatus, DIRECT_GATHER_PATH, DIRECT_PUNCH_PATH, HTTPS_PORT,
+    LINK_GATHER_PATH, PUNCH_IN, PUNCH_ROUND_HEADER, PeerPaths, PunchOffer, TOO_MANY_PUNCHES,
+    offered_candidates,
 };
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
 use crate::addresses::{ADDRESSES_PATH, Addresses};
@@ -80,6 +81,7 @@ const NEVER_SAVED: &str = "connect was never saved as off";
 const NEVER_STOPPED: &str = "connect never stopped";
 const NEVER_DIRECT: &str = "connect never named the address the relay saw";
 const NEVER_COUNTED: &str = "connect never counted one device direct and one through the relay";
+const GATHERED_ROUND: u64 = 81_985_529_216_486_895;
 /// A label of the device's zone that is not the server's.
 const OTHER_LABEL: &str = "someone-else";
 const LOCALHOST: &str = "localhost";
@@ -174,6 +176,18 @@ impl H3Client {
             .request(Method::POST, host, path, Some(token))
             .await
             .unwrap();
+        replied(response, stream).await
+    }
+
+    /// Gathers for punch round `round` at `host`, as a linked node does.
+    async fn gather_for(&mut self, host: &str, round: u64) -> Reply {
+        let request = Request::post(https_url(host, LINK_GATHER_PATH))
+            .header(PUNCH_ROUND_HEADER, round.to_string())
+            .body(())
+            .unwrap();
+        let mut stream = self.requests.send_request(request).await.unwrap();
+        stream.finish().await.unwrap();
+        let response = stream.recv_response().await.unwrap();
         replied(response, stream).await
     }
 
@@ -536,6 +550,82 @@ fn a_device_gets_a_punch_round_only_over_http3_through_the_relay() {
     );
     assert_eq!(direct.status, StatusCode::CONFLICT, "{}", direct.body);
     assert_eq!(tunnelled.status, StatusCode::CONFLICT, "{}", tunnelled.body);
+}
+
+/// A device that gathered over another connection through the relay, as
+/// a phone does over its other address family, gets a round aimed at the
+/// address the relay saw each request arrive from. Through the TCP tunnel
+/// it gathers nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_devices_round_punches_toward_the_address_it_gathered_too() {
+    let relay = LocalRelay::start();
+    let (hub, status, _) = direct_hub(&relay);
+    let host = status.host.clone().unwrap();
+    let token = hub.device_token();
+
+    let (gathering, gathered, asking, offered) = relay.block_on(async {
+        let mut gathering = H3Client::connect_from(
+            relay.relay(),
+            OTHER_NETWORK,
+            relay.relay().udp_addr(),
+            &host,
+        )
+        .await;
+        let gathered = gathering.post(&host, DIRECT_GATHER_PATH, &token).await;
+        let mut asking = H3Client::connect(relay.relay(), &host).await;
+        let offered = asking.post(&host, DIRECT_PUNCH_PATH, &token).await;
+        (
+            gathering.endpoint.local_addr().unwrap(),
+            gathered,
+            asking.endpoint.local_addr().unwrap(),
+            offered,
+        )
+    });
+    let tunnelled = relay
+        .browse(
+            relay
+                .browser(&host)
+                .post(https_url(&host, DIRECT_GATHER_PATH))
+                .header(ORIGIN, https_url(&host, ""))
+                .bearer_auth(&token),
+        )
+        .unwrap();
+
+    assert_eq!(gathered.status, StatusCode::NO_CONTENT, "{}", gathered.body);
+    assert_eq!(offered.status, StatusCode::OK, "{}", offered.body);
+    let offer: PunchOffer = serde_json::from_str(&offered.body).unwrap();
+    assert_eq!(offer.seen, asking);
+    assert_eq!(offer.targets, [asking, gathering]);
+    assert_eq!(tunnelled.status, StatusCode::CONFLICT, "{}", tunnelled.body);
+}
+
+/// A linked node's gather takes no credential, and keeps where the relay
+/// saw it arrive from for the round it names alone.
+#[test]
+fn a_node_gathers_for_the_round_it_names() {
+    let relay = LocalRelay::start();
+    let (hub, status, _) = direct_hub(&relay);
+    let host = status.host.clone().unwrap();
+    let links = Arc::clone(hub.server.links().unwrap());
+
+    let (gathering, gathered) = relay.block_on(async {
+        let mut gathering = H3Client::connect(relay.relay(), &host).await;
+        let gathered = gathering.gather_for(&host, GATHERED_ROUND).await;
+        (gathering.endpoint.local_addr().unwrap(), gathered)
+    });
+
+    assert_eq!(gathered.status, StatusCode::NO_CONTENT, "{}", gathered.body);
+    let round_gathers = &links.punches().round_gathers;
+    assert!(
+        round_gathers
+            .take(&(GATHERED_ROUND + 1), Instant::now())
+            .is_empty()
+    );
+    assert_eq!(
+        round_gathers.take(&GATHERED_ROUND, Instant::now()),
+        [gathering]
+    );
 }
 
 #[test]
