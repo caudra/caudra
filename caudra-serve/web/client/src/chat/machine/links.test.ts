@@ -22,6 +22,7 @@ import {
   LINKED_KEY,
   listing,
   LOAD_SIDE_EFFECTS,
+  loads,
   message,
   model,
   opens,
@@ -81,6 +82,149 @@ test("a dropped socket backs off, doubling up to its cap, and reconnects", () =>
     message({ type: "SocketClosed", key: SELF, channel: 8, code: DROPPED_CLOSE }),
     effects.expect("StartTimer", { ms: RETRY_FIRST_MS }),
     effects.ignore("AbortDirectories")
+  )
+})
+
+test("a route that opened takes the open socket's place once its own socket opened, and the chat never reconnects", () => {
+  chatStory(
+    given({}, ONLINE),
+    ...selfReady(),
+    message({ type: "RouteOpened" }),
+    effects.expectExact([{ type: "OpenSocket", key: SELF, target: { node: SELF }, channel: 2 }]),
+    model((current) => {
+      expect(current.chatConnection).toBe("open")
+      expect(current.links[SELF]).toMatchObject({ channel: 1, open: true, superseding: 2 })
+    }),
+    message({ type: "SocketOpened", key: SELF, channel: 2, features: [], models: null }),
+    effects.expect("CloseSocket", { key: SELF, channel: 1 }),
+    effects.ignore("AbortDirectories", "SetServerFeatures"),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+    effects.expectExact([expect.objectContaining({ type: "Load", key: SELF, channel: 2, sessionId: SESSION })]),
+    model((current) => {
+      expect(current.chatConnection).toBe("open")
+      expect(current.links[SELF]).toMatchObject({ channel: 2, open: true, superseding: null })
+    }),
+    message({ type: "SocketClosed", key: SELF, channel: 1, code: DROPPED_CLOSE }),
+    effects.none(),
+    model((current) => expect(current.chatConnection).toBe("open"))
+  )
+})
+
+const shownAsks = (current: ChatModel) => current.sessions[SESSION]!.asks.map((ask) => ask.requestId)
+
+/** Opens `SESSION` with a question asked over channel 1, then moves its
+ * socket to channel 2, which takes over and loads the session again. */
+function movedWithAQuestion() {
+  return [
+    ...selfReady(),
+    message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permission() }),
+    message({ type: "FlushDue" }),
+    effects.ignore("ScheduleFlush"),
+    message({ type: "RouteOpened" }),
+    effects.ignore("OpenSocket"),
+    message({ type: "SocketOpened", key: SELF, channel: 2, features: [], models: null }),
+    message({ type: "FlushDue" }),
+    effects.expect("CloseSocket", { key: SELF, channel: 1 }),
+    effects.expect("AnswerAsk", { requestId: ASKED, answer: CANCELLED }),
+    effects.ignore("AbortDirectories", "SetServerFeatures", "ScheduleFlush"),
+    model((current) => expect(shownAsks(current)).toEqual([ASKED])),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+  ]
+}
+
+test.each([
+  ["under the id it had", ASKED],
+  ["under a new id", "ask-2"],
+])("a socket that takes the open one's place keeps the question the session shows until its load asks it again %s", (_, again) => {
+  chatStory(
+    given({}, ONLINE),
+    ...movedWithAQuestion(),
+    message({ type: "AskArrived", key: SELF, channel: 2, sessionId: SESSION, ask: permission(again) }),
+    message({ type: "FlushDue" }),
+    model((current) => expect(shownAsks(current)).toEqual([ASKED])),
+    loads(SESSION),
+    message({ type: "FlushDue" }),
+    effects.ignore(...LOAD_SIDE_EFFECTS, "Held", "ScheduleFlush"),
+    model((current) => {
+      expect(shownAsks(current)).toEqual([again])
+      expect(Object.keys(current.pendingAsks)).toEqual([again])
+    }),
+    message({ type: "AnsweredAsk", requestId: again, answer: ALLOWED }),
+    effects.expect("AnswerAsk", { requestId: again, answer: ALLOWED }),
+    effects.ignore("ScheduleFlush")
+  )
+})
+
+test("a question handed over takes no answer until the load over the new socket asks it again", () => {
+  chatStory(
+    given({}, ONLINE),
+    ...movedWithAQuestion(),
+    message({ type: "AnsweredAsk", requestId: ASKED, answer: ALLOWED }),
+    effects.expectNo("AnswerAsk"),
+    effects.expectNo("ScheduleFlush"),
+    message({ type: "AskArrived", key: SELF, channel: 2, sessionId: SESSION, ask: permission() }),
+    effects.ignore("Held"),
+    loads(SESSION),
+    effects.ignore(...LOAD_SIDE_EFFECTS, "ScheduleFlush"),
+    message({ type: "AnsweredAsk", requestId: ASKED, answer: ALLOWED }),
+    effects.expect("AnswerAsk", { requestId: ASKED, answer: ALLOWED }),
+    effects.ignore("ScheduleFlush")
+  )
+})
+
+test.each([
+  ["drops before its load answered", [message({ type: "SocketClosed", key: SELF, channel: 2, code: DROPPED_CLOSE }), effects.ignore("AbortDirectories", "StartTimer", "Load")]],
+  ["fails to load the session", [effects.resolve("Load", ({ restoration }) => ({ type: "LoadFailed", restoration, error: { message: "gone" } }), { sessionId: SESSION })]],
+])("a question handed over to a socket that %s goes from the session", (_, steps) => {
+  chatStory(
+    given({}, ONLINE),
+    ...movedWithAQuestion(),
+    ...steps,
+    message({ type: "FlushDue" }),
+    effects.ignore("ScheduleFlush"),
+    model((current) => {
+      expect(shownAsks(current)).toEqual([])
+      expect(current.pendingAsks).toEqual({})
+    })
+  )
+})
+
+test("a socket that failed to take the open one's place leaves it carrying the chat", () => {
+  chatStory(
+    given({}, ONLINE),
+    ...selfReady(),
+    message({ type: "RouteOpened" }),
+    effects.ignore("OpenSocket"),
+    message({ type: "SocketFailed", key: SELF, channel: 2, error: { message: "down" } }),
+    effects.none(),
+    model((current) => {
+      expect(current).toMatchObject({ chatConnection: "open", chatError: null })
+      expect(current.links[SELF]).toMatchObject({ channel: 1, open: true, superseding: null })
+    })
+  )
+})
+
+test("a socket the open one dropped before it could take its place takes it once it opened", () => {
+  chatStory(
+    given({}, ONLINE),
+    ...selfReady(),
+    message({ type: "RouteOpened" }),
+    effects.ignore("OpenSocket"),
+    message({ type: "SocketClosed", key: SELF, channel: 1, code: DROPPED_CLOSE }),
+    effects.expect("StartTimer", { id: `retry:${SELF}` }),
+    effects.ignore("AbortDirectories"),
+    message({ type: "SocketOpened", key: SELF, channel: 2, features: [], models: null }),
+    effects.expect("CancelTimer", { id: `retry:${SELF}` }),
+    effects.ignore("SetServerFeatures"),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+    effects.expectExact([expect.objectContaining({ type: "Load", key: SELF, channel: 2, sessionId: SESSION })]),
+    model((current) => {
+      expect(current.chatConnection).toBe("open")
+      expect(current.links[SELF]).toMatchObject({ channel: 2, open: true, retrying: false })
+    })
   )
 })
 
@@ -294,6 +438,7 @@ test.each(Object.keys(LINK_OFF_ORDERS) as LinkOffOrder[])("a node that turns its
     target: { node: LINKED, instance: INSTANCE },
     channel: null,
     open: false,
+    superseding: null,
     retryMs: RETRY_FIRST_MS,
     retrying: false,
     off: null,

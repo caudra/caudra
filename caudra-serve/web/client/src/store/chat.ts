@@ -18,11 +18,14 @@ import {
   type RevertAnchor,
 } from "@/acp/controls"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
+import { SHELL_CONTROL_FEATURE } from "@/acp/shell"
+import { TASK_OUTPUT_FEATURE } from "@/acp/tasks"
 import { TOKENS_ESTIMATE_FEATURE, type TokenEstimate } from "@/acp/tokens"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks, promptBlocks, type Draft } from "@/composer/draft"
 import type { AskDraft } from "@/chat/question"
-import { childOf, type ChatTarget } from "@/chat/reveal"
+import { childOf, type CallSite, type ChatReveal, type ChatTarget } from "@/chat/reveal"
+import { openChildOf, type ShellTarget, type SideView } from "@/chat/side-view"
 import type { ChatSession, RequestId, TakeOverWhen } from "@/chat/types"
 import { readOutbox, type OutboxEntry } from "@/chat/outbox"
 import { initialView, type ChatConnection, type HeldPrompt, type NodeChat } from "@/chat/machine/model"
@@ -61,6 +64,7 @@ export {
   waitsForChat,
 } from "@/chat/machine/selectors"
 export { CLOSE_UNANSWERED, explained, type ChatDeps, type SessionRoute } from "@/store/chat-runtime"
+export { openChildOf, openShellOf, type ShellTarget, type SideView } from "@/chat/side-view"
 
 export const NOT_OPEN = "The chat is not connected to this session"
 
@@ -69,6 +73,12 @@ export interface ChatState {
   listTasks: AcpChannel["listTasks"]
   guideTask: AcpChannel["guideTask"]
   taskTranscript: AcpChannel["taskTranscript"]
+  /** What a background shell printed so far, kept in its session's `taskOutputs` while it runs. */
+  taskOutput: AcpChannel["taskOutput"]
+  /** Rejects with the server's error as sent, so `shellConflict` can read why a refusal changed nothing. */
+  stopShell: AcpChannel["stopShell"]
+  /** Answers the background task the command runs on. Rejects as `stopShell` does. */
+  backgroundShell: AcpChannel["backgroundShell"]
   btwAsk: AcpChannel["btwAsk"]
   btwCancel: AcpChannel["btwCancel"]
   sessionChanges: AcpChannel["sessionChanges"]
@@ -81,12 +91,16 @@ export interface ChatState {
   estimateTokens: (sessionId: string, items: ContentBlock[][]) => Promise<TokenEstimate | null>
   orchestrationRevision: Record<string, number>
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
-  /** The child conversation each session shows beside or over its own, by session id. */
-  openChildren: Record<string, string>
+  /** What each session shows beside or over its own conversation, by session id. */
+  sideViews: Record<string, SideView>
   /** What each session's chat scrolls to once it shows the session, by session id. */
-  chatReveal: Record<string, ChatTarget>
+  chatReveal: Record<string, ChatReveal>
   /** Shows `session`'s own conversation and scrolls it to `target`. */
   revealInChat: (session: OpenTarget, target: ChatTarget) => void
+  /** Scrolls the conversation of `sessionId` that holds `site` to it: the
+   * session's own, with the side view left open where it shows `beside` the
+   * conversation, or the child's in the side view. */
+  showCallInChat: (sessionId: string, site: CallSite, beside: boolean) => void
   /** Forgets what `sessionId`'s chat was to scroll to, once it did or cannot,
    * and opens the subagent conversation the target names. */
   revealedInChat: (sessionId: string) => void
@@ -120,8 +134,11 @@ export interface ChatState {
   /** Shows the conversation of the child `subagentId` of `sessionId`, reading
    * its saved pages where the page holds none of it; null shows the parent alone.
    * With `run`, `subagentId` is the key the past run is kept under, and the
-   * conversation reads that run alone. */
+   * conversation reads that run alone. Forgets where the chat was to scroll. */
   openChild: (sessionId: string, subagentId: string | null, run?: TaskRun) => void
+  /** Shows what the shell command `shell` prints beside or over the conversation of `sessionId`, in place of
+   * whatever showed there. `openChild` with null closes it. Forgets where the chat was to scroll. */
+  openShell: (sessionId: string, shell: ShellTarget) => void
   /** Reads the page before the first one a child's conversation holds. */
   readEarlier: (sessionId: string, subagentId: string) => void
   /** The channel to `sessionId` while it takes prompts, for a request about it. */
@@ -177,6 +194,9 @@ export interface ChatState {
   stopFromAsk: (sessionId: string, requestId: RequestId, asker: string | null) => void
   /** Reopens the session the route names, once the server is reachable. */
   resume: () => void
+  /** Moves each open chat socket to a better route to the server that just
+   * opened, keeping it until the one in its place opened. */
+  moveChatSockets: () => void
   /** Opens the session the server closed for a worktree removal again,
    * where the server has it working now. */
   reopen: (sessionId: string) => void
@@ -236,6 +256,12 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
 
     function takes(sessionId: string): boolean {
       return ready(sessionId) !== null || waitsForChat(get(), sessionId)
+    }
+
+    function forgetReveal(sessionId: string) {
+      if (!Object.hasOwn(get().chatReveal, sessionId)) return
+      const { [sessionId]: _forgotten, ...rest } = get().chatReveal
+      set({ chatReveal: rest })
     }
 
     let held: OutboxEntry[] = []
@@ -348,17 +374,29 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           throw error
         }
       },
-      openChild: (sessionId, subagentId, run) => dispatch({ type: "OpenedChild", sessionId, subagentId, ...(run && { run }) }),
+      openChild: (sessionId, subagentId, run) => {
+        forgetReveal(sessionId)
+        dispatch({ type: "OpenedChild", sessionId, subagentId, ...(run && { run }) })
+      },
+      openShell: (sessionId, shell) => {
+        forgetReveal(sessionId)
+        dispatch({ type: "OpenedShell", sessionId, shell })
+      },
       chatReveal: {},
       revealInChat: (session, target) => {
         get().open(session)
-        if (Object.hasOwn(get().openChildren, session.id)) get().openChild(session.id, null)
-        set({ chatReveal: { ...get().chatReveal, [session.id]: target } })
+        if (Object.hasOwn(get().sideViews, session.id)) get().openChild(session.id, null)
+        set({ chatReveal: { ...get().chatReveal, [session.id]: { reopen: target } } })
+      },
+      showCallInChat: (sessionId, site, beside) => {
+        const moves = site.lane === null ? !beside && Object.hasOwn(get().sideViews, sessionId) : openChildOf(get(), sessionId) !== site.lane
+        if (moves) get().openChild(sessionId, site.lane)
+        set({ chatReveal: { ...get().chatReveal, [sessionId]: site } })
       },
       revealedInChat: (sessionId) => {
-        const { [sessionId]: target, ...rest } = get().chatReveal
-        set({ chatReveal: rest })
-        const child = target === undefined ? null : childOf(target)
+        const revealing = get().chatReveal[sessionId]
+        forgetReveal(sessionId)
+        const child = revealing === undefined || !("reopen" in revealing) ? null : childOf(revealing.reopen)
         if (child !== null) get().openChild(sessionId, child)
       },
       readEarlier: (sessionId, subagentId) => dispatch({ type: "AskedEarlier", sessionId, subagentId }),
@@ -376,6 +414,23 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         const through = connected(sessionId)
         if (!supports(sessionId, TRANSCRIPT_FEATURE)) throw new Error(NEWER_SERVER)
         return explained(through.taskTranscript(sessionId, taskId, cursor))
+      },
+      taskOutput: async (sessionId, target) => {
+        const through = connected(sessionId)
+        if (!supports(sessionId, TASK_OUTPUT_FEATURE)) throw new Error(NEWER_SERVER)
+        const output = await explained(through.taskOutput(sessionId, target))
+        dispatch({ type: "TaskOutputRead", sessionId, output })
+        return output
+      },
+      stopShell: async (sessionId, call) => {
+        const through = connected(sessionId)
+        if (!supports(sessionId, SHELL_CONTROL_FEATURE)) throw new Error(NEWER_SERVER)
+        return through.stopShell(sessionId, call)
+      },
+      backgroundShell: async (sessionId, call) => {
+        const through = connected(sessionId)
+        if (!supports(sessionId, SHELL_CONTROL_FEATURE)) throw new Error(NEWER_SERVER)
+        return through.backgroundShell(sessionId, call)
       },
       readyChannel: opened,
       composeChangeRequest: async (session, request, signal) => runtime.withChannel(selectTarget(get(), session.node ?? SELF_NODE, { instance: session.instance, cwd: session.cwd }), async through => {
@@ -437,6 +492,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (asker !== null) get().stopChild(sessionId, asker, "subagent").catch((error: unknown) => set({ chatError: runtime.shown(error) }))
       },
       resume: () => dispatch({ type: "Resumed", sessionId: deps.route.read(), node: deps.route.readNode?.() }),
+      moveChatSockets: () => dispatch({ type: "RouteOpened" }),
       reopen: (sessionId) => dispatch({ type: "ClickedReopen", sessionId }),
       openIn: (sessionId, cwd) => dispatch({ type: "PickedDirectory", sessionId, cwd }),
       open: (listed, placement = "retarget") => dispatch({ type: "OpenedSession", listed, placement }),

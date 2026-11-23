@@ -3,6 +3,8 @@ import { Pressable, Text, TextInput, View, type ViewInstance } from "react-nativ
 
 import { AUTOMATION_FEATURE, automationList, unseenFailures, WORKFLOW_FEATURE, workflowCatalog, workflowRuns, type AutomationEntry, type ControlResult, type WorkflowEntry, type WorkflowRun } from "@/acp/controls"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
+import { OPEN_OUTPUT } from "@/chat/shell-view"
+import type { Subagent } from "@/chat/types"
 import {
   ARM_LABEL,
   AUTOMATIONS_LABEL,
@@ -36,11 +38,11 @@ import {
   TRANSCRIPT_FEATURE,
   type Task,
 } from "@/orchestration/model"
-import { conversationOf } from "@/orchestration/target"
+import { conversationOf, shellOfTask } from "@/orchestration/target"
+import { useTaskList } from "@/orchestration/use-task-list"
 import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 import { Buttons, ErrorText, OptionRow, SaidLine, SheetButton, SheetContent, SheetFrame, SheetTitle, type SheetScroll } from "~/asks/controls"
 import type { BackgroundAt, ChatSheet } from "~/chat/sheets"
-import { useTaskList } from "~/chat/task-list"
 import { TaskState } from "~/chat/task-state"
 import { workflowArgs } from "~/chat/workflow-args"
 import { RemoteCommissions } from "~/inbox/remote-commissions"
@@ -52,6 +54,8 @@ const FACT_SEPARATOR = " · "
 const INDENT_DP = 12
 const MAX_DEPTH = 3
 const FOLDED_LINES = 3
+const NO_SUBAGENTS: readonly Subagent[] = []
+const NO_TASK_ROWS: readonly Task[] = []
 export const START_WORKFLOW = "Start a workflow"
 export const START = "Start"
 export const WORKFLOW_INPUT = "Input"
@@ -97,10 +101,12 @@ function Latest({ task }: { task: Task }) {
   )
 }
 
-function TaskRow({ sessionId, task, depth, transcripts, ready, stopped, open, focused, scroll }: { sessionId: string; task: Task; depth: number; transcripts: boolean; ready: boolean; stopped: () => void; open: (sheet: ChatSheet) => void; focused: boolean; scroll: Scroll }) {
+function TaskRow({ sessionId, task, tasks, depth, transcripts, ready, stopped, open, focused, scroll }: { sessionId: string; task: Task; tasks: readonly Task[]; depth: number; transcripts: boolean; ready: boolean; stopped: () => void; open: (sheet: ChatSheet) => void; focused: boolean; scroll: Scroll }) {
   const reveal = useReveal(scroll, focused)
   const stopChild = useApp((state) => state.stopChild)
   const child = useApp((state) => conversationOf(task, state.sessions[sessionId], transcripts))
+  const subagents = useApp((state) => state.sessions[sessionId]?.subagents ?? NO_SUBAGENTS)
+  const shell = shellOfTask(task, tasks, subagents)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const facts = [task.kind, elapsed(task), ...(task.background ? [IN_BACKGROUND_FACT] : [])].join(FACT_SEPARATOR)
@@ -123,6 +129,7 @@ function TaskRow({ sessionId, task, depth, transcripts, ready, stopped, open, fo
       <Latest task={task} />
       <Buttons>
         {child !== null && <SheetButton testID="task-open" icon={icons.forward} label={OPEN_CONVERSATION} onPress={() => open({ kind: "child", subagentId: child, task })} />}
+        {shell !== null && <SheetButton testID="task-open-output" icon={icons.openOutput} label={OPEN_OUTPUT} onPress={() => open({ kind: "shell", shell })} />}
         {ACTIVE_STATES.has(task.state) && (
           <SheetButton testID="task-stop" icon={icons.stop} label={stopTaskText(task, busy)} disabled={!ready || busy} onPress={stop} />
         )}
@@ -135,7 +142,8 @@ function TaskRow({ sessionId, task, depth, transcripts, ready, stopped, open, fo
 function Tasks({ sessionId, ready, open, focus, scroll }: { sessionId: string; ready: boolean; open: (sheet: ChatSheet) => void; focus: string | null; scroll: Scroll }) {
   const transcripts = useApp((state) => sessionFeatures(state, sessionId).includes(TRANSCRIPT_FEATURE))
   const { list: data, error, refresh } = useTaskList(sessionId)
-  const rows = data === null ? [] : flattened(lineage(data.tasks))
+  const tasks = data?.tasks ?? NO_TASK_ROWS
+  const rows = flattened(lineage(tasks))
   return (
     <View testID="tasks" className="gap-2">
       {!ready && <Text className="text-sm text-muted-foreground">{READ_ONLY_TASKS}</Text>}
@@ -147,6 +155,7 @@ function Tasks({ sessionId, ready, open, focus, scroll }: { sessionId: string; r
           key={node.task.invocation_id}
           sessionId={sessionId}
           task={node.task}
+          tasks={tasks}
           depth={depth}
           transcripts={transcripts}
           ready={ready}

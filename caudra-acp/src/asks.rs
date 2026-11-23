@@ -893,7 +893,9 @@ pub(crate) fn present_native_question_with_card(
             pending,
             AskKind::Elicitation {
                 request_id: request_id.clone(),
-                reply: ReplyFormat::Native,
+                reply: ReplyFormat::Native {
+                    secret: matches!(question.questions.as_slice(), [only] if only.answer.is_secret()),
+                },
             },
             Rendering::NativeQuestion,
             AgentRequest::ExtMethodRequest(ExtRequest::new(NATIVE_QUESTION, params.into())),
@@ -909,7 +911,7 @@ pub(crate) fn accepts_response(pending: &PendingState, id: i64, raw: &Value) -> 
     !matches!(
         locked(pending).asks.get(&id),
         Some(AskKind::Elicitation {
-            reply: ReplyFormat::Native,
+            reply: ReplyFormat::Native { .. },
             ..
         })
     ) || raw

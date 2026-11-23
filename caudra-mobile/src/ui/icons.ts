@@ -4,6 +4,7 @@ import AlarmClockIcon from "lucide-react-native/icons/alarm-clock"
 import ArchiveIcon from "lucide-react-native/icons/archive"
 import ArchiveRestoreIcon from "lucide-react-native/icons/archive-restore"
 import ArrowDownIcon from "lucide-react-native/icons/arrow-down"
+import ArrowDownToLineIcon from "lucide-react-native/icons/arrow-down-to-line"
 import ArrowUpIcon from "lucide-react-native/icons/arrow-up"
 import BellIcon from "lucide-react-native/icons/bell"
 import BellOffIcon from "lucide-react-native/icons/bell-off"
@@ -47,6 +48,7 @@ import GitForkIcon from "lucide-react-native/icons/git-fork"
 import GlobeIcon from "lucide-react-native/icons/globe"
 import HandIcon from "lucide-react-native/icons/hand"
 import HistoryIcon from "lucide-react-native/icons/rotate-ccw-clock"
+import HourglassIcon from "lucide-react-native/icons/hourglass"
 import ImageIcon from "lucide-react-native/icons/image"
 import ImagePlusIcon from "lucide-react-native/icons/image-plus"
 import InboxIcon from "lucide-react-native/icons/inbox"
@@ -60,6 +62,7 @@ import ListTodoIcon from "lucide-react-native/icons/list-todo"
 import ListTreeIcon from "lucide-react-native/icons/list-tree"
 import LoaderCircleIcon from "lucide-react-native/icons/loader-circle"
 import LocateIcon from "lucide-react-native/icons/locate"
+import LocateFixedIcon from "lucide-react-native/icons/locate-fixed"
 import LogInIcon from "lucide-react-native/icons/log-in"
 import LogOutIcon from "lucide-react-native/icons/log-out"
 import MaximizeIcon from "lucide-react-native/icons/maximize"
@@ -72,6 +75,7 @@ import MonitorIcon from "lucide-react-native/icons/monitor"
 import MonitorSmartphoneIcon from "lucide-react-native/icons/monitor-smartphone"
 import MoonIcon from "lucide-react-native/icons/moon"
 import NotebookPenIcon from "lucide-react-native/icons/notebook-pen"
+import PanelRightOpenIcon from "lucide-react-native/icons/panel-right-open"
 import PaperclipIcon from "lucide-react-native/icons/paperclip"
 import PencilIcon from "lucide-react-native/icons/pencil"
 import PinIcon from "lucide-react-native/icons/pin"
@@ -171,6 +175,7 @@ export const icons = {
   permission: HandIcon,
   model: CpuIcon,
   effort: BrainIcon,
+  thinking: BrainIcon,
   plan: ClipboardListIcon,
   build: WrenchIcon,
   permissionMode: HandIcon,
@@ -193,11 +198,16 @@ export const icons = {
   deny: XIcon,
   close: XIcon,
   question: MessageCircleQuestionIcon,
+  secret: KeyRoundIcon,
   answer: { picked: CheckIcon, notPicked: CircleIcon },
   option: { picked: CircleDotIcon, unpicked: CircleIcon, checked: SquareCheckIcon, unchecked: SquareIcon },
   toolState: { drafting: CircleDashedIcon, queued: CircleIcon, unknown: CircleHelpIcon, abandoned: MinusIcon },
   subagent: BotIcon,
   shell: SquareTerminalIcon,
+  openOutput: PanelRightOpenIcon,
+  showInChat: LocateFixedIcon,
+  toBackground: ArrowDownToLineIcon,
+  mode: { foreground: HourglassIcon, background: LayersIcon },
   interrupted: HistoryIcon,
   todo: {
     pending: SquareIcon,
@@ -207,6 +217,7 @@ export const icons = {
   } satisfies Record<TodoStatus, LucideIcon>,
   attention: {
     approval: ShieldAlertIcon,
+    secret: KeyRoundIcon,
     input: MessageCircleQuestionIcon,
     plan: ClipboardListIcon,
     failed: CircleAlertIcon,

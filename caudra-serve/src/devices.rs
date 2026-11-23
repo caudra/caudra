@@ -743,6 +743,14 @@ impl Devices {
             .collect()
     }
 
+    pub(crate) fn push_registration(&self, id: &DeviceId, now: Timestamp) -> Option<Registration> {
+        self.held()
+            .devices
+            .values()
+            .find(|device| device.record.id == *id && now < device.record.expires_at)
+            .and_then(|device| device.record.push.clone())
+    }
+
     pub(crate) fn has_push(
         &self,
         id: &DeviceId,

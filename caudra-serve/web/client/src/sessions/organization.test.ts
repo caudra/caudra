@@ -14,8 +14,7 @@ import {
   pinOrder,
   PLACE_HUES,
   placeHue,
-  planProgress,
-  planProgressOf,
+  planOf,
   railRows,
   recentGroup,
   recentGroups,
@@ -28,7 +27,7 @@ import {
   type RecentGroup,
   type Section,
 } from "@/sessions/organization"
-import type { SessionStatus, TodoSummary } from "@/events/stream"
+import type { BlockKind, SessionStatus, TodoSummary } from "@/events/stream"
 
 const ROW: ListedSession = { id: "session", cwd: "/work/app", title: "Title", name: "Prompt" }
 const status = (state: SessionStatus["state"]): SessionStatus => ({
@@ -42,6 +41,9 @@ const status = (state: SessionStatus["state"]): SessionStatus => ({
 test.each([
   [{ blocked: "permission" }, "approval"],
   [{ blocked: "question" }, "input"],
+  [{ blocked: "secret" }, "secret"],
+  [{ blocked: "auth" }, "input"],
+  [{ blocked: "someday" as BlockKind }, "input"],
   [{ blocked: "plan" }, "plan"],
   ["working", "working"],
   ["error", "failed"],
@@ -81,16 +83,16 @@ const LOADED_PLAN = [
   { content: "Merge", priority: "high" as const, status: "pending" as const },
 ]
 
-test.each<[string, Partial<SessionStatus>, boolean, string | null]>([
-  ["the loaded transcript's list over the status's", { todos: TOLD_TODOS }, true, planProgress(1, 2)],
-  ["the status's list while the transcript is not loaded", { todos: TOLD_TODOS }, false, planProgress(1, 4)],
+test.each<[string, Partial<SessionStatus>, boolean, { done: number; total: number } | null]>([
+  ["the loaded transcript's list over the status's", { todos: TOLD_TODOS }, true, { done: 1, total: 2 }],
+  ["the status's list while the transcript is not loaded", { todos: TOLD_TODOS }, false, { done: 1, total: 4 }],
   ["nothing from a holder that went offline", { todos: TOLD_TODOS, offline: true }, false, null],
   ["nothing for a list the agent emptied", { todos: { ...TOLD_TODOS, items: [], done: 0, total: 0 } }, false, null],
   ["nothing where neither has a list", {}, false, null],
 ])("plan progress reads %s", (_, told, loaded, expected) => {
   const sessions = loaded ? { [ROW.id]: { ...emptySession(ROW.id, ROW.cwd), plan: LOADED_PLAN } } : {}
 
-  expect(planProgressOf({ statuses: { [ROW.id]: { ...status("working"), ...told } }, sessions }, ROW.id)).toBe(expected)
+  expect(planOf({ statuses: { [ROW.id]: { ...status("working"), ...told } }, sessions }, ROW.id)).toEqual(expected)
 })
 
 const PERMISSION: Ask = { kind: "permission", requestId: 1, toolCall: { toolCallId: "tool" }, options: [], replaced: false }
@@ -102,19 +104,37 @@ test("a finished plan waits behind an open ask and a turn this page started, and
   expect(attention(status({ blocked: "plan" }), { ...asking, turn: { promptId: null } }, true)).toBe("working")
 })
 
+const SECRET: Ask = {
+  kind: "question",
+  requestId: 2,
+  nativeId: "secret",
+  message: "API token",
+  questions: [{ question: "API token", header: "Token", options: [], multiple: false, optional: false, default: [], answer: { kind: "secret", name: "API_TOKEN" } }],
+  source: null,
+  subagentId: null,
+}
+
+test("a secret the page holds asks for a secret, and an approval still comes first", () => {
+  const session = { ...emptySession(ROW.id, ROW.cwd), asks: [SECRET] }
+  expect(attention(status("working"), session)).toBe("secret")
+  expect(attention(status({ blocked: "question" }), session)).toBe("secret")
+  expect(attention(status({ blocked: "secret" }), { ...session, asks: [PERMISSION, SECRET] })).toBe("approval")
+})
+
 test("a holder that went offline says nothing of what its session does", () => {
   expect(attention({ ...status({ blocked: "permission" }), offline: true })).toBeNull()
 })
 
 test.each<[Partial<ListedSession>, Attention | null, Section]>([
   [{ pinned: true }, "approval", "needs"],
+  [{ pinned: true }, "secret", "needs"],
   [{ pinned: true }, "input", "needs"],
   [{ pinned: true }, "plan", "needs"],
   [{ pinned: true }, "failed", "needs"],
   [{ pinned: true }, "working", "pinned"],
   [{ pinned: true }, "unseen", "pinned"],
   [{}, "working", "working"],
-  [{}, "unseen", "recent"],
+  [{}, "unseen", "done"],
   [{}, null, "recent"],
   [{ archivedAt: 123, pinned: true }, "working", "archived"],
 ])("each session has one attention section", (fields, pill, expected) => {
@@ -222,21 +242,23 @@ test("many sessions mark what the most pressing of them want and count what the 
   expect(activity({ statuses, sessions: {}, unseenSessions: {} }, [])).toEqual({ pill: null, count: 0, subagents: 0, shells: 0 })
 })
 
-test("rows show what needs the user, the pins in their order, what works and then the rest", () => {
+test("rows show what needs the user, the pins in their order, what works, what finished unseen and then the rest", () => {
   const row = (id: string, fields: Partial<ListedSession> = {}): ListedSession => ({ ...ROW, id, ...fields })
-  const pills: Record<string, Attention> = { busy: "working", asks: "input" }
+  const pills: Record<string, Attention> = { busy: "working", asks: "input", done: "unseen", "done-pin": "unseen" }
   const rows = [
     row("idle"),
+    row("done"),
     row("busy"),
     row("late-pin", { pinned: true, pinOrder: 2 }),
     row("asks"),
     row("gone", { archivedAt: 1 }),
     row("early-pin", { pinned: true, pinOrder: 1 }),
+    row("done-pin", { pinned: true, pinOrder: 3 }),
   ]
 
   const shown = shownOrder(organize(rows, (id) => pills[id] ?? null))
 
-  expect(shown.map((shownRow) => shownRow.id)).toEqual(["asks", "early-pin", "late-pin", "busy", "idle"])
+  expect(shown.map((shownRow) => shownRow.id)).toEqual(["asks", "early-pin", "late-pin", "done-pin", "busy", "done", "idle"])
 })
 
 test.each<[string, Record<string, Attention>, [Section, string[]][]]>([
@@ -247,7 +269,7 @@ test.each<[string, Record<string, Attention>, [Section, string[]][]]>([
       ["needs", ["asks"]],
       ["pinned", ["early-pin", "late-pin"]],
       ["working", ["busy"]],
-      ["recent", ["done"]],
+      ["done", ["done"]],
     ],
   ],
   ["marks only the pins while every session rests", {}, [["pinned", ["early-pin", "late-pin"]]]],
@@ -264,7 +286,7 @@ test.each<[string, Record<string, Attention>, [Section, string[]][]]>([
   ]
   const pill = (id: string) => pills[id] ?? null
 
-  const groups = railRows(organize(rows, pill), pill)
+  const groups = railRows(organize(rows, pill))
 
   expect(groups.map((group) => [group.section, group.rows.map((marked) => marked.id)])).toEqual(expected)
 })

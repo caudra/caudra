@@ -99,6 +99,8 @@ export interface LinkDeps {
   /** Where the link records how fast the terminal answers, in builds that
    * measure it. */
   metrics?: TerminalMetrics
+  /** The link was disposed. */
+  released?: () => void
 }
 
 /** A control frame from the server. */
@@ -181,6 +183,8 @@ export class TerminalLink {
   private flow: Flow
   private adaptive: Adapt
   private socket: TerminalSocket | null = null
+  /** A socket opening over a better route, which takes over once it opened. */
+  private superseding: TerminalSocket | null = null
   /** Counts connects, so only the latest opens a socket. */
   private attempts = 0
   /** The socket opened and said hello. */
@@ -277,6 +281,52 @@ export class TerminalLink {
     this.cancelRetry?.()
     this.socket?.close()
     this.forgetSocket()
+    this.deps.released?.()
+  }
+
+  /**
+   * Opens a socket anew over a route that just opened, while the open one
+   * carries on, and moves to it once it opened, asking for output from where
+   * the screen shows up to, so the screen loses and repeats nothing. One that
+   * fails, or opens while the link reconnects or catches up, leaves the open
+   * socket as it was.
+   */
+  async supersede() {
+    if (!this.open || this.superseding !== null || this.disposed) {
+      return
+    }
+    const attempt = this.attempts
+    let ticket: string
+    try {
+      ticket = await this.deps.ticket(this.id)
+    } catch {
+      return
+    }
+    if (this.disposed || attempt !== this.attempts || !this.open || this.superseding !== null) {
+      return
+    }
+    let next: TerminalSocket | null = null
+    next = this.deps.openSocket(this.id, ticket, {
+      opened: () => {
+        if (next !== null && this.superseding === next) {
+          this.takeOver(next)
+        }
+      },
+      frame: (frame) => {
+        if (this.socket === next) {
+          this.frame(frame)
+        }
+      },
+      closed: (code) => {
+        if (this.superseding === next) {
+          this.superseding = null
+        } else if (this.socket === next) {
+          this.forgetSocket()
+          this.closed(closedBy(code))
+        }
+      },
+    })
+    this.superseding = next
   }
 
   private async connect() {
@@ -343,12 +393,34 @@ export class TerminalLink {
     this.cancelPing = this.deps.setTimeout(() => this.ping(), this.seen ? PING_SEEN_MS : PING_UNSEEN_MS)
   }
 
+  /** Moves to `next`, which opened in place of the open socket, while the
+   * flow is live and holds nothing, as a socket that just connected finds
+   * it. Otherwise it lets `next` go. */
+  private takeOver(next: TerminalSocket) {
+    this.superseding = null
+    const { cursor, mode, socket, replay, held, parts } = this.flow
+    if (!this.open || socket !== "open" || replay !== null || held !== null || parts !== null) {
+      next.close()
+      return
+    }
+    const previous = this.socket
+    this.forgetSocket()
+    previous?.close()
+    this.socket = next
+    this.dispatch({ kind: "opened" })
+    this.opened(cursor, mode)
+  }
+
+  /** Forgets the open socket, and lets go of one opening to supersede it. */
   private forgetSocket() {
     this.socket = null
     this.open = false
     this.droppedSaid = false
     this.cancelPing?.()
     this.cancelPing = null
+    const superseding = this.superseding
+    this.superseding = null
+    superseding?.close()
   }
 
   /** Says once per lost socket that input was dropped. */

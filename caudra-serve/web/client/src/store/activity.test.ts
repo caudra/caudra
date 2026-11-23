@@ -87,8 +87,21 @@ describe("task list", () => {
     reads[0].reject(new Error(LIST_FAILED))
     await read
     expect(store.getState().taskLists[SESSION]).toBeNull()
+    expect(store.getState().taskListErrors[SESSION]).toBe(LIST_FAILED)
     await store.getState().readTaskList(SESSION)
     expect(reads).toHaveLength(1)
+  })
+
+  test("a read asked for again reads a list as new as the revision, and clears the failure", async () => {
+    const { store, reads } = activityStore()
+    const failed = store.getState().readTaskList(SESSION)
+    reads[0].reject(new Error(LIST_FAILED))
+    await failed
+    const again = store.getState().readTaskList(SESSION, true)
+    reads[1].resolve(FIRST)
+    await again
+    expect(store.getState().taskLists[SESSION]).toBe(FIRST)
+    expect(store.getState().taskListErrors[SESSION]).toBeUndefined()
   })
 
   test("a read of an older revision never replaces a newer list", async () => {

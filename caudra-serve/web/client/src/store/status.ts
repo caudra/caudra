@@ -70,6 +70,8 @@ export type Update = { kind: "version"; version: string } | { kind: "build"; bui
 export interface StatusState {
   unseenSessions: Record<string, true>
   seeSession: (id: string) => void
+  /** Clears the done mark of every session in `ids`, and tells the server the user looked at each. */
+  seeSessions: (ids: string[]) => void
   /** What each session open anywhere does, by session id. */
   statuses: Record<string, SessionStatus>
   /** The sessions that work, by when this page saw each start, the newest first. */
@@ -88,10 +90,11 @@ export interface StatusState {
   stopEvents: () => void
 }
 
-/** A session held as working, and what it does now. */
+/** A session held as working, what it does now, and whether the page showed it when it stopped. */
 interface Hold {
   status: SessionStatus
   cancel: () => void
+  seen: boolean
 }
 
 function working(status: SessionStatus | undefined): boolean {
@@ -178,9 +181,11 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
       set({ unseenSessions: sessions })
     }
 
-    function hearStatus(status: SessionStatus) {
+    /** `seen` tells that the page showed the session when it stopped working, so its end was watched. */
+    function hearStatus(status: SessionStatus, seen = false) {
       const state = get()
       const finished =
+        !seen &&
         state.statuses[status.session]?.state === "working" &&
         (status.state === "idle" || status.state === "done") &&
         !shownSessions(state.center).includes(status.session)
@@ -192,7 +197,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     function endHold(id: string, hold: Hold) {
       if (holds.get(id) !== hold) return
       holds.delete(id)
-      hearStatus(hold.status)
+      hearStatus(hold.status, hold.seen)
     }
 
     function dropHolds() {
@@ -222,7 +227,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
           if (held !== undefined) {
             held.status = event.status
           } else {
-            const hold = { status: event.status, cancel: () => {} }
+            const hold = { status: event.status, cancel: () => {}, seen: shownSessions(get().center).includes(id) }
             hold.cancel = deps.setTimeout(() => endHold(id, hold), WORKING_GRACE_MS)
             holds.set(id, hold)
           }
@@ -318,6 +323,15 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         const next = { ...get().unseenSessions }
         delete next[id]
         unseen(next)
+      },
+      seeSessions: (ids) => {
+        const marked = ids.filter((id) => Object.hasOwn(get().unseenSessions, id))
+        if (marked.length > 0) {
+          const next = { ...get().unseenSessions }
+          for (const id of marked) delete next[id]
+          unseen(next)
+        }
+        for (const id of ids) get().markLooked(id)
       },
       statuses: {},
       workingOrder: [],

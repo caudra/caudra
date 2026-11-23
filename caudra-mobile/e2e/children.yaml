@@ -81,8 +81,13 @@ appId: ${APP_ID}
     visible: ${CHILD_B_DONE}
     timeout: 30000
 - assertNotVisible: ${CHILD_GUIDED_REPLY}
+# Show in chat returns to the call that started the child.
 - tapOn:
-    id: back-to-main
+    id: child-show-in-chat
+- extendedWaitUntil:
+    notVisible:
+      id: guide-input
+    timeout: 10000
 - extendedWaitUntil:
     visible: ${CHILDREN_REPLY}
     timeout: 30000

@@ -26,7 +26,8 @@ import { createHolePunch } from "~/servers/hole-punch"
 import { socketOrigin } from "~/servers/nearby"
 import { watchNetwork } from "~/servers/network-watch"
 import { parsePairingLink } from "~/servers/pairing-link"
-import { quicSockets, socketTransports } from "~/servers/quic"
+import { hearOpenings, quicSockets, socketTransports } from "~/servers/quic"
+import type { SocketTransport } from "~/servers/quic-sockets"
 import type { ServerRecord } from "~/servers/registry"
 import type { Route } from "~/servers/route"
 import { createUpgrade } from "~/servers/upgrade"
@@ -188,6 +189,11 @@ export function createConnection(server: ServerRecord, { storage, notify, change
       return awake && token && trust.admits(at) ? { [AUTHORIZATION]: `${BEARER}${token}`, [USER_AGENT_HEADER]: USER_AGENT } : null
     },
     later,
+    begun: quicSockets.begun,
+    punched: () => {
+      store.getState().moveChatSockets()
+      store.getState().moveTerminalSockets()
+    },
   })
 
   /** Sends through the native client, whose errors keep the certificate failure that the default fetch hides. A sign-in and the first check wait at most a probe's time, and stop when the pairing is cancelled. */
@@ -437,16 +443,27 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     return addresses.find((address) => address.url === url)?.kind ?? pairedKind(url)
   }
 
-  /** Punches past the relay while the app reaches its server there, awake, and the server listed where a punch may aim past it under the relay's name. Never while sockets open over QUIC on a nearby route. */
-  function considerPunch() {
+  /** The origin to punch toward past the relay while the app reaches its server there, awake, and the server listed where a punch may aim past it under the relay's name. Else null, and punching stops. Never while sockets open over QUIC on a nearby route. */
+  function punchOrigin(): string | null {
     const at = origin.origin
     const paths = direct.getState()
     if (!awake || cancelled() || kindOf(at) !== "connect" || paths?.host !== origin.hostname || !paths.candidates.some(punchable)) {
       holePunch.stop()
-      return
+      return null
     }
     dropNearby()
-    holePunch.heard(at, socketTransports.getState()[origin.host])
+    return at
+  }
+
+  function considerPunch() {
+    const at = punchOrigin()
+    if (at !== null) holePunch.heard(at, socketTransports.getState()[origin.host])
+  }
+
+  function socketOpened(host: string, transport: SocketTransport, socket: number) {
+    if (host !== origin.host) return
+    const at = punchOrigin()
+    if (at !== null) holePunch.opened(at, transport, socket)
   }
 
   /** Notes the address a pick chose, and while it is the relay and the app is awake, looks for a closer one. */
@@ -650,7 +667,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     },
     wake: async () => {
       stopWatching ??= watchNetwork(expoNetwork, { heard: networkHeard, changed: networkChanged })
-      stopHearingSockets ??= socketTransports.subscribe(considerPunch)
+      stopHearingSockets ??= hearOpenings(socketOpened)
       await resume()
     },
     suspend: () => {

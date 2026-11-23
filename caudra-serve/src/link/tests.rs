@@ -1047,6 +1047,7 @@ impl StatusStream {
 #[test_case(PaneState::Blocked(Some(BlockKind::Question)) ; "blocked_on_question")]
 #[test_case(PaneState::Blocked(Some(BlockKind::Auth)) ; "blocked_on_auth")]
 #[test_case(PaneState::Blocked(Some(BlockKind::Plan)) ; "blocked_on_plan")]
+#[test_case(PaneState::Blocked(Some(BlockKind::Secret)) ; "blocked_on_secret")]
 #[test_case(PaneState::Done ; "done")]
 #[test_case(PaneState::Error ; "error")]
 fn state_reads_back_as_the_status_message_names_it(state: PaneState) {
@@ -1527,12 +1528,14 @@ fn a_remote_nodes_session_is_told_with_what_it_runs_as_that_changes() {
             id: format!("task-{name}"),
             name: name.to_owned(),
             started_at_ms: now_ms(),
+            background: Some(true),
         })
         .collect();
     let shells = vec![PaneShell {
         call_id: SHELL_CALL.to_owned(),
         subagent: Some(subagents[0].id.clone()),
         task: Some(SHELL_TASK.to_owned()),
+        started_at_ms: now_ms(),
     }];
     let todos = TodoSummary::of(&[TodoState::Completed, TodoState::InProgress], |state| {
         ("Ship it", *state)

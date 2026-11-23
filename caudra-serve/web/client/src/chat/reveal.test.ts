@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 
+import { newConversation } from "@/chat/children/reconcile"
 import { vendorCardKey } from "@/chat/children/vendor/ids"
 import { emptySession, reduce } from "@/chat/reducer"
-import { childOf, lastRowOf, newestShell, revealKeys, type ChatTarget } from "@/chat/reveal"
+import { callSite, childOf, lastRowOf, newestShell, revealKeys, type CallSite, type CallTarget, type ChatTarget } from "@/chat/reveal"
 import { deriveRows } from "@/chat/timeline"
-import type { ChatEvent, ChatSession } from "@/chat/types"
+import type { ChatEvent, ChatSession, Subagent } from "@/chat/types"
 
 const READ_CARD = { collapsed: true, compact: false, write: false, row: true, live: null, label: "Reading" }
 const CHILD = "tsk_child"
@@ -82,6 +83,49 @@ test.each([
   [{ kind: "shell", shell: null }, null],
 ] satisfies [ChatTarget, string | null][])("%o opens the conversation %p", (target, child) => {
   expect(childOf(target)).toBe(child)
+})
+
+const SIBLING = "tsk_sibling"
+const GRANDCHILD = "tsk_grandchild"
+const BATCH = says({ sessionUpdate: "tool_call", toolCallId: "batch", title: "Batching 2 tools", status: "in_progress", _meta: { caudra: { toolName: "batch" } } })
+
+function child(id: string, fields: Partial<Subagent> = {}): Subagent {
+  return { id, label: id, state: "working", tokens: null, activity: null, error: null, childSessionId: `s/${id}`, ...fields }
+}
+
+/** A session whose child `CHILD` and its sibling both made a call `inner`, and whose grandchild the sibling's started. */
+function family(...childEvents: ChatEvent[]): ChatSession {
+  const root = session(prompt("u1"), says({ sessionUpdate: "tool_call", toolCallId: "delegate", title: "task", status: "in_progress" }), shell("running"))
+  const conversation = (id: string) => ({ ...newConversation(id, `s/${id}`, "delegate", false), shown: session(prompt("c1"), shell("inner"), ...childEvents) })
+  return {
+    ...root,
+    delegations: { delegate: CHILD },
+    subagents: [child(CHILD, { parentToolCallId: "delegate" }), child(SIBLING), child(GRANDCHILD, { parentSessionId: `s/${SIBLING}`, parentToolCallId: "inner" })],
+    childConversations: { [CHILD]: conversation(CHILD), [SIBLING]: conversation(SIBLING) },
+  }
+}
+
+test.each([
+  ["a child, at its delegation in the session's own conversation", { kind: "subagent", id: CHILD }, { lane: null, keys: ["tool:delegate"], expand: false }],
+  ["a grandchild, at its parent's delegation in its parent's conversation", { kind: "subagent", id: GRANDCHILD }, { lane: SIBLING, keys: ["tool:inner"], expand: false }],
+  ["a shell of the session's own", { kind: "shell", shell: { callId: "running", lane: null } }, { lane: null, keys: ["tool:running"], expand: true }],
+  ["a shell of one child, though its sibling made a call of the same id", { kind: "shell", shell: { callId: "inner", lane: SIBLING } }, { lane: SIBLING, keys: ["tool:inner"], expand: true }],
+  ["a shell in the background, at its call and its task", { kind: "shell", shell: { callId: "inner", lane: CHILD, taskId: "job" } }, { lane: CHILD, keys: ["tool:inner", "task:job"], expand: true }],
+  ["a shell a batch in a child ran, at the batch", { kind: "shell", shell: { callId: "batch:0", lane: CHILD } }, { lane: CHILD, keys: ["tool:batch"], expand: true }],
+  ["a shell on a child's page not read yet, at its call", { kind: "shell", shell: { callId: "earlier", lane: CHILD } }, { lane: CHILD, keys: ["tool:earlier"], expand: true }],
+] satisfies [string, CallTarget, CallSite][])("the site of %s", (_name, target, site) => {
+  expect(callSite(family(BATCH), target)).toEqual(site)
+})
+
+test.each([
+  ["a shell the session's own conversation never held, though another runs", { kind: "shell", shell: { callId: "gone", lane: null } }],
+  ["a subagent the session does not list", { kind: "subagent", id: "tsk_unknown" }],
+  ["a subagent whose parent the session does not list", { kind: "subagent", id: "tsk_orphan" }],
+] satisfies [string, CallTarget][])("no site is found for %s", (_name, target) => {
+  const orphaned = family()
+  const listed = { ...orphaned, subagents: [...orphaned.subagents, child("tsk_orphan", { parentSessionId: "s/tsk_unlisted", parentToolCallId: "inner" })] }
+
+  expect(callSite(listed, target)).toBeNull()
 })
 
 test("the last row that shows one of the keys is found, inside a run of calls too", () => {

@@ -5,10 +5,11 @@ import type { ChatPlacement } from "@/center/model"
 import type { CancelOutcome, GoalState, PlanChoice, QueuedDelivery, QuestionResolved } from "@/acp/controls"
 import type { SubagentReport } from "@/acp/meta"
 import type { StructuredNotification } from "@/acp/structured"
-import type { TaskReport } from "@/acp/tasks"
+import type { TaskOutput, TaskReport } from "@/acp/tasks"
 import type { PageRead } from "@/chat/children/reconcile"
 import type { OutboxEntry } from "@/chat/outbox"
 import type { AskDraft } from "@/chat/question"
+import type { ShellTarget } from "@/chat/side-view"
 import type { Ask, ChatSession, ChildBackground, RequestId } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { Draft } from "@/composer/draft"
@@ -75,9 +76,11 @@ export type Intent =
   | { type: "DeletedSession"; sessionId: string }
   | { type: "ChangedOption"; request: string; sessionId: string; configId: string; value: string }
   | { type: "OpenedChild"; sessionId: string; subagentId: string | null; run?: TaskRun }
+  | { type: "OpenedShell"; sessionId: string; shell: ShellTarget }
   | { type: "AskedEarlier"; sessionId: string; subagentId: string }
   | { type: "StoppingChild"; sessionId: string; subagentId: string; stopping: boolean }
   | { type: "BackgroundingChild"; sessionId: string; subagentId: string; standing: ChildBackground }
+  | { type: "TaskOutputRead"; sessionId: string; output: TaskOutput }
   | { type: "TookLease"; lease: string; target: InstanceTarget }
   | { type: "ReleasedLease"; lease: string }
   | { type: "WorldChanged" }
@@ -90,6 +93,8 @@ export type SocketMsg =
   | { type: "SocketFailed"; key: string; channel: number; error: Failure }
   | { type: "SocketClosed"; key: string; channel: number; code: number }
   | { type: "RetryElapsed"; key: string }
+  /** A better route to the server opened, which each open socket moves to. */
+  | { type: "RouteOpened" }
   | { type: "FlushDue" }
 
 /** What an instance says unasked. */

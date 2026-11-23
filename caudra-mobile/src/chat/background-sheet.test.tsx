@@ -4,6 +4,7 @@ import { router } from "expo-router"
 
 import { AUTOMATION_FEATURE, unseenFailures, WORKFLOW_FEATURE, type AutomationEntry, type ControlResult, type WorkflowEntry, type WorkflowRun } from "@/acp/controls"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
+import { OPEN_OUTPUT } from "@/chat/shell-view"
 import type { Subagent, ToolItem } from "@/chat/types"
 import { editTurns } from "@/chat/turns"
 import { ARM_LABEL, AUTOMATIONS_LABEL, AUTOMATIONS_PAUSED_TEXT, DISARM_LABEL, PAUSE_ALL_LABEL, RUN_ACTION_LABELS, WORKFLOW_STARTED_TEXT, WORKFLOWS_LABEL, workflowEntryLabel } from "@/controls/model"
@@ -94,12 +95,15 @@ test("Tasks lists commissions from the requester and opens Watch only for claime
   expect(router.push).toHaveBeenCalledWith(watchHref(RUNNING.id))
 })
 
-test("a child's task opens its conversation, and a shell has no conversation to open", async () => {
+test("a child's task opens its conversation, and a shell opens its output instead", async () => {
   const open = await renderSheet(storeWith([LIST_FEATURE]))
   await screen.findByText(SHELL.label)
   expect(screen.getAllByRole("button", { name: OPEN_CONVERSATION })).toHaveLength(1)
   await fireEvent.press(screen.getByRole("button", { name: OPEN_CONVERSATION }))
   expect(open).toHaveBeenCalledWith({ kind: "child", subagentId: AGENT.task_id, task: AGENT })
+  expect(screen.getAllByRole("button", { name: OPEN_OUTPUT })).toHaveLength(1)
+  await fireEvent.press(screen.getByRole("button", { name: OPEN_OUTPUT }))
+  expect(open).toHaveBeenLastCalledWith({ kind: "shell", shell: { callId: SHELL.call_id, lane: null, taskId: SHELL.task_id } })
 })
 
 test("an agent only the task list names opens a conversation on its listed task where the session reads transcripts", async () => {

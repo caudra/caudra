@@ -1,8 +1,11 @@
-import { useState } from "react"
+import { MessageCircleQuestionIcon } from "lucide-react"
+import { useState, type ReactNode } from "react"
 
 import { BTW_TASKS_FEATURE } from "@/acp/controls"
-import { ControlSection } from "#web/controls/parts"
+import { ASK_DETAIL } from "@/chat/children/words"
+import type { RowAction } from "#web/components/surfaces/list-card"
 import { Button } from "#web/components/ui/button"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Textarea } from "#web/components/ui/textarea"
 import { sessionFeatures, useApp } from "@/store"
 
@@ -48,12 +51,24 @@ export function AskAboutTaskField({ sessionId, taskId, ready, asked }: { session
   )
 }
 
-/** A side question about a task, where the session lists it. */
-export function AskAboutTask({ sessionId, taskId, ready }: { sessionId: string; taskId: string; ready: boolean }) {
-  if (!useAsksAboutTasks(sessionId)) return null
-  return (
-    <ControlSection title={ASK_ABOUT_TASK}>
-      <AskAboutTaskField sessionId={sessionId} taskId={taskId} ready={ready} />
-    </ControlSection>
+/** The menu item that asks a side question about task `taskId` while the
+ * session is `ready` and takes them, and the dialog it opens. */
+export function useAskAboutTask(sessionId: string, taskId: string, ready: boolean): { ask: RowAction | null; dialog: ReactNode } {
+  const asks = useAsksAboutTasks(sessionId)
+  const [asking, setAsking] = useState(false)
+  const ask = asks && ready ? { label: ASK_ABOUT_TASK, icon: MessageCircleQuestionIcon, movesFocus: true, onSelect: () => setAsking(true) } : null
+  const dialog = (
+    <Dialog open={asking} onOpenChange={setAsking}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>{ASK_ABOUT_TASK}</DialogTitle>
+          <DialogDescription>{ASK_DETAIL}</DialogDescription>
+        </DialogHeader>
+        <DialogBody className="flex flex-col gap-2">
+          <AskAboutTaskField sessionId={sessionId} taskId={taskId} ready={ready} asked={() => setAsking(false)} />
+        </DialogBody>
+      </DialogContent>
+    </Dialog>
   )
+  return { ask, dialog }
 }

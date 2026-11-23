@@ -4,14 +4,19 @@ import { tmpdir } from "node:os"
 
 import { EFFECTS_KEY } from "./src/components/effects"
 import { ACTION_LOG_FLAG } from "./client/src/lib/action-log"
+import { RECENT_SHELF, SHELF_KEY, SHELF_OPEN } from "./src/sessions/shelves"
 
 const EXPECT_TIMEOUT_MS = 15_000
 const DEVICE_SPECS = /(mobile|a11y)\.pw\.ts$/
 const ORIGIN = process.env.E2E_ORIGIN
-/** The browser draws on the CPU, where Auto would reduce effects, so specs see what a GPU shows. */
+/**
+ * The browser draws on the CPU, where Auto would reduce effects, so specs see what a GPU shows.
+ * Recent starts open, since most specs click its rows.
+ */
 const PAGE_STORAGE = [
   { name: ACTION_LOG_FLAG, value: "1" },
   { name: EFFECTS_KEY, value: "full" },
+  { name: `${SHELF_KEY}${RECENT_SHELF}`, value: SHELF_OPEN },
 ]
 const LOGGING = ORIGIN === undefined ? {} : { storageState: { cookies: [], origins: [{ origin: ORIGIN, localStorage: PAGE_STORAGE }] } }
 

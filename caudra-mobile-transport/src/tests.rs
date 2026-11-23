@@ -18,13 +18,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use caudra_h3::nat::{Nat, NatSocket};
 use caudra_h3::{
-    ATTEMPT_STAGGER, PUNCH_KEY_LEN, PUNCH_WITHIN, PunchKey, PunchRole, Puncher, Unanswered, punch,
-    punch_key, punching_endpoint,
+    ATTEMPT_STAGGER, PUNCH_GATHER_HEADER, PUNCH_KEY_LEN, PUNCH_WITHIN, PunchKey, PunchRole,
+    Puncher, Unanswered, punch, punch_key, punching_endpoint,
 };
 use futures_util::FutureExt;
 use h3::server::RequestStream;
 use http::header::{SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_PROTOCOL};
-use http::{Response, StatusCode};
+use http::{HeaderValue, Response, StatusCode};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, ServerConfig, TransportConfig, VarInt};
 use rcgen::generate_simple_self_signed;
@@ -41,8 +41,8 @@ use tokio::time::{self, Instant};
 use crate::pool::{Origin, retired};
 use crate::socket::{ABNORMAL_CLOSURE, Failure, TIMED_OUT};
 use crate::{
-    Dialer, MAX_QUEUED_MESSAGES, QuicSocket, SocketError, SocketEvent, SocketListener, Timing,
-    Unreached, public_roots,
+    Dialer, MAX_QUEUED_MESSAGES, PunchError, QuicSocket, SocketError, SocketEvent, SocketListener,
+    Timing, Unreached, public_roots,
 };
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -64,6 +64,9 @@ const LOOPBACK_V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 const DUAL_STACK: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
 const SAME_SOCKET: &str = "the gather and the punch request left different sockets";
 const ROUND: u64 = 7;
+/// What a phone reaching the server at one IPv4 address alone tells of its
+/// gather.
+const ONE_FAMILY: &str = "one-family v6=0 v4=1";
 const PROTOCOL: &str = "caudra.echo";
 const OTHER_PROTOCOL: &str = "caudra.other";
 const EXTENSION: &str = "permessage-deflate";
@@ -292,7 +295,8 @@ fn serve(
                             punching.offer(&mut stream).await;
                         }
                         (Some(Punches::Gathering(gathering)), PUNCH_PATH | GATHER_PATH) => {
-                            gathering.heard(&path, from, &mut stream).await;
+                            let told = request.headers().get(PUNCH_GATHER_HEADER);
+                            gathering.heard(&path, from, told, &mut stream).await;
                         }
                         _ => answer(&path, &mut stream).await,
                     }
@@ -432,16 +436,19 @@ struct Gathering {
     key: [u8; PUNCH_KEY_LEN],
     candidates: Vec<SocketAddr>,
     heard: Mutex<Vec<(String, SocketAddr)>>,
+    /// What the punch request told of the gather before it.
+    told: Mutex<Option<String>>,
 }
 
 impl Gathering {
-    /// Notes where the request to `path` came `from`, then answers a gather
-    /// with no content, and a punch request with a round toward the
-    /// candidates.
+    /// Notes where the request to `path` came `from`, and what a punch
+    /// request `told` of its gather, then answers a gather with no content,
+    /// and a punch request with a round toward the candidates.
     async fn heard(
         &self,
         path: &str,
         from: SocketAddr,
+        told: Option<&HeaderValue>,
         stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     ) {
         let from = SocketAddr::new(from.ip().to_canonical(), from.port());
@@ -455,6 +462,7 @@ impl Gathering {
             stream.finish().await.unwrap();
             return;
         }
+        *self.told.lock().unwrap() = told.map(|told| told.to_str().unwrap().to_owned());
         let candidates: Vec<Value> = self
             .candidates
             .iter()
@@ -477,6 +485,10 @@ impl Gathering {
 
     fn heard_requests(&self) -> Vec<(String, SocketAddr)> {
         self.heard.lock().unwrap().clone()
+    }
+
+    fn told(&self) -> Option<String> {
+        self.told.lock().unwrap().clone()
     }
 }
 
@@ -519,6 +531,7 @@ async fn gathering_server() -> (
         key,
         candidates: vec![ipv4.0, ipv6.0],
         heard: Mutex::default(),
+        told: Mutex::default(),
     });
     let (config, roots) = server_config(TransportConfig::default());
     let endpoint = Endpoint::server(config, SocketAddr::new(DUAL_STACK, 0)).unwrap();
@@ -531,13 +544,17 @@ async fn gathering_server() -> (
     (server, gathering, [ipv4, ipv6])
 }
 
-/// A dialer that reaches `server` at each of `ips`.
+/// A dialer that reaches `server` at each of `ips`, and gives up soon on a
+/// connection past the relay, as no [`candidate`] takes one.
 fn dialer_reaching(server: &Server, ips: &[IpAddr]) -> Dialer {
     let port = server.endpoint.local_addr().unwrap().port();
     Dialer::trusting(server.roots.clone(), Handle::current())
         .unwrap()
         .reaching(ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect())
-        .timed(generous())
+        .timed(Timing {
+            direct_within: SHORT,
+            ..generous()
+        })
 }
 
 /// A dialer behind `nat` that reaches `server` through `relay`.
@@ -550,12 +567,23 @@ fn dialer_behind(server: &Server, relay: SocketAddr, nat: Nat) -> Dialer {
         .unwrap()
 }
 
-async fn punched(dialer: &Dialer) -> Option<SocketAddr> {
+async fn round(dialer: &Dialer) -> Result<Option<SocketAddr>, PunchError> {
     let url = format!("https://{SERVER_NAME}{PUNCH_PATH}");
     time::timeout(WAIT, dialer.punch(&url, &HashMap::new()))
         .await
         .unwrap()
-        .unwrap()
+}
+
+async fn punched(dialer: &Dialer) -> Option<SocketAddr> {
+    round(dialer).await.unwrap()
+}
+
+/// The [`candidate`] a round got through to, where no connection opens.
+async fn unopened(dialer: &Dialer) -> SocketAddr {
+    match round(dialer).await {
+        Err(PunchError::Unopened(through)) => through,
+        punched => panic!("{punched:?}"),
+    }
 }
 
 /// With no session started within the opening time, the opening never
@@ -890,11 +918,12 @@ async fn a_socket_refuses_messages_past_how_many_it_holds() {
 }
 
 /// The server's punches get through a NAT that filters by the addresses the
-/// app sent to, once the app punched toward the server's candidate, and a
-/// later socket opens there past the relay, while the one already open
-/// stays on the relayed connection. Through a NAT that maps each
-/// destination apart, the server punches toward a mapping only the relay
-/// reaches, and sockets stay relayed.
+/// app sent to, once the app punched toward the server's candidate, and the
+/// round opens a connection through the hole before any socket asks, which
+/// a later socket takes, while the one already open stays on the relayed
+/// connection. Through a NAT that maps each destination apart, the server
+/// punches toward a mapping only the relay reaches, and sockets stay
+/// relayed.
 #[test_case(Nat::Filtering, true ; "filtering")]
 #[test_case(Nat::Symmetric, false ; "symmetric")]
 #[tokio::test]
@@ -906,12 +935,11 @@ async fn a_punch_through_the_apps_nat_opens_later_sockets_past_the_relay(nat: Na
     assert_eq!(next(&mut relayed_heard).await, opened_with(PROTOCOL));
 
     let punched = punched(&dialer).await;
-    if let Some(candidate) = punched {
-        dialer.prefer(SERVER_NAME, SECURE_PORT, vec![candidate]);
-    }
+    let connections = server.connections();
     let (_later, mut later_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
 
     assert_eq!(punched, through.then_some(candidate));
+    assert_eq!(connections, if through { 2 } else { 1 });
     assert_eq!(
         next(&mut later_heard).await,
         Some(SocketEvent::Opened {
@@ -919,7 +947,45 @@ async fn a_punch_through_the_apps_nat_opens_later_sockets_past_the_relay(nat: Na
             direct: through,
         })
     );
-    assert_eq!(server.connections(), if through { 2 } else { 1 });
+    assert_eq!(server.connections(), connections);
+}
+
+/// Unpinning a host, as the app does before each socket without a nearby
+/// route, leaves the hole a punch opened: a later socket takes the
+/// connection through it, and the next round asks nothing.
+#[tokio::test]
+async fn unpinning_keeps_the_hole_a_punch_opened() {
+    let (server, relay) = punching_server().await;
+    let dialer = dialer_behind(&server, relay, Nat::Filtering);
+    punched(&dialer).await.unwrap();
+    let connections = server.connections();
+
+    dialer.pin(SERVER_NAME, SECURE_PORT, Vec::new());
+    let (_later, mut later_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert!(matches!(
+        next(&mut later_heard).await,
+        Some(SocketEvent::Opened { direct: true, .. })
+    ));
+    assert_eq!(server.connections(), connections);
+    assert!(matches!(
+        round(&dialer).await,
+        Err(PunchError::PastTheRelay)
+    ));
+}
+
+/// A punch that got through to a candidate no connection opens at leaves
+/// later sockets on the relay, and the next round may run.
+#[tokio::test]
+async fn a_hole_no_connection_opens_through_leaves_sockets_on_the_relay() {
+    let (server, _gathering, _candidates) = gathering_server().await;
+    let dialer = dialer_reaching(&server, &[LOOPBACK]);
+
+    unopened(&dialer).await;
+    let (_later, mut later_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert_eq!(next(&mut later_heard).await, opened_with(PROTOCOL));
+    assert!(!dialer.goes_past_the_relay(SERVER_NAME, SECURE_PORT));
 }
 
 /// A phone that reaches the relay over IPv6 and IPv4 gathers over the
@@ -932,18 +998,17 @@ async fn a_phone_with_both_families_gathers_over_the_other_and_punches_toward_bo
         gathering_server().await;
     let dialer = dialer_reaching(&server, &[LOOPBACK, LOOPBACK_V6]);
 
-    let punched = punched(&dialer).await;
+    let punched = unopened(&dialer).await;
 
-    assert!(
-        punched == Some(ipv4) || punched == Some(ipv6),
-        "{punched:?}"
-    );
+    assert!(punched == ipv4 || punched == ipv6, "{punched}");
     let heard = gathering.heard_requests();
     let paths: Vec<&str> = heard.iter().map(|(path, _)| path.as_str()).collect();
     assert_eq!(paths, [GATHER_PATH, PUNCH_PATH]);
     let (gathered, asked) = (heard[0].1, heard[1].1);
     assert_ne!(gathered.is_ipv6(), asked.is_ipv6());
     assert_eq!(gathered.port(), asked.port(), "{SAME_SOCKET}");
+    let family = if gathered.is_ipv6() { "v6" } else { "v4" };
+    assert_eq!(gathering.told(), Some(format!("gathered {family}")));
     for heard in [&mut ipv4_heard, &mut ipv6_heard] {
         assert_eq!(time::timeout(WAIT, heard.recv()).await.unwrap(), Some(()));
     }
@@ -956,15 +1021,16 @@ async fn a_phone_with_one_family_punches_without_gathering() {
     let (server, gathering, [(ipv4, mut ipv4_heard), _]) = gathering_server().await;
     let dialer = dialer_reaching(&server, &[LOOPBACK]);
 
-    let punched = punched(&dialer).await;
+    let punched = unopened(&dialer).await;
 
-    assert_eq!(punched, Some(ipv4));
+    assert_eq!(punched, ipv4);
     let paths: Vec<String> = gathering
         .heard_requests()
         .into_iter()
         .map(|(path, _)| path)
         .collect();
     assert_eq!(paths, [PUNCH_PATH]);
+    assert_eq!(gathering.told().as_deref(), Some(ONE_FAMILY));
     assert_eq!(
         time::timeout(WAIT, ipv4_heard.recv()).await.unwrap(),
         Some(())
@@ -977,8 +1043,7 @@ async fn a_phone_with_one_family_punches_without_gathering() {
 async fn a_network_change_opens_later_sockets_through_the_relay_again() {
     let (server, relay) = punching_server().await;
     let dialer = dialer_behind(&server, relay, Nat::Filtering);
-    let candidate = punched(&dialer).await.unwrap();
-    dialer.prefer(SERVER_NAME, SECURE_PORT, vec![candidate]);
+    punched(&dialer).await.unwrap();
 
     dialer
         .network_changed_to(|| Ok(NatSocket::bind(Nat::Filtering)?))
@@ -1111,9 +1176,9 @@ enum Choice {
 }
 
 /// For one host, `pin` and `prefer` replace each other, the last call
-/// wins, and no candidates dials through the relay again: a pinned
-/// candidate that never answers leaves the socket unanswered, a preferred
-/// one gives way to the relay.
+/// wins, and pinning no candidates unpins: a pinned candidate that never
+/// answers leaves the socket unanswered, a preferred one, kept or not, gives
+/// way to the relay.
 #[test_case(Choice::Prefer, Choice::Pin, None ; "pin_after_prefer")]
 #[test_case(Choice::Pin, Choice::Prefer, opened_with(PROTOCOL) ; "prefer_after_pin")]
 #[test_case(Choice::Pin, Choice::Neither, opened_with(PROTOCOL) ; "nothing_after_pin")]
@@ -1151,14 +1216,13 @@ async fn the_last_of_pin_and_prefer_decides_where_sockets_dial(
     assert_eq!(next(&mut heard).await, Some(expected));
 }
 
-/// Preferring a punched candidate again, as a later round that got
-/// through to the same address does, keeps later sockets past the relay.
+/// Preferring the punched candidate the round already prefers keeps later
+/// sockets past the relay.
 #[tokio::test]
 async fn preferring_the_same_punched_candidate_again_keeps_sockets_past_the_relay() {
     let (server, relay) = punching_server().await;
     let dialer = dialer_behind(&server, relay, Nat::Filtering);
     let candidate = punched(&dialer).await.unwrap();
-    dialer.prefer(SERVER_NAME, SECURE_PORT, vec![candidate]);
     let (_first, mut first_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
     assert!(matches!(
         next(&mut first_heard).await,
@@ -1172,4 +1236,23 @@ async fn preferring_the_same_punched_candidate_again_keeps_sockets_past_the_rela
         next(&mut second_heard).await,
         Some(SocketEvent::Opened { direct: true, .. })
     ));
+}
+
+/// The server offers rounds only through the relay, so once a punch got
+/// through and the host's sockets go past the relay, another round asks
+/// nothing and takes no connection.
+#[tokio::test]
+async fn a_punch_while_sockets_go_past_the_relay_asks_nothing() {
+    let (server, relay) = punching_server().await;
+    let dialer = dialer_behind(&server, relay, Nat::Filtering);
+    punched(&dialer).await.unwrap();
+    let connections = server.connections();
+    let url = format!("https://{SERVER_NAME}{PUNCH_PATH}");
+
+    let again = time::timeout(WAIT, dialer.punch(&url, &HashMap::new()))
+        .await
+        .unwrap();
+
+    assert!(matches!(again, Err(PunchError::PastTheRelay)), "{again:?}");
+    assert_eq!(server.connections(), connections);
 }

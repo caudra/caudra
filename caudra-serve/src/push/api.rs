@@ -19,6 +19,13 @@
 //! - `GET /api/devices/self/follows` lists the device's follows as
 //!   `{"follows": [{"node", "session", "generation"}]}`.
 //!
+//! - `GET /api/devices/self/push` answers `{"last_accepted", "endpoint"}`:
+//!   when the push service last accepted a test, and the endpoint the server
+//!   holds for the device, or null.
+//! - `POST /api/devices/self/push/test` sends the device a test push. An
+//!   optional body `{"probe": "<id>"}` puts the id in the push, so the app
+//!   can tell that this test arrived.
+//!
 //! Only a device may call all but the first, as the subscription and the
 //! follows go with its sign-in. While `[experimental] push` is off, every
 //! route answers 409.
@@ -28,6 +35,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::answers::Choice;
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
@@ -60,6 +68,8 @@ const TEST_ID: &str = "push-test";
 const NOT_REGISTERED: &str = "Turn on notifications for this server first.";
 const MISSING_SUBSCRIPTION: &str = "not_registered";
 const LIMITED: &str = "Wait ten seconds before sending another test.";
+const MAX_PROBE_LEN: usize = 64;
+pub(super) const UNREADABLE_PROBE: &str = "Send no body, or a JSON object with a probe of 1 to 64 letters, digits, dashes or underscores\n";
 pub(crate) const FOLLOWS_PATH: &str = "/api/devices/self/follows";
 pub(crate) const FOLLOW_PATH: &str = "/api/devices/self/follows/{node}/{session}";
 pub(crate) const PUSH_DISABLED: &str = "Push notifications are experimental and off on the running server. Set `push = true` under [experimental] in the global caudra.toml, then restart caudra serve.";
@@ -212,6 +222,28 @@ impl TestDeliveries {
 #[derive(Serialize, Deserialize)]
 pub(super) struct PushStatus {
     pub(super) last_accepted: Option<Timestamp>,
+    /// The endpoint the server holds for the device, which the app compares
+    /// with its own.
+    pub(super) endpoint: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestRequest {
+    probe: String,
+}
+
+/// The probe an optional test body names: `Ok(None)` for no body.
+fn test_probe(body: &[u8]) -> Result<Option<String>, ()> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let TestRequest { probe } = serde_json::from_slice(body).map_err(|_| ())?;
+    let readable = (1..=MAX_PROBE_LEN).contains(&probe.len())
+        && probe
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    readable.then_some(Some(probe)).ok_or(())
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +297,11 @@ async fn push_status(
     match device(principal) {
         Ok(id) => Json(PushStatus {
             last_accepted: push.tests.last(&id),
+            endpoint: state
+                .auth
+                .devices()
+                .push_registration(&id, Timestamp::now())
+                .map(|registration| registration.endpoint),
         })
         .into_response(),
         Err(refusal) => refusal.into_response(),
@@ -274,6 +311,7 @@ async fn push_status(
 async fn test_push(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
+    body: Bytes,
 ) -> Response {
     let push = match sender(&state) {
         Ok(push) => push,
@@ -283,16 +321,15 @@ async fn test_push(
         Ok(id) => id,
         Err(refusal) => return refusal.into_response(),
     };
+    let Ok(probe) = test_probe(&body) else {
+        return (StatusCode::BAD_REQUEST, UNREADABLE_PROBE).into_response();
+    };
     let devices = state.auth.devices();
     let now = Timestamp::now();
     let Some(signed_out) = devices.closer(&Principal::Device(id.clone()), now) else {
         return (StatusCode::UNAUTHORIZED, SIGNED_OUT).into_response();
     };
-    let Some((_, registration)) = devices
-        .push_registrations(now)
-        .into_iter()
-        .find(|(device, _)| *device == id)
-    else {
+    let Some(registration) = devices.push_registration(&id, now) else {
         return (
             StatusCode::CONFLICT,
             Json(Refusal {
@@ -305,9 +342,12 @@ async fn test_push(
     if !push.tests.reserve(&id, signed_out.clone()) {
         return (StatusCode::TOO_MANY_REQUESTS, LIMITED).into_response();
     }
-    let payload =
-        serde_json::json!({"id": TEST_ID, "title": TEST_TITLE, "body": TEST_BODY, "url": TEST_URL})
-            .to_string();
+    let mut payload =
+        serde_json::json!({"id": TEST_ID, "title": TEST_TITLE, "body": TEST_BODY, "url": TEST_URL});
+    if let Some(probe) = probe {
+        payload["probe"] = probe.into();
+    }
+    let payload = payload.to_string();
     let message = Message {
         payload: payload.as_bytes(),
         ttl: TEST_TTL,

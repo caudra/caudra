@@ -36,7 +36,7 @@ const EVENT_FIELD = "event:"
 const DATA_FIELD = "data:"
 const EVENT_END = /\r?\n\r?\n/
 
-export type BlockKind = "permission" | "question" | "auth" | "plan"
+export type BlockKind = "permission" | "question" | "auth" | "plan" | "secret"
 /** What a session does, as the terminal around a TUI is told: `done` and
  * `error` are outcomes nobody looked at yet. */
 export type PaneState = "idle" | "working" | "done" | "error" | { blocked: BlockKind | null }
@@ -46,6 +46,8 @@ export interface Subagent {
   id: string
   name: string
   started_at_ms: number
+  /** Whether it runs in the background, absent where the holder does not say. */
+  background?: boolean
 }
 
 export type ProcessKind = "tui" | "headless" | "server"
@@ -84,6 +86,8 @@ export interface RunningShell {
   call_id: string
   subagent?: string
   task?: string
+  /** When it started in epoch ms; 0 or absent where the holder does not say. */
+  started_at_ms?: number
 }
 
 /** One session as the server tells it. `holder` is null once the session

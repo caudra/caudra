@@ -1,3 +1,4 @@
+import { ReplaceIcon, XIcon } from "lucide-react"
 import { useLayoutEffect, useReducer, useRef, useState } from "react"
 
 import { sendActionOf } from "@/composer/send-keys"
@@ -74,9 +75,11 @@ export function Guide({ sessionId, taskId, reason }: { sessionId: string; taskId
                 void send(true)
               }}
             >
+              <ReplaceIcon />
               {REPLACE_CURRENT}
             </Button>
             <Button className="min-h-11 md:min-h-8" variant="outline" onClick={() => dispatch({ type: "cancel" })}>
+              <XIcon />
               {KEEP_TURN}
             </Button>
           </div>

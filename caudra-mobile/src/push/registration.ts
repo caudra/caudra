@@ -10,6 +10,8 @@ import type { Subscription } from "../../modules/push"
 export const PUSH_PATH = "/api/devices/self/push"
 export const TEST_PUSH_PATH = `${PUSH_PATH}/test`
 const deliverySchema = z.object({ last_accepted: z.iso.datetime({ offset: true }).nullable() })
+/** An older server leaves `endpoint` out. */
+const heldSchema = z.object({ endpoint: z.string().nullable().optional() })
 const receiptSchema = deliverySchema.extend({ status: z.enum(["accepted", "gone", "retry", "rejected", "too_large", "failed"]) })
 const DELIVERY_ERRORS = {
   gone: "The subscription expired. Turn notifications off and on again.",
@@ -32,7 +34,7 @@ const INVALID_KEY = "The server returned no push key."
 const REGISTRATION_FAILED = "The push service could not register this phone. Try again or change the push service."
 /** How a request that timed out or was cancelled fails. */
 const TRANSPORT_ABORTS: ReadonlySet<string> = new Set(["TimeoutError", "AbortError"])
-const DISTRIBUTOR_REQUIRED = "Install a push service app such as ntfy, then try again. Allow it to run in the background and exempt it from battery optimization."
+export const DISTRIBUTOR_REQUIRED = "Install a push service app such as ntfy, then try again. Allow it to run in the background and exempt it from battery optimization."
 /** How long the push service gets to answer a registration before it is asked again, doubling each time. */
 export const ANSWER_WAIT_MS = 10_000
 export const REGISTRATION_RETRIES = 3
@@ -207,8 +209,18 @@ export function createRegistration(deps: RegistrationDeps) {
       const response = await request(PUSH_PATH)
       return deliverySchema.parse(await response.json()).last_accepted
     },
-    async testDelivery() {
-      const response = await request(TEST_PUSH_PATH, { method: "POST" }).catch((error: unknown) => {
+    /** The endpoint the server holds for this phone: null for none, undefined from a server too old to say. */
+    async heldEndpoint() {
+      const response = await request(PUSH_PATH)
+      return heldSchema.parse(await response.json()).endpoint
+    },
+    subscription: () => deps.subscription(),
+    /** Sends a test push, carrying `probe` when given so the phone can tell it arrived. */
+    async testDelivery(probe?: string) {
+      const init: RequestInit = probe === undefined
+        ? { method: "POST" }
+        : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ probe }) }
+      const response = await request(TEST_PUSH_PATH, init).catch((error: unknown) => {
         if (!(error instanceof Refused)) throw error
         if (error.status === NO_TEST_ROUTE || error.status === METHOD_NOT_ALLOWED) throw new Error(TEST_UPGRADE)
         if (error.status === CONFLICT) {
@@ -253,6 +265,11 @@ export function createRegistration(deps: RegistrationDeps) {
       status("off")
       deps.unregister()
       return enqueue(removeSubscription)
+    },
+    /** The phone offers no push channel: no distributor installed, and no Google push. */
+    noChannel() {
+      ++epoch
+      status("error", DISTRIBUTOR_REQUIRED, known("no-distributor"))
     },
     failed(reason: string) {
       if (!state.getState().enabled) return

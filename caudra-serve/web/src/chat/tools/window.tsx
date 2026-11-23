@@ -15,12 +15,18 @@ const NO_OUTPUT = "No output yet."
  * it does; otherwise the same node, unbounded, so nothing remounts when the
  * call settles. The printed tail is read here, so it redraws this leaf alone:
  * the call `id`'s own, or, for a call that call ran, that of the id `child`. */
-export function LiveWindow({ id, child, live, empty, children }: { id: string; child?: string; live: boolean; empty: boolean; children?: ReactNode }) {
-  const tail = useLiveTail(id, child)
-  const window = useFollowingWindow(tail, live)
+export function LiveWindow({ id, child, ...window }: { id: string; child?: string; live: boolean; empty: boolean; children?: ReactNode }) {
+  return <TailWindow tail={useLiveTail(id, child)} {...window} />
+}
+
+/** `children`, then `tail`, in a window that follows its end while `live`.
+ * With `fill` it takes the height it is given and scrolls from the start,
+ * where a window among other rows waits to be clicked first. */
+export function TailWindow({ tail, live, empty, fill = false, children }: { tail: string; live: boolean; empty: boolean; fill?: boolean; children?: ReactNode }) {
+  const window = useFollowingWindow(tail, live, fill)
   const { ref, ...capture } = window.props
   return (
-    <div className="tool-window" data-live={live || undefined} data-testid="tool-window">
+    <div className="tool-window" data-live={live || undefined} data-fill={fill || undefined} data-testid="tool-window">
       <div ref={ref} className="tool-window-scroll" {...(live && { ...capture, role: "group", "aria-label": LIVE_OUTPUT })}>
         {children}
         {window.shown && <pre className="tool-tail">{window.shown}</pre>}

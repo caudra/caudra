@@ -3,6 +3,7 @@ import Constants from "expo-constants"
 
 import { DEVICE_TOKEN } from "@/store"
 import type { DiagnosticsInput, PushKind, ServerFacts } from "~/diagnostics/report"
+import { subscriptionKind } from "~/push/channels"
 import type { PushManager } from "~/push/provider"
 import type { ServerConnection } from "~/servers/connection"
 import type { Registry, ServerRecord } from "~/servers/registry"
@@ -22,8 +23,8 @@ function withinWait<T>(promise: Promise<T>): Promise<T | null> {
 
 function pushKind(manager: PushManager): PushKind | null {
   if (applePush) return "apns"
-  const service = manager.device.getState().service
-  return service === null ? null : service.embedded ? "fcm" : "unifiedpush"
+  const channel = manager.device.getState().channel
+  return channel === null ? null : subscriptionKind(channel)
 }
 
 async function serverFacts(server: ServerRecord, connection: ServerConnection | null, manager: PushManager, registry: Registry): Promise<ServerFacts> {

@@ -24,6 +24,9 @@ export const TRANSCRIPT_FEATURE = "task/transcript"
 export const TRANSCRIPT_TAIL_FEATURE = "task/transcript/tail"
 export const BACKGROUND_FEATURE = "task/background"
 export const IN_BACKGROUND_FACT = "in background"
+export const FOREGROUND = "Foreground"
+export const BACKGROUND = "Background"
+export const FOREGROUND_TIP = "Foreground: the turn waits for it"
 export const TRANSCRIPT_PAGE_MESSAGES = 50
 export const MAX_GUIDANCE_BYTES = 128 * 1024
 export const GUIDE_FIELD = "Guide subagent"
@@ -40,6 +43,7 @@ export const KEEP_TURN = "Keep current turn"
 export const REPLACEMENT_ACCEPTED = "Replacement accepted."
 export const SENDING_GUIDANCE = "Sending…"
 export const TASKS_LABEL = "Tasks"
+export const BACK_TO_TASKS = "Back to all tasks"
 export const REFRESH_TASKS = "Refresh tasks"
 export const LOADING_TASKS = "Loading tasks…"
 export const NO_TASKS = "No tasks yet. Subagents and background commands appear here when this session starts them."
@@ -146,6 +150,12 @@ export function selectsWorkflow(workflow: Pick<Workflow, "run_id">, selection: s
   return workflow.run_id === run || workflow.run_id === `${RUN_PREFIX}${PREFIX_SEPARATOR}${run}`
 }
 
+/** The run of `tasks` the Tasks panel's address `selection` names: the run
+ * an invocation names, else the newest run of the task it names. */
+export function selectedTask(tasks: readonly Task[], selection: string): Task | undefined {
+  return tasks.filter((task) => selectsTask(task, selection)).reduce<Task | undefined>((held, task) => (held === undefined || task.created_at > held.created_at ? task : held), undefined)
+}
+
 export function taskAgent(task: Pick<Task, "task_id" | "invocation_id">, agents: readonly Subagent[]): Subagent | undefined {
   return agents.find((agent) => agent.id === task.task_id || agent.id === task.invocation_id)
 }
@@ -154,17 +164,17 @@ export function isTerminal(task: Task): boolean {
   return !ACTIVE_STATES.has(task.state) && task.state !== "cancelling"
 }
 
-export function taskState(
-  task: Task,
-  agent: Subagent | undefined,
-  cancelling: ReadonlySet<string>
-): Task {
-  if (isTerminal(task)) return task
-  const state = agent && SETTLED_STATES[agent.state]
-  if (state) return { ...task, state, duration_ms: agent?.durationMs ?? task.duration_ms }
-  return cancelling.has(task.invocation_id) && ACTIVE_STATES.has(task.state)
-    ? { ...task, state: "cancelling" }
-    : task
+/** `task` with the state its live child `agent` shows while the list still says it runs: settled once the child ends, cancelling once it stops. */
+export function taskState(task: Task, agent: Subagent | undefined): Task {
+  if (isTerminal(task) || agent === undefined) return task
+  const settled = SETTLED_STATES[agent.state]
+  if (settled) return { ...task, state: settled, duration_ms: agent.durationMs ?? task.duration_ms }
+  return agent.stopping ? { ...task, state: "cancelling" } : task
+}
+
+/** Whether a task of the branch `node` heads still runs. */
+export function branchRuns(node: TaskNode): boolean {
+  return !isTerminal(node.task) || node.children.some(branchRuns)
 }
 
 export function guidanceError(text: string): string | null {
@@ -233,7 +243,7 @@ export const DELIVERY_TEXT: Record<Delivery, string> = { sent: GUIDANCE_SENT, wa
 
 /** A task's state as its badge says it. */
 export function stateText(state: string): string {
-  return state === "cancelling" ? "Cancelling" : state
+  return state === "cancelling" ? "Cancelling" : state.replaceAll("_", " ")
 }
 
 /** What the button that stops `task` says, while a stop is asked or not. */

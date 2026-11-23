@@ -2318,6 +2318,7 @@ impl<'h> Agent<'h> {
     /// because acknowledging the report that woke this run can outlast it.
     fn remind_open_todos(&mut self) -> bool {
         if self.todos_reminded
+            || self.plan_saved
             || !self
                 .tool_context()
                 .tool_available(crate::tools::TODOWRITE_TOOL_NAME)
@@ -2369,7 +2370,8 @@ impl<'h> Agent<'h> {
     /// The handoff steps that may settle the turn before it goes back to the
     /// user, in order: the plan review, the question-tool nudge, and the reply
     /// review. The first that settles it wins. Once this run saved the plan,
-    /// the nudge stands aside: a `question` answer cannot leave plan mode.
+    /// the nudge and the todo reminder stand aside: a `question` answer cannot
+    /// leave plan mode, and the plan's own todos wait for its implementation.
     async fn review_turn_end(&mut self) -> Result<Option<TurnOutcome>, AgentError> {
         if self.mode.is_planning() && self.history.take_plan_written() {
             self.plan_saved = true;
@@ -3054,8 +3056,13 @@ impl<'h> Agent<'h> {
         // for a turn that would otherwise hand control back: a tool call or a
         // captured report means the work continued, and so does work still
         // running elsewhere, whose report wakes the agent to do what it named.
+        // A planning turn that saved its plan hands off to the plan review,
+        // and its summary names the work the plan announces. Only a pending
+        // write counts: a reply that promises a revision it never wrote has
+        // still walked away.
         let abandoned = !has_tools
             && stop_reason == Some(StopReason::EndTurn)
+            && !(self.mode.is_planning() && self.history.plan_written())
             && !self
                 .report_ready
                 .as_ref()
@@ -14522,6 +14529,39 @@ mod tests {
                     .as_ref()
                     .is_some_and(|origin| origin.rule == STEERING_ABANDONED)
             }));
+        });
+    }
+
+    /// A saved plan's summary names the work the plan announces. Nudging it
+    /// held the plan menu back for a round per nudge; without a save, the same
+    /// planning turn still walked away from its reads.
+    #[test_case(true ; "saved_plan_hands_off")]
+    #[test_case(false ; "unsaved_plan_is_nudged")]
+    fn a_planning_turn_ending_on_an_intent(written: bool) {
+        smol::block_on(async {
+            let plans = qn_plan_dir();
+            let root = plans.path();
+            let responses = if written {
+                vec![qn_plan_write(), announcement_response()]
+            } else {
+                vec![announcement_response(), answer(REPORT)]
+            };
+            let mut history = History::new(Vec::new());
+            let (mut agent, _events) =
+                qn_planning_agent(root, MockProvider::new(responses), &mut history);
+            agent.tools = serde_json::json!([{"name": "file_read"}]);
+            let result = agent.run(qn_planning_input(root)).await;
+            assert!(matches!(result, Ok(DoneReason::EndTurn)), "{result:?}");
+            assert_eq!(agent.num_turns, 2);
+            assert_eq!(
+                history.as_slice().iter().any(|message| {
+                    message
+                        .steering
+                        .as_ref()
+                        .is_some_and(|origin| origin.rule == STEERING_ABANDONED)
+                }),
+                !written
+            );
         });
     }
 

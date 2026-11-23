@@ -64,12 +64,13 @@ interface FollowingWindow<T> {
 
 /** A box over `content` that keeps its end in view while `live`. The wheel,
  * a touch drag and the keys scroll it only once the reader clicked or focused inside it, so
- * until then they scroll the timeline. Scrolling it back pauses it on what it
- * showed then, until the reader resumes or scrolls it to its end again. Only
+ * until then they scroll the timeline. An `owned` box is the only thing that
+ * scrolls where it shows, so they scroll it at once. Scrolling it back pauses
+ * it on what it showed then, until the reader resumes or scrolls it to its end again. Only
  * the reader's own input resumes it, never a scroll the window made itself.
  * Each change tells the timeline, which follows its own end through `FollowOutput`,
  * and so does what commits later inside it through `follow`. */
-export function useFollowingWindow<T>(content: T, live: boolean): FollowingWindow<T> {
+export function useFollowingWindow<T>(content: T, live: boolean, owned = false): FollowingWindow<T> {
   const [element, setElement] = useState<HTMLElement | null>(null)
   const [captured, setCaptured] = useState(false)
   const [held, setHeld] = useState<{ value: T } | null>(null)
@@ -90,7 +91,7 @@ export function useFollowingWindow<T>(content: T, live: boolean): FollowingWindo
     following.current = { node: live && !paused ? element : null, followTimeline }
     follow()
   })
-  const capturing = live && captured
+  const capturing = live && (owned || captured)
   const pause = () => {
     following.current = { ...following.current, node: null }
     setHeld((previous) => previous ?? { value: content })

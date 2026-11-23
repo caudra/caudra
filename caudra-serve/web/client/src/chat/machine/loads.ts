@@ -24,6 +24,7 @@ import {
   without,
   type Ctx,
 } from "@/chat/machine/ctx"
+import { letGoHandedOver } from "@/chat/machine/asks"
 import { kick, NOT_CONNECTED, reconnectNode } from "@/chat/machine/links"
 import { dropOutbox } from "@/chat/machine/outbox"
 import { routable } from "@/chat/machine/sockets"
@@ -249,6 +250,7 @@ function loadAnswered(ctx: Ctx, restoration: Restoration, { configOptions, meta,
   if (supports(ctx, sessionId, LIST_FEATURE)) emit(ctx, { type: "ListTasks", key: restoration.key, channel: restoration.channel, sessionId })
   const held = takeHeld(ctx, restoration)
   if (isCurrent(ctx, restoration)) {
+    letGoHandedOver(ctx, sessionId, false)
     enqueue(ctx, sessionId, { type: "reset" })
     enqueue(ctx, sessionId, { type: "interruption", told: interrupted(meta), open: interruptionOpen(meta) })
     for (const event of held) enqueue(ctx, sessionId, event)
@@ -269,6 +271,7 @@ function fail(ctx: Ctx, restoration: Restoration, error: Failure) {
     if (openChannel(ctx.m, restoration.key) === restoration.channel) {
       const failure = restoration.placed === null ? error.message : openFailure(restoration.placed, error.message)
       patchSession(ctx, restoration.sessionId, { readiness: "failed", failure })
+      letGoHandedOver(ctx, restoration.sessionId, true)
     }
   }
   finish(ctx, restoration)
@@ -428,7 +431,7 @@ function removeSession(ctx: Ctx, sessionId: string) {
   ctx.m.tooBig = without(ctx.m.tooBig, sessionId)
   ctx.m.settledAsks = without(ctx.m.settledAsks, sessionId)
   ctx.m.sessions = without(ctx.m.sessions, sessionId)
-  ctx.m.openChildren = without(ctx.m.openChildren, sessionId)
+  ctx.m.sideViews = without(ctx.m.sideViews, sessionId)
   ctx.m.askDrafts = without(ctx.m.askDrafts, sessionId)
   dropOutbox(ctx, sessionId)
   if (ctx.m.activeSessionId === sessionId) ctx.m.activeSessionId = null

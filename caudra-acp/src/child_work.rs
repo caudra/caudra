@@ -1283,7 +1283,14 @@ pub(crate) async fn watch_shells(background: BackgroundTasks, outbound: Outbound
     let shells = background.shells();
     loop {
         let changed = future::or(shells.listen(), background.listen());
-        outbound.shells_running(shells.snapshot().running(background.snapshot().cards()));
+        let tasks = background.snapshot();
+        let modes = tasks
+            .cards()
+            .iter()
+            .filter(|card| card.kind == JobKind::Agent)
+            .map(|card| (card.task_id.clone(), card.background))
+            .collect();
+        outbound.shells_running(shells.snapshot().running(tasks.cards()), modes);
         changed.await;
     }
 }
@@ -1332,7 +1339,7 @@ pub(crate) async fn watch_tasks(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use caudra_agent::CancelToken;
     use caudra_agent::StoredSession;
     use caudra_agent::headless::SavedRun;
@@ -1366,7 +1373,7 @@ mod tests {
     const LABEL: &str = "Find the bug";
     const PROMPT: &str = "Look through src for the panic";
     const MODEL: &str = "openai/gpt-5";
-    const CALL: &str = "toolu_read";
+    pub(crate) const CALL: &str = "toolu_read";
     const TOOL: &str = "file_read";
     const SUMMARY: &str = "src/lib.rs";
     const OUTPUT: &str = "The panic is in parse()";
@@ -1375,15 +1382,15 @@ mod tests {
     const OUTPUT_TOKENS: u64 = 40;
     const CONTEXT_SIZE: u32 = 50_000;
     const CONTEXT_WINDOW: u32 = 200_000;
-    const TASK: &str = "shell-cargo";
-    const INVOCATION: &str = "invocation-1";
+    pub(crate) const TASK: &str = "shell-cargo";
+    pub(crate) const INVOCATION: &str = "invocation-1";
     const COMMAND: &str = "cargo test";
     const WORKDIR: &str = "/project";
     const SHELL_MODE: &str = "build";
     const TIMEOUT_MS: u64 = 600_000;
     const EXIT_CODE: i32 = 101;
-    const RUNNING: &str = "running";
-    const SUCCEEDED: &str = "succeeded";
+    pub(crate) const RUNNING: &str = "running";
+    pub(crate) const SUCCEEDED: &str = "succeeded";
     const FAILED_STATE: &str = "failed";
     const INVALID_PARAMS: i64 = -32602;
     /// What names each subagent that fills what a session keeps.
@@ -2547,7 +2554,7 @@ mod tests {
         );
     }
 
-    fn shell_card(state: &str, result: Option<Value>) -> TaskCard {
+    pub(crate) fn shell_card(state: &str, result: Option<Value>) -> TaskCard {
         TaskCard {
             kind: JobKind::Shell,
             owner: JobOwner::Main,
@@ -2581,7 +2588,7 @@ mod tests {
         }
     }
 
-    fn shell_result(output: &str) -> Value {
+    pub(crate) fn shell_result(output: &str) -> Value {
         let shell = ShellOutput {
             model_text: output.into(),
             relative_workdir: WORKDIR.into(),

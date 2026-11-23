@@ -2,8 +2,8 @@ import { useContext, useMemo, useState, type ReactNode } from "react"
 import { Alert, Text, View } from "react-native"
 import { useIsFocused } from "expo-router"
 
-import { APPROVAL_NEEDED, askPosition, asideText, DEFERRED_QUESTION, NEXT_ASK, PREVIOUS_ASK, QUESTION, SEAT_LABEL, SHOW_ASIDE } from "@/chat/ask-words"
-import { askDraftKey, isDeferred } from "@/chat/question"
+import { APPROVAL_NEEDED, askPosition, asideText, DEFERRED_QUESTION, NEXT_ASK, PREVIOUS_ASK, QUESTION, SEAT_LABEL, SECRET_REQUESTED, SHOW_ASIDE } from "@/chat/ask-words"
+import { askDraftKey, isDeferred, isSecretAsk } from "@/chat/question"
 import type { Ask, RequestId } from "@/chat/types"
 import { safePreview, type Answer, type AskSeat } from "@/headless/asks"
 import { askingChild } from "@/chat/children/session"
@@ -45,6 +45,7 @@ function AskCard({ ask, seat }: { ask: Ask; seat: AskSeat }) {
 
 function heading(ask: Ask): string {
   if (ask.kind === "permission") return APPROVAL_NEEDED
+  if (isSecretAsk(ask)) return SECRET_REQUESTED
   return isDeferred(ask) ? DEFERRED_QUESTION : QUESTION
 }
 
@@ -111,7 +112,7 @@ export function AttentionSeat({ sessionId, asks: open, writable, children }: { s
       )}
       <SheetFrame testID="attention-seat" visible={visible} onClose={close} header={ask &&
         <View className="flex-row flex-wrap items-center justify-between">
-          <SheetTitle icon={ask.kind === "permission" ? icons.permission : icons.question}>{heading(ask)}</SheetTitle>
+          <SheetTitle icon={ask.kind === "permission" ? icons.permission : isSecretAsk(ask) ? icons.secret : icons.question}>{heading(ask)}</SheetTitle>
           {asks.length > 1 && <Stepper index={index} total={asks.length} step={step} />}
         </View>
       }>

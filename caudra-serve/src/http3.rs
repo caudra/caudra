@@ -84,6 +84,9 @@ const CONNECTION_FIELDS: [HeaderName; 5] = [
 const TE_TRAILERS: &str = "trailers";
 /// What the server logs of a request it cannot read the head of.
 const NO_VALID_HEAD: &str = "an HTTP/3 request had no valid head";
+/// How many segments of a refused request's path the server logs, such as
+/// `/api/acp`.
+const LOGGED_SEGMENTS: usize = 2;
 
 type ServerConnection = h3::server::Connection<BoundedConnection, Bytes>;
 type ServerStream = RequestStream<Bounded<h3_quinn::BidiStream<Bytes>>, Bytes>;
@@ -384,6 +387,7 @@ async fn answer(
     };
     let (mut parts, ()) = request.into_parts();
     parts.version = Version::HTTP_3;
+    let (method, path) = (parts.method.clone(), parts.uri.path().to_owned());
     if !websocket {
         let body = RequestBody {
             receive,
@@ -392,6 +396,7 @@ async fn answer(
             ended: false,
         };
         let response = call(bridge, Request::from_parts(parts, Body::new(body))).await;
+        note_refused(bridge, &method, &path, response.status(), websocket);
         return respond(&mut send, response).await;
     }
     let (upgrade, socket) = H3Upgrade::new();
@@ -399,6 +404,7 @@ async fn answer(
     parts.extensions.insert(upgrade);
     let response = call(bridge, Request::from_parts(parts, Body::empty())).await;
     if !response.status().is_success() {
+        note_refused(bridge, &method, &path, response.status(), websocket);
         return respond(&mut send, response).await;
     }
     let (mut parts, _) = response.into_parts();
@@ -406,6 +412,31 @@ async fn answer(
     send.send_response(Response::from_parts(parts, ())).await?;
     let _ = socket.send(Box::new(request_socket(send, receive)));
     Ok(())
+}
+
+/// Logs a request on a connection past the relay that the router answered
+/// without success, by its method, the first [`LOGGED_SEGMENTS`] segments
+/// of its path, and its status alone, as the rest of its path, its query
+/// or its fields may carry a secret.
+fn note_refused(bridge: &Bridge, method: &Method, path: &str, status: StatusCode, socket: bool) {
+    if status.is_success() || matches!(bridge.path, None | Some(ConnectPath::Relayed)) {
+        return;
+    }
+    tracing::debug!(
+        client = %bridge.peer,
+        connect_path = ?bridge.path,
+        %method,
+        route = logged_route(path),
+        %status,
+        socket,
+        "refused a request on a direct connection"
+    );
+}
+
+fn logged_route(path: &str) -> &str {
+    path.match_indices('/')
+        .nth(LOGGED_SEGMENTS)
+        .map_or(path, |(end, _)| &path[..end])
 }
 
 async fn call(bridge: &Bridge, request: Request<Body>) -> Response<Body> {
@@ -618,7 +649,7 @@ mod tests {
 
     use super::{
         BodyLength, Malformed, TE_TRAILERS, connection_error_code, connectionless, declared_length,
-        strip_connection_fields,
+        logged_route, strip_connection_fields,
     };
 
     const FIELD_VALUE: &str = "close";
@@ -633,6 +664,13 @@ mod tests {
     #[test_case(ConnectionError::Timeout, None ; "timeout")]
     fn a_connection_error_is_logged_by_its_code_alone(error: ConnectionError, code: Option<u64>) {
         assert_eq!(connection_error_code(&error), code);
+    }
+
+    #[test_case("/api/acp", "/api/acp" ; "two_segments")]
+    #[test_case("/api/devices/invitations/SENTINEL", "/api/devices" ; "a_secret_past_them")]
+    #[test_case("/", "/" ; "root")]
+    fn a_refused_request_is_logged_by_its_first_segments(path: &str, logged: &str) {
+        assert_eq!(logged_route(path), logged);
     }
 
     fn headers(fields: &[(&str, &str)]) -> HeaderMap {

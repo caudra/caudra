@@ -70,9 +70,13 @@ async function finishPlan(page: Page, info: TestInfo, name: string): Promise<str
 /** On a desktop, where the sidebar shows, checks the session's row carries `attention`. */
 async function expectAttention(page: Page, info: TestInfo, session: string, attention: string | null) {
   if (info.project.name === "phone") return
-  const pill = rowOf(page, session).locator(`[data-attention="${attention ?? "plan"}"]`)
-  if (attention === null) await expect(pill).toHaveCount(0)
-  else await expect(pill).toHaveText(PLAN_MODE)
+  const row = rowOf(page, session)
+  if (attention === null) {
+    await expect(row).not.toHaveAttribute("data-attention", "plan")
+    return
+  }
+  await expect(row).toHaveAttribute("data-attention", attention)
+  await expect(row.getByTestId("attention-pill")).toHaveText(PLAN_MODE)
 }
 
 test("a finished plan waits under Needs you, and Implement plan runs it in Build in the same session", async ({ page }, info) => {

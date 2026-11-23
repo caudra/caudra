@@ -134,8 +134,8 @@ impl SocketError {
 /// How a punch round ended.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum Punched {
-    /// A punch of the server's came from `address`, a candidate a direct
-    /// connection reaches.
+    /// A punch of the server's came from `address`, and a connection opened
+    /// there, which later sockets to the host share.
     Through { address: String },
     /// The round ended without one.
     Missed,
@@ -160,8 +160,10 @@ pub fn network_changed() -> Result<(), SocketError> {
 
 /// Asks the server at `url`, an `https:` URL on a connect host, for a punch
 /// round over the QUIC connection the app's sockets to that host share,
-/// with `headers`, and punches toward the candidates it offers. `listener`
-/// hears how the round ended.
+/// with `headers`, and punches toward the candidates it offers. Once a
+/// punch got through, it opens a connection through the hole, which later
+/// sockets to the host share, and the round got through only once that
+/// connection opened. `listener` hears how the round ended.
 #[uniffi::export]
 pub fn punch(
     url: String,
@@ -196,7 +198,7 @@ pub fn prefer(host: String, port: u16, candidates: Vec<String>) -> Result<(), So
 /// Opens later sockets to `host` at `port` only at `candidates`, addresses
 /// on the device's tailnet or local network, until the network changes. An
 /// opening that fails there is unanswered, never sent through the relay. No
-/// candidates opens them through the relay again.
+/// candidates unpins them, and leaves a hole a punch opened.
 #[uniffi::export]
 pub fn pin(host: String, port: u16, candidates: Vec<String>) -> Result<(), SocketError> {
     Dialer::public()?.pin(&host, port, parsed_candidates(&candidates)?);

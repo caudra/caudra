@@ -229,6 +229,7 @@ mod tests {
             id,
             name: SUBAGENT_NAME.to_owned(),
             started_at_ms,
+            background: None,
         }
     }
 

@@ -533,17 +533,13 @@ fn question_nudge_requires_an_unrestricted_end_turn(
 }
 
 #[test_case(false; "saved_plan")]
-#[test_case(true; "saved_plan_then_todo_reminder")]
+#[test_case(true; "saved_plan_with_open_todos")]
 fn question_nudge_leaves_a_saved_plan_to_the_plan_handoff(open_todos: bool) {
     smol::block_on(async {
         let directory = QnTempDir::new().unwrap();
         let plans = qn_plan_dir();
         let root = plans.path();
-        let mut responses = vec![qn_plan_write(), answer(QN_PLAN_READY)];
-        if open_todos {
-            responses.push(answer(QN_REPEAT));
-        }
-        let provider = MockProvider::new(responses);
+        let provider = MockProvider::new(vec![qn_plan_write(), answer(QN_PLAN_READY)]);
         let requests = Arc::clone(&provider.captured_messages);
         let mut history = History::default().with_todos(open_todos.then(mixed_todos));
         let (mut agent, events) = qn_planning_agent(root, provider, &mut history);
@@ -556,14 +552,13 @@ fn question_nudge_leaves_a_saved_plan_to_the_plan_handoff(open_todos: bool) {
             agent.run(qn_planning_input(root)).await.unwrap(),
             DoneReason::EndTurn
         );
-        let last = if open_todos { QN_REPEAT } else { QN_PLAN_READY };
-        assert_eq!(agent.response_text(), Some(last));
+        assert_eq!(agent.response_text(), Some(QN_PLAN_READY));
         assert_eq!(calls.load(Ordering::Relaxed), 0, "{QN_PLAN_HANDOFF}");
         assert_eq!(qn_reminders(agent.history), 0, "{QN_PLAN_HANDOFF}");
-        assert_eq!(todo_reminders(agent.history), usize::from(open_todos));
+        assert_eq!(todo_reminders(agent.history), 0, "{QN_PLAN_HANDOFF}");
         drop(agent);
 
-        assert_eq!(requests.lock().unwrap().len(), 2 + usize::from(open_todos));
+        assert_eq!(requests.lock().unwrap().len(), 2, "{QN_PLAN_HANDOFF}");
         assert_eq!(
             drain_events(&events)
                 .iter()

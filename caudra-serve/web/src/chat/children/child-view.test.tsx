@@ -8,9 +8,11 @@ import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatSession, Subagent } from "@/chat/types"
 import { joinedDrafts } from "@/composer/draft"
 import { GUIDE_FEATURE, LIST_FEATURE, REPLACE, REPLACE_CURRENT, SEND_GUIDANCE, TRANSCRIPT_FEATURE, TRANSCRIPT_TAIL_FEATURE, type Task, type TranscriptPage } from "@/orchestration/model"
-import { createAppStore, NO_CONTROLS, StoreContext, type AppStore } from "@/store"
+import { createAppStore, NO_CONTROLS, openChildOf, StoreContext, type AppStore } from "@/store"
 
-import { AncestorSteps, ChildView, escapeCloses, sheetKeepsEscape, type ChildMode } from "./child-view"
+import { escapeCloses, sheetKeepsEscape, type SideViewMode } from "#web/components/surfaces/side-view"
+
+import { AncestorSteps, ChildView } from "./child-view"
 import { ParentContext } from "./source"
 import { UnreadGuidance } from "./unread-guidance"
 import { DOCK_REASONS, MOVE_TO_COMPOSER, STOP_CHILD, STOP_FAILED, TRY_AGAIN, UNREAD_GUIDANCE } from "@/chat/children/words"
@@ -267,7 +269,7 @@ describe("guidance a child ended without reading", () => {
 })
 
 describe("Escape in a child's conversation", () => {
-  test.each<[Exclude<ChildMode, "sheet">, Place, boolean]>([
+  test.each<[Exclude<SideViewMode, "sheet">, Place, boolean]>([
     ["split", "child button", true],
     ["split", "empty child field", true],
     ["split", "body", false],
@@ -326,7 +328,7 @@ describe("the way back up from a nested child", () => {
 
     expect(buttons.map((button) => button.textContent)).toEqual([CHILD.label])
     act(() => buttons[0].click())
-    expect(store.getState().openChildren[PARENT]).toBe(CHILD.id)
+    expect(openChildOf(store.getState(), PARENT)).toBe(CHILD.id)
   })
 })
 

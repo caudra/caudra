@@ -81,7 +81,7 @@ help:
 		'  make web            Build and test the web UI that Make builds embed (needs bun)' \
 		'  make web-dev        Serve the web UI with hot reload against a running caudra serve' \
 		'  make mobile-check   Typecheck and test the mobile app, and check the packages it shares with the web' \
-		'  make mobile-android Build the debug Android APK and check it holds no Google Play services code' \
+		'  make mobile-android Build the debug Android APK and check it holds no Google Play services code (MOBILE_GOOGLE_PUSH=0 leaves out Google push)' \
 		'  make mobile-transport  Build the QUIC socket library for MOBILE_ABIS, its Kotlin bindings, and its notices' \
 		'  make mobile-ios-transport  Build the QUIC socket library as an XCFramework with its Swift bindings (macOS)' \
 		'  make mobile-android-test  Run the Android push, intents and quic modules'"'"' JVM unit tests' \
@@ -264,6 +264,9 @@ MOBILE_APK ?= $(MOBILE_DEBUG_APK)
 MOBILE_PREVIOUS_APK ?=
 MOBILE_BUILD = $(shell git rev-parse --short=9 HEAD 2>/dev/null)
 GOOGLE_PROPRIETARY_CLASSES := ^C .*[[:space:]](com\.google\.firebase|com\.google\.android\.gms)\.
+# Google push: UnifiedPush's embedded FCM distributor, no Google code. F-Droid builds pass MOBILE_GOOGLE_PUSH=0.
+MOBILE_GOOGLE_PUSH ?= 1
+APKANALYZER = $(ANDROID_HOME)/cmdline-tools/latest/bin/apkanalyzer
 # The QUIC socket library the quic module loads, its UniFFI bindings, and its notices, all generated.
 MOBILE_TRANSPORT := caudra-mobile-transport
 MOBILE_TRANSPORT_LIB := $(subst -,_,$(MOBILE_TRANSPORT))
@@ -282,7 +285,7 @@ android_triple = $(patsubst arm64-v8a,aarch64-linux-android,$(patsubst armeabi-v
 MOBILE_NDK_CATALOG := $(MOBILE_DIR)/node_modules/react-native/gradle/libs.versions.toml
 MOBILE_LICENSES := $(MOBILE_QUIC_ANDROID)/resources/licenses
 
-.PHONY: mobile-check mobile-transport mobile-transport-bindgen mobile-transport-kotlin mobile-ios-transport mobile-android mobile-android-test mobile-android-dev mobile-android-arm64 mobile-apk-check mobile-quic-apk-check mobile-release-permissions-check mobile-page-size-check mobile-android-install mobile-e2e mobile-e2e-release
+.PHONY: mobile-check mobile-transport mobile-transport-bindgen mobile-transport-kotlin mobile-ios-transport mobile-android mobile-android-test mobile-android-dev mobile-android-arm64 mobile-apk-check mobile-google-push-apk-check mobile-quic-apk-check mobile-release-permissions-check mobile-page-size-check mobile-android-install mobile-e2e mobile-e2e-release
 mobile-check:
 	cd $(WEB_DIR) && $(BUN) install --frozen-lockfile
 	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run scripts/check-shared-deps.ts && $(BUN) run typecheck && $(BUN) test && $(BUN) run test:components
@@ -323,18 +326,18 @@ mobile-ios-transport: mobile-transport-bindgen
 		-output $(MOBILE_QUIC_IOS)/CaudraMobileTransport.xcframework
 
 mobile-android: mobile-transport
-	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=debug $(BUN) x expo prebuild --platform android --no-install
+	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=debug CAUDRA_GOOGLE_PUSH=$(MOBILE_GOOGLE_PUSH) $(BUN) x expo prebuild --platform android --no-install
 	cd $(MOBILE_DIR)/android && CAUDRA_MOBILE_BUILD=$(MOBILE_BUILD) ANDROID_HOME=$(ANDROID_HOME) ./gradlew assembleDebug -PreactNativeArchitectures=$(MOBILE_ABIS)
-	$(MAKE) mobile-apk-check mobile-quic-apk-check
+	$(MAKE) mobile-apk-check mobile-google-push-apk-check mobile-quic-apk-check
 
 mobile-android-test: mobile-transport-kotlin
-	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=debug $(BUN) x expo prebuild --platform android --no-install
+	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=debug CAUDRA_GOOGLE_PUSH=$(MOBILE_GOOGLE_PUSH) $(BUN) x expo prebuild --platform android --no-install
 	cd $(MOBILE_DIR)/android && ANDROID_HOME=$(ANDROID_HOME) ./gradlew :push:testDebugUnitTest :intents:testDebugUnitTest :quic:testDebugUnitTest
 
 mobile-android-dev: mobile-transport
-	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=dev $(BUN) x expo prebuild --platform android --no-install
+	cd $(MOBILE_DIR) && $(BUN) install --frozen-lockfile && APP_VARIANT=dev CAUDRA_GOOGLE_PUSH=$(MOBILE_GOOGLE_PUSH) $(BUN) x expo prebuild --platform android --no-install
 	cd $(MOBILE_DIR)/android && APP_VARIANT=dev CAUDRA_MOBILE_BUILD=$(MOBILE_BUILD) ANDROID_HOME=$(ANDROID_HOME) ./gradlew assembleRelease -PreactNativeArchitectures=$(MOBILE_ABIS)
-	$(MAKE) mobile-apk-check mobile-quic-apk-check mobile-page-size-check mobile-release-permissions-check MOBILE_APK=$(MOBILE_DEV_APK)
+	$(MAKE) mobile-apk-check mobile-google-push-apk-check mobile-quic-apk-check mobile-page-size-check mobile-release-permissions-check MOBILE_APK=$(MOBILE_DEV_APK)
 
 mobile-android-arm64:
 	$(MAKE) mobile-android-dev MOBILE_ABIS=arm64-v8a
@@ -350,6 +353,9 @@ mobile-apk-check:
 	classes=$$(grep -cE '$(GOOGLE_PROPRIETARY_CLASSES)' <<< "$$dex" || true); \
 	if [ "$$classes" -ne 0 ]; then echo "$(MOBILE_APK) holds $$classes Firebase or Google Play services classes"; exit 1; fi; \
 	echo "$(MOBILE_APK) holds no Firebase or Google Play services classes"
+
+mobile-google-push-apk-check:
+	$(PYTHON) $(MOBILE_DIR)/scripts/check-google-push-apk.py "$(APKANALYZER)" "$(MOBILE_APK)" $(MOBILE_GOOGLE_PUSH)
 
 mobile-quic-apk-check:
 	$(PYTHON) $(MOBILE_DIR)/scripts/check-quic-apk.py "$(MOBILE_APK)" $(MOBILE_ABI_LIST)

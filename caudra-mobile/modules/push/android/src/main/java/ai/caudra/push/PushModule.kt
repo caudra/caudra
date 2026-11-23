@@ -1,14 +1,15 @@
 package ai.caudra.push
 
-import android.app.AlertDialog
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.os.bundleOf
 import androidx.core.app.NotificationManagerCompat
-import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -16,7 +17,6 @@ import org.unifiedpush.android.connector.UnifiedPush
 
 private const val EVENT = "onPushEvent"
 private const val REGISTRATION_NOTE = "Caudra notifies you when a session needs you"
-private const val DISTRIBUTOR_TITLE = "Choose a push service"
 private const val PROMOTION_SETTINGS_API = 36
 
 class PushModule : Module() {
@@ -40,27 +40,34 @@ class PushModule : Module() {
       PushEvents.sink = null
     }
 
-    Function("distributors") {
-      val saved = UnifiedPush.getSavedDistributor(context)
-      UnifiedPush.getDistributors(context).map { id ->
+    Function("channels") {
+      val channels = pushChannels(UnifiedPush.getDistributors(context), context.packageName, UnifiedPush.getSavedDistributor(context), playServicesEnabled())
+      channels.map { channel ->
         bundleOf(
-          "id" to id,
-          "name" to label(id),
-          "embedded" to (id == context.packageName),
-          "saved" to (id == saved),
+          "id" to channel.id,
+          "name" to if (channel.kind == ChannelKind.GOOGLE) GOOGLE_CHANNEL_NAME else label(channel.id),
+          "kind" to channel.kind.wire,
+          "saved" to channel.saved,
         )
       }
     }
 
-    Function("useDistributor") { id: String? ->
+    Function("useChannel") { id: String? ->
+      if (id != UnifiedPush.getSavedDistributor(context)) PushStore(context).clearSubscriptions()
       if (id == null) UnifiedPush.removeDistributor(context) else UnifiedPush.saveDistributor(context, id)
     }
 
-    AsyncFunction("useCurrentOrDefaultDistributor") { promise: Promise ->
-      val activity = appContext.currentActivity ?: return@AsyncFunction promise.reject(CodedException("No activity to ask from"))
-      UnifiedPush.tryUseCurrentOrDefaultDistributor(activity) { chosen ->
-        promise.resolve(if (chosen) UnifiedPush.getSavedDistributor(activity) else null)
-      }
+    Function("channelBackground") { id: String ->
+      if (id == context.packageName) null else context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(id)
+    }
+    Function("openAppInfo") { id: String ->
+      open(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", id, null)))
+    }
+    Function("sessionsChannelBlocked") {
+      NotificationManagerCompat.from(context).getNotificationChannel(SESSIONS_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
+    }
+    Function("openSessionsChannelSettings") {
+      open(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName).putExtra(Settings.EXTRA_CHANNEL_ID, SESSIONS_CHANNEL))
     }
 
     Function("registerInstance") { vapid: String, instance: String ->
@@ -80,6 +87,7 @@ class PushModule : Module() {
     Function("subscriptionFor") { instance: String -> PushStore(context).subscription(instance) }
     Function("takeUnregistered") { PushStore(context).takeUnregistered() }
     Function("takeOpenedNotification") { PushStore(context).takeOpenedNotification() }
+    Function("takeProbe") { instance: String -> PushStore(context).takeProbe(instance) }
     Function("notificationsAllowed") { NotificationManagerCompat.from(context).areNotificationsEnabled() }
 
     Function("armFollow") { instance: String, node: String, session: String, generation: Double ->
@@ -106,19 +114,12 @@ class PushModule : Module() {
     }
     Function("promotionStatus") { promotionStatus(context) }
     Function("openPromotionSettings") { openPromotionSettings() }
+  }
 
-    AsyncFunction("pickDistributor") { promise: Promise ->
-      val activity = appContext.currentActivity ?: return@AsyncFunction promise.reject(CodedException("No activity to ask from"))
-      activity.runOnUiThread {
-        val distributors = UnifiedPush.getDistributors(activity)
-        AlertDialog.Builder(activity)
-          .setTitle(DISTRIBUTOR_TITLE)
-          .setItems(distributors.map { label(it) }.toTypedArray()) { _, index -> promise.resolve(distributors[index]) }
-          .setNegativeButton(android.R.string.cancel) { _, _ -> promise.resolve(null) }
-          .setOnCancelListener { promise.resolve(null) }
-          .show()
-      }
-    }
+  private fun open(intent: Intent) {
+    val target = appContext.currentActivity ?: context
+    if (target == context) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    target.startActivity(intent)
   }
 
   /** Android's page for this app's live updates, else its notification settings. */
@@ -134,6 +135,9 @@ class PushModule : Module() {
       if (runCatching { target.startActivity(intent) }.isSuccess) return
     }
   }
+
+  private fun playServicesEnabled(): Boolean =
+    runCatching { context.packageManager.getApplicationInfo(PLAY_SERVICES, 0).enabled }.getOrDefault(false)
 
   private fun label(id: String): String = runCatching {
     val manager = context.packageManager

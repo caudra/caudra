@@ -10,13 +10,14 @@ import { turnAnnouncement } from "#web/chat/announce"
 import { AttentionSeat } from "#web/chat/attention-seat"
 import { PlanReady } from "#web/chat/plan-ready"
 import { ChatActions, offersSideQuestion } from "#web/chat/chat-actions"
-import { ChildView, useChildMode } from "#web/chat/children/child-view"
+import { ChildView } from "#web/chat/children/child-view"
 import { ParentContext, useParentSource } from "#web/chat/children/source"
+import { ShellView } from "#web/chat/shells/shell-view"
 import { CiteSelection } from "#web/chat/cite"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "#web/chat/interrupted-banner"
 import { MessageList } from "#web/chat/message-list"
-import { revealKeys } from "@/chat/reveal"
+import { revealKeys, type CallSite } from "@/chat/reveal"
 import { NO_TODOS, todosOf } from "@/chat/todos/model"
 import { TodoPanel } from "#web/chat/todos/panel"
 import { SessionControlsPanel, type ControlsSection } from "#web/controls/button"
@@ -25,6 +26,7 @@ import { TurnFooter } from "#web/chat/turn/footer"
 import { lastPrompt } from "@/chat/turns"
 import type { ChatSession, SessionFields, Transcript } from "@/chat/types"
 import { Notice } from "#web/components/surfaces/notice"
+import { useSideViewMode } from "#web/components/surfaces/side-view"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { closedNotice, REOPEN } from "@/headless/composer"
@@ -36,6 +38,8 @@ import {
   chatConnectionOf,
   linkEndedText,
   machineOf,
+  openChildOf,
+  openShellOf,
   sessionNode,
   sessionWritable,
   useApp,
@@ -194,10 +198,15 @@ function Session({ session }: { session: ChatSession }) {
   )
   const revealing = useApp((state) => state.chatReveal[session.id])
   const revealedInChat = useApp((state) => state.revealedInChat)
-  const reveal = useMemo(() => (revealing === undefined ? undefined : revealKeys(session, revealing)), [session, revealing])
+  const reveal = useMemo<CallSite | null>(() => {
+    if (revealing === undefined) return null
+    if (!("reopen" in revealing)) return revealing.lane === null ? revealing : null
+    const { reopen } = revealing
+    return { lane: null, keys: revealKeys(session, reopen), expand: reopen.kind === "shell" && reopen.shell?.subagent === undefined }
+  }, [session, revealing])
   const revealed = useCallback(() => revealedInChat(session.id), [revealedInChat, session.id])
   useEffect(() => {
-    if (reveal?.length === 0 && session.readiness !== "loading") revealed()
+    if (reveal?.keys.length === 0 && session.readiness !== "loading") revealed()
   }, [reveal, session.readiness, revealed])
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
   const [controls, setControls] = useState<{ section?: ControlsSection } | null>(null)
@@ -208,15 +217,17 @@ function Session({ session }: { session: ChatSession }) {
   const openAutomations = useCallback(() => setControls({ section: "automations" }), [])
   const parent = useParentSource(session.id)
   const openChild = useApp((state) => state.openChild)
-  const child = useApp((state) => state.openChildren[session.id] ?? null)
+  const child = useApp((state) => openChildOf(state, session.id))
+  const shell = useApp((state) => openShellOf(state, session.id))
   const [pane, setPane] = useState<HTMLDivElement | null>(null)
-  const mode = useChildMode(pane)
-  const seatInChild = child !== null && mode !== "split"
-  // A child shown over its parent keeps the parent mounted and inert beneath
-  // its opaque view, so the parent reads on from where it was once the child
-  // closes. Hiding the parent instead would leave its buttons unfocusable for
+  const mode = useSideViewMode(pane)
+  const side = child !== null || shell !== null
+  const seatInChild = side && mode !== "split"
+  // A side view shown over the conversation keeps it mounted and inert beneath
+  // its opaque view, so the conversation reads on from where it was once the
+  // view closes. Hiding it instead would leave its buttons unfocusable for
   // a frame after, while their visibility transitions back.
-  const covered = child !== null && mode === "inplace"
+  const covered = side && mode === "inplace"
   const todoPanel = useId()
   const todos = child === null ? todosOf(session, null) : NO_TODOS
   const seat = (
@@ -225,9 +236,15 @@ function Session({ session }: { session: ChatSession }) {
       <PlanReady sessionId={session.id} />
     </fieldset>
   )
-  const childView = child !== null && (
+  const sideSeat = seatInChild ? seat : undefined
+  const sideActions = covered ? actions : undefined
+  const childView = side && (
     <OpenAutomations value={openAutomations}>
-      <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={seatInChild ? seat : undefined} actions={covered ? actions : undefined} />
+      {child !== null ? (
+        <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={sideSeat} actions={sideActions} />
+      ) : (
+        shell !== null && <ShellView key={`${shell.lane ?? ""}:${shell.callId}`} sessionId={session.id} shell={shell} mode={mode} ready={ready} seat={sideSeat} actions={sideActions} />
+      )}
     </OpenAutomations>
   )
   return (
@@ -241,7 +258,7 @@ function Session({ session }: { session: ChatSession }) {
         <div className="relative flex min-h-0 flex-1">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={covered} data-testid="parent-lane">
             <ServicesContext value={services}>
-              <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} reveal={reveal} expand={revealing?.kind === "shell" && revealing.shell?.subagent === undefined} onRevealed={revealed} />
+              <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} reveal={reveal?.keys} expand={reveal?.expand} onRevealed={revealed} />
             </ServicesContext>
             <TodoPanel id={todoPanel} items={todos} task={null} />
             <div className="flex flex-col gap-2 px-4 empty:hidden">

@@ -45,8 +45,8 @@ use super::policy::{LiveNodePolicy, PolicySnapshot};
 use super::probe::{DirectOffer, DirectOffers, PunchOffer};
 use super::registry::node_id;
 use super::{
-    BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_QUESTION, DONE,
-    ERROR, IDLE, WORKING,
+    BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_QUESTION,
+    BLOCKED_ON_SECRET, DONE, ERROR, IDLE, WORKING,
 };
 use crate::SERVE_LIMITS;
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
@@ -941,6 +941,7 @@ fn status(session: SessionId, revision: Counter, activity: &Activity) -> Message
                     id: subagent.id.clone(),
                     name: subagent.name.clone(),
                     started_at_ms: Counter(subagent.started_at_ms),
+                    background: subagent.background,
                 })
                 .collect(),
             more: activity.more,
@@ -952,6 +953,8 @@ fn status(session: SessionId, revision: Counter, activity: &Activity) -> Message
                     call_id: shell.call_id.clone(),
                     subagent: shell.subagent.clone(),
                     task: shell.task.clone(),
+                    started_at_ms: (shell.started_at_ms > 0)
+                        .then_some(Counter(shell.started_at_ms)),
                 })
                 .collect(),
             todos: activity.todos.clone(),
@@ -969,6 +972,7 @@ pub(crate) fn state_name(state: PaneState) -> &'static str {
         PaneState::Blocked(Some(BlockKind::Question)) => BLOCKED_ON_QUESTION,
         PaneState::Blocked(Some(BlockKind::Auth)) => BLOCKED_ON_AUTH,
         PaneState::Blocked(Some(BlockKind::Plan)) => BLOCKED_ON_PLAN,
+        PaneState::Blocked(Some(BlockKind::Secret)) => BLOCKED_ON_SECRET,
         PaneState::Done => DONE,
         PaneState::Error => ERROR,
     }
@@ -1080,6 +1084,7 @@ mod tests {
                 id: random_id().unwrap().to_string(),
                 name: widest(MAX_LABEL_BYTES),
                 started_at_ms: u64::MAX,
+                background: Some(true),
             })
             .collect();
         let shells = (0..=MAX_LISTED_SHELLS)
@@ -1087,6 +1092,7 @@ mod tests {
                 call_id: widest(MAX_LABEL_BYTES),
                 subagent: Some(widest(MAX_LABEL_BYTES)),
                 task: Some(widest(MAX_LABEL_BYTES)),
+                started_at_ms: u64::MAX,
             })
             .collect();
         let texts = vec![widest(MAX_TODO_CHARS * 2); MAX_LIVE_TODOS * 2];

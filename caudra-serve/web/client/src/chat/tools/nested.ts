@@ -1,6 +1,6 @@
 import { toolOutputSchema, type BatchEntry, type CodeCall, type ToolOutput } from "@/acp/structured"
 import { brief } from "@/chat/budget"
-import { childCallId } from "@/chat/child-calls"
+import { childCallId, childPath } from "@/chat/child-calls"
 import { answerSummary, decisionAnswer, type DecisionAnswer } from "@/chat/tools/decision-answers"
 import { clockOf, exitLabel, foundNothing, isFailure, outputProblem, PROBLEM_LABELS, provenanceParts, STATE_LABELS, verbFor, type HeaderParts, type LeftBehind, type Tone } from "@/chat/tools/model"
 import { kindOf, type OutputKind, type OutputOf } from "@/chat/tools/output"
@@ -181,6 +181,27 @@ export function parsedOutput(value: unknown): ToolOutput | null {
   if (value === undefined) return null
   const parsed = toolOutputSchema.safeParse(value)
   return parsed.success ? parsed.data : null
+}
+
+/** The calls `output` ran as nested calls of `runner`: a batch's entries or a snippet's host calls. */
+function callsOf(output: ToolOutput | null, runner: Runner | undefined): NestedCall[] {
+  if (output === null) return []
+  if ("Batch" in output) return batchCalls(output.Batch.entries, runner)
+  return "Code" in output ? snippetCalls(output.Code.calls, runner) : []
+}
+
+/** The call `id` that the batch or snippet of the row `root` ran, itself or through
+ * calls of its own, as its row draws it, or null where its output does not hold it yet. */
+export function nestedCallOf(root: ToolItem, id: string): NestedCall | null {
+  const output = root.call.structured?.output
+  let calls = callsOf(output === undefined || "deferred" in output ? null : output, rowRunner(root))
+  let found: NestedCall | null = null
+  for (const index of childPath(root.id, id)) {
+    found = calls[index] ?? null
+    if (found === null) return null
+    calls = callsOf(parsedOutput(found.output), found.ranBy)
+  }
+  return found
 }
 
 function toneOf(execution: Execution, warned: boolean): Tone {

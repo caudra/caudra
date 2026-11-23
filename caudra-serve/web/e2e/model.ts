@@ -75,6 +75,18 @@ export const SHELL_REVEAL_PROMPT = "Start a background command, then one in the 
 export const SHELL_REVEAL_BACKGROUND = "sleep 600"
 export const SHELL_REVEAL_RELEASE = "shell-reveal.release"
 export const SHELL_REVEAL_REPLY = "The command in the turn ended."
+export const SHELL_VIEW_PROMPT = "Start a background command that prints two lines, for the shell view check."
+export const SHELL_VIEW_FIRST = "shell-view-first-line"
+export const SHELL_VIEW_SECOND = "shell-view-second-line"
+export const SHELL_VIEW_RELEASE = "shell-view.release"
+export const SHELL_VIEW_REPLY = "The background command is printing."
+export const SHELL_MOVE_PROMPT = "Run a long command in the turn, for the shell move check."
+export const SHELL_STOP_PROMPT = "Run a command in the turn that never ends, for the shell stop check."
+export const SHELL_MOVE_STARTED = "shell-move-started"
+export const SHELL_MOVE_DONE = "shell-move-done"
+export const SHELL_MOVE_RELEASE = "shell-move.release"
+export const SHELL_MOVE_REPLY = "The turn went on after the move."
+export const SHELL_STOP_REPLY = "The turn went on after the stop."
 const ORCHESTRATION_CHECKPOINTS = 28
 export const CHILDREN_PROMPT = "Start two children for the browser child-session check."
 export const CHILDREN_REPLY = "Both children reported back."
@@ -101,6 +113,14 @@ export const BATCH_CHILD_B_PROMPT = "Map the batched callees for the browser che
 export const BATCH_CHILD_B_LABEL = "Map the batched callees"
 export const BATCH_CHILD_B_DONE = "The second batched child is done."
 const batchedTask = ({ name, arguments: parameters }: ReturnType<typeof childTask>) => ({ tool: name, parameters })
+export const SHELL_CHILD_PROMPT = "Start a child that runs a command, for the show in chat check."
+export const SHELL_CHILD_REPLY = "The command child reported back."
+export const SHELL_CHILD_LABEL = "Run the command"
+const SHELL_CHILD_TASK = "Run a command, then read on, for the show in chat check."
+export const SHELL_CHILD_OUTPUT = "show-in-chat-output"
+/** Enough steps after the command that the child's conversation opens with its row out of view. */
+const SHELL_CHILD_STEPS = 16
+export const SHELL_CHILD_DONE = "The command child is done."
 export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$, and \\(a^2+b^2=c^2\\).\n\n\\[\n\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}\n\\]\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n  classDef done fill:#2e7d32\n  class Verify done\n```"
 export const MOBILE_PROMPT = "Exercise the phone layout fixtures."
 export const MOBILE_REPLY_START = "The phone layout fixtures are ready."
@@ -314,6 +334,9 @@ export const WEB_ASK_MANY_PROMPT = "From the browser, ask the region and the rel
 export const WEB_ASK_REPLY = "The browser's region question is handled."
 export const WEB_ASK_SIDE_QUESTION = "Why does the deploy need a region at all?"
 export const WEB_ASK_SIDE_ANSWER = "Each region runs a cluster of its own."
+export const WEB_SECRET_PROMPT = "From the browser, ask for the deploy token."
+export const WEB_SECRET_REPLY = "The deploy token is saved."
+export const ASK_SECRET = { name: "DEPLOY_TOKEN", label: "Deploy token", reason: "The deploy reads it to reach the canary hosts." }
 export const UNSCRIPTED_REPLY = "Web smoke session"
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
@@ -330,6 +353,18 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "shell", arguments: { command: SHELL_REVEAL_BACKGROUND, background: true } } },
     { tool: { name: "shell", arguments: { command: `until [ -e ${SHELL_REVEAL_RELEASE} ]; do sleep 0.1; done` } } },
     { text: SHELL_REVEAL_REPLY },
+  ] },
+  { prompt: SHELL_VIEW_PROMPT, turns: [
+    { tool: { name: "shell", arguments: { command: `sleep 1; echo ${SHELL_VIEW_FIRST}; sleep 1; echo ${SHELL_VIEW_SECOND}; until [ -e ${SHELL_VIEW_RELEASE} ]; do sleep 0.1; done`, background: true } } },
+    { text: SHELL_VIEW_REPLY },
+  ] },
+  { prompt: SHELL_MOVE_PROMPT, turns: [
+    { tool: { name: "shell", arguments: { command: `echo ${SHELL_MOVE_STARTED}; until [ -e ${SHELL_MOVE_RELEASE} ]; do sleep 0.1; done; echo ${SHELL_MOVE_DONE}` } } },
+    { text: SHELL_MOVE_REPLY },
+  ] },
+  { prompt: SHELL_STOP_PROMPT, turns: [
+    { tool: { name: "shell", arguments: { command: `echo ${SHELL_MOVE_STARTED}; while true; do sleep 0.1; done` } } },
+    { text: SHELL_STOP_REPLY },
   ] },
   { prompt: ORCHESTRATION_PROMPT, turns: [
     { tool: { name: "task", arguments: { description: ORCHESTRATION_LABEL, prompt: ORCHESTRATION_CHILD, background: true, model: "scripted/scripted" } } },
@@ -370,6 +405,15 @@ export const SCENARIOS: Scenario[] = [{
       { tool: "shell", parameters: { command: "echo batched shell" } },
     ] } } },
     { text: BATCH_CHILDREN_REPLY },
+  ] },
+  { prompt: SHELL_CHILD_PROMPT, turns: [
+    { tool: childTask(SHELL_CHILD_LABEL, SHELL_CHILD_TASK) },
+    { text: SHELL_CHILD_REPLY },
+  ] },
+  { prompt: SHELL_CHILD_TASK, turns: [
+    { tool: { name: "shell", arguments: { command: `printf '%s\\n' ${SHELL_CHILD_OUTPUT}` } } },
+    ...Array.from({ length: SHELL_CHILD_STEPS }, (_, step) => ({ text: `Step ${step + 1} searched the fixture.`, tool: { name: "file_grep", arguments: { pattern: `step-${step + 1}`, include: "fixture.txt" } } })),
+    { text: SHELL_CHILD_DONE },
   ] },
   { prompt: BATCH_CHILD_A_PROMPT, turns: [
     { text: BATCH_CHILD_A_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
@@ -511,6 +555,7 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: WEB_ASK_LONG_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_LONG] } } }, { text: WEB_ASK_REPLY }] },
   { prompt: WEB_ASK_MANY_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_REGION, ASK_RELEASE] } } }, { text: WEB_ASK_REPLY }] },
   { prompt: WEB_ASK_SIDE_QUESTION, turns: [{ text: WEB_ASK_SIDE_ANSWER }] },
+  { prompt: WEB_SECRET_PROMPT, turns: [{ tool: { name: "request_secret", arguments: ASK_SECRET } }, { text: WEB_SECRET_REPLY }] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },
   { prompt: MOBILE_PROMPT, turns: [

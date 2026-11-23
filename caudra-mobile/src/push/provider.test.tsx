@@ -29,7 +29,7 @@ jest.mock("expo-router", () => ({ router: { navigate: jest.fn() }, useRootNaviga
 jest.mock("../../modules/push", () => ({
   push: {
     notificationsAllowed: () => false,
-    distributors: () => [],
+    channels: () => [],
     addListener: () => ({ remove: () => undefined }),
     takeOpenedNotification: jest.fn(() => null),
     takeUnregistered: () => [],

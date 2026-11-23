@@ -14,36 +14,48 @@ import type { incrementalHighlight } from "#web/chat/highlight"
 import { useNestingDepth } from "#web/chat/tools/nesting"
 import { COPY_LINE, COPY_SKIP } from "#web/chat/selection-markdown"
 import { cn } from "#web/lib/utils"
+import { numberedLines } from "#web/chat/numbered-lines"
+import { COMMAND_LANGUAGE, PLAIN } from "@/chat/tools/output"
 
 export const WRAP_LINES = "Wrap lines"
 export const COPY_CODE = "Copy code"
+/** Languages that need no name over their code, and shorter names for some. */
+const UNNAMED = new Set([PLAIN, "plaintext", "txt"])
+const LANGUAGE_NAMES: Record<string, string> = { [COMMAND_LANGUAGE]: "shell" }
 /** Where a mouse points, the header's buttons show on hover or focus, and stay while they say something. */
 const ON_HOVER =
   "transition-opacity motion-reduce:transition-none pointer-fine:opacity-0 group-hover/code:opacity-100 group-focus-within/code:opacity-100 aria-pressed:opacity-100 data-copied:opacity-100"
 
+/** Buttons that sit over the code's first line where a mouse points keep it legible beneath them. */
+const OVER_CODE = "pointer-fine:bg-background/80 pointer-fine:backdrop-blur-sm"
+
 const loadHighlight = () => import("#web/chat/highlight")
 
-const CodeLine = memo(function CodeLine({ line, number }: { line: ThemedTokenWithVariants[]; number?: number }) {
+const CodeLine = memo(function CodeLine({ line }: { line: ThemedTokenWithVariants[] }) {
   return (
     <span className="block min-h-5" {...{ [COPY_LINE]: true }}>
-      {number !== undefined && <span className="mr-4 inline-block w-8 select-none text-right text-muted-foreground" aria-hidden>{number}</span>}
-      {line.map((token, part) => (
-        <span key={part} className="code-token" style={{ color: token.variants.light?.color, "--code-dark": token.variants.dark?.color } as CSSProperties}>
-          {token.content}
-        </span>
-      ))}
+      <span>
+        {line.map((token, part) => (
+          <span key={part} className="code-token" style={{ color: token.variants.light?.color, "--code-dark": token.variants.dark?.color } as CSSProperties}>
+            {token.content}
+          </span>
+        ))}
+      </span>
     </span>
   )
 })
 
 export const CodeBlock = memo(function CodeBlock({
   text,
-  language = "text",
-  startLine
+  language = PLAIN,
+  startLine,
+  numbered = false
 }: {
   text: string
   language?: string
   startLine?: number
+  /** Numbers the lines from 1 where there is more than one, as `startLine` always does from itself. */
+  numbered?: boolean
 }) {
   const [pages, setPages] = useState(1)
   const [wrap, setWrap] = useState(false)
@@ -84,20 +96,19 @@ export const CodeBlock = memo(function CodeBlock({
   const lines = previous?.text === shown
     ? previous.lines
     : plain.map((line, index) => previous && index < previous.lines.length - 1 ? previous.lines[index]! : line)
+  const numbers = startLine !== undefined ? numberedLines(startLine, lines.length) : numbered && lines.length > 1 ? numberedLines(1, lines.length) : null
+  const name = UNNAMED.has(language) ? null : (LANGUAGE_NAMES[language] ?? language)
   return (
-    <div ref={ref} className={cn("group/code min-w-0 overflow-hidden rounded-md bg-muted/30", !framed && "border")} data-testid="code-block" data-language={language} data-framed-by-parent={framed || undefined}>
-      <div className={cn("flex items-center gap-1 px-2 text-xs text-muted-foreground", !framed && "border-b")} {...{ [COPY_SKIP]: true }}>
-        <span className="mr-auto min-w-0 truncate font-mono">
-          {language}
-          {startLine !== undefined && ` · lines ${startLine}–${startLine + lines.length - 1}`}
-        </span>
-        <Button variant="ghost" size="icon-sm" className={ON_HOVER} aria-label={WRAP_LINES} title={WRAP_LINES} aria-pressed={wrap} onClick={() => setWrap(!wrap)}>
+    <div ref={ref} className={cn("group/code relative min-w-0 overflow-hidden rounded-md bg-muted/30", !framed && "border")} data-testid="code-block" data-language={language} data-framed-by-parent={framed || undefined}>
+      <div className="flex items-center justify-end gap-1 px-1 pointer-fine:absolute pointer-fine:top-1 pointer-fine:right-1 pointer-fine:z-10 pointer-fine:px-0" {...{ [COPY_SKIP]: true }}>
+        {name && <span className="mr-auto rounded-sm bg-muted/80 px-1.5 py-0.5 font-mono text-[0.625rem] leading-none text-muted-foreground pointer-fine:mr-0" data-testid="code-language">{name}</span>}
+        <Button variant="ghost" size="icon-sm" className={cn(ON_HOVER, OVER_CODE)} aria-label={WRAP_LINES} title={WRAP_LINES} aria-pressed={wrap} onClick={() => setWrap(!wrap)}>
           <WrapTextIcon aria-hidden />
         </Button>
         <Button
           variant="ghost"
           size="icon-sm"
-          className={ON_HOVER}
+          className={cn(ON_HOVER, OVER_CODE)}
           title={copied.said ?? COPY_CODE}
           aria-label={copied.said ?? COPY_CODE}
           data-copied={copied.said !== null || undefined}
@@ -110,9 +121,9 @@ export const CodeBlock = memo(function CodeBlock({
         {...scroller}
         className={`max-h-96 overflow-auto p-2 font-mono text-xs leading-5 ${wrap ? "whitespace-pre-wrap break-words" : "whitespace-pre"}`}
       >
-        <code>
+        <code className={numbers?.className} style={numbers?.style}>
           {lines.map((line, index) => (
-            <CodeLine key={index} line={line} number={startLine === undefined ? undefined : startLine + index} />
+            <CodeLine key={index} line={line} />
           ))}
         </code>
       </pre>

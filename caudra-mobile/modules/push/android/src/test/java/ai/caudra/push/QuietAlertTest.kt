@@ -5,6 +5,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -42,6 +43,12 @@ class QuietAlertTest {
     val digest = alertTexts(JSONObject().put("id", "digest").put("title", "1 session finished").put("names", "Private prompt"))
     assertEquals("Private prompt", digest.shown.body)
     assertEquals(AlertText("1 session finished", ""), digest.locked)
+  }
+
+  @Test fun onlyATestPushCarriesAProbe() {
+    assertEquals("check-1", testProbe(JSONObject().put("id", "push-test").put("probe", "check-1")))
+    assertNull(testProbe(JSONObject().put("id", "push-test")))
+    assertNull(testProbe(JSONObject(finished + "}").put("probe", "check-1")))
   }
 
   @Test fun testPushAppearsEvenInSettings() {

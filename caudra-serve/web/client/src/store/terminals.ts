@@ -84,6 +84,9 @@ export interface TerminalsState {
   /** Streams `node`'s terminal `id` to `screen` until the link is disposed,
    * in the mode [`terminalMode`] starts it in. */
   linkTerminal: (id: number, screen: Screen, node?: NodeId) => TerminalLink
+  /** Moves each linked terminal's open socket to a better route that just
+   * opened, as [`TerminalLink.supersede`] does. */
+  moveTerminalSockets: () => void
   resizeTerminal: (id: number, size: TerminalSize, node?: NodeId) => void
   /** Opens `file`, which `node`'s terminal `id` printed, beside the
    * terminal, or answers why it does not open. */
@@ -214,6 +217,8 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
     const api = (node: NodeId) => terminalsApi(deps.fetch, deps.storage, node)
     const openSocket = deps.openTerminalSocket ?? serverSockets(deps.server)
     const metrics = actionLogEnabled(deps.storage, deps.dev ?? false) ? new Map<string, TerminalMetrics>() : null
+    /** The links not disposed yet. */
+    const links = new Set<TerminalLink>()
     if (metrics !== null) exposeTerminalMetrics(globalThis, metrics, () => performance.now())
     function measured(id: number, node: NodeId): TerminalMetrics | undefined {
       if (metrics === null) return undefined
@@ -318,8 +323,8 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
         }
         await get().openTerminal(session.cwd, sessionId, SELF_NODE, group)
       },
-      linkTerminal: (id, screen, node = SELF_NODE) =>
-        new TerminalLink(id, screen, {
+      linkTerminal: (id, screen, node = SELF_NODE) => {
+        const link: TerminalLink = new TerminalLink(id, screen, {
           ticket: api(node).ticket,
           openSocket: (terminal, ticket, events) => openSocket(terminal, ticket, events, node),
           setTimeout: deps.setTimeout,
@@ -327,7 +332,14 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
           ended: (terminal) => ended(terminal, node),
           moded: (terminal, mode) => get().updateTerminalStatus(terminal, node, { sync: mode === SYNC_MODE }),
           metrics: measured(id, node),
-        }, get().terminalMode),
+          released: () => links.delete(link),
+        }, get().terminalMode)
+        links.add(link)
+        return link
+      },
+      moveTerminalSockets: () => {
+        for (const link of links) void link.supersede()
+      },
       resizeTerminal: (id, size, node = SELF_NODE) => {
         api(node).resize(id, size).catch((error: unknown) => {
           if (error instanceof TerminalGone) {

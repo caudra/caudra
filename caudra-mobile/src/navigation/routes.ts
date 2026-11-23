@@ -12,6 +12,7 @@ export const DEVICES_ROUTE = "/devices"
 export const ARCHIVED_ROUTE = "/archived"
 export const USAGE_ROUTE = "/usage"
 export const TERMINALS_ROUTE = "/terminals"
+const NOTIFICATION_CHECK_ROUTE = "/notification-check" as const
 export const NEW_SESSION_ROUTE = "/new" as const
 const CHAT_ROUTE = "/n/[node]/s/[session]" as const
 const FILE_ROUTE = "/files/[node]/[worktree]" as const
@@ -31,6 +32,11 @@ export interface FilePlace {
 
 export function chatHref(node: NodeId, session: string) {
   return { pathname: CHAT_ROUTE, params: { node, session } }
+}
+
+/** The notification check of paired server `server`. */
+export function notificationCheckHref(server: string) {
+  return { pathname: NOTIFICATION_CHECK_ROUTE, params: { server } }
 }
 
 export function watchHref(id: string) {

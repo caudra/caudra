@@ -126,6 +126,7 @@ const BLOCKED_ON_PERMISSION: &str = "blocked_on_permission";
 const BLOCKED_ON_QUESTION: &str = "blocked_on_question";
 const BLOCKED_ON_AUTH: &str = "blocked_on_auth";
 const BLOCKED_ON_PLAN: &str = "blocked_on_plan";
+const BLOCKED_ON_SECRET: &str = "blocked_on_secret";
 const DONE: &str = "done";
 const ERROR: &str = "error";
 const FRAGMENT: char = '#';
@@ -1538,6 +1539,7 @@ fn pane_subagent(subagent: &StatusSubagent) -> PaneSubagent {
         id: subagent.id.clone(),
         name: subagent.name.clone(),
         started_at_ms: subagent.started_at_ms.0,
+        background: subagent.background,
     }
 }
 
@@ -1546,6 +1548,7 @@ fn pane_shell(shell: &StatusShell) -> PaneShell {
         call_id: shell.call_id.clone(),
         subagent: shell.subagent.clone(),
         task: shell.task.clone(),
+        started_at_ms: shell.started_at_ms.map_or(0, |started| started.0),
     }
 }
 
@@ -1558,6 +1561,7 @@ fn parse_state(name: &str) -> Option<PaneState> {
         BLOCKED_ON_QUESTION => PaneState::Blocked(Some(BlockKind::Question)),
         BLOCKED_ON_AUTH => PaneState::Blocked(Some(BlockKind::Auth)),
         BLOCKED_ON_PLAN => PaneState::Blocked(Some(BlockKind::Plan)),
+        BLOCKED_ON_SECRET => PaneState::Blocked(Some(BlockKind::Secret)),
         DONE => PaneState::Done,
         ERROR => PaneState::Error,
         _ => return None,

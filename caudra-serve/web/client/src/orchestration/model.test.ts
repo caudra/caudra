@@ -18,8 +18,11 @@ import {
   nextDelivery,
   stopTaskText,
   type Delivery,
+  branchRuns,
+  selectedTask,
   selectsTask,
   selectsWorkflow,
+  stateText,
   taskAgent,
   taskState
 } from "./model"
@@ -63,6 +66,15 @@ describe("orchestration projection of R9 fixtures", () => {
       task.task_id,
       "parent"
     ])
+  })
+  test.each([
+    { name: "a running grandchild keeps its settled branch running", state: "running", runs: true },
+    { name: "a settled branch has nothing running", state: "completed", runs: false },
+  ])("$name", ({ state, runs }) => {
+    const parent = { ...task, task_id: "parent", invocation_id: "invocation-3", owner: { kind: "main" }, state: "completed" }
+    const child = { ...task, state: "completed", owner: { kind: "child", invocation_id: parent.invocation_id } }
+    const grandchild = { ...task, task_id: "grandchild", invocation_id: "last", owner: { kind: "child", invocation_id: task.invocation_id }, state }
+    expect(branchRuns(lineage([parent, child, grandchild])[0])).toBe(runs)
   })
   test.each([
     [8, 3, 37.5, 5],
@@ -111,29 +123,23 @@ describe("orchestration projection of R9 fixtures", () => {
 })
 
 describe("guide and replace", () => {
-  test("confirmed cancellation remains pending until a terminal card or notification arrives", () => {
-    const cancelling = new Set([task.invocation_id])
-    expect(taskState(task, undefined, cancelling).state).toBe("cancelling")
-    const settled = { ...task, state: "cancelled" }
-    expect(taskState(settled, undefined, cancelling)).toBe(settled)
-    const resumed = { ...task, invocation_id: "next-invocation" }
-    expect(taskState(resumed, undefined, cancelling)).toBe(resumed)
+  test("a running task stands as its live child does: cancelling once it stops, settled once it ends", () => {
     const agent = {
       id: task.task_id,
       label: task.label,
-      state: "stopped" as const,
+      state: "working" as const,
       durationMs: 10,
       tokens: null,
       activity: null,
       error: null
     }
-    expect(taskState(task, agent, cancelling)).toEqual({
-      ...task,
-      state: "cancelled",
-      duration_ms: 10
-    })
-    expect(taskState(task, { ...agent, state: "completed" }, new Set()).state).toBe("completed")
-    expect(taskState(task, { ...agent, state: "failed" }, new Set()).state).toBe("failed")
+    expect(taskState(task, agent)).toBe(task)
+    expect(taskState(task, { ...agent, stopping: true }).state).toBe("cancelling")
+    const settled = { ...task, state: "cancelled" }
+    expect(taskState(settled, { ...agent, stopping: true })).toBe(settled)
+    expect(taskState(task, { ...agent, state: "stopped" })).toEqual({ ...task, state: "cancelled", duration_ms: 10 })
+    expect(taskState(task, { ...agent, state: "completed" }).state).toBe("completed")
+    expect(taskState(task, { ...agent, state: "failed" }).state).toBe("failed")
   })
   test("replace requires confirmation and cannot double-submit", () => {
     const confirmation = guideTransition(
@@ -177,6 +183,15 @@ describe("a Tasks panel link", () => {
     expect(selectsTask(listed, selection)).toBe(true)
   })
 
+  test("an invocation selects its own run, and a task id its newest", () => {
+    const newest = { ...task, ...listed }
+    const older = { ...newest, invocation_id: "inv_older", created_at: newest.created_at - 1 }
+    const runs = [older, newest]
+    expect(selectedTask(runs, older.invocation_id)).toBe(older)
+    expect(selectedTask(runs, listed.task_id)).toBe(newest)
+    expect(selectedTask(runs, "tsk_other")).toBeUndefined()
+  })
+
   test.each(["tsk_other", "other", "1111111111111111"])("leaves the task for %s", (selection) => {
     expect(selectsTask(listed, selection)).toBe(false)
   })
@@ -208,4 +223,12 @@ test.each<["shell" | "agent", string, boolean, string]>([
   ["agent", "cancelling", false, "Cancelling…"],
 ])("a %s task that is %s says how it stops", (kind, state, busy, text) => {
   expect(stopTaskText({ kind, state }, busy)).toBe(text)
+})
+
+test.each([
+  ["timed_out", "timed out"],
+  ["cancelling", "Cancelling"],
+  ["running", "running"]
+])("the badge for %p reads %p", (state, text) => {
+  expect(stateText(state)).toBe(text)
 })

@@ -8,10 +8,11 @@ import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { CHILD_STATES } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
 import { headerDecisions, loudDecisions } from "@/chat/decisions"
-import { observationParts } from "@/chat/observation"
+import { noticeStackSummary, observationParts } from "@/chat/observation"
+import { isSecretAsk } from "@/chat/question"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
 import { useStreaming } from "@/chat/streaming"
-import type { GroupRow, TimelineRow } from "@/chat/timeline"
+import type { GroupRow, NoticeGroupRow, TimelineRow } from "@/chat/timeline"
 import { ROW_LABELS } from "@/chat/row-actions"
 import { headerOf, rowName, STATE_LABELS, tierOf } from "@/chat/tools/model"
 import { useOpen } from "@/chat/tools/pins"
@@ -25,6 +26,7 @@ import { Markdown } from "~/markdown/markdown"
 import { Clock } from "~/chat/clock"
 import { DecisionChips } from "~/chat/decisions"
 import { MediaList } from "~/chat/media"
+import { OpenOutputButton, useOpenOutput } from "~/chat/open-output"
 import { useFoldKey } from "~/chat/services"
 import { RowActions } from "~/chat/row-sheet"
 import { OpenSheet } from "~/chat/sheets"
@@ -43,6 +45,7 @@ const NOTICE_COLORS = {
   success: "text-emerald-700 dark:text-emerald-400", autopilot: "text-primary",
 }
 const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
+const SECRET_ASK = "Secret"
 const ANSWER_ASK = "Answer"
 const ASK_CLOSED = "Closed"
 const COMPACTING = "Compacting context…"
@@ -51,6 +54,10 @@ const BACKGROUND_TASK = "Background task"
 export const EVENT_DETAILS = "Additional event details"
 export const LOAD_DETAILS = "Load details"
 const TIME_SEPARATOR = " · "
+const STACK_SEPARATOR = "·"
+const TITLE_BREAK = "\n"
+/** How many layers peek out under a folded stack of notices at most. */
+const MAX_STACK_LAYERS = 2
 const NO_MEDIA: MediaItem[] = []
 
 /** Opens the sheet that answers the ask `requestId`. */
@@ -121,6 +128,7 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
   const line = (
     <View className="min-w-0 flex-1 flex-row items-center gap-2">
       {live && <ActivityIndicator size="small" />}
+      <Icon icon={icons.thinking} size="sm" className="text-muted-foreground" />
       <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">
         {header}
         {time}
@@ -155,6 +163,7 @@ function settledMedia(call: ToolCallState): MediaItem[] {
 export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   const item = useShownItem(id)
   const [open, setOpen] = useOpen(useFoldKey(id), item?.type === "tool" && tierOf(item.call) !== "row")
+  const openOutput = useOpenOutput(item?.type === "tool" ? item : undefined)
   if (item?.type !== "tool") return null
   const parts = headerOf(item.call)
   const icon = toolIcons[toolEntry(item.call.structured?.card?.family, item.call.toolName).icon]
@@ -162,7 +171,7 @@ export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
     <RowActions target={{ kind: "item", key: id }} label={rowName(parts)}>
       {(actions) => (
         <View testID="tool-row" className="gap-2">
-          <Fold line={<ToolLine parts={parts} icon={icon} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions}>
+          <Fold line={<ToolLine parts={parts} icon={icon} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions} action={openOutput && <OpenOutputButton onPress={openOutput} />}>
             <ToolBody item={item} />
             <OpenFileAction call={item.call} />
           </Fold>
@@ -208,6 +217,48 @@ const WorkGroupRow = memo(function WorkGroupRow({ row }: { row: GroupRow }) {
   )
 })
 
+/** A run of quiet notices as one card with the rest stacked under it, as
+ * the web's is, which opens to each. A run of one is that notice alone. */
+const NoticeStackRow = memo(function NoticeStackRow({ row }: { row: NoticeGroupRow }) {
+  const [open, setOpen] = useOpen(useFoldKey(row.key), false)
+  const joined = useTranscript((transcript) =>
+    row.ids
+      .map((id) => {
+        const item = transcript.entities[id]
+        return item?.type === "notice" ? observationParts(item.text).title : ""
+      })
+      .join(TITLE_BREAK)
+  )
+  if (row.ids.length === 1) return <EventRow id={row.ids[0]} />
+  const summary = noticeStackSummary(joined.split(TITLE_BREAK))
+  const layers = Math.min(row.ids.length - 1, MAX_STACK_LAYERS)
+  const line = (
+    <View className="min-h-11 min-w-0 flex-1 flex-row items-center gap-2 rounded-md border border-border bg-muted px-3">
+      <Icon icon={icons.notice.observation} size="sm" className="text-muted-foreground" />
+      <Text className="text-sm font-medium text-foreground">{`${summary.count} ${STACK_SEPARATOR}`}</Text>
+      <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">{summary.titles}</Text>
+      {summary.more > 0 && <Text className="text-sm text-muted-foreground">{`+${summary.more}`}</Text>}
+    </View>
+  )
+  return (
+    <View testID="notice-group">
+      <Fold line={line} open={open} toggle={() => setOpen(!open)}>
+        <View className="gap-1 pl-4">
+          {row.ids.map((id) => (
+            <EventRow key={id} id={id} />
+          ))}
+        </View>
+      </Fold>
+      {!open && (
+        <View pointerEvents="none" testID="notice-stack-layers">
+          <View className="mx-2 h-1 rounded-b-md border border-t-0 border-border bg-muted" />
+          {layers > 1 && <View className="mx-4 h-1 rounded-b-md border border-t-0 border-border bg-muted opacity-60" />}
+        </View>
+      )}
+    </View>
+  )
+})
+
 function NoticeRow({ item }: { item: NoticeItem }) {
   const [open, setOpen] = useState(false)
   const color = NOTICE_COLORS[item.ended === "error" ? "error" : (item.tone ?? "info")]
@@ -240,7 +291,7 @@ function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?:
   const attend = useContext(AttendAsk)
   return (
     <View testID="inline-ask" className="flex-row items-center gap-2 rounded-md border border-border px-3 py-2">
-      <Text className="text-sm font-medium text-foreground">{ASK_KINDS[ask.kind]}</Text>
+      <Text className="text-sm font-medium text-foreground">{isSecretAsk(ask) ? SECRET_ASK : ASK_KINDS[ask.kind]}</Text>
       <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">
         {brief(askSubject(ask))}
       </Text>
@@ -337,6 +388,8 @@ export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineR
   switch (row.kind) {
     case "work-group":
       return <WorkGroupRow row={row} />
+    case "notice-group":
+      return <NoticeStackRow row={row} />
     case "prompt":
     case "reply":
       return <MessageRow id={row.id} prompt={row.kind === "prompt"} />
