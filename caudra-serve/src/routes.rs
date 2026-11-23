@@ -164,6 +164,9 @@ pub(crate) struct ServerInfo {
     /// rebuild of its sources, where the version may not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_ui: Option<&'static str>,
+    /// The machine's host name, which the app names a server it pairs with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -798,6 +801,7 @@ mod tests {
     use crate::{LOOPBACK_ONLY, NO_REACHABLE_ADDRESS, REBIND_ADVICE, no_pair_line};
 
     const EPHEMERAL_FIELD: &str = "ephemeral";
+    const HOST_FIELD: &str = "host";
     const TICKET_FIELD: &str = "ticket";
     const LEAKED_TICKET: &str = "nEvErLoGgEdTiCkEtnEvErLoGgEdTiCkEtnEvErLoG";
     const MEDIA_HASH: &str = "4d1e5c0f9b2a7d3e8c6f0a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556";
@@ -887,6 +891,18 @@ mod tests {
 
         let info: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
         assert_eq!(info[EPHEMERAL_FIELD], ephemeral);
+    }
+
+    #[test]
+    fn info_names_the_machine() {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, INFO_PATH, |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+
+        let info: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(info[HOST_FIELD].as_str(), link::machine_name().as_deref());
     }
 
     #[test]

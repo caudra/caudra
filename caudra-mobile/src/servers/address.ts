@@ -88,12 +88,15 @@ export function pairedKind(origin: string): AddressKind {
   return new URL(origin).protocol === "https:" ? "connect" : "direct"
 }
 
+/** `addresses` direct first, then Tailscale, then connect, each kind in its own order. */
+export function byKind(addresses: readonly Address[]): Address[] {
+  return addresses.toSorted((a, b) => PROBE_ORDER[a.kind] - PROBE_ORDER[b.kind])
+}
+
 /** The addresses to try, in order: the one that last worked, then direct, Tailscale, and connect. */
 export function probeOrder(addresses: readonly Address[], lastWorking: string | null): Candidate[] {
   const timeoutOf = (kind: AddressKind) => (kind === "connect" ? CONNECT_PROBE_MS : NEARBY_PROBE_MS)
-  const candidates = addresses
-    .toSorted((a, b) => PROBE_ORDER[a.kind] - PROBE_ORDER[b.kind])
-    .map((address) => ({ url: address.url, timeoutMs: timeoutOf(address.kind) }))
+  const candidates = byKind(addresses).map((address) => ({ url: address.url, timeoutMs: timeoutOf(address.kind) }))
   if (lastWorking === null) return candidates
   const last = candidates.find((candidate) => candidate.url === lastWorking) ?? { url: lastWorking, timeoutMs: NEARBY_PROBE_MS }
   return [last, ...candidates.filter((candidate) => candidate !== last)]

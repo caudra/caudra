@@ -673,6 +673,7 @@ impl Server {
             started_at: Timestamp::now(),
             ephemeral: state_dir.is_ephemeral(),
             web_ui: web_ui_build(),
+            host: link::machine_name(),
         };
         let runtime = Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)

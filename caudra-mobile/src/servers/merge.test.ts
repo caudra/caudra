@@ -23,6 +23,7 @@ const LATER_SESSION = "session-2"
 const NOW = 1_800_000_000_000
 const WAIT_MS = 1000
 const OFFLINE = "Network request failed"
+const MACHINE = "workstation"
 
 function storage(items: Record<string, string> = {}): TokenStorage & { items: Map<string, string> } {
   const held = new Map(Object.entries(items))
@@ -66,6 +67,16 @@ test("the merged entry holds every address once and keeps its own last working o
   const dropped = record("old", TAILNET, { addresses: [{ kind: "tailscale", url: TAILNET }, { kind: "direct", url: LAN }] })
 
   expect(mergedRecord(kept, [dropped])).toEqual({ ...kept, addresses: [{ kind: "connect", url: CONNECT }, { kind: "direct", url: LAN }, { kind: "tailscale", url: TAILNET }] })
+})
+
+test.each([
+  ["the kept entry's own name", { label: "Desk" }, { label: "Laptop" }, "Desk"],
+  ["the name chosen for the dropped entry", {}, { label: "Laptop" }, "Laptop"],
+  ["no name when none was chosen", {}, {}, undefined],
+])("a merge keeps %s", (_, keptExtra: Partial<ServerRecord>, droppedExtra: Partial<ServerRecord>, label) => {
+  const merged = mergedRecord(record("a", CONNECT, keptExtra), [record("b", TAILNET, { ...droppedExtra, hostName: MACHINE })])
+
+  expect([merged.label, merged.hostName]).toEqual([label, MACHINE])
 })
 
 test("carrying moves drafts and the notification choice but no sign-in and no push state", () => {

@@ -6,7 +6,7 @@ import { CONNECTION_NOTES, NoAnswer, OtherServer } from "@/connection/diagnosis"
 import { SILENT } from "@/lib/notifier"
 import { DEVICE_TOKEN, INFO_PATH, type ServerInfo, type TokenStorage } from "@/store/shell"
 import { CONNECT_PROBE_MS } from "~/servers/address"
-import { createConnection, type AddressChange, type ConnectionDeps, type ServerConnection } from "~/servers/connection"
+import { createConnection, type ConnectionDeps, type RecordChange, type ServerConnection } from "~/servers/connection"
 import type { ServerRecord } from "~/servers/registry"
 import { CHALLENGE_PATH, expectedProof, PAIRING, type Pairing, type Sha256 } from "~/servers/trust"
 import { UPGRADE_FIRST_MS, UPGRADE_MAX_MS, UPGRADE_RETRY_MS } from "~/servers/upgrade"
@@ -33,6 +33,7 @@ const UNREACHABLE = "Network request failed"
 const realSetTimeout = globalThis.setTimeout
 const REFUSED_AT_ADDRESS = "fetch failed: java.net.ConnectException: Failed to connect to /192.168.1.20:22837"
 const INFO: ServerInfo = { version: "0", pid: 1, started_at: "", ephemeral: false }
+const MACHINE = "workstation"
 
 const sha256: Sha256 = async (data) => new Uint8Array(await crypto.subtle.digest("SHA-256", data))
 
@@ -168,9 +169,9 @@ async function untilFaked(ready: () => boolean) {
 }
 
 /** A connection to `RELAYED`, woken, which `use` gets once it settled on the relay, and which sleeps again after. */
-async function onRelay(use: (relayed: { server: ReturnType<typeof relayedServer>; changes: AddressChange[]; connection: ServerConnection }) => Promise<void>) {
+async function onRelay(use: (relayed: { server: ReturnType<typeof relayedServer>; changes: RecordChange[]; connection: ServerConnection }) => Promise<void>) {
   const server = relayedServer()
-  const changes: AddressChange[] = []
+  const changes: RecordChange[] = []
   const connection = connect(undefined, RELAYED, (change) => void changes.push(change))
   try {
     void connection.wake()
@@ -456,4 +457,17 @@ test("a proved address that stops answering before the phone notices fails as un
 
   expect(failure).toBeInstanceOf(NoAnswer)
   expect((failure as Error).message).toBe(CONNECTION_NOTES.unreachable)
+})
+
+test("the machine's name the server reports reaches the record once", () => {
+  const changes: RecordChange[] = []
+  const connection = connect(undefined, SERVER, (change) => void changes.push(change))
+  try {
+    connection.store.setState({ info: { ...INFO, host: MACHINE } })
+    connection.store.setState({ info: { ...INFO, host: MACHINE } })
+
+    expect(changes).toEqual([{ hostName: MACHINE }])
+  } finally {
+    connection.suspend()
+  }
 })

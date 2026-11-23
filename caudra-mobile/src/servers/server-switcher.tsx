@@ -5,6 +5,7 @@ import { useStore } from "zustand"
 
 import { PAIR_ROUTE } from "~/navigation/routes"
 import { useServers } from "~/servers/provider"
+import { serverName } from "~/servers/server-name"
 import { ActionMenu } from "~/ui/action-menu"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
@@ -26,11 +27,11 @@ export function ServerSwitcher({ tint }: { tint: ColorValue | undefined }) {
     <Pressable
       testID="server-switcher"
       accessibilityRole="button"
-      accessibilityLabel={shown ? `${SWITCH_SERVER}: ${shown.name}` : SWITCH_SERVER}
+      accessibilityLabel={shown ? `${SWITCH_SERVER}: ${serverName(shown)}` : SWITCH_SERVER}
       onPress={() => setChoosing(true)}
       className="min-h-11 shrink flex-row items-center gap-1 px-1"
     >
-      <Text numberOfLines={1} style={{ color }} className="shrink text-lg font-semibold">{shown?.name}</Text>
+      <Text numberOfLines={1} style={{ color }} className="shrink text-lg font-semibold">{shown && serverName(shown)}</Text>
       <Icon icon={icons.down} size="sm" tint={color} />
     </Pressable>
     {choosing && <ActionMenu title={SWITCH_SERVER} visible testID="server-menu" onClose={() => setChoosing(false)} actions={[
@@ -38,7 +39,7 @@ export function ServerSwitcher({ tint }: { tint: ColorValue | undefined }) {
       ...servers.map((server) => ({
         testID: `server-${server.id}`,
         icon: icons.server,
-        title: server.name,
+        title: serverName(server),
         meta: server.id === active?.id ? SHOWN_SERVER : undefined,
         onPress: () => show(server.id),
       })),
