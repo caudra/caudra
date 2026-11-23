@@ -65,7 +65,9 @@ use url::{ParseError as UrlError, Url};
 use crate::link::LinkHub;
 use crate::route::RoutePath;
 use certificate::{CertificateManager, Certificates, Next};
-pub(crate) use direct::{DirectCandidate, DirectMissing, PUNCH_IN, Punches, offered_candidates};
+pub(crate) use direct::{
+    DirectCandidate, DirectMissing, PUNCH_IN, Punches, offered_candidates, told_candidates,
+};
 use limits::SignInLimits;
 use punch::PunchRounds;
 #[cfg(test)]

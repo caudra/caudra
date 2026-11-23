@@ -6,7 +6,7 @@ import { CAP_NOTICE, CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, DI
 import { FOREIGN_HOLD, WAITING_FOR_CERTIFICATE, WAITING_FOR_TUNNEL } from "#web/connect/connect-parts"
 import { ConnectSection, CONNECT_UNAVAILABLE } from "#web/connect/connect-section"
 import { REFRESH_MS, STARTING_REFRESH_MS, STEP_LABELS, STEP_STATES } from "@/connect/progress"
-import { DIRECT_VIA } from "@/lib/route"
+import { DIRECT_VIA, ROUTE_PATHS } from "@/lib/route"
 import { createAppStore, DEVICE_TOKEN, StoreContext } from "@/store"
 
 const HOST = "k7q2mz4xnv5r3tbw6hjd2cpgea.device.eu.d.example.test"
@@ -19,6 +19,8 @@ const ROTATION_OFF = "caudra connect is off. Turn it on with caudra connect befo
 const NOW = Date.UTC(2026, 10, 15)
 const IPV6_CANDIDATE = "[2001:db8::22]:41641"
 const PUBLIC_CANDIDATE = "203.0.113.7:51234"
+const TAILSCALE_CANDIDATE = "100.64.0.2:41641"
+const LAN_CANDIDATE = "192.168.1.20:41641"
 const PEERS_COUNTED = "1 direct, 2 through the relay"
 const REFUSED = "The relay refused this request"
 const STALE = "The connect device changed since confirmation. Refresh its status and confirm the move again."
@@ -197,6 +199,11 @@ test.each<[Partial<ConnectStatus>, string, string[]]>([
   [{ direct: true, direct_missing: ["relay_unreported", "no_ipv6"] }, DIRECT_NONE, [DIRECT_MISSING.relay_unreported, DIRECT_MISSING.no_ipv6]],
   [{ direct: true, direct_candidates: [{ address: PUBLIC_CANDIDATE, via: "public" }], direct_missing: ["no_ipv6"] }, `${PUBLIC_CANDIDATE} (${DIRECT_VIA.public})`, [DIRECT_MISSING.no_ipv6]],
   [{ direct_missing: ["no_ipv6"] }, DIRECT_OFF, []],
+  [
+    { direct: true, direct_candidates: [{ address: TAILSCALE_CANDIDATE, via: "tailscale" }, { address: LAN_CANDIDATE, via: "lan" }], direct_missing: ["relay_unreported", "no_ipv6"] },
+    `${TAILSCALE_CANDIDATE} (${ROUTE_PATHS.tailscale}), ${LAN_CANDIDATE} (${ROUTE_PATHS.lan})`,
+    [DIRECT_MISSING.relay_unreported, DIRECT_MISSING.no_ipv6],
+  ],
 ])("the details say why direct connections lack a public address: %j", async (fields, addresses, missing) => {
   const { store } = server({ ...ONLINE, ...fields })
   await mount(store)

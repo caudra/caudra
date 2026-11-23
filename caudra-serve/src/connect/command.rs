@@ -907,6 +907,13 @@ mod tests {
         &["Direct: on at 203.0.113.7:51234 (public address).", NO_IPV6]
         ; "no_ipv6"
     )]
+    #[test_case(
+        true,
+        &[("100.64.0.2:41641", DirectVia::Tailscale), ("192.168.1.20:41641", DirectVia::Lan)],
+        &[DirectMissing::RelayUnreported, DirectMissing::NoIpv6],
+        &["Direct: on at 100.64.0.2:41641 (Tailscale), 192.168.1.20:41641 (LAN).", RELAY_UNREPORTED, NO_IPV6]
+        ; "nearby_only"
+    )]
     fn an_online_tunnel_says_where_clients_reach_it_directly_and_why_not(
         direct: bool,
         candidates: &[(&str, DirectVia)],

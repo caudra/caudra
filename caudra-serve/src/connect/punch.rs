@@ -153,7 +153,7 @@ mod tests {
         punch_target,
     };
     use crate::devices::DeviceId;
-    use crate::route::DirectVia;
+    use crate::route::{DirectVia, RoutePath};
     use crate::test_server::TestServer;
     use crate::{ConnectPath, Peer};
 
@@ -173,6 +173,7 @@ mod tests {
     #[test_case(None, Version::HTTP_2, false ; "through_the_tcp_tunnel_or_a_listener")]
     #[test_case(Some(ConnectPath::Relayed), Version::HTTP_2, false ; "relayed_http2")]
     #[test_case(Some(ConnectPath::Direct(DirectVia::Public)), Version::HTTP_3, false ; "already_direct")]
+    #[test_case(Some(ConnectPath::Nearby(RoutePath::Tailscale)), Version::HTTP_3, false ; "nearby")]
     fn only_http3_through_the_relay_is_punched_toward(
         path: Option<ConnectPath>,
         version: Version,

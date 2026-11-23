@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 import { Refused, signedIn } from "@/lib/api"
-import { DIRECT_VIA, directViaSchema } from "@/lib/route"
+import { DIRECT_VIA, directViaSchema, ROUTE_PATHS } from "@/lib/route"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const CONNECT_PATH = "/api/connect"
@@ -48,6 +48,10 @@ export const DIRECT_MISSING = {
   no_ipv6: "No IPv6 address: this machine has no global IPv6 address.",
 } as const
 const directMissingSchema = z.enum(["tunnel_not_quic", "relay_unreported", "no_ipv6"])
+/** How a client reaches a direct candidate: past the relay over the
+ * internet, or on the server's tailnet or local network. */
+const candidateViaSchema = z.union([directViaSchema, z.enum(["tailscale", "lan"])])
+const CANDIDATE_VIA: Record<z.infer<typeof candidateViaSchema>, string> = { ...DIRECT_VIA, tailscale: ROUTE_PATHS.tailscale, lan: ROUTE_PATHS.lan }
 export const locationChoiceSchema = z.enum(["auto", "eu", "us"])
 export type LocationChoice = z.infer<typeof locationChoiceSchema>
 export const connectChangeSchema = z.object({ location: locationChoiceSchema.optional(), expected_device_id: z.string().nullable().optional() })
@@ -85,7 +89,7 @@ export const connectStatusSchema = z.object({
   direct: z.boolean().default(false),
   /** Where clients reach the server past the relay while the tunnel is
    * online over QUIC. */
-  direct_candidates: z.array(z.object({ address: z.string(), via: directViaSchema })).default([]),
+  direct_candidates: z.array(z.object({ address: z.string(), via: candidateViaSchema })).default([]),
   /** Why no public address of a kind is among `direct_candidates`, while
    * direct is on and the tunnel online. */
   direct_missing: z.array(directMissingSchema).default([]),
@@ -126,7 +130,7 @@ export function transportLine(status: ConnectStatus): string | null {
 export function directAddresses(status: ConnectStatus): string {
   if (!status.direct) return DIRECT_OFF
   if (status.direct_candidates.length === 0) return status.direct_missing.length === 0 ? DIRECT_WAITING : DIRECT_NONE
-  return status.direct_candidates.map(({ address, via }) => `${address} (${DIRECT_VIA[via]})`).join(", ")
+  return status.direct_candidates.map(({ address, via }) => `${address} (${CANDIDATE_VIA[via]})`).join(", ")
 }
 
 /** How many peers reach the server directly and through the relay, such as "1 direct, 2 through the relay". */

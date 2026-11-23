@@ -6,6 +6,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 use serde::{Deserialize, Serialize};
 
+use crate::route::DirectVia;
+
 const TAILSCALE_PREFIX: &str = "tailscale";
 /// Tailscale's carrier-grade NAT range, `100.64.0.0/10`.
 const TAILSCALE_V4: (u8, u8) = (100, 64);
@@ -160,7 +162,7 @@ fn reaches_wildcard(ip: IpAddr, bound: IpAddr, dual_stack: bool) -> bool {
 
 /// The source addresses the OS picks for its default routes, without
 /// sending a packet.
-fn route_sources() -> Vec<IpAddr> {
+pub(crate) fn route_sources() -> Vec<IpAddr> {
     ROUTE_PROBES
         .iter()
         .filter_map(|probe| {
@@ -171,6 +173,24 @@ fn route_sources() -> Vec<IpAddr> {
             let socket = UdpSocket::bind(SocketAddr::new(unspecified, 0)).ok()?;
             socket.connect(probe).ok()?;
             Some(socket.local_addr().ok()?.ip())
+        })
+        .collect()
+}
+
+/// The Tailscale and private addresses among `found`, each with the way a
+/// device on its network reaches it, best first as [`pair_interfaces`]
+/// ranks them. Never loopback, a container or VM bridge, or a public
+/// address.
+pub(crate) fn nearby(
+    found: &[(String, IpAddr)],
+    route_sources: &[IpAddr],
+) -> Vec<(DirectVia, IpAddr)> {
+    rank(found.to_vec(), route_sources)
+        .into_iter()
+        .filter_map(|(name, ip)| match rank_of(&name, ip, &[]) {
+            Rank::Tailscale => Some((DirectVia::Tailscale, ip)),
+            Rank::PrivateLan => Some((DirectVia::Lan, ip)),
+            Rank::RouteSource | Rank::Other | Rank::Virtual | Rank::Loopback => None,
         })
         .collect()
 }
@@ -215,7 +235,7 @@ pub(crate) fn is_tailscale(ip: IpAddr) -> bool {
     }
 }
 
-fn is_private(ip: IpAddr) -> bool {
+pub(crate) fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
         IpAddr::V6(ip) => is_unique_local(ip),
@@ -290,6 +310,47 @@ mod tests {
         let ranked_ips: Vec<String> = ranked.iter().map(|(_, ip)| ip.to_string()).collect();
         assert_eq!(ranked_names, names);
         assert_eq!(ranked_ips, ips);
+    }
+
+    #[test_case(
+        &[("lo", "127.0.0.1"), ("eth0", "10.0.58.22"), ("tailscale0", "100.64.0.2"), ("tailscale0", "fd7a:115c:a1e0::2")],
+        &["10.0.58.22"],
+        &[(DirectVia::Tailscale, "100.64.0.2"), (DirectVia::Tailscale, "fd7a:115c:a1e0::2"), (DirectVia::Lan, "10.0.58.22")]
+        ; "tailscale_then_lan"
+    )]
+    #[test_case(
+        &[("docker0", "172.17.0.1"), ("veth1", "10.1.0.1"), ("br-4f2a", "172.18.0.1"), ("wlan0", "192.168.1.20")],
+        &[],
+        &[(DirectVia::Lan, "192.168.1.20")]
+        ; "no_virtual_interfaces"
+    )]
+    #[test_case(
+        &[("eth0", "203.0.113.7"), ("eth0", "2001:db8::22"), ("eth0", "fe80::1"), ("eth0", "fd00::4")],
+        &["203.0.113.7"],
+        &[(DirectVia::Lan, "fd00::4")]
+        ; "unique_local_without_public_or_link_local_ipv6"
+    )]
+    #[test_case(
+        &[("utun3", "100.101.102.103"), ("en0", IPV4_LINK_LOCAL)],
+        &[],
+        &[(DirectVia::Tailscale, "100.101.102.103"), (DirectVia::Lan, IPV4_LINK_LOCAL)]
+        ; "tailscale_by_address_and_ipv4_link_local"
+    )]
+    fn nearby_names_tailscale_and_private_addresses(
+        interfaces: &[(&str, &str)],
+        route_sources: &[&str],
+        expected: &[(DirectVia, &str)],
+    ) {
+        let route_sources: Vec<IpAddr> =
+            route_sources.iter().map(|ip| ip.parse().unwrap()).collect();
+
+        let found = nearby(&found(interfaces), &route_sources);
+
+        let expected: Vec<(DirectVia, IpAddr)> = expected
+            .iter()
+            .map(|(via, ip)| (*via, ip.parse().unwrap()))
+            .collect();
+        assert_eq!(found, expected);
     }
 
     #[test_case("eth0", Some(1) ; "name")]

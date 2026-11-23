@@ -4,7 +4,9 @@
 //! is served as one through the relay: on the connect host alone, with the
 //! address it came from as its peer. The endpoint's socket also punches
 //! holes toward linked nodes behind NATs that filter, and a connection from
-//! an address a punch verified lately counts as punched.
+//! an address a punch verified lately counts as punched. Clients on the
+//! hub's tailnet or local network reach it at its Tailscale and private
+//! addresses too, which punches never aim at.
 
 use std::collections::HashMap;
 use std::io;
@@ -30,8 +32,8 @@ use tokio_util::sync::CancellationToken;
 use super::quic::{DRAIN_SLACK, handshake};
 use super::{Connect, RelayNetwork};
 use crate::http3::serve_http3;
-use crate::interfaces::{is_tailscale, is_unique_local};
-use crate::route::DirectVia;
+use crate::interfaces::{is_private, is_tailscale, is_unique_local, nearby, route_sources};
+use crate::route::{DirectVia, RoutePath};
 use crate::{ConnectPath, DRAIN_BUDGET, SERVE_LIMITS};
 
 /// Direct connections one client address may hold at once.
@@ -86,6 +88,8 @@ impl DirectCandidate {
         let via = match self.via {
             DirectVia::Ipv6 => OfferedVia::Ipv6,
             DirectVia::Public => OfferedVia::Public,
+            DirectVia::Tailscale => OfferedVia::Tailscale,
+            DirectVia::Lan => OfferedVia::Lan,
             DirectVia::Punched => return None,
         };
         Some(OfferedCandidate {
@@ -93,13 +97,30 @@ impl DirectCandidate {
             via,
         })
     }
+
+    /// Whether a punch may aim at the candidate: one the internet reaches,
+    /// never one on a tailnet or local network.
+    fn punchable(&self) -> bool {
+        matches!(self.via, DirectVia::Ipv6 | DirectVia::Public)
+    }
 }
 
-/// What a punch round offers its peer to punch toward: the candidates it
-/// may dial, at most [`MAX_DIRECT_CANDIDATES`].
+/// What a linked node is told it may dial: the candidates it can dial
+/// unasked, at most [`MAX_DIRECT_CANDIDATES`].
+pub(crate) fn told_candidates(candidates: &[DirectCandidate]) -> Vec<OfferedCandidate> {
+    candidates
+        .iter()
+        .filter_map(DirectCandidate::offered)
+        .take(MAX_DIRECT_CANDIDATES)
+        .collect()
+}
+
+/// What a punch round offers its peer to punch toward: the candidates the
+/// internet reaches, at most [`MAX_DIRECT_CANDIDATES`].
 pub(crate) fn offered_candidates(candidates: &[DirectCandidate]) -> Vec<OfferedCandidate> {
     candidates
         .iter()
+        .filter(|candidate| candidate.punchable())
         .filter_map(DirectCandidate::offered)
         .take(MAX_DIRECT_CANDIDATES)
         .collect()
@@ -231,12 +252,16 @@ impl DirectEndpoint {
                 return self.withdraw();
             }
         };
-        let interfaces = if_addrs::get_if_addrs()
+        let interfaces: Vec<(String, IpAddr)> = if_addrs::get_if_addrs()
             .inspect_err(|error| tracing::warn!(%error, "no interface addresses for direct QUIC"))
             .unwrap_or_default()
             .into_iter()
-            .map(|interface| interface.ip());
-        let found = candidates(local, interfaces, observed);
+            .map(|interface| {
+                let ip = interface.ip();
+                (interface.name, ip)
+            })
+            .collect();
+        let found = candidates(local, &interfaces, &route_sources(), observed);
         let missing = missing(&found, observed);
         tracing::info!(?found, ?missing, "direct QUIC candidates");
         self.candidates.send_replace(found);
@@ -291,27 +316,37 @@ fn socket(network: &RelayNetwork) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     TokioRuntime.wrap_udp_socket(caudra_h3::client_socket()?)
 }
 
-/// Where a client reaches an endpoint bound at `local`: each global IPv6
-/// address among `interfaces` at its port, when it takes IPv6, then
-/// `observed` unless it is one of those.
+/// Where a client reaches an endpoint bound at `local`, each address once:
+/// each global IPv6 address among `interfaces` at its port, when it takes
+/// IPv6, then `observed`, then the Tailscale and private addresses among
+/// `interfaces` of a family it takes at its port, ranked with
+/// `route_sources` as [`nearby`] ranks them.
 fn candidates(
     local: SocketAddr,
-    interfaces: impl IntoIterator<Item = IpAddr>,
+    interfaces: &[(String, IpAddr)],
+    route_sources: &[IpAddr],
     observed: Option<SocketAddr>,
 ) -> Vec<DirectCandidate> {
     let ipv6 = interfaces
-        .into_iter()
-        .filter(|ip| local.is_ipv6() && is_global_ipv6(*ip))
-        .map(|ip| DirectCandidate {
-            address: SocketAddr::new(ip, local.port()),
+        .iter()
+        .filter(|(_, ip)| local.is_ipv6() && is_global_ipv6(*ip))
+        .map(|(_, ip)| DirectCandidate {
+            address: SocketAddr::new(*ip, local.port()),
             via: DirectVia::Ipv6,
         });
     let public = observed.map(|address| DirectCandidate {
         address: canonical(address),
         via: DirectVia::Public,
     });
+    let near = nearby(interfaces, route_sources)
+        .into_iter()
+        .filter(|(_, ip)| ip.is_ipv4() || local.is_ipv6())
+        .map(|(via, ip)| DirectCandidate {
+            address: SocketAddr::new(ip, local.port()),
+            via,
+        });
     let mut found: Vec<DirectCandidate> = Vec::new();
-    for candidate in ipv6.chain(public) {
+    for candidate in ipv6.chain(public).chain(near) {
         if found.iter().all(|kept| kept.address != candidate.address) {
             found.push(candidate);
         }
@@ -458,24 +493,36 @@ async fn serve(
         connection.close(REQUEST_REJECTED.into(), WRONG_SERVER_NAME);
         return;
     }
-    let via = if connect.punches.punched(client) {
-        DirectVia::Punched
-    } else if client.is_ipv6() {
-        DirectVia::Ipv6
-    } else {
-        DirectVia::Public
-    };
-    tracing::debug!(%client, ?via, "a direct QUIC connection is up");
+    let path = connect_path(client, connect.punches.punched(client));
+    tracing::debug!(%client, ?path, "a direct QUIC connection is up");
     serve_http3(
         connection,
         client,
-        ConnectPath::Direct(via),
+        path,
         router,
         SERVE_LIMITS.lifetime,
         HANDSHAKE_DEADLINE,
         stop,
     )
     .await;
+}
+
+/// The path of a direct connection from `client`: its tailnet or local
+/// network when its address is on one, else how it crossed the internet,
+/// `punched` when a punch verified its address lately.
+fn connect_path(client: SocketAddr, punched: bool) -> ConnectPath {
+    let ip = client.ip();
+    if is_tailscale(ip) {
+        ConnectPath::Nearby(RoutePath::Tailscale)
+    } else if is_private(ip) || matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local()) {
+        ConnectPath::Nearby(RoutePath::Lan)
+    } else if punched {
+        ConnectPath::Direct(DirectVia::Punched)
+    } else if client.is_ipv6() {
+        ConnectPath::Direct(DirectVia::Ipv6)
+    } else {
+        ConnectPath::Direct(DirectVia::Public)
+    }
 }
 
 fn server_name(connection: &Connection) -> Option<String> {
@@ -488,14 +535,20 @@ fn server_name(connection: &Connection) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
     use std::net::{IpAddr, SocketAddr};
     use std::time::Duration;
 
+    use caudra_link::control::{DirectCandidate as OfferedCandidate, DirectVia as OfferedVia};
     use test_case::test_case;
     use tokio::time;
 
-    use super::{DirectCandidate, DirectMissing, PUNCHED_FOR, Punches, candidates, missing};
-    use crate::route::DirectVia;
+    use super::{
+        DirectCandidate, DirectMissing, PUNCHED_FOR, Punches, candidates, connect_path, missing,
+        offered_candidates, told_candidates,
+    };
+    use crate::ConnectPath;
+    use crate::route::{DirectVia, RoutePath};
 
     const DUAL_STACK: &str = "[::]:41641";
     const IPV4_ONLY: &str = "0.0.0.0:41641";
@@ -503,6 +556,11 @@ mod tests {
     const GLOBAL: &str = "2001:db8:1::22";
     const PUNCHED_V4: &str = "198.51.100.4:41641";
     const PUNCHED_MAPPED: &str = "[::ffff:198.51.100.4]:41641";
+    const TAILSCALE_V4: &str = "100.64.0.2";
+    const TAILSCALE_V6: &str = "fd7a:115c:a1e0::2";
+    const LAN_V4: &str = "192.168.1.20";
+    const LAN_V6: &str = "fd00::4";
+    const INTERFACE: &str = "eth0";
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
@@ -512,27 +570,115 @@ mod tests {
         text.parse().unwrap()
     }
 
-    #[test_case("::1", false ; "loopback")]
-    #[test_case("::", false ; "unspecified")]
-    #[test_case("fe80::1", false ; "link_local")]
-    #[test_case("fd00::4", false ; "unique_local")]
-    #[test_case("fd7a:115c:a1e0::2", false ; "tailscale")]
-    #[test_case("ff02::1", false ; "multicast")]
-    #[test_case("::ffff:198.51.100.4", false ; "ipv4_mapped")]
-    #[test_case("198.51.100.4", false ; "ipv4")]
-    #[test_case("100.64.0.2", false ; "tailscale_ipv4")]
-    #[test_case(GLOBAL, true ; "global")]
-    fn only_a_global_ipv6_interface_address_is_a_candidate(interface: &str, kept: bool) {
-        let found = candidates(address(DUAL_STACK), [ip(interface)], None);
+    fn named(ips: &[&str]) -> Vec<(String, IpAddr)> {
+        ips.iter()
+            .map(|text| (INTERFACE.to_owned(), ip(text)))
+            .collect()
+    }
 
-        let expected: Vec<DirectCandidate> = kept
-            .then(|| DirectCandidate {
+    #[test_case("::1", None ; "loopback")]
+    #[test_case("::", None ; "unspecified")]
+    #[test_case("fe80::1", None ; "link_local")]
+    #[test_case("fd00::4", Some(DirectVia::Lan) ; "unique_local")]
+    #[test_case("fd7a:115c:a1e0::2", Some(DirectVia::Tailscale) ; "tailscale")]
+    #[test_case("ff02::1", None ; "multicast")]
+    #[test_case("::ffff:198.51.100.4", None ; "ipv4_mapped")]
+    #[test_case("198.51.100.4", None ; "public_ipv4")]
+    #[test_case("192.168.1.20", Some(DirectVia::Lan) ; "private_ipv4")]
+    #[test_case("100.64.0.2", Some(DirectVia::Tailscale) ; "tailscale_ipv4")]
+    #[test_case(GLOBAL, Some(DirectVia::Ipv6) ; "global")]
+    fn each_interface_address_is_a_candidate_of_its_kind(interface: &str, via: Option<DirectVia>) {
+        let found = candidates(address(DUAL_STACK), &named(&[interface]), &[], None);
+
+        let expected: Vec<DirectCandidate> = via
+            .map(|via| DirectCandidate {
                 address: SocketAddr::new(ip(interface), address(DUAL_STACK).port()),
-                via: DirectVia::Ipv6,
+                via,
             })
             .into_iter()
             .collect();
         assert_eq!(found, expected);
+    }
+
+    #[test_case(DUAL_STACK, &[("tailscale0", TAILSCALE_V4, DirectVia::Tailscale), ("tailscale0", TAILSCALE_V6, DirectVia::Tailscale), ("wlan0", LAN_V4, DirectVia::Lan), ("wlan0", LAN_V6, DirectVia::Lan)] ; "both_families_on_a_dual_stack_socket")]
+    #[test_case(IPV4_ONLY, &[("tailscale0", TAILSCALE_V4, DirectVia::Tailscale), ("wlan0", LAN_V4, DirectVia::Lan)] ; "ipv4_on_an_ipv4_socket")]
+    fn nearby_candidates_follow_the_public_ones_without_loopback_or_virtual_interfaces(
+        local: &str,
+        expected: &[(&str, &str, DirectVia)],
+    ) {
+        let interfaces: Vec<(String, IpAddr)> = [
+            ("lo", "127.0.0.1"),
+            ("docker0", "172.17.0.1"),
+            ("veth3", "10.1.0.1"),
+            ("wlan0", LAN_V4),
+            ("wlan0", LAN_V6),
+            ("tailscale0", TAILSCALE_V6),
+            ("tailscale0", TAILSCALE_V4),
+        ]
+        .iter()
+        .map(|(name, text)| ((*name).to_owned(), ip(text)))
+        .collect();
+
+        let found = candidates(
+            address(local),
+            &interfaces,
+            &[ip(LAN_V4)],
+            Some(address(OBSERVED)),
+        );
+
+        let port = address(local).port();
+        let expected: Vec<DirectCandidate> = iter::once(DirectCandidate {
+            address: address(OBSERVED),
+            via: DirectVia::Public,
+        })
+        .chain(expected.iter().map(|(_, host, via)| DirectCandidate {
+            address: SocketAddr::new(ip(host), port),
+            via: *via,
+        }))
+        .collect();
+        assert_eq!(found, expected);
+    }
+
+    #[test_case("100.64.0.2:50000", false, ConnectPath::Nearby(RoutePath::Tailscale) ; "tailscale_ipv4")]
+    #[test_case("[fd7a:115c:a1e0::2]:50000", false, ConnectPath::Nearby(RoutePath::Tailscale) ; "tailscale_ipv6")]
+    #[test_case("192.168.1.20:50000", false, ConnectPath::Nearby(RoutePath::Lan) ; "private_ipv4")]
+    #[test_case("169.254.10.20:50000", false, ConnectPath::Nearby(RoutePath::Lan) ; "ipv4_link_local")]
+    #[test_case("[fd00::4]:50000", false, ConnectPath::Nearby(RoutePath::Lan) ; "unique_local")]
+    #[test_case("[fe80::1]:50000", false, ConnectPath::Nearby(RoutePath::Lan) ; "ipv6_link_local")]
+    #[test_case("192.168.1.20:50000", true, ConnectPath::Nearby(RoutePath::Lan) ; "private_even_when_punched")]
+    #[test_case(PUNCHED_V4, true, ConnectPath::Direct(DirectVia::Punched) ; "punched")]
+    #[test_case("[2001:db8::7]:50000", false, ConnectPath::Direct(DirectVia::Ipv6) ; "global_ipv6")]
+    #[test_case(PUNCHED_V4, false, ConnectPath::Direct(DirectVia::Public) ; "public_ipv4")]
+    #[test_case("127.0.0.1:50000", false, ConnectPath::Direct(DirectVia::Public) ; "loopback_as_test_nats_send")]
+    fn a_connection_takes_the_path_of_its_source(client: &str, punched: bool, path: ConnectPath) {
+        assert_eq!(connect_path(address(client), punched), path);
+    }
+
+    #[test]
+    fn nearby_candidates_are_told_to_nodes_and_never_offered_to_punch() {
+        let found = candidates(
+            address(DUAL_STACK),
+            &named(&[GLOBAL, "100.64.0.2", "192.168.1.20"]),
+            &[],
+            Some(address(OBSERVED)),
+        );
+
+        let vias = |offered: Vec<OfferedCandidate>| -> Vec<OfferedVia> {
+            offered.into_iter().map(|candidate| candidate.via).collect()
+        };
+        assert_eq!(
+            vias(told_candidates(&found)),
+            [
+                OfferedVia::Ipv6,
+                OfferedVia::Public,
+                OfferedVia::Tailscale,
+                OfferedVia::Lan
+            ]
+        );
+        assert_eq!(
+            vias(offered_candidates(&found)),
+            [OfferedVia::Ipv6, OfferedVia::Public]
+        );
     }
 
     #[test_case(DUAL_STACK, Some(OBSERVED), &[(GLOBAL, 41641, DirectVia::Ipv6), ("203.0.113.7", 51234, DirectVia::Public)] ; "ipv6_then_observed")]
@@ -547,7 +693,8 @@ mod tests {
     ) {
         let found = candidates(
             address(local),
-            [ip(GLOBAL), ip(GLOBAL), ip("::1")],
+            &named(&[GLOBAL, GLOBAL, "::1"]),
+            &[],
             observed.map(address),
         );
 
@@ -571,11 +718,7 @@ mod tests {
         expected: &[DirectMissing],
     ) {
         let observed = observed.map(address);
-        let found = candidates(
-            address(DUAL_STACK),
-            interfaces.iter().map(|text| ip(text)),
-            observed,
-        );
+        let found = candidates(address(DUAL_STACK), &named(interfaces), &[], observed);
 
         assert_eq!(missing(&found, observed), expected);
     }
