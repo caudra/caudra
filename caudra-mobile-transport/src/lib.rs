@@ -198,7 +198,7 @@ pub fn prefer(host: String, port: u16, candidates: Vec<String>) -> Result<(), So
 /// Opens later sockets to `host` at `port` only at `candidates`, addresses
 /// on the device's tailnet or local network, until the network changes. An
 /// opening that fails there is unanswered, never sent through the relay. No
-/// candidates opens them through the relay again.
+/// candidates unpins them, and leaves a hole a punch opened.
 #[uniffi::export]
 pub fn pin(host: String, port: u16, candidates: Vec<String>) -> Result<(), SocketError> {
     Dialer::public()?.pin(&host, port, parsed_candidates(&candidates)?);

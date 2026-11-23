@@ -46,8 +46,9 @@ use super::relay_tests::{
     WORKBENCH_SOCKET, WRONG_TICKET, https_url, polled,
 };
 use super::{
-    ConnectState, ConnectStatus, DIRECT_GATHER_PATH, DIRECT_PUNCH_PATH, LINK_GATHER_PATH, PUNCH_IN,
-    PUNCH_ROUND_HEADER, PeerPaths, PunchOffer, TOO_MANY_PUNCHES, offered_candidates,
+    ConnectState, ConnectStatus, DIRECT_GATHER_PATH, DIRECT_PUNCH_PATH, HTTPS_PORT,
+    LINK_GATHER_PATH, PUNCH_IN, PUNCH_ROUND_HEADER, PeerPaths, PunchOffer, TOO_MANY_PUNCHES,
+    offered_candidates,
 };
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
 use crate::addresses::{ADDRESSES_PATH, Addresses};
@@ -1132,7 +1133,9 @@ fn a_native_socket_reaches_acp_through_the_relay() {
 /// The app's native sockets punch through to a hub that takes direct
 /// connections, asking over the connection they share through the relay,
 /// and a later socket opens at the candidate the punch reached, past the
-/// relay, under the hub's name, on a route the hub counts as punched.
+/// relay, under the hub's name, on a route the hub counts as punched. The
+/// app unpins the host before each socket that has no nearby route, which
+/// leaves the hole alone.
 #[test]
 fn a_native_socket_opens_past_the_relay_once_a_punch_got_through() {
     let relay = LocalRelay::start();
@@ -1161,6 +1164,7 @@ fn a_native_socket_opens_past_the_relay_once_a_punch_got_through() {
         .unwrap()
         .unwrap()
         .unwrap();
+        dialer.pin(&host, HTTPS_PORT, Vec::new());
         let (tell, mut told) = mpsc::unbounded_channel();
         let socket = QuicSocket::open_with(
             &dialer,

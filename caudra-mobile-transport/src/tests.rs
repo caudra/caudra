@@ -950,6 +950,30 @@ async fn a_punch_through_the_apps_nat_opens_later_sockets_past_the_relay(nat: Na
     assert_eq!(server.connections(), connections);
 }
 
+/// Unpinning a host, as the app does before each socket without a nearby
+/// route, leaves the hole a punch opened: a later socket takes the
+/// connection through it, and the next round asks nothing.
+#[tokio::test]
+async fn unpinning_keeps_the_hole_a_punch_opened() {
+    let (server, relay) = punching_server().await;
+    let dialer = dialer_behind(&server, relay, Nat::Filtering);
+    punched(&dialer).await.unwrap();
+    let connections = server.connections();
+
+    dialer.pin(SERVER_NAME, SECURE_PORT, Vec::new());
+    let (_later, mut later_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert!(matches!(
+        next(&mut later_heard).await,
+        Some(SocketEvent::Opened { direct: true, .. })
+    ));
+    assert_eq!(server.connections(), connections);
+    assert!(matches!(
+        round(&dialer).await,
+        Err(PunchError::PastTheRelay)
+    ));
+}
+
 /// A punch that got through to a candidate no connection opens at leaves
 /// later sockets on the relay, and the next round may run.
 #[tokio::test]
@@ -1152,9 +1176,9 @@ enum Choice {
 }
 
 /// For one host, `pin` and `prefer` replace each other, the last call
-/// wins, and no candidates dials through the relay again: a pinned
-/// candidate that never answers leaves the socket unanswered, a preferred
-/// one gives way to the relay.
+/// wins, and pinning no candidates unpins: a pinned candidate that never
+/// answers leaves the socket unanswered, a preferred one, kept or not, gives
+/// way to the relay.
 #[test_case(Choice::Prefer, Choice::Pin, None ; "pin_after_prefer")]
 #[test_case(Choice::Pin, Choice::Prefer, opened_with(PROTOCOL) ; "prefer_after_pin")]
 #[test_case(Choice::Pin, Choice::Neither, opened_with(PROTOCOL) ; "nothing_after_pin")]

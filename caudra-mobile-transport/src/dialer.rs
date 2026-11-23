@@ -248,8 +248,8 @@ impl Dialer {
     /// Dials later sockets to `host` at `port` only at `candidates`,
     /// addresses on the device's tailnet or local network, under the host's
     /// name, until the network changes: a dial there that fails leaves the
-    /// socket unanswered, never dialled through the relay. None dials them
-    /// through the relay again.
+    /// socket unanswered, never dialled through the relay. None unpins
+    /// them, which leaves a hole a punch opened, as [`Self::prefer`] set it.
     pub fn pin(&self, host: &str, port: u16, candidates: Vec<SocketAddr>) {
         self.choose(host, port, candidates, true);
     }
@@ -257,11 +257,14 @@ impl Dialer {
     /// Sets where later sockets to `host` at `port` dial, in place of what
     /// [`Self::prefer`] or [`Self::pin`] set before. Setting the same
     /// candidates the same way again keeps the session they share, and so
-    /// does setting none where none were set.
+    /// does setting none where none were set. Pinning none takes back a
+    /// pin alone.
     fn choose(&self, host: &str, port: u16, candidates: Vec<SocketAddr>, only: bool) {
         let origin = Origin::new(host, port);
         let unchanged = if candidates.is_empty() {
-            self.preferred().remove(&origin).is_none()
+            let mut preferred = self.preferred();
+            let pinned = preferred.get(&origin).is_some_and(|chosen| chosen.only);
+            (only && !pinned) || preferred.remove(&origin).is_none()
         } else {
             let chosen = Preferred { candidates, only };
             self.preferred().insert(origin.clone(), chosen.clone()) == Some(chosen)

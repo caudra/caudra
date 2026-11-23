@@ -105,9 +105,9 @@ export function createQuicSockets(native: QuicModule | null, openWebSocket: Open
   }
 
   /**
-   * Opens later sockets to `host` through the relay again. It unpins even a host whose route a network change already
-   * forgot here, as a pin made after the module moved but before it said so outlives that move, and the module keeps
-   * the connection when nothing was pinned.
+   * Opens later sockets to `host` on no nearby route again, through the relay or a hole a punch opened. It unpins even
+   * a host whose route a network change already forgot here, as a pin made after the module moved but before it said
+   * so outlives that move, and the module keeps the connection when nothing was pinned.
    */
   function unpin(host: string) {
     routes.delete(host)

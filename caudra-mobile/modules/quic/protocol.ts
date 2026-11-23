@@ -40,8 +40,8 @@ export interface QuicModule {
   prefer?(host: string, port: number, candidates: string[]): void
   /**
    * Opens later sockets to `host` at `port` only at `candidates`, addresses on the phone's tailnet or local network,
-   * until the network changes. An opening that fails there is `unanswered`, never sent through the relay. None opens
-   * them through the relay again. Absent where the platform has no such call.
+   * until the network changes. An opening that fails there is `unanswered`, never sent through the relay. None unpins
+   * them, and leaves a hole a punch opened. Absent where the platform has no such call.
    */
   pin?(host: string, port: number, candidates: string[]): void
   addListener(event: "onSocketEvent", listener: (event: QuicEvent) => void): EventSubscription
