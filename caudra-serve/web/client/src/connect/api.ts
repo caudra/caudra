@@ -43,9 +43,9 @@ export const DIRECT_OFF = "Off"
 export const DIRECT_WAITING = "Waiting for the relay"
 export const DIRECT_NONE = "No address found"
 export const DIRECT_MISSING = {
-  tunnel_not_quic: "No public address: the tunnel runs over WebSocket, not QUIC, so the relay sees no UDP address for this server.",
-  relay_unreported: "No public address: the relay did not report this server's public address. The relay may need an update.",
-  no_ipv6: "No IPv6 address: this machine has no global IPv6 address.",
+  tunnel_not_quic: "No public address, because the tunnel runs over a WebSocket and the relay sees no UDP address for this server.",
+  relay_unreported: "No public address, because the relay did not report one. The relay may need an update.",
+  no_ipv6: "No IPv6 address, because this machine has no global IPv6 address.",
 } as const
 const directMissingSchema = z.enum(["tunnel_not_quic", "relay_unreported", "no_ipv6"])
 /** How a client reaches a direct candidate: past the relay over the

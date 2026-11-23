@@ -48,9 +48,9 @@ const PUNCHED_FOR: Duration = Duration::from_secs(60);
 /// How long after its offer the hub starts punching: about the time the
 /// offer takes to cross the relay, so both ends start together.
 pub(crate) const PUNCH_IN: Duration = Duration::from_millis(50);
-pub(crate) const TUNNEL_NOT_QUIC: &str = "No public address: the tunnel runs over WebSocket, not QUIC, so the relay sees no UDP address for this server.";
-pub(crate) const RELAY_UNREPORTED: &str = "No public address: the relay did not report this server's public address. The relay may need an update.";
-pub(crate) const NO_IPV6: &str = "No IPv6 address: this machine has no global IPv6 address.";
+pub(crate) const TUNNEL_NOT_QUIC: &str = "No public address, because the tunnel runs over a WebSocket and the relay sees no UDP address for this server.";
+pub(crate) const RELAY_UNREPORTED: &str = "No public address, because the relay did not report one. The relay may need an update.";
+pub(crate) const NO_IPV6: &str = "No IPv6 address, because this machine has no global IPv6 address.";
 
 /// An address the direct endpoint may answer clients at.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
