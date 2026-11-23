@@ -41,7 +41,7 @@ use crate::devices::Devices;
 use crate::instance::SERVE_DIRECTORY;
 #[cfg(unix)]
 use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
-use crate::node::{LocalNode, NODES_PREFIX, Node, NodeState};
+use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
 use crate::projects::Changing;
 use crate::roots::Roots;
 use crate::take_over::TakeOvers;
@@ -323,7 +323,7 @@ impl LinkedProcess {
             state_dir: state_dir.clone(),
             take_overs: TakeOvers::new(None),
             projects: Arc::clone(&projects),
-            prefix: format!("{NODES_PREFIX}{}", node_id(&identity)),
+            frame_prefix: format!("{FRAMES_PREFIX}{}", node_id(&identity)),
             policy: Some(policy.clone()),
             diffs: Arc::default(),
         }));

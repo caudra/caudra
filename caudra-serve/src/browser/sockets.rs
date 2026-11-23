@@ -108,7 +108,7 @@ pub(super) async fn viewer(
             tokio::select! {
                 _ = closed.cancelled() => (),
                 _ = state.stop.cancelled() => (),
-                _ = watch(socket, supervisor, kind, resources(&state.prefix, &project), state.projects.roots().cloned(), policy) => (),
+                _ = watch(socket, supervisor, kind, resources(&state.frame_prefix, &project), state.projects.roots().cloned(), policy) => (),
             }
         }
         drop(slot);

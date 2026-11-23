@@ -9,12 +9,13 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Extension, Json, Router};
+use caudra_config::LinkService;
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use http::header::InvalidHeaderValue;
 use http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, HOST, PROXY_AUTHORIZATION,
-    REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use hyper::ext::Protocol;
@@ -30,8 +31,9 @@ use crate::agents;
 #[cfg(feature = "web-ui")]
 use crate::assets::pages;
 use crate::auth::{
-    self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, PairingId, Principal, request_host,
-    require_cli, require_credential, require_known_host, require_same_origin,
+    self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, NO_CREDENTIAL_REFUSED, PairingId,
+    Principal, request_host, require_cli, require_credential, require_known_host,
+    require_same_origin,
 };
 use crate::commissions;
 use crate::compression::compressed;
@@ -52,7 +54,9 @@ use crate::link::{self, HUB_HEADER_PREFIX, Selection};
 use crate::mail_ingress::{self, MailIngress};
 use crate::mail_stream;
 use crate::mail_tokens;
-use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE};
+use crate::node::{
+    Caller, FRAME_ROUTES, FRAMES_PREFIX, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE,
+};
 use crate::notification_policy;
 use crate::pairing::{self, DEVICE_INVITATION_PATH, DEVICE_INVITATIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
@@ -80,6 +84,16 @@ const FALLBACK_NAME: &str = "download";
 const ATTRIBUTE_MARKS: &[u8] = b"!#$&+-.^_`|~";
 const LOGIN_BODY_LIMIT: usize = 1024;
 const NODE_ROUTE: &str = "/api/n/{node}/{*path}";
+const FRAME_ROUTE: &str = "/f/{node}/{*path}";
+/// What the hub adds to every reply of a node's frame content, beside any
+/// policy of the node's own: browsers enforce each, so a node can only
+/// tighten it. The frame never shares the hub's origin, so its scripts
+/// never reach the device token.
+pub(crate) const FRAME_SANDBOX: &str =
+    "sandbox allow-scripts allow-popups allow-modals allow-downloads; frame-ancestors 'self'";
+/// What the hub adds to every reply of a node's interfaces, which no page
+/// renders.
+pub(crate) const INTERFACE_SANDBOX: &str = "sandbox; default-src 'none'";
 pub(crate) const UNKNOWN_NODE: &str = "No node with this id is linked to this server\n";
 pub(crate) const NODE_OFFLINE: &str =
     "This node is paired but not linked now; start Caudra on it and try again\n";
@@ -222,7 +236,14 @@ pub(crate) fn router(state: AppState) -> Router {
             require_same_origin,
         ));
     Router::new()
-        .route(NODE_ROUTE, any(forward))
+        .route(
+            NODE_ROUTE,
+            any(|state, request| forward(NodeClass::Interface, state, request)),
+        )
+        .route(
+            FRAME_ROUTE,
+            any(|state, request| forward(NodeClass::Frame, state, request)),
+        )
         .route(link::LINK_PATH, websocket::route(link::upgrade))
         .merge(connect::gather_routes())
         .with_state(Arc::clone(&state))
@@ -239,16 +260,71 @@ fn compressed_api() -> Router<Arc<AppState>> {
     compressed(docs::routes().merge(integrations::reads()))
 }
 
-/// Hands a request under `/api/n/<node>/` to that node.
-async fn forward(State(state): State<Arc<AppState>>, request: Request) -> Response {
+/// Which class of a node's routes a request addresses. Its URL prefix names
+/// it, so the hub, never the node, decides what each class needs and which
+/// policy its replies run under.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeClass {
+    /// `/api/n/<node>/`: interfaces that need a credential.
+    Interface,
+    /// `/f/<node>/`: what frames, media elements and navigations load by a
+    /// ticket or a capability in the URL.
+    Frame,
+}
+
+impl NodeClass {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Interface => NODES_PREFIX,
+            Self::Frame => FRAMES_PREFIX,
+        }
+    }
+
+    /// Where the node routes `path`, which is relative to its prefix.
+    fn routed(self, path: &str) -> String {
+        match self {
+            Self::Interface => format!("/{path}"),
+            Self::Frame => format!("{FRAME_ROUTES}/{path}"),
+        }
+    }
+
+    fn sandbox(self) -> &'static str {
+        match self {
+            Self::Interface => INTERFACE_SANDBOX,
+            Self::Frame => FRAME_SANDBOX,
+        }
+    }
+}
+
+/// Hands a request under a node's prefix to that node.
+async fn forward(
+    class: NodeClass,
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Response {
     let caller = auth::caller(&state, &request);
     if let Some((principal, route)) = caller.principal.as_ref().zip(Route::of(&request)) {
         state.auth.devices().routes().seen(principal, route);
     }
-    match addressed(&state.nodes, caller, request).await {
+    delivered(&state.nodes, class, caller, request).await
+}
+
+/// What the node `request` addresses answers, or why the hub refused it,
+/// under the policy of the request's class, with no cookie and none of the
+/// headers only the hub may set.
+async fn delivered(nodes: &Nodes, class: NodeClass, caller: Caller, request: Request) -> Response {
+    let mut response = match addressed(nodes, class, caller, request).await {
         Ok((node, request)) => node.http(request).await,
         Err(refusal) => *refusal,
-    }
+    };
+    let headers = response.headers_mut();
+    headers.remove(SET_COOKIE);
+    remove_reserved(headers);
+    headers.append(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(class.sandbox()),
+    );
+    response
 }
 
 /// The node `request`'s path names, and the request as that node takes it:
@@ -259,13 +335,14 @@ async fn forward(State(state): State<Arc<AppState>>, request: Request) -> Respon
 /// credentials or of the headers only the hub may set.
 async fn addressed(
     nodes: &Nodes,
+    class: NodeClass,
     caller: Caller,
     mut request: Request,
 ) -> Result<(Arc<dyn Node>, Request), Box<Response>> {
     let (id, path) = request
         .uri()
         .path()
-        .strip_prefix(NODES_PREFIX)
+        .strip_prefix(class.prefix())
         .and_then(|within| within.split_once('/'))
         .map(|(id, path)| (id.to_owned(), path.to_owned()))
         .unwrap_or_default();
@@ -296,10 +373,12 @@ async fn addressed(
         selection.cwd = directory.cwd.or(directory.path);
         *request.body_mut() = Body::from(body);
     }
-    let node = reach(nodes, &id, &selection, caller.principal.as_ref()).await?;
+    let anonymous = class == NodeClass::Frame || websocket::opening(&request).is_ok();
+    let node = reach(nodes, &id, &selection, caller.principal.as_ref(), anonymous).await?;
+    let routed = class.routed(&path);
     let relative = match request.uri().query() {
-        Some(query) => format!("/{path}?{query}"),
-        None => format!("/{path}"),
+        Some(query) => format!("{routed}?{query}"),
+        None => routed,
     };
     let uri = relative
         .parse::<Uri>()
@@ -332,13 +411,24 @@ async fn addressed(
 
 /// The node `id` names, or what a request for one the hub cannot reach
 /// hears: only that it lacks a credential, unless it carries one, so no one
-/// learns which ids are paired.
+/// learns which ids are paired. A request without one goes no further
+/// unless `anonymous` admits it: frame content and the sockets a ticket
+/// opens.
 pub(crate) async fn reach(
     nodes: &Nodes,
     id: &str,
     selection: &Selection,
     principal: Option<&Principal>,
+    anonymous: bool,
 ) -> Result<Arc<dyn Node>, Box<Response>> {
+    match principal {
+        Some(principal) => authorize(principal, id, selection.service)?,
+        None if !anonymous => {
+            tracing::debug!(service = ?selection.service, "{NO_CREDENTIAL_REFUSED}");
+            return Err(Box::new(auth::unauthorized()));
+        }
+        None => (),
+    }
     let refusal = match (nodes.lookup(id, selection).await, principal) {
         (NodeLookup::Found(node), _) => return Ok(node),
         (_, None) => auth::unauthorized(),
@@ -351,12 +441,29 @@ pub(crate) async fn reach(
     Err(Box::new(refusal))
 }
 
+/// Whether `principal` may use `service` of node `node`, `None` for its
+/// sessions. Every credential may until devices have roles: this is where
+/// the hub will decide.
+fn authorize(
+    _principal: &Principal,
+    _node: &str,
+    _service: Option<LinkService>,
+) -> Result<(), Box<Response>> {
+    Ok(())
+}
+
 /// Drops what proves who the browser is to the hub, which no node needs,
 /// and every header only the hub may set for a node.
 fn strip_credentials(headers: &mut HeaderMap) {
     for name in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION] {
         headers.remove(name);
     }
+    remove_reserved(headers);
+}
+
+/// Drops every header in the hub's reserved namespace, which only the hub
+/// sets, both ways.
+fn remove_reserved(headers: &mut HeaderMap) {
     let reserved: Vec<HeaderName> = headers
         .keys()
         .filter(|name| name.as_str().starts_with(HUB_HEADER_PREFIX))
@@ -512,7 +619,10 @@ mod tests {
     use futures_util::FutureExt;
     use futures_util::future::BoxFuture;
     use http::Method;
-    use http::header::{AUTHORIZATION, ORIGIN, UPGRADE};
+    use http::header::{
+        AUTHORIZATION, CONNECTION, CONTENT_TYPE, ORIGIN, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION,
+        UPGRADE,
+    };
     use test_case::test_case;
     use tracing::Level;
     use tracing_subscriber::fmt::MakeWriter;
@@ -524,7 +634,7 @@ mod tests {
     use crate::acp_socket::BEARER_SCHEME;
     use crate::auth::{CLI_ONLY_REFUSED, FOREIGN_ORIGIN_REFUSED, NO_CREDENTIAL_REFUSED, Principal};
     use crate::media::PREFIX;
-    use crate::node::{AcpClient, SELF_PREFIX};
+    use crate::node::{AcpClient, SELF_FRAME_PREFIX, SELF_PREFIX};
     #[cfg(not(feature = "web-ui"))]
     use crate::placeholder::SCRIPT_PATH;
     #[cfg(not(feature = "web-ui"))]
@@ -536,13 +646,21 @@ mod tests {
     const TICKET_FIELD: &str = "ticket";
     const LEAKED_TICKET: &str = "nEvErLoGgEdTiCkEtnEvErLoGgEdTiCkEtnEvErLoG";
     const MEDIA_HASH: &str = "4d1e5c0f9b2a7d3e8c6f0a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556";
-    const WORKTREE_PLAY: &str = "/api/n/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/play";
-    const DOM_FRAME: &str = "/api/n/self/browser/project/dom/frame/capability";
-    const DEVTOOLS: &str = "/api/n/self/browser/project/devtools/tab";
+    const WORKTREE_PLAY: &str = "/f/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/play";
+    const DOM_FRAME: &str = "/f/self/browser/project/dom/frame/capability";
+    const DEVTOOLS: &str = "/f/self/browser/project/devtools/tab";
     const UNROUTED: &str = "unrouted";
     const ANOTHER_ORIGIN: &str = "http://elsewhere.example";
     const OPAQUE_ORIGIN: &str = "null";
+    const UNLINKED_NODE: &str = "elsewhere";
     const UNLINKED_NODE_PROJECTS: &str = "/api/n/elsewhere/projects";
+    const HOSTILE_ROUTED: &str = "/page";
+    const HOSTILE_FRAME_ROUTED: &str = "/f/page";
+    const HOSTILE_CSP: &str = "script-src 'unsafe-inline'";
+    const HOSTILE_COOKIE: &str = "caudra-device-token=stolen; Path=/";
+    const HTML: &str = "text/html";
+    const WEBSOCKET_VERSION: &str = "13";
+    const WEBSOCKET_KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
     const SELF_PROJECTS: &str = "/api/n/self/projects";
     const UNPREFIXED_PROJECTS: &str = "/api/projects";
     const NODE_TARGET: &str = "/terminals/1/ticket?cursor=3";
@@ -641,7 +759,7 @@ mod tests {
         let server = TestServer::start();
         let device = format!("{BEARER_SCHEME} {}", server.device_token());
         let origin = server.origin();
-        let frame = format!("{SELF_PREFIX}{PREFIX}{MEDIA_HASH}/frame");
+        let frame = format!("{SELF_FRAME_PREFIX}{PREFIX}{MEDIA_HASH}/frame");
         let minted = server
             .server
             .auth
@@ -656,12 +774,12 @@ mod tests {
                 (Method::GET, format!("{frame}{query}"), vec![]),
                 (
                     Method::POST,
-                    format!("{frame}{query}"),
-                    vec![(ORIGIN, ANOTHER_ORIGIN)],
+                    format!("{SELF_PREFIX}{PREFIX}{MEDIA_HASH}/frame-ticket{query}"),
+                    vec![(ORIGIN, ANOTHER_ORIGIN), (AUTHORIZATION, device.as_str())],
                 ),
                 (
                     Method::GET,
-                    format!("{SELF_PREFIX}{PREFIX}{MEDIA_HASH}/play{query}"),
+                    format!("{SELF_FRAME_PREFIX}{PREFIX}{MEDIA_HASH}/play{query}"),
                     vec![],
                 ),
                 (Method::GET, format!("{WORKTREE_PLAY}{query}"), vec![]),
@@ -751,7 +869,8 @@ mod tests {
             same_origin: true,
         };
 
-        let (node, request) = future::block_on(addressed(&nodes, caller, request)).unwrap();
+        let (node, request) =
+            future::block_on(addressed(&nodes, NodeClass::Interface, caller, request)).unwrap();
         drop(node.http(request));
 
         let handed = probe.0.lock().unwrap().take().unwrap();
@@ -764,6 +883,130 @@ mod tests {
         assert!(handed.extensions().get::<HubOnly>().is_none());
         let headers: Vec<&str> = handed.headers().keys().map(HeaderName::as_str).collect();
         assert_eq!(headers, [KEPT_HEADER]);
+    }
+
+    /// Whether a node by that id is linked or not, an anonymous request for
+    /// one of its interfaces never reaches it.
+    #[test_case(SELF_NODE ; "own_node")]
+    #[test_case(UNLINKED_NODE ; "unknown_node")]
+    fn anonymous_interface_request_never_reaches_a_node(node: &str) {
+        let reply = hostile_reply(NodeClass::Interface, node, None, Request::builder());
+
+        assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A socket's ticket is its credential, and no socket renders a page.
+    #[test]
+    fn anonymous_socket_opening_reaches_its_node() {
+        let opening = Request::builder()
+            .header(CONNECTION, websocket::CONNECTION_UPGRADE)
+            .header(UPGRADE, websocket::WEBSOCKET)
+            .header(SEC_WEBSOCKET_VERSION, WEBSOCKET_VERSION)
+            .header(SEC_WEBSOCKET_KEY, WEBSOCKET_KEY);
+
+        let reply = hostile_reply(NodeClass::Interface, SELF_NODE, None, opening);
+
+        assert_eq!(
+            (reply.status(), body(reply).as_str()),
+            (StatusCode::OK, HOSTILE_ROUTED)
+        );
+    }
+
+    /// The node's own policy stays and the hub's joins it, so a node can
+    /// only tighten what its replies may do on the hub's origin.
+    #[test_case(NodeClass::Interface, Some(Principal::Cli), INTERFACE_SANDBOX, HOSTILE_ROUTED ; "interface")]
+    #[test_case(NodeClass::Frame, None, FRAME_SANDBOX, HOSTILE_FRAME_ROUTED ; "anonymous_frame")]
+    fn node_reply_runs_in_its_class_sandbox_and_sets_nothing_on_the_hub(
+        class: NodeClass,
+        principal: Option<Principal>,
+        sandbox: &str,
+        routed: &str,
+    ) {
+        let reply = hostile_reply(class, SELF_NODE, principal, Request::builder());
+
+        let headers = reply.headers();
+        let policies: Vec<&[u8]> = headers
+            .get_all(CONTENT_SECURITY_POLICY)
+            .iter()
+            .map(HeaderValue::as_bytes)
+            .collect();
+        assert_eq!(policies, [HOSTILE_CSP.as_bytes(), sandbox.as_bytes()]);
+        assert!(!headers.contains_key(SET_COOKIE));
+        assert!(
+            !headers
+                .keys()
+                .any(|name| name.as_str().starts_with(HUB_HEADER_PREFIX))
+        );
+        assert_eq!(body(reply), routed);
+    }
+
+    /// Each node route answers in its own class only, whatever credential
+    /// the request carries.
+    #[test_case(Method::GET, SELF_PREFIX, "/media/hash/frame?ticket=t" ; "media_frame_as_interface")]
+    #[test_case(Method::GET, SELF_PREFIX, "/media/hash/play?ticket=t" ; "media_play_as_interface")]
+    #[test_case(Method::GET, SELF_PREFIX, "/worktrees/tree/download?path=a&ticket=t" ; "worktree_download_as_interface")]
+    #[test_case(Method::GET, SELF_PREFIX, "/browser/project/devtools-ui/devtools_app.html" ; "devtools_as_interface")]
+    #[test_case(Method::GET, SELF_PREFIX, "/browser/project/dom/frame/capability?ticket=t" ; "dom_frame_as_interface")]
+    #[test_case(Method::GET, SELF_FRAME_PREFIX, "/projects" ; "projects_as_frame")]
+    #[test_case(Method::GET, SELF_FRAME_PREFIX, "/media/hash" ; "media_as_frame")]
+    #[test_case(Method::POST, SELF_FRAME_PREFIX, "/media/hash/frame-ticket" ; "media_ticket_as_frame")]
+    fn node_route_outside_its_class_is_not_found(method: Method, prefix: &str, path: &str) {
+        let server = TestServer::start();
+
+        let reply = server.send(method, &format!("{prefix}{path}"), |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+    }
+
+    /// What `class` of a node that answers with a page that would script the
+    /// hub's origin and set a cookie on it hands back.
+    fn hostile_reply(
+        class: NodeClass,
+        node: &str,
+        principal: Option<Principal>,
+        request: http::request::Builder,
+    ) -> Response {
+        let nodes = Nodes::of_self(Arc::new(Hostile));
+        let request = request
+            .uri(format!("{}{node}{HOSTILE_ROUTED}", class.prefix()))
+            .body(Body::empty())
+            .unwrap();
+        let caller = Caller {
+            principal,
+            same_origin: true,
+        };
+        future::block_on(delivered(&nodes, class, caller, request))
+    }
+
+    fn body(response: Response) -> String {
+        let bytes = future::block_on(to_bytes(response.into_body(), usize::MAX)).unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// A node that answers every request with a page whose inline scripts
+    /// its own policy allows, a cookie, and a header only the hub may set,
+    /// its body the path it was handed.
+    struct Hostile;
+
+    impl Node for Hostile {
+        fn connect_acp(&self, _: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+            None
+        }
+
+        fn http(&self, request: Request) -> BoxFuture<'static, Response> {
+            let page = (
+                [
+                    (CONTENT_TYPE, HTML),
+                    (CONTENT_SECURITY_POLICY, HOSTILE_CSP),
+                    (SET_COOKIE, HOSTILE_COOKIE),
+                    (HeaderName::from_static(SPOOFED_CONTROLLER), SOME_VALUE),
+                ],
+                request.uri().path().to_owned(),
+            );
+            ready(page.into_response()).boxed()
+        }
     }
 
     /// What the hub's stack puts on a request and no node may see.

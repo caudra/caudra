@@ -333,7 +333,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
     const stored = page.getByRole("dialog", { name: `Attached ${kind}`, exact: true })
     if (kind === "audio") {
       const audio = stored.locator("audio")
-      await expect(audio).toHaveAttribute("src", new RegExp(`/api/n/self/media/${hash}/play\\?ticket=`))
+      await expect(audio).toHaveAttribute("src", new RegExp(`/f/self/media/${hash}/play\\?ticket=`))
       await expect(audio).toHaveAttribute("preload", "none")
       expect(playbackRanges).toHaveLength(0)
       const original = await audio.getAttribute("src")

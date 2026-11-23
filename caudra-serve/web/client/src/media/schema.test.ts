@@ -13,7 +13,7 @@ const LINKED = nodeIdSchema.parse("Ab0_-".repeat(8) + "xyz")
 const MALFORMED_NODES = ["a".repeat(42), "a".repeat(44), `${"a".repeat(42)}=`, "self/..", ""]
 
 function onNode(url: string, node: string): string {
-  return url.replace("/api/n/self/", `/api/n/${node}/`)
+  return url.replace("/f/self/", `/f/${node}/`)
 }
 
 test("parses the Rust HTML render fixture", () => {
@@ -75,6 +75,17 @@ test.each([
     for (const node of MALFORMED_NODES) {
       expect(schema.safeParse({ ...ticket, url: onNode(ticket.url, node) }).success).toBe(false)
     }
+  }
+})
+
+test.each([
+  ["frame", frameTicketSchema, [frameTicket]],
+  ["playback", playTicketSchema, playTickets],
+  ["SVG frame", svgFrameTicketSchema, svgFrameTickets],
+  ["download", downloadTicketSchema, downloadTickets],
+] as const)("a %s ticket under a node's interfaces rather than its frame content does not parse", (_, schema, tickets) => {
+  for (const ticket of tickets) {
+    expect(schema.safeParse({ ...ticket, url: ticket.url.replace("/f/", "/api/n/") }).success).toBe(false)
   }
 })
 

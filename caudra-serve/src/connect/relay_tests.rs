@@ -112,7 +112,7 @@ pub(crate) const WORKBENCH_PROTOCOL: &str = "caudra.workbench";
 pub(crate) const VIEWER_PROTOCOL: &str = "caudra.browser";
 pub(crate) const VIEWER_SOCKET: &str = "/api/n/self/browser/project/viewer/screencast";
 pub(crate) const DEVTOOLS_SOCKET: &str =
-    "/api/n/self/browser/project/devtools/tab/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    "/f/self/browser/project/devtools/tab/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 pub(crate) const NO_PROTOCOL: &str = "";
 
 #[test_case((); "two_local_relays")]

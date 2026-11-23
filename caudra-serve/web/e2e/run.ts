@@ -70,6 +70,7 @@ async function serveWeb(host: string, server: URL, terminals: string) {
         "/api": { target: server.origin, ws: true },
         "/auth": { target: server.origin },
         "/remote-media/": { target: server.origin },
+        "/f/": { target: server.origin, ws: true },
       },
       headers: { "Content-Security-Policy": "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'nonce-__CAUDRA_STYLE_NONCE__'" },
     },

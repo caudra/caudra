@@ -55,6 +55,15 @@ pub(crate) const SELF_NODE: &str = "self";
 pub(crate) const NODES_PREFIX: &str = "/api/n/";
 /// Where the hub serves the node services of [`SELF_NODE`].
 pub(crate) const SELF_PREFIX: &str = "/api/n/self";
+/// What every node's frame content sits under, followed by the node's id:
+/// what frames, media elements and navigations load by a ticket or a
+/// capability in their URL.
+pub(crate) const FRAMES_PREFIX: &str = "/f/";
+/// Where the hub serves the frame content of [`SELF_NODE`].
+pub(crate) const SELF_FRAME_PREFIX: &str = "/f/self";
+/// Where a node mounts its frame routes, which the hub keeps ahead of a
+/// frame request's path, so no route answers outside its class.
+pub(crate) const FRAME_ROUTES: &str = "/f";
 pub(crate) const NOT_SERVED: &str =
     "This machine does not serve it to hubs: [link] services leaves out";
 const ERROR_FIELD: &str = "error";
@@ -359,8 +368,9 @@ fn name_at(
     Ok((write_version, name))
 }
 
-/// What the node services of an in-process node share. `prefix` is where
-/// the hub serves them, which the URLs they hand out start with.
+/// What the node services of an in-process node share. `frame_prefix` is
+/// where the hub serves its frame content, which the ticketed URLs it hands
+/// out start with.
 pub(crate) struct NodeState {
     pub auth: Arc<Auth>,
     pub stop: CancellationToken,
@@ -370,7 +380,7 @@ pub(crate) struct NodeState {
     pub state_dir: StateDir,
     pub projects: Arc<Projects>,
     pub take_overs: TakeOvers,
-    pub prefix: String,
+    pub frame_prefix: String,
     /// What a hub across a link may use besides sessions, `None` for all.
     pub policy: Option<LiveNodePolicy>,
     pub diffs: Arc<Diffs>,
@@ -442,10 +452,11 @@ impl Node for LocalNode {
     }
 }
 
-/// Every node route. Most need a [`Principal`] and a request from a page the
-/// hub served; the ticketed ones need only the latter, and the ones that
-/// sandboxed frames reach need neither. A service the node does not serve
-/// refuses each of its routes.
+/// Every node route, in two classes. The interfaces need a request from a
+/// page the hub served, and all but the ticketed sockets a [`Principal`].
+/// What frames, media elements and navigations load sits under
+/// [`FRAME_ROUTES`] and needs neither: a ticket or a capability in its URL
+/// opens it. A service the node does not serve refuses each of its routes.
 fn services(state: Arc<NodeState>) -> Router {
     let serving = |service: LinkService, routes: Router<Arc<NodeState>>| {
         let policy = state.policy.clone();
@@ -480,11 +491,8 @@ fn services(state: Arc<NodeState>) -> Router {
         .merge(serving(LinkService::Terminal, terminals))
         .merge(command_line)
         .route_layer(middleware::from_fn(require_principal));
-    let same_origin = Router::new()
-        .merge(serving(
-            LinkService::Workbench,
-            workbench::ticketed_routes(),
-        ))
+    let interfaces = Router::new()
+        .merge(serving(LinkService::Workbench, workbench::socket_routes()))
         .merge(serving(LinkService::Browser, browser::socket_routes()))
         .merge(serving(
             LinkService::Terminal,
@@ -492,11 +500,15 @@ fn services(state: Arc<NodeState>) -> Router {
         ))
         .merge(credentialed)
         .route_layer(middleware::from_fn(require_admitted_origin));
+    let frames = Router::new()
+        .merge(serving(LinkService::Browser, browser::frame_routes()))
+        .merge(serving(LinkService::Workbench, workbench::frame_routes()))
+        .merge(media::frame_routes());
     let policy = state.policy.clone();
     Router::new()
-        .merge(serving(LinkService::Browser, browser::frame_routes()))
         .merge(media::routes())
-        .merge(same_origin)
+        .merge(interfaces)
+        .nest(FRAME_ROUTES, frames)
         .layer(middleware::from_fn(move |mut request: Request, next: Next| {
             let admitted = policy.as_ref().map(LiveNodePolicy::admit);
             async move {

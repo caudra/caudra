@@ -259,11 +259,11 @@ async fn devtools_ticket(
     Ok(Json(DevtoolsTicketReply {
         frontend: format!(
             "{}/browser/{project}/devtools-ui/{FRONTEND_PAGE}",
-            state.prefix
+            state.frame_prefix
         ),
         socket: format!(
             "{}/browser/{project}/devtools/{}/{}",
-            state.prefix,
+            state.frame_prefix,
             request.tab,
             ticket.expose()
         ),

@@ -374,19 +374,24 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
-/// The routes a ticket opens instead of a bearer token.
-pub(crate) fn ticketed_routes() -> Router<Arc<NodeState>> {
+/// The sockets a ticket opens instead of a bearer token.
+pub(crate) fn socket_routes() -> Router<Arc<NodeState>> {
+    Router::new().route(
+        "/worktrees/{id}/{stream}/connect",
+        websocket::route(streams::connect),
+    )
+}
+
+/// What a media element, a sandboxed frame or a download link opens with a
+/// ticket.
+pub(crate) fn frame_routes() -> Router<Arc<NodeState>> {
     Router::new()
-        .route(
-            "/worktrees/{id}/{stream}/connect",
-            websocket::route(streams::connect),
-        )
         .route(PLAY_PATH, get(files::play))
         .route(SVG_FRAME_PATH, get(files::svg_frame))
         .route(DOWNLOAD_PATH, get(download::download))
 }
 
-/// Where `route` of the node under `prefix` serves the file at `path`, which
+/// Where `route` of the node whose frames sit under `prefix` serves the file at `path`, which
 /// a ticket for that file is minted for.
 pub(crate) fn file_scope(
     prefix: &str,
