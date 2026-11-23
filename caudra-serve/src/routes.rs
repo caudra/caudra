@@ -146,6 +146,7 @@ pub(crate) const UNKNOWN_NODE: &str = "No node with this id is linked to this se
 pub(crate) const NODE_OFFLINE: &str =
     "This node is paired but not linked now; start Caudra on it and try again\n";
 const INVALID_NODE_PATH: &str = "The path within the node is not a valid URI\n";
+const NO_NODE_ROUTE: &str = "No route of a node starts with this path\n";
 const ROUTING_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const INVALID_DIRECTORY_REQUEST: &str = "Send a JSON object naming the directory\n";
 
@@ -499,7 +500,9 @@ async fn addressed(
         .map_err(|error| Box::new(error.into_response()))?;
     let mutation =
         !request.method().is_safe() || request.headers().contains_key(http::header::UPGRADE);
-    let mut selection = selection.for_http(&path, mutation);
+    let mut selection = selection
+        .for_http(&path, mutation)
+        .ok_or_else(|| Box::new((StatusCode::NOT_FOUND, NO_NODE_ROUTE).into_response()))?;
     if id != SELF_NODE
         && caller.principal.is_some()
         && request.method() == Method::POST
@@ -802,8 +805,8 @@ mod tests {
     const OPAQUE_ORIGIN: &str = "null";
     const UNLINKED_NODE: &str = "elsewhere";
     const UNLINKED_NODE_PROJECTS: &str = "/api/n/elsewhere/projects";
-    const HOSTILE_ROUTED: &str = "/page";
-    const HOSTILE_FRAME_ROUTED: &str = "/f/page";
+    const HOSTILE_ROUTED: &str = "/projects";
+    const HOSTILE_FRAME_ROUTED: &str = "/f/projects";
     const HOSTILE_CSP: &str = "script-src 'unsafe-inline'";
     const HOSTILE_COOKIE: &str = "caudra-device-token=stolen; Path=/";
     const HTML: &str = "text/html";
@@ -1046,6 +1049,31 @@ mod tests {
         assert_eq!(headers, [KEPT_HEADER]);
     }
 
+    /// The hub refuses a path whose first segment no node route of its class
+    /// starts with, so no scope it grants opens it.
+    #[test_case(NodeClass::Interface, "/f/media/hash/frame" ; "frame_route_under_interface")]
+    #[test_case(NodeClass::Interface, "/unknown" ; "unknown_interface")]
+    #[test_case(NodeClass::Frame, "/f/media/hash/frame" ; "frame_route_twice")]
+    #[test_case(NodeClass::Frame, "/unknown" ; "unknown_frame")]
+    fn a_path_no_node_route_starts_with_never_reaches_the_node(class: NodeClass, path: &str) {
+        let probe = Arc::new(Probe::default());
+        let nodes = Nodes::of_self(Arc::clone(&probe) as Arc<dyn Node>);
+        let request = Request::builder()
+            .uri(format!("{}{SELF_NODE}{path}", class.prefix()))
+            .body(Body::empty())
+            .unwrap();
+        let caller = Caller {
+            principal: Some(Principal::Cli),
+            same_origin: true,
+        };
+
+        let reply = future::block_on(delivered(&nodes, class, caller, request));
+
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body(reply), NO_NODE_ROUTE);
+        assert!(probe.0.lock().unwrap().is_none());
+    }
+
     /// Whether a node by that id is linked or not, an anonymous request for
     /// one of its interfaces never reaches it.
     #[test_case(SELF_NODE ; "own_node")]
@@ -1114,6 +1142,19 @@ mod tests {
     #[test_case(Method::GET, SELF_FRAME_PREFIX, "/projects" ; "projects_as_frame")]
     #[test_case(Method::GET, SELF_FRAME_PREFIX, "/media/hash" ; "media_as_frame")]
     #[test_case(Method::POST, SELF_FRAME_PREFIX, "/media/hash/frame-ticket" ; "media_ticket_as_frame")]
+    #[test_case(Method::GET, SELF_PREFIX, "/f/media/hash/frame?ticket=t" ; "media_frame_nested_in_interface")]
+    #[test_case(Method::GET, SELF_PREFIX, "/f/media/hash/play?ticket=t" ; "media_play_nested_in_interface")]
+    #[test_case(Method::GET, SELF_PREFIX, "/f/worktrees/tree/download?path=a&ticket=t" ; "worktree_download_nested_in_interface")]
+    #[test_case(Method::GET, SELF_PREFIX, "/f/worktrees/tree/svg-frame?path=a&ticket=t" ; "worktree_svg_nested_in_interface")]
+    #[test_case(Method::GET, SELF_PREFIX, "/f/browser/project/dom/frame/capability?ticket=t" ; "dom_frame_nested_in_interface")]
+    #[test_case(Method::GET, SELF_PREFIX, "/f/browser/project/devtools-ui/devtools_app.html" ; "devtools_nested_in_interface")]
+    #[test_case(Method::GET, SELF_FRAME_PREFIX, "/terminals" ; "terminals_as_frame")]
+    #[test_case(Method::GET, SELF_FRAME_PREFIX, "/sessions/search" ; "sessions_as_frame")]
+    #[test_case(Method::GET, SELF_FRAME_PREFIX, "/worktrees/tree/read?path=a" ; "worktree_read_as_frame")]
+    #[test_case(Method::POST, SELF_FRAME_PREFIX, "/worktrees/tree/download-ticket" ; "download_ticket_as_frame")]
+    #[test_case(Method::GET, SELF_FRAME_PREFIX, "/browser/project/status" ; "browser_status_as_frame")]
+    #[test_case(Method::GET, SELF_PREFIX, "/unknown" ; "unknown_interface_segment")]
+    #[test_case(Method::GET, SELF_FRAME_PREFIX, "/unknown" ; "unknown_frame_segment")]
     fn node_route_outside_its_class_is_not_found(method: Method, prefix: &str, path: &str) {
         let server = TestServer::start();
 

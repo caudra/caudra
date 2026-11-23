@@ -137,7 +137,7 @@ const ECHOES_INPUT: &str = "exec cat";
 const ENTER: &str = "\n";
 const REPLY: &str = "an answer from the node's model";
 const AGENT_SESSION: &str = "agent-session";
-const PROBED_PATH: &str = "/probed";
+const PROBED_PATH: &str = "/projects/probed";
 const SPOOFED: &str = "spoofed";
 const SPOOFED_HEADER: &str = "caudra-spoofed";
 const SOME_COOKIE: &str = "session=browser";

@@ -337,7 +337,7 @@ impl LinkHub {
         path: &str,
     ) -> Option<T> {
         let asked = async {
-            let mut selection = Selection::default().for_http(path, false);
+            let mut selection = Selection::default().for_http(path, false)?;
             selection.instance = instance.map(Locator::to_string);
             let NodeLookup::Found(node, scopes) = self.lookup(id, &selection).await else {
                 return None;
