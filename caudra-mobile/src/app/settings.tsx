@@ -17,6 +17,7 @@ import type { PromotionStatus } from "../../modules/push"
 import { MERGE, SAME_SERVER, sameServerGroups } from "~/servers/merge"
 import { useServers } from "~/servers/provider"
 import type { ServerRecord } from "~/servers/registry"
+import { RENAME_ACTION, RenameServer } from "~/servers/rename-server"
 import { RouteLabel } from "~/servers/route-label"
 import { serverName } from "~/servers/server-name"
 import { confirmSignOut, SIGN_OUT } from "~/servers/sign-out"
@@ -99,7 +100,7 @@ const PLACES = [
 ] as const
 
 function ServerSettings({ server }: { server: ServerRecord }) {
-  const { signOut, connectionFor, active } = useServers()
+  const { signOut, connectionFor, active, rename } = useServers()
   const connection = connectionFor(server.id)
   const name = serverName(server)
   const reached = useReached(connection)
@@ -112,6 +113,7 @@ function ServerSettings({ server }: { server: ServerRecord }) {
   const [error, setError] = useState<string | null>(null)
   const [menu, setMenu] = useState(false)
   const [policy, setPolicy] = useState(false)
+  const [renaming, setRenaming] = useState(false)
   useFocusEffect(useCallback(() => {
     if (!SUPPORTED || busy || !reached) return
     let current = true
@@ -142,6 +144,7 @@ function ServerSettings({ server }: { server: ServerRecord }) {
 
   const notice = !SUPPORTED ? NOT_SUPPORTED : !allowed && state.enabled ? STATUS.permission : state.detail ?? STATUS[state.status]
   const actions = [
+    { testID: `settings-rename-${server.id}`, icon: icons.rename, title: RENAME_ACTION, onPress: () => setRenaming(true) },
     ...(SUPPORTED && connection ? [{ testID: `settings-policy-${server.id}`, icon: icons.quietHours, title: NOTIFICATION_POLICY, onPress: () => setPolicy(true) }] : []),
     { testID: `settings-sign-out-${server.id}`, icon: icons.signOut, title: SIGN_OUT, onPress: () => confirmSignOut(name, () => signOut(server.id)) },
   ]
@@ -174,6 +177,7 @@ function ServerSettings({ server }: { server: ServerRecord }) {
         {error && <Notice tone="danger" text={error} />}
       </View>
       {menu && <ActionMenu title={name} visible testID={`settings-server-menu-${server.id}`} actions={actions} onClose={() => setMenu(false)} />}
+      {renaming && <RenameServer server={server} onRename={(label) => rename(server.id, label)} onClose={() => setRenaming(false)} />}
       {policy && connection && <BottomSheet testID={`settings-policy-sheet-${server.id}`} visible onClose={() => setPolicy(false)} header={<SheetTitle>{NOTIFICATION_POLICY}</SheetTitle>}>
         <NotificationPolicySettings store={connection.store} />
       </BottomSheet>}
