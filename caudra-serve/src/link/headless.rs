@@ -548,13 +548,18 @@ fn local_socket(state_dir: &StateDir) -> PathBuf {
         .join(SOCKET_FILE)
 }
 
-/// This machine's host name as a node's name, unless it makes no valid one.
-pub(crate) fn host_label() -> Option<NodeLabel> {
+/// This machine's host name, unless the system gives none in UTF-8.
+pub(crate) fn machine_name() -> Option<String> {
     #[cfg(unix)]
     let host = rustix::system::uname().nodename().to_str().ok()?.to_owned();
     #[cfg(not(unix))]
     let host = env::var(HOST_NAME_VAR).ok()?;
-    host.parse().ok()
+    Some(host).filter(|host| !host.is_empty())
+}
+
+/// This machine's host name as a node's name, unless it makes no valid one.
+pub(crate) fn host_label() -> Option<NodeLabel> {
+    machine_name()?.parse().ok()
 }
 
 /// Waits for every dial to end, printing how each hub's ended, and stops
