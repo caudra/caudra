@@ -14,6 +14,7 @@ import { NotificationPolicySettings } from "~/push/policy-settings"
 import { usePush } from "~/push/provider"
 import type { PushStatus } from "~/push/registration"
 import type { PromotionStatus } from "../../modules/push"
+import { AddressList } from "~/servers/address-list"
 import { MERGE, SAME_SERVER, sameServerGroups } from "~/servers/merge"
 import { useServers } from "~/servers/provider"
 import type { ServerRecord } from "~/servers/registry"
@@ -158,6 +159,7 @@ function ServerSettings({ server }: { server: ServerRecord }) {
       </View>
       <View className="gap-3 pr-3">
         <SetupChecklist reached={reached} allowed={allowed} accepted={last !== null} />
+        <AddressList server={server} reached={reached} />
         <View className="flex-row items-center justify-between gap-4">
           <View className="min-w-0 flex-1">
             <Text className="text-foreground">{NOTIFICATIONS}</Text>
