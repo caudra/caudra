@@ -39,11 +39,12 @@ function settleDraft(ctx: Ctx, open: PendingAsk, answer: AskAnswer | null) {
 }
 
 /** Answers a question waiting on the person, as cancelled when `answer` is
- * null, and tells every session it was settled. */
+ * null, and tells every session it was settled. One handed over takes no
+ * answer, as its socket is gone and the load after it asks it again. */
 export function settle(ctx: Ctx, requestId: RequestId, answer: AskAnswer | null) {
   const key = askKey(requestId)
   const open = ctx.m.pendingAsks[key]
-  if (open === undefined) return
+  if (open === undefined || open.handedOver) return
   ctx.m.pendingAsks = without(ctx.m.pendingAsks, key)
   settleDraft(ctx, open, answer)
   ctx.m.settledAsks = { ...ctx.m.settledAsks, [open.sessionId]: { ...ctx.m.settledAsks[open.sessionId], [key]: true } }
@@ -51,6 +52,31 @@ export function settle(ctx: Ctx, requestId: RequestId, answer: AskAnswer | null)
   emit(ctx, { type: "AnswerAsk", requestId: open.ask.requestId, answer: answer ?? cancelAnswer(open.ask) })
   const settled = { type: "ask-settled", requestId: open.ask.requestId, ...(answer === null ? {} : { answer: answerSummary(open.ask, answer) }) } as const
   for (const sessionId in ctx.m.sessions) deliverSession(ctx, sessionId, settled)
+}
+
+/** Cancels the question `requestId` toward its socket, which another took
+ * the place of and which takes the answer nowhere, and keeps it shown, so the
+ * session's view stays as it was until the load over the new socket shows
+ * the questions still open. */
+export function handOver(ctx: Ctx, requestId: string) {
+  const open = ctx.m.pendingAsks[requestId]
+  if (open === undefined || open.handedOver) return
+  ctx.m.pendingAsks = { ...ctx.m.pendingAsks, [requestId]: { ...open, handedOver: true } }
+  emit(ctx, { type: "AnswerAsk", requestId: open.ask.requestId, answer: cancelAnswer(open.ask) })
+}
+
+/** Lets go of the questions of `sessionId` handed over to another socket,
+ * telling every session they were settled when `seen`, or unseen once a load
+ * reset the session's view. */
+export function letGoHandedOver(ctx: Ctx, sessionId: string, seen: boolean) {
+  for (const [key, open] of Object.entries(ctx.m.pendingAsks)) {
+    if (!open.handedOver || open.sessionId !== sessionId) continue
+    ctx.m.pendingAsks = without(ctx.m.pendingAsks, key)
+    settleDraft(ctx, open, null)
+    if (!seen) continue
+    const settled = { type: "ask-settled", requestId: open.ask.requestId } as const
+    for (const shown in ctx.m.sessions) deliverSession(ctx, shown, settled)
+  }
 }
 
 /** A question asked again after it was settled, as a change to it that

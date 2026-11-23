@@ -18,7 +18,7 @@ import {
   without,
   type Ctx,
 } from "@/chat/machine/ctx"
-import { settle } from "@/chat/machine/asks"
+import { handOver, letGoHandedOver, settle } from "@/chat/machine/asks"
 import { closeRestoration, loadAll } from "@/chat/machine/loads"
 import { requeueOutbox } from "@/chat/machine/outbox"
 import { failStart, sendStart } from "@/chat/machine/prompts"
@@ -56,12 +56,13 @@ function supersede(ctx: Ctx) {
   }
 }
 
-/** Lets the socket `channel` superseded go, as one that dropped goes, now
- * that `channel` opened in its place. */
+/** Lets the socket `channel` superseded go, now that `channel` opened in its
+ * place, handing its questions over so the sessions show them until their
+ * loads over `channel` show what is still open. */
 function takeOver(ctx: Ctx, key: string, link: LinkModel, channel: number) {
   if (link.channel !== null) {
     emit(ctx, { type: "CloseSocket", key, channel: link.channel })
-    lost(ctx, key, link.channel, null)
+    lost(ctx, key, link.channel, null, true)
   }
   if (link.retrying) emit(ctx, { type: "CancelTimer", id: retryTimer(key) })
   setLink(ctx, key, link.target, { channel, open: false, superseding: null, retrying: false })
@@ -101,8 +102,9 @@ function retry(ctx: Ctx, key: string) {
  * gives up, and the next socket loads each session again, but for those it
  * was loading when it closed as too big to send. A goal state stays shown,
  * and the owner's next word replaces it, since a restarted owner counts its
- * revisions from the start again. */
-function lost(ctx: Ctx, key: string, channel: number, code: number | null) {
+ * revisions from the start again. A socket `handedOver` to another keeps its
+ * questions shown, as the other loads each session again. */
+function lost(ctx: Ctx, key: string, channel: number, code: number | null, handedOver = false) {
   emit(ctx, { type: "AbortDirectories", key })
   requeueOutbox(ctx, channel)
   const onLink = (sessionId: string) => sessionKey(ctx.m, sessionId) === key
@@ -123,10 +125,14 @@ function lost(ctx: Ctx, key: string, channel: number, code: number | null) {
     emit(ctx, { type: "CancelTimer", id: `start:${request}` })
     ctx.m.starts = { ...ctx.m.starts, [request]: { ...start, waiting: false, attempt: start.attempt + 1 } }
   }
-  for (const requestId in ctx.m.pendingAsks) {
-    const open = ctx.m.pendingAsks[requestId]!
-    if (onLink(open.sessionId)) settle(ctx, open.ask.requestId, null)
+  const lettingGo = new Set<string>()
+  for (const [requestId, open] of Object.entries(ctx.m.pendingAsks)) {
+    if (!onLink(open.sessionId)) continue
+    if (handedOver) handOver(ctx, requestId)
+    else if (open.handedOver) lettingGo.add(open.sessionId)
+    else settle(ctx, open.ask.requestId, null)
   }
+  for (const sessionId of lettingGo) letGoHandedOver(ctx, sessionId, true)
   for (const sessionId in ctx.m.settledAsks) {
     if (onLink(sessionId)) ctx.m.settledAsks = without(ctx.m.settledAsks, sessionId)
   }

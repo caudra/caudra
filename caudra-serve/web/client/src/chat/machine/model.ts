@@ -160,6 +160,9 @@ export interface Held {
 export interface PendingAsk {
   sessionId: string
   ask: Ask
+  /** Its socket handed over to another, which takes no answer to it. It
+   * shows until the next load of its session shows what is still open. */
+  handedOver?: true
 }
 
 export interface ChatModel extends ChatView {
