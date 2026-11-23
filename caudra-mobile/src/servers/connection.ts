@@ -55,7 +55,7 @@ const IMAGES_KEPT = 16
 /** The close code a terminal socket that never dialled reports, as a dropped connection does. */
 const NEVER_DIALLED = 1006
 
-export type AddressChange = Partial<Pick<ServerRecord, "addresses" | "lastWorking" | "lastOnline">>
+export type RecordChange = Partial<Pick<ServerRecord, "addresses" | "lastWorking" | "lastOnline" | "hostName">>
 
 /** Reads the image at `path` through the address that proves the paired server, as a data URI that carries no credential. */
 export type ReadImage = (path: string, signal: AbortSignal, refresh?: boolean) => Promise<string>
@@ -98,8 +98,8 @@ export interface ServerConnection {
 export interface ConnectionDeps {
   storage: TokenStorage
   notify: Notifier
-  /** Hears the addresses the server listed, and the one that last answered. */
-  changed: (change: AddressChange) => void
+  /** Hears the addresses the server listed, the one that last answered, and the machine's name. */
+  changed: (change: RecordChange) => void
   files: ServerFiles
   /** Follows the turn a prompt to `sessionId` on `node` starts, as the prompt goes out. */
   followTurn: (node: NodeId, sessionId: string) => Promise<void>
@@ -137,6 +137,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   let origin = new URL(initial)
   let addresses: Address[] = server.addresses
   let lastWorking = server.lastWorking
+  let hostName = server.hostName
   let routed: string | null = null
   let routedNode: NodeId | undefined
   let awake = true
@@ -367,6 +368,12 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     tickets.clear()
     refreshMedia()
   }
+
+  store.subscribe(({ info }) => {
+    if (info?.host === undefined || info.host === hostName || cancelled()) return
+    hostName = info.host
+    changed({ hostName })
+  })
 
   store.subscribe((state, previous) => {
     if (state.connection === previous.connection) return
