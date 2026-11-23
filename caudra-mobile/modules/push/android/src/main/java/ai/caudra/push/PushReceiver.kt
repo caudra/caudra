@@ -41,6 +41,7 @@ private const val NOTIFICATION_ID = 0
 private const val NOTIFICATION_PERMISSION_API = Build.VERSION_CODES.TIRAMISU
 private const val TEST_ID = "push-test"
 private const val DIGEST_ID = "digest"
+private const val PROBE = "probe"
 
 /** Hands push events to the module while JavaScript runs; drops them otherwise. */
 internal object PushEvents {
@@ -103,6 +104,17 @@ internal class PushStore(context: Context) {
     preferences.edit().putStringSet(UNREGISTERED, pending).apply()
   }
 
+  /** Keeps the probe of a test push that arrived, so a check that resumes after JavaScript paused still sees it. */
+  fun saveProbe(instance: String, probe: String) {
+    preferences.edit().putString(key(PROBE, instance), probe).apply()
+  }
+
+  fun takeProbe(instance: String): String? {
+    val probe = preferences.getString(key(PROBE, instance), null) ?: return null
+    preferences.edit().remove(key(PROBE, instance)).apply()
+    return probe
+  }
+
   fun takeUnregistered(): List<String> {
     val pending = preferences.getStringSet(UNREGISTERED, emptySet()).orEmpty().toList()
     preferences.edit().remove(UNREGISTERED).apply()
@@ -135,6 +147,10 @@ class PushReceiver : PushService() {
     }
     runCatching {
       val payload = JSONObject(String(message.content))
+      testProbe(payload)?.let { probe ->
+        PushStore(this).saveProbe(instance, probe)
+        PushEvents.emit(PROBE, bundleOf("instance" to instance, PROBE to probe))
+      }
       when (delivery(payload, inForeground())) {
         Delivery.LIVE_CARD -> LiveCards.receive(this, payload, instance)
         Delivery.ALERT -> PushNotifications.notify(this, payload, instance)
@@ -170,6 +186,10 @@ internal fun alertTexts(payload: JSONObject): AlertTexts {
   }
   return AlertTexts(AlertText(payload.optString("name", title), body), AlertText(title, body))
 }
+
+/** The probe a test push carries, which tells the app's notification check that its own test arrived. */
+internal fun testProbe(payload: JSONObject): String? =
+  payload.optString(PROBE).takeIf { payload.optString("id") == TEST_ID && it.isNotEmpty() }
 
 /** Where a push goes: a live card always updates, and an alert stays out of the shade while the app shows it already. */
 internal fun delivery(payload: JSONObject, foreground: Boolean): Delivery = when {

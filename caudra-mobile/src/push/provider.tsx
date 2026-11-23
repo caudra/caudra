@@ -84,6 +84,8 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
   let choosing: Promise<Readiness> | null = null
   /** The channels the user picks among, while the app asks. */
   const asking = createStore<PushChannel[] | null>(() => null)
+  /** The last test probe that arrived while JavaScript ran. */
+  const probes = createStore<{ instance: string; probe: string } | null>(() => null)
   let answer: ((id: string | null) => void) | null = null
   if (applePush) readAgain()
 
@@ -171,6 +173,7 @@ export function createPushManager(registry: Registry, requestFor: (id: string) =
   return {
     device,
     asking,
+    probes,
     /** Answers the channel question: the chosen id, or null for none. */
     answerChannel(id: string | null) {
       answer?.(id)
@@ -279,6 +282,10 @@ export function PushProvider({ manager, registry, show, shown, children }: { man
       if (!paired(event.instance)) return
       if (event.type === "opened") {
         setOpened(notifications.takeOpenedNotification() ?? event)
+        return
+      }
+      if (event.type === "probe") {
+        manager.probes.setState({ instance: event.instance, probe: event.probe }, true)
         return
       }
       if (event.type === "unfollowed" || event.type === "followEnded") {

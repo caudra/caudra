@@ -52,6 +52,7 @@ export type PushEvent = { instance: string } & (
   | ({ type: "opened" } & OpenedNotification)
   | { type: "unfollowed"; node: string; session: string; gen: number }
   | { type: "followEnded"; node: string; session: string; gen: number }
+  | { type: "probe"; probe: string }
 )
 
 /** This install's Web Push keys for one server, base64url: its P-256 public key, uncompressed, and that server's auth secret. */
@@ -75,6 +76,8 @@ interface PushModule extends NotificationEvents {
   unregisterInstance(instance: string): void
   subscriptionFor(instance: string): Subscription | null
   takeUnregistered(): string[]
+  /** The probe of the last test push server `instance` sent that arrived, once. */
+  takeProbe(instance: string): string | null
   notificationsAllowed(): boolean
   /** Lets live pushes of follow `gen` (or a newer one) show a card. */
   armFollow(instance: string, node: string, session: string, gen: number): void
