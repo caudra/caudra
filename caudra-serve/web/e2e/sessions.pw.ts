@@ -137,6 +137,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   await expect(row(first)).toBeVisible()
   await expect(row(first).getByTestId("session-age")).toBeVisible()
   await expect(page.locator('[data-section="working"]')).toHaveCount(0)
+  await expect(page.locator('[data-section="done"]')).toHaveCount(0)
   await row(second).click()
   await sidebar()
   const recent = page.locator('[data-section="recent"]')

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { TEST_PAGE } from "@/test/page"
-import { browserProjectKey } from "@/center/model"
+import { browserProjectKey, chatTab, HOME_TAB } from "@/center/model"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { NODES_PATH, type LinkedNode, type NodePolicy } from "@/nodes/api"
 import type { Project } from "@/projects/api"
@@ -590,6 +590,19 @@ test("a session that rests past the grace reads as what it last said, and is mar
 
   expect(store.getState().statuses.s1?.state).toBe("done")
   expect(store.getState().unseenSessions).toEqual({ s1: true })
+})
+
+test("a session the page showed when it stopped is not marked done, though the page left it before the grace ended", async () => {
+  const { store, graces, send } = await workingStore()
+  store.getState().openCenterTab(chatTab("s1", SELF_NODE), { focus: true })
+
+  send(frame(STATUS_EVENT, status("s1", "idle")))
+  await until(() => graces().length === 1)
+  store.getState().focusCenterTab(HOME_TAB)
+  graces()[0]!.run()
+
+  expect(store.getState().statuses.s1?.state).toBe("idle")
+  expect(store.getState().unseenSessions).toEqual({})
 })
 
 test("a session that starts working goes first in the working order, and one that rests past the grace leaves it", async () => {
