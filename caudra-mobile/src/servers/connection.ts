@@ -385,7 +385,12 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     }
   })
 
-  /** Picks the first address that answers, which must prove it is the paired server once it gave this device a pairing, and resolves to why none did. A pick begun before a reset or a network event never counts: while awake, it hands its callers to a fresh one. */
+  /**
+   * Picks the first address that answers, which must prove it is the paired server once it gave this device a pairing,
+   * and resolves to why none did. A pick begun before a reset or a network event still counts where the address it
+   * chose proves the paired server now, as an HTTPS one does past an event that changed nothing visible, so a run of
+   * such events cannot keep every pick from ending. Otherwise, while awake, it hands its callers to a fresh one.
+   */
   function pick(): Promise<ConnectionFailure | null> {
     if (cancelled()) return Promise.resolve(null)
     if (picking !== null && picking.generation === trust.generation()) return picking.done
@@ -407,7 +412,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     const done = firstReachable(probeOrder(addresses, lastWorking), noted)
       .then(({ url, failure }) => {
         if (cancelled()) return failure
-        if (trust.generation() !== generation) return awake ? pick() : failure
+        if (trust.generation() !== generation && (url === null || !trust.proved(url))) return awake ? pick() : failure
         if (url !== null) {
           origin = new URL(url)
           const stored = storedPairing(storage)

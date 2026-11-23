@@ -22,6 +22,9 @@ const WIFI = "WIFI"
 const CELLULAR = "CELLULAR"
 const PHONE_IP = "192.168.1.30"
 const RELAY = "https://quiet-otter.d.caudra.net"
+const HOME_TLS = "https://caudra.home.example"
+/** A server the phone reaches only over HTTPS, whose proofs outlast a network event that changes nothing visible. */
+const OVER_TLS: ServerRecord = { id: "server", name: "home", addresses: [{ kind: "direct", url: HOME_TLS }], lastWorking: HOME_TLS }
 /** A server the phone last reached through the relay, which it also lists on the home network. */
 const RELAYED: ServerRecord = { id: "server", name: "home", addresses: [{ kind: "direct", url: HOME_LAN }, { kind: "connect", url: RELAY }], lastWorking: RELAY }
 const UNREACHABLE = "Network request failed"
@@ -380,6 +383,25 @@ test("a network event that changes nothing visible still forgets the proof at on
   await listing
   expect(server.tokensSeen().slice(tokensBefore)).toContain(DEVICES_PATH)
   connection.suspend()
+})
+
+test("a pick through a network event that changes nothing visible ends at the HTTPS address it proved, without probing again", async () => {
+  const server = homeServer()
+  const connection = connect(undefined, OVER_TLS)
+  try {
+    void connection.wake()
+    await settle()
+    expect(server.challenges()).toBe(1)
+
+    for (const listener of mockNetwork) listener({ type: WIFI, isConnected: true })
+    server.answer()
+    await until(() => connection.route.getState() !== null)
+
+    expect(connection.route.getState()?.url).toBe(HOME_TLS)
+    expect(server.challenges()).toBe(1)
+  } finally {
+    connection.suspend()
+  }
 })
 
 test("a pick notes how the address of each kind answered", async () => {
