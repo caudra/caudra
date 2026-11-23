@@ -23,8 +23,12 @@ use super::registry::node_id;
 #[cfg(unix)]
 const LOCAL_ID: &str = "local";
 const LOCAL_LABEL: &str = "local server";
+#[cfg(unix)]
 pub const NOT_ON_HUB: &str =
     "attaching needs a Caudra server running on this machine. From another machine, use the web UI";
+#[cfg(not(unix))]
+pub const NOT_ON_HUB: &str =
+    "attaching a TUI to a session needs Linux or macOS. On Windows, open the session in the web UI";
 /// The suffix of the names mDNS answers on the local network.
 const MDNS_SUFFIX: &str = ".local";
 const LOCALHOST: &str = "localhost";
