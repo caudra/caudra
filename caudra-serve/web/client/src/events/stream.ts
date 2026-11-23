@@ -46,6 +46,8 @@ export interface Subagent {
   id: string
   name: string
   started_at_ms: number
+  /** Whether it runs in the background, absent where the holder does not say. */
+  background?: boolean
 }
 
 export type ProcessKind = "tui" | "headless" | "server"
@@ -84,6 +86,8 @@ export interface RunningShell {
   call_id: string
   subagent?: string
   task?: string
+  /** When it started in epoch ms; 0 or absent where the holder does not say. */
+  started_at_ms?: number
 }
 
 /** One session as the server tells it. `holder` is null once the session

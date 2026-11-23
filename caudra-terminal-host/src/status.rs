@@ -81,6 +81,10 @@ pub struct PaneSubagent {
     pub name: String,
     /// Unix milliseconds, 0 when unknown.
     pub started_at_ms: u64,
+    /// Whether it runs in the background rather than holding up the turn
+    /// that started it, `None` where whoever tells it does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
 }
 
 /// A shell command a session runs, by the tool call that started it.
@@ -94,6 +98,9 @@ pub struct PaneShell {
     /// The background task that runs it, when it runs as one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    /// Unix milliseconds, 0 when unknown, as from a node that predates it.
+    #[serde(default)]
+    pub started_at_ms: u64,
 }
 
 impl PaneMetadata<'_> {
@@ -131,6 +138,10 @@ mod tests {
 
     const BLOCKER: &str = "Permission requested: shell";
     const OTHER_BLOCKER: &str = "Question requested";
+    const CALL_ID: &str = "call-1";
+    const SUBAGENT_ID: &str = "task-1";
+    const SUBAGENT_NAME: &str = "Review";
+    const STARTED_AT_MS: u64 = 7;
 
     fn blocked(label: &'static str) -> PaneStatus {
         PaneStatus {
@@ -168,5 +179,33 @@ mod tests {
     #[test]
     fn no_sessions_is_idle() {
         assert_eq!(aggregate([]), PaneStatus::new(PaneState::Idle));
+    }
+
+    #[test]
+    fn a_shell_from_an_older_peer_reads_with_no_start_time() {
+        let shell: PaneShell = serde_json::from_value(serde_json::json!({ "call_id": CALL_ID }))
+            .expect("an older peer's shell reads");
+
+        assert_eq!(
+            shell,
+            PaneShell {
+                call_id: CALL_ID.into(),
+                subagent: None,
+                task: None,
+                started_at_ms: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn a_subagent_from_an_older_peer_reads_with_no_mode() {
+        let subagent: PaneSubagent = serde_json::from_value(serde_json::json!({
+            "id": SUBAGENT_ID,
+            "name": SUBAGENT_NAME,
+            "started_at_ms": STARTED_AT_MS,
+        }))
+        .expect("an older peer's subagent reads");
+
+        assert_eq!(subagent.background, None);
     }
 }

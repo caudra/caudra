@@ -1283,7 +1283,14 @@ pub(crate) async fn watch_shells(background: BackgroundTasks, outbound: Outbound
     let shells = background.shells();
     loop {
         let changed = future::or(shells.listen(), background.listen());
-        outbound.shells_running(shells.snapshot().running(background.snapshot().cards()));
+        let tasks = background.snapshot();
+        let modes = tasks
+            .cards()
+            .iter()
+            .filter(|card| card.kind == JobKind::Agent)
+            .map(|card| (card.task_id.clone(), card.background))
+            .collect();
+        outbound.shells_running(shells.snapshot().running(tasks.cards()), modes);
         changed.await;
     }
 }

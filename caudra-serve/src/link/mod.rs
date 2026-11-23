@@ -1447,6 +1447,7 @@ fn pane_subagent(subagent: &StatusSubagent) -> PaneSubagent {
         id: subagent.id.clone(),
         name: subagent.name.clone(),
         started_at_ms: subagent.started_at_ms.0,
+        background: subagent.background,
     }
 }
 
@@ -1455,6 +1456,7 @@ fn pane_shell(shell: &StatusShell) -> PaneShell {
         call_id: shell.call_id.clone(),
         subagent: shell.subagent.clone(),
         task: shell.task.clone(),
+        started_at_ms: shell.started_at_ms.map_or(0, |started| started.0),
     }
 }
 

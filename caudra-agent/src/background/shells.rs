@@ -11,7 +11,7 @@ use arc_swap::ArcSwap;
 use caudra_storage::{
     StateDir,
     auth::now_millis,
-    background::JobKind,
+    background::{JobKind, JobOwner},
     id::{ExecutionId, SessionId},
     sessions::{RuntimeRetry, SessionDatabase},
     shell_history::{
@@ -112,15 +112,13 @@ impl ShellSnapshot {
             .iter()
             .map(|view| &view.record)
             .filter(|record| record.state.is_active())
-            .map(|record| {
-                let shell = PaneShell {
-                    call_id: record.call_id.clone(),
-                    subagent: record.owner.task_id.clone(),
-                    task: jobs()
-                        .find(|card| card.call_id == record.call_id)
-                        .map(|card| card.task_id.clone()),
-                };
-                (record.created_at_ms, shell)
+            .map(|record| PaneShell {
+                call_id: record.call_id.clone(),
+                subagent: record.owner.task_id.clone(),
+                task: jobs()
+                    .find(|card| card.call_id == record.call_id)
+                    .map(|card| card.task_id.clone()),
+                started_at_ms: record.created_at_ms,
             })
             .collect();
         running.extend(
@@ -131,18 +129,27 @@ impl ShellSnapshot {
                         .iter()
                         .any(|view| view.record.call_id == card.call_id)
                 })
-                .map(|card| {
-                    let shell = PaneShell {
-                        call_id: card.call_id.clone(),
-                        subagent: None,
-                        task: Some(card.task_id.clone()),
-                    };
-                    (card.created_at.saturating_mul(MILLIS_PER_SECOND), shell)
+                .map(|card| PaneShell {
+                    call_id: card.call_id.clone(),
+                    subagent: subagent_of(&card.owner, cards),
+                    task: Some(card.task_id.clone()),
+                    started_at_ms: card.created_at.saturating_mul(MILLIS_PER_SECOND),
                 }),
         );
-        running.sort_by_key(|(started, _)| *started);
-        running.into_iter().map(|(_, shell)| shell).collect()
+        running.sort_by_key(|shell| shell.started_at_ms);
+        running
     }
+}
+
+/// The subagent whose conversation a job owned by `owner` belongs to.
+fn subagent_of(owner: &JobOwner, cards: &[TaskCard]) -> Option<String> {
+    let JobOwner::Child { invocation_id } = owner else {
+        return None;
+    };
+    cards
+        .iter()
+        .find(|card| card.kind == JobKind::Agent && &card.invocation_id == invocation_id)
+        .map(|card| card.task_id.clone())
 }
 
 #[derive(Clone)]
@@ -734,7 +741,7 @@ mod tests {
 
     use caudra_storage::{
         StateDir,
-        background::JobOwner,
+        background::{JobKind, JobOwner},
         sessions::{RuntimeRetry, SessionDatabase},
         shell_history::{
             MAX_SHELL_EXECUTIONS, MAX_SHELL_OUTPUT_BYTES, MAX_SHELL_SUMMARY_BYTES,
@@ -747,9 +754,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CANCELLED, CLOSING, OWNER_LEFT, PaneShell, SETTLED, SHELL_INTERRUPTED, ShellExecution,
-        ShellExecutions, ShellOutputView, ShellSnapshot, ShellView, UNKNOWN, UNRECORDED, fitted,
-        history_output,
+        CANCELLED, CLOSING, MILLIS_PER_SECOND, OWNER_LEFT, PaneShell, SETTLED, SHELL_INTERRUPTED,
+        ShellExecution, ShellExecutions, ShellOutputView, ShellSnapshot, ShellView, UNKNOWN,
+        UNRECORDED, fitted, history_output,
     };
     use crate::{
         AgentMode, SharedBuf, SnapshotLine, StoredSession, TaskCard, ToolDoneEvent, ToolOutput,
@@ -778,6 +785,9 @@ mod tests {
     const SUCCEEDED: &str = "succeeded";
     const EXECUTION_STARTED_MS: u64 = 5_000;
     const JOB_STARTED_SECS: u64 = 1;
+    const JOB_STARTED_MS: u64 = JOB_STARTED_SECS * MILLIS_PER_SECOND;
+    const AGENT_CALL: &str = "delegating-call";
+    const AGENT_INVOCATION: &str = "delegated-invocation";
 
     struct Fixture {
         _temp: TempDir,
@@ -920,19 +930,38 @@ mod tests {
         .unwrap()
     }
 
-    fn shell(call_id: &str, subagent: Option<&str>, task: Option<&str>) -> PaneShell {
+    fn subagent_job(call_id: &str) -> Vec<TaskCard> {
+        let mut job = job(call_id, RUNNING);
+        job.owner = JobOwner::Child {
+            invocation_id: AGENT_INVOCATION.into(),
+        };
+        let mut agent = self::job(AGENT_CALL, RUNNING);
+        agent.kind = JobKind::Agent;
+        agent.task_id = TASK.into();
+        agent.invocation_id = AGENT_INVOCATION.into();
+        vec![agent, job]
+    }
+
+    fn shell(
+        call_id: &str,
+        subagent: Option<&str>,
+        task: Option<&str>,
+        started_at_ms: u64,
+    ) -> PaneShell {
         PaneShell {
             call_id: call_id.into(),
             subagent: subagent.map(str::to_owned),
             task: task.map(str::to_owned),
+            started_at_ms,
         }
     }
 
-    #[test_case(vec![execution(None, ShellExecutionState::Running)], vec![], vec![shell(CALL, None, None)]; "main")]
-    #[test_case(vec![execution(Some(TASK), ShellExecutionState::Running)], vec![], vec![shell(CALL, Some(TASK), None)]; "subagent")]
-    #[test_case(vec![execution(None, ShellExecutionState::Running)], vec![job(CALL, RUNNING)], vec![shell(CALL, None, Some(JOB))]; "moved_to_the_background")]
-    #[test_case(vec![], vec![job(JOB_CALL, RUNNING)], vec![shell(JOB_CALL, None, Some(JOB))]; "background_job")]
-    #[test_case(vec![execution(None, ShellExecutionState::Running)], vec![job(JOB_CALL, RUNNING)], vec![shell(JOB_CALL, None, Some(JOB)), shell(CALL, None, None)]; "oldest_first")]
+    #[test_case(vec![execution(None, ShellExecutionState::Running)], vec![], vec![shell(CALL, None, None, EXECUTION_STARTED_MS)]; "main")]
+    #[test_case(vec![execution(Some(TASK), ShellExecutionState::Running)], vec![], vec![shell(CALL, Some(TASK), None, EXECUTION_STARTED_MS)]; "subagent")]
+    #[test_case(vec![execution(None, ShellExecutionState::Running)], vec![job(CALL, RUNNING)], vec![shell(CALL, None, Some(JOB), EXECUTION_STARTED_MS)]; "moved_to_the_background")]
+    #[test_case(vec![], vec![job(JOB_CALL, RUNNING)], vec![shell(JOB_CALL, None, Some(JOB), JOB_STARTED_MS)]; "background_job")]
+    #[test_case(vec![], subagent_job(JOB_CALL), vec![shell(JOB_CALL, Some(TASK), Some(JOB), JOB_STARTED_MS)]; "subagent_background_job")]
+    #[test_case(vec![execution(None, ShellExecutionState::Running)], vec![job(JOB_CALL, RUNNING)], vec![shell(JOB_CALL, None, Some(JOB), JOB_STARTED_MS), shell(CALL, None, None, EXECUTION_STARTED_MS)]; "oldest_first")]
     #[test_case(vec![execution(None, ShellExecutionState::Succeeded)], vec![job(JOB_CALL, SUCCEEDED)], vec![]; "settled")]
     fn running_shells_are_named_by_their_calls(
         executions: Vec<Arc<ShellView>>,
