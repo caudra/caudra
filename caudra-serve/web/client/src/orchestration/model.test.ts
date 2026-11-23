@@ -22,6 +22,7 @@ import {
   selectedTask,
   selectsTask,
   selectsWorkflow,
+  stateText,
   taskAgent,
   taskState
 } from "./model"
@@ -222,4 +223,12 @@ test.each<["shell" | "agent", string, boolean, string]>([
   ["agent", "cancelling", false, "Cancelling…"],
 ])("a %s task that is %s says how it stops", (kind, state, busy, text) => {
   expect(stopTaskText({ kind, state }, busy)).toBe(text)
+})
+
+test.each([
+  ["timed_out", "timed out"],
+  ["cancelling", "Cancelling"],
+  ["running", "running"]
+])("the badge for %p reads %p", (state, text) => {
+  expect(stateText(state)).toBe(text)
 })

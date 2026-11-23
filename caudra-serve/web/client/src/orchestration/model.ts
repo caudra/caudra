@@ -243,7 +243,7 @@ export const DELIVERY_TEXT: Record<Delivery, string> = { sent: GUIDANCE_SENT, wa
 
 /** A task's state as its badge says it. */
 export function stateText(state: string): string {
-  return state === "cancelling" ? "Cancelling" : state
+  return state === "cancelling" ? "Cancelling" : state.replaceAll("_", " ")
 }
 
 /** What the button that stops `task` says, while a stop is asked or not. */
