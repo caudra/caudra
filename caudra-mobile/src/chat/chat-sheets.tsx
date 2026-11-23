@@ -8,6 +8,7 @@ import { ChildSheet } from "~/chat/child-sheet"
 import { RowSheet } from "~/chat/row-sheet"
 import { SessionNotificationsSheet } from "~/push/session-notifications"
 import { SessionControlsSheet } from "~/chat/session-controls"
+import { ShellSheet } from "~/chat/shell-sheet"
 import type { ChatSheet } from "~/chat/sheets"
 import { TodoSheet } from "~/chat/todo-sheet"
 
@@ -41,6 +42,8 @@ export function ChatSheets({
       return <TodoSheet items={todosOf(session, null)} task={null} onClose={close} />
     case "child":
       return <ChildSheet key={sheet.subagentId} sessionId={sessionId} subagentId={sheet.subagentId} task={sheet.task} ready={ready} onClose={close} />
+    case "shell":
+      return <ShellSheet key={`${sheet.shell.lane ?? ""}:${sheet.shell.callId}`} sessionId={sessionId} shell={sheet.shell} ready={ready} onClose={close} />
     case "prompt":
       return <TranscriptContext value={transcript}><RowSheet target={{ kind: "item", key: sheet.key }} label={ROW_LABELS.prompt} onClose={close} /></TranscriptContext>
     default:

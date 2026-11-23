@@ -154,7 +154,7 @@ describe("a progress frame", () => {
   })
 
   test("of a child draws the child's meter again and nothing else of either conversation", () => {
-    const { store, session } = paneOf(NO_PREFILL, delegating(), { openChildren: { [SESSION]: CHILD } })
+    const { store, session } = paneOf(NO_PREFILL, delegating(), { sideViews: { [SESSION]: { kind: "child", key: CHILD } } })
     changed(store, { ...session(), childPrefill: { [CHILD]: reading(CACHED) } })
     const before = counted()
 

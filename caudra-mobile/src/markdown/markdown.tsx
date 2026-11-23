@@ -1,5 +1,5 @@
 import { createContext, memo, useContext, useMemo, useState, type ReactNode } from "react"
-import { Linking, Pressable, ScrollView, Text, View } from "react-native"
+import { Linking, Pressable, ScrollView, Text, View, type TextStyle } from "react-native"
 
 import { linkable, markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
 import { markdownImagePath, previewKind } from "@/media/model"
@@ -17,8 +17,12 @@ import { MONO } from "~/markdown/fonts"
 const BULLET = "•"
 const TASK_DONE = "☑"
 const TASK_OPEN = "☐"
+const INLINE_CODE_SIZE = 14
 const HEADING_CLASSES = ["text-2xl", "text-xl", "text-lg", "text-base", "text-base", "text-base"]
 const STYLE_CLASSES: Record<Emphasis, string> = { strong: "font-semibold", emphasis: "italic", delete: "line-through" }
+/** Code in running text sets its size but keeps its line's height: `text-sm` also sets a shorter line height, which
+ * on Android shrinks the whole line and draws the code's background over the line above. */
+const INLINE_CODE: TextStyle = { ...MONO, fontSize: INLINE_CODE_SIZE }
 
 const SelectFootnote = createContext<(number: number | null) => void>(() => {})
 
@@ -56,7 +60,7 @@ function InlineNode({ node, linked }: { node: Inline; linked?: boolean }): React
       return node.text
     case "code":
       return (
-        <Text style={MONO} className="bg-muted text-sm">
+        <Text style={INLINE_CODE} className="bg-muted">
           {node.text}
         </Text>
       )

@@ -431,7 +431,7 @@ function removeSession(ctx: Ctx, sessionId: string) {
   ctx.m.tooBig = without(ctx.m.tooBig, sessionId)
   ctx.m.settledAsks = without(ctx.m.settledAsks, sessionId)
   ctx.m.sessions = without(ctx.m.sessions, sessionId)
-  ctx.m.openChildren = without(ctx.m.openChildren, sessionId)
+  ctx.m.sideViews = without(ctx.m.sideViews, sessionId)
   ctx.m.askDrafts = without(ctx.m.askDrafts, sessionId)
   dropOutbox(ctx, sessionId)
   if (ctx.m.activeSessionId === sessionId) ctx.m.activeSessionId = null

@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 
 import { startSession } from "./actions"
 import { CHILD_A_LABEL, CHILD_A_WAIT, CHILD_B_LABEL, CHILD_B_WAIT, CHILDREN_PROMPT, CHILDREN_REPLY, SHELL_REVEAL_BACKGROUND, SHELL_REVEAL_PROMPT, SHELL_REVEAL_RELEASE, SHELL_REVEAL_REPLY } from "./model"
-import { closeConversation, shoot, stopFromCard } from "./timeline"
+import { closeConversation, closeShellView, shoot, stopFromCard } from "./timeline"
 import { AUTOMATION_CONTROL, AUTOMATION_FEATURE, AUTOMATION_FIRED } from "../client/src/acp/controls"
 import { STOP_TASK } from "../client/src/chat/children/words"
 import { AUTOMATIONS_LABEL } from "../client/src/controls/model"
@@ -14,7 +14,6 @@ import { ACTIVITY_TITLE, failedText, RUNNING_LABEL, runningText, SHELLS_LABEL, W
 
 const ACP_SOCKET = /\/api\/acp\?/
 const SHOTS = "activity-chips"
-const TASKS_PANEL = "tasks"
 const ASK_ID = 900_001
 const ASK_TITLE = "Run rm -rf build"
 const FIRE_ID = "activity-fire-1"
@@ -180,7 +179,7 @@ test("running and asking subagents and the automations show as chips that open w
   }
 })
 
-test("running shells show as a chip that opens the background one in Tasks beside the chat", async ({ page }, info) => {
+test("running shells show as a chip whose rows name each one's mode and open it", async ({ page }, info) => {
   const phone = info.project.use.isMobile === true
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const release = join(runtime.project, SHELL_REVEAL_RELEASE)
@@ -191,21 +190,19 @@ test("running shells show as a chip that opens the background one in Tasks besid
     await page.getByTestId("prompt").fill(SHELL_REVEAL_PROMPT)
     await page.getByTestId("send").click()
     await expect(background).toBeVisible()
-    if (phone) {
-      await expect(page.getByTestId("activity-summary")).toContainText(runningText(2))
-      await page.getByTestId("activity-summary").click()
-      await expect(page.getByTestId("activity-sheet").getByTestId("activity-shell")).toHaveCount(2)
-      await shoot(page, info, SHOTS, "07-shells-sheet")
-      await page.getByTestId("activity-sheet").getByTestId("activity-shell").filter({ hasText: SHELL_REVEAL_BACKGROUND }).click()
-      await expect(background).toBeInViewport()
-    } else {
-      await expect(page.getByTestId("activity-chip-shells")).toHaveText(`${SHELLS_LABEL}2`)
-      const task = new URL((await background.getByRole("link").getAttribute("href"))!, page.url()).searchParams.get("task")
-      await page.getByTestId("activity-chip-shells").click()
-      await expect(page.getByTestId("orchestration-panel")).toBeVisible()
-      const search = new URL(page.url()).searchParams
-      expect([search.get("panel"), search.get("task")]).toEqual([TASKS_PANEL, task])
-    }
+    if (phone) await expect(page.getByTestId("activity-summary")).toContainText(runningText(2))
+    else await expect(page.getByTestId("activity-chip-shells")).toHaveText(`${SHELLS_LABEL}2`)
+    const task = new URL((await background.getByRole("link").getAttribute("href"))!, page.url()).searchParams.get("task")
+    const shells = (await openActivity(page, phone, "activity-chip-shells")).getByTestId("activity-shell")
+    await expect(shells).toHaveCount(2)
+    await expect(shells.locator('[data-mode="foreground"]')).toHaveCount(1)
+    const backgroundRow = shells.filter({ has: page.locator('[data-mode="background"]') })
+    await expect(backgroundRow).toContainText(SHELL_REVEAL_BACKGROUND)
+    await shoot(page, info, SHOTS, phone ? "07-shells-sheet" : "07-shells-popover")
+    await backgroundRow.click()
+    const view = page.getByTestId("shell-view")
+    await expect(view).toHaveAttribute("data-task", task!)
+    await closeShellView(view)
     await writeFile(release, "")
     await expect(reply).toBeVisible()
     if (phone) await expect(page.getByTestId("activity-summary")).toContainText(runningText(1))

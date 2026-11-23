@@ -1,0 +1,8 @@
+{
+  "taskId": "shell-cargo",
+  "invocationId": "invocation-1",
+  "toolCallId": "toolu_read",
+  "state": "succeeded",
+  "tail": "Compiling caudra",
+  "bytes": 16
+}

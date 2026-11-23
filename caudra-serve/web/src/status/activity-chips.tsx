@@ -7,21 +7,21 @@ import { LiveDot, StatusPill, stateTone } from "#web/components/surfaces/status-
 import { Popover, PopoverContent, PopoverTrigger } from "#web/components/ui/popover"
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "#web/components/ui/sheet"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
-import { useRevealInChat } from "#web/sessions/reveal"
-import { toolKey } from "@/chat/draft"
+import { ModeMark } from "#web/orchestration/mode-mark"
+import { OPENS_SHELL, ownerText, SHELL_COMMAND } from "@/chat/shell-view"
 import { AUTOMATIONS_LABEL } from "@/controls/model"
 import type { Activity, Counted, RunningAgent, RunningShell, WaitingChild } from "@/orchestration/activity"
 import { stateText } from "@/orchestration/model"
 import { useActivity } from "@/orchestration/use-activity"
-import { StoreContext, useApp } from "@/store"
+import { StoreContext } from "@/store"
 
 export const ACTIVITY_LABEL = "Session activity"
 export const RUNNING_LABEL = "Running"
 export const SHELLS_LABEL = "Shells"
 export const WAITING_LABEL = "Waiting for you"
 export const ACTIVITY_TITLE = "Activity"
-export const SHELL_COMMAND = "Shell command"
 export const RUNNING_AGENTS = "Running subagents"
+export const RUNNING_SHELLS = "Running shells"
 export const WAITING_AGENTS = "Subagents waiting for you"
 
 export function runningText(count: number): string {
@@ -49,6 +49,7 @@ const FAILED_BADGE = "bg-destructive/15 text-destructive"
 const ROW =
   "flex w-full min-w-0 flex-col gap-0.5 rounded-md px-2 py-1.5 text-start text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11"
 const GROUP_TITLE = "px-2 pb-1 text-xs font-medium text-muted-foreground"
+const META = "shrink-0 text-xs text-muted-foreground tabular-nums"
 
 /** Opens the session's controls at its automations, where the chat offers them. */
 export const OpenAutomations = createContext<(() => void) | null>(null)
@@ -62,22 +63,11 @@ export function showsActivity({ agents, shells, waiting, automations }: Activity
   return agents.count > 0 || shells.count > 0 || waiting.length > 0 || showsAutomations(automations)
 }
 
-/** What the session's shells open at: the first that runs as a background task, which the Tasks panel lists, else the newest. */
-function shellTarget(rows: readonly RunningShell[]): RunningShell | null {
-  return rows.find((shell) => shell.taskId !== null) ?? rows.at(-1) ?? null
-}
-
 function useOpeners(sessionId: string) {
   const store = useContext(StoreContext)!
-  const revealInChat = useRevealInChat()
   return {
     child: (subagentId: string) => store.getState().openChild(sessionId, subagentId),
-    shell: (shell: RunningShell | null) => {
-      const session = store.getState().sessions[sessionId]
-      if (session === undefined) return
-      const named = shell && { call_id: shell.callId ?? "", ...(shell.taskId !== null && { task: shell.taskId }), ...(shell.subagentId !== null && { subagent: shell.subagentId }) }
-      revealInChat(session, { kind: "shell", shell: named })
-    },
+    shell: (shell: RunningShell) => store.getState().openShell(sessionId, { callId: shell.callId, lane: shell.subagentId, ...(shell.taskId !== null && { taskId: shell.taskId }) }),
   }
 }
 
@@ -97,7 +87,8 @@ function AgentRow({ agent, open }: { agent: RunningAgent; open: () => void }) {
         <span className="flex min-w-0 items-center gap-2">
           <StatusPill size="sm" tone={stateTone(agent.state)} label={stateText(agent.state)} />
           <span className="min-w-0 flex-1 truncate font-medium">{agent.label}</span>
-          {agent.startedAt !== null && <Clock since={agent.startedAt} className="shrink-0 text-xs text-muted-foreground tabular-nums" />}
+          {agent.background !== null && <ModeMark background={agent.background} />}
+          {agent.startedAt !== null && <Clock since={agent.startedAt} className={META} />}
         </span>
         {agent.activity && <span className="truncate text-xs text-muted-foreground">{agent.activity}</span>}
       </button>
@@ -117,20 +108,32 @@ function AgentRows({ sessionId, agents, done }: { sessionId: string; agents: Cou
   )
 }
 
-function ShellRow({ sessionId, shell, open }: { sessionId: string; shell: RunningShell; open: () => void }) {
-  const title = useApp((state) => {
-    const item = shell.callId === null ? undefined : state.sessions[sessionId]?.entities[toolKey(shell.callId)]
-    return item?.type === "tool" ? item.call.title : null
-  })
+function ShellRow({ shell, open }: { shell: RunningShell; open: () => void }) {
+  const command = shell.command?.split("\n", 1)[0].trim() || null
   return (
     <li>
-      <button type="button" className={ROW} onClick={open} data-testid="activity-shell">
+      <button type="button" className={ROW} onClick={open} title={shell.command ?? undefined} data-testid="activity-shell" {...{ [OPENS_SHELL]: shell.callId }}>
         <span className="flex min-w-0 items-center gap-2">
-          <SquareTerminalIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate">{shell.label ?? title ?? SHELL_COMMAND}</span>
+          <ModeMark background={shell.background} />
+          <span className={cn("min-w-0 flex-1 truncate", command !== null && "font-mono text-xs")}>{command ?? shell.label ?? SHELL_COMMAND}</span>
+          {shell.startedAt !== null && <Clock since={shell.startedAt} className={META} />}
+          <StatusPill size="sm" tone={stateTone(shell.state)} label={stateText(shell.state)} />
         </span>
+        {shell.owner !== null && <span className="truncate ps-5.5 text-xs text-muted-foreground">{ownerText(shell.owner)}</span>}
       </button>
     </li>
+  )
+}
+
+function ShellRows({ sessionId, shells, done }: { sessionId: string; shells: Counted<RunningShell>; done: () => void }) {
+  const opens = useOpeners(sessionId)
+  return (
+    <ul className="flex flex-col" aria-label={RUNNING_SHELLS}>
+      {shells.rows.map((shell) => (
+        <ShellRow key={`${shell.subagentId ?? ""}:${shell.callId}`} shell={shell} open={() => { done(); opens.shell(shell) }} />
+      ))}
+      <More count={shells.count} shown={shells.rows.length} />
+    </ul>
   )
 }
 
@@ -170,7 +173,7 @@ function PopoverChip({ testId, label, children }: { testId: string; label: React
       <PopoverTrigger className={CHIP} data-testid={testId}>
         {label}
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-80 max-w-[calc(100vw-1rem)] p-1">
+      <PopoverContent align="start" className="max-h-[min(28rem,70dvh)] w-80 max-w-[calc(100vw-1rem)] overflow-y-auto p-1">
         {children(() => setOpen(false))}
       </PopoverContent>
     </Popover>
@@ -199,9 +202,9 @@ function Chips({ sessionId, activity }: { sessionId: string; activity: Activity 
         </PopoverChip>
       )}
       {shells.count > 0 && (
-        <button type="button" className={CHIP} onClick={() => opens.shell(shellTarget(shells.rows))} data-testid="activity-chip-shells">
-          <ChipLabel icon={SquareTerminalIcon} label={SHELLS_LABEL} count={shells.count} />
-        </button>
+        <PopoverChip testId="activity-chip-shells" label={<ChipLabel icon={SquareTerminalIcon} label={SHELLS_LABEL} count={shells.count} />}>
+          {(done) => <ShellRows sessionId={sessionId} shells={shells} done={done} />}
+        </PopoverChip>
       )}
       {waiting.length === 1 ? (
         <button type="button" className={CHIP} onClick={() => opens.child(waiting[0].subagentId)} data-testid="activity-chip-waiting">
@@ -233,7 +236,6 @@ function Group({ title, children }: { title: string; children: ReactNode }) {
 /** Every kind of the session's activity, grouped, for the one chip that stands for them all. */
 function Groups({ sessionId, activity, done }: { sessionId: string; activity: Activity; done: () => void }) {
   const { agents, shells, waiting, automations } = activity
-  const opens = useOpeners(sessionId)
   const openAutomations = useContext(OpenAutomations)
   return (
     <div className="flex flex-col gap-3" data-testid="activity-groups">
@@ -249,12 +251,7 @@ function Groups({ sessionId, activity, done }: { sessionId: string; activity: Ac
       )}
       {shells.count > 0 && (
         <Group title={SHELLS_LABEL}>
-          <ul className="flex flex-col">
-            {shells.rows.map((shell, index) => (
-              <ShellRow key={shell.callId ?? shell.taskId ?? index} sessionId={sessionId} shell={shell} open={() => { done(); opens.shell(shell) }} />
-            ))}
-            <More count={shells.count} shown={shells.rows.length} />
-          </ul>
+          <ShellRows sessionId={sessionId} shells={shells} done={done} />
         </Group>
       )}
       {openAutomations !== null && showsAutomations(automations) && (

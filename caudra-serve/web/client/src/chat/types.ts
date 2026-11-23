@@ -337,11 +337,24 @@ export interface ChatSession extends Transcript {
   /** Each working child's prefill, apart from its conversation so a progress frame changes nothing
    * else. A child's own `live.prefill` never takes progress. */
   childPrefill: Readonly<Record<string, Prefill>>
+  /** The latest output of each running background shell, by task id, apart from the transcript so a push
+   * changes nothing else. */
+  taskOutputs?: Readonly<Record<string, LiveTaskOutput>>
+}
+
+/** The last bytes a running background shell printed, of `bytes` in all, and the call that started it in the
+ * conversation of `subagentId`, the session's own when absent. */
+export interface LiveTaskOutput {
+  invocationId: string
+  toolCallId: string
+  subagentId?: string
+  tail: string
+  bytes: number
 }
 
 /** A session apart from its transcript and prefills, which streaming changes
  * frame by frame, for views that never read them. */
-export type SessionFields = Omit<ChatSession, keyof Transcript | "prefill" | "childPrefill">
+export type SessionFields = Omit<ChatSession, keyof Transcript | "prefill" | "childPrefill" | "taskOutputs">
 
 /** Children with sessions of their own, or Vendor children, whose calls the server projects on the parent. */
 export type ChildTier = "sessions" | "vendor"

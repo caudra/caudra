@@ -51,7 +51,8 @@ import {
 import type { Ask, RequestId } from "@/chat/types"
 import { readCatalog, type ModelCatalog } from "@/composer/catalog"
 import { outputPageSchema, RUNTIME_SHARED, structuredEventNotificationSchema, type OutputPage, type StructuredNotification } from "@/acp/structured"
-import { TASK_METHODS, taskReportSchema, type TaskReport } from "@/acp/tasks"
+import { SHELL_BACKGROUND, SHELL_STOP, shellBackgroundResultSchema, shellStopResultSchema, type ShellCall } from "@/acp/shell"
+import { TASK_METHODS, TASK_OUTPUT, taskOutputSchema, taskReportSchema, type TaskOutput, type TaskOutputTarget, type TaskReport } from "@/acp/tasks"
 import { FORK_METHOD, RENAME_METHOD, RENAME_FEATURE, ARRANGEMENT_FEATURE, RENAMED_NOTIFICATION, sessionFeatures, type ForkParams, type RenameParams } from "@/sessions/rename"
 import { taskBackgroundResultSchema, taskGuideResultSchema, taskListResultSchema, taskTranscriptResultSchema } from "@/sessions/meta"
 import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, btwAskedSchema, btwCancelledSchema, btwEndedSchema, btwStartedSchema, btwUpdateSchema, type BtwAsked, type BtwEnded, type BtwStarted, type BtwUpdate } from "@/acp/btw"
@@ -172,6 +173,14 @@ export interface AcpChannel {
   /** A page of a task's saved transcript, of the run `invocationId` names or else its newest; a child
    * session's read names the snapshot it holds and the live ids no page showed. */
   taskTranscript: (sessionId: string, taskId: string, cursor: TranscriptPosition, held?: { invocationId?: string; snapshotId?: string; have?: readonly string[] }) => Promise<TranscriptPage>
+  /** What a background shell printed so far, the last of it once it ended. Needs `task/output`. */
+  taskOutput: (sessionId: string, target: TaskOutputTarget) => Promise<TaskOutput>
+  /** Stops a running foreground shell command and nothing else: its call ends cancelled and the turn goes on. Needs
+   * `shell/control`; `shellConflict` reads why a refusal changed nothing. */
+  stopShell: (sessionId: string, call: ShellCall) => Promise<void>
+  /** Moves a running foreground shell command to the background, answering the task it runs on. Needs
+   * `shell/control`; `shellConflict` reads why a refusal changed nothing. */
+  backgroundShell: (sessionId: string, call: ShellCall) => Promise<string>
   /** The session's queue. */
   ownerQueue: (sessionId: string) => Promise<OwnerQueue>
   /** Changes the owner's queue as listed at `revision`. */
@@ -423,6 +432,12 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       taskGuideResultSchema.parse(await agent.request("_caudra/task/guide", { sessionId, taskId, message, interrupt })),
     backgroundTask: async (sessionId, taskId) =>
       taskBackgroundResultSchema.parse(await agent.request("_caudra/task/background", { sessionId, taskId })),
+    taskOutput: async (sessionId, target) => taskOutputSchema.parse(await agent.request(TASK_OUTPUT, { sessionId, ...target })),
+    stopShell: async (sessionId, call) => {
+      shellStopResultSchema.parse(await agent.request(SHELL_STOP, { sessionId, ...call }))
+    },
+    backgroundShell: async (sessionId, call) =>
+      shellBackgroundResultSchema.parse(await agent.request(SHELL_BACKGROUND, { sessionId, ...call })).taskId,
     taskTranscript: async (sessionId, taskId, cursor, held = {}) =>
       taskTranscriptResultSchema.parse(
         await agent.request("_caudra/task/transcript", {

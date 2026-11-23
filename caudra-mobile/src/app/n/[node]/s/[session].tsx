@@ -25,7 +25,8 @@ import { MessageList } from "~/chat/message-list"
 import { PlanReady } from "~/chat/plan-ready"
 import { useSavedTranscript } from "~/chat/saved-transcript"
 import { RowServices } from "~/chat/services"
-import { OpenSheet, RowScopeContext, type ChatSheet, type RowScope } from "~/chat/sheets"
+import { OpenSheet, RowScopeContext, ShowCallInChat, type ChatSheet, type RowScope } from "~/chat/sheets"
+import { useChatReveal, useShowCall } from "~/chat/show-in-chat"
 import { Composer } from "~/composer/composer"
 import { PlanChoiceSheet } from "~/composer/plan-choice"
 import { FollowAction } from "~/push/follow-action"
@@ -69,6 +70,8 @@ function Conversation({
     tree: selectedWorktree(projects?.filter(p => p.instance === session.instance) ?? null, session.id, session.cwd),
   }), [projects, session.id, session.node, session.instance, session.cwd])
   const scope = useMemo<RowScope>(() => ({ sessionId: session.id, callSessionId: session.id, nested: false }), [session.id])
+  const reveal = useChatReveal(session.id, null)
+  const showCall = useShowCall(session.id, setSheet)
   return (
     <MediaScopeContext value={media}>
       <OpenSheet value={setSheet}>
@@ -76,7 +79,7 @@ function Conversation({
           <View className="flex-1 bg-background" style={{ paddingBottom: insets.bottom }}>
             <AttentionSeat sessionId={session.id} asks={session.asks} writable={writable}>
               <RowServices rootSessionId={session.id} sessionId={session.id}>
-                <MessageList key={session.id} sessionId={session.id} running={running} closeFind={closeFind} footers />
+                <MessageList key={session.id} sessionId={session.id} running={running} closeFind={closeFind} footers reveal={reveal.site} onRevealed={reveal.revealed} />
               </RowServices>
               <ActivityLine session={session} />
             </AttentionSeat>
@@ -87,7 +90,9 @@ function Conversation({
             <BtwSheet sessionId={session.id} ready={ready} />
             <PlanChoiceSheet sessionId={session.id} />
           </View>
-          <ChatSheets sessionId={session.id} sheet={sheet} open={setSheet} close={() => setSheet(null)} onFullScreen={onFullScreen} />
+          <ShowCallInChat value={showCall}>
+            <ChatSheets sessionId={session.id} sheet={sheet} open={setSheet} close={() => setSheet(null)} onFullScreen={onFullScreen} />
+          </ShowCallInChat>
         </RowScopeContext>
       </OpenSheet>
     </MediaScopeContext>

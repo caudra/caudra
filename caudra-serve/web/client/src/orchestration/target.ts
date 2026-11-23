@@ -1,9 +1,11 @@
 import { listedChild } from "@/chat/children/session"
+import type { ShellTarget } from "@/chat/side-view"
 import type { ChatSession, Subagent } from "@/chat/types"
 
-import { ACTIVE_STATES, runKey, taskAgent, type Task, type TaskRun } from "./model"
+import { ACTIVE_STATES, parentInvocation, runKey, taskAgent, type Task, type TaskRun } from "./model"
 
 const AGENT_KIND = "agent"
+const SHELL_KIND = "shell"
 const CANCELLING = "cancelling"
 
 type Children = Pick<ChatSession, "subagents" | "childConversations">
@@ -64,6 +66,24 @@ export function conversationOf(task: Run, session: Children | undefined, transcr
   const live = liveChild(task, session)
   if (live === null) return transcripts ? runKey({ taskId: task.task_id, invocationId: task.invocation_id }) : null
   return transcripts || session?.subagents.some((row) => row.id === live) ? live : null
+}
+
+/** The child whose conversation started `task`, by the key the session keeps it under, or null for the session's own. */
+export function taskOwner(task: Task, tasks: readonly Task[], rows: readonly Subagent[]): string | null {
+  const invocation = parentInvocation(task)
+  const owner = invocation === null ? undefined : tasks.find((agent) => agent.invocation_id === invocation)
+  return owner === undefined ? null : (taskAgent(owner, rows)?.id ?? owner.task_id)
+}
+
+/** The command a shell task runs, by the call that started it in its owner's conversation, or null for any other task. */
+export function shellOfTask(task: Task, tasks: readonly Task[], rows: readonly Subagent[]): ShellTarget | null {
+  return task.kind === SHELL_KIND ? { callId: task.call_id, lane: taskOwner(task, tasks, rows), taskId: task.task_id } : null
+}
+
+/** Whether the shell task `listed` is the command `shown`: by its task, else by the call that started it in the same conversation. */
+export function sameShellTask(listed: ShellTarget | null, shown: ShellTarget): boolean {
+  if (listed === null) return false
+  return shown.taskId === undefined ? listed.callId === shown.callId && listed.lane === shown.lane : listed.taskId === shown.taskId
 }
 
 /** The row a view shows for `task`: its live child's while the run is the

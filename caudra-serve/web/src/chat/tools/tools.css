@@ -556,6 +556,16 @@
   max-height: none;
   overflow: visible;
 }
+.tool-window[data-fill] {
+  min-height: 0;
+  flex: 1 1 0;
+}
+.tool-window[data-fill] > .tool-window-scroll {
+  min-height: 0;
+  max-height: none;
+  flex: 1 1 0;
+  overflow: auto;
+}
 .tool-window-control {
   font-size: 0.75rem;
   color: var(--muted-foreground);

@@ -890,6 +890,7 @@ fn status(session: SessionId, revision: Counter, activity: &Activity) -> Message
                     id: subagent.id.clone(),
                     name: subagent.name.clone(),
                     started_at_ms: Counter(subagent.started_at_ms),
+                    background: subagent.background,
                 })
                 .collect(),
             more: activity.more,
@@ -901,6 +902,8 @@ fn status(session: SessionId, revision: Counter, activity: &Activity) -> Message
                     call_id: shell.call_id.clone(),
                     subagent: shell.subagent.clone(),
                     task: shell.task.clone(),
+                    started_at_ms: (shell.started_at_ms > 0)
+                        .then_some(Counter(shell.started_at_ms)),
                 })
                 .collect(),
             todos: activity.todos.clone(),
@@ -1027,6 +1030,7 @@ mod tests {
                 id: random_id().unwrap().to_string(),
                 name: widest(MAX_LABEL_BYTES),
                 started_at_ms: u64::MAX,
+                background: Some(true),
             })
             .collect();
         let shells = (0..=MAX_LISTED_SHELLS)
@@ -1034,6 +1038,7 @@ mod tests {
                 call_id: widest(MAX_LABEL_BYTES),
                 subagent: Some(widest(MAX_LABEL_BYTES)),
                 task: Some(widest(MAX_LABEL_BYTES)),
+                started_at_ms: u64::MAX,
             })
             .collect();
         let texts = vec![widest(MAX_TODO_CHARS * 2); MAX_LIVE_TODOS * 2];

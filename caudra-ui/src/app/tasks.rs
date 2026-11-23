@@ -1007,6 +1007,7 @@ impl App {
                     name: chat.name.clone(),
                     started_at_ms: card
                         .map_or(0, |card| card.created_at.saturating_mul(MILLIS_PER_SECOND)),
+                    background: card.map(|card| card.background),
                 })
             })
             .collect()

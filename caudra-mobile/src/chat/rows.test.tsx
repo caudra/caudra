@@ -10,7 +10,9 @@ import { childUsage } from "@/chat/children/facts"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { CHILD_DETAILS, CHILD_STATES, conversationLabel } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
+import { toolKey } from "@/chat/draft"
 import { EMPTY_TRANSCRIPT, reduce } from "@/chat/reducer"
+import { OPEN_OUTPUT } from "@/chat/shell-view"
 import type { TimelineRow } from "@/chat/timeline"
 import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
 import type { ChatEvent, ChatItem, ChatSession, Subagent, ToolItem } from "@/chat/types"
@@ -185,4 +187,19 @@ test("a child's status line opens its conversation", async () => {
   const open = await renderRow(row("subagent", SPAWNED.key))
   await fireEvent.press(screen.getByTestId("subagent-row"))
   expect(open).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD.id })
+})
+
+test.each<[string, RowScope, string | null]>([
+  ["the session's own", ROOT, null],
+  ["a child's", { ...IN_CHILD, lane: CHILD.id }, CHILD.id],
+])("a running command in %s rows opens its output beside its line", async (_rows, scope, lane) => {
+  const shell: ToolItem = { ...DELEGATION, key: toolKey("call-shell"), id: "call-shell", call: { ...DELEGATION.call, title: "make", toolName: "shell", kind: "execute", rawInput: { command: "make" } } }
+  const open = await renderRow(row("tool", shell.key), scope, shell)
+  await fireEvent.press(screen.getByRole("button", { name: OPEN_OUTPUT }))
+  expect(open).toHaveBeenCalledWith({ kind: "shell", shell: { callId: shell.id, lane } })
+})
+
+test("a call that runs no command offers no output to open", async () => {
+  await renderRow(row("tool", DELEGATION.key))
+  expect(screen.queryByRole("button", { name: OPEN_OUTPUT })).toBeNull()
 })

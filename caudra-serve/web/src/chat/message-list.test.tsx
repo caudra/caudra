@@ -11,6 +11,7 @@ import { JUMP_TO_LATEST as JUMP } from "@/chat/follow"
 import { FIND_LANE, MessageList, type EarlierPage } from "#web/chat/message-list"
 import { EARLIER_FAILED, LOADING_EARLIER, TRY_AGAIN } from "@/chat/children/words"
 import { CLOSE_FIND } from "@/chat/navigation"
+import { CALL_UNAVAILABLE, FINDING_CALL, SHOWING_CALL } from "@/chat/reveal"
 import { ASSISTANT_LABEL, compileReview } from "@/chat/review"
 import { THINKING_LABEL, THOUGHT_LABEL } from "@/chat/reasoning-summary"
 import { TODO_TOOL } from "@/chat/todos/model"
@@ -807,6 +808,61 @@ describe("following the transcript's end", () => {
 
     expect(follows(mount(view(transcript, id)))).toBe("following")
     expect(follows(mount(<MessageList transcript={transcript} sessionId={id} scope={`${id}:side`} />))).toBe("released")
+  })
+})
+
+describe("revealing a call", () => {
+  const REVEALED_ROW = '[data-row-key="tool:c1"]'
+  const FOUND = ["tool:c1"]
+  const MISSING = ["tool:gone"]
+  const said = (container: HTMLElement) => [...container.querySelectorAll('[role="status"]')].map((node) => node.textContent).filter(Boolean)
+  const fire = (target: EventTarget, type: string, fields: object = {}) => act(() => void target.dispatchEvent(Object.assign(new Event(type, { bubbles: true }), fields)))
+
+  test("marks the row it scrolled to, gives its control focus, and says so once, until the highlight fades", () => {
+    let revealed = 0
+    const container = mount(<MessageList transcript={liveTranscript(working()).source} sessionId="reveal-found" reveal={FOUND} onRevealed={() => void revealed++} />)
+    const row = container.querySelector<HTMLElement>(REVEALED_ROW)!
+    const arrived = { marked: row.dataset.revealed, focused: row.contains(document.activeElement), said: said(container), scrolled: shownList.scrolls.at(-1) }
+
+    fire(row.querySelector(".tool-toggle")!, "animationend", { animationName: "fade-in" })
+    const kept = row.dataset.revealed
+    fire(row, "animationend", { animationName: "row-revealed" })
+
+    expect(arrived).toEqual({ marked: "true", focused: true, said: [SHOWING_CALL], scrolled: 2 })
+    expect(kept).toBe("true")
+    expect(row.dataset.revealed).toBeUndefined()
+    expect(said(container)).toEqual([])
+    expect(revealed).toBe(1)
+  })
+
+  test("a still mark, as where motion is reduced, goes once the reader points at the list", () => {
+    const container = mount(<MessageList transcript={liveTranscript(working()).source} sessionId="reveal-still" reveal={FOUND} />)
+    const row = container.querySelector<HTMLElement>(REVEALED_ROW)!
+
+    fire(row, "pointerdown")
+
+    expect(row.dataset.revealed).toBeUndefined()
+  })
+
+  test("reads earlier pages for a call it does not hold, then says the call is unavailable once none are left", () => {
+    let reads = 0
+    let revealed = 0
+    const read = () => void reads++
+    const source = liveTranscript(working()).source
+    const shown = (earlier: EarlierPage | null) => <MessageList transcript={source} sessionId="reveal-paging" reveal={MISSING} earlier={earlier} onRevealed={() => void revealed++} />
+    const container = mount(shown({ reading: false, failed: false, read }))
+    const finding = said(container)
+
+    act(() => mounted.at(-1)!.render(shown({ reading: true, failed: false, read })))
+    const stillFinding = { said: said(container), revealed }
+    act(() => mounted.at(-1)!.render(shown(null)))
+
+    expect(finding).toEqual([FINDING_CALL])
+    expect(stillFinding).toEqual({ said: [FINDING_CALL], revealed: 0 })
+    expect(reads).toBe(1)
+    expect(said(container)).toEqual([CALL_UNAVAILABLE])
+    expect(revealed).toBe(1)
+    expect(container.querySelector("[data-revealed]")).toBeNull()
   })
 })
 

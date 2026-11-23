@@ -2,6 +2,7 @@
 //! a turn running, a question or permission request waiting on an answer,
 //! the subagents still running, and the main agent's todo list.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -44,6 +45,9 @@ pub(crate) struct Activity {
     session: SessionId,
     sink: ActivitySink,
     subagents: Vec<PaneSubagent>,
+    /// Whether each agent task the session's runtime lists runs in the
+    /// background, by task id.
+    modes: HashMap<String, bool>,
     told: Option<(PaneState, Vec<PaneShell>)>,
     /// Whether a subagent started or ended, or the todo list changed, since
     /// the sink was last told.
@@ -56,6 +60,7 @@ impl Activity {
             session,
             sink,
             subagents: Vec::new(),
+            modes: HashMap::new(),
             told: None,
             moved: false,
         }
@@ -73,8 +78,20 @@ impl Activity {
             id: id.to_owned(),
             name: name.to_owned(),
             started_at_ms: wall_ms(),
+            background: self.modes.get(id).copied(),
         });
         self.moved = true;
+    }
+
+    /// Takes `modes`, whether each agent task runs in the background, as the
+    /// session's runtime lists them now.
+    pub(crate) fn subagent_modes(&mut self, modes: HashMap<String, bool>) {
+        for subagent in &mut self.subagents {
+            let background = modes.get(&subagent.id).copied();
+            self.moved |= subagent.background != background;
+            subagent.background = background;
+        }
+        self.modes = modes;
     }
 
     /// Whether a subagent the session started still runs.
@@ -155,9 +172,16 @@ fn wall_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use test_case::test_case;
 
     use super::*;
+
+    const SESSION: &str = "session";
+    const EARLY: &str = "early";
+    const LATE: &str = "late";
+    const NAME: &str = "Review";
 
     #[test_case(&[], false, false, PaneState::Idle ; "idle")]
     #[test_case(&[], true, false, PaneState::Working ; "working")]
@@ -178,5 +202,41 @@ mod tests {
             session_state(waiting.iter().copied(), busy, plan_waits),
             expected
         );
+    }
+
+    fn told_modes(told: &Mutex<Vec<ActivityChange>>) -> Vec<Option<bool>> {
+        match told.lock().unwrap().last() {
+            Some(ActivityChange::Doing(doing)) => doing
+                .subagents
+                .iter()
+                .map(|subagent| subagent.background)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_subagent_is_told_with_its_mode_once_the_runtime_lists_it() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&told);
+        let mut activity = Activity::new(
+            SessionId::from(SESSION),
+            Arc::new(move |change| sink.lock().unwrap().push(change)),
+        );
+
+        activity.subagent_started(EARLY, NAME);
+        activity.tell(PaneState::Working, &[], None);
+        assert_eq!(told_modes(&told), [None]);
+
+        activity.subagent_modes(HashMap::from([
+            (EARLY.to_owned(), true),
+            (LATE.to_owned(), false),
+        ]));
+        activity.tell(PaneState::Working, &[], None);
+        assert_eq!(told_modes(&told), [Some(true)]);
+
+        activity.subagent_started(LATE, NAME);
+        activity.tell(PaneState::Working, &[], None);
+        assert_eq!(told_modes(&told), [Some(true), Some(false)]);
     }
 }

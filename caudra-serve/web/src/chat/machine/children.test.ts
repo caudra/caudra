@@ -288,13 +288,13 @@ test("a closed session forgets the child it showed, so reopening it shows the pa
     given(),
     ...selfReady(),
     message({ type: "OpenedChild", sessionId: SESSION, subagentId: CHILD }),
-    model((current) => expect(current.openChildren).toEqual({ [SESSION]: CHILD })),
+    model((current) => expect(current.sideViews).toEqual({ [SESSION]: { kind: "child", key: CHILD } })),
     message({ type: "ReleasedSession", request: "release-1", sessionId: SESSION }),
     effects.resolve("CloseSession", ({ request }) => ({ type: "CloseAnswered", request, sessionId: SESSION })),
     effects.expect("Done", { request: "release-1" }),
     effects.expect("CloseChat", { sessionId: SESSION }),
     effects.ignore("ScheduleFlush"),
-    model((current) => expect(current.openChildren).toEqual({}))
+    model((current) => expect(current.sideViews).toEqual({}))
   )
 })
 

@@ -96,7 +96,9 @@ use crate::server::Incoming;
 use crate::structured::Stage;
 use crate::translate::{META_NAMESPACE, MessageCursor, OpenCalls};
 use crate::turn::{DRAIN_TIMEOUT, PromptDirective, TurnEnd};
-use crate::{AcpRuntimeGuard, locked, methods, rename, structured, task_queue, translate};
+use crate::{
+    AcpRuntimeGuard, locked, methods, rename, structured, task_output, task_queue, translate,
+};
 
 const MISSING_PROMPT_ARGUMENTS: &str = "missing required MCP prompt arguments";
 pub(crate) const LINK_OUTSIDE_TREE: &str =
@@ -1022,6 +1024,11 @@ impl EventPump {
                         ends.clone(),
                     )),
                     smol::spawn(watch_shells(background.clone(), outbound.clone())),
+                    smol::spawn(task_output::watch(
+                        background.clone(),
+                        outbound.clone(),
+                        sid.clone(),
+                    )),
                 )
             })
         };

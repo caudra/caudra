@@ -43,8 +43,10 @@ mod restore;
 mod rewind;
 mod server;
 mod session;
+mod shell_control;
 mod structured;
 mod tabs;
+mod task_output;
 mod task_queue;
 mod tasks;
 #[cfg(all(test, unix))]

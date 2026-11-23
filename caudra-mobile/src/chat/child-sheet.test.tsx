@@ -1,5 +1,6 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
+import { useState } from "react"
 import { Alert } from "react-native"
 
 import { NO_RUNTIME, RETRY_NOW_FEATURE, type TaskQueueChanged } from "@/acp/controls"
@@ -7,6 +8,8 @@ import { applyLive, newConversation } from "@/chat/children/reconcile"
 import { childStanding } from "@/chat/children/standing"
 import { BACK_TO_MAIN, BACKGROUND_CHILD, LOAD_EARLIER, BACKGROUND_FAILED, BACKGROUNDING_CHILD, BACKGROUND_WHILE_STOPPING, CHILD_STATES, DOCK_REASONS, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, notRunningText, STOP_CHILD, STOP_KEEPS, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
+import { toolKey } from "@/chat/draft"
+import { SHOW_IN_CHAT, type CallSite } from "@/chat/reveal"
 import { RETRY_NOW_LABEL } from "@/controls/model"
 import { NO_PREFILL } from "@/chat/prefill"
 import { panelTitle, TODO_TOOL } from "@/chat/todos/model"
@@ -16,8 +19,10 @@ import { GUIDANCE_RETURNED_TEXT } from "@/composer/task-lanes"
 import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDANCE_TAKEN, GUIDE_FEATURE, GUIDE_FIELD, REPLACE, REPLACE_CURRENT, REPLACEMENT_ACCEPTED, runKey, SEND_GUIDANCE, type Task } from "@/orchestration/model"
 import { prefillText, PROCESSING_PROMPT } from "@/status/prefill-words"
 import { StoreContext, type AppState, type AppStore } from "@/store"
+import { ChatSheets } from "~/chat/chat-sheets"
 import { CHILD_ACTIONS, ChildSheet, SEND_OPTIONS } from "~/chat/child-sheet"
-import { OpenSheet, type ChatSheet } from "~/chat/sheets"
+import { OpenSheet, ShowCallInChat, type ChatSheet } from "~/chat/sheets"
+import { useShowCall } from "~/chat/show-in-chat"
 import { openStore, SESSION, sessionWith } from "~/test/chat-session"
 
 const CHILD: Subagent = { id: "child-1", label: "Fix the parser", state: "working", tokens: null, activity: null, error: null }
@@ -360,4 +365,27 @@ test("a nested child names the children above it, and each opens its own convers
   expect(screen.queryByTestId(`child-step-${SIBLING.id}`)).toBeNull()
   await fireEvent.press(screen.getByTestId(`child-step-${CHILD.id}`))
   expect(openSheet).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD.id })
+})
+
+test("Show in chat from a nested child opens its parent's conversation and keeps the call to scroll to there", async () => {
+  const delegation = "call-nested"
+  const nested: Subagent = { ...CHILD, id: "child-3", label: "Read the grammar", parentSessionId: `${SESSION}/${CHILD.id}`, parentToolCallId: delegation }
+  const store = openStore(sessionWith([], { subagents: [CHILD, SIBLING, nested] }), [GUIDE_FEATURE])
+  function Chat() {
+    const [sheet, setSheet] = useState<ChatSheet | null>({ kind: "child", subagentId: nested.id })
+    const showCall = useShowCall(SESSION, setSheet)
+    return (
+      <OpenSheet value={setSheet}>
+        <ShowCallInChat value={showCall}>
+          <ChatSheets sessionId={SESSION} sheet={sheet} open={setSheet} close={() => setSheet(null)} onFullScreen={jest.fn()} />
+        </ShowCallInChat>
+      </OpenSheet>
+    )
+  }
+  await render(<StoreContext value={store}><Chat /></StoreContext>)
+  await fireEvent.press(screen.getByRole("button", { name: SHOW_IN_CHAT }))
+  const site: CallSite = { lane: CHILD.id, keys: [toolKey(delegation)], expand: false }
+  expect(screen.getByRole("header")).toHaveTextContent(CHILD.label)
+  expect(store.getState().sideViews[SESSION]).toEqual({ kind: "child", key: CHILD.id })
+  expect(store.getState().chatReveal[SESSION]).toEqual(site)
 })

@@ -1,14 +1,15 @@
 import { LegendList, type LegendListRef } from "@legendapp/list/react"
 import { ChevronDownIcon, ChevronUpIcon, XIcon } from "lucide-react"
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 
+import { DISMISS } from "@/chat/ask-words"
 import { CITE_CONVERSATION } from "#web/chat/cite-source"
 import { useDensity } from "#web/chat/density"
 import { AT_END_PX, follow, FOLLOWING, JUMP_TO_LATEST, LIST_TOP_PX, SCROLL_INPUT_MS, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "@/chat/follow"
 import { FollowOutput } from "#web/chat/follow-output"
 import { inCapturedWindow } from "#web/chat/following-window"
 import { NearRoot } from "#web/chat/near"
-import { lastRowOf } from "@/chat/reveal"
+import { CALL_UNAVAILABLE, FINDING_CALL, lastRowOf, SHOWING_CALL } from "@/chat/reveal"
 import { ConversationRunning } from "@/chat/streaming"
 import { EARLIER_FAILED, LOAD_EARLIER, LOADING_EARLIER, TRY_AGAIN } from "@/chat/children/words"
 import { CLOSE_FIND, CONVERSATION_TURNS, FIND, matchCount, matchingRows, NEXT_MATCH, PREVIOUS_MATCH, turnLabel, turnStops } from "@/chat/navigation"
@@ -18,6 +19,7 @@ import { TimelineItem } from "#web/chat/timeline-row"
 import { openRow } from "@/chat/tools/pins"
 import { TranscriptContext, usePicked, useRows, useTranscript, type TranscriptSource } from "@/chat/transcript"
 import { lastPrompt } from "@/chat/turns"
+import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { dispatchKey, keyContext } from "#web/lib/keybindings"
@@ -53,6 +55,44 @@ export const FIND_LANE = "data-find-lane"
 const DIALOG = '[role="dialog"], [role="alertdialog"]'
 /** The roots of the mounted lists, among which a Find key picks one. */
 const finders = new Set<HTMLElement>()
+/** How far down the view a row a reveal scrolls to sits, as a share of its height. */
+const REVEAL_AT = 0.25
+/** How many earlier pages a reveal reads for its rows before it gives up. */
+const REVEAL_PAGES = 10
+/** The highlight on a revealed row, whose end lets the row go. */
+const REVEALED_ANIMATION = "row-revealed"
+/** A revealed row's main control: a card's toggle, else the first control it holds. */
+const MAIN_CONTROL = ".tool-toggle"
+const FOCUSABLE = "button:not([disabled]), a[href], [tabindex]:not([tabindex='-1'])"
+
+/** The row a reveal landed on, until its highlight fades or the reader moves on, and how to let it go. */
+const RevealedRow = createContext<{ key: string | null; settle: () => void }>({ key: null, settle: () => undefined })
+
+/** A row of the list. While a reveal landed on it, it is marked, and its main control takes focus without scrolling. */
+function RowFrame({ row, index, children }: { row: TimelineRow; index: number; children: ReactNode }) {
+  const { key, settle } = useContext(RevealedRow)
+  const frame = useRef<HTMLDivElement>(null)
+  const revealed = key === row.key
+  useEffect(() => {
+    if (!revealed) return
+    const node = frame.current
+    const control = node?.querySelector<HTMLElement>(MAIN_CONTROL) ?? node?.querySelector<HTMLElement>(FOCUSABLE)
+    control?.focus({ preventScroll: true })
+  }, [revealed])
+  return (
+    <div
+      ref={frame}
+      className="timeline-row chat-lane"
+      data-row-key={row.key}
+      data-row-index={index}
+      data-kind={row.kind}
+      data-revealed={revealed || undefined}
+      onAnimationEnd={(event) => event.animationName === REVEALED_ANIMATION && settle()}
+    >
+      {children}
+    </div>
+  )
+}
 
 /** The page of rows before the first one shown, which the list reads at its top. */
 export interface EarlierPage {
@@ -176,9 +216,11 @@ export const MessageList = memo(function MessageList({
   running?: boolean
   /** What shows under the last row of the turn the prompt `messageId` started. */
   turnFooter?: (messageId: string) => ReactNode
-  /** Items to scroll to, the last one shown, and then to call `onRevealed`. */
+  /** Items to scroll to, the last one shown, and then to call `onRevealed`.
+   * Where none is shown, the list reads up to `REVEAL_PAGES` earlier pages for
+   * them, then says the call is unavailable and calls `onRevealed`. */
   reveal?: readonly string[]
-  /** Whether the row scrolled to opens, and the item of `reveal` it shows with it. */
+  /** Whether the row scrolled to opens. A group always opens, and this opens its items in `reveal` too. */
   expand?: boolean
   onRevealed?: () => void
   /** The page before the first row, where there is one to read. Its rows never count as new. */
@@ -239,24 +281,48 @@ export const MessageList = memo(function MessageList({
     if (current.current.mode === "following") toEnd()
   }, [toEnd])
   const goTo = useCallback(
-    (index: number) => {
+    (index: number, offset = LIST_TOP_PX) => {
       dispatch({ type: "released" })
-      void list.current?.scrollToIndex({ index, animated: false, viewPosition: 0, viewOffset: LIST_TOP_PX })
+      void list.current?.scrollToIndex({ index, animated: false, viewPosition: 0, viewOffset: offset })
     },
     [dispatch]
   )
+  const [revealedKey, setRevealedKey] = useState<string | null>(null)
+  const settle = useCallback(() => setRevealedKey(null), [])
+  const revealedRow = useMemo(() => ({ key: revealedKey, settle }), [revealedKey, settle])
+  const [seeking, setSeeking] = useState(false)
+  const [lost, setLost] = useState(false)
+  const paging = useRef<{ keys: readonly string[] | undefined; pages: number }>({ keys: undefined, pages: 0 })
   useEffect(() => {
-    if (!reveal?.length) return
-    const index = lastRowOf(rows, reveal)
-    if (index < 0) return
-    if (expand) {
-      const row = rows[index]!
-      const opened = row.kind === "work-group" ? [row.key, ...row.ids.filter((id) => reveal.includes(id))] : [row.key]
-      for (const key of opened) openRow(`${sessionId}:${key}`)
+    if (!reveal?.length) {
+      setSeeking(false)
+      return
     }
-    goTo(index)
+    if (paging.current.keys !== reveal) {
+      paging.current = { keys: reveal, pages: 0 }
+      setLost(false)
+    }
+    const index = lastRowOf(rows, reveal)
+    if (index < 0) {
+      const reads = earlier !== null && !earlier.failed && paging.current.pages < REVEAL_PAGES
+      setSeeking(reads)
+      if (reads && !earlier.reading) {
+        paging.current.pages += 1
+        earlier.read()
+      }
+      if (reads || earlier?.reading) return
+      setLost(true)
+      onRevealed?.()
+      return
+    }
+    setSeeking(false)
+    const row = rows[index]!
+    const opened = row.kind === "work-group" ? [row.key, ...row.ids.filter((id) => expand && reveal.includes(id))] : expand ? [row.key] : []
+    for (const key of opened) openRow(`${sessionId}:${key}`)
+    goTo(index, (scroller.current?.clientHeight ?? 0) * REVEAL_AT)
+    setRevealedKey(row.key)
     onRevealed?.()
-  }, [reveal, expand, rows, sessionId, goTo, onRevealed])
+  }, [reveal, expand, rows, earlier, sessionId, goTo, onRevealed])
   useLayoutEffect(() => {
     readingEarlier.current = earlier?.reading === true
   }, [earlier])
@@ -373,17 +439,17 @@ export const MessageList = memo(function MessageList({
   }
   const renderRow = useCallback(
     ({ item: row, index }: { item: TimelineRow; index: number }) => (
-      <div className="timeline-row chat-lane" data-row-key={row.key} data-row-index={index} data-kind={row.kind}>
+      <RowFrame row={row} index={index}>
         <TimelineItem row={row} />
         {row.footer !== null && turnFooter?.(row.footer)}
-      </div>
+      </RowFrame>
     ),
     [turnFooter]
   )
   const unseen = unseenLabel(state)
   const restored = opened.mode === "released" && opened.position !== null ? rows.findIndex((row) => row.key === opened.position!.row) : -1
   return (
-    <TranscriptContext value={transcript}><ConversationRunning value={running}><MediaProvider key={sessionId} transcripts={[transcript]} sessionId={rootSessionId}><FollowOutput value={followOutput}><NearRoot value={scrollRoot}>
+    <TranscriptContext value={transcript}><ConversationRunning value={running}><MediaProvider key={sessionId} transcripts={[transcript]} sessionId={rootSessionId}><FollowOutput value={followOutput}><NearRoot value={scrollRoot}><RevealedRow value={revealedRow}>
       <div
         ref={root}
         className="@container/timeline relative flex min-h-0 flex-1 flex-col"
@@ -437,7 +503,35 @@ export const MessageList = memo(function MessageList({
             input(0, event.target, true)
           } else endIntent.current = null
         }}
+        onWheel={settle}
+        onTouchMove={settle}
+        onPointerDown={settle}
+        onKeyDown={settle}
       >
+        {(seeking || lost) && (
+          <div className="pointer-events-none absolute inset-x-0 top-2 z-10 flex justify-center px-4" data-testid="reveal-status">
+            {lost ? (
+              <div className="pointer-events-auto">
+                <Notice
+                  tone="info"
+                  role="status"
+                  action={
+                    <Button type="button" size="icon-xs" variant="ghost" className="pointer-coarse:size-11" aria-label={DISMISS} title={DISMISS} onClick={() => setLost(false)}>
+                      <XIcon aria-hidden />
+                    </Button>
+                  }
+                >
+                  {CALL_UNAVAILABLE}
+                </Notice>
+              </div>
+            ) : (
+              <p className="rounded-md bg-background/90 px-2 py-1 text-xs text-muted-foreground shadow-sm" role="status">{FINDING_CALL}</p>
+            )}
+          </div>
+        )}
+        {(reveal !== undefined || revealedKey !== null) && (
+          <p className="sr-only" role="status">{revealedKey === null ? "" : SHOWING_CALL}</p>
+        )}
         {finding && (
           <div
             className="timeline-find flex items-center gap-1 border-b px-3 py-1"
@@ -536,6 +630,6 @@ export const MessageList = memo(function MessageList({
           </Button>
         )}
       </div>
-    </NearRoot></FollowOutput></MediaProvider></ConversationRunning></TranscriptContext>
+    </RevealedRow></NearRoot></FollowOutput></MediaProvider></ConversationRunning></TranscriptContext>
   )
 })

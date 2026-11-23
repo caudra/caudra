@@ -25,6 +25,7 @@ import { Markdown } from "~/markdown/markdown"
 import { Clock } from "~/chat/clock"
 import { DecisionChips } from "~/chat/decisions"
 import { MediaList } from "~/chat/media"
+import { OpenOutputButton, useOpenOutput } from "~/chat/open-output"
 import { useFoldKey } from "~/chat/services"
 import { RowActions } from "~/chat/row-sheet"
 import { OpenSheet } from "~/chat/sheets"
@@ -121,6 +122,7 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
   const line = (
     <View className="min-w-0 flex-1 flex-row items-center gap-2">
       {live && <ActivityIndicator size="small" />}
+      <Icon icon={icons.thinking} size="sm" className="text-muted-foreground" />
       <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">
         {header}
         {time}
@@ -155,6 +157,7 @@ function settledMedia(call: ToolCallState): MediaItem[] {
 export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   const item = useShownItem(id)
   const [open, setOpen] = useOpen(useFoldKey(id), item?.type === "tool" && tierOf(item.call) !== "row")
+  const openOutput = useOpenOutput(item?.type === "tool" ? item : undefined)
   if (item?.type !== "tool") return null
   const parts = headerOf(item.call)
   const icon = toolIcons[toolEntry(item.call.structured?.card?.family, item.call.toolName).icon]
@@ -162,7 +165,7 @@ export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
     <RowActions target={{ kind: "item", key: id }} label={rowName(parts)}>
       {(actions) => (
         <View testID="tool-row" className="gap-2">
-          <Fold line={<ToolLine parts={parts} icon={icon} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions}>
+          <Fold line={<ToolLine parts={parts} icon={icon} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions} action={openOutput && <OpenOutputButton onPress={openOutput} />}>
             <ToolBody item={item} />
             <OpenFileAction call={item.call} />
           </Fold>

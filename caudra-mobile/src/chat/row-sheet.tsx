@@ -9,6 +9,7 @@ import { CITE_LABEL, CITE_PROMPT, CITE_REPLY, CITED_OUT_OF_VIEW } from "@/chat/c
 import { closeOpenBlocks } from "@/chat/copy-markdown"
 import type { CountFact } from "@/chat/count-facts"
 import { messageDetails } from "@/chat/message-details"
+import { OPEN_OUTPUT } from "@/chat/shell-view"
 import {
   canFork,
   COPY_LABELS,
@@ -49,6 +50,7 @@ import type { RestoreMode } from "@/store/controls"
 import { BottomSheet, Buttons, OptionRow, SaidLine, SheetButton, SheetTitle } from "~/asks/controls"
 import { MediaScopeContext } from "~/chat/media"
 import { RevealRow } from "~/chat/reveal-row"
+import { useOpenOutput } from "~/chat/open-output"
 import { OpenSheet, RowScopeContext } from "~/chat/sheets"
 import { nativeNotifier } from "~/servers/notifier"
 import { copyText } from "~/ui/clipboard"
@@ -126,8 +128,9 @@ function Sheet({ testID, label, onClose, footer, children }: { testID: string; l
   )
 }
 
-/** The ways out of a call to what it touched: the child it started or the
- * agent tasks its output lists, and the file it names or shows in full. A
+/** The ways out of a call to what it touched: the output of the command it
+ * runs, the child it started or the agent tasks its output lists, and the
+ * file it names or shows in full. A
  * call in a child's conversation opens only the child its own session
  * started, never one the root's call of the same id did, as call ids are
  * unique only within a session. */
@@ -141,6 +144,7 @@ function ToolLinks({ item, close }: { item: ToolItem; close: () => void }) {
     return session && item.call.toolName === DELEGATING_TOOL ? session.delegations[delegationKey(session.id, scope.callSessionId, item.id)] : undefined
   })
   const transcripts = useApp((state) => scope !== null && sessionFeatures(state, scope.sessionId).includes(TRANSCRIPT_FEATURE))
+  const openOutput = useOpenOutput(item)
   const output = item.call.structured?.output
   const settled = output && !("deferred" in output) ? output : null
   const file = callFile(item.call)
@@ -161,6 +165,10 @@ function ToolLinks({ item, close }: { item: ToolItem; close: () => void }) {
   }
   const files = media !== null && store !== null
   return <>
+    {openOutput && <SheetButton testID="row-open-output" icon={icons.openOutput} label={OPEN_OUTPUT} onPress={() => {
+      close()
+      openOutput()
+    }} />}
     {delegated !== undefined && <SheetButton icon={icons.subagent} label={OPEN_SUBAGENT} onPress={child(delegated)} />}
     {files && file !== null && <SheetButton icon={icons.external} label={OPEN_FILE} onPress={openFile(file)} />}
     {files && shown !== null && <SheetButton icon={icons.external} label={OPEN_FULL_OUTPUT} onPress={openFile(shown.path, shown.line)} />}

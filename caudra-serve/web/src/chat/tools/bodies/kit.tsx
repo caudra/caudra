@@ -36,8 +36,8 @@ export const NotApplied = createContext(false)
  * every header does but the one over an output loaded later. */
 export const ExitInHeader = createContext(true)
 
-export function Text({ text }: { text: string }) {
-  return <BoundedText text={text} className={TEXT_STYLE} live={useContext(LiveOutput)} />
+export function Text({ text, numbered = false }: { text: string; numbered?: boolean }) {
+  return <BoundedText text={text} className={TEXT_STYLE} live={useContext(LiveOutput)} numbered={numbered} />
 }
 
 export function Caption({ children }: { children: ReactNode }) {

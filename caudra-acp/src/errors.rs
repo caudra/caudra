@@ -112,6 +112,15 @@ pub(crate) fn invalid_request(message: &str) -> AcpError {
     AcpError::new(ErrorCode::InvalidRequest.into(), message)
 }
 
+/// A request the target's current state rules out, `kind` naming that state.
+pub(crate) fn conflict(text: &str, kind: &str) -> AcpError {
+    described(
+        ErrorCode::InvalidRequest,
+        text,
+        json!({ DATA_DETAILS: text, DATA_KIND: kind }),
+    )
+}
+
 pub(crate) fn control_paused() -> AcpError {
     described(
         ErrorCode::InvalidRequest,

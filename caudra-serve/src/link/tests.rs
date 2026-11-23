@@ -1422,12 +1422,14 @@ fn a_remote_nodes_session_is_told_with_what_it_runs_as_that_changes() {
             id: format!("task-{name}"),
             name: name.to_owned(),
             started_at_ms: now_ms(),
+            background: Some(true),
         })
         .collect();
     let shells = vec![PaneShell {
         call_id: SHELL_CALL.to_owned(),
         subagent: Some(subagents[0].id.clone()),
         task: Some(SHELL_TASK.to_owned()),
+        started_at_ms: now_ms(),
     }];
     let todos = TodoSummary::of(&[TodoState::Completed, TodoState::InProgress], |state| {
         ("Ship it", *state)

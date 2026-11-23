@@ -1,0 +1,8 @@
+{
+  "code": -32600,
+  "message": "the shell command already runs in the background",
+  "data": {
+    "details": "the shell command already runs in the background",
+    "kind": "inBackground"
+  }
+}

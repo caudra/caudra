@@ -5,12 +5,25 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { startSession } from "./actions"
-import { SHELL_REVEAL_BACKGROUND, SHELL_REVEAL_PROMPT, SHELL_REVEAL_RELEASE, SHELL_REVEAL_REPLY } from "./model"
-import { stopFromCard } from "./timeline"
+import {
+  SHELL_CHILD_DONE,
+  SHELL_CHILD_LABEL,
+  SHELL_CHILD_OUTPUT,
+  SHELL_CHILD_PROMPT,
+  SHELL_CHILD_REPLY,
+  SHELL_REVEAL_BACKGROUND,
+  SHELL_REVEAL_PROMPT,
+  SHELL_REVEAL_RELEASE,
+  SHELL_REVEAL_REPLY,
+} from "./model"
+import { delegationCard, openConversation, stopFromCard } from "./timeline"
 import { STOP_TASK } from "../client/src/chat/children/words"
 import { shellsLabel } from "../src/status/session-status"
 
 const TASKS_PANEL = "tasks"
+const SHOW_IN_CHAT_SHOTS = "show-in-chat"
+const SPLIT_VIEWPORT = { width: 2000, height: 1000 }
+const SHELL_CARD = '[data-testid="tool-card"][data-tool="shell"]'
 
 test("a shell link opens the newest running command, and on a wide screen the Tasks panel at a background one", async ({ page }, info) => {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -52,6 +65,41 @@ test("a shell link opens the newest running command, and on a wide screen the Ta
     await stopFromCard(background, STOP_TASK).catch(() => undefined)
     await rm(release, { force: true })
   }
+})
+
+test("Show in chat from a command a subagent ran opens the subagent's conversation at that command", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  if (info.project.name === "desktop") await page.setViewportSize(SPLIT_VIEWPORT)
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await startSession(page, runtime.project)
+  await page.getByTestId("prompt").fill(SHELL_CHILD_PROMPT)
+  await page.getByTestId("send").click()
+  await expect(page.getByText(SHELL_CHILD_REPLY, { exact: true })).toBeVisible()
+
+  const conversation = await openConversation(delegationCard(page, { label: SHELL_CHILD_LABEL }))
+  await expect(conversation.getByText(SHELL_CHILD_DONE, { exact: true })).toBeVisible()
+  const list = conversation.getByTestId("message-list")
+  const command = conversation.locator(SHELL_CARD)
+  await list.dispatchEvent("wheel", { deltaY: -1 })
+  await expect(async () => {
+    if ((await command.count()) === 0) await list.evaluate((scroller) => scroller.scrollBy(0, -scroller.clientHeight))
+    await expect(command).toBeAttached({ timeout: 1_000 })
+  }).toPass()
+  await command.getByTestId("open-shell").click()
+  const view = page.getByTestId("shell-view")
+  await expect(view).toContainText(SHELL_CHILD_OUTPUT)
+
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await view.getByTestId("shell-show-in-chat").click()
+
+  await expect(view).toHaveCount(0)
+  const row = page.getByTestId("child-view").locator(".timeline-row").filter({ has: page.locator(SHELL_CARD) })
+  await expect(row).toHaveAttribute("data-revealed", "true")
+  await expect(row).toBeInViewport()
+  expect(await row.evaluate((node) => node.contains(document.activeElement))).toBe(true)
+  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, SHOW_IN_CHAT_SHOTS, `${info.project.name}-child-command.png`) })
 })
 
 /** Follows the active session's shell link, from its hover card on a wide
