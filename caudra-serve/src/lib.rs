@@ -412,7 +412,7 @@ pub enum ServeError {
         "no node with id {id} is paired with this server; list them with: caudra serve nodes list"
     )]
     NoSuchNode { id: String },
-    #[error("no scope is named {name}; the scopes are {known}")]
+    #[error("{name} is not a scope. The scopes are {known}")]
     UnknownScope { name: String, known: String },
     /// The running server links no process, for the reason it answered.
     #[error("{reason}")]

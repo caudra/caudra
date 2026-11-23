@@ -108,7 +108,7 @@ impl<'a> Requester<'a> {
             Self::Device => "a device",
             Self::Local => "a process of this machine",
             Self::Node(_) => "a node",
-            Self::Hub => "the hub's own work",
+            Self::Hub => "the hub, acting for no one,",
             Self::Capability => "a frame",
         }
     }
@@ -143,11 +143,11 @@ impl Resource {
 
     fn kind(self) -> &'static str {
         match self {
-            Self::Routes(_) => "its routes",
-            Self::Acp => "its sessions over ACP",
-            Self::Native => "a native attach",
-            Self::Mail => "its mail channel",
-            Self::Wake => "an agent wake",
+            Self::Routes(_) => "the node's routes",
+            Self::Acp => "the node's sessions over ACP",
+            Self::Native => "the node's sessions by native attach",
+            Self::Mail => "the node's mail channel",
+            Self::Wake => "the node's agents to wake them",
         }
     }
 }
@@ -170,7 +170,7 @@ pub(crate) struct Target<'a> {
 pub(crate) enum Refusal {
     #[error("This hub does not grant the node the {} scope", .scope.name())]
     NotGranted { scope: Scope },
-    #[error("This hub does not let {} reach {} of a node", .requester, .resource)]
+    #[error("This hub does not let {} reach {}", .requester, .resource)]
     NotPermitted {
         requester: &'static str,
         resource: &'static str,

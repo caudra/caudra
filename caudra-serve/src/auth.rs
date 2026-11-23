@@ -77,9 +77,9 @@ const UNKNOWN_HOST_REFUSED: &str = "refused a request for a host the server does
 pub(crate) const NO_CREDENTIAL_REFUSED: &str = "refused a request without a credential";
 pub(crate) const CLI_ONLY_REFUSED: &str = "refused a browser a command-line route";
 pub(crate) const HUB_OWN_WORK_REFUSED: &str =
-    "refused the hub a request it made for no one outside the lists it reads";
+    "refused a request the hub made for no one beyond reading its lists";
 pub(crate) const HUB_OWN_WORK: &str =
-    "The hub may read this machine's lists on its own, and do anything else only for someone\n";
+    "Acting for no one, the hub may only read this machine's lists\n";
 /// How a node hears of the command line and of a device signed out since.
 const COMMAND_LINE: &str = "command line";
 const SIGNED_OUT_DEVICE: &str = "signed-out device";

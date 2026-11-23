@@ -1624,7 +1624,7 @@ pub enum NodesAction {
         id: String,
         #[arg(required_unless_present = "none", value_name = "SCOPE")]
         scopes: Vec<String>,
-        /// Grant no scope, so the node stays paired but reaches nothing
+        /// Take every scope away. The node stays paired
         #[arg(long, conflicts_with = "scopes")]
         none: bool,
     },
