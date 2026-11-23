@@ -3,14 +3,16 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { listedChild } from "@/chat/children/session"
+import { toolKey } from "@/chat/draft"
 import { emptySession } from "@/chat/reducer"
-import type { Ask, ChatSession } from "@/chat/types"
+import type { Ask, ChatSession, ToolItem } from "@/chat/types"
 import { AUTOMATIONS_LABEL } from "@/controls/model"
 import type { SessionStatus } from "@/events/stream"
 import type { Task } from "@/orchestration/model"
 import { NO_CONTROLS, StoreContext, type AppStore } from "@/store"
-import { ActivityRow, ACTIVITY_TITLE, failedText, moreText, OpenAutomations, runningText, WAITING_LABEL } from "#web/status/activity-chips"
+import { ActivityRow, ACTIVITY_TITLE, failedText, moreText, OpenAutomations, ownerText, runningText, WAITING_LABEL } from "#web/status/activity-chips"
 import { quietStore } from "#web/test/seat"
+import { runAt } from "@/test/transcript"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -20,6 +22,9 @@ const SECOND = "child-2"
 const FIRST_LABEL = "Fix the parser"
 const SECOND_LABEL = "Review the change"
 const UNLISTED = 2
+const FOREGROUND_CALL = "call-fg"
+const COMMAND_LINE = "make test"
+const COMMAND = `${COMMAND_LINE}\nmake lint`
 
 let root: Root | null = null
 let host: HTMLElement | null = null
@@ -41,6 +46,11 @@ function status(more: Partial<SessionStatus> = {}): SessionStatus {
 
 function child(id: string, label: string) {
   return { ...listedChild({ task_id: id, invocation_id: id, label, state: "running", kind: "agent", created_at: 0 } as Task), id, label }
+}
+
+function shellCall(callId: string, command: string): ToolItem {
+  const call = { title: command, toolName: "shell", kind: "execute" as const, ...runAt("in_progress"), content: [], rawInput: { command }, rawOutput: null, subagentId: null }
+  return { type: "tool", key: toolKey(callId), id: callId, early: null, call }
 }
 
 function seeded(session: Partial<ChatSession>, told: SessionStatus = status()): AppStore {
@@ -77,7 +87,7 @@ describe("the activity row", () => {
   })
 
   test("counts the running subagents, lists those it can name and how many more, and opens one", async () => {
-    const store = seeded({ subagents: [child(FIRST, FIRST_LABEL)] }, status({ subagents: [{ id: FIRST, name: FIRST_LABEL, started_at_ms: 1 }], more: UNLISTED }))
+    const store = seeded({ subagents: [child(FIRST, FIRST_LABEL)] }, status({ subagents: [{ id: FIRST, name: FIRST_LABEL, started_at_ms: 1, background: true }], more: UNLISTED }))
     const openChild = mock()
     store.setState({ openChild })
     render(store)
@@ -86,10 +96,29 @@ describe("the activity row", () => {
 
     await act(async () => byTestId("activity-chip-running").click())
     expect(byTestId("activity-agent").textContent).toContain(FIRST_LABEL)
+    expect(byTestId("activity-agent").querySelector("[data-mode]")?.getAttribute("data-mode")).toBe("background")
     expect(document.body.textContent).toContain(moreText(UNLISTED))
 
     act(() => byTestId("activity-agent").click())
     expect(openChild).toHaveBeenCalledWith(SESSION, FIRST)
+  })
+
+  test("lists the running shells with their mode, command, owner and state, and opens one", async () => {
+    const running_shells = [{ call_id: FOREGROUND_CALL }, { call_id: "call-bg", subagent: FIRST, task: "shell-1", started_at_ms: 1 }]
+    const store = seeded({ subagents: [child(FIRST, FIRST_LABEL)], entities: { [toolKey(FOREGROUND_CALL)]: shellCall(FOREGROUND_CALL, COMMAND) } }, status({ shells: 2, running_shells }))
+    const revealInChat = mock()
+    store.setState({ revealInChat })
+    render(store)
+
+    await act(async () => byTestId("activity-chip-shells").click())
+    const [foreground, background] = document.querySelectorAll<HTMLElement>('[data-testid="activity-shell"]')
+    expect(foreground.querySelector("[data-mode]")?.getAttribute("data-mode")).toBe("foreground")
+    expect(foreground.querySelector(".font-mono")?.textContent).toBe(COMMAND_LINE)
+    expect(background.querySelector("[data-mode]")?.getAttribute("data-mode")).toBe("background")
+    expect(background.textContent).toContain(ownerText(FIRST_LABEL))
+
+    act(() => foreground.click())
+    expect(revealInChat).toHaveBeenCalledWith(store.getState().sessions[SESSION], { kind: "shell", shell: { call_id: FOREGROUND_CALL } })
   })
 
   const asking: { name: string; asks: Ask[]; opened: string[][]; listed: number }[] = [

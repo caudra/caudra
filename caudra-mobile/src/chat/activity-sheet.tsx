@@ -1,8 +1,6 @@
 import { Pressable, Text, View } from "react-native"
 
 import { NEEDS_ANSWER } from "@/chat/children/words"
-import { toolKey } from "@/chat/draft"
-import type { ChatSession } from "@/chat/types"
 import { AUTOMATIONS_LABEL } from "@/controls/model"
 import { type Activity, type RunningAgent, type RunningShell } from "@/orchestration/activity"
 import type { TaskList } from "@/orchestration/model"
@@ -111,13 +109,6 @@ function AgentRow({ agent, task, open }: { agent: RunningAgent; task: TaskList["
   )
 }
 
-/** The label of a running shell: its task's, else its call's title, as the conversation that ran it holds it. */
-function shellLabel(session: ChatSession | undefined, shell: RunningShell): string {
-  if (shell.label !== null) return shell.label
-  const call = shell.callId === null ? undefined : session?.entities[toolKey(shell.callId)]
-  return call?.type === "tool" && call.call.title ? call.call.title : SHELL_COMMAND
-}
-
 function shellTarget(shell: RunningShell): ChatSheet {
   if (shell.taskId !== null) return { kind: "background", at: { kind: "task", taskId: shell.taskId } }
   if (shell.subagentId !== null) return { kind: "child", subagentId: shell.subagentId }
@@ -130,7 +121,6 @@ function shellTarget(shell: RunningShell): ChatSheet {
  * automations, which open where Tasks lists them. */
 export function ActivitySheet({ sessionId, open, onClose }: { sessionId: string; open: (sheet: ChatSheet) => void; onClose: () => void }) {
   const { activity, list } = useSessionActivity(sessionId)
-  const session = useApp((state) => state.sessions[sessionId])
   const { agents, shells, waiting, automations } = activity
   const armed = automations.armed ?? 0
   const showsAutomations = armed > 0 || automations.unseenFailures > 0
@@ -148,8 +138,8 @@ export function ActivitySheet({ sessionId, open, onClose }: { sessionId: string;
       )}
       {shells.count > 0 && (
         <Section title={SHELLS} icon={icons.shell}>
-          {shells.rows.map((shell, index) => (
-            <ListRow key={shell.taskId ?? shell.callId ?? index} testID="activity-shell" icon={icons.shell} title={shellLabel(session, shell)} chevron onPress={() => open(shellTarget(shell))} />
+          {shells.rows.map((shell) => (
+            <ListRow key={shell.taskId ?? shell.callId} testID="activity-shell" icon={icons.shell} title={shell.label || SHELL_COMMAND} chevron onPress={() => open(shellTarget(shell))} />
           ))}
           <More count={shells.count} shown={shells.rows.length} />
         </Section>

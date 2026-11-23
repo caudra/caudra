@@ -180,7 +180,7 @@ test("running and asking subagents and the automations show as chips that open w
   }
 })
 
-test("running shells show as a chip that opens the background one in Tasks beside the chat", async ({ page }, info) => {
+test("running shells show as a chip whose rows name each one's mode and open it", async ({ page }, info) => {
   const phone = info.project.use.isMobile === true
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const release = join(runtime.project, SHELL_REVEAL_RELEASE)
@@ -191,17 +191,18 @@ test("running shells show as a chip that opens the background one in Tasks besid
     await page.getByTestId("prompt").fill(SHELL_REVEAL_PROMPT)
     await page.getByTestId("send").click()
     await expect(background).toBeVisible()
-    if (phone) {
-      await expect(page.getByTestId("activity-summary")).toContainText(runningText(2))
-      await page.getByTestId("activity-summary").click()
-      await expect(page.getByTestId("activity-sheet").getByTestId("activity-shell")).toHaveCount(2)
-      await shoot(page, info, SHOTS, "07-shells-sheet")
-      await page.getByTestId("activity-sheet").getByTestId("activity-shell").filter({ hasText: SHELL_REVEAL_BACKGROUND }).click()
-      await expect(background).toBeInViewport()
-    } else {
-      await expect(page.getByTestId("activity-chip-shells")).toHaveText(`${SHELLS_LABEL}2`)
-      const task = new URL((await background.getByRole("link").getAttribute("href"))!, page.url()).searchParams.get("task")
-      await page.getByTestId("activity-chip-shells").click()
+    if (phone) await expect(page.getByTestId("activity-summary")).toContainText(runningText(2))
+    else await expect(page.getByTestId("activity-chip-shells")).toHaveText(`${SHELLS_LABEL}2`)
+    const task = new URL((await background.getByRole("link").getAttribute("href"))!, page.url()).searchParams.get("task")
+    const shells = (await openActivity(page, phone, "activity-chip-shells")).getByTestId("activity-shell")
+    await expect(shells).toHaveCount(2)
+    await expect(shells.locator('[data-mode="foreground"]')).toHaveCount(1)
+    const backgroundRow = shells.filter({ has: page.locator('[data-mode="background"]') })
+    await expect(backgroundRow).toContainText(SHELL_REVEAL_BACKGROUND)
+    await shoot(page, info, SHOTS, phone ? "07-shells-sheet" : "07-shells-popover")
+    await backgroundRow.click()
+    await expect(background).toBeInViewport()
+    if (!phone) {
       await expect(page.getByTestId("orchestration-panel")).toBeVisible()
       const search = new URL(page.url()).searchParams
       expect([search.get("panel"), search.get("task")]).toEqual([TASKS_PANEL, task])
