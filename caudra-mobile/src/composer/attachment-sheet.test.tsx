@@ -109,5 +109,5 @@ test("the chip and the sheet show the server's estimate", async () => {
 
   expect((await screen.findByTestId("attachment-tokens")).props.children).toBe(tokensLabel(TOKENS))
   await fireEvent.press(screen.getByRole("button", { name: `${EDIT} ${LABEL}` }))
-  expect(sheet().getByText(tokensLabel(TOKENS), { exact: false })).toBeTruthy()
+  expect(await sheet().findByText(tokensLabel(TOKENS), { exact: false })).toBeTruthy()
 })
