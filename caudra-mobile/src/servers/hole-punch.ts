@@ -2,7 +2,10 @@ import type { Punched, QuicModule } from "../../modules/quic/protocol"
 import type { SocketTransport } from "~/servers/quic-sockets"
 
 export const DIRECT_PUNCH_PATH = "/api/direct/punch"
-/** How long the app waits after a round that got no hole before it punches again, doubling after each one. */
+/**
+ * How long the app waits after a round that got no hole, or whose hole carried no socket, before it punches again,
+ * doubling after each one.
+ */
 export const PUNCH_RETRY_MS = 15_000
 /** The longest wait between two rounds. */
 export const PUNCH_MAX_MS = 600_000
@@ -32,8 +35,9 @@ export interface HolePunch {
   /**
    * Hears that socket number `socket` to the server at `origin`, counted as `begun` counts, just opened over
    * `transport`. Once a round got through, sockets that begin later open through the hole, and one of them that opens
-   * through the relay shows the hole closed, so the app punches anew after a wait. A socket that began before may have
-   * taken the relay first, so it shows nothing. One that opens through the hole calls off a round that runs or waits.
+   * through the relay shows the hole closed, so the app punches anew after a wait, which doubles as after a round that
+   * got no hole when no socket opened through the hole first. A socket that began before may have taken the relay
+   * first, so it shows nothing. One that opens through the hole calls off a round that runs or waits.
    */
   opened: (origin: string, transport: SocketTransport, socket: number) => void
   /** Stops punching, and forgets any round in flight. Later sockets keep the hole a round got through. */
@@ -66,6 +70,8 @@ export function createHolePunch({ native, signed, later, begun, punched: movable
   let through: string | null = null
   /** The number of the first socket that began after the hole opened. */
   let throughFrom = 0
+  /** Whether a socket opened through the hole since the round got through. */
+  let carried = false
   let cancel: (() => void) | null = null
   let retryMs = PUNCH_RETRY_MS
 
@@ -100,9 +106,9 @@ export function createHolePunch({ native, signed, later, begun, punched: movable
     }
     console.info("Caudra punched a hole to its server", origin, punched.address)
     punching = null
-    retryMs = PUNCH_RETRY_MS
     through = origin
     throughFrom = begun()
+    carried = false
     movable(origin)
   }
 
@@ -126,12 +132,17 @@ export function createHolePunch({ native, signed, later, begun, punched: movable
     }
   }
 
-  /** Hears a socket to `origin` over `transport`, which shows the hole closed only when it `opened` after the hole did. */
+  /**
+   * Hears a socket to `origin` over `transport`. One through the relay that `opened` after the hole did shows the hole
+   * closed once sockets went through it, or else that it carries none, so the wait before the next round doubles as
+   * after a round that got no hole.
+   */
   function hear(origin: string, transport: SocketTransport | undefined, opened: boolean) {
     if (puncher === null) return
     if (transport === "punched") {
       if (punching === origin) stop()
       through = origin
+      carried = true
       retryMs = PUNCH_RETRY_MS
       return
     }
@@ -141,6 +152,7 @@ export function createHolePunch({ native, signed, later, begun, punched: movable
     } else if (through === origin && opened) {
       through = null
       start(puncher, origin, retryMs)
+      if (!carried) retryMs = Math.min(retryMs * 2, PUNCH_MAX_MS)
     }
   }
 
