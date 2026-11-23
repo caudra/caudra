@@ -17,6 +17,7 @@ import { ELSEWHERE, SCOPE as SCOPE_WORDS } from "#web/projects/scope-picker"
 import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
 import { appRouter } from "#web/router"
 import { NO_SESSIONS } from "#web/sessions/session-list"
+import { RECENT_SHELF, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { drag } from "#web/test/touch"
 
@@ -85,6 +86,7 @@ afterEach(() => {
     act(() => root.unmount())
   }
   document.body.replaceChildren()
+  localStorage.clear()
   mock.clearAllMocks()
 })
 
@@ -319,6 +321,19 @@ test("the rail marks what needs you, the pins, what works and what finished unse
   expect(open).toHaveBeenCalledWith(done)
 })
 
+test("the rail marks the open session last when it rests in Recent, so it always shows where the page is", async () => {
+  const resting = listedIn("resting", 0)
+  const store = onlineStore()
+  store.setState({ listSessions: paged([LISTED, resting]), activeSessionId: resting.id })
+  const container = mountSidebar(store, false)
+  await settle()
+
+  const markers = [...container.querySelectorAll<HTMLElement>(`${SESSION_RAIL} ${RAIL_SESSION}`)]
+  expect(markers.map((marker) => [marker.dataset.sessionId, marker.closest<HTMLElement>("[data-section]")?.dataset.section])).toEqual([
+    [resting.id, "open"],
+  ])
+})
+
 test("the rail marks a session that works outside the listed rows, and not one that rests there", async () => {
   const busy = listedIn("busy", 0)
   const resting = listedIn("resting", 0)
@@ -393,6 +408,41 @@ test("one row's card shows at a time, and scrolling, leaving the list or the win
     hover(LISTED.id)
     act(() => window.dispatchEvent(new Event("blur")))
     expect(cards()).toEqual([])
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
+test("a row's card stays while the pointer moves over the row or the card, and closes once it moves anywhere else or the row loses the focus", async () => {
+  const store = onlineStore()
+  store.setState({ listSessions: paged([LISTED]) })
+  const container = mountSidebar(store)
+  await settle()
+  const row = container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${LISTED.id}"]`)!
+  const card = () => document.querySelector<HTMLElement>(RAIL_CARD)
+  const move = (target: Element, buttons = 0) =>
+    act(() => void target.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerType: "mouse", buttons })))
+  jest.useFakeTimers()
+  try {
+    act(() => {
+      row.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }))
+      jest.advanceTimersByTime(ROW_CARD_DELAY_MS)
+    })
+    move(row)
+    move(card()!)
+    move(document.body, 1)
+    expect(card()).not.toBeNull()
+
+    move(document.body)
+    expect(card()).toBeNull()
+
+    act(() => {
+      row.focus()
+      jest.advanceTimersByTime(ROW_CARD_DELAY_MS)
+    })
+    expect(card()).not.toBeNull()
+    act(() => row.blur())
+    expect(card()).toBeNull()
   } finally {
     jest.useRealTimers()
   }
@@ -493,6 +543,7 @@ test("Show more keeps the pages it found when the open session is on the second"
   const store = onlineStore()
   const listSessions = paged(sessions)
   store.setState({ listSessions, activeSessionId: sessions[PAGE + 1]!.id })
+  localStorage.setItem(`${SHELF_KEY}${RECENT_SHELF}`, SHELF_OPEN)
   const container = mountSidebar(store)
   await settle()
 

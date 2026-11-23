@@ -1,4 +1,4 @@
-import { CloudOffIcon, MonitorIcon, TerminalIcon } from "lucide-react"
+import { CloudOffIcon, MonitorIcon, TerminalIcon, type LucideIcon } from "lucide-react"
 
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { SessionStatus as Status } from "@/events/stream"
@@ -48,11 +48,21 @@ function Machine({ node }: { node: NodeId }) {
   )
 }
 
+/** An icon that says `words` to a screen reader only. */
+function QuietMark({ icon: Icon, words }: { icon: LucideIcon; words: string }) {
+  return (
+    <span className="flex shrink-0 items-center">
+      <Icon aria-hidden className="size-3 shrink-0" />
+      <span className="sr-only">{words}</span>
+    </span>
+  )
+}
+
 /** Where a session is, when that is more than this server: the machine
  * that lists or holds it, and a terminal that has it open. A linked node's
  * session whose holder went offline may still run there, so it says only
- * that. */
-export function SessionHolder({ id, node }: { id: string; node: NodeId }) {
+ * that. A `quiet` one marks the terminal and the lost holder by icon alone. */
+export function SessionHolder({ id, node, quiet = false }: { id: string; node: NodeId; quiet?: boolean }) {
   const status = useSessionStatus(id)
   const held = useApp((state) => heldWhileNotLive(state, id))
   const terminal = useApp((state) => heldInTerminal(state, id))
@@ -68,7 +78,9 @@ export function SessionHolder({ id, node }: { id: string; node: NodeId }) {
       data-holder={status?.holder ?? (held ? "terminal" : undefined)}
       data-offline={offline || undefined}
     >
-      {offline ? (
+      {quiet && (offline || terminal) ? (
+        <QuietMark icon={offline ? CloudOffIcon : TerminalIcon} words={offline ? OFFLINE : IN_TERMINAL} />
+      ) : offline ? (
         <span className="flex min-w-0 items-center gap-1">
           <CloudOffIcon aria-hidden className="size-3 shrink-0" />
           <span className="truncate">{OFFLINE}</span>

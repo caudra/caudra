@@ -70,7 +70,7 @@ export function triage(
   const rank = (row: ListedSession) => WAITING_RANK[pill(row.id) ?? "working"] ?? Number.MAX_SAFE_INTEGER
   const began = (row: ListedSession) => since(row) ?? Number.POSITIVE_INFINITY
   const needs = organized.needs.toSorted((a, b) => rank(a) - rank(b) || began(a) - began(b) || a.id.localeCompare(b.id))
-  const resting = [...organized.pinned, ...organized.recent]
+  const resting = [...organized.pinned, ...organized.done, ...organized.recent]
   return {
     needs,
     working: [...organized.working, ...organized.pinned.filter((row) => pill(row.id) === "working")],

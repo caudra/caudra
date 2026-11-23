@@ -1,4 +1,4 @@
-import { afterEach, expect, jest, mock, test } from "bun:test"
+import { afterEach, beforeEach, expect, jest, mock, test } from "bun:test"
 import { act, Profiler, StrictMode, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
@@ -21,7 +21,7 @@ import {
   type SessionMatch,
   type SessionPage,
 } from "@/sessions/api"
-import { ATTENTION_LABELS, type Organized } from "@/sessions/organization"
+import { ATTENTION_LABELS, planSteps, type Organized } from "@/sessions/organization"
 import {
   INDEXING,
   NO_SESSIONS,
@@ -30,6 +30,7 @@ import {
   SessionList,
   SHOW_MORE,
 } from "#web/sessions/session-list"
+import { RECENT_SHELF, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
 import { deleteItemLabel, HELD_IN_TERMINAL } from "#web/sessions/delete-sessions"
 import { selectedLabel } from "#web/sessions/selection"
 import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "#web/sessions/session-actions"
@@ -119,6 +120,11 @@ declare global {
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
+
+/** Most tests read Recent's rows, so Recent starts open as the user left it. */
+beforeEach(() => {
+  localStorage.setItem(`${SHELF_KEY}${RECENT_SHELF}`, SHELF_OPEN)
+})
 
 afterEach(() => {
   jest.useRealTimers()
@@ -330,19 +336,19 @@ async function threeSections() {
   return store
 }
 
-test.each([
-  ["pinned", "recent"],
-  ["recent", "pinned"],
-])("the %s section folds and stays folded as the user left it, apart from the %s section", async (name, other) => {
+test("Pinned starts open and Recent folded, and each stays as the user left it", async () => {
+  localStorage.clear()
   const store = await threeSections()
   const first = mount(store, <SessionList />)
-  expect(shelfOf(first, name).open).toBe(true)
+  expect(shelfOf(first, "pinned").open).toBe(true)
+  expect(shelfOf(first, "recent").open).toBe(false)
 
-  setOpen(shelfOf(first, name), false)
+  setOpen(shelfOf(first, "pinned"), false)
+  setOpen(shelfOf(first, "recent"), true)
 
   const again = mount(store, <SessionList />)
-  expect(shelfOf(again, name).open).toBe(false)
-  expect(shelfOf(again, other).open).toBe(true)
+  expect(shelfOf(again, "pinned").open).toBe(false)
+  expect(shelfOf(again, "recent").open).toBe(true)
 })
 
 test("the archived section starts folded, lists its sessions only once opened, and stays open as the user left it", async () => {
@@ -360,14 +366,57 @@ test("the archived section starts folded, lists its sessions only once opened, a
   expect(shelfOf(mount(store, <SessionList />), "archived").open).toBe(true)
 })
 
-test.each(["pinned", "recent"])("switching to a session in the folded %s section opens it", async (name) => {
+test("switching to a session in the folded pinned section opens it", async () => {
   const store = await threeSections()
   const container = mount(store, <SessionList />)
-  setOpen(shelfOf(container, name), false)
+  setOpen(shelfOf(container, "pinned"), false)
 
-  act(() => store.setState({ activeSessionId: name === "pinned" ? "pin" : "idle" }))
+  act(() => store.setState({ activeSessionId: "pin" }))
 
-  expect(shelfOf(container, name).open).toBe(true)
+  expect(shelfOf(container, "pinned").open).toBe(true)
+})
+
+test("the open session stays in sight under folded Recent, which shows it once when opened", async () => {
+  localStorage.clear()
+  const store = await threeSections()
+  const container = mount(store, <SessionList />)
+  const rows = () => [...container.querySelectorAll<HTMLElement>(`${SESSION_ROW}[data-session-id="idle"]`)]
+  const shown = () => rows().filter((row) => row.closest("details:not([open])") === null)
+  expect(shown()).toHaveLength(0)
+
+  act(() => store.setState({ activeSessionId: "idle" }))
+
+  expect(shelfOf(container, "recent").open).toBe(false)
+  expect(shown()).toHaveLength(1)
+  expect(shown()[0]!.closest("details")).toBeNull()
+
+  setOpen(shelfOf(container, "recent"), true)
+
+  expect(rows()).toHaveLength(1)
+  expect(rows()[0]!.closest("details")).toBe(shelfOf(container, "recent"))
+})
+
+test("a session that finished unseen lists under Done, between Working and Recent, and Mark all as read moves it to Recent", async () => {
+  const rows = [listedIn("busy", APP), listedIn("done", APP), listedIn("idle", APP)]
+  const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
+  await store.getState().refreshSessions()
+  const looked: string[] = []
+  store.setState({
+    statuses: { busy: statusOf("busy", "working") },
+    unseenSessions: { done: true },
+    markLooked: (id: string) => void looked.push(id),
+  })
+  const container = mount(store, <SessionList />)
+  const sections = () => [...container.querySelectorAll<HTMLElement>("[data-section]")].map((section) => section.dataset.section)
+  const done = () => container.querySelector('section[data-section="done"]')
+  expect(sections()).toEqual(["working", "done", "recent", "archived"])
+  expect(done()?.querySelector(`${SESSION_ROW}[data-session-id="done"]`)).not.toBeNull()
+
+  click(container.querySelector('[data-testid="mark-all-read"]'))
+
+  expect(done()).toBeNull()
+  expect(looked).toEqual(["done"])
+  expect(shelfOf(container, "recent").querySelector(`${SESSION_ROW}[data-session-id="done"]`)).not.toBeNull()
 })
 
 test("arrow keys and Shift skip the rows of a folded section", async () => {
@@ -375,6 +424,7 @@ test("arrow keys and Shift skip the rows of a folded section", async () => {
   const container = mount(store, <SessionList />)
   const row = (id: string) => container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${id}"]`)!
   setOpen(shelfOf(container, "pinned"), false)
+  setOpen(shelfOf(container, "recent"), true)
   row("asks").focus()
 
   press(row("asks"), "ArrowDown")
@@ -490,19 +540,22 @@ const PROJECTS: Project[] = [
 ]
 const SUBAGENTS = 2
 const SHELLS = 3
+const PLAN_DONE = 3
+const PLAN_TOTAL = 7
 const SUBAGENT_COUNT = '[data-testid="subagent-count"]'
 const SHELL_COUNT = '[data-testid="shell-count"]'
 const SR_ONLY = ".sr-only"
 
 test("a row says where its session works, what it does in a word, and how many subagents and shells it runs", async () => {
   const { store } = sessionsStore(heldAnswer, async () =>
-    onePage([listedIn("busy", `${WORKTREE}/src`), listedIn("ending", APP), listedIn("quiet", APP)])
+    onePage([listedIn("busy", `${WORKTREE}/src`), listedIn("planned", APP), listedIn("ending", APP), listedIn("quiet", APP)])
   )
   await store.getState().refreshSessions()
   store.setState({
     projectTree: PROJECTS,
     statuses: {
       busy: statusOf("busy", "working", SUBAGENTS, SHELLS),
+      planned: { ...statusOf("planned", "working"), todos: { items: [], first: 0, done: PLAN_DONE, cancelled: 0, total: PLAN_TOTAL } },
       ending: { ...statusOf("ending", "working", 0, 0), stopping: true },
       quiet: statusOf("quiet", "idle"),
     },
@@ -512,7 +565,9 @@ test("a row says where its session works, what it does in a word, and how many s
   const row = (id: string) => container.querySelector(`${SESSION_ROW}[data-session-id="${id}"]`)!
 
   expect(row("busy").querySelector('[data-testid="session-place"]')?.textContent).toBe(`App${PLACE_SEPARATOR}feature`)
-  expect(row("busy").querySelector('[data-testid="attention-pill"]')?.textContent).toBe(ATTENTION_LABELS.working)
+  expect(row("busy").getAttribute("data-attention")).toBe("working")
+  expect(row("busy").querySelector('[data-testid="attention-pill"], [data-testid="session-age"]')).toBeNull()
+  expect(row("planned").querySelector('[data-testid="session-plan"]')?.textContent).toBe(planSteps(PLAN_DONE, PLAN_TOTAL))
   expect(row("busy").querySelector(`${SUBAGENT_COUNT} ${SR_ONLY}`)?.textContent).toBe(subagentsLabel(SUBAGENTS))
   expect(row("busy").querySelector(`${SHELL_COUNT} ${SR_ONLY}`)?.textContent).toBe(shellsLabel(SHELLS))
   for (const id of ["ending", "quiet"]) {
@@ -529,54 +584,35 @@ test("a row says where its session works, what it does in a word, and how many s
 })
 
 const FIRST_PROMPT = "fix the flaky login test"
-const LAST_PROMPT = "now   run\nthe whole suite"
-const SNIPPET = '[data-testid="session-snippet"]'
+const LAST_PROMPT = "now run the whole suite"
 const MARKER = '[data-testid="session-marker"]'
-const MODEL_BADGE = '[data-testid="session-model"]'
 const MODEL_ID = "anthropic/claude-opus-5-5"
-const OTHER_MODEL_ID = "openai/gpt-6-astra"
-const MODEL_NAME = "Claude Opus 5.5"
 
-test.each([
-  ["the latest prompt, on one line", { firstPrompt: FIRST_PROMPT, lastPrompt: LAST_PROMPT }, "now run the whole suite"],
-  ["the first prompt before any other", { firstPrompt: FIRST_PROMPT, lastPrompt: null }, FIRST_PROMPT],
-  ["nothing where the prompt is the title", { title: FIRST_PROMPT.toUpperCase(), firstPrompt: FIRST_PROMPT, lastPrompt: null }, null],
-  ["nothing without prompts", { firstPrompt: null, lastPrompt: null }, null],
-])("under its title a row shows %s", (_case, fields: Partial<ListedSession>, expected) => {
-  const row = { ...listedIn("s1", APP), ...fields }
+test("a row leaves its prompts and model to its card", () => {
+  const row = { ...listedIn("s1", APP), firstPrompt: FIRST_PROMPT, lastPrompt: FIRST_PROMPT, model: MODEL_ID }
   const { store } = sessionsStore(heldAnswer, async () => onePage([row]))
   store.setState({ listed: [row] })
 
-  const container = mount(store, <SessionList />)
+  const text = mount(store, <SessionList />).querySelector(SESSION_ROW)?.textContent ?? ""
 
-  expect(container.querySelector(SNIPPET)?.textContent ?? null).toBe(expected)
+  expect(text).not.toContain(FIRST_PROMPT)
+  expect(text).not.toContain("claude-opus-5-5")
 })
 
-test("rows from one checkout with one model have no colour bar or model name, and rows from several have both", () => {
-  const rows = [
-    { ...listedIn("main", APP), model: MODEL_ID },
-    { ...listedIn("nested", `${APP}/src`), model: MODEL_ID },
-    { ...listedIn("linked", WORKTREE), model: MODEL_ID },
-  ]
+test("rows from one checkout have no place dot, and rows from several have one each", () => {
+  const rows = [listedIn("main", APP), listedIn("nested", `${APP}/src`), listedIn("linked", WORKTREE)]
   const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
   store.setState({ projectTree: PROJECTS, listed: rows.slice(0, 2) })
   const container = mount(store, <SessionList />)
   const row = (id: string) => container.querySelector(`${SESSION_ROW}[data-session-id="${id}"]`)!
   expect(container.querySelector(MARKER)).toBeNull()
-  expect(container.querySelector(MODEL_BADGE)).toBeNull()
 
-  act(() => store.setState({ listed: [...rows.slice(0, 2), { ...rows[2]!, model: OTHER_MODEL_ID }] }))
+  act(() => store.setState({ listed: rows }))
 
   const hue = (id: string) => row(id).querySelector(MARKER)?.getAttribute("data-hue")
   expect(hue("main")).toMatch(/^\d$/)
   expect(hue("nested")).toBe(hue("main")!)
   expect(hue("linked")).toMatch(/^\d$/)
-  expect(row("main").querySelector(MODEL_BADGE)?.textContent).toBe("claude-opus-5-5")
-  expect(row("linked").querySelector(MODEL_BADGE)?.textContent).toBe("gpt-6-astra")
-
-  act(() => store.setState({ modelCatalog: { defaultModel: MODEL_ID, models: [{ id: MODEL_ID, name: MODEL_NAME, provider: "anthropic", contextWindow: 1, efforts: [], fast: false }] } }))
-
-  expect(row("main").querySelector(MODEL_BADGE)?.textContent).toBe(MODEL_NAME)
 })
 
 const RECENT_DIVIDER = '[data-testid="recent-divider"]'
