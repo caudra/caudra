@@ -196,8 +196,6 @@ function BackgroundTaskRow({ task }: { task: TaskReport }) {
   const execution = TASK_EXECUTIONS[state] ?? "unknown"
   const target = task.command?.split("\n", 1)[0] ?? task.taskId
   const [said, say] = useState<string | null>(null)
-  const { sessionId, childConversation } = useContext(ServicesContext)
-  const callId = childConversation ? undefined : task.toolCallId
   return (
     <ChildFrame data-testid="background-task" data-state={state} tone={execution === "failed" ? "failed" : null} head={
       <>
@@ -206,7 +204,7 @@ function BackgroundTaskRow({ task }: { task: TaskReport }) {
       </>
     }>
       <ChildSummary line={task.output && <Activity text={lastLine(task.output)} mono />} said={said}>
-        {sessionId !== undefined && callId !== undefined && <OpenShell sessionId={sessionId} shell={{ callId, lane: null, taskId: task.taskId }} label />}
+        {task.toolCallId !== undefined && <OpenShell callId={task.toolCallId} taskId={task.taskId} label />}
         <TaskLink taskId={task.taskId} className={TASKS_BUTTON}>
           <ListTreeIcon aria-hidden />
           {OPEN_IN_TASKS}

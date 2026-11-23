@@ -190,12 +190,13 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
       sessionId: rowsSessionId,
       rootSessionId: sessionId,
       childConversation: true,
+      lane: subagentId,
       showDecisions,
       outputPage: (id, handle, offset) => outputPage(rowsSessionId, id, handle, offset),
       stopChild: ready ? (id, kind) => stopChild(sessionId, id, kind) : undefined,
       editDiff: (request) => editDiff(sessionId, request),
     }),
-    [rowsSessionId, sessionId, outputPage, stopChild, editDiff, ready, showDecisions]
+    [rowsSessionId, sessionId, subagentId, outputPage, stopChild, editDiff, ready, showDecisions]
   )
   const read = useCallback(() => readEarlier(sessionId, subagentId), [readEarlier, sessionId, subagentId])
   const earlier = useMemo<EarlierPage | null>(() => (earlierAt === null ? null : { reading: readingEarlier, failed, read }), [earlierAt, readingEarlier, failed, read])

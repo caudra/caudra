@@ -7,6 +7,9 @@ import { FORK_FEATURE, RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
 import { REVERT_AT_FEATURE, REVERT_FEATURE, REVERT_PENDING, SESSION_REVERT, SESSION_UNREVERT, UNREVERT_FEATURE, pendingRevertOf, restoreText, revertPendingSchema, type RevertAnchor } from "@/acp/controls"
 import { ChatRowMenu } from "#web/chat/row-menu"
 import { NESTED_NOTE, rowAnchor } from "@/chat/row-actions"
+import { OPEN_OUTPUT, STOP_COMMAND } from "@/chat/shell-view"
+import { BACKGROUND_CHILD } from "@/chat/children/words"
+import { SHELL_CONTROL_FEATURE, SHELL_STOP } from "@/acp/shell"
 import { CITE_LABEL } from "@/chat/cite-words"
 import { fixedTranscript, ServicesContext, TranscriptContext } from "@/chat/transcript"
 import { emptySession, reduce } from "@/chat/reducer"
@@ -130,7 +133,7 @@ test.each<[MessageItem | ToolItem, string[]]>([
   [PROMPT, ["Copy", "Review passages", "Cite in composer", "Edit", "Retry", "Fork before this prompt", "Revert…"]],
   [REPLY, ["Copy", "Review passages", "Cite in composer", "Fork here", "Revert…"]],
   [THOUGHT, ["Copy", "Review passages", "Fork here", "Revert…"]],
-  [TOOL, ["Copy command", "Copy output", "Review passages", "Fork here", "Revert…"]],
+  [TOOL, [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages", "Fork here", "Revert…"]],
 ])("renders supported actions on %o", async (item, actions) => {
   const [store] = await opened(listing(FEATURES))
   await mount(store, item)
@@ -140,20 +143,20 @@ test.each<[MessageItem | ToolItem, string[]]>([
 test.each([PROMPT, REPLY, THOUGHT, TOOL])("without revertAt, only prompts retain the old fork on %o", async (item) => {
   const [store] = await opened(listing([FORK_FEATURE]))
   await mount(store, item)
-  expect(menuItems()).toEqual(item === PROMPT ? ["Copy", "Review passages", "Cite in composer", "Fork before this prompt"] : item === REPLY ? ["Copy", "Review passages", "Cite in composer"] : item === THOUGHT ? ["Copy", "Review passages"] : ["Copy command", "Copy output", "Review passages"])
+  expect(menuItems()).toEqual(item === PROMPT ? ["Copy", "Review passages", "Cite in composer", "Fork before this prompt"] : item === REPLY ? ["Copy", "Review passages", "Cite in composer"] : item === THOUGHT ? ["Copy", "Review passages"] : [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages"])
 })
 
 test.each([PROMPT, REPLY, THOUGHT, TOOL])("nested %o offers copy and review", async (item) => {
   const [store] = await opened(listing(FEATURES))
   await mount(store, item, { nested: true })
-  expect(menuItems()).toEqual(item.type === "message" ? ["Copy", "Review passages"] : ["Copy command", "Copy output", "Review passages"])
+  expect(menuItems()).toEqual(item.type === "message" ? ["Copy", "Review passages"] : [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages"])
 })
 
 test.each([PROMPT, REPLY, THOUGHT, TOOL])("a running session allows only prompt forks on %o", async (item) => {
   const [store] = await opened(listing(FEATURES))
   store.setState({ sessions: { ...store.getState().sessions, [SESSION]: { ...store.getState().sessions[SESSION], turn: { promptId: "running" } } } })
   await mount(store, item)
-  expect(menuItems()).toEqual(item === PROMPT ? ["Copy", "Review passages", "Cite in composer", "Fork before this prompt"] : item === REPLY ? ["Copy", "Review passages", "Cite in composer"] : item === THOUGHT ? ["Copy", "Review passages"] : ["Copy command", "Copy output", "Review passages"])
+  expect(menuItems()).toEqual(item === PROMPT ? ["Copy", "Review passages", "Cite in composer", "Fork before this prompt"] : item === REPLY ? ["Copy", "Review passages", "Cite in composer"] : item === THOUGHT ? ["Copy", "Review passages"] : [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages"])
 })
 
 test.each([FORK_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE])("revertAt does not imply %s", async (withheld) => {
@@ -226,14 +229,14 @@ test("a failed Copy output names the output, not the button", async () => {
   }
 })
 
-async function mount(store: AppStore, item: MessageItem | ToolItem, { nested = false, childConversation = false, sideThread = false, last = true, serviceSessionId = SESSION, rootSessionId }: { nested?: boolean; childConversation?: boolean; sideThread?: boolean; last?: boolean; serviceSessionId?: string; rootSessionId?: string } = {}) {
+async function mount(store: AppStore, item: MessageItem | ToolItem, { nested = false, childConversation = false, sideThread = false, last = true, serviceSessionId = SESSION, rootSessionId, lane }: { nested?: boolean; childConversation?: boolean; sideThread?: boolean; last?: boolean; serviceSessionId?: string; rootSessionId?: string; lane?: string } = {}) {
   const base = reduce(emptySession(SESSION, null), [{ type: "update", update: { sessionUpdate: "user_message_chunk", messageId: last ? MESSAGE : `${MESSAGE}-later`, content: { type: "text", text: TEXT } } }])
   const transcript = { ...base, entities: { ...base.entities, [item.key]: item } }
   store.setState({ sessions: { ...store.getState().sessions, [SESSION]: { ...store.getState().sessions[SESSION], turns: transcript.turns, entities: transcript.entities } } })
   const container = document.createElement("div")
   document.body.append(container)
   root = createRoot(container)
-  await act(async () => root!.render(<StoreContext value={store}><ServicesContext value={{ sessionId: serviceSessionId, rootSessionId, childConversation, sideThread }}><TranscriptContext value={fixedTranscript(transcript)}><ChatRowMenu rowKey={item.key} facts={[]} label="row" placement="gutter" nested={nested} /></TranscriptContext></ServicesContext></StoreContext>))
+  await act(async () => root!.render(<StoreContext value={store}><ServicesContext value={{ sessionId: serviceSessionId, rootSessionId, childConversation, sideThread, lane }}><TranscriptContext value={fixedTranscript(transcript)}><ChatRowMenu rowKey={item.key} facts={[]} label="row" placement="gutter" nested={nested} /></TranscriptContext></ServicesContext></StoreContext>))
   await act(async () => container.querySelector("button")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })))
   return container
 }
@@ -275,8 +278,25 @@ test("old prompt Fork uses messageId, and prompt Revert is hidden", async () => 
 test("tool menus offer command and output copies, nested tools have no history actions", async () => {
   const [store] = await opened(listing(FEATURES))
   await mount(store, TOOL, { nested: true })
-  expect(menuItems()).toEqual(["Copy command", "Copy output", "Review passages"])
+  expect(menuItems()).toEqual([OPEN_OUTPUT, "Copy command", "Copy output", "Review passages"])
   expect(document.querySelector(PANEL)?.textContent).toContain("Fork and revert work from the main chat.")
+})
+
+test("a running shell in a child's conversation stops, once confirmed, by its call in that child", async () => {
+  const [store, agent] = await opened(listing([...FEATURES, SHELL_CONTROL_FEATURE]))
+  agent.answers[SHELL_STOP] = {}
+  await mount(store, { ...TOOL, call: { ...TOOL.call, execution: "running" } }, { childConversation: true, serviceSessionId: `${SESSION}/${CHILD}`, rootSessionId: SESSION, lane: CHILD })
+  expect(menuItems().slice(0, 3)).toEqual([OPEN_OUTPUT, BACKGROUND_CHILD, STOP_COMMAND])
+  await act(async () => document.querySelector<HTMLElement>('[data-testid="stop-shell"]')!.click())
+  await act(async () => document.querySelector<HTMLElement>('[data-testid="confirm-stop-shell"]')!.click())
+  await until(() => agent.requests(SHELL_STOP).length > 0)
+  expect(agent.requests(SHELL_STOP)).toEqual([{ sessionId: SESSION, toolCallId: CALL, subagentId: CHILD }])
+})
+
+test("a shell in a side thread opens no output", async () => {
+  const [store] = await opened(listing([...FEATURES, SHELL_CONTROL_FEATURE]))
+  await mount(store, { ...TOOL, call: { ...TOOL.call, execution: "running" } }, { sideThread: true })
+  expect(menuItems()).not.toContain(OPEN_OUTPUT)
 })
 
 test("a child's own session id does not enable main-chat actions", async () => {

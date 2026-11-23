@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { ToolCallStatus } from "@agentclientprotocol/sdk"
 
+import type { BatchEntry } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
 import { newConversation } from "@/chat/children/reconcile"
 import { toolKey } from "@/chat/draft"
@@ -17,6 +18,10 @@ const CALL = "call-1"
 const TASK = "shell-7"
 const COMMAND = "make test"
 const TAIL = "first line\nsecond line\n"
+const BATCH = "batch-1"
+const NESTED = `${BATCH}:1`
+const READ: BatchEntry = { tool: "file_read", effect: "read_only", summary: "src/main.rs", status: "Success" }
+const SHELL: BatchEntry = { tool: "shell", effect: "mutating", summary: COMMAND, status: "Running", raw_input: { command: COMMAND } }
 
 function shellItem(status: ToolCallStatus, output?: unknown): ToolItem {
   const call = { title: COMMAND, toolName: "shell", kind: "execute" as const, ...runAt(status), content: [], rawInput: { command: COMMAND }, rawOutput: null, subagentId: null, tail: TAIL, ...(output !== undefined && { structured: { output } as never }) }
@@ -39,7 +44,29 @@ describe("what a session holds of a shell command", () => {
 
     const shown = shownShell(session({ entities: { [item.key]: item } }), { callId: CALL, lane: null })
 
-    expect(shown).toEqual({ item, taskId: null, report: null, live: null, childRows: false })
+    expect(shown).toEqual({ item, runner: null, nested: null, taskId: null, report: null, live: null, childRows: false })
+  })
+
+  test("a command a batch ran is its entry in the batch's row, with what it printed so far", () => {
+    const batch = shellItem("in_progress")
+    const runner: ToolItem = {
+      ...batch,
+      key: toolKey(BATCH),
+      id: BATCH,
+      call: { ...batch.call, toolName: "batch", childTails: { [NESTED]: TAIL }, structured: { output: { Batch: { entries: [READ, SHELL] } } } as never },
+    }
+
+    const shown = shownShell(session({ entities: { [runner.key]: runner } }), { callId: NESTED, lane: null })
+
+    expect([shown.item, shown.runner === runner, shown.nested?.execution, shellCommand(shown), shellOutputText(shown)]).toEqual([null, true, "running", COMMAND, TAIL])
+  })
+
+  test("a call id no row of the conversation holds is none of its neighbours", () => {
+    const item = shellItem("in_progress")
+
+    const shown = shownShell(session({ entities: { [item.key]: item } }), { callId: "call-2", lane: null })
+
+    expect([shown.item, shown.runner, shown.nested]).toEqual([null, null, null])
   })
 
   test.each([
@@ -64,7 +91,7 @@ describe("what a session holds of a shell command", () => {
 })
 
 describe("how a shell command stands", () => {
-  const shown = (fields: Partial<ShownShell>): ShownShell => ({ item: null, taskId: null, report: null, live: null, childRows: false, ...fields })
+  const shown = (fields: Partial<ShownShell>): ShownShell => ({ item: null, runner: null, nested: null, taskId: null, report: null, live: null, childRows: false, ...fields })
 
   test.each([
     { name: "running in its turn", fields: { item: shellItem("in_progress") }, standing: { execution: "running", label: STATE_LABELS.running } },

@@ -14,7 +14,7 @@ import { ChatRowMenu } from "#web/chat/row-menu"
 import { STICKY_SCOPE } from "#web/chat/sticky"
 import { endsTimeline } from "@/chat/timeline"
 import { opensOutput } from "@/chat/shell-view"
-import { OpenShell } from "#web/chat/shells/open-shell"
+import { OpenShell, useShellOf } from "#web/chat/shells/open-shell"
 import { CallBody } from "#web/chat/tools/bodies/call"
 import { placeOf } from "#web/chat/tools/bodies/registry"
 import { ToolHeader } from "#web/chat/tools/header"
@@ -44,7 +44,7 @@ export const REVIEW_APPROVAL = "Review"
  * draws no box (`frameOf`), and `children`, a Vendor child's card, go under
  * its body one level deeper. */
 export const ToolView = memo(function ToolView({ item, children }: { item: ToolItem; children?: ReactNode }) {
-  const { sessionId = "", childConversation = false } = useContext(ServicesContext)
+  const { sessionId = "" } = useContext(ServicesContext)
   const depth = useNestingDepth()
   const transcript = useContext(TranscriptContext)
   const { call } = item
@@ -62,7 +62,7 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
   const output = call.structured?.output
   const place = open && output && !("deferred" in output) ? placeOf(output) : null
   const details = toolDetails(call, item.id)
-  const shows = sessionId !== "" && depth === 0 && !childConversation && opensOutput(call)
+  const shows = useShellOf(item.id) !== null && depth === 0 && opensOutput(call)
   const detailsKey = useRowDetailsKey(details, true)
   return (
     <section
@@ -98,7 +98,7 @@ export const ToolView = memo(function ToolView({ item, children }: { item: ToolI
           ) : (
             (shows || place) && (
               <>
-                {shows && <OpenShell sessionId={sessionId} shell={{ callId: item.id, lane: null }} />}
+                {shows && <OpenShell callId={item.id} />}
                 {place && <OpenFull place={place} />}
               </>
             )

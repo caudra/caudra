@@ -20,6 +20,7 @@ import {
 } from "lucide-react"
 
 import { OPEN_CONVERSATION } from "@/chat/children/words"
+import { OPEN_OUTPUT } from "@/chat/shell-view"
 import { BoundedText } from "#web/chat/show-more"
 import { useChildMenu } from "#web/chat/subagent-card"
 import { ServicesContext, type ChatServices } from "@/chat/transcript"
@@ -42,7 +43,7 @@ import { usePanel } from "#web/router"
 import { shownOrder } from "@/sessions/organization"
 import { SESSION_ROW, SessionRow } from "#web/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
-import { chatConnectionOf, openChildOf, sessionFeatures, sessionNode, StoreContext, useApp } from "@/store"
+import { chatConnectionOf, openChildOf, openShellOf, sessionFeatures, sessionNode, StoreContext, useApp } from "@/store"
 import {
   BACK_TO_TASKS,
   BACKGROUND,
@@ -75,7 +76,7 @@ import { useTaskList } from "@/orchestration/use-task-list"
 import { ModeMark } from "./mode-mark"
 import { offered, TASK_MENU, useTaskActions } from "./task-actions"
 import { RemoteCommissions } from "#web/watch/remote-commissions"
-import { conversationOf, pastRunOf } from "@/orchestration/target"
+import { conversationOf, pastRunOf, sameShellTask, shellOfTask } from "@/orchestration/target"
 
 const PAGE_ENTRIES = 50
 /** How many settled branches show before they fold under Recent. */
@@ -107,6 +108,7 @@ export const WORKFLOW_USAGE = "Usage"
 export const WORKFLOW_AGENTS = "Agents"
 export const WORKFLOW_LOGS = "Logs"
 const SETTLED_RUNS: ReadonlySet<string> = new Set(["completed", "cancelled", "failed"])
+const SHELL_TASK = "shell"
 const KINDS: Record<string, { icon: LucideIcon; label: string }> = {
   agent: { icon: BotIcon, label: "Subagent" },
   shell: { icon: SquareTerminalIcon, label: "Command" }
@@ -323,20 +325,24 @@ export function WorkflowDetails({
   )
 }
 
-/** Opens the conversation of `task`, at its exact run, where it has one, and
- * shows `selection` in the panel, or the chat with the conversation over it on a phone. */
-function useOpenTask(sessionId: string): (task: Task, selection?: string) => void {
+/** Opens the conversation of `task`, at its exact run, where it has one, or
+ * with `output` the output of the command it runs, and shows `selection` in
+ * the panel, or the chat with the view over it on a phone. */
+function useOpenTask(sessionId: string, tasks: readonly Task[]): (task: Task, selection?: string, output?: boolean) => void {
   const store = useContext(StoreContext)!
   const { setPanel } = usePanel()
   const phone = usePhoneLayout()
   return useCallback(
-    (task: Task, selection?: string) => {
+    (task: Task, selection?: string, output = true) => {
       const state = store.getState()
-      const key = conversationOf(task, state.sessions[sessionId], sessionFeatures(state, sessionId).includes(TRANSCRIPT_FEATURE))
+      const session = state.sessions[sessionId]
+      const key = conversationOf(task, session, sessionFeatures(state, sessionId).includes(TRANSCRIPT_FEATURE))
+      const shell = output ? shellOfTask(task, tasks, session?.subagents ?? NO_SUBAGENTS) : null
       if (key !== null) state.openChild(sessionId, key, pastRunOf(task, key))
-      setPanel(phone && key !== null ? "chat" : TASKS_PANEL, selection === undefined ? {} : { task: selection })
+      else if (shell !== null) state.openShell(sessionId, shell)
+      setPanel(phone && (key !== null || shell !== null) ? "chat" : TASKS_PANEL, selection === undefined ? {} : { task: selection })
     },
-    [store, sessionId, setPanel, phone]
+    [store, sessionId, tasks, setPanel, phone]
   )
 }
 
@@ -422,7 +428,8 @@ function TaskDetail({
   const { ask, dialog: asking } = useAskAboutTask(sessionId, task.task_id, ready && subagent)
   const copyId: RowAction = { label: COPY_TASK_ID, icon: CopyIcon, onSelect: () => copy(task.task_id, TASK_ID) }
   const actions = offered(...menu.actions, subagent && active ? retryNow : null, subagent && active ? switchModel : null, copyId, ask)
-  const opens = useApp((state) => conversationOf(task, state.sessions[sessionId], sessionFeatures(state, sessionId).includes(TRANSCRIPT_FEATURE)) !== null)
+  const shell = task.kind === SHELL_TASK
+  const opens = useApp((state) => shell || conversationOf(task, state.sessions[sessionId], sessionFeatures(state, sessionId).includes(TRANSCRIPT_FEATURE)) !== null)
   return (
     <>
       <DetailHeader
@@ -438,8 +445,8 @@ function TaskDetail({
           <p className="text-xs text-muted-foreground">{facts(kind.label, task.background ? BACKGROUND : FOREGROUND, elapsed(task))}</p>
           {opens && !opened && (
             <Button size="sm" className="self-start pointer-coarse:min-h-11" onClick={() => open(task)}>
-              <MessagesSquareIcon />
-              {OPEN_CONVERSATION}
+              {shell ? <SquareTerminalIcon /> : <MessagesSquareIcon />}
+              {shell ? OPEN_OUTPUT : OPEN_CONVERSATION}
             </Button>
           )}
           {said && (
@@ -502,12 +509,14 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
   const workflow = selection === undefined ? undefined : data?.workflows.find((workflow) => selectsWorkflow(workflow, selection))
   const openRun = useApp((state) => {
     const key = openChildOf(state, sessionId)
-    if (key === null) return null
+    const shell = openShellOf(state, sessionId)
     const transcripts = sessionFeatures(state, sessionId).includes(TRANSCRIPT_FEATURE)
-    return tasks.find((task) => conversationOf(task, state.sessions[sessionId], transcripts) === key)?.invocation_id ?? null
+    const opened = (task: Task) =>
+      key === null ? shell !== null && sameShellTask(shellOfTask(task, tasks, subagents), shell) : conversationOf(task, state.sessions[sessionId], transcripts) === key
+    return key === null && shell === null ? null : (tasks.find(opened)?.invocation_id ?? null)
   })
   const link = useRouterState({ select: (state) => (state.location.state.openTask === true ? state.location.state.__TSR_key : undefined) })
-  const open = useOpenTask(sessionId)
+  const open = useOpenTask(sessionId, tasks)
   const select = (task?: string) => setPanel(TASKS_PANEL, { task })
   const openRow = (task: Task, row: string) => {
     openedAddresses.add(`${sessionId}:${row}`)
@@ -531,7 +540,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
     if (!linkedNow && openedAddresses.has(address)) return
     linked.current = link
     openedAddresses.add(address)
-    open(selected)
+    open(selected, undefined, false)
   }, [sessionId, selection, link, selected, open])
   useLayoutEffect(() => {
     const from = spot.current

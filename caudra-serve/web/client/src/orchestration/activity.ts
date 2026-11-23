@@ -6,7 +6,8 @@ import type { ChatSession, ToolCallState } from "@/chat/types"
 import type { SessionStatus } from "@/events/stream"
 import { controlsOf, type ControlsState } from "@/store/controls"
 
-import { ACTIVE_STATES, parentInvocation, taskAgent, type Task, type TaskList } from "./model"
+import { ACTIVE_STATES, taskAgent, type Task, type TaskList } from "./model"
+import { taskOwner } from "./target"
 
 const AGENT_KIND = "agent"
 const SHELL_KIND = "shell"
@@ -165,14 +166,7 @@ function runningShells(session: ChatSession | undefined, listed: TaskList | null
   const all = listed?.tasks ?? []
   const tasks = all.filter((task) => task.kind === SHELL_KIND && (ACTIVE_STATES.has(task.state) || task.state === CANCELLING))
   const rows = session?.subagents ?? []
-  const ownerOf = (task: Task): Task | undefined => {
-    const invocation = parentInvocation(task)
-    return invocation === null ? undefined : all.find((agent) => agent.invocation_id === invocation)
-  }
-  const ownerId = (task: Task): string | null => {
-    const owner = ownerOf(task)
-    return owner === undefined ? null : (taskAgent(owner, rows)?.id ?? owner.task_id)
-  }
+  const ownerId = (task: Task): string | null => taskOwner(task, all, rows)
   const ownerLabel = (subagentId: string | null): string | null => {
     if (subagentId === null) return null
     const agent = all.find((task) => task.kind === AGENT_KIND && (task.task_id === subagentId || task.invocation_id === subagentId))

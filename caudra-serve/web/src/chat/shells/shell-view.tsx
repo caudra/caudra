@@ -2,7 +2,7 @@ import { useRouter } from "@tanstack/react-router"
 import { ArrowDownToLineIcon, CopyIcon, ListTreeIcon, SquareIcon, SquareTerminalIcon } from "lucide-react"
 import { useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
 
-import { shellConflict, SHELL_CONTROL_FEATURE } from "@/acp/shell"
+import { SHELL_CONTROL_FEATURE } from "@/acp/shell"
 import { TASK_OUTPUT_FEATURE } from "@/acp/tasks"
 import { isOpen } from "@/chat/calls"
 import { BACKGROUND_CHILD, STOP_KEEPS } from "@/chat/children/words"
@@ -12,13 +12,15 @@ import {
   LIVE_OUTPUT_LATER,
   LIVE_OUTPUT_UNAVAILABLE,
   OPENS_SHELL,
+  nestedTail,
   OUTPUT_NOT_HERE,
   outputLabel,
   SHELL_COMMAND_ACTIONS,
-  SHELL_CONFLICTS,
   sameShell,
+  shellCall,
   shellCommand,
   shellOutputText,
+  shellRefusal,
   shellStanding,
   shownShell,
   STOP_COMMAND,
@@ -30,7 +32,9 @@ import type { Subagent } from "@/chat/types"
 import { Clock } from "#web/chat/clock-leaf"
 import { childTranscript, ParentContext, projectedTranscript, useParent, useSubagent } from "#web/chat/children/source"
 import { CallBody } from "#web/chat/tools/bodies/call"
+import { OutputBody } from "#web/chat/tools/bodies/output"
 import { TailWindow } from "#web/chat/tools/window"
+import { parsedOutput } from "@/chat/tools/nested"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { RowMenu } from "#web/components/surfaces/list-card"
 import { SideView, type SideViewMode } from "#web/components/surfaces/side-view"
@@ -46,11 +50,11 @@ import { sessionFeatures, useApp, type ShellTarget } from "@/store"
 
 const META = "shrink-0 text-xs text-muted-foreground tabular-nums"
 const TASKS_PANEL = "tasks"
+/** Where the output of a command a batch or snippet ran keeps what its reader opened. */
+const OUTPUT_SCOPE = "shell-view"
 
-/** A refused stop or move in words, or the failure as it came. */
 function refusal(error: unknown): never {
-  const conflict = shellConflict(error)
-  throw conflict === null ? error : new Error(SHELL_CONFLICTS[conflict])
+  throw shellRefusal(error)
 }
 
 /** The ⋯ menu in a shell command's head: copying it and what it printed, the
@@ -69,7 +73,7 @@ function ShellViewMenu({ sessionId, shell, shown, running, ready }: { sessionId:
   const { taskId } = shown
   const command = shellCommand(shown)
   const output = shellOutputText(shown)
-  const call = { toolCallId: shell.callId, ...(shell.lane !== null && { subagentId: shell.lane }) }
+  const call = shellCall(shell)
   const foreground = running && ready && control && taskId === null && shown.item !== null
   const stoppable = running && ready && (taskId !== null || foreground)
   const moveToBackground = () =>
@@ -127,15 +131,19 @@ function Note({ title, children }: { title: string; children?: ReactNode }) {
 /** What the command printed: as it prints while it runs, the call's own
  * result once it ended in its turn, and its task's report once it ended in the background. */
 function ShellOutput({ shown, running, streams }: { shown: ShownShell; running: boolean; streams: boolean }) {
-  const { item, taskId, live, report } = shown
-  if (taskId === null && item === null) return <Note title={OUTPUT_NOT_HERE} />
+  const { item, nested, taskId, live, report } = shown
+  if (taskId === null && item === null && nested === null) return <Note title={OUTPUT_NOT_HERE} />
   if (taskId !== null && running && !streams) return <Note title={LIVE_OUTPUT_UNAVAILABLE}>{LIVE_OUTPUT_LATER}</Note>
+  const settled = taskId === null && !running
+  const ranOutput = settled && nested !== null ? parsedOutput(nested.output) : null
   return (
     <div className="shell-view-body">
-      {item !== null && taskId === null && !running ? (
+      {settled && item !== null ? (
         <CallBody item={item} tier="card" />
+      ) : ranOutput !== null ? (
+        <OutputBody output={ranOutput} scope={OUTPUT_SCOPE} input={nested?.input} />
       ) : (
-        <TailWindow tail={(taskId === null ? item?.call.tail : running ? live?.tail : report?.output) ?? ""} live={running} empty fill />
+        <TailWindow tail={(taskId === null ? (item?.call.tail ?? nestedTail(shown)) : running ? live?.tail : report?.output) ?? ""} live={running} empty fill />
       )}
     </div>
   )
@@ -153,7 +161,13 @@ function useOwningRows(sessionId: string, shell: ShellTarget, owner: Subagent | 
     [shell.lane, root, childRows, parent]
   )
   const services = useMemo<ChatServices>(
-    () => ({ sessionId: rowsSessionId, rootSessionId: sessionId, childConversation: shell.lane !== null, outputPage: (id, handle, offset) => outputPage(rowsSessionId, id, handle, offset) }),
+    () => ({
+      sessionId: rowsSessionId,
+      rootSessionId: sessionId,
+      childConversation: shell.lane !== null,
+      ...(shell.lane !== null && { lane: shell.lane }),
+      outputPage: (id, handle, offset) => outputPage(rowsSessionId, id, handle, offset),
+    }),
     [rowsSessionId, sessionId, shell.lane, outputPage]
   )
   return { transcript, services }

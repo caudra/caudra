@@ -1,10 +1,11 @@
-import type { ShellConflict } from "@/acp/shell"
+import { shellConflict, type ShellCall, type ShellConflict } from "@/acp/shell"
 import type { TaskReport } from "@/acp/tasks"
 import { isOpen } from "@/chat/calls"
-import { toolKey } from "@/chat/draft"
+import { nestedChild, toolKey } from "@/chat/draft"
 import type { ShellTarget } from "@/chat/side-view"
 import { liveCallOutput, liveTaskOutput } from "@/chat/task-output"
 import { commandOf, exitLabel, settledOutput, STATE_LABELS } from "@/chat/tools/model"
+import { nestedCallOf, parsedOutput, type NestedCall } from "@/chat/tools/nested"
 import { toolEntry } from "@/chat/tools/registry"
 import type { ChatSession, Execution, LiveTaskOutput, ToolCallState, ToolItem } from "@/chat/types"
 
@@ -23,6 +24,17 @@ export const SHELL_CONFLICTS: Record<ShellConflict, string> = {
   inBackground: "The command already runs in the background.",
   unmovable: "This command cannot run in the background.",
   stayed: "The session has no room for another background task, so the command stays in the turn.",
+}
+
+/** The call that started `shell`, as a stop or move names it. */
+export function shellCall({ callId, lane }: ShellTarget): ShellCall {
+  return { toolCallId: callId, ...(lane !== null && { subagentId: lane }) }
+}
+
+/** A refused stop or move in words, or the failure as it came. */
+export function shellRefusal(error: unknown): unknown {
+  const conflict = shellConflict(error)
+  return conflict === null ? error : new Error(SHELL_CONFLICTS[conflict])
 }
 
 /** The name of the region that shows what `command` prints. */
@@ -52,8 +64,12 @@ export function opensOutput(call: Pick<ToolCallState, "structured" | "toolName" 
 
 /** What a session holds of the shell command its side view shows. */
 export interface ShownShell {
-  /** The call that started it, where the page holds it. */
+  /** The call that started it, where the page holds it as a row of its own. */
   item: ToolItem | null
+  /** The batch or snippet whose row holds the call that started it, where one ran it. */
+  runner: ToolItem | null
+  /** That call, as the runner's row draws it. */
+  nested: NestedCall | null
   /** The background task it runs as, null while it holds its turn. */
   taskId: string | null
   /** How the task ended, once the session heard. */
@@ -73,15 +89,19 @@ export interface ShellStanding {
 /** What `session` holds of the shell command `target`. A command moved to the
  * background after its view opened is found by the call that started it. */
 export function shownShell(session: ChatSession | undefined, { callId, lane, taskId }: ShellTarget): ShownShell {
-  if (session === undefined) return { item: null, taskId: taskId ?? null, report: null, live: null, childRows: false }
+  if (session === undefined) return { item: null, runner: null, nested: null, taskId: taskId ?? null, report: null, live: null, childRows: false }
   const key = toolKey(callId)
   const childRows = lane !== null && session.children[lane]?.includes(key) !== true
   const entities = childRows ? session.childConversations[lane]?.shown.entities : session.entities
   const called = entities?.[key]
+  const ran = called === undefined && entities !== undefined ? nestedChild(entities, callId) : null
+  const runner = ran === null ? undefined : entities?.[toolKey(ran.root)]
   const moved = taskId ?? liveCallOutput(session, callId, lane ?? undefined)?.taskId ?? null
   const task = moved === null ? undefined : entities?.[`task:${moved}`]
   return {
     item: called?.type === "tool" ? called : null,
+    runner: runner?.type === "tool" ? runner : null,
+    nested: runner?.type === "tool" ? nestedCallOf(runner, callId) : null,
     taskId: moved,
     report: task?.type === "task" ? task.task : null,
     live: moved === null ? null : liveTaskOutput(session, moved),
@@ -89,8 +109,14 @@ export function shownShell(session: ChatSession | undefined, { callId, lane, tas
   }
 }
 
+/** The same as `b` where it matters: the nested call is drawn afresh from its runner's row, so the row decides. */
 export function sameShell(a: ShownShell, b: ShownShell): boolean {
-  return a.item === b.item && a.taskId === b.taskId && a.report === b.report && a.live === b.live && a.childRows === b.childRows
+  return a.item === b.item && a.runner === b.runner && a.taskId === b.taskId && a.report === b.report && a.live === b.live && a.childRows === b.childRows
+}
+
+/** What a command a batch or snippet ran printed so far, as its runner's row keeps it. */
+export function nestedTail({ runner, nested }: ShownShell): string {
+  return (nested?.ranBy && runner?.call.childTails?.[nested.ranBy.id]) ?? ""
 }
 
 function reportExit(report: TaskReport | null): string | null {
@@ -99,26 +125,26 @@ function reportExit(report: TaskReport | null): string | null {
 }
 
 /** How `shell` stands: its task's state once it runs as one, else its call's, with how it exited once it ended. */
-export function shellStanding({ item, taskId, report }: ShownShell): ShellStanding {
+export function shellStanding({ item, nested, taskId, report }: ShownShell): ShellStanding {
   if (taskId !== null) {
     const execution = TASK_EXECUTIONS[report?.state ?? RUNNING_TASK] ?? "unknown"
     return { execution, label: (isOpen(execution) ? null : reportExit(report)) ?? STATE_LABELS[execution] }
   }
-  const execution = item?.call.execution ?? "unknown"
-  const exit = item === null || isOpen(execution) ? null : exitLabel(settledOutput(item.call))
-  return { execution, label: exit ?? STATE_LABELS[execution] }
+  const execution = item?.call.execution ?? nested?.execution ?? "unknown"
+  const output = item === null ? parsedOutput(nested?.output) : settledOutput(item.call)
+  return { execution, label: (isOpen(execution) ? null : exitLabel(output)) ?? STATE_LABELS[execution] }
 }
 
 /** The command `shell` runs, where its call or task says. */
-export function shellCommand({ item, report }: ShownShell): string | null {
-  return (item && commandOf(item.call.rawInput)) ?? report?.command ?? null
+export function shellCommand({ item, nested, report }: ShownShell): string | null {
+  return (item && commandOf(item.call.rawInput)) ?? (nested && commandOf(nested.input)) ?? report?.command ?? null
 }
 
 /** What `shell` printed, as its view shows it now. */
-export function shellOutputText({ item, taskId, report, live }: ShownShell): string {
+export function shellOutputText(shown: ShownShell): string {
+  const { item, nested, taskId, report, live } = shown
   if (taskId !== null) return live?.tail ?? report?.output ?? ""
-  if (item === null) return ""
-  const output = settledOutput(item.call)
-  if (output === null || !("Shell" in output)) return item.call.tail ?? ""
-  return [output.Shell.stdout, output.Shell.stderr].filter(Boolean).join("\n")
+  const output = item === null ? parsedOutput(nested?.output) : settledOutput(item.call)
+  if (output !== null && "Shell" in output) return [output.Shell.stdout, output.Shell.stderr].filter(Boolean).join("\n")
+  return item === null ? nestedTail(shown) : (item.call.tail ?? "")
 }

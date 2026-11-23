@@ -17,6 +17,8 @@ import { Nest } from "#web/chat/tools/nesting"
 import { useOpen } from "@/chat/tools/pins"
 import { LiveWindow } from "#web/chat/tools/window"
 import { ProvenanceNote } from "#web/chat/tools/provenance"
+import { opensOutput } from "@/chat/shell-view"
+import { OpenShell, useShellOf } from "#web/chat/shells/open-shell"
 import { toolIcons } from "#web/chat/tools/icons"
 import { toolEntry } from "@/chat/tools/registry"
 import { ServicesContext } from "@/chat/transcript"
@@ -33,6 +35,8 @@ function NestedRow({ call, depth, scope, children }: { call: NestedCall; depth: 
   const shown = nestedHeader(call, output)
   const details = toolDetails({ ...call, toolName: call.tool })
   const detailsKey = useRowDetailsKey(details, true)
+  const opened = useShellOf(call.ranBy?.id ?? "")
+  const opens = call.ranBy && opened !== null && opensOutput({ toolName: call.tool, execution: call.execution }) ? call.ranBy.id : null
   return (
     <section className={`tool ${STICKY_SCOPE}`} data-testid="nested-call" data-nested data-status={call.execution} data-tool={call.tool} data-provenance={call.provenance} {...detailsKey.row}>
       <ToolHeader
@@ -42,6 +46,7 @@ function NestedRow({ call, depth, scope, children }: { call: NestedCall; depth: 
         open={open}
         onToggle={() => setOpen(!open)}
         details={<RowDetails {...details} label={rowName(shown)} placement="trailing" {...detailsKey.control}><CopyMenuItem kind={call.tool === "shell" && call.source ? "copyCommand" : "copyInput"} noun={call.tool === "shell" && call.source ? "Command" : "Input"} text={call.source?.code ?? copyValue(call.input)} /><CopyMenuItem kind="copyOutput" noun="Output" text={copyValue(call.output ?? call.error)} /></RowDetails>}
+        action={opens !== null && <OpenShell callId={opens} />}
       />
       <Nest>
         {open && (

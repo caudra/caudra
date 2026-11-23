@@ -1,4 +1,4 @@
-import { CopyIcon, ExternalLinkIcon, FolderOpenIcon, GitForkIcon, HighlighterIcon, PencilIcon, Redo2Icon, RotateCcwIcon, TextQuoteIcon, Undo2Icon } from "lucide-react"
+import { ArrowDownToLineIcon, CopyIcon, ExternalLinkIcon, FolderOpenIcon, GitForkIcon, HighlighterIcon, PanelRightOpenIcon, PencilIcon, Redo2Icon, RotateCcwIcon, SquareIcon, TextQuoteIcon, Undo2Icon } from "lucide-react"
 import { useContext, useState, type ComponentProps } from "react"
 import { toast } from "sonner"
 
@@ -12,7 +12,12 @@ import { RowDetails } from "#web/chat/row-details"
 import { REVIEW_PASSAGES } from "@/chat/review"
 import { ReviewPanel } from "#web/chat/review-panel"
 import { reviewSources } from "#web/chat/review-sources"
+import { BACKGROUND_CHILD } from "@/chat/children/words"
 import { splitChildSession } from "@/chat/children/session"
+import { OPEN_OUTPUT, opensOutput, shellCall, shellRefusal, STOP_COMMAND, STOP_FOREGROUND_KEEPS } from "@/chat/shell-view"
+import { takesShellControl, useShellOf } from "#web/chat/shells/open-shell"
+import { useNestingDepth } from "#web/chat/tools/nesting"
+import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { placeOf } from "#web/chat/tools/bodies/registry"
 import { callFile, copyValue, shownCommand, toolOutputText } from "@/chat/tools/model"
 import { ServicesContext, TranscriptContext, useItem } from "@/chat/transcript"
@@ -33,7 +38,7 @@ const ACTION_LABELS = {
 } as const
 const COPY_NOUNS = { user: "Prompt", agent: "Response", thought: "Thinking" } as const
 
-type Dialog = "edit" | "revert" | "review" | null
+type Dialog = "edit" | "revert" | "review" | "stop-shell" | null
 type CopyAction = "copy" | "copyCommand" | "copyInput" | "copyOutput"
 
 export function CopyMenuItem({ text, kind = "copy", noun }: { text: string; kind?: CopyAction; noun: string }) {
@@ -67,6 +72,26 @@ function ToolLinks({ item }: { item: ToolItem }) {
   </>
 }
 
+/** A shell command's own items: its output beside the conversation, and, while it holds its turn and the
+ * session takes it, moving it to the background or stopping it, as its view offers. */
+function ShellItems({ item, dialog }: { item: ToolItem; dialog: (dialog: Dialog) => void }) {
+  const opened = useShellOf(item.id)
+  const depth = useNestingDepth()
+  const openShell = useApp((state) => state.openShell)
+  const backgroundShell = useApp((state) => state.backgroundShell)
+  const controls = useApp((state) => opened !== null && takesShellControl(state, opened.sessionId))
+  if (opened === null || depth > 0 || !opensOutput(item.call)) return null
+  const { sessionId, shell } = opened
+  const running = controls && item.call.execution === "running"
+  return <>
+    <DropdownMenuItem onSelect={() => openShell(sessionId, shell)}><PanelRightOpenIcon />{OPEN_OUTPUT}</DropdownMenuItem>
+    {running && <>
+      <DropdownMenuItem data-testid="shell-to-background" onSelect={() => void backgroundShell(sessionId, shellCall(shell)).catch((error) => actionFailed(shellRefusal(error)))}><ArrowDownToLineIcon />{BACKGROUND_CHILD}</DropdownMenuItem>
+      <DropdownMenuItem variant="destructive" data-testid="stop-shell" onSelect={() => dialog("stop-shell")}><SquareIcon />{STOP_COMMAND}</DropdownMenuItem>
+    </>}
+  </>
+}
+
 function Actions({ item, sessionId, nested, dialog }: { item: RowItem; sessionId: string; nested: boolean; dialog: (dialog: Dialog) => void }) {
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const ready = useApp((state) => idle(state, sessionId))
@@ -84,6 +109,7 @@ function Actions({ item, sessionId, nested, dialog }: { item: RowItem; sessionId
   const anchor = rowAnchor(item)
   const forkAt = forkPoint(anchor, features)
   return <>
+    {item.type === "tool" && <ShellItems item={item} dialog={dialog} />}
     <CopyItems item={item} />
     <DropdownMenuItem onSelect={() => dialog("review")}><HighlighterIcon />{ACTION_LABELS.review}</DropdownMenuItem>
     {actions.includes("cite") && item.type === "message" && (
@@ -124,6 +150,7 @@ export function ChatRowMenu({ rowKey, nested = false, actions = [], ...props }: 
   const time = item?.type === "message" || item?.type === "tool" ? rowTime(transcript.get(), item) : null
   const facts = time ? [...props.facts, time] : props.facts
   const label = item?.type === "message" && item.role === "user" ? promptLabel(item.text) : props.label
+  const shell = useShellOf(item?.type === "tool" ? item.id : "")
   return <>
     <RowDetails
       {...props}
@@ -142,5 +169,16 @@ export function ChatRowMenu({ rowKey, nested = false, actions = [], ...props }: 
     {store && sessionId && !child && dialog === "edit" && <EditPromptDialog sessionId={sessionId} messageKey={rowKey} open onOpenChange={(open) => !open && setDialog(null)} />}
     {store && sessionId && !child && at && dialog === "revert" && <RevertRowDialog sessionId={sessionId} at={at} open onOpenChange={(open) => !open && setDialog(null)} />}
     {store && sessionId && dialog === "review" && (item?.type === "message" || item?.type === "tool") && <ReviewPanel sessionId={rootSessionId ?? splitChildSession(sessionId)?.parent ?? sessionId} sources={reviewSources(item, sessionId)} close={() => setDialog(null)} />}
+    {store && shell && dialog === "stop-shell" && (
+      <ConfirmAction
+        open
+        onOpenChange={(open) => !open && setDialog(null)}
+        title={`${STOP_COMMAND}?`}
+        detail={STOP_FOREGROUND_KEEPS}
+        confirm={STOP_COMMAND}
+        onConfirm={() => void store.getState().stopShell(shell.sessionId, shellCall(shell.shell)).catch((error) => actionFailed(shellRefusal(error)))}
+        testId="confirm-stop-shell"
+      />
+    )}
   </>
 }

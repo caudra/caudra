@@ -8,6 +8,7 @@ import { LIVE_SWITCH_FEATURE, RETRY_NOW_FEATURE } from "@/acp/controls"
 import { newConversation } from "@/chat/children/reconcile"
 import { BACKGROUND_CHILD, CANCEL_SUBAGENT, OPEN_CONVERSATION } from "@/chat/children/words"
 import { emptySession } from "@/chat/reducer"
+import { OPEN_OUTPUT } from "@/chat/shell-view"
 import type { ChatSession, Subagent } from "@/chat/types"
 import { RETRY_NOW_LABEL, RETRYING_NOW_TEXT } from "@/controls/model"
 import { SidebarProvider } from "#web/components/ui/sidebar"
@@ -216,10 +217,14 @@ test("a workflow's agent opens its conversation, and the workflow keeps its deta
   expect(openChildOf(store.getState(), SESSION)).toBe(agent.id)
 })
 
-test("a shell task keeps its details in the panel and opens no conversation", async () => {
-  const shell = { ...task, kind: "shell", background: false }
-  const { container, store } = await mount(`/sessions/${SESSION}?panel=tasks&task=${shell.task_id}`, {}, { ...list, tasks: [shell] }, [TRANSCRIPT_FEATURE])
+test("a shell task a link selects keeps its details in the panel, and opens its output on asking, by its call in the conversation of the child that ran it", async () => {
+  const shell = { ...task, kind: "shell", background: true, task_id: "shell-1", invocation_id: "inv-shell", call_id: "call-shell", owner: { kind: "child", invocation_id: task.invocation_id } }
+  const { container, store } = await mount(`/sessions/${SESSION}?panel=tasks&task=${shell.task_id}`, {}, { ...list, tasks: [task, shell] }, [TRANSCRIPT_FEATURE])
+  const linked = store.getState().sideViews[SESSION]
 
-  expect(container.querySelector('[data-testid="task-detail"]')).not.toBeNull()
+  await act(async () => [...container.querySelectorAll<HTMLElement>('[data-testid="task-detail"] button')].find((button) => button.textContent === OPEN_OUTPUT)!.click())
+
+  expect(linked).toBeUndefined()
   expect(openChildOf(store.getState(), SESSION)).toBeNull()
+  expect(store.getState().sideViews[SESSION]).toEqual({ kind: "shell", callId: shell.call_id, lane: task.task_id, taskId: shell.task_id })
 })
