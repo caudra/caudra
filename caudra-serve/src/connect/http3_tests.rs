@@ -46,7 +46,7 @@ use super::relay_tests::{
     WORKBENCH_SOCKET, WRONG_TICKET, https_url, polled,
 };
 use super::{
-    ConnectState, ConnectStatus, DIRECT_PUNCH_PATH, PUNCH_IN, PeerPaths, PunchOffer,
+    ConnectState, ConnectStatus, DIRECT_PUNCH_PATH, HTTPS_PORT, PUNCH_IN, PeerPaths, PunchOffer,
     TOO_MANY_PUNCHES, offered_candidates,
 };
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
@@ -1023,7 +1023,8 @@ fn a_native_socket_reaches_acp_through_the_relay() {
         assert_eq!(
             next(&mut told).await,
             SocketEvent::Opened {
-                protocol: ACP_PROTOCOL.to_owned()
+                protocol: ACP_PROTOCOL.to_owned(),
+                direct: false,
             }
         );
         socket.send_text(FRAME.to_owned()).unwrap();
@@ -1036,5 +1037,68 @@ fn a_native_socket_reaches_acp_through_the_relay() {
                 }
             );
         }
+    });
+}
+
+/// The app's native sockets punch through to a hub that takes direct
+/// connections, asking over the connection they share through the relay,
+/// and a later socket opens at the candidate the punch reached, past the
+/// relay, under the hub's name.
+#[test]
+fn a_native_socket_opens_past_the_relay_once_a_punch_got_through() {
+    let relay = LocalRelay::start();
+    let (hub, status, _public) = direct_hub(&relay);
+    let host = status.host.unwrap();
+    let token = hub.device_token();
+
+    relay.block_on(async {
+        let (_endpoint, connection) = quic_connect(relay.relay(), &host).await.unwrap();
+        let ticket =
+            fresh_ticket(&mut test_client::requests(connection).await, &host, &token).await;
+        let mut roots = RootCertStore::empty();
+        for root in CertificateDer::pem_slice_iter(relay.relay().root_pem().as_bytes()) {
+            roots.add(root.unwrap()).unwrap();
+        }
+        let dialer = Dialer::trusting(roots, Handle::current())
+            .unwrap()
+            .reaching(vec![relay.relay().udp_addr()]);
+        let headers = HashMap::from([(AUTHORIZATION.to_string(), format!("{BEARER}{token}"))]);
+
+        let punched = time::timeout(
+            WAIT,
+            dialer.punch(&https_url(&host, DIRECT_PUNCH_PATH), &headers),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        dialer.prefer(&host, HTTPS_PORT, vec![punched]);
+        let (tell, mut told) = mpsc::unbounded_channel();
+        let socket = QuicSocket::open_with(
+            &dialer,
+            &format!("wss://{host}{}", own_acp_path()),
+            vec![
+                ACP_PROTOCOL.to_owned(),
+                format!("{TICKET_PROTOCOL_PREFIX}{ticket}"),
+            ],
+            &HashMap::new(),
+            Box::new(Listener(tell)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            next(&mut told).await,
+            SocketEvent::Opened {
+                protocol: ACP_PROTOCOL.to_owned(),
+                direct: true,
+            }
+        );
+        socket.send_text(FRAME.to_owned()).unwrap();
+        assert_eq!(
+            next(&mut told).await,
+            SocketEvent::Text {
+                text: FRAME.to_owned()
+            }
+        );
     });
 }

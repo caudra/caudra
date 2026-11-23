@@ -8,12 +8,19 @@ use std::collections::HashMap;
 use std::future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
-use caudra_h3::{ATTEMPT_STAGGER, Unanswered};
+use caudra_h3::nat::{Nat, NatSocket};
+use caudra_h3::{
+    ATTEMPT_STAGGER, PUNCH_WITHIN, PunchKey, PunchRole, Puncher, Unanswered, punch, punch_key,
+    punching_endpoint,
+};
 use futures_util::FutureExt;
 use h3::server::RequestStream;
 use http::header::{SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_PROTOCOL};
@@ -24,6 +31,7 @@ use rcgen::generate_simple_self_signed;
 use rustls::crypto::ring::default_provider;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::{RootCertStore, ServerConfig as TlsServerConfig};
+use serde_json::json;
 use test_case::test_case;
 use tokio::net::UdpSocket;
 use tokio::runtime::Handle;
@@ -50,6 +58,8 @@ const SILENT_PATH: &str = "/silent";
 const TWO_PROTOCOLS_PATH: &str = "/two-protocols";
 const NOT_OFFERED_PATH: &str = "/not-offered";
 const EXTENSION_PATH: &str = "/extension";
+const PUNCH_PATH: &str = "/api/direct/punch";
+const ROUND: u64 = 7;
 const PROTOCOL: &str = "caudra.echo";
 const OTHER_PROTOCOL: &str = "caudra.other";
 const EXTENSION: &str = "permessage-deflate";
@@ -204,6 +214,14 @@ fn server(extended: bool) -> Server {
 
 /// A [`server`] bounded by `transport`.
 fn server_with(extended: bool, transport: TransportConfig) -> Server {
+    let (config, roots) = server_config(transport);
+    let endpoint = Endpoint::server(config, SocketAddr::new(LOOPBACK, 0)).unwrap();
+    serve(endpoint, roots, extended, None)
+}
+
+/// A server's configuration for [`SERVER_NAME`], bounded by `transport`,
+/// and the root that trusts it.
+fn server_config(transport: TransportConfig) -> (ServerConfig, RootCertStore) {
     let certificate = generate_simple_self_signed(vec![SERVER_NAME.to_owned()]).unwrap();
     let mut tls = TlsServerConfig::builder_with_provider(Arc::new(default_provider()))
         .with_safe_default_protocol_versions()
@@ -217,13 +235,26 @@ fn server_with(extended: bool, transport: TransportConfig) -> Server {
     tls.alpn_protocols = vec![caudra_h3::H3_ALPN.to_vec()];
     let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
     config.transport_config(Arc::new(transport));
-    let endpoint = Endpoint::server(config, SocketAddr::new(LOOPBACK, 0)).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.cert.der().clone()).unwrap();
+    (config, roots)
+}
+
+/// Serves on `endpoint` as [`server`] does, and offers punch rounds at
+/// [`PUNCH_PATH`] with `punching`.
+fn serve(
+    endpoint: Endpoint,
+    roots: RootCertStore,
+    extended: bool,
+    punching: Option<Arc<Punching>>,
+) -> Server {
     let connections = Arc::new(AtomicUsize::new(0));
     let accepting = endpoint.clone();
     let counted = Arc::clone(&connections);
     tokio::spawn(async move {
         while let Some(incoming) = accepting.accept().await {
             let counted = Arc::clone(&counted);
+            let punching = punching.clone();
             tokio::spawn(async move {
                 let Ok(connection) = incoming.await else {
                     return;
@@ -242,7 +273,10 @@ fn server_with(extended: bool, transport: TransportConfig) -> Server {
                         continue;
                     };
                     let path = request.uri().path().to_owned();
-                    answer(&path, &mut stream).await;
+                    match &punching {
+                        Some(punching) if path == PUNCH_PATH => punching.offer(&mut stream).await,
+                        _ => answer(&path, &mut stream).await,
+                    }
                     held.push(stream);
                     if path == GOAWAY_PATH {
                         let _ = server.shutdown(ANSWERED_REQUESTS).await;
@@ -253,8 +287,6 @@ fn server_with(extended: bool, transport: TransportConfig) -> Server {
             });
         }
     });
-    let mut roots = RootCertStore::empty();
-    roots.add(certificate.cert.der().clone()).unwrap();
     Server {
         endpoint,
         roots,
@@ -281,7 +313,110 @@ fn generous() -> Timing {
 fn opened_with(protocol: &str) -> Option<SocketEvent> {
     Some(SocketEvent::Opened {
         protocol: protocol.to_owned(),
+        direct: false,
     })
+}
+
+/// A connect host's side of punch rounds: what punches from its socket,
+/// the address a direct connection reaches it at, and where the relay last
+/// heard the app from.
+struct Punching {
+    puncher: Puncher,
+    candidate: SocketAddr,
+    seen: Arc<Mutex<Option<SocketAddr>>>,
+}
+
+impl Punching {
+    /// Offers a round at the server's own address, then punches toward
+    /// where the relay saw the app, as the round's listener.
+    async fn offer(&self, stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>) {
+        let key = punch_key().unwrap();
+        let mut round = self.puncher.listen(ROUND).unwrap();
+        let seen = self.seen.lock().unwrap().unwrap();
+        let offer = json!({
+            "round": ROUND.to_string(),
+            "key": URL_SAFE_NO_PAD.encode(key),
+            "seen": seen.to_string(),
+            "candidates": [{"address": self.candidate.to_string(), "via": "public"}],
+            "in_ms": "0",
+        });
+        stream.send_response(Response::new(())).await.unwrap();
+        stream
+            .send_data(Bytes::from(offer.to_string()))
+            .await
+            .unwrap();
+        stream.finish().await.unwrap();
+        let puncher = self.puncher.clone();
+        tokio::spawn(async move {
+            punch(
+                &puncher,
+                &mut round,
+                &PunchKey::new(&key),
+                PunchRole::Listener,
+                &[seen],
+                PUNCH_WITHIN,
+                |_| ControlFlow::Continue(()),
+            )
+            .await;
+        });
+    }
+}
+
+/// A connect host behind a filtering NAT that offers punch rounds at
+/// [`PUNCH_PATH`], and a relay that carries the app's datagrams to it: the
+/// relay sends each datagram the server sends to the address it last heard
+/// another from, and the others to the server.
+async fn punching_server() -> (Server, SocketAddr) {
+    let (config, roots) = server_config(TransportConfig::default());
+    let (endpoint, puncher) =
+        punching_endpoint(NatSocket::bind(Nat::Filtering).unwrap(), Some(config)).unwrap();
+    let address = endpoint.local_addr().unwrap();
+    let relay = UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).await.unwrap();
+    let relay_address = relay.local_addr().unwrap();
+    puncher.send(relay_address, &[0]).await.unwrap();
+    let seen = Arc::new(Mutex::new(None));
+    let heard = Arc::clone(&seen);
+    tokio::spawn(async move {
+        let mut datagram = vec![0; u16::MAX.into()];
+        while let Ok((len, from)) = relay.recv_from(&mut datagram).await {
+            let to = if from == address {
+                *heard.lock().unwrap()
+            } else {
+                *heard.lock().unwrap() = Some(from);
+                Some(address)
+            };
+            if let Some(to) = to {
+                let _ = relay.send_to(&datagram[..len], to).await;
+            }
+        }
+    });
+    let punching = Punching {
+        puncher,
+        candidate: address,
+        seen,
+    };
+    (
+        serve(endpoint, roots, true, Some(Arc::new(punching))),
+        relay_address,
+    )
+}
+
+/// A dialer behind `nat` that reaches `server` through `relay`.
+fn dialer_behind(server: &Server, relay: SocketAddr, nat: Nat) -> Dialer {
+    Dialer::trusting(server.roots.clone(), Handle::current())
+        .unwrap()
+        .reaching(vec![relay])
+        .timed(generous())
+        .behind(nat)
+        .unwrap()
+}
+
+async fn punched(dialer: &Dialer) -> Option<SocketAddr> {
+    let url = format!("https://{SERVER_NAME}{PUNCH_PATH}");
+    time::timeout(WAIT, dialer.punch(&url, &HashMap::new()))
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 /// With no session started within the opening time, the opening never
@@ -338,7 +473,7 @@ async fn only_a_certificate_the_socket_trusts_opens_it(
     let (_socket, mut heard) = opened(&dialer, host, OPENED_PATH);
 
     match (next(&mut heard).await, unreached) {
-        (Some(SocketEvent::Opened { protocol }), None) => assert_eq!(protocol, PROTOCOL),
+        (Some(SocketEvent::Opened { protocol, .. }), None) => assert_eq!(protocol, PROTOCOL),
         (Some(SocketEvent::Unanswered { unreached, .. }), Some(expected)) => {
             assert_eq!(unreached, expected);
         }
@@ -613,4 +748,74 @@ async fn a_socket_refuses_messages_past_how_many_it_holds() {
             messages: MAX_QUEUED_MESSAGES
         })
     );
+}
+
+/// The server's punches get through a NAT that filters by the addresses the
+/// app sent to, once the app punched toward the server's candidate, and a
+/// later socket opens there past the relay, while the one already open
+/// stays on the relayed connection. Through a NAT that maps each
+/// destination apart, the server punches toward a mapping only the relay
+/// reaches, and sockets stay relayed.
+#[test_case(Nat::Filtering, true ; "filtering")]
+#[test_case(Nat::Symmetric, false ; "symmetric")]
+#[tokio::test]
+async fn a_punch_through_the_apps_nat_opens_later_sockets_past_the_relay(nat: Nat, through: bool) {
+    let (server, relay) = punching_server().await;
+    let candidate = server.endpoint.local_addr().unwrap();
+    let dialer = dialer_behind(&server, relay, nat);
+    let (_relayed, mut relayed_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+    assert_eq!(next(&mut relayed_heard).await, opened_with(PROTOCOL));
+
+    let punched = punched(&dialer).await;
+    if let Some(candidate) = punched {
+        dialer.prefer(SERVER_NAME, SECURE_PORT, vec![candidate]);
+    }
+    let (_later, mut later_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert_eq!(punched, through.then_some(candidate));
+    assert_eq!(
+        next(&mut later_heard).await,
+        Some(SocketEvent::Opened {
+            protocol: PROTOCOL.to_owned(),
+            direct: through,
+        })
+    );
+    assert_eq!(server.connections(), if through { 2 } else { 1 });
+}
+
+/// The holes a punch made lead nowhere from another network, so after a
+/// network change later sockets open through the relay again.
+#[tokio::test]
+async fn a_network_change_opens_later_sockets_through_the_relay_again() {
+    let (server, relay) = punching_server().await;
+    let dialer = dialer_behind(&server, relay, Nat::Filtering);
+    let candidate = punched(&dialer).await.unwrap();
+    dialer.prefer(SERVER_NAME, SECURE_PORT, vec![candidate]);
+
+    dialer
+        .network_changed_to(|| Ok(NatSocket::bind(Nat::Filtering)?))
+        .unwrap();
+    let (_later, mut later_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert_eq!(next(&mut later_heard).await, opened_with(PROTOCOL));
+}
+
+/// A candidate that never answers within the direct time leaves the socket
+/// to open through the relay.
+#[tokio::test]
+async fn a_preferred_candidate_that_never_answers_gives_way_to_the_relay() {
+    let server = server(true);
+    let silent = UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).await.unwrap();
+    let dialer = dialer(
+        &server,
+        Timing {
+            direct_within: SHORT,
+            ..generous()
+        },
+    );
+    dialer.prefer(SERVER_NAME, SECURE_PORT, vec![silent.local_addr().unwrap()]);
+
+    let (_socket, mut heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert_eq!(next(&mut heard).await, opened_with(PROTOCOL));
 }

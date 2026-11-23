@@ -20,7 +20,8 @@ use futures_util::{SinkExt, StreamExt};
 use http::StatusCode;
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{
-    ApplicationClose, Connection, ConnectionError, Endpoint, ServerConfig as QuinnServerConfig,
+    ApplicationClose, Connection, ConnectionError, Endpoint, Runtime,
+    ServerConfig as QuinnServerConfig, TokioRuntime,
 };
 use rcgen::generate_simple_self_signed;
 use rustls::pki_types::PrivatePkcs8KeyDer;
@@ -207,6 +208,7 @@ async fn ended(told: &mut UnboundedReceiver<SocketEvent>) -> bool {
 fn opened() -> SocketEvent {
     SocketEvent::Opened {
         protocol: SOCKET_PROTOCOL.to_owned(),
+        direct: false,
     }
 }
 
@@ -761,7 +763,7 @@ async fn a_native_socket_opened_as_the_network_changes_opens_from_the_new_socket
         .network_changed_to(|| {
             opening = Some(open(&dialer, SOCKET_PATH));
             task::block_in_place(|| Handle::current().block_on(hub.gate.forwarded(1)));
-            client_socket()
+            client_socket().and_then(|socket| TokioRuntime.wrap_udp_socket(socket))
         })
         .unwrap();
     hub.gate.set(Gate::Open);

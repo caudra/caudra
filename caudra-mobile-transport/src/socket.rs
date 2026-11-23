@@ -111,17 +111,7 @@ impl Opening {
             .ok_or_else(|| invalid(URL_PORT))?;
         let mut opening = websocket_opening(&target).ok_or_else(|| invalid(URL_SCHEME))?;
         let fields = opening.headers_mut().ok_or_else(|| invalid(URL_SYNTAX))?;
-        for (name, value) in headers {
-            let refused = || SocketError::Field { name: name.clone() };
-            let field = HeaderName::try_from(name).map_err(|_| refused())?;
-            if name.starts_with(PSEUDO_HEADER) || REFUSED_FIELDS.contains(&field.as_str()) {
-                return Err(refused());
-            }
-            fields.append(field, HeaderValue::try_from(value).map_err(|_| refused())?);
-        }
-        if !fields.contains_key(ORIGIN) {
-            fields.insert(ORIGIN, origin(&target).ok_or_else(|| invalid(URL_HOST))?);
-        }
+        add_fields(fields, &target, headers)?;
         if !protocols.is_empty() {
             fields.insert(SEC_WEBSOCKET_PROTOCOL, offered(&protocols)?);
         }
@@ -144,6 +134,30 @@ impl Opening {
             .clone_from(self.request.extensions());
         request
     }
+}
+
+/// Adds `headers` to `fields`, refusing those a request may not carry, and
+/// the origin of `target` as `Origin` unless they name one.
+pub(crate) fn add_fields(
+    fields: &mut HeaderMap,
+    target: &Url,
+    headers: &HashMap<String, String>,
+) -> Result<(), SocketError> {
+    for (name, value) in headers {
+        let refused = || SocketError::Field { name: name.clone() };
+        let field = HeaderName::try_from(name).map_err(|_| refused())?;
+        if name.starts_with(PSEUDO_HEADER) || REFUSED_FIELDS.contains(&field.as_str()) {
+            return Err(refused());
+        }
+        fields.append(field, HeaderValue::try_from(value).map_err(|_| refused())?);
+    }
+    if !fields.contains_key(ORIGIN) {
+        let origin = origin(target).ok_or_else(|| SocketError::Url {
+            part: URL_HOST.to_owned(),
+        })?;
+        fields.insert(ORIGIN, origin);
+    }
+    Ok(())
 }
 
 /// The origin a page at `target` would send, as `https:`.
@@ -377,7 +391,10 @@ pub(crate) async fn run(
             SocketEvent::Unanswered { unreached, reason }
         }
         Some(Ok((socket, protocol, lease))) => {
-            listener.on_event(SocketEvent::Opened { protocol });
+            listener.on_event(SocketEvent::Opened {
+                protocol,
+                direct: lease.direct(),
+            });
             let ended = carry(
                 socket,
                 held,
