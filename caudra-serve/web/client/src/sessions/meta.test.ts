@@ -4,6 +4,7 @@ import type { ZodType } from "zod"
 
 import { structuredEventNotificationSchema } from "../acp/structured"
 import { GOAL_STATE_FEATURE, REVERT_AT_FEATURE } from "../acp/controls"
+import { taskOutputRequestSchema, taskOutputSchema } from "../acp/tasks"
 import {
   FEATURES, agentExtensionsSchema, favoriteCatalogSchema, favoriteParamsSchema, forkBeforeSchema, promptEchoSchema,
   promptMetaSchema, queueAdmissionSchema, queueChangedSchema, queueDeliverySchema, queueEditSchema, queueGetResultSchema,
@@ -51,6 +52,10 @@ const SCHEMAS: Record<string, ZodType> = {
   "acp/task-guide.json": taskGuideSchema,
   "acp/task-list-result.json": taskListResultSchema,
   "acp/task-list.json": taskListSchema,
+  "acp/task-output.json": taskOutputRequestSchema,
+  "acp/task-output-call.json": taskOutputRequestSchema,
+  "acp/task-output-event.json": structuredEventNotificationSchema,
+  "acp/task-output-result.json": taskOutputSchema,
   "acp/task-transcript-end.json": taskTranscriptSchema,
   "acp/task-transcript-invocation.json": taskTranscriptSchema,
   "acp/task-transcript-result.json": taskTranscriptResultSchema,

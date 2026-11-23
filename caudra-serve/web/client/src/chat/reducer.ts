@@ -1,6 +1,7 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
 import { modeInForce, omittedCount, peerCommission } from "@/acp/meta"
+import { ACTIVE_TASKS } from "@/acp/tasks"
 import { attribution, type Attribution, type BatchEntry, type DeferredOutput, type StructuredEvent, type StructuredNotification, type ToolOutput } from "@/acp/structured"
 import { executionOf, isOpen } from "@/chat/calls"
 import { childCallId, childPath } from "@/chat/child-calls"
@@ -9,6 +10,7 @@ import { recordDecision, type DecisionEvent } from "@/chat/decisions"
 import { applyTool, callFields, defined, draftOf, markOpen, mint, nestedChild, notice, put, settled, tool, type Draft } from "@/chat/draft"
 import { NO_PREFILL, prefillAfter } from "@/chat/prefill"
 import { isDeferred } from "@/chat/question"
+import { withoutTaskOutput, withTaskOutput } from "@/chat/task-output"
 import { addUsage, lastKey, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, turnsWithout, turnUsage, type UsageTotals } from "@/chat/turns"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { mediaKey, promptMedia, type MediaItem } from "@/media/model"
@@ -264,6 +266,11 @@ function structured(draft: Draft, notification: StructuredNotification) {
     case "shellOutput":
       applyTool(draft, event.toolCallId, { tail: event.tail }, false)
       return
+    case "taskOutput": {
+      const { type: _type, ...output } = event
+      draft.session.taskOutputs = withTaskOutput(draft.session.taskOutputs, output)
+      return
+    }
     case "tool_annotation":
       applyTool(draft, event.id, { structured: { annotation: event.annotation } }, false)
       return
@@ -397,6 +404,9 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       const key = `task:${event.report.taskId}`
       const previous = draft.entities[key]
       put(draft, { type: "task", key, task: { ...(previous?.type === "task" ? previous.task : {}), ...event.report } })
+      if (event.report.state !== undefined && !ACTIVE_TASKS.has(event.report.state)) {
+        draft.session.taskOutputs = withoutTaskOutput(draft.session.taskOutputs, event.report.taskId)
+      }
       return
     }
     case "structured":

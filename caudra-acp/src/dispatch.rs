@@ -70,7 +70,7 @@ use crate::tabs::{TAB_SESSION, withdraw_client};
 use crate::translate::META_NAMESPACE;
 use crate::{
     agent_open, btw, changes, compose, controls, estimate, implement, locked, mcp_resources,
-    observe, rename, rewind, task_queue, tasks,
+    observe, rename, rewind, task_output, task_queue, tasks,
 };
 
 pub(crate) const INITIALIZE: &str = "initialize";
@@ -349,6 +349,7 @@ impl Server {
             | QUEUE_GET
             | tasks::TASK_LIST
             | tasks::TASK_TRANSCRIPT
+            | task_output::TASK_OUTPUT
             | task_queue::TASK_QUEUE_LIST
             | changes::SESSION_CHANGES
             | changes::SESSION_CHANGES_DIFF
@@ -441,6 +442,7 @@ impl Server {
             }
             TASK_KILL => self.kill_task(caller, &raw),
             TASK_BACKGROUND => self.background_task(caller, &raw),
+            task_output::TASK_OUTPUT => self.task_output(caller, &raw),
             controls::WORKFLOW_CONTROL
             | controls::AUTOMATION_CONTROL
             | controls::GOAL_CONTROL

@@ -18,6 +18,7 @@ import {
   type RevertAnchor,
 } from "@/acp/controls"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
+import { TASK_OUTPUT_FEATURE } from "@/acp/tasks"
 import { TOKENS_ESTIMATE_FEATURE, type TokenEstimate } from "@/acp/tokens"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks, promptBlocks, type Draft } from "@/composer/draft"
@@ -69,6 +70,8 @@ export interface ChatState {
   listTasks: AcpChannel["listTasks"]
   guideTask: AcpChannel["guideTask"]
   taskTranscript: AcpChannel["taskTranscript"]
+  /** What a background shell printed so far, kept in its session's `taskOutputs` while it runs. */
+  taskOutput: AcpChannel["taskOutput"]
   btwAsk: AcpChannel["btwAsk"]
   btwCancel: AcpChannel["btwCancel"]
   sessionChanges: AcpChannel["sessionChanges"]
@@ -371,6 +374,13 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         const through = connected(sessionId)
         if (!supports(sessionId, TRANSCRIPT_FEATURE)) throw new Error(NEWER_SERVER)
         return explained(through.taskTranscript(sessionId, taskId, cursor))
+      },
+      taskOutput: async (sessionId, target) => {
+        const through = connected(sessionId)
+        if (!supports(sessionId, TASK_OUTPUT_FEATURE)) throw new Error(NEWER_SERVER)
+        const output = await explained(through.taskOutput(sessionId, target))
+        dispatch({ type: "TaskOutputRead", sessionId, output })
+        return output
       },
       readyChannel: opened,
       composeChangeRequest: async (session, request, signal) => runtime.withChannel(selectTarget(get(), session.node ?? SELF_NODE, { instance: session.instance, cwd: session.cwd }), async through => {

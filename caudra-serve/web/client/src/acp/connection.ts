@@ -51,7 +51,7 @@ import {
 import type { Ask, RequestId } from "@/chat/types"
 import { readCatalog, type ModelCatalog } from "@/composer/catalog"
 import { outputPageSchema, RUNTIME_SHARED, structuredEventNotificationSchema, type OutputPage, type StructuredNotification } from "@/acp/structured"
-import { TASK_METHODS, taskReportSchema, type TaskReport } from "@/acp/tasks"
+import { TASK_METHODS, TASK_OUTPUT, taskOutputSchema, taskReportSchema, type TaskOutput, type TaskOutputTarget, type TaskReport } from "@/acp/tasks"
 import { FORK_METHOD, RENAME_METHOD, RENAME_FEATURE, ARRANGEMENT_FEATURE, RENAMED_NOTIFICATION, sessionFeatures, type ForkParams, type RenameParams } from "@/sessions/rename"
 import { taskBackgroundResultSchema, taskGuideResultSchema, taskListResultSchema, taskTranscriptResultSchema } from "@/sessions/meta"
 import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, btwAskedSchema, btwCancelledSchema, btwEndedSchema, btwStartedSchema, btwUpdateSchema, type BtwAsked, type BtwEnded, type BtwStarted, type BtwUpdate } from "@/acp/btw"
@@ -172,6 +172,8 @@ export interface AcpChannel {
   /** A page of a task's saved transcript, of the run `invocationId` names or else its newest; a child
    * session's read names the snapshot it holds and the live ids no page showed. */
   taskTranscript: (sessionId: string, taskId: string, cursor: TranscriptPosition, held?: { invocationId?: string; snapshotId?: string; have?: readonly string[] }) => Promise<TranscriptPage>
+  /** What a background shell printed so far, the last of it once it ended. Needs `task/output`. */
+  taskOutput: (sessionId: string, target: TaskOutputTarget) => Promise<TaskOutput>
   /** The session's queue. */
   ownerQueue: (sessionId: string) => Promise<OwnerQueue>
   /** Changes the owner's queue as listed at `revision`. */
@@ -423,6 +425,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       taskGuideResultSchema.parse(await agent.request("_caudra/task/guide", { sessionId, taskId, message, interrupt })),
     backgroundTask: async (sessionId, taskId) =>
       taskBackgroundResultSchema.parse(await agent.request("_caudra/task/background", { sessionId, taskId })),
+    taskOutput: async (sessionId, target) => taskOutputSchema.parse(await agent.request(TASK_OUTPUT, { sessionId, ...target })),
     taskTranscript: async (sessionId, taskId, cursor, held = {}) =>
       taskTranscriptResultSchema.parse(
         await agent.request("_caudra/task/transcript", {

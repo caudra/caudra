@@ -1,6 +1,7 @@
 import { STOP_FAILED_KIND, controllerOf } from "@/acp/controls"
 import { splitChildSession } from "@/chat/children/session"
 import { UNSHOWN_TEXT } from "@/chat/reducer"
+import { taskOutputNotification } from "@/chat/task-output"
 import type { ChatEvent } from "@/chat/types"
 import { SELF_NODE } from "@/lib/node"
 import type { Msg } from "@/chat/machine/messages"
@@ -117,6 +118,9 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
       return true
     case "BackgroundingChild":
       deliverSession(ctx, msg.sessionId, { type: "child-background", subagentId: msg.subagentId, standing: msg.standing })
+      return true
+    case "TaskOutputRead":
+      deliverSession(ctx, msg.sessionId, { type: "structured", notification: taskOutputNotification(msg.sessionId, msg.output) })
       return true
     case "TasksListed":
       deliverFrom(ctx, msg.key, msg.sessionId, { type: "tasks", tasks: msg.tasks })

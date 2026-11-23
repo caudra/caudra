@@ -59,6 +59,12 @@ impl ShellLive {
     pub fn lines(&self) -> Option<Arc<Vec<SnapshotLine>>> {
         self.0.get().map(|buffer| buffer.read())
     }
+
+    /// How many times the output changed, so a watcher reads it again only
+    /// once it did.
+    pub fn revision(&self) -> Option<u64> {
+        self.0.get().map(|buffer| buffer.state().revision)
+    }
 }
 
 #[derive(Clone)]
@@ -131,7 +137,7 @@ impl ShellSnapshot {
                 })
                 .map(|card| PaneShell {
                     call_id: card.call_id.clone(),
-                    subagent: subagent_of(&card.owner, cards),
+                    subagent: job_subagent(&card.owner, cards),
                     task: Some(card.task_id.clone()),
                     started_at_ms: card.created_at.saturating_mul(MILLIS_PER_SECOND),
                 }),
@@ -139,10 +145,25 @@ impl ShellSnapshot {
         running.sort_by_key(|shell| shell.started_at_ms);
         running
     }
+
+    /// The live output of the background shell job `card` shows: the job's
+    /// own, or that of the foreground execution it moved out of.
+    pub fn job_output(&self, card: &TaskCard) -> Option<&ShellLive> {
+        self.jobs.get(&card.invocation_id).or_else(|| {
+            self.executions
+                .iter()
+                .filter(|view| view.record.state.is_active() && view.record.call_id == card.call_id)
+                .find_map(|view| match &view.output {
+                    ShellOutputView::Live(live) => Some(live),
+                    _ => None,
+                })
+        })
+    }
 }
 
-/// The subagent whose conversation a job owned by `owner` belongs to.
-fn subagent_of(owner: &JobOwner, cards: &[TaskCard]) -> Option<String> {
+/// The subagent of `cards` whose conversation a job owned by `owner` belongs
+/// to.
+pub fn job_subagent(owner: &JobOwner, cards: &[TaskCard]) -> Option<String> {
     let JobOwner::Child { invocation_id } = owner else {
         return None;
     };

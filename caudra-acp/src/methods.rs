@@ -23,6 +23,7 @@ use crate::implement::IMPLEMENT_PLAN_FEATURE;
 use crate::notices::NOTICES_FEATURE;
 use crate::observe::OBSERVE_FEATURE;
 use crate::session::SessionState;
+use crate::task_output::TASK_OUTPUT_FEATURE;
 use crate::task_queue::TASK_QUEUE_FEATURE;
 use crate::translate::META_NAMESPACE;
 use crate::turn::META_STEERING;
@@ -79,7 +80,7 @@ pub(crate) const META_PENDING_REVERT: &str = "pendingRevert";
 const META_SHOW_DECISIONS: &str = "showDecisions";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
-pub(crate) const FEATURES: [&str; 29] = [
+pub(crate) const FEATURES: [&str; 30] = [
     "queue",
     "queue/messageId",
     "queue/place",
@@ -109,6 +110,7 @@ pub(crate) const FEATURES: [&str; 29] = [
     TASK_BACKGROUND_FEATURE,
     OBSERVE_FEATURE,
     TOKENS_ESTIMATE_FEATURE,
+    TASK_OUTPUT_FEATURE,
 ];
 
 const SESSION_CONTROLS: [&str; 12] = [
@@ -210,7 +212,10 @@ fn session_features(
                 | BTW_CATCH_UP_FEATURE => &[UnsupportedControl::AsideThreads],
                 PLAN_CHOICE_FEATURE => &[UnsupportedControl::PlanChoice],
                 IMPLEMENT_PLAN_FEATURE => &[UnsupportedControl::Queue],
-                "task/transcript" | "task/transcript/tail" | TASK_BACKGROUND_FEATURE
+                "task/transcript"
+                | "task/transcript/tail"
+                | TASK_BACKGROUND_FEATURE
+                | TASK_OUTPUT_FEATURE
                     if state.owner.background().is_none() =>
                 {
                     return false;

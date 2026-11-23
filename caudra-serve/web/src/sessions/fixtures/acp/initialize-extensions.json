@@ -30,6 +30,7 @@
     "prompt/planChoice",
     "task/background",
     "session/observe",
-    "tokens/estimate"
+    "tokens/estimate",
+    "task/output"
   ]
 }
