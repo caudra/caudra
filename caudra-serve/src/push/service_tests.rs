@@ -42,7 +42,7 @@ use super::TEST_PUSH_PATH;
 use super::api::{
     FOLLOW_PATH, FOLLOWS_PATH, NEWER_FOLLOW, NOT_A_DEVICE, PUSH_DISABLED, PUSH_UNAVAILABLE,
     PushOff, PushStatus, SELF_PUSH_PATH, TEST_BODY, TEST_URL, TOO_MANY_FOLLOWS, TestOutcome,
-    TestReceipt, UNKNOWN_SESSION, UNREADABLE_SUBSCRIPTION, VAPID_PATH,
+    TestReceipt, UNKNOWN_SESSION, UNREADABLE_PROBE, UNREADABLE_SUBSCRIPTION, VAPID_PATH,
 };
 use super::encryption::tests::{UNCOMPRESSED_POINT, open};
 use super::encryption::{AUTH_BYTES, PUBLIC_KEY_BYTES};
@@ -93,6 +93,8 @@ const ID_FIELD: &str = "id";
 const TITLE_FIELD: &str = "title";
 const BODY_FIELD: &str = "body";
 const URL_FIELD: &str = "url";
+const PROBE_FIELD: &str = "probe";
+const PROBE: &str = "check-0123_abc";
 const PERMISSION: PaneState = PaneState::Blocked(Some(BlockKind::Permission));
 const PERMISSION_REASON: &str = "permission";
 const NO_PUSH: &str = "the push service received nothing";
@@ -367,11 +369,20 @@ fn test_push_reports_acceptance_and_limits_repeats(
     let service = PushService::start(vec![upstream]);
     let server = TestServer::start_with_access(service.access());
     let token = server.device_token();
+    let held_endpoint = || {
+        let status = server.send(Method::GET, SELF_PUSH_PATH, |request| {
+            request.bearer_auth(&token)
+        });
+        serde_json::from_str::<PushStatus>(&status.body).unwrap()
+    };
+    assert_eq!(held_endpoint().endpoint, None);
     let subscriber = Subscriber::new();
     subscribe(&server, &token, &subscriber.registration(&service.endpoint));
     let send = || {
         server.send(Method::POST, TEST_PUSH_PATH, |request| {
-            request.bearer_auth(&token)
+            request
+                .bearer_auth(&token)
+                .json(&json!({PROBE_FIELD: PROBE}))
         })
     };
     let reply = send();
@@ -383,16 +394,48 @@ fn test_push_reports_acceptance_and_limits_repeats(
     let payload = subscriber.read(&pushed);
     assert_eq!(payload[BODY_FIELD], TEST_BODY);
     assert_eq!(payload[URL_FIELD], TEST_URL);
-    let status = server.send(Method::GET, SELF_PUSH_PATH, |request| {
+    assert_eq!(payload[PROBE_FIELD], PROBE);
+    let status = held_endpoint();
+    assert_eq!(status.last_accepted, receipt.last_accepted);
+    assert_eq!(status.endpoint.as_deref(), Some(service.endpoint.as_str()));
+    assert_eq!(send().status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[test]
+fn test_push_without_a_body_carries_no_probe() {
+    let service = PushService::start(Vec::new());
+    let server = TestServer::start_with_access(service.access());
+    let token = server.device_token();
+    let subscriber = Subscriber::new();
+    subscribe(&server, &token, &subscriber.registration(&service.endpoint));
+    let reply = server.send(Method::POST, TEST_PUSH_PATH, |request| {
         request.bearer_auth(&token)
     });
-    assert_eq!(
-        serde_json::from_str::<PushStatus>(&status.body)
-            .unwrap()
-            .last_accepted,
-        receipt.last_accepted
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let pushed = service.received.recv_timeout(WAIT).expect(NO_PUSH);
+    assert_eq!(subscriber.read(&pushed).get(PROBE_FIELD), None);
+}
+
+#[test_case(json!({PROBE_FIELD: ""}) ; "empty")]
+#[test_case(json!({PROBE_FIELD: "a".repeat(65)}) ; "too_long")]
+#[test_case(json!({PROBE_FIELD: "no spaces"}) ; "outside_the_alphabet")]
+#[test_case(json!({PROBE_FIELD: 7}) ; "not_a_string")]
+#[test_case(json!({PROBE_FIELD: PROBE, "extra": true}) ; "unknown_field")]
+fn test_push_refuses_an_unreadable_probe(body: Value) {
+    let service = PushService::start(Vec::new());
+    let server = TestServer::start_with_access(service.access());
+    let token = server.device_token();
+    subscribe(
+        &server,
+        &token,
+        &Subscriber::new().registration(&service.endpoint),
     );
-    assert_eq!(send().status, StatusCode::TOO_MANY_REQUESTS);
+    let reply = server.send(Method::POST, TEST_PUSH_PATH, |request| {
+        request.bearer_auth(&token).json(&body)
+    });
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.body, UNREADABLE_PROBE);
+    assert!(service.received.try_recv().is_err());
 }
 
 #[test]
