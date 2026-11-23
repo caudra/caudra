@@ -134,8 +134,8 @@ impl SocketError {
 /// How a punch round ended.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum Punched {
-    /// A punch of the server's came from `address`, a candidate a direct
-    /// connection reaches.
+    /// A punch of the server's came from `address`, and a connection opened
+    /// there, which later sockets to the host share.
     Through { address: String },
     /// The round ended without one.
     Missed,
@@ -160,8 +160,10 @@ pub fn network_changed() -> Result<(), SocketError> {
 
 /// Asks the server at `url`, an `https:` URL on a connect host, for a punch
 /// round over the QUIC connection the app's sockets to that host share,
-/// with `headers`, and punches toward the candidates it offers. `listener`
-/// hears how the round ended.
+/// with `headers`, and punches toward the candidates it offers. Once a
+/// punch got through, it opens a connection through the hole, which later
+/// sockets to the host share, and the round got through only once that
+/// connection opened. `listener` hears how the round ended.
 #[uniffi::export]
 pub fn punch(
     url: String,

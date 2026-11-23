@@ -4,7 +4,9 @@
 //! the app's NAT gave that connection's socket. The app then punches from
 //! the same socket toward the candidates the server offered, as the
 //! round's dialer, and the candidate a punch of the server's came back
-//! from is one a direct connection reaches.
+//! from is one a direct connection reaches. The app opens that connection
+//! at once, while both NATs still hold the hole, and its later sockets
+//! share it.
 //!
 //! A NAT maps IPv4 and IPv6 apart, and the server may reach only one of
 //! them. So before it asks, the app gathers: over a connection of its own
@@ -70,6 +72,8 @@ pub enum PunchError {
         "the session to the server runs past the relay, and only one through it is offered a punch round"
     )]
     PastTheRelay,
+    #[error("a punch got through to {0}, yet no connection opened through the hole")]
+    Unopened(SocketAddr),
 }
 
 impl From<Failure> for PunchError {
@@ -292,10 +296,13 @@ impl Dialer {
     /// the session the sockets to its host share, with `headers`, then
     /// punches toward the candidates it offers as the round's dialer, from
     /// the endpoint's socket. First it gathers, so the server punches
-    /// toward the mapping the device's NAT gives each family it has. The
-    /// candidate a punch of the server's came from, or `None` once the
-    /// round ended without one. While the host's sockets go past the
-    /// relay, it asks nothing, as the server offers rounds only through it.
+    /// toward the mapping the device's NAT gives each family it has. Once a
+    /// punch of the server's came, it opens a connection through the hole
+    /// at once, which later sockets take, as [`Self::open_through`] does.
+    /// The candidate that punch came from, `None` once the round ended
+    /// without one, or [`PunchError::Unopened`] when no connection opened
+    /// there. While the host's sockets go past the relay, it asks nothing,
+    /// as the server offers rounds only through it.
     pub async fn punch(
         &self,
         url: &str,
@@ -319,6 +326,7 @@ impl Dialer {
         if self.goes_past_the_relay(host, port) {
             return Err(PunchError::PastTheRelay);
         }
+        let moves = self.moves();
         let timing = self.timing();
         let lease = time::timeout(timing.open_within, self.lease(host, port))
             .await
@@ -363,12 +371,17 @@ impl Dialer {
             ?candidates,
             "punching toward a server"
         );
-        let through = self.punch_offered(&offer, &candidates).await?;
-        match through {
-            Some(through) => tracing::info!(%host, %through, "a punch from the server got through"),
-            None => tracing::info!(%host, ?candidates, "no punch from the server got through"),
+        let Some(through) = self.punch_offered(&offer, &candidates).await? else {
+            tracing::info!(%host, ?candidates, "no punch from the server got through");
+            return Ok(None);
+        };
+        tracing::info!(%host, %through, "a punch from the server got through");
+        if !self.open_through(host, port, through, moves).await {
+            tracing::info!(%host, %through, "no connection opened through the hole");
+            return Err(PunchError::Unopened(through));
         }
-        Ok(through)
+        tracing::info!(%host, %through, "a connection opened through the hole");
+        Ok(Some(through))
     }
 
     /// Sends `request`, a gather request to the server at `host` and

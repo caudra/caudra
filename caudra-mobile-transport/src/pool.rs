@@ -153,6 +153,8 @@ impl Entry {
 struct Entries {
     origins: HashMap<Origin, Entry>,
     dials: u64,
+    /// How many times the endpoint moved to a new socket.
+    moves: u64,
 }
 
 impl Entries {
@@ -296,10 +298,55 @@ impl Pool {
     pub(crate) fn moved(&self, rebind: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let mut entries = self.entries();
         rebind()?;
+        entries.moves += 1;
         for (_, entry) in entries.origins.drain() {
             entry.renew();
         }
         Ok(())
+    }
+
+    /// How many times [`Self::moved`] moved the endpoint.
+    pub(crate) fn moves(&self) -> u64 {
+        self.entries().moves
+    }
+
+    /// Makes `session`, dialed past the relay, the one later sockets to
+    /// `origin` share, in place of the session or dial there, which then
+    /// takes no later socket, unless the endpoint moved since `moves`, when
+    /// it closes `session`. `chosen` runs first under the same lock, so no
+    /// socket takes the session before it ran. It closes once it went
+    /// `linger` without a hold. Whether it took `session`.
+    pub(crate) fn adopt(
+        self: &Arc<Self>,
+        origin: Origin,
+        session: Session,
+        moves: u64,
+        linger: Duration,
+        chosen: impl FnOnce(),
+    ) -> bool {
+        let mut entries = self.entries();
+        if entries.moves != moves {
+            session.close();
+            return false;
+        }
+        chosen();
+        let pooled = Arc::new(Pooled {
+            origin: origin.clone(),
+            session,
+            direct: true,
+            held: watch::Sender::new(Held {
+                users: 0,
+                shared: true,
+            }),
+        });
+        if let Some(replaced) = entries
+            .origins
+            .insert(origin, Entry::Open(Arc::clone(&pooled)))
+        {
+            replaced.renew();
+        }
+        tokio::spawn(tend(Arc::downgrade(self), pooled, linger));
+        true
     }
 
     /// Keeps later sockets to `origin` off its session, and calls off the
