@@ -2380,6 +2380,7 @@ mod over_the_socket {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
+    use caudra_agent::peers::hub::WakeRequest;
     use caudra_link::transport::{Transport, UnixTransport};
     use caudra_link::{Invitation, LinkError, Session};
     use caudra_storage::serve_record::{read_serve_record, serve_record_path};
@@ -2391,14 +2392,15 @@ mod over_the_socket {
 
     use super::{
         HEAD_END, ID_FIELD, INSTANCES_FIELD, INVITATIONS_PATH, KIND_FIELD, LABEL_FIELD, LINK_PATH,
-        LINKED_AT_FIELD, LOCAL_KIND, NODES_PATH, NODES_PREFIX, PROJECTS_PATH, Rig, SELF_NODE,
-        SWITCHED, TERMINALS_PATH, TestNode, UNPAIRED_NODE, WAIT, now_ms,
+        LINKED_AT_FIELD, LOCAL_KIND, NODES_PATH, NODES_PREFIX, PROJECTS_PATH, Probe, Rig,
+        SELF_NODE, SWITCHED, TERMINALS_PATH, TestNode, UNPAIRED_NODE, WAIT, now_ms,
     };
-    use crate::access::Scope;
+    use crate::access::{Refusal, Scope};
     use crate::link::api::LINK_PROTOCOL;
     use crate::link::{
         LINKING_OFF, NO_NODES_LINE, NODE_PAIR_LINE, RESTART_TO_LINK, SHELL_HISTORY_LINE, node_path,
     };
+    use crate::node::Node;
     use crate::test_server::TestServer;
     use crate::{
         Claim, Instance, Running, ServeError, ServeRecord, grant_node, invite_node, node_lines,
@@ -2418,6 +2420,7 @@ mod over_the_socket {
     const GRANTED_NAMES: [&str; 2] = ["mail", "sessions"];
     const LISTED_GRANTED: &str = "linked, 0 sessions; grants: sessions, mail";
     const UNKNOWN_SCOPE: &str = "tui";
+    const WAKE_CWD: &str = "/work";
     const NOT_RUNNING: &str = "the hub did not answer as running";
 
     /// The server's socket, switched to link records as a process of this
@@ -2622,6 +2625,40 @@ mod over_the_socket {
         let refused: Value = serde_json::from_str(&refused.body).unwrap();
         assert_eq!(refused[KIND_FIELD], NOT_GRANTED_KIND);
         assert_eq!(kept, StatusCode::OK);
+    }
+
+    #[test]
+    fn a_node_never_granted_wakes_refuses_them_rather_than_deferring() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let node = TestNode::local(Arc::default());
+        let _open = node.pair(&rig.invite()).unwrap();
+        let id = node.id();
+        rig.until_online(&id, true);
+        let granted = json!({ SCOPES_FIELD: GRANTED_NAMES });
+        let changed = rig.send(Method::PATCH, &node_path(&id), Some(granted));
+        rig.until_online(&id, false);
+        let _relinked = node.reconnect(&rig.hub).unwrap();
+        rig.until_online(&id, true);
+        let links = Arc::clone(rig.hub.server.links().unwrap());
+        let own: Arc<dyn Node> = Arc::new(Probe::default());
+
+        let woke = rig.hub.block_on(async move {
+            links
+                .agent_host(&id, WAKE_CWD, true, &own)
+                .await
+                .map(|_| ())
+        });
+
+        assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+        assert_eq!(
+            woke,
+            Err(WakeRequest::Refused {
+                reason: Refusal::NotGranted {
+                    scope: Scope::MailWake
+                }
+                .to_string()
+            })
+        );
     }
 
     /// A grant that takes no scope away keeps the node's links, and what

@@ -86,7 +86,7 @@ impl LinkHub {
 
     /// The node that opens an agent pinned to `node` in `cwd`, `new` when
     /// its conversation was never opened.
-    async fn agent_host(
+    pub(super) async fn agent_host(
         &self,
         node: &str,
         cwd: &str,
@@ -106,7 +106,7 @@ impl LinkHub {
                     scopes: &linked.scopes,
                 };
                 authorize(Requester::Hub, target, Resource::Wake, Action::Change)
-                    .map_err(|refusal| deferred(refusal.to_string()))?;
+                    .map_err(|refusal| refused(refusal.to_string()))?;
                 linked
                     .agent_host(cwd, new)
                     .map(|attached| attached.link.clone())
