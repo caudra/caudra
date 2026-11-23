@@ -648,6 +648,7 @@ fn running_shells(count: usize) -> Vec<PaneShell> {
             call_id: format!("call-{call}"),
             subagent: None,
             task: None,
+            started_at_ms: 0,
         })
         .collect()
 }

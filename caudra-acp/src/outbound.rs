@@ -1166,10 +1166,14 @@ impl Outbound {
     }
 
     /// The session runs `shells`, background jobs included, which keep it
-    /// working.
-    pub(crate) fn shells_running(&self, shells: Vec<PaneShell>) {
+    /// working, and its runtime lists each agent task in the background or
+    /// not as `modes` says.
+    pub(crate) fn shells_running(&self, shells: Vec<PaneShell>, modes: HashMap<String, bool>) {
         let mut audience = locked(&self.0);
         audience.shells = shells;
+        if let Some(activity) = audience.activity.as_mut() {
+            activity.subagent_modes(modes);
+        }
         audience.tell_activity();
     }
 
@@ -4097,6 +4101,7 @@ mod tests {
             call_id: SHELL_CALL.into(),
             subagent: None,
             task: None,
+            started_at_ms: 0,
         }
     }
 
@@ -4105,6 +4110,7 @@ mod tests {
             call_id: BACKGROUND_CALL.into(),
             subagent: None,
             task: Some(BACKGROUND_TASK.into()),
+            started_at_ms: 0,
         }
     }
 
@@ -4121,9 +4127,9 @@ mod tests {
         let told = watched(&session);
         let both = vec![foreground_shell(), background_shell()];
 
-        session.shells_running(both.clone());
-        session.shells_running(both.clone());
-        session.shells_running(Vec::new());
+        session.shells_running(both.clone(), HashMap::new());
+        session.shells_running(both.clone(), HashMap::new());
+        session.shells_running(Vec::new(), HashMap::new());
 
         assert_eq!(told_shells(&told), [Vec::new(), both, Vec::new()]);
     }
@@ -4134,9 +4140,9 @@ mod tests {
         let told = watched(&session);
 
         session.turn_started(&sid(), Some(opener), PROMPT_ID);
-        session.shells_running(vec![background_shell()]);
+        session.shells_running(vec![background_shell()], HashMap::new());
         session.turn_ended(&Ok(StopReason::EndTurn));
-        session.shells_running(Vec::new());
+        session.shells_running(Vec::new(), HashMap::new());
 
         assert_eq!(
             states(&told),
@@ -4234,7 +4240,7 @@ mod tests {
         let told = watched(&session);
         let pending = PendingState::default();
 
-        session.shells_running(vec![foreground_shell()]);
+        session.shells_running(vec![foreground_shell()], HashMap::new());
         let id = session
             .ask(
                 &pending,
@@ -4245,7 +4251,7 @@ mod tests {
             )
             .unwrap();
         session.forget(&pending, id);
-        session.shells_running(Vec::new());
+        session.shells_running(Vec::new(), HashMap::new());
 
         assert_eq!(
             states(&told),
@@ -4262,7 +4268,7 @@ mod tests {
     #[test]
     fn a_sink_reported_to_later_hears_the_shells_already_running() {
         let (_, session, _frames) = opened();
-        session.shells_running(vec![foreground_shell()]);
+        session.shells_running(vec![foreground_shell()], HashMap::new());
 
         let told = watched(&session);
 

@@ -289,6 +289,9 @@ pub struct StatusSubagent {
     pub id: String,
     pub name: String,
     pub started_at_ms: Counter,
+    /// Absent where the node does not know, as one too old to tell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
 }
 
 /// A shell command a session runs, by the tool call that started it, as a
@@ -300,6 +303,9 @@ pub struct StatusShell {
     pub subagent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    /// Absent where the node does not know, as one too old to tell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<Counter>,
 }
 
 /// What a session runs beside its state: the subagents it lists, oldest

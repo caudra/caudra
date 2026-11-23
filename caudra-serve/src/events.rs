@@ -1353,6 +1353,7 @@ mod tests {
     const FOCUS_VECTORS: &str = include_str!("../web/client/src/chat/todos/focus-vectors.json");
     const SHELL_CALL: &str = "call-1";
     const OTHER_SHELL_CALL: &str = "call-2";
+    const SHELL_STARTED_AT_MS: u64 = 1_700_000_000_000;
     const EVENT_FIELD: &str = "event: ";
     const DATA_FIELD: &str = "data: ";
     const NEVER_SENT: &str = "the stream sent no event in time";
@@ -1760,6 +1761,7 @@ mod tests {
                 id: format!("{SUBAGENT_ID}-{index}"),
                 name: SUBAGENT_NAME.to_owned(),
                 started_at_ms: 0,
+                background: None,
             })
             .collect();
         feed.hosted(own, Activity::new(PaneState::Working, running, Vec::new()));
@@ -1909,6 +1911,7 @@ mod tests {
             id: SUBAGENT_ID.to_owned(),
             name: SUBAGENT_NAME.repeat(MAX_LABEL_BYTES),
             started_at_ms: 0,
+            background: None,
         };
 
         let activity = Activity::new(PaneState::Working, vec![long], Vec::new());
@@ -1931,6 +1934,7 @@ mod tests {
                 call_id: call_id.to_owned(),
                 subagent: None,
                 task: None,
+                started_at_ms: SHELL_STARTED_AT_MS,
             })
             .collect();
         let running = Activity::new(PaneState::Working, Vec::new(), shells.clone());
@@ -2171,6 +2175,7 @@ mod tests {
             id: format!("{SUBAGENT_ID}-{index}"),
             name: SUBAGENT_NAME.repeat(MAX_LABEL_BYTES / SUBAGENT_NAME.len()),
             started_at_ms: 0,
+            background: None,
         };
         let running: Vec<PaneSubagent> = (0..MAX_LISTED_SUBAGENTS).map(named).collect();
         for &session in &own {

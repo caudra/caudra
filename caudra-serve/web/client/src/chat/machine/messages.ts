@@ -5,7 +5,7 @@ import type { ChatPlacement } from "@/center/model"
 import type { CancelOutcome, GoalState, PlanChoice, QueuedDelivery, QuestionResolved } from "@/acp/controls"
 import type { SubagentReport } from "@/acp/meta"
 import type { StructuredNotification } from "@/acp/structured"
-import type { TaskReport } from "@/acp/tasks"
+import type { TaskOutput, TaskReport } from "@/acp/tasks"
 import type { PageRead } from "@/chat/children/reconcile"
 import type { AskDraft } from "@/chat/question"
 import type { Ask, ChatSession, ChildBackground, RequestId } from "@/chat/types"
@@ -75,6 +75,7 @@ export type Intent =
   | { type: "AskedEarlier"; sessionId: string; subagentId: string }
   | { type: "StoppingChild"; sessionId: string; subagentId: string; stopping: boolean }
   | { type: "BackgroundingChild"; sessionId: string; subagentId: string; standing: ChildBackground }
+  | { type: "TaskOutputRead"; sessionId: string; output: TaskOutput }
   | { type: "TookLease"; lease: string; target: InstanceTarget }
   | { type: "ReleasedLease"; lease: string }
   | { type: "WorldChanged" }

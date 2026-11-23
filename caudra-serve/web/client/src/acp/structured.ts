@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { documentSchema, htmlRenderSchema, storedMediaSchema } from "../media/schema"
 import { commissionStateSchema } from "@/inbox/api"
+import { taskOutputSchema } from "@/acp/tasks"
 
 export const STRUCTURED_OUTPUT_CAPABILITY = { "caudra/structuredOutput": 1 } as const
 export const STRUCTURED_OUTPUT_INLINE_BYTES = 256 * 1024
@@ -214,6 +215,7 @@ const waitingDecision = z.strictObject({ ...decisionFields, cause: z.string().op
 const queueItem = z.strictObject({ id: count, message_id: z.string().nullable().optional(), text: z.string() })
 export const structuredEventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("shellOutput"), toolCallId: z.string(), tail: z.string(), bytes: count }),
+  taskOutputSchema.extend({ type: z.literal("taskOutput") }),
   z.strictObject({ type: z.literal("turnUsage"), usage: tokenUsage, costUsd: z.number().nullable(), model: z.string(), provider: z.string() }),
   z.strictObject({ type: z.literal("turnTotals"), messageId: z.string(), usage: tokenUsage, costUsd: z.number().nullable(), model: z.string(), provider: z.string(), durationMs: count.nullable() }),
   z.strictObject({ type: z.literal("thinkingDuration"), messageId: z.string(), durationMs: count }),
