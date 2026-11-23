@@ -68,12 +68,6 @@ export function planOf(state: Pick<AppState, "statuses" | "sessions">, id: strin
   return todos === undefined || todos.total === 0 ? null : { done: todos.done, total: todos.total }
 }
 
-/** How far along the plan of the session `id` is, in words, as {@link planOf} counts it. */
-export function planProgressOf(state: Pick<AppState, "statuses" | "sessions">, id: string): string | null {
-  const plan = planOf(state, id)
-  return plan && planProgress(plan.done, plan.total)
-}
-
 /** Whether a session waits on the user rather than works or rests. */
 export function needsUser(pill: Attention | null): boolean {
   return pill === "approval" || pill === "input" || pill === "plan" || pill === "failed"

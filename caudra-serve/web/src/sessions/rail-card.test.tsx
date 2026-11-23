@@ -78,8 +78,8 @@ test("a loaded session's card names its first subagents, counts the rest and its
   const shown = card(store(status, true))
   const subagents = shown.querySelector(SUBAGENTS)!
 
-  expect(shown.textContent).toContain(ATTENTION_LABELS.working)
-  expect(shown.textContent).toContain(STOPPING)
+  expect(shown.querySelector('[data-testid="card-status"]')?.textContent).toBe(STOPPING)
+  expect(shown.textContent).not.toContain(ATTENTION_LABELS.working)
   expect([...subagents.querySelectorAll("button")].map((button) => button.textContent)).toEqual(
     Array.from({ length: CARD_SUBAGENTS }, (_, index) => `subagent ${index}`)
   )
@@ -124,7 +124,7 @@ test.each<[string, Partial<ListedSession>, string | null, string | null, string 
     "now the tests",
     "claude-opus-5-5",
   ],
-  ["one prompt when the last is the first", { firstPrompt: "fix the build", lastPrompt: " fix the build " }, "fix the build", null, null],
+  ["one prompt when the last is the first", { firstPrompt: "fix the build", lastPrompt: " fix the build " }, null, "fix the build", null],
   ["no prompt or model it does not know", {}, null, null, null],
 ])("a card shows %s", (_case, fields, first, last, model) => {
   const container = document.createElement("div")

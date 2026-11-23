@@ -14,8 +14,7 @@ import {
   pinOrder,
   PLACE_HUES,
   placeHue,
-  planProgress,
-  planProgressOf,
+  planOf,
   railRows,
   recentGroup,
   recentGroups,
@@ -81,16 +80,16 @@ const LOADED_PLAN = [
   { content: "Merge", priority: "high" as const, status: "pending" as const },
 ]
 
-test.each<[string, Partial<SessionStatus>, boolean, string | null]>([
-  ["the loaded transcript's list over the status's", { todos: TOLD_TODOS }, true, planProgress(1, 2)],
-  ["the status's list while the transcript is not loaded", { todos: TOLD_TODOS }, false, planProgress(1, 4)],
+test.each<[string, Partial<SessionStatus>, boolean, { done: number; total: number } | null]>([
+  ["the loaded transcript's list over the status's", { todos: TOLD_TODOS }, true, { done: 1, total: 2 }],
+  ["the status's list while the transcript is not loaded", { todos: TOLD_TODOS }, false, { done: 1, total: 4 }],
   ["nothing from a holder that went offline", { todos: TOLD_TODOS, offline: true }, false, null],
   ["nothing for a list the agent emptied", { todos: { ...TOLD_TODOS, items: [], done: 0, total: 0 } }, false, null],
   ["nothing where neither has a list", {}, false, null],
 ])("plan progress reads %s", (_, told, loaded, expected) => {
   const sessions = loaded ? { [ROW.id]: { ...emptySession(ROW.id, ROW.cwd), plan: LOADED_PLAN } } : {}
 
-  expect(planProgressOf({ statuses: { [ROW.id]: { ...status("working"), ...told } }, sessions }, ROW.id)).toBe(expected)
+  expect(planOf({ statuses: { [ROW.id]: { ...status("working"), ...told } }, sessions }, ROW.id)).toEqual(expected)
 })
 
 const PERMISSION: Ask = { kind: "permission", requestId: 1, toolCall: { toolCallId: "tool" }, options: [], replaced: false }
