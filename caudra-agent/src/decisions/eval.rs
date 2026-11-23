@@ -239,6 +239,7 @@ impl CodeCase {
                 .map(|doc| (doc, doc.members)),
             &self.used,
         )
+        .unwrap_or_default()
     }
 }
 
@@ -1210,7 +1211,8 @@ async fn skill_case(decisions: &Decisions, case: SkillCase) -> Scored {
             example: None,
         })
         .collect();
-    let candidates = skill_shortlist(&case.request, inventory, &BTreeSet::new());
+    let candidates =
+        skill_shortlist(&case.request, inventory, &BTreeSet::new()).unwrap_or_default();
     suggestion_case(decisions, &SKILLS, &case.request, &case.expect, &candidates).await
 }
 

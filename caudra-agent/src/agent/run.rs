@@ -140,7 +140,11 @@ const MODULE_QUESTION_TEXT: &str = "Would the user benefit from";
 const MODULE_QUESTION_FOCUS: &str = "Select the service if its description covers what they want to do, even indirectly. Otherwise choose none.";
 const MODULE_NONE_CRITERION: &str =
     "Ordinary code editing, explanation, or a request outside these services.";
-const NO_MODULE_MATCHED: &str = "not asked: no code module left to offer for this request";
+const MODULE_SKIPS: SkipReasons = SkipReasons {
+    unmatched: "not asked: no code module matches this request",
+    named: "not asked: the request names a code module itself",
+    covered: "not asked: the matching modules were already used or suggested",
+};
 const MODULE_SUGGESTED: &str = "suggested module";
 const MODULE_FALLBACK: &str = "suggested no code module";
 const MODULE_USED_WEAK: &str = "module_used_weak";
@@ -178,9 +182,33 @@ pub(crate) struct SuggestionSpec {
     question: &'static str,
     focus: &'static str,
     none: &'static str,
-    skipped: &'static str,
+    pub(crate) skipped: SkipReasons,
     suggested: &'static str,
     fallback: &'static str,
+}
+
+/// Why a suggestion offered nothing and asked the engine nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Skip {
+    Unmatched,
+    Named,
+    Covered,
+}
+
+pub(crate) struct SkipReasons {
+    unmatched: &'static str,
+    named: &'static str,
+    covered: &'static str,
+}
+
+impl SkipReasons {
+    pub(crate) fn reason(&self, skip: Skip) -> &'static str {
+        match skip {
+            Skip::Unmatched => self.unmatched,
+            Skip::Named => self.named,
+            Skip::Covered => self.covered,
+        }
+    }
 }
 
 pub(crate) const SKILLS: SuggestionSpec = SuggestionSpec {
@@ -191,7 +219,7 @@ pub(crate) const SKILLS: SuggestionSpec = SuggestionSpec {
     question: SKILL_QUESTION_TEXT,
     focus: SKILL_QUESTION_FOCUS,
     none: SKILL_NONE_CRITERION,
-    skipped: NO_SKILL_MATCHED,
+    skipped: SKILL_SKIPS,
     suggested: SKILL_SUGGESTED,
     fallback: SKILL_FALLBACK,
 };
@@ -203,7 +231,7 @@ pub(crate) const MODULES: SuggestionSpec = SuggestionSpec {
     question: MODULE_QUESTION_TEXT,
     focus: MODULE_QUESTION_FOCUS,
     none: MODULE_NONE_CRITERION,
-    skipped: NO_MODULE_MATCHED,
+    skipped: MODULE_SKIPS,
     suggested: MODULE_SUGGESTED,
     fallback: MODULE_FALLBACK,
 };
@@ -219,9 +247,11 @@ const SKILL_FALLBACK: &str = "suggested no skill";
 /// Most of the likeliest skills a quiet suggestion reports.
 const MAX_SUGGESTION_NEAR_MISSES: usize = 2;
 const SKILL_BELOW_THE_BAR: &str = "below";
-/// The shortlist is empty when no unloaded skill shares a word with the
-/// request, and when the request names a skill itself.
-const NO_SKILL_MATCHED: &str = "not asked: no skill left to offer for this request";
+const SKILL_SKIPS: SkipReasons = SkipReasons {
+    unmatched: "not asked: no skill matches this request",
+    named: "not asked: the request names a skill itself",
+    covered: "not asked: the matching skills are already loaded",
+};
 const QUESTION_NUDGED: &str = "asked the agent to use the question tool";
 const QUESTION_NUDGE_FALLBACK: &str = "left the reply without a question-tool reminder";
 const GOAL_SKIPPED: &str = "skipped the goal check";
@@ -4144,11 +4174,15 @@ impl<'h> Agent<'h> {
                 .collect();
             skill_shortlist(task, inventory, &loaded)
         };
-        let Some(questions) = suggestion_questions(spec, &candidates) else {
-            self.decision_rows()
-                .skipped(&decisions, feature, spec.skipped);
-            return None;
+        let candidates = match candidates {
+            Ok(candidates) => candidates,
+            Err(skip) => {
+                self.decision_rows()
+                    .skipped(&decisions, feature, spec.skipped.reason(skip));
+                return None;
+            }
         };
+        let questions = suggestion_questions(spec, &candidates)?;
         let mut reminder = None;
         let pending = self.decision_rows().begin(&decisions, feature.clone());
         let outcome = self
@@ -5490,9 +5524,9 @@ pub(crate) fn module_shortlist<M: IntoIterator<Item = &'static MemberDoc>>(
     task: &str,
     modules: impl IntoIterator<Item = (&'static ModuleDoc, M)>,
     used: &BTreeSet<String>,
-) -> Vec<SuggestionCandidate> {
+) -> Result<Vec<SuggestionCandidate>, Skip> {
     if all_module_docs().any(|doc| module_reference(task, doc).is_some()) {
-        return Vec::new();
+        return Err(Skip::Named);
     }
     let words = module_words(task);
     let mentions_peer = task.split_whitespace().any(|token| {
@@ -5508,7 +5542,7 @@ pub(crate) fn module_shortlist<M: IntoIterator<Item = &'static MemberDoc>>(
     });
     let matches = modules.into_iter().filter_map(|(doc, members)| {
         let ns = doc.namespace;
-        if used.contains(ns) || matches!(ns, MCP_MODULE | DECISIONS_MODULE) {
+        if matches!(ns, MCP_MODULE | DECISIONS_MODULE) {
             return None;
         }
         let members: Vec<_> = members.into_iter().collect();
@@ -5546,7 +5580,9 @@ pub(crate) fn module_shortlist<M: IntoIterator<Item = &'static MemberDoc>>(
             },
         ))
     });
-    ranked_shortlist(matches.collect())
+    let (covered, offered): (Vec<_>, Vec<_>) =
+        matches.partition(|(_, candidate)| used.contains(&candidate.name));
+    ranked_shortlist(offered, !covered.is_empty())
 }
 
 /// The skills the suggestion offers, best lexical match first. A skill named
@@ -5556,7 +5592,7 @@ pub(crate) fn skill_shortlist(
     task: &str,
     inventory: Vec<SuggestionCandidate>,
     loaded: &BTreeSet<String>,
-) -> Vec<SuggestionCandidate> {
+) -> Result<Vec<SuggestionCandidate>, Skip> {
     let named: BTreeSet<_> = task
         .split(|character: char| {
             !character.is_alphanumeric() && character != '-' && character != '_'
@@ -5568,15 +5604,13 @@ pub(crate) fn skill_shortlist(
         .iter()
         .any(|skill| named.contains(&skill.name.to_lowercase()))
     {
-        return Vec::new();
+        return Err(Skip::Named);
     }
     let words = significant_words(task);
-    let ranked = inventory
+    let (covered, offered): (Vec<_>, Vec<_>) = inventory
         .into_iter()
         .filter(|skill| {
-            !loaded.contains(&skill.name)
-                && skill.name != SUGGESTION_NONE
-                && redact_decision_text(&skill.name) == skill.name
+            skill.name != SUGGESTION_NONE && redact_decision_text(&skill.name) == skill.name
         })
         .map(|skill| {
             let score = significant_words(&format!("{} {}", skill.name, skill.description))
@@ -5585,21 +5619,33 @@ pub(crate) fn skill_shortlist(
             (score, skill)
         })
         .filter(|(score, _)| *score > 0)
-        .collect();
-    ranked_shortlist(ranked)
+        .partition(|(_, skill)| loaded.contains(&skill.name));
+    ranked_shortlist(offered, !covered.is_empty())
 }
 
-fn ranked_shortlist(mut ranked: Vec<(usize, SuggestionCandidate)>) -> Vec<SuggestionCandidate> {
+/// `ranked`, best first and capped, or why it is empty: a match that `covered` already took
+/// care of, or none at all.
+fn ranked_shortlist(
+    mut ranked: Vec<(usize, SuggestionCandidate)>,
+    covered: bool,
+) -> Result<Vec<SuggestionCandidate>, Skip> {
+    if ranked.is_empty() {
+        return Err(if covered {
+            Skip::Covered
+        } else {
+            Skip::Unmatched
+        });
+    }
     ranked.sort_by(|(left_score, left), (right_score, right)| {
         right_score
             .cmp(left_score)
             .then_with(|| left.name.cmp(&right.name))
     });
-    ranked
+    Ok(ranked
         .into_iter()
         .map(|(_, skill)| skill)
         .take(MAX_SUGGESTION_CANDIDATES)
-        .collect()
+        .collect())
 }
 
 pub(crate) fn suggestion_state(task: &str) -> Value {
@@ -6269,6 +6315,7 @@ mod tests {
     use crate::agent::mention_preamble::test_support::{pdf_bytes, register_text_read};
     use crate::background_reminder::{RuntimeHealth, RuntimeSnapshot, render};
     use crate::cancel::CancelTrigger;
+    use crate::code::names::BOARD_MODULE;
     use crate::context::{ContextKey, ContextStore};
     use crate::decisions::{DecisionNote, DecisionState};
     use crate::mcp::tool_names;
@@ -7429,29 +7476,26 @@ mod tests {
         });
     }
 
-    #[test]
-    fn decision_skill_shortlist_guards() {
-        let loaded = BTreeSet::from([DECISION_SKILL.into()]);
-        assert!(
-            skill_shortlist("testing", vec![decision_skill(DECISION_SKILL)], &loaded).is_empty()
-        );
-        assert!(
-            skill_shortlist(
-                DECISION_SKILL,
-                vec![decision_skill(DECISION_SKILL)],
-                &BTreeSet::new()
-            )
-            .is_empty()
+    #[test_case("testing", true, Skip::Covered; "loaded")]
+    #[test_case(DECISION_SKILL, false, Skip::Named; "named")]
+    #[test_case("tidy the cod", false, Skip::Unmatched; "part_of_a_word")]
+    #[test_case("is it in there", false, Skip::Unmatched; "stopwords")]
+    fn decision_skill_shortlist_skips(task: &str, loaded: bool, expected: Skip) {
+        let loaded = BTreeSet::from_iter(loaded.then(|| DECISION_SKILL.to_owned()));
+        assert_eq!(
+            skill_shortlist(task, vec![decision_skill(DECISION_SKILL)], &loaded),
+            Err(expected)
         );
     }
 
-    #[test_case("fix the code", 1; "whole_word")]
-    #[test_case("tidy the cod", 0; "part_of_a_word")]
-    #[test_case("is it in there", 0; "stopwords")]
-    fn decision_skill_shortlist_matches_whole_words(task: &str, expected: usize) {
-        let shortlist =
-            skill_shortlist(task, vec![decision_skill(DECISION_SKILL)], &BTreeSet::new());
-        assert_eq!(shortlist.len(), expected);
+    #[test]
+    fn decision_skill_shortlist_matches_whole_words() {
+        let shortlist = skill_shortlist(
+            "fix the code",
+            vec![decision_skill(DECISION_SKILL)],
+            &BTreeSet::new(),
+        );
+        assert_eq!(shortlist, Ok(vec![decision_skill(DECISION_SKILL)]));
     }
 
     #[test]
@@ -7466,7 +7510,8 @@ mod tests {
                 },
             ],
             &BTreeSet::new(),
-        );
+        )
+        .unwrap();
         let questions = suggestion_questions(&SKILLS, &candidates).unwrap();
         let serialized: Value =
             serde_json::from_str(&serde_json::to_string(questions.questions()).unwrap()).unwrap();
@@ -7487,7 +7532,7 @@ mod tests {
         ];
         assert_eq!(
             skill_shortlist(SKILL_TASK, inventory, &BTreeSet::new()),
-            [decision_skill(DECISION_SKILL)]
+            Ok(vec![decision_skill(DECISION_SKILL)])
         );
     }
 
@@ -7497,7 +7542,9 @@ mod tests {
             .map(|index| decision_skill(&format!("helper-{index}")))
             .collect();
         assert_eq!(
-            skill_shortlist(SKILL_TASK, inventory, &BTreeSet::new()).len(),
+            skill_shortlist(SKILL_TASK, inventory, &BTreeSet::new())
+                .unwrap()
+                .len(),
             MAX_SUGGESTION_CANDIDATES
         );
     }
@@ -7607,28 +7654,44 @@ mod tests {
         assert_eq!(reached_modules(history.transcript()), expected);
     }
 
-    #[test_case(BOARD_TASK, Some("board"); "namespace_word_is_a_cue")]
-    #[test_case("use board.list then generate an image", None; "explicit_namespace")]
-    #[test_case("render an html page of these results", Some("render"); "rank_by_word_overlap")]
-    #[test_case("render a chart of image.png and src/messaging.rs", Some("render"); "filenames_do_not_suppress")]
-    #[test_case("@lead the build is green", Some("messaging"); "peer_mention")]
-    #[test_case("fix the failing test in src/lib.rs", None; "ordinary_test_fix")]
-    #[test_case("rename the message struct in src/history.rs", None; "source_not_a_capability")]
-    #[test_case("message @qa about the browser tests", Some("messaging"); "source_mention_keeps_other_actions")]
-    #[test_case("refactor this function and run clippy", None; "ordinary_refactor")]
-    #[test_case("list the files in the repo", None; "ordinary_list")]
-    #[test_case("why does the build fail", None; "ordinary_build")]
-    #[test_case("show the open tickets", Some("board"); "plural_cue")]
-    #[test_case("which workflows can I start", Some("workflow"); "plural_namespace")]
-    #[test_case("list my commissions", Some("messaging"); "plural_member_word")]
-    #[test_case("search old conversations", Some("history"); "plural_of_a_singular_cue")]
-    fn code_suggestion_shortlist(task: &str, expected: Option<&str>) {
+    #[test_case(BOARD_TASK, Ok("board"); "namespace_word_is_a_cue")]
+    #[test_case("use board.list then generate an image", Err(Skip::Named); "explicit_namespace")]
+    #[test_case("render an html page of these results", Ok("render"); "rank_by_word_overlap")]
+    #[test_case("render a chart of image.png and src/messaging.rs", Ok("render"); "filenames_do_not_suppress")]
+    #[test_case("@lead the build is green", Ok("messaging"); "peer_mention")]
+    #[test_case("fix the failing test in src/lib.rs", Err(Skip::Unmatched); "ordinary_test_fix")]
+    #[test_case("rename the message struct in src/history.rs", Err(Skip::Unmatched); "source_not_a_capability")]
+    #[test_case("message @qa about the browser tests", Ok("messaging"); "source_mention_keeps_other_actions")]
+    #[test_case("refactor this function and run clippy", Err(Skip::Unmatched); "ordinary_refactor")]
+    #[test_case("list the files in the repo", Err(Skip::Unmatched); "ordinary_list")]
+    #[test_case("why does the build fail", Err(Skip::Unmatched); "ordinary_build")]
+    #[test_case("show the open tickets", Ok("board"); "plural_cue")]
+    #[test_case("which workflows can I start", Ok("workflow"); "plural_namespace")]
+    #[test_case("list my commissions", Ok("messaging"); "plural_member_word")]
+    #[test_case("search old conversations", Ok("history"); "plural_of_a_singular_cue")]
+    fn code_suggestion_shortlist(task: &str, expected: Result<&str, Skip>) {
         let candidates = module_shortlist(
             task,
             all_module_docs().map(|doc| (doc, doc.members)),
             &BTreeSet::new(),
         );
-        assert_eq!(candidates.first().map(|c| c.name.as_str()), expected);
+        assert_eq!(
+            candidates.map(|candidates| candidates[0].name.clone()),
+            expected.map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn code_suggestion_shortlist_skips_used_modules() {
+        let used = BTreeSet::from([BOARD_MODULE.to_owned()]);
+        assert_eq!(
+            module_shortlist(
+                BOARD_TASK,
+                all_module_docs().map(|doc| (doc, doc.members)),
+                &used
+            ),
+            Err(Skip::Covered)
+        );
     }
 
     #[test_case("tickets", "ticket"; "plain_plural")]
@@ -7652,7 +7715,7 @@ mod tests {
             .find(|doc| doc.namespace == "messaging")
             .unwrap();
         let shortlist = |members: Vec<&'static MemberDoc>| {
-            module_shortlist(MESSAGE_TASK, [(doc, members)], &BTreeSet::new())
+            module_shortlist(MESSAGE_TASK, [(doc, members)], &BTreeSet::new()).unwrap_or_default()
         };
         assert_eq!(
             shortlist(doc.members.iter().collect())[0].reminder(),
@@ -7781,7 +7844,7 @@ mod tests {
                 _ => None,
             });
             assert!(notes.eq(expected));
-            assert_eq!(events.iter().any(|event| matches!(event, AgentEvent::DecisionSettled(pending) if pending.details.iter().any(|reason| reason == MODULES.skipped))), !saved);
+            assert_eq!(events.iter().any(|event| matches!(event, AgentEvent::DecisionSettled(pending) if pending.details.iter().any(|reason| reason == MODULES.skipped.reason(Skip::Unmatched)))), !saved);
             let advised = expected == Some(NoteOutcome::Acted);
             assert_eq!(
                 agent
