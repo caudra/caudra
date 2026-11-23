@@ -7,9 +7,11 @@ import type { ChatEvent, ChatItem } from "@/chat/types"
 import type { TranscriptPage } from "@/orchestration/model"
 import { MAX_HAVE_ID_BYTES, MAX_HAVE_IDS } from "@/sessions/meta"
 import {
+  applyEarlier,
   applyEnd,
   applyLive,
   applyPage,
+  applyReadFailed,
   applySave,
   earlierThan,
   newConversation,
@@ -24,6 +26,7 @@ import { NOT_SAVED_TEXT } from "./words"
 const CHILD = "child"
 const CHILD_SESSION = `parent/${CHILD}`
 const INVOCATION = "invocation-1"
+const NEWER_INVOCATION = "invocation-2"
 const SNAPSHOT = "snapshot-1"
 const PAGE = 50
 const SEEDS = 300
@@ -388,6 +391,26 @@ describe("a child's conversation from live frames and saved pages", () => {
     expect(nextRead(conversation)).toEqual({ position: "end", have: [] })
   })
 
+  test("a past run reads its own invocation, and a page of another run changes nothing", () => {
+    const run = { taskId: CHILD, invocationId: INVOCATION }
+    let conversation = newConversation(CHILD, null, null, true, run)
+    const read = nextRead(conversation)!
+    expect(read.run).toEqual(run)
+    conversation = startRead(conversation, read)
+    const stale = applyPage(conversation, read, { ...answer(HISTORY, 3, true, read), invocationId: NEWER_INVOCATION })
+    expect(stale).toBe(conversation)
+    conversation = applyPage(conversation, read, answer(HISTORY, 3, true, read))
+    expect(shownKeys(conversation)).toEqual(EXPECTED_KEYS.slice(0, 4))
+  })
+
+  test("a conversation that follows the task takes the page of its newest run", () => {
+    let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
+    const read = nextRead(conversation)!
+    expect(read.run).toBeUndefined()
+    conversation = applyPage(startRead(conversation, read), read, { ...answer(HISTORY, 3, true, read), invocationId: NEWER_INVOCATION })
+    expect(shownKeys(conversation)).toEqual(EXPECTED_KEYS.slice(0, 4))
+  })
+
   test("a live call left out of its saved message is dropped", () => {
     let conversation = newConversation(CHILD, CHILD_SESSION, null, true)
     const read = nextRead(conversation)!
@@ -479,6 +502,19 @@ describe("a child's conversation from live frames and saved pages", () => {
     conversation = applyLive(conversation, update({ ...call("waiting", "asking"), _meta: { caudra: { toolName: "shell", messageId: "asking", stage: "awaitingApproval" } } } as SessionUpdate), null)
     conversation = applySave(conversation, { type: "task_transcript_saved", taskId: CHILD, invocationId: INVOCATION, messages: 2, snapshotId: "snapshot-2", rewritten: true })
     expect(shownKeys(conversation)).toEqual(["agent:asking", "tool:waiting"])
+  })
+
+  test("a failed read reads again only once asked, and a page answering it clears the failure", () => {
+    const read = nextRead(newConversation(CHILD, CHILD_SESSION, null, true))!
+    const failed = applyReadFailed(startRead(newConversation(CHILD, CHILD_SESSION, null, true), read))
+    const asked = applyEarlier(failed)
+    const retried = nextRead(asked)!
+    const answered = applyPage(startRead(asked, retried), retried, answer(HISTORY, 2, false, retried))
+
+    expect(failed.history.failed).toBe(true)
+    expect(nextRead(failed)).toBeNull()
+    expect(retried.position).toBe("end")
+    expect(answered.history.failed).toBe(false)
   })
 
   test("have holds at most the ids a request takes, each within its byte bound", () => {

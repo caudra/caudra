@@ -2,17 +2,32 @@ import { useEffect, useRef, useState } from "react"
 import { Text, View } from "react-native"
 
 import { childFacts, childUsage, stepKeys } from "@/chat/children/facts"
+import type { Standing } from "@/chat/children/standing"
 import { formatElapsed } from "@/chat/clock"
 import { percentOf, rateLabel, type PrefillProgress } from "@/chat/prefill"
 import { panelTitle, progressText, todosBefore, todosOf, todoTip } from "@/chat/todos/model"
 import { formatTokens } from "@/chat/turn/facts"
 import type { Subagent } from "@/chat/types"
+import type { PillTone } from "@/lib/state-tone"
 import { prefillText, PROCESSING_PROMPT } from "@/status/prefill-words"
 import { useApp } from "@/store"
 import { Clock } from "~/chat/clock"
 import { TodoSheet } from "~/chat/todo-sheet"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
+import { StatusPill } from "~/ui/status-pill"
+
+function standingTone({ tone, execution }: Standing): PillTone {
+  if (tone === "failed") return "error"
+  if (tone !== null) return "warn"
+  if (execution === "running" || execution === "cancelling") return "busy"
+  return execution === "succeeded" ? "ok" : "muted"
+}
+
+/** How a child stands, as a pill, live while it runs. */
+export function StandingPill({ standing, testID }: { standing: Standing; testID?: string }) {
+  return <StatusPill testID={testID} label={standing.word} tone={standingTone(standing)} live={standing.execution === "running"} />
+}
 
 export function ChildFacts({ sessionId, subagent }: { sessionId: string; subagent: Subagent }) {
   const steps = useApp(state => stepKeys(state.sessions[sessionId]?.childConversations[subagent.id]?.shown).length)

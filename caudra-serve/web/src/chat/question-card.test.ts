@@ -25,3 +25,17 @@ test("a secret the owner asks for shows a masked field", () => {
 test("a typed question shows a plain field", () => {
   expect(card([asked({ kind: "text" })])).not.toContain(MASKED)
 })
+
+test("a question's header, options and their descriptions show in full, however long", () => {
+  const long = (start: string) => `${start} ${"and also treat the repository's linked worktrees as part of the project ".repeat(4)}end`
+  const question: AskedQuestion = {
+    question: "How should permissions work?",
+    header: long("Permissions"),
+    options: [{ label: long("Ask, and auto-allow worktrees"), description: long("Same as above") }],
+    multiple: false,
+    optional: false,
+    default: [],
+  }
+  const html = card([question])
+  for (const text of [question.header, question.options[0].label, question.options[0].description]) expect(html).toContain(text.replaceAll("'", "&#x27;"))
+})

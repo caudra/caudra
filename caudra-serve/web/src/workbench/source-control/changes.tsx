@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { CheckIcon, GitBranchIcon, RefreshCwIcon } from "lucide-react"
+import { CheckIcon, CloudUploadIcon, GitBranchIcon, ListTodoIcon, RefreshCwIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { Button } from "#web/components/ui/button"
@@ -83,8 +83,8 @@ export function ChangesSection({ hosted, git, refs, open, toggle, className }: {
   const integrations = useIntegrations().data ?? null
   const [publishing, setPublishing] = useState<Destination | null>(null)
   const services: MenuCommand[] = [
-    ...(integrations && issueConnections(integrations).length > 0 ? [{ label: FIND_AN_ISSUE, onSelect: openIssues }] : []),
-    ...(status ? publishConnections(integrations, status.remote).map(destination => ({ label: `Publish to ${destination.descriptor.name}`, title: destination.connection.host, onSelect: () => setPublishing(destination) })) : []),
+    ...(integrations && issueConnections(integrations).length > 0 ? [{ label: FIND_AN_ISSUE, icon: ListTodoIcon, onSelect: openIssues }] : []),
+    ...(status ? publishConnections(integrations, status.remote).map(destination => ({ label: `Publish to ${destination.descriptor.name}`, icon: CloudUploadIcon, title: destination.connection.host, onSelect: () => setPublishing(destination) })) : []),
   ]
   return <Section title="Changes" open={open} toggle={toggle} className={className} actions={<>
     <Action label={commitLabel(primary)} reason={blocker(primary)} onClick={() => { void commit(primary) }}><CheckIcon /></Action>

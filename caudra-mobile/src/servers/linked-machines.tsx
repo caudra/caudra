@@ -3,7 +3,7 @@ import { Text, View } from "react-native"
 import { ROUTE_PATHS, routeLabel } from "@/lib/route"
 import { NO_LINKING, PROCESS_KINDS, type LinkedNode } from "@/nodes/api"
 import { OFFLINE, ONLINE, PAUSED, REVOKED, useApp } from "@/store"
-import { Pill } from "~/ui/pill"
+import { StatusPill } from "~/ui/status-pill"
 
 export const LINKED_MACHINES = "Linked machines"
 export const LINKED_MACHINES_DETAIL = "Caudra processes linked to this server. Pair or change one from the web page."
@@ -11,8 +11,8 @@ export const NO_LINKED_MACHINES = "No machine is linked to this server."
 export const LOADING_MACHINES = "Loading linked machines…"
 
 function Reach({ node }: { node: LinkedNode }) {
-  if (node.revoked_at !== null) return <Pill tone="error" label={REVOKED} />
-  return node.online ? <Pill tone="ok" label={ONLINE} /> : <Pill label={OFFLINE} />
+  if (node.revoked_at !== null) return <StatusPill tone="error" label={REVOKED} />
+  return node.online ? <StatusPill tone="ok" label={ONLINE} /> : <StatusPill label={OFFLINE} tone="muted" />
 }
 
 function MachineRow({ node }: { node: LinkedNode }) {
@@ -20,15 +20,15 @@ function MachineRow({ node }: { node: LinkedNode }) {
     <View testID={`node-${node.id}`} className="gap-1.5 border-b border-border py-3">
       <View className="flex-row flex-wrap items-center gap-2">
         <Text className="text-base font-medium text-foreground">{node.label}</Text>
-        {node.kind === "local" && <Pill label={ROUTE_PATHS.local} />}
+        {node.kind === "local" && <StatusPill label={ROUTE_PATHS.local} tone="muted" />}
         <Reach node={node} />
-        {node.instances.some(({ policy }) => policy.paused) && <Pill tone="warn" label={PAUSED} />}
+        {node.instances.some(({ policy }) => policy.paused) && <StatusPill tone="warn" label={PAUSED} />}
       </View>
       {node.online &&
         node.instances.map(({ instance, process_kind, route }) => (
           <View key={instance} testID="node-instance" className="flex-row flex-wrap items-center gap-2">
             <Text className="text-sm text-foreground">{PROCESS_KINDS[process_kind]}</Text>
-            {route && <Pill testID="instance-route" label={routeLabel(route)} />}
+            {route && <StatusPill testID="instance-route" label={routeLabel(route)} tone="muted" />}
           </View>
         ))}
     </View>

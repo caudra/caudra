@@ -1,5 +1,6 @@
 import { useContext, useMemo, useState, type ReactNode } from "react"
 import { Text, View } from "react-native"
+import { useShallow } from "zustand/react/shallow"
 
 import { restoreText, UNREVERT_FEATURE } from "@/acp/controls"
 import { delegationKey } from "@/chat/children/session"
@@ -36,16 +37,16 @@ import {
 import { useStreaming } from "@/chat/streaming"
 import { callFile, copyValue, shownCommand, toolDetails, toolOutputText } from "@/chat/tools/model"
 import type { NestedCall } from "@/chat/tools/nested"
-import { TranscriptContext, useItem } from "@/chat/transcript"
+import { ServicesContext, TranscriptContext, useItem } from "@/chat/transcript"
 import { lastPrompt, PROMPT_KEY } from "@/chat/turns"
-import type { Subagent, ToolItem } from "@/chat/types"
+import type { ToolItem } from "@/chat/types"
 import { CANCEL_LABEL, RESTORE_MODES } from "@/controls/model"
 import { useControl } from "@/headless/use-control"
-import { TRANSCRIPT_FEATURE } from "@/orchestration/model"
+import { TRANSCRIPT_FEATURE, type Task } from "@/orchestration/model"
+import { conversationOf } from "@/orchestration/target"
 import { controlsOf, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { RestoreMode } from "@/store/controls"
 import { BottomSheet, Buttons, OptionRow, SaidLine, SheetButton, SheetTitle } from "~/asks/controls"
-import { conversationOf } from "~/chat/background-sheet"
 import { MediaScopeContext } from "~/chat/media"
 import { RevealRow } from "~/chat/reveal-row"
 import { OpenSheet, RowScopeContext } from "~/chat/sheets"
@@ -60,7 +61,6 @@ export const COPY_MARKDOWN = "Copy as Markdown"
 const SESSION_ACTIONS = ["edit", "retry", "forkBefore", "fork", "revert", "undo"] as const satisfies readonly RowAction[]
 const ACTION_ICONS = { edit: icons.edit, retry: icons.retry, forkBefore: icons.fork, fork: icons.fork, revert: icons.revert, undo: icons.retry }
 const SHEET_IDS = { user: "prompt-sheet", agent: "reply-sheet", thought: "thought-sheet", tool: "tool-sheet" } as const
-const NO_SUBAGENTS: readonly Subagent[] = []
 
 /** The row a sheet acts on: an item of the transcript around it, or a call made inside another. */
 export type RowTarget = { kind: "item"; key: string } | { kind: "nested"; call: NestedCall }
@@ -140,20 +140,20 @@ function ToolLinks({ item, close }: { item: ToolItem; close: () => void }) {
     const session = scope && state.sessions[scope.sessionId]
     return session && item.call.toolName === DELEGATING_TOOL ? session.delegations[delegationKey(session.id, scope.callSessionId, item.id)] : undefined
   })
-  const subagents = useApp((state) => (scope && state.sessions[scope.sessionId]?.subagents) || NO_SUBAGENTS)
   const transcripts = useApp((state) => scope !== null && sessionFeatures(state, scope.sessionId).includes(TRANSCRIPT_FEATURE))
   const output = item.call.structured?.output
   const settled = output && !("deferred" in output) ? output : null
   const file = callFile(item.call)
   const shown = file === null && settled ? outputFile(settled) : null
   const listed = scope === null || delegated !== undefined || !settled || !("Tasks" in settled) ? [] : settled.Tasks
-  const tasks = listed.flatMap((entry) => {
-    const conversation = conversationOf(entry, subagents, transcripts)
-    return conversation === null ? [] : [{ conversation, label: entry.label }]
+  const conversations = useApp(useShallow((state) => listed.map((entry) => conversationOf(entry, scope ? state.sessions[scope.sessionId] : undefined, transcripts))))
+  const tasks = listed.flatMap((task, index) => {
+    const conversation = conversations[index]
+    return conversation === null ? [] : [{ conversation, task }]
   })
-  const child = (subagentId: string) => () => {
+  const child = (subagentId: string, task?: Task) => () => {
     close()
-    openSheet({ kind: "child", subagentId })
+    openSheet({ kind: "child", subagentId, task })
   }
   const openFile = (path: string, line?: number) => () => {
     close()
@@ -164,7 +164,7 @@ function ToolLinks({ item, close }: { item: ToolItem; close: () => void }) {
     {delegated !== undefined && <SheetButton icon={icons.subagent} label={OPEN_SUBAGENT} onPress={child(delegated)} />}
     {files && file !== null && <SheetButton icon={icons.external} label={OPEN_FILE} onPress={openFile(file)} />}
     {files && shown !== null && <SheetButton icon={icons.external} label={OPEN_FULL_OUTPUT} onPress={openFile(shown.path, shown.line)} />}
-    {tasks.map((task) => <SheetButton key={task.conversation} icon={icons.subagent} label={tasks.length > 1 ? `${OPEN_SUBAGENT} · ${task.label}` : OPEN_SUBAGENT} onPress={child(task.conversation)} />)}
+    {tasks.map(({ conversation, task }) => <SheetButton key={conversation} icon={icons.subagent} label={tasks.length > 1 ? `${OPEN_SUBAGENT} · ${task.label}` : OPEN_SUBAGENT} onPress={child(conversation, task)} />)}
   </>
 }
 
@@ -175,8 +175,10 @@ function ItemSheet({ itemKey, label, onClose }: { itemKey: string; label: string
   const item = useItem(itemKey)
   const live = useStreaming(itemKey)
   const row = item?.type === "message" || item?.type === "tool" ? item : null
+  const services = useContext(ServicesContext)
+  const side = services.sideThread === true
   const nested = scope === null || scope.nested || (row?.type === "tool" && row.call.subagentId !== null)
-  const sessionId = nested ? "" : scope.sessionId
+  const sessionId = side ? (services.sessionId ?? "") : nested ? "" : scope.sessionId
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const ready = useApp((state) => idle(state, sessionId))
   const prompt = row?.type === "message" && row.role === "user"
@@ -187,7 +189,8 @@ function ItemSheet({ itemKey, label, onClose }: { itemKey: string; label: string
   const [mode, setMode] = useState<RestoreMode>("both")
   const { said, pending: busy, run } = useControl()
   if (row === null) return null
-  const actions = rowActions(row, { features, ready, canFork: forkable, last, nested, pending })
+  const actions = rowActions(row, { features, ready, canFork: forkable, last, nested, pending, side })
+  const changes = actions.filter(sessionAction)
   const anchor = rowAnchor(row)
   const before = anchor !== null && "role" in anchor && anchor.role === "user"
   const canUndo = features.includes(UNREVERT_FEATURE)
@@ -246,10 +249,12 @@ function ItemSheet({ itemKey, label, onClose }: { itemKey: string; label: string
           <CopyButtons copies={itemCopies(row)} close={onClose} />
           {actions.includes("cite") && <SheetButton testID="row-cite" icon={icons.note} label={CITE_LABEL} disabled={busy} onPress={cite} />}
           {row.type === "tool" && <ToolLinks item={row} close={onClose} />}
-          {actions.filter(sessionAction).map((action) => (
+        </View>
+        {changes.length > 0 && <View testID="row-changes" className="gap-2 border-t border-border pt-3">
+          {changes.map((action) => (
             <SheetButton key={action} testID={`row-${action}`} icon={ACTION_ICONS[action]} label={PROMPT_ACTION_LABELS[action]} disabled={busy} onPress={press[action]} />
           ))}
-        </View>
+        </View>}
       </>}
       {step === "edit" && (
         <View testID="row-edit-confirm" className="gap-2">
@@ -287,8 +292,8 @@ function NestedSheet({ call, label, onClose }: { call: NestedCall; label: string
 
 /** What a person can do with one row: what it says of itself and when it was
  * written, its copies, the ways to what it touched, and, in the main chat,
- * what the session can do from it now. A subagent's rows and a side answer's
- * offer only their copies and links, as the web's do. */
+ * what the session can do from it now. A subagent's rows offer only their
+ * copies and links, and a side answer's their copies and Cite, as the web's do. */
 export function RowSheet({ target, label, onClose }: { target: RowTarget; label: string; onClose: () => void }) {
   return target.kind === "item" ? <ItemSheet itemKey={target.key} label={label} onClose={onClose} /> : <NestedSheet call={target.call} label={label} onClose={onClose} />
 }

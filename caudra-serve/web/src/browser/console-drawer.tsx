@@ -66,7 +66,7 @@ export function ConsoleButton({ feed, tab, id, open, setOpen, inMenu = false }: 
     </>
   )
   return inMenu ? (
-    <DropdownMenuItem {...props} className="pointer-coarse:min-h-11" onSelect={() => setOpen(!open)}>{content}</DropdownMenuItem>
+    <DropdownMenuItem {...props} onSelect={() => setOpen(!open)}>{content}</DropdownMenuItem>
   ) : (
     <button {...props} className="browser-button" title="Console" onClick={() => setOpen(!open)}>{content}</button>
   )

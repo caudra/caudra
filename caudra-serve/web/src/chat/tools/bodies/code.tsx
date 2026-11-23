@@ -18,9 +18,7 @@ function Returned({ text }: { text: string }) {
  * it printed, what it returned, and how it ended where it did not end well. */
 export function CodeBody({ value, depth, scope, runner, input }: BodyProps<OutputOf<"Code">>) {
   const item = useContext(CallDecisionContext)
-  const id = item?.id
-  const decisions = item?.decisions
-  const calls = useMemo(() => snippetCalls(value.calls, runner ?? rowRunner(id), decisions), [value.calls, runner, id, decisions])
+  const calls = useMemo(() => snippetCalls(value.calls, runner ?? rowRunner(item), item?.decisions), [value.calls, runner, item])
   const prints = useMemo(() => printedPieces(value.stdout ?? ""), [value.stdout])
   const source = value.code || snippetSource(input)
   const outcome = snippetEnding(value.outcome)

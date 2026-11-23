@@ -2,13 +2,16 @@ import { expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
 
 import { BTW_FEATURE } from "@/acp/btw"
-import { BTW_CATCHUP_FEATURE } from "@/acp/controls"
+import { FORK_FEATURE } from "@/acp/composer"
+import { BTW_CATCHUP_FEATURE, REVERT_AT_FEATURE, REVERT_FEATURE } from "@/acp/controls"
 import { CATCHUP_QUESTION } from "@/btw/reducer"
 import { ASK, NEW_THREAD } from "@/btw/words"
+import { CITE_LABEL, CITE_REPLY } from "@/chat/cite-words"
 import { emptySession } from "@/chat/reducer"
 import { StoreContext, type AppState } from "@/store"
 import { BtwSheet } from "~/chat/btw-sheet"
 import { Composer } from "~/composer/composer"
+import { nativeNotifier } from "~/servers/notifier"
 import { quietStore } from "~/test/quiet-store"
 import { ChatActions } from "~/workbench/chat-actions"
 
@@ -18,8 +21,10 @@ const QUESTION = "Which file changed?"
 const ANSWER = "The settings file changed."
 const FEATURES = [BTW_FEATURE, BTW_CATCHUP_FEATURE]
 const notice = { sessionId: SESSION, asideId: ASIDE }
+const SESSION_ACTIONS = /^row-(edit|retry|forkBefore|fork|revert|undo)$/
 
 jest.mock("react-native-safe-area-context", () => require("react-native-safe-area-context/jest/mock").default)
+jest.mock("@legendapp/list/react-native", () => ({ LegendList: require("react-native").FlatList }))
 jest.mock("expo-router", () => ({ ...jest.requireActual<object>("expo-router"), useIsFocused: () => true }))
 
 async function chat(serverFeatures = FEATURES) {
@@ -30,7 +35,7 @@ async function chat(serverFeatures = FEATURES) {
   const btwAsk = jest.fn<AppState["btwAsk"]>().mockResolvedValue({ asideId: ASIDE })
   store.setState({ serverFeatures, sessions: { [SESSION]: session }, chatConnection: "open", submitDraft, stop, btwAsk })
   await render(<StoreContext value={store}>
-    <ChatActions tint={undefined} sessionId={SESSION} />
+    <ChatActions sessionId={SESSION} onClose={() => undefined} />
     <Composer session={session} ready />
     <BtwSheet sessionId={SESSION} ready />
   </StoreContext>)
@@ -41,7 +46,7 @@ test.each([
   { features: [], btw: false, catchUp: false },
   { features: [BTW_FEATURE], btw: true, catchUp: false },
   { features: [BTW_CATCHUP_FEATURE], btw: false, catchUp: true },
-])("slash suggestions and the header follow $features", async ({ features, btw, catchUp }) => {
+])("slash suggestions and the session controls follow $features", async ({ features, btw, catchUp }) => {
   await chat(features)
   await fireEvent.changeText(screen.getByTestId("prompt"), "/")
   expect(!!screen.queryByRole("button", { name: "/btw" })).toBe(btw)
@@ -64,6 +69,26 @@ test("choosing /btw opens the sheet and asking there leaves the main turn alone"
   expect(screen.getByTestId("agent-message")).toHaveTextContent(ANSWER)
   expect(submitDraft).not.toHaveBeenCalled()
   expect(stop).not.toHaveBeenCalled()
+})
+
+test("the side thread reads as a chat that stops on Stop, and its rows cite into the conversation but never fork or revert it", async () => {
+  const { store } = await chat([...FEATURES, FORK_FEATURE, REVERT_FEATURE, REVERT_AT_FEATURE])
+  const stopBtw = jest.fn<AppState["stopBtw"]>().mockResolvedValue(true)
+  const addContext = jest.fn<AppState["addContext"]>(() => true)
+  store.setState({ stopBtw, addContext })
+  jest.spyOn(nativeNotifier, "message").mockImplementation(() => {})
+  await fireEvent.changeText(screen.getByTestId("prompt"), `/btw ${QUESTION}`)
+  await fireEvent.press(screen.getByTestId("send"))
+  expect(screen.getByTestId("btw-exchange")).toHaveTextContent(QUESTION)
+  await act(() => store.getState().receiveBtw(SESSION, { type: "update", update: {
+    ...notice, type: "session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ANSWER } }
+  } }))
+  await fireEvent.press(screen.getByTestId("btw-stop"))
+  expect(stopBtw).toHaveBeenCalledWith(SESSION)
+  await fireEvent(screen.getByTestId("agent-message"), "longPress")
+  expect(screen.queryAllByTestId(SESSION_ACTIONS)).toEqual([])
+  await fireEvent.press(screen.getByRole("button", { name: CITE_LABEL }))
+  expect(addContext).toHaveBeenCalledWith(SESSION, { label: CITE_REPLY, text: ANSWER, source: { kind: "selection" } })
 })
 
 test("sending a typed /btw while running asks beside the conversation", async () => {

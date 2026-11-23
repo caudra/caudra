@@ -13,7 +13,7 @@ import type { ModelCatalog } from "@/composer/catalog"
 import type { Draft } from "@/composer/draft"
 import type { NodeId } from "@/lib/node"
 import type { InstanceTarget } from "@/nodes/routing"
-import type { Task, TranscriptPage } from "@/orchestration/model"
+import type { Task, TaskRun, TranscriptPage } from "@/orchestration/model"
 
 /** What went wrong, as plain data: the message names the server's reason,
  * and `code` is the JSON-RPC code when the server refused. */
@@ -71,7 +71,7 @@ export type Intent =
   | { type: "ReleasedSession"; request: string; sessionId: string }
   | { type: "DeletedSession"; sessionId: string }
   | { type: "ChangedOption"; request: string; sessionId: string; configId: string; value: string }
-  | { type: "OpenedChild"; sessionId: string; subagentId: string | null }
+  | { type: "OpenedChild"; sessionId: string; subagentId: string | null; run?: TaskRun }
   | { type: "AskedEarlier"; sessionId: string; subagentId: string }
   | { type: "StoppingChild"; sessionId: string; subagentId: string; stopping: boolean }
   | { type: "BackgroundingChild"; sessionId: string; subagentId: string; standing: ChildBackground }

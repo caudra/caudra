@@ -6059,13 +6059,22 @@ pub fn estimate_message_tokens(messages: &[Message]) -> u32 {
             Role::User => USER_MESSAGE_FRAMING,
             Role::Assistant => ASSISTANT_MESSAGE_FRAMING,
         };
-        message.content.iter().fold(
-            total
-                .saturating_add(estimate_tokens_cached(framing))
-                .saturating_add(document_tokens(message)),
-            |total, block| total.saturating_add(message_block_tokens(block)),
-        )
+        total
+            .saturating_add(estimate_tokens_cached(framing))
+            .saturating_add(estimate_content_tokens(message))
     })
+}
+
+/// [`estimate_message_tokens`] without the framing every message pays once:
+/// what `message`'s blocks and PDFs add, such as one attachment's share of a
+/// prompt.
+pub fn estimate_content_tokens(message: &Message) -> u32 {
+    message
+        .content
+        .iter()
+        .fold(document_tokens(message), |total, block| {
+            total.saturating_add(message_block_tokens(block))
+        })
 }
 
 /// A PDF's text and page images, priced per page. One a restored session holds

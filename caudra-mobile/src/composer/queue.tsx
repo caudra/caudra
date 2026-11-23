@@ -1,5 +1,5 @@
 import { useContext, useRef, useState } from "react"
-import { Text, View } from "react-native"
+import { Pressable, Text, View } from "react-native"
 
 import type { OwnerQueueItem } from "@/acp/controls"
 import { actionLabel, DISMISS_LABEL, laneMove, MOVES_WAIT_TEXT, queueAbilities, queueActions, queuedText, rowMeta, ROW_MENU_LABEL, sectionHeading, traySections, TRAY_LABEL, waitingCount, type QueueAction, type QueueMove } from "@/composer/lanes"
@@ -15,10 +15,11 @@ import { icons } from "~/ui/icons"
 const NO_ITEMS: readonly OwnerQueueItem[] = []
 const ACTION_ICONS: Partial<Record<QueueAction, typeof icons.guide>> = { send: icons.send, edit: icons.edit, guide: icons.guide, next: icons.queue, delete: icons.deny }
 
-/** The prompts that wait in the owner's queue, by lane: Guide joins the run
- * before its next model request, Up next waits for it to end. Each moves
- * between lanes, up or down its lane, or out of the queue. Why the owner
- * refused a change stays until dismissed, even once no prompt waits. */
+/** The prompts that wait in the owner's queue, folded to their count until
+ * opened, and open while one of them is being edited. By lane: Guide joins
+ * the run before its next model request, Up next waits for it to end. Each
+ * moves between lanes, up or down its lane, or out of the queue. Why the
+ * owner refused a change stays until dismissed, even once no prompt waits. */
 export function PromptQueue({ sessionId, busy = false }: { sessionId: string; busy?: boolean }) {
   const store = useContext(StoreContext)!
   const items = useApp((state) => shownQueue(controlsOf(state, sessionId))?.items ?? NO_ITEMS)
@@ -31,10 +32,12 @@ export function PromptQueue({ sessionId, busy = false }: { sessionId: string; bu
   const abilities = queueAbilities(features)
   const mode = { selected, inForce }
   const [menu, setMenu] = useState<number | null>(null)
+  const [open, setOpen] = useState(false)
   const pending = useRef(new Set<number>())
   const sections = traySections(items)
   const waiting = waitingCount(items)
   if (waiting === 0 && notice === null) return null
+  const shown = open || editing !== undefined
 
   function move(queueMove: QueueMove) {
     const { moveQueued, patchControls } = store.getState()
@@ -78,10 +81,12 @@ export function PromptQueue({ sessionId, busy = false }: { sessionId: string; bu
   return (
     <View testID="queue" accessibilityLabel={TRAY_LABEL} className="gap-1 px-1">
       {waiting > 0 && (
-        <View className="flex-row items-center gap-1.5">
+        <Pressable testID="queue-summary" accessibilityRole="button" accessibilityState={{ expanded: shown }} disabled={editing !== undefined}
+          onPress={() => setOpen(!open)} className="min-h-11 flex-row items-center gap-1.5 active:opacity-70">
           <Icon icon={icons.queue} size="sm" className="text-muted-foreground" />
-          <Text className="text-xs font-medium text-muted-foreground">{queuedText(waiting)}</Text>
-        </View>
+          <Text className="flex-1 text-xs font-medium text-muted-foreground">{queuedText(waiting)}</Text>
+          <Icon icon={shown ? icons.down : icons.up} size="sm" className="text-muted-foreground" />
+        </Pressable>
       )}
       {notice !== null && (
         <View testID="queue-notice" className="flex-row items-center gap-1">
@@ -89,7 +94,7 @@ export function PromptQueue({ sessionId, busy = false }: { sessionId: string; bu
           <IconButton icon={icons.deny} size="sm" label={DISMISS_LABEL} onPress={() => store.getState().patchControls(sessionId, { queueNotice: null })} />
         </View>
       )}
-      {sections.map(({ section, items: rows }) => (
+      {shown && sections.map(({ section, items: rows }) => (
         <View key={section} testID={`queue-${section}`} className="gap-0.5">
           <Text className="text-xs text-muted-foreground">{sectionHeading(section, rows.length)}</Text>
           {rows.map((item) => {

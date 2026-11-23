@@ -3,14 +3,19 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { BTW_TASKS_FEATURE, TASK_QUEUE_FEATURE } from "@/acp/controls"
-import type { Subagent } from "@/chat/types"
+import { applyPage, applyReadFailed, newConversation, startRead, type ChildConversation, type PageRead } from "@/chat/children/reconcile"
+import { emptySession, reduce } from "@/chat/reducer"
+import type { ChatSession, Subagent } from "@/chat/types"
 import { joinedDrafts } from "@/composer/draft"
-import { REPLACE, REPLACE_CURRENT, SEND_GUIDANCE } from "@/orchestration/model"
+import { GUIDE_FEATURE, LIST_FEATURE, REPLACE, REPLACE_CURRENT, SEND_GUIDANCE, TRANSCRIPT_FEATURE, TRANSCRIPT_TAIL_FEATURE, type Task, type TranscriptPage } from "@/orchestration/model"
 import { createAppStore, NO_CONTROLS, StoreContext, type AppStore } from "@/store"
 
-import { ChildComposer, escapeCloses, sheetKeepsEscape, type ChildMode } from "./child-view"
+import { AncestorSteps, ChildView, escapeCloses, sheetKeepsEscape, type ChildMode } from "./child-view"
+import { ParentContext } from "./source"
 import { UnreadGuidance } from "./unread-guidance"
-import { MOVE_TO_COMPOSER, STOP_CHILD, STOP_FAILED, TASK_CONTROLS, UNREAD_GUIDANCE } from "@/chat/children/words"
+import { DOCK_REASONS, MOVE_TO_COMPOSER, STOP_CHILD, STOP_FAILED, TRY_AGAIN, UNREAD_GUIDANCE } from "@/chat/children/words"
+import { ASK_ABOUT_TASK } from "#web/controls/task-controls"
+import { Guide } from "#web/orchestration/guide"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -55,8 +60,10 @@ function storeWith(stopped: () => Promise<void>, guided: () => Promise<{ guidanc
   return { store, stops, guides }
 }
 
-function composer(stopped: () => Promise<void>, guided: () => Promise<{ guidance: "queued" | "interrupted" }> = () => Promise.reject(new Error(REFUSED)), features: string[] = []) {
+/** A working child's view on a ready session whose chat is open, with the session's `features`. */
+function child(stopped: () => Promise<void>, guided: () => Promise<{ guidance: "queued" | "interrupted" }> = () => Promise.reject(new Error(REFUSED)), features: string[] = [GUIDE_FEATURE]) {
   const { store, stops, guides } = storeWith(stopped, guided, features)
+  store.setState({ chatConnection: "open", sessions: { [PARENT]: { ...emptySession(PARENT, null), readiness: "ready", subagents: [CHILD] } } } as never)
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
@@ -64,20 +71,24 @@ function composer(stopped: () => Promise<void>, guided: () => Promise<{ guidance
   act(() =>
     root.render(
       <StoreContext value={store}>
-        <ChildComposer sessionId={PARENT} subagent={CHILD} ready />
+        <ParentContext value={{ sessionId: PARENT, subscribe: store.subscribe, get: () => store.getState().sessions[PARENT] }}>
+          <ChildView sessionId={PARENT} subagentId={CHILD.id} mode="split" ready />
+        </ParentContext>
       </StoreContext>,
     ),
   )
-  const button = (name: string) => [...container.querySelectorAll<HTMLButtonElement>("button")].find((found) => found.textContent === name)!
-  const field = container.querySelector("textarea")!
+  const button = (name: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find((found) => found.textContent === name)!
+  const byTestId = (testId: string) => document.querySelector<HTMLElement>(`[data-testid="${testId}"]`)!
+  const field = container.querySelector<HTMLTextAreaElement>('[data-testid="child-composer"] textarea')!
   const type = (text: string) =>
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, text)
       field.dispatchEvent(new Event("input", { bubbles: true }))
     })
+  const open = (menu: string) => act(async () => void byTestId(menu).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  const items = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
   const alert = () => container.querySelector('[role="alert"]')?.textContent ?? null
-  const controls = () => container.querySelector("summary")?.textContent ?? null
-  return { button, field, type, alert, controls, stops, guides }
+  return { button, byTestId, field, type, open, items, alert, stops, guides }
 }
 
 /** A chat pane with a parent lane and a child's conversation, each holding a button and a field. */
@@ -116,28 +127,33 @@ function placeOf(place: Place, { lane, view }: ReturnType<typeof pane>): Element
   }
 }
 
-describe("a child's composer", () => {
-  test("stops the child on its parent's session, and a refused stop says so and sends nothing else", async () => {
-    const { button, alert, stops, guides } = composer(() => Promise.reject(new Error(REFUSED)))
+describe("a child's head and composer", () => {
+  test("Stop asks first, then stops the child on its parent's session, and a refused stop says so and sends nothing else", async () => {
+    const { byTestId, open, alert, stops, guides } = child(() => Promise.reject(new Error(REFUSED)))
 
-    await act(async () => button(STOP_CHILD).click())
+    await open("child-view-menu")
+    act(() => byTestId("stop-child").click())
+    const asked = stops.length
+    await act(async () => byTestId("confirm-stop-child").click())
 
+    expect(asked).toBe(0)
     expect(stops).toEqual([[PARENT, CHILD.id, "subagent"]])
     expect(alert()).toBe(REFUSED)
     expect(guides).toEqual([])
-    expect(button(STOP_CHILD).disabled).toBe(false)
   })
 
   test("a stop refused without a reason still says it failed", async () => {
-    const { button, alert } = composer(() => Promise.reject("gone"))
+    const { byTestId, open, alert } = child(() => Promise.reject("gone"))
 
-    await act(async () => button(STOP_CHILD).click())
+    await open("child-view-menu")
+    act(() => byTestId("stop-child").click())
+    await act(async () => byTestId("confirm-stop-child").click())
 
     expect(alert()).toBe(STOP_FAILED)
   })
 
   test("refused guidance keeps its text and is sent once, as asked", async () => {
-    const { button, field, type, alert, guides } = composer(() => Promise.resolve())
+    const { button, field, type, alert, guides } = child(() => Promise.resolve())
     type(GUIDANCE)
 
     await act(async () => button(SEND_GUIDANCE).click())
@@ -147,33 +163,47 @@ describe("a child's composer", () => {
     expect(field.value).toBe(GUIDANCE)
   })
 
-  test("a refused replacement never falls back to queued guidance", async () => {
-    const { button, type, alert, guides } = composer(() => Promise.resolve())
+  test("a refused replacement, asked from the send menu, never falls back to queued guidance", async () => {
+    const { button, type, open, items, alert, guides } = child(() => Promise.resolve())
     type(GUIDANCE)
 
-    act(() => button(REPLACE).click())
+    await open("guide-send-menu")
+    act(() => items().find((item) => item.textContent?.startsWith(REPLACE))!.click())
+    const asked = guides.length
     await act(async () => button(REPLACE_CURRENT).click())
 
+    expect(asked).toBe(0)
     expect(guides).toEqual([[PARENT, CHILD.id, GUIDANCE, true]])
     expect(alert()).toBe(REFUSED)
   })
 
-  test.each<[string, string[], string | null]>([
-    ["none of their features", [], null],
-    ["one of their features", [BTW_TASKS_FEATURE], TASK_CONTROLS],
-  ])("a session with %s shows more controls only then", (_name, features, summary) => {
-    expect(composer(() => Promise.resolve(), undefined, features).controls()).toBe(summary)
+  test.each<[string, string[], string[]]>([
+    ["no task features", [GUIDE_FEATURE], [STOP_CHILD]],
+    ["side questions about tasks", [GUIDE_FEATURE, BTW_TASKS_FEATURE], [STOP_CHILD, ASK_ABOUT_TASK]],
+  ])("the menu of a session with %s offers only what it can", async (_name, features, offered) => {
+    const { open, items } = child(() => Promise.resolve(), undefined, features)
+
+    await open("child-view-menu")
+
+    expect(items().map((item) => item.textContent)).toEqual(offered)
+  })
+
+  test("a server that cannot guide keeps the field, disabled, over the one line saying why", () => {
+    const { field, byTestId } = child(() => Promise.resolve(), undefined, [])
+
+    expect(field.disabled).toBe(true)
+    expect(byTestId("child-composer-reason").textContent).toBe(DOCK_REASONS["needs-update"])
   })
 })
 
 describe("guidance a child ended without reading", () => {
   /** The foot of a child's conversation, as the view lays it out: the bar for
-   * guidance given back, and the composer while the child works. */
+   * guidance given back, and the composer, which takes guidance while the child works. */
   function foot(store: AppStore, subagent: Subagent) {
     return (
       <StoreContext value={store}>
         <UnreadGuidance sessionId={PARENT} taskId={subagent.id} />
-        {subagent.state === "working" && <ChildComposer sessionId={PARENT} subagent={subagent} ready />}
+        <Guide sessionId={PARENT} taskId={subagent.id} reason={subagent.state === "working" ? null : DOCK_REASONS[subagent.state]} />
       </StoreContext>
     )
   }
@@ -198,7 +228,7 @@ describe("guidance a child ended without reading", () => {
     }
     store.getState().receiveTaskQueue({ sessionId: PARENT, taskId: CHILD.id, revision: 1, delivery: "separate", items: [], ended: true, withdrawn: [{ id: "g1", text: GUIDANCE }] })
     const { container } = mount(store, { ...CHILD, state: "stopped" })
-    const shown = container.textContent
+    const shown = unread(container)
 
     act(() => [...container.querySelectorAll("button")].find((found) => found.textContent === MOVE_TO_COMPOSER)!.click())
 
@@ -208,7 +238,7 @@ describe("guidance a child ended without reading", () => {
       act(() => store.getState().cancelQueueEdit(PARENT))
     }
     expect(store.getState().drafts[PARENT]).toEqual(joinedDrafts({ text: HALF_WRITTEN, attachments: [] }, { text: GUIDANCE, attachments: [] }))
-    expect(container.textContent).toBe("")
+    expect(unread(container)).toBeNull()
   })
 
   test("given back while the composer still shows, it stays once the child stops", () => {
@@ -221,7 +251,7 @@ describe("guidance a child ended without reading", () => {
     render({ ...CHILD, state: "stopped" })
 
     expect(whileWorking).toEqual({ field: "", unread: `${UNREAD_GUIDANCE}${GUIDANCE}${MOVE_TO_COMPOSER}` })
-    expect(container.querySelector("textarea")).toBeNull()
+    expect(container.querySelector("textarea")!.value).toBe("")
     expect(unread(container)).toBe(`${UNREAD_GUIDANCE}${GUIDANCE}${MOVE_TO_COMPOSER}`)
   })
 
@@ -262,5 +292,138 @@ describe("Escape in a child's conversation", () => {
     ["child draft", true],
   ])("the sheet, from the %s, stays open: %p", (place, keeps) => {
     expect(sheetKeepsEscape(placeOf(place, pane()))).toBe(keeps)
+  })
+})
+
+describe("the way back up from a nested child", () => {
+  const NESTED: Subagent = { ...CHILD, id: "read-the-tests", label: "Read the tests", childSessionId: `${PARENT}/read-the-tests`, parentSessionId: CHILD.childSessionId }
+
+  function steps(subagentId: string) {
+    const { store } = storeWith(() => Promise.resolve(), () => Promise.resolve({ guidance: "queued" }), [])
+    const session = { ...emptySession(PARENT, null), subagents: [CHILD, NESTED] }
+    const container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+    mounted.push(root)
+    act(() =>
+      root.render(
+        <StoreContext value={store}>
+          <ParentContext value={{ sessionId: PARENT, subscribe: () => () => undefined, get: () => session }}>
+            <AncestorSteps sessionId={PARENT} subagentId={subagentId} />
+          </ParentContext>
+        </StoreContext>,
+      ),
+    )
+    return { store, buttons: [...container.querySelectorAll("button")] }
+  }
+
+  test("a child the root started has no steps above it", () => {
+    expect(steps(CHILD.id).buttons).toEqual([])
+  })
+
+  test("a nested child names the child that started it, which opens its conversation", () => {
+    const { store, buttons } = steps(NESTED.id)
+
+    expect(buttons.map((button) => button.textContent)).toEqual([CHILD.label])
+    act(() => buttons[0].click())
+    expect(store.getState().openChildren[PARENT]).toBe(CHILD.id)
+  })
+})
+
+describe("a conversation read from saved pages", () => {
+  const TASK: Task = { kind: "agent", owner: null, task_id: "tsk_find-the-callers", invocation_id: "inv_1", call_id: "call-1", root_call_id: "call-1", label: CHILD.label, state: "succeeded", background: true, mode: "build", generation: 1, created_at: 1, updated_at: 2, result_truncated: false, reports_truncated: false }
+  const SAVED_REPLY = "Every caller is in src/chat."
+
+  function page(start: number): TranscriptPage {
+    return {
+      taskId: TASK.task_id,
+      invocationId: TASK.invocation_id,
+      updates: [{ sessionUpdate: "agent_message_chunk", messageId: "reply", content: { type: "text", text: SAVED_REPLY }, _meta: { caudra: { messageIndex: start } } }],
+      nextCursor: null,
+      prevCursor: start === 0 ? null : start - 50,
+      total: start + 1,
+      snapshotId: "snapshot-1",
+      snapshotChanged: false,
+      stableIds: true,
+      start,
+      end: start + 1,
+      saved: [],
+      settled: [],
+      finished: true,
+      dropped: false,
+    }
+  }
+
+  function saved(start: number): ChildConversation {
+    const read: PageRead = { position: "end", have: [] }
+    return applyPage(startRead(newConversation(TASK.task_id, null, null, true), read), read, page(start))
+  }
+
+  function view(conversation: ChildConversation | undefined, session: Partial<ChatSession> = {}) {
+    const { store } = storeWith(() => Promise.resolve(), () => Promise.resolve({ guidance: "queued" }), [LIST_FEATURE, TRANSCRIPT_FEATURE, TRANSCRIPT_TAIL_FEATURE])
+    const reads: string[][] = []
+    store.setState({
+      sessions: { [PARENT]: { ...emptySession(PARENT, null), readiness: "ready", childConversations: conversation === undefined ? {} : { [TASK.task_id]: conversation }, ...session } },
+      listTasks: async () => ({ tasks: [TASK], workflows: [] }),
+      readEarlier: (...args: string[]) => void reads.push(args),
+    } as never)
+    const container = document.createElement("div")
+    document.body.append(container)
+    const root = createRoot(container)
+    mounted.push(root)
+    act(() =>
+      root.render(
+        <StoreContext value={store}>
+          <ParentContext value={{ sessionId: PARENT, subscribe: store.subscribe, get: () => store.getState().sessions[PARENT] }}>
+            <ChildView sessionId={PARENT} subagentId={TASK.task_id} mode="split" ready />
+          </ParentContext>
+        </StoreContext>,
+      ),
+    )
+    const shown = () => container.querySelector('[data-testid="child-shown"]')?.getAttribute("data-shown") ?? null
+    return { container, reads, shown }
+  }
+
+  test("a task the session holds no row of stands on its listed row, and reads its earlier page at the list's top", async () => {
+    const { container, reads } = view(saved(50))
+    await act(async () => undefined)
+    const asked = reads.length
+
+    act(() => container.querySelector<HTMLButtonElement>('[data-testid="load-earlier"]')!.click())
+
+    expect(container.querySelector("h2")?.textContent).toBe(TASK.label)
+    expect(container.querySelector('[data-testid="message-list"]')?.textContent).toContain(SAVED_REPLY)
+    expect(container.querySelector('[data-testid="child-composer-reason"]')?.textContent).toBe(DOCK_REASONS.completed)
+    expect(reads.slice(asked)).toEqual([[PARENT, TASK.task_id]])
+  })
+
+  test.each<[string, () => ChildConversation | undefined, string | null]>([
+    ["a read under way", () => startRead(newConversation(TASK.task_id, null, null, true), { position: "end", have: [] }), "loading"],
+    ["a failed read", () => applyReadFailed(startRead(newConversation(TASK.task_id, null, null, true), { position: "end", have: [] })), "failed"],
+    ["no conversation", () => undefined, "unavailable"],
+  ])("%s says so in place of the rows", async (_name, conversation, expected) => {
+    const { shown } = view(conversation())
+    await act(async () => undefined)
+
+    expect(shown()).toBe(expected)
+  })
+
+  test("a failed read offers to try again", async () => {
+    const { container, reads } = view(applyReadFailed(startRead(newConversation(TASK.task_id, null, null, true), { position: "end", have: [] })))
+
+    act(() => [...container.querySelectorAll("button")].find((button) => button.textContent === TRY_AGAIN)!.click())
+
+    expect(reads).toEqual([[PARENT, TASK.task_id]])
+  })
+
+  test("a child whose conversation this page cannot read shows the calls its parent was told of", async () => {
+    const parent = reduce({ ...emptySession(PARENT, null), readiness: "ready" }, [
+      { type: "update", update: { sessionUpdate: "tool_call", toolCallId: "read-callers", title: "Read callers", status: "completed", _meta: { caudra: { toolName: "file_read" } } } },
+    ])
+    const { container, shown } = view(undefined, { entities: parent.entities, children: { [TASK.task_id]: ["tool:read-callers"] }, childTier: "vendor" })
+    await act(async () => undefined)
+
+    expect(shown()).toBeNull()
+    expect(container.querySelector('[data-testid="message-list"] [data-row-key]')).not.toBeNull()
   })
 })

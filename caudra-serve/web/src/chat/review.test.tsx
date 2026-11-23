@@ -155,7 +155,7 @@ test("keyboard selection, note editing, cancel and composer chip", async () => {
   expect(document.querySelector("textarea")).toBeNull()
   await key(lines, "s", { ctrlKey: true })
   const draft = store.getState().drafts[SESSION]
-  await act(async () => root!.render(<><Attachments attachments={draft.attachments} remove={() => undefined} annotate={() => undefined} /><ReviewCard notes={parseReview(promptLabel(draft))!} /></>))
+  await act(async () => root!.render(<StoreContext value={store}><Attachments sessionId={SESSION} attachments={draft.attachments} remove={() => undefined} annotate={() => undefined} inspect={() => undefined} /><ReviewCard notes={parseReview(promptLabel(draft))!} /></StoreContext>))
   expect(host.querySelectorAll('[data-testid="attachment-chip"]')).toHaveLength(1)
   expect(host.querySelector('[data-testid="review-card"]')?.textContent).toContain(COMMENT)
 })

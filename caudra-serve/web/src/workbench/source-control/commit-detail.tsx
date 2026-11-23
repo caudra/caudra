@@ -1,3 +1,4 @@
+import { ExternalLinkIcon } from "lucide-react"
 import { useEffect, useState } from "react"
 
 import { ContextMenuItem } from "#web/components/ui/context-menu"
@@ -71,5 +72,5 @@ export function openOnHost(url: string) {
 export function OpenOnHostItem({ client, id }: { client: Client; id: string }) {
   const detail = useCommitDetail(client, id)
   const url = detail?.kind === "ready" ? detail.value.web_url : null
-  return url && <ContextMenuItem onSelect={() => openOnHost(url)}>{openOnLabel(url)}</ContextMenuItem>
+  return url && <ContextMenuItem onSelect={() => openOnHost(url)}><ExternalLinkIcon />{openOnLabel(url)}</ContextMenuItem>
 }

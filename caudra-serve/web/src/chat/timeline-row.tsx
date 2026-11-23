@@ -1,16 +1,18 @@
-import { BotIcon, CircleAlertIcon, CircleCheckIcon, EyeIcon, HandIcon, InfoIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon, TriangleAlertIcon } from "lucide-react"
+import { BotIcon, ChevronsDownUpIcon, CircleAlertIcon, CircleCheckIcon, EyeIcon, HandIcon, InfoIcon, ListTreeIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon, TriangleAlertIcon } from "lucide-react"
 import { memo, useContext, useState } from "react"
 
 import type { TaskReport } from "@/acp/tasks"
 import { attend } from "#web/chat/attention"
+import { AsideFacts, ThreadBreak } from "#web/btw/prompt"
 import { brief } from "@/chat/budget"
 import { isOpen } from "@/chat/calls"
-import { ChildFrame, COMPACT_LINK, Facts } from "#web/chat/children/delegation-card"
+import { Activity, CardTitle, ChildFrame, ChildSummary, Facts } from "#web/chat/children/delegation-card"
 import { observationParts } from "@/chat/observation"
 import { VendorCard } from "#web/chat/children/vendor/card"
 import { projected } from "@/chat/children/vendor/ids"
 import { toolKey } from "@/chat/draft"
 import { CITE_PROMPT, CITE_REPLY } from "@/chat/cite-words"
+import { CHILD_DETAILS } from "@/chat/children/words"
 import type { TimelineRow } from "@/chat/timeline"
 import { Markdown } from "#web/chat/markdown"
 import { reviewParts } from "@/chat/review"
@@ -19,14 +21,12 @@ import { messageDetails } from "@/chat/message-details"
 import { useRowDetailsKey } from "#web/chat/row-details"
 import { ChatRowMenu } from "#web/chat/row-menu"
 import { ROW_LABELS } from "@/chat/row-actions"
-import { COPY_SKIP } from "#web/chat/selection-markdown"
 import { Thinking } from "#web/chat/thinking"
 import { useStreaming } from "@/chat/streaming"
 import { BoundedText } from "#web/chat/show-more"
-import { ChildControls } from "#web/chat/subagent-card"
+import { ChildCalls, ChildMenu } from "#web/chat/subagent-card"
 import { WorkGroup } from "#web/chat/tools/group"
 import { DecisionChips } from "#web/chat/tools/decisions"
-import { Qualifier, StateSlot } from "#web/chat/tools/header"
 import { holdsAnswers, STATE_LABELS } from "@/chat/tools/model"
 import { ToolRow } from "#web/chat/tools/row"
 import { ServicesContext, useItem, useMessageText, useTranscript } from "@/chat/transcript"
@@ -34,17 +34,23 @@ import { secretQuestion } from "@/chat/question"
 import type { Ask, Execution, MessageItem, NoticeItem, ToolCallState, Transcript } from "@/chat/types"
 import { CodeBlock } from "#web/chat/code-block"
 import { DeferredBody } from "#web/chat/deferred-output"
-import { Button } from "#web/components/ui/button"
+import { Details } from "#web/chat/tools/bodies/kit"
+import { stateTone } from "#web/components/surfaces/status-pill"
+import { Button, buttonVariants } from "#web/components/ui/button"
+import { cn } from "#web/lib/utils"
 import { MediaRow } from "#web/media/row"
 import { mediaKey } from "@/media/model"
 import { PromptAttribution } from "#web/composer/prompt-actions"
-import { TaskLink } from "#web/orchestration/task-link"
+import { OPEN_IN_TASKS, TaskLink } from "#web/orchestration/task-link"
 import { CommissionCard } from "#web/watch/commission-card"
 import "#web/chat/turn/turn.css"
 
 export const ANSWER_ASK = "Answer"
 export const ASK_CLOSED = "Closed"
 export const BACKGROUND_TASK = "Background task"
+export const COMPACTED = "Context compacted"
+const COMPACTING = "Compacting context…"
+export const EVENT_DETAILS = "Additional event details"
 const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
 const NOTICE_ICONS = { info: InfoIcon, success: CircleCheckIcon, warning: TriangleAlertIcon, error: CircleAlertIcon, autopilot: BotIcon }
 /** The state a background task reports before it says one. */
@@ -58,6 +64,8 @@ const TASK_EXECUTIONS: Readonly<Record<string, Execution>> = {
   cancelled: "cancelled",
 }
 const COMMAND_LANGUAGE = "shellscript"
+/** The way to a background task in Tasks, drawn as the button a child's card opens its conversation with. */
+const TASKS_BUTTON = cn(buttonVariants({ variant: "outline", size: "xs" }), "min-h-0 no-underline max-md:min-h-11 pointer-coarse:min-h-11")
 
 function messageOf(transcript: Transcript, id: string): MessageItem | undefined {
   const item = transcript.entities[id]
@@ -81,23 +89,26 @@ const MessageRow = memo(function MessageRow({ id, prompt }: { id: string; prompt
   const model = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.model))
   const thinking = useTranscript((shown) => (prompt ? undefined : messageOf(shown, id)?.thinking))
   const commission = useTranscript((shown) => (prompt ? messageOf(shown, id)?.commission : undefined))
+  const aside = useTranscript((shown) => (prompt ? messageOf(shown, id)?.aside : undefined))
   const details = messageDetails({ model, thinking })
   const detailsKey = useRowDetailsKey(details, true)
-  return (
+  return <>
+    {aside?.threadBreak && <ThreadBreak />}
     <article
-      className={prompt ? "chat-prompt" : "chat-reply"}
-      data-testid={prompt ? "user-message" : "agent-message"}
+      className={cn(prompt ? "chat-prompt" : "chat-reply", aside?.unseen && "text-muted-foreground")}
+      data-testid={aside ? "btw-exchange" : prompt ? "user-message" : "agent-message"}
+      data-outcome={aside?.outcome}
       data-cite={prompt ? CITE_PROMPT : CITE_REPLY}
       {...detailsKey.row}
     >
       <ChatRowMenu rowKey={id} {...details} label={prompt ? ROW_LABELS.prompt : ROW_LABELS.reply} placement="gutter" {...detailsKey.control} />
-      {prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
+      {aside ? <AsideFacts aside={aside} /> : prompt && sessionId && <PromptAttribution sessionId={sessionId} messageKey={id} />}
       <MessageText id={id} />
       {media?.map((item) => <MediaRow key={mediaKey(item)} item={item} />)}
       {commission && <CommissionCard id={commission} />}
       <DecisionChips decisions={decisions} />
     </article>
-  )
+  </>
 })
 
 const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
@@ -178,38 +189,47 @@ function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?:
   )
 }
 
-/** A command the agent left running, drawn as a child's card is: how it
- * stands and the first line of what it runs, then the whole command, what it
- * printed and how it ended. */
+/** The last line `text` holds that says anything. */
+function lastLine(text: string): string {
+  const trimmed = text.trimEnd()
+  return trimmed.slice(trimmed.lastIndexOf("\n") + 1)
+}
+
+/** A command the agent left running, drawn as a child's card is: the first
+ * line of what it runs, how it stands, the last line it printed, and the way
+ * to it in Tasks; the whole command, its output and how it ended fold under
+ * Details. */
 function BackgroundTaskRow({ task }: { task: TaskReport }) {
-  const execution = TASK_EXECUTIONS[task.state ?? RUNNING_TASK] ?? "unknown"
-  const label = STATE_LABELS[execution]
+  const state = task.state ?? RUNNING_TASK
+  const execution = TASK_EXECUTIONS[state] ?? "unknown"
   const target = task.command?.split("\n", 1)[0] ?? task.taskId
+  const [said, say] = useState<string | null>(null)
   return (
-    <ChildFrame data-testid="background-task" data-state={task.state ?? RUNNING_TASK} tone={execution === "failed" ? "failed" : null} head={
+    <ChildFrame data-testid="background-task" data-state={state} tone={execution === "failed" ? "failed" : null} head={
       <>
-        <StateSlot execution={execution} label={label} />
-        <SquareTerminalIcon className="tool-icon" aria-hidden />
-        <span className="tool-verb">{BACKGROUND_TASK}</span>
-        <span className="tool-target font-mono" title={target}>{target}</span>
-        <Qualifier text={label} hidden />
-        <span className="tool-clock" />
+        <CardTitle icon={SquareTerminalIcon} kind={BACKGROUND_TASK} label={target} mono status={STATE_LABELS[execution]} tone={stateTone(state)} live={execution === "running"} />
+        <ChildMenu id={task.taskId} kind="task" label={target} active={isOpen(execution)} say={say} />
       </>
     }>
-      {task.command && <CodeBlock text={task.command} language={COMMAND_LANGUAGE} />}
-      {task.output && <BoundedText text={task.output} className="tool-tail" live={isOpen(execution)} />}
-      <Facts
-        facts={[
-          task.command ? task.taskId : undefined,
-          task.exitCode != null ? `Exit ${task.exitCode}` : undefined,
-          task.signal != null ? `Signal ${task.signal}` : undefined,
-          task.truncated ? `Output truncated · ${task.outputTotalBytes?.toLocaleString()} bytes total` : undefined,
-        ]}
-      />
-      <ChildControls id={task.taskId} kind="task" active={isOpen(execution)} />
-      <div className="delegation-actions" {...{ [COPY_SKIP]: true }}>
-        <TaskLink taskId={task.taskId} className={COMPACT_LINK} />
-      </div>
+      <ChildSummary line={task.output && <Activity text={lastLine(task.output)} mono />} said={said}>
+        <TaskLink taskId={task.taskId} className={TASKS_BUTTON}>
+          <ListTreeIcon aria-hidden />
+          {OPEN_IN_TASKS}
+        </TaskLink>
+      </ChildSummary>
+      <Details title={CHILD_DETAILS}>
+        {task.command && <CodeBlock text={task.command} language={COMMAND_LANGUAGE} />}
+        {task.output && <BoundedText text={task.output} className="tool-tail" live={isOpen(execution)} />}
+        <Facts
+          facts={[
+            task.command ? task.taskId : undefined,
+            task.exitCode != null ? `Exit ${task.exitCode}` : undefined,
+            task.signal != null ? `Signal ${task.signal}` : undefined,
+            task.truncated ? `Output truncated · ${task.outputTotalBytes?.toLocaleString()} bytes total` : undefined,
+          ]}
+        />
+        <ChildCalls id={task.taskId} />
+      </Details>
     </ChildFrame>
   )
 }
@@ -226,9 +246,11 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
       return <NoticeRow item={item} />
     case "compaction":
       return (
-        <div className="border-y py-2 text-center text-xs text-muted-foreground"><span role="status">
-          {item.complete ? "Context compacted" : "Compacting context…"}
-        </span><DecisionChips decisions={item.decisions} /></div>
+        <div className="chat-notice" data-testid="compaction">
+          <ChevronsDownUpIcon aria-hidden />
+          <span role="status" className="min-w-0 flex-1">{item.complete ? COMPACTED : COMPACTING}</span>
+          <DecisionChips decisions={item.decisions} />
+        </div>
       )
     case "subagent":
       return <VendorCard subagent={item.subagent} />
@@ -238,14 +260,21 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
       return <AskRow ask={item.ask} settled={item.settled} answer={item.answer} />
     case "deferred-event":
       return "deferred" in item.notification.event ? (
-        <details>
-          <summary className="text-xs">Additional event details</summary>
+        <details
+          className="chat-notice chat-observation"
+          onToggle={(event) => {
+            if (event.currentTarget.open) setExpanded(true)
+          }}
+        >
+          <summary>
+            <InfoIcon aria-hidden />
+            <span className="min-w-0 flex-1 truncate">{EVENT_DETAILS}</span>
+          </summary>
           {expanded && (
-            <DeferredBody id={item.notification.eventId ?? ""} deferred={item.notification.event} />
+            <div className="mt-1 pl-5.5">
+              <DeferredBody id={item.notification.eventId ?? ""} deferred={item.notification.event} />
+            </div>
           )}
-          <Button size="sm" variant="ghost" onClick={() => setExpanded(true)}>
-            Load details
-          </Button>
         </details>
       ) : null
     default:

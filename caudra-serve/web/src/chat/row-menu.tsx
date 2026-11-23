@@ -1,4 +1,4 @@
-import { CopyIcon, ExternalLinkIcon, FolderOpenIcon, GitForkIcon, PencilIcon, RotateCcwIcon, TextQuoteIcon, Undo2Icon } from "lucide-react"
+import { CopyIcon, ExternalLinkIcon, FolderOpenIcon, GitForkIcon, HighlighterIcon, PencilIcon, Redo2Icon, RotateCcwIcon, TextQuoteIcon, Undo2Icon } from "lucide-react"
 import { useContext, useState, type ComponentProps } from "react"
 import { toast } from "sonner"
 
@@ -19,7 +19,9 @@ import { ServicesContext, TranscriptContext, useItem } from "@/chat/transcript"
 import { lastPrompt } from "@/chat/turns"
 import type { ToolItem } from "@/chat/types"
 import { canFork as forkable, COPY_LABELS, forkPoint, idle, NESTED_NOTE, OPEN_FULL_OUTPUT, OPEN_SUBAGENT, PROMPT_ACTION_LABELS, promptLabel, rowActions, rowAnchor, rowTime, type RowItem } from "@/chat/row-actions"
+import type { RowAction } from "#web/components/surfaces/list-card"
 import { DropdownMenuItem, DropdownMenuSeparator, DropdownMenuShortcut } from "#web/components/ui/dropdown-menu"
+import { MenuActions } from "#web/components/ui/menu-parts"
 import { EditPromptDialog, RevertRowDialog, usePromptRetry } from "#web/composer/prompt-actions"
 import { copy } from "#web/lib/clipboard"
 import { TaskLink } from "#web/orchestration/task-link"
@@ -77,12 +79,13 @@ function Actions({ item, sessionId, nested, dialog }: { item: RowItem; sessionId
   const addContext = useApp((state) => state.addContext)
   const flat = useContext(CenterContext)?.flat ?? false
   const retry = usePromptRetry(sessionId, item.key)
-  const actions = rowActions(item, { features, ready, canFork, last, nested, pending })
+  const side = useContext(ServicesContext).sideThread
+  const actions = rowActions(item, { features, ready, canFork, last, nested, pending, side })
   const anchor = rowAnchor(item)
   const forkAt = forkPoint(anchor, features)
   return <>
     <CopyItems item={item} />
-    <DropdownMenuItem onSelect={() => dialog("review")}><TextQuoteIcon />{ACTION_LABELS.review}</DropdownMenuItem>
+    <DropdownMenuItem onSelect={() => dialog("review")}><HighlighterIcon />{ACTION_LABELS.review}</DropdownMenuItem>
     {actions.includes("cite") && item.type === "message" && (
       <DropdownMenuItem onSelect={() => cite(addContext, sessionId, { label: prompt ? CITE_PROMPT : CITE_REPLY, text: item.text, source: { kind: "selection" } })}>
         <TextQuoteIcon />{ACTION_LABELS.cite}<DropdownMenuShortcut>{CITE_KEYS}</DropdownMenuShortcut>
@@ -96,7 +99,7 @@ function Actions({ item, sessionId, nested, dialog }: { item: RowItem; sessionId
       <DropdownMenuItem onSelect={() => void fork(sessionId, forkAt, flat ? "tab" : undefined).catch(actionFailed)}><GitForkIcon />{ACTION_LABELS[prompt ? "forkBefore" : "fork"]}</DropdownMenuItem>
     )}
     {actions.includes("revert") && <DropdownMenuItem onSelect={() => dialog("revert")}><Undo2Icon />{ACTION_LABELS.revert}</DropdownMenuItem>}
-    {actions.includes("undo") && <DropdownMenuItem onSelect={() => void unrevert(sessionId).then((text) => toast.success(text)).catch(actionFailed)}><RotateCcwIcon />{ACTION_LABELS.undo}</DropdownMenuItem>}
+    {actions.includes("undo") && <DropdownMenuItem onSelect={() => void unrevert(sessionId).then((text) => toast.success(text)).catch(actionFailed)}><Redo2Icon />{ACTION_LABELS.undo}</DropdownMenuItem>}
   </>
 }
 
@@ -108,19 +111,34 @@ function RowContents({ rowKey, nested, dialog }: { rowKey: string; nested: boole
   return store && sessionId ? <Actions item={item} sessionId={sessionId} nested={nested} dialog={dialog} /> : <CopyItems item={item} />
 }
 
-export function ChatRowMenu({ rowKey, nested = false, ...props }: ComponentProps<typeof RowDetails> & { rowKey: string; nested?: boolean }) {
-  const { sessionId, rootSessionId, childConversation } = useContext(ServicesContext)
+/** A row's menu. `actions` lead it, as a card's own actions do. */
+export function ChatRowMenu({ rowKey, nested = false, actions = [], ...props }: ComponentProps<typeof RowDetails> & { rowKey: string; nested?: boolean; actions?: RowAction[] }) {
+  const { sessionId, rootSessionId, childConversation, sideThread } = useContext(ServicesContext)
   const transcript = useContext(TranscriptContext)
   const store = useContext(StoreContext)
   const [dialog, setDialog] = useState<Dialog>(null)
+  const [handedOff, setHandedOff] = useState(false)
   const item = transcript.get().entities[rowKey]
   const at = item?.type === "message" || item?.type === "tool" ? rowAnchor(item) : null
-  const child = nested || childConversation === true || !!sessionId?.includes("/") || (item?.type === "tool" && item.call.subagentId !== null)
+  const child = nested || childConversation === true || sideThread === true || !!sessionId?.includes("/") || (item?.type === "tool" && item.call.subagentId !== null)
   const time = item?.type === "message" || item?.type === "tool" ? rowTime(transcript.get(), item) : null
   const facts = time ? [...props.facts, time] : props.facts
   const label = item?.type === "message" && item.role === "user" ? promptLabel(item.text) : props.label
   return <>
-    <RowDetails {...props} label={label} restoreFocus={dialog === null} facts={facts} notes={child ? [...(props.notes ?? []), NESTED_NOTE] : props.notes}><RowContents rowKey={rowKey} nested={child} dialog={setDialog} /></RowDetails>
+    <RowDetails
+      {...props}
+      label={label}
+      restoreFocus={dialog === null && !handedOff}
+      facts={facts}
+      notes={child ? [...(props.notes ?? []), NESTED_NOTE] : props.notes}
+      onOpenChange={(open) => {
+        if (open) setHandedOff(false)
+        props.onOpenChange?.(open)
+      }}
+    >
+      {actions.length > 0 && <><MenuActions kind="dropdown" actions={actions} beforeSelect={({ movesFocus }) => setHandedOff(Boolean(movesFocus))} /><DropdownMenuSeparator /></>}
+      <RowContents rowKey={rowKey} nested={child} dialog={setDialog} />
+    </RowDetails>
     {store && sessionId && !child && dialog === "edit" && <EditPromptDialog sessionId={sessionId} messageKey={rowKey} open onOpenChange={(open) => !open && setDialog(null)} />}
     {store && sessionId && !child && at && dialog === "revert" && <RevertRowDialog sessionId={sessionId} at={at} open onOpenChange={(open) => !open && setDialog(null)} />}
     {store && sessionId && dialog === "review" && (item?.type === "message" || item?.type === "tool") && <ReviewPanel sessionId={rootSessionId ?? splitChildSession(sessionId)?.parent ?? sessionId} sources={reviewSources(item, sessionId)} close={() => setDialog(null)} />}

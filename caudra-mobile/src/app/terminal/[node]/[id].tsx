@@ -107,6 +107,7 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
               <HeaderAction
                 testID="terminal-end"
                 label={END}
+                icon={icons.stop}
                 tint={tintColor}
                 onPress={() => void closeTerminal(id, node).then(() => router.back())}
               />

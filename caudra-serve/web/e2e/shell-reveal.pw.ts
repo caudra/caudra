@@ -6,6 +6,8 @@ import { promisify } from "node:util"
 
 import { startSession } from "./actions"
 import { SHELL_REVEAL_BACKGROUND, SHELL_REVEAL_PROMPT, SHELL_REVEAL_RELEASE, SHELL_REVEAL_REPLY } from "./model"
+import { stopFromCard } from "./timeline"
+import { STOP_TASK } from "../client/src/chat/children/words"
 import { shellsLabel } from "../src/status/session-status"
 
 const TASKS_PANEL = "tasks"
@@ -47,7 +49,7 @@ test("a shell link opens the newest running command, and on a wide screen the Ta
       await expect(page.getByTestId("orchestration-panel")).toBeVisible()
     } else expect(search.get("panel")).not.toBe(TASKS_PANEL)
   } finally {
-    await background.getByRole("button", { name: "Stop task" }).click().catch(() => undefined)
+    await stopFromCard(background, STOP_TASK).catch(() => undefined)
     await rm(release, { force: true })
   }
 })

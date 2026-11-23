@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react"
-import { AppState, Modal, PermissionsAndroid, Platform, Pressable, Text, View } from "react-native"
+import { AppState, Modal, PermissionsAndroid, Platform, Text, View } from "react-native"
 import Constants from "expo-constants"
 import { router, useRootNavigationState } from "expo-router"
 import { useStore } from "zustand"
@@ -14,6 +14,7 @@ import { apnsEnvironment, apnsSubscriber } from "~/push/apns"
 import { createLive, within, type Live } from "~/push/live"
 import { createRegistration, VAPID_PATH, type Registration, type RegistrationDeps } from "~/push/registration"
 import type { Registry } from "~/servers/registry"
+import { Button } from "~/ui/button"
 import { applePush, push, type Distributor, type LiveSettings, type OpenedNotification, type PromotionStatus } from "../../modules/push"
 
 const NOTIFICATION_PERMISSION_API = 33
@@ -300,12 +301,8 @@ export function PushProvider({ manager, registry, show, shown, children }: { man
             <Text className="text-xl font-semibold text-foreground">{EXPLAIN_TITLE}</Text>
             <Text className="text-foreground">{EXPLAIN_BODY}</Text>
             <Text className="text-muted-foreground">{servers.filter(({ id }) => explain.includes(id)).map(({ name }) => name).join(", ")}</Text>
-            <Pressable testID="push-explainer-enable" disabled={busy} onPress={() => void answer(true)} className="rounded-md bg-primary p-3">
-              <Text className="text-center text-primary-foreground">{CONTINUE}</Text>
-            </Pressable>
-            <Pressable testID="push-explainer-later" disabled={busy} onPress={() => void answer(false)} className="p-3">
-              <Text className="text-center text-muted-foreground">{NOT_NOW}</Text>
-            </Pressable>
+            <Button testID="push-explainer-enable" tone="primary" label={CONTINUE} busy={busy} onPress={() => void answer(true)} />
+            <Button testID="push-explainer-later" tone="ghost" label={NOT_NOW} disabled={busy} onPress={() => void answer(false)} />
           </View>
         </View>
       </Modal>

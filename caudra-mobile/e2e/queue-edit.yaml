@@ -1,8 +1,8 @@
 appId: ${APP_ID}
 ---
-# Runs in the chat row-actions.yaml left idle: while a turn holds, showing its clock, a prompt waits in the queue, and
-# its menu's Edit puts it back in the composer. Only the saved edit names a scripted prompt, so its reply shows that
-# the queue sent the edited prompt once the turn ended.
+# Runs in the chat row-actions.yaml left idle: while a turn holds, showing its clock, a prompt waits in the queue.
+# Once the queue opens, its menu's Edit puts it back in the composer. Only the saved edit names a scripted prompt, so
+# its reply shows that the queue sent the edited prompt once the turn ended.
 - tapOn:
     id: prompt
 - setClipboard: ${QUEUE_HOLD_PROMPT}
@@ -26,8 +26,10 @@ appId: ${APP_ID}
 - runFlow: send.yaml
 - extendedWaitUntil:
     visible:
-      id: queued-menu
+      id: queue-summary
     timeout: 30000
+- tapOn:
+    id: queue-summary
 - tapOn:
     id: queued-menu
 - tapOn:

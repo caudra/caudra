@@ -40,7 +40,7 @@ import {
   goalSummary,
   lastCheckText,
 } from "@/controls/model"
-import { setAtText } from "#web/controls/model"
+import { CLEAR_GOAL_TITLE, GOAL_ACTIONS, setAtText } from "#web/controls/model"
 import ControlsPanel from "#web/controls/panel"
 import { controlsOf, StoreContext, type AppStore } from "@/store"
 import { NO_CONTROLS } from "@/store/controls"
@@ -118,6 +118,22 @@ async function type(text: string) {
 async function press(name: string) {
   await act(async () => button(name)!.click())
 }
+
+/** The labels of the goal's menu, which it opens. */
+async function goalMenu(): Promise<string[]> {
+  await act(async () => void button(GOAL_ACTIONS)!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  return [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent ?? "")
+}
+
+async function choose(label: string) {
+  const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((node) => node.textContent === label)!
+  await act(async () => {
+    item.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))
+    item.click()
+  })
+}
+
+const dialogButton = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="alertdialog"] button')].find((node) => node.textContent === label)!
 
 test("a goal state from a newer owner keeps its goal, reading an unknown phase or verdict as unknown", () => {
   const state = goalStateOf({ caudra: { goalState: { ...OWNED, goal: { ...ACTIVE, phase: "dreaming", lastVerdict: "maybe" } } } })
@@ -250,7 +266,7 @@ test("with no goal, Controls offers one Set goal and autopilot off, which turned
   expect(agent.requests(AUTOPILOT_CONTROL)).toEqual([{ sessionId: SESSION, request: { action: "engage", goal: CONDITION } }])
 })
 
-test("an active goal autopilot owns shows its condition, owner, status, checks, and last check, with Replace and Clear goal", async () => {
+test("an active goal autopilot owns shows its condition, owner, status, checks, and last check, with Replace and Clear goal in its menu", async () => {
   await mounted(SYNCED, OWNED)
 
   expect(card()!.querySelector('[data-testid="goal-condition"]')?.textContent).toBe(CONDITION)
@@ -260,8 +276,25 @@ test("an active goal autopilot owns shows its condition, owner, status, checks, 
   expect(card()!.querySelector('[data-testid="goal-last-check"]')?.textContent).toBe(`${VERDICTS.not_met}. ${REASON}`)
   expect(card()!.querySelector("time")?.getAttribute("datetime")).toBe(new Date(SET_AT_MS).toISOString())
   expect(conditionField()).toBeNull()
-  expect(buttons()).toEqual([REPLACE_GOAL_LABEL, CLEAR_GOAL_LABEL, AUTOPILOT_LABEL])
+  expect(buttons()).toEqual([GOAL_ACTIONS, AUTOPILOT_LABEL])
   expect(button(AUTOPILOT_LABEL)?.getAttribute("aria-pressed")).toBe("true")
+  expect(await goalMenu()).toEqual([REPLACE_GOAL_LABEL, CLEAR_GOAL_LABEL])
+})
+
+test("Clear goal asks first, and only confirming clears the goal", async () => {
+  const { agent } = await mounted(SYNCED, YOURS)
+  agent.answers[GOAL_CONTROL] = { cleared: CONDITION }
+
+  await goalMenu()
+  await choose(CLEAR_GOAL_LABEL)
+  expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(CLEAR_GOAL_TITLE)
+  await act(async () => dialogButton(CANCEL).click())
+  expect(agent.requests(GOAL_CONTROL)).toEqual([])
+  await goalMenu()
+  await choose(CLEAR_GOAL_LABEL)
+  await act(async () => dialogButton(CLEAR_GOAL_LABEL).click())
+
+  expect(agent.requests(GOAL_CONTROL)).toEqual([{ sessionId: SESSION, request: { action: "clear" } }])
 })
 
 test("a goal autopilot does not own names no owner, and an idle one says what starts it again", async () => {
@@ -276,27 +309,30 @@ test("Replace opens the condition prefilled and sets the edited goal, and Cancel
   const { agent } = await mounted(SYNCED, YOURS)
   agent.answers[GOAL_CONTROL] = { status: "pending" }
 
-  await press(REPLACE_GOAL_LABEL)
+  await goalMenu()
+  await choose(REPLACE_GOAL_LABEL)
   expect(conditionField()?.value).toBe(CONDITION)
   await press(CANCEL)
   expect(conditionField()).toBeNull()
-  await press(REPLACE_GOAL_LABEL)
+  await goalMenu()
+  await choose(REPLACE_GOAL_LABEL)
   await type(REPLACEMENT)
   await press(REPLACE_SUBMIT)
 
   expect(agent.requests(GOAL_CONTROL)).toEqual([{ sessionId: SESSION, request: { action: "set", condition: REPLACEMENT } }])
 })
 
-test("a finished goal stays as its result, with New goal opening an empty field and Dismiss clearing it", async () => {
+test("a finished goal stays as its result, with New goal in its menu opening an empty field and Dismiss clearing it", async () => {
   const { agent } = await mounted(SYNCED, FINISHED)
   agent.answers[GOAL_CONTROL] = { cleared: CONDITION }
 
   expect(status()).toBe(VERDICTS.met)
-  expect(buttons()).toEqual([NEW_GOAL_LABEL, DISMISS_GOAL_LABEL, AUTOPILOT_LABEL])
-  await press(NEW_GOAL_LABEL)
+  expect(await goalMenu()).toEqual([NEW_GOAL_LABEL, DISMISS_GOAL_LABEL])
+  await choose(NEW_GOAL_LABEL)
   expect(conditionField()?.value).toBe("")
   await press(CANCEL)
-  await press(DISMISS_GOAL_LABEL)
+  await goalMenu()
+  await choose(DISMISS_GOAL_LABEL)
 
   expect(agent.requests(GOAL_CONTROL)).toEqual([{ sessionId: SESSION, request: { action: "clear" } }])
   expect(goalSection().textContent).toContain(clearedText({ cleared: CONDITION }, true))

@@ -1,3 +1,4 @@
+import { GitBranchIcon, NetworkIcon } from "lucide-react"
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
 
 import {
@@ -57,7 +58,7 @@ function BranchMenu({ refs, value, choose }: { refs: GitRefs | null; value: stri
     if (event.key === "Enter") { event.preventDefault(); first()?.click() }
   }
   return <DropdownMenuSub onOpenChange={open => { if (!open) setQuery("") }}>
-    <DropdownMenuSubTrigger disabled={!refs}>Branch</DropdownMenuSubTrigger>
+    <DropdownMenuSubTrigger disabled={!refs}><GitBranchIcon />Branch</DropdownMenuSubTrigger>
     <DropdownMenuSubContent className="max-h-80 w-64 overflow-auto pt-0"
       onFocus={event => { if (event.target === event.currentTarget) moveKeyboardTo(input.current) }}
       onKeyDown={event => {
@@ -106,10 +107,10 @@ export function SourceMenu({ source, setSource, refs, extra, children }: { sourc
     <DropdownMenuTrigger asChild>{children}</DropdownMenuTrigger>
     <DropdownMenuContent align="end" className="w-56">
       <DropdownMenuRadioGroup value={value} onValueChange={choose}>
-        {SOURCES.map(([kind, label]) => <DropdownMenuRadioItem key={kind} value={kind}>{label}</DropdownMenuRadioItem>)}
+        {SOURCES.map(([kind, label]) => <DropdownMenuRadioItem key={kind} inset value={kind}>{label}</DropdownMenuRadioItem>)}
       </DropdownMenuRadioGroup>
       <DropdownMenuSub>
-        <DropdownMenuSubTrigger disabled={source.source !== "all" || !refs?.remote_names.length}>Remotes</DropdownMenuSubTrigger>
+        <DropdownMenuSubTrigger disabled={source.source !== "all" || !refs?.remote_names.length}><NetworkIcon />Remotes</DropdownMenuSubTrigger>
         <DropdownMenuSubContent className="max-h-80 max-w-72 overflow-auto">
           {refs?.remote_names.map(remote => <DropdownMenuCheckboxItem key={remote} checked={!hidden.includes(remote)} onSelect={event => event.preventDefault()}
             onCheckedChange={() => toggleRemote(remote)}><span className="truncate">{remote}</span></DropdownMenuCheckboxItem>)}

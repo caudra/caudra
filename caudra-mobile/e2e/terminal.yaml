@@ -1,8 +1,10 @@
 appId: ${APP_ID}
 ---
-# Runs in the chat controls.yaml left idle: opens a shell in the session's directory from the chat header, types into
+# Runs in the chat controls.yaml left idle: opens a shell in the session's directory from the session controls, types into
 # it, pastes with the Paste key, and finds the same screen after the app went to the background. It then ends that
 # shell from the Terminals screen, and a second shell exits. Test builds mirror the shown rows for Maestro to read.
+- tapOn:
+    id: chat-controls
 - tapOn:
     id: chat-terminal
 - extendedWaitUntil:
@@ -47,6 +49,12 @@ appId: ${APP_ID}
 - tapOn:
     id: settings
 - tapOn: "Terminals"
+- tapOn:
+    id: terminal-more-.*
+- extendedWaitUntil:
+    visible: "End project"
+    timeout: 10000
+- waitForAnimationToEnd
 - tapOn: "End project"
 - tapOn:
     id: android:id/button1
@@ -57,6 +65,8 @@ appId: ${APP_ID}
 - back
 - tapOn:
     id: session-${SESSION_ID}
+- tapOn:
+    id: chat-controls
 - tapOn:
     id: chat-terminal
 - extendedWaitUntil:

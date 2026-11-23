@@ -3,9 +3,9 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { AUTOMATION_CONTROL, AUTOMATION_FEATURE, WORKFLOW_CONTROL, WORKFLOW_FEATURE } from "@/acp/controls"
-import { ARM_LABEL, AUTOMATIONS_LABEL, DISARM_LABEL, PAUSE_ALL_LABEL, RESUME_ALL_LABEL, RUN_ACTION_LABELS } from "@/controls/model"
+import { ARM_LABEL, AUTOMATIONS_LABEL, DISARM_LABEL, PAUSE_ALL_LABEL, RESUME_ALL_LABEL, RUN_ACTION_LABELS, WORKFLOWS_LABEL } from "@/controls/model"
 import { StoreContext } from "@/store"
-import { AUTOMATION_STATES, CANCEL_RUN } from "#web/controls/model"
+import { AUTOMATION_STATES, CANCEL_RUN, NO_AUTOMATIONS, NO_WORKFLOWS } from "#web/controls/model"
 import ControlsPanel from "#web/controls/panel"
 import { listing, opened, SESSION } from "#web/test/owner-agent"
 
@@ -92,4 +92,14 @@ test("Arm and Disarm live in the automation menu, while Pause all and Resume all
     expect(agent.requests(AUTOMATION_CONTROL)).toContainEqual(request(action))
   }
   expect(close).not.toHaveBeenCalled()
+})
+
+test.each([
+  [WORKFLOWS_LABEL, WORKFLOW_FEATURE, WORKFLOW_CONTROL, { kind: "runs", detail: [] }, NO_WORKFLOWS],
+  [AUTOMATIONS_LABEL, AUTOMATION_FEATURE, AUTOMATION_CONTROL, { kind: "automations", detail: [] }, NO_AUTOMATIONS],
+])("%s with nothing listed says so in one line, with no field or menu", async (title, feature, method, answer, empty) => {
+  await mount(feature, method, answer)
+  const section = document.querySelector(`section[aria-label="${title}"]`)!
+  expect(section.textContent).toContain(empty)
+  expect(section.querySelector('select, [aria-haspopup="menu"]')).toBeNull()
 })

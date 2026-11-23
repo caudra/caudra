@@ -1,5 +1,5 @@
 import { useId, type ReactNode } from "react"
-import { EllipsisVerticalIcon } from "lucide-react"
+import { EllipsisVerticalIcon, type LucideIcon } from "lucide-react"
 import type { TabId } from "@/center/model"
 import {
   DropdownMenu,
@@ -24,7 +24,7 @@ const VIEWS: [ViewerKind, string][] = [
 ]
 
 /** A menu entry that cannot always act. */
-export type MenuAction = { label: string; unavailable: string | null; run: () => void }
+export type MenuAction = { label: string; icon: LucideIcon; unavailable: string | null; run: () => void }
 
 type Props = {
   id: TabId
@@ -73,17 +73,18 @@ export function BrowserMenu({ id, tab, sendTarget, view, chooseView, actions, ch
 }
 
 /** A menu item that stays focusable while it cannot act and says why when chosen, like `Control`. */
-export function ActionItem({ label, unavailable, run }: MenuAction) {
+export function ActionItem({ label, icon: Icon, unavailable, run }: MenuAction) {
   const reason = useId()
   return (
     <>
       <DropdownMenuItem
-        className="aria-disabled:opacity-50 pointer-coarse:min-h-11"
+        className="aria-disabled:opacity-50"
         aria-disabled={unavailable ? true : undefined}
         aria-describedby={unavailable ? reason : undefined}
         title={unavailable ?? undefined}
         onSelect={() => (unavailable ? sayUnavailable(unavailable) : run())}
       >
+        <Icon />
         {label}
       </DropdownMenuItem>
       {unavailable && (

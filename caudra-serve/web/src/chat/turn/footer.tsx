@@ -36,7 +36,7 @@ export const TurnFooter = memo(function TurnFooter({ messageId }: { messageId: s
   return (
     <footer className="turn-footer" data-testid={facts.running ? undefined : TURN_USAGE} data-running={facts.running}>
       {!facts.running && <Facts facts={facts} />}
-      {hasReply && <Button type="button" variant="ghost" size="icon-xs" className="pointer-coarse:size-11" aria-label={COPY_RESPONSE} title={COPY_RESPONSE} onClick={() => void copy(turnReply(source.get(), promptKey), "Response", true)}><CopyIcon /></Button>}
+      {hasReply && <Button type="button" variant="ghost" size="icon-xs" className="turn-copy pointer-coarse:size-11" aria-label={COPY_RESPONSE} title={COPY_RESPONSE} onClick={() => void copy(turnReply(source.get(), promptKey), "Response", true)}><CopyIcon /></Button>}
     </footer>
   )
 })

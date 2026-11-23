@@ -1,4 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test"
+import { NetworkIcon, SquareTerminalIcon } from "lucide-react"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, useState } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -51,8 +52,8 @@ const chooseView = mock((_kind: ViewerKind) => undefined)
 const findPorts = mock(() => undefined)
 const openDevtools = mock(() => undefined)
 const ACTIONS: MenuAction[] = [
-  { label: "Local ports…", unavailable: null, run: findPorts },
-  { label: "DevTools", unavailable: NO_DEVTOOLS, run: openDevtools }
+  { label: "Local ports…", icon: NetworkIcon, unavailable: null, run: findPorts },
+  { label: "DevTools", icon: SquareTerminalIcon, unavailable: NO_DEVTOOLS, run: openDevtools }
 ]
 
 const FEED = pageFeed()

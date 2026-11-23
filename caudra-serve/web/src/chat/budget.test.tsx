@@ -316,7 +316,7 @@ describe("an ask's budget", () => {
     expect(markup).toContain(`>${"d".repeat(SUMMARY_CHARS)}…</button>`)
   })
 
-  test("a form shows a page of a huge question and description, and the start of each label", () => {
+  test("a form shows a page of a huge question, description and label, and the start of a value", () => {
     const schema = {
       type: "object",
       properties: {
@@ -330,9 +330,23 @@ describe("an ask's budget", () => {
       seated(<FormCard ask={{ kind: "form", requestId: 1, message: huge, schema }} answer={() => undefined} seat={LONE_SEAT} />)
     )
 
-    expect(markup.length).toBeLessThan(2 * SHOWN_CHARS + 3 * SUMMARY_CHARS + 2 * MARKUP_SLACK)
+    expect(markup.length).toBeLessThan(4 * SHOWN_CHARS + SUMMARY_CHARS + 2 * MARKUP_SLACK)
     expect(markup).toContain(`${"e".repeat(SUMMARY_CHARS)}…`)
     expect(submission(fields, draftsOf(fields))).toEqual({ content: { pick: longChoice } })
+  })
+
+  test("a form shows a long field title and option title whole", () => {
+    const schema = {
+      type: "object",
+      properties: { named: { type: "string", title: longChoice, oneOf: [{ const: "kept", title: longChoice }] } },
+    } as ElicitationSchema
+
+    const markup = renderToStaticMarkup(
+      seated(<FormCard ask={{ kind: "form", requestId: 1, message: "Pick", schema }} answer={() => undefined} seat={LONE_SEAT} />)
+    )
+
+    expect(markup.split(longChoice).length - 1).toBe(2)
+    expect(markup).not.toContain("…")
   })
 
   test.each([

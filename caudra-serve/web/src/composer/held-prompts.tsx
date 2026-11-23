@@ -1,3 +1,5 @@
+import { XIcon } from "lucide-react"
+
 import { Button } from "#web/components/ui/button"
 import { CANCEL_HELD, EDIT_HELD, MAY_HAVE_BEEN_SENT, RESEND_HELD, useHeldPrompts } from "@/headless/held-prompts"
 
@@ -24,8 +26,15 @@ export function HeldPrompts({ sessionId }: { sessionId: string }) {
             <Button type="button" variant="ghost" size="sm" onClick={() => (waits ? resend : edit)(entry.messageId)}>
               {waits ? RESEND_HELD : EDIT_HELD}
             </Button>
-            <Button type="button" variant="ghost" size="sm" onClick={() => cancel(entry.messageId)}>
-              {CANCEL_HELD}
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={CANCEL_HELD}
+              title={CANCEL_HELD}
+              onClick={() => cancel(entry.messageId)}
+            >
+              <XIcon aria-hidden />
             </Button>
           </li>
         )

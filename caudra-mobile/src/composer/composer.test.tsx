@@ -1,5 +1,5 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
-import { act, fireEvent, render, screen } from "@testing-library/react-native"
+import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
 import { getDocumentAsync } from "expo-document-picker"
 import { launchCameraAsync, launchImageLibraryAsync, requestCameraPermissionsAsync } from "expo-image-picker"
 
@@ -17,6 +17,7 @@ import { lockedText } from "@/headless/composer"
 import { MAY_HAVE_BEEN_SENT } from "@/headless/held-prompts"
 import { StoreContext, type AppState, type AppStore } from "@/store"
 import { Composer } from "~/composer/composer"
+import type { PickSource } from "~/composer/pick-attachment"
 import { DISCARD_QUESTION, PASTE_TITLE } from "~/composer/paste-editor"
 import { nativeNotifier } from "~/servers/notifier"
 import { openStore } from "~/test/chat-session"
@@ -57,11 +58,17 @@ async function renderComposer(shown: ChatSession, store = quietStore()) {
   return render(composer(shown, store))
 }
 
+async function pick(source: PickSource) {
+  await fireEvent.press(screen.getByTestId("attach"))
+  await fireEvent.press(within(screen.getByTestId("attach-menu")).getByRole("button", { name: source }))
+}
+
 async function editQueued(queue = QUEUE) {
   const shown = session("ready", RUNNING)
   const store = openStore(shown, [], { queue })
   await renderComposer(shown, store)
   await fireEvent.changeText(screen.getByTestId("prompt"), PROMPT)
+  await fireEvent.press(screen.getByTestId("queue-summary"))
   await fireEvent.press(screen.getAllByTestId("queued-menu")[0])
   await fireEvent.press(screen.getByTestId("queued-edit"))
   expect(screen.getByText(QUEUED)).toBeSelected()
@@ -292,7 +299,7 @@ test("picking a photo attaches it without requesting camera access, and the stri
   const store = quietStore()
   jest.mocked(launchImageLibraryAsync).mockResolvedValue({ canceled: false, assets: [{ uri: URI, width: 1, height: 1, fileName: "diagram.png", mimeType: "image/png" }] })
   await renderComposer(session("ready"), store)
-  await fireEvent.press(screen.getByRole("button", { name: "Photos" }))
+  await pick("Photos")
   const remove = await screen.findByRole("button", { name: "Remove diagram.png" })
   expect(store.getState().drafts[SESSION].attachments).toMatchObject([{ kind: "image", mimeType: "image/png", data: "YQ==" }])
   expect(requestCameraPermissionsAsync).not.toHaveBeenCalled()
@@ -308,10 +315,10 @@ test("canceling the document picker or denying camera permission leaves the draf
   jest.mocked(getDocumentAsync).mockResolvedValue({ canceled: true, assets: null })
   jest.mocked(requestCameraPermissionsAsync).mockResolvedValue({ granted: false, status: "denied", expires: "never", canAskAgain: false } as Awaited<ReturnType<typeof requestCameraPermissionsAsync>>)
   await renderComposer(session("ready"), store)
-  await fireEvent.press(screen.getByRole("button", { name: "File" }))
+  await pick("File")
   expect(error).not.toHaveBeenCalled()
   expect(requestCameraPermissionsAsync).not.toHaveBeenCalled()
-  await fireEvent.press(screen.getByRole("button", { name: "Camera" }))
+  await pick("Camera")
   expect(error).toHaveBeenCalledWith(expect.stringContaining("camera access"))
   expect(launchCameraAsync).not.toHaveBeenCalled()
   expect(store.getState().drafts[SESSION]).toBeUndefined()
@@ -324,7 +331,7 @@ test("a picked file cannot exceed the shared draft's attachment count", async ()
   const error = jest.spyOn(nativeNotifier, "error").mockImplementation(() => {})
   jest.mocked(getDocumentAsync).mockResolvedValue({ canceled: false, assets: [{ uri: URI, name: "diagram.png", mimeType: "image/png", lastModified: 0 }] })
   await renderComposer(session("ready"), store)
-  await fireEvent.press(screen.getByRole("button", { name: "File" }))
+  await pick("File")
   expect(error).toHaveBeenCalledWith(ATTACHMENTS_TOO_LARGE)
   expect(store.getState().drafts[SESSION]).toEqual({ text: PROMPT, attachments })
 })
@@ -428,7 +435,7 @@ test.each([true, false])("PDF selection follows the session's advertised PDF sup
   const error = jest.spyOn(nativeNotifier, "error").mockImplementation(() => {})
   jest.mocked(getDocumentAsync).mockResolvedValue({ canceled: false, assets: [{ uri: "file:///cache/plan.pdf", name: "plan.pdf", mimeType: "application/pdf", lastModified: 0 }] })
   await renderComposer(session("ready"), store)
-  await fireEvent.press(screen.getByRole("button", { name: "File" }))
+  await pick("File")
   if (supported) {
     expect(store.getState().drafts[SESSION].attachments).toMatchObject([{ kind: "resource", block: { type: "resource", resource: { mimeType: "application/pdf", blob: "YQ==" } } }])
   } else {

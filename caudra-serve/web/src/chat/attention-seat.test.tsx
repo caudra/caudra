@@ -16,6 +16,7 @@ import {
   DEFERRED_QUESTION,
   DISMISS,
   LATER,
+  MORE_ASK_ACTIONS,
   NEXT_ASK,
   NO_ANSWER,
   nextUnansweredText,
@@ -34,6 +35,7 @@ import { AttentionSeat } from "#web/chat/attention-seat"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import type { QuestionAsk } from "@/chat/question"
 import type { Ask, ChatSession, RequestId, Subagent, ToolItem, Transcript } from "@/chat/types"
+import { until } from "#web/test/owner-agent"
 import { quietStore, SEAT_SESSION, seated, seatSession } from "#web/test/seat"
 import { runAt, sessionOf } from "@/test/transcript"
 
@@ -278,7 +280,16 @@ describe("a key press on an ask", () => {
 
 describe("a question's footer", () => {
   const button = (root: ParentNode, action: string) => root.querySelector<HTMLElement>(`[data-ask-action="${action}"]`)
-  const stop = (root: ParentNode) => root.querySelector<HTMLElement>('[data-testid="ask-stop"]')
+  /** The item `testId` names in the ask's More actions menu, opened first, or null where the ask offers no such item. */
+  const moreItem = (root: ParentNode, testId: string) => {
+    const trigger = root.querySelector<HTMLElement>(`[aria-label="${MORE_ASK_ACTIONS}"]`)
+    if (trigger === null) return null
+    act(() => void trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+    const item = document.querySelector<HTMLElement>(`[role="menu"] [data-testid="${testId}"]`)
+    keyed(document.querySelector('[role="menu"]')!, "Escape")
+    return item
+  }
+  const stop = (root: ParentNode) => moreItem(root, "ask-stop")
   const labels = (root: ParentNode) => [...root.querySelectorAll("button")].map((each) => each.textContent)
 
   test.each<[string, Ask, string[]]>([
@@ -303,7 +314,7 @@ describe("a question's footer", () => {
     const { shown, store } = seat([ask])
     act(() => store.getState().patchControls(SEAT_SESSION, { features }))
 
-    expect(labels(shown()).includes(ASK_ABOUT)).toBe(offered)
+    expect(moreItem(shown(), "ask-about")?.textContent).toBe(offered ? ASK_ABOUT + ASK_KEYS.about.label : undefined)
     expect(shown().querySelector('[data-testid="ask-keys"]')?.textContent?.includes(ASK_KEYS.about.label) ?? false).toBe(offered)
   })
 
@@ -330,10 +341,10 @@ describe("a question's footer", () => {
 
     act(() => store.setState({ sessions: { [SEAT_SESSION]: seatSession([native(1)], [{ type: "turn-started", promptId: "p1" }]) } }))
 
-    expect(stop(shown())?.textContent).toBe(STOP_AGENT)
+    expect(stop(shown())?.textContent).toBe(STOP_AGENT + ASK_KEYS.stop.label)
   })
 
-  test("a child's question offers Stop agent while that child works, whatever the session's run, and stops that child", () => {
+  test("a child's question offers Stop agent while that child works, whatever the session's run, and stops that child", async () => {
     const asked = { ...native(1), subagentId: SUBAGENT.id }
     const stops: [string, RequestId, string | null][] = []
     const { shown, store } = seat([asked])
@@ -342,9 +353,13 @@ describe("a question's footer", () => {
 
     const working = { ...seatSession([asked]), readiness: "ready", subagents: [{ ...SUBAGENT, state: "working" }] } as ChatSession
     act(() => store.setState({ sessions: { [SEAT_SESSION]: working } }))
-    act(() => stop(shown())!.click())
+    const trigger = shown().querySelector<HTMLElement>(`[aria-label="${MORE_ASK_ACTIONS}"]`)!
+    act(() => void trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+    act(() => document.querySelector<HTMLElement>('[data-testid="ask-stop"]')!.click())
+    await until(() => stops.length > 0)
 
     expect(stops).toEqual([[SEAT_SESSION, asked.requestId, SUBAGENT.id]])
+    expect(document.activeElement).toBe(trigger)
   })
 
   test("Esc dismisses a server's form only from inside it, never from the seat's own controls, and Skip refuses it", () => {

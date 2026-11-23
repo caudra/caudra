@@ -1,12 +1,12 @@
 import { useState } from "react"
-import { Switch, Text, TextInput, View } from "react-native"
+import { Text, TextInput, View } from "react-native"
 
 import { DISMISS, SKIP, SUBMIT } from "@/chat/ask-words"
-import { brief } from "@/chat/budget"
-import { byField, draftsOf, fieldsOf, submission, withDraft, type Draft, type Drafts, type Field } from "@/chat/form"
+import { byField, draftsOf, fieldLabel, fieldsOf, optionLabel, submission, withDraft, type Draft, type Drafts, type Field } from "@/chat/form"
 import type { Ask } from "@/chat/types"
 import type { Answer } from "@/headless/asks"
 import { SheetContent, Buttons, ErrorText, OptionRow, SheetButton } from "~/asks/controls"
+import { Switch } from "~/ui/switch"
 
 const INPUT_CLASS = "min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground"
 const REQUIRED_MARK = " *"
@@ -29,7 +29,7 @@ function Control({ field, draft, onChange }: { field: Field; draft: Draft; onCha
         return (
           <OptionRow
             key={option.const}
-            label={brief(option.title)}
+            label={optionLabel(option)}
             picked={on}
             many={many}
             onPress={() => onChange(many ? (on ? picked.filter((chosen) => chosen !== option.const) : [...picked, option.const]) : option.const)}
@@ -78,7 +78,7 @@ export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
       {fields.map((field) => (
         <View key={field.name} className="gap-1">
           <Text className="text-sm font-medium text-foreground">
-            {brief(field.title)}
+            {fieldLabel(field)}
             {field.required && REQUIRED_MARK}
           </Text>
           <Control field={field} draft={drafts[field.name] ?? field.initial} onChange={(draft) => setDrafts((current) => withDraft(current, field.name, draft))} />

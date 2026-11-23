@@ -1,3 +1,23 @@
+import {
+  AtSignIcon,
+  BellIcon,
+  CopyIcon,
+  FileDiffIcon,
+  FileIcon,
+  FolderOpenIcon,
+  GitMergeIcon,
+  KeyboardIcon,
+  MonitorIcon,
+  PanelRightIcon,
+  PencilIcon,
+  PinIcon,
+  PinOffIcon,
+  SquareSplitHorizontalIcon,
+  SquareSplitVerticalIcon,
+  SquareTerminalIcon,
+  XIcon,
+  type LucideIcon,
+} from "lucide-react"
 import { Fragment, useContext, useState, type ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
 
@@ -22,30 +42,7 @@ import {
   type TabId,
 } from "@/center/model"
 import { worktreeFileMention } from "@/composer/draft"
-import {
-  ContextMenuCheckboxItem,
-  ContextMenuItem,
-  ContextMenuLabel,
-  ContextMenuRadioGroup,
-  ContextMenuRadioItem,
-  ContextMenuSeparator,
-  ContextMenuShortcut,
-  ContextMenuSub,
-  ContextMenuSubContent,
-  ContextMenuSubTrigger,
-} from "#web/components/ui/context-menu"
-import {
-  DropdownMenuCheckboxItem,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuSeparator,
-  DropdownMenuShortcut,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
-} from "#web/components/ui/dropdown-menu"
+import { menuParts, type MenuKind } from "#web/components/ui/menu-parts"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { copy } from "#web/lib/clipboard"
 import { EDITOR_KEYS, shellContext, TAB_KEYS, type Keybinding } from "#web/lib/keybindings"
@@ -103,16 +100,16 @@ const BULK: { scope: CloseScope; label: string }[] = [
   { scope: "saved", label: "Close saved" },
   { scope: "all", label: "Close all" },
 ]
-const SPLITS: { edge: Edge; label: string }[] = [
-  { edge: "right", label: "Split right" },
-  { edge: "bottom", label: "Split down" },
-  { edge: "left", label: "Split left" },
-  { edge: "top", label: "Split up" },
+const SPLITS: { edge: Edge; label: string; icon: LucideIcon }[] = [
+  { edge: "right", label: "Split right", icon: SquareSplitHorizontalIcon },
+  { edge: "bottom", label: "Split down", icon: SquareSplitVerticalIcon },
+  { edge: "left", label: "Split left", icon: SquareSplitHorizontalIcon },
+  { edge: "top", label: "Split up", icon: SquareSplitVerticalIcon },
 ]
 const AT_END = Infinity
 const NO_MINIMAP = "(max-width: 639px)"
-
-export type MenuKind = "context" | "dropdown"
+/** Key hints a touch screen has no keyboard for, which would only widen the menu past a phone's edge. */
+const KEYS_ONLY = "pointer-coarse:hidden"
 
 interface TabCopy {
   label: string
@@ -265,11 +262,7 @@ export function useTabBindings(): Keybinding[] {
 export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId; kind: MenuKind }) {
   const phone = usePhoneLayout()
   const flat = useContext(CenterContext)?.flat ?? phone
-  const context = kind === "context"
-  const Item = context ? ContextMenuItem : DropdownMenuItem
-  const Separator = context ? ContextMenuSeparator : DropdownMenuSeparator
-  const Hint = context ? ContextMenuShortcut : DropdownMenuShortcut
-  const Note = context ? ContextMenuLabel : DropdownMenuLabel
+  const { Item, Separator, Shortcut: Hint, Label: Note } = menuParts(kind)
   const store = useContext(StoreContext)!
   const tab = useApp((state) => state.center.tabs[id])
   const lone = useApp((state) => state.center.groups[group]?.tabs.length === 1)
@@ -291,37 +284,44 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
     tab.kind === "file" && <Note className="max-w-72 font-mono text-xs font-normal break-all text-muted-foreground">{tab.path}</Note>,
     <>
       <Item disabled={closeWaits(tab)} onSelect={() => close([id])}>
+        <XIcon />
         {CLOSE_TAB}
-        <Hint>{TAB_KEYS.close}</Hint>
+        <Hint className={KEYS_ONLY}>{TAB_KEYS.close}</Hint>
       </Item>
       {BULK.map(({ scope, label }, index) => (
-        <Item key={scope} disabled={counts[index] === 0} onSelect={() => close(bulkTargets(store.getState(), id, scope))}>
+        <Item key={scope} inset disabled={counts[index] === 0} onSelect={() => close(bulkTargets(store.getState(), id, scope))}>
           {label}
-          <Hint>{scope === "all" ? `${plural(counts[index]!, "tab")} · ${TAB_KEYS.closeAll}` : plural(counts[index]!, "tab")}</Hint>
+          <Hint>
+            {plural(counts[index]!, "tab")}
+            {scope === "all" && <span className={KEYS_ONLY}>{` · ${TAB_KEYS.closeAll}`}</span>}
+          </Hint>
         </Item>
       ))}
-      {pinnedHere && <Note className="font-normal">{SKIPS_PINNED}</Note>}
+      {pinnedHere && <Note inset className="font-normal">{SKIPS_PINNED}</Note>}
     </>,
     copies.length > 0 &&
       copies.map((item) => (
         <Item key={item.label} disabled={item.text === null} onSelect={() => item.text !== null && copy(item.text, item.what)}>
+          <CopyIcon />
           {item.label}
-          {item.keys && <Hint>{item.keys}</Hint>}
+          {item.keys && <Hint className={KEYS_ONLY}>{item.keys}</Hint>}
         </Item>
       )),
     (tab.kind === "file" || tab.kind === "diff" || tab.kind === "merge") && <FileItems tab={tab} kind={kind} />,
     tab.kind === "file" && <EditorItems kind={kind} />,
     <>
-      {preview && <Item onSelect={() => keep(id)}>{KEEP_OPEN}</Item>}
+      {preview && <Item inset onSelect={() => keep(id)}>{KEEP_OPEN}</Item>}
       <Item onSelect={() => (pinned ? unpin(id) : pin(id))}>
+        {pinned ? <PinOffIcon /> : <PinIcon />}
         {pinned ? UNPIN_TAB : PIN_TAB}
-        <Hint>{TAB_KEYS.pin}</Hint>
+        <Hint className={KEYS_ONLY}>{TAB_KEYS.pin}</Hint>
       </Item>
     </>,
     !flat && (
       <>
-        {SPLITS.map(({ edge, label }) => (
+        {SPLITS.map(({ edge, label, icon: Icon }) => (
           <Item key={edge} disabled={lone || full} onSelect={() => split(id, group, edge)}>
+            <Icon />
             {label}
           </Item>
         ))}
@@ -329,6 +329,7 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
           (other, index) =>
             other !== group && (
               <Item key={other} onSelect={() => move(id, other, AT_END)}>
+                <PanelRightIcon />
                 Move to pane {index + 1}
               </Item>
             )
@@ -350,7 +351,7 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
 
 /** A file's, a diff's or a merge's place in Files and in Git, and the chat's link to it. */
 function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "diff" | "merge" }>; kind: MenuKind }) {
-  const Item = kind === "context" ? ContextMenuItem : DropdownMenuItem
+  const { Item } = menuParts(kind)
   const { sessionId, setPanel } = usePanel()
   const cwd = useApp((state) => (sessionId ? state.sessions[sessionId]?.cwd : undefined))
   const reveal = useApp((state) => state.revealInFiles)
@@ -371,13 +372,15 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
           setPanel("files")
         }}
       >
+        <FolderOpenIcon />
         {REVEAL_IN_FILES}
       </Item>
-      {changes !== null && <Item onSelect={() => open.diff(tab, tab.path, changes)}>Open changes</Item>}
-      {conflicted && <Item onSelect={() => open.merge(tab, tab.path)}>{OPEN_IN_MERGE_EDITOR}</Item>}
-      {tab.kind !== "file" && <Item onSelect={() => open.file(tab, tab.path)}>Open file</Item>}
+      {changes !== null && <Item onSelect={() => open.diff(tab, tab.path, changes)}><FileDiffIcon />Open changes</Item>}
+      {conflicted && <Item onSelect={() => open.merge(tab, tab.path)}><GitMergeIcon />{OPEN_IN_MERGE_EDITOR}</Item>}
+      {tab.kind !== "file" && <Item onSelect={() => open.file(tab, tab.path)}><FileIcon />Open file</Item>}
       {sessionId !== null && (
         <Item disabled={mention === null} onSelect={() => mention && addToChat(mention)}>
+          <AtSignIcon />
           Add to chat
         </Item>
       )}
@@ -387,8 +390,7 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
 
 /** The editor settings a file's toolbar once held, which every editor shares. */
 function EditorItems({ kind }: { kind: MenuKind }) {
-  const Item = kind === "context" ? ContextMenuCheckboxItem : DropdownMenuCheckboxItem
-  const Hint = kind === "context" ? ContextMenuShortcut : DropdownMenuShortcut
+  const { CheckboxItem: Item, Shortcut: Hint } = menuParts(kind)
   const [wrap, setWrap] = useWordWrap()
   const [minimap, setMinimap] = useMinimap()
   const [intel, setIntel] = useIntelPreferences()
@@ -397,7 +399,7 @@ function EditorItems({ kind }: { kind: MenuKind }) {
     <>
       <Item checked={wrap} onCheckedChange={setWrap}>
         {WRAP}
-        <Hint>{EDITOR_KEYS.wordWrap}</Hint>
+        <Hint className={KEYS_ONLY}>{EDITOR_KEYS.wordWrap}</Hint>
       </Item>
       {!narrow && <Item checked={minimap} onCheckedChange={setMinimap}>{MINIMAP}</Item>}
       <Item checked={intel.enabled} onCheckedChange={enabled => setIntel({ enabled })}>Code intelligence</Item>
@@ -408,7 +410,7 @@ function EditorItems({ kind }: { kind: MenuKind }) {
 
 /** A chat tab's own items: renaming its session, and the session in Caudra's terminal UI. */
 function ChatItems({ sessionId, kind }: { sessionId: string; kind: MenuKind }) {
-  const Item = kind === "context" ? ContextMenuItem : DropdownMenuItem
+  const { Item } = menuParts(kind)
   const loaded = useApp((state) => state.sessions[sessionId] !== undefined)
   const refusal = useApp((state) => {
     const session = state.sessions[sessionId]
@@ -419,9 +421,11 @@ function ChatItems({ sessionId, kind }: { sessionId: string; kind: MenuKind }) {
   return (
     <>
       <Item disabled={!loaded} onSelect={() => setRenaming(sessionId)}>
+        <PencilIcon />
         {RENAME_SESSION}
       </Item>
       <Item disabled={refusal !== null} onSelect={() => void openInTerminal(sessionId)}>
+        <SquareTerminalIcon />
         {OPEN_IN_TERMINAL}
       </Item>
     </>
@@ -439,13 +443,7 @@ function mayAskToNotify(): boolean {
  * shows the latest screen rather than every byte. The terminal's own
  * right-click menu lists them too. */
 export function TerminalItems({ id, node, kind }: { id: number; node: NodeId; kind: MenuKind }) {
-  const context = kind === "context"
-  const Item = context ? ContextMenuItem : DropdownMenuItem
-  const Sub = context ? ContextMenuSub : DropdownMenuSub
-  const SubTrigger = context ? ContextMenuSubTrigger : DropdownMenuSubTrigger
-  const SubContent = context ? ContextMenuSubContent : DropdownMenuSubContent
-  const RadioGroup = context ? ContextMenuRadioGroup : DropdownMenuRadioGroup
-  const RadioItem = context ? ContextMenuRadioItem : DropdownMenuRadioItem
+  const { Item, Sub, SubTrigger, SubContent, RadioGroup, RadioItem } = menuParts(kind)
   const predict = useApp((state) => state.terminalPredict)
   const setPredict = useApp((state) => state.setTerminalPredict)
   const mode = useApp((state) => state.terminalMode)
@@ -457,13 +455,17 @@ export function TerminalItems({ id, node, kind }: { id: number; node: NodeId; ki
   return (
     <>
       <Item disabled={cwd === undefined || refusal !== null} onSelect={() => cwd !== undefined && void openTerminal(cwd, undefined, node)}>
+        <SquareTerminalIcon />
         {NEW_TERMINAL_HERE}
       </Item>
       {askToNotify && (
-        <Item onSelect={() => void Notification.requestPermission().finally(() => setAskToNotify(mayAskToNotify()))}>{NOTIFY_ME}</Item>
+        <Item onSelect={() => void Notification.requestPermission().finally(() => setAskToNotify(mayAskToNotify()))}>
+          <BellIcon />
+          {NOTIFY_ME}
+        </Item>
       )}
       <Sub>
-        <SubTrigger>{LOCAL_ECHO}</SubTrigger>
+        <SubTrigger><KeyboardIcon />{LOCAL_ECHO}</SubTrigger>
         <SubContent>
           <RadioGroup value={predict} onValueChange={(value) => setPredict(PREDICT_SETTINGS.find((setting) => setting === value) ?? predict)}>
             {PREDICT_SETTINGS.map((setting) => (
@@ -475,7 +477,7 @@ export function TerminalItems({ id, node, kind }: { id: number; node: NodeId; ki
         </SubContent>
       </Sub>
       <Sub>
-        <SubTrigger>{SCREEN_UPDATES}</SubTrigger>
+        <SubTrigger><MonitorIcon />{SCREEN_UPDATES}</SubTrigger>
         <SubContent>
           <RadioGroup value={mode} onValueChange={(value) => setMode(MODE_SETTINGS.find((setting) => setting === value) ?? mode)}>
             {MODE_SETTINGS.map((setting) => (

@@ -59,8 +59,8 @@ test("a refused link says why and stays on the screen", async () => {
 
 test("first run distinguishes LAN setup from Connect and leaves the checklist pending", async () => {
   await render(<Pair />)
-  expect(screen.getByText("Server reached: Not yet")).toBeTruthy()
-  expect(screen.getByText("Push service accepted the test: Not yet")).toBeTruthy()
+  expect(screen.getByLabelText("Server reached: Not yet")).toBeTruthy()
+  expect(screen.getByLabelText("Push service accepted the test: Not yet")).toBeTruthy()
   await fireEvent.press(screen.getByText("No server yet?"))
   expect(screen.getByText(/setup --lan IP/)).toBeTruthy()
   expect(screen.getByText(/choose Connect/)).toBeTruthy()

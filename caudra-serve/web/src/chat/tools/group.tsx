@@ -1,4 +1,4 @@
-import { ChevronRightIcon, LayersIcon } from "lucide-react"
+import { LayersIcon } from "lucide-react"
 import { memo, useContext, useMemo } from "react"
 
 import { foldsAway, standsOut, useDensity } from "#web/chat/density"
@@ -47,7 +47,6 @@ export const WorkGroup = memo(function WorkGroup({ row }: { row: GroupRow }) {
               setOpen(!open)
             }}
           >
-            <ChevronRightIcon className="tool-chevron" aria-hidden />
             <StateSlot execution={summary.state.execution} label={summary.state.label} problem={summary.state.problem} abandoned={summary.state.abandoned} />
             <LayersIcon className="tool-icon" aria-hidden />
             <span className="tool-summary">{summary.text}</span>

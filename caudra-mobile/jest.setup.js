@@ -2,3 +2,4 @@ require("react-native-reanimated").setUpTests()
 // The native View mock supplies measure(), but not the synchronous layout API.
 require("react-native").View.prototype.getBoundingClientRect = () => ({ top: 0, bottom: 0 })
 jest.mock("expo-clipboard", () => ({ setStringAsync: jest.fn(async () => true) }))
+jest.mock("react-native-safe-area-context", () => require("react-native-safe-area-context/jest/mock").default)

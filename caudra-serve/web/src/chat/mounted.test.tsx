@@ -453,7 +453,7 @@ describe("a session's composer", () => {
       </StoreContext.Provider>
     )
     const held = () => container.querySelector('[data-testid="held-prompts"]')!
-    const labels = () => [...held().querySelectorAll("button")].map((button) => button.textContent)
+    const labels = () => [...held().querySelectorAll("button")].map((button) => button.textContent || button.getAttribute("aria-label"))
 
     expect(held().textContent).toContain(MAY_HAVE_BEEN_SENT)
     expect(labels()).toEqual([RESEND_HELD, CANCEL_HELD])

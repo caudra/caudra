@@ -43,6 +43,7 @@ const CLOSED: LinkedNode = {
 const mockLeave = jest.fn()
 jest.mock("expo-router", () => ({ router: { push: jest.fn() } }))
 jest.mock("~/navigation/leave-screen", () => ({ useLeaveScreen: () => mockLeave }))
+jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 
 beforeEach(() => {
   mockLeave.mockReset()
@@ -78,10 +79,13 @@ async function renderNewSession(state: Partial<AppState>, outcome: Partial<AppSt
 test("starting runs the session in the chosen worktree on the chosen model, then leaves for its chat", async () => {
   const { newSession } = await renderNewSession({})
 
-  expect(screen.getByTestId("worktree-main")).toBeSelected()
-  expect(screen.getByTestId("model-default")).toBeSelected()
+  await fireEvent.press(screen.getByTestId("pick-worktree"))
+  expect(screen.getByTestId("worktree-main")).toBeChecked()
   await fireEvent.press(screen.getByTestId("worktree-feature"))
+  await fireEvent.press(screen.getByTestId("pick-model"))
+  expect(screen.getByTestId("model-default")).toBeChecked()
   await fireEvent.press(screen.getByTestId(`model-${MODEL}`))
+  expect(screen.queryByTestId("model-sheet")).toBeNull()
   await fireEvent.press(screen.getByTestId("start-session"))
 
   expect(newSession).toHaveBeenCalledWith(FEATURE.root, MODEL, SELF_NODE, undefined, "route")
@@ -106,7 +110,8 @@ test.each([
 test("a link's project is offered first", async () => {
   await renderNewSession({ projectTree: [APP, DOCS] }, undefined, { draft: EMPTY_DRAFT, project: DOCS.name })
 
-  expect(screen.getByTestId(`place-${DOCS.id}`)).toBeSelected()
+  await fireEvent.press(screen.getByTestId("pick-project"))
+  expect(screen.getByTestId(`place-${DOCS.id}`)).toBeChecked()
   expect(screen.queryByTestId("new-session-draft")).toBeNull()
 })
 
@@ -122,15 +127,16 @@ test("a start the server refuses says why and stays on the screen", async () => 
 test("a linked machine that starts no session says why and cannot be chosen", async () => {
   await renderNewSession({ nodeListing: { kind: "listed", nodes: [CLOSED] } })
 
+  await fireEvent.press(screen.getByTestId("pick-machine"))
   expect(screen.getByTestId(`machine-${CLOSED.id}`)).toBeDisabled()
   expect(screen.getByTestId(`machine-${CLOSED.id}`)).toHaveTextContent(NO_NEW_SESSIONS, { exact: false })
-  expect(screen.getByTestId("machine-self")).toBeSelected()
+  expect(screen.getByTestId("machine-self")).toBeChecked()
 })
 
 test("a server that takes no model at start offers none", async () => {
   await renderNewSession({ serverFeatures: [] })
 
-  expect(screen.queryByTestId("model-default")).toBeNull()
+  expect(screen.queryByTestId("pick-model")).toBeNull()
   expect(screen.getByTestId("start-session")).toBeEnabled()
 })
 
@@ -144,6 +150,7 @@ test("with no project listed there is nothing to start", async () => {
 test("the chosen checkout's project queue is a tap away", async () => {
   await renderNewSession({})
 
+  await fireEvent.press(screen.getByTestId("pick-worktree"))
   await fireEvent.press(screen.getByTestId("worktree-feature"))
   await fireEvent.press(screen.getByTestId("open-queue"))
 
@@ -159,6 +166,7 @@ test("a worktree a session added follows the worktree the session works in, nami
     statuses: { [maker.session]: { session: maker.session, state: "working", subagents: [], more: 0, holder: "server" } },
   })
 
+  await fireEvent.press(screen.getByTestId("pick-worktree"))
   const ids = screen.getAllByRole("radio").map((choice) => choice.props.testID)
   expect(ids.filter((id: string) => id.startsWith("worktree-"))).toEqual(["worktree-main", "worktree-later", "worktree-feature", "worktree-split"])
   expect(screen.getByTestId("worktree-maker-split")).toHaveTextContent(`${MADE_BY} ${maker.title}, ${ATTENTION_LABELS.working}`)

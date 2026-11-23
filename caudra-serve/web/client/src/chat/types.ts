@@ -12,6 +12,7 @@ import type {
   ToolKind,
 } from "@agentclientprotocol/sdk"
 
+import type { BtwEnded } from "@/acp/btw"
 import type { RequestRefusalKind } from "@/acp/connection"
 import type { AskedQuestion, QuestionDelivery, QuestionSource } from "@/acp/controls"
 import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
@@ -22,7 +23,7 @@ import type { Prefill, PrefillProgress } from "@/chat/prefill"
 import type { Turns, UsageTotals } from "@/chat/turns"
 import type { NodeId } from "@/lib/node"
 import type { MediaItem } from "@/media/model"
-import type { Task, TranscriptPage } from "@/orchestration/model"
+import type { Task, TaskRun, TranscriptPage } from "@/orchestration/model"
 import type { ProcessKind } from "@/events/stream"
 
 export type RequestId = string | number | null
@@ -50,6 +51,22 @@ export interface MessageItem extends DecisionHost {
   thinking?: string | null
   /** The commission a peer's report or outcome, delivered as this prompt, is about. */
   commission?: string
+  /** What the prompt of a side question shows besides its text. */
+  aside?: AsidePrompt
+}
+
+export interface AsidePrompt {
+  outcome: "pending" | BtwEnded["outcome"]
+  /** Who asked it, where anyone but this tab did. */
+  from?: string
+  /** The task it asks about. */
+  taskId?: string
+  /** It asks about a question form this page or the terminal shows. */
+  clarifying?: boolean
+  /** It starts the side conversation over. */
+  threadBreak?: boolean
+  /** It started before this tab heard it, so its text stands in for the question. */
+  unseen?: boolean
 }
 
 /** Where a call is in its run. `cancelling` is this page's own, between the
@@ -371,8 +388,8 @@ export type ChatEvent =
   | { type: "child-page-failed"; subagentId: string }
   /** The reader asked for the child's messages before the ones held. */
   | { type: "child-earlier"; subagentId: string }
-  /** The reader opened the child's conversation. */
-  | { type: "child-opened"; subagentId: string }
+  /** The reader opened the child's conversation, or the past `run` kept under `subagentId`. */
+  | { type: "child-opened"; subagentId: string; run?: TaskRun }
   /** The reader asked the child to stop, or the server refused it. */
   | { type: "child-stopping"; subagentId: string; stopping: boolean }
   /** The reader asked to move the child to the background, or the server answered. */

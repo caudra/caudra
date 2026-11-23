@@ -103,7 +103,7 @@ describe("near the visible timeline", () => {
       newPromptId: () => crypto.randomUUID(),
       setTimeout: () => () => undefined
     })
-    const loadChanges = mock(async () => undefined)
+    const loadChanges = mock(async () => null)
     store.setState({ serverFeatures: [CHANGES_FEATURE], loadChanges })
     mount(
       <StoreContext value={store}>

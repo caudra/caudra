@@ -15,11 +15,11 @@ import {
   TASK_QUEUE_PROMPT,
   TASK_QUEUE_STARTED,
 } from "./model"
-import { closeConversation, delegationCard, openConversation, shoot } from "./timeline"
+import { closeConversation, delegationCard, openConversation, shoot, stopFromView } from "./timeline"
 import { TASK_QUEUE_FEATURE } from "../client/src/acp/controls"
 import { EDIT_SAVE } from "../client/src/composer/lanes"
 import { FROM_AGENT_TEXT, GUIDANCE_CAME_BACK, GUIDANCE_ROW_MENU_LABEL, RETURNED_SEPARATOR, TASK_ACTION_LABELS } from "../client/src/composer/task-lanes"
-import { CHILD_STATES, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, STOP_CHILD, UNREAD_GUIDANCE } from "../client/src/chat/children/words"
+import { CHILD_STATES, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, UNREAD_GUIDANCE } from "../client/src/chat/children/words"
 import { GUIDANCE_SENT, GUIDE_FIELD } from "../client/src/orchestration/model"
 import { startSession } from "./actions"
 
@@ -118,7 +118,7 @@ test("guidance waiting for a subagent is reordered, edited and deleted in its tr
     await page.keyboard.press("Escape")
     await shoot(page, info, SHOTS, "02-agent-row", view)
 
-    await view.getByRole("button", { name: STOP_CHILD, exact: true }).click()
+    await stopFromView(view)
     await expect(view.getByTestId("child-state")).toHaveText(CHILD_STATES.stopped)
     const unread = view.getByTestId("unread-guidance")
     await expect(unread).toContainText(UNREAD_GUIDANCE)
@@ -129,19 +129,20 @@ test("guidance waiting for a subagent is reordered, edited and deleted in its tr
     await closeConversation(view)
     await expect(card.getByTestId("guidance-came-back")).toHaveText(GUIDANCE_CAME_BACK)
 
-    // A reloaded page shows an ended background child only on the Tasks panel.
+    // A reloaded page lists an ended background child on the Tasks panel, which opens its conversation.
     await page.reload()
     const phone = info.project.name === "phone"
     if (!phone) await page.getByRole("button", { name: "Open right panel" }).click()
     await page.getByRole("navigation", { name: phone ? "Workspace" : "Right panel", exact: true }).getByRole("button", { name: "Tasks", exact: true }).click()
     const panel = page.getByTestId("orchestration-panel")
     await panel.getByRole("list", { name: "Task lineage" }).getByRole("button", { name: new RegExp(TASK_QUEUE_CHILD_LABEL) }).click()
-    const kept = panel.getByTestId("unread-guidance")
+    const reopened = page.getByTestId("child-view")
+    const kept = reopened.getByTestId("unread-guidance")
     await expect(kept).toContainText(SECOND)
     await expect(kept).toContainText(EDITED)
     await kept.getByRole("button", { name: MOVE_TO_COMPOSER, exact: true }).click()
     await expect(kept).toHaveCount(0)
-    if (phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Tabs", exact: true }).click()
+    await closeConversation(reopened)
     await expect(page.getByTestId("prompt")).toHaveValue([SECOND, EDITED].join(RETURNED_SEPARATOR))
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
     expect(errors).toEqual([])

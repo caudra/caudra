@@ -12,7 +12,7 @@ import { SUMMARY_CHARS } from "@/chat/budget"
 import { LOAD_FULL } from "@/chat/deferred-output"
 import { reduceChildren } from "@/chat/children/session"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
-import { conversationLabel, OPEN_CONVERSATION } from "@/chat/children/words"
+import { CHILD_DETAILS, conversationLabel, OPEN_CONVERSATION } from "@/chat/children/words"
 import { FORMAT_FAILED, MORE_ROWS, ROW_BUDGET, showWhole } from "@/chat/json-tree-rows"
 import { emptySession, reduce } from "@/chat/reducer"
 import { TODO_STATUS_LABELS, TODO_TOOL } from "@/chat/todos/model"
@@ -584,12 +584,14 @@ test("a task a tool listed opens in Tasks and in its conversation, and stops thr
   await renderMain(store, open)
   await openRow()
   const card = screen.getByTestId("task-card")
+  expect(within(card).getByTestId("task-latest")).toHaveTextContent(TASK.result_preview)
+  expect(within(card).queryByText(taskIds(TASK))).toBeNull()
+  await fireEvent.press(within(card).getByRole("button", { name: CHILD_DETAILS }))
   expect(within(card).getByText(taskIds(TASK))).toBeOnTheScreen()
   expect(within(card).getByText("all")).toBeOnTheScreen()
-  await fireEvent.press(within(card).getByRole("button", { name: OPEN_IN_TASKS }))
-  expect(open).toHaveBeenCalledWith({ kind: "background" })
+  expect(within(card).queryByRole("button", { name: OPEN_IN_TASKS })).toBeNull()
   await fireEvent.press(within(card).getByRole("button", { name: OPEN_CONVERSATION }))
-  expect(open).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD.id })
+  expect(open).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD.id, task: TASK })
   await fireEvent.press(within(card).getByRole("button", { name: stopTaskText(TASK, false) }))
   expect(stopChild).toHaveBeenCalledWith(SESSION, CHILD.id, "subagent")
 })
@@ -598,7 +600,18 @@ test("a finished shell task offers no stop, no conversation, and no task list th
   await renderAfter([started("task_list", CARD), ended({ Tasks: [{ ...TASK, kind: "shell", task_id: "shell-1", state: "completed" }] })])
   await openRow()
   const card = screen.getByTestId("task-card")
-  expect(within(card).queryByRole("button")).toBeNull()
+  expect(within(card).getAllByRole("button").map((button) => button.props.accessibilityState?.expanded)).toEqual([false])
+})
+
+test("a shell task opens in Tasks at that task, and a failed task shows how it failed", async () => {
+  const failed = { ...TASK, kind: "shell", task_id: "shell-1", state: "failed", result_preview: "exit status 2" }
+  const open = jest.fn()
+  await renderMain(storeWith(reduce(sessionWith(), [started("task_list", CARD), ended({ Tasks: [failed] })]), [LIST_FEATURE]), open)
+  await openRow()
+  const card = within(screen.getByTestId("task-card"))
+  expect(card.getByText(failed.result_preview)).toBeOnTheScreen()
+  await fireEvent.press(card.getByRole("button", { name: OPEN_IN_TASKS }))
+  expect(open).toHaveBeenCalledWith({ kind: "background", at: { kind: "task", taskId: failed.task_id } })
 })
 
 const WORKFLOW = {

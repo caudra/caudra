@@ -1,6 +1,9 @@
 import { useState } from "react"
 import { cn } from "cn"
-import { ArrowDownIcon, ArrowDownUpIcon, ArrowUpIcon, ChevronDownIcon, CloudDownloadIcon, CloudUploadIcon, MoreHorizontalIcon, RefreshCwIcon } from "lucide-react"
+import {
+  ArchiveIcon, ArchiveRestoreIcon, ArrowDownIcon, ArrowDownUpIcon, ArrowUpIcon, CheckIcon, ChevronDownIcon, CloudDownloadIcon, CloudUploadIcon,
+  GitGraphIcon, KanbanIcon, MoreHorizontalIcon, RefreshCwIcon, Trash2Icon, TriangleAlertIcon, type LucideIcon,
+} from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
 import {
@@ -12,7 +15,7 @@ import { useClock } from "#web/hooks/use-now"
 import type { workbenchClient } from "@/workbench/client"
 import type { ActionDialog } from "../dialogs"
 import type { Stash, StashRequest } from "@/workbench/schema"
-import { viewLabel } from "./file-view"
+import { viewLabel, ViewIcon } from "./file-view"
 import { fetchedText } from "./graph/format"
 import { SYNC_BLOCKED, syncLabel, type Sync } from "./model"
 import { useStashes, type GitRunner, type RemoteActions } from "./use-git"
@@ -24,8 +27,8 @@ type RemoteProps = { git: GitRunner; sync: Sync; actions: RemoteActions; remotes
 /** Fetch All Remotes, then a fetch of each remote. */
 export function FetchItems({ remotes, actions, disabled }: { remotes: readonly string[]; actions: RemoteActions; disabled: boolean }) {
   return <>
-    <DropdownMenuItem disabled={disabled} onSelect={() => { void actions.fetchRemotes() }}>Fetch All Remotes</DropdownMenuItem>
-    {remotes.map(remote => <DropdownMenuItem key={remote} disabled={disabled} onSelect={() => { void actions.fetchRemote(remote) }}><span className="truncate">Fetch {remote}</span></DropdownMenuItem>)}
+    <DropdownMenuItem disabled={disabled} onSelect={() => { void actions.fetchRemotes() }}><CloudDownloadIcon />Fetch All Remotes</DropdownMenuItem>
+    {remotes.map(remote => <DropdownMenuItem key={remote} disabled={disabled} onSelect={() => { void actions.fetchRemote(remote) }}><CloudDownloadIcon /><span className="truncate">Fetch {remote}</span></DropdownMenuItem>)}
   </>
 }
 
@@ -66,14 +69,14 @@ function RemoteItems({ git, sync, actions, remotes, confirm }: RemoteProps) {
   const remote = sync.kind === "sync" || sync.kind === "fetch"
   const idle = !git.running
   return <>
-    <DropdownMenuItem disabled={!idle || !remote} onSelect={() => { void actions.pull() }}>Pull</DropdownMenuItem>
-    <DropdownMenuItem disabled={!idle || !remote} onSelect={() => { void actions.pull(true) }}>Pull (Rebase)</DropdownMenuItem>
-    <DropdownMenuItem disabled={!idle || !(remote || sync.kind === "publish")} onSelect={() => { void actions.push() }}>{sync.kind === "publish" ? "Publish Branch" : "Push"}</DropdownMenuItem>
+    <DropdownMenuItem disabled={!idle || !remote} onSelect={() => { void actions.pull() }}><ArrowDownIcon />Pull</DropdownMenuItem>
+    <DropdownMenuItem disabled={!idle || !remote} onSelect={() => { void actions.pull(true) }}><ArrowDownIcon />Pull (Rebase)</DropdownMenuItem>
+    <DropdownMenuItem disabled={!idle || !(remote || sync.kind === "publish")} onSelect={() => { void actions.push() }}>{sync.kind === "publish" ? <><CloudUploadIcon />Publish Branch</> : <><ArrowUpIcon />Push</>}</DropdownMenuItem>
     <DropdownMenuItem disabled={!idle || !remote} variant="destructive" onSelect={() => confirm({
       title: "Force push?", description: "Your branch replaces the remote one, unless someone pushed to it since you last fetched. Commits only the remote has are lost.", action: "Force Push", destructive: true,
       run: async () => { await actions.push(true) },
-    })}>Force Push…</DropdownMenuItem>
-    <DropdownMenuItem disabled={!idle || sync.kind === "no-remote" || sync.kind === "loading"} onSelect={() => { void actions.fetch() }}>Fetch</DropdownMenuItem>
+    })}><TriangleAlertIcon />Force Push…</DropdownMenuItem>
+    <DropdownMenuItem disabled={!idle || sync.kind === "no-remote" || sync.kind === "loading"} onSelect={() => { void actions.fetch() }}><CloudDownloadIcon />Fetch</DropdownMenuItem>
     {remotes.length > 1 && <FetchItems remotes={remotes} actions={actions} disabled={!idle} />}
   </>
 }
@@ -118,7 +121,7 @@ type MoreMenuProps = {
   services: MenuCommand[]
 }
 
-export type MenuCommand = { label: string; title?: string; onSelect: () => void }
+export type MenuCommand = { label: string; icon: LucideIcon; title?: string; onSelect: () => void }
 
 /** Pull, push, fetch and stash commands, the graph tab, how the changes show, and the services' commands. */
 export function MoreMenu({ client, git, sync, actions, remotes, tree, setTree, confirm, openGraph, openBoard, services }: MoreMenuProps) {
@@ -136,8 +139,8 @@ export function MoreMenu({ client, git, sync, actions, remotes, tree, setTree, c
     title: `Drop ${name(entry)}?`, description: `${entry.message} will be deleted. This cannot be undone.`, action: "Drop", destructive: true,
     run: async () => { await git.run(`Drop ${name(entry)}`, () => client.stashDrop(entry)) },
   })
-  const pick = (label: string, act: (entry: Stash) => unknown) => <DropdownMenuSub>
-    <DropdownMenuSubTrigger disabled={!idle || !stashes?.length}>{label}</DropdownMenuSubTrigger>
+  const pick = (label: string, Icon: LucideIcon, act: (entry: Stash) => unknown) => <DropdownMenuSub>
+    <DropdownMenuSubTrigger disabled={!idle || !stashes?.length}><Icon />{label}</DropdownMenuSubTrigger>
     <DropdownMenuSubContent className="max-w-80">
       {stashes?.map(entry => <DropdownMenuItem key={entry.id} onSelect={() => { void act(entry) }}><span className="truncate">#{entry.index}: {entry.message}</span></DropdownMenuItem>)}
     </DropdownMenuSubContent>
@@ -149,25 +152,25 @@ export function MoreMenu({ client, git, sync, actions, remotes, tree, setTree, c
       <RemoteItems git={git} sync={sync} actions={actions} remotes={remotes} confirm={confirm} />
       <DropdownMenuSeparator />
       <DropdownMenuSub>
-        <DropdownMenuSubTrigger disabled={!idle}>Stash</DropdownMenuSubTrigger>
+        <DropdownMenuSubTrigger disabled={!idle}><ArchiveIcon />Stash</DropdownMenuSubTrigger>
         <DropdownMenuSubContent className="w-56">
-          <DropdownMenuItem onSelect={() => stash("Stash", {})}>Stash</DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => stash("Stash (Include Untracked)", { include_untracked: true })}>Stash (Include Untracked)</DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => stash("Stash Staged", { staged_only: true })}>Stash Staged</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => stash("Stash", {})}><ArchiveIcon />Stash</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => stash("Stash (Include Untracked)", { include_untracked: true })}><ArchiveIcon />Stash (Include Untracked)</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => stash("Stash Staged", { staged_only: true })}><ArchiveIcon />Stash Staged</DropdownMenuItem>
           <DropdownMenuSeparator />
-          <DropdownMenuItem disabled={!latest} onSelect={() => { if (latest) void apply(latest) }}>Apply Latest Stash</DropdownMenuItem>
-          {pick("Apply Stash", apply)}
-          <DropdownMenuItem disabled={!latest} onSelect={() => { if (latest) void pop(latest) }}>Pop Latest Stash</DropdownMenuItem>
-          {pick("Pop Stash", pop)}
-          {pick("Drop Stash…", drop)}
+          <DropdownMenuItem disabled={!latest} onSelect={() => { if (latest) void apply(latest) }}><CheckIcon />Apply Latest Stash</DropdownMenuItem>
+          {pick("Apply Stash", CheckIcon, apply)}
+          <DropdownMenuItem disabled={!latest} onSelect={() => { if (latest) void pop(latest) }}><ArchiveRestoreIcon />Pop Latest Stash</DropdownMenuItem>
+          {pick("Pop Stash", ArchiveRestoreIcon, pop)}
+          {pick("Drop Stash…", Trash2Icon, drop)}
         </DropdownMenuSubContent>
       </DropdownMenuSub>
       <DropdownMenuSeparator />
-      <DropdownMenuItem onSelect={openGraph}>Open Graph</DropdownMenuItem>
-      <DropdownMenuItem onSelect={openBoard}>Open Board</DropdownMenuItem>
-      <DropdownMenuItem onSelect={() => setTree(!tree)}>{viewLabel(tree)}</DropdownMenuItem>
+      <DropdownMenuItem onSelect={openGraph}><GitGraphIcon />Open Graph</DropdownMenuItem>
+      <DropdownMenuItem onSelect={openBoard}><KanbanIcon />Open Board</DropdownMenuItem>
+      <DropdownMenuItem onSelect={() => setTree(!tree)}><ViewIcon tree={tree} />{viewLabel(tree)}</DropdownMenuItem>
       {services.length > 0 && <DropdownMenuSeparator />}
-      {services.map(({ label, title, onSelect }) => <DropdownMenuItem key={label} title={title} onSelect={onSelect}>{label}</DropdownMenuItem>)}
+      {services.map(({ label, icon: Icon, title, onSelect }) => <DropdownMenuItem key={label} title={title} onSelect={onSelect}><Icon />{label}</DropdownMenuItem>)}
     </DropdownMenuContent>
   </DropdownMenu>
 }

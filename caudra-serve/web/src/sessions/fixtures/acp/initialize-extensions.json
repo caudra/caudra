@@ -29,6 +29,7 @@
     "changeRequestCompose",
     "prompt/planChoice",
     "task/background",
-    "session/observe"
+    "session/observe",
+    "tokens/estimate"
   ]
 }

@@ -1,20 +1,23 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
+import { Alert } from "react-native"
 
-import type { TaskQueueChanged } from "@/acp/controls"
+import { NO_RUNTIME, RETRY_NOW_FEATURE, type TaskQueueChanged } from "@/acp/controls"
 import { applyLive, newConversation } from "@/chat/children/reconcile"
 import { childStanding } from "@/chat/children/standing"
-import { BACK_TO_MAIN, BACKGROUND_CHILD, BACKGROUND_FAILED, BACKGROUNDING_CHILD, BACKGROUND_WHILE_STOPPING, CHILD_STATES, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, notRunningText, STOP_CHILD, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
+import { BACK_TO_MAIN, BACKGROUND_CHILD, LOAD_EARLIER, BACKGROUND_FAILED, BACKGROUNDING_CHILD, BACKGROUND_WHILE_STOPPING, CHILD_STATES, DOCK_REASONS, GUIDANCE_QUEUED, MOVE_TO_COMPOSER, notRunningText, STOP_CHILD, STOP_KEEPS, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
+import { RETRY_NOW_LABEL } from "@/controls/model"
 import { NO_PREFILL } from "@/chat/prefill"
 import { panelTitle, TODO_TOOL } from "@/chat/todos/model"
 import { formatCost } from "@/chat/turn/facts"
 import type { QueuedGuidance, Subagent } from "@/chat/types"
 import { GUIDANCE_RETURNED_TEXT } from "@/composer/task-lanes"
-import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDANCE_TAKEN, GUIDE_FEATURE, GUIDE_FIELD, REPLACE, REPLACE_CURRENT, REPLACEMENT_ACCEPTED, SEND_GUIDANCE } from "@/orchestration/model"
+import { BACKGROUND_FEATURE, GUIDANCE_SENT, GUIDANCE_TAKEN, GUIDE_FEATURE, GUIDE_FIELD, REPLACE, REPLACE_CURRENT, REPLACEMENT_ACCEPTED, runKey, SEND_GUIDANCE, type Task } from "@/orchestration/model"
 import { prefillText, PROCESSING_PROMPT } from "@/status/prefill-words"
 import { StoreContext, type AppState, type AppStore } from "@/store"
-import { ChildSheet, GUIDE_UNSUPPORTED } from "~/chat/child-sheet"
+import { CHILD_ACTIONS, ChildSheet, SEND_OPTIONS } from "~/chat/child-sheet"
+import { OpenSheet, type ChatSheet } from "~/chat/sheets"
 import { openStore, SESSION, sessionWith } from "~/test/chat-session"
 
 const CHILD: Subagent = { id: "child-1", label: "Fix the parser", state: "working", tokens: null, activity: null, error: null }
@@ -23,7 +26,13 @@ const GUIDANCE = "Check the lexer first"
 const QUEUED: QueuedGuidance = { id: 1, text: GUIDANCE }
 const MOVE_REFUSED = "Only a running agent can move."
 
-jest.mock("@legendapp/list/react-native", () => ({ LegendList: require("react-native").FlatList }))
+const mockList: { props: { onStartReached?: () => void } } = { props: {} }
+jest.mock("@legendapp/list/react-native", () => ({
+  LegendList: (props: { onStartReached?: () => void }) => {
+    mockList.props = props
+    return require("react").createElement(require("react-native").FlatList, props)
+  },
+}))
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 afterEach(() => { jest.clearAllMocks() })
 
@@ -38,13 +47,20 @@ async function setChild(store: AppStore, child: Subagent) {
   await act(async () => store.setState({ sessions: { [SESSION]: { ...session, subagents: [child, SIBLING] } } }))
 }
 
-async function renderSheet(store: AppStore, onClose = jest.fn()) {
+async function renderSheet(store: AppStore, onClose = jest.fn(), subagentId = CHILD.id, ready = true) {
+  const openSheet = jest.fn<(sheet: ChatSheet) => void>()
   const view = await render(
     <StoreContext value={store}>
-      <ChildSheet sessionId={SESSION} subagentId={CHILD.id} ready onClose={onClose} />
+      <OpenSheet value={openSheet}>
+        <ChildSheet sessionId={SESSION} subagentId={subagentId} ready={ready} onClose={onClose} />
+      </OpenSheet>
     </StoreContext>
   )
-  return { view, onClose }
+  return { view, onClose, openSheet }
+}
+
+async function openMenu() {
+  await fireEvent.press(screen.getByRole("button", { name: CHILD_ACTIONS }))
 }
 
 function withdrawn(ended: boolean): TaskQueueChanged {
@@ -53,6 +69,7 @@ function withdrawn(ended: boolean): TaskQueueChanged {
 
 async function guide(text: string, button: string) {
   await fireEvent.changeText(screen.getByLabelText(GUIDE_FIELD), text)
+  if (button !== SEND_GUIDANCE) await fireEvent.press(screen.getByRole("button", { name: SEND_OPTIONS }))
   await fireEvent.press(screen.getByRole("button", { name: button }))
 }
 
@@ -61,11 +78,27 @@ test("the sheet shows the child, follows its conversation while open, and Back c
   const { view, onClose } = await renderSheet(store)
   expect(screen.getByRole("header")).toHaveTextContent(CHILD.label)
   expect(screen.getByTestId("child-state")).toHaveTextContent(childStanding(CHILD, false, null).word)
-  expect(store.getState().openChild).toHaveBeenLastCalledWith(SESSION, CHILD.id)
+  expect(store.getState().openChild).toHaveBeenLastCalledWith(SESSION, CHILD.id, undefined)
   await fireEvent.press(screen.getByRole("button", { name: BACK_TO_MAIN }))
   expect(onClose).toHaveBeenCalled()
   await view.unmount()
   expect(store.getState().openChild).toHaveBeenLastCalledWith(SESSION, null)
+})
+
+test("a past run of a task follows its own invocation, not the task's newest", async () => {
+  const task: Task = {
+    kind: "agent", owner: null, task_id: "task-old", invocation_id: "inv-old", call_id: "call-old", root_call_id: "call-old", label: "Fix the parser before", state: "completed",
+    background: true, mode: "build", generation: 1, created_at: 1, updated_at: 2, result_truncated: false, reports_truncated: false,
+  }
+  const run = { taskId: task.task_id, invocationId: task.invocation_id }
+  const store = storeWith()
+  await render(
+    <StoreContext value={store}>
+      <ChildSheet sessionId={SESSION} subagentId={runKey(run)} task={task} ready onClose={jest.fn()} />
+    </StoreContext>
+  )
+  expect(screen.getByRole("header")).toHaveTextContent(task.label)
+  expect(store.getState().openChild).toHaveBeenLastCalledWith(SESSION, runKey(run), run)
 })
 
 test("guidance goes to this child alone, waits while queued, and says when the child took it", async () => {
@@ -98,15 +131,45 @@ test("Replace asks first, then replaces the child's turn", async () => {
   expect(screen.getByTestId("guide-status")).toHaveTextContent(REPLACEMENT_ACCEPTED)
 })
 
-test("a session that cannot guide says why and keeps Stop", async () => {
+test("a session that cannot guide says why and keeps Stop, which asks first", async () => {
   const store = storeWith([])
   const stopChild = jest.fn<AppState["stopChild"]>(async () => {})
+  const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {})
   store.setState({ stopChild })
   await renderSheet(store)
-  expect(screen.getByText(GUIDE_UNSUPPORTED)).toBeOnTheScreen()
+  expect(screen.getByTestId("guide-reason")).toHaveTextContent(DOCK_REASONS["needs-update"])
   expect(screen.getByRole("button", { name: SEND_GUIDANCE })).toBeDisabled()
+  expect(screen.queryByRole("button", { name: STOP_CHILD })).toBeNull()
+  await openMenu()
   await fireEvent.press(screen.getByRole("button", { name: STOP_CHILD }))
+  expect(alert).toHaveBeenCalledWith(STOP_CHILD, STOP_KEEPS.subagent, expect.anything())
+  expect(stopChild).not.toHaveBeenCalled()
+  await act(async () => alert.mock.calls[0][2]?.at(-1)?.onPress?.())
   expect(stopChild).toHaveBeenCalledWith(SESSION, CHILD.id, "subagent")
+  alert.mockRestore()
+})
+
+test.each<[string, (store: AppStore) => void, boolean, string]>([
+  ["offline", (store) => store.setState({ chatConnection: "connecting" }), false, DOCK_REASONS.reconnecting],
+  ["read-only", () => undefined, false, DOCK_REASONS["read-only"]],
+])("a running child in a session %s keeps its message box and says why it takes no guidance", async (_session, change, ready, reason) => {
+  const store = storeWith()
+  change(store)
+  await renderSheet(store, jest.fn(), CHILD.id, ready)
+  expect(screen.getByTestId("guide-reason")).toHaveTextContent(reason)
+  expect(screen.getByLabelText(GUIDE_FIELD)).not.toBeEnabled()
+})
+
+test("Retry now shows only while the child waits to retry and ends that wait", async () => {
+  const store = storeWith([RETRY_NOW_FEATURE])
+  const retryNow = jest.fn<AppState["retryNow"]>(async () => {})
+  store.setState({ retryNow })
+  await renderSheet(store)
+  await openMenu()
+  expect(screen.queryByRole("button", { name: RETRY_NOW_LABEL })).toBeNull()
+  await act(async () => store.getState().patchControls(`${SESSION}/${CHILD.id}`, { runtime: { ...NO_RUNTIME, retry: { attempt: 2, delayMs: 30000, message: "overloaded" } } }))
+  await fireEvent.press(screen.getByRole("button", { name: RETRY_NOW_LABEL }))
+  expect(retryNow).toHaveBeenCalledWith(SESSION, CHILD.id)
 })
 
 test("guidance a child gives back while it runs returns to the guide field", async () => {
@@ -131,9 +194,12 @@ test("guidance an ended child gives back before its end arrives stays for the me
   expect(screen.queryByTestId("unread-guidance")).toBeNull()
 })
 
-test("a finished child takes no guidance", async () => {
+test("a finished child keeps its message box, says why it takes no guidance, and offers no actions", async () => {
   await renderSheet(storeWith([GUIDE_FEATURE], { ...CHILD, state: "completed" }))
-  expect(screen.queryByLabelText(GUIDE_FIELD)).toBeNull()
+  expect(screen.getByLabelText(GUIDE_FIELD)).not.toBeEnabled()
+  expect(screen.getByTestId("guide-reason")).toHaveTextContent(DOCK_REASONS.completed)
+  expect(screen.getByRole("button", { name: SEND_GUIDANCE })).toBeDisabled()
+  expect(screen.queryByRole("button", { name: CHILD_ACTIONS })).toBeNull()
 })
 
 test("the todo chip opens this child's list and leaves guidance intact on return", async () => {
@@ -184,6 +250,26 @@ test("a child with no list reads each earlier page once until the start without 
   expect(readEarlier).toHaveBeenCalledTimes(2)
 })
 
+test("scrolling to the top reads the earlier page, one read at a time", async () => {
+  const store = storeWith()
+  const held = newConversation(CHILD.id, CHILD.id, null, true)
+  const conversation = { ...held, history: { ...held.history, pages: [{ start: 20, end: 40, updates: [] }] } }
+  const readEarlier = jest.fn<AppState["readEarlier"]>()
+  const parent = store.getState().sessions[SESSION]!
+  store.setState({ readEarlier, sessions: { [SESSION]: { ...parent, childConversations: { [CHILD.id]: conversation } } } })
+  await renderSheet(store)
+  readEarlier.mockClear()
+  expect(screen.queryByRole("button", { name: LOAD_EARLIER })).toBeNull()
+  await act(async () => mockList.props.onStartReached?.())
+  expect(readEarlier.mock.calls).toEqual([[SESSION, CHILD.id]])
+
+  const reading = { ...conversation, history: { ...conversation.history, reading: { position: 20, have: [], earlier: true as const } } }
+  await act(async () => store.setState({ sessions: { [SESSION]: { ...store.getState().sessions[SESSION]!, childConversations: { [CHILD.id]: reading } } } }))
+  expect(screen.getByTestId("loading-earlier")).toBeOnTheScreen()
+  await act(async () => mockList.props.onStartReached?.())
+  expect(readEarlier).toHaveBeenCalledTimes(1)
+})
+
 test("facts follow the child, use its live usage and show final elapsed time only when finished", async () => {
   const child = { ...CHILD, model: "scripted/scripted", thinking: "high", toolCalls: 2, durationMs: 3400 }
   const store = storeWith([], child)
@@ -230,13 +316,15 @@ test("moving targets only this child, shows the answer, and cannot be repeated w
   })
   store.setState({ backgroundChild })
   await renderSheet(store)
+  await openMenu()
   await fireEvent.press(screen.getByRole("button", { name: BACKGROUND_CHILD }))
+  await openMenu()
   const moving = screen.getByRole("button", { name: BACKGROUNDING_CHILD })
   expect(moving).toBeDisabled()
   await fireEvent.press(moving)
   expect(backgroundChild.mock.calls).toEqual([[SESSION, CHILD.id]])
   await act(async () => pending.resolve({ outcome: "cancelling" }))
-  expect(screen.getByRole("alert")).toHaveTextContent(BACKGROUND_WHILE_STOPPING)
+  expect(screen.getByText(BACKGROUND_WHILE_STOPPING)).toBeOnTheScreen()
   for (const patch of [{ background: true }, { stopping: true }] as const) {
     await setChild(store, { ...CHILD, ...patch })
     expect(screen.queryByRole("button", { name: BACKGROUND_CHILD })).toBeNull()
@@ -251,12 +339,25 @@ test.each<[string, AppState["backgroundChild"], string]>([
   const store = storeWith([BACKGROUND_FEATURE])
   store.setState({ backgroundChild })
   await renderSheet(store)
+  await openMenu()
   await fireEvent.press(screen.getByRole("button", { name: BACKGROUND_CHILD }))
-  expect(screen.getByRole("alert")).toHaveTextContent(expected)
+  expect(screen.getByText(expected)).toBeOnTheScreen()
 })
 
 test("a session without the background feature offers guidance but no move", async () => {
   await renderSheet(storeWith())
   expect(screen.getByLabelText(GUIDE_FIELD)).toBeEnabled()
+  await openMenu()
   expect(screen.queryByRole("button", { name: BACKGROUND_CHILD })).toBeNull()
+})
+
+test("a nested child names the children above it, and each opens its own conversation", async () => {
+  const nested: Subagent = { ...CHILD, id: "child-3", label: "Read the grammar", parentSessionId: `${SESSION}/${CHILD.id}` }
+  const store = openStore(sessionWith([], { subagents: [CHILD, SIBLING, nested] }), [GUIDE_FEATURE])
+  store.setState({ openChild: jest.fn<AppState["openChild"]>() })
+  const { openSheet } = await renderSheet(store, jest.fn(), nested.id)
+  expect(screen.getByRole("header")).toHaveTextContent(nested.label)
+  expect(screen.queryByTestId(`child-step-${SIBLING.id}`)).toBeNull()
+  await fireEvent.press(screen.getByTestId(`child-step-${CHILD.id}`))
+  expect(openSheet).toHaveBeenCalledWith({ kind: "child", subagentId: CHILD.id })
 })

@@ -4,6 +4,8 @@ export const SIDE_PLACEHOLDER = "Ask about this conversation"
 export const NEW_THREAD = "New thread"
 export const ANSWERING = "Answering…"
 export const ASK = "Ask"
+export const SIDE_THREAD = "Side questions"
+export const ABOUT_FORM = "About the open question form"
 
 export function askedFrom(from: string): string {
   return `Asked from ${from}`

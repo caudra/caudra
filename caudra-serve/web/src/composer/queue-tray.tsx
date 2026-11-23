@@ -1,4 +1,20 @@
-import { ChevronDownIcon, ChevronUpIcon, GripVerticalIcon, ListOrderedIcon, MoreHorizontalIcon, XIcon } from "lucide-react"
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+  GripVerticalIcon,
+  ListOrderedIcon,
+  ListStartIcon,
+  MoreHorizontalIcon,
+  NavigationIcon,
+  PencilIcon,
+  ReplaceIcon,
+  SendIcon,
+  Trash2Icon,
+  XIcon,
+  type LucideIcon,
+} from "lucide-react"
 import {
   useContext,
   useEffect,
@@ -58,13 +74,8 @@ import {
 import { AREA_ATTRIBUTE, ROW_ATTRIBUTE, SECTION_ATTRIBUTE, useQueueDrag } from "#web/composer/sortable"
 import { focusDropped, useAnnouncer } from "#web/composer/use-announcer"
 import { Button } from "#web/components/ui/button"
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuShortcut,
-  DropdownMenuTrigger,
-} from "#web/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { MenuActions } from "#web/components/ui/menu-parts"
 import { selectedMode } from "@/controls/model"
 import { Sheet, SheetContent, SheetTitle } from "#web/components/ui/sheet"
 import { useSmallScreen } from "#web/hooks/use-mobile"
@@ -75,6 +86,16 @@ const CHANGE_FAILED = "Could not update the queue."
 const KEYBOARD_HELP =
   "Up and Down move between prompts. Alt+Up and Alt+Down reorder. Period opens the actions. Escape returns to the message box."
 const ACTION_KEYS: Partial<Record<QueueAction, string>> = { send: "S", edit: "E", guide: "G", next: "N", replace: "R", delete: "D" }
+export const QUEUE_ACTION_ICONS: Record<QueueAction, LucideIcon> = {
+  send: SendIcon,
+  edit: PencilIcon,
+  up: ArrowUpIcon,
+  down: ArrowDownIcon,
+  guide: NavigationIcon,
+  next: ListStartIcon,
+  replace: ReplaceIcon,
+  delete: Trash2Icon,
+}
 const KEY_ACTIONS: Record<string, QueueAction> = { s: "send", e: "edit", g: "guide", n: "next", r: "replace", d: "delete", Delete: "delete" }
 const MENU_KEYS = new Set([".", "Enter"])
 const TOGETHER_KEY = "b"
@@ -549,17 +570,13 @@ function TrayBody({
                             rowElement(item.id)?.focus()
                           }}
                         >
-                          {actions.map((action) => (
-                            <DropdownMenuItem
-                              key={action}
-                              className="pointer-coarse:min-h-11"
-                              variant={action === "delete" ? "destructive" : "default"}
-                              onSelect={() => void run(action, item)}
-                            >
-                              {actionLabel(action, item, mode)}
-                              {ACTION_KEYS[action] && <DropdownMenuShortcut aria-hidden>{ACTION_KEYS[action]}</DropdownMenuShortcut>}
-                            </DropdownMenuItem>
-                          ))}
+                          <MenuActions kind="dropdown" actions={actions.map((action) => ({
+                            label: actionLabel(action, item, mode),
+                            icon: QUEUE_ACTION_ICONS[action],
+                            shortcut: ACTION_KEYS[action],
+                            destructive: action === "delete",
+                            onSelect: () => void run(action, item),
+                          }))} />
                         </DropdownMenuContent>
                       </DropdownMenu>
                     </li>

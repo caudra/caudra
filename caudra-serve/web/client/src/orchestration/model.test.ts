@@ -12,7 +12,6 @@ import {
   agentBudget,
   elapsed,
   guidanceError,
-  guidanceReason,
   guideTransition,
   lineage,
   MAX_GUIDANCE_BYTES,
@@ -102,11 +101,7 @@ describe("orchestration projection of R9 fixtures", () => {
       "Done."
     ])
   })
-  test("only active agents can be guided", () => {
-    expect(guidanceReason(task)).toBeNull()
-    expect(guidanceReason({ ...task, kind: "shell" })).toContain("Only subagents")
-    expect(guidanceReason({ ...task, state: "cancelling" })).toContain("stopping")
-    expect(guidanceReason({ ...task, state: "completed" })).toContain("finished")
+  test("a task no listed agent runs has no agent", () => {
     expect(taskAgent(task, [])).toBeUndefined()
   })
   test("elapsed time freezes when settled", () => {

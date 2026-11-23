@@ -2,7 +2,7 @@ import type { SubagentReport, SubagentState } from "@/acp/meta"
 import { defined } from "@/chat/draft"
 import { NO_PREFILL, prefillAfter, stopped, type Prefill } from "@/chat/prefill"
 import type { Ask, ChatEvent, ChatSession, ChildBackground, ChildTier, Subagent } from "@/chat/types"
-import { parentInvocation, type Task, type TranscriptPage } from "@/orchestration/model"
+import { parentInvocation, type Task, type TaskRun, type TranscriptPage } from "@/orchestration/model"
 
 import {
   applyEarlier,
@@ -59,6 +59,22 @@ export function childSessionOf(session: ChatSession, subagentId: string): string
   return session.subagents.find((row) => row.id === subagentId)?.childSessionId ?? `${session.id}/${subagentId}`
 }
 
+/** The children from the root `session` down to `subagentId`, outermost
+ * first, each the one whose session started the next. The path ends at a
+ * child the root started, at a parent the root does not list, or where the
+ * parents loop. Empty where the root does not list `subagentId`. */
+export function childPath(session: ChatSession, subagentId: string): Subagent[] {
+  const path: Subagent[] = []
+  let row = session.subagents.find((candidate) => candidate.id === subagentId)
+  while (row !== undefined && !path.includes(row)) {
+    path.unshift(row)
+    const parent = row.parentSessionId
+    if (parent === undefined || parent === session.id) break
+    row = session.subagents.find((candidate) => childSessionOf(session, candidate.id) === parent)
+  }
+  return path
+}
+
 /** The key the root `rootId` holds the child that the call `callId` of the
  * session `callSessionId` started under: the call id alone for the root's own
  * calls, or one a server that names no session gave, else scoped by its session,
@@ -94,8 +110,9 @@ function childEvent(event: ChatEvent): boolean {
   }
 }
 
-/** A child the page holds no frames of, read from its saved pages alone. */
-function pagedConversation(session: ChatSession, subagentId: string): ChildConversation {
+/** A child the page holds no frames of, or a past run of one, read from its saved pages alone. */
+function pagedConversation(session: ChatSession, subagentId: string, run: TaskRun | undefined): ChildConversation {
+  if (run !== undefined) return newConversation(subagentId, null, null, true, run)
   const childSessionId = session.subagents.find((row) => row.id === subagentId)?.childSessionId ?? null
   return newConversation(subagentId, childSessionId, null, true)
 }
@@ -318,7 +335,7 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
         change(event.subagentId, applyEarlier)
         break
       case "child-opened":
-        change(event.subagentId, kept, () => pagedConversation({ ...session, subagents }, event.subagentId))
+        change(event.subagentId, kept, () => pagedConversation({ ...session, subagents }, event.subagentId, event.run))
         break
       case "tasks":
         for (const task of event.tasks) {
@@ -370,6 +387,25 @@ export function reduceChildren(session: ChatSession, events: readonly ChatEvent[
   return same && tier === session.childTier && prefills === session.childPrefill
     ? session
     : { ...session, childConversations: conversations, delegations, subagents, childTier: tier, childPrefill: prefills }
+}
+
+/** What a child's view shows of the conversation `key`: its rows, else the
+ * calls its parent was told of, else why it shows neither. */
+export type ChildShown = "rows" | "calls" | "loading" | "empty" | "failed" | "unavailable" | "needs-update"
+
+/** What the view of the conversation `key` of `session` shows, on a server that reads transcripts from their end where `tail`. */
+export function childShown(session: ChatSession | undefined, key: string, tail: boolean): ChildShown {
+  if (session === undefined) return "unavailable"
+  const conversation = session.childConversations[key]
+  if (conversation?.shown.turns.order.length) return "rows"
+  if (session.children[key]?.length) return "calls"
+  if (conversation === undefined) return "unavailable"
+  if (!conversation.paged) return "empty"
+  if (!tail) return "needs-update"
+  const { history } = conversation
+  if (history.reading !== null) return "loading"
+  if (history.failed) return session.childTier === "vendor" ? "unavailable" : "failed"
+  return history.snapshotId === undefined ? "loading" : "empty"
 }
 
 /** The reads each child of `session` needs now, marked as under way. A

@@ -69,11 +69,44 @@
   gap: 0.375rem;
   font-size: 0.8125rem;
 }
+.delegation-summary {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.5rem;
+  padding-inline: 0.375rem;
+}
+.delegation-activity {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+.delegation-summary > .child-facts {
+  display: block;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  padding-inline: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.delegation-summary > .child-facts > span + span {
+  margin-inline-start: 0.75rem;
+}
 .delegation-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 0.375rem;
   padding-inline: 0.375rem;
+}
+.delegation-summary > .delegation-actions {
+  justify-content: flex-end;
+  margin-inline-start: auto;
+  padding-inline: 0;
 }
 .delegation-error {
   padding-inline: 0.375rem;
@@ -141,17 +174,57 @@
   font-size: 0.8125rem;
 }
 .child-name {
-  flex: 1 1 12rem;
+  flex: 1 1 0;
   min-width: 0;
   gap: 0.5rem;
+}
+.child-step {
+  max-width: 12rem;
+  min-width: 0;
+  color: var(--muted-foreground);
+}
+.child-step-separator {
+  flex-shrink: 0;
+  width: 0.875rem;
+  height: 0.875rem;
+  color: var(--muted-foreground);
 }
 .child-head .delegation-label {
   font: inherit;
   font-weight: 500;
 }
 .child-head .child-facts {
-  flex-basis: 100%;
   padding-inline: 0;
+}
+.child-head > .child-facts,
+.child-meta {
+  flex-basis: 100%;
+}
+.child-meta {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.5rem;
+}
+.child-meta:empty {
+  display: none;
+}
+.child-meta > .child-facts {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.child-shown {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 1rem;
+  font-size: 0.875rem;
+  color: var(--muted-foreground);
+  text-align: center;
 }
 .child-bar {
   display: flex;
@@ -162,22 +235,18 @@
 .child-bar:empty {
   display: none;
 }
-.child-composer {
-  display: flex;
-  width: 100%;
-  max-width: 46rem;
-  flex-direction: column;
-  gap: 0.5rem;
-  margin-inline: auto;
-  padding: 0.5rem 1rem 0.75rem;
+.child-said {
+  flex-basis: 100%;
 }
-.child-controls > summary {
-  width: fit-content;
-  cursor: pointer;
-  font-size: 0.75rem;
-  color: var(--muted-foreground);
+.child-composer-input {
+  min-height: 3.5rem;
+  max-height: min(12rem, 25dvh);
+  resize: none;
+  font-size: 16px;
+  line-height: 1.5;
 }
-.child-controls[open] {
-  max-height: 40vh;
-  overflow: auto;
+@media (max-width: 1023px) {
+  .child-composer-input {
+    min-height: 44px;
+  }
 }

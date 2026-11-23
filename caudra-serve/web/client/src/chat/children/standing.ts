@@ -1,6 +1,8 @@
+import { caudraMeta } from "@/acp/meta"
+import { toolKey } from "@/chat/draft"
 import type { Ask, ChatSession, Execution, Subagent } from "@/chat/types"
 
-import { childSessionOf, delegatedAt } from "./session"
+import { askingChild, childSessionOf, delegatedAt } from "./session"
 import { CHILD_STATES, ENDINGS, GUIDANCE_QUEUED, IN_BACKGROUND, itOrSubagentOf, NEEDS_ANSWER, STOPPING, subagentOf } from "./words"
 
 /** The tool whose calls start children. */
@@ -75,6 +77,21 @@ export function askerName(subagents: readonly Subagent[], ask: Ask): string | nu
   const { from, askers } = atRoot
   if (askers.length <= 1) return (askers[0] ?? from).label
   return askers.includes(from) ? itOrSubagentOf(from.label) : subagentOf(from.label)
+}
+
+/** The child `ask` waits on itself, or null for the session's own: the one
+ * a nested delegator's call started, the one whose session asked or a
+ * question names, the one a permission at a root call can only have come
+ * from or whose start it is about, else the one whose call it is about. */
+export function askerOf(session: ChatSession, ask: Ask): string | null {
+  const nested = nestedAsker(session.subagents, ask)
+  if (nested !== undefined) return nested.id
+  const child = askingChild(ask)
+  if (child !== null || ask.kind !== "permission") return child
+  const started = soleRootCallAsker(session.subagents, ask) ?? session.subagents.find((row) => askedAtStart(session, ask, row))?.id
+  if (started !== undefined) return started
+  const asked = session.entities[toolKey(ask.toolCall.toolCallId)]
+  return asked?.type === "tool" ? asked.call.subagentId : caudraMeta(ask.toolCall._meta).subagentId
 }
 
 /** Whether an open ask waits on the child `subagentId` or on a child it

@@ -57,6 +57,7 @@ import { taskBackgroundResultSchema, taskGuideResultSchema, taskListResultSchema
 import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, btwAskedSchema, btwCancelledSchema, btwEndedSchema, btwStartedSchema, btwUpdateSchema, type BtwAsked, type BtwEnded, type BtwStarted, type BtwUpdate } from "@/acp/btw"
 import { DIFF, SESSION_CHANGES, SESSION_CHANGES_DIFF, changeDiffSchema, changeViewSchema, changesPageSchema, type ChangeDiff, type ChangeView, type ChangesPage, type ChangesRequest, type EditRequest } from "@/acp/changes"
 import { MCP_RESOURCES, MCP_RESOURCE_READ, mcpReadSchema, mcpResourcesSchema, type McpRead, type McpResources } from "@/acp/mcp"
+import { TOKENS_ESTIMATE, tokenEstimateSchema, type TokenEstimate } from "@/acp/tokens"
 import type { BackgroundAnswer, Guidance, TaskList, TranscriptPage, TranscriptPosition } from "@/orchestration/model"
 import {
   NATIVE_QUESTION,
@@ -168,8 +169,9 @@ export interface AcpChannel {
   listTasks: (sessionId: string) => Promise<TaskList>
   guideTask: (sessionId: string, taskId: string, message: string, interrupt: boolean) => Promise<Guidance>
   backgroundTask: (sessionId: string, taskId: string) => Promise<BackgroundAnswer>
-  /** A page of a task's saved transcript; a child session's read names the snapshot it holds and the live ids no page showed. */
-  taskTranscript: (sessionId: string, taskId: string, cursor: TranscriptPosition, held?: { snapshotId?: string; have?: readonly string[] }) => Promise<TranscriptPage>
+  /** A page of a task's saved transcript, of the run `invocationId` names or else its newest; a child
+   * session's read names the snapshot it holds and the live ids no page showed. */
+  taskTranscript: (sessionId: string, taskId: string, cursor: TranscriptPosition, held?: { invocationId?: string; snapshotId?: string; have?: readonly string[] }) => Promise<TranscriptPage>
   /** The session's queue. */
   ownerQueue: (sessionId: string) => Promise<OwnerQueue>
   /** Changes the owner's queue as listed at `revision`. */
@@ -195,6 +197,8 @@ export interface AcpChannel {
   editDiff: (request: EditRequest) => Promise<ChangeView>
   mcpResources: (sessionId: string) => Promise<McpResources>
   mcpRead: (sessionId: string, server: string, uri: string) => Promise<McpRead>
+  /** What each item, the blocks one part of a prompt sends, would add to the session's context. */
+  estimateTokens: (sessionId: string, items: ContentBlock[][]) => Promise<TokenEstimate>
   favoriteModel: (modelId: string, favorite: boolean) => Promise<ModelCatalog | null>
   rewind: (sessionId: string, messageId: string) => Promise<ContentBlock[]>
   retry: (sessionId: string) => Promise<unknown>
@@ -422,7 +426,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     taskTranscript: async (sessionId, taskId, cursor, held = {}) =>
       taskTranscriptResultSchema.parse(
         await agent.request("_caudra/task/transcript", {
-          sessionId, taskId, ...(cursor === "end" ? { from: "end" } : { cursor }),
+          sessionId, taskId, ...(held.invocationId === undefined ? {} : { invocationId: held.invocationId }), ...(cursor === "end" ? { from: "end" } : { cursor }),
           ...(held.snapshotId === undefined ? {} : { snapshotId: held.snapshotId }), ...(held.have?.length ? { have: held.have } : {}),
         })
       ),
@@ -458,6 +462,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     mcpResources: async (sessionId) => mcpResourcesSchema.parse(await agent.request(MCP_RESOURCES, { sessionId })),
     mcpRead: async (sessionId, server, uri) =>
       mcpReadSchema.parse(await agent.request(MCP_RESOURCE_READ, { sessionId, server, uri })),
+    estimateTokens: async (sessionId, items) => tokenEstimateSchema.parse(await agent.request(TOKENS_ESTIMATE, { sessionId, items })),
     favoriteModel: async (modelId, favorite) =>
       readCatalog(await agent.request("_caudra/models/favorite", { modelId, favorite })),
     rewind: async (sessionId, messageId) =>

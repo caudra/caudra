@@ -4,27 +4,30 @@ import { Text, View } from "react-native"
 
 import { WORKFLOW_FEATURE } from "@/acp/controls"
 import { formatElapsed } from "@/chat/clock"
-import { OPEN_CONVERSATION } from "@/chat/children/words"
+import { CHILD_DETAILS, OPEN_CONVERSATION } from "@/chat/children/words"
 import { AGENTS, NO_COMMISSIONS, NO_TASKS, phaseLine, taskIds, taskOutput, workflowUsage } from "@/chat/tools/bodies"
 import type { OutputOf } from "@/chat/tools/output"
 import { ServicesContext } from "@/chat/transcript"
-import type { Subagent } from "@/chat/types"
 import { STATE_LABELS, UNTRUSTED } from "@/inbox/model"
 import { errorMessage } from "@/lib/error-message"
 import { ACTIVE_STATES, LIST_FEATURE, stopTaskText, TRANSCRIPT_FEATURE } from "@/orchestration/model"
 import { sessionFeatures, useApp } from "@/store"
 import { WATCH } from "@/watch/presentation"
-import { conversationOf } from "~/chat/background-sheet"
+import { conversationOf } from "@/orchestration/target"
 import { OpenSheet, RowScopeContext } from "~/chat/sheets"
+import { TaskState } from "~/chat/task-state"
 import { BODY, BodyButton, CARD, Details, Entries, JsonBlock, MUTED, WORD_SEPARATOR, type BodyProps } from "~/chat/tools/kit"
 import { useCommission, type PeerCommission } from "~/inbox/commission"
 import { Markdown } from "~/markdown/markdown"
 import { MONO } from "~/markdown/fonts"
 import { watchHref } from "~/navigation/routes"
+import { Icon } from "~/ui/icon"
+import { icons } from "~/ui/icons"
 
 export const OPEN_IN_TASKS = "Open in Tasks"
-const NO_SUBAGENTS: readonly Subagent[] = []
 const NO_FEATURES: readonly string[] = []
+const FAILED = "failed"
+const SHELL_KIND = "shell"
 
 type TaskCard = OutputOf<"Tasks">[number]
 
@@ -35,28 +38,30 @@ function useRowSession(): { sessionId: string; features: readonly string[] } {
   return { sessionId, features }
 }
 
-/** What the background sheet offers of a task the tool listed: the session's
- * task list, the child's conversation, and a stop while it runs. */
+/** The way into a task the tool listed, its child's conversation where it
+ * has one, else the session's task list at it, and a stop while it runs. */
 function TaskActions({ task }: { task: TaskCard }) {
   const { stopChild } = useContext(ServicesContext)
   const open = useContext(OpenSheet)
   const { sessionId, features } = useRowSession()
-  const subagents = useApp((state) => state.sessions[sessionId]?.subagents ?? NO_SUBAGENTS)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const child = conversationOf(task, subagents, features.includes(TRANSCRIPT_FEATURE))
+  const child = useApp((state) => conversationOf(task, state.sessions[sessionId], features.includes(TRANSCRIPT_FEATURE)))
   const stop = (stopping: NonNullable<typeof stopChild>) => {
     setBusy(true)
     setError(null)
-    stopping(task.task_id, task.kind === "shell" ? "task" : "subagent")
+    stopping(task.task_id, task.kind === SHELL_KIND ? "task" : "subagent")
       .catch((failure: unknown) => setError(errorMessage(failure)))
       .finally(() => setBusy(false))
   }
   return (
     <>
       <View className="flex-row flex-wrap gap-x-4">
-        {features.includes(LIST_FEATURE) && <BodyButton label={OPEN_IN_TASKS} onPress={() => open({ kind: "background" })} />}
-        {child !== null && <BodyButton label={OPEN_CONVERSATION} onPress={() => open({ kind: "child", subagentId: child })} />}
+        {child !== null ? (
+          <BodyButton label={OPEN_CONVERSATION} onPress={() => open({ kind: "child", subagentId: child, task })} />
+        ) : (
+          features.includes(LIST_FEATURE) && <BodyButton label={OPEN_IN_TASKS} onPress={() => open({ kind: "background", at: { kind: "task", taskId: task.task_id } })} />
+        )}
         {stopChild && ACTIVE_STATES.has(task.state) && <BodyButton label={stopTaskText(task, busy)} disabled={busy} onPress={() => stop(stopChild)} />}
       </View>
       {error && <Text accessibilityRole="alert" className="text-sm text-destructive">{error}</Text>}
@@ -64,33 +69,42 @@ function TaskActions({ task }: { task: TaskCard }) {
   )
 }
 
+/** A task the tool listed, as a card: its kind, label and state, its latest
+ * word, how it failed, the way into it, and the rest under Details. */
+function TaskCardView({ task }: { task: TaskCard }) {
+  const failed = task.state === FAILED
+  const latest = task.reports?.at(-1) ?? (failed ? undefined : task.result_preview)
+  return (
+    <View testID="task-card" className={CARD}>
+      <View className="flex-row items-center gap-2">
+        <Icon icon={task.kind === SHELL_KIND ? icons.shell : icons.subagent} size="sm" className="text-muted-foreground" />
+        <Text selectable numberOfLines={1} className={`min-w-0 flex-1 font-medium ${BODY}`}>{task.label}</Text>
+        <TaskState state={task.state} />
+      </View>
+      {latest ? <Text testID="task-latest" numberOfLines={1} className={MUTED}>{latest}</Text> : null}
+      {failed && task.result_preview ? <Text selectable className="text-sm text-destructive">{task.result_preview}</Text> : null}
+      <TaskActions task={task} />
+      <Details id={`task:${task.invocation_id}`} title={CHILD_DETAILS}>
+        <Text selectable style={MONO} className={MUTED}>{taskIds(task)}</Text>
+        {task.duration_ms !== undefined && <Text className={BODY}>{formatElapsed(task.duration_ms)}</Text>}
+        {task.result_preview && !failed ? <Markdown text={task.result_preview} /> : null}
+        {task.reports?.map((report, index) => (
+          <Markdown key={index} text={report} />
+        ))}
+        {task.output_ref && (
+          <Text className={BODY}>
+            {`${taskOutput(task.output_ref)}${WORD_SEPARATOR}`}
+            <Text style={MONO} className="text-muted-foreground">{task.output_ref.id}</Text>
+          </Text>
+        )}
+      </Details>
+    </View>
+  )
+}
+
 export function TasksBody({ value }: BodyProps<OutputOf<"Tasks">>) {
   if (value.length === 0) return <Text className={BODY}>{NO_TASKS}</Text>
-  return (
-    <Entries entries={value}>
-      {(task) => (
-        <View key={task.invocation_id} testID="task-card" className={CARD}>
-          <View className="flex-row justify-between gap-2">
-            <Text selectable className={`min-w-0 flex-1 ${BODY}`}>{task.label}</Text>
-            <Text className={MUTED}>{task.state}</Text>
-          </View>
-          <Text selectable style={MONO} className={MUTED}>{taskIds(task)}</Text>
-          {task.duration_ms !== undefined && <Text className={BODY}>{formatElapsed(task.duration_ms)}</Text>}
-          {task.result_preview ? <Markdown text={task.result_preview} /> : null}
-          {task.reports?.map((report, index) => (
-            <Markdown key={index} text={report} />
-          ))}
-          {task.output_ref && (
-            <Text className={BODY}>
-              {`${taskOutput(task.output_ref)}${WORD_SEPARATOR}`}
-              <Text style={MONO} className="text-muted-foreground">{task.output_ref.id}</Text>
-            </Text>
-          )}
-          <TaskActions task={task} />
-        </View>
-      )}
-    </Entries>
-  )
+  return <Entries entries={value}>{(task) => <TaskCardView key={task.invocation_id} task={task} />}</Entries>
 }
 
 /** A workflow run: its state, what it spent, its phases with those it reached marked, its log, and its result. */

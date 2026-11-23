@@ -6,7 +6,8 @@ import { commissionPath, COMMISSIONS_PATH, INBOX_EVENTS_PATH, INBOX_PATH, itemPa
 import { COMMISSION_DECIDED, COMMISSION_DISMISSED, HELD_DECIDED, WORK_REVIEWED } from "@/inbox/model"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import type { PageLocation } from "@/store/connect"
-import { GUIDANCE_SENT, Inbox } from "~/inbox/inbox-screen"
+import { GUIDANCE_SENT } from "~/inbox/commission-row"
+import { Inbox } from "~/inbox/inbox-screen"
 import { watchHref } from "~/navigation/routes"
 import { useForeground } from "~/terminal/use-foreground"
 
@@ -45,6 +46,7 @@ type Asked = { method: string; path: string; body?: unknown }
 
 jest.mock("expo-router", () => ({ router: { push: jest.fn() }, useIsFocused: jest.fn() }))
 jest.mock("~/terminal/use-foreground", () => ({ useForeground: jest.fn() }))
+jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 
 beforeEach(() => {
   jest.mocked(useIsFocused).mockReturnValue(true)
@@ -107,6 +109,7 @@ test("a commission awaiting approval is approved at the revision read", async ()
   const { store, asked } = hub([AWAITING])
   await shown(store)
 
+  await press("review-commission")
   await press("approve-commission")
 
   expect(asked).toContainEqual({ method: "POST", path: commissionPath(ASKED.id, "approve"), body: { revision: REVISION } })
@@ -117,6 +120,7 @@ test("rejecting a commission asks why and sends the reason", async () => {
   const { store, asked } = hub([AWAITING])
   await shown(store)
 
+  await press("review-commission")
   await press("reject-commission")
   await type("commission-reason", REASON)
   await press("confirm-commission")
@@ -166,6 +170,7 @@ test("a running commission opens Watch and takes guidance here", async () => {
   expect(screen.queryByText(/in the web app/)).toBeNull()
   await press("watch-commission")
   expect(router.push).toHaveBeenCalledWith(watchHref(RUNNING.id))
+  await press("commission-more")
   await type("guide-text", GUIDANCE)
   await act(async () => fireEvent(screen.getByTestId("guide-interrupt"), "valueChange", true))
   await press("send-guidance")
@@ -179,6 +184,7 @@ test("guidance the hub refuses as stale shows its words plainly", async () => {
   await shown(store)
   await press("show-commissions")
 
+  await press("commission-more")
   await type("guide-text", GUIDANCE)
   await press("send-guidance")
 

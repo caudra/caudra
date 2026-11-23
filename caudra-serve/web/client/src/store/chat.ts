@@ -18,6 +18,7 @@ import {
   type RevertAnchor,
 } from "@/acp/controls"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
+import { TOKENS_ESTIMATE_FEATURE, type TokenEstimate } from "@/acp/tokens"
 import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks, promptBlocks, type Draft } from "@/composer/draft"
 import type { AskDraft } from "@/chat/question"
@@ -32,7 +33,7 @@ import { splitChildSession } from "@/chat/children/session"
 import { keyOf } from "@/chat/machine/ctx"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { selectTarget, sessionTarget, type InstanceTarget } from "@/nodes/routing"
-import { BACKGROUND_FEATURE, GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_FEATURE, type BackgroundAnswer, type TranscriptSaved } from "@/orchestration/model"
+import { BACKGROUND_FEATURE, GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_FEATURE, type BackgroundAnswer, type TaskRun, type TranscriptSaved } from "@/orchestration/model"
 import { listedSession, type ListedSession, type SessionPage } from "@/sessions/api"
 import { sessionFeatures as loadedFeatures, type RenameParams } from "@/sessions/rename"
 import type { AppState } from "@/store"
@@ -76,6 +77,8 @@ export interface ChatState {
   editDiff: (sessionId: string, request: EditRequest) => Promise<ChangeView | null>
   mcpResources: AcpChannel["mcpResources"]
   mcpRead: AcpChannel["mcpRead"]
+  /** What each item would add to `sessionId`'s context, or null where its server cannot say. */
+  estimateTokens: (sessionId: string, items: ContentBlock[][]) => Promise<TokenEstimate | null>
   orchestrationRevision: Record<string, number>
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
   /** The child conversation each session shows beside or over its own, by session id. */
@@ -115,8 +118,10 @@ export interface ChatState {
    * the server answers; null while an earlier ask is still out. */
   backgroundChild: (sessionId: string, subagentId: string) => Promise<BackgroundAnswer | null>
   /** Shows the conversation of the child `subagentId` of `sessionId`, reading
-   * its saved pages where the page holds none of it; null shows the parent alone. */
-  openChild: (sessionId: string, subagentId: string | null) => void
+   * its saved pages where the page holds none of it; null shows the parent alone.
+   * With `run`, `subagentId` is the key the past run is kept under, and the
+   * conversation reads that run alone. */
+  openChild: (sessionId: string, subagentId: string | null, run?: TaskRun) => void
   /** Reads the page before the first one a child's conversation holds. */
   readEarlier: (sessionId: string, subagentId: string) => void
   /** The channel to `sessionId` while it takes prompts, for a request about it. */
@@ -338,7 +343,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           throw error
         }
       },
-      openChild: (sessionId, subagentId) => dispatch({ type: "OpenedChild", sessionId, subagentId }),
+      openChild: (sessionId, subagentId, run) => dispatch({ type: "OpenedChild", sessionId, subagentId, ...(run && { run }) }),
       chatReveal: {},
       revealInChat: (session, target) => {
         get().open(session)
@@ -385,6 +390,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       },
       mcpResources: async (sessionId) => explained(opened(sessionId).mcpResources(sessionId)),
       mcpRead: async (sessionId, server, uri) => explained(opened(sessionId).mcpRead(sessionId, server, uri)),
+      estimateTokens: async (sessionId, items) => {
+        const through = ready(sessionId)
+        return through && supports(sessionId, TOKENS_ESTIMATE_FEATURE) ? through.estimateTokens(sessionId, items) : null
+      },
       newSession: (cwd, model, node = SELF_NODE, instance, placement = "tab") =>
         runtime.startSession((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(instance === undefined ? {} : { instance }) })),
       send: (sessionId, text, draft) => {

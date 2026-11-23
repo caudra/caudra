@@ -115,6 +115,16 @@ export const CITE_FOLLOWUP = "Answer using the quoted context."
 export const CITE_FOLLOWUP_REPLY = "The quoted context reached the model."
 export const MEDIA_PROMPT = "Exercise the browser media viewers."
 export const MEDIA_REPLY = "The media preview is ready."
+export const MEDIA_FIXTURE = "media-fixture.png"
+export const MEDIA_CHILD_PROMPT = "Start a background child that looks at the chart."
+export const MEDIA_CHILD_STARTED = "The chart child is looking in the background."
+export const MEDIA_CHILD_TASK = "Look at the chart for the browser lightbox check."
+export const MEDIA_CHILD_LABEL = "Look at the chart"
+export const MEDIA_CHILD_REPLY = "The child saw the chart."
+export const MEDIA_CHILD_ALT = "Child chart"
+export const MEDIA_SIDE_QUESTION = "What does the chart on the side show?"
+export const MEDIA_SIDE_ANSWER = "The side chart shows build throughput."
+const viewFixture = { tool: { name: "view_image", arguments: { path: MEDIA_FIXTURE } } }
 export const PREVIEWS_PROMPT = "Write the shared preview fixtures."
 export const PREVIEWS_REPLY = "The shared preview files are ready."
 export const PREVIEW_CSV = `Name,Duration,Result\n"Build, local",42,"Passed ""all"" checks"\n${Array.from({ length: 299 }, (_, index) => `Run ${index + 2},${index + 10},Passed`).join("\n")}\n`
@@ -382,11 +392,17 @@ export const SCENARIOS: Scenario[] = [{
     { text: PREVIEWS_REPLY },
   ] },
   { prompt: MEDIA_PROMPT, turns: [
-    { tool: { name: "view_image", arguments: { path: "media-fixture.png" } } },
+    viewFixture,
     { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
     { tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(MEDIA_HTML)}, { title: "Build activity" })` } } },
     { text: MEDIA_REPLY },
   ] },
+  { prompt: MEDIA_CHILD_PROMPT, turns: [
+    { tool: { name: "task", arguments: { description: MEDIA_CHILD_LABEL, prompt: MEDIA_CHILD_TASK, background: true, model: "scripted/scripted" } } },
+    { text: MEDIA_CHILD_STARTED },
+  ] },
+  { prompt: MEDIA_CHILD_TASK, turns: [viewFixture, { text: `${MEDIA_CHILD_REPLY}\n\n![${MEDIA_CHILD_ALT}](${MEDIA_FIXTURE})` }] },
+  { prompt: MEDIA_SIDE_QUESTION, turns: [viewFixture, { text: MEDIA_SIDE_ANSWER }] },
   { prompt: W8B_PROMPT, turns: [
     { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
     { tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(W8B_HTML)}, { title: "Fullscreen report" })` } } },

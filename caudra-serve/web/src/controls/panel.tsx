@@ -1,4 +1,27 @@
-import { BotIcon, RefreshCwIcon, WorkflowIcon, ZapIcon } from "lucide-react"
+import {
+  BanIcon,
+  BotIcon,
+  CheckCheckIcon,
+  CheckIcon,
+  CircleXIcon,
+  CpuIcon,
+  HistoryIcon,
+  PauseIcon,
+  PencilIcon,
+  PlayIcon,
+  PlusIcon,
+  PowerIcon,
+  PowerOffIcon,
+  RefreshCwIcon,
+  Rows3Icon,
+  SlidersHorizontalIcon,
+  SquareIcon,
+  TargetIcon,
+  Undo2Icon,
+  WorkflowIcon,
+  XIcon,
+  ZapIcon,
+} from "lucide-react"
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 
 import {
@@ -13,6 +36,7 @@ import {
   REVERT_AT_FEATURE,
   WORKFLOW_FEATURE,
   automationList,
+  unseenFailures,
   workflowCatalog,
   workflowRuns,
   type ActiveGoal,
@@ -25,7 +49,8 @@ import {
 import { DENSITIES, DENSITY_GROUP, DENSITY_LABELS, DENSITY_NOTES, setDensity, useDensity } from "#web/chat/density"
 import { SidePanel, SidePanelBody } from "#web/components/side-panel"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
-import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
+import { EmptyState } from "#web/components/surfaces/empty-state"
+import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, stateTone } from "#web/components/surfaces/status-pill"
 import {
@@ -66,7 +91,18 @@ import {
   WORKFLOWS_LABEL,
   workflowEntryLabel,
 } from "@/controls/model"
-import { AUTOMATION_STATES, CANCEL_RUN, setAtText } from "#web/controls/model"
+import {
+  AUTOMATION_STATES,
+  CANCEL_RUN,
+  CLEAR_GOAL_DETAIL,
+  CLEAR_GOAL_TITLE,
+  CONTROLS_DETAIL,
+  GOAL_ACTIONS,
+  NO_AUTOMATIONS,
+  NO_WORKFLOWS,
+  setAtText,
+} from "#web/controls/model"
+import type { ControlsSection } from "#web/controls/button"
 import { ControlSection, LiveSwitch, RetryNow, SaidLine, SELECT_STYLE } from "#web/controls/parts"
 import { useControl } from "@/headless/use-control"
 import { Button } from "#web/components/ui/button"
@@ -79,11 +115,53 @@ import { chatOpenFor, controlsOf, sessionFeatures, useApp } from "@/store"
 
 type Act = (request: () => Promise<string | null>) => void
 
+const SECTION_TITLES: Record<ControlsSection, string> = { automations: AUTOMATIONS_LABEL }
+
 function goalTone(goal: ActiveGoal) {
   if (goal.phase === "stalled") return "error"
   if (goal.phase === "checking") return "busy"
   if (goal.phase === "finished") return goal.lastVerdict === "impossible" ? "error" : "ok"
   return stateTone(goal.phase ?? "")
+}
+
+/** A row's ⋯ menu in which the action given `ask` asks before `onConfirm`
+ * runs. The panel stays open while it asks, and the keyboard returns to the
+ * menu afterwards. */
+function ConfirmingMenu({
+  label,
+  actions,
+  title,
+  detail,
+  confirm,
+  disabled,
+  onConfirm,
+}: {
+  label: string
+  actions: (ask: () => void) => RowAction[]
+  title: string
+  detail: string
+  confirm: string
+  disabled: boolean
+  onConfirm: () => void
+}) {
+  const [confirming, setConfirming] = useState(false)
+  const menu = useRef<HTMLDivElement>(null)
+  return (
+    <div ref={menu} data-confirming={confirming || undefined}>
+      <RowMenu label={label} actions={actions(() => setConfirming(true))} />
+      <ConfirmAction
+        title={title}
+        detail={detail}
+        confirm={confirm}
+        open={confirming}
+        onOpenChange={(open) => {
+          setConfirming(open)
+          if (!open) requestAnimationFrame(() => menu.current?.querySelector("button")?.focus())
+        }}
+        onConfirm={() => { if (!disabled) onConfirm() }}
+      />
+    </div>
+  )
 }
 
 /** A condition field that sets the goal on Enter or with `submit`, and offers `extra` beside it. */
@@ -107,7 +185,7 @@ function GoalForm({
   const text = condition.trim()
   return (
     <form
-      className="flex flex-col gap-2"
+      className="flex flex-wrap gap-2"
       onSubmit={(event) => {
         event.preventDefault()
         if (text && !disabled) onSubmit(text)
@@ -119,10 +197,11 @@ function GoalForm({
         aria-label={GOAL_CONDITION_LABEL}
         placeholder={GOAL_PLACEHOLDER}
         autoFocus={autoFocus}
-        className="text-base md:text-sm"
+        className="h-9 flex-1 basis-48 text-base md:text-sm"
       />
       <div className="flex flex-wrap gap-2">
-        <Button type="submit" className="min-h-11" disabled={disabled || !text}>
+        <Button type="submit" size="lg" disabled={disabled || !text}>
+          <CheckIcon aria-hidden />
           {submit}
         </Button>
         {extra}
@@ -131,8 +210,8 @@ function GoalForm({
   )
 }
 
-/** The owner's goal: its condition, how it stands, and Replace and Clear goal,
- * or once it finished, its result with New goal and Dismiss. */
+/** The owner's goal: its condition, how it stands, and Replace and Clear goal
+ * in its menu, or once it finished, its result with New goal and Dismiss. */
 function GoalCard({ sessionId, state, goal, disabled, act }: { sessionId: string; state: GoalState; goal: ActiveGoal; disabled: boolean; act: Act }) {
   const setGoal = useApp((app) => app.setGoal)
   const clearGoal = useApp((app) => app.clearGoal)
@@ -140,47 +219,78 @@ function GoalCard({ sessionId, state, goal, disabled, act }: { sessionId: string
   const editing = draft?.number === goal.number ? draft : null
   const finished = goal.phase === "finished"
   const lastCheck = lastCheckText(goal)
+  const edit = () => setDraft({ number: goal.number, condition: finished ? "" : goal.condition })
+  const clear = () => act(() => clearGoal(sessionId))
   return (
-    <div className="flex flex-col gap-2 rounded-lg border p-3" data-testid="active-goal" data-phase={goal.phase ?? "unknown"}>
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-        <span aria-live="polite">
-          <StatusPill size="sm" tone={goalTone(goal)} label={goalStatus(goal)} data-testid="goal-status" />
+    <ListCard
+      as="div"
+      icon={TargetIcon}
+      title={<span className="[overflow-wrap:anywhere]" data-testid="goal-condition">{goal.condition}</span>}
+      data-testid="active-goal"
+      data-phase={goal.phase ?? "unknown"}
+      pills={
+        <>
+          <span aria-live="polite" className="inline-flex">
+            <StatusPill size="sm" tone={goalTone(goal)} label={goalStatus(goal)} data-testid="goal-status" />
+          </span>
+          {state.autopilot.ownsGoal && <StatusPill size="sm" icon={BotIcon} label={SET_BY_AUTOPILOT} />}
+        </>
+      }
+      meta={
+        <span>
+          {checksText(goal.evaluations)} · <time dateTime={new Date(goal.setAtMs).toISOString()}>{setAtText(goal.setAtMs, Date.now())}</time>
+          {goal.phase === "idle" && ` · ${IDLE_HINT}`}
         </span>
-        {state.autopilot.ownsGoal && <span>{SET_BY_AUTOPILOT}</span>}
-      </div>
-      <p className="text-sm font-medium [overflow-wrap:anywhere]" data-testid="goal-condition">
-        {goal.condition}
-      </p>
-      <p className="text-xs text-muted-foreground">
-        {checksText(goal.evaluations)} · <time dateTime={new Date(goal.setAtMs).toISOString()}>{setAtText(goal.setAtMs, Date.now())}</time>
-        {goal.phase === "idle" && ` · ${IDLE_HINT}`}
-      </p>
-      {lastCheck !== null && <p className="text-xs [overflow-wrap:anywhere]" data-testid="goal-last-check">{lastCheck}</p>}
-      {editing ? (
-        <GoalForm
-          condition={editing.condition}
-          setCondition={(condition) => setDraft({ number: goal.number, condition })}
-          submit={finished ? SET_GOAL_LABEL : REPLACE_GOAL_SUBMIT}
-          disabled={disabled}
-          autoFocus
-          extra={
-            <Button type="button" variant="ghost" className="min-h-11" onClick={() => setDraft(null)}>
-              {CANCEL_LABEL}
-            </Button>
+      }
+      menu={
+        <ConfirmingMenu
+          label={GOAL_ACTIONS}
+          actions={(ask) =>
+            finished
+              ? [
+                  { label: NEW_GOAL_LABEL, icon: PlusIcon, movesFocus: true, disabled, onSelect: edit },
+                  { label: DISMISS_GOAL_LABEL, icon: XIcon, disabled, onSelect: clear },
+                ]
+              : [
+                  { label: REPLACE_GOAL_LABEL, icon: PencilIcon, movesFocus: true, disabled, onSelect: edit },
+                  { label: CLEAR_GOAL_LABEL, icon: CircleXIcon, destructive: true, movesFocus: true, disabled, onSelect: ask },
+                ]
           }
-          onSubmit={(condition) => act(() => setGoal(sessionId, condition))}
+          title={CLEAR_GOAL_TITLE}
+          detail={CLEAR_GOAL_DETAIL}
+          confirm={CLEAR_GOAL_LABEL}
+          disabled={disabled}
+          onConfirm={clear}
         />
-      ) : (
-        <div className="flex flex-wrap gap-2">
-          <Button type="button" variant="outline" className="min-h-11" disabled={disabled} onClick={() => setDraft({ number: goal.number, condition: finished ? "" : goal.condition })}>
-            {finished ? NEW_GOAL_LABEL : REPLACE_GOAL_LABEL}
-          </Button>
-          <Button type="button" variant="outline" className="min-h-11" disabled={disabled} onClick={() => act(() => clearGoal(sessionId))}>
-            {finished ? DISMISS_GOAL_LABEL : CLEAR_GOAL_LABEL}
-          </Button>
+      }
+    >
+      {lastCheck !== null && <p className="mt-1 text-xs [overflow-wrap:anywhere]" data-testid="goal-last-check">{lastCheck}</p>}
+      {editing && (
+        <div className="mt-2">
+          <GoalForm
+            condition={editing.condition}
+            setCondition={(condition) => setDraft({ number: goal.number, condition })}
+            submit={finished ? SET_GOAL_LABEL : REPLACE_GOAL_SUBMIT}
+            disabled={disabled}
+            autoFocus
+            extra={
+              <Button
+                type="button"
+                variant="ghost"
+                size="lg"
+                onClick={(event) => {
+                  event.currentTarget.closest('[data-testid="active-goal"]')?.querySelector<HTMLElement>('[aria-haspopup="menu"]')?.focus()
+                  setDraft(null)
+                }}
+              >
+                {CANCEL_LABEL}
+              </Button>
+            }
+            onSubmit={(condition) => act(() => setGoal(sessionId, condition))}
+          />
         </div>
       )}
-    </div>
+    </ListCard>
   )
 }
 
@@ -190,13 +300,14 @@ function AutopilotButtons({ sessionId, pursue, disabled, act }: { sessionId: str
   const stopAutopilot = useApp((state) => state.stopAutopilot)
   return (
     <div className="flex flex-wrap gap-2">
-      <Button type="button" variant="outline" className="min-h-11" disabled={disabled} onClick={() => act(() => engageAutopilot(sessionId, pursue ?? undefined))}>
+      <Button type="button" variant="outline" size="lg" disabled={disabled} onClick={() => act(() => engageAutopilot(sessionId, pursue ?? undefined))}>
+        <BotIcon aria-hidden />
         {ENGAGE_AUTOPILOT}
       </Button>
       <Button
         type="button"
         variant="outline"
-        className="min-h-11"
+        size="lg"
         disabled={disabled}
         onClick={() =>
           act(async () => {
@@ -205,6 +316,7 @@ function AutopilotButtons({ sessionId, pursue, disabled, act }: { sessionId: str
           })
         }
       >
+        <SquareIcon aria-hidden />
         {STOP_AUTOPILOT}
       </Button>
     </div>
@@ -216,37 +328,34 @@ function AutopilotSwitch({ sessionId, engaged, pursue, disabled, act }: { sessio
   const engageAutopilot = useApp((state) => state.engageAutopilot)
   const stopAutopilot = useApp((state) => state.stopAutopilot)
   return (
-    <div className="flex flex-col gap-1">
-      <Toggle
-        variant="outline"
-        aria-label={AUTOPILOT_LABEL}
-        pressed={engaged}
-        disabled={disabled}
-        onPressedChange={(on) =>
-          act(
-            on
-              ? () => engageAutopilot(sessionId, pursue ?? undefined)
-              : async () => {
-                  await stopAutopilot(sessionId)
-                  return AUTOPILOT_STOPPED_TEXT
-                }
-          )
-        }
-        className="min-h-11 gap-2 self-start px-3 data-[state=on]:bg-foreground/15"
-      >
-        <BotIcon aria-hidden />
-        {AUTOPILOT_LABEL}
-        <span className="text-muted-foreground" data-testid="autopilot-state">
-          {engaged ? AUTOPILOT_STATES.on : AUTOPILOT_STATES.off}
-        </span>
-      </Toggle>
-      {!engaged && (
-        <p className="text-xs text-muted-foreground">
-          {AUTOPILOT_HINT}
-          {pursue !== null && AUTOPILOT_SETS_GOAL}
-        </p>
-      )}
-    </div>
+    <ListCard
+      as="div"
+      icon={BotIcon}
+      title={AUTOPILOT_LABEL}
+      meta={<span>{AUTOPILOT_HINT}{!engaged && pursue !== null && AUTOPILOT_SETS_GOAL}</span>}
+      aside={
+        <Toggle
+          variant="outline"
+          aria-label={AUTOPILOT_LABEL}
+          pressed={engaged}
+          disabled={disabled}
+          onPressedChange={(on) =>
+            act(
+              on
+                ? () => engageAutopilot(sessionId, pursue ?? undefined)
+                : async () => {
+                    await stopAutopilot(sessionId)
+                    return AUTOPILOT_STOPPED_TEXT
+                  }
+            )
+          }
+          className="gap-1.5 data-[state=on]:border-emerald-500/30 data-[state=on]:bg-emerald-500/10 data-[state=on]:text-emerald-700 dark:data-[state=on]:text-emerald-400"
+        >
+          {engaged ? <PowerIcon aria-hidden /> : <PowerOffIcon aria-hidden />}
+          <span data-testid="autopilot-state">{engaged ? AUTOPILOT_STATES.on : AUTOPILOT_STATES.off}</span>
+        </Toggle>
+      }
+    />
   )
 }
 
@@ -265,7 +374,7 @@ function GoalControls({ sessionId, ready, goal, autopilot, synced }: { sessionId
   const shown = state?.goal ?? null
   const pursue = goal && shown === null && condition.trim() ? condition.trim() : null
   return (
-    <ControlSection title={goal ? GOAL_LABEL : AUTOPILOT_LABEL}>
+    <ControlSection icon={goal ? TargetIcon : BotIcon} title={goal ? GOAL_LABEL : AUTOPILOT_LABEL}>
       {state === null && runtime.goal !== null && <p className="text-xs text-muted-foreground">{runtime.goal}</p>}
       {goal && state !== null && shown !== null && <GoalCard sessionId={sessionId} state={state} goal={shown} disabled={disabled} act={act} />}
       {goal && shown === null && (
@@ -276,7 +385,8 @@ function GoalControls({ sessionId, ready, goal, autopilot, synced }: { sessionId
           disabled={disabled}
           extra={
             state === null && (
-              <Button type="button" variant="outline" className="min-h-11" disabled={disabled} onClick={() => act(() => clearGoal(sessionId))}>
+              <Button type="button" variant="outline" size="lg" disabled={disabled} onClick={() => act(() => clearGoal(sessionId))}>
+                <CircleXIcon aria-hidden />
                 {CLEAR_GOAL_LABEL}
               </Button>
             )
@@ -292,29 +402,6 @@ function GoalControls({ sessionId, ready, goal, autopilot, synced }: { sessionId
         ))}
       <SaidLine said={said} />
     </ControlSection>
-  )
-}
-
-function CancelRunMenu({ name, disabled, cancel }: { name: string; disabled: boolean; cancel: () => void }) {
-  const [confirming, setConfirming] = useState(false)
-  const menu = useRef<HTMLDivElement>(null)
-  return (
-    <div ref={menu} data-confirming={confirming || undefined}>
-      <RowMenu label={`Actions for ${name}`} actions={[{
-        label: RUN_ACTION_LABELS.cancel, destructive: true, movesFocus: true, disabled, onSelect: () => setConfirming(true),
-      }]} />
-      <ConfirmAction
-        title={`Cancel ${name}?`}
-        detail="This stops the current run."
-        confirm={CANCEL_RUN}
-        open={confirming}
-        onOpenChange={(open) => {
-          setConfirming(open)
-          if (!open) requestAnimationFrame(() => menu.current?.querySelector("button")?.focus())
-        }}
-        onConfirm={() => { if (!disabled) cancel() }}
-      />
-    </div>
   )
 }
 
@@ -337,29 +424,44 @@ function WorkflowRow({
       title={workflow.display_name}
       data-testid="workflow-run"
       pills={<StatusPill size="sm" tone={stateTone(workflow.status)} label={workflow.status} />}
-      aside={(actions.resume || actions.ack) && <div className="flex flex-col items-end gap-1">
-        {actions.resume && (
-          <Button type="button" variant="outline" size="sm" className="pointer-coarse:min-h-11" disabled={disabled} onClick={() => act(() => workflowControl(sessionId, { action: "resume", runId: workflow.run_id }))}>
-            {RUN_ACTION_LABELS.resume}
-          </Button>
-        )}
-        {actions.ack && (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="pointer-coarse:min-h-11"
+      menu={
+        actions.cancel && (
+          <ConfirmingMenu
+            label={`Actions for ${workflow.display_name}`}
+            actions={(ask) => [{ label: RUN_ACTION_LABELS.cancel, icon: BanIcon, destructive: true, movesFocus: true, disabled, onSelect: ask }]}
+            title={`Cancel ${workflow.display_name}?`}
+            detail="This stops the current run."
+            confirm={CANCEL_RUN}
             disabled={disabled}
-            onClick={() => act(() => workflowControl(sessionId, { action: "ack", runId: workflow.run_id, revision: workflow.revision }))}
-          >
-            {RUN_ACTION_LABELS.ack}
-          </Button>
-        )}
-      </div>}
-      menu={actions.cancel && <CancelRunMenu name={workflow.display_name} disabled={disabled} cancel={() => act(() => workflowControl(sessionId, { action: "cancel", runId: workflow.run_id }))} />}
+            onConfirm={() => act(() => workflowControl(sessionId, { action: "cancel", runId: workflow.run_id }))}
+          />
+        )
+      }
     >
       {workflow.pause_message && <Notice tone="warning">{workflow.pause_message}</Notice>}
       {workflow.error && <Notice tone="danger">{workflow.error}</Notice>}
+      {(actions.resume || actions.ack) && (
+        <div className="flex flex-wrap gap-1.5 pt-1">
+          {actions.resume && (
+            <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={() => act(() => workflowControl(sessionId, { action: "resume", runId: workflow.run_id }))}>
+              <PlayIcon aria-hidden />
+              {RUN_ACTION_LABELS.resume}
+            </Button>
+          )}
+          {actions.ack && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={disabled}
+              onClick={() => act(() => workflowControl(sessionId, { action: "ack", runId: workflow.run_id, revision: workflow.revision }))}
+            >
+              <CheckCheckIcon aria-hidden />
+              {RUN_ACTION_LABELS.ack}
+            </Button>
+          )}
+        </div>
+      )}
     </ListCard>
   )
 }
@@ -367,7 +469,7 @@ function WorkflowRow({
 function WorkflowControls({ sessionId, ready }: { sessionId: string; ready: boolean }) {
   const workflowControl = useApp((state) => state.workflowControl)
   const live = useApp((state) => controlsOf(state, sessionId).runtime.workflows)
-  const [catalog, setCatalog] = useState<WorkflowEntry[]>([])
+  const [catalog, setCatalog] = useState<WorkflowEntry[] | null>(null)
   const [listed, setListed] = useState<WorkflowRun[]>([])
   const [chosen, setChosen] = useState("")
   const { said, pending, run } = useControl()
@@ -395,28 +497,32 @@ function WorkflowControls({ sessionId, ready }: { sessionId: string; ready: bool
     })
   }
   const runs = mergedRuns(listed, live)
-  const name = chosen || catalog[0]?.name || ""
+  const name = chosen || catalog?.[0]?.name || ""
   return (
-    <ControlSection title={WORKFLOWS_LABEL} action={
+    <ControlSection icon={WorkflowIcon} title={WORKFLOWS_LABEL} action={
       <Button type="button" variant="ghost" size="icon-sm" className="pointer-coarse:size-11" aria-label="Refresh" disabled={!ready || pending} onClick={() => void refresh()}>
         <RefreshCwIcon aria-hidden />
       </Button>
     }>
-      <div className="flex flex-wrap gap-2">
-        <select className={SELECT_STYLE} aria-label="Workflow" value={name} onChange={(event) => setChosen(event.target.value)}>
-          {catalog.map((entry) => (
-            <option key={entry.name} value={entry.name} title={entry.description}>
-              {workflowEntryLabel(entry)}
-            </option>
-          ))}
-        </select>
-        <Button type="button" className="min-h-11" disabled={!ready || pending || !name} onClick={() => act(() => workflowControl(sessionId, { action: "start", name }), WORKFLOW_STARTED_TEXT)}>
-          Start
-        </Button>
-      </div>
+      {catalog !== null && catalog.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          <select className={`${SELECT_STYLE} basis-48`} aria-label="Workflow" value={name} onChange={(event) => setChosen(event.target.value)}>
+            {catalog.map((entry) => (
+              <option key={entry.name} value={entry.name} title={entry.description}>
+                {workflowEntryLabel(entry)}
+              </option>
+            ))}
+          </select>
+          <Button type="button" size="lg" disabled={!ready || pending || !name} onClick={() => act(() => workflowControl(sessionId, { action: "start", name }), WORKFLOW_STARTED_TEXT)}>
+            <PlayIcon aria-hidden />
+            Start
+          </Button>
+        </div>
+      )}
+      {catalog?.length === 0 && runs.length === 0 && <EmptyState compact>{NO_WORKFLOWS}</EmptyState>}
       <SaidLine said={said} />
       {runs.length > 0 && (
-        <ul className="flex flex-col gap-1">
+        <ul className="flex flex-col gap-1.5">
           {runs.map((entry) => (
             <WorkflowRow key={entry.run_id} sessionId={sessionId} workflow={entry} act={act} disabled={!ready || pending} />
           ))}
@@ -428,7 +534,12 @@ function WorkflowControls({ sessionId, ready }: { sessionId: string; ready: bool
 
 function AutomationControls({ sessionId, ready }: { sessionId: string; ready: boolean }) {
   const automationControl = useApp((state) => state.automationControl)
-  const [entries, setEntries] = useState<AutomationEntry[]>([])
+  const sawFailures = useApp((state) => state.sawAutomationFailures)
+  const unseen = useApp((state) => unseenFailures(controlsOf(state, sessionId).automations))
+  useEffect(() => {
+    if (unseen > 0) sawFailures(sessionId)
+  }, [unseen, sawFailures, sessionId])
+  const [entries, setEntries] = useState<AutomationEntry[] | null>(null)
   const { said, pending, run } = useControl()
   const list = useCallback(async () => {
     setEntries(automationList(await automationControl(sessionId, { action: "list" })))
@@ -446,21 +557,24 @@ function AutomationControls({ sessionId, ready }: { sessionId: string; ready: bo
   }
   const disabled = !ready || pending
   return (
-    <ControlSection title={AUTOMATIONS_LABEL} action={
-      <RowMenu label="Automation actions" actions={[
-        { label: PAUSE_ALL_LABEL, disabled, onSelect: () => act({ action: "pause" }, AUTOMATIONS_PAUSED_TEXT) },
-        { label: RESUME_ALL_LABEL, disabled, onSelect: () => act({ action: "resume" }, AUTOMATIONS_RESUMED_TEXT) },
-      ]} />
+    <ControlSection icon={ZapIcon} title={AUTOMATIONS_LABEL} action={
+      Boolean(entries?.length) && (
+        <RowMenu label="Automation actions" actions={[
+          { label: PAUSE_ALL_LABEL, icon: PauseIcon, disabled, onSelect: () => act({ action: "pause" }, AUTOMATIONS_PAUSED_TEXT) },
+          { label: RESUME_ALL_LABEL, icon: PlayIcon, disabled, onSelect: () => act({ action: "resume" }, AUTOMATIONS_RESUMED_TEXT) },
+        ]} />
+      )
     }>
       <SaidLine said={said} />
-      {entries.length > 0 && (
-        <ul className="flex flex-col gap-1">
+      {entries?.length === 0 && <EmptyState compact>{NO_AUTOMATIONS}</EmptyState>}
+      {entries !== null && entries.length > 0 && (
+        <ul className="flex flex-col gap-1.5">
           {entries.map((entry) => (
             <ListCard key={entry.name} icon={ZapIcon} title={entry.name} data-testid="automation"
               meta={<span className="min-w-0 break-words">{entry.description}</span>}
               pills={<StatusPill size="sm" tone={entry.armed === null ? "muted" : "ok"} label={entry.armed === null ? AUTOMATION_STATES.off : AUTOMATION_STATES.armed} />}
               menu={<RowMenu label={`Actions for ${entry.name}`} actions={[{
-                label: entry.armed === null ? ARM_LABEL : DISARM_LABEL, disabled,
+                label: entry.armed === null ? ARM_LABEL : DISARM_LABEL, icon: entry.armed === null ? PowerIcon : PowerOffIcon, disabled,
                 onSelect: () => act({ action: entry.armed === null ? "arm" : "disarm", name: entry.name }),
               }]} />}
             />
@@ -474,7 +588,7 @@ function AutomationControls({ sessionId, ready }: { sessionId: string; ready: bo
 function DensityControl({ sessionId }: { sessionId: string }) {
   const density = useDensity(sessionId)
   return (
-    <ControlSection title={DENSITY_GROUP}>
+    <ControlSection icon={Rows3Icon} title={DENSITY_GROUP}>
       <ToggleGroup
         type="single"
         role="radiogroup"
@@ -488,7 +602,7 @@ function DensityControl({ sessionId }: { sessionId: string }) {
         }}
       >
         {DENSITIES.map((choice) => (
-          <ToggleGroupItem key={choice} value={choice} className="min-h-11 px-4 text-muted-foreground md:min-h-9 data-[state=on]:bg-foreground/15 data-[state=on]:text-foreground">
+          <ToggleGroupItem key={choice} value={choice} className="h-9 px-4 text-muted-foreground data-[state=on]:bg-foreground/15 data-[state=on]:text-foreground">
             {DENSITY_LABELS[choice]}
           </ToggleGroupItem>
         ))}
@@ -502,8 +616,9 @@ function Unrevert({ sessionId, ready }: { sessionId: string; ready: boolean }) {
   const unrevert = useApp((state) => state.unrevert)
   const { said, pending, run } = useControl()
   return (
-    <ControlSection title="Revert">
-      <Button type="button" variant="outline" className="min-h-11 self-start" disabled={!ready || pending} onClick={() => void run(() => unrevert(sessionId))}>
+    <ControlSection icon={HistoryIcon} title="Revert">
+      <Button type="button" variant="outline" size="lg" className="self-start" disabled={!ready || pending} onClick={() => void run(() => unrevert(sessionId))}>
+        <Undo2Icon aria-hidden />
         {UNDO_REVERT_LABEL}
       </Button>
       <SaidLine said={said} />
@@ -512,8 +627,9 @@ function Unrevert({ sessionId, ready }: { sessionId: string; ready: boolean }) {
 }
 
 /** The native controls a shared session lists, beside the conversation: a
- * drawer, or a sheet over the bottom on a phone. */
-export default function ControlsPanel({ sessionId, close }: { sessionId: string; close: () => void }) {
+ * drawer, or a sheet over the bottom on a phone. A retry's wait leads, and how
+ * this browser draws the session comes last. */
+export default function ControlsPanel({ sessionId, section, close }: { sessionId: string; section?: ControlsSection; close: () => void }) {
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const ready = useApp((state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready")
   const retrying = useApp((state) => controlsOf(state, sessionId).runtime.retry !== null)
@@ -521,34 +637,38 @@ export default function ControlsPanel({ sessionId, close }: { sessionId: string;
   const panel = useRef<HTMLElement>(null)
   useClickOutside(panel, close, () => Boolean(panel.current?.querySelector('[aria-haspopup="menu"][aria-expanded="true"], [data-confirming]')))
   useEffect(hideKeyboard, [])
+  useEffect(() => {
+    if (section !== undefined) panel.current?.querySelector(`section[aria-label="${SECTION_TITLES[section]}"]`)?.scrollIntoView({ block: "start" })
+  }, [section])
   const has = (feature: string) => features.includes(feature)
   return (
     <SidePanel
       ref={panel}
       data-testid="controls-panel"
+      icon={SlidersHorizontalIcon}
       title="Session controls"
-      description="Shows how this browser draws the session, and the controls the session supports."
+      description={CONTROLS_DETAIL}
       closeLabel="Close session controls"
       onClose={close}
     >
       <SidePanelBody data-testid="controls-body">
-        <DensityControl sessionId={sessionId} />
+        {has(RETRY_NOW_FEATURE) && retrying && (
+          <div className="px-4 pb-3">
+            <RetryNow sessionId={sessionId} ready={ready} />
+          </div>
+        )}
         {(has(GOAL_FEATURE) || has(AUTOPILOT_FEATURE)) && (
           <GoalControls sessionId={sessionId} ready={ready} goal={has(GOAL_FEATURE)} autopilot={has(AUTOPILOT_FEATURE)} synced={has(GOAL_STATE_FEATURE)} />
         )}
-        {has(WORKFLOW_FEATURE) && <WorkflowControls sessionId={sessionId} ready={ready} />}
-        {has(AUTOMATION_FEATURE) && <AutomationControls sessionId={sessionId} ready={ready} />}
         {has(LIVE_SWITCH_FEATURE) && (
-          <ControlSection title="Model and effort">
+          <ControlSection icon={CpuIcon} title="Model and effort">
             <LiveSwitch sessionId={sessionId} ready={ready} />
           </ControlSection>
         )}
-        {has(RETRY_NOW_FEATURE) && retrying && (
-          <ControlSection title="Retry">
-            <RetryNow sessionId={sessionId} ready={ready} />
-          </ControlSection>
-        )}
+        {has(WORKFLOW_FEATURE) && <WorkflowControls sessionId={sessionId} ready={ready} />}
+        {has(AUTOMATION_FEATURE) && <AutomationControls sessionId={sessionId} ready={ready} />}
         {has(UNREVERT_FEATURE) && (!has(REVERT_AT_FEATURE) || pendingRevert) && <Unrevert sessionId={sessionId} ready={ready} />}
+        <DensityControl sessionId={sessionId} />
       </SidePanelBody>
     </SidePanel>
   )

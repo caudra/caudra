@@ -8,7 +8,7 @@ import { nodeIdSchema } from "@/lib/node"
 import { lastRouteLabel, ROUTE_PATHS, routeLabel, routesLabel, type Route } from "@/lib/route"
 import { NO_LINKING, PROCESS_KINDS, type LinkedNode, type NodeInstance } from "@/nodes/api"
 import { OFFLINE, ONLINE, StoreContext, type AppState, type AppStore, type NodeListing } from "@/store"
-import { Devices, SIGN_OUT_DEVICE_DETAIL, signOutTitle, THIS_DEVICE } from "~/servers/devices"
+import { Devices, NO_DEVICES, SIGN_OUT_DEVICE_DETAIL, signOutTitle, THIS_DEVICE } from "~/servers/devices"
 import { NO_LINKED_MACHINES } from "~/servers/linked-machines"
 import { SIGN_OUT } from "~/servers/sign-out"
 import { quietStore } from "~/test/quiet-store"
@@ -30,6 +30,8 @@ const WORK_LAPTOP: LinkedNode = {
   sessions: { total: 0, offline: 0 }, scopes: [], created_at: 0, last_seen: 0, revoked_at: null,
 }
 const DESKTOP: LinkedNode = { ...WORK_LAPTOP, id: nodeIdSchema.parse("b".repeat(43)), label: "desktop", online: false, instances: [] }
+
+jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 
 afterEach(() => { jest.restoreAllMocks() })
 
@@ -56,14 +58,22 @@ test("lists the server's devices fresh, marks this phone, and offers Sign out on
   expect(screen.getByText(PHONE.label)).toBeOnTheScreen()
   expect(screen.getByText(LAPTOP.label)).toBeOnTheScreen()
   expect(screen.getByTestId("this-device")).toHaveTextContent(THIS_DEVICE)
+  await fireEvent.press(screen.getByTestId(`device-more-${PHONE.id}`))
   expect(screen.queryByTestId(`device-sign-out-${PHONE.id}`)).toBeNull()
+  await fireEvent.press(screen.getByTestId(`device-more-${LAPTOP.id}`))
   expect(screen.getByTestId(`device-sign-out-${LAPTOP.id}`)).toBeOnTheScreen()
+})
+
+test("a server with no devices listed says so", async () => {
+  await show([])
+  expect(screen.getByText(NO_DEVICES)).toBeOnTheScreen()
 })
 
 test("signing out another device asks first, and Cancel keeps it signed in", async () => {
   const store = await show([PHONE, LAPTOP])
   const alert = answerAlert(CANCEL)
-  await fireEvent.press(screen.getByRole("button", { name: signOutTitle(LAPTOP.label) }))
+  await fireEvent.press(screen.getByTestId(`device-more-${LAPTOP.id}`))
+  await fireEvent.press(screen.getByTestId(`device-sign-out-${LAPTOP.id}`))
   expect(alert).toHaveBeenCalledWith(signOutTitle(LAPTOP.label), SIGN_OUT_DEVICE_DETAIL, expect.any(Array))
   expect(store.getState().signOutDevice).not.toHaveBeenCalled()
 })
@@ -71,7 +81,8 @@ test("signing out another device asks first, and Cancel keeps it signed in", asy
 test("confirming signs that device out", async () => {
   const store = await show([PHONE, LAPTOP])
   answerAlert(SIGN_OUT)
-  await fireEvent.press(screen.getByRole("button", { name: signOutTitle(LAPTOP.label) }))
+  await fireEvent.press(screen.getByTestId(`device-more-${LAPTOP.id}`))
+  await fireEvent.press(screen.getByTestId(`device-sign-out-${LAPTOP.id}`))
   expect(store.getState().signOutDevice).toHaveBeenCalledWith(LAPTOP.id)
 })
 
@@ -87,14 +98,17 @@ test("a sign-out the server could not save says so and retries without asking ag
 
 test("an online device shows each route it holds open, and an offline one how it last came", async () => {
   await show([{ ...PHONE, routes: [RELAY_QUIC] }, { ...LAPTOP, routes: [LAN_TCP, RELAY_QUIC], last_route: LAN_TCP }, { ...PHONE, id: "old", current: false, routes: [], last_route: RELAY_QUIC }])
-  expect(screen.getAllByTestId("device-routes").map((pill) => pill.props.children)).toEqual([routesLabel([RELAY_QUIC]), routesLabel([LAN_TCP, RELAY_QUIC])])
-  expect(screen.getByTestId("device-last-route")).toHaveTextContent(lastRouteLabel(RELAY_QUIC))
+  const pills = screen.getAllByTestId("device-routes")
+  expect(pills).toHaveLength(2)
+  expect(pills[0]).toHaveTextContent(routesLabel([RELAY_QUIC]))
+  expect(pills[1]).toHaveTextContent(routesLabel([LAN_TCP, RELAY_QUIC]))
+  expect(screen.getAllByText(lastRouteLabel(RELAY_QUIC), { exact: false })).toHaveLength(1)
 })
 
 test("a sign-out the server could not save shows no route", async () => {
   await show([{ ...TABLET, routes: [LAN_TCP], last_route: LAN_TCP }])
   expect(screen.queryByTestId("device-routes")).toBeNull()
-  expect(screen.queryByTestId("device-last-route")).toBeNull()
+  expect(screen.queryByText(lastRouteLabel(LAN_TCP), { exact: false })).toBeNull()
 })
 
 test("linked machines list fresh with their state and each online process's route", async () => {
@@ -106,7 +120,10 @@ test("linked machines list fresh with their state and each online process's rout
   const instances = screen.getAllByTestId("node-instance")
   expect(instances).toHaveLength(2)
   expect(instances[0]).toHaveTextContent(`${PROCESS_KINDS.tui}${routeLabel(LAN_TCP)}`)
-  expect(screen.getAllByTestId("instance-route").map((pill) => pill.props.children)).toEqual([routeLabel(LAN_TCP), routeLabel(RELAY_QUIC)])
+  const routes = screen.getAllByTestId("instance-route")
+  expect(routes).toHaveLength(2)
+  expect(routes[0]).toHaveTextContent(routeLabel(LAN_TCP))
+  expect(routes[1]).toHaveTextContent(routeLabel(RELAY_QUIC))
   expect(screen.getByTestId(`node-${DESKTOP.id}`)).toHaveTextContent(`${DESKTOP.label}${OFFLINE}`)
 })
 

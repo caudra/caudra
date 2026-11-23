@@ -2,14 +2,15 @@ import { afterEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { router } from "expo-router"
 
-import { AUTOMATION_FEATURE, WORKFLOW_FEATURE, type AutomationEntry, type ControlResult, type WorkflowEntry, type WorkflowRun } from "@/acp/controls"
+import { AUTOMATION_FEATURE, unseenFailures, WORKFLOW_FEATURE, type AutomationEntry, type ControlResult, type WorkflowEntry, type WorkflowRun } from "@/acp/controls"
 import { OPEN_CONVERSATION } from "@/chat/children/words"
 import type { Subagent, ToolItem } from "@/chat/types"
 import { editTurns } from "@/chat/turns"
 import { ARM_LABEL, AUTOMATIONS_LABEL, AUTOMATIONS_PAUSED_TEXT, DISARM_LABEL, PAUSE_ALL_LABEL, RUN_ACTION_LABELS, WORKFLOW_STARTED_TEXT, WORKFLOWS_LABEL, workflowEntryLabel } from "@/controls/model"
 import { LIST_FEATURE, READ_ONLY_TASKS, stopTaskText, TRANSCRIPT_FEATURE, type Task, type TaskList } from "@/orchestration/model"
-import { StoreContext, type AppState, type AppStore } from "@/store"
+import { controlsOf, StoreContext, type AppState, type AppStore } from "@/store"
 import { BackgroundSheet, START, START_WORKFLOW, WORKFLOW_INPUT } from "~/chat/background-sheet"
+import type { BackgroundAt } from "~/chat/sheets"
 import { openStore, SESSION, sessionWith } from "~/test/chat-session"
 import { RUNNING } from "~/test/commission"
 import { REMOTE_COMMISSIONS, WATCH } from "@/watch/presentation"
@@ -44,15 +45,25 @@ function storeWith(features: string[], ready = true, list = LIST): AppStore {
   return store
 }
 
-async function renderSheet(store: AppStore) {
+async function renderSheet(store: AppStore, at?: BackgroundAt) {
   const open = jest.fn()
   await render(
     <StoreContext value={store}>
-      <BackgroundSheet sessionId={SESSION} open={open} onClose={() => undefined} />
+      <BackgroundSheet sessionId={SESSION} at={at} open={open} onClose={() => undefined} />
     </StoreContext>
   )
   return open
 }
+
+test("the sheet opens at the task it names, and showing the automations counts their failed firings as seen", async () => {
+  const store = storeWith([LIST_FEATURE, AUTOMATION_FEATURE])
+  store.setState({ automationControl: jest.fn<AppState["automationControl"]>(async (): Promise<ControlResult> => ({ kind: "automations", detail: [ARMED] })) })
+  store.getState().patchControls(SESSION, { automations: { armed: 1, failed: ["fire-1"], seen: 0 } })
+  await renderSheet(store, { kind: "task", taskId: SHELL.task_id })
+  await screen.findByText(SHELL.label)
+  expect(screen.getAllByTestId("task-row").map((row) => row.props.accessibilityState?.selected)).toEqual([false, true])
+  expect(unseenFailures(controlsOf(store.getState(), SESSION).automations)).toBe(0)
+})
 
 test("only the parts the session lists show", async () => {
   await renderSheet(storeWith([LIST_FEATURE]))

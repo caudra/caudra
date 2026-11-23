@@ -1,7 +1,8 @@
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native"
 import { memo, useCallback, useRef, useState } from "react"
-import { Pressable, Text, View } from "react-native"
+import { ActivityIndicator, Pressable, Text, View } from "react-native"
 
+import { LOADING_EARLIER } from "@/chat/children/words"
 import { JUMP_TO_LATEST, LIST_TOP_PX, unseenLabel } from "@/chat/follow"
 import { ConversationRunning } from "@/chat/streaming"
 import type { TimelineRow } from "@/chat/timeline"
@@ -11,6 +12,8 @@ import { useListFollow } from "~/chat/list-follow"
 import { TurnFooter } from "~/chat/turn-footer"
 import { FindBar, TurnPicker } from "~/chat/navigation"
 import { FoldViewport, PinnedBar, usePinnedFold } from "~/chat/pinned-fold"
+import { Icon } from "~/ui/icon"
+import { icons } from "~/ui/icons"
 
 const ESTIMATED_ROW_PX = 64
 const LIST_STYLE = { flex: 1 }
@@ -30,13 +33,23 @@ function renderCall({ item }: { item: string }) {
 
 /** The conversation of `sessionId`, or `source` where given, which stays at
  * its end while it grows unless the reader scrolled away from it. With
- * `footers`, each turn ends with what it took and cost. */
-export const MessageList = memo(function MessageList({ sessionId, running, source, closeFind, footers = false }: { sessionId: string; running: boolean; source?: TranscriptSource; closeFind?: () => void; footers?: boolean }) {
+ * `footers`, each turn ends with what it took and cost. Scrolling to its top
+ * calls `onStartReached`, which reads earlier pages, and the rows they add
+ * keep the reader's place. */
+export const MessageList = memo(function MessageList({ sessionId, running, source, closeFind, footers = false, onStartReached, loadingEarlier = false }: {
+  sessionId: string
+  running: boolean
+  source?: TranscriptSource
+  closeFind?: () => void
+  footers?: boolean
+  onStartReached?: () => void
+  loadingEarlier?: boolean
+}) {
   const own = useSessionTranscript(sessionId)
   const transcript = source ?? own
   const rows = useRows(transcript)
   const list = useRef<LegendListRef>(null)
-  const follow = useListFollow(list, transcript, rows.length)
+  const follow = useListFollow(list, transcript, rows.length, rows.at(-1)?.key)
   const contentTop = useCallback(() => list.current?.getNativeScrollRef()?.getInnerViewRef()?.getBoundingClientRect().top, [])
   const { registry, pinned } = usePinnedFold(contentTop, follow.offset)
   const [selected, select] = useState<string | null>(null)
@@ -81,6 +94,8 @@ export const MessageList = memo(function MessageList({ sessionId, running, sourc
               onItemSizeChanged={registry.measure}
               scrollEventThrottle={16}
               maintainVisibleContentPosition
+              onStartReached={onStartReached}
+              ListHeaderComponent={loadingEarlier ? <ActivityIndicator testID="loading-earlier" accessibilityLabel={LOADING_EARLIER} className="py-2" /> : undefined}
               keyboardShouldPersistTaps="handled"
               style={LIST_STYLE}
               contentContainerStyle={CONTENT_STYLE}
@@ -90,7 +105,8 @@ export const MessageList = memo(function MessageList({ sessionId, running, sourc
               <TurnPicker rows={rows} transcript={transcript} go={follow.go} />
             </View>
             {follow.state.mode === "released" && (
-              <Pressable testID="jump-to-latest" accessibilityRole="button" onPress={follow.resume} className="absolute bottom-3 min-h-11 self-center justify-center rounded-full border border-border bg-secondary px-4">
+              <Pressable testID="jump-to-latest" accessibilityRole="button" onPress={follow.resume} className="absolute bottom-3 min-h-11 flex-row items-center gap-1.5 self-center rounded-full border border-border bg-secondary px-4">
+                <Icon icon={icons.latest} size="sm" className="text-secondary-foreground" />
                 <Text className="text-secondary-foreground">{JUMP_TO_LATEST}{unseen && ` · ${unseen}`}</Text>
               </Pressable>
             )}

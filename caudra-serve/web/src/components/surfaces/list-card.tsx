@@ -1,14 +1,16 @@
-import { useRef, type ComponentProps, type ReactNode } from "react"
+import { useRef, type HTMLAttributes, type ReactNode } from "react"
 import { cn } from "cn"
 import { EllipsisIcon, type LucideIcon } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { MenuActions } from "#web/components/ui/menu-parts"
 
 export interface RowAction {
   label: string
   onSelect: () => void
   icon?: LucideIcon
+  shortcut?: string
   destructive?: boolean
   disabled?: boolean
   /** It moves the keyboard elsewhere, such as into a dialog, so the menu leaves it there. */
@@ -33,28 +35,15 @@ export function RowMenu({ label, actions, testId }: { label: string; actions: Ro
           opening.current = false
         }}
       >
-        {actions.map(({ label: name, onSelect, icon: Icon, destructive, disabled, movesFocus, testId: itemTestId }) => (
-          <DropdownMenuItem
-            key={name}
-            className="pointer-coarse:min-h-11"
-            variant={destructive ? "destructive" : "default"}
-            disabled={disabled}
-            onSelect={() => {
-              opening.current = Boolean(movesFocus)
-              onSelect()
-            }}
-            data-testid={itemTestId}
-          >
-            {Icon && <Icon aria-hidden />}
-            {name}
-          </DropdownMenuItem>
-        ))}
+        <MenuActions kind="dropdown" actions={actions} beforeSelect={({ movesFocus }) => { opening.current = Boolean(movesFocus) }} />
       </DropdownMenuContent>
     </DropdownMenu>
   )
 }
 
-interface ListCardProps extends Omit<ComponentProps<"li">, "title"> {
+interface ListCardProps extends Omit<HTMLAttributes<HTMLElement>, "title"> {
+  /** A `div` for a card that stands alone rather than in a list. */
+  as?: "li" | "div"
   icon: LucideIcon
   title: ReactNode
   /** Short statuses beside the title. */
@@ -69,9 +58,9 @@ interface ListCardProps extends Omit<ComponentProps<"li">, "title"> {
 }
 
 /** One item of a list as a card: an icon, its title and statuses, one line about it, and a menu. Anything more goes in `children`, under the line. */
-export function ListCard({ icon: Icon, title, pills, meta, onOpen, aside, menu, children, className, ...props }: ListCardProps) {
+export function ListCard({ as: Root = "li", icon: Icon, title, pills, meta, onOpen, aside, menu, children, className, ...props }: ListCardProps) {
   return (
-    <li className={cn("flex items-start gap-3 rounded-xl border bg-card p-3 text-card-foreground shadow-xs animate-in fade-in-0 duration-200 motion-reduce:animate-none", className)} {...props}>
+    <Root className={cn("flex items-start gap-3 rounded-xl border bg-card p-3 text-card-foreground shadow-xs animate-in fade-in-0 duration-200 motion-reduce:animate-none", className)} {...props}>
       <span aria-hidden className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
         <Icon className="size-4" />
       </span>
@@ -93,6 +82,6 @@ export function ListCard({ icon: Icon, title, pills, meta, onOpen, aside, menu, 
           {menu}
         </div>
       )}
-    </li>
+    </Root>
   )
 }

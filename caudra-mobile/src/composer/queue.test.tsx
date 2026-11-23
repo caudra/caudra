@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react-native"
 
 import { QUEUE_CONTENT_FEATURE, QUEUE_REPLACE_FEATURE, QUEUE_SEND_FEATURE, type OwnerQueue, type OwnerQueueItem } from "@/acp/controls"
 import { ACTION_LABELS, COMPACT_TEXT, DISMISS_LABEL, MOVE_CHAIN_LIMIT, MOVES_WAIT_TEXT, queuedText, ROW_MENU_LABEL, sectionHeading, STOP_WORK_LABEL, WAITS_FOR_WORK_TEXT, type QueueMove } from "@/composer/lanes"
+import { EMPTY_DRAFT } from "@/composer/draft"
 import { controlsOf, noticeOf, StoreContext, type AppState, type AppStore } from "@/store"
 import { PromptQueue } from "~/composer/queue"
 import { openStore, SESSION, sessionWith } from "~/test/chat-session"
@@ -22,12 +23,14 @@ function storeWith(queue: OwnerQueue | null, moves = 0): AppStore {
   return openStore(sessionWith(), [], { queue, queueMoves })
 }
 
-async function renderQueue(store: AppStore) {
+async function renderQueue(store: AppStore, open = true) {
   await render(
     <StoreContext value={store}>
       <PromptQueue sessionId={SESSION} />
     </StoreContext>
   )
+  const summary = screen.queryByTestId("queue-summary")
+  if (open && summary) await fireEvent.press(summary)
 }
 
 async function openMenu(index: number) {
@@ -50,6 +53,19 @@ test("waiting prompts show by lane with their counts, including held prompts", a
   expect(screen.getByTestId("queue-guide")).toHaveTextContent(sectionHeading("guide", 1), { exact: false })
   expect(screen.getByTestId("queue-next")).toHaveTextContent(sectionHeading("next", 2), { exact: false })
   expect(screen.getByTestId("queue-held")).toHaveTextContent(HELD.summary, { exact: false })
+})
+
+test("the queue folds to its count until opened, and stays open while a prompt is edited", async () => {
+  const store = storeWith(QUEUE)
+  await renderQueue(store, false)
+  expect(screen.getByText(queuedText(4))).toBeOnTheScreen()
+  expect(screen.queryByTestId("queued-prompt")).toBeNull()
+  await fireEvent.press(screen.getByTestId("queue-summary"))
+  expect(screen.getAllByTestId("queued-prompt")).toHaveLength(4)
+  await fireEvent.press(screen.getByTestId("queue-summary"))
+  expect(screen.queryByTestId("queued-prompt")).toBeNull()
+  await act(() => store.getState().patchControls(SESSION, { queueEdit: { id: NEXT.id, messageId: null, stash: EMPTY_DRAFT } }))
+  expect(screen.getAllByTestId("queued-prompt")).toHaveLength(4)
 })
 
 test("unadvertised Send now, Replace and rich Edit stay out of the menu", async () => {

@@ -15,5 +15,5 @@ export function DelegatedCall({ callId, item, call }: { callId: string | null; i
   const delegated = useDelegatedAt(callId, useContext(ServicesContext).sessionId)
   const vendorChild = useVendorChild(delegated)
   if (delegated !== undefined && vendorChild === undefined) return <DelegationCard subagentId={delegated} item={item} />
-  return call(vendorChild && <VendorCard subagent={vendorChild} underCall />)
+  return call(vendorChild && <VendorCard subagent={vendorChild} />)
 }
