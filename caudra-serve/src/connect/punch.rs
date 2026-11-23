@@ -395,7 +395,7 @@ async fn gather_for_round(
     let seen = match punchable_sender(connect, &peer, path, version) {
         Ok(seen) => seen,
         Err(reason) => {
-            tracing::info!(%peer, reason = reason.as_str(), "refused a node's gather");
+            tracing::debug!(%peer, reason = reason.as_str(), "refused a node's gather");
             return (StatusCode::CONFLICT, NO_PUNCH).into_response();
         }
     };
@@ -405,7 +405,7 @@ async fn gather_for_round(
         .admit(&round, seen, Instant::now())
     {
         let reason = GatherRefusal::OverTheLimit.as_str();
-        tracing::info!(%seen, reason, "refused a node's gather");
+        tracing::debug!(%seen, reason, "refused a node's gather");
         return (StatusCode::TOO_MANY_REQUESTS, TOO_MANY_GATHERS).into_response();
     }
     tracing::debug!(%seen, "a node gathered an address for its next punch round");
