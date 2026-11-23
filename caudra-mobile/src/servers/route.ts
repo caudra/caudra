@@ -1,9 +1,9 @@
-import { ROUTE_PATHS, ROUTE_SEPARATOR, TRANSPORTS, type RoutePath } from "@/lib/route"
+import { DIRECT_VIA, ROUTE_PATHS, ROUTE_SEPARATOR, TRANSPORTS, type RoutePath } from "@/lib/route"
 import { CONNECT_DOMAIN, type AddressKind } from "~/servers/address"
 import type { SocketTransport } from "~/servers/quic-sockets"
 import type { UpgradeState } from "~/servers/upgrade"
 
-export const PROTOCOLS: Record<SocketTransport, string> = { quic: "QUIC/HTTP/3", websocket: "WebSocket/TCP" }
+export const PROTOCOLS: Record<SocketTransport, string> = { quic: "QUIC/HTTP/3", punched: "QUIC/HTTP/3", websocket: "WebSocket/TCP" }
 
 /** Whether the app looks for a closer address than the one it uses, and what it found. */
 export type Reach = UpgradeState | "closest"
@@ -54,9 +54,14 @@ export function routePath({ url, kind }: Pick<Route, "url" | "kind">): RoutePath
   return kind === "direct" && isPrivate(parsed.hostname) ? "lan" : "direct"
 }
 
-/** How the app reaches `url`, in the web's words. */
-export function routeLabel(route: Pick<Route, "url" | "kind">): string {
-  return ROUTE_PATHS[routePath(route)]
+/** How the app reaches `url`, in the web's words: directly once its sockets run over a hole a punch made. */
+export function routeLabel(route: Pick<Route, "url" | "kind">, transport?: SocketTransport): string {
+  return ROUTE_PATHS[transport === "punched" ? "direct" : routePath(route)]
+}
+
+/** How a direct route crossed the internet, when the app knows. */
+export function directVia(transport: SocketTransport | undefined): string | null {
+  return transport === "punched" ? DIRECT_VIA.punched : null
 }
 
 /** What the sockets to `url` run over: what the quic layer `heard` for a relay host, which it may not have yet, and WebSocket anywhere else. */
@@ -66,5 +71,6 @@ export function socketTransport(url: string, heard: SocketTransport | undefined)
 
 /** The route's label, with the protocol when its sockets run over QUIC. */
 export function routeTitle(route: Pick<Route, "url" | "kind">, transport: SocketTransport | undefined): string {
-  return transport === "quic" ? [routeLabel(route), TRANSPORTS.quic].join(ROUTE_SEPARATOR) : routeLabel(route)
+  const label = routeLabel(route, transport)
+  return transport === undefined || transport === "websocket" ? label : [label, TRANSPORTS.quic].join(ROUTE_SEPARATOR)
 }

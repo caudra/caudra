@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react-native"
 import { createStore } from "zustand/vanilla"
 
 import { socketTransports } from "~/servers/quic"
-import { ROUTE_PATHS, ROUTE_SEPARATOR, TRANSPORTS } from "@/lib/route"
+import { DIRECT_VIA, ROUTE_PATHS, ROUTE_SEPARATOR, TRANSPORTS } from "@/lib/route"
 import { PROTOCOLS, REACH_TEXT, type Route } from "~/servers/route"
 import { RouteLabel } from "~/servers/route-label"
 
@@ -53,6 +53,19 @@ test("through the relay over QUIC the label says so, and the sheet follows the l
 
   await act(() => route.setState({ url: RELAY_URL, kind: "connect", reach: "relay-only" }, true))
   expect(screen.getByTestId("route-reach")).toHaveTextContent(REACH_TEXT["relay-only"])
+})
+
+test("sockets through a hole punched past the relay read Direct · QUIC, and the sheet says the hole was punched", async () => {
+  socketTransports.setState({ [RELAY_HOST]: "punched" })
+  await showLabel({ url: RELAY_URL, kind: "connect", reach: "relay-only" })
+  expect(screen.getByTestId(ROUTE_LABEL)).toHaveTextContent(`${ROUTE_PATHS.direct}${ROUTE_SEPARATOR}${TRANSPORTS.quic}`)
+
+  await fireEvent.press(screen.getByTestId(ROUTE_LABEL))
+
+  const sheet = screen.getByTestId(ROUTE_SHEET)
+  expect(sheet).toHaveTextContent(DIRECT_VIA.punched, { exact: false })
+  expect(sheet).toHaveTextContent(PROTOCOLS.punched, { exact: false })
+  expect(screen.getByTestId("route-reach")).toHaveTextContent(REACH_TEXT.closest)
 })
 
 test("sockets to the relay that fell back to WebSocket drop QUIC from the label", async () => {

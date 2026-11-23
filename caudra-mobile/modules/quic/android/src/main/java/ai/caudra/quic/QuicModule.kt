@@ -2,15 +2,20 @@ package ai.caudra.quic
 
 import android.content.Context
 import android.net.ConnectivityManager
+import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.util.concurrent.ConcurrentHashMap
+import uniffi.caudra_mobile_transport.PunchListener
+import uniffi.caudra_mobile_transport.Punched
 import uniffi.caudra_mobile_transport.QuicSocket
 import uniffi.caudra_mobile_transport.SocketEvent
 import uniffi.caudra_mobile_transport.SocketException
 import uniffi.caudra_mobile_transport.SocketListener
 import uniffi.caudra_mobile_transport.Unreached
 import uniffi.caudra_mobile_transport.networkChanged
+import uniffi.caudra_mobile_transport.prefer
+import uniffi.caudra_mobile_transport.punch
 import uniffi.caudra_mobile_transport.uniffiEnsureInitialized
 
 private const val SOCKET_EVENT = "onSocketEvent"
@@ -77,6 +82,24 @@ class QuicModule : Module() {
     Function("release") { id: Int ->
       sockets.remove(id)?.close()
     }
+
+    AsyncFunction("punch") { url: String, headers: Map<String, String>, promise: Promise ->
+      try {
+        uniffiEnsureInitialized()
+        punch(url, headers, Punch(promise))
+      } catch (error: Throwable) {
+        promise.resolve(failed(error.javaClass.simpleName))
+      }
+    }
+
+    Function("prefer") { host: String, port: Int, candidates: List<String> ->
+      try {
+        uniffiEnsureInitialized()
+        prefer(host, port.toUShort(), candidates)
+      } catch (error: Throwable) {
+        throw RefusedException(error)
+      }
+    }
   }
 
   /** Tells JavaScript of a message the socket cannot hold, which closes it as a WebSocket whose buffer is full closes. */
@@ -112,8 +135,23 @@ class QuicModule : Module() {
   }
 }
 
+/** Runs on the library's runtime threads, where resolving only queues the answer for JavaScript. */
+private class Punch(private val promise: Promise) : PunchListener {
+  override fun onPunched(punched: Punched) {
+    promise.resolve(
+      when (punched) {
+        is Punched.Through -> mapOf("type" to "through", "address" to punched.address)
+        is Punched.Missed -> mapOf("type" to "missed")
+        is Punched.Failed -> failed(punched.reason)
+      },
+    )
+  }
+}
+
+private fun failed(reason: String): Map<String, Any?> = mapOf("type" to "failed", "reason" to reason)
+
 private fun body(event: SocketEvent): Map<String, Any?> = when (event) {
-  is SocketEvent.Opened -> mapOf("type" to "opened", "protocol" to event.protocol)
+  is SocketEvent.Opened -> mapOf("type" to "opened", "protocol" to event.protocol, "direct" to event.direct)
   is SocketEvent.Unanswered -> mapOf("type" to "unanswered", "unreached" to event.unreached.label(), "reason" to event.reason)
   is SocketEvent.Text -> mapOf("type" to "text", "text" to event.text)
   is SocketEvent.Binary -> mapOf("type" to "binary", "data" to event.data)

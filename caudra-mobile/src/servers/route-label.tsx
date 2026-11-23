@@ -6,10 +6,11 @@ import { BottomSheet, SheetTitle } from "~/asks/controls"
 import type { ServerConnection } from "~/servers/connection"
 import { socketTransports } from "~/servers/quic"
 import type { SocketTransport } from "~/servers/quic-sockets"
-import { PROTOCOLS, REACH_TEXT, routeLabel, routeTitle, socketTransport, type Route } from "~/servers/route"
+import { directVia, PROTOCOLS, REACH_TEXT, routeLabel, routeTitle, socketTransport, type Route } from "~/servers/route"
 
 const TITLE = "Connection"
 const ROUTE = "Route"
+const VIA = "Via"
 const ADDRESS = "Address"
 const PROTOCOL = "Protocol"
 
@@ -24,17 +25,20 @@ function Detail({ name, value }: { name: string; value: string }) {
 
 /** How the phone reaches the server: the address, what its sockets run over, and whether a closer address may exist. */
 function RouteSheet({ route, transport, onClose }: { route: Route; transport: SocketTransport | undefined; onClose: () => void }) {
+  const via = directVia(transport)
+  const reach = via !== null && route.reach === "relay-only" ? "closest" : route.reach
   return (
     <BottomSheet testID="route-sheet" visible onClose={onClose} header={<SheetTitle>{TITLE}</SheetTitle>}>
-      <Detail name={ROUTE} value={routeLabel(route)} />
+      <Detail name={ROUTE} value={routeLabel(route, transport)} />
+      {via && <Detail name={VIA} value={via} />}
       <Detail name={ADDRESS} value={route.url} />
       {transport && <Detail name={PROTOCOL} value={PROTOCOLS[transport]} />}
-      <Text testID="route-reach" className="text-sm text-muted-foreground">{REACH_TEXT[route.reach]}</Text>
+      <Text testID="route-reach" className="text-sm text-muted-foreground">{REACH_TEXT[reach]}</Text>
     </BottomSheet>
   )
 }
 
-/** How the phone reaches `connection`'s server, such as LAN or Relay · QUIC, which opens the details when tapped. */
+/** How the phone reaches `connection`'s server, such as LAN, Relay · QUIC or Direct · QUIC, which opens the details when tapped. */
 export function RouteLabel({ connection }: { connection: Pick<ServerConnection, "route"> }) {
   const route = useStore(connection.route)
   const heard = useStore(socketTransports, (transports) => (route === null ? undefined : transports[new URL(route.url).host]))

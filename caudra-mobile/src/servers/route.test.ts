@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test"
 
-import { ROUTE_PATHS, ROUTE_SEPARATOR, TRANSPORTS, type RoutePath } from "@/lib/route"
+import { DIRECT_VIA, ROUTE_PATHS, ROUTE_SEPARATOR, TRANSPORTS, type RoutePath } from "@/lib/route"
 import type { AddressKind } from "~/servers/address"
 import type { SocketTransport } from "~/servers/quic-sockets"
-import { routeLabel, routePath, routeTitle, socketTransport } from "~/servers/route"
+import { directVia, routeLabel, routePath, routeTitle, socketTransport } from "~/servers/route"
 
 const RELAY_URL = "https://quiet-otter.d.caudra.net"
 
@@ -34,9 +34,12 @@ test.each<[string, SocketTransport | undefined, SocketTransport | undefined]>([
   expect(socketTransport(url, heard)).toBe(transport)
 })
 
-test("the title names QUIC only when the sockets run over it", () => {
-  expect([routeTitle({ url: RELAY_URL, kind: "connect" }, "quic"), routeTitle({ url: RELAY_URL, kind: "connect" }, "websocket")]).toEqual([
+test("the title names QUIC only when the sockets run over it, and the direct path once they run through a punched hole", () => {
+  const relay = { url: RELAY_URL, kind: "connect" } as const
+  expect([routeTitle(relay, "quic"), routeTitle(relay, "websocket"), routeTitle(relay, "punched")]).toEqual([
     `${ROUTE_PATHS.relay}${ROUTE_SEPARATOR}${TRANSPORTS.quic}`,
     ROUTE_PATHS.relay,
+    `${ROUTE_PATHS.direct}${ROUTE_SEPARATOR}${TRANSPORTS.quic}`,
   ])
+  expect([directVia("quic"), directVia("punched")]).toEqual([null, DIRECT_VIA.punched])
 })

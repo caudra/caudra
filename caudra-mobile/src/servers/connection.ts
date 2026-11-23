@@ -3,6 +3,7 @@ import { CryptoDigestAlgorithm, digest, getRandomBytes } from "expo-crypto"
 import { fetch as nativeFetch } from "expo/fetch"
 import * as expoNetwork from "expo-network"
 import { push } from "../../modules/push"
+import { quic } from "../../modules/quic"
 import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { openAcpSocket, socketUrl, type AcpSocket } from "@/acp/socket"
@@ -21,8 +22,10 @@ import type { OpenNodeTerminalSocket } from "@/store/terminals"
 import { openTerminalSocket, terminalSocketUrl } from "@/terminal/link"
 import { ADDRESSES_PATH, CONNECT_PROBE_MS, firstReachable, pairedKind, parseAddresses, parseDirect, probeOrder, type Address, type AddressKind, type Candidate, type DirectPaths, type ProbeOutcome, type ProbeOutcomes } from "~/servers/address"
 import { createGate } from "~/servers/gate"
+import { createHolePunch } from "~/servers/hole-punch"
 import { watchNetwork } from "~/servers/network-watch"
 import { parsePairingLink } from "~/servers/pairing-link"
+import { socketTransports } from "~/servers/quic"
 import type { ServerRecord } from "~/servers/registry"
 import type { Route } from "~/servers/route"
 import { createUpgrade } from "~/servers/upgrade"
@@ -34,6 +37,8 @@ import { chatHref } from "~/navigation/routes"
 
 const ORIGIN_HEADER = "Origin"
 const USER_AGENT_HEADER = "User-Agent"
+const AUTHORIZATION = "Authorization"
+const BEARER = "Bearer "
 const CONTENT_TYPE = "Content-Type"
 const OCTET_STREAM = "application/octet-stream"
 const HTTPS = "https:"
@@ -139,6 +144,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   let reprobeMs = REPROBE_FIRST_MS
   let cancelSave: (() => void) | null = null
   let stopWatching: (() => void) | null = null
+  let stopHearingSockets: (() => void) | null = null
   const gate = createGate()
   const sockets = new Set<AcpSocket>()
   /** Which origin handed out each ticket not used yet, and in which trust epoch of that origin, so its socket opens there while that epoch lasts. */
@@ -168,6 +174,16 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     random: (bytes) => new Uint8Array(getRandomBytes(bytes)),
     connectOrigin: () => httpsConnect(),
     ...(pairingSignal && { signal: pairingSignal }),
+  })
+
+  /** Punches toward the server through the quic module, which sends the token only to an address it may go to, over QUIC that checks the certificate naming that address. */
+  const holePunch = createHolePunch({
+    native: quic,
+    signed: (at) => {
+      const token = storage.getItem(DEVICE_TOKEN)
+      return awake && token && trust.admits(at) ? { [AUTHORIZATION]: `${BEARER}${token}`, [USER_AGENT_HEADER]: USER_AGENT } : null
+    },
+    later,
   })
 
   /** Sends through the native client, whose errors keep the certificate failure that the default fetch hides. A sign-in and the first check wait at most a probe's time, and stop when the pairing is cancelled. */
@@ -273,6 +289,8 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     if (copyChanged(state, previous)) cancelSave ??= later(saveCopy, SNAPSHOT_SAVE_MS)
   })
   forgetWhenSignedOut(store, files)
+  chosenRoute.subscribe(considerPunch)
+  direct.subscribe(considerPunch)
 
   function saveCopy() {
     cancelSave?.()
@@ -379,6 +397,16 @@ export function createConnection(server: ServerRecord, { storage, notify, change
 
   function kindOf(url: string): AddressKind {
     return addresses.find((address) => address.url === url)?.kind ?? pairedKind(url)
+  }
+
+  /** Punches past the relay while the app reaches its server there, awake, and the server listed where it takes QUIC past it under the relay's name. */
+  function considerPunch() {
+    const at = origin.origin
+    if (!awake || cancelled() || kindOf(at) !== "connect" || direct.getState()?.host !== origin.hostname) {
+      holePunch.stop()
+      return
+    }
+    holePunch.heard(at, socketTransports.getState()[origin.host])
   }
 
   /** Notes the address a pick chose, and while it is the relay and the app is awake, looks for a closer one. */
@@ -521,6 +549,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     invalidate()
     stopReprobing()
     upgrade.stop()
+    holePunch.stop()
     gate.close()
     store.getState().stopEvents()
     for (const socket of sockets) socket.close()
@@ -536,6 +565,8 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   /** A server proved on the network the phone just left proves nothing on this one, so the app checks again as it does after waking. */
   function networkChanged() {
     if (!awake) return
+    holePunch.forget()
+    if (socketTransports.getState()[origin.host] === "punched") socketTransports.setState({ [origin.host]: undefined })
     pause()
     void resume()
   }
@@ -576,11 +607,14 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     },
     wake: async () => {
       stopWatching ??= watchNetwork(expoNetwork, { heard: networkHeard, changed: networkChanged })
+      stopHearingSockets ??= socketTransports.subscribe(considerPunch)
       await resume()
     },
     suspend: () => {
       stopWatching?.()
       stopWatching = null
+      stopHearingSockets?.()
+      stopHearingSockets = null
       pause()
     },
     signOut: async () => {

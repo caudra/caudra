@@ -19,8 +19,8 @@ type SocketData = string | ArrayBuffer | ArrayBufferView<ArrayBuffer>
 
 export type OpenWebSocket = (url: URL, protocols: readonly string[]) => Socket
 
-/** What a socket to a `caudra connect` host runs over: HTTP/3, or a platform WebSocket. */
-export type SocketTransport = "quic" | "websocket"
+/** What a socket to a `caudra connect` host runs over: HTTP/3 through the relay, HTTP/3 through a hole a punch made past it, or a platform WebSocket. */
+export type SocketTransport = "quic" | "punched" | "websocket"
 
 /** Hears what the last socket to `host` opened over. */
 export type TransportHeard = (host: string, transport: SocketTransport) => void
@@ -76,7 +76,7 @@ export function createQuicSockets(native: QuicModule | null, openWebSocket: Open
     }
     const id = nextId++
     const openedOn = network
-    const socket = new QuicSocket(id, native, () => heard(url.host, "quic"), () => {
+    const socket = new QuicSocket(id, native, (direct) => heard(url.host, direct ? "punched" : "quic"), () => {
       sockets.delete(id)
       try {
         native.release(id)
@@ -120,7 +120,7 @@ class QuicSocket implements Socket {
   constructor(
     private readonly id: number,
     private readonly native: QuicModule,
-    private readonly opened: () => void,
+    private readonly opened: (direct: boolean) => void,
     private readonly release: () => void,
     private readonly fallBack: () => Socket,
   ) {}
@@ -182,7 +182,7 @@ class QuicSocket implements Socket {
       case "opened":
         if (this.state !== READY_STATE.connecting) return
         this.state = READY_STATE.open
-        this.opened()
+        this.opened(event.direct === true)
         this.listeners.dispatch("open", {})
         return
       case "text":

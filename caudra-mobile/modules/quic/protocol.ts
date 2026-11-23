@@ -12,12 +12,15 @@ export type Unreached = "name" | "certificate" | "connection" | "noExtendedConne
 
 /** What one socket tells, in order: `opened`, `unanswered` or `closed` first, and at most one `closed`, never after `unanswered`. */
 export type QuicEvent = { id: number } & (
-  | { type: "opened"; protocol: string }
+  | { type: "opened"; protocol: string; direct?: boolean }
   | { type: "unanswered"; unreached: Unreached; reason: string }
   | { type: "text"; text: string }
   | { type: "binary"; data: ArrayBuffer | ArrayBufferView }
   | { type: "closed"; code: number; reason: string; clean: boolean }
 )
+
+/** How a punch round ended: a punch of the server's came from `address`, none came, or the round never ran. */
+export type Punched = { type: "through"; address: string } | { type: "missed" } | { type: "failed"; reason: string }
 
 /** WebSockets over HTTP/3, each named by the id the app gave it. */
 export interface QuicModule {
@@ -28,6 +31,13 @@ export interface QuicModule {
   close(id: number, code: number | null, reason: string): void
   /** Frees socket `id` once it told its last event, or drops it before that, which ends its connection without another event. */
   release(id: number): void
+  /**
+   * Asks the server at the `https:` URL `url` for a punch round over the connection the sockets to its host share, with
+   * `headers`, and punches toward the candidates it offers. Absent where the platform cannot punch.
+   */
+  punch?(url: string, headers: Record<string, string>): Promise<Punched>
+  /** Opens later sockets to `host` at `port` at `candidates` first, past the relay, until the network changes. None opens them through the relay again. */
+  prefer?(host: string, port: number, candidates: string[]): void
   addListener(event: "onSocketEvent", listener: (event: QuicEvent) => void): EventSubscription
   /** The phone's network changed, and the sockets moved to it. */
   addListener(event: "onNetworkChanged", listener: () => void): EventSubscription

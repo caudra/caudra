@@ -211,6 +211,17 @@ test("the app hears whether each socket to a connect host opened over QUIC or as
   expect(heard).toEqual([[HOST, "quic"], [HOST, "websocket"], [HOST, "websocket"], [new URL(OTHER_SOCKET_URL).host, "websocket"]])
 })
 
+test("a socket that opened past the relay, through a hole a punch made, is heard as punched", () => {
+  const { quic, heard, open } = transport()
+  open()
+  open()
+
+  quic.tell({ ...OPENED, direct: true })
+  quic.tell({ ...OPENED, id: 1, direct: false })
+
+  expect(heard).toEqual([[HOST, "punched"], [HOST, "quic"]])
+})
+
 test("a socket after one that went unanswered opens as a platform WebSocket given its URL as a string", () => {
   const quic = fakeQuic()
   globalThis.WebSocket = StrictWebSocket as unknown as typeof WebSocket
