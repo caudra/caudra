@@ -82,7 +82,7 @@ use crate::events::{
 };
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::interfaces::pair_interfaces;
-use crate::node::{AcpClient, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE};
+use crate::node::{AcpClient, FRAMES_PREFIX, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE};
 use crate::projects::{PROJECTS_PATH, Projects};
 use crate::push::{Live, Timing};
 use crate::qr;
@@ -420,7 +420,7 @@ impl TestNode {
                 state_dir: state_dir.clone(),
                 projects: Arc::clone(&projects),
                 take_overs: TakeOvers::new(None),
-                prefix,
+                frame_prefix: prefix,
                 policy: None,
                 diffs: Arc::default(),
             });
@@ -462,7 +462,7 @@ impl TestNode {
         let state = private_dir();
         let root = state.path().canonicalize().unwrap();
         let identity = identity.unwrap_or_else(|| NodeIdentity::load_or_create(&root).unwrap());
-        let prefix = format!("{NODES_PREFIX}{}", node_id(identity.public()));
+        let prefix = format!("{FRAMES_PREFIX}{}", node_id(identity.public()));
         let (node, sessions, projects) = serves(&StateDir::from_path(root.clone()), prefix);
         Self {
             identity,

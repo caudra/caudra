@@ -8,9 +8,10 @@ const FILE_QUERY = "\\?path=[^&#]+(&include_ignored=true)?&"
 /** A worktree path a download names, which is empty for the whole worktree. */
 const DOWNLOAD_QUERY = "\\?path=[^&#]*(&include_ignored=true)?&"
 
-/** A ticketed URL of a stored file or a worktree file on any node. */
+/** A ticketed URL of a stored file or a worktree file in any node's frame
+ * content. */
 function ticketUrl(route: string): RegExp {
-  return new RegExp(`^\\/api\\/n\\/${NODE_ID_SOURCE}\\/${route}ticket=[A-Za-z0-9_-]{43}(&instance=[A-Za-z0-9_%+.-]+)?$`)
+  return new RegExp(`^\\/f\\/${NODE_ID_SOURCE}\\/${route}ticket=[A-Za-z0-9_-]{43}(&instance=[A-Za-z0-9_%+.-]+)?$`)
 }
 
 const count = z.number().int().nonnegative()

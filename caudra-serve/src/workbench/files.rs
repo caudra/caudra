@@ -295,7 +295,7 @@ pub(super) async fn play_ticket(
     Json(request): Json<FileQuery>,
 ) -> Result<Json<PlayTicketReply>, ApiError> {
     let scope = file_scope(
-        &state.prefix,
+        &state.frame_prefix,
         PLAY_PATH,
         &id,
         &request.path,
@@ -325,7 +325,7 @@ pub(super) async fn play(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let scope = file_scope(
-        &state.prefix,
+        &state.frame_prefix,
         PLAY_PATH,
         &id,
         &query.path,
@@ -365,7 +365,7 @@ pub(super) async fn svg_frame_ticket(
     Json(request): Json<FileQuery>,
 ) -> Result<Json<FrameTicketReply>, ApiError> {
     let scope = file_scope(
-        &state.prefix,
+        &state.frame_prefix,
         SVG_FRAME_PATH,
         &id,
         &request.path,
@@ -390,7 +390,7 @@ pub(super) async fn svg_frame(
     Query(ticket): Query<TicketQuery>,
 ) -> Result<Response, ApiError> {
     let scope = file_scope(
-        &state.prefix,
+        &state.frame_prefix,
         SVG_FRAME_PATH,
         &id,
         &query.path,

@@ -2,7 +2,7 @@ import type { z } from "zod"
 
 import { Refused, signedIn, type Send } from "@/lib/api"
 import { fromBase64 } from "@/lib/base64"
-import type { NodeId } from "@/lib/node"
+import { framePath, type NodeId } from "@/lib/node"
 import { instancePath } from "@/nodes/routing"
 import { SignedOut } from "@/store/shell"
 import {
@@ -65,7 +65,7 @@ export async function frameTicket(
   const response = await send(frameTicketUrl(hash, node, instance), { method: "POST", signal })
   const { url } = frameTicketSchema.parse(await response.json())
   if (
-    !url.startsWith(`${mediaUrl(hash, node)}/frame?`) ||
+    !url.startsWith(`${framePath(mediaUrl(hash, node))}/frame?`) ||
     new URL(url, location.origin).searchParams.get("instance") !== (instance ?? null)
   )
     throw new Error("The preview ticket belongs to another media item.")
@@ -100,7 +100,7 @@ async function sourceTicket<T extends { url: string }>(
   const ticket = schema.parse(await response.json())
   const url = new URL(ticket.url, location.origin)
   if (
-    url.pathname !== `${base}/${kind}` ||
+    url.pathname !== framePath(`${base}/${kind}`) ||
     url.searchParams.get("instance") !== selected ||
     url.searchParams.get("path") !== path ||
     (url.searchParams.get("include_ignored") === "true") !== includeIgnored

@@ -133,7 +133,7 @@ use instance::{SERVE_DIRECTORY, ServerUrl};
 use interfaces::{PairInterface, is_tailscale, pair_interfaces};
 use lifetime::Lifetime;
 use link::{HostedSessions, LinkHub};
-use node::{LocalNode, Node, NodeState, Nodes, SELF_PREFIX};
+use node::{LocalNode, Node, NodeState, Nodes, SELF_FRAME_PREFIX};
 #[cfg(not(feature = "web-ui"))]
 use placeholder::web_ui_build;
 use projects::{Changing, WORKTREE_LIFETIME};
@@ -756,7 +756,7 @@ impl Server {
             state_dir: state_dir.clone(),
             projects,
             take_overs,
-            prefix: SELF_PREFIX.to_owned(),
+            frame_prefix: SELF_FRAME_PREFIX.to_owned(),
             policy: None,
             diffs: Arc::default(),
         }));

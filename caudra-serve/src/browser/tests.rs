@@ -53,7 +53,7 @@ use super::{
     DEVICE_ONLY, DEVTOOLS_CSP, NOT_A_PROJECT,
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
-use crate::node::{NodeChanges, SELF_PREFIX};
+use crate::node::{NodeChanges, SELF_FRAME_PREFIX, SELF_PREFIX};
 use crate::projects::PROJECTS_PATH;
 use crate::test_server::{Reply, TestServer, projects_of, self_path};
 use crate::{Limits, SERVE_LIMITS};
@@ -190,6 +190,10 @@ impl Fixture {
 
     fn path(&self, suffix: &str) -> String {
         format!("{SELF_PREFIX}/browser/{}/{suffix}", self.id)
+    }
+
+    fn frame_path(&self, suffix: &str) -> String {
+        format!("{SELF_FRAME_PREFIX}/browser/{}/{suffix}", self.id)
     }
 
     fn device(&self, method: Method, path: &str, body: Option<Value>) -> Reply {
@@ -552,7 +556,7 @@ fn a_viewer_socket_from_another_origin_is_refused() {
 fn the_devtools_socket_needs_its_ticket_whatever_the_origin() {
     let fixture = Fixture::without_browser();
     let request = fixture.socket_request(
-        &fixture.path(&format!("devtools/tab/{BOGUS_TICKET}")),
+        &fixture.frame_path(&format!("devtools/tab/{BOGUS_TICKET}")),
         NULL_ORIGIN,
         None,
     );
@@ -748,7 +752,7 @@ fn the_dom_frame_and_resources_open_only_for_a_live_viewer() {
         };
         (socket, capability, events)
     });
-    let served = fixture.path(&format!("dom/res/{capability}/"));
+    let served = fixture.frame_path(&format!("dom/res/{capability}/"));
     let copy = serde_json::to_string(&events).unwrap();
     let at = copy.find(&served).expect(NOT_PROXIED) + served.len();
     let number: String = copy[at..]
@@ -790,7 +794,7 @@ fn the_dom_frame_and_resources_open_only_for_a_live_viewer() {
         frame.headers[CONTENT_SECURITY_POLICY],
         frame_policy(
             host,
-            &resources(SELF_PREFIX, &fixture.id),
+            &resources(SELF_FRAME_PREFIX, &fixture.id),
             &capability,
             nonce
         )
@@ -812,7 +816,7 @@ fn the_dom_frame_and_resources_open_only_for_a_live_viewer() {
     }
     for path in [
         format!("{served}{OUT_OF_RANGE}"),
-        fixture.path(&format!("dom/res/{UNKNOWN_CAPABILITY}/{number}")),
+        fixture.frame_path(&format!("dom/res/{UNKNOWN_CAPABILITY}/{number}")),
     ] {
         assert_eq!(from_frame(&path).status, StatusCode::NOT_FOUND, "{path}");
     }
@@ -1458,13 +1462,13 @@ fn golden_wire_fixtures_match() {
         ],
         "domFrameTicketRequest": DomFrameTicketRequest { capability: CAPABILITY.to_owned() },
         "domFrameTicketReply": DomFrameTicketReply {
-            url: format!("{SELF_PREFIX}/browser/p1/dom/frame/{CAPABILITY}?ticket=t1"),
+            url: format!("{SELF_FRAME_PREFIX}/browser/p1/dom/frame/{CAPABILITY}?ticket=t1"),
         },
         "ticketRequest": TicketRequest { kind: ViewerKind::Screencast },
         "devtoolsTicketRequest": DevtoolsTicketRequest { tab: "8A1F".to_owned() },
         "devtoolsTicketReply": DevtoolsTicketReply {
-            frontend: format!("{SELF_PREFIX}/browser/p1/devtools-ui/devtools_app.html"),
-            socket: format!("{SELF_PREFIX}/browser/p1/devtools/8A1F/t1"),
+            frontend: format!("{SELF_FRAME_PREFIX}/browser/p1/devtools-ui/devtools_app.html"),
+            socket: format!("{SELF_FRAME_PREFIX}/browser/p1/devtools/8A1F/t1"),
         },
         "status": BrowserStatus {
             executable: Some(found),
