@@ -11,12 +11,12 @@ import { IntentsInbox } from "~/intents/inbox"
 import { AppStack } from "~/navigation/app-stack"
 import { loadRegistry } from "~/servers/registry"
 import { ServersProvider } from "~/servers/provider"
-import { openQuicSocket } from "~/servers/quic"
+import { quicSockets } from "~/servers/quic"
 
 export { ErrorBoundary } from "expo-router"
 
 const registryLoad = loadRegistry()
-offerNativeSockets(openQuicSocket)
+offerNativeSockets(quicSockets.open)
 const BACKGROUND = "--background"
 const FOREGROUND = "--foreground"
 

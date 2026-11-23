@@ -819,3 +819,142 @@ async fn a_preferred_candidate_that_never_answers_gives_way_to_the_relay() {
 
     assert_eq!(next(&mut heard).await, opened_with(PROTOCOL));
 }
+
+/// A host pinned to a candidate opens its sockets there, past the relay.
+#[tokio::test]
+async fn a_pinned_candidate_carries_the_sockets() {
+    let server = server(true);
+    let dialer = dialer(&server, generous());
+    dialer.pin(
+        SERVER_NAME,
+        SECURE_PORT,
+        vec![server.endpoint.local_addr().unwrap()],
+    );
+
+    let (_socket, mut heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert_eq!(
+        next(&mut heard).await,
+        Some(SocketEvent::Opened {
+            protocol: PROTOCOL.to_owned(),
+            direct: true,
+        })
+    );
+}
+
+/// Pinning a host again to the same candidate, as the app does before each
+/// socket, keeps the connection its sockets share.
+#[tokio::test]
+async fn pinning_again_to_the_same_candidate_keeps_the_shared_connection() {
+    let server = server(true);
+    let dialer = dialer(&server, generous());
+    let candidate = server.endpoint.local_addr().unwrap();
+    dialer.pin(SERVER_NAME, SECURE_PORT, vec![candidate]);
+    let (_first, mut first_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+    assert!(matches!(
+        next(&mut first_heard).await,
+        Some(SocketEvent::Opened { direct: true, .. })
+    ));
+
+    dialer.pin(SERVER_NAME, SECURE_PORT, vec![candidate]);
+    let (_second, mut second_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert!(matches!(
+        next(&mut second_heard).await,
+        Some(SocketEvent::Opened { direct: true, .. })
+    ));
+    assert_eq!(server.connections(), 1);
+}
+
+/// A pinned candidate that never answers leaves the socket unanswered,
+/// so the app opens a WebSocket at the address it picked, and nothing
+/// goes through the relay.
+#[tokio::test]
+async fn a_pinned_candidate_that_never_answers_never_gives_way_to_the_relay() {
+    let server = server(true);
+    let silent = UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).await.unwrap();
+    let dialer = dialer(&server, timing(SHORT, UNREACHED));
+    dialer.pin(SERVER_NAME, SECURE_PORT, vec![silent.local_addr().unwrap()]);
+
+    let (_socket, mut heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert_eq!(
+        next(&mut heard).await,
+        Some(SocketEvent::Unanswered {
+            unreached: Unreached::TimedOut,
+            reason: TIMED_OUT.to_owned()
+        })
+    );
+    assert_eq!(server.connections(), 0);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Choice {
+    Prefer,
+    Pin,
+    Neither,
+}
+
+/// For one host, `pin` and `prefer` replace each other, the last call
+/// wins, and no candidates dials through the relay again: a pinned
+/// candidate that never answers leaves the socket unanswered, a preferred
+/// one gives way to the relay.
+#[test_case(Choice::Prefer, Choice::Pin, None ; "pin_after_prefer")]
+#[test_case(Choice::Pin, Choice::Prefer, opened_with(PROTOCOL) ; "prefer_after_pin")]
+#[test_case(Choice::Pin, Choice::Neither, opened_with(PROTOCOL) ; "nothing_after_pin")]
+#[test_case(Choice::Prefer, Choice::Neither, opened_with(PROTOCOL) ; "nothing_after_prefer")]
+#[tokio::test]
+async fn the_last_of_pin_and_prefer_decides_where_sockets_dial(
+    first: Choice,
+    last: Choice,
+    expected: Option<SocketEvent>,
+) {
+    let server = server(true);
+    let silent = UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).await.unwrap();
+    let dialer = dialer(
+        &server,
+        Timing {
+            direct_within: SHORT,
+            ..timing(SHORT * 3, UNREACHED)
+        },
+    );
+    for choice in [first, last] {
+        let candidates = vec![silent.local_addr().unwrap()];
+        match choice {
+            Choice::Prefer => dialer.prefer(SERVER_NAME, SECURE_PORT, candidates),
+            Choice::Pin => dialer.pin(SERVER_NAME, SECURE_PORT, candidates),
+            Choice::Neither => dialer.pin(SERVER_NAME, SECURE_PORT, Vec::new()),
+        }
+    }
+
+    let (_socket, mut heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    let expected = expected.unwrap_or(SocketEvent::Unanswered {
+        unreached: Unreached::TimedOut,
+        reason: TIMED_OUT.to_owned(),
+    });
+    assert_eq!(next(&mut heard).await, Some(expected));
+}
+
+/// Preferring a punched candidate again, as a later round that got
+/// through to the same address does, keeps later sockets past the relay.
+#[tokio::test]
+async fn preferring_the_same_punched_candidate_again_keeps_sockets_past_the_relay() {
+    let (server, relay) = punching_server().await;
+    let dialer = dialer_behind(&server, relay, Nat::Filtering);
+    let candidate = punched(&dialer).await.unwrap();
+    dialer.prefer(SERVER_NAME, SECURE_PORT, vec![candidate]);
+    let (_first, mut first_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+    assert!(matches!(
+        next(&mut first_heard).await,
+        Some(SocketEvent::Opened { direct: true, .. })
+    ));
+
+    dialer.prefer(SERVER_NAME, SECURE_PORT, vec![candidate]);
+    let (_second, mut second_heard) = opened(&dialer, SERVER_NAME, OPENED_PATH);
+
+    assert!(matches!(
+        next(&mut second_heard).await,
+        Some(SocketEvent::Opened { direct: true, .. })
+    ));
+}

@@ -64,9 +64,14 @@ export function directVia(transport: SocketTransport | undefined): string | null
   return transport === "punched" ? DIRECT_VIA.punched : null
 }
 
-/** What the sockets to `url` run over: what the quic layer `heard` for a relay host, which it may not have yet, and WebSocket anywhere else. */
-export function socketTransport(url: string, heard: SocketTransport | undefined): SocketTransport | undefined {
-  return isRelay(new URL(url)) ? heard : "websocket"
+/** The host the sockets of the route to `url` open at: the connect host while they run over QUIC on a nearby route to it, else `url`'s. */
+export function socketHost(url: string, nearbyHost: string | null): string {
+  return nearbyHost ?? new URL(url).host
+}
+
+/** What the sockets of the route to `url` run over: what the quic layer `heard` for their host when that is a connect host, which it may not have yet, and WebSocket anywhere else. */
+export function socketTransport(url: string, nearbyHost: string | null, heard: SocketTransport | undefined): SocketTransport | undefined {
+  return nearbyHost !== null || isRelay(new URL(url)) ? heard : "websocket"
 }
 
 /** The route's label, with the protocol when its sockets run over QUIC. */

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import type { ConnectionFailure } from "@/connection/diagnosis"
 
-import { CONNECT_PROBE_MS, NEARBY_PROBE_MS, firstReachable, parseAddresses, parseDirect, probeOrder, type Address, type Candidate, type DirectPaths } from "./address"
+import { CONNECT_PROBE_MS, NEARBY_PROBE_MS, firstReachable, parseAddresses, parseDirect, probeOrder, punchable, type Address, type Candidate, type CandidateVia, type DirectPaths } from "./address"
 
 const DIRECT = "http://192.168.1.20:22837"
 const TAILNET = "http://100.101.102.103:22837"
@@ -10,6 +10,8 @@ const LOOPBACK = "http://127.0.0.1:7788"
 const CONNECT_HOST = "quiet-otter.d.caudra.net"
 const IPV6_CANDIDATE = "[2001:db8::22]:41641"
 const PUBLIC_CANDIDATE = "203.0.113.7:51234"
+const TAILSCALE_CANDIDATE = "100.101.102.103:41641"
+const LAN_CANDIDATE = "192.168.1.20:41641"
 const ADDRESSES: Address[] = [
   { kind: "connect", url: CONNECT },
   { kind: "tailscale", url: TAILNET },
@@ -102,12 +104,27 @@ test.each<[string, unknown, DirectPaths | null]>([
     { addresses: [], direct: [{ address: IPV6_CANDIDATE, via: "carrier-pigeon" }, { address: PUBLIC_CANDIDATE, via: "public" }], direct_host: CONNECT_HOST },
     { host: CONNECT_HOST, candidates: [{ address: PUBLIC_CANDIDATE, via: "public" }] },
   ],
+  [
+    "nearby candidates on the tailnet and the LAN",
+    { addresses: [], direct: [{ address: TAILSCALE_CANDIDATE, via: "tailscale" }, { address: LAN_CANDIDATE, via: "lan" }], direct_host: CONNECT_HOST },
+    { host: CONNECT_HOST, candidates: [{ address: TAILSCALE_CANDIDATE, via: "tailscale" }, { address: LAN_CANDIDATE, via: "lan" }] },
+  ],
   ["a server too old to list any", { addresses: [{ kind: "connect", url: CONNECT }] }, null],
   ["candidates without a host", { addresses: [], direct: [{ address: PUBLIC_CANDIDATE, via: "public" }] }, null],
   ["only ways this build does not know", { addresses: [], direct: [{ address: PUBLIC_CANDIDATE, via: "carrier-pigeon" }], direct_host: CONNECT_HOST }, null],
   ["a direct list that is not one", { addresses: [], direct: "nearby", direct_host: CONNECT_HOST }, null],
 ])("direct paths: %s", (_case, body, expected) => {
   expect(parseDirect(body)).toEqual(expected)
+})
+
+test.each<[CandidateVia, boolean]>([
+  ["ipv6", true],
+  ["public", true],
+  ["punched", false],
+  ["tailscale", false],
+  ["lan", false],
+])("a punch may aim at a %s candidate: %p", (via, aimed) => {
+  expect(punchable({ address: PUBLIC_CANDIDATE, via })).toBe(aimed)
 })
 
 test("addresses read the same with or without direct paths", () => {

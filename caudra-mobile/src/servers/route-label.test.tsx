@@ -8,6 +8,7 @@ import { PROTOCOLS, REACH_TEXT, type Route } from "~/servers/route"
 import { RouteLabel } from "~/servers/route-label"
 
 const HOME_LAN = "http://192.168.1.20:22837"
+const HOME_TAILNET = "http://100.64.0.2:22837"
 const RELAY_HOST = "quiet-otter.d.caudra.net"
 const RELAY_URL = `https://${RELAY_HOST}`
 const ROUTE_LABEL = "route-label"
@@ -19,9 +20,9 @@ afterEach(() => {
   socketTransports.setState({}, true)
 })
 
-async function showLabel(route: Route | null) {
+async function showLabel(route: Route | null, nearbyHost: string | null = null) {
   const store = createStore<Route | null>(() => route)
-  await render(<RouteLabel connection={{ route: store }} />)
+  await render(<RouteLabel connection={{ route: store, nearbyHost: createStore<string | null>(() => nearbyHost) }} />)
   return store
 }
 
@@ -84,4 +85,29 @@ test("before a socket to the relay opened the sheet names no protocol", async ()
   const sheet = screen.getByTestId(ROUTE_SHEET)
   expect(sheet).not.toHaveTextContent(PROTOCOLS.quic, { exact: false })
   expect(sheet).not.toHaveTextContent(PROTOCOLS.websocket, { exact: false })
+})
+
+test.each([
+  ["Tailscale", HOME_TAILNET, "tailscale" as const, ROUTE_PATHS.tailscale],
+  ["LAN", HOME_LAN, "direct" as const, ROUTE_PATHS.lan],
+])("sockets over QUIC on the %s route read that route · QUIC, looked up by the socket host, and the sheet says HTTP/3", async (_, url, kind, path) => {
+  socketTransports.setState({ [RELAY_HOST]: "quic", [new URL(url).host]: "websocket" })
+  await showLabel({ url, kind, reach: "closest" }, RELAY_HOST)
+  expect(screen.getByTestId(ROUTE_LABEL)).toHaveTextContent(`${path}${ROUTE_SEPARATOR}${TRANSPORTS.quic}`)
+
+  await fireEvent.press(screen.getByTestId(ROUTE_LABEL))
+
+  const sheet = screen.getByTestId(ROUTE_SHEET)
+  expect(sheet).toHaveTextContent(url, { exact: false })
+  expect(sheet).toHaveTextContent(PROTOCOLS.quic, { exact: false })
+  expect(sheet).not.toHaveTextContent(DIRECT_VIA.punched, { exact: false })
+})
+
+test("sockets on the Tailscale route that fell back to a WebSocket at its address read Tailscale alone", async () => {
+  socketTransports.setState({ [RELAY_HOST]: "websocket" })
+  await showLabel({ url: HOME_TAILNET, kind: "tailscale", reach: "closest" }, RELAY_HOST)
+
+  expect(screen.getByTestId(ROUTE_LABEL)).toHaveTextContent(ROUTE_PATHS.tailscale)
+  await fireEvent.press(screen.getByTestId(ROUTE_LABEL))
+  expect(screen.getByTestId(ROUTE_SHEET)).toHaveTextContent(PROTOCOLS.websocket, { exact: false })
 })
