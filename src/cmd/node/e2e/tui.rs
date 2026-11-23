@@ -725,13 +725,13 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     assert_eq!(visible, initial);
     let ticket = hub.json(
         Method::POST,
-        &path(&format!("/browser/{project}/ticket")),
-        Some(json!({})),
+        &path(&format!("/browser/{project}/viewer/screencast/ticket")),
+        None,
     );
     let mut browser = socket(
         &hub,
         &runtime,
-        &path(&format!("/browser/{project}/viewer/screencast")),
+        &path(&format!("/browser/{project}/viewer/screencast/connect")),
         &format!(
             "caudra.browser, caudra.ticket.{}",
             ticket["ticket"].as_str().unwrap()
