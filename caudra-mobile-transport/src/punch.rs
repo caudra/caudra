@@ -66,6 +66,10 @@ pub enum PunchError {
     Offer(String),
     #[error("a punch round of that number already runs")]
     RoundTaken,
+    #[error(
+        "the session to the server runs past the relay, and only one through it is offered a punch round"
+    )]
+    PastTheRelay,
 }
 
 impl From<Failure> for PunchError {
@@ -290,7 +294,8 @@ impl Dialer {
     /// the endpoint's socket. First it gathers, so the server punches
     /// toward the mapping the device's NAT gives each family it has. The
     /// candidate a punch of the server's came from, or `None` once the
-    /// round ended without one.
+    /// round ended without one. While the host's sockets go past the
+    /// relay, it asks nothing, as the server offers rounds only through it.
     pub async fn punch(
         &self,
         url: &str,
@@ -311,10 +316,16 @@ impl Dialer {
         let mut gathering = target.clone();
         gathering.set_path(&format!("{}{GATHER_SUFFIX}", target.path()));
         let gathering = post(&gathering, headers)?;
+        if self.goes_past_the_relay(host, port) {
+            return Err(PunchError::PastTheRelay);
+        }
         let timing = self.timing();
         let lease = time::timeout(timing.open_within, self.lease(host, port))
             .await
             .map_err(|_| PunchError::TimedOut)??;
+        if lease.direct() {
+            return Err(PunchError::PastTheRelay);
+        }
         let relayed = lease.session().connection().remote_address();
         let (families, gathering) = self.gather(host, port, gathering, relayed).await;
         if let Ok(told) = HeaderValue::from_str(&gathering.token()) {

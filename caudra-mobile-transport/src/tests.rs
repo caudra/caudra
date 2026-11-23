@@ -41,8 +41,8 @@ use tokio::time::{self, Instant};
 use crate::pool::{Origin, retired};
 use crate::socket::{ABNORMAL_CLOSURE, Failure, TIMED_OUT};
 use crate::{
-    Dialer, MAX_QUEUED_MESSAGES, QuicSocket, SocketError, SocketEvent, SocketListener, Timing,
-    Unreached, public_roots,
+    Dialer, MAX_QUEUED_MESSAGES, PunchError, QuicSocket, SocketError, SocketEvent, SocketListener,
+    Timing, Unreached, public_roots,
 };
 
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -1188,4 +1188,24 @@ async fn preferring_the_same_punched_candidate_again_keeps_sockets_past_the_rela
         next(&mut second_heard).await,
         Some(SocketEvent::Opened { direct: true, .. })
     ));
+}
+
+/// The server offers rounds only through the relay, so once a punch got
+/// through and the host's sockets go past the relay, another round asks
+/// nothing and takes no connection.
+#[tokio::test]
+async fn a_punch_while_sockets_go_past_the_relay_asks_nothing() {
+    let (server, relay) = punching_server().await;
+    let dialer = dialer_behind(&server, relay, Nat::Filtering);
+    let candidate = punched(&dialer).await.unwrap();
+    dialer.prefer(SERVER_NAME, SECURE_PORT, vec![candidate]);
+    let connections = server.connections();
+    let url = format!("https://{SERVER_NAME}{PUNCH_PATH}");
+
+    let again = time::timeout(WAIT, dialer.punch(&url, &HashMap::new()))
+        .await
+        .unwrap();
+
+    assert!(matches!(again, Err(PunchError::PastTheRelay)), "{again:?}");
+    assert_eq!(server.connections(), connections);
 }

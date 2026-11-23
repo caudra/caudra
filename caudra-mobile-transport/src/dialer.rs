@@ -271,6 +271,12 @@ impl Dialer {
         }
     }
 
+    /// Whether later sockets to `host` at `port` dial past the relay first,
+    /// as a punch preferred or the app pinned them there.
+    pub(crate) fn goes_past_the_relay(&self, host: &str, port: u16) -> bool {
+        self.preferred().contains_key(&Origin::new(host, port))
+    }
+
     pub(crate) fn runtime(&self) -> &Handle {
         &self.runtime
     }
