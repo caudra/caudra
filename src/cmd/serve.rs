@@ -794,7 +794,7 @@ pub fn nodes(action: NodesAction) -> Result<ExitCode> {
     };
     let printed = match action {
         NodesAction::List => node_lines(&running)?,
-        NodesAction::Grant { id, scopes } => grant_node(&running, &id, &scopes)?,
+        NodesAction::Grant { id, scopes, .. } => grant_node(&running, &id, &scopes)?,
         NodesAction::Revoke { id } => revoke_node(&running, &id)?,
     };
     println!("{printed}");

@@ -2419,6 +2419,7 @@ mod over_the_socket {
     const LISTED_REVOKED: &str = "  revoked ";
     const GRANTED_NAMES: [&str; 2] = ["mail", "sessions"];
     const LISTED_GRANTED: &str = "linked, 0 sessions; grants: sessions, mail";
+    const LISTED_NO_GRANTS: &str = "; grants: none";
     const UNKNOWN_SCOPE: &str = "tui";
     const WAKE_CWD: &str = "/work";
     const NOT_RUNNING: &str = "the hub did not answer as running";
@@ -2543,6 +2544,7 @@ mod over_the_socket {
         rig.until_online(&node.id(), true);
         let linked = node_lines(&running).unwrap();
         let granted = grant_node(&running, &node.id(), &GRANTED_NAMES.map(str::to_owned)).unwrap();
+        let emptied = grant_node(&running, &node.id(), &[]).unwrap();
         let misnamed = grant_node(&running, &node.id(), &[UNKNOWN_SCOPE.to_owned()]);
         let ungranted = grant_node(&running, UNPAIRED_NODE, &GRANTED_NAMES.map(str::to_owned));
         revoke_node(&running, &node.id()).unwrap();
@@ -2554,6 +2556,7 @@ mod over_the_socket {
         assert!(linked.starts_with(&node.id()), "{linked}");
         assert!(linked.ends_with(LISTED_LINKED), "{linked}");
         assert!(granted.ends_with(LISTED_GRANTED), "{granted}");
+        assert!(emptied.ends_with(LISTED_NO_GRANTS), "{emptied}");
         assert!(
             matches!(misnamed, Err(ServeError::UnknownScope { ref name, .. }) if name == UNKNOWN_SCOPE),
             "{misnamed:?}"

@@ -1622,8 +1622,11 @@ pub enum NodesAction {
     Grant {
         /// The node's id, as caudra serve nodes list prints it
         id: String,
-        #[arg(required = true, value_name = "SCOPE")]
+        #[arg(required_unless_present = "none", value_name = "SCOPE")]
         scopes: Vec<String>,
+        /// Grant no scope, so the node stays paired but reaches nothing
+        #[arg(long, conflicts_with = "scopes")]
+        none: bool,
     },
     /// Close every link of a node and refuse it from then on
     Revoke {
@@ -2439,8 +2442,13 @@ mod tests {
     )]
     #[test_case(
         &["caudra", "serve", "nodes", "grant", NODE_ID, "sessions", "mail:wake"],
-        ServeAction::Nodes { action: NodesAction::Grant { id: NODE_ID.to_owned(), scopes: vec!["sessions".to_owned(), "mail:wake".to_owned()] } } ;
+        ServeAction::Nodes { action: NodesAction::Grant { id: NODE_ID.to_owned(), scopes: vec!["sessions".to_owned(), "mail:wake".to_owned()], none: false } } ;
         "grant_node"
+    )]
+    #[test_case(
+        &["caudra", "serve", "nodes", "grant", NODE_ID, "--none"],
+        ServeAction::Nodes { action: NodesAction::Grant { id: NODE_ID.to_owned(), scopes: Vec::new(), none: true } } ;
+        "grant_no_scope"
     )]
     fn serve_actions_ask_the_running_server(args: &[&str], expected: ServeAction) {
         let cli = Cli::try_parse_from(args).unwrap();
@@ -2477,6 +2485,12 @@ mod tests {
         assert!(
             matches!(cli.command, Some(Command::Connect { location: Some(location), yes: true, action: None }) if location.as_str() == choice)
         );
+    }
+
+    #[test_case(&["caudra", "serve", "nodes", "grant", NODE_ID]; "no_scope_without_none")]
+    #[test_case(&["caudra", "serve", "nodes", "grant", NODE_ID, "sessions", "--none"]; "scopes_and_none")]
+    fn grant_refuses_an_ambiguous_scope_list(args: &[&str]) {
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     #[test_case(&["caudra", "connect", "--location", "asia"]; "unknown_location")]
