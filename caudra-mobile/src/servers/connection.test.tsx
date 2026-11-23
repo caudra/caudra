@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, jest, test } from "@jest/globals"
 
+import { TICKET_PATH } from "@/acp/wire"
+import { RETRY_FIRST_MS } from "@/chat/machine/model"
 import { CONNECTION_NOTES, NoAnswer, OtherServer } from "@/connection/diagnosis"
 import { SILENT } from "@/lib/notifier"
-import { DEVICE_TOKEN, type TokenStorage } from "@/store/shell"
+import { DEVICE_TOKEN, INFO_PATH, type ServerInfo, type TokenStorage } from "@/store/shell"
+import { CONNECT_PROBE_MS } from "~/servers/address"
 import { createConnection, type AddressChange, type ConnectionDeps, type ServerConnection } from "~/servers/connection"
 import type { ServerRecord } from "~/servers/registry"
 import { CHALLENGE_PATH, expectedProof, PAIRING, type Pairing, type Sha256 } from "~/servers/trust"
@@ -26,6 +29,7 @@ const UNREACHABLE = "Network request failed"
 /** The timer the platform runs, kept before a test fakes them. */
 const realSetTimeout = globalThis.setTimeout
 const REFUSED_AT_ADDRESS = "fetch failed: java.net.ConnectException: Failed to connect to /192.168.1.20:22837"
+const INFO: ServerInfo = { version: "0", pid: 1, started_at: "", ephemeral: false }
 
 const sha256: Sha256 = async (data) => new Uint8Array(await crypto.subtle.digest("SHA-256", data))
 
@@ -81,6 +85,22 @@ function homeServer() {
   }
   const challenges = () => sent.filter(({ url }) => new URL(url).pathname === CHALLENGE_PATH).length
   return { sent, tokensSeen, answer, challenges }
+}
+
+/**
+ * The paired server at `HOME_LAN`, which proves `VECTOR` and says it is online at once, but never answers a request
+ * for a chat ticket, nor anything else: such a request fails only once aborted, as the native client's does.
+ */
+function ticketlessServer() {
+  let tickets = 0
+  mockFetch.mockImplementation(async (url, init) => {
+    const { pathname } = new URL(url)
+    if (pathname === CHALLENGE_PATH) return Response.json({ proof: await proofFor(init) })
+    if (pathname === INFO_PATH) return Response.json(INFO)
+    if (pathname === TICKET_PATH) tickets += 1
+    return new Promise<Response>((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal!.reason)))
+  })
+  return { tickets: () => tickets }
 }
 
 function memoryStorage(entries: Record<string, string>): TokenStorage {
@@ -223,6 +243,32 @@ describe("on the relay", () => {
       expect(server.challengesAt(HOME_LAN)).toBeGreaterThan(looked)
       expect(connection.route.getState()?.url).toBe(HOME_LAN)
     }))
+})
+
+describe("a chat ticket", () => {
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick", "queueMicrotask"] })
+  })
+  afterEach(() => {
+    jest.useRealTimers()
+  })
+
+  test("that never comes fails after a probe's time, and the chat asks for another", async () => {
+    const server = ticketlessServer()
+    const connection = connect()
+    try {
+      void connection.wake()
+      await untilFaked(() => server.tickets() > 0)
+      expect(server.tickets()).toBe(1)
+
+      await jest.advanceTimersByTimeAsync(CONNECT_PROBE_MS)
+      await after(RETRY_FIRST_MS, () => server.tickets() > 1)
+
+      expect(server.tickets()).toBe(2)
+    } finally {
+      connection.suspend()
+    }
+  })
 })
 
 test("a request proves the address first, and the image access appears only once it has", async () => {

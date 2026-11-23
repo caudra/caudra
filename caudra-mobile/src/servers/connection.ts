@@ -221,9 +221,23 @@ export function createConnection(server: ServerRecord, { storage, notify, change
   const fetchAt = (at: string): Fetch => (path, init) => sendAt(at, path, init)
   const addressedFetch = guarded(trust, () => origin.origin, () => pick(), sendAt)
 
+  /** `addressedFetch`, failing as `NoAnswer` and aborting the request once it took longer than a probe. */
+  function withinProbe(path: string, init: RequestInit): Promise<Response> {
+    const deadline = new AbortController()
+    const signal = init.signal == null ? deadline.signal : either(deadline.signal, init.signal)
+    return new Promise((resolve, reject) => {
+      const cancel = later(() => {
+        deadline.abort()
+        reject(new NoAnswer("timeout"))
+      }, CONNECT_PROBE_MS)
+      void addressedFetch(path, { ...init, signal }).then(resolve, reject).finally(cancel)
+    })
+  }
+
+  /** Requests through the gate. Past it, a socket ticket gets a probe's time: one sent over a network the phone left may never settle, and the chat and terminals try again only once it fails. */
   const serverFetch: Fetch = async (path, init = {}) => {
     await gate.pass(init.signal)
-    return addressedFetch(path, init)
+    return new URL(path, origin).pathname.endsWith(TICKET_SUFFIX) ? withinProbe(path, init) : addressedFetch(path, init)
   }
 
   const page: PageLocation = {
