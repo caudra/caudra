@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { NEEDS_ANSWER, TURN_CANCELLED, TURN_FAILED, TURN_FINISHED, turnAnnouncement } from "#web/chat/announce"
+import { NEEDS_ANSWER, NEEDS_SECRET, TURN_CANCELLED, TURN_FAILED, TURN_FINISHED, turnAnnouncement } from "#web/chat/announce"
 import { emptySession, STOPPED_TEXT } from "@/chat/reducer"
 import type { ChatSession } from "@/chat/types"
 import { sessionOf } from "@/test/transcript"
@@ -8,6 +8,15 @@ import { sessionOf } from "@/test/transcript"
 const REPLY = "The fixture says hello."
 const RUNNING = { promptId: "prompt-1" }
 const ASK = {} as ChatSession["asks"][number]
+const SECRET: ChatSession["asks"][number] = {
+  kind: "question",
+  requestId: 2,
+  nativeId: "secret",
+  message: "API token",
+  questions: [{ question: "API token", header: "Token", options: [], multiple: false, optional: false, default: [], answer: { kind: "secret", name: "API_TOKEN" } }],
+  source: null,
+  subagentId: null
+}
 const idle = emptySession("session-1", "/project")
 const replied = sessionOf([
   { type: "message", key: "user-1", role: "user", text: "Read the fixture." },
@@ -35,6 +44,13 @@ test.each<[string, ChatSession, boolean, number, string | null]>([
     true,
     0,
     NEEDS_ANSWER
+  ],
+  [
+    "a new secret asks for a secret",
+    { ...idle, turn: RUNNING, asks: [ASK, SECRET] },
+    true,
+    1,
+    NEEDS_SECRET
   ],
   [
     "a question already announced says nothing",

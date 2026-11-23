@@ -2,14 +2,15 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import type { AskedQuestion } from "@/acp/controls"
 import type { OutputPage } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
 import { CHILD_DETAILS } from "@/chat/children/words"
 import type { TimelineRow } from "@/chat/timeline"
-import { EVENT_DETAILS, TimelineItem } from "#web/chat/timeline-row"
+import { ASK_KINDS, EVENT_DETAILS, SECRET_ASK, TimelineItem } from "#web/chat/timeline-row"
 import { STATE_LABELS } from "@/chat/tools/model"
 import { ServicesContext, TranscriptContext } from "@/chat/transcript"
-import type { ChatItem } from "@/chat/types"
+import type { Ask, ChatItem } from "@/chat/types"
 import { OPEN_IN_TASKS } from "#web/orchestration/task-link"
 import { createAppStore, StoreContext } from "@/store"
 import { sourceOf } from "@/test/transcript"
@@ -24,6 +25,7 @@ const TASK_KEY = "task:job"
 const TASK_ID = "job"
 const COMMAND = "npm run build"
 const LAST_LINE = "built 3 files"
+const ASK_KEY = "ask:1"
 
 let root: Root | null = null
 
@@ -66,6 +68,30 @@ test("an event too large to send loads its details only once the row is opened",
 
   expect(closed).toEqual([EVENT_DETAILS, [], 0])
   expect(asked).toEqual([HANDLE])
+})
+
+const REGION: AskedQuestion = { header: "Region", question: "Where?", options: [], multiple: false, optional: false, default: [] }
+const TOKEN: AskedQuestion = { ...REGION, header: "Token", question: "Paste the token", answer: { kind: "secret", name: "TOKEN" } }
+
+test.each([
+  ["a question", REGION, ASK_KINDS.question, "lucide-message-circle-question"],
+  ["a secret", TOKEN, SECRET_ASK, "lucide-key-round"],
+])("an open ask for %s names its kind with its own glyph", (_, question, label, glyph) => {
+  const ask: Ask = { kind: "question", requestId: 1, nativeId: "q", message: "", questions: [question], source: null, subagentId: null }
+  const item: ChatItem = { type: "ask", key: ASK_KEY, ask, settled: false }
+  const row: TimelineRow = { kind: "ask", id: ASK_KEY, key: ASK_KEY, turn: "", size: "", footer: null }
+  const host = document.body.appendChild(document.createElement("div"))
+  root = createRoot(host)
+  act(() =>
+    root!.render(
+      <TranscriptContext value={sourceOf([item])}>
+        <TimelineItem row={row} />
+      </TranscriptContext>
+    )
+  )
+  const shown = host.querySelector('[data-testid="inline-ask"]')!
+
+  expect([shown.querySelector(".font-medium")!.textContent, shown.querySelector("svg")!.classList.contains(glyph)]).toEqual([label, true])
 })
 
 /** The card of the background command `task`, shown live. */

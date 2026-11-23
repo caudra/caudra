@@ -334,6 +334,9 @@ export const WEB_ASK_MANY_PROMPT = "From the browser, ask the region and the rel
 export const WEB_ASK_REPLY = "The browser's region question is handled."
 export const WEB_ASK_SIDE_QUESTION = "Why does the deploy need a region at all?"
 export const WEB_ASK_SIDE_ANSWER = "Each region runs a cluster of its own."
+export const WEB_SECRET_PROMPT = "From the browser, ask for the deploy token."
+export const WEB_SECRET_REPLY = "The deploy token is saved."
+export const ASK_SECRET = { name: "DEPLOY_TOKEN", label: "Deploy token", reason: "The deploy reads it to reach the canary hosts." }
 export const UNSCRIPTED_REPLY = "Web smoke session"
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
@@ -552,6 +555,7 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: WEB_ASK_LONG_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_LONG] } } }, { text: WEB_ASK_REPLY }] },
   { prompt: WEB_ASK_MANY_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_REGION, ASK_RELEASE] } } }, { text: WEB_ASK_REPLY }] },
   { prompt: WEB_ASK_SIDE_QUESTION, turns: [{ text: WEB_ASK_SIDE_ANSWER }] },
+  { prompt: WEB_SECRET_PROMPT, turns: [{ tool: { name: "request_secret", arguments: ASK_SECRET } }, { text: WEB_SECRET_REPLY }] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },
   { prompt: MOBILE_PROMPT, turns: [

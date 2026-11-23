@@ -1,4 +1,4 @@
-import { BotIcon, ChevronsDownUpIcon, CircleAlertIcon, CircleCheckIcon, EyeIcon, HandIcon, InfoIcon, ListTreeIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon, TriangleAlertIcon } from "lucide-react"
+import { BotIcon, ChevronsDownUpIcon, CircleAlertIcon, CircleCheckIcon, EyeIcon, HandIcon, InfoIcon, KeyRoundIcon, ListTreeIcon, MessageCircleQuestionIcon, SquareIcon, SquareTerminalIcon, TriangleAlertIcon } from "lucide-react"
 import { memo, useContext, useState } from "react"
 
 import type { TaskReport } from "@/acp/tasks"
@@ -30,7 +30,7 @@ import { DecisionChips } from "#web/chat/tools/decisions"
 import { holdsAnswers, STATE_LABELS } from "@/chat/tools/model"
 import { ToolRow } from "#web/chat/tools/row"
 import { ServicesContext, useItem, useMessageText, useTranscript } from "@/chat/transcript"
-import { secretQuestion } from "@/chat/question"
+import { isSecretAsk, secretQuestion } from "@/chat/question"
 import { RUNNING_TASK, TASK_EXECUTIONS } from "@/chat/shell-view"
 import { OpenShell } from "#web/chat/shells/open-shell"
 import type { Ask, MessageItem, NoticeItem, ToolCallState, Transcript } from "@/chat/types"
@@ -53,7 +53,8 @@ export const BACKGROUND_TASK = "Background task"
 export const COMPACTED = "Context compacted"
 const COMPACTING = "Compacting context…"
 export const EVENT_DETAILS = "Additional event details"
-const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
+export const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
+export const SECRET_ASK = "Secret"
 const NOTICE_ICONS = { info: InfoIcon, success: CircleCheckIcon, warning: TriangleAlertIcon, error: CircleAlertIcon, autopilot: BotIcon }
 const COMMAND_LANGUAGE = "shellscript"
 /** The way to a background task in Tasks, drawn as the button a child's card opens its conversation with. */
@@ -164,11 +165,12 @@ function AskRow({ ask, settled, answer }: { ask: Ask; settled: boolean; answer?:
   const call = asked?.type === "tool" && !projected(asked) ? asked.call : null
   if (!settled && ask.kind === "permission" && call?.execution === "awaitingApproval") return null
   if (settled && call !== null && answersOnCard(ask, call)) return null
-  const Icon = ask.kind === "permission" ? HandIcon : MessageCircleQuestionIcon
+  const secret = isSecretAsk(ask)
+  const Icon = ask.kind === "permission" ? HandIcon : secret ? KeyRoundIcon : MessageCircleQuestionIcon
   return (
     <div className="chat-ask" data-testid="inline-ask" data-settled={settled}>
       <Icon aria-hidden />
-      <span className="flex-none font-medium">{ASK_KINDS[ask.kind]}</span>
+      <span className="flex-none font-medium">{secret ? SECRET_ASK : ASK_KINDS[ask.kind]}</span>
       <span className="chat-ask-what">{brief(askSubject(ask))}</span>
       {settled ? (
         <span className="chat-ask-answer">{answer ?? ASK_CLOSED}</span>

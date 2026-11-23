@@ -300,6 +300,23 @@ test("what needs the user lists first, pins keep their place while they work, an
   expect(container.querySelector(`${SESSION_ROW}[data-session-id="planned"] [data-testid="attention-pill"]`)?.textContent).toBe(ATTENTION_LABELS.plan)
 })
 
+test("a session waiting for a secret lists under what needs the user, with a key and its own word", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("idle", APP), listedIn("token", APP)]))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { token: statusOf("token", { blocked: "secret" }) } })
+
+  const container = mount(store, <SessionList />)
+
+  expect(sectionsOf(container)).toEqual([
+    ["needs", ["token"]],
+    ["recent", ["idle"]],
+  ])
+  const row = container.querySelector(`${SESSION_ROW}[data-session-id="token"]`)!
+  expect(row.getAttribute("data-attention")).toBe("secret")
+  expect(row.querySelector('[data-testid="attention-pill"]')?.textContent).toBe(ATTENTION_LABELS.secret)
+  expect(row.querySelector("svg.lucide-key-round")).not.toBeNull()
+})
+
 test("working sessions keep their rows while a newer list reorders them, and one that starts working lists first", async () => {
   const rows = ["first", "second", "third"].map((id) => listedIn(id, APP))
   const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
