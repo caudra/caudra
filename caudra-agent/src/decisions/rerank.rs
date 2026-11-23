@@ -349,7 +349,7 @@ mod tests {
     use async_lock::Barrier;
     use async_trait::async_trait;
     use caudra_config::PermissionsConfig;
-    use caudra_config::decisions::{DecisionsConfig, FeatureMode};
+    use caudra_config::decisions::{DecisionFeatures, DecisionsConfig, FeatureMode};
     use caudra_decision::{
         Answer, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, NoulAnswer, Usage,
     };
@@ -480,6 +480,7 @@ mod tests {
                 timeout_ms: SHORT_TIMEOUT_MS,
                 rerank_timeout_ms: RERANK_TIMEOUT_MS,
                 log,
+                features: DecisionFeatures::OFF,
                 ..Default::default()
             };
             config.features.memory_search = mode.clone();

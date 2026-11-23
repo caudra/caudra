@@ -5924,7 +5924,7 @@ mod tests {
     use caudra_automation::request::GoalClaim;
     use caudra_automation::snapshot::FiringStatus;
     use caudra_config::ToolKey;
-    use caudra_config::decisions::FeatureMode;
+    use caudra_config::decisions::{AutoRestriction, FeatureMode};
     use caudra_providers::{ContentBlock, Role};
     use caudra_providers::{HistoryItemKind, TokenUsage};
     use caudra_storage::autopilot::{AutopilotBudget, AutopilotStopper};
@@ -6177,13 +6177,16 @@ mod tests {
         assert_eq!(session.meta.record_coverage, coverage.filter(|_| remote));
     }
 
-    #[test_case(false; "passive_config")]
-    #[test_case(true; "restricted_without_endpoint")]
-    fn decision_startup_preserves_marker_only_config_and_session_isolation(restricted: bool) {
+    #[test_case(AutoRestriction::None, false; "passive_config")]
+    #[test_case(AutoRestriction::Always, true; "restricted_without_endpoint")]
+    fn decision_startup_preserves_marker_only_config_and_session_isolation(
+        auto_restriction: AutoRestriction,
+        restricted: bool,
+    ) {
         let temp = TempDir::new().unwrap();
         let state = StateDir::from_path(temp.path().to_path_buf());
         let config = DecisionsConfig {
-            auto_screening_restricted: restricted,
+            auto_restriction,
             ..DecisionsConfig::default()
         };
         let first = initialize_decisions(&config, &state).unwrap().unwrap();
@@ -6191,11 +6194,7 @@ mod tests {
         let manager = permission_manager();
         manager.set_decisions(Some(first.clone()));
         assert_eq!(
-            manager
-                .decisions()
-                .unwrap()
-                .config()
-                .auto_screening_restricted,
+            manager.decisions().unwrap().config().restricts_auto(),
             restricted
         );
         first.mark_flagged();

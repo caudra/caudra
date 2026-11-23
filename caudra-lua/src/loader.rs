@@ -1436,7 +1436,7 @@ mod tests {
         .unwrap();
         let config = merged.unwrap().into_config(false).unwrap();
         assert!(config.always_auto);
-        assert!(config.decisions.auto_screening_restricted);
+        assert!(config.decisions.restricts_auto());
     }
 
     #[test]

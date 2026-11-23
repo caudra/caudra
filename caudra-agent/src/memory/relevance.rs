@@ -869,6 +869,7 @@ pub(crate) mod tests {
                 BASE_URL.parse().unwrap(),
             )),
             log: true,
+            features: DecisionFeatures::OFF,
             ..Default::default()
         };
         features(&mut config.features);

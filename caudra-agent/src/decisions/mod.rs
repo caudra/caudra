@@ -1385,6 +1385,7 @@ mod tests {
             )),
             timeout_ms: TEST_NORMAL_TIMEOUT_MS,
             log,
+            features: DecisionFeatures::OFF,
             ..DecisionsConfig::default()
         };
         config.features.permission_advice = FeatureMode::Advise;
@@ -1560,7 +1561,7 @@ mod tests {
                             .unwrap(),
                     )
                 });
-                config.features = Default::default();
+                config.features = DecisionFeatures::OFF;
                 let session = SessionId::generate();
                 let service = Decisions::new(config, &state_dir)
                     .unwrap()
@@ -1883,7 +1884,7 @@ mod tests {
             let state_dir = StateDir::from_path(path.clone());
             let mut config = config(true);
             if !enabled {
-                config.features = Default::default();
+                config.features = DecisionFeatures::OFF;
             }
             if !base_url {
                 config.endpoint = None;

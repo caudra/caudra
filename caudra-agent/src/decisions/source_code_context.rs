@@ -243,7 +243,7 @@ mod tests {
     use std::time::Instant;
 
     use async_trait::async_trait;
-    use caudra_config::decisions::{DecisionsConfig, FeatureMode};
+    use caudra_config::decisions::{DecisionFeatures, DecisionsConfig, FeatureMode};
     use caudra_decision::{
         Answer, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, NoulAnswer, Usage,
     };
@@ -340,6 +340,7 @@ mod tests {
                     DecisionProtocol::TypeSafe,
                     BASE_URL.parse().unwrap(),
                 )),
+                features: DecisionFeatures::OFF,
                 ..Default::default()
             };
             config.features.source_code_context = mode;

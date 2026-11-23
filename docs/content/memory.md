@@ -150,7 +150,7 @@ The `memory_nudge` decision feature is off by default and supports `shadow` and 
 
 ## Relevance from the decision engine
 
-Three [decision features](/docs/configuration/#reranking) can judge which notes matter. Each is off by default and needs an active [decision endpoint](/docs/providers/#decision-endpoints). They send note names, headings, and redacted excerpts of up to 400 bytes to that engine.
+Three [decision features](/docs/configuration/#reranking) can judge which notes matter. Each is on by default once a [decision endpoint](/docs/providers/#decision-endpoints) is active. They send note names, headings, and redacted excerpts of up to 400 bytes to that engine.
 
 | Feature | Mode | Effect |
 |---------|------|--------|

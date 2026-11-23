@@ -255,7 +255,7 @@ impl PermissionManager {
         let decisions = self.decisions();
         let restricted = decisions
             .as_ref()
-            .is_some_and(|service| service.config().auto_screening_restricted);
+            .is_some_and(|service| service.config().restricts_auto());
         let service = decisions.filter(|service| service.enabled(&DecisionFeature::AutoScreening));
         let enforcing = service.as_ref().is_some_and(|service| {
             service.config().features.auto_screening == FeatureMode::Enforce
@@ -578,8 +578,8 @@ mod tests {
     use crate::types::Answerer;
     use crate::{AgentEvent, CancelToken, EventSender};
     use async_trait::async_trait;
-    use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
-    use caudra_config::decisions::{DecisionsConfig, FeatureMode};
+    use caudra_config::decisions::{AutoRestriction, DecisionEndpoint, DecisionProtocol};
+    use caudra_config::decisions::{DecisionFeatures, DecisionsConfig, FeatureMode};
     use caudra_config::{Effect, PermissionsConfig, ToolKey};
     use caudra_decision::{
         Answer, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, NoulAnswer, Usage,
@@ -696,6 +696,7 @@ mod tests {
                 BASE_URL.parse().unwrap(),
             )),
             timeout_ms: TIMEOUT_MS,
+            features: DecisionFeatures::OFF,
             ..Default::default()
         };
         if matches!(behavior, Behavior::Pending) && !delayed {
@@ -759,16 +760,17 @@ mod tests {
 
     /// A line the shell could not review runs in Auto only on an enforcing
     /// engine's clear answer; anything less asks, and says what was missing.
-    #[test_case(Some(Behavior::Probability(0.0)), FeatureMode::Enforce, false, None; "enforcing_engine_clears_the_line")]
-    #[test_case(Some(Behavior::Probability(1.0)), FeatureMode::Enforce, false, Some(AutoNote::EngineFlagged); "flagged")]
-    #[test_case(Some(Behavior::Probability(0.0)), FeatureMode::Shadow, false, Some(AutoNote::EngineAdvisory); "advice_mode")]
-    #[test_case(None, FeatureMode::Off, false, Some(AutoNote::EngineNeeded); "no_engine")]
-    #[test_case(Some(Behavior::Probability(0.0)), FeatureMode::Enforce, true, Some(AutoNote::Restricted); "restricted")]
-    #[test_case(Some(Behavior::Error), FeatureMode::Enforce, false, Some(AutoNote::EngineUnavailable); "engine_error")]
+    #[test_case(Some(Behavior::Probability(0.0)), FeatureMode::Enforce, AutoRestriction::None, None; "enforcing_engine_clears_the_line")]
+    #[test_case(Some(Behavior::Probability(1.0)), FeatureMode::Enforce, AutoRestriction::None, Some(AutoNote::EngineFlagged); "flagged")]
+    #[test_case(Some(Behavior::Probability(0.0)), FeatureMode::Shadow, AutoRestriction::None, Some(AutoNote::EngineAdvisory); "advice_mode")]
+    #[test_case(None, FeatureMode::Off, AutoRestriction::None, Some(AutoNote::EngineNeeded); "no_engine")]
+    #[test_case(Some(Behavior::Probability(0.0)), FeatureMode::Enforce, AutoRestriction::Always, Some(AutoNote::Restricted); "restricted")]
+    #[test_case(Some(Behavior::Probability(0.0)), FeatureMode::Enforce, AutoRestriction::WithEndpoint, Some(AutoNote::Restricted); "default_screening_restricted")]
+    #[test_case(Some(Behavior::Error), FeatureMode::Enforce, AutoRestriction::None, Some(AutoNote::EngineUnavailable); "engine_error")]
     fn auto_sends_screenable_lines_to_an_enforcing_engine(
         engine: Option<Behavior>,
         screening: FeatureMode,
-        restricted: bool,
+        auto_restriction: AutoRestriction,
         note: Option<AutoNote>,
     ) {
         smol::block_on(async {
@@ -780,7 +782,8 @@ mod tests {
                         BASE_URL.parse().unwrap(),
                     )),
                     timeout_ms: TIMEOUT_MS,
-                    auto_screening_restricted: restricted,
+                    auto_restriction,
+                    features: DecisionFeatures::OFF,
                     ..Default::default()
                 };
                 config.features.auto_screening = screening;
@@ -798,7 +801,7 @@ mod tests {
             if let Some(service) = service {
                 assert_eq!(
                     service.calls.load(Ordering::Relaxed),
-                    usize::from(!restricted)
+                    usize::from(auto_restriction == AutoRestriction::None)
                 );
             }
         });
@@ -885,14 +888,18 @@ mod tests {
         });
     }
 
-    #[test_case(false, true; "off_without_endpoint_preserves_auto")]
-    #[test_case(true, false; "restricted_without_endpoint_prompts")]
-    fn project_restriction_is_sticky_without_engine(restricted: bool, allowed: bool) {
+    #[test_case(AutoRestriction::None, true; "off_without_endpoint_preserves_auto")]
+    #[test_case(AutoRestriction::WithEndpoint, true; "default_screening_off_without_endpoint_preserves_auto")]
+    #[test_case(AutoRestriction::Always, false; "restricted_without_endpoint_prompts")]
+    fn project_restriction_is_sticky_without_engine(
+        auto_restriction: AutoRestriction,
+        allowed: bool,
+    ) {
         smol::block_on(async {
             let state = tempfile::tempdir().unwrap();
             let decisions = Decisions::new(
                 DecisionsConfig {
-                    auto_screening_restricted: restricted,
+                    auto_restriction,
                     ..Default::default()
                 },
                 &StateDir::from_path(state.path().to_path_buf()),
@@ -1347,6 +1354,7 @@ mod tests {
                 BASE_URL.parse().unwrap(),
             )),
             timeout_ms: TIMEOUT_MS,
+            features: DecisionFeatures::OFF,
             ..Default::default()
         };
         config.features.permission_advice = FeatureMode::Advise;
@@ -1431,6 +1439,7 @@ mod tests {
                     BASE_URL.parse().unwrap(),
                 )),
                 timeout_ms: TIMEOUT_MS,
+                features: DecisionFeatures::OFF,
                 ..Default::default()
             };
             config.features.shell_effect = FeatureMode::Advise;
@@ -1476,6 +1485,7 @@ mod tests {
                     BASE_URL.parse().unwrap(),
                 )),
                 timeout_ms: TIMEOUT_MS,
+                features: DecisionFeatures::OFF,
                 ..Default::default()
             };
             config.features.permission_advice = FeatureMode::Advise;
@@ -1536,6 +1546,7 @@ mod tests {
             )),
             timeout_ms: TIMEOUT_MS,
             log: true,
+            features: DecisionFeatures::OFF,
             ..Default::default()
         };
         config.features.permission_advice = FeatureMode::Advise;
@@ -1701,6 +1712,7 @@ mod tests {
             )),
             timeout_ms: TIMEOUT_MS,
             log: true,
+            features: DecisionFeatures::OFF,
             ..Default::default()
         };
         config.features.permission_advice = FeatureMode::Advise;
@@ -1938,6 +1950,7 @@ mod tests {
                     BASE_URL.parse().unwrap(),
                 )),
                 timeout_ms: TIMEOUT_MS,
+                features: DecisionFeatures::OFF,
                 ..Default::default()
             };
             config.features.shell_effect = mode.clone();

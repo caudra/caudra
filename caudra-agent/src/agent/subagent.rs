@@ -2179,7 +2179,7 @@ mod tests {
 
     use crate::AgentError;
     use crate::code::CODE_LANGUAGE;
-    use caudra_config::decisions::DecisionsConfig;
+    use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
     use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest};
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
@@ -2365,6 +2365,7 @@ mod tests {
                 ROUTING_BASE_URL.parse().unwrap(),
             )),
             log: true,
+            features: DecisionFeatures::OFF,
             ..DecisionsConfig::default()
         };
         config.features.subagent_routing = mode;

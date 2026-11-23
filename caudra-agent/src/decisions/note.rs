@@ -499,7 +499,7 @@ fn single_line(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use caudra_config::decisions::{
-        DecisionEndpoint, DecisionProtocol, DecisionsConfig, FeatureMode,
+        DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
     };
     use caudra_storage::engine_decisions::{
         StoredDecisionAnchor, StoredDecisionOutcome, StoredEngineDecision,
@@ -649,6 +649,7 @@ mod tests {
                 DecisionProtocol::TypeSafe,
                 BASE_URL.parse().unwrap(),
             )),
+            features: DecisionFeatures::OFF,
             ..DecisionsConfig::default()
         };
         config.features.source_code_context = mode;

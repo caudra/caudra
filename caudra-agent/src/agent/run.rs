@@ -6186,7 +6186,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use caudra_config::decisions::DecisionsConfig;
+    use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
     use caudra_config::steering::SteeringConfig;
     use caudra_config::{
         CompactionBuffer, DEFAULT_WORK_NUDGE_COMPACTIONS, DefaultEffect, PermissionsConfig,
@@ -6406,6 +6406,7 @@ mod tests {
                 DECISION_BASE_URL.parse().unwrap(),
             )),
             log: true,
+            features: DecisionFeatures::OFF,
             ..DecisionsConfig::default()
         };
         config.features.goal_prescreen = if mode == FeatureMode::Advise {

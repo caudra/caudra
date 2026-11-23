@@ -172,7 +172,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use async_trait::async_trait;
-    use caudra_config::decisions::DecisionsConfig;
+    use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
     use caudra_decision::{
         Answer, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, NoulAnswer, Usage,
     };
@@ -247,7 +247,9 @@ mod tests {
                 BASE_URL.parse().unwrap(),
             )),
             timeout_ms: TIMEOUT_MS,
+            rerank_timeout_ms: SHORT_RERANK_TIMEOUT_MS,
             log,
+            features: DecisionFeatures::OFF,
             ..Default::default()
         }
     }
