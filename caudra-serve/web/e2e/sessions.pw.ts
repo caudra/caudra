@@ -135,16 +135,28 @@ test("manage conversations, search messages, fork and finish a background turn",
   await sidebar()
   await pickProject()
   await expect(row(first)).toBeVisible()
-  await expect(row(first).getByTestId("session-snippet")).toHaveText(IMAGE_PROMPT)
+  await expect(row(first).getByTestId("session-age")).toBeVisible()
   await expect(page.locator('[data-section="working"]')).toHaveCount(0)
+  await row(second).click()
+  await sidebar()
+  const recent = page.locator('[data-section="recent"]')
+  const recentHeading = recent.locator(":scope > summary")
+  await recentHeading.click()
+  await expect(recent.locator(row(second))).not.toBeVisible()
+  await expect(row(second).filter({ visible: true })).toHaveCount(1)
+  await recentHeading.click()
+  await expect(recent.locator(row(second))).toBeVisible()
   const card = page.getByTestId("rail-card")
   if (!phone) {
     await row(first).hover()
     await expect(card.getByTestId("card-first-prompt")).toContainText(SMOKE_PROMPT)
     await expect(card.getByTestId("card-last-prompt")).toContainText(IMAGE_PROMPT)
+    const away = (await chatOf(second).boundingBox())!
+    await page.mouse.move(away.x + away.width / 2, away.y + away.height / 2)
+    await expect(card).not.toBeVisible()
     await row(second).hover()
-    await expect(card.getByTestId("card-first-prompt")).toContainText(IMAGE_PROMPT)
-    await expect(card.getByTestId("card-last-prompt")).toHaveCount(0)
+    await expect(card.getByTestId("card-last-prompt")).toContainText(IMAGE_PROMPT)
+    await expect(card.getByTestId("card-first-prompt")).toHaveCount(0)
     await row(second).click()
     await expect(card).not.toBeVisible()
     await row(first).hover()
@@ -258,6 +270,7 @@ test("manage conversations, search messages, fork and finish a background turn",
     `sessions-${info.project.name}`
   )
   await pickProject()
+  await action(first, "Unpin")
   await row(first).click()
   input = chatOf(first).getByTestId("prompt")
   await input.fill(HOLD_PROMPT)
@@ -266,7 +279,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   await sidebar()
   await row(second).click()
   await sidebar()
-  await expect(row(first).getByTestId("attention-pill")).toHaveAttribute(
+  await expect(page.locator('[data-section="working"]').locator(row(first))).toHaveAttribute(
     "data-attention",
     "working"
   )
@@ -275,11 +288,14 @@ test("manage conversations, search messages, fork and finish a background turn",
     animations: "disabled",
   })
   await page.request.post(`${runtime.modelOrigin}/release`)
-  await expect(row(first).getByTestId("attention-pill")).toHaveAttribute("data-attention", "unseen")
+  const done = page.locator('[data-section="done"]')
+  await expect(done.locator(row(first))).toHaveAttribute("data-attention", "unseen")
+  await done.getByTestId("mark-all-read").click()
+  await expect(done).toHaveCount(0)
+  await expect(row(first)).not.toHaveAttribute("data-attention", "unseen")
   await row(first).click()
   await expect(chatOf(first).getByText("The held turn has finished.", { exact: true })).toBeVisible()
   await sidebar()
-  await expect(row(first).locator('[data-attention="unseen"]')).toHaveCount(0)
   await hideSidebar()
 
   const beforeWorktree = new URL(page.url()).pathname
@@ -331,6 +347,8 @@ test("manage conversations, search messages, fork and finish a background turn",
     await expect(dialog).toHaveCount(0)
   }
   await pickRow(projectRow)
+  await expect(page).toHaveURL(new RegExp(`/sessions/${inWorktree}`))
+  await sidebar()
   await expect(row(fork)).toBeVisible()
   const watcher = phone ? null : await page.context().newPage()
   const watched = watcher?.locator(`[data-testid="session-row"][data-session-id="${fork}"]`)

@@ -28,10 +28,9 @@ import {
   noMatches,
   SEARCH_LABEL,
   SessionList,
-  SHELF_KEY,
-  SHELF_OPEN,
   SHOW_MORE,
 } from "#web/sessions/session-list"
+import { RECENT_SHELF, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
 import { deleteItemLabel, HELD_IN_TERMINAL } from "#web/sessions/delete-sessions"
 import { selectedLabel } from "#web/sessions/selection"
 import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "#web/sessions/session-actions"
@@ -122,11 +121,9 @@ declare global {
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 
-const RECENT_SHELF = `${SHELF_KEY}recent`
-
 /** Most tests read Recent's rows, so Recent starts open as the user left it. */
 beforeEach(() => {
-  localStorage.setItem(RECENT_SHELF, SHELF_OPEN)
+  localStorage.setItem(`${SHELF_KEY}${RECENT_SHELF}`, SHELF_OPEN)
 })
 
 afterEach(() => {

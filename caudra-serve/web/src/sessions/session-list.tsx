@@ -27,6 +27,7 @@ import {
   SESSION_ROW,
   SessionRow,
 } from "#web/sessions/session-row"
+import { RECENT_SHELF, SHELF_CLOSED, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
 import { useOrganized } from "@/sessions/use-organized"
 import { useApp } from "@/store"
 
@@ -46,9 +47,6 @@ export const SELECTION = "Selected sessions"
 const CLEAR = "Clear"
 const HEADING =
   "sticky top-0 z-1 -mx-2 flex items-center gap-1 bg-sidebar px-4 py-1 text-xs font-medium text-muted-foreground"
-export const SHELF_KEY = "caudra-sidebar-shelf-"
-const SHELF_CLOSED = "closed"
-export const SHELF_OPEN = "open"
 const SEARCHING = "Searching…"
 export const INDEXING = "Indexing messages…"
 const LISTING = "Listing sessions…"
@@ -467,7 +465,7 @@ function OrganizedSessions() {
           )}
           {organized.recent.length > 0 ? (
             <Shelf
-              name="recent"
+              name={RECENT_SHELF}
               label={RECENT}
               count={organized.recent.length}
               defaultOpen={false}
