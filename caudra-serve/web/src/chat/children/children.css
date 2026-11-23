@@ -194,8 +194,24 @@
   font-weight: 500;
 }
 .child-head .child-facts {
-  flex-basis: 100%;
   padding-inline: 0;
+}
+.child-head > .child-facts,
+.child-meta {
+  flex-basis: 100%;
+}
+.child-meta {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.5rem;
+}
+.child-meta:empty {
+  display: none;
+}
+.child-meta > .child-facts {
+  flex: 1 1 0;
+  min-width: 0;
 }
 .child-shown {
   display: flex;

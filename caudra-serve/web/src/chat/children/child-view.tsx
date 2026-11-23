@@ -339,8 +339,10 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
         {subagent && <ChildTime subagent={subagent} />}
         {subagent && <ChildHeadMenu sessionId={sessionId} subagent={subagent} actionable={ready && working && !past} ready={ready} />}
         {actions}
-        {mode !== "split" && <ActivityTrigger sessionId={sessionId} />}
-        {subagent && <ChildFacts subagent={subagent} />}
+        <div className="child-meta">
+          {subagent && <ChildFacts subagent={subagent} />}
+          {mode !== "split" && <ActivityTrigger sessionId={sessionId} />}
+        </div>
         {subagent && <ChildUsage subagent={subagent} />}
       </header>
       {shown === "rows" || calls ? (
