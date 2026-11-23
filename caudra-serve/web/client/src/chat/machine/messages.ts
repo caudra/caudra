@@ -90,6 +90,8 @@ export type SocketMsg =
   | { type: "SocketFailed"; key: string; channel: number; error: Failure }
   | { type: "SocketClosed"; key: string; channel: number; code: number }
   | { type: "RetryElapsed"; key: string }
+  /** A better route to the server opened, which each open socket moves to. */
+  | { type: "RouteOpened" }
   | { type: "FlushDue" }
 
 /** What an instance says unasked. */

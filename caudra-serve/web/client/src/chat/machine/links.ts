@@ -29,7 +29,7 @@ export const TOO_BIG_TO_SHOW =
   "The server had more of this session to send at once than the browser takes, so it stopped loading. Open it again to try once more."
 
 function setLink(ctx: Ctx, key: string, target: InstanceTarget, change: Partial<LinkModel>) {
-  const link = ctx.m.links[key] ?? { target, channel: null, open: false, retryMs: RETRY_FIRST_MS, retrying: false, off: null }
+  const link = ctx.m.links[key] ?? { target, channel: null, open: false, superseding: null, retryMs: RETRY_FIRST_MS, retrying: false, off: null }
   ctx.m.links = { ...ctx.m.links, [key]: { ...link, ...change } }
 }
 
@@ -39,9 +39,32 @@ function retryTimer(key: string): string {
 
 export function openSocket(ctx: Ctx, key: string, target: InstanceTarget) {
   const channel = ++ctx.m.nextChannel
-  setLink(ctx, key, target, { channel, open: false, retrying: false, off: null })
+  setLink(ctx, key, target, { channel, open: false, superseding: null, retrying: false, off: null })
   if (connectionOf(ctx.m, target) === "idle") setConnection(ctx, target, "connecting")
   emit(ctx, { type: "OpenSocket", key, target, channel })
+}
+
+/** Opens each open socket anew over the route that just opened, keeping the
+ * one it replaces until it opened, so the chat never goes without one. */
+function supersede(ctx: Ctx) {
+  for (const key in ctx.m.links) {
+    const link = ctx.m.links[key]!
+    if (!link.open || link.superseding !== null) continue
+    const channel = ++ctx.m.nextChannel
+    setLink(ctx, key, link.target, { superseding: channel })
+    emit(ctx, { type: "OpenSocket", key, target: link.target, channel })
+  }
+}
+
+/** Lets the socket `channel` superseded go, as one that dropped goes, now
+ * that `channel` opened in its place. */
+function takeOver(ctx: Ctx, key: string, link: LinkModel, channel: number) {
+  if (link.channel !== null) {
+    emit(ctx, { type: "CloseSocket", key, channel: link.channel })
+    lost(ctx, key, link.channel, null)
+  }
+  if (link.retrying) emit(ctx, { type: "CancelTimer", id: retryTimer(key) })
+  setLink(ctx, key, link.target, { channel, open: false, superseding: null, retrying: false })
 }
 
 /** Opens the socket to `key` now, past any reconnect waiting its turn,
@@ -57,13 +80,13 @@ export function kick(ctx: Ctx, key: string, target: InstanceTarget) {
  * reconnect. */
 export function dropLink(ctx: Ctx, key: string) {
   const link = ctx.m.links[key]!
-  if (link.channel === null && !link.retrying && link.off === null) return
+  if (link.channel === null && link.superseding === null && !link.retrying && link.off === null) return
   if (link.channel !== null) {
     emit(ctx, { type: "CloseSocket", key, channel: link.channel })
     lost(ctx, key, link.channel, null)
   }
   if (link.retrying) emit(ctx, { type: "CancelTimer", id: retryTimer(key) })
-  setLink(ctx, key, link.target, { channel: null, open: false, retrying: false, off: null })
+  setLink(ctx, key, link.target, { channel: null, open: false, superseding: null, retrying: false, off: null })
   if (connectionOf(ctx.m, link.target) !== "idle") setConnection(ctx, link.target, "idle")
 }
 
@@ -120,6 +143,8 @@ function current(ctx: Ctx, key: string, channel: number): LinkModel | null {
 }
 
 function socketOpened(ctx: Ctx, msg: Extract<Msg, { type: "SocketOpened" }>) {
+  const superseded = ctx.m.links[msg.key]
+  if (superseded?.superseding === msg.channel) takeOver(ctx, msg.key, superseded, msg.channel)
   const link = current(ctx, msg.key, msg.channel)
   if (link === null) {
     emit(ctx, { type: "CloseSocket", key: msg.key, channel: msg.channel })
@@ -166,7 +191,13 @@ function reconnectOrRest(ctx: Ctx, key: string, target: InstanceTarget) {
   }
 }
 
+/** A socket that failed to supersede another leaves that one to carry on. */
 function socketFailed(ctx: Ctx, msg: Extract<Msg, { type: "SocketFailed" }>) {
+  const superseded = ctx.m.links[msg.key]
+  if (superseded?.superseding === msg.channel) {
+    setLink(ctx, msg.key, superseded.target, { superseding: null })
+    return
+  }
   const link = current(ctx, msg.key, msg.channel)
   if (link === null) return
   setLink(ctx, msg.key, link.target, { channel: null, open: false })
@@ -245,6 +276,9 @@ export function handleLink(ctx: Ctx, msg: Msg): boolean {
       return true
     case "RetryElapsed":
       retryElapsed(ctx, msg.key)
+      return true
+    case "RouteOpened":
+      supersede(ctx)
       return true
     case "TookLease":
       tookLease(ctx, msg.lease, msg.target)

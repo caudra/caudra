@@ -177,6 +177,9 @@ export interface ChatState {
   stopFromAsk: (sessionId: string, requestId: RequestId, asker: string | null) => void
   /** Reopens the session the route names, once the server is reachable. */
   resume: () => void
+  /** Moves each open chat socket to a better route to the server that just
+   * opened, keeping it until the one in its place opened. */
+  moveChatSockets: () => void
   /** Opens the session the server closed for a worktree removal again,
    * where the server has it working now. */
   reopen: (sessionId: string) => void
@@ -437,6 +440,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (asker !== null) get().stopChild(sessionId, asker, "subagent").catch((error: unknown) => set({ chatError: runtime.shown(error) }))
       },
       resume: () => dispatch({ type: "Resumed", sessionId: deps.route.read(), node: deps.route.readNode?.() }),
+      moveChatSockets: () => dispatch({ type: "RouteOpened" }),
       reopen: (sessionId) => dispatch({ type: "ClickedReopen", sessionId }),
       openIn: (sessionId, cwd) => dispatch({ type: "PickedDirectory", sessionId, cwd }),
       open: (listed, placement = "retarget") => dispatch({ type: "OpenedSession", listed, placement }),

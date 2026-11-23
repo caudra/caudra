@@ -84,6 +84,69 @@ test("a dropped socket backs off, doubling up to its cap, and reconnects", () =>
   )
 })
 
+test("a route that opened takes the open socket's place once its own socket opened, and the chat never reconnects", () => {
+  chatStory(
+    given({}, ONLINE),
+    ...selfReady(),
+    message({ type: "RouteOpened" }),
+    effects.expectExact([{ type: "OpenSocket", key: SELF, target: { node: SELF }, channel: 2 }]),
+    model((current) => {
+      expect(current.chatConnection).toBe("open")
+      expect(current.links[SELF]).toMatchObject({ channel: 1, open: true, superseding: 2 })
+    }),
+    message({ type: "SocketOpened", key: SELF, channel: 2, features: [], models: null }),
+    effects.expect("CloseSocket", { key: SELF, channel: 1 }),
+    effects.ignore("AbortDirectories", "SetServerFeatures"),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+    effects.expectExact([expect.objectContaining({ type: "Load", key: SELF, channel: 2, sessionId: SESSION })]),
+    model((current) => {
+      expect(current.chatConnection).toBe("open")
+      expect(current.links[SELF]).toMatchObject({ channel: 2, open: true, superseding: null })
+    }),
+    message({ type: "SocketClosed", key: SELF, channel: 1, code: DROPPED_CLOSE }),
+    effects.none(),
+    model((current) => expect(current.chatConnection).toBe("open"))
+  )
+})
+
+test("a socket that failed to take the open one's place leaves it carrying the chat", () => {
+  chatStory(
+    given({}, ONLINE),
+    ...selfReady(),
+    message({ type: "RouteOpened" }),
+    effects.ignore("OpenSocket"),
+    message({ type: "SocketFailed", key: SELF, channel: 2, error: { message: "down" } }),
+    effects.none(),
+    model((current) => {
+      expect(current).toMatchObject({ chatConnection: "open", chatError: null })
+      expect(current.links[SELF]).toMatchObject({ channel: 1, open: true, superseding: null })
+    })
+  )
+})
+
+test("a socket the open one dropped before it could take its place takes it once it opened", () => {
+  chatStory(
+    given({}, ONLINE),
+    ...selfReady(),
+    message({ type: "RouteOpened" }),
+    effects.ignore("OpenSocket"),
+    message({ type: "SocketClosed", key: SELF, channel: 1, code: DROPPED_CLOSE }),
+    effects.expect("StartTimer", { id: `retry:${SELF}` }),
+    effects.ignore("AbortDirectories"),
+    message({ type: "SocketOpened", key: SELF, channel: 2, features: [], models: null }),
+    effects.expect("CancelTimer", { id: `retry:${SELF}` }),
+    effects.ignore("SetServerFeatures"),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+    effects.expectExact([expect.objectContaining({ type: "Load", key: SELF, channel: 2, sessionId: SESSION })]),
+    model((current) => {
+      expect(current.chatConnection).toBe("open")
+      expect(current.links[SELF]).toMatchObject({ channel: 2, open: true, retrying: false })
+    })
+  )
+})
+
 test("a reconnect waits while the browser is signed out, then opens once it is not", () => {
   chatStory(
     given({}, ONLINE),
@@ -294,6 +357,7 @@ test.each(Object.keys(LINK_OFF_ORDERS) as LinkOffOrder[])("a node that turns its
     target: { node: LINKED, instance: INSTANCE },
     channel: null,
     open: false,
+    superseding: null,
     retryMs: RETRY_FIRST_MS,
     retrying: false,
     off: null,

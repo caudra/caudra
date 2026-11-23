@@ -92,6 +92,9 @@ export interface LinkModel {
   /** The channel opening or open, or null while there is none. */
   channel: number | null
   open: boolean
+  /** A channel opening over a better route, which takes over from the open
+   * one once it opened, or null while none does. */
+  superseding: number | null
   retryMs: number
   /** A reconnect waits for its timer. */
   retrying: boolean
