@@ -813,15 +813,16 @@ async fn hear(
             Ok(Message::PunchOffer {
                 round,
                 key,
+                seen,
                 candidates,
                 in_ms,
-                ..
             }) => {
                 if let Some(offers) = offers {
                     offers.offered_punch(
                         round.0,
                         PunchOffer {
                             key,
+                            seen,
                             candidates,
                             in_ms,
                         },

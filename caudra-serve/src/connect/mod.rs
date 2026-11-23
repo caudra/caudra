@@ -71,13 +71,10 @@ pub(crate) use direct::{
     told_candidates,
 };
 use limits::SignInLimits;
-pub(crate) use punch::gather_routes;
 #[cfg(test)]
-pub(crate) use punch::{
-    DIRECT_GATHER_PATH, DIRECT_PUNCH_PATH, LINK_GATHER_PATH, PUNCH_ROUND_HEADER, PunchOffer,
-    TOO_MANY_PUNCHES,
-};
+pub(crate) use punch::{DIRECT_GATHER_PATH, DIRECT_PUNCH_PATH, PunchOffer, TOO_MANY_PUNCHES};
 use punch::{Gathered, PunchRounds};
+pub(crate) use punch::{LINK_GATHER_PATH, PUNCH_ROUND_HEADER, gather_routes};
 #[cfg(feature = "web-ui")]
 pub(crate) use quic::OffersHttp3;
 use quic::{Http3State, TunnelTransport};

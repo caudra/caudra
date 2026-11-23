@@ -18,13 +18,14 @@ use caudra_h3::nat::{Nat, NatSocket};
 #[cfg(test)]
 use caudra_h3::punching_endpoint;
 use caudra_h3::{
-    Carried, H3_ALPN, MAX_FIELD_SECTION, OpenError, Puncher, client_transport, connect,
-    open_websocket, punch_endpoint, websocket_opening,
+    Carried, Families, GATHER_WITHIN, Gathered, H3_ALPN, MAX_FIELD_SECTION, OpenError, Puncher,
+    client_transport, connect, open_websocket, punch_endpoint, websocket_opening,
 };
 use caudra_link::transport::{Frames, WebSocketTransport, connect_tls};
 use caudra_link::{AddressKind, CloseCode, HubAddress, LinkError};
 use caudra_proxy::ProxyRoute;
-use http::Uri;
+use futures_util::future::join_all;
+use http::{Request, Uri};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Endpoint};
 #[cfg(not(test))]
@@ -33,7 +34,7 @@ use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::connect::route_intercept;
+use crate::connect::{LINK_GATHER_PATH, PUNCH_ROUND_HEADER, route_intercept};
 
 /// How long QUIC dials alone before TCP joins the race.
 const HEAD_START: Duration = Duration::from_millis(250);
@@ -566,6 +567,61 @@ pub(super) async fn dial_at(
 ) -> Result<Frames, LinkError> {
     let socket = open_at(url, addresses, handshake, endpoint).await?;
     Ok(WebSocketTransport.opened(socket).await)
+}
+
+/// Asks the hub at connect address `relay` to keep, for punch round
+/// `round`, where the relay sees a request from `endpoint` arrive from, once
+/// over each address family the relay's name resolves to, so the hub punches
+/// toward the node in each family the node has. The families a request
+/// reached the relay over.
+pub(super) async fn gather(relay: &Url, round: u64, endpoint: &LinkEndpoint) -> Families {
+    let (Some(host), Some(config)) = (relay.host_str(), CLIENT.clone()) else {
+        return Families::default();
+    };
+    let addresses = match resolve(relay, host).await {
+        Ok(addresses) => addresses,
+        Err(error) => {
+            tracing::debug!(%host, %error, "no addresses of the relay to gather at");
+            return Families::default();
+        }
+    };
+    let mut target = relay.clone();
+    target.set_path(LINK_GATHER_PATH);
+    target.set_query(None);
+    if target.set_scheme(HTTPS).is_err() {
+        return Families::default();
+    }
+    let (ipv4, ipv6): (Vec<_>, Vec<_>) = addresses
+        .into_iter()
+        .partition(|address| address.ip().to_canonical().is_ipv4());
+    let gathers = [ipv4, ipv6]
+        .into_iter()
+        .filter(|family| !family.is_empty())
+        .map(|family| {
+            let (config, target) = (config.clone(), target.as_str());
+            async move {
+                let request = Request::post(target)
+                    .header(PUNCH_ROUND_HEADER, round.to_string())
+                    .body(())
+                    .ok()?;
+                let gathered =
+                    caudra_h3::gather(&endpoint.endpoint, config, &family, host, request, GATHER_WITHIN)
+                        .await;
+                match gathered {
+                    Gathered::Unreached(error) => {
+                        tracing::debug!(%host, ?family, %error, "no connection to the relay to gather over");
+                        None
+                    }
+                    Gathered::Reached { at, answer } => {
+                        if let Err(error) = answer {
+                            tracing::debug!(%host, %at, %error, "the hub kept no address gathered");
+                        }
+                        Some(at)
+                    }
+                }
+            }
+        });
+    Families::of(join_all(gathers).await.into_iter().flatten())
 }
 
 /// Waits, at most [`WIND_DOWN_WITHIN`], until each connection `endpoint`
