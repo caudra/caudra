@@ -35,7 +35,8 @@ use crate::agents;
 use crate::assets::pages;
 use crate::auth::{
     self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, NO_CREDENTIAL_REFUSED, PairingId,
-    request_host, require_cli, require_credential, require_known_host, require_same_origin,
+    SocketScope, request_host, require_cli, require_credential, require_known_host,
+    require_same_origin,
 };
 use crate::browser::{CROSS_ORIGIN_RESOURCE_POLICY, VIEWER_TICKET_PATH};
 use crate::commissions;
@@ -92,12 +93,15 @@ const LOGIN_BODY_LIMIT: usize = 1024;
 const NODE_ROUTE: &str = "/api/n/{node}/{*path}";
 /// Where a node's route sits under the hub, before the route.
 const NODE_ROUTE_PREFIX: &str = "/api/n/{node}";
-/// The node routes that admit a socket under their parent path, whose
-/// ticket the hub mints.
+/// The node routes that admit a socket at their sibling
+/// [`CONNECT_SEGMENT`], whose ticket the hub mints.
 const SOCKET_TICKET_ROUTES: [&str; 3] =
     [TERMINAL_TICKET_PATH, STREAM_TICKET_PATH, VIEWER_TICKET_PATH];
 /// The last segment of a route in [`SOCKET_TICKET_ROUTES`].
 const TICKET_SEGMENT: &str = "ticket";
+/// The last segment of the socket a route in [`SOCKET_TICKET_ROUTES`]
+/// admits.
+const CONNECT_SEGMENT: &str = "connect";
 const NO_SOCKET_TICKET: &str = "No secure random source\n";
 const FRAME_ROUTE: &str = "/f/{node}/{*path}";
 /// What the hub adds to every reply of a node's frame content, beside any
@@ -401,9 +405,13 @@ async fn forward(
         && caller.principal.is_none()
         && websocket::opening(&request).is_ok()
         && let Some((holder, signed_out)) = offered_ticket(request.headers()).and_then(|ticket| {
+            let opening = SocketScope {
+                path: request.uri().path().to_owned(),
+                instance: instance_of(request.uri()),
+            };
             state
                 .auth
-                .redeem_socket_ticket(ticket, request.uri().path(), Instant::now())
+                .redeem_socket_ticket(ticket, &opening, Instant::now())
         })
     {
         caller.principal = Some(holder);
@@ -413,8 +421,8 @@ async fn forward(
 }
 
 /// Asks the node `request` addresses to admit a socket, and once it does,
-/// hands the caller a ticket of the hub's that opens one socket under the
-/// route's parent path, for the caller alone.
+/// hands the caller a ticket of the hub's that opens the socket beside the
+/// route, of the process the request selects, for the caller alone.
 async fn socket_ticket(State(state): State<Arc<AppState>>, request: Request) -> Response {
     let caller = noted_caller(&state, &request);
     let holder = caller.principal.clone();
@@ -422,7 +430,10 @@ async fn socket_ticket(State(state): State<Arc<AppState>>, request: Request) -> 
         .uri()
         .path()
         .strip_suffix(TICKET_SEGMENT)
-        .map(str::to_owned);
+        .map(|parent| SocketScope {
+            path: format!("{parent}{CONNECT_SEGMENT}"),
+            instance: instance_of(request.uri()),
+        });
     let admitted = delivered(&state.nodes, NodeClass::Interface, caller, request).await;
     let (Some(holder), Some(scope)) = (holder, scope) else {
         return admitted;
@@ -439,6 +450,13 @@ async fn socket_ticket(State(state): State<Arc<AppState>>, request: Request) -> 
             }
         },
     )
+}
+
+/// The process of its node `uri` selects, if it selects one.
+fn instance_of(uri: &Uri) -> Option<String> {
+    Query::<Selection>::try_from_uri(uri)
+        .ok()
+        .and_then(|Query(selection)| selection.instance)
 }
 
 /// What the hub tells a node of the caller of `request`, noting the route

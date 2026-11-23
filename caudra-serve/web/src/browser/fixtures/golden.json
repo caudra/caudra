@@ -860,9 +860,6 @@
   "domFrameTicketReply": {
     "url": "/f/self/browser/p1/dom/frame/c00112233445566778899aabbccddeeff?ticket=t1"
   },
-  "ticketRequest": {
-    "kind": "screencast"
-  },
   "devtoolsTicketRequest": {
     "tab": "8A1F"
   },

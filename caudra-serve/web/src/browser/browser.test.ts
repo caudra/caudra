@@ -5,7 +5,7 @@ import {
   FRAME_FORMAT_VERSION, MAX_DOM_REGIONS, STREAM_PROTOCOL_VERSION, clientMessageSchema, devtoolsTicketReplySchema,
   devtoolsTicketRequestSchema, domFallbackReasonSchema, domFrameTicketReplySchema, domFrameTicketRequestSchema,
   domInputErrorSchema, domTargetSchema, frameHeaderSchema, installProgressSchema, installRequestSchema, portSchema,
-  regionHeaderSchema, serverMessageSchema, statusSchema, ticketRequestSchema,
+  regionHeaderSchema, serverMessageSchema, statusSchema,
 } from "@/browser/schema"
 
 const PROJECT = "p 1"
@@ -27,7 +27,6 @@ const fixtureSchema = z.strictObject({
   domFallbackReasons: z.array(domFallbackReasonSchema),
   domFrameTicketRequest: domFrameTicketRequestSchema,
   domFrameTicketReply: domFrameTicketReplySchema,
-  ticketRequest: ticketRequestSchema,
   devtoolsTicketRequest: devtoolsTicketRequestSchema,
   devtoolsTicketReply: devtoolsTicketReplySchema,
   status: statusSchema,

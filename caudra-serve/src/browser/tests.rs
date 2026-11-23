@@ -26,8 +26,7 @@ use caudra_browser::wire::{
     DomTarget, DomTouchPoint, Download, DownloadState, FRAME_FORMAT_VERSION, FileChooser,
     FrameHeader, InstallProgress, InstallRequest, KeyEvent, KeyInput, MouseButton, MouseEvent,
     Owner, Picker, PickerOption, RegionHeader, STREAM_PROTOCOL_VERSION, ServerMessage, Shot,
-    ShotArea, TabSummary, TicketRequest, TouchEvent, TouchPoint, UploadFile, ViewerKind,
-    encode_frame,
+    ShotArea, TabSummary, TouchEvent, TouchPoint, UploadFile, ViewerKind, encode_frame,
 };
 use caudra_storage::StateDir;
 use futures_util::{SinkExt, StreamExt};
@@ -53,7 +52,7 @@ use super::{
     DEVICE_ONLY, DEVTOOLS_CSP, NOT_A_PROJECT,
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
-use crate::auth::Principal;
+use crate::auth::{Principal, SocketScope};
 use crate::node::{NodeChanges, SELF_FRAME_PREFIX, SELF_PREFIX};
 use crate::projects::PROJECTS_PATH;
 use crate::test_server::{Reply, TestServer, projects_of, self_path};
@@ -229,12 +228,12 @@ impl Fixture {
         }
     }
 
+    fn viewer_path(&self, kind: ViewerKind, end: &str) -> String {
+        self.path(&format!("viewer/{}/{end}", json!(kind).as_str().unwrap()))
+    }
+
     fn viewer_ticket(&self, kind: ViewerKind) -> String {
-        let reply = self.device(
-            Method::POST,
-            &self.path("ticket"),
-            Some(json!(TicketRequest { kind })),
-        );
+        let reply = self.device(Method::POST, &self.viewer_path(kind, "ticket"), None);
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         body(&reply)["ticket"].as_str().unwrap().to_owned()
     }
@@ -254,7 +253,7 @@ impl Fixture {
 
     fn viewer_request(&self, ticket: &str, origin: &str, kind: ViewerKind) -> Request<()> {
         self.socket_request(
-            &self.path(&format!("viewer/{}", json!(kind).as_str().unwrap())),
+            &self.viewer_path(kind, "connect"),
             origin,
             Some(format!(
                 "{VIEWER_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}"
@@ -367,7 +366,7 @@ fn one_download_runs_at_a_time() {
 }
 
 #[test_case(Method::GET, "status" ; "status")]
-#[test_case(Method::POST, "ticket" ; "ticket")]
+#[test_case(Method::POST, "viewer/screencast/ticket" ; "ticket")]
 fn an_unknown_project_has_no_browser(method: Method, suffix: &str) {
     let fixture = Fixture::without_browser();
 
@@ -390,7 +389,11 @@ fn without_a_browser_status_says_why_and_no_viewer_opens() {
             .body,
     )
     .unwrap();
-    let ticket = fixture.device(Method::POST, &fixture.path("ticket"), Some(json!({})));
+    let ticket = fixture.device(
+        Method::POST,
+        &fixture.viewer_path(ViewerKind::Screencast, "ticket"),
+        None,
+    );
 
     assert!(!status.running);
     assert!(
@@ -543,22 +546,33 @@ fn an_agent_call_carries_a_render_page_up_to_the_body_limit(
     assert_eq!(reply.status, status, "{}", reply.body);
 }
 
-/// The hub's ticket names who opens the viewer, and the node still refuses
-/// a page on another origin.
-#[test_case(false, StatusCode::UNAUTHORIZED ; "without_the_hubs_ticket")]
-#[test_case(true, StatusCode::FORBIDDEN ; "with_the_hubs_ticket")]
-fn a_viewer_socket_from_another_origin_is_refused(ticketed: bool, expected: StatusCode) {
+/// The hub's ticket names who opens the viewer of the one kind it was
+/// minted for, and the node still refuses a page on another origin.
+#[test_case(None, StatusCode::UNAUTHORIZED ; "without_the_hubs_ticket")]
+#[test_case(Some(ViewerKind::Screencast), StatusCode::FORBIDDEN ; "with_the_hubs_ticket")]
+#[test_case(Some(ViewerKind::Dom), StatusCode::UNAUTHORIZED ; "with_a_ticket_for_another_kind")]
+fn a_viewer_socket_opens_only_by_its_own_ticket_and_origin(
+    minted_for: Option<ViewerKind>,
+    expected: StatusCode,
+) {
     let fixture = Fixture::without_browser();
-    let ticket = match ticketed {
-        true => fixture
+    let ticket = match minted_for {
+        Some(kind) => fixture
             .server
             .server
             .auth
-            .mint_socket_ticket(fixture.path(""), Principal::Cli, Instant::now())
+            .mint_socket_ticket(
+                SocketScope {
+                    path: fixture.viewer_path(kind, "connect"),
+                    instance: None,
+                },
+                Principal::Cli,
+                Instant::now(),
+            )
             .unwrap()
             .expose()
             .to_owned(),
-        false => BOGUS_TICKET.to_owned(),
+        None => BOGUS_TICKET.to_owned(),
     };
     let request = fixture.viewer_request(&ticket, FOREIGN_ORIGIN, ViewerKind::Screencast);
 
@@ -686,10 +700,8 @@ fn devtools_files_allow_any_origin_and_tickets_do_not() {
     }
     let viewer_ticket = fixture.device(
         Method::POST,
-        &fixture.path("ticket"),
-        Some(json!(TicketRequest {
-            kind: ViewerKind::Screencast
-        })),
+        &fixture.viewer_path(ViewerKind::Screencast, "ticket"),
+        None,
     );
     let reply: DevtoolsTicketReply = serde_json::from_str(&devtools_ticket.body).unwrap();
     let asset = fixture
@@ -1479,7 +1491,6 @@ fn golden_wire_fixtures_match() {
         "domFrameTicketReply": DomFrameTicketReply {
             url: format!("{SELF_FRAME_PREFIX}/browser/p1/dom/frame/{CAPABILITY}?ticket=t1"),
         },
-        "ticketRequest": TicketRequest { kind: ViewerKind::Screencast },
         "devtoolsTicketRequest": DevtoolsTicketRequest { tab: "8A1F".to_owned() },
         "devtoolsTicketReply": DevtoolsTicketReply {
             frontend: format!("{SELF_FRAME_PREFIX}/browser/p1/devtools-ui/devtools_app.html"),

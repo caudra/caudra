@@ -340,6 +340,14 @@ impl<T> Codes<T> {
     }
 }
 
+/// The one socket to a node a hub ticket opens: its path under the hub, and
+/// the process of the node the opening selects, if it selects one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SocketScope {
+    pub path: String,
+    pub instance: Option<String>,
+}
+
 /// The codes in flight, each kept with whoever a ticket opens a socket for.
 struct SignIn {
     /// Each with the browser that minted it, `None` for the command line,
@@ -348,8 +356,7 @@ struct SignIn {
     /// What became of each login code minted lately.
     pairings: HashMap<PairingId, Pairing>,
     tickets: Codes<Principal>,
-    /// Each with the node path the socket it opens sits under.
-    socket_tickets: Codes<(String, Principal)>,
+    socket_tickets: Codes<(SocketScope, Principal)>,
     workbench_tickets: Codes<(String, Principal)>,
     playback_tickets: Codes<(String, Principal)>,
     /// How often every device was signed out, so a sign-in that spent its
@@ -689,11 +696,11 @@ impl Auth {
         self.devices.closer(holder, Timestamp::now())
     }
 
-    /// A ticket that opens one socket to a node, at a path under `scope`,
-    /// for `holder`.
+    /// A ticket that opens the one socket to a node that `scope` names, for
+    /// `holder`.
     pub(crate) fn mint_socket_ticket(
         &self,
-        scope: String,
+        scope: SocketScope,
         holder: Principal,
         now: Instant,
     ) -> Result<Ticket, ServeError> {
@@ -768,17 +775,17 @@ impl Auth {
         self.closer(&holder)
     }
 
-    /// Whom a fresh socket `ticket` was minted for, when `path` is under
-    /// its scope, and what ends the socket once they are signed out. The
-    /// ticket is spent whatever it opens.
+    /// Whom a fresh socket `ticket` was minted for, when it was minted for
+    /// the socket `opening` names, and what ends the socket once they are
+    /// signed out. The ticket is spent whatever it opens.
     pub(crate) fn redeem_socket_ticket(
         &self,
         ticket: &str,
-        path: &str,
+        opening: &SocketScope,
         now: Instant,
     ) -> Option<(Principal, CancellationToken)> {
         let (scope, holder) = self.sign_in().socket_tickets.redeem(ticket, now)?;
-        if !path.starts_with(&scope) {
+        if scope != *opening {
             return None;
         }
         self.closer(&holder).map(|closed| (holder, closed))
@@ -1234,8 +1241,10 @@ pub(crate) mod tests {
     const ADDRESS: &str = "192.168.1.9:51000";
     const ONE_SECOND: Duration = Duration::from_secs(1);
     const WRONG_CODE_FLOOD: usize = 1000;
-    const SOCKET_SCOPE: &str = "/api/n/self/terminals/1/";
     const SOCKET_PATH: &str = "/api/n/self/terminals/1/connect";
+    const SOCKET_PARENT: &str = "/api/n/self/terminals/1/";
+    const INSTANCE: &str = "one";
+    const OTHER_INSTANCE: &str = "two";
     const OTHER_SOCKET_PATH: &str = "/api/n/self/terminals/2/connect";
     const SCOPE: &str = "/api/n/self/media/one/play";
     const OTHER_SCOPE: &str = "/api/n/self/media/other/play";
@@ -1595,50 +1604,63 @@ pub(crate) mod tests {
         let minted = Instant::now();
         let (_dir, auth) = auth();
         let ticket = auth
-            .mint_socket_ticket(SOCKET_SCOPE.to_owned(), Principal::Cli, minted)
+            .mint_socket_ticket(socket(SOCKET_PATH, None), Principal::Cli, minted)
             .unwrap();
 
         assert_eq!(
-            auth.redeem_socket_ticket(&ticket.0, SOCKET_PATH, minted + age)
+            auth.redeem_socket_ticket(&ticket.0, &socket(SOCKET_PATH, None), minted + age)
                 .is_some(),
             admitted
         );
     }
 
     #[test]
-    fn socket_ticket_opens_a_socket_under_its_scope_once() {
+    fn socket_ticket_opens_its_socket_once() {
         let now = Instant::now();
         let (_dir, auth) = auth();
         let ticket = auth
-            .mint_socket_ticket(SOCKET_SCOPE.to_owned(), Principal::Cli, now)
+            .mint_socket_ticket(socket(SOCKET_PATH, None), Principal::Cli, now)
             .unwrap();
 
         assert!(
-            auth.redeem_socket_ticket(&ticket.0, SOCKET_PATH, now)
+            auth.redeem_socket_ticket(&ticket.0, &socket(SOCKET_PATH, None), now)
                 .is_some()
         );
         assert!(
-            auth.redeem_socket_ticket(&ticket.0, SOCKET_PATH, now)
+            auth.redeem_socket_ticket(&ticket.0, &socket(SOCKET_PATH, None), now)
                 .is_none()
         );
     }
 
-    #[test]
-    fn socket_ticket_offered_for_another_path_is_spent() {
+    /// A ticket opens only the socket it was minted for: not a sibling, not
+    /// a path its own starts with, and not another process of the node.
+    #[test_case(socket(SOCKET_PATH, Some(INSTANCE)), socket(OTHER_SOCKET_PATH, Some(INSTANCE)) ; "another_path")]
+    #[test_case(socket(SOCKET_PATH, Some(INSTANCE)), socket(SOCKET_PARENT, Some(INSTANCE)) ; "its_parent")]
+    #[test_case(socket(SOCKET_PARENT, None), socket(SOCKET_PATH, None) ; "below_its_path")]
+    #[test_case(socket(SOCKET_PATH, Some(INSTANCE)), socket(SOCKET_PATH, Some(OTHER_INSTANCE)) ; "another_instance")]
+    #[test_case(socket(SOCKET_PATH, Some(INSTANCE)), socket(SOCKET_PATH, None) ; "no_instance")]
+    fn socket_ticket_offered_for_another_socket_is_spent(
+        minted: SocketScope,
+        offered: SocketScope,
+    ) {
         let now = Instant::now();
         let (_dir, auth) = auth();
         let ticket = auth
-            .mint_socket_ticket(SOCKET_SCOPE.to_owned(), Principal::Cli, now)
+            .mint_socket_ticket(minted.clone(), Principal::Cli, now)
             .unwrap();
 
         assert!(
-            auth.redeem_socket_ticket(&ticket.0, OTHER_SOCKET_PATH, now)
+            auth.redeem_socket_ticket(&ticket.0, &offered, now)
                 .is_none()
         );
-        assert!(
-            auth.redeem_socket_ticket(&ticket.0, SOCKET_PATH, now)
-                .is_none()
-        );
+        assert!(auth.redeem_socket_ticket(&ticket.0, &minted, now).is_none());
+    }
+
+    fn socket(path: &str, instance: Option<&str>) -> SocketScope {
+        SocketScope {
+            path: path.to_owned(),
+            instance: instance.map(str::to_owned),
+        }
     }
 
     #[test]
@@ -1647,11 +1669,11 @@ pub(crate) mod tests {
         let (_dir, auth) = auth();
         let chat = auth.mint_ticket(Principal::Cli, now).unwrap();
         let terminal = auth
-            .mint_socket_ticket(SOCKET_SCOPE.to_owned(), Principal::Cli, now)
+            .mint_socket_ticket(socket(SOCKET_PATH, None), Principal::Cli, now)
             .unwrap();
 
         assert!(
-            auth.redeem_socket_ticket(&chat.0, SOCKET_PATH, now)
+            auth.redeem_socket_ticket(&chat.0, &socket(SOCKET_PATH, None), now)
                 .is_none()
         );
         assert!(auth.redeem_ticket(&terminal.0, now).is_none());
@@ -1696,7 +1718,7 @@ pub(crate) mod tests {
         };
         let chat = auth.mint_ticket(device.clone(), now).unwrap();
         let terminal = auth
-            .mint_socket_ticket(SOCKET_SCOPE.to_owned(), device.clone(), now)
+            .mint_socket_ticket(socket(SOCKET_PATH, None), device.clone(), now)
             .unwrap();
         let open = auth.redeem_ticket(&chat.0, now).unwrap();
 
@@ -1704,7 +1726,7 @@ pub(crate) mod tests {
 
         assert!(open.is_cancelled(), "{SOCKETS_LEFT_OPEN}");
         assert!(
-            auth.redeem_socket_ticket(&terminal.0, SOCKET_PATH, now)
+            auth.redeem_socket_ticket(&terminal.0, &socket(SOCKET_PATH, None), now)
                 .is_none()
         );
     }
@@ -1761,7 +1783,7 @@ pub(crate) mod tests {
         let code = auth.mint_login_code(now).unwrap().code;
         let chat = auth.mint_ticket(Principal::Cli, now).unwrap();
         let terminal = auth
-            .mint_socket_ticket(SOCKET_SCOPE.to_owned(), Principal::Cli, now)
+            .mint_socket_ticket(socket(SOCKET_PATH, None), Principal::Cli, now)
             .unwrap();
         let playback = auth
             .mint_playback_ticket(SCOPE.to_owned(), Principal::Cli, now)
@@ -1776,7 +1798,7 @@ pub(crate) mod tests {
         );
         assert!(auth.redeem_ticket(&chat.0, now).is_none());
         assert!(
-            auth.redeem_socket_ticket(&terminal.0, SOCKET_PATH, now)
+            auth.redeem_socket_ticket(&terminal.0, &socket(SOCKET_PATH, None), now)
                 .is_none()
         );
         assert!(

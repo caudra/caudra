@@ -27,6 +27,7 @@ use caudra_browser::devtools::{FRONTEND_PAGE, NO_FRONTEND};
 use caudra_browser::ports::{self, ListeningPort};
 use caudra_browser::wire::{
     BrowserStatus, DevtoolsTicketReply, DevtoolsTicketRequest, InstallProgress, InstallRequest,
+    ViewerKind,
 };
 use http::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY,
@@ -54,8 +55,8 @@ const INSTALL_PATH: &str = "/browser/install";
 const PORTS_PATH: &str = "/browser/ports";
 pub(crate) const STATUS_PATH: &str = "/browser/{project}/status";
 const PROJECT_PARAMETER: &str = "{project}";
-pub(crate) const VIEWER_TICKET_PATH: &str = "/browser/{project}/ticket";
-const VIEWER_PATH: &str = "/browser/{project}/viewer/{kind}";
+pub(crate) const VIEWER_TICKET_PATH: &str = "/browser/{project}/viewer/{kind}/ticket";
+const VIEWER_PATH: &str = "/browser/{project}/viewer/{kind}/connect";
 const DEVTOOLS_TICKET_PATH: &str = "/browser/{project}/devtools-ticket";
 const DEVTOOLS_PATH: &str = "/browser/{project}/devtools/{tab}/{ticket}";
 const DEVTOOLS_UI_PATH: &str = "/browser/{project}/devtools-ui/{*path}";
@@ -201,12 +202,11 @@ async fn install(
     }
 }
 
-/// Mints the ticket one viewer socket of `kind` offers.
-/// Starts project `project`'s browser for a viewer socket, for which the
-/// hub hands the page a ticket of its own.
+/// Starts project `project`'s browser for a viewer socket of a known kind,
+/// for which the hub hands the page a ticket of its own.
 async fn ticket(
     State(state): State<Arc<NodeState>>,
-    Path(project): Path<String>,
+    Path((project, _)): Path<(String, ViewerKind)>,
 ) -> Result<StatusCode, ApiError> {
     known(&state, &project).await?;
     state
