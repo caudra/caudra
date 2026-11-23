@@ -171,6 +171,7 @@ export const icons = {
   permission: HandIcon,
   model: CpuIcon,
   effort: BrainIcon,
+  thinking: BrainIcon,
   plan: ClipboardListIcon,
   build: WrenchIcon,
   permissionMode: HandIcon,
