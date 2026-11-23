@@ -16,9 +16,18 @@ function variant(): AppVariant {
   throw new Error(`APP_VARIANT must be one of ${Object.keys(VARIANTS).join(", ")}, not "${value}"`)
 }
 
+/** Whether the Android build bundles Google push (UnifiedPush's embedded FCM distributor). F-Droid builds set `CAUDRA_GOOGLE_PUSH=0`. */
+function googlePush(): boolean {
+  const value = process.env.CAUDRA_GOOGLE_PUSH ?? "1"
+  if (value === "1") return true
+  if (value === "0") return false
+  throw new Error(`CAUDRA_GOOGLE_PUSH must be 1 or 0, not "${value}"`)
+}
+
 export default (): ExpoConfig => {
   const current = variant()
   const { name, scheme, id, apnsEnvironment } = VARIANTS[current]
+  const google = googlePush()
   return {
     name,
     slug: "caudra",
@@ -48,10 +57,11 @@ export default (): ExpoConfig => {
       "./plugins/with-camera-storage-limit",
       "./plugins/with-share-intents",
       "./plugins/with-android-signing",
+      ["./plugins/with-google-push", { enabled: google }],
       ["./plugins/with-ios-push", { apsEnvironment: apnsEnvironment }],
       ["expo-build-properties", { android: { usesCleartextTraffic: true } }],
     ],
     experiments: { typedRoutes: true, tsconfigPaths: false },
-    extra: { appVariant: current, apnsEnvironment, build: process.env.CAUDRA_MOBILE_BUILD ?? null },
+    extra: { appVariant: current, apnsEnvironment, googlePush: google, build: process.env.CAUDRA_MOBILE_BUILD ?? null },
   }
 }
