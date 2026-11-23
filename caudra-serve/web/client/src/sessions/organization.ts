@@ -50,17 +50,28 @@ export function planProgress(done: number, total: number): string {
   return `${done} of ${total} ${total === 1 ? "step" : "steps"}`
 }
 
-/** How far along the plan of the session `id` is: its loaded transcript's
- * list, else the list its status tells while its holder is online. Null
- * without a list. */
-export function planProgressOf(state: Pick<AppState, "statuses" | "sessions">, id: string): string | null {
+/** A plan's progress in short, such as "3/7". */
+export function planSteps(done: number, total: number): string {
+  return `${done}/${total}`
+}
+
+/** How many steps of the plan of the session `id` are done, and how many it
+ * has: its loaded transcript's list, else the list its status tells while its
+ * holder is online. Null without a list. */
+export function planOf(state: Pick<AppState, "statuses" | "sessions">, id: string): { done: number; total: number } | null {
   if (Object.hasOwn(state.sessions, id)) {
     const plan = todosOf(state.sessions[id], null)
-    return plan.length === 0 ? null : planProgress(doneCount(plan), plan.length)
+    return plan.length === 0 ? null : { done: doneCount(plan), total: plan.length }
   }
   const status = Object.hasOwn(state.statuses, id) ? state.statuses[id]! : null
   const todos = status?.offline ? undefined : status?.todos
-  return todos === undefined || todos.total === 0 ? null : planProgress(todos.done, todos.total)
+  return todos === undefined || todos.total === 0 ? null : { done: todos.done, total: todos.total }
+}
+
+/** How far along the plan of the session `id` is, in words, as {@link planOf} counts it. */
+export function planProgressOf(state: Pick<AppState, "statuses" | "sessions">, id: string): string | null {
+  const plan = planOf(state, id)
+  return plan && planProgress(plan.done, plan.total)
 }
 
 /** Whether a session waits on the user rather than works or rests. */

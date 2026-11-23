@@ -30,7 +30,6 @@ import { toast } from "sonner"
 import { useShallow } from "zustand/react/shallow"
 
 import { endDrag, startSessionDrag } from "#web/center/dnd"
-import { modelsOf } from "@/chat/machine/selectors"
 import { Button } from "#web/components/ui/button"
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "#web/components/ui/hover-card"
 import { useHeldCard, useHoverCard } from "#web/hooks/use-hover-cards"
@@ -42,15 +41,18 @@ import { HOLD_FOR_MENU, useLongPress } from "#web/lib/long-press"
 import { nodeOf } from "@/lib/node"
 import { scrollerOf } from "#web/lib/scroller"
 import { placeLabel, placeOf } from "@/projects/api"
-import { promptSnippet, sessionLabel, type ListedSession } from "@/sessions/api"
+import { sessionLabel, type ListedSession } from "@/sessions/api"
 import { RailCard } from "#web/sessions/rail-card"
 import RenameSession, { RENAME_KEY } from "#web/sessions/rename-form"
 import {
   age,
   ATTENTION_LABELS,
+  needsUser,
   PLACE_HUES,
   placeHue,
   pinOrder,
+  planOf,
+  planSteps,
   sessionAttention,
   type Attention,
 } from "@/sessions/organization"
@@ -78,13 +80,12 @@ export const ARCHIVE_KEY = "e"
 export const SESSION_LIST = '[data-testid="sessions"]'
 export const SESSION_ROW = '[data-testid="session-row"]'
 
-/** Whether the rows a list shows work in more than one checkout, and use
- * more than one model, so that marks telling them apart say something. */
+/** Whether the rows a list shows work in more than one checkout, so that
+ * marks telling them apart say something. */
 export interface RowHints {
   places: boolean
-  models: boolean
 }
-export const RowHintsContext = createContext<RowHints>({ places: false, models: false })
+export const RowHintsContext = createContext<RowHints>({ places: false })
 
 /** The checkout `session` works in, else its own directory. */
 export function placeRoot(state: AppState, session: ListedSession): string {
@@ -93,8 +94,7 @@ export function placeRoot(state: AppState, session: ListedSession): string {
 
 export function rowHints(state: AppState, rows: ListedSession[]): RowHints {
   const places = new Set(rows.map((row) => `${nodeOf(row)}\n${placeRoot(state, row)}`))
-  const models = new Set(rows.flatMap((row) => (row.model ? [row.model] : [])))
-  return { places: places.size > 1, models: models.size > 1 }
+  return { places: places.size > 1 }
 }
 
 /** What a row calls `model`: its name in `catalog`, else its id without the provider. */
@@ -325,19 +325,14 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
   const blocked = useApp((state) => state.sessionActionBusy || !machineReachable(state, nodeOf(session), session.id))
   const { move } = usePinMove(session)
   const title = useSessionLabel(session)
-  const snippet = promptSnippet(session, title)
   const hints = useContext(RowHintsContext)
   const hue = useApp((state) => (hints.places ? placeHue(nodeOf(session), placeRoot(state, session)) : null))
-  const model = useApp((state) =>
-    hints.models && session.model
-      ? modelShortName(session.model, modelsOf(state, nodeOf(session), session.instance))
-      : null
-  )
-  const word = stopping
-    ? STOPPING
-    : pill
-      ? ATTENTION_LABELS[pill]
-      : updated
+  const steps = useApp((state) => {
+    const plan = pill === "working" ? planOf(state, session.id) : null
+    return plan && planSteps(plan.done, plan.total)
+  })
+  const attentive = stopping || needsUser(pill)
+  const word = stopping ? STOPPING : attentive ? ATTENTION_LABELS[pill!] : pill === "working" ? steps : updated
   const content = (
     <SidebarMenuButton
       ref={button}
@@ -375,61 +370,50 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
       data-testid="session-row"
       data-session-id={session.id}
       data-held={held}
+      data-attention={pill ?? undefined}
       data-selected={selection?.selected.has(session.id) || undefined}
       className="relative h-auto min-w-0 flex-1 scroll-mt-8 py-1.5 pointer-coarse:scroll-mt-14 data-selected:bg-sidebar-accent data-selected:ring-1 data-selected:ring-sidebar-ring"
     >
-      {hue !== null && (
-        <span
-          aria-hidden
-          className={cn("absolute inset-y-2 left-0.5 w-[3px] rounded-full", PLACE_HUES[hue])}
-          data-testid="session-marker"
-          data-hue={hue}
-        />
-      )}
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-center gap-2">
           <Glyph pill={pill} pinned={session.pinned === true} />
-          <span
-            className={cn(
-              "min-w-0 flex-1 truncate",
-              pill === "working" ? "opacity-70" : pill && "font-medium"
-            )}
-          >
+          <span className={cn("min-w-0 flex-1 truncate", (needsUser(pill) || pill === "unseen") && "font-medium")}>
             {title}
           </span>
           {word && (
             <span
               className={cn(
                 "shrink-0 text-xs font-normal tabular-nums",
-                pill ? TONES[pill] : "text-muted-foreground",
+                attentive && pill ? TONES[pill] : "text-muted-foreground",
                 !touch && UNDER_ACTIONS
               )}
-              data-testid={pill ? "attention-pill" : "session-age"}
-              data-attention={pill ?? undefined}
+              data-testid={attentive ? "attention-pill" : steps ? "session-plan" : "session-age"}
             >
               {word}
             </span>
           )}
         </span>
-        {snippet && (
-          <span className="truncate pl-6 text-xs font-normal text-muted-foreground" data-testid="session-snippet">
-            {snippet}
-          </span>
-        )}
-        <span className="flex min-w-0 items-center gap-1.5 pl-6 text-xs font-normal text-muted-foreground empty:hidden [&_svg]:size-3!">
-          {place !== scope && (
-            <span className="truncate" data-testid="session-place">
-              {place}
+        <span className="flex min-w-0 items-center gap-2 pl-6 text-xs font-normal text-muted-foreground empty:hidden [&_svg]:size-3!">
+          {(hue !== null || place !== scope) && (
+            <span className="flex min-w-0 items-center gap-1.5">
+              {hue !== null && (
+                <span
+                  aria-hidden
+                  className={cn("size-1.5 shrink-0 rounded-full opacity-70", PLACE_HUES[hue])}
+                  data-testid="session-marker"
+                  data-hue={hue}
+                />
+              )}
+              {place !== scope && (
+                <span className="truncate" data-testid="session-place">
+                  {place}
+                </span>
+              )}
             </span>
           )}
-          <SessionHolder id={session.id} node={nodeOf(session)} />
+          <SessionHolder id={session.id} node={nodeOf(session)} quiet />
           <RowCount icon={BotIcon} count={subagents} words={subagentsLabel} testId="subagent-count" />
           <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />
-          {model && (
-            <span className="ml-auto shrink-0 rounded-sm border px-1 leading-4" data-testid="session-model">
-              {model}
-            </span>
-          )}
         </span>
       </span>
     </SidebarMenuButton>

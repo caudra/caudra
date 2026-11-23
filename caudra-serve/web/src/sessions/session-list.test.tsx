@@ -21,7 +21,7 @@ import {
   type SessionMatch,
   type SessionPage,
 } from "@/sessions/api"
-import { ATTENTION_LABELS, type Organized } from "@/sessions/organization"
+import { ATTENTION_LABELS, planSteps, type Organized } from "@/sessions/organization"
 import {
   INDEXING,
   NO_SESSIONS,
@@ -543,19 +543,22 @@ const PROJECTS: Project[] = [
 ]
 const SUBAGENTS = 2
 const SHELLS = 3
+const PLAN_DONE = 3
+const PLAN_TOTAL = 7
 const SUBAGENT_COUNT = '[data-testid="subagent-count"]'
 const SHELL_COUNT = '[data-testid="shell-count"]'
 const SR_ONLY = ".sr-only"
 
 test("a row says where its session works, what it does in a word, and how many subagents and shells it runs", async () => {
   const { store } = sessionsStore(heldAnswer, async () =>
-    onePage([listedIn("busy", `${WORKTREE}/src`), listedIn("ending", APP), listedIn("quiet", APP)])
+    onePage([listedIn("busy", `${WORKTREE}/src`), listedIn("planned", APP), listedIn("ending", APP), listedIn("quiet", APP)])
   )
   await store.getState().refreshSessions()
   store.setState({
     projectTree: PROJECTS,
     statuses: {
       busy: statusOf("busy", "working", SUBAGENTS, SHELLS),
+      planned: { ...statusOf("planned", "working"), todos: { items: [], first: 0, done: PLAN_DONE, cancelled: 0, total: PLAN_TOTAL } },
       ending: { ...statusOf("ending", "working", 0, 0), stopping: true },
       quiet: statusOf("quiet", "idle"),
     },
@@ -565,7 +568,9 @@ test("a row says where its session works, what it does in a word, and how many s
   const row = (id: string) => container.querySelector(`${SESSION_ROW}[data-session-id="${id}"]`)!
 
   expect(row("busy").querySelector('[data-testid="session-place"]')?.textContent).toBe(`App${PLACE_SEPARATOR}feature`)
-  expect(row("busy").querySelector('[data-testid="attention-pill"]')?.textContent).toBe(ATTENTION_LABELS.working)
+  expect(row("busy").getAttribute("data-attention")).toBe("working")
+  expect(row("busy").querySelector('[data-testid="attention-pill"], [data-testid="session-age"]')).toBeNull()
+  expect(row("planned").querySelector('[data-testid="session-plan"]')?.textContent).toBe(planSteps(PLAN_DONE, PLAN_TOTAL))
   expect(row("busy").querySelector(`${SUBAGENT_COUNT} ${SR_ONLY}`)?.textContent).toBe(subagentsLabel(SUBAGENTS))
   expect(row("busy").querySelector(`${SHELL_COUNT} ${SR_ONLY}`)?.textContent).toBe(shellsLabel(SHELLS))
   for (const id of ["ending", "quiet"]) {
@@ -582,54 +587,35 @@ test("a row says where its session works, what it does in a word, and how many s
 })
 
 const FIRST_PROMPT = "fix the flaky login test"
-const LAST_PROMPT = "now   run\nthe whole suite"
-const SNIPPET = '[data-testid="session-snippet"]'
+const LAST_PROMPT = "now run the whole suite"
 const MARKER = '[data-testid="session-marker"]'
-const MODEL_BADGE = '[data-testid="session-model"]'
 const MODEL_ID = "anthropic/claude-opus-5-5"
-const OTHER_MODEL_ID = "openai/gpt-6-astra"
-const MODEL_NAME = "Claude Opus 5.5"
 
-test.each([
-  ["the latest prompt, on one line", { firstPrompt: FIRST_PROMPT, lastPrompt: LAST_PROMPT }, "now run the whole suite"],
-  ["the first prompt before any other", { firstPrompt: FIRST_PROMPT, lastPrompt: null }, FIRST_PROMPT],
-  ["nothing where the prompt is the title", { title: FIRST_PROMPT.toUpperCase(), firstPrompt: FIRST_PROMPT, lastPrompt: null }, null],
-  ["nothing without prompts", { firstPrompt: null, lastPrompt: null }, null],
-])("under its title a row shows %s", (_case, fields: Partial<ListedSession>, expected) => {
-  const row = { ...listedIn("s1", APP), ...fields }
+test("a row leaves its prompts and model to its card", () => {
+  const row = { ...listedIn("s1", APP), firstPrompt: FIRST_PROMPT, lastPrompt: FIRST_PROMPT, model: MODEL_ID }
   const { store } = sessionsStore(heldAnswer, async () => onePage([row]))
   store.setState({ listed: [row] })
 
-  const container = mount(store, <SessionList />)
+  const text = mount(store, <SessionList />).querySelector(SESSION_ROW)?.textContent ?? ""
 
-  expect(container.querySelector(SNIPPET)?.textContent ?? null).toBe(expected)
+  expect(text).not.toContain(FIRST_PROMPT)
+  expect(text).not.toContain("claude-opus-5-5")
 })
 
-test("rows from one checkout with one model have no colour bar or model name, and rows from several have both", () => {
-  const rows = [
-    { ...listedIn("main", APP), model: MODEL_ID },
-    { ...listedIn("nested", `${APP}/src`), model: MODEL_ID },
-    { ...listedIn("linked", WORKTREE), model: MODEL_ID },
-  ]
+test("rows from one checkout have no place dot, and rows from several have one each", () => {
+  const rows = [listedIn("main", APP), listedIn("nested", `${APP}/src`), listedIn("linked", WORKTREE)]
   const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
   store.setState({ projectTree: PROJECTS, listed: rows.slice(0, 2) })
   const container = mount(store, <SessionList />)
   const row = (id: string) => container.querySelector(`${SESSION_ROW}[data-session-id="${id}"]`)!
   expect(container.querySelector(MARKER)).toBeNull()
-  expect(container.querySelector(MODEL_BADGE)).toBeNull()
 
-  act(() => store.setState({ listed: [...rows.slice(0, 2), { ...rows[2]!, model: OTHER_MODEL_ID }] }))
+  act(() => store.setState({ listed: rows }))
 
   const hue = (id: string) => row(id).querySelector(MARKER)?.getAttribute("data-hue")
   expect(hue("main")).toMatch(/^\d$/)
   expect(hue("nested")).toBe(hue("main")!)
   expect(hue("linked")).toMatch(/^\d$/)
-  expect(row("main").querySelector(MODEL_BADGE)?.textContent).toBe("claude-opus-5-5")
-  expect(row("linked").querySelector(MODEL_BADGE)?.textContent).toBe("gpt-6-astra")
-
-  act(() => store.setState({ modelCatalog: { defaultModel: MODEL_ID, models: [{ id: MODEL_ID, name: MODEL_NAME, provider: "anthropic", contextWindow: 1, efforts: [], fast: false }] } }))
-
-  expect(row("main").querySelector(MODEL_BADGE)?.textContent).toBe(MODEL_NAME)
 })
 
 const RECENT_DIVIDER = '[data-testid="recent-divider"]'
