@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render } from "@testing-library/react-native"
 import { getStringAsync, setStringAsync } from "expo-clipboard"
 import { router } from "expo-router"
+import * as SecureStore from "expo-secure-store"
 import type { ReactNode, Ref } from "react"
 import { Alert, Linking, type AlertButton } from "react-native"
 
@@ -16,6 +17,7 @@ import { PING_SEEN_MS } from "@/terminal/rtt"
 import TerminalRoute from "~/app/terminal/[node]/[id]"
 import type TerminalDom from "~/dom/terminal"
 import type { TerminalHandle } from "~/dom/terminal"
+import { LAST_SCREEN_KEY } from "~/navigation/last-screen-store"
 import { fileHref } from "~/navigation/routes"
 import { nativeNotifier } from "~/servers/notifier"
 import { quietStore } from "~/test/quiet-store"
@@ -63,7 +65,7 @@ jest.mock("expo-router", () => {
   }
 })
 jest.mock("expo-router/react-navigation", () => ({ useHeaderHeight: () => 0 }))
-jest.mock("expo-secure-store", () => ({ getItem: () => null, setItemAsync: async () => {} }))
+jest.mock("expo-secure-store", () => ({ getItem: () => null, setItemAsync: jest.fn(async () => {}), deleteItemAsync: jest.fn(async () => {}) }))
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 jest.mock("~/servers/server-screen", () => ({
   ServerScreen: ({ children }: { children: (connection: { id: string }) => unknown }) => children({ id: `server-${mockSight.server}` }),
@@ -319,4 +321,18 @@ test("the header shows the program's title, else the directory, else the termina
   expect(mockHeader.title).toBe(OSC_TITLE)
   await act(() => dom().onTitle?.(""))
   expect(mockHeader.title).toBe(CWD)
+})
+
+test.each([
+  ["a terminal the server still runs is kept for a cold start to reopen", [{ id: ID, node: NODE, cwd: CWD, command: LABEL, exited: false }], false],
+  ["a terminal the server no longer runs shows that its shell exited, and a cold start leaves it closed", [], true],
+])("%s", async (_, terminals, gone) => {
+  const view = await open(terminals)
+  const kept = JSON.stringify({ server: `server-${mockSight.server}`, kind: "terminal", node: NODE, id: ID })
+  expect(jest.mocked(SecureStore.setItemAsync).mock.calls).toEqual([[LAST_SCREEN_KEY, kept]])
+
+  await act(async () => store.setState({ connection: "online", refreshTerminals: async () => {} }))
+
+  expect(view.queryByTestId("terminal-exited") !== null).toBe(gone)
+  expect(jest.mocked(SecureStore.deleteItemAsync).mock.calls).toEqual(gone ? [[LAST_SCREEN_KEY]] : [])
 })

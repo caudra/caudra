@@ -9,6 +9,7 @@ import type { ListedSession } from "@/sessions/api"
 import { StoreContext, type AppStore } from "@/store"
 import { handedOff } from "~/intents/handoff"
 import { IntentsInbox } from "~/intents/inbox"
+import { sharedAtLaunch } from "~/intents/launch-share"
 import { NEW_SESSION_SHORTCUT } from "~/intents/shortcuts"
 import { chatHref } from "~/navigation/routes"
 import { quietStore } from "~/test/quiet-store"
@@ -51,8 +52,9 @@ async function renderInbox(arrives: SharedContent | null) {
   return store
 }
 
-test("shared text goes to the session picked, after its draft, and waits there unsent", async () => {
+test("shared text goes to the session picked, after its draft, and waits there unsent, and the last screen yields to it", async () => {
   const store = await renderInbox(shared({ text: LINK }))
+  expect(await sharedAtLaunch).toBe(true)
   store.getState().setDraft(SESSION.id, { text: EARLIER, attachments: [] })
 
   expect(await screen.findByTestId("shared-text")).toHaveTextContent(LINK)

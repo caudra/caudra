@@ -16,6 +16,7 @@ import type { TerminalLink } from "@/terminal/link"
 import { PING_SEEN_MS } from "@/terminal/rtt"
 import TerminalDom, { type TerminalHandle } from "~/dom/terminal"
 import { useDark } from "~/dom/use-dark"
+import { useLastScreen } from "~/navigation/remember-screen"
 import { fileHref } from "~/navigation/routes"
 import { useCurrentCheck } from "~/navigation/use-current-check"
 import { nativeNotifier } from "~/servers/notifier"
@@ -32,6 +33,7 @@ import { HeaderAction } from "~/workbench/header-action"
 const TITLE = "Terminal"
 const END = "End"
 const EXITED = "The shell exited."
+const ONLINE = "online"
 const FILL = { flex: 1 }
 const DOM_STYLE = { style: FILL }
 const FULL_SCREEN_KIND = "terminal"
@@ -74,6 +76,23 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
   const setFontSize = useApp((state) => state.setTerminalFontSize)
   const info = useApp((state) => state.terminals.find((terminal) => terminal.id === id && nodeOf(terminal) === node))
   const status = useApp((state) => state.terminalStatus[terminalKey(id, node)])
+  const refreshTerminals = useApp((state) => state.refreshTerminals)
+  const online = useApp((state) => state.connection === ONLINE)
+  const [listed, setListed] = useState(false)
+  const exited = info?.exited || (listed && info === undefined)
+  useLastScreen(exited ? null : { server, kind: "terminal", node, id })
+
+  useEffect(() => {
+    if (!online) return
+    let current = true
+    refreshTerminals(node).then(
+      () => { if (current) setListed(true) },
+      (error: unknown) => console.debug("Caudra could not list the terminals", error)
+    )
+    return () => {
+      current = false
+    }
+  }, [online, node, refreshTerminals])
 
   useEffect(() => {
     if (opened === 0 || !shown) return
@@ -115,7 +134,7 @@ function TerminalScreen({ server, node, id }: { server: string; node: NodeId; id
           ),
         }}
       />
-      {info?.exited && (
+      {exited && (
         <Text testID="terminal-exited" className="px-4 py-2 text-sm text-muted-foreground">
           {EXITED}
         </Text>

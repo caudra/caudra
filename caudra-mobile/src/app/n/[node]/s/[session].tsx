@@ -32,6 +32,7 @@ import { PlanChoiceSheet } from "~/composer/plan-choice"
 import { FollowAction } from "~/push/follow-action"
 import { LinkedServer } from "~/intents/linked-server"
 import { useLinkedPrompt } from "~/intents/use-linked-prompt"
+import { useLastScreen } from "~/navigation/remember-screen"
 import type { ServerConnection } from "~/servers/connection"
 import { ConnectionNote } from "~/servers/connection-note"
 import { SavedCopyNote } from "~/servers/saved-copy-note"
@@ -105,6 +106,7 @@ function loadFailure(state: AppState, sessionId: string): string | null {
 
 function SessionChat({ connection, node, sessionId, prompt }: { connection: ServerConnection; node: NodeId; sessionId: string; prompt: string }) {
   useLinkedPrompt(sessionId, prompt)
+  useLastScreen({ server: connection.id, kind: "chat", node, session: sessionId })
   const listed = useApp((state) => state.known[sessionId])
   const session = useApp((state) => state.sessions[sessionId])
   const failure = useApp((state) => loadFailure(state, sessionId))

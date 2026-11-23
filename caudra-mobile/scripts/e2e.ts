@@ -584,6 +584,10 @@ try {
     await killApp()
     await launch("/")
     await maestro("process-death-finish")
+    await maestro("terminal-restore-start")
+    await killApp()
+    await launch("/")
+    await maestro("terminal-restore-finish")
     await maestro("handoff-start")
     const restore = await goOffline(port)
     try {

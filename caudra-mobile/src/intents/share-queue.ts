@@ -26,10 +26,17 @@ export function createShareQueue(native: ShareNative, limits: ShareLimits, show:
   }
 
   return {
-    take() {
-      native.takeShared(limits).then(
-        (next) => { if (next !== null) arrived(next) },
-        (error: unknown) => console.warn("Caudra could not take what was shared", error)
+    /** Takes the share that waits; true when one did. */
+    take(): Promise<boolean> {
+      return native.takeShared(limits).then(
+        (next) => {
+          if (next !== null) arrived(next)
+          return next !== null
+        },
+        (error: unknown) => {
+          console.warn("Caudra could not take what was shared", error)
+          return false
+        }
       )
     },
     /** The sheet started reading `item`'s files. */
