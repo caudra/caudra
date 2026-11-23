@@ -16,7 +16,7 @@ import { SWITCH_MODEL, TASK_MENU } from "#web/orchestration/task-actions"
 import { BACK_TO_TASKS, BACKGROUND, LIST_FEATURE, runKey, TRANSCRIPT_FEATURE, workflowSelection, type Task, type TaskList } from "@/orchestration/model"
 import { appRouter } from "#web/router"
 import { taskListResultSchema } from "@/sessions/meta"
-import { createAppStore, StoreContext, type AppState } from "@/store"
+import { createAppStore, openChildOf, StoreContext, type AppState } from "@/store"
 
 const SESSION = "s1"
 const SCROLLED = 120
@@ -135,18 +135,18 @@ test("a link to a subagent opens its conversation once, closing it and a refresh
     childConversations: { [agent.id]: newConversation(agent.id, `${SESSION}/${agent.id}`, null, true) },
   }, { ...list, tasks: [linked] })
   await act(async () => router.navigate({ to: ".", search: { panel: "tasks", task: linked.task_id }, state: { openTask: true } }))
-  const opened = store.getState().openChildren[SESSION]
+  const opened = openChildOf(store.getState(), SESSION)
 
   act(() => store.getState().openChild(SESSION, null))
   await act(async () => router.navigate({ to: ".", search: { panel: "tasks" } }))
   await act(async () => container.querySelector<HTMLElement>(`button[aria-label="${REFRESH}"]`)!.click())
   await act(async () => router.navigate({ to: ".", search: { panel: "tasks", task: linked.task_id } }))
-  const afterRefresh = store.getState().openChildren[SESSION]
+  const afterRefresh = openChildOf(store.getState(), SESSION)
   await press(named(container.querySelector<HTMLElement>('[data-testid="task-detail"]')!, "button", OPEN_CONVERSATION)!)
 
   expect(opened).toBe(agent.id)
-  expect(afterRefresh).toBeUndefined()
-  expect(store.getState().openChildren[SESSION]).toBe(agent.id)
+  expect(afterRefresh).toBeNull()
+  expect(openChildOf(store.getState(), SESSION)).toBe(agent.id)
   expect(named(container.querySelector<HTMLElement>('[data-testid="task-detail"]')!, "button", OPEN_CONVERSATION)).toBeUndefined()
 })
 
@@ -199,7 +199,7 @@ test("a settled subagent the page never saw opens its own run from the list", as
 
   await press(container.querySelector<HTMLElement>('[aria-label="Task lineage"] button')!)
 
-  expect(store.getState().openChildren[SESSION]).toBe(key)
+  expect(openChildOf(store.getState(), SESSION)).toBe(key)
   expect(store.getState().sessions[SESSION].childConversations[key]?.run).toEqual({ taskId: settled.task_id, invocationId: settled.invocation_id })
 })
 
@@ -209,11 +209,11 @@ test("a workflow's agent opens its conversation, and the workflow keeps its deta
   const agent: Subagent = { id: task.task_id, label: task.label, state: "working", tokens: null, activity: null, error: null }
   const { container, store } = await mount(`/sessions/${SESSION}?panel=tasks&task=${workflowSelection(workflow)}`, { subagents: [agent] }, rostered)
 
-  expect(store.getState().openChildren[SESSION]).toBeUndefined()
+  expect(openChildOf(store.getState(), SESSION)).toBeNull()
   await press([...container.querySelectorAll<HTMLElement>("button")].find((button) => button.textContent?.startsWith(WORKFLOW_AGENTS))!)
   await press(named(container.querySelector<HTMLElement>('[aria-label="Workflow agents"]')!, "button", task.label)!)
 
-  expect(store.getState().openChildren[SESSION]).toBe(agent.id)
+  expect(openChildOf(store.getState(), SESSION)).toBe(agent.id)
 })
 
 test("a shell task keeps its details in the panel and opens no conversation", async () => {
@@ -221,5 +221,5 @@ test("a shell task keeps its details in the panel and opens no conversation", as
   const { container, store } = await mount(`/sessions/${SESSION}?panel=tasks&task=${shell.task_id}`, {}, { ...list, tasks: [shell] }, [TRANSCRIPT_FEATURE])
 
   expect(container.querySelector('[data-testid="task-detail"]')).not.toBeNull()
-  expect(store.getState().openChildren[SESSION]).toBeUndefined()
+  expect(openChildOf(store.getState(), SESSION)).toBeNull()
 })

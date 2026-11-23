@@ -106,8 +106,8 @@ describe("the activity row", () => {
   test("lists the running shells with their mode, command, owner and state, and opens one", async () => {
     const running_shells = [{ call_id: FOREGROUND_CALL }, { call_id: "call-bg", subagent: FIRST, task: "shell-1", started_at_ms: 1 }]
     const store = seeded({ subagents: [child(FIRST, FIRST_LABEL)], entities: { [toolKey(FOREGROUND_CALL)]: shellCall(FOREGROUND_CALL, COMMAND) } }, status({ shells: 2, running_shells }))
-    const revealInChat = mock()
-    store.setState({ revealInChat })
+    const openShell = mock()
+    store.setState({ openShell })
     render(store)
 
     await act(async () => byTestId("activity-chip-shells").click())
@@ -117,8 +117,8 @@ describe("the activity row", () => {
     expect(background.querySelector("[data-mode]")?.getAttribute("data-mode")).toBe("background")
     expect(background.textContent).toContain(ownerText(FIRST_LABEL))
 
-    act(() => foreground.click())
-    expect(revealInChat).toHaveBeenCalledWith(store.getState().sessions[SESSION], { kind: "shell", shell: { call_id: FOREGROUND_CALL } })
+    act(() => background.click())
+    expect(openShell).toHaveBeenCalledWith(SESSION, { callId: "call-bg", lane: FIRST, taskId: "shell-1" })
   })
 
   const asking: { name: string; asks: Ask[]; opened: string[][]; listed: number }[] = [

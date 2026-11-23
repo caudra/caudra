@@ -25,6 +25,7 @@ import { chatTabId, groupOf, type ChatPlacement } from "@/center/model"
 import { draftFromBlocks, promptBlocks, type Draft } from "@/composer/draft"
 import type { AskDraft } from "@/chat/question"
 import { childOf, type ChatTarget } from "@/chat/reveal"
+import type { ShellTarget, SideView } from "@/chat/side-view"
 import type { ChatSession, RequestId, TakeOverWhen } from "@/chat/types"
 import { readOutbox, type OutboxEntry } from "@/chat/outbox"
 import { initialView, type ChatConnection, type HeldPrompt, type NodeChat } from "@/chat/machine/model"
@@ -63,6 +64,7 @@ export {
   waitsForChat,
 } from "@/chat/machine/selectors"
 export { CLOSE_UNANSWERED, explained, type ChatDeps, type SessionRoute } from "@/store/chat-runtime"
+export { openChildOf, openShellOf, type ShellTarget, type SideView } from "@/chat/side-view"
 
 export const NOT_OPEN = "The chat is not connected to this session"
 
@@ -89,8 +91,8 @@ export interface ChatState {
   estimateTokens: (sessionId: string, items: ContentBlock[][]) => Promise<TokenEstimate | null>
   orchestrationRevision: Record<string, number>
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
-  /** The child conversation each session shows beside or over its own, by session id. */
-  openChildren: Record<string, string>
+  /** What each session shows beside or over its own conversation, by session id. */
+  sideViews: Record<string, SideView>
   /** What each session's chat scrolls to once it shows the session, by session id. */
   chatReveal: Record<string, ChatTarget>
   /** Shows `session`'s own conversation and scrolls it to `target`. */
@@ -130,6 +132,9 @@ export interface ChatState {
    * With `run`, `subagentId` is the key the past run is kept under, and the
    * conversation reads that run alone. */
   openChild: (sessionId: string, subagentId: string | null, run?: TaskRun) => void
+  /** Shows what the shell command `shell` prints beside or over the conversation of `sessionId`, in place of
+   * whatever showed there. `openChild` with null closes it. */
+  openShell: (sessionId: string, shell: ShellTarget) => void
   /** Reads the page before the first one a child's conversation holds. */
   readEarlier: (sessionId: string, subagentId: string) => void
   /** The channel to `sessionId` while it takes prompts, for a request about it. */
@@ -352,10 +357,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         }
       },
       openChild: (sessionId, subagentId, run) => dispatch({ type: "OpenedChild", sessionId, subagentId, ...(run && { run }) }),
+      openShell: (sessionId, shell) => dispatch({ type: "OpenedShell", sessionId, shell }),
       chatReveal: {},
       revealInChat: (session, target) => {
         get().open(session)
-        if (Object.hasOwn(get().openChildren, session.id)) get().openChild(session.id, null)
+        if (Object.hasOwn(get().sideViews, session.id)) get().openChild(session.id, null)
         set({ chatReveal: { ...get().chatReveal, [session.id]: target } })
       },
       revealedInChat: (sessionId) => {

@@ -42,7 +42,7 @@ import { usePanel } from "#web/router"
 import { shownOrder } from "@/sessions/organization"
 import { SESSION_ROW, SessionRow } from "#web/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
-import { chatConnectionOf, sessionFeatures, sessionNode, StoreContext, useApp } from "@/store"
+import { chatConnectionOf, openChildOf, sessionFeatures, sessionNode, StoreContext, useApp } from "@/store"
 import {
   BACK_TO_TASKS,
   BACKGROUND,
@@ -501,8 +501,8 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
   const selected = selection === undefined ? undefined : selectedTask(tasks, selection)
   const workflow = selection === undefined ? undefined : data?.workflows.find((workflow) => selectsWorkflow(workflow, selection))
   const openRun = useApp((state) => {
-    const key = state.openChildren[sessionId]
-    if (key === undefined) return null
+    const key = openChildOf(state, sessionId)
+    if (key === null) return null
     const transcripts = sessionFeatures(state, sessionId).includes(TRANSCRIPT_FEATURE)
     return tasks.find((task) => conversationOf(task, state.sessions[sessionId], transcripts) === key)?.invocation_id ?? null
   })

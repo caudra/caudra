@@ -75,6 +75,18 @@ export const SHELL_REVEAL_PROMPT = "Start a background command, then one in the 
 export const SHELL_REVEAL_BACKGROUND = "sleep 600"
 export const SHELL_REVEAL_RELEASE = "shell-reveal.release"
 export const SHELL_REVEAL_REPLY = "The command in the turn ended."
+export const SHELL_VIEW_PROMPT = "Start a background command that prints two lines, for the shell view check."
+export const SHELL_VIEW_FIRST = "shell-view-first-line"
+export const SHELL_VIEW_SECOND = "shell-view-second-line"
+export const SHELL_VIEW_RELEASE = "shell-view.release"
+export const SHELL_VIEW_REPLY = "The background command is printing."
+export const SHELL_MOVE_PROMPT = "Run a long command in the turn, for the shell move check."
+export const SHELL_STOP_PROMPT = "Run a command in the turn that never ends, for the shell stop check."
+export const SHELL_MOVE_STARTED = "shell-move-started"
+export const SHELL_MOVE_DONE = "shell-move-done"
+export const SHELL_MOVE_RELEASE = "shell-move.release"
+export const SHELL_MOVE_REPLY = "The turn went on after the move."
+export const SHELL_STOP_REPLY = "The turn went on after the stop."
 const ORCHESTRATION_CHECKPOINTS = 28
 export const CHILDREN_PROMPT = "Start two children for the browser child-session check."
 export const CHILDREN_REPLY = "Both children reported back."
@@ -330,6 +342,18 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "shell", arguments: { command: SHELL_REVEAL_BACKGROUND, background: true } } },
     { tool: { name: "shell", arguments: { command: `until [ -e ${SHELL_REVEAL_RELEASE} ]; do sleep 0.1; done` } } },
     { text: SHELL_REVEAL_REPLY },
+  ] },
+  { prompt: SHELL_VIEW_PROMPT, turns: [
+    { tool: { name: "shell", arguments: { command: `sleep 1; echo ${SHELL_VIEW_FIRST}; sleep 1; echo ${SHELL_VIEW_SECOND}; until [ -e ${SHELL_VIEW_RELEASE} ]; do sleep 0.1; done`, background: true } } },
+    { text: SHELL_VIEW_REPLY },
+  ] },
+  { prompt: SHELL_MOVE_PROMPT, turns: [
+    { tool: { name: "shell", arguments: { command: `echo ${SHELL_MOVE_STARTED}; until [ -e ${SHELL_MOVE_RELEASE} ]; do sleep 0.1; done; echo ${SHELL_MOVE_DONE}` } } },
+    { text: SHELL_MOVE_REPLY },
+  ] },
+  { prompt: SHELL_STOP_PROMPT, turns: [
+    { tool: { name: "shell", arguments: { command: `echo ${SHELL_MOVE_STARTED}; while true; do sleep 0.1; done` } } },
+    { text: SHELL_STOP_REPLY },
   ] },
   { prompt: ORCHESTRATION_PROMPT, turns: [
     { tool: { name: "task", arguments: { description: ORCHESTRATION_LABEL, prompt: ORCHESTRATION_CHILD, background: true, model: "scripted/scripted" } } },

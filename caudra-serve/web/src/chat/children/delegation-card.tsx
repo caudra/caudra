@@ -25,7 +25,7 @@ import { RowMenu } from "#web/components/surfaces/list-card"
 import { StatusPill, stateTone, type PillTone } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { cn } from "#web/lib/utils"
-import { returnedOf, useApp } from "@/store"
+import { openChildOf, returnedOf, useApp } from "@/store"
 
 import { childSessionOf } from "@/chat/children/session"
 import { ParentContext, useDelegated, useParent, useStanding, useSubagent } from "./source"
@@ -282,7 +282,7 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
   const parent = useContext(ParentContext)
   const subagent = useSubagent(subagentId)
   const standing = useStanding(subagentId)
-  const shown = useApp((state) => parent !== null && state.openChildren[parent.sessionId] === subagentId)
+  const shown = useApp((state) => parent !== null && openChildOf(state, parent.sessionId) === subagentId)
   const cameBack = useApp((state) => parent !== null && !!returnedOf(state, parent.sessionId, subagentId)?.length)
   const working = subagent === undefined || subagent.state === "working"
   const held = useHeldHeight(working)

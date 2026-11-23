@@ -105,11 +105,14 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
       deliverFrom(ctx, msg.key, msg.sessionId, { type: "child-page-failed", subagentId: msg.subagentId })
       return true
     case "OpenedChild": {
-      const { [msg.sessionId]: _shown, ...others } = ctx.m.openChildren
-      ctx.m.openChildren = msg.subagentId === null ? others : { ...others, [msg.sessionId]: msg.subagentId }
+      const { [msg.sessionId]: _shown, ...others } = ctx.m.sideViews
+      ctx.m.sideViews = msg.subagentId === null ? others : { ...others, [msg.sessionId]: { kind: "child", key: msg.subagentId } }
       if (msg.subagentId !== null) deliverSession(ctx, msg.sessionId, { type: "child-opened", subagentId: msg.subagentId, ...(msg.run && { run: msg.run }) })
       return true
     }
+    case "OpenedShell":
+      ctx.m.sideViews = { ...ctx.m.sideViews, [msg.sessionId]: { kind: "shell", ...msg.shell } }
+      return true
     case "AskedEarlier":
       deliverSession(ctx, msg.sessionId, { type: "child-earlier", subagentId: msg.subagentId })
       return true

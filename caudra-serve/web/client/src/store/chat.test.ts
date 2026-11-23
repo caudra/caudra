@@ -11,6 +11,7 @@ import {
   CLOSED_REFUSAL,
   createAppStore,
   INFO_PATH,
+  openChildOf,
   UNAUTHORIZED,
   EPHEMERAL_REFUSAL,
   RECONNECTING_REFUSAL,
@@ -616,13 +617,28 @@ test("revealing in a session's chat opens it over any child it showed and holds 
   store.getState().revealInChat(listed, { kind: "shell", shell: null })
 
   expect(store.getState().activeSessionId).toBe(SESSION)
-  expect(store.getState().openChildren).toEqual({})
+  expect(store.getState().sideViews).toEqual({})
   expect(store.getState().chatReveal).toEqual({ [SESSION]: { kind: "shell", shell: null } })
 
   store.getState().revealedInChat(SESSION)
 
   expect(store.getState().chatReveal).toEqual({})
-  expect(store.getState().openChildren).toEqual({})
+  expect(store.getState().sideViews).toEqual({})
+})
+
+test("a shell's view takes the place of a child's, reads no conversation, and closes as a child's does", async () => {
+  const { store } = start(new ScriptedAgent())
+  store.getState().open({ id: SESSION, cwd: DIR, title: null })
+  await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
+  store.getState().openChild(SESSION, "tsk_child")
+
+  store.getState().openShell(SESSION, { callId: "call", lane: REVEALED_CHILD, taskId: "shell-1" })
+
+  expect(store.getState().sideViews).toEqual({ [SESSION]: { kind: "shell", callId: "call", lane: REVEALED_CHILD, taskId: "shell-1" } })
+  expect(openChildOf(store.getState(), SESSION)).toBeNull()
+  expect(store.getState().sessions[SESSION]!.childConversations[REVEALED_CHILD]).toBeUndefined()
+  store.getState().openChild(SESSION, null)
+  expect(store.getState().sideViews).toEqual({})
 })
 
 test.each([
@@ -635,10 +651,10 @@ test.each([
   await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
 
   store.getState().revealInChat(listed, target)
-  expect(store.getState().openChildren).toEqual({})
+  expect(store.getState().sideViews).toEqual({})
   store.getState().revealedInChat(SESSION)
 
-  expect(store.getState().openChildren).toEqual({ [SESSION]: REVEALED_CHILD })
+  expect(store.getState().sideViews).toEqual({ [SESSION]: { kind: "child", key: REVEALED_CHILD } })
 })
 
 /** A store whose server says another process, `HOLDER_PID`, holds

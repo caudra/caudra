@@ -31,7 +31,9 @@ import { holdsAnswers, STATE_LABELS } from "@/chat/tools/model"
 import { ToolRow } from "#web/chat/tools/row"
 import { ServicesContext, useItem, useMessageText, useTranscript } from "@/chat/transcript"
 import { secretQuestion } from "@/chat/question"
-import type { Ask, Execution, MessageItem, NoticeItem, ToolCallState, Transcript } from "@/chat/types"
+import { RUNNING_TASK, TASK_EXECUTIONS } from "@/chat/shell-view"
+import { OpenShell } from "#web/chat/shells/open-shell"
+import type { Ask, MessageItem, NoticeItem, ToolCallState, Transcript } from "@/chat/types"
 import { CodeBlock } from "#web/chat/code-block"
 import { DeferredBody } from "#web/chat/deferred-output"
 import { Details } from "#web/chat/tools/bodies/kit"
@@ -53,16 +55,6 @@ const COMPACTING = "Compacting context…"
 export const EVENT_DETAILS = "Additional event details"
 const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
 const NOTICE_ICONS = { info: InfoIcon, success: CircleCheckIcon, warning: TriangleAlertIcon, error: CircleAlertIcon, autopilot: BotIcon }
-/** The state a background task reports before it says one. */
-const RUNNING_TASK = "running"
-const TASK_EXECUTIONS: Readonly<Record<string, Execution>> = {
-  queued: "queued",
-  running: "running",
-  cancelling: "cancelling",
-  completed: "succeeded",
-  failed: "failed",
-  cancelled: "cancelled",
-}
 const COMMAND_LANGUAGE = "shellscript"
 /** The way to a background task in Tasks, drawn as the button a child's card opens its conversation with. */
 const TASKS_BUTTON = cn(buttonVariants({ variant: "outline", size: "xs" }), "min-h-0 no-underline max-md:min-h-11 pointer-coarse:min-h-11")
@@ -204,6 +196,8 @@ function BackgroundTaskRow({ task }: { task: TaskReport }) {
   const execution = TASK_EXECUTIONS[state] ?? "unknown"
   const target = task.command?.split("\n", 1)[0] ?? task.taskId
   const [said, say] = useState<string | null>(null)
+  const { sessionId, childConversation } = useContext(ServicesContext)
+  const callId = childConversation ? undefined : task.toolCallId
   return (
     <ChildFrame data-testid="background-task" data-state={state} tone={execution === "failed" ? "failed" : null} head={
       <>
@@ -212,6 +206,7 @@ function BackgroundTaskRow({ task }: { task: TaskReport }) {
       </>
     }>
       <ChildSummary line={task.output && <Activity text={lastLine(task.output)} mono />} said={said}>
+        {sessionId !== undefined && callId !== undefined && <OpenShell sessionId={sessionId} shell={{ callId, lane: null, taskId: task.taskId }} label />}
         <TaskLink taskId={task.taskId} className={TASKS_BUTTON}>
           <ListTreeIcon aria-hidden />
           {OPEN_IN_TASKS}

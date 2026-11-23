@@ -8,7 +8,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "#web/components/ui/popo
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "#web/components/ui/sheet"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { ModeMark } from "#web/orchestration/mode-mark"
-import { useRevealInChat } from "#web/sessions/reveal"
+import { OPENS_SHELL } from "@/chat/shell-view"
 import { AUTOMATIONS_LABEL } from "@/controls/model"
 import type { Activity, Counted, RunningAgent, RunningShell, WaitingChild } from "@/orchestration/activity"
 import { stateText } from "@/orchestration/model"
@@ -71,15 +71,9 @@ export function showsActivity({ agents, shells, waiting, automations }: Activity
 
 function useOpeners(sessionId: string) {
   const store = useContext(StoreContext)!
-  const revealInChat = useRevealInChat()
   return {
     child: (subagentId: string) => store.getState().openChild(sessionId, subagentId),
-    shell: (shell: RunningShell) => {
-      const session = store.getState().sessions[sessionId]
-      if (session === undefined) return
-      const named = { call_id: shell.callId, ...(shell.taskId !== null && { task: shell.taskId }), ...(shell.subagentId !== null && { subagent: shell.subagentId }) }
-      revealInChat(session, { kind: "shell", shell: named })
-    },
+    shell: (shell: RunningShell) => store.getState().openShell(sessionId, { callId: shell.callId, lane: shell.subagentId, ...(shell.taskId !== null && { taskId: shell.taskId }) }),
   }
 }
 
@@ -124,7 +118,7 @@ function ShellRow({ shell, open }: { shell: RunningShell; open: () => void }) {
   const command = shell.command?.split("\n", 1)[0].trim() || null
   return (
     <li>
-      <button type="button" className={ROW} onClick={open} title={shell.command ?? undefined} data-testid="activity-shell">
+      <button type="button" className={ROW} onClick={open} title={shell.command ?? undefined} data-testid="activity-shell" {...{ [OPENS_SHELL]: shell.callId }}>
         <span className="flex min-w-0 items-center gap-2">
           <ModeMark background={shell.background} />
           <span className={cn("min-w-0 flex-1 truncate", command !== null && "font-mono text-xs")}>{command ?? shell.label ?? SHELL_COMMAND}</span>

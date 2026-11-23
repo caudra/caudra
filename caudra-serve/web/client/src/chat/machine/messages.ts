@@ -8,6 +8,7 @@ import type { StructuredNotification } from "@/acp/structured"
 import type { TaskOutput, TaskReport } from "@/acp/tasks"
 import type { PageRead } from "@/chat/children/reconcile"
 import type { AskDraft } from "@/chat/question"
+import type { ShellTarget } from "@/chat/side-view"
 import type { Ask, ChatSession, ChildBackground, RequestId } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { Draft } from "@/composer/draft"
@@ -72,6 +73,7 @@ export type Intent =
   | { type: "DeletedSession"; sessionId: string }
   | { type: "ChangedOption"; request: string; sessionId: string; configId: string; value: string }
   | { type: "OpenedChild"; sessionId: string; subagentId: string | null; run?: TaskRun }
+  | { type: "OpenedShell"; sessionId: string; shell: ShellTarget }
   | { type: "AskedEarlier"; sessionId: string; subagentId: string }
   | { type: "StoppingChild"; sessionId: string; subagentId: string; stopping: boolean }
   | { type: "BackgroundingChild"; sessionId: string; subagentId: string; standing: ChildBackground }

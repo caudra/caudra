@@ -10,8 +10,9 @@ import { turnAnnouncement } from "#web/chat/announce"
 import { AttentionSeat } from "#web/chat/attention-seat"
 import { PlanReady } from "#web/chat/plan-ready"
 import { ChatActions, offersSideQuestion } from "#web/chat/chat-actions"
-import { ChildView, useChildMode } from "#web/chat/children/child-view"
+import { ChildView } from "#web/chat/children/child-view"
 import { ParentContext, useParentSource } from "#web/chat/children/source"
+import { ShellView } from "#web/chat/shells/shell-view"
 import { CiteSelection } from "#web/chat/cite"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "#web/chat/interrupted-banner"
@@ -25,6 +26,7 @@ import { TurnFooter } from "#web/chat/turn/footer"
 import { lastPrompt } from "@/chat/turns"
 import type { ChatSession, SessionFields, Transcript } from "@/chat/types"
 import { Notice } from "#web/components/surfaces/notice"
+import { useSideViewMode } from "#web/components/surfaces/side-view"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { closedNotice, REOPEN } from "@/headless/composer"
@@ -36,6 +38,8 @@ import {
   chatConnectionOf,
   linkEndedText,
   machineOf,
+  openChildOf,
+  openShellOf,
   sessionNode,
   sessionWritable,
   useApp,
@@ -208,15 +212,17 @@ function Session({ session }: { session: ChatSession }) {
   const openAutomations = useCallback(() => setControls({ section: "automations" }), [])
   const parent = useParentSource(session.id)
   const openChild = useApp((state) => state.openChild)
-  const child = useApp((state) => state.openChildren[session.id] ?? null)
+  const child = useApp((state) => openChildOf(state, session.id))
+  const shell = useApp((state) => openShellOf(state, session.id))
   const [pane, setPane] = useState<HTMLDivElement | null>(null)
-  const mode = useChildMode(pane)
-  const seatInChild = child !== null && mode !== "split"
-  // A child shown over its parent keeps the parent mounted and inert beneath
-  // its opaque view, so the parent reads on from where it was once the child
-  // closes. Hiding the parent instead would leave its buttons unfocusable for
+  const mode = useSideViewMode(pane)
+  const side = child !== null || shell !== null
+  const seatInChild = side && mode !== "split"
+  // A side view shown over the conversation keeps it mounted and inert beneath
+  // its opaque view, so the conversation reads on from where it was once the
+  // view closes. Hiding it instead would leave its buttons unfocusable for
   // a frame after, while their visibility transitions back.
-  const covered = child !== null && mode === "inplace"
+  const covered = side && mode === "inplace"
   const todoPanel = useId()
   const todos = child === null ? todosOf(session, null) : NO_TODOS
   const seat = (
@@ -225,9 +231,15 @@ function Session({ session }: { session: ChatSession }) {
       <PlanReady sessionId={session.id} />
     </fieldset>
   )
-  const childView = child !== null && (
+  const sideSeat = seatInChild ? seat : undefined
+  const sideActions = covered ? actions : undefined
+  const childView = side && (
     <OpenAutomations value={openAutomations}>
-      <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={seatInChild ? seat : undefined} actions={covered ? actions : undefined} />
+      {child !== null ? (
+        <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={sideSeat} actions={sideActions} />
+      ) : (
+        shell !== null && <ShellView key={`${shell.lane ?? ""}:${shell.callId}`} sessionId={session.id} shell={shell} mode={mode} ready={ready} seat={sideSeat} actions={sideActions} />
+      )}
     </OpenAutomations>
   )
   return (

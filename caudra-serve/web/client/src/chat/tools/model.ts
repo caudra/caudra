@@ -188,7 +188,7 @@ function argumentTarget(rawInput: unknown): string | null {
   return typeof named === "string" ? named : null
 }
 
-function settledOutput(call: ToolCallState): ToolOutput | null {
+export function settledOutput(call: ToolCallState): ToolOutput | null {
   const output = call.structured?.output
   return output === undefined || "deferred" in output ? null : output
 }

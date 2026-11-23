@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 
 import { startSession } from "./actions"
 import { CHILD_A_LABEL, CHILD_A_WAIT, CHILD_B_LABEL, CHILD_B_WAIT, CHILDREN_PROMPT, CHILDREN_REPLY, SHELL_REVEAL_BACKGROUND, SHELL_REVEAL_PROMPT, SHELL_REVEAL_RELEASE, SHELL_REVEAL_REPLY } from "./model"
-import { closeConversation, shoot, stopFromCard } from "./timeline"
+import { closeConversation, closeShellView, shoot, stopFromCard } from "./timeline"
 import { AUTOMATION_CONTROL, AUTOMATION_FEATURE, AUTOMATION_FIRED } from "../client/src/acp/controls"
 import { STOP_TASK } from "../client/src/chat/children/words"
 import { AUTOMATIONS_LABEL } from "../client/src/controls/model"
@@ -14,7 +14,6 @@ import { ACTIVITY_TITLE, failedText, RUNNING_LABEL, runningText, SHELLS_LABEL, W
 
 const ACP_SOCKET = /\/api\/acp\?/
 const SHOTS = "activity-chips"
-const TASKS_PANEL = "tasks"
 const ASK_ID = 900_001
 const ASK_TITLE = "Run rm -rf build"
 const FIRE_ID = "activity-fire-1"
@@ -201,12 +200,9 @@ test("running shells show as a chip whose rows name each one's mode and open it"
     await expect(backgroundRow).toContainText(SHELL_REVEAL_BACKGROUND)
     await shoot(page, info, SHOTS, phone ? "07-shells-sheet" : "07-shells-popover")
     await backgroundRow.click()
-    await expect(background).toBeInViewport()
-    if (!phone) {
-      await expect(page.getByTestId("orchestration-panel")).toBeVisible()
-      const search = new URL(page.url()).searchParams
-      expect([search.get("panel"), search.get("task")]).toEqual([TASKS_PANEL, task])
-    }
+    const view = page.getByTestId("shell-view")
+    await expect(view).toHaveAttribute("data-task", task!)
+    await closeShellView(view)
     await writeFile(release, "")
     await expect(reply).toBeVisible()
     if (phone) await expect(page.getByTestId("activity-summary")).toContainText(runningText(1))
